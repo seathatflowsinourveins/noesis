@@ -63,6 +63,8 @@
       "targets": [
         {
           "expr": "tier0_paper_farm_combined_equity_usd and (time() - timestamp(tier0_paper_farm_combined_equity_usd) <= 120)",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ]
@@ -80,6 +82,8 @@
       "targets": [
         {
           "expr": "max(tier0_paper_farm_active_trailed_positions and (time() - timestamp(tier0_paper_farm_active_trailed_positions) <= 120))",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ]
@@ -97,6 +101,8 @@
       "targets": [
         {
           "expr": "max(tier0_momentum_ignition_count and (time() - timestamp(tier0_momentum_ignition_count) <= 120))",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ]
@@ -114,6 +120,8 @@
       "targets": [
         {
           "expr": "max(tier0_momentum_climax_reversal_count and (time() - timestamp(tier0_momentum_climax_reversal_count) <= 120)) + max(tier0_paper_farm_peak_reverse_armed_count and (time() - timestamp(tier0_paper_farm_peak_reverse_armed_count) <= 120))",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ]
@@ -131,11 +139,15 @@
       "targets": [
         {
           "expr": "max(tier0_staged_alert_active_count and (time() - timestamp(tier0_staged_alert_active_count) <= 120))",
+          "instant": true,
+          "range": false,
           "legendFormat": "Active",
           "refId": "A"
         },
         {
           "expr": "max(tier0_staged_alert_stale_count and (time() - timestamp(tier0_staged_alert_stale_count) <= 120))",
+          "instant": true,
+          "range": false,
           "legendFormat": "Stale",
           "refId": "B"
         }
@@ -158,6 +170,8 @@
       "targets": [
         {
           "expr": "tier0_paper_farm_equity_usd_USD{account=~\"$account\"} and (time() - timestamp(tier0_paper_farm_equity_usd_USD{account=~\"$account\"}) <= 120)",
+          "instant": true,
+          "range": false,
           "legendFormat": "{{account}} ({{lane_id}})",
           "refId": "A"
         }
@@ -211,6 +225,8 @@
       "targets": [
         {
           "expr": "topk(10, tier0_momentum_top_score{symbol=~\"$symbol\"} and (time() - timestamp(tier0_momentum_top_score{symbol=~\"$symbol\"}) <= 120))",
+          "instant": true,
+          "range": false,
           "legendFormat": "{{symbol}} [{{calibrated_category}} | {{session}}]",
           "refId": "A"
         }

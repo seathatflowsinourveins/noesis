@@ -804,6 +804,32 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
             guard_price_age_secs=10.0,
             status="PROTECTED",
         ),
+        dict(
+            coverage_present=True,
+            orders_readable=True,
+            whole_shares=10,
+            natively_protected_shares=0,
+            synthetically_supervised_shares=10,
+            unprotected_shares_count=0,
+            fractional_unprotected_qty=Decimal("0"),
+            executable_stop_cover_shares=0,
+            guard_heartbeat_age_secs=11.0,
+            guard_price_age_secs=2.0,
+            status="PROTECTED",
+        ),
+        dict(
+            coverage_present=True,
+            orders_readable=True,
+            whole_shares=10,
+            natively_protected_shares=0,
+            synthetically_supervised_shares=10,
+            unprotected_shares_count=0,
+            fractional_unprotected_qty=Decimal("0"),
+            executable_stop_cover_shares=0,
+            guard_heartbeat_age_secs=2.0,
+            guard_price_age_secs=6.0,
+            status="PROTECTED",
+        ),
     ):
         with pytest.raises(ValidationError):
             openbb_main.ShareProtectionVerdictV1.model_validate(
@@ -832,13 +858,17 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
         ({"spa_p": Decimal("0.05")}, "SPA_P_GE_0_05"),
         ({"risk_py_sha256": "deadbeef"}, "RISK_SHA256_MISMATCH"),
         ({"generated_at_utc": "2026-12-19T15:00:00Z"}, "GENERATED_AT_INVALID_OR_FUTURE"),
+        ({"generated_at_utc": "2021-01-01T15:00:00Z"}, "OPTUNA_EVIDENCE_STALE"),
     ):
         mutated = good_opt.model_copy(update=kw)
         assert expected_reason in mutated.blocking_reasons(
             now=datetime(2026, 12, 18, 15, 5, tzinfo=UTC)
         )
+    assert "OPTUNA_LANE_SCOPE_MISMATCH" in good_opt.model_copy(
+        update={"lane_id": "ALPACA_PA2"}
+    ).blocking_reasons(now=datetime(2026, 12, 18, 15, 5, tzinfo=UTC), lane_id="ALPACA_PA1")
 
-    # Grafana dashboard: 15s refresh, 0 overlaps, freshness guards, unclipped >100 score.
+    # Grafana: 15s refresh, 0 overlaps, freshness guards, instant/range=false, unclipped >100 score.
     graf_ord = json.loads(
         (
             REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0-order-presets-momentum.json"
@@ -857,9 +887,212 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
         for tgt in a["targets"]:
             assert "timestamp(" in tgt["expr"]
             assert "or vector(0)" not in tgt["expr"]
+            if a["type"] in ("stat", "bargauge"):
+                assert tgt.get("instant") is True and tgt.get("range") is False
     p8 = {p["id"]: p for p in g_panels}[8]
     assert "max" not in p8["fieldConfig"]["defaults"]
     assert p8["fieldConfig"]["defaults"]["softMax"] >= 150
+
+    # Prompt targets must all be mounted; ports match Compose; 11420 CORS allowed.
+    for pspec in client.get("/prompts.json").json().values():
+        if pspec.get("name") == "Optuna Promotion Eligibility Gate Audit":
+            assert set(pspec["target_widgets"]) <= set(mounted_ids)
+    assert "18080" in widgets["tier0_iframe_optuna_dashboard"]["endpoint"]
+    assert "13000" in widgets["tier0_iframe_dagster_lineage"]["endpoint"]
+    cors_11420 = client.get("/health", headers={"Origin": "http://127.0.0.1:11420"})
+    assert cors_11420.headers.get("access-control-allow-origin") == "http://127.0.0.1:11420"
+
+    # Manifest builder rejects retired 357054653 and never fabricates missing watchlist ID.
+    from tier0_sota.openbb_backend import build_native_dashboard_manifest as bndm
+
+    assert bndm._admitted_watchlist_id("357054653") == "UNKNOWN"
+    assert bndm._admitted_watchlist_id(None) == "UNKNOWN"
+    assert bndm._admitted_watchlist_id("357504680") == "357504680"
+
+    # R1 regressions: Decimal boundary, pooled stops, elapsed guard age, malformed shapes, dups.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        old_mdir, old_tvdir = openbb_main.MANIFEST_DIR, openbb_main.TV_PACK_DIR
+        try:
+            openbb_main.MANIFEST_DIR = tdir
+            openbb_main.TV_PACK_DIR = tdir
+            now_dt = datetime(2026, 12, 18, 15, 0, 2, tzinfo=UTC)
+            now_iso = "2026-12-18T15:00:00Z"
+            # P1-12: JSON 0.94999999999999999 preserves Decimal precision and fails DSR >= 0.95.
+            (tdir / "optuna_promotion_eligibility.json").write_text(
+                '{"schema_version":"tier0.optuna-eligibility.v1","paper_only":true,'
+                '"environment":"PAPER","lane_id":"ALL","real_sip_nyse_sessions":20,'
+                '"mature_alerts_per_track":30,"feed_source":"SIP","delayed":false,'
+                '"pbo":0.49,"dsr":0.94999999999999999,"spa_p":0.049,'
+                f'"risk_py_sha256":"{RISK_KERNEL_SHA256}","generated_at_utc":"{now_iso}"}}',
+                encoding="utf-8",
+            )
+            opt_doc, opt_err = openbb_main._read_evidence(
+                tdir / "optuna_promotion_eligibility.json", parse_decimal=True
+            )
+            _, opt_reasons = openbb_main._evaluate_optuna_eligibility(opt_doc, opt_err, now_dt)
+            assert "DSR_LT_0_95" in opt_reasons
+
+            # P1-5: pooled executable stops (10 + 0 across two 5-share symbols) fail closed.
+            cov_pooled: dict[str, Any] = {
+                "paper_only": True,
+                "environment": "PAPER",
+                "complete": True,
+                "generated_at_utc": now_iso,
+                "orders_unreadable_accounts": [],
+                "accounts_not_read": [],
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": 0,
+                "all_shares_protected": True,
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "AAPL",
+                        "whole_shares": 5,
+                        "natively_protected_shares": 5,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 0,
+                        "fractional_unprotected_qty": 0,
+                        "executable_stop_cover_shares": 10,
+                        "orders_readable": True,
+                    },
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "NVDA",
+                        "whole_shares": 5,
+                        "natively_protected_shares": 5,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 0,
+                        "fractional_unprotected_qty": 0,
+                        "executable_stop_cover_shares": 0,
+                        "orders_readable": True,
+                    },
+                ],
+            }
+            assert (
+                openbb_main._evaluate_lane_protection(
+                    "ALPACA_PA1", cov_pooled, None, {}, {}, now_dt
+                ).status
+                != "PROTECTED"
+            )
+            # P1-7: malformed unreadable accounts (string and [{}]) fail closed without 500.
+            for bad_unr in ("ALPACA_PA1", [{}]):
+                bad_cov = {**cov_pooled, "orders_unreadable_accounts": bad_unr}
+                assert (
+                    openbb_main._evaluate_lane_protection(
+                        "ALPACA_PA1", bad_cov, None, {}, {}, now_dt
+                    ).status
+                    == "UNKNOWN_FAIL_CLOSED"
+                )
+            # P1-4: aggregate fractional gap blocks PROTECTED even when row omits fraction.
+            cov_frac = {
+                **cov_pooled,
+                "fractional_unprotected_qty": 0.25,
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "AAPL",
+                        "whole_shares": 5,
+                        "natively_protected_shares": 5,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 0,
+                        "executable_stop_cover_shares": 5,
+                        "orders_readable": True,
+                    }
+                ],
+            }
+            assert (
+                openbb_main._evaluate_lane_protection(
+                    "ALPACA_PA1", cov_frac, None, {}, {}, now_dt
+                ).status
+                != "PROTECTED"
+            )
+            # P1-6: 100s-old snapshot with guard age 0 fails closed (elapsed > 5s/10s).
+            cov_synth = {
+                **cov_pooled,
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "AAPL",
+                        "whole_shares": 5,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 5,
+                        "unprotected_shares_count": 0,
+                        "fractional_unprotected_qty": 0,
+                        "executable_stop_cover_shares": 0,
+                        "guard_heartbeat_age_secs": 0,
+                        "guard_price_age_secs": 0,
+                        "orders_readable": True,
+                    }
+                ],
+            }
+            assert (
+                openbb_main._evaluate_lane_protection(
+                    "ALPACA_PA1", cov_synth, None, {}, {}, now_dt + timedelta(seconds=100)
+                ).status
+                != "PROTECTED"
+            )
+            # P1-13 & P1-14: staged LIVE/qty=7/confirmed preset & duplicate alert_id rejected.
+            (tdir / "staged_tv_presets.json").write_text(
+                json.dumps(
+                    {
+                        "presets": [
+                            {
+                                "alert_id": "bad1",
+                                "symbol": "NVDA",
+                                "venue": "ALPACA_LIVE",
+                                "qty": 7,
+                                "semi_auto_confirmed": True,
+                            },
+                            {
+                                "alert_id": "dup1",
+                                "symbol": "NVDA",
+                                "target_account": "ALPACA_LIVE1",
+                                "qty": 1,
+                                "semi_auto_confirmed": False,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tdir / "staged_scan_presets.json").write_text(
+                json.dumps(
+                    {
+                        "presets": [
+                            {
+                                "alert_id": "dup1",
+                                "symbol": "AAPL",
+                                "target_account": "ALPACA_PA1",
+                                "qty": 1,
+                                "semi_auto_confirmed": False,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            admitted_rows = openbb_main.tv_staged_presets()
+            assert all(r["alert_id"] not in {"bad1", "dup1"} for r in admitted_rows)
+            # P1-8 & P1-7: oversized int equity never 500s; IBKR endpoint port parsed.
+            assert openbb_main._safe_float_bounded(10**400) is None
+            assert openbb_main._parse_ibkr_paper_port({"endpoint": "ibkr://127.0.0.1:4002"}) == 4002
+            assert openbb_main._parse_ibkr_paper_port({"endpoint": "ibkr://127.0.0.1:4001"}) == 4001
+            # P1-3: missing execution/perf/auto/IBKR prevents PROTECTED even with fresh coverage.
+            assert all(
+                r["protection_status"] != "PROTECTED"
+                for r in openbb_main.evaluate_all_lanes_provenance(now=now_dt)
+            )
+            # P1-1: paper_farm never leaks micro_live_max_qty from LIVE_MANIFEST_DIR.
+            assert all(
+                r["micro_live_max_qty"] == 1 and r["micro_live_1share_enabled"] is False
+                for r in openbb_main.paper_farm()
+            )
+        finally:
+            openbb_main.MANIFEST_DIR = old_mdir
+            openbb_main.TV_PACK_DIR = old_tvdir
 
     # Verify :1420 CORS compatibility + fail-closed GET /tier0/all-lanes-provenance.
     prov_resp = client.get("/tier0/all-lanes-provenance")

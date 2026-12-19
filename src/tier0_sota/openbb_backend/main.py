@@ -119,6 +119,8 @@ app.add_middleware(
     allow_origins=[
         "http://127.0.0.1:1420",
         "http://localhost:1420",
+        "http://127.0.0.1:11420",
+        "http://localhost:11420",
         "http://noesis:1420",
         "http://noesis.tail3224ad.ts.net:1420",
         "https://noesis.tail3224ad.ts.net:1420",
@@ -208,10 +210,10 @@ WIDGETS: dict[str, dict[str, Any]] = {
     },
     "tier0_iframe_optuna_dashboard": {
         "name": "Optuna Dashboard (Native Upstream HPO · Pareto · Importance)",
-        "description": "Direct unmodified Optuna Dashboard (:8080/dashboard) embedded via FINOS native iframe.",  # noqa: E501
+        "description": "Direct unmodified Optuna Dashboard (:18080/dashboard) embedded via FINOS native iframe.",  # noqa: E501
         "category": "Tier-0 Upstream Control Planes",
         "type": "iframe",
-        "endpoint": "http://127.0.0.1:8080/dashboard",
+        "endpoint": "http://127.0.0.1:18080/dashboard",
         "gridData": {"w": 20, "h": 18},
     },
     "tier0_iframe_allure_test_report": {
@@ -483,10 +485,10 @@ WIDGETS: dict[str, dict[str, Any]] = {
     # --- Tab 3: Live Pipeline Lineage & Official Portals ---
     "tier0_iframe_dagster_lineage": {
         "name": "Dagster Live Asset Lineage Graph (Native Upstream UI)",
-        "description": "Direct unmodified Dagster webserver (:3000/) replacing hand-drawn React Flow diagrams.",  # noqa: E501
+        "description": "Direct unmodified Dagster webserver (:13000/) replacing hand-drawn React Flow diagrams.",  # noqa: E501
         "category": "Tier-0 Upstream Control Planes",
         "type": "iframe",
-        "endpoint": "http://127.0.0.1:3000/",
+        "endpoint": "http://127.0.0.1:13000/",
         "gridData": {"w": 20, "h": 20},
     },
     "tier0_iframe_zensical_adrs": {
@@ -857,10 +859,7 @@ PROMPTS: dict[str, dict[str, Any]] = {
         "category": "Quant Research (Read-Only)",
         "read_only": True,
         "order_execution_allowed": False,
-        "target_widgets": [
-            "tier0_all_lanes_provenance",
-            "tier0_tearsheets_and_mlflow_index",
-        ],
+        "target_widgets": ["tier0_all_lanes_provenance"],
         "prompt": (
             "Strictly read-only audit: Inspect tier0_all_lanes_provenance for "
             "real_sip_nyse_sessions >= 20, mature_alerts_per_track >= 30, feed_source=SIP, "
@@ -1483,36 +1482,36 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
     {
         "plane": "Local OSI",
         "portal": "MLflow 3 Tracking & Backtest Manifest",
-        "port": 5000,
-        "url": "http://127.0.0.1:5000/",
-        "probe_url": "http://127.0.0.1:5000/health",
+        "port": 15000,
+        "url": "http://127.0.0.1:15000/",
+        "probe_url": "http://127.0.0.1:15000/health",
         "role": "Canonical experiment runs, side-by-side metrics & HTML tearsheet artifacts",
         "embed_mode": "Native Browser Tab (XFO=SAMEORIGIN)",
     },
     {
         "plane": "Local OSI",
         "portal": "Optuna Unified Dashboard",
-        "port": 8080,
-        "url": "http://127.0.0.1:8080/dashboard",
-        "probe_url": "http://127.0.0.1:8080/api/studies",
+        "port": 18080,
+        "url": "http://127.0.0.1:18080/dashboard",
+        "probe_url": "http://127.0.0.1:18080/api/studies",
         "role": "HPO studies, Pareto fronts, slice/contour/importance plots",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
     {
         "plane": "Local OSI",
         "portal": "Dagster Asset Lineage & Orchestrator",
-        "port": 3000,
-        "url": "http://127.0.0.1:3000/",
-        "probe_url": "http://127.0.0.1:3000/server_info",
+        "port": 13000,
+        "url": "http://127.0.0.1:13000/",
+        "probe_url": "http://127.0.0.1:13000/server_info",
         "role": "Real live Asset Lineage Graph, PIT audit & frontier watch triggers",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
     {
         "plane": "Local OSI",
         "portal": "Grafana 13 + Prometheus + Alertmanager + OTel",
-        "port": 3001,
-        "url": "http://127.0.0.1:3001/",
-        "probe_url": "http://127.0.0.1:3001/api/health",
+        "port": 13001,
+        "url": "http://127.0.0.1:13001/",
+        "probe_url": "http://127.0.0.1:13001/api/health",
         "role": "24/5 time-series telemetry, TCA envelope & 17 Prometheus alert rules",
         "embed_mode": "Native Browser Tab (XFO=deny)",
     },
@@ -1573,9 +1572,9 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
     {
         "plane": "Local OSI",
         "portal": "FINOS Workspace Institutional Shell",
-        "port": 1420,
-        "url": "http://127.0.0.1:1420/",
-        "probe_url": "http://127.0.0.1:1420/",
+        "port": 11420,
+        "url": "http://127.0.0.1:11420/",
+        "probe_url": "http://127.0.0.1:11420/",
         "role": "Self-hosted Apache-2.0 institutional terminal (successor to OpenBB Workspace Pro)",
         "embed_mode": "Host Shell",
     },
@@ -1665,52 +1664,100 @@ def official_portal_directory() -> list[dict[str, Any]]:
     return rows
 
 
-@app.get("/tier0/tv-half-auto-tickets")
-def tv_staged_presets() -> list[dict[str, Any]]:
-    combined: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
+def _is_paper_safe_staged_preset(row: dict[str, Any], doc: dict[str, Any]) -> bool:
+    if doc.get("paper_only") is False or doc.get("live_execution_enabled") is True:
+        return False
+    doc_env = doc.get("environment")
+    if doc_env not in (None, "", "PAPER"):
+        return False
+    if row.get("paper_only") is False or row.get("live_execution_enabled") is True:
+        return False
+    row_env = row.get("environment")
+    if row_env not in (None, "", "PAPER"):
+        return False
+    if row.get("semi_auto_confirmed") is not False:
+        return False
+    raw_target = row.get("target_account")
+    if raw_target not in (None, "") and str(raw_target).strip().upper() not in _PAPER_ACCOUNTS:
+        return False
+    raw_venue = f"{row.get('venue_profile') or ''} {row.get('venue') or ''}".upper()
+    if "LIVE" in raw_venue:
+        return False
+    raw_qty = row.get("qty")
+    return raw_qty is None or (type(raw_qty) is int and raw_qty == 1)
+
+
+def _collect_staged_preset_index() -> tuple[list[dict[str, Any]], set[str]]:
+    """Shared resolver: drops LIVE/invalid presets and detects conflicting duplicate alert_ids."""
+    raw_by_id: dict[str, list[tuple[bool, dict[str, Any]]]] = {}
+    ordered_rows: list[dict[str, Any]] = []
     for fname in ("staged_tv_presets.json", "staged_scan_presets.json"):
         doc = _load_json(TV_PACK_DIR / fname, {})
+        if not isinstance(doc, dict):
+            continue
         for row in doc.get("presets") or []:
             if not isinstance(row, dict):
                 continue
-            raw_target = row.get("target_account")
-            if (
-                raw_target not in (None, "")
-                and str(raw_target).strip().upper() not in _PAPER_ACCOUNTS
-            ):
-                continue
-            aid = str(row.get("alert_id") or "")
-            if aid and aid in seen_ids:
-                continue
-            if aid:
-                seen_ids.add(aid)
-            combined.append(
-                {
-                    "alert_id": aid,
-                    "symbol": str(row.get("symbol") or ""),
-                    "side": str(row.get("side") or ""),
-                    "session": str(row.get("session") or ""),
-                    "venue_profile": str(row.get("venue_profile") or row.get("venue") or ""),
-                    "calibrated_category": str(
-                        row.get("calibrated_category")
-                        or row.get("setup_archetype")
-                        or row.get("potential_category")
-                        or ""
-                    ),
-                    "script_kind": str(row.get("script_kind") or "indicator"),
-                    "trigger_price": _num(row.get("trigger_price"), 2, 0.0),
-                    "stop_price": _num(row.get("stop_price"), 2, 0.0),
-                    "min_trailing_pct": _num(row.get("min_trailing_pct"), 4, 0.0),
-                    "order_type": str(row.get("order_type") or ""),
-                    "limit_collar_bps": _num(row.get("limit_collar_bps"), 1, 0.0),
-                    "trailing_schedule": str(row.get("trailing_schedule") or ""),
-                    "qty": int(row.get("qty") or 1),
-                    "semi_auto_confirmed": bool(row.get("semi_auto_confirmed", False)),
-                    "data_source": str(row.get("data_source") or ""),
-                    "staged_at_utc": str(row.get("staged_at_utc") or ""),
-                }
-            )
+            aid = str(row.get("alert_id") or "").strip()
+            aid_key = aid.lower()
+            valid = _is_paper_safe_staged_preset(row, doc)
+            if aid_key:
+                raw_by_id.setdefault(aid_key, []).append((valid, row))
+            if valid:
+                ordered_rows.append(row)
+    conflicted: set[str] = set()
+    for aid_key, entries in raw_by_id.items():
+        if len(entries) <= 1:
+            continue
+        if any(not ok for ok, _ in entries):
+            conflicted.add(aid_key)
+            continue
+        sigs = {json.dumps(r, sort_keys=True, default=str) for _, r in entries}
+        if len(sigs) > 1:
+            conflicted.add(aid_key)
+    admitted: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for row in ordered_rows:
+        aid = str(row.get("alert_id") or "").strip()
+        aid_key = aid.lower()
+        if aid_key in conflicted or (aid_key and aid_key in seen_ids):
+            continue
+        if aid_key:
+            seen_ids.add(aid_key)
+        admitted.append(row)
+    return admitted, conflicted
+
+
+@app.get("/tier0/tv-half-auto-tickets")
+def tv_staged_presets() -> list[dict[str, Any]]:
+    admitted, _ = _collect_staged_preset_index()
+    combined: list[dict[str, Any]] = [
+        {
+            "alert_id": str(row.get("alert_id") or ""),
+            "symbol": str(row.get("symbol") or ""),
+            "side": str(row.get("side") or ""),
+            "session": str(row.get("session") or ""),
+            "venue_profile": str(row.get("venue_profile") or row.get("venue") or ""),
+            "calibrated_category": str(
+                row.get("calibrated_category")
+                or row.get("setup_archetype")
+                or row.get("potential_category")
+                or ""
+            ),
+            "script_kind": str(row.get("script_kind") or "indicator"),
+            "trigger_price": _num(row.get("trigger_price"), 2, 0.0),
+            "stop_price": _num(row.get("stop_price"), 2, 0.0),
+            "min_trailing_pct": _num(row.get("min_trailing_pct"), 4, 0.0),
+            "order_type": str(row.get("order_type") or ""),
+            "limit_collar_bps": _num(row.get("limit_collar_bps"), 1, 0.0),
+            "trailing_schedule": str(row.get("trailing_schedule") or ""),
+            "qty": row.get("qty") if type(row.get("qty")) is int else 0,
+            "semi_auto_confirmed": False,
+            "data_source": str(row.get("data_source") or ""),
+            "staged_at_utc": str(row.get("staged_at_utc") or ""),
+        }
+        for row in admitted
+    ]
     combined.sort(key=lambda item: item.get("staged_at_utc", ""), reverse=True)
     if not combined:
         tvc = _load_json(TV_PACK_DIR / "tv_compounding_manifest.json", {})
@@ -1927,7 +1974,7 @@ def _finite_float(text: str) -> float:
     return number
 
 
-def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
+def _read_evidence(path: Path, *, parse_decimal: bool = False) -> tuple[dict[str, Any], str | None]:
     """Uncached. Keep missing, unreadable and malformed distinct from an empty book."""
     try:
         if not path.stat().st_mode & 0o444:
@@ -1935,7 +1982,7 @@ def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
         doc = json.loads(
             path.read_text(encoding="utf-8"),
             object_pairs_hook=_unique_fields,
-            parse_float=_finite_float,
+            parse_float=Decimal if parse_decimal else _finite_float,
             parse_constant=_finite_float,
         )
     except FileNotFoundError:
@@ -3183,6 +3230,63 @@ _LIVE_ACCT_ID_RE = re.compile(r"^U[A-Z0-9]{4,}$")
 _IBKR_PAPER_ACCT_ID_RE = re.compile(r"^DU[0-9]{4,}$")
 
 
+_SYNTHETIC_PRICE_AGE_MAX_SECS = 5.0
+_SYNTHETIC_HEARTBEAT_MAX_SECS = 10.0
+_OPTUNA_MAX_AGE_SECS = 86400.0
+_OPTUNA_SCHEMA_VERSION = "tier0.optuna-eligibility.v1"
+
+
+def _safe_float_bounded(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        num = float(val)
+    except OverflowError:
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _parse_ibkr_paper_port(ibkr: dict[str, Any]) -> int | None:
+    ports: list[int] = []
+    for k in ("port", "gateway_port", "ibkr_port"):
+        raw = ibkr.get(k)
+        if raw is not None:
+            if type(raw) is not int:
+                return None
+            ports.append(raw)
+    endpoint = ibkr.get("endpoint")
+    if isinstance(endpoint, str) and endpoint.strip():
+        parsed = urllib.parse.urlparse(endpoint.strip())
+        if parsed.scheme not in ("ibkr", "tcp", "http", "https"):
+            return None
+        if parsed.hostname not in ("127.0.0.1", "localhost"):
+            return None
+        if parsed.port is None:
+            return None
+        ports.append(int(parsed.port))
+    if not ports or len(set(ports)) != 1:
+        return None
+    return ports[0]
+
+
+def _lane_flags_paper_clean(*docs: dict[str, Any]) -> tuple[bool, str]:
+    for d in docs:
+        if not isinstance(d, dict):
+            return False, "INVALID_LANE_DOC"
+        if d.get("paper_only") is False:
+            return False, "PLANE_NOT_PAPER"
+        if d.get("live_execution_enabled") is True:
+            return False, "LIVE_EXECUTION_ENABLED"
+        env = d.get("environment")
+        if env not in (None, "", "PAPER"):
+            return False, "ENV_NOT_PAPER"
+        if d.get("order_eligible") is True:
+            return False, "ORDER_ELIGIBLE_FORBIDDEN"
+        if d.get("semi_auto_confirmed") is True:
+            return False, "SEMI_AUTO_CONFIRMED_FORBIDDEN"
+    return True, "OK"
+
+
 class PaperLaneProvenanceV1(BaseModel):
     """Strict PAPER-only lane provenance contract (zero LIVE-account admission)."""
 
@@ -3248,7 +3352,7 @@ class ShareProtectionVerdictV1(BaseModel):
             if age is not None and not math.isfinite(age):
                 raise ValueError("NON_FINITE_GUARD_AGE")
         if not self.coverage_present or not self.orders_readable:
-            if self.status != "UNKNOWN_FAIL_CLOSED":
+            if self.status == "PROTECTED":
                 raise ValueError("MISSING_COVERAGE_MUST_FAIL_CLOSED")
             return self
         if (
@@ -3266,9 +3370,9 @@ class ShareProtectionVerdictV1(BaseModel):
                 raise ValueError("EXECUTABLE_STOP_COVER_SHORTFALL")
             if self.synthetically_supervised_shares > 0 and (
                 self.guard_heartbeat_age_secs is None
-                or not 0 <= self.guard_heartbeat_age_secs <= 60
+                or not 0 <= self.guard_heartbeat_age_secs <= _SYNTHETIC_HEARTBEAT_MAX_SECS
                 or self.guard_price_age_secs is None
-                or not 0 <= self.guard_price_age_secs <= 60
+                or not 0 <= self.guard_price_age_secs <= _SYNTHETIC_PRICE_AGE_MAX_SECS
             ):
                 raise ValueError("SYNTHETIC_GUARD_STALE_OR_MISSING")
         return self
@@ -3279,6 +3383,10 @@ class OptunaEligibilityV1(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
+    schema_version: Literal["tier0.optuna-eligibility.v1"] = _OPTUNA_SCHEMA_VERSION
+    paper_only: Literal[True] = True
+    environment: Literal["PAPER"] = "PAPER"
+    lane_id: Literal["ALL", "ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"] = "ALL"
     real_sip_nyse_sessions: int = Field(ge=0)
     mature_alerts_per_track: int = Field(ge=0)
     feed_source: str
@@ -3295,12 +3403,22 @@ class OptunaEligibilityV1(BaseModel):
             raise ValueError("NON_FINITE_OPTUNA_METRIC")
         return self
 
-    def blocking_reasons(self, now: datetime | None = None) -> list[str]:
+    def blocking_reasons(
+        self, now: datetime | None = None, *, lane_id: str | None = None
+    ) -> list[str]:
         reasons: list[str] = []
         ref_now = now or datetime.now(UTC)
         stamp = _parse_utc_iso(self.generated_at_utc)
-        if stamp is None or (stamp - ref_now).total_seconds() > _PAPER_FUTURE_SKEW_SECS:
+        if stamp is None:
             reasons.append("GENERATED_AT_INVALID_OR_FUTURE")
+        else:
+            age_secs = (ref_now - stamp).total_seconds()
+            if age_secs < -_PAPER_FUTURE_SKEW_SECS:
+                reasons.append("GENERATED_AT_INVALID_OR_FUTURE")
+            elif age_secs > _OPTUNA_MAX_AGE_SECS:
+                reasons.append("OPTUNA_EVIDENCE_STALE")
+        if lane_id and self.lane_id not in ("ALL", lane_id):
+            reasons.append("OPTUNA_LANE_SCOPE_MISMATCH")
         if self.real_sip_nyse_sessions < _OPTUNA_MIN_SIP_SESSIONS:
             reasons.append("SESSIONS_LT_20")
         if self.mature_alerts_per_track < _OPTUNA_MIN_MATURE_ALERTS:
@@ -3360,8 +3478,10 @@ class AllLanesProvenanceRowV1(BaseModel):
 
 
 def _evaluate_optuna_eligibility(
-    doc: dict[str, Any], now: datetime
+    doc: dict[str, Any], err: str | None, now: datetime
 ) -> tuple[OptunaEligibilityV1 | None, list[str]]:
+    if err:
+        return None, [f"OPTUNA_{err}"]
     if not doc:
         return None, ["OPTUNA_MANIFEST_MISSING"]
     pbo = _safe_decimal(doc.get("pbo"))
@@ -3369,90 +3489,97 @@ def _evaluate_optuna_eligibility(
     spa_p = _safe_decimal(doc.get("spa_p"))
     if pbo is None or dsr is None or spa_p is None:
         return None, ["OPTUNA_METRICS_MISSING_OR_INVALID"]
+    payload = dict(doc)
+    payload["pbo"] = pbo
+    payload["dsr"] = dsr
+    payload["spa_p"] = spa_p
     try:
-        model = OptunaEligibilityV1.model_validate(
-            {
-                "real_sip_nyse_sessions": doc.get("real_sip_nyse_sessions"),
-                "mature_alerts_per_track": doc.get("mature_alerts_per_track"),
-                "feed_source": doc.get("feed_source"),
-                "delayed": doc.get("delayed"),
-                "pbo": pbo,
-                "dsr": dsr,
-                "spa_p": spa_p,
-                "risk_py_sha256": doc.get("risk_py_sha256"),
-                "generated_at_utc": doc.get("generated_at_utc"),
-            }
-        )
+        model = OptunaEligibilityV1.model_validate(payload)
     except ValidationError:
         return None, ["OPTUNA_SCHEMA_INVALID"]
     return model, model.blocking_reasons(now=now)
 
 
+def _fail_closed_verdict(
+    lane_id: Literal["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"],
+    reason: str,
+    *,
+    orders_readable: bool = False,
+    unprot: int = 0,
+    frac: Decimal = Decimal("0"),
+    exec_cover: int = 0,
+    status: Literal["UNPROTECTED", "UNKNOWN_FAIL_CLOSED"] = "UNKNOWN_FAIL_CLOSED",
+) -> ShareProtectionVerdictV1:
+    return ShareProtectionVerdictV1(
+        lane_id=lane_id,
+        coverage_present=False,
+        orders_readable=orders_readable,
+        whole_shares=0,
+        natively_protected_shares=0,
+        synthetically_supervised_shares=0,
+        unprotected_shares_count=unprot,
+        fractional_unprotected_qty=frac,
+        executable_stop_cover_shares=exec_cover,
+        status=status,
+        reason=reason,
+    )
+
+
 def _evaluate_lane_protection(
     lane_id: Literal["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"],
     cov: dict[str, Any],
-    cov_err: str | None,
+    reconcile_err: str | None,
     exe: dict[str, Any],
     ibkr: dict[str, Any],
     now: datetime,
 ) -> ShareProtectionVerdictV1:
-    if cov_err or not cov or cov.get("paper_only") is not True or cov.get("environment") != "PAPER":
-        return ShareProtectionVerdictV1(
-            lane_id=lane_id,
-            coverage_present=False,
-            orders_readable=False,
-            whole_shares=0,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=0,
-            status="UNKNOWN_FAIL_CLOSED",
-            reason=cov_err or "COVERAGE_NOT_PAPER",
+    if reconcile_err:
+        agg_u = cov.get("unprotected_shares_count") if isinstance(cov, dict) else 0
+        agg_f = (
+            _safe_decimal(cov.get("fractional_unprotected_qty")) if isinstance(cov, dict) else None
+        )  # noqa: E501
+        u_val = agg_u if type(agg_u) is int and agg_u >= 0 else 0
+        f_val = agg_f if agg_f is not None and agg_f >= 0 else Decimal("0")
+        st: Literal["UNPROTECTED", "UNKNOWN_FAIL_CLOSED"] = (
+            "UNPROTECTED" if (u_val > 0 or f_val > 0) else "UNKNOWN_FAIL_CLOSED"
         )
-    if not _fresh(cov, now, True) or cov.get("complete") is not True:
-        return ShareProtectionVerdictV1(
-            lane_id=lane_id,
-            coverage_present=False,
-            orders_readable=False,
-            whole_shares=0,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=0,
-            status="UNKNOWN_FAIL_CLOSED",
-            reason="COVERAGE_STALE_OR_INCOMPLETE",
-        )
-    unreadable = set(_as_list(cov.get("orders_unreadable_accounts"))) | set(
-        _as_list(cov.get("accounts_not_read"))
-    )
+        return _fail_closed_verdict(lane_id, reconcile_err, unprot=u_val, frac=f_val, status=st)
+    if not cov or cov.get("paper_only") is not True or cov.get("environment") != "PAPER":
+        return _fail_closed_verdict(lane_id, "COVERAGE_NOT_PAPER")
+    cov_ts = _parse_utc_iso(cov.get("generated_at_utc"))
+    if cov_ts is None or not _fresh(cov, now, True) or cov.get("complete") is not True:
+        return _fail_closed_verdict(lane_id, "COVERAGE_STALE_OR_INCOMPLETE")
+    elapsed = max(0.0, (now - cov_ts).total_seconds())
+    raw_unreadable = cov.get("orders_unreadable_accounts")
+    raw_not_read = cov.get("accounts_not_read")
+    if (
+        not isinstance(raw_unreadable, list)
+        or not isinstance(raw_not_read, list)
+        or any(not isinstance(x, str) for x in raw_unreadable + raw_not_read)
+    ):
+        return _fail_closed_verdict(lane_id, "INVALID_UNREADABLE_ACCOUNTS_SHAPE")
     table = cov.get("share_protection_table")
-    if lane_id in unreadable or not isinstance(table, list):
-        return ShareProtectionVerdictV1(
-            lane_id=lane_id,
-            coverage_present=False,
-            orders_readable=False,
-            whole_shares=0,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=0,
-            status="UNKNOWN_FAIL_CLOSED",
-            reason="ORDERS_UNREADABLE_OR_TABLE_MISSING",
-        )
+    if lane_id in set(raw_unreadable) | set(raw_not_read) or not isinstance(table, list):
+        return _fail_closed_verdict(lane_id, "ORDERS_UNREADABLE_OR_TABLE_MISSING")
     whole = native = synth = unprot = exec_cover = 0
     frac = Decimal("0")
     hb_ages: list[float] = []
     px_ages: list[float] = []
     orders_ok = True
     row_conflict = False
+    cover_shortfall = False
+    guard_invalid = False
     for row in table:
-        if not isinstance(row, dict) or row.get("account") != lane_id:
+        if not isinstance(row, dict):
+            row_conflict = True
+            continue
+        if row.get("account") != lane_id:
             continue
         lane_hint = row.get("lane") or row.get("lane_id")
         if lane_hint not in (None, "", lane_id):
+            row_conflict = True
+            continue
+        if "fractional_unprotected_qty" not in row:
             row_conflict = True
             continue
         try:
@@ -3460,8 +3587,11 @@ def _evaluate_lane_protection(
             r_native = _shares(row.get("natively_protected_shares"))
             r_synth = _shares(row.get("synthetically_supervised_shares"))
             r_unprot = _shares(row.get("unprotected_shares_count"))
-            r_frac = _quantity(row.get("fractional_unprotected_qty", 0))
+            r_frac = _quantity(row["fractional_unprotected_qty"])
             r_cover = _shares(row.get("executable_stop_cover_shares", 0))
+            for qkey in ("qty", "position_qty"):
+                if qkey in row and _quantity(row[qkey]) != r_whole + r_frac:
+                    row_conflict = True
         except _InvalidEvidence:
             row_conflict = True
             continue
@@ -3470,6 +3600,8 @@ def _evaluate_lane_protection(
             continue
         if row.get("orders_readable") is not True:
             orders_ok = False
+        if r_cover < r_native:
+            cover_shortfall = True
         whole += r_whole
         native += r_native
         synth += r_synth
@@ -3477,34 +3609,44 @@ def _evaluate_lane_protection(
         frac += r_frac
         exec_cover += r_cover
         if r_synth > 0:
-            hb = row.get("guard_heartbeat_age_secs")
-            px = row.get("guard_price_age_secs")
-            if isinstance(hb, bool) or not isinstance(hb, (int, float)):
-                hb_ages.append(float("inf"))
+            hb_raw = _safe_float_bounded(row.get("guard_heartbeat_age_secs"))
+            px_raw = _safe_float_bounded(row.get("guard_price_age_secs"))
+            if hb_raw is None or px_raw is None or hb_raw < 0 or px_raw < 0:
+                guard_invalid = True
             else:
-                hb_ages.append(float(hb))
-            if isinstance(px, bool) or not isinstance(px, (int, float)):
-                px_ages.append(float("inf"))
-            else:
-                px_ages.append(float(px))
+                eff_hb = hb_raw + elapsed
+                eff_px = px_raw + elapsed
+                if eff_hb > _SYNTHETIC_HEARTBEAT_MAX_SECS or eff_px > _SYNTHETIC_PRICE_AGE_MAX_SECS:
+                    guard_invalid = True
+                hb_ages.append(eff_hb)
+                px_ages.append(eff_px)
+    agg_unprot = cov.get("unprotected_shares_count")
+    agg_frac = _safe_decimal(cov.get("fractional_unprotected_qty"))
+    if type(agg_unprot) is not int or agg_unprot < 0 or agg_frac is None or agg_frac < 0:
+        return _fail_closed_verdict(lane_id, "COVERAGE_AGGREGATE_MISSING_OR_INVALID")
+    if agg_unprot > 0 or agg_frac > 0 or cov.get("all_shares_protected") is False:
+        return _fail_closed_verdict(
+            lane_id,
+            "COVERAGE_AGGREGATE_UNPROTECTED",
+            orders_readable=orders_ok,
+            unprot=max(unprot, agg_unprot),
+            frac=max(frac, agg_frac),
+            exec_cover=exec_cover,
+            status="UNPROTECTED",
+        )
     if lane_id == "IBKR_DU_4002" and ibkr:
         ibkr_frac = _safe_decimal(ibkr.get("fractional_unprotected_qty", 0))
         ibkr_unprot = ibkr.get("unprotected_shares_count", 0)
         if ibkr_frac is None or type(ibkr_unprot) is not int or ibkr_unprot < 0:
             row_conflict = True
         elif ibkr_unprot != unprot or ibkr_frac > frac:
-            return ShareProtectionVerdictV1(
-                lane_id=lane_id,
-                coverage_present=False,
+            return _fail_closed_verdict(
+                lane_id,
+                "IBKR_COVERAGE_CONFLICT",
                 orders_readable=orders_ok,
-                whole_shares=whole,
-                natively_protected_shares=native,
-                synthetically_supervised_shares=synth,
-                unprotected_shares_count=max(unprot, ibkr_unprot),
-                fractional_unprotected_qty=max(frac, ibkr_frac),
-                executable_stop_cover_shares=exec_cover,
-                status="UNKNOWN_FAIL_CLOSED",
-                reason="IBKR_COVERAGE_CONFLICT",
+                unprot=max(unprot, ibkr_unprot),
+                frac=max(frac, ibkr_frac),
+                exec_cover=exec_cover,
             )
     exe_active = [
         p
@@ -3512,48 +3654,29 @@ def _evaluate_lane_protection(
         if isinstance(p, dict) and p.get("account") == lane_id
     ]
     if exe_active and whole == 0:
-        return ShareProtectionVerdictV1(
-            lane_id=lane_id,
-            coverage_present=False,
+        return _fail_closed_verdict(
+            lane_id,
+            "EXECUTION_POSITION_MISSING_FROM_COVERAGE",
             orders_readable=orders_ok,
-            whole_shares=0,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=unprot,
-            fractional_unprotected_qty=frac,
-            executable_stop_cover_shares=0,
-            status="UNKNOWN_FAIL_CLOSED",
-            reason="EXECUTION_POSITION_MISSING_FROM_COVERAGE",
+            unprot=unprot,
+            frac=frac,
         )
     if row_conflict or not orders_ok:
-        return ShareProtectionVerdictV1(
-            lane_id=lane_id,
-            coverage_present=False,
+        return _fail_closed_verdict(
+            lane_id,
+            "ROW_CONFLICT" if row_conflict else "ORDERS_UNREADABLE",
             orders_readable=orders_ok,
-            whole_shares=0,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=unprot,
-            fractional_unprotected_qty=frac,
-            executable_stop_cover_shares=0,
-            status="UNKNOWN_FAIL_CLOSED",
-            reason="ROW_CONFLICT" if row_conflict else "ORDERS_UNREADABLE",
+            unprot=unprot,
+            frac=frac,
         )
     worst_hb = max(hb_ages) if hb_ages else None
     worst_px = max(px_ages) if px_ages else None
     if unprot > 0 or frac > 0:
         status: Literal["PROTECTED", "UNPROTECTED", "UNKNOWN_FAIL_CLOSED"] = "UNPROTECTED"
         reason = "UNPROTECTED_OR_FRACTIONAL_GAP"
-    elif exec_cover < native:
+    elif cover_shortfall:
         status, reason = "UNKNOWN_FAIL_CLOSED", "EXECUTABLE_STOP_COVER_SHORTFALL"
-    elif synth > 0 and (
-        worst_hb is None
-        or not math.isfinite(worst_hb)
-        or not 0 <= worst_hb <= 60
-        or worst_px is None
-        or not math.isfinite(worst_px)
-        or not 0 <= worst_px <= 60
-    ):
+    elif guard_invalid:
         status, reason = "UNKNOWN_FAIL_CLOSED", "SYNTHETIC_GUARD_STALE_OR_MISSING"
     else:
         status, reason = "PROTECTED", "OK"
@@ -3567,10 +3690,8 @@ def _evaluate_lane_protection(
         unprotected_shares_count=unprot,
         fractional_unprotected_qty=frac,
         executable_stop_cover_shares=exec_cover,
-        guard_heartbeat_age_secs=worst_hb
-        if worst_hb is not None and math.isfinite(worst_hb)
-        else None,  # noqa: E501
-        guard_price_age_secs=worst_px if worst_px is not None and math.isfinite(worst_px) else None,
+        guard_heartbeat_age_secs=worst_hb if not guard_invalid else None,
+        guard_price_age_secs=worst_px if not guard_invalid else None,
         status=status,
         reason=reason,
     )
@@ -3587,37 +3708,54 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
         docs["auto"],
         docs["ibkr"],
     )
-    opt_doc, _ = _read_evidence(MANIFEST_DIR / "optuna_promotion_eligibility.json")
-    if not opt_doc:
-        opt_doc, _ = _read_evidence(MANIFEST_DIR / "compounding_reflection_status.json")
-    opt_model, opt_reasons = _evaluate_optuna_eligibility(opt_doc, ref_now)
+    opt_doc, opt_err = _read_evidence(
+        MANIFEST_DIR / "optuna_promotion_eligibility.json", parse_decimal=True
+    )
+    opt_model, opt_reasons = _evaluate_optuna_eligibility(opt_doc, opt_err, ref_now)
     per_lane = _as_dict(perf.get("per_lane"))
+    auto_accts = _as_dict(auto.get("accounts"))
     active_session = str(cov.get("session") or auto.get("session") or "UNKNOWN")
     rows: list[dict[str, Any]] = []
     for lane_id in _PAPER_ACCOUNTS:
         is_ibkr = lane_id == "IBKR_DU_4002"
         metrics = _as_dict(per_lane.get(lane_id))
+        auto_info = _as_dict(auto_accts.get(lane_id))
         src_doc = ibkr if is_ibkr else perf
-        raw_acct = (ibkr.get("account_id") if is_ibkr else metrics.get("account_id")) or ""
+        flags_ok, flags_reason = _lane_flags_paper_clean(
+            src_doc, metrics, auto_info, {} if is_ibkr else auto
+        )
+        raw_acct = ibkr.get("account_id") if is_ibkr else metrics.get("account_id")
+        if is_ibkr:
+            acct_str = raw_acct if isinstance(raw_acct, str) else ""
+        elif raw_acct is None:
+            # Real Alpaca producer emits account_id=None on per_lane (performance.py:3252-3256).
+            acct_str = lane_id if auto_info.get("venue", "ALPACA") == "ALPACA" else ""
+        elif isinstance(raw_acct, str):
+            acct_str = raw_acct
+        else:
+            acct_str = ""
+            flags_ok, flags_reason = False, "INVALID_ACCOUNT_ID_TYPE"
         raw_eq = ibkr.get("equity") if is_ibkr else metrics.get("equity")
-        eq_val = (
-            float(raw_eq)
-            if isinstance(raw_eq, (int, float))
-            and not isinstance(raw_eq, bool)
-            and math.isfinite(raw_eq)
-            else None
-        )
-        eq_usd = (
-            bool(ibkr.get("equity_is_usd") is True)
-            if is_ibkr
-            else bool(metrics.get("equity_is_usd", True) is True)
-        )
-        raw_port = (
-            ibkr.get("port", ibkr.get("gateway_port", ibkr.get("ibkr_port"))) if is_ibkr else None
-        )
-        ibkr_port = raw_port if type(raw_port) is int else None
+        eq_val = _safe_float_bounded(raw_eq)
+        if is_ibkr:
+            eq_usd = bool(
+                ibkr.get("equity_is_usd") is True
+                or str(ibkr.get("equity_currency") or ibkr.get("currency") or "").upper() == "USD"
+            )
+        else:
+            eq_usd = bool(
+                metrics.get("equity_is_usd") is True
+                or str(metrics.get("equity_currency") or metrics.get("currency") or "").upper()
+                == "USD"
+            )
+        ibkr_port = _parse_ibkr_paper_port(ibkr) if is_ibkr else None
         obs_ts = str(
-            (ibkr.get("observed_at_utc") or ibkr.get("generated_at_utc"))
+            (
+                ibkr.get("observed_at_utc")
+                or ibkr.get("probe_checked_at_utc")
+                or ibkr.get("worker_heartbeat_utc")
+                or ibkr.get("generated_at_utc")
+            )
             if is_ibkr
             else (
                 metrics.get("observed_at_utc")
@@ -3632,42 +3770,72 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
         )
         prov_reason = "OK"
         try:
-            PaperLaneProvenanceV1(
-                lane_id=lane_id,  # type: ignore[arg-type]
-                account_id=str(raw_acct),
-                venue="IBKR" if is_ibkr else "ALPACA",
-                active_session=active_session,
-                observed_at_utc=obs_ts,
-                equity_usd=eq_val,
-                equity_is_usd=eq_usd,
-                ibkr_port=ibkr_port,
-            )
-            if (
-                src_doc.get("paper_only") is not True
-                or src_doc.get("live_execution_enabled", False) is not False
-            ):  # noqa: E501
+            if not flags_ok:
+                prov_status, prov_reason = "UNVERIFIED_FAIL_CLOSED", flags_reason
+            elif src_doc.get("paper_only") is not True:
                 prov_status, prov_reason = "UNVERIFIED_FAIL_CLOSED", "PLANE_NOT_PAPER"
-            elif not _fresh({"generated_at_utc": obs_ts}, ref_now, True):
-                prov_status, prov_reason = "UNVERIFIED_FAIL_CLOSED", "OBSERVATION_STALE_OR_MISSING"
-            elif not eq_usd or eq_val is None or eq_val <= 0.0:
-                prov_status, prov_reason = "UNVERIFIED_FAIL_CLOSED", "EQUITY_UNVERIFIED_OR_NON_USD"
-            elif is_ibkr and (
-                ibkr.get("last_read_fault")
-                or ibkr.get("reconnecting")
-                or ibkr.get("entitlement_fault")
-            ):
-                prov_status, prov_reason = "UNVERIFIED_FAIL_CLOSED", "IBKR_FAULT"
+            else:
+                PaperLaneProvenanceV1(
+                    lane_id=lane_id,  # type: ignore[arg-type]
+                    account_id=acct_str,
+                    venue="IBKR" if is_ibkr else "ALPACA",
+                    active_session=active_session,
+                    observed_at_utc=obs_ts,
+                    equity_usd=eq_val,
+                    equity_is_usd=eq_usd,
+                    ibkr_port=ibkr_port,
+                )
+                if not _fresh({"generated_at_utc": obs_ts}, ref_now, True):
+                    prov_status, prov_reason = (
+                        "UNVERIFIED_FAIL_CLOSED",
+                        "OBSERVATION_STALE_OR_MISSING",
+                    )
+                elif not eq_usd or eq_val is None or eq_val <= 0.0:
+                    prov_status, prov_reason = (
+                        "UNVERIFIED_FAIL_CLOSED",
+                        "EQUITY_UNVERIFIED_OR_NON_USD",
+                    )
+                elif is_ibkr:
+                    probe_ts = ibkr.get("probe_checked_at_utc") or ibkr.get("worker_heartbeat_utc")
+                    if (
+                        probe_ts is None
+                        or not _fresh({"generated_at_utc": probe_ts}, ref_now, True)
+                        or ibkr.get("ready") is not True
+                        or ibkr.get("tcp_reachable") is not True
+                        or ibkr.get("worker_active") is not True
+                        or ibkr.get("native_submitter_wired") is not True
+                        or ibkr.get("last_read_fault")
+                        or ibkr.get("reconnecting")
+                        or ibkr.get("entitlement_fault")
+                    ):
+                        prov_status, prov_reason = (
+                            "UNVERIFIED_FAIL_CLOSED",
+                            "IBKR_UNHEALTHY_OR_STALE_PROBE",
+                        )
         except ValidationError as exc:
             prov_status = "UNVERIFIED_FAIL_CLOSED"
             prov_reason = exc.errors()[0]["msg"] if exc.errors() else "PROVENANCE_INVALID"
-        cov_reason = (verdicts.get(lane_id) or {}).get("protection_reason") if not cov else None
+        # Suppress inadmissible/unverified equity so rejected LIVE balances never leak.
+        emit_eq = eq_val if prov_status == "PROVENANCE_VERIFIED" else None
+        emit_eq_usd = eq_usd if prov_status == "PROVENANCE_VERIFIED" else False
+        lv = verdicts.get(lane_id) or {}
+        reconcile_err = (
+            None
+            if lv.get("protection_status") == "CURRENT" and lv.get("protection_reason") is None
+            else str(lv.get("protection_reason") or "RECONCILIATION_UNAVAILABLE")
+        )
         verdict = _evaluate_lane_protection(
             lane_id,  # type: ignore[arg-type]
             cov,
-            str(cov_reason) if cov_reason else None,
+            reconcile_err,
             exe,
             ibkr,
             ref_now,
+        )
+        lane_opt_reasons = (
+            opt_model.blocking_reasons(now=ref_now, lane_id=lane_id)
+            if opt_model is not None
+            else opt_reasons
         )
         row = AllLanesProvenanceRowV1(
             lane_id=lane_id,  # type: ignore[arg-type]
@@ -3679,11 +3847,11 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
             unprotected_shares_count=verdict.unprotected_shares_count,
             fractional_unprotected_qty=str(verdict.fractional_unprotected_qty),
             executable_stop_cover_shares=verdict.executable_stop_cover_shares,
-            equity_usd=eq_val,
-            equity_is_usd=eq_usd,
+            equity_usd=emit_eq,
+            equity_is_usd=emit_eq_usd,
             observed_at_utc=obs_ts,
-            optuna_eligible=bool(opt_model is not None and not opt_reasons),
-            optuna_blocking_reasons=";".join(opt_reasons) if opt_reasons else "OK",
+            optuna_eligible=bool(opt_model is not None and not lane_opt_reasons),
+            optuna_blocking_reasons=";".join(lane_opt_reasons) if lane_opt_reasons else "OK",
             real_sip_nyse_sessions=opt_model.real_sip_nyse_sessions if opt_model else 0,
             mature_alerts_per_track=opt_model.mature_alerts_per_track if opt_model else 0,
             pbo=str(opt_model.pbo) if opt_model else None,
@@ -3710,9 +3878,8 @@ def paper_farm() -> list[dict[str, Any]]:
     exe, cov, perf, auto, ibkr = (
         docs[key] for key in ("execution", "coverage", "performance", "auto", "ibkr")
     )
-    live_t1 = live_account_tier1_telemetry()
-    live_exe, _ = _read_evidence(LIVE_MANIFEST_DIR / _EXECUTION)
-    wave8 = _wave8_telemetry_summary(live_t1, live_exe, 0)
+    # Strictly PAPER-only: zero LIVE_MANIFEST_DIR, live observer, or micro-live field reads.
+    wave8 = _wave8_telemetry_summary({}, {}, 0)
     runtime = _exec_runtime_summary(exe, cov)
     active_session = str(
         exe.get("active_session") or cov.get("session") or auto.get("session") or "CLOSED"
@@ -4732,6 +4899,19 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                 }
             )
 
+    def _is_live_alert(name: str, lbls: dict[str, Any], anns: dict[str, Any]) -> bool:
+        if name.startswith("Tier0Live"):
+            return True
+        if str(lbls.get("lane") or "").strip().lower() == "live":
+            return True
+        if str(lbls.get("environment") or "").strip().lower() == "live":
+            return True
+        acct = str(lbls.get("account") or "").strip().upper()
+        if acct and ("LIVE" in acct or _LIVE_ACCT_ID_RE.fullmatch(acct)):
+            return True
+        blob = f"{anns.get('summary', '')} {anns.get('description', '')}".lower()
+        return "tier-1 live" in blob
+
     seen_active: set[tuple[str, str]] = set()
     if isinstance(am_alerts, list):
         for al in am_alerts:
@@ -4741,6 +4921,8 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
             ann = _as_dict(al.get("annotations"))
             st = _as_dict(al.get("status"))
             alertname = str(labels.get("alertname") or "")
+            if _is_live_alert(alertname, labels, ann):
+                continue
             sym = str(labels.get("symbol") or labels.get("account") or "FARM")
             seen_active.add((alertname, sym))
             rows.append(
@@ -4772,6 +4954,10 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                 rname = str(rule.get("name") or "")
                 rlabels = _as_dict(rule.get("labels"))
                 rann = _as_dict(rule.get("annotations"))
+                if _is_live_alert(rname, rlabels, rann) or "tier0_live_" in str(
+                    rule.get("query") or ""
+                ):
+                    continue
                 rstate = str(rule.get("state") or "inactive").upper()
                 rhealth = str(rule.get("health") or "ok")
                 alerts_list = _as_list(rule.get("alerts"))
@@ -4781,6 +4967,8 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                             continue
                         al_lbl = _as_dict(al.get("labels"))
                         al_ann = _as_dict(al.get("annotations"))
+                        if _is_live_alert(rname, al_lbl, al_ann):
+                            continue
                         sym = str(al_lbl.get("symbol") or al_lbl.get("account") or "FARM")
                         if (rname, sym) in seen_active:
                             continue
@@ -8964,6 +9152,12 @@ def _find_staged_629b_preset(alert_id: str) -> tuple[dict[str, Any] | None, str 
     clean_id = alert_id.strip()
     if not clean_id:
         return None, None
+    _, conflicted = _collect_staged_preset_index()
+    if clean_id.lower() in conflicted:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Conflicting duplicate staged preset for alert_id={clean_id!r}",
+        )
     try:
         preset, path = _load_staged_tv_preset(MANIFEST_DIR, clean_id)
     except PermissionError as exc:

@@ -64,9 +64,17 @@ def _http_probe(
         return 0, f"UNREACHABLE ({type(exc).__name__})", b""
 
 
+_AUTHORIZED_WATCHLIST_IDS = frozenset({"357504680", "357553990"})
+
+
+def _admitted_watchlist_id(raw_wl: Any) -> str:
+    wl = str(raw_wl).strip() if raw_wl is not None else ""
+    return wl if wl in _AUTHORIZED_WATCHLIST_IDS else "UNKNOWN"
+
+
 def _probe_mlflow() -> tuple[int, str, int, int]:
     code, st, raw = _http_probe(
-        "http://127.0.0.1:5000/api/2.0/mlflow/experiments/search",
+        "http://127.0.0.1:15000/api/2.0/mlflow/experiments/search",
         method="POST",
         payload={"max_results": 100},
     )
@@ -83,7 +91,7 @@ def _probe_mlflow() -> tuple[int, str, int, int]:
         if page_token:
             body["page_token"] = page_token
         rc, _, rraw = _http_probe(
-            "http://127.0.0.1:5000/api/2.0/mlflow/runs/search",
+            "http://127.0.0.1:15000/api/2.0/mlflow/runs/search",
             method="POST",
             payload=body,
         )
@@ -98,21 +106,21 @@ def _probe_mlflow() -> tuple[int, str, int, int]:
 
 
 def _probe_optuna() -> tuple[int, str, int, int]:
-    code, st, raw = _http_probe("http://127.0.0.1:8080/api/studies")
+    code, st, raw = _http_probe("http://127.0.0.1:18080/api/studies")
     if code != 200 or not raw:
         return code, st, 0, 0
     summaries = json.loads(raw.decode("utf-8")).get("study_summaries") or []
     total_trials = 0
     for s in summaries:
         sid = s.get("study_id")
-        dc, _, draw = _http_probe(f"http://127.0.0.1:8080/api/studies/{sid}")
+        dc, _, draw = _http_probe(f"http://127.0.0.1:18080/api/studies/{sid}")
         if dc == 200 and draw:
             total_trials += len(json.loads(draw.decode("utf-8")).get("trials") or [])
     return code, st, len(summaries), total_trials
 
 
 def _probe_grafana() -> tuple[int, str, int, int]:
-    code, st, raw = _http_probe("http://127.0.0.1:3001/api/search?type=dash-db")
+    code, st, raw = _http_probe("http://127.0.0.1:13001/api/search?type=dash-db")
     if code != 200 or not raw:
         return code, st, 0, 0
     dashes = json.loads(raw.decode("utf-8"))
@@ -121,7 +129,7 @@ def _probe_grafana() -> tuple[int, str, int, int]:
         uid = d.get("uid")
         if not uid:
             continue
-        dc, _, draw = _http_probe(f"http://127.0.0.1:3001/api/dashboards/uid/{uid}")
+        dc, _, draw = _http_probe(f"http://127.0.0.1:13001/api/dashboards/uid/{uid}")
         if dc == 200 and draw:
             ddoc = json.loads(draw.decode("utf-8")).get("dashboard") or {}
             for p in ddoc.get("panels") or []:
@@ -134,7 +142,7 @@ def _probe_grafana() -> tuple[int, str, int, int]:
 
 def _probe_dagster() -> tuple[int, str, int]:
     code, st, raw = _http_probe(
-        "http://127.0.0.1:3000/graphql",
+        "http://127.0.0.1:13000/graphql",
         method="POST",
         payload={"query": "{ assetNodes { assetKey { path } } }"},
     )
@@ -145,7 +153,7 @@ def _probe_dagster() -> tuple[int, str, int]:
 
 
 def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]:
-    finos_code, finos_st, _ = _http_probe("http://127.0.0.1:1420/")
+    finos_code, finos_st, _ = _http_probe("http://127.0.0.1:11420/")
     finos_api_code, _, _ = _http_probe("http://127.0.0.1:8000/health")
 
     if openbb_widgets_count is not None:
@@ -192,8 +200,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "finos_workspace",
             "name": "FINOS Workspace UI & API",
-            "port": 1420,
-            "url": "http://127.0.0.1:1420/",
+            "port": 11420,
+            "url": "http://127.0.0.1:11420/",
             "http_status": finos_code,
             "status": finos_st,
             "primary_role": "Institutional multi-tab terminal (ag-grid, plotly-charts, mermaid)",
@@ -216,8 +224,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "grafana",
             "name": "Grafana + Prometheus + OTel + Alertmanager",
-            "port": 3001,
-            "url": "http://127.0.0.1:3001/",
+            "port": 13001,
+            "url": "http://127.0.0.1:13001/",
             "http_status": graf_code,
             "status": graf_st,
             "primary_role": "24/5 live time-series telemetry, TCA envelope, regime & alerting",
@@ -240,8 +248,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "mlflow",
             "name": "MLflow 3 Tracking Server",
-            "port": 5000,
-            "url": "http://127.0.0.1:5000/",
+            "port": 15000,
+            "url": "http://127.0.0.1:15000/",
             "http_status": mlf_code,
             "status": mlf_st,
             "primary_role": "Pre-wall experiment runs, parameters, metrics & artifact lineage",
@@ -252,8 +260,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "optuna",
             "name": "Optuna Unified Dashboard",
-            "port": 8080,
-            "url": "http://127.0.0.1:8080/dashboard",
+            "port": 18080,
+            "url": "http://127.0.0.1:18080/dashboard",
             "http_status": opt_code,
             "status": opt_st,
             "primary_role": "Unified SQLite HPO studies, trial timelines & Pareto fronts",
@@ -264,8 +272,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "dagster",
             "name": "Dagster Asset Orchestrator",
-            "port": 3000,
-            "url": "http://127.0.0.1:3000/",
+            "port": 13000,
+            "url": "http://127.0.0.1:13000/",
             "http_status": dag_code,
             "status": dag_st,
             "primary_role": "Governance, PIT audit, frontier watch triggers & parity assets",
@@ -293,7 +301,7 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "http_status": 200 if tv_off.get("authenticated") else 0,
             "status": str(tv_off.get("status") or "UNKNOWN"),
             "primary_role": "Display-only Pine v6 cockpit, Supercharts Bar Replay & semi-auto alerts",  # noqa: E501
-            "counts_summary": f"pine_v6={len(tv_pine)}/4 | watchlist_id={tv_wl.get('watchlist_id', '357504680')} ({tv_wl.get('symbol_count', 0)} syms)",  # noqa: E501
+            "counts_summary": f"pine_v6={len(tv_pine)}/4 | watchlist_id={_admitted_watchlist_id(tv_wl.get('watchlist_id'))} ({tv_wl.get('symbol_count', 0)} syms)",  # noqa: E501
             "upstream_engine": "TradingView Official Streamable HTTP OAuth 2.1 MCP + pinescript-mcp 0.7.7",  # noqa: E501
             "zero_custom_html_js": True,
         },
