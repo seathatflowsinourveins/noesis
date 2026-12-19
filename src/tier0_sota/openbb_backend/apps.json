@@ -4,7 +4,7 @@
     "img": "",
     "img_dark": "",
     "img_light": "",
-    "description": "Pure upstream-native PAPER-only Operate-mode cockpit (2 tabs): all-lanes provenance and Optuna eligibility, 4-account paper farm status, live positions stream, staged half-auto tickets, TCA reconciliation, Alertmanager triage, all-market movers, watched movers, after-alert rank, Grafana (:13001), Optuna (:8080), Dagster (:3000), and live-probed portal directory. Zero live-account widgets mounted on PAPER tabs.",
+    "description": "Pure upstream-native PAPER-only Operate-mode cockpit (2 tabs): all-lanes provenance and Optuna eligibility, 4-account paper farm status, live positions stream, staged half-auto tickets, TCA reconciliation, Alertmanager triage, all-market movers, watched movers, after-alert rank, Grafana (:13001), Optuna (:18080), Dagster (:13000), and live-probed portal directory. Zero live-account widgets mounted on PAPER tabs.",
     "allowCustomization": true,
     "prompts": [
       "All-Lanes PAPER Provenance & Protection Check (read-only, zero order actions): Inspect tier0_all_lanes_provenance and tier0_finos_live_positions. Verify paper_only=true, unprotected_shares_count == 0, fractional_unprotected_qty == 0, and equity_is_usd=true.",

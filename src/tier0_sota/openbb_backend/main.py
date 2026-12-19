@@ -1554,18 +1554,18 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
     {
         "plane": "Local OSI",
         "portal": "Zensical Living MADR 4.0 ADR Docs",
-        "port": 8010,
-        "url": "http://127.0.0.1:8010/",
-        "probe_url": "http://127.0.0.1:8010/",
+        "port": 18010,
+        "url": "http://127.0.0.1:18010/",
+        "probe_url": "http://127.0.0.1:18010/",
         "role": "Living architecture ADRs, venue RPM & Rule-612 specifications",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
     {
         "plane": "Local OSI",
         "portal": "Inspect AI Safety Eval Viewer",
-        "port": 7575,
-        "url": "http://127.0.0.1:7575/",
-        "probe_url": "http://127.0.0.1:7575/",
+        "port": 17575,
+        "url": "http://127.0.0.1:17575/",
+        "probe_url": "http://127.0.0.1:17575/",
         "role": "7/7 deterministic safety, risk-kernel & harness invariant evals",
         "embed_mode": "Native Browser Tab (XFO=DENY)",
     },
@@ -1664,73 +1664,140 @@ def official_portal_directory() -> list[dict[str, Any]]:
     return rows
 
 
+def _paper_root_isolated_path(root: Path, *parts: str) -> Path | None:
+    """Resolve PAPER path, rejecting LIVE-root overlap and symlink/directory escapes."""
+    paper_root = root.resolve(strict=False)
+    live_root = LIVE_MANIFEST_DIR.resolve(strict=False)
+    if (
+        paper_root == live_root
+        or paper_root in live_root.parents
+        or live_root in paper_root.parents
+    ):
+        return None
+    candidate = paper_root.joinpath(*parts)
+    try:
+        resolved = candidate.resolve(strict=False)
+        resolved.relative_to(paper_root)
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
 def _is_paper_safe_staged_preset(row: dict[str, Any], doc: dict[str, Any]) -> bool:
-    if doc.get("paper_only") is False or doc.get("live_execution_enabled") is True:
-        return False
-    doc_env = doc.get("environment")
-    if doc_env not in (None, "", "PAPER"):
-        return False
-    if row.get("paper_only") is False or row.get("live_execution_enabled") is True:
-        return False
-    row_env = row.get("environment")
-    if row_env not in (None, "", "PAPER"):
+    for d in (doc, row):
+        if d.get("paper_only") is not None and d.get("paper_only") is not True:
+            return False
+        if (
+            d.get("live_execution_enabled") is not None
+            and d.get("live_execution_enabled") is not False
+        ):  # noqa: E501
+            return False
+        if d.get("order_eligible") is not None and d.get("order_eligible") is not False:
+            return False
+        if d.get("semi_auto_confirmed") is not None and d.get("semi_auto_confirmed") is not False:
+            return False
+        if d.get("environment") not in (None, "", "PAPER"):
+            return False
+    aid = row.get("alert_id")
+    if not isinstance(aid, str) or not aid.strip():
         return False
     if row.get("semi_auto_confirmed") is not False:
         return False
-    raw_target = row.get("target_account")
-    if raw_target not in (None, "") and str(raw_target).strip().upper() not in _PAPER_ACCOUNTS:
-        return False
+    for acct_key in ("target_account", "account", "account_id"):
+        raw_acct = row.get(acct_key)
+        if raw_acct in (None, ""):
+            continue
+        if not isinstance(raw_acct, str):
+            return False
+        acct_up = raw_acct.strip().upper()
+        if "LIVE" in acct_up or _LIVE_ACCT_ID_RE.fullmatch(acct_up):
+            return False
+        if acct_key == "target_account" and acct_up not in _PAPER_ACCOUNTS:
+            return False
     raw_venue = f"{row.get('venue_profile') or ''} {row.get('venue') or ''}".upper()
     if "LIVE" in raw_venue:
+        return False
+    if raw_venue.strip() and not any(v in raw_venue for v in ("ALPACA", "IBKR", "PAPER")):
         return False
     raw_qty = row.get("qty")
     return raw_qty is None or (type(raw_qty) is int and raw_qty == 1)
 
 
-def _collect_staged_preset_index() -> tuple[list[dict[str, Any]], set[str]]:
-    """Shared resolver: drops LIVE/invalid presets and detects conflicting duplicate alert_ids."""
-    raw_by_id: dict[str, list[tuple[bool, dict[str, Any]]]] = {}
-    ordered_rows: list[dict[str, Any]] = []
-    for fname in ("staged_tv_presets.json", "staged_scan_presets.json"):
-        doc = _load_json(TV_PACK_DIR / fname, {})
-        if not isinstance(doc, dict):
+def _staged_preset_candidates() -> tuple[Path, ...]:
+    """Match execution._load_staged_tv_preset 3-file order strictly within PAPER root."""
+    rels = (
+        ("tv_sota_pack", "staged_tv_presets.json"),
+        ("staged_tv_presets.json",),
+        ("tv_sota_pack", "staged_scan_presets.json"),
+    )
+    out: list[Path] = []
+    # Respect TV_PACK_DIR override when tests patch TV_PACK_DIR inside MANIFEST_DIR.
+    for rel in rels:
+        if len(rel) == 2 and rel[0] == "tv_sota_pack":
+            p = _paper_root_isolated_path(TV_PACK_DIR, rel[1])
+            if p is None and TV_PACK_DIR.resolve(strict=False) != (
+                MANIFEST_DIR / "tv_sota_pack"
+            ).resolve(strict=False):  # noqa: E501
+                p = _paper_root_isolated_path(MANIFEST_DIR, *rel)
+        else:
+            p = _paper_root_isolated_path(MANIFEST_DIR, *rel)
+        if p is not None:
+            out.append(p)
+    return tuple(out)
+
+
+def _collect_staged_preset_index() -> tuple[list[tuple[dict[str, Any], Path]], set[str], bool]:
+    """Unified 3-file resolver for listing, preview & submit; rejects conflicts/LIVE/bad shapes."""
+    raw_by_id: dict[str, list[tuple[bool, dict[str, Any], Path]]] = {}
+    ordered: list[tuple[dict[str, Any], Path]] = []
+    malformed = False
+    for path in _staged_preset_candidates():
+        if not path.is_file():
             continue
-        for row in doc.get("presets") or []:
+        doc, err = _read_evidence(path)
+        if err or not isinstance(doc, dict):
+            malformed = True
+            continue
+        raw_presets = doc.get("presets")
+        if raw_presets is None:
+            continue
+        if not isinstance(raw_presets, list):
+            malformed = True
+            continue
+        for row in raw_presets:
             if not isinstance(row, dict):
+                malformed = True
                 continue
-            aid = str(row.get("alert_id") or "").strip()
-            aid_key = aid.lower()
+            aid = row.get("alert_id")
+            aid_key = aid.strip().lower() if isinstance(aid, str) else ""
             valid = _is_paper_safe_staged_preset(row, doc)
             if aid_key:
-                raw_by_id.setdefault(aid_key, []).append((valid, row))
+                raw_by_id.setdefault(aid_key, []).append((valid, row, path))
             if valid:
-                ordered_rows.append(row)
+                ordered.append((row, path))
     conflicted: set[str] = set()
     for aid_key, entries in raw_by_id.items():
         if len(entries) <= 1:
             continue
-        if any(not ok for ok, _ in entries):
+        if (
+            any(not ok for ok, _, _ in entries)
+            or len({json.dumps(r, sort_keys=True, default=str) for _, r, _ in entries}) > 1
+        ):
             conflicted.add(aid_key)
-            continue
-        sigs = {json.dumps(r, sort_keys=True, default=str) for _, r in entries}
-        if len(sigs) > 1:
-            conflicted.add(aid_key)
-    admitted: list[dict[str, Any]] = []
+    admitted: list[tuple[dict[str, Any], Path]] = []
     seen_ids: set[str] = set()
-    for row in ordered_rows:
-        aid = str(row.get("alert_id") or "").strip()
-        aid_key = aid.lower()
-        if aid_key in conflicted or (aid_key and aid_key in seen_ids):
+    for row, path in ordered:
+        aid_key = row["alert_id"].strip().lower()
+        if aid_key in conflicted or aid_key in seen_ids:
             continue
-        if aid_key:
-            seen_ids.add(aid_key)
-        admitted.append(row)
-    return admitted, conflicted
+        seen_ids.add(aid_key)
+        admitted.append((row, path))
+    return admitted, conflicted, malformed
 
 
 @app.get("/tier0/tv-half-auto-tickets")
 def tv_staged_presets() -> list[dict[str, Any]]:
-    admitted, _ = _collect_staged_preset_index()
+    admitted, _, _ = _collect_staged_preset_index()
     combined: list[dict[str, Any]] = [
         {
             "alert_id": str(row.get("alert_id") or ""),
@@ -1751,12 +1818,12 @@ def tv_staged_presets() -> list[dict[str, Any]]:
             "order_type": str(row.get("order_type") or ""),
             "limit_collar_bps": _num(row.get("limit_collar_bps"), 1, 0.0),
             "trailing_schedule": str(row.get("trailing_schedule") or ""),
-            "qty": row.get("qty") if type(row.get("qty")) is int else 0,
+            "qty": row["qty"] if type(row.get("qty")) is int else None,
             "semi_auto_confirmed": False,
             "data_source": str(row.get("data_source") or ""),
             "staged_at_utc": str(row.get("staged_at_utc") or ""),
         }
-        for row in admitted
+        for row, _ in admitted
     ]
     combined.sort(key=lambda item: item.get("staged_at_utc", ""), reverse=True)
     if not combined:
@@ -2069,7 +2136,7 @@ def _positions(rows: Any, account: str, *, observer: bool = False) -> dict[str, 
     return positions
 
 
-def _row_gap(row: dict[str, Any]) -> Decimal:
+def _row_gap(row: dict[str, Any], *, elapsed_secs: float = 0.0) -> Decimal:
     whole = _shares(row.get("whole_shares"))
     native = _shares(row.get("natively_protected_shares"))
     synth = _shares(row.get("synthetically_supervised_shares"))
@@ -2077,14 +2144,31 @@ def _row_gap(row: dict[str, Any]) -> Decimal:
     fractional = _quantity(row.get("fractional_unprotected_qty"))
     if not whole or fractional >= 1 or native + synth + uncovered != whole:
         raise _InvalidEvidence("POSITION_TOTAL_CONFLICT")
-    if not native <= _shares(row.get("resting_stop_shares")) <= whole:
+    resting = _shares(row.get("resting_stop_shares"))
+    if not native <= resting <= whole:
         raise _InvalidEvidence("RESTING_STOP_CONFLICT")
+    if "executable_stop_cover_shares" in row:
+        exec_cover = _shares(row["executable_stop_cover_shares"])
+        if exec_cover != native or exec_cover > resting:
+            raise _InvalidEvidence("EXECUTABLE_STOP_COVER_CONFLICT")
     for key in ("qty", "position_qty"):
         if key in row and _quantity(row[key]) != whole + fractional:
             raise _InvalidEvidence("COVERAGE_QUANTITY_CONFLICT")
     if row.get("orders_readable") is not True:
         raise _InvalidEvidence("ORDERS_UNREADABLE")
     _check_guard(row, synthetic=bool(synth))
+    if synth > 0:
+        hb = _safe_float_bounded(row.get("guard_heartbeat_age_secs"))
+        px = _safe_float_bounded(row.get("guard_price_age_secs"))
+        if (
+            hb is None
+            or px is None
+            or hb < 0
+            or px < 0
+            or hb + elapsed_secs > _SYNTHETIC_HEARTBEAT_MAX_SECS
+            or px + elapsed_secs > _SYNTHETIC_PRICE_AGE_MAX_SECS
+        ):
+            raise _InvalidEvidence("SYNTHETIC_GUARD_STALE_OR_MISSING")
     mode = _key(row.get("mode"))
     if not (
         (mode == "NATIVE_BROKER_STOP" and native == whole)
@@ -2565,8 +2649,10 @@ def _verified_positions(
                 raise _InvalidEvidence("OBSERVER_COVERAGE_CONFLICT")
         if any(gap != _gap(coverage[symbol]) for symbol, gap in row_gaps.items()):
             raise _InvalidEvidence("OBSERVER_SHARE_CONFLICT")
+    cov_ts = _parse_utc_iso(cov.get("generated_at_utc"))
+    elapsed_secs = max(0.0, (now - cov_ts).total_seconds()) if cov_ts is not None else 0.0
     for symbol, row in coverage.items():
-        _row_gap(row)
+        _row_gap(row, elapsed_secs=elapsed_secs)
         for source in (row, active[symbol], observed[symbol] if observed is not None else {}):
             if (
                 source.get("active_session", session) != session
@@ -2678,7 +2764,9 @@ def _check_paper_lane(
         raise _InvalidEvidence("IBKR_UNPROTECTED")
 
 
-def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+def _paper_snapshot(
+    *, now: datetime | None = None
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     docs: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
     for key, filename in (
@@ -2688,10 +2776,14 @@ def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, An
         ("auto", _AUTO),
         ("ibkr", _IBKR),
     ):
-        docs[key], error = _read_evidence(MANIFEST_DIR / filename)
+        safe_path = _paper_root_isolated_path(MANIFEST_DIR, filename)
+        if safe_path is None:
+            docs[key], errors[key] = {}, "ROOT_OVERLAP_OR_ESCAPE"
+            continue
+        docs[key], error = _read_evidence(safe_path)
         if error:
             errors[key] = f"{key.upper()}_{error}"
-    now = datetime.now(UTC)
+    ref_now = now or datetime.now(UTC)
     cov, exe = docs["coverage"], docs["execution"]
     verdicts: dict[str, dict[str, Any]] = {}
     for account in _PAPER_ACCOUNTS:
@@ -2702,10 +2794,10 @@ def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, An
         gap = None
         if not reason:
             try:
-                coverage = _verified_positions(cov, exe, account, now)
+                coverage = _verified_positions(cov, exe, account, ref_now)
                 _check_paper_lane(
                     account,
-                    now,
+                    ref_now,
                     coverage,
                     docs["auto"],
                     docs["performance"],
@@ -2731,7 +2823,7 @@ def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, An
             protection_reason=reason,
             lossless_unprotected_shares=gap,
             **_adverse_gap(
-                cov, exe, broker, plane="PAPER", now=now, issues=issues, broker_metrics=metrics
+                cov, exe, broker, plane="PAPER", now=ref_now, issues=issues, broker_metrics=metrics
             ),
             reported_protection_failure=cov.get("all_shares_protected") is False,
         )
@@ -2749,6 +2841,9 @@ def _paper_display(
         if row["protection_reason"]:
             row.update(
                 status="UNAVAILABLE",
+                account_id="",
+                equity_usd=None,
+                drawdown_pct=None,
                 ready=False,
                 rapid_reentry_ready=False,
                 tcp_reachable=False,
@@ -3251,19 +3346,24 @@ def _parse_ibkr_paper_port(ibkr: dict[str, Any]) -> int | None:
     for k in ("port", "gateway_port", "ibkr_port"):
         raw = ibkr.get(k)
         if raw is not None:
-            if type(raw) is not int:
+            if type(raw) is not int or not 1 <= raw <= 65535:
                 return None
             ports.append(raw)
     endpoint = ibkr.get("endpoint")
     if isinstance(endpoint, str) and endpoint.strip():
-        parsed = urllib.parse.urlparse(endpoint.strip())
-        if parsed.scheme not in ("ibkr", "tcp", "http", "https"):
+        try:
+            parsed = urllib.parse.urlparse(endpoint.strip())
+            ep_port = parsed.port
+        except ValueError:
             return None
-        if parsed.hostname not in ("127.0.0.1", "localhost"):
+        if (
+            parsed.scheme not in ("ibkr", "tcp", "http", "https")
+            or parsed.hostname not in ("127.0.0.1", "localhost")
+            or ep_port is None
+            or not 1 <= ep_port <= 65535
+        ):
             return None
-        if parsed.port is None:
-            return None
-        ports.append(int(parsed.port))
+        ports.append(int(ep_port))
     if not ports or len(set(ports)) != 1:
         return None
     return ports[0]
@@ -3273,18 +3373,46 @@ def _lane_flags_paper_clean(*docs: dict[str, Any]) -> tuple[bool, str]:
     for d in docs:
         if not isinstance(d, dict):
             return False, "INVALID_LANE_DOC"
-        if d.get("paper_only") is False:
-            return False, "PLANE_NOT_PAPER"
-        if d.get("live_execution_enabled") is True:
-            return False, "LIVE_EXECUTION_ENABLED"
+        for key, bad_val, code in (
+            ("paper_only", False, "PLANE_NOT_PAPER"),
+            ("live_execution_enabled", True, "LIVE_EXECUTION_ENABLED"),
+            ("order_eligible", True, "ORDER_ELIGIBLE_FORBIDDEN"),
+            ("semi_auto_confirmed", True, "SEMI_AUTO_CONFIRMED_FORBIDDEN"),
+        ):
+            raw = d.get(key)
+            if raw is not None and (type(raw) is not bool or raw is bad_val):
+                return False, code
         env = d.get("environment")
         if env not in (None, "", "PAPER"):
             return False, "ENV_NOT_PAPER"
-        if d.get("order_eligible") is True:
-            return False, "ORDER_ELIGIBLE_FORBIDDEN"
-        if d.get("semi_auto_confirmed") is True:
-            return False, "SEMI_AUTO_CONFIRMED_FORBIDDEN"
     return True, "OK"
+
+
+def _extract_usd_currency_evidence(doc: dict[str, Any]) -> tuple[bool, str]:
+    """Require explicit USD evidence and reject any contradictory currency indicator."""
+    raw_flag = doc.get("equity_is_usd")
+    if raw_flag is not None and type(raw_flag) is not bool:
+        return False, "EQUITY_CURRENCY_INVALID"
+    cur_vals = [
+        str(doc[k]).strip().upper()
+        for k in ("equity_currency", "currency")
+        if doc.get(k) not in (None, "")
+    ]
+    if raw_flag is False or any(c != "USD" for c in cur_vals):
+        return False, "EQUITY_CURRENCY_CONFLICT"
+    if raw_flag is True or any(c == "USD" for c in cur_vals):
+        return True, "OK"
+    return False, "EQUITY_CURRENCY_UNVERIFIED"
+
+
+def _fresh_strict_nonfuture(raw_ts: Any, now: datetime, max_age_secs: float = 180.0) -> bool:
+    if not isinstance(raw_ts, str):
+        return False
+    stamp = _parse_utc_iso(raw_ts)
+    if stamp is None:
+        return False
+    age = (now - stamp).total_seconds()
+    return 0.0 <= age <= max_age_secs
 
 
 class PaperLaneProvenanceV1(BaseModel):
@@ -3383,10 +3511,10 @@ class OptunaEligibilityV1(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    schema_version: Literal["tier0.optuna-eligibility.v1"] = _OPTUNA_SCHEMA_VERSION
-    paper_only: Literal[True] = True
-    environment: Literal["PAPER"] = "PAPER"
-    lane_id: Literal["ALL", "ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"] = "ALL"
+    schema_version: Literal["tier0.optuna-eligibility.v1"]
+    paper_only: Literal[True]
+    environment: Literal["PAPER"]
+    lane_id: Literal["ALL", "ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"]
     real_sip_nyse_sessions: int = Field(ge=0)
     mature_alerts_per_track: int = Field(ge=0)
     feed_source: str
@@ -3413,7 +3541,7 @@ class OptunaEligibilityV1(BaseModel):
             reasons.append("GENERATED_AT_INVALID_OR_FUTURE")
         else:
             age_secs = (ref_now - stamp).total_seconds()
-            if age_secs < -_PAPER_FUTURE_SKEW_SECS:
+            if age_secs < 0.0:
                 reasons.append("GENERATED_AT_INVALID_OR_FUTURE")
             elif age_secs > _OPTUNA_MAX_AGE_SECS:
                 reasons.append("OPTUNA_EVIDENCE_STALE")
@@ -3459,9 +3587,9 @@ class AllLanesProvenanceRowV1(BaseModel):
     provenance_reason: str
     protection_status: Literal["PROTECTED", "UNPROTECTED", "UNKNOWN_FAIL_CLOSED"]
     protection_reason: str
-    unprotected_shares_count: int = Field(ge=0)
-    fractional_unprotected_qty: str
-    executable_stop_cover_shares: int = Field(ge=0)
+    unprotected_shares_count: int | None = Field(default=None, ge=0)
+    fractional_unprotected_qty: str | None = None
+    executable_stop_cover_shares: int | None = Field(default=None, ge=0)
     equity_usd: float | None = None
     equity_is_usd: bool = False
     observed_at_utc: str
@@ -3533,23 +3661,38 @@ def _evaluate_lane_protection(
     ibkr: dict[str, Any],
     now: datetime,
 ) -> ShareProtectionVerdictV1:
+    cov_flags_ok, cov_flags_err = _lane_flags_paper_clean(
+        cov, exe, {} if lane_id != "IBKR_DU_4002" else ibkr
+    )  # noqa: E501
+    if not cov_flags_ok:
+        return _fail_closed_verdict(lane_id, cov_flags_err)
     if reconcile_err:
-        agg_u = cov.get("unprotected_shares_count") if isinstance(cov, dict) else 0
-        agg_f = (
-            _safe_decimal(cov.get("fractional_unprotected_qty")) if isinstance(cov, dict) else None
-        )  # noqa: E501
-        u_val = agg_u if type(agg_u) is int and agg_u >= 0 else 0
-        f_val = agg_f if agg_f is not None and agg_f >= 0 else Decimal("0")
-        st: Literal["UNPROTECTED", "UNKNOWN_FAIL_CLOSED"] = (
-            "UNPROTECTED" if (u_val > 0 or f_val > 0) else "UNKNOWN_FAIL_CLOSED"
-        )
-        return _fail_closed_verdict(lane_id, reconcile_err, unprot=u_val, frac=f_val, status=st)
+        if (
+            lane_id == "IBKR_DU_4002"
+            and isinstance(ibkr, dict)
+            and ibkr.get("paper_only") is True
+            and ibkr.get("live_execution_enabled") is False
+        ):
+            iu = ibkr.get("unprotected_shares_count")
+            if_dec = _safe_decimal(ibkr.get("fractional_unprotected_qty"))
+            u_val = iu if type(iu) is int and iu >= 0 else 0
+            f_val = if_dec if if_dec is not None and if_dec >= 0 else Decimal("0")
+            st: Literal["UNPROTECTED", "UNKNOWN_FAIL_CLOSED"] = (
+                "UNPROTECTED" if (u_val > 0 or f_val > 0) else "UNKNOWN_FAIL_CLOSED"
+            )
+            return _fail_closed_verdict(lane_id, reconcile_err, unprot=u_val, frac=f_val, status=st)
+        return _fail_closed_verdict(lane_id, reconcile_err)
     if not cov or cov.get("paper_only") is not True or cov.get("environment") != "PAPER":
         return _fail_closed_verdict(lane_id, "COVERAGE_NOT_PAPER")
     cov_ts = _parse_utc_iso(cov.get("generated_at_utc"))
-    if cov_ts is None or not _fresh(cov, now, True) or cov.get("complete") is not True:
-        return _fail_closed_verdict(lane_id, "COVERAGE_STALE_OR_INCOMPLETE")
-    elapsed = max(0.0, (now - cov_ts).total_seconds())
+    if (
+        cov_ts is None
+        or cov_ts > now
+        or not _fresh_strict_nonfuture(cov.get("generated_at_utc"), now, 180.0)
+        or cov.get("complete") is not True
+    ):
+        return _fail_closed_verdict(lane_id, "COVERAGE_STALE_OR_FUTURE")
+    elapsed = (now - cov_ts).total_seconds()
     raw_unreadable = cov.get("orders_unreadable_accounts")
     raw_not_read = cov.get("accounts_not_read")
     if (
@@ -3600,7 +3743,9 @@ def _evaluate_lane_protection(
             continue
         if row.get("orders_readable") is not True:
             orders_ok = False
-        if r_cover < r_native:
+        if r_cover != r_native:
+            cover_shortfall = True
+        if "resting_stop_shares" in row and r_cover > _shares(row["resting_stop_shares"]):
             cover_shortfall = True
         whole += r_whole
         native += r_native
@@ -3625,19 +3770,20 @@ def _evaluate_lane_protection(
     if type(agg_unprot) is not int or agg_unprot < 0 or agg_frac is None or agg_frac < 0:
         return _fail_closed_verdict(lane_id, "COVERAGE_AGGREGATE_MISSING_OR_INVALID")
     if agg_unprot > 0 or agg_frac > 0 or cov.get("all_shares_protected") is False:
+        lane_has_gap = unprot > 0 or frac > 0
         return _fail_closed_verdict(
             lane_id,
-            "COVERAGE_AGGREGATE_UNPROTECTED",
+            "UNPROTECTED_OR_FRACTIONAL_GAP" if lane_has_gap else "FARM_AGGREGATE_GAP",
             orders_readable=orders_ok,
-            unprot=max(unprot, agg_unprot),
-            frac=max(frac, agg_frac),
+            unprot=unprot,
+            frac=frac,
             exec_cover=exec_cover,
-            status="UNPROTECTED",
+            status="UNPROTECTED" if lane_has_gap else "UNKNOWN_FAIL_CLOSED",
         )
     if lane_id == "IBKR_DU_4002" and ibkr:
         ibkr_frac = _safe_decimal(ibkr.get("fractional_unprotected_qty", 0))
         ibkr_unprot = ibkr.get("unprotected_shares_count", 0)
-        if ibkr_frac is None or type(ibkr_unprot) is not int or ibkr_unprot < 0:
+        if ibkr_frac is None or ibkr_frac < 0 or type(ibkr_unprot) is not int or ibkr_unprot < 0:
             row_conflict = True
         elif ibkr_unprot != unprot or ibkr_frac > frac:
             return _fail_closed_verdict(
@@ -3661,6 +3807,13 @@ def _evaluate_lane_protection(
             unprot=unprot,
             frac=frac,
         )
+    if whole == 0 and lane_id != "IBKR_DU_4002":
+        rb_per = _as_dict(_as_dict(exe.get("rate_budget")).get("per_account"))
+        vh_per = _as_dict(_as_dict(exe.get("venue_order_handles")).get("per_account"))
+        if lane_id not in rb_per and lane_id not in vh_per:
+            return _fail_closed_verdict(
+                lane_id, "LANE_INVENTORY_NOT_CONFIRMED", orders_readable=False
+            )
     if row_conflict or not orders_ok:
         return _fail_closed_verdict(
             lane_id,
@@ -3700,7 +3853,7 @@ def _evaluate_lane_protection(
 def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[str, Any]]:
     """Evaluate strictly PAPER-only provenance, protection & Optuna eligibility (0 LIVE reads)."""
     ref_now = now or datetime.now(UTC)
-    docs, verdicts = _paper_snapshot()
+    docs, verdicts = _paper_snapshot(now=ref_now)
     cov, exe, perf, auto, ibkr = (
         docs["coverage"],
         docs["execution"],
@@ -3708,9 +3861,11 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
         docs["auto"],
         docs["ibkr"],
     )
-    opt_doc, opt_err = _read_evidence(
-        MANIFEST_DIR / "optuna_promotion_eligibility.json", parse_decimal=True
-    )
+    opt_path = _paper_root_isolated_path(MANIFEST_DIR, "optuna_promotion_eligibility.json")
+    if opt_path is None:
+        opt_doc, opt_err = {}, "ROOT_OVERLAP_OR_ESCAPE"
+    else:
+        opt_doc, opt_err = _read_evidence(opt_path, parse_decimal=True)
     opt_model, opt_reasons = _evaluate_optuna_eligibility(opt_doc, opt_err, ref_now)
     per_lane = _as_dict(perf.get("per_lane"))
     auto_accts = _as_dict(auto.get("accounts"))
@@ -3727,38 +3882,40 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
         raw_acct = ibkr.get("account_id") if is_ibkr else metrics.get("account_id")
         if is_ibkr:
             acct_str = raw_acct if isinstance(raw_acct, str) else ""
+        elif not isinstance(auto_info, dict) or not auto_info or auto_info.get("venue") != "ALPACA":  # noqa: E501
+            acct_str = ""
+            flags_ok, flags_reason = False, "MISSING_AUTO_ACCOUNT_RECORD"
+        elif any(
+            "LIVE" in str(x or "").upper()
+            for x in (
+                metrics.get("account"),
+                metrics.get("venue_profile"),
+                auto_info.get("venue_profile"),
+            )
+        ):
+            acct_str = ""
+            flags_ok, flags_reason = False, "LIVE_IDENTITY_REJECTED"
+        elif metrics.get("account") not in (None, "", lane_id):
+            acct_str = ""
+            flags_ok, flags_reason = False, "ACCOUNT_LANE_MISMATCH"
         elif raw_acct is None:
             # Real Alpaca producer emits account_id=None on per_lane (performance.py:3252-3256).
-            acct_str = lane_id if auto_info.get("venue", "ALPACA") == "ALPACA" else ""
-        elif isinstance(raw_acct, str):
+            acct_str = lane_id
+        elif isinstance(raw_acct, str) and raw_acct.strip().upper() == lane_id:
             acct_str = raw_acct
         else:
             acct_str = ""
-            flags_ok, flags_reason = False, "INVALID_ACCOUNT_ID_TYPE"
+            flags_ok, flags_reason = False, "ACCOUNT_ID_MISMATCH"
         raw_eq = ibkr.get("equity") if is_ibkr else metrics.get("equity")
         eq_val = _safe_float_bounded(raw_eq)
-        if is_ibkr:
-            eq_usd = bool(
-                ibkr.get("equity_is_usd") is True
-                or str(ibkr.get("equity_currency") or ibkr.get("currency") or "").upper() == "USD"
-            )
-        else:
-            eq_usd = bool(
-                metrics.get("equity_is_usd") is True
-                or str(metrics.get("equity_currency") or metrics.get("currency") or "").upper()
-                == "USD"
-            )
+        eq_usd, eq_cur_reason = _extract_usd_currency_evidence(ibkr if is_ibkr else metrics)
         ibkr_port = _parse_ibkr_paper_port(ibkr) if is_ibkr else None
         obs_ts = str(
-            (
-                ibkr.get("observed_at_utc")
-                or ibkr.get("probe_checked_at_utc")
-                or ibkr.get("worker_heartbeat_utc")
-                or ibkr.get("generated_at_utc")
-            )
+            (ibkr.get("probe_checked_at_utc") or ibkr.get("generated_at_utc"))
             if is_ibkr
             else (
-                metrics.get("observed_at_utc")
+                metrics.get("equity_observed_at_utc")
+                or metrics.get("observed_at_utc")
                 or metrics.get("status_observed_at_utc")
                 or perf.get("observed_at_utc")
                 or perf.get("generated_at_utc")
@@ -3785,7 +3942,7 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
                     equity_is_usd=eq_usd,
                     ibkr_port=ibkr_port,
                 )
-                if not _fresh({"generated_at_utc": obs_ts}, ref_now, True):
+                if not _fresh_strict_nonfuture(obs_ts, ref_now, 180.0):
                     prov_status, prov_reason = (
                         "UNVERIFIED_FAIL_CLOSED",
                         "OBSERVATION_STALE_OR_MISSING",
@@ -3793,13 +3950,20 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
                 elif not eq_usd or eq_val is None or eq_val <= 0.0:
                     prov_status, prov_reason = (
                         "UNVERIFIED_FAIL_CLOSED",
-                        "EQUITY_UNVERIFIED_OR_NON_USD",
+                        eq_cur_reason if not eq_usd else "EQUITY_UNVERIFIED_OR_NON_USD",
                     )
                 elif is_ibkr:
-                    probe_ts = ibkr.get("probe_checked_at_utc") or ibkr.get("worker_heartbeat_utc")
+                    copied_raw = ibkr.get("submitter_telemetry_copied")
                     if (
-                        probe_ts is None
-                        or not _fresh({"generated_at_utc": probe_ts}, ref_now, True)
+                        (copied_raw is not None and type(copied_raw) is not bool)
+                        or not _fresh_strict_nonfuture(ibkr.get("probe_checked_at_utc"), ref_now)
+                        or not _fresh_strict_nonfuture(ibkr.get("worker_heartbeat_utc"), ref_now)
+                        or (
+                            (copied_raw is True or "unprotected_shares_count_at_utc" in ibkr)
+                            and not _fresh_strict_nonfuture(
+                                ibkr.get("unprotected_shares_count_at_utc"), ref_now
+                            )
+                        )
                         or ibkr.get("ready") is not True
                         or ibkr.get("tcp_reachable") is not True
                         or ibkr.get("worker_active") is not True
@@ -3819,11 +3983,12 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
         emit_eq = eq_val if prov_status == "PROVENANCE_VERIFIED" else None
         emit_eq_usd = eq_usd if prov_status == "PROVENANCE_VERIFIED" else False
         lv = verdicts.get(lane_id) or {}
-        reconcile_err = (
-            None
-            if lv.get("protection_status") == "CURRENT" and lv.get("protection_reason") is None
-            else str(lv.get("protection_reason") or "RECONCILIATION_UNAVAILABLE")
-        )
+        if prov_status != "PROVENANCE_VERIFIED":
+            reconcile_err: str | None = prov_reason
+        elif lv.get("protection_status") == "CURRENT" and lv.get("protection_reason") is None:
+            reconcile_err = None
+        else:
+            reconcile_err = str(lv.get("protection_reason") or "RECONCILIATION_UNAVAILABLE")
         verdict = _evaluate_lane_protection(
             lane_id,  # type: ignore[arg-type]
             cov,
@@ -3837,6 +4002,17 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
             if opt_model is not None
             else opt_reasons
         )
+        emit_unprot = (
+            verdict.unprotected_shares_count
+            if verdict.coverage_present or verdict.status == "UNPROTECTED"
+            else None
+        )
+        emit_frac = (
+            str(verdict.fractional_unprotected_qty)
+            if verdict.coverage_present or verdict.status == "UNPROTECTED"
+            else None
+        )
+        emit_cover = verdict.executable_stop_cover_shares if verdict.coverage_present else None
         row = AllLanesProvenanceRowV1(
             lane_id=lane_id,  # type: ignore[arg-type]
             venue="IBKR" if is_ibkr else "ALPACA",
@@ -3844,12 +4020,12 @@ def evaluate_all_lanes_provenance(*, now: datetime | None = None) -> list[dict[s
             provenance_reason=prov_reason,
             protection_status=verdict.status,
             protection_reason=verdict.reason,
-            unprotected_shares_count=verdict.unprotected_shares_count,
-            fractional_unprotected_qty=str(verdict.fractional_unprotected_qty),
-            executable_stop_cover_shares=verdict.executable_stop_cover_shares,
+            unprotected_shares_count=emit_unprot,
+            fractional_unprotected_qty=emit_frac,
+            executable_stop_cover_shares=emit_cover,
             equity_usd=emit_eq,
             equity_is_usd=emit_eq_usd,
-            observed_at_utc=obs_ts,
+            observed_at_utc=obs_ts if prov_status == "PROVENANCE_VERIFIED" else "",
             optuna_eligible=bool(opt_model is not None and not lane_opt_reasons),
             optuna_blocking_reasons=";".join(lane_opt_reasons) if lane_opt_reasons else "OK",
             real_sip_nyse_sessions=opt_model.real_sip_nyse_sessions if opt_model else 0,
@@ -4899,18 +5075,20 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                 }
             )
 
-    def _is_live_alert(name: str, lbls: dict[str, Any], anns: dict[str, Any]) -> bool:
-        if name.startswith("Tier0Live"):
+    def _is_live_alert(
+        name: str, lbls: dict[str, Any], anns: dict[str, Any], *, group_name: str = ""
+    ) -> bool:
+        if name.startswith("Tier0Live") or "live_tier1" in group_name.lower():
             return True
-        if str(lbls.get("lane") or "").strip().lower() == "live":
-            return True
-        if str(lbls.get("environment") or "").strip().lower() == "live":
-            return True
-        acct = str(lbls.get("account") or "").strip().upper()
-        if acct and ("LIVE" in acct or _LIVE_ACCT_ID_RE.fullmatch(acct)):
-            return True
+        for key in ("lane", "plane", "environment"):
+            if "live" in str(lbls.get(key) or "").strip().lower():
+                return True
+        for key in ("account", "account_id"):
+            acct = str(lbls.get(key) or "").strip().upper()
+            if acct and ("LIVE" in acct or _LIVE_ACCT_ID_RE.fullmatch(acct)):
+                return True
         blob = f"{anns.get('summary', '')} {anns.get('description', '')}".lower()
-        return "tier-1 live" in blob
+        return "tier-1 live" in blob or "live tier-1" in blob
 
     seen_active: set[tuple[str, str]] = set()
     if isinstance(am_alerts, list):
@@ -4948,13 +5126,16 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
         for grp in groups:
             if not isinstance(grp, dict):
                 continue
+            grp_name = str(grp.get("name") or "")
             for rule in grp.get("rules") or []:
                 if not isinstance(rule, dict):
                     continue
                 rname = str(rule.get("name") or "")
                 rlabels = _as_dict(rule.get("labels"))
                 rann = _as_dict(rule.get("annotations"))
-                if _is_live_alert(rname, rlabels, rann) or "tier0_live_" in str(
+                if _is_live_alert(
+                    rname, rlabels, rann, group_name=grp_name
+                ) or "tier0_live_" in str(  # noqa: E501
                     rule.get("query") or ""
                 ):
                     continue
@@ -9146,25 +9327,23 @@ async def ws_finos_live_after_alert_rank(websocket: WebSocket) -> None:
 
 
 def _find_staged_629b_preset(alert_id: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Delegate strictly to execution._load_staged_tv_preset so preview == submit SSOT."""
-    from tier0_sota.live.execution import _load_staged_tv_preset
-
+    """Unified 3-file resolver shared with GET /tier0/tv-half-auto-tickets."""
     clean_id = alert_id.strip()
     if not clean_id:
         return None, None
-    _, conflicted = _collect_staged_preset_index()
-    if clean_id.lower() in conflicted:
+    admitted, conflicted, malformed = _collect_staged_preset_index()
+    if malformed:
+        return None, None
+    target_key = clean_id.lower()
+    if target_key in conflicted:
         raise HTTPException(
             status_code=409,
             detail=f"Conflicting duplicate staged preset for alert_id={clean_id!r}",
         )
-    try:
-        preset, path = _load_staged_tv_preset(MANIFEST_DIR, clean_id)
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError:
-        return None, None
-    return preset, path.name
+    for row, path in admitted:
+        if row["alert_id"].strip().lower() == target_key:
+            return dict(row), path.name
+    return None, None
 
 
 def _preset_payload_sha256(preset: dict[str, Any]) -> str:

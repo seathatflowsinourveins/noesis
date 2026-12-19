@@ -22,7 +22,7 @@ MANIFEST_DIR = Path(
 TEARSHEETS_DIR = MANIFEST_DIR / "tearsheets"
 TV_RECEIPT_PATH = MANIFEST_DIR / "tv_sota_pack" / "tv_mcp_sync_receipt.json"
 OUT_PATH = MANIFEST_DIR / "native_dashboard_manifest.json"
-OPENBB_PORT = int(os.environ.get("OPENBB_PORT", "6900"))
+OPENBB_PORT = int(os.environ.get("OPENBB_PORT", "16900"))
 OPENBB_BASE = os.environ.get("TIER0_OPENBB_BASE_URL", f"http://127.0.0.1:{OPENBB_PORT}")
 
 
@@ -163,7 +163,7 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         obb_widgets = len(json.loads(obb_raw.decode("utf-8"))) if obb_code == 200 and obb_raw else 0
 
     graf_code, graf_st, graf_dashes, graf_panels = _probe_grafana()
-    ts_code, ts_st, _ = _http_probe("http://127.0.0.1:8793/tearsheets/")
+    ts_code, ts_st, _ = _http_probe("http://127.0.0.1:18793/tearsheets/")
     ts_files = sorted(TEARSHEETS_DIR.glob("*.html")) if TEARSHEETS_DIR.is_dir() else []
     ts_mb = round(sum(f.stat().st_size for f in ts_files) / (1024 * 1024), 2) if ts_files else 0.0
 
@@ -236,8 +236,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "caddy_tearsheets",
             "name": "Caddy Unmodified HTML Tearsheets",
-            "port": 8793,
-            "url": "http://127.0.0.1:8793/tearsheets/",
+            "port": 18793,
+            "url": "http://127.0.0.1:18793/tearsheets/",
             "http_status": ts_code,
             "status": ts_st,
             "primary_role": "Immutable Nautilus bars_with_fills, ML4T, skfolio CPCV & SHAP forensics",  # noqa: E501
@@ -301,7 +301,11 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "http_status": 200 if tv_off.get("authenticated") else 0,
             "status": str(tv_off.get("status") or "UNKNOWN"),
             "primary_role": "Display-only Pine v6 cockpit, Supercharts Bar Replay & semi-auto alerts",  # noqa: E501
-            "counts_summary": f"pine_v6={len(tv_pine)}/4 | watchlist_id={_admitted_watchlist_id(tv_wl.get('watchlist_id'))} ({tv_wl.get('symbol_count', 0)} syms)",  # noqa: E501
+            "counts_summary": (
+                f"pine_v6={len(tv_pine)}/4 | watchlist_id={wl_id} ({tv_wl.get('symbol_count', 0)} syms)"  # noqa: E501
+                if (wl_id := _admitted_watchlist_id(tv_wl.get("watchlist_id"))) != "UNKNOWN"
+                else f"pine_v6={len(tv_pine)}/4 | watchlist_id=UNKNOWN"
+            ),
             "upstream_engine": "TradingView Official Streamable HTTP OAuth 2.1 MCP + pinescript-mcp 0.7.7",  # noqa: E501
             "zero_custom_html_js": True,
         },

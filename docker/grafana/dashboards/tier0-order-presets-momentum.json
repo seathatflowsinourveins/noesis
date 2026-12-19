@@ -53,16 +53,12 @@
       "gridPos": {"h": 6, "w": 6, "x": 0, "y": 0},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
-        "defaults": {
-          "unit": "currencyUSD",
-          "decimals": 2,
-          "noValue": "STALE / NO FRESH DATA"
-        },
+        "defaults": {"unit": "currencyUSD", "decimals": 2, "noValue": "STALE / NO SOURCE TIMESTAMP"},
         "overrides": []
       },
       "targets": [
         {
-          "expr": "tier0_paper_farm_combined_equity_usd and (time() - timestamp(tier0_paper_farm_combined_equity_usd) <= 120)",
+          "expr": "tier0_paper_farm_combined_equity_usd and on() ((time() - tier0_paper_farm_observed_epoch_seconds) <= 120) and on() ((time() - tier0_paper_farm_observed_epoch_seconds) >= -5)",
           "instant": true,
           "range": false,
           "refId": "A"
@@ -75,13 +71,10 @@
       "title": "Active 24/5 Trailed Positions",
       "gridPos": {"h": 6, "w": 4, "x": 6, "y": 0},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
-      "fieldConfig": {
-        "defaults": {"noValue": "STALE"},
-        "overrides": []
-      },
+      "fieldConfig": {"defaults": {"noValue": "STALE / NO SOURCE TIMESTAMP"}, "overrides": []},
       "targets": [
         {
-          "expr": "max(tier0_paper_farm_active_trailed_positions and (time() - timestamp(tier0_paper_farm_active_trailed_positions) <= 120))",
+          "expr": "max(tier0_paper_farm_active_trailed_positions) and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) >= -5)",
           "instant": true,
           "range": false,
           "refId": "A"
@@ -94,13 +87,10 @@
       "title": "Momentum Ignition Leaders",
       "gridPos": {"h": 6, "w": 5, "x": 10, "y": 0},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
-      "fieldConfig": {
-        "defaults": {"noValue": "STALE"},
-        "overrides": []
-      },
+      "fieldConfig": {"defaults": {"noValue": "STALE / NO SOURCE TIMESTAMP"}, "overrides": []},
       "targets": [
         {
-          "expr": "max(tier0_momentum_ignition_count and (time() - timestamp(tier0_momentum_ignition_count) <= 120))",
+          "expr": "max(tier0_momentum_ignition_count) and on() ((time() - tier0_momentum_observed_epoch_seconds) <= 120) and on() ((time() - tier0_momentum_observed_epoch_seconds) >= -5)",
           "instant": true,
           "range": false,
           "refId": "A"
@@ -113,13 +103,10 @@
       "title": "Parabolic Climax Reversal Armed",
       "gridPos": {"h": 6, "w": 5, "x": 15, "y": 0},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
-      "fieldConfig": {
-        "defaults": {"noValue": "STALE"},
-        "overrides": []
-      },
+      "fieldConfig": {"defaults": {"noValue": "STALE / NO SOURCE TIMESTAMP"}, "overrides": []},
       "targets": [
         {
-          "expr": "max(tier0_momentum_climax_reversal_count and (time() - timestamp(tier0_momentum_climax_reversal_count) <= 120)) + max(tier0_paper_farm_peak_reverse_armed_count and (time() - timestamp(tier0_paper_farm_peak_reverse_armed_count) <= 120))",
+          "expr": "(max(tier0_momentum_climax_reversal_count) + max(tier0_paper_farm_peak_reverse_armed_count)) and on() ((time() - tier0_momentum_observed_epoch_seconds) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120)",
           "instant": true,
           "range": false,
           "refId": "A"
@@ -132,20 +119,17 @@
       "title": "Staged Alerts (Active / Stale)",
       "gridPos": {"h": 6, "w": 4, "x": 20, "y": 0},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
-      "fieldConfig": {
-        "defaults": {"noValue": "STALE"},
-        "overrides": []
-      },
+      "fieldConfig": {"defaults": {"noValue": "STALE / NO SOURCE TIMESTAMP"}, "overrides": []},
       "targets": [
         {
-          "expr": "max(tier0_staged_alert_active_count and (time() - timestamp(tier0_staged_alert_active_count) <= 120))",
+          "expr": "max(tier0_staged_alert_active_count) and on() ((time() - tier0_staged_alert_observed_epoch_seconds) <= 120) and on() ((time() - tier0_staged_alert_observed_epoch_seconds) >= -5)",
           "instant": true,
           "range": false,
           "legendFormat": "Active",
           "refId": "A"
         },
         {
-          "expr": "max(tier0_staged_alert_stale_count and (time() - timestamp(tier0_staged_alert_stale_count) <= 120))",
+          "expr": "max(tier0_staged_alert_stale_count) and on() ((time() - tier0_staged_alert_observed_epoch_seconds) <= 120) and on() ((time() - tier0_staged_alert_observed_epoch_seconds) >= -5)",
           "instant": true,
           "range": false,
           "legendFormat": "Stale",
@@ -160,16 +144,12 @@
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 6},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
-        "defaults": {
-          "unit": "currencyUSD",
-          "decimals": 2,
-          "noValue": "STALE / NO FRESH DATA"
-        },
+        "defaults": {"unit": "currencyUSD", "decimals": 2, "noValue": "STALE / NO SOURCE TIMESTAMP"},
         "overrides": []
       },
       "targets": [
         {
-          "expr": "tier0_paper_farm_equity_usd_USD{account=~\"$account\"} and (time() - timestamp(tier0_paper_farm_equity_usd_USD{account=~\"$account\"}) <= 120)",
+          "expr": "tier0_paper_farm_equity_usd_USD{account=~\"$account\"} and on() ((time() - tier0_paper_farm_observed_epoch_seconds) <= 120) and on() ((time() - tier0_paper_farm_observed_epoch_seconds) >= -5)",
           "instant": true,
           "range": false,
           "legendFormat": "{{account}} ({{lane_id}})",
@@ -183,18 +163,15 @@
       "title": "Active 24/5 Trailed Positions — Profit-Lock Tier & Fast-Sell Armed ($symbol)",
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 6},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
-      "fieldConfig": {
-        "defaults": {"noValue": "STALE / NO FRESH DATA"},
-        "overrides": []
-      },
+      "fieldConfig": {"defaults": {"noValue": "STALE / NO SOURCE TIMESTAMP"}, "overrides": []},
       "targets": [
         {
-          "expr": "tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\"} and (time() - timestamp(tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\"}) <= 120)",
+          "expr": "tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\"} and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) >= -5)",
           "legendFormat": "Lock Tier {{symbol}} ({{account}} / {{session}} / {{order_mode}})",
           "refId": "A"
         },
         {
-          "expr": "tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\"} and (time() - timestamp(tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\"}) <= 120)",
+          "expr": "tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\"} and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) >= -5)",
           "legendFormat": "Fast-Sell Armed {{symbol}} ({{account}})",
           "refId": "B"
         }
@@ -212,7 +189,7 @@
           "decimals": 1,
           "min": 0,
           "softMax": 150,
-          "noValue": "STALE / NO FRESH DATA"
+          "noValue": "STALE / NO SOURCE TIMESTAMP"
         },
         "overrides": []
       },
@@ -224,7 +201,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, tier0_momentum_top_score{symbol=~\"$symbol\"} and (time() - timestamp(tier0_momentum_top_score{symbol=~\"$symbol\"}) <= 120))",
+          "expr": "topk(10, tier0_momentum_top_score{symbol=~\"$symbol\"} and on() ((time() - tier0_momentum_observed_epoch_seconds) <= 120) and on() ((time() - tier0_momentum_observed_epoch_seconds) >= -5))",
           "instant": true,
           "range": false,
           "legendFormat": "{{symbol}} [{{calibrated_category}} | {{session}}]",
@@ -238,18 +215,15 @@
       "title": "Momentum Leader RVOL & FINRA TRF Darkpool Ratio ($symbol)",
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 14},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
-      "fieldConfig": {
-        "defaults": {"noValue": "STALE / NO FRESH DATA"},
-        "overrides": []
-      },
+      "fieldConfig": {"defaults": {"noValue": "STALE / NO SOURCE TIMESTAMP"}, "overrides": []},
       "targets": [
         {
-          "expr": "topk(8, tier0_momentum_rvol{symbol=~\"$symbol\"} and (time() - timestamp(tier0_momentum_rvol{symbol=~\"$symbol\"}) <= 120))",
+          "expr": "topk(8, tier0_momentum_rvol{symbol=~\"$symbol\"} and on() ((time() - tier0_momentum_observed_epoch_seconds) <= 120) and on() ((time() - tier0_momentum_observed_epoch_seconds) >= -5))",
           "legendFormat": "RVOL {{symbol}} ({{session}})",
           "refId": "A"
         },
         {
-          "expr": "topk(8, tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\"} and (time() - timestamp(tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\"}) <= 120))",
+          "expr": "topk(8, tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\"} and on() ((time() - tier0_momentum_observed_epoch_seconds) <= 120) and on() ((time() - tier0_momentum_observed_epoch_seconds) >= -5))",
           "legendFormat": "TRF Ratio {{symbol}}",
           "refId": "B"
         }
@@ -261,18 +235,15 @@
       "title": "Venue Order Handles Capacity (ALPACA_PAPER_1000 & IBKR_PAPER_4002)",
       "gridPos": {"h": 7, "w": 12, "x": 0, "y": 22},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
-      "fieldConfig": {
-        "defaults": {"noValue": "STALE / NO FRESH DATA"},
-        "overrides": []
-      },
+      "fieldConfig": {"defaults": {"noValue": "STALE / NO SOURCE TIMESTAMP"}, "overrides": []},
       "targets": [
         {
-          "expr": "tier0_venue_order_handle_max_rpm and (time() - timestamp(tier0_venue_order_handle_max_rpm) <= 120)",
+          "expr": "tier0_venue_order_handle_max_rpm and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) >= -5)",
           "legendFormat": "Max RPM ({{venue_profile}})",
           "refId": "A"
         },
         {
-          "expr": "tier0_venue_order_handle_exit_reserve_rpm and (time() - timestamp(tier0_venue_order_handle_exit_reserve_rpm) <= 120)",
+          "expr": "tier0_venue_order_handle_exit_reserve_rpm and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) >= -5)",
           "legendFormat": "Exit Reserve RPM ({{venue_profile}})",
           "refId": "B"
         }
@@ -284,28 +255,25 @@
       "title": "Staged Alert Hygiene & 24/5 Off-Hours Protection",
       "gridPos": {"h": 7, "w": 12, "x": 12, "y": 22},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
-      "fieldConfig": {
-        "defaults": {"noValue": "STALE / NO FRESH DATA"},
-        "overrides": []
-      },
+      "fieldConfig": {"defaults": {"noValue": "STALE / NO SOURCE TIMESTAMP"}, "overrides": []},
       "targets": [
         {
-          "expr": "tier0_staged_alert_active_count and (time() - timestamp(tier0_staged_alert_active_count) <= 120)",
+          "expr": "tier0_staged_alert_active_count and on() ((time() - tier0_staged_alert_observed_epoch_seconds) <= 120) and on() ((time() - tier0_staged_alert_observed_epoch_seconds) >= -5)",
           "legendFormat": "Active Staged Alerts",
           "refId": "A"
         },
         {
-          "expr": "tier0_staged_alert_stale_count and (time() - timestamp(tier0_staged_alert_stale_count) <= 120)",
+          "expr": "tier0_staged_alert_stale_count and on() ((time() - tier0_staged_alert_observed_epoch_seconds) <= 120) and on() ((time() - tier0_staged_alert_observed_epoch_seconds) >= -5)",
           "legendFormat": "Stale Staged Alerts",
           "refId": "B"
         },
         {
-          "expr": "tier0_paper_farm_extended_hours_protected_ratio{scope=\"combined\"} and (time() - timestamp(tier0_paper_farm_extended_hours_protected_ratio{scope=\"combined\"}) <= 120)",
+          "expr": "tier0_paper_farm_extended_hours_protected_ratio{scope=\"combined\"} and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) >= -5)",
           "legendFormat": "24/5 Ext-Hours Protected Ratio",
           "refId": "C"
         },
         {
-          "expr": "tier0_tv_engine_coordination_ready_count and (time() - timestamp(tier0_tv_engine_coordination_ready_count) <= 120)",
+          "expr": "tier0_tv_engine_coordination_ready_count and on() ((time() - tier0_staged_alert_observed_epoch_seconds) <= 120) and on() ((time() - tier0_staged_alert_observed_epoch_seconds) >= -5)",
           "legendFormat": "Ready for Confirm",
           "refId": "D"
         }
