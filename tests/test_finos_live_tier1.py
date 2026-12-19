@@ -4991,10 +4991,19 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
 
     # P1-2: Overlapping MANIFEST_DIR / LIVE_MANIFEST_DIR fails closed
     _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    monkeypatch.setattr(main.display_store, "DISPLAY_ROOT", tmp_path / "noesis-openbb")
     monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", manifests)
     overlap_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
     assert overlap_rows["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
     assert overlap_rows["L02"]["equity_usd"] is None
+    overlap_movers = client.get("/tier0/finos-live-movers").json()["rowData"]
+    assert len(overlap_movers) == 1
+    assert overlap_movers[0]["feed_status"] == main.movers.NA
+    assert overlap_movers[0]["drop_reason"] == "UNSAFE_DISPLAY_PATH"
+    overlap_fh = client.get("/tier0/first-hint-unusual-volume").json()
+    assert len(overlap_fh) == 1
+    assert overlap_fh[0]["feed_status"] == main.movers.NA
+    assert overlap_fh[0]["drop_reason"] == "UNSAFE_DISPLAY_PATH"
     monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", live_dir)
 
     # P1-4: Missing coverage/supervisor with equity present returns UNKNOWN (NEVER PROTECTED)

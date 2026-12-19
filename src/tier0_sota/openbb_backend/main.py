@@ -7718,7 +7718,8 @@ def _read_display_source(path: Path) -> dict[str, Any]:
 
 def _watched_display(*, history: bool = False, before: int | None = None) -> list[dict[str, Any]]:
     if MANIFEST_DIR.is_symlink() or _paths_overlap(MANIFEST_DIR, LIVE_MANIFEST_DIR):
-        return []
+        now = datetime.now(UTC)
+        return [movers._unavailable(now, movers.current_feed(now), "UNSAFE_DISPLAY_PATH")]
     return movers.display(
         MANIFEST_DIR,
         [
@@ -9267,11 +9268,18 @@ async def ws_finos_live_positions(websocket: WebSocket) -> None:
 @app.websocket("/ws/finos_live_movers")
 async def ws_finos_live_movers(websocket: WebSocket, view: MoversView = "absolute") -> None:
     """FINOS ag-grid@2.3.0 aggrid-livegrid WebSocket ({op: snapshot|upsert|remove}) for movers."""
-    authoritative_movers_watch: tuple[Path, ...] = (
-        MANIFEST_DIR / "live_whole_market_movers_manifest.json",
-        MANIFEST_DIR / "grand_market_ranking_manifest.json",
-    )
-    movers_watch = (*authoritative_movers_watch, MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME)
+    if MANIFEST_DIR.is_symlink() or _paths_overlap(MANIFEST_DIR, LIVE_MANIFEST_DIR):
+        authoritative_movers_watch: tuple[Path, ...] = ()
+        movers_watch: tuple[Path, ...] = ()
+    else:
+        authoritative_movers_watch = (
+            MANIFEST_DIR / "live_whole_market_movers_manifest.json",
+            MANIFEST_DIR / "grand_market_ranking_manifest.json",
+        )
+        movers_watch = (
+            *authoritative_movers_watch,
+            MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
+        )
     await _stream_finos_aggrid_ws(
         websocket,
         channel="tier0:live:movers",
