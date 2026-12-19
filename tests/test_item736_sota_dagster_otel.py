@@ -540,3 +540,141 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
     ).hexdigest()
     assert risk_sha == EXPECTED_RISK_SHA256
+
+    # Verify OTel collector memory/filelog/queue bounds and Prometheus OTel/gen_ai rules.
+    mem_lim = otel_cfg["processors"]["memory_limiter"]
+    assert mem_lim["check_interval"] == "1s"
+    assert 0 < mem_lim["limit_mib"] <= 256
+    assert 0 < mem_lim["spike_limit_mib"] <= 64
+
+    filelog = otel_cfg["receivers"]["filelog"]
+    assert filelog["retry_on_failure"]["enabled"] is True
+    assert filelog["max_log_size"] == "64KiB"
+    assert 0 < filelog["max_concurrent_files"] <= 4
+    assert filelog["poll_interval"] == "5s"
+
+    assert 0 < otel_cfg["processors"]["batch"]["send_batch_max_size"] <= 512
+    assert 0 < otel_cfg["processors"]["batch/logs"]["send_batch_max_size"] <= 256
+    assert 0 < otel_cfg["processors"]["batch/mlflow"]["send_batch_max_size"] <= 128
+    assert otel_cfg["exporters"]["otlp_http/loki"]["sending_queue"]["enabled"] is False
+    mlflow_sq = otel_cfg["exporters"]["otlp_http/mlflow"]["sending_queue"]
+    assert mlflow_sq["enabled"] is True
+    assert mlflow_sq["sizer"] == "bytes"
+    assert 0 < mlflow_sq["queue_size"] <= 8388608
+
+    pipelines = otel_cfg["service"]["pipelines"]
+    for pname in ("metrics", "logs", "logs/filelog", "traces"):
+        assert "memory_limiter" in pipelines[pname]["processors"]
+    assert "batch/logs" in pipelines["logs"]["processors"]
+    assert pipelines["logs/filelog"]["receivers"] == ["filelog"]
+    assert not any(proc.startswith("batch") for proc in pipelines["logs/filelog"]["processors"])
+    assert "memory_limiter" not in pipelines["metrics/self"]["processors"]
+    assert "prometheus" in pipelines["metrics/self"]["receivers"]
+
+    rules_doc = yaml.safe_load(
+        (REPO_ROOT / "docker" / "prometheus_rules.yml").read_text(encoding="utf-8")
+    )
+    rules_by_alert = {
+        r["alert"]: r
+        for grp in rules_doc.get("groups", [])
+        for r in grp.get("rules", [])
+        if "alert" in r
+    }
+    record_by_name = {
+        r["record"]: r
+        for grp in rules_doc.get("groups", [])
+        for r in grp.get("rules", [])
+        if "record" in r
+    }
+    assert {
+        "Tier0OtelCollectorTargetDown",
+        "Tier0OtelCollectorMemoryRefusingData",
+        "Tier0OtelCollectorExporterSendFailed",
+        "Tier0OtelCollectorTelemetryMissing",
+        "Tier0OtelCollectorHighMemoryRss",
+    }.issubset(rules_by_alert.keys())
+    assert 'exported_job=""' in str(rules_by_alert["Tier0OtelCollectorTargetDown"]["expr"])
+    refusal_expr = str(rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"])
+    assert "absent(" not in refusal_expr
+    assert "otelcol_processor_memory_limiter_refused_log_records_total" in refusal_expr
+    assert "otelcol_processor_memory_limiter_refused_metric_points_total" in refusal_expr
+    assert "otelcol_receiver_refused_spans_total" in refusal_expr
+    assert "otelcol_processor_memory_limiter_refused_spans_total" in refusal_expr
+    assert "offset 5m" in refusal_expr
+    assert "spans" in str(
+        rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["annotations"]["summary"]
+    )
+    exporter_fail_expr = str(rules_by_alert["Tier0OtelCollectorExporterSendFailed"]["expr"])
+    for metric in (
+        "otelcol_exporter_send_failed_log_records_total",
+        "otelcol_exporter_send_failed_metric_points_total",
+        "otelcol_exporter_send_failed_spans_total",
+        "otelcol_exporter_enqueue_failed_log_records_total",
+        "otelcol_exporter_enqueue_failed_metric_points_total",
+        "otelcol_exporter_enqueue_failed_spans_total",
+    ):
+        assert metric in exporter_fail_expr
+    assert "offset 5m" in exporter_fail_expr
+    prom_tests_doc = yaml.safe_load(
+        (REPO_ROOT / "docker" / "prometheus_genai.test.yml").read_text(encoding="utf-8")
+    )
+    expected_refusal_metrics = {
+        "otelcol_receiver_refused_log_records_total",
+        "otelcol_receiver_refused_metric_points_total",
+        "otelcol_receiver_refused_spans_total",
+        "otelcol_processor_memory_limiter_refused_log_records_total",
+        "otelcol_processor_memory_limiter_refused_metric_points_total",
+        "otelcol_processor_memory_limiter_refused_spans_total",
+    }
+    expected_exporter_metrics = {
+        "otelcol_exporter_send_failed_log_records_total",
+        "otelcol_exporter_send_failed_metric_points_total",
+        "otelcol_exporter_send_failed_spans_total",
+        "otelcol_exporter_enqueue_failed_log_records_total",
+        "otelcol_exporter_enqueue_failed_metric_points_total",
+        "otelcol_exporter_enqueue_failed_spans_total",
+    }
+    positive_series_by_alert: dict[str, set[str]] = {
+        "Tier0OtelCollectorMemoryRefusingData": set(),
+        "Tier0OtelCollectorExporterSendFailed": set(),
+    }
+    negative_controls_by_alert: dict[str, int] = {
+        "Tier0OtelCollectorMemoryRefusingData": 0,
+        "Tier0OtelCollectorExporterSendFailed": 0,
+    }
+    for case in prom_tests_doc.get("tests", []):
+        series_names = {
+            str(entry["series"]).split("{", 1)[0].strip() for entry in case.get("input_series", [])
+        }
+        for alert_check in case.get("alert_rule_test", []):
+            aname = str(alert_check.get("alertname", ""))
+            if aname not in positive_series_by_alert:
+                continue
+            exp_alerts = alert_check.get("exp_alerts") or []
+            if exp_alerts:
+                positive_series_by_alert[aname].update(series_names)
+            else:
+                negative_controls_by_alert[aname] += 1
+    assert expected_refusal_metrics.issubset(
+        positive_series_by_alert["Tier0OtelCollectorMemoryRefusingData"]
+    )
+    assert expected_exporter_metrics.issubset(
+        positive_series_by_alert["Tier0OtelCollectorExporterSendFailed"]
+    )
+    assert negative_controls_by_alert["Tier0OtelCollectorMemoryRefusingData"] >= 1
+    assert negative_controls_by_alert["Tier0OtelCollectorExporterSendFailed"] >= 1
+    assert "absent(otelcol_process_memory_rss" in str(
+        rules_by_alert["Tier0OtelCollectorTelemetryMissing"]["expr"]
+    )
+    for rec_name in (
+        "tier0:gen_ai_client_operation_duration_snapshot_p50_seconds",
+        "tier0:gen_ai_client_operation_duration_snapshot_p95_seconds",
+    ):
+        assert rec_name in record_by_name
+        assert "last_over_time(" in str(record_by_name[rec_name]["expr"])
+
+    prom_cfg = yaml.safe_load((REPO_ROOT / "docker" / "prometheus.yml").read_text(encoding="utf-8"))
+    for job in prom_cfg.get("scrape_configs", []):
+        for sc in job.get("static_configs", []):
+            for tgt in sc.get("targets", []):
+                assert ":20128" not in str(tgt), (job, tgt)
