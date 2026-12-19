@@ -2278,11 +2278,14 @@ tests:
     interval: 30s
     input_series:
       - series: 'up{job="tier0_sota_telemetry"}'
-        values: '1+0x12 0 0 1+0x6'
+        values: '1+0x12 0x3 1+0x12'
       - series: 'otelcol_processor_memory_limiter_refused_log_records_total{job="tier0_sota_telemetry",processor="memory_limiter"}'
-        values: '5+0x12 _ _ 5+0x6'
+        values: '5+0x12 stale _x3 5+0x12'
     alert_rule_test:
-      - eval_time: 9m
+      - eval_time: 12m30s
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts: []
+      - eval_time: 13m
         alertname: Tier0OtelCollectorMemoryRefusingData
         exp_alerts: []
 
@@ -2337,5 +2340,147 @@ tests:
         alertname: Tier0OtelCollectorExporterSendFailed
         exp_alerts: []
       - eval_time: 7m30s
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
+
+  - name: otel collector exporter send_failed spans ongoing alert
+    interval: 30s
+    input_series:
+      - series: 'otelcol_exporter_send_failed_spans_total{job="tier0_sota_telemetry",exporter="otlp_http/mlflow"}'
+        values: '0 0 5 10 15 20 25 30 35'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector exporter send or enqueue failures"
+              description: "otelcol_exporter_send_failed_* or otelcol_exporter_enqueue_failed_* advancing (logs, metrics, or spans) on telemetry-exporter:9464; inspect Loki (:3100) and MLflow (:5000) health and exporter queue headroom."
+
+  - name: otel collector single-burst exporter send_failed spans fires then auto-resolves
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x28'
+      - series: 'otelcol_exporter_send_failed_spans_total{job="tier0_sota_telemetry",exporter="otlp_http/mlflow"}'
+        values: '_x12 5+0x16'
+    alert_rule_test:
+      - eval_time: 7m30s
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector exporter send or enqueue failures"
+              description: "otelcol_exporter_send_failed_* or otelcol_exporter_enqueue_failed_* advancing (logs, metrics, or spans) on telemetry-exporter:9464; inspect Loki (:3100) and MLflow (:5000) health and exporter queue headroom."
+      - eval_time: 12m
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
+
+  - name: otel collector single-burst exporter send_failed metric points fires then auto-resolves
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x28'
+      - series: 'otelcol_exporter_send_failed_metric_points_total{job="tier0_sota_telemetry",exporter="prometheus"}'
+        values: '_x12 5+0x16'
+    alert_rule_test:
+      - eval_time: 7m30s
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector exporter send or enqueue failures"
+              description: "otelcol_exporter_send_failed_* or otelcol_exporter_enqueue_failed_* advancing (logs, metrics, or spans) on telemetry-exporter:9464; inspect Loki (:3100) and MLflow (:5000) health and exporter queue headroom."
+      - eval_time: 12m
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
+
+  - name: otel collector single-burst exporter send_failed log records fires then auto-resolves
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x28'
+      - series: 'otelcol_exporter_send_failed_log_records_total{job="tier0_sota_telemetry",exporter="otlp_http/loki"}'
+        values: '_x12 5+0x16'
+    alert_rule_test:
+      - eval_time: 7m30s
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector exporter send or enqueue failures"
+              description: "otelcol_exporter_send_failed_* or otelcol_exporter_enqueue_failed_* advancing (logs, metrics, or spans) on telemetry-exporter:9464; inspect Loki (:3100) and MLflow (:5000) health and exporter queue headroom."
+      - eval_time: 12m
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
+
+  - name: otel collector single-burst exporter enqueue_failed log records fires then auto-resolves
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x28'
+      - series: 'otelcol_exporter_enqueue_failed_log_records_total{job="tier0_sota_telemetry",exporter="otlp_http/loki"}'
+        values: '_x12 5+0x16'
+    alert_rule_test:
+      - eval_time: 7m30s
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector exporter send or enqueue failures"
+              description: "otelcol_exporter_send_failed_* or otelcol_exporter_enqueue_failed_* advancing (logs, metrics, or spans) on telemetry-exporter:9464; inspect Loki (:3100) and MLflow (:5000) health and exporter queue headroom."
+      - eval_time: 12m
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
+
+  - name: otel collector single-burst exporter enqueue_failed metric points fires then auto-resolves
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x28'
+      - series: 'otelcol_exporter_enqueue_failed_metric_points_total{job="tier0_sota_telemetry",exporter="prometheus"}'
+        values: '_x12 5+0x16'
+    alert_rule_test:
+      - eval_time: 7m30s
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector exporter send or enqueue failures"
+              description: "otelcol_exporter_send_failed_* or otelcol_exporter_enqueue_failed_* advancing (logs, metrics, or spans) on telemetry-exporter:9464; inspect Loki (:3100) and MLflow (:5000) health and exporter queue headroom."
+      - eval_time: 12m
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
+
+  - name: otel collector exporter send-failed scrape-gap recovery does not false-alert
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x12 0x3 1+0x12'
+      - series: 'otelcol_exporter_send_failed_log_records_total{job="tier0_sota_telemetry",exporter="otlp_http/loki"}'
+        values: '5+0x12 stale _x3 5+0x12'
+    alert_rule_test:
+      - eval_time: 12m30s
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
+      - eval_time: 13m
         alertname: Tier0OtelCollectorExporterSendFailed
         exp_alerts: []
