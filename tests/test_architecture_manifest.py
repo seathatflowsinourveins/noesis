@@ -1121,6 +1121,99 @@ def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
     with pytest.raises(ValueError, match=r"invalid spdx_firewall_exclusions_added entry"):
         validate_clean_sota_harness(REPO_ROOT, starred=bad_slug_added)
 
+    slash_only_added = copy.deepcopy(starred_doc)
+    slash_only_added["dec2026_grand_reset_adr0060_audit"]["spdx_firewall_exclusions_added"].append(
+        "/"
+    )
+    with pytest.raises(ValueError, match=r"invalid spdx_firewall_exclusions_added entry"):
+        validate_clean_sota_harness(REPO_ROOT, starred=slash_only_added)
+
+    missing_one_excl = copy.deepcopy(starred_doc)
+    missing_one_excl["dec2026_grand_reset_adr0060_audit"]["spdx_firewall_exclusions_added"].remove(
+        "stablyai/orca-community-plugins"
+    )
+    with pytest.raises(ValueError, match=r"spdx_firewall_exclusions_added drift"):
+        validate_clean_sota_harness(REPO_ROOT, starred=missing_one_excl)
+
+    for gpl_pkg in ("tigramite", "fortitudo-tech", "cvxportfolio"):
+        gpl_lock = f'{base_lock_text}\n[[package]]\nname = "{gpl_pkg}"\nversion = "0.1.0"\n'
+        with pytest.raises(
+            ValueError, match=rf"Banned/non-OSI packages present in uv\.lock:.*{gpl_pkg}"
+        ):
+            validate_clean_sota_harness(REPO_ROOT, uv_lock_text=gpl_lock)
+
+    base_pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    injected_pyproject = base_pyproject.replace(
+        "off-hot-path-llm = [\n",
+        'off-hot-path-llm = [\n  "arize-phoenix-otel",\n',
+    )
+    with pytest.raises(ValueError, match=r"Banned/non-OSI packages declared in pyproject\.toml"):
+        validate_clean_sota_harness(REPO_ROOT, pyproject_text=injected_pyproject)
+
+    # P1-1: version-annotated blocked winners fail; unrelated owner basename passes
+    ann_winner = copy.deepcopy(starred_doc)
+    ann_winner["active_winners_by_layer"]["L3"]["winners"].append(
+        "NVIDIA-NeMo/Guardrails (v0.25.0)"
+    )
+    with pytest.raises(ValueError, match=r"violates banned/SPDX firewall"):
+        validate_clean_sota_harness(REPO_ROOT, starred=ann_winner)
+
+    other_owner = copy.deepcopy(starred_doc)
+    other_owner["active_winners_by_layer"]["L3"]["winners"].append("another-owner/orca-plugins")
+    assert validate_clean_sota_harness(REPO_ROOT, starred=other_owner)["ok"] is True
+
+    # P1-3: null/missing/blank spdx on rejected candidate keeps exclusion active
+    null_spdx = copy.deepcopy(starred_doc)
+    for rec in null_spdx["rejected_frontier_candidates"]:
+        if rec.get("slug") == "openai/skills":
+            rec["spdx"] = None
+    null_spdx["active_winners_by_layer"]["L3"]["winners"].append("openai/skills (v1)")
+    with pytest.raises(ValueError, match=r"violates banned/SPDX firewall"):
+        validate_clean_sota_harness(REPO_ROOT, starred=null_spdx)
+
+    # P1-4, P1-5, P1-6, P1-7, P1-9, P1-10: audit integrity, watch cooldowns, overlaps, OAuth, SPDX
+    bad_audit_flags = copy.deepcopy(starred_doc)
+    bad_audit_flags["dec2026_grand_reset_adr0060_audit"]["paper_only"] = False
+    with pytest.raises(ValueError, match=r"paper_only must be True"):
+        validate_clean_sota_harness(REPO_ROOT, starred=bad_audit_flags)
+
+    bad_cooldown = copy.deepcopy(starred_doc)
+    bad_cooldown["dec2026_grand_reset_adr0060_audit"]["earned_trigger_watches"][0].update(
+        spdx="Apache-2.0", latest_cooled="0.7.2", cooldown_days=2.6
+    )
+    with pytest.raises(ValueError, match=r"cooldown_days >= 7\.0"):
+        validate_clean_sota_harness(REPO_ROOT, starred=bad_cooldown)
+
+    overlap_winner = copy.deepcopy(starred_doc)
+    overlap_winner["active_winners_by_layer"]["L3"]["winners"].append("hummingbot/hummingbot")
+    with pytest.raises(ValueError, match=r"violates banned/SPDX firewall"):
+        validate_clean_sota_harness(REPO_ROOT, starred=overlap_winner)
+
+    watch_winner = copy.deepcopy(starred_doc)
+    watch_winner["active_winners_by_layer"]["L3"]["winners"].append("meridianlabs-ai/inspect_swe")
+    with pytest.raises(ValueError, match=r"violates banned/SPDX firewall"):
+        validate_clean_sota_harness(REPO_ROOT, starred=watch_winner)
+
+    bad_oauth = copy.deepcopy(starred_doc)
+    for c in bad_oauth["earned_trigger_frontier_l11_to_l15"]["L15"]["candidates"]:
+        if c.get("slug") == "tradingview/mcp-official":
+            c["spdx_carve_out_note"] = None
+    with pytest.raises(ValueError, match=r"invalid Platform-OAuth-2\.1 carveout"):
+        validate_clean_sota_harness(REPO_ROOT, starred=bad_oauth)
+
+    bad_spdx_grammar = copy.deepcopy(starred_doc)
+    bad_spdx_grammar["dec2026_grand_reset_adr0060_audit"]["earned_trigger_watches"][1]["spdx"] = (
+        "MIT WITH Apache-2.0"
+    )
+    with pytest.raises(ValueError, match=r"non-OSI SPDX"):
+        validate_clean_sota_harness(REPO_ROOT, starred=bad_spdx_grammar)
+
+    psf_watch = copy.deepcopy(starred_doc)
+    psf_watch["dec2026_grand_reset_adr0060_audit"]["earned_trigger_watches"][1]["spdx"] = "PSF-2.0"
+    with pytest.raises(ValueError, match=r"non-OSI SPDX"):
+        validate_clean_sota_harness(REPO_ROOT, starred=psf_watch)
+
+    # P2-11: PyPA dot normalization
     spdx_derived = copy.deepcopy(starred_doc)
     spdx_derived["rejected_frontier_candidates"].append(
         {
@@ -1131,7 +1224,7 @@ def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
             "reason": "negative control for spdx-derived exclusion",
         }
     )
-    derived_lock = f'{base_lock_text}\n[[package]]\nname = "non-osi-wrapper"\nversion = "0.1.0"\n'
+    derived_lock = f'{base_lock_text}\n[[package]]\nname = "non.osi.wrapper"\nversion = "0.1.0"\n'
     with pytest.raises(
         ValueError, match=r"Banned/non-OSI packages present in uv\.lock:.*non-osi-wrapper"
     ):
@@ -1198,32 +1291,14 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
 
-    permissive_osi_tokens = {
-        "MIT",
-        "Apache-2.0",
-        "BSD-2-Clause",
-        "BSD-3-Clause",
-        "ISC",
-        "MPL-2.0",
-        "NCSA",
-        # Single documented non-package hosted OAuth connector carve-out (tradingview/mcp-official)
-        "Platform-OAuth-2.1",
-    }
-    weak_copyleft_tokens = {
-        "LGPL-2.1",
-        "LGPL-2.1-only",
-        "LGPL-3.0",
-        "LGPL-3.0-only",
-        "LGPL-3.0-or-later",
-    }
-    # Standalone loopback-only unmodified Docker observability services (ADR-0027)
-    loopback_docker_agpl_slugs = {"grafana/loki", "grafana/tempo", "grafana/pyroscope"}
-    # Reference-only GPL watch never admitted into pyproject.toml / uv.lock
-    reference_only_gpl_slugs = {"cvxgrp/cvxportfolio"}
+    from scripts.sync_manifest import (
+        STRICT_PROJECT_ALLOWLIST_SPDX,
+        validate_frontier_candidate_license,
+    )
 
     frontier_cands = [
-        cand
-        for layer_doc in sota["earned_trigger_frontier_l11_to_l15"].values()
+        (layer_key, cand)
+        for layer_key, layer_doc in sota["earned_trigger_frontier_l11_to_l15"].items()
         for cand in layer_doc.get("candidates", [])
     ]
     assert len(sota["spdx_license_firewall"]) == 7
@@ -1237,7 +1312,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert len(frontier_cands) == 84, (
         f"Expected exact 84 verified OSI frontier candidates: {len(frontier_cands)}"
     )
-    assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
+    assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for _, cand in frontier_cands), (
         "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
         "in OSI-verified frontier candidates"
     )
@@ -1256,30 +1331,13 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         ]
     )
     policy_violations: list[tuple[str, str, str]] = []
-    for cand in frontier_cands:
-        slug = str(cand.get("slug", ""))
-        status = str(cand.get("status", ""))
-        spdx = str(cand.get("spdx", "")).strip()
-        tokens = [t.strip() for t in re.split(r"\s+(?:OR|AND)\s+", spdx)] if spdx else []
-        if not tokens:
-            policy_violations.append((slug, status, spdx))
-            continue
-        if status == "admitted_loopback_docker_carveout" and slug in loopback_docker_agpl_slugs:
-            allowed = permissive_osi_tokens | {"AGPL-3.0-only"}
-        elif status.startswith(("admitted", "graduated")):
-            allowed = permissive_osi_tokens
-        elif status == "earned_trigger_watch":
-            allowed = permissive_osi_tokens | weak_copyleft_tokens
-            if slug in loopback_docker_agpl_slugs:
-                allowed = allowed | {"AGPL-3.0-only"}
-        elif status.startswith("reference_only"):
-            allowed = permissive_osi_tokens | weak_copyleft_tokens
-            if slug in reference_only_gpl_slugs:
-                allowed = allowed | {"GPL-3.0"}
-        else:
-            allowed = permissive_osi_tokens
-        if any(tok not in allowed for tok in tokens):
-            policy_violations.append((slug, status, spdx))
+    for layer_key, cand in frontier_cands:
+        try:
+            validate_frontier_candidate_license(cand, layer_key)
+        except ValueError:
+            policy_violations.append(
+                (str(cand.get("slug", "")), str(cand.get("status", "")), str(cand.get("spdx", "")))
+            )
     assert policy_violations == [], f"Frontier SPDX/copyleft policy violations: {policy_violations}"
 
     excluded_wrappers = sota["backtest_platform_and_dashboard_form_audit"][
@@ -1310,7 +1368,10 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert not any("QuantLib" in item for item in sidecar["local_sovereign_core"]), (
         "QuantLib is earned-trigger (not in uv.lock) and must not be listed as active core"
     )
-    allowed_sidecar_spdx = permissive_osi_tokens | {"LicenseRef-Commercial-Data-Feed"}
+    allowed_sidecar_spdx = set(STRICT_PROJECT_ALLOWLIST_SPDX) | {
+        "Platform-OAuth-2.1",
+        "LicenseRef-Commercial-Data-Feed",
+    }
     complements = sidecar["earned_trigger_local_options_pricing_complements"]
     assert any(
         c["repo"] == "lballabio/QuantLib" and c["installed_in_uv_lock"] is False

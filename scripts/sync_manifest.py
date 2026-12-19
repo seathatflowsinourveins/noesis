@@ -10,6 +10,7 @@ import difflib
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -473,6 +474,263 @@ def extract_adr_frontmatter(path: Path) -> tuple[dict[str, Any], str]:
     return parsed, body
 
 
+STRICT_PROJECT_ALLOWLIST_SPDX: frozenset[str] = frozenset(
+    {
+        "MIT",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "MPL-2.0",
+        "Python-2.0",
+        "NCSA",
+        "Zlib",
+    }
+)
+WEAK_COPYLEFT_SPDX: frozenset[str] = frozenset(
+    {
+        "LGPL-2.1",
+        "LGPL-2.1-only",
+        "LGPL-3.0",
+        "LGPL-3.0-only",
+        "LGPL-3.0-or-later",
+    }
+)
+LOOPBACK_DOCKER_AGPL_SLUGS: frozenset[str] = frozenset(
+    {"grafana/loki", "grafana/tempo", "grafana/pyroscope"}
+)
+REFERENCE_ONLY_GPL_SLUGS: frozenset[str] = frozenset({"cvxgrp/cvxportfolio"})
+KNOWN_NON_WATCH_FRONTIER_STATUSES: frozenset[str] = frozenset(
+    {"graduated", "not_applicable_no_owned_rust", "retired_superseded"}
+)
+EXPECTED_ADR0060_SPDX_EXCLUSIONS: frozenset[str] = frozenset(
+    {
+        "stablyai/orca-plugins",
+        "NVIDIA-NeMo/Guardrails",
+        "stablyai/orca-community-plugins",
+        "openai/mle-bench",
+        "OpenSourceRisk/Engine",
+    }
+)
+EXPECTED_ADR0060_WATCHES: dict[str, str] = {
+    "apple/container": "L14",
+    "open-telemetry/semantic-conventions": "L14",
+    "meridianlabs-ai/inspect_scout": "L15",
+    "meridianlabs-ai/inspect_swe": "L15",
+    "pschanely/hypothesis-crosshair": "L15",
+    "ml-explore/mlx-lm": "L15",
+    "mlc-ai/xgrammar": "L15",
+}
+EXPECTED_ADR0060_FALSIFIED_OVERLAPS: frozenset[str] = frozenset(
+    {
+        "hatchet-dev/hatchet",
+        "dapr/dapr-agents",
+        "google/adk-python",
+        "EleutherAI/lm-evaluation-harness",
+        "OpenByteInc/QuantDinger",
+        "hummingbot/hummingbot",
+    }
+)
+EXCLUDED_GPL_DIST_NAMES: frozenset[str] = frozenset({"tigramite", "fortitudo-tech", "cvxportfolio"})
+_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_DISPLAY_ANNOTATION_RE = re.compile(r"\s*\([^)]*\)\s*$")
+_SPDX_LEX_RE = re.compile(r"\s*(\(|\)|[A-Za-z0-9.-]+)\s*")
+_SPDX_PYPI_ALIASES: dict[str, tuple[str, ...]] = {
+    "arize-ai/phoenix": (
+        "arize-phoenix",
+        "arize-phoenix-client",
+        "arize-phoenix-evals",
+        "arize-phoenix-otel",
+    ),
+    "restatedev/restate": ("restate-sdk",),
+    "treeverse/lakefs": ("lakefs-client", "lakefs-sdk"),
+    "nvidia-nemo/guardrails": ("nemoguardrails",),
+    "openai/mle-bench": ("mlebench",),
+    "opensourcerisk/engine": ("open-source-risk-engine", "ore-swig"),
+}
+_AMBIGUOUS_BARE_REPO_TOKENS: frozenset[str] = frozenset({"engine", "guardrails", "skills", "docs"})
+
+
+def _strip_display_annotation(raw: str) -> str:
+    return _DISPLAY_ANNOTATION_RE.sub("", raw.strip()).strip()
+
+
+def _canon_dist_name(raw: str) -> str:
+    """PyPA PEP 503 distribution normalization (collapsing runs of -, _, .)."""
+    cleaned = _strip_display_annotation(raw)
+    return re.sub(r"[-_.]+", "-", cleaned).lower()
+
+
+def _canon_repo_slug(raw: str) -> str:
+    return _strip_display_annotation(raw).lower()
+
+
+def parse_spdx_license_expression(raw_spdx: Any) -> tuple[str, ...]:
+    """Strictly parse an SPDX expression (no `WITH` exceptions, balanced non-empty parens)."""
+    if not isinstance(raw_spdx, str):
+        raise ValueError(f"SPDX license expression must be a string, got {raw_spdx!r}")
+    cleaned = raw_spdx.strip()
+    if not cleaned or cleaned.upper() in {"NONE", "NOASSERTION"}:
+        raise ValueError(f"Empty or missing SPDX license expression: {raw_spdx!r}")
+    if re.search(r"\bWITH\b", cleaned, re.IGNORECASE):
+        raise ValueError(f"Unsupported SPDX WITH exception syntax: {raw_spdx!r}")
+
+    lexed: list[str] = []
+    pos = 0
+    while pos < len(cleaned):
+        match = _SPDX_LEX_RE.match(cleaned, pos)
+        if match is None or match.end() == pos:
+            raise ValueError(f"Invalid SPDX license token in {raw_spdx!r}")
+        lexed.append(match.group(1))
+        pos = match.end()
+
+    if not lexed:
+        raise ValueError(f"Empty SPDX license expression: {raw_spdx!r}")
+
+    idx = 0
+    ids: list[str] = []
+
+    def _parse_expr() -> None:
+        _parse_term()
+        nonlocal idx
+        while idx < len(lexed) and lexed[idx] in {"OR", "AND"}:
+            idx += 1
+            _parse_expr_rhs()
+
+    def _parse_expr_rhs() -> None:
+        _parse_term()
+
+    def _parse_term() -> None:
+        nonlocal idx
+        if idx >= len(lexed):
+            raise ValueError(f"Unexpected end of SPDX license expression: {raw_spdx!r}")
+        tok = lexed[idx]
+        if tok == "(":
+            idx += 1
+            if idx < len(lexed) and lexed[idx] == ")":
+                raise ValueError(f"Empty parentheses in SPDX expression: {raw_spdx!r}")
+            _parse_expr()
+            if idx >= len(lexed) or lexed[idx] != ")":
+                raise ValueError(f"Unbalanced parentheses in SPDX expression: {raw_spdx!r}")
+            idx += 1
+            return
+        if tok in {")", "OR", "AND"} or tok.lower() in {"or", "and"}:
+            raise ValueError(f"Malformed SPDX operand {tok!r} in {raw_spdx!r}")
+        idx += 1
+        ids.append(tok)
+
+    _parse_expr()
+    if idx != len(lexed):
+        raise ValueError(f"Trailing tokens in SPDX expression: {raw_spdx!r}")
+    return tuple(ids)
+
+
+def validate_spdx_tokens_allowed(
+    raw_spdx: Any,
+    allowed: set[str] | frozenset[str],
+    context: str,
+    slug: str,
+) -> None:
+    try:
+        tokens = parse_spdx_license_expression(raw_spdx)
+    except ValueError as exc:
+        raise ValueError(f"SOTA_STARRED {context} {slug!r} has non-OSI SPDX {raw_spdx!r}") from exc
+    if any(tok not in allowed for tok in tokens):
+        raise ValueError(f"SOTA_STARRED {context} {slug!r} has non-OSI SPDX {raw_spdx!r}")
+
+
+def validate_frontier_candidate_license(cand: Mapping[str, Any], layer_key: str) -> None:
+    """Unified status-by-license policy for SOTA_STARRED frontier candidates."""
+    slug = str(cand.get("slug", "")).strip()
+    status = str(cand.get("status", "")).strip()
+    raw_spdx = cand.get("spdx")
+
+    if slug == "tradingview/mcp-official" or (
+        isinstance(raw_spdx, str) and "Platform-OAuth-2.1" in raw_spdx
+    ):
+        note = cand.get("spdx_carve_out_note")
+        if (
+            slug != "tradingview/mcp-official"
+            or not isinstance(raw_spdx, str)
+            or raw_spdx.strip() != "Platform-OAuth-2.1"
+            or not isinstance(note, str)
+            or not note.strip()
+            or status != "admitted_user_oauth_connector"
+            or cand.get("endpoint") != "https://mcp.tradingview.com/mcp"
+            or cand.get("transport") != "streamable-http"
+            or cand.get("auth") != "oauth-2.1"
+        ):
+            raise ValueError(
+                f"SOTA_STARRED frontier {layer_key} {slug!r} invalid Platform-OAuth-2.1 carveout"
+            )
+        return
+
+    if status == "admitted_loopback_docker_carveout":
+        if slug not in LOOPBACK_DOCKER_AGPL_SLUGS:
+            raise ValueError(
+                f"SOTA_STARRED frontier {layer_key} {slug!r} unauthorized loopback AGPL carveout"
+            )
+        allowed = set(STRICT_PROJECT_ALLOWLIST_SPDX) | {"AGPL-3.0-only"}
+    elif status == "earned_trigger_watch":
+        allowed = set(STRICT_PROJECT_ALLOWLIST_SPDX) | set(WEAK_COPYLEFT_SPDX)
+        if slug in LOOPBACK_DOCKER_AGPL_SLUGS:
+            allowed.add("AGPL-3.0-only")
+    elif status.startswith("reference_only"):
+        allowed = set(STRICT_PROJECT_ALLOWLIST_SPDX) | set(WEAK_COPYLEFT_SPDX)
+        if slug in REFERENCE_ONLY_GPL_SLUGS:
+            allowed.add("GPL-3.0")
+    elif status in KNOWN_NON_WATCH_FRONTIER_STATUSES or (
+        status.startswith("admitted_") and status != "admitted_user_oauth_connector"
+    ):
+        allowed = set(STRICT_PROJECT_ALLOWLIST_SPDX)
+    else:
+        raise ValueError(
+            f"SOTA_STARRED frontier {layer_key} {slug!r} has unsupported status {status!r}"
+        )
+
+    validate_spdx_tokens_allowed(raw_spdx, allowed, f"frontier {layer_key}", slug)
+
+
+def _expand_slugs_to_namespaces(
+    slugs: set[str],
+    *,
+    extra_dist_names: set[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Separate full `owner/repo` identities from PyPA-normalized distribution names."""
+    blocked_repos: set[str] = set()
+    blocked_dists: set[str] = set(extra_dist_names or ())
+    for raw_slug in slugs:
+        cleaned = _canon_repo_slug(raw_slug)
+        if not cleaned:
+            continue
+        if "/" in cleaned:
+            blocked_repos.add(cleaned)
+            pkg = cleaned.rsplit("/", 1)[-1]
+            if pkg not in _AMBIGUOUS_BARE_REPO_TOKENS:
+                blocked_dists.add(_canon_dist_name(pkg))
+        else:
+            blocked_dists.add(_canon_dist_name(cleaned))
+        for alias in _SPDX_PYPI_ALIASES.get(cleaned, ()):
+            blocked_dists.add(_canon_dist_name(alias))
+    return blocked_repos, blocked_dists
+
+
+def _assert_ident_not_in_namespaces(
+    raw_ident: str,
+    blocked_repos: set[str],
+    blocked_dists: set[str],
+    context: str,
+) -> None:
+    cleaned = _strip_display_annotation(raw_ident)
+    if not cleaned:
+        return
+    if "/" in cleaned:
+        if cleaned.lower() in blocked_repos:
+            raise ValueError(f"{context} {raw_ident!r} violates banned/SPDX firewall")
+    elif _canon_dist_name(cleaned) in blocked_dists:
+        raise ValueError(f"{context} {raw_ident!r} violates banned/SPDX firewall")
+
+
 def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> set[str]:
     rules = upstream_cfg.get("rules", {})
     tokens: set[str] = set()
@@ -480,12 +738,65 @@ def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> set[str]:
         for item in rules.get(key, []):
             raw = str(item).strip().lower()
             tokens.add(raw)
-            tokens.add(_normalize_pkg_token(raw))
+            tokens.add(_canon_dist_name(raw))
     for entry in rules.get("spdx_license_firewall", []):
         repo = str(entry["repo"]).strip().lower()
         tokens.add(repo)
-        tokens.add(_normalize_pkg_token(repo))
+        tokens.add(_canon_dist_name(repo))
     return tokens
+
+
+def _build_expanded_firewall_policy(
+    upstream_cfg: dict[str, Any],
+    starred_doc: dict[str, Any] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Build unified `(blocked_repos, blocked_dists)` across upstream-map + SOTA_STARRED."""
+    rules = upstream_cfg.get("rules", {})
+    base_dists: set[str] = set(EXCLUDED_GPL_DIST_NAMES)
+    for key in ("banned_packages", "banned_libraries"):
+        for item in rules.get(key, []):
+            base_dists.add(_canon_dist_name(str(item)))
+
+    excluded_slugs: set[str] = {
+        str(entry["repo"]).strip() for entry in rules.get("spdx_license_firewall", [])
+    }
+    if starred_doc is not None:
+        for entry in starred_doc.get("rejected_frontier_candidates", []):
+            decision = str(entry.get("decision", ""))
+            raw_spdx = entry.get("spdx")
+            spdx_non_osi = True
+            if isinstance(raw_spdx, str) and raw_spdx.strip():
+                try:
+                    validate_spdx_tokens_allowed(
+                        raw_spdx,
+                        STRICT_PROJECT_ALLOWLIST_SPDX,
+                        "rejected_frontier",
+                        str(entry.get("slug", "")),
+                    )
+                    spdx_non_osi = False
+                except ValueError:
+                    spdx_non_osi = True
+            if (
+                "excluded_spdx" in decision
+                or decision == "deferred_missing_first_party_license"
+                or spdx_non_osi
+            ):
+                slug = str(entry.get("slug", "")).strip()
+                if slug:
+                    excluded_slugs.add(slug)
+                pypi_spec = entry.get("pypi")
+                if isinstance(pypi_spec, str) and pypi_spec.strip():
+                    dist_part = re.split(r"[<>=!~;\[\s]", pypi_spec.strip(), maxsplit=1)[0]
+                    if dist_part:
+                        base_dists.add(_canon_dist_name(dist_part))
+        audit_doc = starred_doc.get("dec2026_grand_reset_adr0060_audit")
+        if isinstance(audit_doc, dict):
+            raw_added = audit_doc.get("spdx_firewall_exclusions_added")
+            if isinstance(raw_added, list):
+                for raw_slug in raw_added:
+                    if isinstance(raw_slug, str) and _SLUG_RE.match(raw_slug.strip()):
+                        excluded_slugs.add(raw_slug.strip())
+    return _expand_slugs_to_namespaces(excluded_slugs, extra_dist_names=base_dists)
 
 
 def _parse_just_recipes(repo_root: Path) -> set[str]:
@@ -571,7 +882,11 @@ def _load_adrs_with_sha(
         if upstream_cfg is not None
         else tomllib.loads((repo_root / "upstream-map.toml").read_text(encoding="utf-8"))
     )
-    forbidden_tokens = _build_forbidden_upstream_tokens(cfg)
+    starred_path = repo_root / "SOTA_STARRED_AND_BEYOND_MANIFEST.json"
+    starred_doc = (
+        json.loads(starred_path.read_text(encoding="utf-8")) if starred_path.is_file() else None
+    )
+    blocked_repos, blocked_dists = _build_expanded_firewall_policy(cfg, starred_doc)
 
     adr_dir = repo_root / "docs" / "adr"
     adr_paths = sorted(adr_dir.glob("ADR-*.md"))
@@ -612,12 +927,14 @@ def _load_adrs_with_sha(
             raise ValueError(f"{adr_path.name}: enables live execution in body")
 
         for up in fm.upstreams:
-            raw_lo = up.strip().lower()
-            norm = _normalize_pkg_token(up)
-            if raw_lo in forbidden_tokens or norm in forbidden_tokens:
+            try:
+                _assert_ident_not_in_namespaces(
+                    up, blocked_repos, blocked_dists, f"{adr_path.name} `upstreams`"
+                )
+            except ValueError as exc:
                 raise ValueError(
                     f"{adr_path.name}: non-OSI or banned upstream {up!r} declared in `upstreams`"
-                )
+                ) from exc
 
         adrs[fm.id] = (fm, body)
         file_shas[fm.id] = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
@@ -1062,6 +1379,7 @@ def validate_clean_sota_harness(
     *,
     upstream: dict[str, Any] | None = None,
     starred: dict[str, Any] | None = None,
+    pyproject_text: str | None = None,
     uv_lock_text: str | None = None,
     risk_sha: str | None = None,
     ast_cache: dict[Path, ast.Module] | None = None,
@@ -1079,7 +1397,11 @@ def validate_clean_sota_harness(
             (repo_root / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
         )
     )
-    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    pyproject = tomllib.loads(
+        pyproject_text
+        if pyproject_text is not None
+        else (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    )
     lock_raw = (
         uv_lock_text
         if uv_lock_text is not None
@@ -1095,24 +1417,6 @@ def validate_clean_sota_harness(
     if resolved_risk_sha != EXPECTED_RISK_SHA256:
         raise ValueError(f"risk.py SHA-256 mismatch: {resolved_risk_sha} != {EXPECTED_RISK_SHA256}")
 
-    # Check pyproject has zero pre-commit dependency
-    all_declared_specs: list[str] = list(pyproject.get("project", {}).get("dependencies", []))
-    for grp_deps in pyproject.get("dependency-groups", {}).values():
-        if isinstance(grp_deps, list):
-            all_declared_specs.extend(str(d) for d in grp_deps)
-    for opt_deps in pyproject.get("project", {}).get("optional-dependencies", {}).values():
-        if isinstance(opt_deps, list):
-            all_declared_specs.extend(str(d) for d in opt_deps)
-    declared_pkg_names = {
-        re.split(r"[<>=!~;\[\s]", spec.strip(), maxsplit=1)[0].lower().replace("_", "-")
-        for spec in all_declared_specs
-        if spec.strip()
-    }
-    if "pre-commit" in declared_pkg_names:
-        raise ValueError(
-            "Overlap violation: `pre-commit` declared in pyproject.toml alongside prek"
-        )
-
     up_fw = {entry["repo"] for entry in upstream_doc["rules"]["spdx_license_firewall"]}
     st_fw = {entry["repo"] for entry in starred_doc["spdx_license_firewall"]}
     if up_fw != st_fw:
@@ -1121,141 +1425,133 @@ def validate_clean_sota_harness(
             f"only_up={sorted(up_fw - st_fw)} only_starred={sorted(st_fw - up_fw)}"
         )
 
-    allowed_osi_spdx = {
-        "MIT",
-        "Apache-2.0",
-        "BSD-2-Clause",
-        "BSD-3-Clause",
-        "ISC",
-        "MPL-2.0",
-        "PSF-2.0",
-        "NCSA",
-        "Zlib",
-    }
-    weak_copyleft_spdx = {
-        "LGPL-2.1",
-        "LGPL-2.1-only",
-        "LGPL-3.0",
-        "LGPL-3.0-only",
-        "LGPL-3.0-or-later",
-    }
-    loopback_docker_agpl_slugs = {"grafana/loki", "grafana/tempo", "grafana/pyroscope"}
-    reference_only_gpl_slugs = {"cvxgrp/cvxportfolio"}
-
-    def _assert_spdx_tokens_allowed(
-        raw_spdx: str,
-        allowed: set[str],
-        context: str,
-        slug: str,
-    ) -> None:
-        cleaned = raw_spdx.strip()
-        if not cleaned or cleaned.upper() in {"NONE", "NOASSERTION"}:
-            raise ValueError(f"SOTA_STARRED {context} {slug!r} has non-OSI SPDX {raw_spdx!r}")
-        if cleaned == "Platform-OAuth-2.1" and "Platform-OAuth-2.1" in allowed:
-            return
-        # Note: packaging is transitive-only under deptry (DEP003); keep stdlib SPDX parsing.
-        tokens = [
-            t.strip()
-            for t in re.split(r"\s+(?:OR|AND|WITH)\s+", cleaned.replace("(", " ").replace(")", " "))
-            if t.strip()
-        ]
-        if not tokens or any(tok not in allowed for tok in tokens):
-            raise ValueError(f"SOTA_STARRED {context} {slug!r} has non-OSI SPDX {raw_spdx!r}")
-
     audit_doc = starred_doc.get("dec2026_grand_reset_adr0060_audit")
     if not isinstance(audit_doc, dict):
         raise ValueError("SOTA_STARRED missing dec2026_grand_reset_adr0060_audit section")
+    if audit_doc.get("authoritative_adr") != "ADR-0060":
+        raise ValueError(
+            f"SOTA_STARRED adr0060_audit invalid authoritative_adr: "
+            f"{audit_doc.get('authoritative_adr')!r}"
+        )
+    for flag_name, expected_val in (
+        ("paper_only", True),
+        ("live_execution_enabled", False),
+        ("semi_auto_confirmed", False),
+    ):
+        if audit_doc.get(flag_name) is not expected_val:
+            raise ValueError(
+                f"SOTA_STARRED adr0060_audit {flag_name} must be {expected_val!r}, "
+                f"got {audit_doc.get(flag_name)!r}"
+            )
+    if audit_doc.get("risk_kernel_sha256") != resolved_risk_sha:
+        raise ValueError("SOTA_STARRED adr0060_audit risk_kernel_sha256 mismatch")
+    verified_utc = audit_doc.get("verified_utc")
+    if not isinstance(verified_utc, str) or not verified_utc.endswith("Z"):
+        raise ValueError(f"SOTA_STARRED adr0060_audit invalid verified_utc: {verified_utc!r}")
+    try:
+        dt.datetime.fromisoformat(verified_utc)
+    except ValueError as exc:
+        raise ValueError(
+            f"SOTA_STARRED adr0060_audit invalid verified_utc ISO timestamp: {verified_utc!r}"
+        ) from exc
+    baseline_commit = audit_doc.get("baseline_commit")
+    if not isinstance(baseline_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", baseline_commit):
+        raise ValueError(
+            f"SOTA_STARRED adr0060_audit invalid baseline_commit SHA: {baseline_commit!r}"
+        )
+
     raw_added_exclusions = audit_doc.get("spdx_firewall_exclusions_added")
     if not isinstance(raw_added_exclusions, list) or not raw_added_exclusions:
         raise ValueError(
             "SOTA_STARRED adr0060_audit spdx_firewall_exclusions_added must be a non-empty list"
         )
-
-    spdx_excluded_slugs = set(up_fw)
-    for entry in starred_doc.get("rejected_frontier_candidates", []):
-        decision = str(entry.get("decision", ""))
-        raw_spdx = str(entry.get("spdx") or "").strip()
-        spdx_non_osi = False
-        if raw_spdx:
-            try:
-                _assert_spdx_tokens_allowed(
-                    raw_spdx,
-                    allowed_osi_spdx,
-                    "rejected_frontier",
-                    str(entry.get("slug", "")),
-                )
-            except ValueError:
-                spdx_non_osi = True
-        if (
-            "excluded_spdx" in decision
-            or decision == "deferred_missing_first_party_license"
-            or spdx_non_osi
-        ):
-            slug = str(entry.get("slug", "")).strip()
-            if slug:
-                spdx_excluded_slugs.add(slug)
+    seen_added: set[str] = set()
     for raw_slug in raw_added_exclusions:
-        slug = str(raw_slug).strip()
-        if not slug or "/" not in slug:
+        if not isinstance(raw_slug, str) or not _SLUG_RE.match(raw_slug):
             raise ValueError(
                 "SOTA_STARRED adr0060_audit invalid spdx_firewall_exclusions_added entry: "
                 f"{raw_slug!r}"
             )
-        spdx_excluded_slugs.add(slug)
+        if raw_slug in seen_added:
+            raise ValueError(
+                f"SOTA_STARRED adr0060_audit duplicate spdx_firewall_exclusions_added: {raw_slug!r}"
+            )
+        seen_added.add(raw_slug)
+    if seen_added != EXPECTED_ADR0060_SPDX_EXCLUSIONS:
+        raise ValueError(
+            "SOTA_STARRED adr0060_audit spdx_firewall_exclusions_added drift: "
+            f"missing={sorted(EXPECTED_ADR0060_SPDX_EXCLUSIONS - seen_added)} "
+            f"extra={sorted(seen_added - EXPECTED_ADR0060_SPDX_EXCLUSIONS)}"
+        )
 
-    _SPDX_PYPI_ALIASES: dict[str, tuple[str, ...]] = {
-        "arize-ai/phoenix": (
-            "arize-phoenix",
-            "arize-phoenix-client",
-            "arize-phoenix-evals",
-            "arize-phoenix-otel",
-        ),
-        "restatedev/restate": ("restate-sdk",),
-        "treeverse/lakefs": ("lakefs-client", "lakefs-sdk"),
-        "nvidia-nemo/guardrails": ("nemoguardrails",),
-        "openai/mle-bench": ("mlebench",),
-        "opensourcerisk/engine": ("open-source-risk-engine", "ore-swig"),
+    raw_falsified_overlaps = audit_doc.get("falsified_overlaps_added")
+    if not isinstance(raw_falsified_overlaps, list) or not raw_falsified_overlaps:
+        raise ValueError(
+            "SOTA_STARRED adr0060_audit falsified_overlaps_added must be a non-empty list"
+        )
+    seen_overlaps: set[str] = set()
+    for raw_slug in raw_falsified_overlaps:
+        if not isinstance(raw_slug, str) or not _SLUG_RE.match(raw_slug):
+            raise ValueError(
+                f"SOTA_STARRED adr0060_audit invalid falsified_overlaps_added entry: {raw_slug!r}"
+            )
+        if raw_slug in seen_overlaps:
+            raise ValueError(
+                f"SOTA_STARRED adr0060_audit duplicate falsified_overlaps_added: {raw_slug!r}"
+            )
+        seen_overlaps.add(raw_slug)
+    if seen_overlaps != EXPECTED_ADR0060_FALSIFIED_OVERLAPS:
+        raise ValueError(
+            "SOTA_STARRED adr0060_audit falsified_overlaps_added drift: "
+            f"missing={sorted(EXPECTED_ADR0060_FALSIFIED_OVERLAPS - seen_overlaps)} "
+            f"extra={sorted(seen_overlaps - EXPECTED_ADR0060_FALSIFIED_OVERLAPS)}"
+        )
+
+    blocked_repos, blocked_dists = _build_expanded_firewall_policy(upstream_doc, starred_doc)
+
+    # Check pyproject.toml (dependencies, dependency-groups, optional-dependencies)
+    all_declared_specs: list[str] = list(pyproject.get("project", {}).get("dependencies", []))
+    for grp_deps in pyproject.get("dependency-groups", {}).values():
+        if isinstance(grp_deps, list):
+            all_declared_specs.extend(str(d) for d in grp_deps)
+    for opt_deps in pyproject.get("project", {}).get("optional-dependencies", {}).values():
+        if isinstance(opt_deps, list):
+            all_declared_specs.extend(str(d) for d in opt_deps)
+    declared_pkg_names = {
+        _canon_dist_name(re.split(r"[<>=!~;\[\s]", spec.strip(), maxsplit=1)[0])
+        for spec in all_declared_specs
+        if spec.strip()
     }
-    _AMBIGUOUS_BARE_REPO_TOKENS: set[str] = {"engine", "guardrails", "skills", "docs"}
-
-    def _expand_firewall_tokens(slugs: set[str]) -> set[str]:
-        expanded: set[str] = set()
-        for raw_slug in slugs:
-            cleaned_slug = raw_slug.strip().lower()
-            candidates = [cleaned_slug, *_SPDX_PYPI_ALIASES.get(cleaned_slug, ())]
-            for tok in candidates:
-                expanded.add(tok)
-                expanded.add(tok.replace("_", "-"))
-            pkg = cleaned_slug.rsplit("/", 1)[-1]
-            if pkg not in _AMBIGUOUS_BARE_REPO_TOKENS:
-                expanded.add(pkg)
-                expanded.add(_normalize_pkg_token(raw_slug))
-        return expanded
-
-    fw_tokens = _expand_firewall_tokens(spdx_excluded_slugs)
-    forbidden_tokens = _build_forbidden_upstream_tokens(upstream_doc) | fw_tokens
-
-    def _assert_not_in_tokens(raw_slug: str, tokens: set[str], context: str) -> None:
-        cleaned = raw_slug.strip().lower()
-        check_candidates = [cleaned, cleaned.replace("_", "-")]
-        if "/" not in cleaned:
-            check_candidates.append(_normalize_pkg_token(cleaned))
-        else:
-            pkg = cleaned.rsplit("/", 1)[-1]
-            if pkg not in _AMBIGUOUS_BARE_REPO_TOKENS:
-                check_candidates.extend((pkg, _normalize_pkg_token(cleaned)))
-        for token in check_candidates:
-            if token in tokens:
-                raise ValueError(f"{context} {raw_slug!r} violates banned/SPDX firewall")
+    if "pre-commit" in declared_pkg_names:
+        raise ValueError(
+            "Overlap violation: `pre-commit` declared in pyproject.toml alongside prek"
+        )
+    banned_in_pyproject = sorted(declared_pkg_names & blocked_dists)
+    if banned_in_pyproject:
+        raise ValueError(
+            f"Banned/non-OSI packages declared in pyproject.toml: {banned_in_pyproject}"
+        )
 
     lock_pkgs = {
-        str(pkg.get("name", "")).lower().replace("_", "-")
+        _canon_dist_name(str(pkg.get("name", "")))
         for pkg in lock_doc.get("package", [])
-        if isinstance(pkg, dict)
+        if isinstance(pkg, dict) and str(pkg.get("name", "")).strip()
     }
-    banned_in_lock = sorted(lock_pkgs & forbidden_tokens)
+    banned_in_lock = sorted(lock_pkgs & blocked_dists)
     if banned_in_lock:
         raise ValueError(f"Banned/non-OSI packages present in uv.lock: {banned_in_lock}")
+
+    overlap_slugs: set[str] = {s.lower() for s in seen_overlaps}
+    for entry in starred_doc.get("rejected_frontier_candidates", []):
+        if "rejected_overlap" in str(entry.get("decision", "")):
+            slug = str(entry.get("slug", "")).strip().lower()
+            if slug:
+                overlap_slugs.add(slug)
+    overlap_repos, overlap_dists = _expand_slugs_to_namespaces(overlap_slugs)
+
+    watch_disallow_repos, watch_disallow_dists = _expand_slugs_to_namespaces(
+        set(EXPECTED_ADR0060_WATCHES)
+    )
 
     # Verify required L0..L10 layers exist with non-empty winners, then check ALL [layers.*] tables
     layers_table = upstream_doc.get("layers")
@@ -1284,8 +1580,20 @@ def validate_clean_sota_harness(
         if not isinstance(layer_winners, list):
             raise ValueError(f"upstream-map.toml [layers.{layer_name}].winners must be a list")
         for w in layer_winners:
-            _assert_not_in_tokens(str(w), forbidden_tokens, f"Layer {layer_name} winner")
-            norm_w = _normalize_pkg_token(str(w))
+            w_str = str(w)
+            _assert_ident_not_in_namespaces(
+                w_str, blocked_repos, blocked_dists, f"Layer {layer_name} winner"
+            )
+            _assert_ident_not_in_namespaces(
+                w_str, overlap_repos, overlap_dists, f"Layer {layer_name} rejected overlap winner"
+            )
+            _assert_ident_not_in_namespaces(
+                w_str,
+                watch_disallow_repos,
+                watch_disallow_dists,
+                f"Layer {layer_name} unadmitted watch winner",
+            )
+            norm_w = _normalize_pkg_token(w_str)
             if norm_w in seen_in_layer:
                 intra_layer_duplicate_winners.append(f"{norm_w}:{layer_name}")
             else:
@@ -1317,13 +1625,29 @@ def validate_clean_sota_harness(
     if winner_rejected_overlap:
         raise ValueError(f"Winners overlap with rejected_overlaps: {winner_rejected_overlap}")
 
-    # Enforce SPDX firewall & bidirectional watch parity in SOTA_STARRED manifest
+    # Enforce SPDX firewall, overlap & watch isolation in SOTA_STARRED active winners
     for layer_key, layer_doc in starred_doc["active_winners_by_layer"].items():
         for w in layer_doc.get("winners", []):
-            _assert_not_in_tokens(str(w), fw_tokens, f"SOTA_STARRED active {layer_key}")
-            if _normalize_pkg_token(str(w)) == "pre-commit":
+            w_str = str(w)
+            _assert_ident_not_in_namespaces(
+                w_str, blocked_repos, blocked_dists, f"SOTA_STARRED active {layer_key}"
+            )
+            _assert_ident_not_in_namespaces(
+                w_str,
+                overlap_repos,
+                overlap_dists,
+                f"SOTA_STARRED active {layer_key} overlap",
+            )
+            _assert_ident_not_in_namespaces(
+                w_str,
+                watch_disallow_repos,
+                watch_disallow_dists,
+                f"SOTA_STARRED active {layer_key} unadmitted watch",
+            )
+            if _canon_dist_name(w_str) == "pre-commit":
                 raise ValueError(f"SOTA_STARRED active {layer_key} includes overlapping pre-commit")
 
+    frontier_cands_by_slug: dict[str, dict[str, Any]] = {}
     unadmitted_by_layer: dict[str, set[str]] = {}
     expected_audit_by_layer: dict[str, set[str]] = {}
     for layer_key, layer_doc in starred_doc["earned_trigger_frontier_l11_to_l15"].items():
@@ -1331,71 +1655,152 @@ def validate_clean_sota_harness(
         cooled_slugs: set[str] = set()
         for cand in layer_doc.get("candidates", []):
             slug = str(cand.get("slug", "")).strip()
-            _assert_not_in_tokens(slug, fw_tokens, f"SOTA_STARRED frontier {layer_key}")
+            _assert_ident_not_in_namespaces(
+                slug, blocked_repos, blocked_dists, f"SOTA_STARRED frontier {layer_key}"
+            )
+            alias = cand.get("alias")
+            if isinstance(alias, str) and alias.strip():
+                alias_base = re.split(r"[<>=!~;\[\s]", alias.strip(), maxsplit=1)[0]
+                _assert_ident_not_in_namespaces(
+                    alias_base,
+                    blocked_repos,
+                    blocked_dists,
+                    f"SOTA_STARRED frontier {layer_key} alias",
+                )
             if slug:
+                if slug in frontier_cands_by_slug:
+                    raise ValueError(f"Duplicate frontier candidate slug {slug!r}")
+                frontier_cands_by_slug[slug] = cand
                 candidate_slugs.add(slug)
                 if cand.get("cooled_candidate"):
                     cooled_slugs.add(slug)
-            status = str(cand.get("status", ""))
-            allowed_cand = set(allowed_osi_spdx)
-            if (
-                slug == "tradingview/mcp-official"
-                and str(cand.get("spdx_carve_out_note", "")).strip()
-            ):
-                allowed_cand.add("Platform-OAuth-2.1")
-            if status in {
-                "earned_trigger_watch",
-                "admitted_loopback_docker_carveout",
-            } or status.startswith("reference_only"):
-                allowed_cand |= weak_copyleft_spdx
-                if slug in loopback_docker_agpl_slugs:
-                    allowed_cand.add("AGPL-3.0-only")
-                if status.startswith("reference_only") and slug in reference_only_gpl_slugs:
-                    allowed_cand.add("GPL-3.0")
-            _assert_spdx_tokens_allowed(
-                str(cand.get("spdx", "")),
-                allowed_cand,
-                f"frontier {layer_key}",
-                slug,
-            )
+            validate_frontier_candidate_license(cand, layer_key)
         layer_unadmitted: set[str] = set()
         for raw_slug in layer_doc.get("unadmitted_watch_candidates", []):
             slug = str(raw_slug).strip()
-            _assert_not_in_tokens(slug, fw_tokens, f"SOTA_STARRED watch {layer_key}")
+            _assert_ident_not_in_namespaces(
+                slug, blocked_repos, blocked_dists, f"SOTA_STARRED watch {layer_key}"
+            )
             if slug:
+                if slug in layer_unadmitted:
+                    raise ValueError(
+                        f"SOTA_STARRED {layer_key} duplicate unadmitted_watch_candidate {slug!r}"
+                    )
                 layer_unadmitted.add(slug)
         unadmitted_by_layer[layer_key] = layer_unadmitted
         expected_layer_audit = (layer_unadmitted - candidate_slugs) | cooled_slugs
         if expected_layer_audit:
             expected_audit_by_layer[layer_key] = expected_layer_audit
 
-    watch_slugs: set[str] = set()
-    for watch in audit_doc.get("earned_trigger_watches", []):
-        slug = str(watch.get("slug", "")).strip()
-        if not slug:
+    raw_watches = audit_doc.get("earned_trigger_watches")
+    if not isinstance(raw_watches, list):
+        raise ValueError("SOTA_STARRED adr0060_audit earned_trigger_watches must be a list")
+    audit_watches_by_slug: dict[str, dict[str, Any]] = {}
+    for watch in raw_watches:
+        if not isinstance(watch, dict):
+            raise ValueError("SOTA_STARRED adr0060_audit watch entry must be a dict")
+        slug = watch.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
             raise ValueError("SOTA_STARRED adr0060_audit contains empty watch slug")
-        _assert_not_in_tokens(slug, fw_tokens, "SOTA_STARRED adr0060_audit")
-        _assert_spdx_tokens_allowed(
-            str(watch.get("spdx", "")),
-            allowed_osi_spdx,
+        slug = slug.strip()
+        if slug in audit_watches_by_slug:
+            raise ValueError(f"SOTA_STARRED adr0060_audit duplicate watch slug: {slug!r}")
+        _assert_ident_not_in_namespaces(
+            slug, blocked_repos, blocked_dists, "SOTA_STARRED adr0060_audit"
+        )
+        validate_spdx_tokens_allowed(
+            watch.get("spdx"),
+            STRICT_PROJECT_ALLOWLIST_SPDX,
             "adr0060_audit",
             slug,
         )
-        watch_slugs.add(slug)
+        if "latest_cooled" in watch:
+            latest_cooled = watch.get("latest_cooled")
+            cd = watch.get("cooldown_days")
+            if not isinstance(latest_cooled, str) or not latest_cooled.strip():
+                raise ValueError(
+                    f"SOTA_STARRED adr0060_audit watch {slug!r} missing latest_cooled version"
+                )
+            if (
+                not isinstance(cd, (int, float))
+                or isinstance(cd, bool)
+                or not math.isfinite(cd)
+                or cd < 7.0
+            ):
+                raise ValueError(
+                    f"SOTA_STARRED adr0060_audit cooled watch {slug!r} requires "
+                    f"finite cooldown_days >= 7.0, got {cd!r}"
+                )
+        else:
+            held_val = watch.get("held")
+            if not isinstance(held_val, str) or "<7d" not in held_val:
+                raise ValueError(
+                    f"SOTA_STARRED adr0060_audit held-only watch {slug!r} must state `<7d` hold"
+                )
+        if slug in frontier_cands_by_slug:
+            fcand = frontier_cands_by_slug[slug]
+            if watch.get("spdx") != fcand.get("spdx"):
+                raise ValueError(
+                    f"SOTA_STARRED adr0060_audit watch {slug!r} spdx={watch.get('spdx')!r} "
+                    f"drifts from frontier spdx={fcand.get('spdx')!r}"
+                )
+            cooled_note = str(fcand.get("cooled_candidate", "")).strip()
+            if cooled_note:
+                match = re.match(
+                    r"^(?P<cooled>\S+)\s+\([^;)]*>=\s*7d(?:;\s*(?P<held>\S+)\s+[^)]*held)?\)",
+                    cooled_note,
+                )
+                if match is not None:
+                    if watch.get("latest_cooled") != match.group("cooled"):
+                        raise ValueError(
+                            f"SOTA_STARRED adr0060_audit watch {slug!r} latest_cooled "
+                            f"{watch.get('latest_cooled')!r} != frontier {match.group('cooled')!r}"
+                        )
+                    exp_held = match.group("held")
+                    if exp_held and not str(watch.get("held", "")).startswith(exp_held):
+                        raise ValueError(
+                            f"SOTA_STARRED adr0060_audit watch {slug!r} held "
+                            f"{watch.get('held')!r} inconsistent with frontier {exp_held!r}"
+                        )
+        audit_watches_by_slug[slug] = watch
+
+    expected_watch_slugs = set(EXPECTED_ADR0060_WATCHES)
+    if set(audit_watches_by_slug) != expected_watch_slugs:
+        raise ValueError(
+            "SOTA_STARRED adr0060_audit intended watch set drift: "
+            f"missing={sorted(expected_watch_slugs - set(audit_watches_by_slug))} "
+            f"extra={sorted(set(audit_watches_by_slug) - expected_watch_slugs)}"
+        )
 
     reg_layers = audit_doc.get("unadmitted_watch_registered_layers")
     if not isinstance(reg_layers, dict):
         raise ValueError(
             "SOTA_STARRED adr0060_audit unadmitted_watch_registered_layers must be dict"
         )
+    expected_reg_layers: dict[str, set[str]] = {}
+    for w_slug, w_layer in EXPECTED_ADR0060_WATCHES.items():
+        expected_reg_layers.setdefault(w_layer, set()).add(w_slug)
     reg_slugs: set[str] = set()
-    for reg_layer in sorted(set(expected_audit_by_layer) | set(reg_layers)):
-        reg_set = {str(s).strip() for s in reg_layers.get(reg_layer, []) if str(s).strip()}
+    for reg_layer in sorted(
+        set(expected_reg_layers) | set(expected_audit_by_layer) | set(reg_layers)
+    ):
+        raw_layer_list = reg_layers.get(reg_layer, [])
+        if not isinstance(raw_layer_list, list):
+            raise ValueError(
+                f"SOTA_STARRED adr0060_audit {reg_layer} registered watch list must be list"
+            )
+        reg_set = {str(s).strip() for s in raw_layer_list if str(s).strip()}
+        if len(reg_set) != len(raw_layer_list):
+            raise ValueError(
+                f"SOTA_STARRED adr0060_audit {reg_layer} contains empty or duplicate watch slug"
+            )
         expected_set = expected_audit_by_layer.get(reg_layer, set())
-        if reg_set != expected_set:
+        req_set = expected_reg_layers.get(reg_layer, set())
+        if reg_set != expected_set or reg_set != req_set:
             raise ValueError(
                 f"SOTA_STARRED adr0060_audit {reg_layer} bidirectional parity drift: "
-                f"missing={sorted(expected_set - reg_set)} extra={sorted(reg_set - expected_set)}"
+                f"missing={sorted((expected_set | req_set) - reg_set)} "
+                f"extra={sorted(reg_set - (expected_set & req_set))}"
             )
         missing_in_unadmitted = sorted(reg_set - unadmitted_by_layer.get(reg_layer, set()))
         if missing_in_unadmitted:
@@ -1405,12 +1810,11 @@ def validate_clean_sota_harness(
             )
         reg_slugs |= reg_set
 
-    expected_all_watches = set().union(*expected_audit_by_layer.values())
-    if watch_slugs != expected_all_watches or reg_slugs != expected_all_watches:
+    if reg_slugs != expected_watch_slugs:
         raise ValueError(
-            f"SOTA_STARRED adr0060_audit global bidirectional watch parity drift: "
-            f"missing_watches={sorted(expected_all_watches - watch_slugs)} "
-            f"extra_watches={sorted(watch_slugs - expected_all_watches)}"
+            "SOTA_STARRED adr0060_audit global watch parity drift: "
+            f"missing={sorted(expected_watch_slugs - reg_slugs)} "
+            f"extra={sorted(reg_slugs - expected_watch_slugs)}"
         )
 
     # Verify 100% of src/tier0_sota/**/*.py is mapped in upstream-map.toml [files.*]
