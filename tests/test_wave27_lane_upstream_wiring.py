@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 from evals.lane_upstream_wiring.verify_lane_wiring import (
     CONTRACT_SCHEMA,
@@ -24,6 +25,7 @@ from evals.lane_upstream_wiring.verify_lane_wiring import (
     validate_contract_dict,
     verify_contract_parity,
 )
+from jsonschema import Draft202012Validator, FormatChecker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -540,3 +542,223 @@ def test_cli_module_execution_produces_clean_deterministic_json() -> None:
         "eval_and_durable_agent",
         "tradingview_and_cockpit",
     ]
+
+
+_REQUIRED_LANE_NAMES = (
+    "harness_agentic_loop",
+    "eval_and_durable_agent",
+    "trading_execution_and_risk",
+    "trading_research_backtest_falsification",
+    "tradingview_and_cockpit",
+    "cross_repo_org_governance",
+)
+
+
+def _lane_upstream_contract_schema() -> dict[str, Any]:
+    """Strict Draft 2020-12 schema for evals/lane_upstream_wiring/lane_upstream_contract.json."""
+    lane_schema: dict[str, Any] = {
+        "type": "object",
+        "required": [
+            "title",
+            "kind",
+            "upstream_map_layers",
+            "path_globs",
+            "upstream_repos",
+            "clean_merge_gate_rules",
+        ],
+        "properties": {
+            "title": {"type": "string", "minLength": 1},
+            "kind": {
+                "type": "string",
+                "enum": ["harness", "eval", "trading", "cockpit", "governance"],
+            },
+            "upstream_map_layers": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "pattern": r"^L(?:[0-9]|10)$"},
+                "uniqueItems": True,
+            },
+            "path_globs": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "minLength": 1},
+            },
+            "upstream_repos": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "required": [
+                        "name",
+                        "pinned_version",
+                        "upstream_repo_url",
+                        "upstream_map_layer",
+                        "parity_source",
+                    ],
+                    "properties": {
+                        "name": {"type": "string", "minLength": 1},
+                        "pinned_version": {"type": "string", "minLength": 1},
+                        "upstream_repo_url": {
+                            "type": "string",
+                            "pattern": r"^https://\S+$",
+                            "format": "uri",
+                        },
+                        "upstream_map_layer": {"type": "string", "pattern": r"^L(?:[0-9]|10)$"},
+                        "parity_source": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "clean_merge_gate_rules": {
+                "type": "object",
+                "required": [
+                    "require_opposite_family_review",
+                    "max_p0_findings",
+                    "max_p1_findings",
+                    "forbid_admin_bypass",
+                    "forbid_no_verify",
+                ],
+                "properties": {
+                    "require_opposite_family_review": {"const": True},
+                    "max_p0_findings": {"const": 0},
+                    "max_p1_findings": {"const": 0},
+                    "forbid_admin_bypass": {"const": True},
+                    "forbid_no_verify": {"const": True},
+                },
+            },
+        },
+    }
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "schema",
+            "spec_version",
+            "baseline_refs",
+            "immutable_risk_kernel",
+            "global_clean_merge_gate_rules",
+            "prohibited_patterns",
+            "parity_sources",
+            "critical_path_prefixes",
+            "lanes",
+        ],
+        "properties": {
+            "schema": {"const": CONTRACT_SCHEMA},
+            "spec_version": {"type": "string", "minLength": 1},
+            "baseline_refs": {"type": "object", "minProperties": 1},
+            "immutable_risk_kernel": {
+                "type": "object",
+                "required": ["path", "sha256"],
+                "properties": {
+                    "path": {"const": IMMUTABLE_RISK_RELPATH},
+                    "sha256": {"const": IMMUTABLE_RISK_SHA256},
+                },
+            },
+            "global_clean_merge_gate_rules": {
+                "type": "object",
+                "required": [
+                    "max_p0_findings",
+                    "max_p1_findings",
+                    "forbid_admin_bypass",
+                    "forbid_no_verify",
+                    "require_squash_delete_branch",
+                ],
+                "properties": {
+                    "max_p0_findings": {"const": 0},
+                    "max_p1_findings": {"const": 0},
+                    "forbid_admin_bypass": {"const": True},
+                    "forbid_no_verify": {"const": True},
+                    "require_squash_delete_branch": {"const": True},
+                },
+            },
+            "prohibited_patterns": {"type": "object", "minProperties": 1},
+            "parity_sources": {"type": "object", "minProperties": 1},
+            "critical_path_prefixes": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "minLength": 1},
+            },
+            "lanes": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": list(_REQUIRED_LANE_NAMES),
+                "properties": {name: lane_schema for name in _REQUIRED_LANE_NAMES},
+            },
+        },
+    }
+
+
+def _mutate_bad_risk_sha(doc: dict[str, Any]) -> None:
+    doc["immutable_risk_kernel"]["sha256"] = "not-a-sha256"
+
+
+def _mutate_nonzero_p0_cap(doc: dict[str, Any]) -> None:
+    doc["global_clean_merge_gate_rules"]["max_p0_findings"] = 1
+
+
+def _mutate_allow_admin_bypass(doc: dict[str, Any]) -> None:
+    doc["global_clean_merge_gate_rules"]["forbid_admin_bypass"] = False
+
+
+def _mutate_missing_trading_lane(doc: dict[str, Any]) -> None:
+    del doc["lanes"]["trading_execution_and_risk"]
+
+
+def _mutate_non_https_upstream_url(doc: dict[str, Any]) -> None:
+    doc["lanes"]["eval_and_durable_agent"]["upstream_repos"][0]["upstream_repo_url"] = (
+        "http://github.com/stanfordnlp/dspy"
+    )
+
+
+def test_lane_upstream_contract_passes_draft_2020_12_jsonschema() -> None:
+    """Live lane_upstream_contract.json validates under strict Draft 2020-12 JSON Schema."""
+    schema = _lane_upstream_contract_schema()
+    Draft202012Validator.check_schema(schema)
+    doc = json.loads(
+        (REPO_ROOT / "evals" / "lane_upstream_wiring" / "lane_upstream_contract.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    Draft202012Validator(schema, format_checker=FormatChecker()).validate(doc)
+    total_repos = sum(len(doc["lanes"][name]["upstream_repos"]) for name in _REQUIRED_LANE_NAMES)
+    assert total_repos >= 65
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        _mutate_bad_risk_sha,
+        _mutate_nonzero_p0_cap,
+        _mutate_allow_admin_bypass,
+        _mutate_missing_trading_lane,
+        _mutate_non_https_upstream_url,
+    ],
+    ids=[
+        "bad_risk_sha",
+        "nonzero_p0_cap",
+        "allow_admin_bypass",
+        "missing_trading_lane",
+        "non_https_upstream_url",
+    ],
+)
+def test_lane_upstream_contract_jsonschema_rejects_governance_drift(mutator: Any) -> None:
+    """Draft 2020-12 schema fails closed on governance, lane, risk-SHA, and URL drift."""
+    schema = _lane_upstream_contract_schema()
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+    doc = json.loads(
+        (REPO_ROOT / "evals" / "lane_upstream_wiring" / "lane_upstream_contract.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    mutator(doc)
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(doc)
+    if mutator is _mutate_bad_risk_sha:
+        zero_sha_doc = json.loads(
+            (
+                REPO_ROOT / "evals" / "lane_upstream_wiring" / "lane_upstream_contract.json"
+            ).read_text(encoding="utf-8")
+        )
+        zero_sha_doc["immutable_risk_kernel"]["sha256"] = "0" * 64
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(zero_sha_doc)

@@ -1,7 +1,8 @@
 """Read-Only SOTA Post-Alert Performance & Whole-Universe Early Meta-Trend Cockpit Data Engine.
 
-Pure-Python, testable, fail-closed data/view builders backing the native Marimo Operate-mode
-cockpit (`docker/marimo/post_alert_sota_cockpit.py`):
+Pure-Python, testable, fail-closed data/view builders retained for offline governance tests
+and native OpenBB/FINOS Operate-mode dashboards (the legacy Marimo UI in
+``docker/marimo/post_alert_sota_cockpit.py`` is retired):
   1. Early Meta-Trend Universe Ranker (Track 1 Technical Sector/Mid-Large vs Track 2 Small-Cap
      Early Extreme, `POST_INCENTIVE_CHASE_REJECT` badge, strictly post-decision optional MTF).
   2. After-Alert Performance & Compounding Monitor (`TRUE_EARLY_META_TREND` vs
@@ -258,49 +259,315 @@ class PineCompanionCockpitSummary(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     script_path: str = _tv_layout.V2_COMPANION_REL_PATH
-    loc: int = 141
-    plot_slots: int = 13
+    loc: int = 0
+    plot_slots: int = 0
     max_plot_slots: int = _tv_layout.V2_COMPANION_MAX_PLOT_SLOTS
-    request_calls: int = 1
-    alertcondition_count: int = 3
-    show_card_default_false: bool = True
-    plot_vwap_default_false: bool = True
-    clean_status_line: bool = True
+    request_calls: int = 0
+    alertcondition_count: int = 0
+    raw_alert_calls: int | None = None
+    show_card_default_false: bool = False
+    plot_vwap_default_false: bool = False
+    clean_status_line: bool = False
     min_price_pane_height_pct: int = _tv_layout.MIN_PRICE_PANE_HEIGHT_PCT
     max_lower_subpanes: int = _tv_layout.MAX_LOWER_SUBPANES
-    admitted_ta_pin: str = "TradingView/ta/14"
-    passes_v2_contract: bool = True
+    admitted_ta_pin: str = "UNVERIFIED"
+    cv_verified: bool = False
+    passes_v2_contract: bool = False
+
+
+_EXPECTED_DISPLAY_CONDITIONS: Final[dict[str, tuple[str, str]]] = {
+    "early_ign_long": ("PURE_UPSTREAM_EARLY_IGNITION_LONG", "BUY"),
+    "early_ign_short": ("PURE_UPSTREAM_EARLY_IGNITION_SHORT", "SELL"),
+    "chase_warn": ("PURE_UPSTREAM_CHASE_EXHAUSTION_WARN", "NONE"),
+}
+
+
+def _scan_pine_code(src: str) -> tuple[str, str, bool]:
+    """Scan Pine comments and strings in one pass; preserve exact length/offsets of ``src``."""
+    masked: list[str] = []
+    uncommented: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            start = i
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            blank = " " * (i - start)
+            masked.append(blank)
+            uncommented.append(blank)
+            continue
+        triple = src[i : i + 3]
+        if triple in {"'''", '"""'}:
+            masked.append("   ")
+            uncommented.append(triple)
+            i += 3
+            closed = False
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    masked.append(" \n" if nxt == "\n" else "  ")
+                    uncommented.append(src[i : i + 2])
+                    i += 2
+                    continue
+                if src[i : i + 3] == triple:
+                    masked.append("   ")
+                    uncommented.append(triple)
+                    i += 3
+                    closed = True
+                    break
+                masked.append("\n" if c == "\n" else " ")
+                uncommented.append(c)
+                i += 1
+            if not closed:
+                return "", "", False
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            masked.append(" ")
+            uncommented.append(quote)
+            i += 1
+            closed = False
+            while i < n:
+                c = src[i]
+                if c == "\n":
+                    return "", "", False
+                if c == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    if nxt == "\n":
+                        return "", "", False
+                    masked.append("  ")
+                    uncommented.append(src[i : i + 2])
+                    i += 2
+                    continue
+                if c == quote:
+                    masked.append(" ")
+                    uncommented.append(quote)
+                    i += 1
+                    closed = True
+                    break
+                masked.append(" ")
+                uncommented.append(c)
+                i += 1
+            if not closed:
+                return "", "", False
+            continue
+        masked.append(ch)
+        uncommented.append(ch)
+        i += 1
+    return "".join(masked), "".join(uncommented), True
+
+
+def _decode_pine_string_literal(raw: str) -> str | None:
+    """Match one complete single- or double-quoted Pine literal and decode escapes."""
+    if len(raw) < 2 or raw[0] not in {"'", '"'} or raw[-1] != raw[0]:
+        return None
+    quote, out, i, end = raw[0], [], 1, len(raw) - 1
+    esc_map = {"\\": "\\", "'": "'", '"': '"', "n": "\n", "t": "\t", "r": "\r"}
+    while i < end:
+        ch = raw[i]
+        if ch in {"\n", quote}:
+            return None
+        if ch == "\\":
+            if i + 1 >= end or raw[i + 1] not in esc_map:
+                return None
+            out.append(esc_map[raw[i + 1]])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_alertcondition_args(
+    masked: str, uncommented: str
+) -> list[tuple[str, str, str]] | None:
+    """Parse each executable ``alertcondition(...)`` call via balanced parens on masked source."""
+    ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    kw_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*")
+    expected_closers = {"(": ")", "[": "]", "{": "}"}
+    pos_names = ("condition", "title", "message")
+    calls: list[tuple[str, str, str]] = []
+    for m in re.finditer(r"(?<![\w.])alertcondition\s*\(", masked):
+        lparen = m.end() - 1
+        stack: list[str] = [")"]
+        j = lparen + 1
+        n = len(masked)
+        arg_spans: list[tuple[int, int]] = []
+        a_start = j
+        while j < n and stack:
+            c = masked[j]
+            if c in expected_closers:
+                stack.append(expected_closers[c])
+            elif c in {")", "]", "}"}:
+                if stack[-1] != c:
+                    return None
+                stack.pop()
+                if not stack:
+                    arg_spans.append((a_start, j))
+                    break
+            elif c == "," and len(stack) == 1:
+                arg_spans.append((a_start, j))
+                a_start = j + 1
+            j += 1
+        if stack or len(arg_spans) > 3:
+            return None
+        parsed: dict[str, str] = {}
+        seen_kw = False
+        for idx, (s, e) in enumerate(arg_spans):
+            u_arg = uncommented[s:e].strip()
+            if not u_arg:
+                return None
+            km = kw_re.match(u_arg)
+            if km is not None:
+                seen_kw = True
+                key = km.group(1)
+                if key not in pos_names or key in parsed:
+                    return None
+                val_u = u_arg[km.end() :].strip()
+            else:
+                if seen_kw or idx >= len(pos_names):
+                    return None
+                key = pos_names[idx]
+                if key in parsed:
+                    return None
+                val_u = u_arg
+            if key == "condition":
+                if ident_re.match(val_u) is None:
+                    return None
+                parsed[key] = val_u
+            else:
+                decoded = _decode_pine_string_literal(val_u)
+                if decoded is None:
+                    return None
+                parsed[key] = decoded
+        if not all(k in parsed for k in pos_names):
+            return None
+        calls.append((parsed["condition"], parsed["title"], parsed["message"]))
+    return calls
+
+
+def _validate_pine_display_messages(masked: str, uncommented: str) -> bool:
+    """Validate all 3 executable alertcondition calls (condition, title, JSON message)."""
+    from tier0_sota.tv import bridge as _bridge
+    from tier0_sota.tv.publisher import _invalid_constant, _unique_object
+
+    calls = _extract_alertcondition_args(masked, uncommented)
+    if calls is None or len(calls) != 3:
+        return False
+    seen: set[str] = set()
+    for cond_name, raw_title, raw_esc in calls:
+        expected = _EXPECTED_DISPLAY_CONDITIONS.get(cond_name)
+        if expected is None or cond_name in seen:
+            return False
+        if raw_title != expected[0]:
+            return False
+        seen.add(cond_name)
+        unesc = raw_esc
+        if not re.search(r'"symbol"\s*:\s*"\{\{ticker\}\}"\s*[,}]', unesc):
+            return False
+        if not re.search(r'"trigger_price"\s*:\s*\{\{close\}\}\s*[,}]', unesc):
+            return False
+        rendered = unesc.replace("{{ticker}}", "SPY").replace("{{close}}", "100.0")
+        try:
+            doc = json.loads(
+                rendered,
+                object_pairs_hook=_unique_object,
+                parse_constant=_invalid_constant,
+            )
+            validated = _bridge.validate_tv_display_alert_payload(doc)
+        except (ValueError, json.JSONDecodeError):
+            return False
+        if (
+            (validated["signal"], validated["side"]) != expected
+            or validated["symbol"] != "SPY"
+            or validated["trigger_price"] != 100.0
+        ):
+            return False
+    return seen == set(_EXPECTED_DISPLAY_CONDITIONS)
+
+
+def _blank_non_exec_alertcondition_tokens(raw_src: str, code_only: str) -> str:
+    """Blank ``alertcondition(`` tokens inside comments/strings while preserving line layout."""
+    chars = list(raw_src)
+    changed = False
+    for m in re.finditer(r"(?<![\w.])alertcondition\s*\(", raw_src):
+        if code_only[m.start() : m.end()] != raw_src[m.start() : m.end()]:
+            changed = True
+            for k in range(m.start(), m.end()):
+                if chars[k] != "\n":
+                    chars[k] = " "
+    return "".join(chars) if changed else raw_src
 
 
 def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionCockpitSummary:
     """Audit the live canonical #462 Pine companion via ``tv_indicator_layout_manifest``."""
+    import tempfile
+
     resolved = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
     companion_path = resolved / _tv_layout.V2_COMPANION_REL_PATH
     umap_path = resolved / "upstream-map.toml"
     if not companion_path.is_file() or not umap_path.is_file():
         return PineCompanionCockpitSummary()
     try:
-        audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
-    except (OSError, ValueError, _tv_layout.UpstreamMapAdmissionError):
+        raw_src = companion_path.read_text(encoding="utf-8")
+        raw_sha = hashlib.sha256(raw_src.encode("utf-8")).hexdigest()
+        code_only, uncommented, scan_ok = _scan_pine_code(raw_src)
+        if not scan_ok:
+            return PineCompanionCockpitSummary()
+        raw_alert_calls = len(re.findall(r"(?m)(?<![\w.])alert\s*\(", code_only))
+        exec_ac_count = len(re.findall(r"(?<![\w.])alertcondition\s*\(", code_only))
+        masked_req_calls = len(re.findall(r"(?<![\w.])request\.[a-z_]+\s*\(", code_only))
+        masked_plot_slots = _tv_layout.estimate_pine_plot_slots(code_only)
+        display_msgs_ok = _validate_pine_display_messages(code_only, uncommented)
+        sanitized_src = _blank_non_exec_alertcondition_tokens(raw_src, code_only)
+        if sanitized_src == raw_src:
+            expected_audit_sha = raw_sha
+            audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
+            script_path = audit.script_path
+        else:
+            expected_audit_sha = hashlib.sha256(sanitized_src.encode("utf-8")).hexdigest()
+            with tempfile.TemporaryDirectory() as _td:
+                tmp_pine = Path(_td) / companion_path.name
+                tmp_pine.write_text(sanitized_src, encoding="utf-8")
+                audit = _tv_layout.audit_pure_upstream_pine_script(tmp_pine, resolved)
+            script_path = _tv_layout.V2_COMPANION_REL_PATH
+    except (OSError, UnicodeDecodeError, ValueError, _tv_layout.UpstreamMapAdmissionError):
+        return PineCompanionCockpitSummary()
+    if not hmac.compare_digest(audit.script_sha256, expected_audit_sha):
         return PineCompanionCockpitSummary()
     ta_pin = next(
         (imp for imp in audit.imports_found if imp.startswith("TradingView/ta/")),
-        "TradingView/ta/14",
+        "MISSING",
+    )
+    passes = bool(
+        audit.passes_v2_contract
+        and not audit.gated_upgrade_imports
+        and ta_pin == "TradingView/ta/14"
+        and raw_alert_calls == 0
+        and exec_ac_count == 3
+        and masked_plot_slots <= audit.max_plot_slots
+        and display_msgs_ok
     )
     return PineCompanionCockpitSummary(
-        script_path=audit.script_path,
+        script_path=script_path,
         loc=audit.loc,
-        plot_slots=audit.plot_slots,
+        plot_slots=masked_plot_slots,
         max_plot_slots=audit.max_plot_slots,
-        request_calls=audit.request_calls,
-        alertcondition_count=audit.alertcondition_count,
+        request_calls=masked_req_calls,
+        alertcondition_count=exec_ac_count,
+        raw_alert_calls=raw_alert_calls,
         show_card_default_false=audit.show_card_default_false,
         plot_vwap_default_false=audit.plot_vwap_default_false,
         clean_status_line=audit.clean_status_line,
         min_price_pane_height_pct=_tv_layout.MIN_PRICE_PANE_HEIGHT_PCT,
         max_lower_subpanes=_tv_layout.MAX_LOWER_SUBPANES,
         admitted_ta_pin=ta_pin,
-        passes_v2_contract=audit.passes_v2_contract,
+        cv_verified=False,
+        passes_v2_contract=passes,
     )
 
 
@@ -1112,50 +1379,78 @@ def build_tv_upstream_catalog_dfs(
     repo_root: Path | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Build live TradingView upstream indicator catalog & ta/14 status DataFrames."""
+    resolved = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
     admitted_libs: frozenset[str] = frozenset()
-    if repo_root is not None and (repo_root / "upstream-map.toml").is_file():
+    umap_ok = False
+    if (resolved / "upstream-map.toml").is_file():
         try:
-            admitted_libs = _tv_layout.load_admitted_tv_libraries(repo_root)
-        except (OSError, _tv_layout.UpstreamMapAdmissionError):
+            admitted_libs = _tv_layout.load_admitted_tv_libraries(resolved)
+            umap_ok = True
+        except (OSError, UnicodeDecodeError, ValueError, _tv_layout.UpstreamMapAdmissionError):
             admitted_libs = frozenset()
 
     catalog_rows: list[dict[str, str]] = []
     for item in _OFFICIAL_TV_BUILTINS:
         row = dict(item)
-        if row["kind"] == "Pine v6 Library" and admitted_libs:
-            row["status"] = (
-                "ADMITTED_IN_UPSTREAM_MAP"
-                if row["component"] in admitted_libs
-                else "NOT_IN_UPSTREAM_MAP"
-            )
+        if row["kind"] == "Pine v6 Library":
+            if umap_ok and row["component"] in admitted_libs:
+                row["status"] = "ADMITTED_IN_UPSTREAM_MAP"
+            else:
+                row["status"] = "NOT_IN_UPSTREAM_MAP"
+                row["notes"] = (
+                    "Not admitted in upstream-map.toml"
+                    if umap_ok
+                    else "upstream-map.toml missing or unreadable"
+                )
         catalog_rows.append(row)
 
+    _lib_pins: dict[str, tuple[str, str, str, str]] = {
+        "TradingView/ta": (
+            "TradingView/ta/14",
+            "v14 (2026-08-04, 57 exports)",
+            "v14",
+            "NOT_ADMITTED",
+        ),
+        "TradingView/RelativeValue": (
+            "TradingView/RelativeValue/3",
+            "v3 (2024-11-26, 3 exports)",
+            "v3",
+            "NOT_ADMITTED",
+        ),
+        "PineCoders/Time": ("PineCoders/Time/5", "v5 (ADMITTED_ACTIVE)", "v5", "NOT_ADMITTED"),
+    }
     diff_rows: list[dict[str, str]] = []
     for item in _TA14_UPGRADE_DIFF:
         row = dict(item)
-        if admitted_libs:
-            lib = row["library"]
-            if lib == "TradingView/ta":
-                if "TradingView/ta/14" in admitted_libs:
-                    row["current_pin"] = "v14 (2026-08-04, 57 exports)"
-                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
-                else:
-                    row["current_pin"] = "v10 (2025-04-24, 47 exports)"
-                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
-            elif lib == "TradingView/RelativeValue":
-                if "TradingView/RelativeValue/3" in admitted_libs:
-                    row["current_pin"] = "v3 (2024-11-26, 3 exports)"
-                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
-                else:
-                    row["current_pin"] = "Indirect via ta/10"
-                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
-            elif lib == "PineCoders/Time":
-                if "PineCoders/Time/5" in admitted_libs:
-                    row["current_pin"] = "v5 (ADMITTED_ACTIVE)"
-                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
-                else:
-                    row["current_pin"] = "Not yet admitted"
-                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
+        lib = row["library"]
+        if lib in _lib_pins:
+            req_id, active_pin, short_ver, fallback_pin = _lib_pins[lib]
+            if not umap_ok:
+                row.update(
+                    current_pin="UNAVAILABLE",
+                    target_upgrade="UNAVAILABLE",
+                    migration_gate="GATED_PENDING_UPSTREAM_MAP_BUMP",
+                    verification_required="upstream-map.toml missing or unreadable",
+                )
+            elif req_id in admitted_libs:
+                row.update(
+                    current_pin=active_pin,
+                    target_upgrade=f"{short_ver} (ADMITTED_ACTIVE)",
+                    migration_gate="ADMITTED_ACTIVE_ON_MAIN",
+                    verification_required="Admitted in upstream-map.toml",
+                )
+            else:
+                cur = (
+                    "v10 (2025-04-24, 47 exports)"
+                    if lib == "TradingView/ta" and "TradingView/ta/10" in admitted_libs
+                    else fallback_pin
+                )
+                row.update(
+                    current_pin=cur,
+                    target_upgrade=f"{short_ver} (GATED)",
+                    migration_gate="GATED_PENDING_UPSTREAM_MAP_BUMP",
+                    verification_required="Pending upstream-map.toml admission",
+                )
         diff_rows.append(row)
 
     return pl.DataFrame(catalog_rows), pl.DataFrame(diff_rows)
@@ -1176,19 +1471,69 @@ def _build_upstream_retirement_scoreboard_rows(
 ) -> list[dict[str, str]]:
     """Build live Direct SOTA Upstream Legacy Retirement scoreboard from canonical #462 audit."""
     legacy_loc = 2771
-    loc_red_pct = round((1.0 - (pine.loc / float(legacy_loc))) * 100.0, 1)
     legacy_slots = 142
+    legacy_ac = 48
+    has_audit = pine.loc > 0
+    loc_red_pct = round((1.0 - (pine.loc / float(legacy_loc))) * 100.0, 1) if has_audit else 0.0
     slots_removed = legacy_slots - pine.plot_slots
-    slots_red_pct = round((slots_removed / float(legacy_slots)) * 100.0, 2)
+    slots_red_pct = round((slots_removed / float(legacy_slots)) * 100.0, 2) if has_audit else 0.0
     req_removed = 36 - pine.request_calls
-    req_red_pct = round((req_removed / 36.0) * 100.0, 2)
+    req_red_pct = round((req_removed / 36.0) * 100.0, 2) if has_audit else 0.0
+    ac_red_pct = (
+        round(((legacy_ac - pine.alertcondition_count) / float(legacy_ac)) * 100.0, 2)
+        if has_audit
+        else 0.0
+    )
+    pin_ok = pine.admitted_ta_pin == "TradingView/ta/14"
+    loc_ok = (
+        has_audit
+        and pine.passes_v2_contract
+        and pin_ok
+        and pine.loc < _tv_layout.V2_COMPANION_MAX_LOC
+    )
+    slots_ok = has_audit and pine.passes_v2_contract and pine.plot_slots <= pine.max_plot_slots
+    req_ok = has_audit and pine.passes_v2_contract and pine.request_calls <= 1
+    ac_ok = (
+        has_audit
+        and pine.passes_v2_contract
+        and pine.alertcondition_count == 3
+        and pine.raw_alert_calls == 0
+    )
+    alert_calls_txt = (
+        str(pine.raw_alert_calls) if pine.raw_alert_calls is not None else "UNVERIFIED"
+    )
+    alert_red_txt = (
+        f"-{ac_red_pct:.2f}% / -100%"
+        if has_audit and pine.raw_alert_calls == 0
+        else f"-{ac_red_pct:.2f}% / DRIFT({alert_calls_txt})"
+        if has_audit
+        else "UNVERIFIED"
+    )
+    layout_ok = (
+        has_audit
+        and pine.passes_v2_contract
+        and pine.show_card_default_false
+        and pine.plot_vwap_default_false
+        and pine.clean_status_line
+    )
+    layout_status = (
+        "CV_VERIFIED"
+        if layout_ok and pine.cv_verified
+        else "UNVERIFIED_VISUAL"
+        if layout_ok
+        else "AUDIT_DRIFT"
+    )
     return [
         {
             "surface": "Pine v6 Companion LOC",
             "legacy_main": "2,771 LOC (4 files)",
-            "direct_upstream_target": f"{pine.loc} LOC ({pine.admitted_ta_pin}, #462)",
-            "reduction_delta": f"-{loc_red_pct:.1f}% ({pine.loc}/2,771)",
-            "status": "MERGED_462" if pine.passes_v2_contract else "AUDIT_DRIFT",
+            "direct_upstream_target": (
+                f"{pine.loc} LOC ({pine.admitted_ta_pin}, #462)" if has_audit else "UNVERIFIED"
+            ),
+            "reduction_delta": (
+                f"-{loc_red_pct:.1f}% ({pine.loc}/2,771)" if has_audit else "UNVERIFIED"
+            ),
+            "status": "MERGED_462" if loc_ok else "AUDIT_DRIFT",
         },
         {
             "surface": "Runtime Plot Slots",
@@ -1196,9 +1541,13 @@ def _build_upstream_retirement_scoreboard_rows(
             "direct_upstream_target": (
                 f"{pine.plot_slots} / {_tv_layout.TV_HARD_PLOT_SLOT_LIMIT} "
                 f"(cap {pine.max_plot_slots})"
+                if has_audit
+                else "UNVERIFIED"
             ),
-            "reduction_delta": f"-{slots_removed} (-{slots_red_pct:.2f}%)",
-            "status": "MERGED_462",
+            "reduction_delta": (
+                f"-{slots_removed} (-{slots_red_pct:.2f}%)" if has_audit else "UNVERIFIED"
+            ),
+            "status": "MERGED_462" if slots_ok else "AUDIT_DRIFT",
         },
         {
             "surface": "Custom Indicator Blocks",
@@ -1210,16 +1559,24 @@ def _build_upstream_retirement_scoreboard_rows(
         {
             "surface": "request.security* Calls",
             "legacy_main": "36 calls",
-            "direct_upstream_target": f"{pine.request_calls} causal 2-idx HTF",
-            "reduction_delta": f"-{req_removed} (-{req_red_pct:.2f}%)",
-            "status": "MERGED_462",
+            "direct_upstream_target": (
+                f"{pine.request_calls} causal 2-idx HTF" if has_audit else "UNVERIFIED"
+            ),
+            "reduction_delta": (
+                f"-{req_removed} (-{req_red_pct:.2f}%)" if has_audit else "UNVERIFIED"
+            ),
+            "status": "MERGED_462" if req_ok else "AUDIT_DRIFT",
         },
         {
             "surface": "alertcondition / alert()",
             "legacy_main": "48 ac / 17 alert()",
-            "direct_upstream_target": f"{pine.alertcondition_count} display ac / 0 alert()",
-            "reduction_delta": "-93.75% / -100%",
-            "status": "MERGED_462",
+            "direct_upstream_target": (
+                f"{pine.alertcondition_count} display ac / {alert_calls_txt} alert()"
+                if has_audit
+                else "UNVERIFIED"
+            ),
+            "reduction_delta": alert_red_txt,
+            "status": "MERGED_462" if ac_ok else "AUDIT_DRIFT",
         },
         {
             "surface": "CDP :9223 Browser Hooks",
@@ -1238,8 +1595,10 @@ def _build_upstream_retirement_scoreboard_rows(
             "reduction_delta": (
                 f"i_show_card={str(not pine.show_card_default_false).lower()} | "
                 f"clean_status={pine.clean_status_line}"
+                if has_audit
+                else "UNVERIFIED"
             ),
-            "status": "CV_VERIFIED",
+            "status": layout_status,
         },
         {
             "surface": "Rule-612 Risk Kernel",

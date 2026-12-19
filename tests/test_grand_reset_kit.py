@@ -442,9 +442,13 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert traces_pipe["processors"] == ["memory_limiter", "batch/mlflow"]
     assert traces_pipe["exporters"] == ["otlp_http/mlflow"]
     logs_pipe = otel_cfg["service"]["pipelines"]["logs"]
-    assert "filelog" in logs_pipe["receivers"] and "otlp" in logs_pipe["receivers"]
-    assert "resource/filelog" in logs_pipe["processors"]
+    filelog_pipe = otel_cfg["service"]["pipelines"]["logs/filelog"]
+    assert logs_pipe["receivers"] == ["otlp"]
     assert "otlp_http/loki" in logs_pipe["exporters"]
+    assert filelog_pipe["receivers"] == ["filelog"]
+    assert "resource/filelog" in filelog_pipe["processors"]
+    assert not any(proc.startswith("batch") for proc in filelog_pipe["processors"])
+    assert "otlp_http/loki" in filelog_pipe["exporters"]
     assert otel_cfg["exporters"]["otlp_http/loki"]["endpoint"] == "http://loki:3100/otlp"
     assert "/sota-data/live/manifests/*.log" in otel_cfg["receivers"]["filelog"]["include"]
     assert otel_cfg["processors"]["resource/filelog"]["attributes"] == [
