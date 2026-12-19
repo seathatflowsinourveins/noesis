@@ -3264,9 +3264,9 @@ def paper_farm() -> list[dict[str, Any]]:
                 "rapid_reentries_admitted_total": _safe_int(counters.get("reentries"), 0),
                 "auto_reverses_dispatched_total": _safe_int(counters.get("reverses"), 0),
                 "adverse_below_entry_cuts_total": (
-                    _safe_int(counters["adverse_below_entry_cuts"], 0)
-                    if counters.get("adverse_below_entry_cuts") is not None
-                    and not isinstance(counters.get("adverse_below_entry_cuts"), bool)
+                    counters["adverse_below_entry_cuts"]
+                    if type(counters.get("adverse_below_entry_cuts")) is int
+                    and counters["adverse_below_entry_cuts"] >= 0
                     else None
                 ),
                 "micro_live_1share_enabled": wave8["micro_live_1share_enabled"],

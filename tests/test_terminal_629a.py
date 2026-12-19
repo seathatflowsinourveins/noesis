@@ -734,6 +734,134 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     assert bndm._admitted_watchlist_id(None) == "UNKNOWN"
     assert bndm._admitted_watchlist_id("357504680") == "357504680"
     assert bndm._admitted_watchlist_id("357553990") == "357553990"
+
+    # P2-p5: exercise build_manifest directly with stubbed probes & malformed/valid inputs.
+    import tempfile
+    from unittest.mock import patch
+
+    apps_file = Path(bndm.__file__).parent / "apps.json"
+    orig_read_text = Path.read_text
+    with tempfile.TemporaryDirectory() as td:
+        tmp_root = Path(td)
+        receipt_path = tmp_root / "tv_mcp_sync_receipt.json"
+        empty_ts = tmp_root / "tearsheets"
+        empty_ts.mkdir()
+        malformed_apps = json.dumps([{"tabs": {"t1": {"layout": []}}}])
+
+        def _read_apps_malformed(
+            self: Path,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> str:
+            if self == apps_file:
+                return malformed_apps
+            return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "official_tv_mcp": {"authenticated": False, "status": "OFFLINE"},
+                    "cloud_watchlist": {"watchlist_id": "357054653", "symbol_count": 99},
+                    "pine_cloud_validations": {"a": 1},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(bndm, "_http_probe", return_value=(0, "OFFLINE", b"")),
+            patch.object(bndm, "TV_RECEIPT_PATH", receipt_path),
+            patch.object(bndm, "TEARSHEETS_DIR", empty_ts),
+            patch.object(Path, "read_text", _read_apps_malformed),
+        ):
+            bad_doc = bndm.build_manifest(openbb_widgets_count=31)
+        bad_by_id = {s["surface_id"]: s for s in bad_doc["surfaces"]}
+        assert "tabs=UNKNOWN" in bad_by_id["openbb_backend"]["counts_summary"]
+        assert bad_by_id["tradingview_mcp_pine"]["counts_summary"] == (
+            "pine_v6=1/4 | watchlist_id=UNKNOWN"
+        )
+        assert "99" not in bad_by_id["tradingview_mcp_pine"]["counts_summary"]
+
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "official_tv_mcp": {"authenticated": True, "status": "UP"},
+                    "cloud_watchlist": {"watchlist_id": "357504680", "symbol_count": 12},
+                    "pine_cloud_validations": {"a": 1, "b": 2},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(bndm, "_http_probe", return_value=(0, "OFFLINE", b"")),
+            patch.object(bndm, "TV_RECEIPT_PATH", receipt_path),
+            patch.object(bndm, "TEARSHEETS_DIR", empty_ts),
+        ):
+            ok_doc = bndm.build_manifest(openbb_widgets_count=31)
+        ok_by_id = {s["surface_id"]: s for s in ok_doc["surfaces"]}
+        assert "tabs=2" in ok_by_id["openbb_backend"]["counts_summary"]
+        assert ok_by_id["tradingview_mcp_pine"]["counts_summary"] == (
+            "pine_v6=2/4 | watchlist_id=357504680 (12 syms)"
+        )
+
+        # P1-p5: /tier0/paper-farm never turns invalid/missing/bool/negative cuts into 0 or LIVE 83.
+        live_dir = tmp_root / "live_manifests"
+        paper_dir = tmp_root / "paper_manifests"
+        live_dir.mkdir()
+        paper_dir.mkdir()
+        now_iso = datetime.now(UTC).isoformat()
+        (live_dir / "paper_farm_execution_status.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": now_iso,
+                    "paper_only": False,
+                    "adverse_below_entry_cuts_total": 83,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (paper_dir / "paper_farm_live_performance_manifest.json").write_text(
+            json.dumps({"generated_at_utc": now_iso, "paper_only": True, "per_lane": {}}),
+            encoding="utf-8",
+        )
+        (paper_dir / "paper_farm_live_auto_entry_status.json").write_text(
+            json.dumps({"generated_at_utc": now_iso, "paper_only": True, "accounts": {}}),
+            encoding="utf-8",
+        )
+        cut_cases: list[tuple[dict[str, object], int | None]] = [
+            ({"adverse_below_entry_cuts": "UNKNOWN"}, None),
+            ({}, None),
+            ({"adverse_below_entry_cuts": None}, None),
+            ({"adverse_below_entry_cuts": True}, None),
+            ({"adverse_below_entry_cuts": False}, None),
+            ({"adverse_below_entry_cuts": -1}, None),
+            ({"adverse_below_entry_cuts": 0}, 0),
+            ({"adverse_below_entry_cuts": 5}, 5),
+        ]
+        with (
+            patch.object(openbb_main, "MANIFEST_DIR", paper_dir),
+            patch.object(openbb_main, "LIVE_MANIFEST_DIR", live_dir),
+        ):
+            for counters, expected in cut_cases:
+                (paper_dir / "paper_farm_execution_status.json").write_text(
+                    json.dumps(
+                        {
+                            "generated_at_utc": now_iso,
+                            "status": "SUPERVISING",
+                            "active_session": "RTH",
+                            "paper_only": True,
+                            "rate_budget_live_rpm": {
+                                "per_account": {"ALPACA_PA1": {"counters": counters}}
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                pf_resp = client.get("/tier0/paper-farm")
+                assert pf_resp.status_code == 200
+                pa1 = next(r for r in pf_resp.json() if r["account"] == "ALPACA_PA1")
+                assert pa1["adverse_below_entry_cuts_total"] is expected
+
     assert "18080" in widgets["tier0_iframe_optuna_dashboard"]["endpoint"]
     assert "13000" in widgets["tier0_iframe_dagster_lineage"]["endpoint"]
     assert (
