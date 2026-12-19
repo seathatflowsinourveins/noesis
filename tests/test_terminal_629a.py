@@ -61,7 +61,7 @@ from tier0_sota.terminal.radar import build_radar_benchmark_fixture
 from tier0_sota.terminal.router import create_terminal_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_APPS_JSON_SHA256 = "fa05ce6149f5090a0699a90e0f1dddfdbfa91e1e5b0f7ff5790a156c698f490e"
+EXPECTED_APPS_JSON_SHA256 = "c03497c6b1d6f8cd823dc93043c3ed94223526a9617b59c3cb43919f1299f127"
 
 
 def _load_mcp_module() -> Any:
@@ -638,6 +638,7 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     }
     expected_wave21_gets = {
         "/tier0/finos-all-market-5pillar",
+        "/tier0/all-lanes-provenance",
     }
     assert len(expected_original_34) == 34
     assert len(expected_terminal_5) == 5
@@ -645,7 +646,7 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
         get_paths
         == expected_original_34 | expected_wave2_gets | expected_wave21_gets | expected_terminal_5
     )
-    assert len(openbb_paths) == 44
+    assert len(openbb_paths) == 45
     assert "/terminal" not in openbb_paths
     assert "/terminal/static/{asset_path}" not in openbb_paths
 
@@ -657,11 +658,215 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     apps = client.get("/apps.json").json()
     assert len(widgets) == 32
     assert len(apps) == 1
-    assert len(apps[0]["tabs"]) == 6
-    apps_sha = hashlib.sha256(
-        (REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "apps.json").read_bytes()
-    ).hexdigest()
-    assert apps_sha == EXPECTED_APPS_JSON_SHA256
+    assert len(apps[0]["tabs"]) == 2
+    apps_bytes = (REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "apps.json").read_bytes()
+    assert hashlib.sha256(apps_bytes).hexdigest() == EXPECTED_APPS_JSON_SHA256
+
+    # Grand Reset clean rebuild invariants: 0 forbidden tokens in apps/widgets/manifest builder.
+    apps_text = apps_bytes.decode("utf-8")
+    widgets_text = json.dumps(widgets)
+    manifest_src = (
+        REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "build_native_dashboard_manifest.py"
+    ).read_text(encoding="utf-8")
+    for token in (
+        "tier0_finos_live_tier1",
+        "357054653",
+        "11-GICS",
+        ":2718",
+        ":2719",
+        ":12720",
+        ":12736",
+    ):
+        assert token not in apps_text, f"Forbidden token {token!r} in apps.json"
+        assert token not in widgets_text, f"Forbidden token {token!r} in widgets.json"
+        assert token not in manifest_src, f"Forbidden token {token!r} in manifest builder"
+    for stale_h in ("H109", "H110", "H111", "H112", "H113", "H114"):
+        assert stale_h not in apps_text, f"Stale hypothesis {stale_h!r} in apps.json"
+        assert stale_h not in widgets_text, f"Stale hypothesis {stale_h!r} in widgets.json"
+    mounted_ids = [item["i"] for tab in apps[0]["tabs"].values() for item in tab["layout"]]
+    assert "tier0_all_lanes_provenance" in mounted_ids
+    assert "tier0_finos_live_tier1" not in mounted_ids
+    assert all(wid in widgets for wid in mounted_ids)
+    # 0 overlapping rectangles in either Operate-mode tab.
+    for tab_id, tab in apps[0]["tabs"].items():
+        items = tab["layout"]
+        for i, a in enumerate(items):
+            for b in items[i + 1 :]:
+                overlap_x = a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
+                overlap_y = a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+                assert not (overlap_x and overlap_y), f"Tab {tab_id} overlap: {a} vs {b}"
+
+    # Strict Pydantic v2 model positive + negative fail-closed checks.
+    from decimal import Decimal
+
+    from pydantic import ValidationError
+
+    valid_ts = "2026-12-18T15:00:00Z"
+    assert (
+        openbb_main.PaperLaneProvenanceV1(
+            lane_id="IBKR_DU_4002",
+            account_id="DU123456",
+            venue="IBKR",
+            active_session="RTH",
+            observed_at_utc=valid_ts,
+            equity_usd=100000.0,
+            equity_is_usd=True,
+            ibkr_port=4002,
+        ).paper_only
+        is True
+    )
+    for bad_prov in (
+        {"lane_id": "IBKR_DU_4002", "account_id": "U123456", "venue": "IBKR", "ibkr_port": 4002},
+        {"lane_id": "IBKR_DU_4002", "account_id": "DU123456", "venue": "IBKR", "ibkr_port": 4001},
+        {"lane_id": "ALPACA_PA1", "account_id": "ALPACA_LIVE1", "venue": "ALPACA"},
+        {"lane_id": "ALPACA_PA1", "account_id": "PA1", "venue": "ALPACA", "extra_field": 1},
+    ):
+        with pytest.raises(ValidationError):
+            openbb_main.PaperLaneProvenanceV1.model_validate(
+                {
+                    "active_session": "RTH",
+                    "observed_at_utc": valid_ts,
+                    **bad_prov,
+                }
+            )
+
+    assert (
+        openbb_main.ShareProtectionVerdictV1(
+            lane_id="ALPACA_PA1",
+            coverage_present=True,
+            orders_readable=True,
+            whole_shares=10,
+            natively_protected_shares=10,
+            synthetically_supervised_shares=0,
+            unprotected_shares_count=0,
+            fractional_unprotected_qty=Decimal("0"),
+            executable_stop_cover_shares=10,
+            status="PROTECTED",
+            reason="OK",
+        ).unprotected_shares_count
+        == 0
+    )
+    for bad_prot in (
+        dict(
+            coverage_present=False,
+            orders_readable=True,
+            whole_shares=0,
+            natively_protected_shares=0,
+            synthetically_supervised_shares=0,
+            unprotected_shares_count=0,
+            fractional_unprotected_qty=Decimal("0"),
+            executable_stop_cover_shares=0,
+            status="PROTECTED",
+        ),
+        dict(
+            coverage_present=True,
+            orders_readable=True,
+            whole_shares=10,
+            natively_protected_shares=9,
+            synthetically_supervised_shares=0,
+            unprotected_shares_count=1,
+            fractional_unprotected_qty=Decimal("0"),
+            executable_stop_cover_shares=9,
+            status="PROTECTED",
+        ),
+        dict(
+            coverage_present=True,
+            orders_readable=True,
+            whole_shares=10,
+            natively_protected_shares=10,
+            synthetically_supervised_shares=0,
+            unprotected_shares_count=0,
+            fractional_unprotected_qty=Decimal("0.25"),
+            executable_stop_cover_shares=10,
+            status="PROTECTED",
+        ),
+        dict(
+            coverage_present=True,
+            orders_readable=True,
+            whole_shares=10,
+            natively_protected_shares=10,
+            synthetically_supervised_shares=0,
+            unprotected_shares_count=0,
+            fractional_unprotected_qty=Decimal("0"),
+            executable_stop_cover_shares=0,
+            status="PROTECTED",
+        ),
+        dict(
+            coverage_present=True,
+            orders_readable=True,
+            whole_shares=10,
+            natively_protected_shares=0,
+            synthetically_supervised_shares=10,
+            unprotected_shares_count=0,
+            fractional_unprotected_qty=Decimal("0"),
+            executable_stop_cover_shares=0,
+            guard_heartbeat_age_secs=None,
+            guard_price_age_secs=10.0,
+            status="PROTECTED",
+        ),
+    ):
+        with pytest.raises(ValidationError):
+            openbb_main.ShareProtectionVerdictV1.model_validate(
+                {"lane_id": "ALPACA_PA1", "reason": "TEST", **bad_prot}
+            )
+
+    good_opt = openbb_main.OptunaEligibilityV1(
+        real_sip_nyse_sessions=20,
+        mature_alerts_per_track=30,
+        feed_source="SIP",
+        delayed=False,
+        pbo=Decimal("0.49"),
+        dsr=Decimal("0.95"),
+        spa_p=Decimal("0.049"),
+        risk_py_sha256=RISK_KERNEL_SHA256,
+        generated_at_utc=valid_ts,
+    )
+    assert good_opt.blocking_reasons(now=datetime(2026, 12, 18, 15, 5, tzinfo=UTC)) == []
+    for kw, expected_reason in (
+        ({"real_sip_nyse_sessions": 19}, "SESSIONS_LT_20"),
+        ({"mature_alerts_per_track": 29}, "MATURE_ALERTS_LT_30"),
+        ({"feed_source": "IEX"}, "FEED_NOT_SIP"),
+        ({"delayed": True}, "FEED_DELAYED"),
+        ({"pbo": Decimal("0.50")}, "PBO_GE_0_50"),
+        ({"dsr": Decimal("0.94")}, "DSR_LT_0_95"),
+        ({"spa_p": Decimal("0.05")}, "SPA_P_GE_0_05"),
+        ({"risk_py_sha256": "deadbeef"}, "RISK_SHA256_MISMATCH"),
+        ({"generated_at_utc": "2026-12-19T15:00:00Z"}, "GENERATED_AT_INVALID_OR_FUTURE"),
+    ):
+        mutated = good_opt.model_copy(update=kw)
+        assert expected_reason in mutated.blocking_reasons(
+            now=datetime(2026, 12, 18, 15, 5, tzinfo=UTC)
+        )
+
+    # Grafana dashboard: 15s refresh, 0 overlaps, freshness guards, unclipped >100 score.
+    graf_ord = json.loads(
+        (
+            REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0-order-presets-momentum.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert graf_ord["refresh"] == "15s"
+    g_panels = graf_ord["panels"]
+    for i, a in enumerate(g_panels):
+        ga = a["gridPos"]
+        assert ga["x"] + ga["w"] <= 24
+        for b in g_panels[i + 1 :]:
+            gb = b["gridPos"]
+            ox = ga["x"] < gb["x"] + gb["w"] and gb["x"] < ga["x"] + ga["w"]
+            oy = ga["y"] < gb["y"] + gb["h"] and gb["y"] < ga["y"] + ga["h"]
+            assert not (ox and oy), f"Grafana overlap: {a['id']} vs {b['id']}"
+        for tgt in a["targets"]:
+            assert "timestamp(" in tgt["expr"]
+            assert "or vector(0)" not in tgt["expr"]
+    p8 = {p["id"]: p for p in g_panels}[8]
+    assert "max" not in p8["fieldConfig"]["defaults"]
+    assert p8["fieldConfig"]["defaults"]["softMax"] >= 150
+
+    # Verify :1420 CORS compatibility + fail-closed GET /tier0/all-lanes-provenance.
+    prov_resp = client.get("/tier0/all-lanes-provenance")
+    assert prov_resp.status_code == 200
+    prov_rows = prov_resp.json()
+    assert len(prov_rows) == 4
+    assert all(r["paper_only"] is True and r["live_execution_enabled"] is False for r in prov_rows)
 
     # Verify :1420 CORS compatibility
     cors_resp = client.get("/health", headers={"Origin": "http://127.0.0.1:1420"})

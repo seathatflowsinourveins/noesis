@@ -1,308 +1,136 @@
 [
   {
-    "name": "Tier-0 SOTA Upstream-Native Cockpit",
+    "name": "Tier-0 SOTA Operate-Mode Cockpit",
     "img": "",
     "img_dark": "",
     "img_light": "",
-    "description": "100% upstream-native institutional cockpit (32 widgets / 6 tabs): verbatim unmodified NautilusTrader v2 / skfolio CPCV / ml4t-diagnostic / SHAP tearsheets, real Valkey aggrid-livegrid WebSocket blotters, DuckDB/6-Gate/TCA tables, linked Symbol Focus Per-Symbol Performance Cockpit, ADR-0043 Catalyst Schedule & Event Intelligence tab (TradingView LWC v5 timeline + PIT schedule + L/S incentive factors + research RAG), All-Market Movers by Daily Change (%), and native FINOS iframe embeds for Optuna (:8080), Allure 3 (:8793), Dagster (:3000), Zensical (:8010), and Grafana (:13001). Zero hand-coded charts, zero React Flow/Mermaid diagrams, zero Markdown walls.",
+    "description": "Pure upstream-native PAPER-only Operate-mode cockpit (2 tabs): all-lanes provenance and Optuna eligibility, 4-account paper farm status, live positions stream, staged half-auto tickets, TCA reconciliation, Alertmanager triage, all-market movers, watched movers, after-alert rank, Grafana (:13001), Optuna (:8080), Dagster (:3000), and live-probed portal directory. Zero live-account widgets mounted on PAPER tabs.",
     "allowCustomization": true,
     "prompts": [
-      "Live Tier-1 Lossless Audit (read-only, zero order actions): Inspect tier0_finos_live_tier1 and tier0_finos_live_positions. Verify unprotected_shares == 0 and Rule-612 <= 2.00% compliance.",
-      "Pre-Wall 6-Gate & Verbatim Tearsheets Review (<= 2026-10-15): Compare H109..H114 in tier0_prewall_trial_and_six_gate_scoreboard alongside verbatim Nautilus/skfolio/ml4t/SHAP tearsheets in tier0_tearsheets_and_mlflow_index.",
+      "All-Lanes PAPER Provenance & Protection Check (read-only, zero order actions): Inspect tier0_all_lanes_provenance and tier0_finos_live_positions. Verify paper_only=true, unprotected_shares_count == 0, fractional_unprotected_qty == 0, and equity_is_usd=true.",
+      "Optuna Eligibility Gate Audit (read-only): Inspect tier0_all_lanes_provenance for real_sip_nyse_sessions >= 20, mature_alerts_per_track >= 30, feed_source=SIP, delayed=false, PBO < 0.50, DSR >= 0.95, and SPA p < 0.05.",
       "Paper Farm TCA, Tickets & Alerts Triage (read-only): Combine tier0_paper_farm_status, tier0_tv_half_auto_tickets (verify semi_auto_confirmed=false), tier0_live_momentum_alerts, and tier0_sim_vs_paper_tca_reconciliation.",
-      "Upstream Portals & Per-Symbol Verbatim Fills Check (read-only): Audit tier0_official_portal_directory for any unreachable local/SaaS portals and inspect tier0_persymbol_e2e_strategy_matrix."
+      "Movers & Upstream Portals Check (read-only): Inspect tier0_finos_all_market_5pillar_movers, tier0_finos_live_movers, and tier0_official_portal_directory for any unreachable local or SaaS portals."
     ],
     "tabs": {
-      "native-upstream-backtest-tearsheets": {
-        "id": "native-upstream-backtest-tearsheets",
-        "name": "Native Upstream Backtest & Tearsheets",
+      "paper-operate-desk": {
+        "id": "paper-operate-desk",
+        "name": "Operate · Paper Execution & Provenance",
         "layout": [
           {
-            "i": "tier0_upstream_native_tearsheet_plotly",
+            "i": "tier0_all_lanes_provenance",
             "x": 0,
             "y": 0,
             "w": 40,
-            "h": 26
+            "h": 12
           },
           {
-            "i": "tier0_iframe_optuna_dashboard",
+            "i": "tier0_paper_farm_status",
             "x": 0,
-            "y": 26,
+            "y": 12,
             "w": 20,
-            "h": 18
+            "h": 12
           },
           {
-            "i": "tier0_iframe_allure_test_report",
+            "i": "tier0_tv_half_auto_tickets",
             "x": 20,
-            "y": 26,
+            "y": 12,
             "w": 20,
-            "h": 18
-          },
-          {
-            "i": "tier0_tearsheets_and_mlflow_index",
-            "x": 0,
-            "y": 44,
-            "w": 40,
-            "h": 14
-          },
-          {
-            "i": "tier0_prewall_trial_and_six_gate_scoreboard",
-            "x": 0,
-            "y": 58,
-            "w": 40,
-            "h": 15
-          }
-        ]
-      },
-      "live-execution-valkey-blotters": {
-        "id": "live-execution-valkey-blotters",
-        "name": "Live 24/5 Execution & Valkey Blotters",
-        "layout": [
-          {
-            "i": "tier0_finos_live_tier1",
-            "x": 0,
-            "y": 0,
-            "w": 40,
             "h": 12
           },
           {
             "i": "tier0_finos_live_positions",
             "x": 0,
-            "y": 12,
+            "y": 24,
             "w": 40,
             "h": 13
-          },
-          {
-            "i": "tier0_finos_live_movers",
-            "x": 0,
-            "y": 25,
-            "w": 40,
-            "h": 14
-          },
-          {
-            "i": "tier0_paper_farm_status",
-            "x": 0,
-            "y": 39,
-            "w": 20,
-            "h": 11
-          },
-          {
-            "i": "tier0_tv_half_auto_tickets",
-            "x": 20,
-            "y": 39,
-            "w": 20,
-            "h": 11
-          },
-          {
-            "i": "tier0_live_momentum_alerts",
-            "x": 0,
-            "y": 50,
-            "w": 20,
-            "h": 12
           },
           {
             "i": "tier0_sim_vs_paper_tca_reconciliation",
-            "x": 20,
-            "y": 50,
+            "x": 0,
+            "y": 37,
             "w": 20,
             "h": 12
           },
           {
-            "i": "tier0_rpm_and_multifeed_conviction",
-            "x": 0,
-            "y": 62,
-            "w": 40,
-            "h": 13
-          },
-          {
-            "i": "tier0_multi_interval_sota_decisions",
-            "x": 0,
-            "y": 75,
-            "w": 40,
-            "h": 13
-          },
-          {
-            "i": "tier0_first_hint_unusual_volume",
-            "x": 0,
-            "y": 88,
-            "w": 40,
-            "h": 13
-          },
-          {
-            "i": "tier0_finos_live_after_alert_rank",
-            "x": 0,
-            "y": 101,
-            "w": 40,
-            "h": 14
+            "i": "tier0_live_momentum_alerts",
+            "x": 20,
+            "y": 37,
+            "w": 20,
+            "h": 12
           },
           {
             "i": "tier0_629b_tv_paper_order_entry",
             "x": 0,
-            "y": 115,
+            "y": 49,
             "w": 40,
             "h": 13
           }
         ]
       },
-      "live-pipeline-lineage-portals": {
-        "id": "live-pipeline-lineage-portals",
-        "name": "Live Pipeline Lineage & Official Portals",
-        "layout": [
-          {
-            "i": "tier0_iframe_dagster_lineage",
-            "x": 0,
-            "y": 0,
-            "w": 20,
-            "h": 20
-          },
-          {
-            "i": "tier0_iframe_zensical_adrs",
-            "x": 20,
-            "y": 0,
-            "w": 20,
-            "h": 20
-          },
-          {
-            "i": "tier0_official_portal_directory",
-            "x": 0,
-            "y": 20,
-            "w": 40,
-            "h": 14
-          },
-          {
-            "i": "tier0_tv_ecosystem_convergence",
-            "x": 0,
-            "y": 34,
-            "w": 40,
-            "h": 13
-          }
-        ]
-      },
-      "persymbol-performance-manifest-cockpit": {
-        "id": "persymbol-performance-manifest-cockpit",
-        "name": "Per-Symbol Performance Manifest Cockpit",
-        "layout": [
-          {
-            "i": "tier0_persymbol_unified_scorecard",
-            "x": 0,
-            "y": 0,
-            "w": 40,
-            "h": 14,
-            "groups": [
-              "Symbol Focus"
-            ]
-          },
-          {
-            "i": "tier0_persymbol_verbatim_nautilus_fills_plotly",
-            "x": 0,
-            "y": 14,
-            "w": 40,
-            "h": 20,
-            "groups": [
-              "Symbol Focus"
-            ]
-          },
-          {
-            "i": "tier0_persymbol_e2e_strategy_matrix",
-            "x": 0,
-            "y": 34,
-            "w": 40,
-            "h": 16,
-            "groups": [
-              "Symbol Focus"
-            ]
-          },
-          {
-            "i": "tier0_persymbol_tca_parity_strata",
-            "x": 0,
-            "y": 50,
-            "w": 20,
-            "h": 14,
-            "groups": [
-              "Symbol Focus"
-            ]
-          },
-          {
-            "i": "tier0_persymbol_trailing_live_protection",
-            "x": 20,
-            "y": 50,
-            "w": 20,
-            "h": 14,
-            "groups": [
-              "Symbol Focus"
-            ]
-          }
-        ]
-      },
-      "catalyst-schedule-intelligence": {
-        "id": "catalyst-schedule-intelligence",
-        "name": "Catalyst Schedule & Event Intelligence",
-        "layout": [
-          {
-            "i": "tier0_catalyst_timeline_lwc",
-            "x": 0,
-            "y": 0,
-            "w": 40,
-            "h": 18
-          },
-          {
-            "i": "tier0_catalyst_schedule",
-            "x": 0,
-            "y": 18,
-            "w": 40,
-            "h": 14
-          },
-          {
-            "i": "tier0_catalyst_incentive_factors",
-            "x": 0,
-            "y": 32,
-            "w": 20,
-            "h": 12
-          },
-          {
-            "i": "tier0_catalyst_research_insights",
-            "x": 20,
-            "y": 32,
-            "w": 20,
-            "h": 12
-          },
-          {
-            "i": "tier0_catalyst_grafana_iframe",
-            "x": 0,
-            "y": 44,
-            "w": 40,
-            "h": 16
-          }
-        ]
-      },
-      "all-market-movers": {
-        "id": "all-market-movers",
-        "name": "All-Market Movers",
+      "market-research-observability": {
+        "id": "market-research-observability",
+        "name": "Operate · Movers, Research & Portals",
         "layout": [
           {
             "i": "tier0_finos_all_market_5pillar_movers",
             "x": 0,
             "y": 0,
             "w": 40,
+            "h": 16
+          },
+          {
+            "i": "tier0_finos_live_movers",
+            "x": 0,
+            "y": 16,
+            "w": 40,
+            "h": 14
+          },
+          {
+            "i": "tier0_finos_live_after_alert_rank",
+            "x": 0,
+            "y": 30,
+            "w": 40,
+            "h": 14
+          },
+          {
+            "i": "tier0_first_hint_unusual_volume",
+            "x": 0,
+            "y": 44,
+            "w": 40,
+            "h": 12
+          },
+          {
+            "i": "tier0_catalyst_grafana_iframe",
+            "x": 0,
+            "y": 56,
+            "w": 40,
+            "h": 16
+          },
+          {
+            "i": "tier0_iframe_optuna_dashboard",
+            "x": 0,
+            "y": 72,
+            "w": 20,
             "h": 18
+          },
+          {
+            "i": "tier0_iframe_dagster_lineage",
+            "x": 20,
+            "y": 72,
+            "w": 20,
+            "h": 18
+          },
+          {
+            "i": "tier0_official_portal_directory",
+            "x": 0,
+            "y": 90,
+            "w": 40,
+            "h": 14
           }
         ]
       }
     },
-    "groups": [
-      {
-        "name": "Symbol Focus",
-        "type": "endpointParam",
-        "paramName": "symbol",
-        "widgetIds": [
-          "tier0_persymbol_unified_scorecard",
-          "tier0_persymbol_verbatim_nautilus_fills_plotly",
-          "tier0_persymbol_e2e_strategy_matrix",
-          "tier0_persymbol_tca_parity_strata",
-          "tier0_persymbol_trailing_live_protection"
-        ],
-        "defaultValue": "NVDA"
-      }
-    ]
+    "groups": []
   }
 ]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate deterministic, live-probed native_dashboard_manifest.json (portable env paths).
 
-Inventories all 9 official upstream dashboard surfaces (+ TradingView Official MCP + Pine v6)
+Inventories all 8 local official upstream dashboard surfaces (+ TradingView Official MCP + Pine v6)
 with live HTTP status, widget/panel/run/trial/tearsheet counts, URLs, and zero_custom_html_js=true.
 """
 
@@ -163,12 +163,6 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
     opt_code, opt_st, opt_studies, opt_trials = _probe_optuna()
     dag_code, dag_st, dag_assets = _probe_dagster()
     ddb_code, ddb_st, _ = _http_probe("http://127.0.0.1:4213/")
-    mar_code, mar_st, _ = _http_probe(
-        "http://127.0.0.1:2718/",
-        follow_redirects=False,
-        accept_redirects_as_up=True,
-    )
-    mar_token_protected = mar_code in (302, 303)
 
     tv_doc: dict[str, Any] = {}
     if TV_RECEIPT_PATH.is_file():
@@ -181,7 +175,7 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
     tv_pine = _as_dict(tv_doc.get("pine_cloud_validations"))
 
     apps_path = Path(__file__).parent / "apps.json"
-    obb_tabs = 6
+    obb_tabs = 2
     if apps_path.is_file():
         try:
             apps_doc = json.loads(apps_path.read_text(encoding="utf-8"))
@@ -192,7 +186,7 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             ):
                 obb_tabs = len(apps_doc[0]["tabs"])
         except (OSError, json.JSONDecodeError):
-            obb_tabs = 6
+            obb_tabs = 2
 
     surfaces: list[dict[str, Any]] = [
         {
@@ -292,21 +286,6 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "zero_custom_html_js": True,
         },
         {
-            "surface_id": "marimo",
-            "name": "marimo Reactive Quant Workbench",
-            "port": 2718,
-            "url": "http://127.0.0.1:2718/",
-            "http_status": mar_code,
-            "status": mar_st,
-            "token_protected": mar_token_protected,
-            "primary_role": "Reactive Polars/DuckDB exploration across 26.82M pre-wall + 4.74M bear bars",  # noqa: E501
-            "counts_summary": (
-                f"tabs=8 | catalog_bars=26.82M+4.74M_bear | token_protected={str(mar_token_protected).lower()}"  # noqa: E501
-            ),
-            "upstream_engine": "marimo (Apache-2.0)",
-            "zero_custom_html_js": True,
-        },
-        {
             "surface_id": "tradingview_mcp_pine",
             "name": "TradingView Official MCP + Pine v6 Cockpit",
             "port": 443,
@@ -314,21 +293,21 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "http_status": 200 if tv_off.get("authenticated") else 0,
             "status": str(tv_off.get("status") or "UNKNOWN"),
             "primary_role": "Display-only Pine v6 cockpit, Supercharts Bar Replay & semi-auto alerts",  # noqa: E501
-            "counts_summary": f"pine_v6={len(tv_pine)}/4 | watchlist_id={tv_wl.get('watchlist_id', '357054653')} ({tv_wl.get('symbol_count', 0)} syms)",  # noqa: E501
+            "counts_summary": f"pine_v6={len(tv_pine)}/4 | watchlist_id={tv_wl.get('watchlist_id', '357504680')} ({tv_wl.get('symbol_count', 0)} syms)",  # noqa: E501
             "upstream_engine": "TradingView Official Streamable HTTP OAuth 2.1 MCP + pinescript-mcp 0.7.7",  # noqa: E501
             "zero_custom_html_js": True,
         },
     ]
 
     local_up = sum(
-        1 for s in surfaces[:9] if s["status"] == "UP" and s["http_status"] in (200, 302, 303)
+        1 for s in surfaces[:8] if s["status"] == "UP" and s["http_status"] in (200, 302, 303)
     )
     return {
         "schema_version": "tier0.native-dashboard-manifest.v1",
         "generated_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "zero_custom_html_js": True,
         "local_upstream_surfaces_up": local_up,
-        "local_upstream_surfaces_total": 9,
+        "local_upstream_surfaces_total": 8,
         "totals": {
             "openbb_widgets": obb_widgets,
             "grafana_dashboards": graf_dashes,
