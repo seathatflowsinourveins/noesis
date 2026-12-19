@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
-import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -585,7 +585,7 @@ def test_rule612_subpenny_and_penny_delegation_plus_redaction_and_risk_tamper(
 
 
 def test_zero_asserts_ast_hygiene_and_marimo_notebook_contract() -> None:
-    """Verify -O safety (0 asserts), zero hand-built charts/mo.md, and valid Marimo app export."""
+    """Verify -O safety (0 asserts), zero hand-built charts/mo.md, and Marimo retirement stub."""
     for path in (ENGINE_SRC, MARIMO_APP):
         src = path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(path))
@@ -601,35 +601,29 @@ def test_zero_asserts_ast_hygiene_and_marimo_notebook_contract() -> None:
             assert forbidden not in src, f"Forbidden UI primitive {forbidden!r} in {path}"
 
     app_src = MARIMO_APP.read_text(encoding="utf-8")
-    assert '__generated_with = "0.26.1"' in app_src
-    assert "app = marimo.App(" in app_src
-    assert 'width="full"' in app_src
+    assert "RETIRED_MARIMO_COCKPIT: Final[bool] = True" in app_src
     assert 'if __name__ == "__main__":' in app_src
-    assert "app.run()" in app_src
-    assert "UNVERIFIED (NO DATA)" in app_src
-    assert "format_ranker_display_df(" in app_src
-    assert app_src.count("wrapped_columns=") >= 9
-    assert app_src.count("column_widths=") >= 9
-    for stale in (
-        "111 LOC",
-        "111 / 136",
-        "GATED_PENDING_UPSTREAM_MAP_BUMP",
-        "4/4 upstream",
-        "W39A 4/4 TV",
+    assert "raise SystemExit(" in app_src
+    for forbidden_marimo in (
+        "import marimo",
+        "marimo.App(",
+        "app.run(",
+        ":2718",
+        ":2719",
+        ":12720",
+        ":12736",
     ):
-        assert stale not in app_src, f"Stale pre-#462 copy {stale!r} still in {MARIMO_APP}"
-    assert '"Midpoint & Upstream": view5_body' in app_src
-    assert "TRACK1_PASSIVE_ENTRY_FORBIDDEN" in app_src
-
-    marimo_bin = shutil.which("marimo")
-    if marimo_bin is not None:
-        proc = subprocess.run(
-            [marimo_bin, "check", str(MARIMO_APP)],
-            capture_output=True,
-            text=True,
-            check=False,
+        assert forbidden_marimo not in app_src, (
+            f"Retired Marimo serving token {forbidden_marimo!r} still in {MARIMO_APP}"
         )
-        assert proc.returncode == 0, f"marimo check failed: {proc.stdout}\n{proc.stderr}"
+    proc = subprocess.run(
+        [sys.executable, "-B", "-O", str(MARIMO_APP)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "retired" in proc.stderr.lower()
 
 
 def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
@@ -898,6 +892,270 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
     assert "Paper ($100k)" in board["Live TV Layout 3 (#462)"]["direct_upstream_target"]
     assert "i_show_card=false" in board["Live TV Layout 3 (#462)"]["reduction_delta"]
     assert "clean_status=True" in board["Live TV Layout 3 (#462)"]["reduction_delta"]
+
+    # W81 fail-closed regressions: missing companion/upstream-map.toml and drifted summary
+    missing_root = tmp_path / "missing_repo"
+    missing_root.mkdir()
+    missing_pine = cockpit.load_pine_companion_summary(missing_root)
+    assert missing_pine.passes_v2_contract is False
+    drift_cat_df, drift_diff_df = cockpit.build_tv_upstream_catalog_dfs(missing_root)
+    pine_lib_statuses = {
+        r["status"] for r in drift_cat_df.to_dicts() if r["kind"] == "Pine v6 Library"
+    }
+    assert pine_lib_statuses == {"NOT_IN_UPSTREAM_MAP"}
+    drift_gates = {r["library"]: r["migration_gate"] for r in drift_diff_df.to_dicts()}
+    assert drift_gates["TradingView/ta"] == "GATED_PENDING_UPSTREAM_MAP_BUMP"
+    drifted_summary = missing_pine.model_copy(
+        update={"loc": 180, "plot_slots": 20, "request_calls": 4, "alertcondition_count": 6}
+    )
+    drift_board = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(drifted_summary)
+    }
+    for surf in (
+        "Pine v6 Companion LOC",
+        "Runtime Plot Slots",
+        "request.security* Calls",
+        "alertcondition / alert()",
+    ):
+        assert drift_board[surf]["status"] == "AUDIT_DRIFT"
+    assert drift_board["alertcondition / alert()"]["reduction_delta"] == (
+        "-87.50% / DRIFT(UNVERIFIED)"
+    )
+    # P2-13: start from a passing summary and mutate each budget independently (incl. boundaries).
+    passing_pine = cockpit.load_pine_companion_summary(REPO_ROOT)
+    assert passing_pine.passes_v2_contract is True
+    assert passing_pine.raw_alert_calls == 0
+    assert passing_pine.cv_verified is False
+    pass_board = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(passing_pine)
+    }
+    assert pass_board["Live TV Layout 3 (#462)"]["status"] == "UNVERIFIED_VISUAL"
+    for field_name, bad_val, surface in (
+        ("loc", 150, "Pine v6 Companion LOC"),
+        ("plot_slots", 17, "Runtime Plot Slots"),
+        ("request_calls", 2, "request.security* Calls"),
+        ("alertcondition_count", 4, "alertcondition / alert()"),
+        ("raw_alert_calls", 1, "alertcondition / alert()"),
+        ("admitted_ta_pin", "MISSING", "Pine v6 Companion LOC"),
+        ("show_card_default_false", False, "Live TV Layout 3 (#462)"),
+    ):
+        mut_board = {
+            r["surface"]: r
+            for r in cockpit._build_upstream_retirement_scoreboard_rows(
+                passing_pine.model_copy(update={field_name: bad_val})
+            )
+        }
+        assert mut_board[surface]["status"] == "AUDIT_DRIFT", f"{field_name}={bad_val}"
+    assert {
+        r["surface"]: r
+        for r in cockpit._build_upstream_retirement_scoreboard_rows(
+            passing_pine.model_copy(update={"plot_slots": 16})
+        )
+    }["Runtime Plot Slots"]["status"] == "MERGED_462"
+    # P1-15/16: string literal alert() does not false-fail; tampered message does; bad UTF-8 safe.
+    pine_orig = (REPO_ROOT / "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine").read_text(
+        encoding="utf-8"
+    )
+    p15_root = tmp_path / "p15_repo"
+    (p15_root / "pine" / "pure_upstream").mkdir(parents=True)
+    (p15_root / "upstream-map.toml").write_bytes((REPO_ROOT / "upstream-map.toml").read_bytes())
+    p15_pine = p15_root / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
+    p15_pine.write_text(
+        pine_orig.replace("Pure Upstream Card", "alert() disabled"), encoding="utf-8"
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).raw_alert_calls == 0
+    p15_pine.write_text(
+        pine_orig.replace('\\"order_eligible\\":false', '\\"order_eligible\\":true'),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # P1-17: duplicate JSON keys or wrong condition->signal binding fail closed.
+    p15_pine.write_text(
+        pine_orig.replace(
+            '\\"order_eligible\\":false',
+            '\\"order_eligible\\":true,\\"order_eligible\\":false',
+        ),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    p15_pine.write_text(
+        pine_orig.replace(
+            "PURE_UPSTREAM_EARLY_IGNITION_SHORT", "PURE_UPSTREAM_EARLY_IGNITION_LONG"
+        ).replace('\\"side\\":\\"SELL\\"', '\\"side\\":\\"BUY\\"'),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # R4 #2/#3/#4: suffix {{close}}e2, string concat, and single-quoted alert() bypass fail closed.
+    p15_pine.write_text(pine_orig.replace("{{close}}", "{{close}}e2", 1), encoding="utf-8")
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    p15_pine.write_text(
+        pine_orig.replace(
+            '\\"data_source\\":\\"tradingview_pine_v6\\"}")',
+            '\\"data_source\\":\\"tradingview_pine_v6\\"}" + " extra")',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    p15_pine.write_text(
+        pine_orig
+        + "\nif early_ign_long\n"
+        + "    string p = 'price=\"'\n"
+        + "    alert(p + str.tostring(close) + '\"')\n",
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Phase-4 P1 #3: single-quoted URL literal must not swallow the following alert() call.
+    p15_pine.write_text(
+        pine_orig
+        + "\nif early_ign_long\n"
+        + "    string link = 'https://example.com'\n"
+        + "    alert(link)\n",
+        encoding="utf-8",
+    )
+    url_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert url_sum.raw_alert_calls == 1
+    assert url_sum.passes_v2_contract is False
+    # Phase-4 P1 #4: alertcondition() lines inside triple-quoted literals must not count.
+    ac_block_lines = [
+        ln for ln in pine_orig.splitlines() if ln.lstrip().startswith("alertcondition(")
+    ]
+    non_ac_src = "\n".join(
+        ln for ln in pine_orig.splitlines() if not ln.lstrip().startswith("alertcondition(")
+    )
+    p15_pine.write_text(
+        non_ac_src + "\nstring examples = '''\n" + "\n".join(ac_block_lines) + "\n'''\n",
+        encoding="utf-8",
+    )
+    triple_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert triple_sum.alertcondition_count == 0
+    assert triple_sum.passes_v2_contract is False
+    triple_rows = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(triple_sum)
+    }
+    assert triple_rows["alertcondition / alert()"]["status"] != "MERGED_462"
+    # Unterminated string literal fails closed.
+    p15_pine.write_text(pine_orig + "\nstring broken = 'unclosed\n", encoding="utf-8")
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Phase-5 P1 #1: message= from a following log.info() call cannot satisfy alertcondition.
+    _long_msg = (
+        r'message="{\"schema_version\":\"tier0.tv-display-alert.v1\",'
+        r"\"signal\":\"PURE_UPSTREAM_EARLY_IGNITION_LONG\",\"symbol\":\"{{ticker}}\","
+        r"\"bar_confirmed\":true,\"side\":\"BUY\",\"trigger_price\":{{close}},"
+        r"\"qty\":1,\"paper_only\":true,\"semi_auto_confirmed\":false,"
+        r'\"order_eligible\":false,\"data_source\":\"tradingview_pine_v6\"}"'
+    )
+    p15_pine.write_text(
+        pine_orig.replace(
+            _long_msg,
+            'message="BAD"), log.info(' + _long_msg,
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Phase-5 P1 #4: swapped LONG/SHORT alertcondition titles fail closed.
+    p15_pine.write_text(
+        pine_orig.replace('title="PURE_UPSTREAM_EARLY_IGNITION_LONG"', 'title="__SWAP_TMP__"', 1)
+        .replace(
+            'title="PURE_UPSTREAM_EARLY_IGNITION_SHORT"',
+            'title="PURE_UPSTREAM_EARLY_IGNITION_LONG"',
+            1,
+        )
+        .replace('title="__SWAP_TMP__"', 'title="PURE_UPSTREAM_EARLY_IGNITION_SHORT"', 1),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Phase-5 P1 #5: triple-quoted alertcondition(false) example must not cause AUDIT_DRIFT.
+    for _delim in ("'''", '"""'):
+        p15_pine.write_text(
+            pine_orig + f"\nstring ex = {_delim}\nalertcondition(false)\n{_delim}\n",
+            encoding="utf-8",
+        )
+        ex_sum = cockpit.load_pine_companion_summary(p15_root)
+        assert ex_sum.alertcondition_count == 3
+        assert ex_sum.plot_slots == 13
+        assert ex_sum.passes_v2_contract is True
+        ex_rows = {
+            r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(ex_sum)
+        }
+        assert ex_rows["alertcondition / alert()"]["status"] == "MERGED_462"
+    # Phase-6 P1 #3/#4: mismatched closing bracket, positional args, and trailing extra token.
+    _long_line = next(
+        ln
+        for ln in pine_orig.splitlines()
+        if ln.lstrip().startswith("alertcondition(early_ign_long,")
+    )
+    p15_pine.write_text(
+        pine_orig.replace(_long_line, _long_line[:-1] + "]", 1),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    p15_pine.write_text(
+        pine_orig.replace(
+            _long_line,
+            _long_line.replace("title=", "").replace("message=", ""),
+            1,
+        ),
+        encoding="utf-8",
+    )
+    pos_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert pos_sum.passes_v2_contract is True
+    assert {r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(pos_sum)}[
+        "alertcondition / alert()"
+    ]["status"] == "MERGED_462"
+    p15_pine.write_text(
+        pine_orig.replace(
+            "alertcondition(early_ign_long,",
+            'alertcondition(early_ign_long "extra",',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Final P1-3 & P2-6: single-quoted positional title passes; card 'request.security()' ignored.
+    p15_pine.write_text(
+        pine_orig.replace(
+            _long_line,
+            _long_line.replace(
+                'title="PURE_UPSTREAM_EARLY_IGNITION_LONG"', "'PURE_UPSTREAM_EARLY_IGNITION_LONG'"
+            ).replace("message=", ""),
+            1,
+        ),
+        encoding="utf-8",
+    )
+    sq_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert sq_sum.passes_v2_contract is True
+    assert {r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(sq_sum)}[
+        "alertcondition / alert()"
+    ]["status"] == "MERGED_462"
+    p15_pine.write_text(
+        pine_orig.replace("Pure Upstream Card", "request.security()"), encoding="utf-8"
+    )
+    req_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert req_sum.request_calls == 1
+    assert req_sum.passes_v2_contract is True
+    assert {r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(req_sum)}[
+        "request.security* Calls"
+    ]["status"] == "MERGED_462"
+    # P1-16: digest mismatch between file read and upstream audit fails closed.
+    p15_pine.write_text(pine_orig, encoding="utf-8")
+    from unittest.mock import patch
+
+    real_audit = cockpit._tv_layout.audit_pure_upstream_pine_script(p15_pine, p15_root)
+    with patch.object(
+        cockpit._tv_layout,
+        "audit_pure_upstream_pine_script",
+        return_value=real_audit.model_copy(update={"script_sha256": "0" * 64}),
+    ):
+        assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    bad_utf8_root = tmp_path / "bad_utf8_repo"
+    bad_utf8_root.mkdir()
+    (bad_utf8_root / "upstream-map.toml").write_bytes(b"\xff\xfe\x00")
+    _, bad_utf8_diff = cockpit.build_tv_upstream_catalog_dfs(bad_utf8_root)
+    assert {r["library"]: r["current_pin"] for r in bad_utf8_diff.to_dicts()}[
+        "TradingView/ta"
+    ] == "UNAVAILABLE"
 
 
 def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path) -> None:

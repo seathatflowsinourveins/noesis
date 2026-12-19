@@ -1160,6 +1160,667 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     assert "alertcondition()" in playbook
     assert "alert()" in playbook
 
+    from tier0_sota.tv.tickets import (
+        build_tv_alert_and_screener_blueprints,
+        build_tv_layout_blueprints,
+    )
+
+    layout_bp = build_tv_layout_blueprints({"active_session": "RTH"})
+    preset_names = {p["preset_name"] for p in layout_bp["native_tv_order_panel_presets"]}
+    for layout in layout_bp["tradingview_layouts"]:
+        for pane in layout["panes"]:
+            assert "STD;Technical%1Ratings" not in pane["scripts"]
+            if "order_preset" in pane:
+                assert pane["order_preset"] in preset_names
+            if "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine" in pane["scripts"] and (
+                pane.get("timeframe") == "1m"
+            ):
+                assert "STD;Volume%1Delta" in pane["scripts"]
+                assert "Session Volume Profile (SVP)" in pane["scripts"]
+                assert "STD;Volume" in pane["scripts"]
+                assert pane["pane_layout"] == {
+                    "pane0_min_height_pct": 65,
+                    "svp_placement": "right",
+                    "svp_max_width_pct": 20,
+                    "volume_role": "pane0_overlay",
+                    "volume_placement": "pane_0_bottom_overlay",
+                    "volume_height_pct": 15,
+                    "volume_max_height_pct": 20,
+                    "lower_subpane": "STD;Volume%1Delta",
+                }
+    layout_a = next(
+        lyt
+        for lyt in layout_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_A_OMNI_4PANE_ACTIVE"
+    )
+    assert layout_a["panes"][0]["scripts"] == ["STD;VWAP", "STD;Volume%1Delta"]
+    assert layout_a["panes"][2]["scripts"] == [
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+        "STD;VWAP",
+    ]
+    layout_c = next(
+        lyt
+        for lyt in layout_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert layout_c["panes"][0]["scripts"] == [
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+        "STD;VWAP",
+        "Session Volume Profile (SVP)",
+        "STD;Volume",
+        "STD;Volume%1Delta",
+    ]
+    assert layout_c["panes"][1]["scripts"] == ["STD;VWAP", "STD;Volume%1Delta"]
+    assert "order_preset" not in layout_c["panes"][0]
+    alp_empty_bp = build_tv_layout_blueprints(
+        {"active_session": "OVERNIGHT", "venue": "ALPACA", "venue_profile": "ALPACA_PAPER_1000"}
+    )
+    assert (
+        "order_preset"
+        not in next(
+            lyt
+            for lyt in alp_empty_bp["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )["panes"][0]
+    )
+    ibkr_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "IBKR",
+            "venue_profile": "IBKR_PAPER_4002",
+            "tickets": [{"symbol": "NVDA", "side": "BUY"}],
+        }
+    )
+    ibkr_c = next(
+        lyt
+        for lyt in ibkr_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert ibkr_c["panes"][0]["order_preset"] == "T0_OVERNIGHT_24X5_50BP"
+    gr_sell_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [],
+        },
+        grand_ranking={
+            "top_candidates": [
+                {
+                    "symbol": "NVDA",
+                    "side": "SELL",
+                    "tier": "DECISIVE_TIER_S",
+                    "last_price": 140.0,
+                    "spread_bps": 4.0,
+                }
+            ]
+        },
+    )
+    gr_sell_c = next(
+        lyt
+        for lyt in gr_sell_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert "order_preset" not in gr_sell_c["panes"][0]
+    assert gr_sell_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_1000:SELL"
+    incompat_bp = build_tv_layout_blueprints(
+        {"active_session": "OVERNIGHT", "venue": "ALPACA", "venue_profile": "ALPACA_PAPER_200"}
+    )
+    incompat_c = next(
+        lyt
+        for lyt in incompat_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert "order_preset" not in incompat_c["panes"][0]
+    assert incompat_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_200"
+    sell_ovn_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [{"symbol": "NVDA", "side": "SELL"}],
+        }
+    )
+    sell_c = next(
+        lyt
+        for lyt in sell_ovn_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert "order_preset" not in sell_c["panes"][0]
+    assert sell_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_1000:SELL"
+    # Phase-4 P1 #1: held BUY ticket must not mask a selected grand_ranking SELL (incl. via movers).
+    _sell_cand = {
+        "symbol": "NVDA",
+        "side": "SELL",
+        "confidence_tier": "DECISIVE_TIER_S",
+        "last_price": 140.0,
+        "spread_bps": 4.0,
+    }
+    _mixed_doc = {
+        "active_session": "OVERNIGHT",
+        "venue": "ALPACA",
+        "venue_profile": "ALPACA_PAPER_1000",
+        "tickets": [{"symbol": "NVDA", "side": "BUY"}],
+    }
+    for mixed_bp in (
+        build_tv_layout_blueprints(_mixed_doc, grand_ranking={"top_candidates": [_sell_cand]}),
+        build_tv_layout_blueprints(
+            _mixed_doc, movers={"grand_market_ranking": {"top_candidates": [_sell_cand]}}
+        ),
+    ):
+        mixed_c = next(
+            lyt
+            for lyt in mixed_bp["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )
+        assert "order_preset" not in mixed_c["panes"][0]
+        assert mixed_c["panes"][0]["order_preset_incompatible_for_venue"] == (
+            "ALPACA_PAPER_1000:SELL"
+        )
+    # Phase-6 P1 #5: disarmed or symbol-less BUY row must NOT enable Alpaca overnight preset.
+    for _bad_ticket in (
+        {"symbol": "NVDA", "side": "BUY", "disarmed": True},
+        {"side": "BUY"},
+    ):
+        dis_bp = build_tv_layout_blueprints(
+            {
+                "active_session": "OVERNIGHT",
+                "venue": "ALPACA",
+                "venue_profile": "ALPACA_PAPER_1000",
+                "tickets": [_bad_ticket],
+            }
+        )
+        dis_c = next(
+            lyt
+            for lyt in dis_bp["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )
+        assert "order_preset" not in dis_c["panes"][0]
+        assert dis_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_1000"
+    # P1-2: mismatched symbol/tv_symbol referencing disarmed AAPL must not emit BUY preset.
+    dis_mm_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [{"symbol": "NVDA", "tv_symbol": "NASDAQ:AAPL", "side": "BUY"}],
+        },
+        grand_ranking={"disarmed_symbols": ["AAPL"]},
+    )
+    dis_mm_c = next(
+        lyt
+        for lyt in dis_mm_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert "order_preset" not in dis_mm_c["panes"][0]
+    # Phase-7 P1-2/3/4/5: empty focus suppresses presets/templates; qualified disarms;
+    # empty ticker component; mismatched row never mutates shared exchange map.
+    empty_ibkr = build_tv_layout_blueprints(
+        {"active_session": "OVERNIGHT", "venue": "IBKR", "venue_profile": "IBKR_PAPER_4002"}
+    )
+    assert empty_ibkr["primary_focus_symbol"] == ""
+    assert (
+        "order_preset"
+        not in next(
+            lyt
+            for lyt in empty_ibkr["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )["panes"][0]
+    )
+    empty_scr = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
+    assert empty_scr["tv_alert_v1_templates"] == []
+    dis_q_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [
+                {"symbol": "AAPL", "tv_symbol": "NASDAQ:AAPL", "side": "BUY"},
+                {"symbol": "MSFT", "tv_symbol": "NASDAQ:MSFT", "side": "BUY"},
+            ],
+        },
+        grand_ranking={"disarmed_symbols": ["NASDAQ:AAPL"]},
+    )
+    assert dis_q_bp["primary_focus_symbol"] == "NASDAQ:MSFT"
+    empty_tok_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [{"symbol": "AAPL", "tv_symbol": "NASDAQ:", "side": "BUY"}],
+        }
+    )
+    assert empty_tok_bp["primary_focus_symbol"] == ""
+    assert (
+        "order_preset"
+        not in next(
+            lyt
+            for lyt in empty_tok_bp["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )["panes"][0]
+    )
+    mm_ex_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [
+                {"symbol": "AAPL", "tv_symbol": "NYSE:IBM", "side": "SELL"},
+                {"symbol": "AAPL", "side": "BUY"},
+            ],
+        },
+        exchange_map={"AAPL": "NASDAQ"},
+    )
+    assert mm_ex_bp["primary_focus_symbol"] == "NASDAQ:AAPL"
+    scr_bp = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
+    z_flag = next(
+        f for f in scr_bp["pine_screener_plot_flags"] if f["plot_title"] == "T0_TA14_VWAP_Z_DIST"
+    )
+    assert z_flag["condition"] == "abs(z) <= 2.0 (anti-chase ceiling)"
+    full_pb = render_tv_alerts_and_screener_playbook_markdown(scr_bp)
+    z_line = next(ln for ln in full_pb.splitlines() if "T0_TA14_VWAP_Z_DIST" in ln)
+    assert z_line.count("|") == 5
+    # P1-13/14: retired alias, conflicting, and duplicate watchlist destinations rejected.
+    from tier0_sota.tv.tickets import (
+        _resolve_authorized_watchlist_id,
+        _summarize_tv_cloud_mcp_sync,
+        build_tv_upstream_sota_convergence_manifest,
+        build_tv_watchlist_sync_payload,
+        run_preset_setup_automation,
+    )
+
+    assert _resolve_authorized_watchlist_id("357504680", label="test") == "357504680"
+    assert _resolve_authorized_watchlist_id("357553990", label="test") == "357553990"
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _resolve_authorized_watchlist_id("357054653", label="test")
+    with pytest.raises(ValueError, match="Conflicting watchlist IDs"):
+        _resolve_authorized_watchlist_id("357504680", "357553990", label="test")
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _summarize_tv_cloud_mcp_sync(
+            {"cloud_watchlist": {"id": "357504680"}, "watchlist": {"id": "357054653"}}
+        )
+    with pytest.raises(ValueError, match="Duplicate watchlist destination"):
+        build_tv_watchlist_sync_payload(
+            {"active_session": "RTH", "tickets": [], "standby_presets": []},
+            sync_receipt={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680"},
+                    "alert_bound": {"watchlist_id": "357504680"},
+                }
+            },
+        )
+    with pytest.raises(ValueError, match="Duplicate watchlist destination"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680"},
+                    "alert_bound": {"watchlist_id": "357504680"},
+                }
+            },
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_watchlist_sync_payload(
+            {"active_session": "RTH", "tickets": [], "standby_presets": []},
+            sync_receipt={
+                "watchlists": {"active": {"watchlist_id": "357504680", "id": "357054653"}}
+            },
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680"},
+                    "alert_bound": {"watchlist_id": "357553990"},
+                }
+            },
+            tv_cloud_sync={"authenticated": True, "cloud_watchlist": {"id": "357054653"}},
+        )
+    # Phase-4 P1 #2: contradictory aliases rejected in convergence, screener, and layout summary.
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680", "id": "357054653"},
+                    "alert_bound": {"watchlist_id": "357553990"},
+                }
+            },
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680"},
+                    "alert_bound": {"watchlist_id": "357553990", "id": "357054653"},
+                }
+            },
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_alert_and_screener_blueprints(
+            {"active_session": "RTH"},
+            watchlist_payload={
+                "watchlists": {"active": {"watchlist_id": "357504680", "id": "357054653"}}
+            },
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _summarize_tv_cloud_mcp_sync(
+            {
+                "cloud_watchlist": {"id": "357504680"},
+                "watchlists": {"active": {"cloud_watchlist_id": "357054653"}},
+            }
+        )
+    # Phase-5 P1 #2/#3 & P2 #6: nested alert_bound aliases, paired role checks & active metadata.
+    _nested_alert_bad = {
+        "authenticated": True,
+        "watchlists": {
+            "active": {"id": "357504680"},
+            "alert_bound": {"id": "357553990"},
+        },
+        "watchlist_sync_payload": {
+            "watchlists": {"alert_bound": {"id": "357054653"}},
+        },
+    }
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_watchlist_sync_payload(
+            {"active_session": "RTH", "tickets": [], "standby_presets": []},
+            sync_receipt=_nested_alert_bad,
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            tv_cloud_sync=_nested_alert_bad,
+        )
+    _pair_bad_wls = {
+        "watchlists": {
+            "active": {"watchlist_id": "357504680"},
+            "alert_bound": {"watchlist_id": "357553990", "id": "357054653"},
+        }
+    }
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _summarize_tv_cloud_mcp_sync(_pair_bad_wls)
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_alert_and_screener_blueprints(
+            {"active_session": "RTH"}, watchlist_payload=_pair_bad_wls
+        )
+    _active_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "watchlists": {
+                "active": {
+                    "id": "357504680",
+                    "name": "Example",
+                    "symbols": ["NASDAQ:NVDA", "AMEX:SPY"],
+                }
+            }
+        }
+    )
+    assert _active_meta["cloud_watchlist_id"] == "357504680"
+    assert _active_meta["cloud_watchlist_name"] == "Example"
+    assert _active_meta["cloud_watchlist_symbol_count"] == 2
+    # Phase-6 P1 #1/#2 & P2 #6: embedded sync/flat nested alert IDs, both payload paths, backfill.
+    _embedded_bad_payload = {
+        "watchlists": {
+            "active": {"id": "357504680"},
+            "alert_bound": {"id": "357553990"},
+        },
+        "tv_cloud_mcp_sync": {"cloud_watchlist_id": "357054653"},
+    }
+    _embedded_bad_receipt = {
+        "authenticated": True,
+        "watchlist_sync_payload": _embedded_bad_payload,
+    }
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _summarize_tv_cloud_mcp_sync(_embedded_bad_receipt)
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_watchlist_sync_payload(
+            {"active_session": "RTH", "tickets": [], "standby_presets": []},
+            sync_receipt=_embedded_bad_receipt,
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_alert_and_screener_blueprints(
+            {"active_session": "RTH"}, watchlist_payload=_embedded_bad_payload
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_alert_and_screener_blueprints(
+            {"active_session": "RTH"}, watchlist_payload=_nested_alert_bad
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload=_embedded_bad_payload,
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload=_nested_alert_bad,
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            tv_cloud_sync=_embedded_bad_receipt,
+        )
+    _flat_nested_retired = {
+        "watchlist_sync_payload": {
+            "watchlist_id": "357504680",
+            "alert_bound_watchlist_id": "357054653",
+        }
+    }
+    _flat_nested_dup = {
+        "watchlist_sync_payload": {
+            "watchlist_id": "357504680",
+            "alert_bound_watchlist_id": "357504680",
+        }
+    }
+    _flat_nested_ok = {
+        "authenticated": True,
+        "watchlist_sync_payload": {
+            "watchlist_id": "357504680",
+            "alert_bound_watchlist_id": "357553990",
+        },
+    }
+    for _fn_bad in (_flat_nested_retired, _flat_nested_dup):
+        _exc = (
+            "Retired watchlist ID"
+            if _fn_bad is _flat_nested_retired
+            else "Duplicate watchlist destination"
+        )
+        with pytest.raises(ValueError, match=_exc):
+            _summarize_tv_cloud_mcp_sync(_fn_bad)
+        with pytest.raises(ValueError, match=_exc):
+            build_tv_watchlist_sync_payload(
+                {"active_session": "RTH", "tickets": [], "standby_presets": []},
+                sync_receipt=_fn_bad,
+            )
+        with pytest.raises(ValueError, match=_exc):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []}, tv_cloud_sync=_fn_bad
+            )
+    _sync_ok = build_tv_watchlist_sync_payload(
+        {"active_session": "RTH", "tickets": [], "standby_presets": []},
+        sync_receipt=_flat_nested_ok,
+    )
+    assert _sync_ok["watchlists"]["active"]["watchlist_id"] == "357504680"
+    assert _sync_ok["watchlists"]["alert_bound"]["watchlist_id"] == "357553990"
+    _conv_ok = build_tv_upstream_sota_convergence_manifest(
+        {"active_session": "RTH", "tickets": []}, tv_cloud_sync=_flat_nested_ok
+    )
+    assert (
+        _conv_ok["official_tradingview_upstreams"]["tradingview_official_mcp"][
+            "verified_cloud_watchlists"
+        ]["active"]
+        == "357504680"
+    )
+    assert (
+        _conv_ok["official_tradingview_upstreams"]["tradingview_official_mcp"][
+            "verified_cloud_watchlists"
+        ]["alert_bound"]
+        == "357553990"
+    )
+    # P2 #6: ID-only cloud_watchlist backfills name/symbols from matching watchlists.active;
+    # explicit zero symbol_count / empty symbols list [] is preserved.
+    _backfill_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680"},
+            "watchlists": {
+                "active": {
+                    "id": "357504680",
+                    "name": "Example",
+                    "symbols": ["NASDAQ:NVDA", "AMEX:SPY"],
+                }
+            },
+        }
+    )
+    assert _backfill_meta["cloud_watchlist_name"] == "Example"
+    assert _backfill_meta["cloud_watchlist_symbol_count"] == 2
+    _zero_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680", "symbol_count": 0},
+            "watchlists": {
+                "active": {"id": "357504680", "name": "Empty", "symbols": ["NASDAQ:NVDA"]}
+            },
+        }
+    )
+    assert _zero_meta["cloud_watchlist_name"] == "Empty"
+    assert _zero_meta["cloud_watchlist_symbol_count"] == 0
+    _empty_list_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680", "symbols": []},
+            "watchlists": {
+                "active": {"id": "357504680", "name": "Empty", "symbols": ["NASDAQ:NVDA"]}
+            },
+        }
+    )
+    assert _empty_list_meta["cloud_watchlist_symbol_count"] == 0
+    # Final P1-1 & P2-5: role-record alert_bound/sync recursion + nested cloud_watchlist backfill.
+    for _role_doc, _match in (
+        (
+            {
+                "watchlists": {
+                    "active": {"id": "357504680"},
+                    "alert_bound": {
+                        "watchlist_id": "357553990",
+                        "alert_bound_watchlist_id": "357054653",
+                    },
+                }
+            },
+            "Retired watchlist ID",
+        ),
+        (
+            {
+                "watchlists": {
+                    "active": {"id": "357504680"},
+                    "alert_bound": {"alert_bound_watchlist_id": "357504680"},
+                }
+            },
+            "Duplicate watchlist destination",
+        ),
+        (
+            {
+                "watchlists": {
+                    "active": {
+                        "id": "357504680",
+                        "tv_cloud_sync": {"alert_bound_watchlist_id": "357054653"},
+                    }
+                }
+            },
+            "Retired watchlist ID",
+        ),
+    ):
+        with pytest.raises(ValueError, match=_match):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []},
+                watchlist_payload=_role_doc,
+                tv_cloud_sync={"authenticated": True},
+            )
+        with pytest.raises(ValueError, match=_match):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []},
+                tv_cloud_sync={"authenticated": True, "watchlist_sync_payload": _role_doc},
+            )
+    _deep_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680"},
+            "watchlist_symbols": ["NVDA"],
+            "watchlist_sync_payload": {
+                "cloud_watchlist": {"id": "357504680", "name": "Desk", "symbols": ["NVDA", "AAPL"]}
+            },
+        }
+    )
+    assert (_deep_meta["cloud_watchlist_name"], _deep_meta["cloud_watchlist_symbol_count"]) == (
+        "Desk",
+        2,
+    )
+    _nested_zero = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680"},
+            "watchlist_symbols": ["NVDA"],
+            "watchlist_sync_payload": {"cloud_watchlist": {"id": "357504680", "symbols": []}},
+        }
+    )
+    assert _nested_zero["cloud_watchlist_symbol_count"] == 0
+    # Phase-7 P1-1 & P2-6: preserve enclosing role through nested wrappers + deep flat metadata.
+    for _wrap_bad in (
+        {"cloud_watchlist": {"id": "357504680"}},
+        {"watchlist": {"id": "357504680"}},
+        {"watchlist_sync_payload": {"watchlist_id": "357504680"}},
+        {"tv_cloud_mcp_sync": {"cloud_watchlist_id": "357504680"}},
+        {"tv_cloud_sync": {"watchlist_id": "357504680"}},
+    ):
+        _dup_wrapped = {"watchlists": {"active": {"id": "357504680"}, "alert_bound": _wrap_bad}}
+        with pytest.raises(ValueError, match="Duplicate watchlist destination"):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []},
+                watchlist_payload=_dup_wrapped,
+                tv_cloud_sync={"authenticated": True},
+            )
+        with pytest.raises(ValueError, match="Duplicate watchlist destination"):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []},
+                tv_cloud_sync={"authenticated": True, "watchlist_sync_payload": _dup_wrapped},
+            )
+    _alert_only_scr = build_tv_alert_and_screener_blueprints(
+        {"active_session": "RTH"},
+        watchlist_payload={"watchlists": {"alert_bound": {"watchlist": {"id": "357553990"}}}},
+    )
+    assert _alert_only_scr["native_stock_screener_2_0"]["active_cloud_watchlist_id"] == "unknown"
+    for _wrap_key in ("tv_cloud_sync", "tv_cloud_mcp_sync"):
+        _deep_flat = _summarize_tv_cloud_mcp_sync(
+            {
+                "cloud_watchlist": {"id": "357504680"},
+                "watchlist_symbols": ["SPY"],
+                _wrap_key: {
+                    "watchlist_sync_payload": {
+                        "watchlist_id": "357504680",
+                        "name": "Desk",
+                        "symbols": [],
+                    }
+                },
+            }
+        )
+        assert (_deep_flat["cloud_watchlist_name"], _deep_flat["cloud_watchlist_symbol_count"]) == (
+            "Desk",
+            0,
+        )
+    # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as _td:
+        _guard_dir = Path(_td) / "should_not_exist"
+        with pytest.raises(ValueError, match="refuses injected replay clock"):
+            run_preset_setup_automation(
+                manifest_dir=_guard_dir,
+                now_utc=datetime(2020, 1, 1, 0, 0, tzinfo=UTC),
+                live_intake=True,
+            )
+        assert not _guard_dir.exists()
+
 
 def test_wave1b_pine_v6_parity_collars_htf_idx_1t_aggressor_hud_and_screener() -> None:
     """Pure-upstream companion bans varip/1T hacks and enforces two-index HTF, card & Screener."""
