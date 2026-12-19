@@ -8,7 +8,7 @@
       - Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
       - Default WSL2 distribution == Noesis-SOTA
       - Optional -Reconcile: starts inactive WSL2 systemd services (tier0-duckdb-ui,
-        tier0-openbb-backend, tier0-ollama-docker-bridge, tier0-openbb-docker-bridge,
+        tier0-openbb-backend, tier0-openbb-odp, tier0-ollama-docker-bridge,
         tier0-paper-farm-execution) & automation timers and runs
         docker compose -p docker -f "$HOME/noesis/docker/compose.sota.yml" --profile alerting up -d
       - Optional -CleanLegacyLocked: invokes Z:\workspaces\finish_post_restart_cleanup.ps1 cleanly
