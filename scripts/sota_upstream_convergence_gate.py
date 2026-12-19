@@ -108,6 +108,16 @@ _BANLIST_VAR_NAME_RE = re.compile(
 )
 _JSON_BANLIST_CONTRACT_PATH: str = "evals/lane_upstream_wiring/lane_upstream_contract.json"
 _BAN_PATTERN_SUFFIX_RE = re.compile(r"^(?:\*|/4\b|\(\?:|\(\?|\[|\\[.*+?^$()\[\]{}|bdsSwW])")
+_JSON_POLICY_IGNORED_PREFIXES: tuple[str, ...] = (
+    *ROOT_IGNORED_PREFIXES, "tests/", "docs/", "rules/", "policy/testdata/",
+)  # fmt: skip
+_BANNED_WRAPPER_JSON_ALLOWLIST: frozenset[str] = frozenset({
+    "LLM_HARNESS_MANIFEST.json",
+    "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
+    "evals/lane_upstream_wiring/lane_upstream_contract.json",
+})  # fmt: skip
+_BANNED_WRAPPER_RE = re.compile(r"(?i)\b(?:oh-my-claudecode|oh-my-codex|claude-flow)\b")
+_NON_BLANK_DENY_RE = re.compile(r"[^\s\u200b-\u200d\ufeff]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +142,20 @@ class Finding:
             "detail": self.detail,
             "evidence": dict(self.evidence) if self.evidence is not None else {},
         }
+
+
+def _add_finding(
+    findings: list[Finding],
+    check: str,
+    code: str,
+    severity: str,
+    path: str,
+    detail: str,
+    *,
+    line: int | None = None,
+    evidence: Mapping[str, Any] | None = None,
+) -> None:
+    findings.append(Finding(check, code, severity, path, detail, line=line, evidence=evidence))
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -241,30 +265,26 @@ def _check_expired_cooldown_overrides(
     findings: list[Finding] = []
     pyproject_path = repo_root / "pyproject.toml"
     meta: dict[str, Any] = {"project_name": None, "exclude_newer": None, "override_count": 0}
-    if not pyproject_path.is_file():
-        findings.append(
-            Finding(
-                check="expired_cooldown_overrides",
-                code="missing_pyproject_toml",
-                severity="P1",
-                path="pyproject.toml",
-                detail="Missing pyproject.toml",
-            )
+
+    def _emit(code: str, detail: str, ev: Mapping[str, Any] | None = None) -> None:
+        _add_finding(
+            findings,
+            "expired_cooldown_overrides",
+            code,
+            "P1",
+            "pyproject.toml",
+            detail,
+            evidence=ev,
         )
+
+    if not pyproject_path.is_file():
+        _emit("missing_pyproject_toml", "Missing pyproject.toml")
         return findings, meta
 
     try:
         doc = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        findings.append(
-            Finding(
-                check="expired_cooldown_overrides",
-                code="invalid_pyproject_toml",
-                severity="P1",
-                path="pyproject.toml",
-                detail=f"Failed to parse pyproject.toml: {type(exc).__name__}",
-            )
-        )
+        _emit("invalid_pyproject_toml", f"Failed to parse pyproject.toml: {type(exc).__name__}")
         return findings, meta
 
     project = doc.get("project")
@@ -283,15 +303,7 @@ def _check_expired_cooldown_overrides(
         try:
             cooldown_td, global_cutoff = _parse_exclude_newer_spec(raw_en)
         except (ValueError, OverflowError) as exc:
-            findings.append(
-                Finding(
-                    check="expired_cooldown_overrides",
-                    code="invalid_exclude_newer_spec",
-                    severity="P1",
-                    path="pyproject.toml",
-                    detail=f"Invalid [tool.uv].exclude-newer: {exc}",
-                )
-            )
+            _emit("invalid_exclude_newer_spec", f"Invalid [tool.uv].exclude-newer: {exc}")
             return findings, meta
 
     overrides = uv_cfg.get("exclude-newer-package")
@@ -303,16 +315,8 @@ def _check_expired_cooldown_overrides(
     expired_by_date: dict[date, list[str]] = {}
     for pkg, raw_val in sorted(overrides.items()):
         if raw_val is False:
-            findings.append(
-                Finding(
-                    check="expired_cooldown_overrides",
-                    code="unbounded_exclude_newer_package",
-                    severity="P1",
-                    path="pyproject.toml",
-                    detail=f"Package {pkg!r} disables exclude-newer without an expiry timestamp",
-                    evidence={"package": pkg},
-                )
-            )
+            msg = f"Package {pkg!r} disables exclude-newer without an expiry timestamp"
+            _emit("unbounded_exclude_newer_package", msg, {"package": pkg})
             continue
         try:
             pkg_dt = _parse_utc_timestamp(raw_val, field_name=f"exclude-newer-package.{pkg}")
@@ -328,39 +332,24 @@ def _check_expired_cooldown_overrides(
             else:
                 continue
         except (ValueError, OverflowError) as exc:
-            findings.append(
-                Finding(
-                    check="expired_cooldown_overrides",
-                    code="invalid_exclude_newer_package_value",
-                    severity="P1",
-                    path="pyproject.toml",
-                    detail=f"Invalid exclude-newer-package value for {pkg!r}: {exc}",
-                    evidence={"package": pkg},
-                )
-            )
+            msg = f"Invalid exclude-newer-package value for {pkg!r}: {exc}"
+            _emit("invalid_exclude_newer_package_value", msg, {"package": pkg})
             continue
         if as_of_utc >= datetime(expires_on.year, expires_on.month, expires_on.day, tzinfo=UTC):
             expired_by_date.setdefault(expires_on, []).append(str(pkg))
 
     for exp_date, pkgs in sorted(expired_by_date.items()):
         days_past = (as_of_date - exp_date).days
-        findings.append(
-            Finding(
-                check="expired_cooldown_overrides",
-                code="expired_exclude_newer_package",
-                severity="P1",
-                path="pyproject.toml",
-                detail=(
-                    f"{len(pkgs)} exclude-newer-package override(s) expired on "
-                    f"{exp_date.isoformat()} ({days_past}d past expiry)"
-                ),
-                evidence={
-                    "expires_on": exp_date.isoformat(),
-                    "days_past_expiry": days_past,
-                    "packages": sorted(pkgs),
-                },
-            )
+        ev = {
+            "expires_on": exp_date.isoformat(),
+            "days_past_expiry": days_past,
+            "packages": sorted(pkgs),
+        }
+        msg = (
+            f"{len(pkgs)} exclude-newer-package override(s) expired on "
+            f"{exp_date.isoformat()} ({days_past}d past expiry)"
         )
+        _emit("expired_exclude_newer_package", msg, ev)
     return findings, meta
 
 
@@ -384,14 +373,14 @@ def _resolve_cli_versions(
                     if isinstance(entry, Mapping) and isinstance(entry.get("version"), str):
                         versions[tool_key] = entry["version"].strip()
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            findings.append(
-                Finding(
-                    check="stale_otel_scope_pins",
-                    code="invalid_harness_manifest",
-                    severity="P1",
-                    path="LLM_HARNESS_MANIFEST.json",
-                    detail=f"Failed to parse LLM_HARNESS_MANIFEST.json: {exc}",
-                )
+            msg = f"Failed to parse LLM_HARNESS_MANIFEST.json: {exc}"
+            _add_finding(
+                findings,
+                "stale_otel_scope_pins",
+                "invalid_harness_manifest",
+                "P1",
+                "LLM_HARNESS_MANIFEST.json",
+                msg,
             )
     if target_claude_version is not None:
         versions["claude_code"] = target_claude_version
@@ -413,14 +402,9 @@ def _check_stale_otel_scope_pins(
     try:
         docs = list(yaml.safe_load_all(rules_path.read_text(encoding="utf-8")))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        findings.append(
-            Finding(
-                check="stale_otel_scope_pins",
-                code="invalid_prometheus_rules_yaml",
-                severity="P1",
-                path=rules_rel,
-                detail=f"Failed to parse {rules_rel} via PyYAML: {type(exc).__name__}",
-            )
+        msg = f"Failed to parse {rules_rel} via PyYAML: {type(exc).__name__}"
+        _add_finding(
+            findings, "stale_otel_scope_pins", "invalid_prometheus_rules_yaml", "P1", rules_rel, msg
         )
         return findings, meta
 
@@ -453,24 +437,23 @@ def _check_stale_otel_scope_pins(
                         continue
                     if is_internal:
                         continue
-                    findings.append(
-                        Finding(
-                            check="stale_otel_scope_pins",
-                            code="stale_otel_scope_version_pin",
-                            severity="P1",
-                            path=rules_rel,
-                            detail=(
-                                f"Rule {rule_name!r} pins otel_scope_version{op}{ver!r} "
-                                f'(use !="" or major-version regex instead)'
-                            ),
-                            evidence={
-                                "rule": rule_name,
-                                "otel_scope_name": scope_vals[0] if scope_vals else None,
-                                "operator": op,
-                                "pinned_version": ver,
-                                "configured_claude_version": versions.get("claude_code"),
-                            },
-                        )
+                    ev = {
+                        "rule": rule_name, "otel_scope_name": scope_vals[0] if scope_vals else None,
+                        "operator": op, "pinned_version": ver,
+                        "configured_claude_version": versions.get("claude_code"),
+                    }  # fmt: skip
+                    msg = (
+                        f"Rule {rule_name!r} pins otel_scope_version{op}{ver!r} "
+                        f'(use !="" or major-version regex instead)'
+                    )
+                    _add_finding(
+                        findings,
+                        "stale_otel_scope_pins",
+                        "stale_otel_scope_version_pin",
+                        "P1",
+                        rules_rel,
+                        msg,
+                        evidence=ev,
                     )
     return findings, meta
 
@@ -664,16 +647,16 @@ def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict
                     p1 = (line_no, len(line[: m.end()].encode("utf-8")))
                     if any((sl, sc) <= p0 and p1 <= (el, ec) for sl, sc, el, ec in ban_spans):
                         continue
-                findings.append(
-                    Finding(
-                        check="banned_legacy_model_ids",
-                        code="banned_legacy_model_id",
-                        severity="P1",
-                        path=rel_posix,
-                        line=line_no,
-                        detail=f"Banned legacy model ID {m.group(1)!r} found on active surface",
-                        evidence={"matched_id": m.group(1)},
-                    )
+                msg = f"Banned legacy model ID {m.group(1)!r} found on active surface"
+                _add_finding(
+                    findings,
+                    "banned_legacy_model_ids",
+                    "banned_legacy_model_id",
+                    "P1",
+                    rel_posix,
+                    msg,
+                    line=line_no,
+                    evidence={"matched_id": m.group(1)},
                 )
                 break
     return findings, {"files_scanned": scanned}
@@ -710,6 +693,102 @@ def _has_substantive_review_markdown(content: str) -> tuple[bool, str | None]:
     return (True, None)
 
 
+def _is_json_false(val: Any) -> bool:
+    return val is False or (isinstance(val, str) and val.lower() == "false")
+
+
+def _is_json_true(val: Any) -> bool:
+    return val is True or (isinstance(val, str) and val.lower() == "true")
+
+
+def _walk_decoded_json_policy(
+    obj: Any,
+    rel_posix: str,
+    findings: list[Finding],
+    *,
+    allow_banned_wrappers: bool = False,
+    key_path: str = "",
+) -> None:
+    """Validate decoded JSON objects against Claude sandbox/bypass and banned-wrapper rules."""
+    chk, code = "review_and_safety_invariants", "cli_native_safety_violation"
+
+    def _emit(rule_id: str, detail: str, kp: str) -> None:
+        ev = {"rule_id": rule_id, "source": "decoded_json", "key_path": kp}
+        _add_finding(findings, chk, code, "P0", rel_posix, detail, evidence=ev)
+
+    if isinstance(obj, Mapping):
+        perms = obj.get("permissions")
+        if isinstance(perms, Mapping) and perms.get("defaultMode") == "bypassPermissions":
+            sb = obj.get("sandbox")
+            sb_ok = (
+                isinstance(sb, Mapping)
+                and sb.get("enabled") is True
+                and sb.get("failIfUnavailable") is True
+                and sb.get("allowUnsandboxedCommands") is False
+                and sb.get("autoAllowBashIfSandboxed") is True
+            )
+            deny = perms.get("deny")
+            deny_ok = (
+                isinstance(deny, list)
+                and bool(deny)
+                and all(isinstance(x, str) and bool(_NON_BLANK_DENY_RE.search(x)) for x in deny)
+            )
+            if not (sb_ok and deny_ok):
+                _emit(
+                    "no-claude-unharnessed-bypass-permissions-json",
+                    "Decoded JSON bypassPermissions requires 4-flag sandbox and non-blank deny",
+                    key_path or "<root>",
+                )
+        sb_obj = obj.get("sandbox")
+        if isinstance(sb_obj, Mapping):
+            sbp = f"{key_path}.sandbox" if key_path else "sandbox"
+            sb_checks = (
+                ("enabled", _is_json_false, "no-claude-sandbox-disabled-json", "must not be false"),
+                (
+                    "failIfUnavailable",
+                    _is_json_false,
+                    "no-claude-sandbox-fail-open-json",
+                    "must remain true",
+                ),
+                (
+                    "allowUnsandboxedCommands",
+                    _is_json_true,
+                    "no-claude-unsandboxed-commands-json",
+                    "must remain false",
+                ),
+            )
+            for field, pred, rule_id, msg in sb_checks:
+                if pred(sb_obj.get(field)):
+                    _emit(rule_id, f"Decoded JSON {sbp}.{field} {msg}", f"{sbp}.{field}")
+        for k, v in obj.items():
+            cur = f"{key_path}.{k}" if key_path else str(k)
+            if not allow_banned_wrappers and isinstance(k, str):
+                m = _BANNED_WRAPPER_RE.search(k)
+                if m:
+                    _emit(
+                        "no-banned-wrapper-hooks-json",
+                        f"Banned wrapper {m.group(0)!r} in key {cur}",
+                        cur,
+                    )
+            _walk_decoded_json_policy(
+                v, rel_posix, findings, allow_banned_wrappers=allow_banned_wrappers, key_path=cur
+            )
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _walk_decoded_json_policy(
+                item,
+                rel_posix,
+                findings,
+                allow_banned_wrappers=allow_banned_wrappers,
+                key_path=f"{key_path}[{idx}]",
+            )
+    elif isinstance(obj, str) and not allow_banned_wrappers:
+        m = _BANNED_WRAPPER_RE.search(obj)
+        if m:
+            kp = key_path or "<root>"
+            _emit("no-banned-wrapper-hooks-json", f"Banned wrapper {m.group(0)!r} at {kp}", kp)
+
+
 def _walk_structured_live_flags(
     obj: Any,
     rel_posix: str,
@@ -723,15 +802,15 @@ def _walk_structured_live_flags(
             cur = f"{key_path}.{ks}" if key_path else ks
             if ks.lower() == "live_execution_enabled":
                 if not (v is False or (isinstance(v, str) and v == "false")):
-                    findings.append(
-                        Finding(
-                            check="review_and_safety_invariants",
-                            code="live_execution_enabled_violation",
-                            severity="P0",
-                            path=rel_posix,
-                            detail=f"{cur} must be locked to false, got {v!r}",
-                            evidence={"key_path": cur},
-                        )
+                    msg = f"{cur} must be locked to false, got {v!r}"
+                    _add_finding(
+                        findings,
+                        "review_and_safety_invariants",
+                        "live_execution_enabled_violation",
+                        "P0",
+                        rel_posix,
+                        msg,
+                        evidence={"key_path": cur},
                     )
             else:
                 _walk_structured_live_flags(v, rel_posix, findings, cur)
@@ -744,15 +823,15 @@ def _walk_structured_live_flags(
                 "LIVE_EXECUTION_ENABLED=" in tok
                 and tok.strip("\"'") != "LIVE_EXECUTION_ENABLED=false"
             ):
-                findings.append(
-                    Finding(
-                        check="review_and_safety_invariants",
-                        code="live_execution_enabled_violation",
-                        severity="P0",
-                        path=rel_posix,
-                        detail=f"Non-false LIVE_EXECUTION_ENABLED value in {key_path or rel_posix}",
-                        evidence={"key_path": key_path},
-                    )
+                msg = f"Non-false LIVE_EXECUTION_ENABLED value in {key_path or rel_posix}"
+                _add_finding(
+                    findings,
+                    "review_and_safety_invariants",
+                    "live_execution_enabled_violation",
+                    "P0",
+                    rel_posix,
+                    msg,
+                    evidence={"key_path": key_path},
                 )
 
 
@@ -771,59 +850,34 @@ def _run_declarative_ast_grep_safety(
         missing.append("sgconfig.yml")
     if not conv_rules.is_file():
         missing.append("rules/sota_convergence_safety.yml")
+    chk, rules_rel = "review_and_safety_invariants", "rules/sota_convergence_safety.yml"
+
+    def _err(code: str, detail: str, ev: Mapping[str, Any] | None = None) -> None:
+        _add_finding(findings, chk, code, "P0", rules_rel, detail, evidence=ev)
+
     if missing or ag_bin is None:
-        findings.append(
-            Finding(
-                check="review_and_safety_invariants",
-                code="ast_grep_safety_unavailable",
-                severity="P0",
-                path="rules/sota_convergence_safety.yml",
-                detail=(
-                    "Fail-closed: declarative ast-grep safety scan unavailable "
-                    f"(missing {', '.join(missing)})"
-                ),
-                evidence={"missing": missing},
-            )
+        msg = (
+            "Fail-closed: declarative ast-grep safety scan unavailable "
+            f"(missing {', '.join(missing)})"
         )
+        _err("ast_grep_safety_unavailable", msg, {"missing": missing})
         return {"ran": False, "hits": -1, "missing": missing}
     cmd = [
-        ag_bin,
-        "scan",
-        "--config",
-        str(sg_cfg),
-        "--filter",
+        ag_bin, "scan", "--config", str(sg_cfg), "--filter",
         "^(?:no-live-execution-enabled-|no-claude-|no-banned-wrapper-)",
-        "--no-ignore",
-        "hidden",
-        "--threads",
-        "4",
-        "--json=compact",
-        str(repo_root),
-    ]
+        "--no-ignore", "hidden", "--threads", "4", "--json=compact", str(repo_root),
+    ]  # fmt: skip
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
     if proc.returncode not in (0, 1) or (proc.returncode == 1 and not proc.stdout.strip()):
-        findings.append(
-            Finding(
-                check="review_and_safety_invariants",
-                code="ast_grep_safety_scan_error",
-                severity="P0",
-                path="rules/sota_convergence_safety.yml",
-                detail=f"Upstream ast-grep exited {proc.returncode}: {proc.stderr.strip()[:200]}",
-            )
+        _err(
+            "ast_grep_safety_scan_error",
+            f"Upstream ast-grep exited {proc.returncode}: {proc.stderr.strip()[:200]}",
         )
         return {"ran": True, "hits": -1}
     try:
         hits = json.loads(proc.stdout or "[]")
     except ValueError as exc:
-        findings.append(
-            Finding(
-                check="review_and_safety_invariants",
-                code="ast_grep_safety_scan_error",
-                severity="P0",
-                path="rules/sota_convergence_safety.yml",
-                detail=f"Upstream ast-grep emitted invalid JSON: {exc}",
-            )
-        )
+        _err("ast_grep_safety_scan_error", f"Upstream ast-grep emitted invalid JSON: {exc}")
         return {"ran": True, "hits": -1}
     for hit in hits:
         raw_file = str(hit.get("file", ""))
@@ -840,16 +894,9 @@ def _run_declarative_ast_grep_safety(
         is_live = rule_id.startswith("no-live-execution-enabled-")
         code = "live_execution_enabled_violation" if is_live else "cli_native_safety_violation"
         line_no = int(hit.get("range", {}).get("start", {}).get("line", 0)) + 1
-        findings.append(
-            Finding(
-                check="review_and_safety_invariants",
-                code=code,
-                severity="P0",
-                path=rel_p,
-                line=line_no,
-                detail=f"ast-grep rule {rule_id!r}: {hit.get('message', '')}",
-                evidence={"rule_id": rule_id},
-            )
+        msg = f"ast-grep rule {rule_id!r}: {hit.get('message', '')}"
+        _add_finding(
+            findings, chk, code, "P0", rel_p, msg, line=line_no, evidence={"rule_id": rule_id}
         )
     return {"ran": True, "hits": len(hits)}
 
@@ -857,62 +904,42 @@ def _run_declarative_ast_grep_safety(
 def _check_review_and_safety_invariants(repo_root: Path) -> tuple[list[Finding], dict[str, Any]]:
     findings: list[Finding] = []
     review_statuses: dict[str, str] = {}
+    chk = "review_and_safety_invariants"
+
+    def _emit(code: str, sev: str, path: str, detail: str) -> None:
+        _add_finding(findings, chk, code, sev, path, detail)
+
     for rel in REQUIRED_REVIEW_FILES:
         rp = repo_root / rel
         if not rp.is_file():
             review_statuses[rel] = "missing"
-            findings.append(
-                Finding(
-                    check="review_and_safety_invariants",
-                    code="missing_review_md",
-                    severity="P1",
-                    path=rel,
-                    detail=f"Missing required folder review contract: {rel}",
-                )
-            )
+            _emit("missing_review_md", "P1", rel, f"Missing required folder review contract: {rel}")
             continue
         ok, reason = _has_substantive_review_markdown(
             rp.read_text(encoding="utf-8", errors="replace")
         )
         review_statuses[rel] = "present" if ok else "invalid"
         if not ok:
-            findings.append(
-                Finding(
-                    check="review_and_safety_invariants",
-                    code="empty_review_md",
-                    severity="P1",
-                    path=rel,
-                    detail=f"Invalid REVIEW.md ({rel}): {reason}",
-                )
-            )
+            _emit("empty_review_md", "P1", rel, f"Invalid REVIEW.md ({rel}): {reason}")
 
     # Immutable risk.py SHA-256 (P0)
     risk_path = repo_root / RISK_PY_RELPATH
     risk_sha: str | None = None
     if not risk_path.is_file():
-        findings.append(
-            Finding(
-                check="review_and_safety_invariants",
-                code="missing_risk_py",
-                severity="P0",
-                path=RISK_PY_RELPATH,
-                detail="Missing immutable risk kernel src/tier0_sota/risk.py",
-            )
+        _emit(
+            "missing_risk_py",
+            "P0",
+            RISK_PY_RELPATH,
+            "Missing immutable risk kernel src/tier0_sota/risk.py",
         )
     else:
         risk_sha = hashlib.sha256(risk_path.read_bytes()).hexdigest()
         if risk_sha != EXPECTED_RISK_PY_SHA256:
-            findings.append(
-                Finding(
-                    check="review_and_safety_invariants",
-                    code="risk_py_sha256_mismatch",
-                    severity="P0",
-                    path=RISK_PY_RELPATH,
-                    detail=(
-                        f"risk.py SHA-256 mismatch: expected {EXPECTED_RISK_PY_SHA256}, "
-                        f"got {risk_sha}"
-                    ),
-                )
+            _emit(
+                "risk_py_sha256_mismatch",
+                "P0",
+                RISK_PY_RELPATH,
+                f"risk.py SHA-256 mismatch: expected {EXPECTED_RISK_PY_SHA256}, got {risk_sha}",
             )
 
     # Required structured safety manifests (P0)
@@ -920,66 +947,42 @@ def _check_review_and_safety_invariants(repo_root: Path) -> tuple[list[Finding],
     for rel in ("ARCHITECTURE_MANIFEST.json", "LIVE_E2E_STAGE_MANIFEST.json"):
         mp = repo_root / rel
         if not mp.exists():
-            findings.append(
-                Finding(
-                    check="review_and_safety_invariants",
-                    code="missing_safety_manifest",
-                    severity="P0",
-                    path=rel,
-                    detail=f"Missing required safety manifest: {rel}",
-                )
-            )
+            _emit("missing_safety_manifest", "P0", rel, f"Missing required safety manifest: {rel}")
             continue
         if not mp.is_file():
-            findings.append(
-                Finding(
-                    check="review_and_safety_invariants",
-                    code="invalid_safety_manifest",
-                    severity="P0",
-                    path=rel,
-                    detail=f"Safety manifest path is not a regular file: {rel}",
-                )
+            _emit(
+                "invalid_safety_manifest",
+                "P0",
+                rel,
+                f"Safety manifest path is not a regular file: {rel}",
             )
             continue
         try:
             doc = _strict_json_loads(mp.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            findings.append(
-                Finding(
-                    check="review_and_safety_invariants",
-                    code="invalid_safety_manifest",
-                    severity="P0",
-                    path=rel,
-                    detail=f"Failed strict JSON parse on {rel}: {exc}",
-                )
-            )
+            _emit("invalid_safety_manifest", "P0", rel, f"Failed strict JSON parse on {rel}: {exc}")
             continue
         manifests_verified += 1
         _walk_structured_live_flags(doc, rel, findings)
+        _walk_decoded_json_policy(doc, rel, findings, allow_banned_wrappers=False)
         if rel == "ARCHITECTURE_MANIFEST.json" and isinstance(doc, Mapping):
             rk = doc.get("risk_kernel")
             if isinstance(rk, Mapping) and rk.get("sha256") != EXPECTED_RISK_PY_SHA256:
-                findings.append(
-                    Finding(
-                        check="review_and_safety_invariants",
-                        code="manifest_risk_sha_mismatch",
-                        severity="P0",
-                        path=rel,
-                        detail="ARCHITECTURE_MANIFEST.json risk_kernel.sha256 mismatch",
-                    )
+                _emit(
+                    "manifest_risk_sha_mismatch",
+                    "P0",
+                    rel,
+                    "ARCHITECTURE_MANIFEST.json risk_kernel.sha256 mismatch",
                 )
 
     # Structured runtime config checks (JSON/YAML/TOML via native upstream parsers ONLY)
     for rel in _enumerate_repo_files(repo_root):
         if rel.startswith(("docker/", ".devcontainer/")) and _is_secret_path(rel):
-            findings.append(
-                Finding(
-                    check="review_and_safety_invariants",
-                    code="secret_file_on_runtime_surface",
-                    severity="P0",
-                    path=rel,
-                    detail=f"Secret filename present on runtime surface (not opened): {rel}",
-                )
+            _emit(
+                "secret_file_on_runtime_surface",
+                "P0",
+                rel,
+                f"Secret filename present on runtime surface (not opened): {rel}",
             )
             continue
         if _is_secret_path(rel):
@@ -989,32 +992,39 @@ def _check_review_and_safety_invariants(repo_root: Path) -> tuple[list[Finding],
             continue
         if rel in {".mcp.json", ".claude/settings.json"}:
             try:
-                _walk_structured_live_flags(
-                    _strict_json_loads(fp.read_text(encoding="utf-8")), rel, findings
+                doc = _strict_json_loads(fp.read_text(encoding="utf-8"))
+                _walk_structured_live_flags(doc, rel, findings)
+                _walk_decoded_json_policy(doc, rel, findings, allow_banned_wrappers=False)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                _emit("invalid_mcp_config", "P0", rel, f"Strict JSON parse failure on {rel}: {exc}")
+        elif (
+            rel.lower().endswith(".json")
+            and rel not in {"ARCHITECTURE_MANIFEST.json", "LIVE_E2E_STAGE_MANIFEST.json"}
+            and not any(rel.startswith(p) for p in _JSON_POLICY_IGNORED_PREFIXES)
+        ):
+            try:
+                doc = _strict_json_loads(fp.read_text(encoding="utf-8"))
+                _walk_decoded_json_policy(
+                    doc, rel, findings, allow_banned_wrappers=rel in _BANNED_WRAPPER_JSON_ALLOWLIST
                 )
             except (OSError, UnicodeDecodeError, ValueError) as exc:
-                findings.append(
-                    Finding(
-                        check="review_and_safety_invariants",
-                        code="invalid_mcp_config",
-                        severity="P0",
-                        path=rel,
-                        detail=f"Strict JSON parse failure on {rel}: {exc}",
+                if rel != "LLM_HARNESS_MANIFEST.json":
+                    _emit(
+                        "invalid_runtime_config",
+                        "P0",
+                        rel,
+                        f"Strict JSON parse failure on {rel}: {exc}",
                     )
-                )
         elif rel.startswith("docker/compose") and rel.endswith((".yml", ".yaml")):
             try:
                 for doc in yaml.safe_load_all(fp.read_text(encoding="utf-8")):
                     _walk_structured_live_flags(doc, rel, findings)
             except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-                findings.append(
-                    Finding(
-                        check="review_and_safety_invariants",
-                        code="invalid_runtime_config",
-                        severity="P0",
-                        path=rel,
-                        detail=f"PyYAML parse/decode failure on {rel}: {type(exc).__name__}",
-                    )
+                _emit(
+                    "invalid_runtime_config",
+                    "P0",
+                    rel,
+                    f"PyYAML parse/decode failure on {rel}: {type(exc).__name__}",
                 )
         elif rel == "mise.toml":
             try:
@@ -1022,14 +1032,11 @@ def _check_review_and_safety_invariants(repo_root: Path) -> tuple[list[Finding],
                     tomllib.loads(fp.read_text(encoding="utf-8")), rel, findings
                 )
             except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-                findings.append(
-                    Finding(
-                        check="review_and_safety_invariants",
-                        code="invalid_runtime_config",
-                        severity="P0",
-                        path=rel,
-                        detail=f"TOML parse failure on {rel}: {type(exc).__name__}",
-                    )
+                _emit(
+                    "invalid_runtime_config",
+                    "P0",
+                    rel,
+                    f"TOML parse failure on {rel}: {type(exc).__name__}",
                 )
 
     ast_meta = _run_declarative_ast_grep_safety(repo_root, findings)
@@ -1076,26 +1083,13 @@ def run_convergence_gate(
         "actual_exit_code": actual_rc,
         "configured_cli_versions": o_meta["configured_cli_versions"],
         "checks": {
-            "expired_cooldown_overrides": {
-                "finding_count": len(c_findings),
-                "metadata": c_meta,
-                "findings": [f.to_dict() for f in c_findings],
-            },
-            "stale_otel_scope_pins": {
-                "finding_count": len(o_findings),
-                "metadata": o_meta,
-                "findings": [f.to_dict() for f in o_findings],
-            },
-            "banned_legacy_model_ids": {
-                "finding_count": len(l_findings),
-                "metadata": l_meta,
-                "findings": [f.to_dict() for f in l_findings],
-            },
-            "review_and_safety_invariants": {
-                "finding_count": len(s_findings),
-                "metadata": s_meta,
-                "findings": [f.to_dict() for f in s_findings],
-            },
+            name: {"finding_count": len(fs), "metadata": m, "findings": [f.to_dict() for f in fs]}
+            for name, fs, m in (
+                ("expired_cooldown_overrides", c_findings, c_meta),
+                ("stale_otel_scope_pins", o_findings, o_meta),
+                ("banned_legacy_model_ids", l_findings, l_meta),
+                ("review_and_safety_invariants", s_findings, s_meta),
+            )
         },
     }
 

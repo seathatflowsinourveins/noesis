@@ -344,7 +344,18 @@ def test_secret_files_never_opened_and_root_anchored_ignores(
         _write(repo / ".envrc", "export MODEL=gpt-5\n"),
         _write(repo / ".npmrc", "gpt-5.4\n"),
         _write(repo / "age.txt", "dummy-age-gpt-5.4\n"),
-        _write(repo / "config.json", '{"model":"gpt-6.2-astra"}\n'),
+        _write(
+            repo / "config.json",
+            '{"model":"gpt-6.2-astra","permissions":{"defaultMode":"bypassPermissions"},"sandbox":{"enabled":false},"extra":["oh-my-claudecode"]}\n',
+        ),
+        _write(
+            repo / ".hidden" / "secrets.json",
+            '{"permissions":{"defaultMode":"bypassPermissions"},"sandbox":{"failIfUnavailable":false},"extra":["claude-flow"]}\n',
+        ),
+        _write(
+            repo / "nested" / ".hidden" / "credentials.json",
+            '{"permissions":{"defaultMode":"bypassPermissions"},"sandbox":{"allowUnsandboxedCommands":true},"extra":["oh-my-codex"]}\n',
+        ),
         _write(repo / "infra" / "vars.tfvars", 'model = "gpt-5"\n'),
         _write(repo / "certs" / "client.pem", "gpt-5\n"),
         _write(repo / ".envs" / ".prod", "MODEL=gpt-5\n"),
@@ -941,6 +952,272 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
         "no-claude-sandbox-disabled-json",
     }.issubset(strict_bad_rules)
 
+    # 6e. P1-1: Protected JSON basenames (root, nested, and hidden) are excluded BEFORE scanning
+    #     by native ast-grep across all 5 newer rules (exit 0, 0 hits, zero sibling diagnostics).
+    prot_repo = _build_clean_repo(tmp_path / "hidden_protected_pre_scan", with_ast_grep_rules=True)
+    prot_marker = "SYNTHETIC_SIBLING_MARKER_MUST_NOT_BE_PRINTED"
+    prot_payload = json.dumps(
+        {
+            "LIVE_EXECUTION_ENABLED": "true",
+            "permissions": {"defaultMode": "bypassPermissions", "ask": []},
+            "sandbox": {
+                "enabled": False,
+                "failIfUnavailable": False,
+                "allowUnsandboxedCommands": True,
+            },
+            "enabledPlugins": {"oh-my-claudecode@omc": True},
+            "extra": ["oh-my-codex", "claude-flow"],
+            "synthetic_marker": prot_marker,
+        },
+        indent=2,
+    )
+    for prot_rel in (
+        Path("config.json"),
+        Path("secrets.json"),
+        Path("credentials.json"),
+        Path("nested") / "config.json",
+        Path(".hidden") / "config.json",
+        Path(".hidden") / "sub" / "secrets.json",
+        Path(".claude") / "credentials.json",
+        Path(".hidden") / "application_default_credentials.json",
+        Path(".secrets") / "custom.json",
+    ):
+        _write(prot_repo / prot_rel, prot_payload)
+    for scan_args in (
+        [
+            ag_bin,
+            "scan",
+            "--config",
+            "sgconfig.yml",
+            "--filter",
+            "^(?:no-live-execution-enabled-|no-claude-|no-banned-wrapper-)",
+            "--no-ignore",
+            "hidden",
+            "--threads",
+            "2",
+        ],
+        [
+            ag_bin,
+            "scan",
+            "--config",
+            "sgconfig.yml",
+            "--no-ignore",
+            "hidden",
+            "--threads",
+            "2",
+        ],
+    ):
+        direct_prot = subprocess.run(
+            scan_args,
+            cwd=prot_repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert direct_prot.returncode == 0, direct_prot.stdout + direct_prot.stderr
+        assert direct_prot.stdout.strip() == "", direct_prot.stdout
+        assert prot_marker not in (direct_prot.stdout + direct_prot.stderr)
+    rc_prot = gate.main(["--repo-root", str(prot_repo), "--as-of-date", "2026-12-16", "--json"])
+    assert rc_prot == 0
+    rec_prot = json.loads(capsys.readouterr().out)
+    assert rec_prot["total_findings"] == 0
+    assert rec_prot["checks"]["review_and_safety_invariants"]["metadata"][
+        "ast_grep_safety_scan"
+    ] == {"ran": True, "hits": 0}
+
+    # 6f. P2-1: Decoded-JSON policy validator catches Unicode-escaped keys/values missed by raw
+    #     regex in ast-grep, while allowing properly harnessed escaped configs and allowlist.
+    esc_bypass_repo = _build_clean_repo(
+        tmp_path / "decoded_escaped_bypass", with_ast_grep_rules=True
+    )
+    _write(
+        esc_bypass_repo / ".claude" / "settings.json",
+        r'{"permissions": {"defaultMode": "bypassPermission\u0073", "deny": ["Read(.env)"]}}'
+        + "\n",
+    )
+    _write(
+        esc_bypass_repo / ".claude" / "settings.local.json",
+        r'{"permissions": {"defaultMode": "bypassPermission\u0073", "deny": ["\u200b"]}, '
+        r'"sandbox": {"enabled": true, "failIfUnavailable": true, '
+        r'"allowUnsandboxedCommands": false, "autoAllowBashIfSandboxed": true}}' + "\n",
+    )
+    rc_esc_bypass = gate.main(
+        [
+            "--repo-root",
+            str(esc_bypass_repo),
+            "--as-of-date",
+            "2026-12-16",
+            "--report-only",
+            "--json",
+        ]
+    )
+    assert rc_esc_bypass == 2
+    rec_esc_bypass = json.loads(capsys.readouterr().out)
+    assert (
+        rec_esc_bypass["checks"]["review_and_safety_invariants"]["metadata"][
+            "ast_grep_safety_scan"
+        ]["hits"]
+        == 0
+    )
+    esc_bypass_hits = {
+        (
+            f["path"],
+            f["code"],
+            f["severity"],
+            f["evidence"].get("rule_id"),
+            f["evidence"].get("source"),
+        )
+        for f in rec_esc_bypass["checks"]["review_and_safety_invariants"]["findings"]
+    }
+    assert (
+        ".claude/settings.json",
+        "cli_native_safety_violation",
+        "P0",
+        "no-claude-unharnessed-bypass-permissions-json",
+        "decoded_json",
+    ) in esc_bypass_hits
+    assert (
+        ".claude/settings.local.json",
+        "cli_native_safety_violation",
+        "P0",
+        "no-claude-unharnessed-bypass-permissions-json",
+        "decoded_json",
+    ) in esc_bypass_hits
+
+    esc_sb_repo = _build_clean_repo(tmp_path / "decoded_escaped_sandbox", with_ast_grep_rules=True)
+    _write(
+        esc_sb_repo / ".claude" / "settings.json",
+        r'{"sandbo\u0078": {"enabl\u0065d": false, "failIfUnavailabl\u0065": "FaLsE", '
+        r'"allowUnsandboxedCommand\u0073": "tRuE"}}' + "\n",
+    )
+    _write(
+        esc_sb_repo / "ops" / "escaped_wrapper.json",
+        r'{"enabledPlugins": {"oh-my-claudecod\u0065@omc": true}, "extra": ["claude-flo\u0077"]}'
+        + "\n",
+    )
+    rc_esc_sb = gate.main(
+        [
+            "--repo-root",
+            str(esc_sb_repo),
+            "--as-of-date",
+            "2026-12-16",
+            "--report-only",
+            "--json",
+        ]
+    )
+    assert rc_esc_sb == 2
+    rec_esc_sb = json.loads(capsys.readouterr().out)
+    assert (
+        rec_esc_sb["checks"]["review_and_safety_invariants"]["metadata"]["ast_grep_safety_scan"][
+            "hits"
+        ]
+        == 0
+    )
+    esc_sb_hits = {
+        (
+            f["path"],
+            f["code"],
+            f["severity"],
+            f["evidence"].get("rule_id"),
+            f["evidence"].get("source"),
+        )
+        for f in rec_esc_sb["checks"]["review_and_safety_invariants"]["findings"]
+    }
+    for expected_esc in (
+        (
+            ".claude/settings.json",
+            "cli_native_safety_violation",
+            "P0",
+            "no-claude-sandbox-disabled-json",
+            "decoded_json",
+        ),
+        (
+            ".claude/settings.json",
+            "cli_native_safety_violation",
+            "P0",
+            "no-claude-sandbox-fail-open-json",
+            "decoded_json",
+        ),
+        (
+            ".claude/settings.json",
+            "cli_native_safety_violation",
+            "P0",
+            "no-claude-unsandboxed-commands-json",
+            "decoded_json",
+        ),
+        (
+            "ops/escaped_wrapper.json",
+            "cli_native_safety_violation",
+            "P0",
+            "no-banned-wrapper-hooks-json",
+            "decoded_json",
+        ),
+    ):
+        assert expected_esc in esc_sb_hits, (
+            f"Missing decoded JSON hit: {expected_esc} in {esc_sb_hits}"
+        )
+
+    # Also test escaped key inside literal sandbox object ("sandbox": {"enabl\u0065d": false}).
+    esc_en_repo = _build_clean_repo(tmp_path / "decoded_escaped_enabled", with_ast_grep_rules=True)
+    _write(
+        esc_en_repo / ".claude" / "settings.json",
+        r'{"sandbox": {"enabl\u0065d": false}}' + "\n",
+    )
+    rc_esc_en = gate.main(
+        [
+            "--repo-root",
+            str(esc_en_repo),
+            "--as-of-date",
+            "2026-12-16",
+            "--report-only",
+            "--json",
+        ]
+    )
+    assert rc_esc_en == 2
+    rec_esc_en = json.loads(capsys.readouterr().out)
+    assert (
+        rec_esc_en["checks"]["review_and_safety_invariants"]["metadata"]["ast_grep_safety_scan"][
+            "hits"
+        ]
+        == 0
+    )
+    assert (
+        ".claude/settings.json",
+        "cli_native_safety_violation",
+        "P0",
+        "no-claude-sandbox-disabled-json",
+        "decoded_json",
+    ) in {
+        (
+            f["path"],
+            f["code"],
+            f["severity"],
+            f["evidence"].get("rule_id"),
+            f["evidence"].get("source"),
+        )
+        for f in rec_esc_en["checks"]["review_and_safety_invariants"]["findings"]
+    }
+
+    # Properly harnessed escaped bypass + integer non-bool flags + allowlisted manifests pass.
+    esc_ok_repo = _build_clean_repo(tmp_path / "decoded_escaped_ok", with_ast_grep_rules=True)
+    _write(
+        esc_ok_repo / ".claude" / "settings.json",
+        r'{"permissions": {"defaultMode": "bypassPermission\u0073", "deny": ["Read(.env)"]}, '
+        r'"sandbox": {"enabl\u0065d": true, "failIfUnavailable": true, '
+        r'"allowUnsandboxedCommands": false, "autoAllowBashIfSandboxed": true}}' + "\n",
+    )
+    _write(
+        esc_ok_repo / "ops" / "non_bool_sandbox_int.json",
+        '{"sandbox": {"enabled": 0, "failIfUnavailable": 0, "allowUnsandboxedCommands": 1}}\n',
+    )
+    _write(
+        esc_ok_repo / "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
+        json.dumps({"banned_wrappers": ["oh-my-claudecode", "oh-my-codex", "claude-flow"]}),
+    )
+    rc_esc_ok = gate.main(["--repo-root", str(esc_ok_repo), "--as-of-date", "2026-12-16", "--json"])
+    assert rc_esc_ok == 0
+    assert json.loads(capsys.readouterr().out)["total_findings"] == 0
+
 
 def test_both_safety_manifests_required_and_review_fence_checked(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1140,10 +1417,16 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     rules_args = [str(a) for a in hooks_by_id["ast-grep-rules"].get("args", [])]
     assert "--no-ignore" in rules_args and "hidden" in rules_args
 
-    # Verify Stage 3 MLflow loopback port aligns on :15000 (never stale :5000).
+    # Verify Stage 3 & Architecture Layer MLflow loopback port aligns on :15000 (never stale :5000).
     loop_doc = (REPO_ROOT / "docs" / "COMPOUNDING_SELF_REFLECTION_LOOP.md").read_text("utf-8")
     assert ":5000" not in loop_doc
     assert ":15000" in loop_doc
+    layer_doc = (REPO_ROOT / "docs" / "ARCHITECTURE_LAYER_MANIFEST.md").read_text("utf-8")
+    portal_lines = [line for line in layer_doc.splitlines() if "15 Baseline Local Portals" in line]
+    assert len(portal_lines) == 1
+    assert "MLflow 3 (`:15000`)" in portal_lines[0]
+    assert ":5000" not in portal_lines[0]
+    assert ":5000" not in layer_doc
 
 
 def test_missing_ast_grep_or_config_fails_closed_p0(

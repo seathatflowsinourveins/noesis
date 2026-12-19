@@ -57,6 +57,13 @@ ignores:
   - '**/config.json'
   - '**/secrets.json'
   - '**/credentials.json'
+  - '**/application_default_credentials.json'
+  - '**/.aws/**'
+  - '**/.envs/**'
+  - '**/.gnupg/**'
+  - '**/.secrets/**'
+  - '**/.ssh/**'
+  - '**/private-vault/**'
 rule:
   all:
     - kind: pair
@@ -102,6 +109,16 @@ ignores:
   - '.git/**'
   - '**/.env*'
   - '**/secrets.*'
+  - '**/config.json'
+  - '**/secrets.json'
+  - '**/credentials.json'
+  - '**/application_default_credentials.json'
+  - '**/.aws/**'
+  - '**/.envs/**'
+  - '**/.gnupg/**'
+  - '**/.secrets/**'
+  - '**/.ssh/**'
+  - '**/private-vault/**'
 rule:
   all:
     - kind: object
@@ -207,6 +224,16 @@ ignores:
   - '.git/**'
   - '**/.env*'
   - '**/secrets.*'
+  - '**/config.json'
+  - '**/secrets.json'
+  - '**/credentials.json'
+  - '**/application_default_credentials.json'
+  - '**/.aws/**'
+  - '**/.envs/**'
+  - '**/.gnupg/**'
+  - '**/.secrets/**'
+  - '**/.ssh/**'
+  - '**/private-vault/**'
 rule:
   all:
     - kind: pair
@@ -238,6 +265,16 @@ ignores:
   - '.git/**'
   - '**/.env*'
   - '**/secrets.*'
+  - '**/config.json'
+  - '**/secrets.json'
+  - '**/credentials.json'
+  - '**/application_default_credentials.json'
+  - '**/.aws/**'
+  - '**/.envs/**'
+  - '**/.gnupg/**'
+  - '**/.secrets/**'
+  - '**/.ssh/**'
+  - '**/private-vault/**'
 rule:
   all:
     - kind: pair
@@ -269,6 +306,16 @@ ignores:
   - '.git/**'
   - '**/.env*'
   - '**/secrets.*'
+  - '**/config.json'
+  - '**/secrets.json'
+  - '**/credentials.json'
+  - '**/application_default_credentials.json'
+  - '**/.aws/**'
+  - '**/.envs/**'
+  - '**/.gnupg/**'
+  - '**/.secrets/**'
+  - '**/.ssh/**'
+  - '**/private-vault/**'
 rule:
   all:
     - kind: pair
@@ -300,6 +347,16 @@ ignores:
   - '.git/**'
   - '**/.env*'
   - '**/secrets.*'
+  - '**/config.json'
+  - '**/secrets.json'
+  - '**/credentials.json'
+  - '**/application_default_credentials.json'
+  - '**/.aws/**'
+  - '**/.envs/**'
+  - '**/.gnupg/**'
+  - '**/.secrets/**'
+  - '**/.ssh/**'
+  - '**/private-vault/**'
   - 'LLM_HARNESS_MANIFEST.json'
   - 'SOTA_STARRED_AND_BEYOND_MANIFEST.json'
   - 'evals/lane_upstream_wiring/lane_upstream_contract.json'
