@@ -1550,10 +1550,11 @@ def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     """Return True when a best-effort reconcile fault may defer without aborting observe."""
     if _is_fail_closed_auth_error(exc):
         return False
-    if isinstance(exc, ValueError) and not isinstance(exc, ObserverRequestException):
-        return "causal quote" in str(exc) and not any(
-            _is_non_transient_node(node) for node in _iter_exception_chain(exc) if node is not exc
-        )
+    if type(exc) in (ValueError, _OwnedExitAwaitsCausalQuote):
+        return (
+            isinstance(exc, _OwnedExitAwaitsCausalQuote)
+            or "Owned exit awaits a causal quote" in str(exc)
+        ) and not any(node is not exc for node in _iter_exception_chain(exc))
     return _is_transient_reconcile_chain(exc)
 
 
@@ -3160,7 +3161,11 @@ def _adjudicate_one_parked_fill(
         if getattr(context, "is_repeg", False) and owner_cid is not None:
             return "owned_recorded", f"{_OWNER_CID_DETAIL_PREFIX}{owner_cid}"
     except ValueError as exc:
-        if _is_fail_closed_auth_error(exc):
+        if (
+            type(exc) not in (ValueError, _OwnedExitAwaitsCausalQuote)
+            or _is_fail_closed_auth_error(exc)
+            or any(node is not exc for node in _iter_exception_chain(exc))
+        ):
             raise
         return "left_parked_value_error", str(exc)[:240]
     except (duckdb.IntegrityError, duckdb.DataError) as exc:
@@ -3174,7 +3179,15 @@ def _adjudicate_one_parked_fill(
         ):
             raise
         status = _http_status_code(exc)
-        if status is not None and 400 <= status <= 499:
+        if (
+            status is not None
+            and 400 <= status <= 499
+            and all(
+                _http_exc_status_code(node) in (None, status)
+                and not _is_genuine_transient_node(node)
+                for node in _iter_exception_chain(exc)
+            )
+        ):
             return "left_parked_broker_4xx", f"HTTP {status}: {str(exc)[:220]}"
         raise
     return "owned_recorded", None
@@ -5420,6 +5433,16 @@ def _lane_has_flat_anchor(lane: AlpacaPaperLane) -> bool:
     )
 
 
+def _normalize_broker_positions_strict(raw_positions: Any) -> dict[str, Decimal] | None:
+    """Normalize broker positions fail-closed; ``None`` or invalid payloads stay ``None``."""
+    if raw_positions is None or isinstance(raw_positions, (str, bytes)):
+        return None
+    norm_input = (
+        raw_positions if isinstance(raw_positions, (Mapping, Sequence)) else list(raw_positions)
+    )
+    return normalize_live_positions(norm_input)
+
+
 def _read_live_positions_for_parity(lane: AlpacaPaperLane, data: Any) -> dict[str, Decimal] | None:
     """The lane's broker positions as ``{symbol: signed shares}``; ``None`` when not readable.
 
@@ -5442,9 +5465,12 @@ def _read_live_positions_for_parity(lane: AlpacaPaperLane, data: Any) -> dict[st
         try:
             with _clamp_observer_deadlines(deadline, lane.trading_client, data):
                 raw_positions = lane.trading_client.get_all_positions()
-            positions = normalize_live_positions(list(raw_positions or ()))
-            if positions is None:
-                fault = "broker returned a position without a symbol or a readable quantity"
+            if raw_positions is None:
+                fault = "broker returned None positions"
+            else:
+                positions = _normalize_broker_positions_strict(raw_positions)
+                if positions is None:
+                    fault = "broker returned a position without a symbol or a readable quantity"
         except Exception as exc:
             if _is_fail_closed_auth_error(exc):
                 raise
@@ -8077,15 +8103,18 @@ def backfill_lane_fills_since_anchor(
             test_execution_ids=lane_test_exec,
             test_order_ids=lane_test_orders,
         )
-        raw_positions = broker.get_all_positions()
-        broker_net = normalize_live_positions(list(raw_positions or ())) or {}
-        broker_excl_residuals = dict(broker_net)
-        for r_sym, r_qty in open_adopted_qty.items():
-            adj = broker_excl_residuals.get(r_sym, Decimal("0")) - r_qty
-            if adj == Decimal("0"):
-                broker_excl_residuals.pop(r_sym, None)
-            else:
-                broker_excl_residuals[r_sym] = adj
+        broker_net = _normalize_broker_positions_strict(broker.get_all_positions())
+        broker_excl_residuals: dict[str, Decimal] | None
+        if broker_net is None:
+            broker_excl_residuals = None
+        else:
+            broker_excl_residuals = dict(broker_net)
+            for r_sym, r_qty in open_adopted_qty.items():
+                adj = broker_excl_residuals.get(r_sym, Decimal("0")) - r_qty
+                if adj == Decimal("0"):
+                    broker_excl_residuals.pop(r_sym, None)
+                else:
+                    broker_excl_residuals[r_sym] = adj
         parity = compute_inventory_parity(
             anchored["_ledger_net_qty"],
             broker_excl_residuals,
@@ -8114,9 +8143,11 @@ def backfill_lane_fills_since_anchor(
                 "net_share_agreement_apart_from_residuals": {
                     "agrees": bool(parity["inventory_parity_ok"] is True),
                     "reason": parity["inventory_parity_reason"],
-                    "broker_net_qty_by_symbol": {
-                        k: float(v) for k, v in sorted(broker_net.items())
-                    },
+                    "broker_net_qty_by_symbol": (
+                        {k: float(v) for k, v in sorted(broker_net.items())}
+                        if broker_net is not None
+                        else None
+                    ),
                     "ledger_net_qty_by_symbol": dict(anchored["anchored_ledger_net_qty_by_symbol"]),
                     "named_residual_qty_by_symbol": {
                         k: float(v) for k, v in sorted(open_adopted_qty.items())

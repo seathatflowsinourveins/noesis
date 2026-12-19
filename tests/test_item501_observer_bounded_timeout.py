@@ -1270,6 +1270,50 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     obs_latch._record_failure(err_422_latch)
     assert obs_latch.failure is err_403_wrapped
 
+    # Phase-3 P1-1: Gzip-encoded slow byte trickle aborts at wall-clock deadline (< 0.9s on 0.35s).
+    import gzip as _gzip
+
+    obs_gzip = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_gzip = Session()
+    sess_gzip.trust_env = False
+    obs_gzip.mount(SimpleNamespace(_session=sess_gzip))
+    r_gz, p_gz = socket.socketpair()
+    gz_payload = _gzip.compress(b'{"trades":{"NVDA":[' + b"0," * 400 + b"0]}}")
+    p_gz.sendall(
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Encoding: gzip\r\n"
+        b"Content-Type: application/json\r\n"
+        + f"Content-Length: {len(gz_payload) + 128}\r\n\r\n".encode()
+    )
+
+    def _gzip_trickle_sender() -> None:
+        try:
+            # Trickle 1 byte every 0.06s (below per-recv timeout 0.35s, well over wall budget).
+            for idx in range(min(30, len(gz_payload))):
+                time.sleep(0.06)
+                p_gz.sendall(gz_payload[idx : idx + 1])
+        except OSError:
+            pass
+        finally:
+            p_gz.close()
+
+    t_gz = threading.Thread(target=_gzip_trickle_sender, daemon=True)
+    t_gz.start()
+    gz_t0 = time.monotonic()
+    with (
+        r_gz,
+        patch("urllib3.connection.HTTPConnection._new_conn", lambda _conn: r_gz),
+        pytest.raises(Timeout),
+    ):
+        obs_gzip.call(
+            "sip",
+            0.35,
+            lambda: sess_gzip.get("http://data.alpaca.markets/v2/stocks/trades?symbols=NVDA"),
+        )
+    assert time.monotonic() - gz_t0 < 0.9
+    assert obs_gzip.status["sip"] == "timeout"
+    t_gz.join(timeout=1.0)
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

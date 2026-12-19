@@ -1134,10 +1134,53 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                     perm_exc = exc
                     self.cycle._record_failure(perm_exc)
             elif not stream and not getattr(response, "_content_consumed", False):
-                raw = getattr(response, "raw", None)
+                raw: Any = getattr(response, "raw", None)
                 raw_read1 = getattr(raw, "read1", None)
-                if callable(raw_read1) and getattr(raw, "_fp", None) is not None:
-                    sock = getattr(getattr(raw, "_connection", None), "sock", None)
+                if (
+                    raw is not None
+                    and callable(raw_read1)
+                    and getattr(raw, "_fp", None) is not None
+                ):
+                    fp_obj = getattr(raw, "_fp", None)
+                    sock_io: Any = getattr(getattr(fp_obj, "fp", None), "raw", None)
+                    sock = getattr(getattr(raw, "_connection", None), "sock", None) or getattr(
+                        sock_io, "_sock", None
+                    )
+                    orig_fp_read = getattr(raw, "_fp_read", None)
+                    orig_readinto = getattr(sock_io, "readinto", None)
+
+                    def _sync_body_deadline() -> None:
+                        rem_body = self.cycle.deadline - time.monotonic()
+                        if rem_body <= 0:
+                            # Raise TimeoutError (SocketTimeout) inside urllib3 readers so
+                            # HTTPResponse._error_catcher treats it as a timeout, not ProtocolError.
+                            raise TimeoutError("Observer stage deadline expired")
+                        if sock is not None and callable(getattr(sock, "settimeout", None)):
+                            with contextlib.suppress(OSError):
+                                sock.settimeout(max(0.005, min(read, rem_body)))
+
+                    if callable(orig_fp_read):
+
+                        def _bounded_fp_read(
+                            amt: int | None = None, *, read1: bool = False
+                        ) -> bytes:
+                            _sync_body_deadline()
+                            data = orig_fp_read(amt, read1=read1)
+                            if time.monotonic() >= self.cycle.deadline:
+                                raise TimeoutError("Observer stage deadline expired")
+                            return data
+
+                        raw._fp_read = _bounded_fp_read
+                    if callable(orig_readinto):
+
+                        def _bounded_readinto(buf: Any) -> Any:
+                            _sync_body_deadline()
+                            n = orig_readinto(buf)
+                            if time.monotonic() >= self.cycle.deadline:
+                                raise TimeoutError("Observer stage deadline expired")
+                            return n
+
+                        sock_io.readinto = _bounded_readinto
                     chunks: list[bytes] = []
                     try:
                         while True:
@@ -1158,10 +1201,19 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                     except Exception as body_exc:
                         if isinstance(body_exc, RequestException):
                             raise
+                        if isinstance(body_exc, TimeoutError):
+                            raise Timeout(
+                                "Observer stage deadline expired", request=request
+                            ) from body_exc
                         wrapped = _wrap_urllib3_body_error(body_exc, request)
                         if wrapped is not None:
                             raise wrapped from body_exc
                         raise
+                    finally:
+                        if callable(orig_fp_read):
+                            raw._fp_read = orig_fp_read
+                        if callable(orig_readinto):
+                            sock_io.readinto = orig_readinto
                     response._content = b"".join(chunks)
                     response._content_consumed = True
                     release_conn = getattr(raw, "release_conn", None)

@@ -5303,6 +5303,63 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
             dry_run=False,
         )
 
+    # Phase-3 P1-2: json.JSONDecodeError or chained causal-quote ValueError stay non-deferrable,
+    # and chained ValueError inside parked-fill adjudication raises instead of parking.
+    json_causal = json.JSONDecodeError("Owned exit awaits a causal quote", "", 0)
+    assert not runner._is_deferrable_reconcile_error(json_causal)
+    val_causal_chained = ValueError("Owned exit awaits a causal quote at broker submission")
+    val_causal_chained.__cause__ = requests.exceptions.ReadTimeout("timed out")
+    assert not runner._is_deferrable_reconcile_error(val_causal_chained)
+
+    val_from_422 = ValueError("bad value wrapping 422")
+    val_from_422.__cause__ = _make_http_error(422)
+    pa_p422 = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=SimpleNamespace(
+            get=lambda *_a, **_k: [park401_fill],
+            get_order_by_id=lambda *_a, **_k: (_ for _ in ()).throw(val_from_422),
+        ),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=park401_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    with pytest.raises(ValueError, match="bad value wrapping 422"):
+        runner._adjudicate_parked_fills_locked(
+            pa_p422,
+            shared_data,
+            audit_ref="test-val422",
+            max_rows=10,
+            max_lookups=10,
+            deadline_mono=time.monotonic() + 10.0,
+            execution_ids=None,
+            now_utc=now,
+            dry_run=False,
+        )
+
+    # Phase-3 P1-4: Broker returning None positions never validates flat parity as True.
+    pa_none_pos = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=SimpleNamespace(get_all_positions=lambda: None),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=park401_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    assert runner._read_live_positions_for_parity(pa_none_pos, None) is None
+    assert pa_none_pos.counters.get("inventory_parity_read_faults", 0) == 1
+    deferred_none: dict[str, dict[str, Any]] = {}
+    runner._publish_lane_statuses_with_parity(
+        [("ALPACA_PA1", pa_none_pos, False)],
+        {"ALPACA_PA1": {"equity": 25000.0, "session": "RTH"}},
+        pass2_faulted=set(),
+        shared_data=None,
+        inventory_checks=None,
+        deferred_status_writes=deferred_none,
+    )
+    assert deferred_none["ALPACA_PA1"]["inventory_parity"]["inventory_parity_ok"] is False
+    assert deferred_none["ALPACA_PA1"]["inventory_parity"]["inventory_parity_reason"] != "ok"
+
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
     tmp_path: Path,

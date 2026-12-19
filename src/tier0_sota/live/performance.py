@@ -2871,7 +2871,7 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
             key_s = (
                 f"{str(row.get('account') or '').strip()}:{str(row.get('symbol') or '').strip()}"
             )
-            unprot_shares = int(row.get("unprotected_shares_count") or 0)
+            unprot_shares = float(row.get("unprotected_shares_count") or 0)
             raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
             row_unprotected = unprot_shares > 0 or bool(
                 raw_r is not None and str(raw_r).strip() and row.get("unprotected_reason")
@@ -2885,12 +2885,6 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
                 continue
             if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
                 reasons_by_pos[key_s] = str(raw_r).strip()
-    unique_reasons = sorted(set(reasons_by_pos.values()))
-    summary_reason: str | None = (
-        unique_reasons[0]
-        if len(unique_reasons) == 1
-        else (", ".join(unique_reasons) if unique_reasons else None)
-    )
     worker_explicitly_clear = bool(worker) and "held" in eh and eh.get("held") is False
     cov_active_hold = bool(cov_eh.get("held") is True or bool(positions) or has_unprotected_row)
 
@@ -2901,17 +2895,26 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
             dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
         except ValueError:
             return None
-        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return None if dt.tzinfo is None else dt.astimezone(UTC)
 
     if worker_explicitly_clear and cov_active_hold:
-        # Respect newer explicit worker clearance when worker status post-dates coverage;
-        # otherwise surface active coverage gap when worker status is missing/stale.
+        # Respect explicit worker clearance only when BOTH timestamps exist and worker
+        # strictly post-dates coverage; equal or missing timestamps fail closed.
         worker_dt = _opt_utc(worker.get("generated_at_utc"))
         cov_dt = _opt_utc(coverage.get("generated_at_utc"))
-        use_cov = worker_dt is None or (cov_dt is not None and cov_dt > worker_dt)
-        held = use_cov
+        worker_clearly_newer = worker_dt is not None and cov_dt is not None and worker_dt > cov_dt
+        held = not worker_clearly_newer
     else:
         held = bool(eh.get("held") is True or cov_active_hold)
+    if not held:
+        positions = []
+        reasons_by_pos = {}
+    unique_reasons = sorted(set(reasons_by_pos.values()))
+    summary_reason: str | None = (
+        unique_reasons[0]
+        if len(unique_reasons) == 1
+        else (", ".join(unique_reasons) if unique_reasons else None)
+    )
     return {
         "held": held,
         "cause": eh.get("cause") or cov_eh.get("cause") or ("PROTECTION_GAP" if held else None),

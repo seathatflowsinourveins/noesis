@@ -1144,6 +1144,77 @@ def test_performance_manifest_surfaces_entry_hold_positions_and_unprotected_reas
     assert manifest_missing_worker["entry_hold_positions"] == ["ALPACA_PA3:BB"]
     assert manifest_missing_worker["unprotected_reason"] == "NO_WORKING_STOP"
 
+    # Phase-3 P1-3: Equal timestamps or missing coverage timestamp must NOT clear PA3:BB hold.
+    for cov_ts in (now.isoformat(), None):
+        (tmp_path / "paper_farm_execution_status.json").write_text(
+            json.dumps(
+                {
+                    "status": "SUPERVISING",
+                    "generated_at_utc": now.isoformat(),
+                    "entry_fault": False,
+                    "entry_hold": {"held": False, "positions": []},
+                }
+            ),
+            encoding="utf-8",
+        )
+        cov_doc: dict[str, Any] = {
+            "entry_hold_positions": ["ALPACA_PA3:BB"],
+            "share_protection_table": [
+                {
+                    "account": "ALPACA_PA3",
+                    "symbol": "BB",
+                    "unprotected_shares_count": 5,
+                    "unprotected_reason": "NO_WORKING_STOP",
+                }
+            ],
+        }
+        if cov_ts is not None:
+            cov_doc["generated_at_utc"] = cov_ts
+        (tmp_path / "lossless_coverage_manifest.json").write_text(
+            json.dumps(cov_doc),
+            encoding="utf-8",
+        )
+        manifest_tied = agg.aggregate(
+            accounts=(PA1, PA2, PA3),
+            output_path=tmp_path / "paper_farm_live_performance_manifest.json",
+            finos_output_path=tmp_path / "finos_paper_farm_performance.json",
+            now_utc=now,
+        )
+        assert manifest_tied["entry_hold"]["held"] is True, f"failed for cov_ts={cov_ts}"
+        assert manifest_tied["entry_hold"]["cause"] == "PROTECTION_GAP"
+        assert manifest_tied["entry_hold"]["positions"] == ["ALPACA_PA3:BB"]
+
+    # Strictly newer explicit worker clearance clears the hold cleanly.
+    (tmp_path / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "status": "SUPERVISING",
+                "generated_at_utc": (now + timedelta(seconds=5)).isoformat(),
+                "entry_fault": False,
+                "entry_hold": {"held": False, "positions": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now.isoformat(),
+                "entry_hold_positions": ["ALPACA_PA3:BB"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest_cleared = agg.aggregate(
+        accounts=(PA1, PA2, PA3),
+        output_path=tmp_path / "paper_farm_live_performance_manifest.json",
+        finos_output_path=tmp_path / "finos_paper_farm_performance.json",
+        now_utc=now + timedelta(seconds=5),
+    )
+    assert manifest_cleared["entry_hold"]["held"] is False
+    assert manifest_cleared["entry_hold"]["positions"] == []
+    assert manifest_cleared["entry_hold"]["unprotected_reason"] is None
+
 
 def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
     record_path = tmp_path / "entry_hold_records.jsonl"
