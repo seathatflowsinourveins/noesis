@@ -20,6 +20,7 @@ from alpaca.common.exceptions import APIError
 from prometheus_client.parser import text_string_to_metric_families
 from tests import test_live_tiers as tiers
 
+from tier0_sota.live import performance
 from tier0_sota.live.performance import (
     aggregate_paper_farm_performance,
     export_prometheus_metrics,
@@ -73,6 +74,116 @@ def _wash_trade_403() -> APIError:
     return err
 
 
+def _check_coverage_table(root: Path) -> None:
+    """Review 553 §2(b). A stale observer cannot establish a positive coverage claim."""
+    live = root / "live" / "manifests"
+    live.mkdir(parents=True)
+    now = datetime.now(UTC)
+    fresh, stale = ((now - timedelta(seconds=s)).isoformat() for s in (30, 600))
+    nvda = {"symbol": "NVDA", "qty": 1, "protected_shares": 1, "unprotected_shares": 0}
+    ant = {"symbol": "ANT", "qty": 5, "protected_shares": 0, "unprotected_shares": 5}
+    clean = {"open_positions": [nvda], "entry_hold": {"held": False}}
+    gap = {"open_positions": [nvda, ant]}
+    active = {"entry_hold": {"held": True}}
+    obs = {
+        "-": {},
+        "flat": {"generated_at_utc": fresh, "open_positions": []},
+        "clean": dict(clean, generated_at_utc=fresh),
+        "old_clean": dict(clean, generated_at_utc=stale),
+        "gap": dict(gap, generated_at_utc=fresh),
+        "old_gap": dict(gap, generated_at_utc=stale),
+        "old_hold": dict(active, generated_at_utc=stale),
+    }
+    clear = {"unprotected_shares_count": 0, "complete": True, "all_shares_protected": True}
+    bad = dict(active, unprotected_shares_count=10)
+    executor = {
+        "-": {},
+        "clean": dict(clear, generated_at_utc=fresh, entry_hold={"held": False}),
+        "old_clean": dict(clear, generated_at_utc=stale, entry_hold={"held": False}),
+        "gap": dict(bad, generated_at_utc=fresh),
+        "old_gap": dict(bad, generated_at_utc=stale),
+        "old_hold": dict(active, generated_at_utc=stale, unprotected_shares_count=0),
+    }
+    nv, both, exposed = {"NVDA": 0}, {"NVDA": 0, "ANT": 5}, {"ANT": 5}
+    # Observer, executor, state, gap, all protected, hold, present, stale, symbol gaps.
+    rows = [
+        ("-", "-", "unknown", None, None, None, 0, 0, {}),
+        ("flat", "-", "protected", 0, 1, None, 1, 0, {}),
+        ("clean", "-", "protected", 0, 1, 0, 1, 0, nv),
+        ("old_clean", "-", "unknown", None, None, None, 0, 1, {}),
+        ("gap", "-", "unprotected", 5, 0, None, 1, 0, both),
+        ("old_gap", "-", "unprotected", 5, 0, None, 0, 1, exposed),
+        ("old_hold", "-", "unknown", None, 0, 1, 0, 1, {}),
+        ("clean", "clean", "protected", 0, 1, 0, 1, 0, nv),
+        ("old_clean", "clean", "unknown", None, None, 0, 0, 1, {}),
+        ("clean", "old_clean", "protected", 0, 1, 0, 1, 0, nv),
+        ("old_clean", "old_clean", "unknown", None, None, None, 0, 1, {}),
+        ("clean", "gap", "source_disagreement", None, None, 1, 1, 0, nv),
+        ("clean", "old_gap", "protected", 0, 1, 0, 1, 0, nv),
+        ("clean", "old_hold", "protected", 0, 1, 0, 1, 0, nv),
+        ("old_clean", "gap", "hold_unprotected", 10, 0, 1, 0, 1, {}),
+        ("old_clean", "old_gap", "hold_unprotected", 10, 0, 1, 0, 1, {}),
+        ("gap", "clean", "source_disagreement", None, None, 0, 1, 0, both),
+        ("old_gap", "clean", "unknown", None, None, 0, 0, 1, {}),
+        ("gap", "old_clean", "unprotected", 5, 0, None, 1, 0, both),
+        ("old_gap", "old_clean", "unprotected", 5, 0, None, 0, 1, exposed),
+        ("gap", "gap", "hold_unprotected", 10, 0, 1, 1, 0, both),
+        ("old_gap", "old_gap", "hold_unprotected", 10, 0, 1, 0, 1, exposed),
+        ("-", "clean", "unknown", None, None, 0, 0, 0, {}),
+        ("-", "gap", "hold_unprotected", 10, 0, 1, 0, 0, {}),
+        ("-", "old_gap", "hold_unprotected", 10, 0, 1, 0, 1, {}),
+        ("flat", "old_gap", "unknown", None, 0, 1, 1, 1, {}),
+    ]
+    observer_path = root / "live_account_tier1_telemetry_manifest.json"
+    coverage = live / "lossless_coverage_manifest.json"
+    fields = (
+        "unprotected_shares_count",
+        "all_shares_protected",
+        "protective_hold_active",
+        "telemetry_present",
+        "telemetry_stale",
+    )
+
+    def read() -> tuple[Any, ...]:
+        manifest = {"live_tier1_telemetry": performance._collect_live_tier1_telemetry(root)}
+        values, state, _ = performance._live_coverage_metrics(manifest)
+        symbols = {
+            p["symbol"]: p["unprotected_shares"] for p in performance._live_position_rows(manifest)
+        }
+        return (state, *(None if math.isnan(values[k]) else values[k] for k in fields), symbols)
+
+    mismatches = []
+    for i, (observer, source, *expected) in enumerate(rows, 1):
+        observer_path.write_text(json.dumps(obs[observer]))
+        coverage.write_text(json.dumps(executor[source]))
+        actual = read()
+        if actual != tuple(expected):
+            mismatches.append((i, actual))
+    assert not mismatches
+
+    (live / "paper_farm_execution_status.json").write_text(json.dumps(executor["old_hold"]))
+    coverage.write_text(json.dumps(dict(clear, generated_at_utc=fresh)))
+    observer_path.write_text(json.dumps(obs["flat"]))
+    assert read() == ("unknown", None, 0, 1, 1, 1, {})
+    observer_path.write_text(json.dumps(obs["clean"]))
+    assert read() == ("protected", 0, 1, 0, 1, 0, nv)
+    observer_path.write_text(json.dumps(obs["old_gap"]))
+    coverage.write_text(json.dumps(dict(executor["clean"], complete=False)))
+    assert read() == ("unprotected", 5, 0, 0, 0, 1, exposed)
+    # Newer status with an incomplete audit and an explicit release clears only the hold.
+    observer_path.write_text("{}")
+    coverage.write_text(json.dumps(executor["old_gap"]))
+    status = {
+        "generated_at_utc": fresh,
+        "entry_hold": {"held": False},
+        "lossless_coverage": dict(clear, generated_at_utc=fresh, complete=False),
+    }
+    (live / "paper_farm_execution_status.json").write_text(json.dumps(status))
+    assert read() == ("unprotected", 10, 0, 0, 0, 1, {})
+    observer_path.write_text(json.dumps(dict(obs["flat"], entry_hold={"held": True})))
+    assert read() == ("source_disagreement", None, None, 1, 1, 0, {})
+
+
 def test_control_a_refused_stop_attach_hold_never_exports_zero_unprotected(
     tmp_path: Path,
 ) -> None:
@@ -86,6 +197,7 @@ def test_control_a_refused_stop_attach_hold_never_exports_zero_unprotected(
     """
     from tier0_sota.live.performance import _live_coverage_metrics
 
+    _check_coverage_table(tmp_path / "matrix")
     for timestamp in ("2026-01-01T00:00:00Z", None, "invalid", "2099-01-01T00:00:00Z"):
         gauges, state, _ = _live_coverage_metrics(
             {
