@@ -1678,6 +1678,7 @@ def verify_contract_parity(
         sorted(set(upstream_files) | set(critical_files)),
         contract_raw=raw,
         lanes_map=lanes,
+        repo_root=root,
     )
     if resolution.unmapped_files:
         errors.append(
@@ -1701,12 +1702,45 @@ def verify_contract_parity(
     }
 
 
+def _load_retired_deleted_lane_map(
+    repo_root: Path, valid_lane_ids: Mapping[str, Any]
+) -> dict[str, str]:
+    """Load verified ``retired_deleted`` runner -> owning lane mappings from upstream-map.toml."""
+    map_path = repo_root / "upstream-map.toml"
+    if not map_path.is_file():
+        return {}
+    doc = tomllib.loads(map_path.read_text(encoding="utf-8"))
+    reg = doc.get("self_invention_debt_register")
+    if not isinstance(reg, Mapping):
+        return {}
+    retired = reg.get("retired_runners")
+    if not isinstance(retired, list):
+        return {}
+    out: dict[str, str] = {}
+    for entry in retired:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("status") != "retired_deleted":
+            continue
+        rel = entry.get("path")
+        lane_id = entry.get("retired_from_lane")
+        if (
+            isinstance(rel, str)
+            and rel.strip()
+            and isinstance(lane_id, str)
+            and lane_id in valid_lane_ids
+        ):
+            out[normalize_relpath(rel)] = lane_id
+    return out
+
+
 def resolve_lanes_for_files(
     files: Sequence[str],
     *,
     contract_raw: Mapping[str, Any] | None = None,
     lanes_map: Mapping[str, LaneContract] | None = None,
     contract_path: Path | None = None,
+    repo_root: Path | None = None,
 ) -> LaneResolutionResult:
     """Resolve matching lane governance contracts for a changed-file list."""
     if contract_raw is not None and lanes_map is None:
@@ -1752,12 +1786,19 @@ def resolve_lanes_for_files(
     unmapped_files: list[str] = []
     unmapped_critical_files: list[str] = []
 
+    resolved_root = repo_root if repo_root is not None else default_repo_root()
+    retired_deleted_lanes = _load_retired_deleted_lane_map(resolved_root, lanes)
+
     for rel_path in norm_files:
         hits = [
             lane_id
             for lane_id in sorted(lanes)
             if any(glob_match(rel_path, pat) for pat in lanes[lane_id].path_globs)
         ]
+        if not hits:
+            retired_lane = retired_deleted_lanes.get(rel_path)
+            if retired_lane is not None and not (resolved_root / rel_path).exists():
+                hits = [retired_lane]
         file_to_lanes[rel_path] = hits
         if hits:
             for lane_id in hits:
@@ -1903,6 +1944,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.files,
                 contract_raw=raw,
                 lanes_map=lanes,
+                repo_root=args.repo_root,
             )
             payload = resolution.to_dict()
             output["lane_resolution"] = payload
