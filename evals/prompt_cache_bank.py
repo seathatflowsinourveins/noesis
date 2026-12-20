@@ -13,13 +13,9 @@ Strictly off the execution hot path (ADR-0018, no-llm-on-execution-hot-path):
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import importlib
 import json
-import math
-import os
-import re
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -188,22 +184,6 @@ class HttpResponse:
 HttpTransport = Callable[[str, str, Mapping[str, str], bytes | None, float], HttpResponse]
 
 
-def _build_strict_sdk_http_client(timeout: float) -> Any:
-    """Build a strict httpx2.Client with ambient proxies disabled and 3xx redirects blocked."""
-    try:
-        httpx2 = importlib.import_module("httpx2")
-    except ImportError as exc:
-        raise RuntimeError(
-            "Official 'httpx2' client is required for live SDK transport; "
-            "install the off-hot-path group via `uv sync --group off-hot-path-llm`"
-        ) from exc
-    return httpx2.Client(
-        follow_redirects=False,
-        trust_env=False,
-        timeout=float(timeout),
-    )
-
-
 def _build_strict_async_sdk_http_client(timeout: float) -> Any:
     """Build a strict httpx2.AsyncClient with ambient proxies disabled and redirects blocked."""
     try:
@@ -218,184 +198,6 @@ def _build_strict_async_sdk_http_client(timeout: float) -> Any:
         trust_env=False,
         timeout=float(timeout),
     )
-
-
-def _build_provider_sdk_client(
-    provider: Literal["anthropic", "openai"],
-    *,
-    base_url: str,
-    api_key: str,
-    timeout: float,
-    http_client: Any,
-) -> Any:
-    """Construct official `anthropic.Anthropic` or `openai.OpenAI` with `max_retries=0`."""
-    endpoint = validate_provider_endpoint_url(base_url, provider=provider)
-    if provider == "anthropic":
-        try:
-            anthropic = importlib.import_module("anthropic")
-        except ImportError as exc:
-            raise RuntimeError(
-                "Official 'anthropic' SDK is required; run `uv sync --group off-hot-path-llm`"
-            ) from exc
-        return anthropic.Anthropic(
-            api_key=api_key,
-            base_url=endpoint.base_url,
-            max_retries=0,
-            timeout=float(timeout),
-            http_client=http_client,
-        )
-    try:
-        openai = importlib.import_module("openai")
-    except ImportError as exc:
-        raise RuntimeError(
-            "Official 'openai' SDK is required; run `uv sync --group off-hot-path-llm`"
-        ) from exc
-    return openai.OpenAI(
-        api_key=api_key,
-        base_url=endpoint.v1_base_url,
-        max_retries=0,
-        timeout=float(timeout),
-        http_client=http_client,
-    )
-
-
-def _build_async_provider_sdk_client(
-    provider: Literal["anthropic", "openai"],
-    *,
-    base_url: str,
-    api_key: str,
-    timeout: float,
-    http_client: Any,
-) -> Any:
-    """Construct official `anthropic.AsyncAnthropic` or `openai.AsyncOpenAI` (max_retries=0)."""
-    endpoint = validate_provider_endpoint_url(base_url, provider=provider)
-    if provider == "anthropic":
-        try:
-            anthropic = importlib.import_module("anthropic")
-        except ImportError as exc:
-            raise RuntimeError(
-                "Official 'anthropic' SDK is required; run `uv sync --group off-hot-path-llm`"
-            ) from exc
-        return anthropic.AsyncAnthropic(
-            api_key=api_key,
-            base_url=endpoint.base_url,
-            max_retries=0,
-            timeout=float(timeout),
-            http_client=http_client,
-        )
-    try:
-        openai = importlib.import_module("openai")
-    except ImportError as exc:
-        raise RuntimeError(
-            "Official 'openai' SDK is required; run `uv sync --group off-hot-path-llm`"
-        ) from exc
-    return openai.AsyncOpenAI(
-        api_key=api_key,
-        base_url=endpoint.v1_base_url,
-        max_retries=0,
-        timeout=float(timeout),
-        http_client=http_client,
-    )
-
-
-def _resolve_provider_api_key(
-    *,
-    explicit_key: str | None,
-    env_var: str,
-) -> str:
-    """Resolve a direct provider API key from explicit arg or required environment variable."""
-    if explicit_key is not None:
-        if not explicit_key.strip():
-            raise ValueError(f"Explicit API key for {env_var} must be non-empty")
-        return explicit_key.strip()
-    val = os.environ.get(env_var, "").strip()
-    if not val:
-        raise RuntimeError(f"Missing required environment variable {env_var} for live invocation")
-    return val
-
-
-def sdk_http_transport(
-    method: str,
-    url: str,
-    headers: Mapping[str, str],
-    body: bytes | None,
-    timeout: float,
-) -> HttpResponse:
-    """Direct HTTPS transport via official `anthropic`/`openai` SDK + strict `httpx2.Client`."""
-    if not isinstance(method, str) or not re.fullmatch(r"[A-Za-z]{1,16}", method.strip()):
-        raise ValueError("HTTP method must be a valid ASCII verb")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise ValueError("HTTP timeout must be a finite positive number")
-    if not math.isfinite(float(timeout)) or float(timeout) <= 0:
-        raise ValueError("HTTP timeout must be a finite positive number")
-
-    provider: Literal["anthropic", "openai"] = (
-        "anthropic" if ("/messages" in url or "anthropic" in url.lower()) else "openai"
-    )
-    endpoint = validate_provider_endpoint_url(url, provider=provider)
-    sanitized_authority = f"{endpoint.scheme}://{endpoint.hostname}:{endpoint.port}"
-    lowered = {k.lower(): v for k, v in headers.items()}
-    raw_auth = lowered.get("x-api-key") or lowered.get("authorization", "")
-    sdk_key = raw_auth.removeprefix("Bearer ").strip() or "sdk-transport-placeholder"
-    sdk_base = endpoint.v1_base_url if provider == "openai" else endpoint.base_url
-
-    redirect_status: int | None = None
-    transport_error_type: str | None = None
-    result: HttpResponse | None = None
-    http_client: Any = None
-    sdk_client: Any = None
-    try:
-        http_client = _build_strict_sdk_http_client(float(timeout))
-        sdk_client = _build_provider_sdk_client(
-            provider,
-            base_url=sdk_base,
-            api_key=sdk_key,
-            timeout=float(timeout),
-            http_client=http_client,
-        )
-        wire_client = getattr(sdk_client, "_client", http_client)
-        resp = wire_client.request(
-            method.strip().upper(),
-            url.strip(),
-            headers=dict(headers),
-            content=body,
-            timeout=float(timeout),
-        )
-        try:
-            status = int(resp.status_code)
-            if 300 <= status < 400:
-                redirect_status = status
-            else:
-                result = HttpResponse(
-                    status=status,
-                    body=resp.read(),
-                    headers={k.lower(): v for k, v in resp.headers.items()},
-                )
-        finally:
-            with contextlib.suppress(Exception):
-                resp.close()
-    except Exception as exc:
-        transport_error_type = type(exc).__name__
-    finally:
-        if sdk_client is not None and hasattr(sdk_client, "close"):
-            with contextlib.suppress(Exception):
-                sdk_client.close()
-        if (
-            http_client is not None
-            and hasattr(http_client, "close")
-            and not getattr(http_client, "is_closed", False)
-        ):
-            with contextlib.suppress(Exception):
-                http_client.close()
-
-    if redirect_status is not None:
-        raise EndpointAllowlistError(
-            f"Endpoint rejected [ERR_REDIRECT_FORBIDDEN]: HTTP {redirect_status} redirect refused"
-        )
-    if transport_error_type is not None or result is None:
-        err = transport_error_type or "EmptyResponse"
-        raise RuntimeError(f"HTTP transport error ({err}) for authority={sanitized_authority}")
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -582,12 +384,8 @@ __all__ = [
     "SecFilingDigest",
     "ValidatedEndpoint",
     "_assert_projected_spend_within_budget",
-    "_build_async_provider_sdk_client",
-    "_build_provider_sdk_client",
     "_build_strict_async_sdk_http_client",
-    "_build_strict_sdk_http_client",
     "_find_recognized_date_in_text",
-    "_resolve_provider_api_key",
     "_validate_required_daily_budget_usd",
     "anonymize_pit_text",
     "assert_no_sealed_holdout_evidence",
@@ -600,7 +398,6 @@ __all__ = [
     "derive_issuer_alias",
     "parse_pit_filing_date",
     "resolve_model_pricing",
-    "sdk_http_transport",
     "validate_genai_low_cardinality_model",
     "validate_provider_endpoint_url",
     "verify_immutable_response_format",
