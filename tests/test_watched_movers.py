@@ -108,6 +108,46 @@ def source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Source:
     return src
 
 
+@pytest.mark.parametrize(
+    "local,session,chosen",
+    [
+        ("04 03:59:59", "OVERNIGHT", "alpaca_boats"),
+        ("04 04:00:00", "PRE_MARKET", "alpaca_sip"),
+        ("04 21:00:00", "CLOSED", NA),
+        ("06 21:00:00", "OVERNIGHT", "alpaca_sip"),
+        ("07 20:59:59", "OVERNIGHT", "alpaca_boats"),
+        ("07 21:00:00", "OVERNIGHT", "alpaca_sip"),
+        ("07 23:59:59", "OVERNIGHT", "alpaca_sip"),
+        ("08 00:00:00", "OVERNIGHT", "alpaca_sip"),
+        ("08 04:00:00", "PRE_MARKET", "alpaca_sip"),
+        ("11 20:59:59", "CLOSED", NA),
+        ("25 21:00:00", "CLOSED", NA),
+    ],
+)
+def test_971_feed_clocks(source: Source, local: str, session: str, chosen: str) -> None:
+    now = datetime.fromisoformat(f"2026-12-{local}").replace(tzinfo=movers.NY)
+    source.clock = now.astimezone(UTC)
+    schedule = movers.current_feed(source.clock)
+    assert (schedule["session"], schedule["feed_source"]) == (session, chosen)
+    if session != "CLOSED":
+        start = datetime.fromisoformat(schedule["sip_start_utc"]).astimezone(movers.NY)
+        assert start.hour == (4 if now.day == 4 else 21)
+    for observed in ("boats", "sip"):
+        stamp = source.clock.isoformat()
+        result = main._resolve_feed_telemetry(session, {"last_trade_utc": {observed: stamp}})
+        assert result["feed_source"] == chosen
+        assert result[f"{observed}_last_trade_utc"] == stamp
+        assert result["last_feed_trade_utc"] == (stamp if chosen == f"alpaca_{observed}" else "")
+        row = main._expand_execution_status_valkey_rows(
+            {
+                "active_session": session,
+                "last_trade_utc": {observed: stamp},
+                "active_positions": [{"symbol": "RAYZ"}],
+            }
+        )[0]
+        assert result.items() <= row.items()
+
+
 @pytest.mark.parametrize("minute_et,feed", [(0, "boats"), (59, "boats"), (60, "sip"), (63, "sip")])
 def test_e28891_switch_pair(source: Source, minute_et: int, feed: str) -> None:
     now = datetime(2026, 12, 14, 1, tzinfo=UTC) + timedelta(minutes=minute_et)
@@ -718,6 +758,68 @@ def test_e28891_observed_switch_times(source: Source) -> None:
         and row["coverage_source"] == "SIP consolidated"
     )
     assert [r["feed"] for r in main.first_hint_unusual_volume()] == ["sip", "sip", "boats"]
+
+
+@pytest.mark.parametrize("path", ["first", "refresh", "empty", "replay", "restart"])
+def test_971_totals_follow_scan(source: Source, path: str) -> None:
+    if path != "first":
+        row = source.rows()[0]
+        assert row["ranked"] == 1 and row["breadth_pct"] == 100
+    reason = "STALE_SCANNER"
+    if path == "empty":
+        source.publish(NOW + timedelta(seconds=1), symbols=("RAYZ", "GLIM"))
+        for pool in movers.POOLS:
+            source.scan[pool] = []
+        source.write()
+        reason = "EMPTY_SCANNER"
+    elif path == "replay":
+        source.publish(NOW - timedelta(seconds=1))
+        source.clock = NOW
+        reason = "REPLAY"
+    elif path == "restart":
+        source.clock += timedelta(minutes=15)
+        source.movers_path.unlink()
+        reason = "SCANNER_FileNotFoundError"
+    else:
+        for age in [179, 180] if path == "refresh" else [180]:
+            source.clock = NOW + timedelta(seconds=age)
+            source.feed = terminal(["RAYZ"], source.clock.isoformat(), "sip", "OVERNIGHT")
+            source.write()
+            if age == 179:
+                update = main._prepare_movers_partial_valkey_update(
+                    {"symbol": "RAYZ", "last_price": 99, "ranked": 999}
+                )
+                assert update and update[0]["ranked"] == 1
+    rows = (
+        main._build_live_movers_stream_rows()
+        if path == "refresh"
+        else main.finos_live_movers()["rowData"]
+    )
+    symbols = {row["symbol"] for row in rows}
+    assert "RAYZ" in symbols
+    if path == "empty":
+        assert symbols == {"RAYZ", "GLIM", NA}
+    for row in rows:
+        for key in (
+            "queried",
+            "loaded",
+            "eligible",
+            "observed",
+            "ranked",
+            "observed_1m",
+            "ranked_1m",
+            "eligible_5s",
+            "observed_5s",
+            "drops",
+            "coverage",
+            "breadth_pct",
+        ):
+            assert row[key] == NA
+        assert row["drop_reason"] == reason
+    assert main._prepare_movers_partial_valkey_update({"symbol": "RAYZ", "last_price": 99}) is None
+    source.publish(NOW + timedelta(minutes=16))
+    restored = source.rows()[0]
+    assert restored["ranked"] == 1 and restored["breadth_pct"] == 100
 
 
 def test_e28694_scan_age_is_not_refresh_age(source: Source) -> None:
