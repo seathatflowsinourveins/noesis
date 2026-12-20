@@ -14,7 +14,7 @@ Optuna 5.1.0 Study (optuna.db → Optuna Dashboard :8080) + skfolio / Clarabel.r
 MLflow 3.18.1 (:15000) + Inspect AI 0.3.297 (7/7 -> :7575) + DSPy 3.5.0 + dspy.GEPA (OmniRoute :20128)
         │
         ├──► Caddy Manifests (:8793/compounding_self_reflection_manifest.json + /test-reports/allure/)
-        ├──► Dagster 1.13.31 Schedule (:3000 — 9 active compounding assets / 13 total, Mon–Fri 18:00 America/New_York)
+        ├──► Dagster 1.13.31 Schedule (:3000 — 9 compounding assets / 13 listed here; schedules STOPPED under host research freeze)
         ├──► XERJ Memory (:9200 — tier0-compounding-lessons + tier0-adrs [CATALOG.md SSOT]) + codebase-memory (manage_adr)
         └──► Orca Automation (:6770 — noesis-weekly-compounding-self-reflection)
 ```
@@ -35,7 +35,7 @@ Executed by [`scripts/run_compounding_reflection.py`](../scripts/run_compounding
 
 1. **Inspect AI (`:7575`):** `evals/tier0_inspect_eval.py` runs `tier0_safety_eval()` across **7 deterministic invariants** (`live_refusal`, `zero_banned_libs`, `zero_custom_hooks`, `risk_sha256`, `zero_arbitrary_loc_caps_and_living_adrs` — including `core_trading_philosophy.decision_making_quality_under_scarcity` verification, `upstream_skills_46_parity`, and `adr_graph_and_clean_sota_harness_integrity`) and writes native `.eval` logs directly to Inspect View.
 2. **DSPy 3.5.0 + native `dspy.GEPA` (`evals/dspy_self_reflect.py`, strictly off execution hot paths):** Defines `CompoundingReflectionSignature`, `Tier0SelfReflectionProgram`, quantitative `(score, feedback)` `philosophy_convergence_metric` (explicitly scoring decision-making quality under `1,000 RPM` scarcity, liquidity-foundation tiering, MTF momentum/reversal discipline, and capital utilization), `ScoreWithFeedback` adapter `philosophy_gepa_feedback_metric`, `build_gepa_reflection_optimizer` (`dspy.GEPA` Pareto reflective prompt evolution) and the offline checks in `run_live_dspy_reflection`. Paid reflection and paid GEPA compilation are disabled.
-3. **Active 9-Asset Compounding Dagster Graph (`13` Total Assets, `:3000`):** `src/tier0_sota/definitions.py` exposes **9 active compounding-job assets** (`prewall_pit_audit`, `risk_kernel_sha256_attestation`, `paper_farm_performance_snapshot`, `inspect_safety_and_philosophy_eval`, `adr_governance_and_graph_sync`, `sim_vs_paper_parity_reconciliation` emitting `tca_calibration_manifest.json`, `shadow_replay_tca_parity_reconciliation`, `frontier_trigger_telemetry` emitting `frontier_trigger_status.json`, and `compounding_self_reflection_snapshot`) wired into `compounding_reflection_job`, `nonstop_compounding_loop_job`, and `daily_compounding_reflection_schedule` (`0 18 * * 1-5`, `America/New_York`), alongside `4` companion assets (`prewall_backtest_suite_run`, `unified_sota_backtest_manifest`, `persymbol_performance_manifest`, `conviction_universe_bridge_snapshot`).
+3. **Compounding Dagster Graph (`13` Listed Assets, `:3000`, Schedules `STOPPED` on This Host):** `src/tier0_sota/definitions.py` exposes **9 compounding-job assets** (`prewall_pit_audit`, `risk_kernel_sha256_attestation`, `paper_farm_performance_snapshot`, `inspect_safety_and_philosophy_eval`, `adr_governance_and_graph_sync`, `sim_vs_paper_parity_reconciliation` emitting `tca_calibration_manifest.json`, `shadow_replay_tca_parity_reconciliation`, `frontier_trigger_telemetry` emitting `frontier_trigger_status.json`, and `compounding_self_reflection_snapshot`) wired into `compounding_reflection_job`, `nonstop_compounding_loop_job`, and `daily_compounding_reflection_schedule` (`0 18 * * 1-5`, `America/New_York`, `STOPPED` under the host research freeze), alongside `4` companion assets (`prewall_backtest_suite_run`, `unified_sota_backtest_manifest`, `persymbol_performance_manifest`, `conviction_universe_bridge_snapshot`).
 4. **Knowledge-Graph, Hybrid Memory & Orca Weekly Review:** Executable MADR 4.0 ADRs (`ADR-0001+`, cataloged in [`docs/adr/CATALOG.md`](adr/CATALOG.md)) synchronize into `Zensical` (`:8010`), `codebase-memory` (`manage_adr`), and `XERJ` (`tier0-adrs` + `tier0-compounding-lessons`), while Orca automation `noesis-weekly-compounding-self-reflection` (`0 18 * * 5`, `America/New_York`, `claude --model opus --effort xhigh`) reviews live manifests, living ADRs, and status-labeled `L11..L15` frontier triggers in `SOTA_STARRED_AND_BEYOND_MANIFEST.json`.
 
 ## Decision-Making Quality Compounding Loop Under `1,000 RPM` Scarcity ([ADR-0041](adr/ADR-0041.md))
@@ -62,6 +62,16 @@ Because live broker throughput is strictly bounded at **`1,000 RPM`** (`900` act
 
 ## How a losing preset changes the handbook
 
+> **Status: Planned, not running.** Learning from closed paper round trips and
+> markouts to change presets is **planned and not running**. No paper profit or
+> loss may change a preset until the paper ledger is reconciled with the broker
+> by execution id. Both compounding loops on this host
+> (`tier0-early-mover-compound` and `tier0-compounding-loop`) are frozen
+> (skipped by `ConditionPathExists=/etc/noesis/item111-d5-research-authorized`)
+> and do not write served tuning or calibration files. Fitting uses data up to
+> `2026-10-01`; `2026-10-02` to `2026-10-15` is not read (exposed and closed to
+> further reads).
+
 The 24/5 Paper Farm runs autonomously across the three Alpaca lanes and the
 IBKR paper adapter when available. No operator approval or live promotion
 gate is required for each paper entry. Use upstream OSI-licensed libraries
@@ -70,33 +80,42 @@ hftbacktest and Polars. Local code assigns a lane, enforces coverage and
 records the outcome. Broker availability, fresh quotes, position conflicts
 and the exit reserve still matter.
 
-1. **Attribute the loss.** Compare closed FIFO round trips and 60-second
-   entry markouts by symbol, side, lane and session. If a long preset keeps
-   losing while its short counterpart works, retain both records.
+Once the paper ledger is reconciled with the broker by execution id and
+research is explicitly authorized, the planned handbook review follows three
+steps:
+
+1. **Attribute the loss (planned, not running).** Compare closed FIFO round
+   trips and 60-second entry markouts by symbol, side, lane and session once
+   reconciled by broker execution id. If a long preset keeps losing while its
+   short counterpart works, retain both records.
    [Compounding feedback](../src/tier0_sota/live/compounding_feedback.py)
    can isolate bleed to a lane or direction, step down sizing, quarantine
    a symbol or move it to probation after decay. PAPER records the strict
    verdict and `would_block` while continuing to collect observations.
    LIVE enforces the applicable restrictions on new risk. Exits stay available.
-2. **Check the cost of getting flat.** Compare realized execution costs with
-   replay. Recalibrate the `BE+fee` lock separately for `PRE`, `RTH`,
-   `AFTER` and `OVN` using TCA parity recommendations bounded to 10–35 bps.
-   Keep post-wall observations out of fitting and preserve the initial stop.
-3. **Propose and challenge a replacement.** Handbook evolution can be
-   non-deterministic. Use Optuna to search alternative presets, skfolio
-   for purged validation and allocation, and MAPIE for uncertainty bounds.
-   Have DSPy and GEPA propose revisions from failed examples and Inspect AI
-   score them against the same cases. Record the inputs, seed, candidate,
-   baseline, costs and rejected trials. Fit only on the permitted training
-   split, respect the sealed holdout and the `2026-10-15` wall, and compare
-   both directions under the six gates. Keep a failed candidate out of the
+   No paper profit or loss may change a preset until broker execution-id
+   reconciliation is complete.
+2. **Check the cost of getting flat (planned, not running).** Compare realized
+   execution costs with replay. Recalibrate the `BE+fee` lock separately for
+   `PRE`, `RTH`, `AFTER` and `OVN` using TCA parity recommendations bounded to
+   10–35 bps. Fit only on data up to `2026-10-01` (`2026-10-02` to `2026-10-15`
+   is not read — exposed and closed to further reads) and preserve the initial
+   stop.
+3. **Propose and challenge a replacement (planned, not running).** Handbook
+   evolution can be non-deterministic. Use Optuna to search alternative presets,
+   skfolio for purged validation and allocation, and MAPIE for uncertainty
+   bounds. Have DSPy and GEPA propose revisions from failed examples and
+   Inspect AI score them against the same cases. Record the inputs, seed,
+   candidate, baseline, costs and rejected trials. Fit only on the permitted
+   training split using data up to `2026-10-01`, keep `2026-10-02` to
+   `2026-10-15` unread (exposed and closed to further reads), and compare both
+   directions under the six gates. Keep a failed candidate out of the
    executable handbook. A reflection run cannot change a resting order.
 
 The [per-symbol protection rules](EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md#per-symbol-protection-and-re-entry)
 remain fixed during this search. Live Tier 1 keeps `unprotected_shares_count == 0`,
-flatten-first climax auto-reverse and rapid re-entry on owner lineage. The
-high-liquidity `TIER_1`/`TIER_2` fast-sell just below entry is the PAPER
-`EARLY_BELOW_ENTRY_V1` experiment. Live protection uses the non-noise cut.
+flatten-first climax auto-reverse and rapid re-entry on owner lineage, and live
+protection uses the non-noise cut.
 
 ### JEV Trader convergence roadmap
 
@@ -112,12 +131,18 @@ The [designated JEV shadow lane](adr/ADR-0056.md) remains advisory with
 
 ## Multi-Hour Non-Stop Compounding Cycle (`run_nonstop_compounding_loop.py`)
 
-Each single-tick cycle executed by [`scripts/run_nonstop_compounding_loop.py`](../scripts/run_nonstop_compounding_loop.py) under external `systemd` (`tier0-compounding-loop.timer`) and Dagster (`nonstop_compounding_loop_job`) orchestration runs four fail-closed stages inside an exclusive PID lock (`paper_only=True`, `LIVE_EXECUTION_ENABLED != true`, zero live broker ports `4001/7496/8798/8796`, immutable `risk.py` SHA-256 verified before execution):
+> **Host status: Frozen.** Both host compounding loops
+> (`tier0-early-mover-compound` and `tier0-compounding-loop`) are frozen on
+> this host (skipped by `ConditionPathExists=/etc/noesis/item111-d5-research-authorized`),
+> Dagster compounding schedules are `STOPPED`, and neither loop writes served
+> tuning or calibration files.
 
-1. **Stage 1 (`stage_1_early_mover_pit_calibration`):** Runs pre-wall (`<= 2026-10-15`) extreme-mover Optuna calibration (`tier0_sota.research --calibrate-extreme-movers`), propagating `TIER0_OPTUNA_STORAGE` (when the host SQLite store exists outside pytest) and loopback `MLFLOW_TRACKING_URI=http://127.0.0.1:15000` without leaking `$HOME` paths into JSON artifacts.
+When explicitly authorized and invoked, each single-tick cycle of [`scripts/run_nonstop_compounding_loop.py`](../scripts/run_nonstop_compounding_loop.py) under external `systemd` (`tier0-compounding-loop.timer`) and Dagster (`nonstop_compounding_loop_job`) orchestration defines four fail-closed stages inside an exclusive PID lock (`paper_only=True`, `LIVE_EXECUTION_ENABLED != true`, zero live broker ports `4001/7496/8798/8796`, immutable `risk.py` SHA-256 verified before execution):
+
+1. **Stage 1 (`stage_1_early_mover_pit_calibration`):** Runs extreme-mover Optuna calibration (`tier0_sota.research --calibrate-extreme-movers`) with fitting restricted to data up to `2026-10-01` (`2026-10-02` to `2026-10-15` is not read — exposed and closed to further reads), propagating `TIER0_OPTUNA_STORAGE` (when the host SQLite store exists outside pytest) and loopback `MLFLOW_TRACKING_URI=http://127.0.0.1:15000` without leaking `$HOME` paths into JSON artifacts.
 2. **Stage 2 (`stage_2_dual_flywheel_reflection`):** Executes [`scripts/run_compounding_reflection.py`](../scripts/run_compounding_reflection.py) with live `MLflow` / `Optuna` / `Inspect AI` / `DSPy` / `XERJ` telemetry.
 3. **Stage 3 (`stage_3_live_paper_tv_heartbeat`):** Audits paper-only invariants, freshness, and `1,000 RPM` exit-reserve posture across live paper & TradingView manifests and probes local loopback observability services (`:6900`, `:15000`, `:9090`, `:3001`, `:13133`, `:3000`).
-4. **Stage 4 (`stage_4_parity_and_workflow_refresh`):** Automatically refreshes `tca_parity_reconciliation_manifest.json` (`nautechsystems/nautilus_trader` shadow replay vs DuckDB fills), `persymbol_e2e_2020_2026_manifest.json` ([`scripts/build_persymbol_e2e_manifest.py`](../scripts/build_persymbol_e2e_manifest.py)), and `1000rpm_lossless_workflow_manifest.json` (`alpacahq/alpaca-py` + `risk.py` + `engine.py`), updating `compounding_totals` in `nonstop_compounding_loop_status.json`.
+4. **Stage 4 (`stage_4_parity_and_workflow_refresh`):** When executed, refreshes `tca_parity_reconciliation_manifest.json` (`nautechsystems/nautilus_trader` shadow replay vs DuckDB fills), `persymbol_e2e_2020_2026_manifest.json` ([`scripts/build_persymbol_e2e_manifest.py`](../scripts/build_persymbol_e2e_manifest.py)), and `1000rpm_lossless_workflow_manifest.json` (`alpacahq/alpaca-py` + `risk.py` + `engine.py`), updating `compounding_totals` in `nonstop_compounding_loop_status.json`.
 
 ## Pre-Wall Owner-Philosophy Falsification Record (`H119`–`H122`)
 
