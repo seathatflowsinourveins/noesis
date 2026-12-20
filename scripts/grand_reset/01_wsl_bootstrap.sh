@@ -17,12 +17,40 @@ if ! SS_LISTENING="$(ss -lnt)"; then
   echo "FAIL-CLOSED: ss -lnt failed; cannot verify zero forbidden live broker ports" >&2
   exit 2
 fi
-for port in 4001 7496 8798 8796; do
-  if grep -q ":${port} " <<<"$SS_LISTENING"; then
-    echo "FAIL-CLOSED: forbidden live broker port ${port} is listening" >&2
-    exit 2
-  fi
-done
+if ! printf '%s\n' "$SS_LISTENING" | python3 -IBS -c '
+import ipaddress
+import re
+import sys
+
+header = " ".join(next(sys.stdin, "").split())
+expected = "State Recv-Q Send-Q Local Address:Port Peer Address:Port"
+if header not in (expected, expected + " Process"):
+    sys.exit("missing ss header")
+count = 0
+for count, line in enumerate(sys.stdin, 1):
+    fields = line.split()
+    if len(fields) != 5 or fields[0] != "LISTEN" or not all(q.isdecimal() for q in fields[1:3]):
+        sys.exit("invalid ss row")
+    for index in (3, 4):
+        host, _, port = fields[index].rpartition(":")
+        match = re.fullmatch(r"(?:\[([^\]]+)\]|([^][%]+))(?:%[\w.-]+)?", host)
+        if not match:
+            sys.exit("invalid ss address")
+        address = match[1] or match[2]
+        if address != "*":
+            ipaddress.ip_address(address)
+        if index == 4 and port == "*":
+            continue
+        if not re.fullmatch(r"[0-9]{1,5}", port) or int(port) > 65535:
+            sys.exit("invalid ss port")
+        if index == 3 and int(port) in (0, 4001, 7496, 8798, 8796):
+            sys.exit(f"forbidden listener on port {port}")
+if not count:
+    sys.exit("no ss rows")
+'; then
+  echo "FAIL-CLOSED: missing, malformed or unsafe ss -lnt table" >&2
+  exit 2
+fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, ensure ${WORKSPACES_ROOT} + git safe.directory ($REPO_ROOT, ${WORKSPACES_ROOT}/*), write ext4 ~/.config/environment.d/99-tier0-sota-runtime.conf, migrate V1 ~/.config/opencode/opencode.json to V2, sync zero-copy WSL2 ~/.gemini/config/skills.json, provision ~/.gemini/antigravity-cli/settings.json (Orchestrator Neon, preserving user keys), provision ~/.pi/agent/mcp.json from $REPO_ROOT/.pi/mcp.json, align canonical PATH order, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"

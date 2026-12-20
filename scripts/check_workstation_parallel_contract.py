@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -1267,18 +1268,51 @@ def _probe_local_mac_broker_ports() -> list[str]:
     )
     if proc.returncode != 0:
         return [f"netstat probe failed with rc={proc.returncode}"]
+    lines = [line.split() for line in proc.stdout.splitlines() if line.strip()]
+    if lines and lines[0][:3] == ["Active", "Internet", "connections"]:
+        lines.pop(0)
+    header = ["Proto", "Recv-Q", "Send-Q", "Local", "Address", "Foreign", "Address", "(state)"]
+    if not lines or lines[0][: len(header)] != header or len(lines) < 2:
+        return ["netstat probe missing TCP header or rows"]
+
+    states = {
+        "CLOSED",
+        "LISTEN",
+        "SYN_SENT",
+        "SYN_RCVD",
+        "ESTABLISHED",
+        "CLOSE_WAIT",
+        "FIN_WAIT_1",
+        "CLOSING",
+        "LAST_ACK",
+        "FIN_WAIT_2",
+        "TIME_WAIT",
+    }
     errors: list[str] = []
-    for line in proc.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 6 or parts[5] != "LISTEN":
-            continue
-        local_addr = parts[3]
-        _, _, port_s = local_addr.rpartition(".")
-        if re.fullmatch(r"[0-9]+", port_s):
-            port_i = int(port_s)
-            if port_i in FORBIDDEN_MAC_BROKER_PORTS:
+    for number, parts in enumerate(lines[1:], start=2):
+        if (
+            len(parts) < 6
+            or parts[0] not in {"tcp", "tcp4", "tcp6", "tcp46"}
+            or not all(q.isdecimal() for q in parts[1:3])
+            or parts[5] not in states
+        ):
+            return [f"unreadable netstat TCP row {number}"]
+        for endpoint in parts[3:5]:
+            host, _, port = endpoint.rpartition(".")
+            if host != "*":
+                try:
+                    ipaddress.ip_address(host)
+                except ValueError:
+                    return [f"unreadable netstat address on row {number}"]
+            if port != "*" and not (re.fullmatch(r"[0-9]{1,5}", port) and int(port) <= 65535):
+                return [f"unreadable netstat port on row {number}"]
+        if parts[5] == "LISTEN":
+            local_port = parts[3].rpartition(".")[2]
+            if local_port == "*" or int(local_port) == 0:
+                return [f"unreadable netstat listener port on row {number}"]
+            if int(local_port) in FORBIDDEN_MAC_BROKER_PORTS:
                 errors.append(
-                    f"MAC_BROKER_PORTS=0 violated: active macOS listener on port {port_i}"
+                    f"MAC_BROKER_PORTS=0 violated: active macOS listener on port {local_port}"
                 )
     return errors
 

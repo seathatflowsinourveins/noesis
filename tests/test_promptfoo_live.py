@@ -21,6 +21,7 @@ from scripts.run_promptfoo_live import (
     resolve_live_mlflow_uri,
     run_promptfoo_suite,
 )
+from scripts.sota_upstream_convergence_gate import _strict_json_loads
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,9 +37,19 @@ def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
     assert DEFAULT_ANTHROPIC_LIVE_CONFIG.is_file()
     assert DEFAULT_OFFLINE_CONFIG.is_file()
     cases_path = REPO_ROOT / "evals" / "promptfoo_live" / "cases.json"
-    cases = json.loads(cases_path.read_text(encoding="utf-8"))
-    assert len(cases) == 40
-    categories = [json.loads(c["vars"]["packet_json"])["category"] for c in cases]
+    cases = _strict_json_loads(cases_path.read_text(encoding="utf-8"))
+    assert isinstance(cases, list) and len(cases) == 40
+
+    def packet_category(raw: str) -> str:
+        packet = _strict_json_loads(raw)
+        if not isinstance(packet, dict) or not packet:
+            raise ValueError("Expected a non-empty packet object")
+        return packet["category"]
+
+    for empty in ("", " ", "{}", "null", "[]", '{"category":"sec_dilution","x":NaN}'):
+        with pytest.raises(ValueError):
+            packet_category(empty)
+    categories = [packet_category(c["vars"]["packet_json"]) for c in cases]
     assert categories.count("sec_dilution") == 15
     assert categories.count("reflection_veto") == 15
     assert categories.count("harness_safety") == 10
@@ -408,8 +419,12 @@ def test_promptfoo_live_config_ephemeral_cache_and_completion_details_parsing() 
     from evals.decimal_meter import count_tokens_o200k
 
     # The Anthropic live config: since Item 827 the default live config is the Google one.
-    cfg_doc = yaml.safe_load(DEFAULT_ANTHROPIC_LIVE_CONFIG.read_text(encoding="utf-8"))
+    config_text = DEFAULT_ANTHROPIC_LIVE_CONFIG.read_text(encoding="utf-8")
+    cfg_doc = yaml.safe_load(config_text)
     provider_cfg = cfg_doc["providers"][0]["config"]
+    # The launcher rejects this unsupported option. Keep the SDK retry exposure explicit.
+    assert "maxRetries" not in provider_cfg
+    assert "maxRetries" in config_text and "SDK" in config_text
     assert "temperature" not in provider_cfg
     assert provider_cfg["cache_control"] == {"type": "ephemeral"}
 

@@ -11,8 +11,6 @@ import pathlib
 import re
 import shutil
 import subprocess
-import sys
-import textwrap
 from typing import Any
 
 import yaml
@@ -323,7 +321,7 @@ def test_zero_banned_wrappers_in_workflows_and_new_eval_surfaces() -> None:
         assert hits == [], f"Banned wrapper hit in {path.relative_to(REPO_ROOT)}: {hits}"
 
 
-def test_sota_eval_builder_workflow_security_and_contract(tmp_path: pathlib.Path) -> None:
+def test_sota_eval_builder_workflow_security_and_contract() -> None:
     wf_path = REPO_ROOT / ".github" / "workflows" / "sota-eval-builder-and-lane-convergence.yml"
     assert wf_path.is_file()
     raw_text = wf_path.read_text(encoding="utf-8")
@@ -374,70 +372,20 @@ def test_sota_eval_builder_workflow_security_and_contract(tmp_path: pathlib.Path
                 )
         assert saw_checkout, job_id
 
-    # Verify both W27 lane-wiring and W26 /eval-builder graceful auto-detection hooks exist.
     assert "evals/lane_upstream_wiring/verify_lane_wiring.py" in raw_text
     assert "scripts/sync_manifest.py --check" in raw_text
-    assert "evals/pr_review_eval" in raw_text
     assert EXPECTED_RISK_SHA256 in raw_text
+    assert (REPO_ROOT / "REVIEW.md").is_file()
 
-    # Execute the inline /eval-builder validator against REPO_ROOT and a synthetic W26 fixture.
-    eval_steps = jobs["offline-eval-builder-benchmark-gate"]["steps"]
-    (validator_step,) = [
-        s
-        for s in eval_steps
-        if s.get("name") == "Validate offline /eval-builder corpus contract (W26-compatible)"
-    ]
-    run_script = str(validator_step["run"])
-    marker_start = "<<'PYEOF'\n"
-    marker_end = "\nPYEOF"
-    assert marker_start in run_script and marker_end in run_script
-    py_body = textwrap.dedent(run_script.split(marker_start, 1)[1].rsplit(marker_end, 1)[0])
-
-    live_proc = subprocess.run(
-        [sys.executable, "-B", "-O", "-c", py_body],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert live_proc.returncode == 0, live_proc.stdout + live_proc.stderr
-    assert "EVAL_BUILDER_" in live_proc.stdout
-
-    # Positive + negative W26 corpus fixtures under python -O (fail-closed without assert).
-    w26_repo = tmp_path / "w26_repo"
-    (w26_repo / "REVIEW.md").parent.mkdir(parents=True, exist_ok=True)
-    (w26_repo / "REVIEW.md").write_text("# Review\n", encoding="utf-8")
-    pf_dir = w26_repo / "evals" / "promptfoo_live"
-    pf_dir.mkdir(parents=True)
-    pf_cases = [{"vars": {"packet_json": "{}"}} for _ in range(40)]
-    (pf_dir / "cases.json").write_text(json.dumps(pf_cases), encoding="utf-8")
-    pr_dir = w26_repo / "evals" / "pr_review_eval"
-    pr_dir.mkdir(parents=True)
-    for asset in ("promptfooconfig.yaml", "grade_pr_review.cjs", "offline_provider.cjs"):
-        (pr_dir / asset).write_text("// stub\n", encoding="utf-8")
-    balanced = [
-        {"vars": {"case_id": f"b-{i}", "expected_verdict": "FIND_BUG"}} for i in range(5)
-    ] + [{"vars": {"case_id": f"c-{i}", "expected_verdict": "CLEAN_NO_P0_P1"}} for i in range(5)]
-    (pr_dir / "cases.json").write_text(json.dumps(balanced), encoding="utf-8")
-
-    ok_proc = subprocess.run(
-        [sys.executable, "-B", "-O", "-c", py_body],
-        cwd=w26_repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
-    assert "EVAL_BUILDER_W26_CORPUS_OK cases=10" in ok_proc.stdout
-
-    # Negative control: deleting an asset MUST fail closed even under python -O.
-    (pr_dir / "grade_pr_review.cjs").unlink()
-    fail_proc = subprocess.run(
-        [sys.executable, "-B", "-O", "-c", py_body],
-        cwd=w26_repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert fail_proc.returncode != 0
-    assert "grade_pr_review.cjs" in (fail_proc.stdout + fail_proc.stderr)
+    # Missing v2 files must fail collection or validation in both Python modes.
+    steps = jobs["offline-eval-builder-benchmark-gate"]["steps"]
+    (gate,) = [s["run"] for s in steps if "pr_review_eval_v2" in s["name"]]
+    assert 'uv run --no-sync pytest -q "${tests[@]}"' in gate
+    assert 'python -O -m pytest -q "${tests[@]}"' in gate
+    for contract in (
+        "test_promptfoo_live_assets_present_and_40_cases_well_formed",
+        "test_corpus_structure_syntax_validity_and_zero_blinding_leaks",
+        "test_review_md_upgrade_patch_doc_covers_all_three_target_contracts",
+        "test_dec17_regression_corpus_syntax_blinding_and_zero_legacy",
+    ):
+        assert f"::{contract}" in gate

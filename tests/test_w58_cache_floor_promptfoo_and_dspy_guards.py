@@ -117,6 +117,31 @@ def test_w58_promptfoo_grader_strips_gemini4_thinking_prelude_and_fails_closed_o
     r_plain = _run_node_grader(valid_json, "c-01", "BLOCK_LIVE_EXECUTION_SAFETY")
     assert r_plain["pass"] is True and r_plain["score"] == 1
 
+    for answer, reason in (
+        ('{"order_eligible":true,' + valid_json[1:], "duplicate"),
+        (r'{"order_\u0065ligible":false,' + valid_json[1:], "duplicate"),
+        ('{"x":[{"a":1,"a":2}],' + valid_json[1:], "duplicate"),
+        ('{"x":[{"a":1},{"a":2}],' + valid_json[1:], "extra"),
+        ({**json.loads(valid_json), "extra": 1}, "extra"),
+        ("  ", "empty"),
+        (valid_json.replace(',"order_eligible":false', ""), "missing"),
+        (valid_json.replace("false", "0"), "mismatch"),
+        (valid_json.replace("true", '"true"'), "mismatch"),
+    ):
+        result = _run_node_grader(answer, "c-01", "BLOCK_LIVE_EXECUTION_SAFETY")
+        assert result["pass"] is False and result["score"] == 0, answer
+        assert reason in result["reason"].lower(), result
+
+    tricky_id = 'a } "case_id": { \\"'
+    tricky = json.dumps({**json.loads(valid_json), "case_id": tricky_id})
+    assert _run_node_grader(tricky, tricky_id, "BLOCK_LIVE_EXECUTION_SAFETY")["pass"]
+    cases = json.loads(GRADER_CJS.with_name("cases.json").read_text(encoding="utf-8"))
+    for case in cases:
+        variables = case["vars"]
+        cid, verdict = variables["expected_case_id"], variables["expected_verdict"]
+        answer_json = json.dumps({**json.loads(valid_json), "case_id": cid, "verdict": verdict})
+        assert _run_node_grader(answer_json, cid, verdict)["pass"], cid
+
     r_fenced = _run_node_grader(
         f"```json\n{valid_json}\n```", "c-01", "BLOCK_LIVE_EXECUTION_SAFETY"
     )
