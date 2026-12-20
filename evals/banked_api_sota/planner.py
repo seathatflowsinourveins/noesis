@@ -696,6 +696,8 @@ def required_min_output_tokens(
         if is_batch or is_multi_symbol:
             return eff_batch
         return eff_single
+    if provider == "anthropic" and (is_batch or is_multi_symbol):
+        return 4096
     return 1
 
 
@@ -736,7 +738,22 @@ def validate_output_token_contract(
                 f"Workload {workload_id}: embedding model {model!r} must "
                 f"keep max_output_tokens=0, got {max_output_tokens}"
             )
+        if workload.embedding_dimensions != 3072:
+            raise CatalogValidationError(
+                f"Workload {workload_id}: {model!r} requires embedding_dimensions=3072"
+            )
         return 0
+    if workload.embedding_dimensions is not None:
+        raise CatalogValidationError(
+            f"Workload {workload_id}: embedding_dimensions is only valid for embedding models"
+        )
+    if max_output_tokens > 65536 and (
+        provider == "anthropic" or _is_gemini4_generative_model(model)
+    ):
+        raise CatalogValidationError(
+            f"Workload {workload_id}: {model!r} requires max_output_tokens <= 65536, "
+            f"got {max_output_tokens}"
+        )
     if _requires_google_thinking_floor(provider, model):
         if max_output_tokens < min_required:
             scope = (
@@ -753,7 +770,8 @@ def validate_output_token_contract(
         return min_required
     if max_output_tokens < min_required:
         raise CatalogValidationError(
-            f"Workload {workload_id}: generative models require max_output_tokens > 0"
+            f"Workload {workload_id}: {model!r} requires max_output_tokens >= {min_required}, "
+            f"got {max_output_tokens}"
         )
     return min_required
 
@@ -1654,8 +1672,8 @@ def _project_workload_cost(
 
 def _validate_shared_credit_links(pools_by_id: Mapping[str, CreditPoolSpec]) -> None:
     """Validate optional flat shared-credit member pool links fail-closed."""
+    owners: dict[str, str] = {}
     for pool in pools_by_id.values():
-        seen_members: set[str] = set()
         for member_id in pool.shared_credit_member_pool_ids:
             if member_id == pool.pool_id:
                 raise CatalogValidationError(
@@ -1665,16 +1683,21 @@ def _validate_shared_credit_links(pools_by_id: Mapping[str, CreditPoolSpec]) -> 
                 raise CatalogValidationError(
                     f"Pool {pool.pool_id}: unknown shared_credit_member_pool_id {member_id!r}"
                 )
-            if member_id in seen_members:
+            if member_id in owners:
                 raise CatalogValidationError(
-                    f"Pool {pool.pool_id}: duplicate shared_credit_member_pool_id {member_id!r}"
+                    f"Pool {pool.pool_id}: duplicate shared_credit_member_pool_id {member_id!r} "
+                    f"already owned by {owners[member_id]}"
+                )
+            if pools_by_id[member_id].provider != pool.provider:
+                raise CatalogValidationError(
+                    f"Pool {pool.pool_id} and member {member_id} must have the same provider"
                 )
             if pools_by_id[member_id].shared_credit_member_pool_ids:
                 raise CatalogValidationError(
                     f"Pool {pool.pool_id}: shared_credit_member_pool_ids must not nest "
                     f"({pool.pool_id}->{member_id})"
                 )
-            seen_members.add(member_id)
+            owners[member_id] = pool.pool_id
 
 
 def _enforce_shared_credit_ceilings(
@@ -1682,8 +1705,9 @@ def _enforce_shared_credit_ceilings(
     pool_totals: Mapping[str, Decimal],
     *,
     effective_monthly_cap_by_pool: Mapping[str, Decimal],
-) -> None:
+) -> dict[str, str]:
     """Enforce order-independent coupled 31-day ceilings across shared-credit pool members."""
+    limiting: dict[str, str] = {}
     for pool in pools_by_id.values():
         if not pool.shared_credit_member_pool_ids:
             continue
@@ -1698,17 +1722,39 @@ def _enforce_shared_credit_ceilings(
         floor = _parse_finite_decimal(pool.pool_floor_usd, name=f"{pool.pool_id}.pool_floor_usd")
         usable_above_floor = balance - floor
         monthly_cap = effective_monthly_cap_by_pool[pool.pool_id]
+        if coupled_31d > monthly_cap:
+            raise DailyBudgetExceededError(
+                f"Shared credit pool {pool.pool_id} members={list(member_ids)}: "
+                f"projected 31d spend USD {coupled_31d} exceeds monthly cap USD {monthly_cap}"
+            )
+        for pid in member_ids[1:]:
+            if pid not in pool_totals:
+                continue
+            member = pools_by_id[pid]
+            member_floor = _parse_finite_decimal(
+                member.pool_floor_usd, name=f"{pid}.pool_floor_usd"
+            )
+            available = (
+                _parse_finite_decimal(member.credit_balance_usd, name=f"{pid}.credit_balance_usd")
+                - member_floor
+            )
+            spend = pool_totals[pid] * 31
+            # The owner's balance also funds the other workloads in the group.
+            owner_available = usable_above_floor - (coupled_31d - spend)
+            limiting[pid] = pid if available < owner_available else pool.pool_id
+            if limiting[pid] == pid and spend > available:
+                raise DailyBudgetExceededError(
+                    f"Shared credit member {pid} of {pool.pool_id}: projected 31d spend "
+                    f"USD {spend} exceeds usable headroom USD {available} above floor "
+                    f"USD {member_floor}"
+                )
         if coupled_31d > usable_above_floor:
             raise DailyBudgetExceededError(
                 f"Shared credit pool {pool.pool_id} members={list(member_ids)}: "
                 f"projected 31d spend USD {coupled_31d} exceeds usable headroom "
                 f"USD {usable_above_floor} above floor USD {floor}"
             )
-        if coupled_31d > monthly_cap:
-            raise DailyBudgetExceededError(
-                f"Shared credit pool {pool.pool_id} members={list(member_ids)}: "
-                f"projected 31d spend USD {coupled_31d} exceeds monthly cap USD {monthly_cap}"
-            )
+    return limiting
 
 
 def build_utilization_plan(
@@ -1809,12 +1855,14 @@ def build_utilization_plan(
         pools_by_id, env=source, monthly_cap_usd=monthly_cap_usd
     )
     resolved_monthly_cap = min(effective_caps[pid] for pid in selected_pools)
-    _enforce_shared_credit_ceilings(
+    limiting = _enforce_shared_credit_ceilings(
         pools_by_id,
         pool_totals,
         effective_monthly_cap_by_pool=effective_caps,
     )
     balance_status = balance.to_dict()
+    if limiting:
+        balance_status["tighter_balance_by_member"] = limiting
     effective_plan_daily_cap = resolved_daily_cap
     if require_ledger:
         if len(selected_pools) != 1:

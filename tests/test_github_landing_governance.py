@@ -1045,6 +1045,17 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
     playbook = (REPO_ROOT / "docs/POST_RESTART_RESUME_PLAYBOOK.md").read_text(encoding="utf-8")
     for retired in ("sota-automation", "sota-evals", "anthropic-banked-sota", "multi-model-sota"):
         assert retired not in playbook
+    assert not (WORKFLOWS_DIR / "multi-model-sota.yml").exists()
+    assert all("run-gemini-cli" not in p.read_text() for p in WORKFLOWS_DIR.glob("*.yml"))
+    cited = "test_orca_account_failover_and_ci_auth_policy"
+    kit = ast.parse((REPO_ROOT / "tests/test_grand_reset_kit.py").read_text(encoding="utf-8"))
+    check = next(n for n in kit.body if isinstance(n, ast.FunctionDef) and n.name == cited)
+    assert "multi-model-sota.yml" not in ast.unparse(check)
+    adr = (REPO_ROOT / "docs/adr/ADR-0032.md").read_text(encoding="utf-8")
+    assert any(
+        all(term in line for term in ("2026-12-20", "#560", "two Gemini", cited, "no longer"))
+        for line in adr.splitlines()
+    )
     dog = just.split("_pr-reviewdog:\n", 1)[1].split("\n\n", 1)[0]
     for arg in (
         "--output-format=rdjson",
