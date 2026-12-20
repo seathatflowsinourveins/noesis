@@ -13,6 +13,7 @@ from decimal import Decimal
 
 import pytest
 import yaml
+from tests.test_catalyst_schedule import _build_m2_fixture_dir
 
 from tier0_sota import catalysts as cat
 from tier0_sota.live import performance as perf
@@ -26,36 +27,147 @@ _TIER0_METRIC_RE = re.compile(r"\btier0_[a-z0-9_]+\b")
 
 
 def test_finos_catalyst_schedule_export_offline_baseline_and_categories(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
+    from functools import partial
+    from types import SimpleNamespace
+
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import Gauge, InMemoryMetricReader
+
+    from tier0_sota.live import compounding_feedback, paper_farm, runner
+    from tier0_sota.openbb_backend import main as dashboard
+
+    monkeypatch.setattr(
+        compounding_feedback,
+        "read_json_retry",
+        partial(compounding_feedback.read_json_retry, retry_secs=0.0),
+    )
+    monkeypatch.setattr(perf, "collect_workstation_resource_telemetry", lambda **_: {})
+    for case in ("full", "missing", "broken", "unusable", "none"):
+        with subtests.test(case):
+            root = tmp_path / case
+            manifests = root / "manifests"
+            manifests.mkdir(parents=True)
+            monkeypatch.setenv("TIER0_DATA_ROOT", str(root))
+            monkeypatch.setattr(dashboard, "MANIFEST_DIR", manifests)
+            lake = root / "prewall-lake" / "public-tables"
+            if case == "unusable":
+                lake.mkdir(parents=True)
+                (lake / "sec_filings.parquet").write_bytes(b"broken")
+            elif case != "none":
+                _build_m2_fixture_dir(lake)
+                fda = lake / "fda_catalysts.parquet"
+                if case == "missing":
+                    fda.unlink()
+                elif case == "broken":
+                    fda.write_bytes(b"broken")
+            exported = perf.build_finos_catalyst_schedule_export()
+            assert "EVT_BASE_" not in json.dumps(exported)
+            reader = InMemoryMetricReader()
+            provider = MeterProvider(metric_readers=[reader])
+            try:
+                farm = paper_farm.PaperFarmCoordinator(
+                    manifests,
+                    alpaca_clients={
+                        acct: SimpleNamespace(paper=True) for acct in perf.ALPACA_LANE_PROFILES
+                    },
+                )
+                for lane in farm.lanes.values():
+                    with paper_farm.open_bounded_duckdb(lane.duckdb_path) as conn:
+                        paper_farm.ensure_tca_table(conn)
+                        paper_farm.ensure_wire_table(conn)
+                monkeypatch.setattr(
+                    runner,
+                    "aggregate_paper_farm_performance",
+                    partial(perf.aggregate_paper_farm_performance, meter_provider=provider),
+                )
+                runner.publish_matched_observer_manifests(
+                    manifests,
+                    farm=farm,
+                    inventory_checks={},
+                    publication_generation_id=case,
+                    deferred_status_writes={acct: {"observation": True} for acct in farm.lanes},
+                    prom_output_path=manifests / "metrics.prom",
+                )
+                assert perf.verify_matched_publication_pair(manifests)["ok"]
+                data = reader.get_metrics_data()
+                assert data
+                gauges = {
+                    m.name: m.data.data_points
+                    for r in data.resource_metrics
+                    for s in r.scope_metrics
+                    for m in s.metrics
+                    if isinstance(m.data, Gauge)
+                }
+            finally:
+                provider.shutdown()
+            assert "tier0.host.tmp.used_pct" in gauges
+            assert "tier0.catalyst.incentive_leverage_cap" in gauges
+            assert "tier0.catalyst.feed_staleness_seconds" in gauges
+            paper = json.loads(
+                (manifests / "paper_farm_live_performance_manifest.json").read_text()
+            )
+            page = dashboard.get_catalyst_schedule_full()
+            assert exported == paper["catalyst_schedule"] == page
+            rows = dashboard.get_catalyst_schedule()
+            assert len(rows) == sum(p.value for p in gauges["tier0.catalyst.events_total"])
+            prom = (manifests / "metrics.prom").read_text()
+            assert "tier0_catalyst_events_total{" in prom
+            summary = page["summary"]
+            assert summary["sec_window_start"] == "2026-09-25"
+            assert summary["sec_window_end"] == "2026-10-01"
+            assert summary["metadata"] == page["metadata"]
+            counts = page["metadata"]
+            [source_summary] = dashboard.get_catalyst_schedule("SUMMARY")
+            assert counts.items() <= source_summary.items()
+            assert source_summary["reason"] == summary["reason"]
+            assert source_summary["sec_window_end"] == "2026-10-01"
+            if case in ("none", "unusable"):
+                if case == "unusable":
+                    assert source_summary["sec_filings_unavailable"] == 1
+                assert 'tier0_catalyst_events_total{category="",direction=""} 0.0' in prom
+                assert 'tier0_catalyst_incentive_leverage_cap{archetype="",symbol=""} NaN' in prom
+                for key in ("feed_staleness_seconds", "incentive_leverage_cap"):
+                    points = gauges[f"tier0.catalyst.{key}"]
+                    assert all(
+                        p.value == -1 and (p.attributes or {}).get("status") == "unknown"
+                        for p in points
+                    )
+                assert not rows and summary["reason"] and summary["status"] == "unavailable"
+                assert not dashboard.get_catalyst_incentive_factors()
+                assert not dashboard.get_catalyst_research_insights()
+                continue
+            assert counts["sec_filings_unreadable_count"] == counts["unreadable_time_count"] == 1
+            assert counts["unreadable_items_count"] == 0
+            assert (
+                counts.get("fda_catalysts_unavailable")
+                == {"full": 0, "missing": None, "broken": 1}[case]
+            )
+            assert bool(dashboard.get_catalyst_schedule("FDA_CATALYST")) == (case == "full")
+            sec = dashboard.get_catalyst_schedule("SEC_FILING")
+            assert sec and all(
+                "2026-09-25" <= row["scheduled_date_utc"][:10] <= "2026-10-01" for row in sec
+            )
+            assert all(n <= 16 for n in page["category_counts"].values())
+            assert 0 < len(dashboard.get_catalyst_incentive_factors()) <= 16
+            assert not dashboard.get_catalyst_research_insights()
+            assert any(row["scheduled_date_utc"].startswith("2027") for row in rows)
+            if case == "full":
+                assert {row["category"] for row in rows} == {c.value for c in cat.CatalystCategory}
+                for cit in page["upstream_citations"]:
+                    assert cat.is_allowed_spdx_and_source(
+                        cit["spdx_license"], cit["source_repo_or_api"]
+                    )
+    with subtests.test("direct"):
+        assert cat.build_finos_catalyst_schedule_payload()["openbb_rows"] == []
+
+
+def test_finos_catalyst_schedule_export_pit_and_lwc_markers_strictly_ascending(
     tmp_path: pathlib.Path,
 ) -> None:
-    out_file = tmp_path / "finos_catalyst_schedule.json"
-    payload = perf.build_finos_catalyst_schedule_export(
-        as_of_ns=_DEFAULT_AS_OF_NS,
-        output_path=out_file,
-    )
-    assert out_file.is_file()
-    disk_doc = json.loads(out_file.read_text(encoding="utf-8"))
-    assert payload == disk_doc
-    assert payload["schema_version"] == "tier0.finos-catalyst-schedule.v1"
-    assert payload["as_of_ns"] == _DEFAULT_AS_OF_NS
-    assert payload["prewall_enforced"] is True
-
-    required_cats = {c.value for c in cat.CatalystCategory}
-    present_cats = {row["category"] for row in payload["openbb_rows"]}
-    assert present_cats == required_cats
-    assert set(payload["category_counts"]) == required_cats
-    assert payload["incentive_factors"]
-    assert payload["research_insights"]
-    assert payload["upstream_citations"]
-
-    for cit in payload["upstream_citations"]:
-        assert cit["source_repo_or_api"]
-        assert cit["spdx_license"]
-        assert cat.is_allowed_spdx_and_source(cit["spdx_license"], cit["source_repo_or_api"])
-
-
-def test_finos_catalyst_schedule_export_pit_and_lwc_markers_strictly_ascending() -> None:
-    payload = perf.build_finos_catalyst_schedule_export(as_of_ns=_DEFAULT_AS_OF_NS)
+    _build_m2_fixture_dir(tmp_path / "public-tables")
+    payload = perf.build_finos_catalyst_schedule_export(data_root=tmp_path)
     for row in payload["openbb_rows"]:
         assert isinstance(row["known_at_ns"], int)
         assert 0 < row["known_at_ns"] <= _DEFAULT_AS_OF_NS

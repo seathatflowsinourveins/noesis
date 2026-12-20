@@ -3906,7 +3906,12 @@ class PaperPerformanceAggregator:
             expected_content_sha256=eff_expected_sha,
         )
         entry_hold_surface = _build_entry_hold_surface(self.manifest_dir, worker)
+        inferred_root = (
+            self.manifest_dir.parent if self.manifest_dir.name == "manifests" else self.manifest_dir
+        )
+        catalysts = build_finos_catalyst_schedule_export(data_root=inferred_root)
         manifest: dict[str, Any] = {
+            "catalyst_schedule": catalysts,
             "schema_version": "tier0.paper-farm-live-performance.v1",
             "generated_at_utc": now_iso,
             **(
@@ -3957,6 +3962,7 @@ class PaperPerformanceAggregator:
         _write_performance_manifest_with_digest(perf_target, manifest)
         _atomic_write_json(finos_target, finos_doc)
         if output_path is None:
+            _atomic_write_json(self.manifest_dir / "finos_catalyst_schedule.json", catalysts)
             _, live_perf_doc = write_live_lane_performance_manifest(
                 self.manifest_dir,
                 paper_perf=manifest,
@@ -3973,11 +3979,6 @@ class PaperPerformanceAggregator:
                 write_1000rpm_lossless_workflow_manifest,
             )
 
-            inferred_root = (
-                self.manifest_dir.parent
-                if self.manifest_dir.name == "manifests"
-                else self.manifest_dir
-            )
             wf_path, wf_doc = write_1000rpm_lossless_workflow_manifest(
                 data_root=inferred_root,
                 manifest_dir=self.manifest_dir,
@@ -4693,6 +4694,7 @@ def export_prometheus_metrics(
         c_live_holds.inc(float(live_holds_total))
 
     _emit_persymbol_prometheus_gauges(manifest, reg)
+    _emit_catalyst_prometheus_gauges(manifest, reg)
 
     prom_text = generate_latest(reg).decode("utf-8")
     if output_path is not None:
@@ -6744,169 +6746,57 @@ _DEFAULT_CATALYST_FEED_STALENESS: tuple[str, ...] = (
 )
 
 
-def _resolve_catalyst_schedule_and_factors(
-    schedule: Any = None,
-    *,
-    as_of_ns: int | None = None,
-    factors: Sequence[Any] = (),
-    research_insights: Sequence[Mapping[str, Any]] = (),
-    data_root: Path | None = None,
-) -> tuple[Any, tuple[Any, ...], tuple[Mapping[str, Any], ...]]:
+def _resolve_catalyst_schedule(
+    schedule: Any = None, *, as_of_ns: int | None = None, data_root: Path | None = None
+) -> Any:
+    from tier0_sota.catalyst_feeds import load_unified_catalyst_schedule
     from tier0_sota.catalysts import (
-        EFFECTIVE_PREWALL_NS,
+        SEC_LOOKBACK_DAYS,
         CatalystCategory,
         CatalystScheduleV1,
-        PrePlannedCatalystFactorV1,
         assert_catalyst_pit_safe,
         build_catalyst_schedule,
-        build_default_pit_catalyst_baseline,
-        synthesize_preplanned_catalyst_factor,
     )
+    from tier0_sota.provenance import PREWALL_FIT_MAX_UTC_NS
 
-    resolved_as_of_ns = (
-        schedule.as_of_ns
-        if isinstance(schedule, CatalystScheduleV1)
-        else (int(as_of_ns) if as_of_ns is not None else EFFECTIVE_PREWALL_NS)
-    )
-    prewall = schedule.prewall_enforced if isinstance(schedule, CatalystScheduleV1) else True
-    assert_catalyst_pit_safe(
-        known_at_ns=resolved_as_of_ns,
-        as_of_ns=resolved_as_of_ns,
-        prewall_enforced=prewall,
-        context="build_finos_catalyst_schedule_export",
-    )
-
-    resolved_schedule: CatalystScheduleV1 | None = (
-        schedule
-        if isinstance(schedule, CatalystScheduleV1)
-        else (CatalystScheduleV1.model_validate(schedule) if schedule is not None else None)
-    )
-
-    if resolved_schedule is None:
-        raw_root = (
-            Path(data_root)
-            if data_root is not None
-            else (
-                Path(os.environ["TIER0_DATA_ROOT"])
-                if os.environ.get("TIER0_DATA_ROOT", "").strip()
-                else None
-            )
+    if schedule is not None:
+        return CatalystScheduleV1.model_validate(schedule)
+    if as_of_ns is not None:
+        assert_catalyst_pit_safe(
+            known_at_ns=as_of_ns,
+            as_of_ns=as_of_ns,
+            prewall_enforced=True,
+            context="build_finos_catalyst_schedule_export",
         )
-        if raw_root is not None:
-            pub_dir = (
-                raw_root / "prewall-lake" / "public-tables"
-                if (raw_root / "prewall-lake" / "public-tables").is_dir()
-                else raw_root / "public-tables"
-            )
-            if pub_dir.is_dir() and any(
-                (pub_dir / fn).is_file()
-                for fn in (
-                    "ipo_events.parquet",
-                    "sec_filings.parquet",
-                    "fda_catalysts.parquet",
-                    "incentive_calendar.parquet",
-                    "alfred_macro_vintages.parquet",
-                )
-            ):
-                from tier0_sota.catalyst_feeds import load_unified_catalyst_schedule
-
-                loaded = load_unified_catalyst_schedule(
-                    as_of_ns=resolved_as_of_ns,
-                    ipo_events_path=pub_dir / "ipo_events.parquet",
-                    sec_filings_path=pub_dir / "sec_filings.parquet",
-                    sec_symbols_path=pub_dir / "sec_symbols.parquet",
-                    fda_catalysts_path=pub_dir / "fda_catalysts.parquet",
-                    incentive_calendar_path=pub_dir / "incentive_calendar.parquet",
-                    alfred_vintages_path=pub_dir / "alfred_macro_vintages.parquet",
-                    sec_lookback_days=7,
-                    allow_network=False,
-                    prewall_enforced=True,
-                )
-                bounded_events: list[Any] = []
-                by_cat: dict[CatalystCategory, list[Any]] = {c: [] for c in CatalystCategory}
-                for ev in loaded.events:
-                    by_cat[ev.category].append(ev)
-                for cat_key in CatalystCategory:
-                    cat_evs = sorted(
-                        by_cat[cat_key],
-                        key=lambda item: (
-                            -float(item.impact_score),
-                            -item.known_at_ns,
-                            item.event_id,
-                        ),
-                    )
-                    bounded_events.extend(cat_evs[:16])
-
-                present_cats = {ev.category for ev in bounded_events}
-                if present_cats < set(CatalystCategory):
-                    base_sched, _, _ = build_default_pit_catalyst_baseline(
-                        as_of_ns=resolved_as_of_ns,
-                        prewall_enforced=True,
-                    )
-                    bounded_events.extend(
-                        ev for ev in base_sched.events if ev.category not in present_cats
-                    )
-                resolved_schedule = build_catalyst_schedule(
-                    events=bounded_events,
-                    as_of_ns=resolved_as_of_ns,
-                    prewall_enforced=True,
-                )
-
-    default_factors: tuple[PrePlannedCatalystFactorV1, ...] = ()
-    default_insights: tuple[Mapping[str, Any], ...] = ()
-    if resolved_schedule is None:
-        resolved_schedule, default_factors, default_insights = build_default_pit_catalyst_baseline(
-            as_of_ns=resolved_as_of_ns,
-            prewall_enforced=prewall,
+    cutoff = (
+        min(as_of_ns, PREWALL_FIT_MAX_UTC_NS) if as_of_ns is not None else PREWALL_FIT_MAX_UTC_NS
+    )
+    root = data_root or os.environ.get("TIER0_DATA_ROOT", "").strip()
+    if not root:
+        return build_catalyst_schedule(events=(), as_of_ns=cutoff)
+    pub_dir = Path(root) / "prewall-lake" / "public-tables"
+    if not pub_dir.is_dir():
+        pub_dir = Path(root) / "public-tables"
+    loaded = load_unified_catalyst_schedule(
+        as_of_ns=cutoff,
+        ipo_events_path=pub_dir / "ipo_events.parquet",
+        sec_filings_path=pub_dir / "sec_filings.parquet",
+        sec_symbols_path=pub_dir / "sec_symbols.parquet",
+        fda_catalysts_path=pub_dir / "fda_catalysts.parquet",
+        incentive_calendar_path=pub_dir / "incentive_calendar.parquet",
+        alfred_vintages_path=pub_dir / "alfred_macro_vintages.parquet",
+        sec_lookback_days=SEC_LOOKBACK_DAYS,
+        allow_network=False,
+        prewall_enforced=True,
+    )
+    bounded = []
+    for category in CatalystCategory:
+        ranked = sorted(
+            (ev for ev in loaded.events if ev.category == category),
+            key=lambda ev: (-ev.impact_score, -ev.known_at_ns, ev.event_id),
         )
-
-    eff_factors: tuple[Any, ...] = tuple(factors)
-    if not eff_factors:
-        if default_factors:
-            eff_factors = default_factors
-        else:
-            seen_pairs: list[tuple[str, str]] = []
-            for ev in sorted(
-                resolved_schedule.events,
-                key=lambda item: (-float(item.impact_score), item.event_id),
-            ):
-                if ev.symbol is not None and not any(s == ev.symbol for s, _ in seen_pairs):
-                    seen_pairs.append((ev.symbol, ev.sector))
-                    if len(seen_pairs) >= 16:
-                        break
-            eff_factors = tuple(
-                synthesize_preplanned_catalyst_factor(
-                    symbol=sym,
-                    sector=sec,
-                    events=resolved_schedule.events,
-                    as_of_ns=resolved_as_of_ns,
-                    prewall_enforced=prewall,
-                )
-                for sym, sec in seen_pairs
-            )
-
-    eff_insights: tuple[Mapping[str, Any], ...] = tuple(research_insights)
-    if not eff_insights:
-        if default_insights:
-            eff_insights = default_insights
-        elif resolved_schedule.events:
-            eff_insights = (
-                {
-                    "insight_id": f"insight_sched_{resolved_as_of_ns}",
-                    "as_of_ns": int(resolved_as_of_ns),
-                    "rag_index_name": "tier0-catalyst-intelligence",
-                    "models_used": ["deterministic-pit-synthesis"],
-                    "confidence": 0.85,
-                    "synthesized_brief": (
-                        f"Synthesized {len(resolved_schedule.events)} PIT catalysts across "
-                        f"{len(resolved_schedule.category_counts)} categories."
-                    ),
-                    "cited_event_ids": [ev.event_id for ev in resolved_schedule.events],
-                    "citation_ids": [cit.citation_id for cit in resolved_schedule.citations],
-                },
-            )
-
-    return resolved_schedule, eff_factors, eff_insights
+        bounded.extend(ranked[:16])
+    return loaded.model_copy(update={"events": tuple(bounded)})
 
 
 def build_finos_catalyst_schedule_export(
@@ -6921,18 +6811,10 @@ def build_finos_catalyst_schedule_export(
     """Export declarative `tier0.finos-catalyst-schedule.v1` JSON for OpenBB & FINOS."""
     from tier0_sota.catalysts import build_finos_catalyst_schedule_payload
 
-    resolved_schedule, eff_factors, eff_insights = _resolve_catalyst_schedule_and_factors(
-        schedule,
-        as_of_ns=as_of_ns,
+    return build_finos_catalyst_schedule_payload(
+        _resolve_catalyst_schedule(schedule, as_of_ns=as_of_ns, data_root=data_root),
         factors=factors,
         research_insights=research_insights,
-        data_root=data_root,
-    )
-    return build_finos_catalyst_schedule_payload(
-        resolved_schedule,
-        as_of_ns=resolved_schedule.as_of_ns,
-        factors=eff_factors,
-        research_insights=eff_insights,
         output_path=output_path,
     )
 
@@ -7022,104 +6904,95 @@ def export_catalyst_prometheus_metrics(
 ) -> str:
     """Emit official prometheus_client text exposition for ADR-0043 catalyst intelligence."""
     reg = registry if registry is not None else CollectorRegistry()
-    resolved_schedule, eff_factors, _ = _resolve_catalyst_schedule_and_factors(
-        schedule,
-        factors=factors,
+    payload = build_finos_catalyst_schedule_export(schedule, factors=factors)
+    _emit_catalyst_prometheus_gauges(
+        {"catalyst_schedule": payload, "catalyst_feed_staleness_seconds": feed_staleness_seconds},
+        reg,
     )
-
-    g_events = Gauge(
-        "tier0_catalyst_events_total",
-        "Scheduled point-in-time catalyst events count by category and direction",
-        ("category", "direction"),
-        registry=reg,
-    )
-    counts: dict[tuple[str, str], int] = {}
-    for ev in resolved_schedule.events:
-        key = (ev.category.value, ev.direction.value)
-        counts[key] = counts.get(key, 0) + 1
-    for (cat_name, direction), count_val in sorted(counts.items()):
-        g_events.labels(cat_name, direction).set(float(count_val))
-
-    g_stale = Gauge(
-        "tier0_catalyst_feed_staleness_seconds",
-        "Age in seconds since last verified point-in-time refresh per catalyst feed",
-        ("feed",),
-        registry=reg,
-    )
-    staleness_map = (
-        {str(k): float(v) for k, v in feed_staleness_seconds.items()}
-        if feed_staleness_seconds is not None
-        else {feed_name: 0.0 for feed_name in _DEFAULT_CATALYST_FEED_STALENESS}
-    )
-    for feed_name, age_secs in sorted(staleness_map.items()):
-        g_stale.labels(feed_name).set(age_secs)
-
-    g_cap = Gauge(
-        "tier0_catalyst_incentive_leverage_cap",
-        "Pre-planned catalyst auto-leverage multiplier cap by symbol and archetype",
-        ("symbol", "archetype"),
-        registry=reg,
-    )
-    for fac in eff_factors:
-        if isinstance(fac, Mapping):
-            sym = str(fac.get("symbol") or "UNKNOWN").strip().upper()
-            arch = str(fac.get("archetype_hint") or "NONE").strip().upper()
-            cap_val = float(fac.get("auto_leverage_multiplier_cap") or 1.0)
-        else:
-            sym = str(getattr(fac, "symbol", "UNKNOWN")).strip().upper()
-            arch = str(getattr(fac, "archetype_hint", None) or "NONE").strip().upper()
-            cap_val = float(getattr(fac, "auto_leverage_multiplier_cap", 1.0))
-        g_cap.labels(sym, arch).set(cap_val)
-
     prom_text = generate_latest(reg).decode("utf-8")
     if output_path is not None:
         _atomic_write_text(output_path, prom_text)
     return prom_text
 
 
-def _emit_catalyst_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
-    cat_src = manifest.get("catalyst_schedule")
-    if isinstance(cat_src, Mapping) and cat_src.get("openbb_rows"):
-        rows = [r for r in cat_src.get("openbb_rows", []) if isinstance(r, Mapping)]
-        factors = [f for f in cat_src.get("incentive_factors", []) if isinstance(f, Mapping)]
-    else:
-        resolved_sched, resolved_facs, _ = _resolve_catalyst_schedule_and_factors()
-        rows = [
-            {
-                "category": ev.category.value,
-                "direction": ev.direction.value,
-            }
-            for ev in resolved_sched.events
-        ]
-        factors = [f.model_dump(mode="json") for f in resolved_facs]
+def _catalyst_measurements(
+    manifest: Mapping[str, Any],
+) -> tuple[dict[tuple[str, str], float], dict[str, float], dict[tuple[str, str], float]]:
+    from tier0_sota.catalysts import read_finos_catalyst_schedule
 
-    g_events = meter.create_gauge("tier0.catalyst.events_total", unit="")
-    counts: dict[tuple[str, str], int] = {}
-    for row in rows:
-        key = (str(row.get("category") or "UNKNOWN"), str(row.get("direction") or "NEUTRAL"))
+    payload = read_finos_catalyst_schedule(manifest.get("catalyst_schedule"))
+    counts: dict[tuple[str, str], float] = {}
+    for row in payload["openbb_rows"]:
+        key = (row["category"], row["direction"])
         counts[key] = counts.get(key, 0) + 1
-    for (cat_name, direction), count_val in sorted(counts.items()):
-        g_events.set(float(count_val), {"category": cat_name, "direction": direction})
-
-    g_stale = meter.create_gauge("tier0.catalyst.feed_staleness_seconds", unit="")
+    if not counts:
+        # Only a validated snapshot establishes that zero events were published.
+        counts[("", "")] = 0 if "as_of_ns" in payload else math.nan
     raw_stale = manifest.get("catalyst_feed_staleness_seconds")
-    stale_map = (
+    staleness = (
         {str(k): float(v) for k, v in raw_stale.items()}
-        if isinstance(raw_stale, Mapping)
-        else {feed_name: 0.0 for feed_name in _DEFAULT_CATALYST_FEED_STALENESS}
+        if isinstance(raw_stale, Mapping) and raw_stale
+        else {name: math.nan for name in _DEFAULT_CATALYST_FEED_STALENESS}
     )
-    for feed_name, age_secs in sorted(stale_map.items()):
-        g_stale.set(age_secs, {"feed": feed_name})
-
-    g_cap = meter.create_gauge("tier0.catalyst.incentive_leverage_cap", unit="")
-    for fac in factors:
-        g_cap.set(
-            float(fac.get("auto_leverage_multiplier_cap") or 1.0),
-            {
-                "symbol": str(fac.get("symbol") or "UNKNOWN").strip().upper(),
-                "archetype": str(fac.get("archetype_hint") or "NONE").strip().upper(),
-            },
+    caps = {
+        (fac["symbol"], fac.get("archetype_hint") or "NONE"): float(
+            fac["auto_leverage_multiplier_cap"]
         )
+        for fac in payload["incentive_factors"]
+    }
+    # Keep the instruments observable without inventing a symbol, a cap or a refresh.
+    return counts, staleness, caps or {("", ""): math.nan}
+
+
+def _emit_catalyst_prometheus_gauges(manifest: Mapping[str, Any], reg: CollectorRegistry) -> None:
+    counts, staleness, caps = _catalyst_measurements(manifest)
+    g_events = Gauge(
+        "tier0_catalyst_events_total",
+        "Scheduled point-in-time catalyst events count by category and direction",
+        ("category", "direction"),
+        registry=reg,
+    )
+    for labels, count in counts.items():
+        g_events.labels(*labels).set(count)
+    g_stale = Gauge(
+        "tier0_catalyst_feed_staleness_seconds",
+        "Age in seconds since last verified point-in-time refresh per catalyst feed",
+        ("feed",),
+        registry=reg,
+    )
+    for feed, age in staleness.items():
+        g_stale.labels(feed).set(age)
+    g_cap = Gauge(
+        "tier0_catalyst_incentive_leverage_cap",
+        "Pre-planned catalyst auto-leverage multiplier cap by symbol and archetype",
+        ("symbol", "archetype"),
+        registry=reg,
+    )
+    for labels, cap in caps.items():
+        g_cap.labels(*labels).set(cap)
+
+
+def _emit_catalyst_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
+    counts, staleness, caps = _catalyst_measurements(manifest)
+    g_events = meter.create_gauge("tier0.catalyst.events_total", unit="")
+    # The OTel SDK drops non-finite measurements. These domains exclude negatives.
+    for (category, direction), count in counts.items():
+        if math.isfinite(count):
+            g_events.set(count, {"category": category, "direction": direction})
+        else:
+            g_events.set(-1, {"status": "unknown"})
+    g_stale = meter.create_gauge("tier0.catalyst.feed_staleness_seconds", unit="")
+    for feed, age in staleness.items():
+        if math.isfinite(age):
+            g_stale.set(age, {"feed": feed})
+        else:
+            g_stale.set(-1, {"feed": feed, "status": "unknown"})
+    g_cap = meter.create_gauge("tier0.catalyst.incentive_leverage_cap", unit="")
+    for (symbol, archetype), cap in caps.items():
+        if math.isfinite(cap):
+            g_cap.set(cap, {"symbol": symbol, "archetype": archetype})
+        else:
+            g_cap.set(-1, {"status": "unknown"})
 
 
 def _resolve_live_manifest_file(

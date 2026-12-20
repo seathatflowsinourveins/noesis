@@ -845,6 +845,7 @@ def test_t4_s05_flash_crash_circuit_breaker_and_fault_injection_week(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("catalyst_data_root")
 def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
     pit_catalyst_bundle: PITCatalystUniverseBundle,
     tmp_path: Path,

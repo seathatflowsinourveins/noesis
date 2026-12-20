@@ -525,8 +525,17 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(
     (tmp_path / "finos_catalyst_schedule.json").write_text(
         json.dumps(
             {
+                "schema_version": "tier0.finos-catalyst-schedule.v1",
+                "as_of_ns": 1760535000000000000,
+                "metadata": {"unreadable_time_count": 0, "unreadable_items_count": 0},
+                "category_counts": {"EARNINGS_PEAD": 1},
+                "prewall_enforced": True,
+                "incentive_factors": [],
+                "research_insights": [],
+                "upstream_citations": [],
                 "openbb_rows": [
                     {
+                        "scheduled_date_utc": "2025-10-15T13:30:00Z",
                         "symbol": "NVDA",
                         "category": "EARNINGS_PEAD",
                         "title": "NVDA Earnings Beat",

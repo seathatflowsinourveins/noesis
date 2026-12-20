@@ -1212,247 +1212,125 @@ def persist_catalyst_schedule_duckdb(
     }
 
 
-def build_default_pit_catalyst_baseline(
-    *,
-    as_of_ns: int = EFFECTIVE_PREWALL_NS,
-    prewall_enforced: bool = True,
-) -> tuple[
-    CatalystScheduleV1,
-    tuple[PrePlannedCatalystFactorV1, ...],
-    tuple[dict[str, Any], ...],
-]:
-    """Build a deterministic, offline, PIT-safe baseline schedule across all 6 categories."""
-    assert_catalyst_pit_safe(
-        known_at_ns=as_of_ns,
-        as_of_ns=as_of_ns,
-        prewall_enforced=prewall_enforced,
-        context="build_default_pit_catalyst_baseline",
-    )
-    as_of_dt = datetime.fromtimestamp(as_of_ns / 1_000_000_000, tz=UTC)
-    day_ns = 86_400 * 1_000_000_000
+SEC_LOOKBACK_DAYS: Final = 7
 
-    c_edgar = UpstreamCitationV1(
-        citation_id="cit_edgartools_baseline",
-        source_name="SEC EDGAR (edgartools)",
-        source_repo_or_api="dgunning/edgartools",
-        source_url="https://github.com/dgunning/edgartools",
-        spdx_license="MIT",
-        pinned_ref_or_version="6.4.0",
-        retrieved_at_utc=as_of_dt,
+
+def _catalyst_summary(as_of_ns: int, counts: Mapping[str, int], size: int) -> dict[str, Any]:
+    from tier0_sota.provenance import PREWALL_FIT_MAX_DATE
+
+    end = min(datetime.fromtimestamp(as_of_ns // 1_000_000_000, UTC).date(), PREWALL_FIT_MAX_DATE)
+    sources = (
+        "ipo_events",
+        "sec_filings",
+        "sec_symbols",
+        "fda_catalysts",
+        "incentive_calendar",
+        "alfred_macro_vintages",
     )
-    c_fda = UpstreamCitationV1(
-        citation_id="cit_openfda_baseline",
-        source_name="openFDA & ClinicalTrials.gov v2",
-        source_repo_or_api="FDA/openFDA",
-        source_url="https://open.fda.gov/apis/",
-        spdx_license="CC0-1.0",
-        pinned_ref_or_version="v2",
-        retrieved_at_utc=as_of_dt,
-    )
-    c_fred = UpstreamCitationV1(
-        citation_id="cit_fredapi_baseline",
-        source_name="ALFRED / Federal Reserve Macro Vintages",
-        source_repo_or_api="mortada/fredapi",
-        source_url="https://alfred.stlouisfed.org/",
-        spdx_license="Apache-2.0",
-        pinned_ref_or_version="0.5.2",
-        retrieved_at_utc=as_of_dt,
-    )
-    c_policy = UpstreamCitationV1(
-        citation_id="cit_policy_baseline",
-        source_name="USASpending & Federal Register Policy",
-        source_repo_or_api="fedspendingtransparency/usaspending-api",
-        source_url="https://api.usaspending.gov/",
-        spdx_license="CC0-1.0",
-        pinned_ref_or_version="v2",
-        retrieved_at_utc=as_of_dt,
-    )
-    c_alpaca = UpstreamCitationV1(
-        citation_id="cit_alpaca_baseline",
-        source_name="Alpaca Corporate Actions & PEAD",
-        source_repo_or_api="alpacahq/alpaca-py",
-        source_url="https://github.com/alpacahq/alpaca-py",
-        spdx_license="Apache-2.0",
-        pinned_ref_or_version="0.45.0",
-        retrieved_at_utc=as_of_dt,
+    missing = [name for name in sources if f"{name}_unavailable" not in counts]
+    unavailable = [name for name in sources if counts.get(f"{name}_unavailable")]
+    problems = []
+    if missing:
+        problems.append("Missing sources: " + ", ".join(missing))
+    if unavailable:
+        problems.append("Unreadable sources: " + ", ".join(unavailable))
+    if any(n for key, n in counts.items() if key.endswith("_unreadable_count")):
+        problems.append("Unreadable rows excluded")
+    status = "partial" if problems else "available"
+    if not size:
+        status = "unavailable" if problems else "empty"
+        problems.insert(0, "No catalyst data" if problems else "No events in the selected period")
+    return {
+        "status": status,
+        "reason": ". ".join(problems),
+        "events_count": size,
+        "metadata": dict(counts),
+        "sec_window_start": (end - timedelta(days=SEC_LOOKBACK_DAYS - 1)).isoformat(),
+        "sec_window_end": end.isoformat(),
+    }
+
+
+def read_finos_catalyst_schedule(raw: Any) -> dict[str, Any]:
+    """Validate the whole snapshot before exposing any table, citation or marker."""
+    from tier0_sota.catalyst_feeds import _seal_end
+    from tier0_sota.provenance import PREWALL_FIT_MAX_UTC_NS
+
+    keys = (
+        "openbb_rows",
+        "lwc_markers",
+        "incentive_factors",
+        "research_insights",
+        "upstream_citations",
     )
 
-    specs: tuple[
-        tuple[
-            str,
-            str | None,
-            str,
-            CatalystCategory,
-            str,
-            str,
-            CatalystDirection,
-            str,
-            bool,
-            UpstreamCitationV1,
-        ],
-        ...,
-    ] = (
-        (
-            "EVT_BASE_IPO_ALPH",
-            "ALPH",
-            "TECHNOLOGY",
-            CatalystCategory.IPO_SCHEDULE,
-            "424B4_EFFECT_DEBUT",
-            "ALPH 424B4 Final Prospectus & XNYS Debut Window",
-            CatalystDirection.LONG,
-            "82.00",
-            False,
-            c_edgar,
-        ),
-        (
-            "EVT_BASE_IPO_LOCKX",
-            "LOCKX",
-            "TECHNOLOGY",
-            CatalystCategory.IPO_SCHEDULE,
-            "IPO_LOCKUP_180D_EXPIRY",
-            "LOCKX 180-Day Lockup Expiration Window",
-            CatalystDirection.SHORT,
-            "78.00",
-            False,
-            c_edgar,
-        ),
-        (
-            "EVT_BASE_SEC_ACME",
-            "ACME",
-            "TECHNOLOGY",
-            CatalystCategory.SEC_FILING,
-            "SC_13D_ACTIVIST",
-            "ACME Schedule 13D Activist Stake Disclosure",
-            CatalystDirection.LONG,
-            "79.50",
-            False,
-            c_edgar,
-        ),
-        (
-            "EVT_BASE_FDA_BIOT",
-            "BIOT",
-            "2834",
-            CatalystCategory.FDA_CATALYST,
-            "PDUFA_ADCOM",
-            "BIOT Phase 3 Oncology AdCom 11-2 & PDUFA Target",
-            CatalystDirection.LONG,
-            "94.00",
-            True,
-            c_fda,
-        ),
-        (
-            "EVT_BASE_FDA_CRLTX",
-            "CRLTX",
-            "2834",
-            CatalystCategory.FDA_CATALYST,
-            "PDUFA_CRL",
-            "CRLTX Complete Response Letter Adverse Risk Window",
-            CatalystDirection.SHORT,
-            "81.00",
-            True,
-            c_fda,
-        ),
-        (
-            "EVT_BASE_MACRO_CPI",
-            None,
-            "MACRO",
-            CatalystCategory.MACRO_INCENTIVE,
-            "ALFRED_CPI_FOMC",
-            "ALFRED CPIAUCSL & FOMC Pre-Wall Macro Policy Release",
-            CatalystDirection.TWO_SIDED_VOL,
-            "85.00",
-            True,
-            c_fred,
-        ),
-        (
-            "EVT_BASE_NONMKT_CHIPS",
-            "NVDA",
-            "SEMICONDUCTORS",
-            CatalystCategory.NON_MARKET_INCENTIVE,
-            "USASPENDING_CHIPS_GRANT",
-            "USASpending CHIPS Semiconductor Incentive Award",
-            CatalystDirection.LONG,
-            "80.00",
-            False,
-            c_policy,
-        ),
-        (
-            "EVT_BASE_PEAD_NVDA",
-            "NVDA",
-            "SEMICONDUCTORS",
-            CatalystCategory.EARNINGS_PEAD,
-            "PEAD_DRIFT_8K_202",
-            "NVDA 8-K Item 2.02 Post-Earnings Announcement Drift",
-            CatalystDirection.LONG,
-            "86.00",
-            False,
-            c_alpaca,
-        ),
-    )
+    def unavailable(reason: str) -> dict[str, Any]:
+        return {
+            **{key: [] for key in keys},
+            "schema_version": FINOS_CATALYST_SCHEDULE_SCHEMA_VERSION,
+            "category_counts": {},
+            "metadata": {},
+            "prewall_enforced": None,
+            "summary": {"status": "unavailable", "reason": reason},
+        }
 
-    events: list[CatalystEventV1] = []
-    total = len(specs)
-    for idx, (eid, sym, sector, cat_v, sub_t, title, direc, score_s, bin_flag, cit) in enumerate(
-        specs
+    if raw is None:
+        return unavailable("No catalyst export file")
+    if not isinstance(raw, dict) or not raw:
+        return unavailable("Refused unreadable catalyst export")
+    counts = raw.get("metadata")
+    if (
+        not isinstance(counts, dict)
+        or not {"unreadable_time_count", "unreadable_items_count"} <= counts.keys()
+        or any(type(n) is not int or n < 0 for n in counts.values())
     ):
-        known_ns = max(1, as_of_ns - (total - idx) * day_ns)
-        sched_dt = as_of_dt + timedelta(hours=(idx + 1) * 6)
-        events.append(
-            CatalystEventV1(
-                event_id=eid,
-                symbol=sym,
-                sector=sector,
-                category=cat_v,
-                sub_type=sub_t,
-                title=title,
-                scheduled_date_utc=sched_dt,
-                known_at_ns=known_ns,
-                event_window_start_utc=sched_dt - timedelta(hours=2),
-                event_window_end_utc=sched_dt + timedelta(hours=6),
-                direction=direc,
-                impact_score=Decimal(score_s),
-                binary_risk_flag=bin_flag,
-                metadata={"baseline_pit": True, "rank_idx": idx},
-                citation=cit,
-            )
-        )
+        return unavailable("Refused export with missing or invalid source counts")
 
-    schedule = build_catalyst_schedule(
-        events=events,
-        as_of_ns=as_of_ns,
-        prewall_enforced=prewall_enforced,
-    )
-    factors: list[PrePlannedCatalystFactorV1] = []
-    seen_syms: list[tuple[str, str]] = []
-    for ev in schedule.events:
-        if ev.symbol is not None and not any(s == ev.symbol for s, _ in seen_syms):
-            seen_syms.append((ev.symbol, ev.sector))
-    for sym, sec in seen_syms:
-        factors.append(
-            synthesize_preplanned_catalyst_factor(
-                symbol=sym,
-                sector=sec,
-                events=schedule.events,
-                as_of_ns=as_of_ns,
-                prewall_enforced=prewall_enforced,
-            )
+    as_of = raw.get("as_of_ns")
+    if (
+        raw.get("schema_version") != FINOS_CATALYST_SCHEDULE_SCHEMA_VERSION
+        or type(as_of) is not int
+        or not 0 < as_of <= EFFECTIVE_PREWALL_NS
+        or raw.get("prewall_enforced") is not True
+        or not isinstance(raw.get("category_counts"), dict)
+        or not all(
+            isinstance(raw.get(k), list) and all(isinstance(x, dict) for x in raw[k]) for k in keys
         )
-    insights = (
-        {
-            "insight_id": f"insight_pit_{as_of_ns}",
-            "as_of_ns": int(as_of_ns),
-            "rag_index_name": "tier0-catalyst-intelligence",
-            "models_used": ["deterministic-pit-baseline"],
-            "confidence": 0.86,
-            "synthesized_brief": (
-                "Pre-wall PIT baseline covers all 6 catalyst families (IPO, SEC, FDA, Macro, "
-                "Non-Market Incentives, Earnings/PEAD) with bounded L/S auto-leverage caps."
-            ),
-            "cited_event_ids": [ev.event_id for ev in schedule.events],
-            "citation_ids": [cit.citation_id for cit in schedule.citations],
-        },
-    )
-    return schedule, tuple(factors), insights
+    ):
+        return unavailable("Refused invalid catalyst export")
+
+    last_second = PREWALL_FIT_MAX_UTC_NS // 1_000_000_000
+    seal_end = int(_seal_end().timestamp())
+    try:
+        for row in raw["openbb_rows"]:
+            scheduled = datetime.fromisoformat(row["scheduled_date_utc"])
+            known = row["known_at_ns"]
+            if (
+                scheduled.tzinfo is None
+                or type(known) is not int
+                or not 0 < known <= min(as_of, PREWALL_FIT_MAX_UTC_NS)
+                or last_second < int(scheduled.timestamp()) < seal_end
+            ):
+                return unavailable("Refused sealed or invalid catalyst event date")
+        for marker in raw["lwc_markers"]:
+            stamp = marker["time"]
+            if (
+                type(stamp) is not int
+                or not 0 < stamp <= 10_000_000_000
+                or last_second < stamp < seal_end
+            ):
+                return unavailable("Refused sealed or invalid catalyst marker date")
+    except (ValueError, KeyError, TypeError, OverflowError, OSError):
+        return unavailable("Refused unreadable catalyst date")
+
+    return {
+        **{k: raw[k] for k in keys},
+        "schema_version": raw["schema_version"],
+        "as_of_ns": as_of,
+        "prewall_enforced": True,
+        "category_counts": raw["category_counts"],
+        "metadata": counts,
+        "summary": _catalyst_summary(as_of, counts, len(raw["openbb_rows"])),
+    }
 
 
 def build_finos_catalyst_schedule_payload(
@@ -1464,10 +1342,12 @@ def build_finos_catalyst_schedule_payload(
     output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build declarative `tier0.finos-catalyst-schedule.v1` JSON payload for OpenBB/FINOS."""
+    from tier0_sota.provenance import PREWALL_FIT_MAX_UTC_NS
+
     resolved_as_of_ns = (
         schedule.as_of_ns
         if schedule is not None
-        else (as_of_ns if as_of_ns is not None else EFFECTIVE_PREWALL_NS)
+        else (as_of_ns if as_of_ns is not None else PREWALL_FIT_MAX_UTC_NS)
     )
     prewall = schedule.prewall_enforced if schedule is not None else True
     assert_catalyst_pit_safe(
@@ -1477,14 +1357,12 @@ def build_finos_catalyst_schedule_payload(
         context="build_finos_catalyst_schedule_payload",
     )
 
-    resolved_schedule = schedule
-    default_factors: tuple[PrePlannedCatalystFactorV1, ...] = ()
-    default_insights: tuple[dict[str, Any], ...] = ()
-    if resolved_schedule is None:
-        resolved_schedule, default_factors, default_insights = build_default_pit_catalyst_baseline(
-            as_of_ns=resolved_as_of_ns,
-            prewall_enforced=prewall,
+    resolved_schedule = schedule or build_catalyst_schedule(events=(), as_of_ns=resolved_as_of_ns)
+    counts = dict(
+        getattr(
+            resolved_schedule, "metadata", {"unreadable_time_count": 0, "unreadable_items_count": 0}
         )
+    )
 
     openbb_rows: list[dict[str, Any]] = []
     lwc_markers: list[dict[str, Any]] = []
@@ -1534,25 +1412,24 @@ def build_finos_catalyst_schedule_payload(
         )
     upstream_citations = [cit.model_dump(mode="json") for cit in resolved_schedule.citations]
 
-    effective_factors: Sequence[PrePlannedCatalystFactorV1 | Mapping[str, Any]] = factors
+    effective_factors = factors if sorted_events else ()
     if not effective_factors:
-        if default_factors:
-            effective_factors = default_factors
-        elif resolved_schedule.events:
-            seen_pairs: list[tuple[str, str]] = []
-            for ev in resolved_schedule.events:
-                if ev.symbol is not None and not any(s == ev.symbol for s, _ in seen_pairs):
-                    seen_pairs.append((ev.symbol, ev.sector))
-            effective_factors = tuple(
-                synthesize_preplanned_catalyst_factor(
-                    symbol=sym,
-                    sector=sec,
-                    events=resolved_schedule.events,
-                    as_of_ns=resolved_as_of_ns,
-                    prewall_enforced=prewall,
-                )
-                for sym, sec in seen_pairs
+        sectors: dict[str, str] = {}
+        for ev in sorted(sorted_events, key=lambda e: (-e.impact_score, e.event_id)):
+            if ev.symbol is not None:
+                sectors.setdefault(ev.symbol, ev.sector)
+                if len(sectors) == 16:
+                    break
+        effective_factors = tuple(
+            synthesize_preplanned_catalyst_factor(
+                symbol=sym,
+                sector=sec,
+                events=resolved_schedule.events,
+                as_of_ns=resolved_as_of_ns,
+                prewall_enforced=prewall,
             )
+            for sym, sec in sectors.items()
+        )
 
     incentive_factors: list[dict[str, Any]] = []
     for fac in effective_factors:
@@ -1561,32 +1438,15 @@ def build_finos_catalyst_schedule_payload(
         else:
             incentive_factors.append(dict(fac))
 
-    effective_insights: Sequence[Mapping[str, Any]] = research_insights
-    if not effective_insights:
-        if default_insights:
-            effective_insights = default_insights
-        elif resolved_schedule.events:
-            effective_insights = (
-                {
-                    "insight_id": f"insight_sched_{resolved_as_of_ns}",
-                    "as_of_ns": int(resolved_as_of_ns),
-                    "rag_index_name": "tier0-catalyst-intelligence",
-                    "models_used": ["deterministic-pit-synthesis"],
-                    "confidence": 0.84,
-                    "synthesized_brief": (
-                        f"Synthesized {len(resolved_schedule.events)} PIT catalysts across "
-                        f"{len(resolved_schedule.category_counts)} categories."
-                    ),
-                    "cited_event_ids": [ev.event_id for ev in resolved_schedule.events],
-                    "citation_ids": [cit.citation_id for cit in resolved_schedule.citations],
-                },
-            )
+    effective_insights = research_insights if sorted_events else ()
 
     payload: dict[str, Any] = {
         "schema_version": FINOS_CATALYST_SCHEDULE_SCHEMA_VERSION,
         "as_of_ns": int(resolved_as_of_ns),
         "prewall_enforced": bool(prewall),
         "category_counts": dict(resolved_schedule.category_counts),
+        "metadata": counts,
+        "summary": _catalyst_summary(resolved_as_of_ns, counts, len(openbb_rows)),
         "openbb_rows": openbb_rows,
         "lwc_markers": lwc_markers,
         "incentive_factors": incentive_factors,
@@ -1620,7 +1480,7 @@ __all__ = [
     "UpstreamCitationV1",
     "assert_catalyst_pit_safe",
     "build_catalyst_schedule",
-    "build_default_pit_catalyst_baseline",
+    "read_finos_catalyst_schedule",
     "build_finos_catalyst_schedule_payload",
     "is_allowed_spdx_and_source",
     "persist_catalyst_schedule_duckdb",

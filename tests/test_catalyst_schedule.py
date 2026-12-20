@@ -703,7 +703,11 @@ def test_feed_filing_clocks_and_items(tmp_path: Path, monkeypatch: pytest.Monkey
     assert all(e.event_window_end_utc == datetime(2026, 10, 2, 7, tzinfo=UTC) for e in filings)
 
 
-def test_feed_plan_and_bar_instants(tmp_path: Path, subtests: pytest.Subtests) -> None:
+def test_feed_plan_and_bar_instants(
+    tmp_path: Path, subtests: pytest.Subtests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both optional SEC tables must resolve inside this test's empty public-tables.
+    monkeypatch.setattr(feeds, "DEFAULT_MARKET_DATA_ROOT", tmp_path)
     known = _iso_ns("2026-09-01T12:00:00Z")
     path = tmp_path / "fda.parquet"
     for target in (
@@ -1669,6 +1673,8 @@ def test_dagster_catalyst_schedule_asset_and_provenance_export(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import duckdb
+
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
     monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
 
@@ -1679,6 +1685,10 @@ def test_dagster_catalyst_schedule_asset_and_provenance_export(
     assert empty_rep["paper_only"] is True
     assert empty_rep["live_execution_enabled"] is False
     assert empty_rep["risk_kernel_sha256_match"] is True
+    db = tmp_path / "manifests" / "catalyst_schedule.duckdb"
+    with duckdb.connect(str(db), read_only=True) as con:
+        assert not con.execute("SELECT * FROM catalyst_events").fetchall()
+        assert not con.execute("SELECT * FROM catalyst_citations").fetchall()
 
     # 2. Populated prewall-lake materialization
     pub_dir = tmp_path / "prewall-lake" / "public-tables"
@@ -1692,6 +1702,12 @@ def test_dagster_catalyst_schedule_asset_and_provenance_export(
         (tmp_path / "manifests" / "finos_catalyst_schedule.json").read_text("utf-8")
     )
     assert finos_doc["schema_version"] == "tier0.finos-catalyst-schedule.v1"
+    assert full_rep["summary"] == finos_doc["summary"]
+    assert finos_doc["metadata"]["sec_filings_unreadable_count"] == 1
+    with duckdb.connect(str(db), read_only=True) as con:
+        stored = {row[0] for row in con.execute("SELECT event_id FROM catalyst_events").fetchall()}
+    assert stored == {row["event_id"] for row in finos_doc["openbb_rows"]}
+    assert not any(event.startswith("EVT_BASE_") for event in stored)
     assert set(finos_doc["category_counts"]) == {c.value for c in cat.CatalystCategory}
     marker_times = [m["time"] for m in finos_doc["lwc_markers"]]
     assert marker_times == sorted(marker_times)

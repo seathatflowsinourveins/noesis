@@ -296,7 +296,10 @@ def test_fully_evidenced_5tf_parity_across_rest_ws_mcp(tmp_path: Path) -> None:
     radar_rest = client.get("/api/terminal/radar?symbol=NVDA").json()
     assert radar_rest["generation_hash"] == m_rest["generation_hash"]
     nvda_row = next(r for r in radar_rest["rows"] if r["symbol"] == "NVDA")
-    assert nvda_row["catalyst_type"] == "GUIDANCE_RAISE"
+    # This legacy events-only export has no source counts and contains sealed dates.
+    assert nvda_row["catalyst_type"] == "NONE"
+    assert radar_rest["catalyst_summary"]["status"] == "unavailable"
+    assert radar_rest["catalyst_summary"]["reason"]
     assert nvda_row["finality_5tf_current"] == 5
 
     # 4. WebSocket /ws/terminal matches identical generation_hash & propagates focus changes

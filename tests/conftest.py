@@ -2,20 +2,45 @@
 
 from __future__ import annotations
 
+import atexit
 import ipaddress
 import os
 import re
 import socket
-
-# Disable MLflow 3.x client telemetry before any test imports mlflow.
-os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
-os.environ.setdefault("DO_NOT_TRACK", "true")
+import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+# Collection imports discovery before fixtures run. Give each process (including
+# every xdist worker) private roots for defaults captured at import time.
+_collection_dir = tempfile.TemporaryDirectory(prefix="noesis-collection-")
+atexit.register(_collection_dir.cleanup)
+_root = Path(_collection_dir.name)
+NO_MLFLOW_SERVER_URI = "http://127.0.0.1:9"
+os.environ.update(
+    TIER0_DATA_ROOT=str(_root / "data"),
+    SOTA_DATA_ROOT=str(_root / "data"),
+    TIER0_MARKET_DATA_ROOT=str(_root / "data" / "prewall-lake"),
+    TIER0_STATE_ROOT=str(_root / "state"),
+    INSPECT_LOG_DIR=str(_root / "inspect-logs"),
+    MLFLOW_TRACKING_URI=NO_MLFLOW_SERVER_URI,
+)
+for _name in (
+    "TIER0_REPO_ROOT",
+    "TIER0_PROD_REPO",
+    "TIER0_MANIFEST_DIR",
+    "TIER0_LIVE_MANIFEST_DIR",
+    "TIER0_OPTUNA_STORAGE",
+    "TIER0_OPTUNA_STORAGE_URL",
+    "DUCKDB_TEMP_DIRECTORY",
+):
+    os.environ.pop(_name, None)
+os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("DO_NOT_TRACK", "true")
 
 # A live Alpaca key id: "AK" followed by 16 or more upper-case alphanumerics.
 _LIVE_KEY_PATTERN = re.compile(r"AK[A-Z0-9]{16,}")
@@ -108,11 +133,6 @@ def no_live_broker_access(monkeypatch: pytest.MonkeyPatch) -> Iterator[LiveBroke
         )
 
 
-# The tracking address every test starts with: this machine's discard port, where no MLflow
-# server listens. The code's default when the name is unset is the workstation's own server.
-NO_MLFLOW_SERVER_URI = "http://127.0.0.1:9"
-
-
 @pytest.fixture(autouse=True)
 def _isolate_workstation_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never share the workstation's data root, state root, Optuna DB or DuckDB spill directory.
@@ -122,8 +142,8 @@ def _isolate_workstation_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     ``MLFLOW_TRACKING_URI`` with the workstation's values. Every test gets its own data root,
     state root and Inspect log folder, so a path resolved during a test (the default Optuna
     store under the state root, for one) stays inside the test's temporary folder, and a
-    tracking address at which no server listens. A path a module works out when it is
-    imported is not covered by this.
+    tracking address at which no server listens. Import-time defaults use the temporary
+    collection directory above.
     """
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data-root"))
     # ``SOTA_DATA_ROOT`` is a second name the workstation session exports for its data root;

@@ -693,6 +693,7 @@ def test_t1_f5_02_openbb_widget_and_apps_parity() -> None:
             assert "catalyst" in body.lower()
 
 
+@pytest.mark.usefixtures("catalyst_data_root")
 def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) -> None:
     """F5-03: External FINOS plugin manifest checksum & lightweight-charts v5 API pass."""
     _require_repo_file("docs/adr/ADR-0043.md", reason="M5 FINOS plugin contract")
@@ -839,6 +840,7 @@ def test_t1_f5_05_prometheus_catalyst_metrics_and_grafana_json() -> None:
             assert p_stat == 200 and g_stat == 200
 
 
+@pytest.mark.usefixtures("catalyst_data_root")
 def test_t1_f5_06_agent_as_judge_r2_sota_rubric_pass(tmp_path: Path) -> None:
     """F5-06: Agent-as-Judge R2 SOTA rubric scores >= 70 with every criterion >= 7."""
     _require_repo_file("docs/adr/ADR-0043.md", reason="M5 full R2 Agent-as-Judge audit")
