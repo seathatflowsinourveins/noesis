@@ -883,14 +883,15 @@ def _push_xerj_lesson(xerj_url: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    stream = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
-    try:
-        with stream:
+    with contextlib.ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, mode="w", encoding="utf-8", delete=False
+        ) as stream:
+            tmp = Path(stream.name)
+            cleanup.callback(tmp.unlink, missing_ok=True)
             json.dump(payload, stream, indent=2, sort_keys=True)
             stream.write("\n")
-        os.replace(stream.name, path)
-    finally:
-        Path(stream.name).unlink(missing_ok=True)
+        os.replace(tmp, path)
 
 
 def _split_signals_by_leg(signals_by_ts: dict[int, int]) -> dict[str, dict[int, int]]:
