@@ -4913,6 +4913,9 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
     start = just_text.index(marker) + len(marker)
     end = just_text.index("\n# Launch Claude Code with opt-in", start)
     script_body = textwrap.dedent(just_text[start:end])
+    denied = re.search(r'^tv_denied_tools := "([^"]+)"$', just_text, re.MULTILINE)
+    assert denied is not None
+    script_body = script_body.replace("{{tv_denied_tools}}", denied[1])
 
     script_file = tmp_path / "win_claude_lane.py"
     script_file.write_text(script_body, encoding="utf-8")
@@ -4927,7 +4930,7 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
     claude_stub.chmod(0o755)
 
     env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["PATH"] = str(bin_dir)
 
     def _run_lane(*cli_args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -4939,16 +4942,22 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
             check=False,
         )
 
-    res_tv = _run_lane("tv", "--with-plugins", "-p", "hello")
-    assert res_tv.returncode == 0, res_tv.stdout + res_tv.stderr
-    assert json.loads(res_tv.stdout.strip()) == [
-        "--mcp-config",
-        ".claude/mcp-lanes/tv.mcp.json",
-        ".claude/mcp-lanes/research-plugins.mcp.json",
-        "--strict-mcp-config",
-        "-p",
-        "hello",
-    ]
+    for lane in ("tv", "half-auto-tv"):
+        for plugins in (False, True):
+            configs = [".claude/mcp-lanes/tv.mcp.json"]
+            if plugins:
+                configs.append(".claude/mcp-lanes/research-plugins.mcp.json")
+            trailing = ["-p", "hello from TV", "--model", "sonnet"]
+            res_tv = _run_lane(lane, *(["--with-plugins"] if plugins else []), *trailing)
+            assert res_tv.returncode == 0, res_tv.stdout + res_tv.stderr
+            assert json.loads(res_tv.stdout.strip()) == [
+                "--mcp-config",
+                *configs,
+                "--disallowedTools",
+                denied[1],
+                "--strict-mcp-config",
+                *trailing,
+            ]
 
     res_res = _run_lane("research", "--with-plugins", "--help")
     assert res_res.returncode == 0, res_res.stdout + res_res.stderr

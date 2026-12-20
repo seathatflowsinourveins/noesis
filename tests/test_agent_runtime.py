@@ -24,6 +24,18 @@ import yaml
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 AGENTS_DIR = REPO_ROOT / ".claude" / "agents"
 NAUTILUS_MCP_SERVER = REPO_ROOT / "scripts" / "nautilus_mcp_server.py"
+TV_DENIED_TOOLS = (
+    "mcp__tradingview__delete_watchlist",
+    "mcp__tradingview__remove_from_watchlist",
+    "mcp__tradingview__delete_alert",
+    "mcp__tradingview__initiate_paper_account",
+    "mcp__tradingview__create_paper_account",
+    "mcp__tradingview__place_paper_order",
+    "mcp__tradingview__modify_paper_order",
+    "mcp__tradingview__cancel_paper_orders",
+    "mcp__tradingview__close_paper_positions",
+    "mcp__tradingview__update_paper_position_brackets",
+)
 
 # Roles whose job is to read and report. Read-only holds by the `tools` allowlist: Claude Code
 # ignores a subagent's `permissionMode` under a bypassPermissions, acceptEdits or auto parent,
@@ -990,14 +1002,68 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         "url": "https://mcp.tradingview.com/mcp",
     }
     pine_srv = tv_mcp_servers["pinescript-mcp"]
-    assert pine_srv["type"] == "stdio"
-    assert pine_srv["command"] == "uvx"
-    assert "pinescript-mcp==0.7.7" in pine_srv["args"]
+
+    def check_pine_server(server: dict[str, object]) -> None:
+        assert set(server) == {"type", "command", "args"}
+        assert server["type"] == "stdio"
+        assert server["command"] == "uvx"
+        assert server["args"] == [
+            "--python",
+            "3.13",
+            "--from",
+            "pinescript-mcp==0.7.7",
+            "pinescript-mcp",
+        ]
+
+    check_pine_server(pine_srv)
+    with pytest.raises(AssertionError):
+        check_pine_server({**pine_srv, "args": ["--from", "other-package", *pine_srv["args"]]})
+    with pytest.raises(AssertionError):
+        check_pine_server({**pine_srv, "env": {}})
 
     # `just claude-lane tv --with-plugins` loads the research overlay last.
-    merged = tv_mcp_servers | research_doc
-    assert merged["tradingview"] == tv_mcp_servers["tradingview"]
-    assert merged["pinescript-mcp"] == pine_srv
+    assert "tradingview" not in research_doc
+    assert research_doc["pinescript-mcp"] == pine_srv
+
+    denied = set(TV_DENIED_TOOLS)
+    tv_role = _frontmatter(AGENTS_DIR / "tv-pine-specialist.md")
+    allowed = set(_tool_list(tv_role["tools"]))
+    assert "mcp__tradingview__*" in allowed
+    assert denied.isdisjoint(allowed)
+    assert denied | {"Agent"} <= set(_tool_list(tv_role["disallowedTools"]))
+
+    codex = tomllib.loads(
+        (REPO_ROOT / ".codex/agents/tv-pine-specialist.toml").read_text(encoding="utf-8")
+    )
+    omp = (REPO_ROOT / ".omp/agents/tv-pine-specialist.md").read_text(encoding="utf-8")
+    opencode = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
+    permissions = opencode["agents"]["tv-pine-specialist"]["permissions"]
+    adr = (REPO_ROOT / "docs/adr/ADR-0027.md").read_text(encoding="utf-8")
+    for tool in denied:
+        assert tool in codex["developer_instructions"] and tool in omp and tool in adr
+        action = tool.removeprefix("mcp__").replace("__", "_", 1)
+        assert {"action": action, "resource": "*", "effect": "deny"} in permissions
+
+    assert "https://www.tradingview.com/mcp/docs/) (read 2026-12-20)" in adr
+    for document in (lane_texts["half-auto-tv"], adr):
+        visible = _LANE_HTML_COMMENT_RE.sub("", document)
+        for term in (
+            "TradingView is display only (TradingView Terms of Use section 3).",
+            "No automated access outside the official TradingView interfaces "
+            "(TradingView Terms of Use section 12).",
+            "No webhook may be attached to any alert an agent creates or changes.",
+            "No route from TradingView may enter paper or live orders.",
+            "The governed alert `357055160` and the governed layouts stay as they are.",
+            "Alerts an agent creates carry the prefix `[T0-LIVE]`.",
+            "On 2026-12-20 the owner wrote in MASTER item `1482`, event `e42465`",
+            '"yes, always allow with seamless sota automation, '
+            'including the mcp for llm native sota workflow"',
+            "TradingView MCP access is limited to `lane-tv` "
+            "(`tv-pine-specialist` with `.claude/mcp-lanes/tv.mcp.json`)",
+            "`NOESIS-TV-META` and `NOESIS-EARLY-MOVERS` (the trading lead)",
+            "All other WSL bots, chats, workers, and subagents remain barred.",
+        ):
+            assert term in visible
 
 
 def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
@@ -1777,6 +1843,37 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
     just_bin = shutil.which("just")
     if just_bin is None or os.name == "nt":
         return
+
+    # --strict-mcp-config terminates Claude's variadic deny list before user arguments.
+    for lane in ("tv", "half-auto-tv", "sim"):
+        profile = "sim" if lane == "sim" else "tv"
+        denials = [] if profile == "sim" else ["--disallowedTools", ",".join(TV_DENIED_TOOLS)]
+        for plugins in (False, True):
+            configs = [f".claude/mcp-lanes/{profile}.mcp.json"]
+            if plugins:
+                configs.append(".claude/mcp-lanes/research-plugins.mcp.json")
+            trailing = ["-p", 'Display "$HOME" and * literally', "--model", "sonnet"]
+            subprocess.run(  # noqa: S603
+                [
+                    just_bin,
+                    "claude-lane",
+                    lane,
+                    *(["--with-plugins"] if plugins else []),
+                    *trailing,
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            assert json.loads(capture_file.read_text(encoding="utf-8"))["argv"] == [
+                "--mcp-config",
+                *configs,
+                *denials,
+                "--strict-mcp-config",
+                *trailing,
+            ]
 
     # Verify claude-lane-research deduplicates mlflow/optuna into one clean --mcp-config JSON.
     subprocess.run(  # noqa: S603

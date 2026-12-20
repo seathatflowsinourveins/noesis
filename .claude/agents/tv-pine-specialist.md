@@ -1,8 +1,8 @@
 ---
 name: tv-pine-specialist
 description: TradingView Pine v6 non-repainting cockpit, Pydantic v2 TvAlertV1 bridge & half-auto staged ticket specialist.
-tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*
-disallowedTools: Agent
+tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*, mcp__tradingview__*
+disallowedTools: Agent, mcp__tradingview__delete_watchlist, mcp__tradingview__remove_from_watchlist, mcp__tradingview__delete_alert, mcp__tradingview__initiate_paper_account, mcp__tradingview__create_paper_account, mcp__tradingview__place_paper_order, mcp__tradingview__modify_paper_order, mcp__tradingview__cancel_paper_orders, mcp__tradingview__close_paper_positions, mcp__tradingview__update_paper_position_brackets
 model: sonnet
 effort: high
 maxTurns: 35
