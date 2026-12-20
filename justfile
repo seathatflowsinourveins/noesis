@@ -1188,7 +1188,7 @@ docker-proof tag="pr-proof": compose-config
 docker-proof tag="pr-proof": compose-config
     $ErrorActionPreference = 'Stop'; $tag = '{{tag}}'; if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "docker-proof FAIL: tag must be a non-latest valid Docker tag (got: '$tag')" }; docker build -f docker/Dockerfile.research -t "tier0-sota-research:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.ibkr-paper -t "tier0-sota-ibkr-paper:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host "DOCKER_PROOF_OK=1 tag=$tag images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj,tier0-sota-ibkr-paper"
 
-# Safely fast-forward production checkout on main, verify risk.py SHA-256, sync lockfiles/services & run preflight
+# Fast-forward main and refresh displays. Report trading and dependency changes to Release Ops.
 [unix]
 prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesis')) mode="apply":
     #!/usr/bin/env bash
@@ -1278,7 +1278,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       validate_prod_sync_data_root "TIER0_DATA_ROOT/${prod_data_sub}" "${prod_data_root}/${prod_data_sub}"
     done
     ss_out="$(ss -lntH)"
-    if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
+    if grep -Eq ':(4001|7496|8798|8796|9223)\b' <<< "$ss_out"; then
       echo "prod-sync FAIL: forbidden live broker or CDP port is listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
@@ -1286,91 +1286,246 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       echo "prod-sync FAIL: not a git repository: ${repo}" >&2
       exit 1
     fi
+    export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 PYTHONDONTWRITEBYTECODE=1 UV_NO_SYNC=1
     branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD)"
     if [[ "$branch" != "main" ]]; then
       echo "prod-sync FAIL: ${repo} must be on 'main' (currently '${branch}')" >&2
       exit 1
     fi
-    if [[ -n "$(git -C "$repo" status --porcelain)" ]]; then
+    # Git status otherwise refreshes the index even on a clean checkout.
+    step="Git status"
+    trap 'echo "prod-sync FAIL: update failed at $step" >&2' ERR
+    status="$(git -C "$repo" status --porcelain)"
+    if [[ -n "$status" ]]; then
       echo "prod-sync FAIL: ${repo} has uncommitted changes; refusing sync" >&2
       exit 1
     fi
-    git -C "$repo" fetch --quiet origin main
     before="$(git -C "$repo" rev-parse HEAD)"
-    after="$(git -C "$repo" rev-parse origin/main)"
-    if ! git -C "$repo" merge-base --is-ancestor "$before" "$after"; then
+    if [[ "$(sha256sum "$repo/src/tier0_sota/risk.py" | cut -d' ' -f1)" != "$expected_risk_sha" ]]; then
+      echo "prod-sync FAIL: local risk.py SHA-256 mismatch" >&2
+      exit 1
+    fi
+    last_applied_file="$state_root/prod_sync_last_applied_sha"
+    release_file="$state_root/prod_sync_release_base_sha"
+    for marker in "$last_applied_file" "$release_file"; do
+      if [[ -L "$marker" || ( -e "$marker" && ( ! -f "$marker" || ! -r "$marker" ) ) ]]; then
+        echo "prod-sync FAIL: invalid or unrelated marker $marker" >&2
+        exit 1
+      fi
+    done
+    inspect="$repo"
+    if [[ "$mode" == dry-run ]]; then
+      after="$(git -C "$repo" rev-parse origin/main)"
+      cached="$(git -C "$repo" log -1 --format='%cI (%cr)' "$after")"
+      echo "Using cached origin/main only, commit dated $cached. Remote not queried."
+    else
+      repo_real="$(realpath -m -- "$repo" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$repo")"
+      canonical_native_repo=""
+      if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+        canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/noesis")"
+      fi
+      origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
+      if [[ -z "$canonical_native_repo" || "$repo_real" != "$canonical_native_repo" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
+        echo "prod-sync FAIL: refusing to apply from non-canonical checkout (${repo_real}; expected ${canonical_native_repo:-unset}) or untrusted origin" >&2
+        exit 1
+      fi
+      step="git ls-remote"
+      remote="$(git -C "$repo" ls-remote --exit-code origin refs/heads/main)"
+      after="${remote%%[[:space:]]*}"
+      if [[ "$after" != "$(git -C "$repo" rev-parse --verify origin/main 2>/dev/null)" ]]; then
+        # Check new objects off-checkout. A rejected update must not write refs, index or FETCH_HEAD.
+        step="git fetch into temporary repository"
+        scratch="$(mktemp -d)"
+        trap 'rm -rf -- "$scratch"' EXIT
+        inspect="$scratch/incoming.git"
+        git clone --quiet --bare --shared -- "$repo" "$inspect"
+        git -C "$inspect" remote set-url origin "$origin_url"
+        git -C "$inspect" fetch --quiet origin main
+        if [[ "$(git -C "$inspect" rev-parse FETCH_HEAD)" != "$after" ]]; then
+          echo "prod-sync FAIL: remote main changed during inspection" >&2
+          exit 1
+        fi
+      fi
+    fi
+    step="Git and release checks"
+    if ! git -C "$inspect" merge-base --is-ancestor "$before" "$after"; then
       echo "prod-sync FAIL: ${repo} HEAD (${before}) is not an ancestor of origin/main (${after})" >&2
       exit 1
     fi
-    incoming_risk_sha="$(git -C "$repo" show "$after:src/tier0_sota/risk.py" | sha256sum | cut -d' ' -f1)"
+    incoming_risk_sha="$(git -C "$inspect" show "$after:src/tier0_sota/risk.py" | sha256sum | cut -d' ' -f1)"
     if [[ "$incoming_risk_sha" != "$expected_risk_sha" ]]; then
       echo "prod-sync FAIL: incoming origin/main risk.py SHA-256 mismatch (${incoming_risk_sha})" >&2
       exit 1
     fi
-    last_applied_file="${state_root}/prod_sync_last_applied_sha"
+    read_marker() {
+      local sha
+      sha="$(cat "$1")"
+      if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]] || ! git -C "$inspect" merge-base --is-ancestor "$sha" "$after"; then
+        echo "prod-sync FAIL: invalid or unrelated marker $1" >&2
+        return 1
+      fi
+      echo "$sha"
+    }
+    write_marker() {
+      mkdir -p "$state_root"
+      local tmp
+      if ! tmp="$(mktemp "$1.XXXXXXXX")" || ! printf '%s\n' "$2" > "$tmp" || ! mv -f "$tmp" "$1"; then
+        echo "prod-sync FAIL: unable to write $1" >&2
+        return 1
+      fi
+    }
     diff_base="$before"
-    if [[ -r "$last_applied_file" ]]; then
-      last_applied="$(tr -d '[:space:]' < "$last_applied_file")"
-      if [[ "$last_applied" =~ ^[0-9a-f]{40}$ ]] && git -C "$repo" merge-base --is-ancestor "$last_applied" "$after" 2>/dev/null; then
-        diff_base="$last_applied"
+    if [[ -f "$last_applied_file" ]]; then diff_base="$(read_marker "$last_applied_file")"; fi
+    release_base="$diff_base"
+    if [[ -f "$release_file" ]]; then release_base="$(read_marker "$release_file")"; fi
+    changed="$(git -C "$inspect" diff --no-renames --name-only "$diff_base..$after")"
+    pending="$(git -C "$inspect" diff --no-renames --name-only "$release_base..$after")"
+    echo "prod-sync repo=$repo mode=$mode before=${before:0:8} diff_base=${diff_base:0:8} after=${after:0:8}"
+    if [[ -n "$changed" ]]; then printf '%s\n' "$changed"; fi
+
+    # Discover checkout references at the verified revision, including continued ExecStart lines.
+    systemd_dir="/etc/systemd/system"
+    handoff() {
+      echo "[NOTICE] $1 — Release Ops decides under the restart gate."
+    }
+    unit_files="$(git -C "$inspect" ls-tree -r --name-only "$after" -- docker/systemd ops/systemd)"
+    directives='^(ExecStart(Pre|Post)?=|WorkingDirectory=|Environment(File)?=|[[:blank:]]+)'
+    checkout='(TIER0_REPO_ROOT|(HOME\}?|%h|~|/home/[^/ ]+)/noesis([^[:alnum:]_.-]|$))'
+    matches="$(git -C "$inspect" grep -lE "$directives.*$checkout" "$after" -- 'docker/systemd/*.service' 'ops/systemd/*.service' || [[ $? == 1 ]])"
+    code_paths='^(src/|scripts/|evals/|ops/openbb-|docker/marimo/|pyproject[.]toml$|uv[.]lock$)'
+    inputs="$(awk -F/ -v paths="$code_paths" '$0 ~ paths && !seen[$1]++ {printf " %s", $1}' <<< "$pending")"
+    checkout_units=()
+    while IFS= read -r rel; do
+      [[ "$rel" == *.service || "$rel" == *.timer ]] || continue
+      unit="${rel##*/}"
+      dst="$systemd_dir/$unit"
+      reason=""
+      account=""
+      case "$unit" in
+        *paper-farm-*|*live-*|*24x5-*|*workstation-sota-guard*) account="[ACCOUNT] " ;;
+      esac
+      if grep -Fxq "$after:$rel" <<< "$matches"; then
+        timer="${rel%.service}.timer"
+        label="$account$rel"
+        if grep -Fxq "$timer" <<< "$unit_files"; then label+=" (triggered by ${timer##*/})"; fi
+        if [[ -n "$account" && -n "$inputs" ]]; then reason="checkout changes to review:$inputs"; fi
+        checkout_units+=("$label")
       fi
-    fi
-    changed="$(git -C "$repo" diff --name-only "$diff_base..$after")"
-    echo "prod-sync repo=${repo} mode=${mode} before=${before:0:7} diff_base=${diff_base:0:7} after=${after:0:7}"
-    if [[ -n "$changed" ]]; then
-      printf '%s\n' "$changed"
-    fi
-    if [[ "$mode" == "dry-run" ]]; then
-      echo "PROD_SYNC_DRY_RUN_OK=1 repo=${repo} before=${before:0:7} after=${after:0:7}"
-      exit 0
-    fi
-    if [[ "$before" != "$after" ]]; then
-      if [[ ! -r "$last_applied_file" ]] || ! grep -Eq '^[0-9a-f]{40}$' "$last_applied_file" || ! git -C "$repo" merge-base --is-ancestor "$(tr -d '[:space:]' < "$last_applied_file")" "$after" 2>/dev/null; then
-        if ! mkdir -p "$state_root"; then
-          echo "prod-sync FAIL: unable to create state dir ${state_root} before fast-forward" >&2
-          exit 1
+      if grep -Fxq "$rel" <<< "$pending"; then reason+=" unit file changed"; fi
+      if [[ -f "$dst" ]]; then
+        if ! git -C "$inspect" show "$after:$rel" | cmp -s - "$dst"; then reason+=" installed file differs"; fi
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then
+          if started="$(systemctl show --timestamp=us+utc -p ActiveEnterTimestamp --value "$unit" 2>/dev/null)" &&
+             [[ -n "$started" ]] && start_ns="$(date -d "$started" +%s%N 2>/dev/null)" &&
+             file_ns="$(date -r "$dst" +%s%N 2>/dev/null)" && [[ "$start_ns$file_ns" =~ ^[0-9]+$ ]]; then
+            if [[ "$file_ns" -gt "$start_ns" ]]; then reason+=" installed file newer than last start"; fi
+          else
+            reason+=" start time unknown"
+          fi
+        elif [[ $? != 3 ]]; then
+          reason+=" active state unknown"
         fi
-        if ! (printf '%s\n' "$before" > "${last_applied_file}.tmp"); then
-          echo "prod-sync FAIL: unable to write ${last_applied_file}.tmp before fast-forward" >&2
-          exit 1
-        fi
-        if ! mv -f "${last_applied_file}.tmp" "$last_applied_file"; then
-          echo "prod-sync FAIL: unable to rename ${last_applied_file} before fast-forward" >&2
-          exit 1
-        fi
+      elif [[ -n "$account" ]]; then
+        reason+=" unit missing locally"
       fi
-      git -C "$repo" merge --ff-only origin/main
+      if [[ -n "$reason" ]]; then handoff "$rel ${reason# }"; fi
+    done <<< "$unit_files"
+    show_checkout_units() {
+      if [[ "${#checkout_units[@]}" -gt 0 ]]; then
+        echo "[NOTICE] $1: these load their code from the checkout and change with this update on next use."
+        echo "  [ACCOUNT] trading, protection or account access. References include shared interpreters and frozen-release checks."
+        printf '  %s\n' "${checkout_units[@]}"
+      fi
+    }
+    # Only Release Ops can attest which lock was installed in the shared environment.
+    lock_receipt="$state_root/prod_sync_installed_uv_lock_sha256"
+    if git -C "$inspect" cat-file -e "$after:uv.lock" 2>/dev/null; then
+      lock_sha="$(git -C "$inspect" show "$after:uv.lock" | sha256sum | cut -d' ' -f1)"
+      lock_status="uv.lock"
+      if grep -Fxq uv.lock <<< "$pending"; then lock_status+=" changed"; fi
+      installed_lock=""
+      if [[ -f "$lock_receipt" && -r "$lock_receipt" ]]; then installed_lock="$(cat "$lock_receipt")"; fi
+      if [[ ! "$installed_lock" =~ ^[0-9a-f]{64}$ ]]; then
+        handoff "$lock_status ($lock_sha), shared .venv installed lock unknown"
+      elif [[ "$installed_lock" != "$lock_sha" ]]; then
+        handoff "$lock_status ($lock_sha) differs from the shared .venv installed lock"
+      fi
+    elif grep -Fxq uv.lock <<< "$pending"; then
+      handoff "uv.lock removed, review the shared .venv"
     fi
-    actual_risk_sha="$(sha256sum "$repo/src/tier0_sota/risk.py" | cut -d' ' -f1)"
-    if [[ "$actual_risk_sha" != "$expected_risk_sha" ]]; then
-      echo "prod-sync FAIL: risk.py SHA-256 mismatch (${actual_risk_sha})" >&2
-      exit 1
+    gateway_changes=""
+    while IFS= read -r rel; do
+      case "$rel" in
+        docker/compose.ibkr-paper.yml|docker/Dockerfile.ibkr-paper)
+          gateway_changes+=" $rel" ;;
+        ops/systemd/*|docker/systemd/*)
+          if [[ "$rel" != *.service && "$rel" != *.timer ]] || ! grep -Fxq "$rel" <<< "$unit_files"; then handoff "$rel changed"; fi ;;
+        docker/Dockerfile.sandbox|docker/Dockerfile.xerj|pyproject.toml)
+          handoff "$rel changed" ;;
+      esac
+    done <<< "$pending"
+    if [[ -n "$gateway_changes" ]]; then handoff "ibkr-paper inputs changed ($gateway_changes)"; fi
+
+    if [[ "$before" != "$after" ]]; then show_checkout_units "Before fast-forward"; fi
+    if [[ "$mode" == apply ]]; then
+      if [[ "$diff_base" != "$before" && -n "$changed" ]]; then
+        echo "[NOTICE] Display marker trails HEAD, repeating display work since ${diff_base:0:8} after an incomplete update."
+      fi
+      if [[ "$diff_base" != "$after" && -d "$state_root" && ! -w "$state_root" ]]; then
+        echo "prod-sync FAIL: unable to write display marker in $state_root" >&2
+        exit 1
+      fi
+      if [[ ! -f "$release_file" && "$diff_base" != "$after" ]]; then write_marker "$release_file" "$release_base"; fi
+      if [[ "$before" != "$after" && ! -f "$last_applied_file" ]]; then write_marker "$last_applied_file" "$before"; fi
+      if [[ "$inspect" != "$repo" ]]; then
+        step="git fetch verified commit"
+        git -C "$repo" fetch --quiet --no-tags "$inspect" "$after:refs/remotes/origin/main"
+        rm -rf -- "$scratch"
+        trap - EXIT
+      fi
+      if [[ "$before" != "$after" ]]; then
+        step="git merge --ff-only"
+        git -C "$repo" merge --ff-only "$after"
+      fi
+      step="risk.py verification"
+      actual_risk_sha="$(sha256sum "$repo/src/tier0_sota/risk.py" | cut -d' ' -f1)"
+      if [[ "$actual_risk_sha" != "$expected_risk_sha" ]]; then
+        echo "prod-sync FAIL: risk.py SHA-256 mismatch ($actual_risk_sha)" >&2
+        exit 1
+      fi
+    elif [[ "$before" != "$after" ]]; then
+      echo "[PLAN] fast-forward to $after"
     fi
     read_profile_var() {
       local key="$1"
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    if [[ -f "$repo/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
-      _ts_out="$(python3 "$repo/scripts/resolve_tailnet_host.py" --format lines)"
-      _ts_resolved=()
-      while IFS= read -r _ts_line || [[ -n "$_ts_line" ]]; do
-        _ts_resolved+=("$_ts_line")
-      done <<<"$_ts_out"
-      ts_host="${_ts_resolved[0]}"
-      ts_short="${_ts_resolved[1]}"
-      ts_ip="${_ts_resolved[2]}"
-    else
-      ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-      ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-      ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-      ts_host="${ts_host:-localhost}"
-      if [[ -z "$ts_short" ]]; then
-        ts_short="${ts_host%%.*}"
-      fi
-      ts_ip="${ts_ip:-127.0.0.1}"
-    fi
     compose_up_wait() {
+      step="docker compose up $*"
+      if [[ "$mode" == dry-run ]]; then
+        echo "[PLAN] docker compose --profile alerting up -d --wait $*"
+        return
+      fi
+      if [[ -f "$repo/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+        _ts_out="$(python3 "$repo/scripts/resolve_tailnet_host.py" --format lines)"
+        _ts_resolved=()
+        while IFS= read -r _ts_line || [[ -n "$_ts_line" ]]; do
+          _ts_resolved+=("$_ts_line")
+        done <<<"$_ts_out"
+        ts_host="${_ts_resolved[0]}"
+        ts_short="${_ts_resolved[1]}"
+        ts_ip="${_ts_resolved[2]}"
+      else
+        ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+        ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+        ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+        ts_host="${ts_host:-localhost}"
+        if [[ -z "$ts_short" ]]; then
+          ts_short="${ts_host%%.*}"
+        fi
+        ts_ip="${ts_ip:-127.0.0.1}"
+      fi
       local max_attempts="${TIER0_PROD_SYNC_MAX_ATTEMPTS:-5}"
       local retry_sleep="${TIER0_PROD_SYNC_RETRY_SLEEP:-10}"
       local attempt=1
@@ -1385,6 +1540,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
           return 0
         fi
         if [[ "$attempt" -ge "$max_attempts" ]]; then
+          echo "prod-sync FAIL: update failed at $step after $attempt attempts" >&2
           return 1
         fi
         if [[ "${1:-}" == "--force-recreate" && "$#" -ge 2 ]]; then
@@ -1403,346 +1559,107 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
         attempt=$((attempt + 1))
       done
     }
-    if printf '%s\n' "$changed" | grep -Eq '^(mise\.toml|mise\.lock)$'; then
-      MISE_IGNORED_CONFIG_PATHS="${MISE_IGNORED_CONFIG_PATHS:+${MISE_IGNORED_CONFIG_PATHS}:}${HOME}/.config/mise" \
-        mise -C "$repo" install --locked
+    if grep -Eq '^(mise\.toml|mise\.lock)$' <<< "$changed"; then
+      if [[ "$mode" == dry-run ]]; then
+        echo "[PLAN] mise install --locked"
+      else
+        step="mise install --locked"
+        MISE_IGNORED_CONFIG_PATHS="${MISE_IGNORED_CONFIG_PATHS:+${MISE_IGNORED_CONFIG_PATHS}:}${HOME}/.config/mise" \
+          mise -C "$repo" install --locked
+      fi
     fi
     research_rebuilt=0
-    if printf '%s\n' "$changed" | grep -Eq '^(pyproject\.toml|uv\.lock|docker/Dockerfile\.research)$'; then
-      TIER0_REPO_ROOT="$repo" \
-        TIER0_DATA_ROOT="$prod_data_root" \
-        TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
-        docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow
+    if grep -Eq '^(pyproject\.toml|uv\.lock|docker/Dockerfile\.research)$' <<< "$changed"; then
+      if [[ "$mode" == dry-run ]]; then
+        echo "[PLAN] docker compose build mlflow"
+      else
+        step="docker compose build mlflow"
+        TIER0_REPO_ROOT="$repo" \
+          TIER0_DATA_ROOT="$prod_data_root" \
+          TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+          docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow
+      fi
       research_rebuilt=1
     fi
-    uv_sync_deferred=0
-    if printf '%s\n' "$changed" | grep -Eq '^(pyproject\.toml|uv\.lock)$'; then
-      venv_dir="${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv}"
-      if pgrep -f "${venv_dir}/bin/[p]ython" >/dev/null 2>&1; then
-        uv_sync_deferred=1
-        echo "[NOTICE] skipping uv sync --frozen: active Python processes are using ${venv_dir}; run 'just sync' when idle."
-      else
-        (cd "$repo" && UV_PROJECT_ENVIRONMENT="$venv_dir" uv sync --frozen)
-      fi
-    fi
-    if [[ "$research_rebuilt" -eq 1 ]] || printf '%s\n' "$changed" | grep -Eq '^docker/compose\.sota\.yml$'; then
+    if [[ "$research_rebuilt" -eq 1 ]] || grep -Eq '^docker/compose\.sota\.yml$' <<< "$changed"; then
       compose_up_wait
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$|^docker/Dockerfile\.ibkr-paper$'; then
-      ibkr_env_file="${IBKR_PAPER_ENV_FILE:-${prod_data_root}/ib-gateway-paper.env}"
-      ibkr_tws_userid="${TWS_USERID:-}"
-      ibkr_tws_password="${TWS_PASSWORD:-}"
-      if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
-        echo "ibkr credential file FAIL: ${ibkr_env_file} exists but is not a regular file" >&2
-        exit 1
-      fi
-      if [[ -f "$ibkr_env_file" ]]; then
-        while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-          raw_line="${raw_line%$'\r'}"
-          [[ -z "${raw_line//[[:space:]]/}" || "$raw_line" == \#* ]] && continue
-          if [[ "$raw_line" != *=* ]]; then
-            echo "ibkr credential file FAIL: malformed line (expected KEY=value) in ${ibkr_env_file}" >&2
-            exit 1
-          fi
-          k="${raw_line%%=*}"
-          v="${raw_line#*=}"
-          case "$k" in
-            TWS_USERID) ibkr_tws_userid="$v" ;;
-            TWS_PASSWORD) ibkr_tws_password="$v" ;;
-            *)
-              echo "ibkr credential file FAIL: only TWS_USERID and TWS_PASSWORD are permitted (rejected key: ${k})" >&2
-              exit 1
-              ;;
-          esac
-        done < "$ibkr_env_file"
-      fi
-      if printf '%s\n' "$changed" | grep -Eq '^docker/Dockerfile\.ibkr-paper$'; then
-        TIER0_DATA_ROOT="$prod_data_root" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper
-      fi
-      ibkr_attempt=1
-      while true; do
-        if TIER0_DATA_ROOT="$prod_data_root" TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
-          break
-        fi
-        if [[ "$ibkr_attempt" -ge 3 ]]; then
-          novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
-          ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
-          if [[ "$ibkr_state" == "running" ]]; then
-            echo "prod-sync NOTICE: ibkr-paper container is running but not healthy yet (human 2FA pending). Complete IBKR Paper 2FA at: ${novnc_url}" >&2
-            if [[ ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) && -z "${CI:-}" && "${NOESIS_LOGIN_DRY_RUN:-0}" != "1" ]]; then
-              if command -v systemctl >/dev/null 2>&1; then
-                systemctl --user start ibkr-paper-novnc.service >/dev/null 2>&1 || true
-              fi
-              chrome_bin=""
-              if [[ -x /usr/bin/google-chrome ]]; then
-                chrome_bin="/usr/bin/google-chrome"
-              else
-                chrome_bin="$(command -v google-chrome 2>/dev/null || true)"
-              fi
-              if [[ -n "$chrome_bin" ]]; then
-                setsid -f "$chrome_bin" --new-window "$novnc_url" </dev/null >/tmp/noesis-login-launch.log 2>&1
-              elif command -v xdg-open >/dev/null 2>&1; then
-                setsid -f xdg-open "$novnc_url" </dev/null >/tmp/noesis-login-launch.log 2>&1
-              fi
-            fi
-          fi
-          echo "prod-sync FAIL: docker compose -p ibkr-paper up failed after 3 attempts" >&2
-          exit 1
-        fi
-        echo "[RETRY] ibkr-paper compose up attempt ${ibkr_attempt}/3 failed; retrying in 5s..." >&2
-        sleep 5
-        ibkr_attempt=$((ibkr_attempt + 1))
-      done
-    fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/Caddyfile$'; then
+    if grep -Eq '^docker/Caddyfile$' <<< "$changed"; then
       compose_up_wait --force-recreate tearsheets
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/grafana/'; then
+    if grep -Eq '^docker/grafana/' <<< "$changed"; then
       compose_up_wait --force-recreate grafana
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/prometheus(\.yml|_rules\.yml)$'; then
+    if grep -Eq '^docker/prometheus(\.yml|_rules\.yml)$' <<< "$changed"; then
       compose_up_wait --force-recreate prometheus
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/alertmanager\.yml$'; then
+    if grep -Eq '^docker/alertmanager\.yml$' <<< "$changed"; then
       compose_up_wait --force-recreate alertmanager
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/otel-collector-config\.yaml$'; then
+    if grep -Eq '^docker/otel-collector-config\.yaml$' <<< "$changed"; then
       compose_up_wait --force-recreate telemetry-exporter
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/loki-config\.yaml$'; then
+    if grep -Eq '^docker/loki-config\.yaml$' <<< "$changed"; then
       compose_up_wait --force-recreate loki
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^(docs/|zensical\.toml$)'; then
+    if grep -Eq '^(docs/|zensical\.toml$)' <<< "$changed"; then
       compose_up_wait --force-recreate zensical
     fi
     dagster_recreated=0
-    if printf '%s\n' "$changed" | grep -Eq '^docker/(dagster|workspace)\.yaml$'; then
+    if grep -Eq '^docker/(dagster|workspace)\.yaml$' <<< "$changed"; then
       compose_up_wait --force-recreate dagster-code-server dagster-daemon dagster-webserver
       dagster_recreated=1
     fi
-    code_or_lock_changed=0
-    if printf '%s\n' "$changed" | grep -Eq '^(src/tier0_sota/|pyproject\.toml|uv\.lock)'; then
-      code_or_lock_changed=1
+    if grep -Eq '^(src/tier0_sota/|pyproject\.toml$|uv\.lock$)' <<< "$changed"; then
       if [[ "$research_rebuilt" -eq 0 && "$dagster_recreated" -eq 0 ]]; then
         compose_up_wait --force-recreate dagster-code-server dagster-daemon dagster-webserver
       fi
-    fi
-    # Explicit system-owned unit allowlist under docker/systemd/ (never wildcard-install user-scope
-    # tier0-marimo-workbench.service or future live units such as tier0-live-supervisor.service).
-    system_owned_units=(
-      "tier0-compounding-loop.service"
-      "tier0-compounding-loop.timer"
-      "tier0-duckdb-ui.service"
-      "tier0-early-mover-compound.service"
-      "tier0-early-mover-compound.timer"
-      "tier0-live-tier1-telemetry.service"
-      "tier0-live-tier1-telemetry.timer"
-      "tier0-multi-runtime-convergence.service"
-      "tier0-multi-runtime-convergence.timer"
-      "tier0-paper-farm-execution.service"
-      "tier0-paper-farm-observe.service"
-      "tier0-paper-farm-observe.timer"
-      "tier0-workstation-sota-guard.service"
-      "tier0-workstation-sota-guard.timer"
-      "tier0-wsl-cache-reclaim.service"
-      "tier0-wsl-cache-reclaim.timer"
-    )
-    is_system_owned_unit() {
-      local candidate="$1"
-      local owned
-      for owned in "${system_owned_units[@]}"; do
-        if [[ "$owned" == "$candidate" ]]; then
-          return 0
-        fi
-      done
-      return 1
-    }
-    systemd_dir="/etc/systemd/system"
-    systemd_synced=0
-    systemd_reload_needed=0
-    changed_system_units=()
-    timers_to_enable=()
-    unit_tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "$unit_tmp_dir"' EXIT
-    tracked_units=()
-    for unit in "${system_owned_units[@]}"; do
-      if git -C "$repo" cat-file -e "${after}:docker/systemd/${unit}" 2>/dev/null; then
-        tracked_units+=("$unit")
-      fi
-    done
-    if [[ "${#tracked_units[@]}" -gt 0 ]] && command -v systemctl >/dev/null 2>&1; then
-      repo_real="$(realpath -m -- "$repo" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$repo")"
-      canonical_native_repo=""
-      if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
-        canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/noesis")"
-      fi
-      origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
-      if [[ -z "$canonical_native_repo" || "$repo_real" != "$canonical_native_repo" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
-        echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}; expected ${canonical_native_repo:-unset}) or origin (${origin_url})" >&2
-        exit 1
-      fi
-      for unit in "${tracked_units[@]}"; do
-        unit_rel="docker/systemd/${unit}"
-        unit_dst="${systemd_dir}/${unit}"
-        unit_tmp="${unit_tmp_dir}/${unit}"
-        git -C "$repo" show "${after}:${unit_rel}" > "$unit_tmp"
-        unit_updated=0
-        if [[ ! -f "$unit_dst" ]] || ! cmp -s "$unit_tmp" "$unit_dst"; then
-          if [[ "$(id -u)" -eq 0 ]]; then
-            if ! install -m 0644 "$unit_tmp" "$unit_dst"; then
-              echo "prod-sync FAIL: unable to install ${unit_dst}" >&2
-              exit 1
-            fi
-          else
-            if ! sudo -n install -m 0644 "$unit_tmp" "$unit_dst"; then
-              echo "prod-sync FAIL: unable to install ${unit_dst} via sudo -n" >&2
-              exit 1
-            fi
-          fi
-          systemd_synced=1
-          unit_updated=1
-        fi
-        if [[ "$unit_updated" -eq 1 ]] || printf '%s\n' "$changed" | grep -Fxq "$unit_rel"; then
-          changed_system_units+=("$unit")
-          if [[ "$unit" == *.timer ]]; then
-            timers_to_enable+=("$unit")
-          fi
-        fi
-        if ! reload_val="$(systemctl show -p NeedDaemonReload --value "$unit" 2>/dev/null)" || [[ "$reload_val" != "no" ]]; then
-          systemd_reload_needed=1
-        fi
-      done
-    fi
-    if [[ "$systemd_synced" -eq 1 || "$systemd_reload_needed" -eq 1 ]]; then
-      if [[ "$(id -u)" -eq 0 ]]; then
-        if ! systemctl daemon-reload; then
-          echo "prod-sync FAIL: systemctl daemon-reload failed" >&2
+      unit=tier0-openbb-backend.service
+      if [[ "$mode" == dry-run ]]; then
+        echo "[PLAN] restart $unit if active and probe OpenBB"
+      elif systemctl is-active --quiet "$unit"; then
+        elevate=()
+        if [[ "$(id -u)" -ne 0 ]]; then elevate=(sudo -n); fi
+        if ! "${elevate[@]}" systemctl restart "$unit"; then
+          echo "prod-sync FAIL: systemctl restart ${unit} failed" >&2
           exit 1
         fi
+        step="OpenBB readiness probe"
+        curl -fsS --max-time 2 --retry 29 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:16900/
       else
-        if ! sudo -n systemctl daemon-reload; then
-          echo "prod-sync FAIL: systemctl daemon-reload failed via sudo -n" >&2
-          exit 1
-        fi
+        echo "[NOTICE] $unit not restarted (inactive or state unknown)."
       fi
-      echo "[OK] synced systemd unit(s) into ${systemd_dir} and ran systemctl daemon-reload"
     fi
-    # Restart affected persistent services AFTER unit install & daemon-reload.
-    services_to_restart=()
-    add_restart_service() {
-      local svc="$1"
-      local existing
-      for existing in ${services_to_restart[@]+"${services_to_restart[@]}"}; do
-        [[ "$existing" == "$svc" ]] && return 0
-      done
-      services_to_restart+=("$svc")
-    }
-    if [[ "$code_or_lock_changed" -eq 1 ]]; then
-      add_restart_service "tier0-paper-farm-execution.service"
-      add_restart_service "tier0-openbb-backend.service"
-    fi
-    for unit in ${changed_system_units[@]+"${changed_system_units[@]}"}; do
-      case "$unit" in
-        tier0-paper-farm-execution.service|tier0-duckdb-ui.service)
-          add_restart_service "$unit"
-          ;;
-      esac
-    done
-    # Also restart persistent services whose installed unit file is newer than ActiveEnterTimestamp
-    # (recovers restarts after local unit drift if an earlier daemon-reload or restart failed).
-    for psvc in tier0-paper-farm-execution.service tier0-duckdb-ui.service; do
-      if [[ -f "${systemd_dir}/${psvc}" ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$psvc" 2>/dev/null; then
-        active_enter_wall="$(systemctl show --timestamp=us+utc -p ActiveEnterTimestamp --value "$psvc" 2>/dev/null || true)"
-        unit_mtime_ns="$(date -r "${systemd_dir}/${psvc}" +%s%N 2>/dev/null || echo 0)"
-        if [[ -n "$active_enter_wall" && "$active_enter_wall" != "n/a" && "$active_enter_wall" != "no" ]]; then
-          active_enter_ns="$(date -d "$active_enter_wall" +%s%N 2>/dev/null || echo 0)"
-          if [[ "$active_enter_ns" =~ ^[0-9]+$ && "$unit_mtime_ns" =~ ^[0-9]+$ && "$active_enter_ns" -gt 0 && "$unit_mtime_ns" -gt "$active_enter_ns" ]]; then
-            add_restart_service "$psvc"
-          fi
-        fi
+    if [[ "$mode" == dry-run ]]; then
+      if [[ "$diff_base" != "$after" || ! -f "$last_applied_file" ]]; then
+        echo "[PLAN] record $after after successful updates"
       fi
-    done
-    openbb_restarted=0
-    for unit in ${services_to_restart[@]+"${services_to_restart[@]}"}; do
-      if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null; then
-        if [[ "$(id -u)" -eq 0 ]]; then
-          if ! systemctl restart "$unit"; then
-            echo "prod-sync FAIL: systemctl restart ${unit} failed" >&2
-            exit 1
-          fi
-        else
-          if ! sudo -n systemctl restart "$unit"; then
-            echo "prod-sync FAIL: systemctl restart ${unit} failed via sudo -n" >&2
-            exit 1
-          fi
-        fi
-        if [[ "$unit" == "tier0-openbb-backend.service" ]]; then
-          openbb_restarted=1
-        fi
-      fi
-    done
-    if [[ "$openbb_restarted" -eq 1 ]]; then
-      for _ in $(seq 1 30); do
-        if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:16900/; then
-          break
-        fi
-        sleep 1
-      done
+      echo "[PLAN] run preflight"
+      echo "PROD_SYNC_DRY_RUN_OK=1 repo=$repo before=${before:0:8} after=${after:0:8}"
+      exit 0
     fi
-    # Enable & start newly installed or updated system timers AFTER daemon-reload.
-    for tmr in ${timers_to_enable[@]+"${timers_to_enable[@]}"}; do
-      if command -v systemctl >/dev/null 2>&1; then
-        if [[ "$(id -u)" -eq 0 ]]; then
-          if ! systemctl enable --now "$tmr"; then
-            echo "prod-sync FAIL: systemctl enable --now ${tmr} failed" >&2
-            exit 1
-          fi
-        else
-          if ! sudo -n systemctl enable --now "$tmr"; then
-            echo "prod-sync FAIL: systemctl enable --now ${tmr} failed via sudo -n" >&2
-            exit 1
-          fi
-        fi
-      fi
-    done
-    other_manual_changed=0
-    while IFS= read -r rel; do
-      [[ -z "$rel" ]] && continue
-      case "$rel" in
-        docker/Dockerfile.sandbox|docker/Dockerfile.xerj)
-          other_manual_changed=1
-          break
-          ;;
-        docker/systemd/*)
-          base_rel="$(basename "$rel")"
-          if ! is_system_owned_unit "$base_rel" || ! git -C "$repo" cat-file -e "${after}:${rel}" 2>/dev/null; then
-            other_manual_changed=1
-            break
-          fi
-          ;;
-      esac
-    done <<< "$changed"
-    if [[ "$other_manual_changed" -eq 1 ]]; then
-      echo "[NOTICE] Sandbox/XERJ Dockerfiles or non-system/removed systemd units changed; review rebuild/unit-install steps manually."
+    # Record completed updates independently of the current workstation verdict.
+    step="display marker"
+    if [[ "$diff_base" != "$after" || ! -f "$last_applied_file" ]]; then
+      write_marker "$last_applied_file" "$after"
     fi
-    bash "$repo/scripts/preflight_resume.sh"
-    if [[ "$uv_sync_deferred" -eq 1 ]]; then
-      echo "[NOTICE] retaining ${last_applied_file} (${diff_base:0:7}) because uv sync --frozen was deferred; rerun 'just prod-sync' when idle."
+    result="no changes"
+    if [[ "$before" != "$after" || -n "$changed" ]]; then
+      result="updated"
+      if grep -Eq "$code_paths|^(docker|ops)/systemd/" <<< "$changed"; then show_checkout_units "Update summary"; fi
+    fi
+    trap - ERR
+    guard_manifest="$(mktemp)"
+    trap 'rm -f -- "$guard_manifest"' EXIT
+    if guard_output="$(bash "$repo/scripts/preflight_resume.sh" --manifest "$guard_manifest" 2>&1)"; then
+      printf '%s\n' "$guard_output"
     else
-      if ! mkdir -p "$state_root"; then
-        echo "prod-sync FAIL: unable to create state dir ${state_root}" >&2
-        exit 1
-      fi
-      if ! (printf '%s\n' "$after" > "${last_applied_file}.tmp"); then
-        echo "prod-sync FAIL: unable to write ${last_applied_file}.tmp" >&2
-        exit 1
-      fi
-      if ! mv -f "${last_applied_file}.tmp" "$last_applied_file"; then
-        echo "prod-sync FAIL: unable to rename ${last_applied_file}" >&2
-        exit 1
-      fi
+      guard_rc=$?
+      echo "prod-sync FAIL: $result, guard failed (exit $guard_rc)" >&2
+      grep -E '^(\[FAIL\]|FAIL )' <<< "$guard_output" >&2 || printf '%s\n' "$guard_output" >&2
+      exit "$guard_rc"
     fi
-    echo "PROD_SYNC_OK=1 repo=${repo} head=${after:0:7}"
+    echo "PROD_SYNC_OK=1 repo=$repo head=${after:0:8}"
 
 # Report upstream dependency drift (majors/caps hidden by lockfile-only) and Dagster upstream watch triggers
 upstream-watch:
