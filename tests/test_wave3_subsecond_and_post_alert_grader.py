@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import polars as pl
@@ -56,7 +55,7 @@ def _make_buy_burst(
     return pl.DataFrame(trades), pl.DataFrame(quotes)
 
 
-def test_lee_ready_strict_pit_and_bad_quote_rejection() -> None:
+def test_lee_ready_strict_pit_and_bad_quote_rejection(subtests: pytest.Subtests) -> None:
     """Lee-Ready enforces strict quote_ts < trade_ts and rejects locked/crossed/stale books."""
     t0 = _utc_ns("2026-09-25T14:00:00Z")
     quotes = pl.DataFrame(
@@ -108,8 +107,29 @@ def test_lee_ready_strict_pit_and_bad_quote_rejection() -> None:
     assert res["quote_valid"].to_list() == [False, True, False, False, True, False]
     assert res["aggressor_sign"].to_list() == [0, 1, 0, 0, 1, 0]
 
+    start = _utc_ns("2026-10-02T00:00:00Z")
+    end = _utc_ns("2026-10-16T04:00:00Z")
+    for clock in (start, start + 60 * _NS, end - 1):
+        with subtests.test(sealed_clock=clock), pytest.raises(ValueError, match="sealed"):
+            subsec.evaluate_subsecond_ignition(
+                symbol="ABC",
+                trades=trades.clear(),
+                quotes=quotes.clear(),
+                as_of_ns=clock,
+                baseline_5s_volume=1.0,
+            )
+    with subtests.test(boundary="sealed trade"):
+        sealed = trades.head(1).with_columns(ts_ns=pl.lit(start))
+        assert subsec.classify_lee_ready_strict_pit(sealed, quotes).is_empty()
+    with subtests.test(boundary="sealed quote"):
+        first = trades.head(1).with_columns(ts_ns=pl.lit(end))
+        prior = quotes.head(1).with_columns(ts_ns=pl.lit(end - 1))
+        assert subsec.classify_lee_ready_strict_pit(first, prior)["quote_ts_ns"][0] is None
 
-def test_subsecond_ignition_track_split_chase_reject_nonblocking_mtf_and_rank_parity() -> None:
+
+def test_subsecond_ignition_track_split_chase_reject_nonblocking_mtf_and_rank_parity(
+    subtests: pytest.Subtests,
+) -> None:
     """Verify Track 1/2 split, POST_INCENTIVE_CHASE_REJECT, MTF non-blocking, and <1e-9 parity."""
     t0 = _utc_ns("2026-09-25T14:00:00Z")
     as_of = t0 + 4 * _NS
@@ -193,6 +213,38 @@ def test_subsecond_ignition_track_split_chase_reject_nonblocking_mtf_and_rank_pa
     assert snap_chase.chase_status == "POST_INCENTIVE_CHASE_REJECT"
     assert snap_chase.chase_reason is not None
 
+    params: dict[str, Any] = dict(
+        trades=t_nvda,
+        quotes=q_nvda,
+        symbol="NVDA",
+        as_of_ns=as_of,
+        baseline_5s_volume=800.0,
+        session_dollar_vol=450_000_000.0,
+    )
+    for source in ("trades", "quotes"):
+        for column in ("symbol", "ticker"):
+            foreign = params[source].with_columns(pl.lit("ZZZ").alias(column))
+            with (
+                subtests.test(source=source, column=column),
+                pytest.raises(ValueError, match="symbol"),
+            ):
+                subsec.evaluate_subsecond_ignition(**(params | {source: foreign}))
+    for field, value in (
+        ("baseline_5s_volume", 0),
+        ("baseline_5s_volume", None),
+        ("baseline_5s_volume", float("nan")),
+        ("baseline_5s_volume", True),
+        ("vwap_z", float("nan")),
+        ("daily_change_pct", float("nan")),
+        ("session_dollar_vol", float("inf")),
+        ("adv_dollar_vol", "bad"),
+    ):
+        with subtests.test(field=field, value=value):
+            invalid: dict[str, Any] = {**params, field: value}
+            snap = subsec.evaluate_subsecond_ignition(**invalid)
+            assert not snap.ignition_fired and snap.signal_side == "NONE"
+            assert snap.chase_reason and field in snap.chase_reason
+
     # 4. Cross-sectional Polars vs DuckDB SQL ranking parity (< 1e-9)
     snaps = [snap_aligned, snap_t2, snap_chase]
     pl_rank = subsec.rank_subsecond_ignition_polars(snaps)
@@ -205,225 +257,6 @@ def test_subsecond_ignition_track_split_chase_reject_nonblocking_mtf_and_rank_pa
     # 5. Rule-612 stop preview delegates directly to immutable risk.py
     stop = subsec.estimate_decimal_stop_preview(entry_price=Decimal("140.00"), side="LONG")
     assert stop == risk_kernel.compute_capped_stop_price(Decimal("140.00"), "LONG")
-
-
-def test_post_alert_grader_asof_horizons_exact_decimal_and_attribution(tmp_path: Path) -> None:
-    """Single DuckDB ASOF JOIN grader computes T+5s..T+60m exact Decimal MFE/MAE & attribution."""
-    t_alert = _utc_ns("2026-09-25T14:00:00Z")
-    alerts = [
-        # Alert 1 (Track 1): Clean TRUE_EARLY_META_TREND (+300 bps by T+60m, never hits -200bp stop)
-        grader.AlertRecordInput(
-            alert_id="a-trend",
-            symbol="NVDA",
-            track=subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-            side="LONG",
-            alert_ts_ns=t_alert,
-            entry_price=Decimal("100.00"),
-            mtf_agreement="MTF_ALIGNED",
-        ),
-        # Alert 2 (Track 2): POST_INCENTIVE_CHASE_TRAP (crashes through Rule-612 stop immediately)
-        grader.AlertRecordInput(
-            alert_id="a-trap",
-            symbol="SMCP",
-            track=subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME,
-            side="LONG",
-            alert_ts_ns=t_alert,
-            entry_price=Decimal("10.00"),
-            chase_flagged=True,
-        ),
-        # Alert 3 (Track 1): FALSE_ALARM_NOISE (flat chop within +/-15 bps)
-        grader.AlertRecordInput(
-            alert_id="a-noise",
-            symbol="MSFT",
-            track=subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-            side="LONG",
-            alert_ts_ns=t_alert,
-            entry_price=Decimal("200.00"),
-        ),
-        # Alert 4 (Track 2): PENDING_OUTCOME (only 30s of forward bars observed < T+5m maturity)
-        grader.AlertRecordInput(
-            alert_id="a-pending",
-            symbol="PEND",
-            track=subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME,
-            side="LONG",
-            alert_ts_ns=t_alert,
-            entry_price=Decimal("5.00"),
-        ),
-    ]
-
-    bar_rows: list[dict[str, object]] = []
-    # NVDA steady trend up across all 7 horizons
-    nvda_curve = [
-        (5, 100.30, 99.90, 100.20),
-        (30, 100.70, 100.10, 100.60),
-        (60, 101.20, 100.50, 101.00),
-        (300, 102.00, 100.90, 101.80),
-        (900, 102.80, 101.50, 102.50),
-        (1800, 103.50, 102.20, 103.00),
-        (3600, 104.00, 102.80, 103.20),
-    ]
-    for sec, hi, lo, cl in nvda_curve:
-        bar_rows.append(
-            {"symbol": "NVDA", "ts_ns": t_alert + sec * _NS, "high": hi, "low": lo, "close": cl}
-        )
-
-    # SMCP dumps below $9.80 Rule-612 stop at T+30s
-    smcp_curve = [
-        (5, 10.02, 9.95, 9.96),
-        (30, 9.96, 9.72, 9.75),
-        (60, 9.80, 9.60, 9.65),
-        (300, 9.70, 9.50, 9.55),
-    ]
-    for sec, hi, lo, cl in smcp_curve:
-        bar_rows.append(
-            {"symbol": "SMCP", "ts_ns": t_alert + sec * _NS, "high": hi, "low": lo, "close": cl}
-        )
-
-    # MSFT flat chop
-    for sec in (5, 30, 60, 300, 900):
-        bar_rows.append(
-            {
-                "symbol": "MSFT",
-                "ts_ns": t_alert + sec * _NS,
-                "high": 200.20,
-                "low": 199.80,
-                "close": 200.00,
-            }
-        )
-
-    # PEND only 30s observed -> T+5m is None -> PENDING_OUTCOME
-    for sec in (5, 30):
-        bar_rows.append(
-            {
-                "symbol": "PEND",
-                "ts_ns": t_alert + sec * _NS,
-                "high": 5.05,
-                "low": 4.99,
-                "close": 5.03,
-            }
-        )
-
-    manifest = grader.grade_post_alerts_duckdb(
-        alerts,
-        pl.DataFrame(bar_rows),
-        mode="FIT_PREWALL",
-    )
-    assert manifest.order_eligible is False
-    assert manifest.paper_only is True
-    assert manifest.live_execution_enabled is False
-    assert manifest.semi_auto_confirmed is False
-
-    by_id = {r.alert_id: r for r in manifest.records}
-
-    nvda = by_id["a-trend"]
-    assert nvda.classification == "TRUE_EARLY_META_TREND"
-    assert nvda.rule612_survived is True
-    assert nvda.rule612_stop_price == str(
-        risk_kernel.compute_capped_stop_price(Decimal("100.00"), "LONG")
-    )
-    assert nvda.horizon_returns_bps["T+5s"] == "20.0000"
-    assert nvda.horizon_returns_bps["T+30s"] == "60.0000"
-    assert nvda.horizon_returns_bps["T+1m"] == "100.0000"
-    assert nvda.horizon_returns_bps["T+5m"] == "180.0000"
-    assert nvda.horizon_returns_bps["T+60m"] == "320.0000"
-    assert nvda.mfe_bps == "400.0000"
-    assert nvda.mae_bps == "-10.0000"
-    assert nvda.highest_lossless_tier_reached == "T3_2R_LOCK_135R"
-    assert nvda.delays_ignition is False
-
-    smcp = by_id["a-trap"]
-    assert smcp.classification == "POST_INCENTIVE_CHASE_TRAP"
-    assert smcp.rule612_survived is False
-    assert smcp.horizon_returns_bps["T+60m"] is None  # not observed -> never fabricated
-
-    msft = by_id["a-noise"]
-    assert msft.classification == "FALSE_ALARM_NOISE"
-
-    pend = by_id["a-pending"]
-    assert pend.classification == "PENDING_OUTCOME"
-    assert pend.horizon_returns_bps["T+30s"] == "60.0000"
-    assert pend.horizon_returns_bps["T+5m"] is None
-
-    # Promotion gates fail closed (sample < 30 and sessions < 20)
-    t1 = manifest.by_track[subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE]
-    t2 = manifest.by_track[subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME]
-    assert t1.usable_denominator == 2
-    assert t1.promotion_gate_status == "INSUFFICIENT_SAMPLE"
-    assert t2.usable_denominator == 1
-    assert t2.promotion_gate_status == "INSUFFICIENT_SAMPLE"
-
-    # Parquet export round-trip
-    out_pq = grader.write_post_alert_parquet(manifest, tmp_path / "graded.parquet")
-    loaded = pl.read_parquet(out_pq)
-    assert loaded.height == 4
-    assert loaded["order_eligible"].to_list() == [False, False, False, False]
-
-
-def test_post_alert_grader_temporal_wall_and_sealed_holdout_refusal() -> None:
-    """FIT_PREWALL enforces <= 2026-10-01; BOTH modes unconditionally refuse 2026-10-02..10-15."""
-    empty_bars = pl.DataFrame(
-        schema={
-            "symbol": pl.String,
-            "ts_ns": pl.Int64,
-            "high": pl.Float64,
-            "low": pl.Float64,
-            "close": pl.Float64,
-        }
-    )
-
-    # Sealed holdout alert (2026-10-08) refused in BOTH modes
-    holdout_alert = grader.AlertRecordInput(
-        alert_id="a-holdout",
-        symbol="NVDA",
-        track=subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-        side="LONG",
-        alert_ts_ns=_utc_ns("2026-10-08T14:00:00Z"),
-        entry_price=Decimal("100.00"),
-    )
-    for mode in ("FIT_PREWALL", "LIVE_RECORD_SHADOW"):
-        with pytest.raises(grader.HoldoutLeakageError, match="sealed holdout"):
-            grader.grade_post_alerts_duckdb([holdout_alert], empty_bars, mode=mode)  # type: ignore[arg-type]
-
-    # Post-holdout live alert refused in FIT_PREWALL, allowed in LIVE_RECORD_SHADOW
-    live_alert = grader.AlertRecordInput(
-        alert_id="a-live",
-        symbol="NVDA",
-        track=subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-        side="LONG",
-        alert_ts_ns=_utc_ns("2026-12-16T14:30:00Z"),
-        entry_price=Decimal("140.00"),
-    )
-    with pytest.raises(grader.HoldoutLeakageError, match="FIT_PREWALL"):
-        grader.grade_post_alerts_duckdb([live_alert], empty_bars, mode="FIT_PREWALL")
-
-    live_manifest = grader.grade_post_alerts_duckdb(
-        [live_alert], empty_bars, mode="LIVE_RECORD_SHADOW"
-    )
-    assert len(live_manifest.records) == 1
-    assert live_manifest.records[0].classification == "PENDING_OUTCOME"
-
-    # Forward bar leaking into sealed holdout refused even when alert is pre-wall
-    prewall_alert = grader.AlertRecordInput(
-        alert_id="a-pre",
-        symbol="NVDA",
-        track=subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-        side="LONG",
-        alert_ts_ns=_utc_ns("2026-10-01T19:30:00Z"),
-        entry_price=Decimal("100.00"),
-    )
-    leaking_bar = pl.DataFrame(
-        [
-            {
-                "symbol": "NVDA",
-                "ts_ns": _utc_ns("2026-10-02T14:00:00Z"),
-                "high": 102.0,
-                "low": 99.0,
-                "close": 101.0,
-            }
-        ]
-    )
-    with pytest.raises(grader.HoldoutLeakageError, match="sealed holdout"):
-        grader.grade_post_alerts_duckdb([prewall_alert], leaking_bar, mode="FIT_PREWALL")
 
 
 def test_subsecond_river_adwin_and_skchange_regime_changepoints() -> None:
@@ -476,102 +309,6 @@ def test_subsecond_river_adwin_and_skchange_regime_changepoints() -> None:
     assert snap.order_eligible is False
 
 
-def test_append_only_duckdb_ledger_and_compounding_tuner_promotion_lock(tmp_path: Path) -> None:
-    """Append-only DuckDB/Parquet deduplicates alert_id; tuner stays locked until 30n & 20d."""
-    import pandas_market_calendars as mcal
-
-    nyse = mcal.get_calendar("NYSE")
-    # 22 valid pre-wall NYSE trading days strictly <= 2026-10-01
-    valid_days = [
-        ts.date() for ts in nyse.valid_days(start_date="2026-08-25", end_date="2026-10-01")
-    ][:22]
-    assert len(valid_days) == 22
-
-    alerts: list[grader.AlertRecordInput] = []
-    bar_rows: list[dict[str, object]] = []
-    for idx in range(30):
-        day = valid_days[idx % len(valid_days)]
-        t_alert = int(
-            datetime(day.year, day.month, day.day, 14, 0, idx, tzinfo=UTC).timestamp() * _NS
-        )
-        alerts.append(
-            grader.AlertRecordInput(
-                alert_id=f"a-fit-{idx:02d}",
-                symbol="NVDA",
-                track=subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-                side="LONG",
-                alert_ts_ns=t_alert,
-                entry_price=Decimal("100.00"),
-                mtf_agreement="MTF_ALIGNED",
-            )
-        )
-        for sec, cl in ((5, 100.20), (30, 100.60), (60, 101.00), (300, 101.50)):
-            bar_rows.append(
-                {
-                    "symbol": "NVDA",
-                    "ts_ns": t_alert + sec * _NS,
-                    "high": cl + 0.15,
-                    "low": cl - 0.10,
-                    "close": cl,
-                }
-            )
-
-    bars_df = pl.DataFrame(bar_rows)
-    batch1 = grader.grade_post_alerts_duckdb(alerts[:15], bars_df, mode="FIT_PREWALL")
-    batch2 = grader.grade_post_alerts_duckdb(alerts[10:], bars_df, mode="FIT_PREWALL")
-
-    # Append-only DuckDB + Parquet deduplication across overlapping batches
-    db_path = tmp_path / "post_alert_ledger.duckdb"
-    pq_path = tmp_path / "post_alert_ledger.parquet"
-    res1 = grader.append_post_alert_outcomes_duckdb(batch1, db_path, parquet_export_path=pq_path)
-    assert res1 == {"inserted": 15, "skipped_existing": 0, "total_rows": 15}
-    res2 = grader.append_post_alert_outcomes_duckdb(batch2, db_path, parquet_export_path=pq_path)
-    assert res2 == {"inserted": 15, "skipped_existing": 5, "total_rows": 30}
-    assert pl.read_parquet(pq_path).height == 30
-
-    # Compounding tuner payload: locked on <30 sample, authorized on full 30-alert/22-session FIT
-    tuner_small = grader.build_compounding_tuner_payload(batch1)
-    assert tuner_small.any_track_promotion_authorized is False
-    assert tuner_small.order_eligible is False
-
-    full_fit = grader.grade_post_alerts_duckdb(alerts, bars_df, mode="FIT_PREWALL")
-
-    # Missing CPCV PBO must strictly fail closed even when sample/session/expectancy pass
-    tuner_missing_pbo = grader.build_compounding_tuner_payload(full_fit)
-    t1_no_pbo = tuner_missing_pbo.by_track[subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE]
-    assert t1_no_pbo.mature_n == 30
-    assert t1_no_pbo.nyse_sessions_observed == 22
-    assert t1_no_pbo.coverage_ratio == 1.0
-    assert t1_no_pbo.cpcv_pbo is None
-    assert t1_no_pbo.promotion_authorized is False
-    assert "MISSING_OR_INVALID_CPCV_PBO" in t1_no_pbo.promotion_refusal_reasons
-    assert tuner_missing_pbo.any_track_promotion_authorized is False
-    assert tuner_missing_pbo.mlflow_metrics["t1_promotion_authorized"] == 0.0
-
-    # Valid OOS CPCV PBO (< 0.50) unlocks Track 1 while Track 2 remains locked
-    tuner_full = grader.build_compounding_tuner_payload(
-        full_fit,
-        cpcv_pbo_by_track={subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE: 0.25},
-    )
-    t1_slice = tuner_full.by_track[subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE]
-    t2_slice = tuner_full.by_track[subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME]
-    assert t1_slice.mature_n == 30
-    assert t1_slice.nyse_sessions_observed == 22
-    assert t1_slice.coverage_ratio == 1.0
-    assert t1_slice.cpcv_pbo == 0.25
-    assert t1_slice.promotion_authorized is True
-    assert t1_slice.promotion_refusal_reasons == ()
-    assert t1_slice.optuna_objective_bps is not None and t1_slice.optuna_objective_bps > 0.0
-    assert len(t1_slice.skfolio_return_series) == 30
-    assert t2_slice.promotion_authorized is False
-    assert tuner_full.any_track_promotion_authorized is True
-    assert tuner_full.mlflow_metrics["t1_promotion_authorized"] == 1.0
-    assert tuner_full.mlflow_metrics["t1_cpcv_pbo"] == 0.25
-    assert tuner_full.mlflow_metrics["t1_coverage_ratio"] == 1.0
-    assert tuner_full.mlflow_metrics["t2_promotion_authorized"] == 0.0
-    assert tuner_full.order_eligible is False
-
-
 def test_compounding_tuner_monotonic_objective_no_sign_inversion() -> None:
     """Chase-trap penalty strictly worsens optuna_objective_bps for negative, zero, & positive."""
     trap_rates = (0.0, 0.2, 0.481, 0.8, 1.0)
@@ -600,207 +337,6 @@ def test_compounding_tuner_monotonic_objective_no_sign_inversion() -> None:
     for bad_trap in (True, False, -0.01, 1.01, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             grader.compute_monotonic_optuna_objective_bps(10.0, bad_trap)  # type: ignore[arg-type]
-
-
-def test_compounding_tuner_promotion_gate_fail_closed_matrix() -> None:
-    """Verify every fail-closed promotion gate: expectancy, coverage, CPCV PBO, and FIT mode."""
-    t1 = subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE
-    t2 = subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
-
-    import pandas_market_calendars as mcal
-
-    valid_nyse_days = [
-        ts.date()
-        for ts in mcal.get_calendar("NYSE").valid_days(
-            start_date="2026-08-03", end_date="2026-09-30"
-        )
-    ]
-
-    def _make_manifest(
-        *,
-        mode: grader.GradingMode = "FIT_PREWALL",
-        total_alerts: int = 30,
-        mature_n: int = 30,
-        sessions: int = 22,
-        mean_net_bps: str | None = "120.0000",
-        trap_count: int = 0,
-    ) -> grader.PostAlertGraderManifest:
-        pending_cnt = max(0, total_alerts - mature_n)
-        early_cnt = max(0, mature_n - trap_count)
-        sess_days = valid_nyse_days[: max(1, sessions)]
-        recs: list[grader.PostAlertGradedOutcome] = []
-        mature_idx = 0
-        for idx in range(early_cnt):
-            day = sess_days[mature_idx % len(sess_days)]
-            mature_idx += 1
-            recs.append(
-                grader.PostAlertGradedOutcome(
-                    alert_id=f"m_early_{idx}",
-                    symbol="NVDA",
-                    track=t1,
-                    side="LONG",
-                    alert_ts_utc=f"{day.isoformat()}T14:30:00+00:00",
-                    entry_price="100.00",
-                    rule612_stop_price="98.00",
-                    rule612_survived=True,
-                    horizon_returns_bps={"T+60m": mean_net_bps},
-                    mfe_bps="150.0000",
-                    mae_bps="-20.0000",
-                    net_bps=mean_net_bps,
-                    net_r_multiple="0.6000",
-                    time_to_mfe_secs=120.0,
-                    classification="TRUE_EARLY_META_TREND",
-                    highest_lossless_tier_reached="T1_BE_10BP",
-                    mtf_agreement="FULL_ALIGN",
-                )
-            )
-        for idx in range(trap_count):
-            day = sess_days[mature_idx % len(sess_days)]
-            mature_idx += 1
-            recs.append(
-                grader.PostAlertGradedOutcome(
-                    alert_id=f"m_trap_{idx}",
-                    symbol="NVDA",
-                    track=t1,
-                    side="LONG",
-                    alert_ts_utc=f"{day.isoformat()}T14:35:00+00:00",
-                    entry_price="100.00",
-                    rule612_stop_price="98.00",
-                    rule612_survived=False,
-                    horizon_returns_bps={"T+60m": mean_net_bps},
-                    mfe_bps="10.0000",
-                    mae_bps="-120.0000",
-                    net_bps=mean_net_bps,
-                    net_r_multiple="-0.6000",
-                    time_to_mfe_secs=15.0,
-                    classification="POST_INCENTIVE_CHASE_TRAP",
-                    highest_lossless_tier_reached="NONE",
-                    mtf_agreement="OPTIONAL_UNAVAILABLE",
-                    chase_flagged=True,
-                )
-            )
-        for idx in range(pending_cnt):
-            recs.append(
-                grader.PostAlertGradedOutcome(
-                    alert_id=f"m_pend_{idx}",
-                    symbol="NVDA",
-                    track=t1,
-                    side="LONG",
-                    alert_ts_utc="2026-09-15T14:40:00+00:00",
-                    entry_price="100.00",
-                    rule612_stop_price="98.00",
-                    rule612_survived=True,
-                    horizon_returns_bps={},
-                    mfe_bps=None,
-                    mae_bps=None,
-                    net_bps=None,
-                    net_r_multiple=None,
-                    time_to_mfe_secs=None,
-                    classification="PENDING_OUTCOME",
-                    highest_lossless_tier_reached="NONE",
-                    mtf_agreement="OPTIONAL_UNAVAILABLE",
-                )
-            )
-        return grader.PostAlertGraderManifest(
-            mode=mode,
-            by_track={
-                t1: grader.TrackGradeSummary(
-                    track=t1,
-                    total_alerts=total_alerts,
-                    usable_denominator=mature_n,
-                    nyse_sessions_observed=sessions,
-                    classification_counts={
-                        "TRUE_EARLY_META_TREND": early_cnt,
-                        "POST_INCENTIVE_CHASE_TRAP": trap_count,
-                        "FALSE_ALARM_NOISE": 0,
-                        "PENDING_OUTCOME": pending_cnt,
-                    },
-                    mean_net_bps=mean_net_bps,
-                    mean_mfe_bps="150.0000" if mature_n > 0 else None,
-                    mean_mae_bps="-20.0000" if mature_n > 0 else None,
-                    mean_r_multiple="0.6000" if mature_n > 0 else None,
-                    promotion_gate_status="ELIGIBLE_FOR_AB_EVALUATION",
-                ),
-                t2: grader.TrackGradeSummary(
-                    track=t2,
-                    total_alerts=0,
-                    usable_denominator=0,
-                    nyse_sessions_observed=0,
-                    classification_counts={
-                        "TRUE_EARLY_META_TREND": 0,
-                        "POST_INCENTIVE_CHASE_TRAP": 0,
-                        "FALSE_ALARM_NOISE": 0,
-                        "PENDING_OUTCOME": 0,
-                    },
-                    mean_net_bps=None,
-                    mean_mfe_bps=None,
-                    mean_mae_bps=None,
-                    mean_r_multiple=None,
-                    promotion_gate_status="INSUFFICIENT_SAMPLE",
-                ),
-            },
-            records=recs,
-        )
-
-    # 1. Negative expectancy refused even with 30n, 22 sessions, 100% coverage, PBO=0.15
-    neg = grader.build_compounding_tuner_payload(
-        _make_manifest(mean_net_bps="-198.9400", trap_count=15),
-        cpcv_pbo_by_track={t1: 0.15},
-    )
-    assert neg.by_track[t1].promotion_authorized is False
-    neg_obj = neg.by_track[t1].optuna_objective_bps
-    assert neg_obj is not None and neg_obj < -198.94
-    assert "NON_POSITIVE_MEAN_NET_BPS" in neg.by_track[t1].promotion_refusal_reasons
-    assert "NON_POSITIVE_OPTUNA_OBJECTIVE_BPS" in neg.by_track[t1].promotion_refusal_reasons
-
-    # 2. Small positive mean_net (+10 bps) with 50% chase traps -> negative objective -> refused
-    trapped = grader.build_compounding_tuner_payload(
-        _make_manifest(mean_net_bps="10.0000", trap_count=15),
-        cpcv_pbo_by_track={t1: 0.15},
-    )
-    assert trapped.by_track[t1].optuna_objective_bps == pytest.approx(-2.5, abs=1e-4)
-    assert trapped.by_track[t1].promotion_authorized is False
-    assert "NON_POSITIVE_OPTUNA_OBJECTIVE_BPS" in trapped.by_track[t1].promotion_refusal_reasons
-
-    # 3. Low coverage (30/55 = 54.5% < 60%) refused even with valid PBO & positive expectancy
-    low_cov = grader.build_compounding_tuner_payload(
-        _make_manifest(total_alerts=55, mature_n=30),
-        cpcv_pbo_by_track={t1: 0.15},
-    )
-    assert low_cov.by_track[t1].coverage_ratio == pytest.approx(30.0 / 55.0, abs=1e-5)
-    assert low_cov.by_track[t1].promotion_authorized is False
-    assert "LOW_MATURE_COVERAGE" in low_cov.by_track[t1].promotion_refusal_reasons
-
-    # 4. Exact 60% coverage (30/50) with PBO=0.0 passes
-    exact_cov = grader.build_compounding_tuner_payload(
-        _make_manifest(total_alerts=50, mature_n=30),
-        cpcv_pbo_by_track={t1: 0.0},
-    )
-    assert exact_cov.by_track[t1].promotion_authorized is True
-    assert exact_cov.by_track[t1].cpcv_pbo == 0.0
-
-    # 5. High / boundary / invalid CPCV PBO all fail closed
-    for bad_pbo in (None, 0.50, 0.72, -0.01, 1.05, True, False, float("nan"), float("inf")):
-        res = grader.build_compounding_tuner_payload(
-            _make_manifest(),
-            cpcv_pbo_by_track={t1: bad_pbo},  # type: ignore[dict-item]
-        )
-        assert res.by_track[t1].promotion_authorized is False, f"Should refuse pbo={bad_pbo!r}"
-        assert res.any_track_promotion_authorized is False
-
-    # 6. LIVE_RECORD_SHADOW mode refused even if all numeric metrics pass
-    shadow = grader.build_compounding_tuner_payload(
-        _make_manifest(mode="LIVE_RECORD_SHADOW"),
-        cpcv_pbo_by_track={t1: 0.10},
-    )
-    assert shadow.by_track[t1].promotion_authorized is False
-    assert "NON_FIT_MODE" in shadow.by_track[t1].promotion_refusal_reasons
-
-    # 7. Invalid threshold arguments raise ValueError
-    with pytest.raises(ValueError):
-        grader.build_compounding_tuner_payload(_make_manifest(), min_coverage_ratio=True)  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        grader.build_compounding_tuner_payload(_make_manifest(), max_cpcv_pbo=0.0)
 
 
 def test_early_rth_time_of_day_track_routing_and_adv_handling() -> None:

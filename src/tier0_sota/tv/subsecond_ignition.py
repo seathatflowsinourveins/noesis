@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
@@ -31,6 +31,8 @@ from zoneinfo import ZoneInfo
 import duckdb
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
+
+from tier0_sota.provenance import PREWALL_HOLDOUT_START_UTC_NS, PREWALL_MAX_DATE
 
 SCHEMA_VERSION: Final[Literal["tier0.tv-subsecond-ignition.v1"]] = "tier0.tv-subsecond-ignition.v1"
 
@@ -64,6 +66,28 @@ _NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _RTH_OPEN_SECS: Final[float] = float(9 * 3600 + 30 * 60)
 _RTH_CLOSE_SECS: Final[float] = float(16 * 3600)
 _NS_PER_SEC: Final[int] = 1_000_000_000
+# The UTC calendar seals first. The New York calendar reopens last.
+HOLDOUT_END_EXCLUSIVE_NS: Final = (
+    int(
+        datetime.combine(
+            PREWALL_MAX_DATE + timedelta(days=1), datetime.min.time(), tzinfo=_NY_TZ
+        ).timestamp()
+    )
+    * _NS_PER_SEC
+)
+
+
+def _allowed_time() -> pl.Expr:
+    return (pl.col("ts_ns") < PREWALL_HOLDOUT_START_UTC_NS) | (
+        pl.col("ts_ns") >= HOLDOUT_END_EXCLUSIVE_NS
+    )
+
+
+def _check_clock(ts_ns: int) -> None:
+    if PREWALL_HOLDOUT_START_UTC_NS <= ts_ns < HOLDOUT_END_EXCLUSIVE_NS:
+        raise ValueError("timestamp inside sealed holdout")
+
+
 _RANK_WEIGHTS: Final[tuple[float, float, float, float, float]] = (0.30, 0.25, 0.20, 0.15, 0.10)
 
 
@@ -172,6 +196,7 @@ def compute_rth_elapsed_fraction(as_of_ns: int, *, session: str = "RTH") -> floa
     """
     if isinstance(as_of_ns, bool) or not isinstance(as_of_ns, int) or as_of_ns <= 0:
         raise ValueError(f"as_of_ns must be a positive non-bool integer, got {as_of_ns!r}")
+    _check_clock(as_of_ns)
     if session.strip().upper() != "RTH":
         return 1.0
     dt_et = datetime.fromtimestamp(as_of_ns / _NS_PER_SEC, tz=UTC).astimezone(_NY_TZ)
@@ -193,7 +218,6 @@ def classify_symbol_track(
     dollar_vol: float | None,
     spread_bps: float | None,
     adverse_selection_watch: bool = False,
-    explicit_tier_hint: str | None = None,
     adv_dollar_vol: float | None = None,
     as_of_ns: int | None = None,
     session: str = "RTH",
@@ -214,10 +238,6 @@ def classify_symbol_track(
 
     spread_val = _coerce_non_bool_finite_float(spread_bps)
     if spread_val is None or spread_val < 0.0 or spread_val > TRACK_1_MAX_SPREAD_BPS:
-        return TRACK_2_SMALL_CAP_EARLY_EXTREME
-
-    hint = (explicit_tier_hint or "").upper()
-    if any(tok in hint for tok in ("PENNY", "SMALL", "SUB10", "THIN")):
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
 
     dv_val: float | None = None
@@ -256,6 +276,19 @@ def classify_symbol_track(
     return TRACK_1_TECHNICAL_SECTOR_MID_LARGE
 
 
+def _check_symbols(trades: pl.DataFrame, quotes: pl.DataFrame, expected: str | None = None) -> None:
+    symbols = {expected} if expected else set()
+    for frame in (trades, quotes):
+        for name in ("symbol", "ticker"):
+            if name in frame.columns:
+                labels = frame.get_column(name).str.strip_chars().str.to_uppercase()
+                if labels.null_count() or (labels == "").any():
+                    raise ValueError("missing symbol in trades or quotes")
+                symbols.update(labels.unique().to_list())
+    if len(symbols) > 1:
+        raise ValueError("cross-symbol trades or quotes")
+
+
 def classify_lee_ready_strict_pit(
     trades: pl.DataFrame,
     quotes: pl.DataFrame,
@@ -276,44 +309,18 @@ def classify_lee_ready_strict_pit(
         missing = sorted(required_quote_cols - set(quotes.columns))
         raise ValueError(f"quotes missing required columns: {missing}")
 
-    if trades.is_empty():
-        return pl.DataFrame(
-            schema={
-                "ts_ns": pl.Int64,
-                "price": pl.Float64,
-                "size": pl.Float64,
-                "quote_ts_ns": pl.Int64,
-                "bid": pl.Float64,
-                "ask": pl.Float64,
-                "midpoint": pl.Float64,
-                "spread_bps": pl.Float64,
-                "quote_valid": pl.Boolean,
-                "aggressor_sign": pl.Int8,
-            }
-        )
-
-    t_sorted = (
-        trades.select(
-            pl.col("ts_ns").cast(pl.Int64),
-            pl.col("price").cast(pl.Float64),
-            pl.col("size").cast(pl.Float64),
-        )
-        .with_row_index("_trade_seq")
-        .sort(["ts_ns", "_trade_seq"])
-    )
-    q_sorted = quotes.select(
-        pl.col("ts_ns").cast(pl.Int64).alias("quote_ts_ns"),
-        pl.col("bid").cast(pl.Float64),
-        pl.col("ask").cast(pl.Float64),
-        pl.col("bid_size").cast(pl.Float64),
-        pl.col("ask_size").cast(pl.Float64),
-    ).sort("quote_ts_ns")
-
+    trades = trades.filter(_allowed_time())
+    quotes = quotes.filter(_allowed_time())
+    _check_symbols(trades, quotes)
     with duckdb.connect(":memory:", config={"threads": 2, "memory_limit": "256MB"}) as conn:
-        conn.register("_t", t_sorted)
-        conn.register("_q", q_sorted)
+        conn.register("_t", trades.with_row_index("_trade_seq"))
+        conn.register("_q", quotes)
         joined_tuples = conn.execute(
             """
+            WITH eligible_quotes AS (
+                SELECT ts_ns AS quote_ts_ns, bid, ask, bid_size, ask_size FROM _q
+                WHERE ts_ns < $start OR ts_ns >= $finish
+            )
             SELECT
                 t._trade_seq,
                 t.ts_ns,
@@ -325,10 +332,12 @@ def classify_lee_ready_strict_pit(
                 q.bid_size,
                 q.ask_size
             FROM _t AS t
-            ASOF LEFT JOIN _q AS q
+            ASOF LEFT JOIN eligible_quotes AS q
               ON q.quote_ts_ns < t.ts_ns
+            WHERE t.ts_ns < $start OR t.ts_ns >= $finish
             ORDER BY t.ts_ns, t._trade_seq
-            """
+            """,
+            {"start": PREWALL_HOLDOUT_START_UTC_NS, "finish": HOLDOUT_END_EXCLUSIVE_NS},
         ).fetchall()
 
     out_rows: list[dict[str, Any]] = []
@@ -354,6 +363,8 @@ def classify_lee_ready_strict_pit(
             and math.isfinite(float(ask))
             and float(bid) > 0.0
             and float(ask) > float(bid)
+            and math.isfinite(float(bid_sz))
+            and math.isfinite(float(ask_sz))
             and float(bid_sz) > 0.0
             and float(ask_sz) > 0.0
             and 0 < (t_ns - int(q_ns)) <= max_quote_age_ns
@@ -417,12 +428,13 @@ def classify_lee_ready_strict_pit(
 def compute_cks_ofi(quotes: pl.DataFrame) -> tuple[float, float]:
     """Compute Cont-Kukanov-Stoikov OFI and normalized OFI in [-1, 1] over sorted valid quotes."""
     valid = quotes.filter(
+        _allowed_time(),
         pl.col("bid").is_finite()
         & pl.col("ask").is_finite()
         & (pl.col("bid") > 0.0)
         & (pl.col("ask") > pl.col("bid"))
         & (pl.col("bid_size") > 0.0)
-        & (pl.col("ask_size") > 0.0)
+        & (pl.col("ask_size") > 0.0),
     ).sort("ts_ns")
     if valid.height < 2:
         return 0.0, 0.0
@@ -462,7 +474,8 @@ def compute_cks_ofi(quotes: pl.DataFrame) -> tuple[float, float]:
 def compute_volume_clock_vpin(classified_trades: pl.DataFrame, *, n_buckets: int = 5) -> float:
     """Compute volume-clock VPIN over valid classified trades in [0.0, 1.0]."""
     valid = classified_trades.filter(
-        pl.col("quote_valid") & (pl.col("aggressor_sign") != 0) & (pl.col("size") > 0.0)
+        _allowed_time(),
+        pl.col("quote_valid") & (pl.col("aggressor_sign") != 0) & (pl.col("size") > 0.0),
     )
     if valid.is_empty():
         return 0.0
@@ -531,7 +544,8 @@ def detect_subsecond_changepoints_with_status(
     min_skchange_trades = max(2 * min_seg, 10)
 
     valid = classified_trades.filter(
-        pl.col("quote_valid") & (pl.col("aggressor_sign") != 0) & (pl.col("size") > 0.0)
+        _allowed_time(),
+        pl.col("quote_valid") & (pl.col("aggressor_sign") != 0) & (pl.col("size") > 0.0),
     ).sort("ts_ns")
     if valid.height < 6:
         return SubSecondChangepointResult(
@@ -592,21 +606,6 @@ def detect_subsecond_changepoints_with_status(
     )
 
 
-def detect_subsecond_changepoints(
-    classified_trades: pl.DataFrame,
-    *,
-    adwin_delta: float = 0.01,
-    skchange_min_segment_length: int = 3,
-) -> tuple[bool, bool]:
-    """Detect causal microstructure changepoints via upstream ``river`` ADWIN and ``skchange``."""
-    res = detect_subsecond_changepoints_with_status(
-        classified_trades,
-        adwin_delta=adwin_delta,
-        skchange_min_segment_length=skchange_min_segment_length,
-    )
-    return res.river_adwin_changepoint, res.skchange_regime_break
-
-
 def _max_one_sided_streaks(signs: Sequence[int]) -> tuple[int, int]:
     max_buy = 0
     max_sell = 0
@@ -646,7 +645,7 @@ def evaluate_subsecond_ignition(
     trades: pl.DataFrame,
     quotes: pl.DataFrame,
     as_of_ns: int,
-    baseline_5s_volume: float,
+    baseline_5s_volume: float | None = None,
     session_dollar_vol: float | None = None,
     adv_dollar_vol: float | None = None,
     daily_change_pct: float = 0.0,
@@ -664,9 +663,11 @@ def evaluate_subsecond_ignition(
     if not sym:
         raise ValueError("symbol must be non-empty")
 
-    # Strict PIT clamp: never inspect trades or quotes after as_of_ns
-    t_pit = trades.filter(pl.col("ts_ns") <= as_of_ns).sort("ts_ns")
-    q_pit = quotes.filter(pl.col("ts_ns") <= as_of_ns).sort("ts_ns")
+    _check_clock(as_of_ns)
+    pit = _allowed_time() & (pl.col("ts_ns") <= as_of_ns)
+    t_pit = trades.filter(pit).sort("ts_ns")
+    q_pit = quotes.filter(pit).sort("ts_ns")
+    _check_symbols(t_pit, q_pit, sym)
     classified = classify_lee_ready_strict_pit(t_pit, q_pit, max_quote_age_ns=cfg.max_quote_age_ns)
 
     t_5s = classified.filter(pl.col("ts_ns") > (as_of_ns - 5 * _NS_PER_SEC))
@@ -692,8 +693,8 @@ def evaluate_subsecond_ignition(
     dollar_vol_5s = (
         float((valid_5s["price"] * valid_5s["size"]).sum()) if valid_5s.height > 0 else 0.0
     )
-    eff_base_vol = max(float(baseline_5s_volume), 1.0)
-    rvol_5s = tot_vol_5s / eff_base_vol
+    baseline = _coerce_non_bool_finite_float(baseline_5s_volume)
+    rvol_5s = tot_vol_5s / max(baseline, 1.0) if baseline is not None and baseline > 0 else 0.0
     tot_vol_60s = float(t_60s.filter(pl.col("quote_valid"))["size"].sum())
     avg_5s_in_60s = tot_vol_60s / 12.0 if tot_vol_60s > 0.0 else 0.0
     burst_ratio = (tot_vol_5s / avg_5s_in_60s) if avg_5s_in_60s > 0.0 else 0.0
@@ -742,36 +743,41 @@ def evaluate_subsecond_ignition(
         and not borrow_restricted
     )
 
+    daily = _coerce_non_bool_finite_float(daily_change_pct)
+    z_score = _coerce_non_bool_finite_float(vwap_z)
     chase_reason: str | None = None
-    if vwap_z is not None and math.isfinite(vwap_z) and abs(vwap_z) >= max_vz:
-        chase_reason = f"vwap_z_extended:{vwap_z:.2f}"
-    elif abs(daily_change_pct) >= max_chg:
-        chase_reason = f"daily_chg_extended:{daily_change_pct:.2f}%"
+    if baseline is None or baseline <= 0:
+        chase_reason = "invalid_baseline_5s_volume"
+    elif daily is None:
+        chase_reason = "invalid_daily_change_pct"
+    elif vwap_z is not None and z_score is None:
+        chase_reason = "invalid_vwap_z"
+    elif (
+        session_dollar_vol is not None and _coerce_non_bool_finite_float(session_dollar_vol) is None
+    ):
+        chase_reason = "invalid_session_dollar_vol"
+    elif adv_dollar_vol is not None and _coerce_non_bool_finite_float(adv_dollar_vol) is None:
+        chase_reason = "invalid_adv_dollar_vol"
+    elif z_score is not None and abs(z_score) >= max_vz:
+        chase_reason = f"vwap_z_extended:{z_score:.2f}"
+    elif abs(daily) >= max_chg:
+        chase_reason = f"daily_chg_extended:{daily:.2f}%"
 
     signal_side: SignalSide = "NONE"
-    ignition_fired = False
     chase_status: ChaseStatus = "NO_IGNITION"
-
-    if long_raw and not short_raw:
-        if chase_reason is not None:
+    if chase_reason is not None:
+        if vol_ready:
             chase_status = "POST_INCENTIVE_CHASE_REJECT"
-        else:
-            signal_side = "LONG"
-            ignition_fired = True
-            chase_status = "EARLY_IGNITION_PASS"
-    elif short_raw and not long_raw:
-        if chase_reason is not None:
-            chase_status = "POST_INCENTIVE_CHASE_REJECT"
-        else:
-            signal_side = "SHORT"
-            ignition_fired = True
-            chase_status = "EARLY_IGNITION_PASS"
-    elif chase_reason is not None and vol_ready:
-        chase_status = "POST_INCENTIVE_CHASE_REJECT"
+    elif long_raw != short_raw:
+        signal_side = "LONG" if long_raw else "SHORT"
+        chase_status = "EARLY_IGNITION_PASS"
 
     # Strictly post-decision MTF tag: never modifies signal_side or ignition_fired
     mtf_agreement = _resolve_mtf_agreement(signal_side, mtf_direction)
-    as_of_utc = datetime.fromtimestamp(as_of_ns / _NS_PER_SEC, tz=UTC).isoformat()
+    seconds, nanos = divmod(as_of_ns, _NS_PER_SEC)
+    as_of_utc = (
+        datetime.fromtimestamp(seconds, tz=UTC).replace(microsecond=nanos // 1000).isoformat()
+    )
 
     return SubSecondIgnitionSnapshot(
         symbol=sym,
@@ -781,8 +787,8 @@ def evaluate_subsecond_ignition(
         session=session.upper(),
         last_price=last_price,
         spread_bps=spread_bps,
-        daily_change_pct=daily_change_pct,
-        vwap_z=vwap_z,
+        daily_change_pct=daily if daily is not None else 0.0,
+        vwap_z=z_score,
         ofi_1s=ofi_1s,
         ofi_5s=ofi_5s,
         ofi_15s=ofi_15s,
@@ -803,7 +809,7 @@ def evaluate_subsecond_ignition(
         skchange_backend_detail=cp_result.skchange_backend_detail,
         rth_elapsed_fraction=round(rth_frac, 6),
         signal_side=signal_side,
-        ignition_fired=ignition_fired,
+        ignition_fired=signal_side != "NONE",
         chase_status=chase_status,
         chase_reason=chase_reason,
         mtf_agreement=mtf_agreement,
@@ -814,11 +820,10 @@ def evaluate_subsecond_ignition(
 
 
 def _snapshots_to_frame(
-    snapshots: Sequence[SubSecondIgnitionSnapshot | Mapping[str, Any]],
+    snapshots: Sequence[SubSecondIgnitionSnapshot],
 ) -> pl.DataFrame:
-    rows = [
-        s.model_dump() if isinstance(s, SubSecondIgnitionSnapshot) else dict(s) for s in snapshots
-    ]
+    for snap in snapshots:
+        _check_clock(snap.as_of_ns)
     schema: dict[str, Any] = {
         "symbol": pl.String,
         "track": pl.String,
@@ -834,31 +839,11 @@ def _snapshots_to_frame(
         "max_sell_sweep_streak": pl.Int64,
         "order_eligible": pl.Boolean,
     }
-    if not rows:
-        return pl.DataFrame(schema=schema)
-    cleaned = [
-        {
-            "symbol": str(r["symbol"]).upper(),
-            "track": str(r["track"]),
-            "signal_side": str(r.get("signal_side", "NONE")),
-            "chase_status": str(r.get("chase_status", "NO_IGNITION")),
-            "mtf_agreement": str(r.get("mtf_agreement", "OPTIONAL_UNAVAILABLE")),
-            "delays_ignition": False,
-            "ofi_norm_5s": float(r.get("ofi_norm_5s", 0.0)),
-            "one_sided_pressure": float(r.get("one_sided_pressure", 0.0)),
-            "rvol_5s": float(r.get("rvol_5s", 0.0)),
-            "vpin": float(r.get("vpin", 0.0)),
-            "max_buy_sweep_streak": int(r.get("max_buy_sweep_streak", 0)),
-            "max_sell_sweep_streak": int(r.get("max_sell_sweep_streak", 0)),
-            "order_eligible": False,
-        }
-        for r in rows
-    ]
-    return pl.DataFrame(cleaned, schema=schema)
+    return pl.DataFrame([s.model_dump(include=set(schema)) for s in snapshots], schema=schema)
 
 
 def rank_subsecond_ignition_polars(
-    snapshots: Sequence[SubSecondIgnitionSnapshot | Mapping[str, Any]],
+    snapshots: Sequence[SubSecondIgnitionSnapshot],
 ) -> pl.DataFrame:
     """Rank sub-second ignition candidates cross-sectionally in Polars."""
     df = _snapshots_to_frame(snapshots)
@@ -895,7 +880,7 @@ def rank_subsecond_ignition_polars(
 
 
 def rank_subsecond_ignition_duckdb(
-    snapshots: Sequence[SubSecondIgnitionSnapshot | Mapping[str, Any]],
+    snapshots: Sequence[SubSecondIgnitionSnapshot],
 ) -> pl.DataFrame:
     """Rank sub-second ignition candidates cross-sectionally in DuckDB SQL (parity < 1e-9)."""
     df = _snapshots_to_frame(snapshots)

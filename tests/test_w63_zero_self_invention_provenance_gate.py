@@ -1068,11 +1068,26 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     valid_adrs = _load_valid_adr_ids(REPO_ROOT)
     _require(len(valid_adrs) >= 50, f"Expected >=50 ADRs under docs/adr/, found {len(valid_adrs)}")
 
-    tracked_files = discover_tracked_provenance_files(REPO_ROOT)
     _require(
-        len(tracked_files) >= 163,
-        f"Expected >=163 governed code files, discovered {len(tracked_files)}",
+        PROVENANCE_ROOTS == ("src/", "evals/", "scripts/", "pine/"),
+        f"Unexpected PROVENANCE_ROOTS: {PROVENANCE_ROOTS}",
     )
+    _require(
+        PROVENANCE_SUFFIXES == (".py", ".pine", ".sh", ".mjs", ".cjs"),
+        f"Unexpected PROVENANCE_SUFFIXES: {PROVENANCE_SUFFIXES}",
+    )
+    tracked_files = discover_tracked_provenance_files(REPO_ROOT)
+    _require(bool(tracked_files), "No governed code files discovered")
+    expected = {
+        rel
+        for rel in upstream_doc["files"]
+        if rel.startswith(PROVENANCE_ROOTS)
+        and rel.lower().endswith(PROVENANCE_SUFFIXES)
+        and (REPO_ROOT / rel).is_file()
+        and not (Path(rel).name == "__init__.py" and _is_boilerplate_init_py(REPO_ROOT / rel))
+    }
+    missing = sorted(expected.difference(tracked_files))
+    _require(not missing, f"Discovery missed mapped code files: {missing}")
 
     cov_errors = validate_provenance_coverage(tracked_files, upstream_doc, valid_adrs)
     _require(cov_errors == [], f"Provenance coverage failures: {cov_errors}")

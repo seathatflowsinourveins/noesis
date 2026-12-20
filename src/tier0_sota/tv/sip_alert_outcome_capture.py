@@ -227,7 +227,7 @@ BANNED_PROVENANCE_TOKENS: Final[frozenset[str]] = frozenset(
     }
 )
 
-# P0-4 constants (aligned strictly with canonical post_alert_grader.py #468)
+# SIP thresholds shared with the objective in post_alert_grader.py
 MIN_PER_TRACK_MATURE_N: Final[int] = GRADER_MIN_MATURE_ALERTS_PER_TRACK
 MIN_PER_TRACK_NYSE_SESSIONS: Final[int] = GRADER_MIN_NYSE_SESSIONS_PER_TRACK
 MIN_PER_TRACK_COVERAGE: Final[Decimal] = Decimal(str(GRADER_MIN_COVERAGE_RATIO_PER_TRACK))
@@ -4721,7 +4721,7 @@ def evaluate_per_track_readiness(
 ) -> dict[TrackName, TrackReadinessVerdict]:
     """Evaluate Track 1 and Track 2 readiness strictly per-track and per-event for one horizon.
 
-    Aligned fail-closed with canonical ``post_alert_grader.py`` (#468): ``optuna_ready`` is
+    The shared SIP thresholds and objective require that ``optuna_ready`` is
     ``True`` ONLY when ALL gates pass simultaneously:
       1. ``mature_n >= min_mature_n`` (floor ``>= 30``)
       2. ``nyse_sessions_observed >= min_nyse_sessions`` (floor ``>= 20`` distinct XNYS sessions)
