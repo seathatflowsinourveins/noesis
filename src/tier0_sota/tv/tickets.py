@@ -9292,7 +9292,11 @@ def refresh_tickets_from_paths(
     now_utc: datetime | None = None,
     _locked: bool = False,
 ) -> dict[str, Any]:
-    """Validate a single snapshot for the observer and the console alike."""
+    """Validate a single snapshot for the observer and the console alike.
+
+    An explicit now_utc replays both validation and pruning. Real-time publication
+    samples the clock again under the staged file lock, independently of the scan.
+    """
     from tier0_sota.tv import publisher
 
     with contextlib.nullcontext() if _locked else ticket_pack_update(out_dir) as fault:
@@ -9316,6 +9320,7 @@ def refresh_tickets_from_paths(
             venue=venue,
             venue_profile=venue_profile,
             now_utc=now_utc,
+            prune_utc=now_utc,
             coordination_written=_locked,
         )
 
@@ -9331,7 +9336,7 @@ def _publish_tickets(
     diagnostics_dir: Path | None = None,
     diagnostics_sha256: str | None = None,
     coordination_written: bool = False,
-    prune_at_wall_clock: bool = False,
+    prune_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Publish validated bytes while holding the pack lock. Commit the receipt last."""
     from tier0_sota.tv import publisher
@@ -9371,7 +9376,7 @@ def _publish_tickets(
                     staged_path=staged_cand,
                     manifest_dir=manifest_dir,
                     duckdb_path=audit_db_path,
-                    now_utc=None if prune_at_wall_clock else now_utc,
+                    now_utc=prune_utc,
                 )
             )
     restored = [aid for report in prune_reports for aid in report.pop("restored_alert_ids", [])]
@@ -11780,8 +11785,7 @@ def _setup_locked(
             staged_path=root_staged,
             manifest_dir=manifest_dir,
             duckdb_path=audit_db_path,
-            now_utc=ts_utc,
-            active_session=active_sess,
+            now_utc=replay_utc,
             always_write=True,
         )
         restored.extend(root_report.get("restored_alert_ids", []))
@@ -11789,8 +11793,7 @@ def _setup_locked(
         staged_path=staged_path,
         manifest_dir=manifest_dir,
         duckdb_path=audit_db_path,
-        now_utc=ts_utc,
-        active_session=active_sess,
+        now_utc=replay_utc,
         always_write=True,
     )
     restored.extend(prune_report.pop("restored_alert_ids", []))
@@ -12065,7 +12068,7 @@ def _setup_locked(
             venue=vu,
             venue_profile=vp,
             now_utc=ts_utc,
-            prune_at_wall_clock=replay_utc is None,
+            prune_utc=replay_utc,
         )
     if inputs is None:
         _invalidate(eff_out_dir, _pack_fault(input_status))

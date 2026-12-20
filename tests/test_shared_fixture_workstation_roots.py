@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import socket
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -77,7 +78,16 @@ def _names_outside(own_folder: Path) -> list[str]:
     return outside
 
 
-def test_every_root_name_resolves_inside_the_tests_own_temporary_folder(tmp_path: Path) -> None:
+def test_every_root_name_resolves_inside_the_tests_own_temporary_folder(
+    tmp_path: Path, no_live_broker_access: object, pytestconfig: pytest.Config
+) -> None:
+    # Collecting nested suites must not import the root conftest a second time.
+    root = pytestconfig.pluginmanager.get_plugin(
+        str(Path(__file__).with_name("conftest.py").resolve())
+    )
+    assert root is not None and type(no_live_broker_access) is root.LiveBrokerAccessGuard
+    assert Path.home() == root._home
+    assert sys.modules.get("tests.conftest", root) is root
     assert _names_outside(tmp_path) == []
     assert _REMOVED not in os.environ
     assert os.environ["SOTA_DATA_ROOT"] == os.environ["TIER0_DATA_ROOT"]

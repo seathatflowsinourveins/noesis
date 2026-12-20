@@ -635,6 +635,7 @@ def test_strict_scanner_cap_does_not_demote_paper(tmp_path, monkeypatch, subtest
     original = next(e for e in both["entries"] if e["symbol"] == "CBRS")
     for stamp, admit in (
         ("2026-12-01T14:34:59.123456789Z", True),
+        ("2026-12-01T14:35:00z", True),
         ("2026-12-01 14:35:00+00:00", True),
         ("2026-12-01T09:35:00-05:00", True),
         ("", False),
@@ -733,7 +734,7 @@ def test_strict_scanner_cap_does_not_demote_paper(tmp_path, monkeypatch, subtest
     ]
 
 
-def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path):
+def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path, monkeypatch, subtests):
     doc, _, _ = tiers._scan_with_one_mover("RTH", "LONG")
     run = tiers._run_p3_supervisor(
         tmp_path, tiers._paper_sims(), session="RTH", ticks=2, scan_doc=doc
@@ -771,6 +772,61 @@ def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path):
             for r in status["next_mover_rotation_queue"]
         )
 
+    from tests.test_wave2_after_alert_live_rank_finos629b_mcp16906 import (
+        _make_deterministic_clock_pair,
+    )
+
+    from tier0_sota.live import ranking_contract as rc
+
+    digest, error = rc.verify_release_code_digest()
+    assert digest and not error
+    for case, eligible, count, alert, expected in (
+        ("quiet", 0, 0, 0, "SCANNED"),
+        ("refused", 1, 1, 1, "ALL_ROWS_BLOCKED"),
+        ("partial", 2, 1, 0, "SCANNED"),
+        ("unavailable", 0, 0, 1, "UNAVAILABLE_INVALID"),
+    ):
+        with subtests.test(case=case), monkeypatch.context() as local:
+            now = datetime.now(UTC)
+            probe, _, _ = tiers._scan_with_one_mover("RTH", "LONG", now_utc=now)
+            clock, observer = _make_deterministic_clock_pair(now, digest)
+            local.setattr(rc, "capture_observer_clock_evidence", lambda obs=observer: obs)
+            probe["entries"].append(dict(probe["entries"][1], symbol="AMD"))
+            probe["entries"][0]["extreme_mover_eligible"] = eligible >= 1
+            probe["entries"][2]["extreme_mover_eligible"] = eligible == 2
+            probe.update(
+                schema_version="tier0.whole-market-movers.v2",
+                scan_code_digest=digest,
+                scan_clock_evidence=clock,
+                grand_market_ranking={
+                    "schema_version": "tier0.grand-market-ranking.v1",
+                    "scan_code_digest": digest if case != "unavailable" else "broken",
+                    "scan_clock_evidence": clock,
+                    "generated_at_utc": now.isoformat(),
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "risk_kernel_sha256": rc.RISK_KERNEL_SHA256,
+                    "universe_scanned": 3,
+                    "top_candidates": [],
+                    "disarmed_symbols": ["NVDA"] if eligible else [],
+                    "disarmed_candidates": [],
+                },
+            )
+            status = tiers._run_p3_supervisor(
+                tmp_path / case, tiers._paper_sims(), session="RTH", ticks=2, scan_doc=probe
+            ).status
+            assert status["shared_ranking_gate_rows"] == 3
+            assert status["shared_ranking_gate_blocked_rows"] == count
+            assert status["shared_ranking_gate_blocked_total"] == count
+            assert status["entry_scan_status"] == expected
+            assert status["shared_ranking_gate_eligible_rows"] == eligible
+            if case in {"quiet", "unavailable"}:
+                queue = status["next_mover_rotation_queue"]
+                reason = "NOT_ELIGIBLE" if case == "quiet" else expected
+                assert len(queue) == 3 and all(row["hold_reason"] == reason for row in queue)
+            registry, _ = export_prometheus_metrics(status)
+            assert registry.get_sample_value("tier0_paper_shared_ranking_gate_all_blocked") == alert
+
     doc["scan_code_digest"] = "broken"
     blocked = tiers._run_p3_supervisor(
         tmp_path / "blocked", tiers._paper_sims(), session="RTH", ticks=2, scan_doc=doc
@@ -780,12 +836,13 @@ def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path):
         == blocked["shared_ranking_gate_source_reason"]
         == "UNAVAILABLE_INVALID"
     )
-    assert blocked["shared_ranking_gate_blocked_total"] == 2
-    assert blocked["shared_ranking_gate_blocked_rows"] == blocked["shared_ranking_gate_rows"] == 2
+    assert blocked["shared_ranking_gate_blocked_total"] == 1
+    assert blocked["shared_ranking_gate_blocked_rows"] == 1
+    assert blocked["shared_ranking_gate_rows"] == 2
     queue = blocked["next_mover_rotation_queue"]
     assert len(queue) == 2 and all(r["hold_reason"] == "UNAVAILABLE_INVALID" for r in queue)
     registry, _ = export_prometheus_metrics(blocked)
-    assert registry.get_sample_value("tier0_paper_shared_ranking_gate_blocked_total") == 2
+    assert registry.get_sample_value("tier0_paper_shared_ranking_gate_blocked_total") == 1
     assert registry.get_sample_value("tier0_paper_shared_ranking_gate_all_blocked") == 1
     for quiet in ({"active_session": "CLOSED"}, {"shared_ranking_gate_rows": 0}):
         registry, _ = export_prometheus_metrics({**blocked, **quiet})

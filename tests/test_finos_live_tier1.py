@@ -1869,11 +1869,16 @@ def test_tv_ecosystem_convergence_widget(
     assert all(r["firewall_verified"] is True for r in conv_rows.values())
     assert all(r["live_execution_enabled"] is False for r in conv_rows.values())
 
-    # Manual 629B confirmations survive a failed scan. Scanner presets require the pack.
+    # Only the list requires a healthy pack to include staged_scan_presets.json.
+    # Preview and submit verify each preset's proof independently of the pack.
+    from functools import partial
+    from types import SimpleNamespace
     from unittest.mock import Mock
 
+    from tests import test_live_tiers as tiers
     from tests.test_tv_automation import _valid_alert
 
+    from tier0_sota.live import execution, paper_farm
     from tier0_sota.tv import bridge
 
     now = datetime(2026, 12, 9, 15, 1, tzinfo=UTC)
@@ -1919,11 +1924,16 @@ def test_tv_ecosystem_convergence_widget(
                 assert "0 active" not in placeholder["data_source"]
 
             local.setattr(main, "datetime", Mock(wraps=datetime, now=Mock(return_value=now)))
-            for symbol, path, staged_at in (
-                ("NVDA", folder / "staged_tv_presets.json", now - timedelta(minutes=1)),
-                ("AMD", folder / "staged_scan_presets.json", now),
+            manual_path = folder / "staged_tv_presets.json"
+            scan_path = folder / "staged_scan_presets.json"
+            staged = []
+            for symbol, path, origin, minutes in (
+                ("NVDA", manual_path, bridge.PresetOrigin.MANUAL_SCAN, 2),
+                ("MSFT", manual_path, bridge.PresetOrigin.SCAN, 1),
+                ("AMD", scan_path, bridge.PresetOrigin.SCAN, 0),
             ):
-                bridge.stage_tv_alert_preset(
+                staged_at = now - timedelta(minutes=minutes)
+                preset = bridge.stage_tv_alert_preset(
                     _valid_alert(
                         symbol=symbol,
                         venue="ALPACA",
@@ -1934,19 +1944,25 @@ def test_tv_ecosystem_convergence_widget(
                         ts_utc_ms=int(staged_at.timestamp() * 1000),
                     ),
                     venue="ALPACA",
-                    origin=bridge.PresetOrigin.SCAN,
+                    origin=origin,
                     scan_snapshot={},
                     staged_path=path,
                     now_utc=staged_at,
                 )
-            manual = json.loads((folder / "staged_tv_presets.json").read_text())["presets"][0]
-            scan_path = folder / "staged_scan_presets.json"
+                proof = json.loads(path.read_text())["preset_contracts_by_alert_id"][
+                    preset["alert_id"]
+                ]
+                assert proof["origin"] == origin.value
+                staged.append(preset)
+            manual, colocated, scan = staged
             scan_doc = json.loads(scan_path.read_text())
-            scan = scan_doc["presets"][0]
             scan_doc["presets"].append(dict(manual, symbol="DUP"))
             scan_path.write_text(json.dumps(scan_doc))
             rows = client.get(listing).json()
-            expected = [(manual["alert_id"], "NVDA", manual["staged_at_utc"])]
+            expected = [
+                (colocated["alert_id"], "MSFT", colocated["staged_at_utc"]),
+                (manual["alert_id"], "NVDA", manual["staged_at_utc"]),
+            ]
             if reason is None:
                 expected.insert(0, (scan["alert_id"], "AMD", scan["staged_at_utc"]))
             assert [
@@ -1964,9 +1980,57 @@ def test_tv_ecosystem_convergence_widget(
             main._FINOS_629B_SUBMIT_RECEIPTS[manual["alert_id"]] = {"status": "SUBMITTED"}
             reviewed = client.get(listing).json()
             assert [row["submit_status"] for row in reviewed] == (
-                ["SUBMITTED"] if reason else ["PREVIEWED", "SUBMITTED"]
+                ["PREVIEWED", "SUBMITTED"] if reason else ["PREVIEWED", "PREVIEWED", "SUBMITTED"]
             )
             assert all(row["preview_active"] and "preview_token" not in row for row in reviewed)
+            if kind == "bad":
+                sims = tiers._paper_sims()
+                farm = paper_farm.PaperFarmCoordinator(root, alpaca_clients=sims)
+                local.setattr(execution, "verify_paper_environment", lambda: None)
+                local.setattr(execution, "PaperFarmCoordinator", Mock(return_value=farm))
+                local.setattr(
+                    execution.ExtremeMoverScanner,
+                    "from_env",
+                    lambda: SimpleNamespace(data_client=tiers._FreshQuotes(now)),
+                )
+                local.setattr(
+                    execution,
+                    "submit_confirmed_tv_preset_paper",
+                    partial(execution.submit_confirmed_tv_preset_paper, now_utc=now),
+                )
+                local.setattr(main, "_FINOS_629B_CONSUMED_EXPIRY", {})
+                for preset in staged:
+                    order = {"alert_id": preset["alert_id"], "qty": 1, "dry_run": True}
+                    preview = client.post("/tier0/629b-paper-order/preview", json=order)
+                    assert (
+                        preview.status_code == 200 and preview.json()["symbol"] == preset["symbol"]
+                    )
+                    confirmation = {
+                        **order,
+                        "confirm_paper_only": True,
+                        "human_confirm_phrase": "CONFIRM PAPER ORDER",
+                        "preview_token": preview.json()["preview_token"],
+                    }
+                    # Revoking just this row's proof invalidates both steps.
+                    source = scan_path if preset is scan else manual_path
+                    original = source.read_bytes()
+                    invalid = json.loads(original)
+                    del invalid["preset_contracts_by_alert_id"][preset["alert_id"]]
+                    source.write_text(json.dumps(invalid))
+                    for step, payload in (("preview", order), ("submit", confirmation)):
+                        refused = client.post(f"/tier0/629b-paper-order/{step}", json=payload)
+                        assert (
+                            refused.status_code == 403
+                            and "display only" in refused.json()["detail"]
+                        )
+                    source.write_bytes(original)
+                    submit = client.post("/tier0/629b-paper-order/submit", json=confirmation)
+                    assert submit.status_code == 200, submit.text
+                    assert submit.json()["receipt"] == {
+                        "status": "DRY_RUN_VERIFIED",
+                        "preset_sha256": preview.json()["preset_sha256"],
+                    }
+                assert not any(sim.mutating_call_count for sim in sims.values())
             if reason:
                 assert (
                     client.get("/tier0/tv-half-auto-tickets").json()[0]["status"] == "UNAVAILABLE"

@@ -4904,6 +4904,58 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
         ),
         venue="ALPACA",
     )
+    from contextlib import contextmanager
+
+    from tier0_sota.tv import bridge
+
+    # Publication can wait on the staged file while a writer adds a valid preset.
+    later = pre_now + timedelta(seconds=3)
+    original_lock = bridge._staged_file_lock
+    for operation in ("setup", "refresh"):
+        for replay in (False, True):
+            with (
+                subtests.test(operation=operation, replay=replay),
+                pytest.MonkeyPatch.context() as clock,
+            ):
+                root = tmp_path / operation / str(replay)
+                pack = root / "tv_sota_pack"
+                pack.mkdir(parents=True)
+                movers = root / "live_whole_market_movers_manifest.json"
+                movers.write_text(
+                    scan_json(
+                        {
+                            "generated_at_utc": pre_now.isoformat(),
+                            "feed_sources": ["alpaca_sip"],
+                            "entries": [],
+                        }
+                    )
+                )
+                staged = pack / "staged_tv_presets.json"
+                fresh = {**retained, "staged_at_utc": later.isoformat()}
+                persist_staged_preset_record(staged, fresh, origin=PresetOrigin.MANUAL_SCAN)
+                wall = [pre_now]
+
+                @contextmanager
+                def delayed_lock(path, *, times=wall, **kwargs):
+                    with original_lock(path, **kwargs):
+                        times[0] = later
+                        yield
+
+                clock.setattr(bridge, "_staged_file_lock", delayed_lock)
+                clock.setattr(
+                    bridge.time, "time_ns", lambda times=wall: int(times[0].timestamp()) * 10**9
+                )
+                clock.setattr(publisher, "_wall_now", lambda: pre_now)
+                injected = pre_now if replay else None
+                if operation == "setup":
+                    run_preset_setup_automation(manifest_dir=root, now_utc=injected)
+                else:
+                    refresh_tickets_from_paths(
+                        movers_path=movers, out_dir=pack, venue="ALPACA", now_utc=injected
+                    )
+                kept = json.loads(staged.read_text())["presets"]
+                assert [row["alert_id"] for row in kept] == ([] if replay else [fresh["alert_id"]])
+
     retained["staged_at_utc"] = "2026-11-27T10:46:15+00:00"
     staged_path = pack_dir / "staged_tv_presets.json"
     retained_contract = persist_staged_preset_record(

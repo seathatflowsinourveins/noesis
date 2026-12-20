@@ -165,6 +165,12 @@ def test_dossier_requires_its_own_matching_scan(key: str, bound_scan: str | None
         paper_farm._decision_lineage(aapl, {**source, key: {**binding, "symbol": "AAPL"}})
         == expected
     )
+    preset = {**aapl, "dossier_hypothesis_id": "hyp"}
+    assert paper_farm._verified_preset_lineage(preset, {**preset, "symbol": "NVDA"}) == {}
+    assert paper_farm._verified_preset_lineage(preset, {**preset, "symbol": "aapl"}) == {
+        "scan_id": "original",
+        "dossier_hypothesis_id": "hyp",
+    }
     assert paper_farm._verified_preset_lineage(aapl, None) == {}
     assert paper_farm._verified_preset_lineage(aapl, {"scan_id": "later"}) == {}
 

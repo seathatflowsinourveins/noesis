@@ -2354,22 +2354,22 @@ def prune_and_archive_staged_presets(
     eff_duckdb = (
         duckdb_path if duckdb_path is not None else _resolve_tv_audit_duckdb_path(staged_path)
     )
-    ts_now = (now_utc or datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC)).astimezone(
-        UTC
-    )
-    now_ms = int(ts_now.timestamp() * 1000)
-    cur_sess = (
-        active_session.strip().upper()
-        if isinstance(active_session, str) and active_session.strip()
-        else _eng.classify_us_equity_session_et(now_ms * 1_000_000)
-    )
-
     pruned_counts: dict[str, int] = {
         "EXPIRED_SESSION": 0,
         "EXECUTED_ARCHIVED": 0,
         "LEGACY_PRUNED": 0,
     }
     with _staged_file_lock(staged_path):
+        # A writer may have staged a preset while this reader waited for the lock.
+        ts_now = (
+            now_utc or datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC)
+        ).astimezone(UTC)
+        now_ms = int(ts_now.timestamp() * 1000)
+        cur_sess = (
+            active_session.strip().upper()
+            if isinstance(active_session, str) and active_session.strip()
+            else _eng.classify_us_equity_session_et(now_ms * 1_000_000)
+        )
         if not staged_path.is_file():
             return {
                 "ok": True,

@@ -3931,6 +3931,7 @@ class PaperPerformanceAggregator:
                     "entry_scan_status",
                     "shared_ranking_gate_source_reason",
                     "shared_ranking_gate_rows",
+                    "shared_ranking_gate_eligible_rows",
                     "shared_ranking_gate_blocked_rows",
                     "shared_ranking_gate_blocked_total",
                     "malformed_scan_entries",
@@ -4529,13 +4530,16 @@ def export_prometheus_metrics(
     if gate_rows is not None:
         Gauge(
             "tier0_paper_shared_ranking_gate_all_blocked",
-            "Every scanned paper row was refused during the current session",
+            "The scan or all eligible paper rows were refused during the current session",
             registry=reg,
         ).set(
             int(
                 in_session
                 and gate_rows > 0
-                and gate_rows == manifest.get("shared_ranking_gate_blocked_rows")
+                and (
+                    bool(manifest.get("shared_ranking_gate_source_reason"))
+                    or manifest.get("entry_scan_status") == "ALL_ROWS_BLOCKED"
+                )
             )
         )
     if manifest.get("rule_201_state_corrupt") is not None:

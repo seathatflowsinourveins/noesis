@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 from uuid import uuid4
 
 import pytest
@@ -1255,9 +1255,12 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
                 soxs_subscribed.wait()  # Subscription or supervisor teardown, not a CPU deadline.
                 if stop_evt.is_set():
                     return
-                asyncio.run(
-                    self.callback(SimpleNamespace(symbol="SOXS", price=25.00, timestamp=fixed_now))
-                )
+                for price in (24.99, 25.00):
+                    asyncio.run(
+                        self.callback(
+                            SimpleNamespace(symbol="SOXS", price=price, timestamp=fixed_now)
+                        )
+                    )
                 stop_evt.set()
             assert stop_evt.wait(15)
 
@@ -1292,6 +1295,12 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     with monkeypatch.context() as reverse:
         _anchor_execution_clock(reverse, fixed_now)
         reverse.setattr(execution, "wait", poll_streams)
+        # Inject a Rule 201 hold at the dispatch boundary, then run real dispatch on retry.
+        admit = execution.admit_pending_reverse_on_tick
+        attempts = Mock(
+            side_effect=[(False, "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"), DEFAULT], wraps=admit
+        )
+        reverse.setattr(execution, "admit_pending_reverse_on_tick", attempts)
         # Item 835: a flat close is seen by the coverage pass, not by a rebuild on every tick.
         # A pass on every tick keeps this test bounded by reconciliations rather than seconds.
         reverse.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0.0)
@@ -1302,6 +1311,8 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     )
     assert status_doc["auto_reverses_dispatched_total"] == 1
     assert status_doc["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
+    assert status_doc["entry_hold_changes_total"]["REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"] == 1
+    assert "SOXS" not in status_doc["entry_holds"]
     # Rule 201 can restrict a short after flattening, never the sell that closes the long.
     assert any(
         r.symbol == "AMD"

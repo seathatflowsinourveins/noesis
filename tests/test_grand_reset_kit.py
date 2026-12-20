@@ -10863,9 +10863,14 @@ def test_active_storage_mountinfo_controls_docker_up_and_prod_sync(tmp_path: Pat
         ok_proc = _run_just(compose_args, base_env)
         assert ok_proc.returncode == 0, f"{compose_args}: {ok_proc.stdout}\n{ok_proc.stderr}"
         assert docker_log.is_file() and f"DOCKER_OK:{valid_data}" in docker_log.read_text("utf-8")
+        if compose_args[0] != "ibkr-up":
+            reflection = valid_data / "reflection"
+            assert reflection.is_dir() and reflection.stat().st_uid == os.getuid()
+            reflection.rmdir()
 
     ok_sync = _run_just(["prod-sync", str(source_ext4), "dry-run"], base_env)
     assert ok_sync.returncode == 0, ok_sync.stdout + ok_sync.stderr
+    assert not (valid_data / "reflection").exists()
     assert "PROD_SYNC_DRY_RUN_OK=1" in ok_sync.stdout
     assert _git(source_ext4, "rev-parse", "HEAD") == sha_a
     assert not (valid_state / "prod_sync_last_applied_sha").exists()

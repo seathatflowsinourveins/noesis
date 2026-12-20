@@ -24783,25 +24783,17 @@ def run_execution(
                 rank_path=evidence_dir / "conviction_potential_universe.json",
                 diagnostics=paper_scan_status,
             )
-            blocked = [row for row in rows.values() if row.get("shared_ranking_gate_blocked")]
-            gate_blocked_total += len(blocked)
-            reason = next(
-                (
-                    row.get("shared_ranking_gate_source_reason")
-                    for row in blocked
-                    if row.get("shared_ranking_gate_source_available") is False
-                ),
-                None,
-            )
+            blocked = sum(row.get("shared_ranking_gate_blocked") is True for row in rows.values())
+            gate_blocked_total += blocked
+            reason = paper_scan_status.get("shared_ranking_gate_source_reason")
             # Feed health stays independent of scanner admission and protection.
             paper_scan_status.update(
                 shared_ranking_gate_rows=len(rows),
-                shared_ranking_gate_blocked_rows=len(blocked),
-                shared_ranking_gate_source_reason=reason,
+                shared_ranking_gate_blocked_rows=blocked,
                 entry_scan_status=reason
                 or (
                     "ALL_ROWS_BLOCKED"
-                    if blocked and len(blocked) == len(rows)
+                    if blocked and blocked == paper_scan_status["shared_ranking_gate_eligible_rows"]
                     else "SCANNED"
                     if rows
                     else "EMPTY"
@@ -25075,7 +25067,11 @@ def run_execution(
             rotation_observation = {} if is_live else feedback_policy_fields(row)
             if not row.get("extreme_mover_eligible"):
                 hold_reason = "NOT_ELIGIBLE"
-                if not is_live and row.get("shared_ranking_gate_blocked"):
+                if not is_live and (
+                    paper_scan_status.get("shared_ranking_gate_source_reason")
+                    or row.get("shared_ranking_gate_blocked")
+                    or row.get("paper_invalid_time_fields")
+                ):
                     hold_reason = (
                         paper_scan_status.get("shared_ranking_gate_source_reason")
                         or "SHARED_RANKING_GATE_DISARMED"
@@ -25730,6 +25726,8 @@ def run_execution(
                 paper_scan_status.setdefault("rule_201_reason", "RULE_201_SSR")
                 _record_tick_skip(_rev_reason)
             if dispatched:
+                if not is_live:
+                    entry_holds.pop(sym, None)
                 report("ORDER_ACKNOWLEDGED")
             return
         if not is_live and sym in ibkr_candidates:
@@ -29122,11 +29120,18 @@ def submit_confirmed_tv_preset_live(
     live_dir = live_manifest_dir if live_manifest_dir is not None else default_live_manifest_dir()
     evidence_dir = _live_evidence_dir(live_dir, shared_dir)
 
-    from tier0_sota.tv.bridge import refuse_live_endpoints, validate_tv_alert_payload
+    from tier0_sota.tv.bridge import _expired, refuse_live_endpoints, validate_tv_alert_payload
 
     raw_preset, staged_source = _load_staged_tv_preset(
         evidence_dir, alert_id, for_confirmation=True
     )
+    now = now_utc or datetime.now(UTC)
+    now_ns = int(now.timestamp() * 1_000_000_000)
+    session = engine.classify_us_equity_session_et(now_ns)
+    if session == "CLOSED":
+        raise ValueError("Refused TV live preset execution while XNYS 24/5 session is CLOSED")
+    if _expired(raw_preset, now, session):
+        raise PermissionError("Staged TV preset expired. Stage a new preset for this session.")
     if raw_preset.get("semi_auto_confirmed") is not False:
         raise PermissionError("Staged TV preset must retain semi_auto_confirmed=False")
     refuse_live_endpoints(raw_preset)
@@ -29144,11 +29149,6 @@ def submit_confirmed_tv_preset_live(
         engine.LIVE_TIERED_VENUE_ID, intent="OPERATOR_CONFIRMED_ENTRY"
     )
 
-    now = now_utc or datetime.now(UTC)
-    now_ns = int(now.timestamp() * 1_000_000_000)
-    session = engine.classify_us_equity_session_et(now_ns)
-    if session == "CLOSED":
-        raise ValueError("Refused TV live preset execution while XNYS 24/5 session is CLOSED")
     raw_side = str(raw_preset.get("side") or "").strip().upper()
     raw_sess = str(raw_preset.get("session") or "").strip().upper()
     if raw_side == "SELL" and (session == "OVERNIGHT" or raw_sess == "OVERNIGHT"):

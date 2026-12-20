@@ -76,7 +76,7 @@ groups:
           category: risk_ops
           lane: paper
         annotations:
-          summary: "Paper entry gate rejected every scanned row or Rule 201 state is unreadable"
+          summary: "Paper entry gate rejected the scan or all eligible rows, or Rule 201 state is unreadable"
           description: "Check entry_scan_status and rule_201_reason in paper_farm_execution_status.json."
 
       - alert: Tier0EarlyMoverCompoundingStale

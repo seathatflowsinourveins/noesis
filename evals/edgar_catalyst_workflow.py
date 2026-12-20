@@ -1302,7 +1302,7 @@ def _funded_run_gate(
             f"USD {worst_case} would pass the monthly cap of USD "
             f"{monthly_cap_usd}; the run is refused"
         )
-    ledger.check_daily_cap(totals, worst_case)
+    ledger.check_daily_cap({"__pool_day__": state.pool_day_total_usd(now)}, worst_case)
     rotation = compute_pool_rotation_telemetry(
         month_total_usd=month_total,
         monthly_cap_usd=monthly_cap_usd,

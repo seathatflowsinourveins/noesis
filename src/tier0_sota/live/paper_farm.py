@@ -1761,6 +1761,10 @@ def _verified_preset_lineage(
     scan = _lineage_id(preset_reason.get("scan_id"))
     if scan is None or mover is None:
         return {}
+    symbol = str(preset_reason.get("symbol") or "").strip().upper()
+    mover_symbol = str(mover.get("symbol") or "").strip().upper()
+    if symbol and mover_symbol and symbol != mover_symbol:
+        return {}
     manifest_lineage = _decision_lineage(mover)
     if manifest_lineage.get("scan_id") != scan:
         return {}
@@ -4957,6 +4961,8 @@ def _paper_scanner_rows(
             )
             row["catalyst_factor"] = cf
 
+    eligible_before_gate: set[str] = set()
+
     def _ingest_pool(items: Any, *, pool_name: str, is_primary: bool = False) -> None:
         nonlocal bad_rows
         if not isinstance(items, (list, tuple)):
@@ -4975,6 +4981,7 @@ def _paper_scanner_rows(
                 row.pop("conviction_signal", None)
                 row.pop("conviction_leverage_ceiling", None)
                 row.pop("paper_disarm_bypass_reasons", None)
+                row.pop("shared_ranking_gate_blocked", None)
                 if not is_primary:
                     px_val = _opt_dec(
                         row.get("last_price")
@@ -4997,6 +5004,8 @@ def _paper_scanner_rows(
                     bad_rows += 1
                     continue
                 row["scanner_source_pools"] = [pool_name]
+                if row.get("extreme_mover_eligible") is True:
+                    eligible_before_gate.add(sym)
                 rows[sym] = row
             else:
                 pools = existing.setdefault("scanner_source_pools", [])
@@ -5108,6 +5117,7 @@ def _paper_scanner_rows(
         or any(_collection_is_malformed(doc.get(k)) for k in _all_outer_pool_keys)
     )
     embedded_ranking_malformed = grand_rank_raw is not None and valid_grand_rank is None
+    scan_refusal = None
 
     if valid_grand_rank is not None:
         # R13 #3: Validate EVERY embedded collection, element type, tracks, and disarmed_symbols
@@ -5325,6 +5335,8 @@ def _paper_scanner_rows(
             sg_source_reason = "UNAVAILABLE_TEMPORAL_VIOLATION"
         else:
             sg_source_reason = sg_view["source_reason"]
+        if (governed_scan and not sg_source_available) or raw_gov_malformed or not pf_temporal_ok:
+            scan_refusal = sg_source_reason or "UNAVAILABLE_INVALID"
         sg_rows: Mapping[str, Mapping[str, Any]] = sg_view["rows_by_sym"]
         sg_disarmed: set[str] = sg_view["disarmed_symbols"]
 
@@ -5450,12 +5462,7 @@ def _paper_scanner_rows(
 
             # 1. Source availability on governed scans, malformed pools/stamps, & independent
             #    forced_ineligible ALWAYS revoke eligibility BEFORE any feedback exemption!
-            if (
-                (governed_scan and not sg_source_available)
-                or raw_gov_malformed
-                or not pf_temporal_ok
-                or is_forced_ineligible
-            ):
+            if scan_refusal is not None or is_forced_ineligible:
                 target_row["shared_ranking_gate_blocked"] = True
                 target_row["extreme_mover_eligible"] = False
                 continue
@@ -5504,28 +5511,28 @@ def _paper_scanner_rows(
         )
         no_emb_temporal_ok = stamps_ok
         if grand_rank_raw is not None or raw_stamps_malformed:
-            fail_reason = "UNAVAILABLE_INVALID"
+            scan_refusal = "UNAVAILABLE_INVALID"
         elif not no_emb_temporal_ok:
-            fail_reason = "UNAVAILABLE_TEMPORAL_VIOLATION"
+            scan_refusal = "UNAVAILABLE_TEMPORAL_VIOLATION"
         else:
-            fail_reason = "UNAVAILABLE_MISSING"
+            scan_refusal = "UNAVAILABLE_MISSING"
         for target_row in rows.values():
             target_row["shared_ranking_gate_source_available"] = False
-            target_row["shared_ranking_gate_source_reason"] = fail_reason
+            target_row["shared_ranking_gate_source_reason"] = scan_refusal
             target_row["shared_gate_eligible"] = False
             target_row["shared_ranking_gate_blocked"] = True
             target_row["extreme_mover_eligible"] = False
     elif outer_extra_malformed or embedded_ranking_malformed or not stamps_ok:
         # R11 #1 + R12 #2/#3 + R14 #3: Even without governance stamps, malformed scanner pools,
         # invalid supplied embedded rankings, or future timestamps fail closed unconditionally.
-        fail_r = (
+        scan_refusal = (
             "UNAVAILABLE_INVALID"
             if (outer_extra_malformed or embedded_ranking_malformed)
             else "UNAVAILABLE_TEMPORAL_VIOLATION"
         )
         for target_row in rows.values():
             target_row["shared_ranking_gate_source_available"] = False
-            target_row["shared_ranking_gate_source_reason"] = fail_r
+            target_row["shared_ranking_gate_source_reason"] = scan_refusal
             target_row["shared_gate_eligible"] = False
             target_row["shared_ranking_gate_blocked"] = True
             target_row["extreme_mover_eligible"] = False
@@ -5600,6 +5607,8 @@ def _paper_scanner_rows(
 
     if diagnostics is not None:
         diagnostics.update(
+            shared_ranking_gate_source_reason=scan_refusal,
+            shared_ranking_gate_eligible_rows=len(eligible_before_gate),
             malformed_scan_entries=bad_rows,
             invalid_row_times=dict(time_counts),
             invalid_information_times=dict(info_counts),
@@ -5622,6 +5631,9 @@ def _paper_scanner_rows(
             row["shared_gate_eligible"] = False
             row["shared_ranking_gate_blocked"] = True
             row["extreme_mover_eligible"] = False
+        # An already ineligible row did not lose an entry to the gate.
+        if sym not in eligible_before_gate:
+            row.pop("shared_ranking_gate_blocked", None)
         lineage = _decision_lineage(row, doc)
         row.pop("dossier_hypothesis_id", None)
         row.update(lineage)

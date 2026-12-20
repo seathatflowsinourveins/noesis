@@ -1324,11 +1324,12 @@ def _validate_doc_temporal_bounds(
         if paper_invalid_fields is not None and isinstance(raw_val, str):
             # A paper row may use an explicit exchange offset or nanosecond precision.
             match = re.fullmatch(
-                r"\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d:\d\d(?:[.,](\d+))?(?:Z|[+-]\d\d:?[0-5]\d)", raw_val
+                r"\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d:\d\d(?:[.,](\d+))?(?:[Zz]|[+-]\d\d:?[0-5]\d)",
+                raw_val,
             )
             if match:
                 try:
-                    instant = datetime.fromisoformat(raw_val).astimezone(UTC)
+                    instant = datetime.fromisoformat(raw_val.upper()).astimezone(UTC)
                     if (match[1] or "")[6:].strip("0"):
                         instant += timedelta(microseconds=1)
                     return instant <= as_of_utc

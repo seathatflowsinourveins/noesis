@@ -1882,6 +1882,16 @@ def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
         in compose["services"]["dagster-code-server"]["volumes"]
     )
 
+    recipes = (REPO_ROOT / "justfile").read_text().splitlines()
+    folders = [
+        line.split(" in ", 1)[1].split(";")[0].split()
+        for line in recipes
+        if line.strip().startswith(("for data_sub in ", "for prod_data_sub in "))
+    ]
+    assert len(folders) == 3 and all("reflection" in paths for paths in folders)
+    assert recipes.count('    mkdir -p -- "${data_root}/reflection"') == 2
+    assert '      mkdir -p -- "${prod_data_root}/reflection"' in recipes
+
     # Writer/reader round-trip via definitions._resolve_data_root() + performance snapshot.
     import hashlib
 
