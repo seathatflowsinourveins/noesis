@@ -844,6 +844,7 @@ def test_t4_s05_flash_crash_circuit_breaker_and_fault_injection_week(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("catalyst_data_root")
 def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
     pit_catalyst_bundle: PITCatalystUniverseBundle,
     tmp_path: Path,
@@ -977,7 +978,7 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
     openbb_widgets = normalize_openbb_widget_specs(widget_spec_fn())
     ast_violations = count_zero_self_invention_violations(REPO_ROOT)
     _, base_prom = performance.export_prometheus_metrics({"per_lane": {}, "summary": {}})
-    cat_prom = export_cat_metrics()
+    cat_prom = export_cat_metrics(feed_staleness_seconds={"sec_edgar": 120.0})
     emitted_metrics = tuple(
         sorted(
             set(parse_prometheus_metric_names(base_prom))

@@ -11,8 +11,10 @@ import subprocess
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import polars as pl
 import pytest
 import yaml
+from tests.test_catalyst_schedule import _build_m2_fixture_dir
 
 from tier0_sota import catalysts as cat
 from tier0_sota.live import performance as perf
@@ -26,36 +28,206 @@ _TIER0_METRIC_RE = re.compile(r"\btier0_[a-z0-9_]+\b")
 
 
 def test_finos_catalyst_schedule_export_offline_baseline_and_categories(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
+    from functools import partial
+    from types import SimpleNamespace
+
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import Gauge, InMemoryMetricReader
+
+    from tier0_sota.live import compounding_feedback, paper_farm, runner
+    from tier0_sota.openbb_backend import main as dashboard
+
+    monkeypatch.setattr(
+        compounding_feedback,
+        "read_json_retry",
+        partial(compounding_feedback.read_json_retry, retry_secs=0.0),
+    )
+    monkeypatch.setattr(perf, "collect_workstation_resource_telemetry", lambda **_: {})
+    for case in ("full", "missing", "broken", "unusable", "none"):
+        with subtests.test(case):
+            root = tmp_path / case
+            manifests = root / "manifests"
+            manifests.mkdir(parents=True)
+            monkeypatch.setenv("TIER0_DATA_ROOT", str(root))
+            monkeypatch.setattr(dashboard, "MANIFEST_DIR", manifests)
+            lake = root / "prewall-lake" / "public-tables"
+            if case == "unusable":
+                lake.mkdir(parents=True)
+                (lake / "sec_filings.parquet").write_bytes(b"broken")
+            elif case != "none":
+                _build_m2_fixture_dir(lake)
+                if case == "full":
+                    path = lake / "sec_filings.parquet"
+                    filings = pl.read_parquet(path)
+                    more = pl.DataFrame(
+                        [
+                            (9100001, "2026-10-01", f"2026-10-01T23:59:{i:02d}Z", "SC 13D", "")
+                            for i in range(25)
+                        ],
+                        schema=filings.schema,
+                        orient="row",
+                    )
+                    pl.concat([filings, more]).write_parquet(path)
+                fda = lake / "fda_catalysts.parquet"
+                if case == "missing":
+                    fda.unlink()
+                elif case == "broken":
+                    fda.write_bytes(b"broken")
+            exported = perf.build_finos_catalyst_schedule_export()
+            assert "EVT_BASE_" not in json.dumps(exported)
+            reader = InMemoryMetricReader()
+            provider = MeterProvider(metric_readers=[reader])
+            try:
+                farm = paper_farm.PaperFarmCoordinator(
+                    manifests,
+                    alpaca_clients={
+                        acct: SimpleNamespace(paper=True) for acct in perf.ALPACA_LANE_PROFILES
+                    },
+                )
+                for lane in farm.lanes.values():
+                    with paper_farm.open_bounded_duckdb(lane.duckdb_path) as conn:
+                        paper_farm.ensure_tca_table(conn)
+                        paper_farm.ensure_wire_table(conn)
+                monkeypatch.setattr(
+                    runner,
+                    "aggregate_paper_farm_performance",
+                    partial(perf.aggregate_paper_farm_performance, meter_provider=provider),
+                )
+                runner.publish_matched_observer_manifests(
+                    manifests,
+                    farm=farm,
+                    inventory_checks={},
+                    publication_generation_id=case,
+                    deferred_status_writes={acct: {"observation": True} for acct in farm.lanes},
+                    prom_output_path=manifests / "metrics.prom",
+                )
+                assert perf.verify_matched_publication_pair(manifests)["ok"]
+                data = reader.get_metrics_data()
+                assert data
+                gauges = {
+                    m.name: m.data.data_points
+                    for r in data.resource_metrics
+                    for s in r.scope_metrics
+                    for m in s.metrics
+                    if isinstance(m.data, Gauge)
+                }
+            finally:
+                provider.shutdown()
+            assert "tier0.host.tmp.used_pct" in gauges
+            assert "tier0.catalyst.feed_staleness_seconds" not in gauges
+            paper = json.loads(
+                (manifests / "paper_farm_live_performance_manifest.json").read_text()
+            )
+            page = dashboard.get_catalyst_schedule_full()
+            assert exported == paper["catalyst_schedule"] == page
+            rows = dashboard.get_catalyst_schedule()
+            prom = (manifests / "metrics.prom").read_text()
+            assert not re.search(r"^tier0_catalyst_feed_staleness_seconds", prom, re.M)
+            summary = page["summary"]
+            assert summary["sec_window_start"] == "2026-09-25"
+            assert summary["sec_window_end"] == "2026-10-01"
+            assert summary["metadata"] == page["metadata"]
+            counts = page["metadata"]
+            [source_summary] = dashboard.get_catalyst_schedule("SUMMARY")
+            assert counts.items() <= source_summary.items()
+            assert source_summary["reason"] == summary["reason"]
+            assert source_summary["sec_window_end"] == "2026-10-01"
+            if case in ("none", "unusable"):
+                if case == "unusable":
+                    assert source_summary["sec_filings_unavailable"] == 1
+                assert not re.search(r"^tier0_catalyst_", prom, re.M)
+                assert not any(name.startswith("tier0.catalyst.") for name in gauges)
+                assert not rows and summary["reason"] and summary["status"] == "unavailable"
+                assert not dashboard.get_catalyst_incentive_factors()
+                assert not dashboard.get_catalyst_research_insights()
+                continue
+            assert len(rows) == sum(p.value for p in gauges["tier0.catalyst.events_total"])
+            assert "tier0.catalyst.incentive_leverage_cap" in gauges
+            assert "tier0_catalyst_events_total{" in prom
+            assert counts["sec_filings_unreadable_count"] == counts["unreadable_time_count"] == 1
+            assert counts["unreadable_items_count"] == 0
+            assert (
+                counts.get("fda_catalysts_unavailable")
+                == {"full": 0, "missing": None, "broken": 1}[case]
+            )
+            assert bool(dashboard.get_catalyst_schedule("FDA_CATALYST")) == (case == "full")
+            sec = dashboard.get_catalyst_schedule("SEC_FILING")
+            assert sec and all(
+                "2026-09-25" <= row["scheduled_date_utc"][:10] <= "2026-10-01" for row in sec
+            )
+            assert all(n <= 16 for n in page["category_counts"].values())
+            assert 0 < len(dashboard.get_catalyst_incentive_factors()) <= 16
+            assert not dashboard.get_catalyst_research_insights()
+            assert any(row["scheduled_date_utc"].startswith("2027") for row in rows)
+            if case == "full":
+                assert len(sec) == 16
+                assert {row["category"] for row in rows} == {c.value for c in cat.CatalystCategory}
+                for cit in page["upstream_citations"]:
+                    assert cat.is_allowed_spdx_and_source(
+                        cit["spdx_license"], cit["source_repo_or_api"]
+                    )
+    with subtests.test("direct"):
+        assert cat.build_finos_catalyst_schedule_payload()["openbb_rows"] == []
+
+    # Round-trip a partial lake with numeric identifiers and post-seal plans.
+    lake = tmp_path / "numbers" / "public-tables"
+    lake.mkdir(parents=True)
+    titles = [
+        "ACME NDA 20261005 approval",
+        "ACME Clinical Trial NCT20261005 Phase 3",
+        "ACME Contract 2026-1005 Award",
+        "ACME 20261005 shares offering",
+        "ACME NDA 20261016 approval",
+        "ACME Reference 2026/10-05",
+        "ACME NCT2026-10-05 and 2026-10-05B",
+    ]
+    fda_path = lake / "fda_catalysts.parquet"
+    plans = pl.DataFrame({"headline": titles}).with_columns(
+        event_id=pl.Series([f"EVT_20261005_{i:02d}" for i in range(len(titles))]),
+        symbol=pl.lit("ACME"),
+        target_date_utc=pl.lit("2026-11-02T14:00:00Z"),
+        known_at_ns=pl.lit(1790800000000000000),
+        spdx_license=pl.lit("CC0-1.0"),
+        citation_source=pl.lit("openfda"),
+    )
+    with subtests.test("numeric titles"):
+        plans.write_parquet(fda_path)
+        doc = perf.build_finos_catalyst_schedule_export(data_root=lake.parent)
+        assert {r["title"] for r in doc["openbb_rows"]} == set(titles)
+        assert cat.read_finos_catalyst_schedule(doc) == doc
+
+    with subtests.test("insight beyond the first sixteen"):
+        ids = [f"EVT_{i:02d}" for i in range(25)]
+        pl.concat([plans.head(1)] * len(ids)).with_columns(
+            event_id=pl.Series(ids), headline=pl.lit("ACME advisory meeting")
+        ).write_parquet(fda_path)
+        doc = perf.build_finos_catalyst_schedule_export(
+            data_root=lake.parent, research_insights=[{"cited_event_ids": [ids[0], ids[-1]]}]
+        )
+        assert {r["event_id"] for r in doc["openbb_rows"]} == {*ids[:16], ids[-1]}
+        assert cat.read_finos_catalyst_schedule(doc) == doc
+
+
+def test_finos_catalyst_schedule_export_pit_and_lwc_markers_strictly_ascending(
     tmp_path: pathlib.Path,
 ) -> None:
-    out_file = tmp_path / "finos_catalyst_schedule.json"
-    payload = perf.build_finos_catalyst_schedule_export(
-        as_of_ns=_DEFAULT_AS_OF_NS,
-        output_path=out_file,
-    )
-    assert out_file.is_file()
-    disk_doc = json.loads(out_file.read_text(encoding="utf-8"))
-    assert payload == disk_doc
-    assert payload["schema_version"] == "tier0.finos-catalyst-schedule.v1"
-    assert payload["as_of_ns"] == _DEFAULT_AS_OF_NS
-    assert payload["prewall_enforced"] is True
-
-    required_cats = {c.value for c in cat.CatalystCategory}
-    present_cats = {row["category"] for row in payload["openbb_rows"]}
-    assert present_cats == required_cats
-    assert set(payload["category_counts"]) == required_cats
-    assert payload["incentive_factors"]
-    assert payload["research_insights"]
-    assert payload["upstream_citations"]
-
-    for cit in payload["upstream_citations"]:
-        assert cit["source_repo_or_api"]
-        assert cit["spdx_license"]
-        assert cat.is_allowed_spdx_and_source(cit["spdx_license"], cit["source_repo_or_api"])
-
-
-def test_finos_catalyst_schedule_export_pit_and_lwc_markers_strictly_ascending() -> None:
-    payload = perf.build_finos_catalyst_schedule_export(as_of_ns=_DEFAULT_AS_OF_NS)
+    """Equal marker times stack on one bar. Keep the historical test ID for shard timing."""
+    paths = _build_m2_fixture_dir(tmp_path / "public-tables")
+    pl.DataFrame(
+        {
+            "cik": [9100001, 9100002],
+            "form": ["10-K"] * 2,
+            "filed": ["2026-10-01"] * 2,
+            "accepted": ["2026-10-01T23:59:59Z"] * 2,
+        }
+    ).write_parquet(paths["sec_filings"])
+    payload = perf.build_finos_catalyst_schedule_export(data_root=tmp_path)
+    assert [m["time"] for m in payload["lwc_markers"] if m["category"] == "SEC_FILING"] == [
+        1790899199
+    ] * 2
+    assert cat.read_finos_catalyst_schedule(payload) == payload
     for row in payload["openbb_rows"]:
         assert isinstance(row["known_at_ns"], int)
         assert 0 < row["known_at_ns"] <= _DEFAULT_AS_OF_NS
@@ -67,7 +239,7 @@ def test_finos_catalyst_schedule_export_pit_and_lwc_markers_strictly_ascending()
         ts = marker["time"]
         assert isinstance(ts, int)
         assert 0 < ts < 10_000_000_000
-        assert ts > prev_ts
+        assert ts >= prev_ts
         prev_ts = ts
 
     with pytest.raises(cat.PreWallViolationError):
@@ -108,6 +280,17 @@ def test_catalyst_prometheus_and_otel_metrics_parity(tmp_path: pathlib.Path) -> 
         assert metric in prom_text
     assert "7200" in prom_text
 
+    # Reuse the registry just as an in-process caller can across publication cycles.
+    from prometheus_client import CollectorRegistry
+
+    registry = CollectorRegistry()
+    first = perf.export_catalyst_prometheus_metrics(
+        registry=registry, feed_staleness_seconds={"sec_edgar": 120.0}
+    )
+    assert 'tier0_catalyst_feed_staleness_seconds{feed="sec_edgar"} 120.0' in first
+    second = perf.export_catalyst_prometheus_metrics(registry=registry)
+    assert not re.search(r"^tier0_catalyst_", second, re.M)
+
     otel_rep = perf.record_otel_metrics(
         {
             "per_lane": {},
@@ -116,14 +299,20 @@ def test_catalyst_prometheus_and_otel_metrics_parity(tmp_path: pathlib.Path) -> 
         }
     )
     otel_names = set(otel_rep["otel_metric_names"])
-    assert {
-        "tier0.catalyst.events_total",
-        "tier0.catalyst.feed_staleness_seconds",
-        "tier0.catalyst.incentive_leverage_cap",
-    } <= otel_names
+    assert "tier0.catalyst.feed_staleness_seconds" in otel_names
+    assert "tier0.catalyst.events_total" not in otel_names
+    assert "tier0.catalyst.incentive_leverage_cap" not in otel_names
 
 
-def test_grafana_dashboard_and_prometheus_rules_1to1_parity() -> None:
+def test_grafana_dashboard_and_prometheus_rules_1to1_parity(
+    tmp_path: pathlib.Path, subtests: pytest.Subtests
+) -> None:
+    from collections import Counter
+
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import Gauge, InMemoryMetricReader
+    from prometheus_client.parser import text_string_to_metric_families
+
     dash_path = REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0_catalyst_intelligence.json"
     rules_path = REPO_ROOT / "docker" / "prometheus_rules.yml"
     assert dash_path.is_file()
@@ -139,19 +328,6 @@ def test_grafana_dashboard_and_prometheus_rules_1to1_parity() -> None:
         for target in panel["targets"]:
             panel_metrics.update(_TIER0_METRIC_RE.findall(target["expr"]))
 
-    _, base_prom = perf.export_prometheus_metrics({"per_lane": {}, "summary": {}})
-    cat_prom = perf.export_catalyst_prometheus_metrics()
-    non_comment_prom = "\n".join(
-        line
-        for line in (base_prom + "\n" + cat_prom).splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    )
-    emitted_metrics = set(_TIER0_METRIC_RE.findall(non_comment_prom))
-    assert panel_metrics
-    assert panel_metrics <= emitted_metrics, (
-        f"Phantom Grafana panel metrics: {sorted(panel_metrics - emitted_metrics)}"
-    )
-
     rules_doc = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
     alert_names = {
         rule["alert"]
@@ -163,6 +339,107 @@ def test_grafana_dashboard_and_prometheus_rules_1to1_parity() -> None:
     assert "Tier0ExtendedHoursProtectionDrop" in alert_names
     assert "Tier0CatalystFeedStale" in alert_names
     assert "Tier0CatalystScheduleEmpty" in alert_names
+    rules = {
+        r["alert"]: r["expr"]
+        for g in rules_doc["groups"]
+        for r in g["rules"]
+        if r.get("alert", "").startswith("Tier0Catalyst")
+    }
+    panels = {p["id"]: p["targets"][0]["expr"] for p in dash_doc["panels"]}
+    events, age, cap = (
+        "tier0_catalyst_" + suffix
+        for suffix in ("events_total", "feed_staleness_seconds", "incentive_leverage_cap")
+    )
+    assert panel_metrics == {events, age, cap}
+    _build_m2_fixture_dir(tmp_path / "public-tables")
+    full = perf.build_finos_catalyst_schedule_export(data_root=tmp_path)
+    full["metadata"] = dict.fromkeys(full["metadata"], 0)
+    empty = cat.build_finos_catalyst_schedule_payload()
+    empty["metadata"] = full["metadata"]
+    unavailable = cat.build_finos_catalyst_schedule_payload()
+    refused = {**full, "metadata": {}}
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    meter = provider.get_meter("catalyst-test")
+    try:
+        perf._emit_catalyst_otel_gauges(
+            {"catalyst_feed_staleness_seconds": {"sec_edgar": 120.0}}, meter
+        )
+        assert reader.get_metrics_data()
+        for case, payload in (
+            ("full", full),
+            ("unavailable", unavailable),
+            ("empty", empty),
+            ("refused", refused),
+        ):
+            with subtests.test(case):
+                manifest = {"catalyst_schedule": payload}
+                _, text = perf.export_prometheus_metrics(manifest)
+                samples = [
+                    (s.name, s.labels, s.value)
+                    for family in text_string_to_metric_families(text)
+                    for s in family.samples
+                    if s.name in panel_metrics
+                ]
+                perf._emit_catalyst_otel_gauges(manifest, meter)
+                data = reader.get_metrics_data()
+                points = [
+                    (m.name.replace(".", "_"), dict(p.attributes or {}), p.value)
+                    for r in (data.resource_metrics if data else [])
+                    for scope in r.scope_metrics
+                    for m in scope.metrics
+                    if isinstance(m.data, Gauge)
+                    for p in m.data.data_points
+                ]
+                assert points == samples
+                series = {name: [v for n, _, v in samples if n == name] for name in panel_metrics}
+                ev, ages, caps = series[events], series[age], series[cap]
+                assert not ages
+                assert bool(caps) == (case == "full")
+                assert bool(ev) == (case in ("empty", "full"))
+                if case == "empty":
+                    assert samples == [(events, {}, 0)]
+                # Evaluate the exact configured expressions. Empty vectors stay absent.
+                by_category = Counter()
+                by_direction = Counter(
+                    (row["category"], row["direction"]) for row in payload["openbb_rows"]
+                )
+                for name, labels, value in samples:
+                    if name == events:
+                        by_category[labels.get("category")] += int(value)
+                results = {
+                    **series,
+                    f"sum({events})": sum(ev) if ev else None,
+                    f"max({age})": max(ages, default=None),
+                    f"max({cap})": max(caps, default=None),
+                    f"count({cap})": len(caps) if caps else None,
+                    f"sum by (category) ({events})": by_category,
+                    f"max by (feed) ({age}) > 3600": any(a > 3600 for a in ages),
+                    f"absent({events}) or sum({events}) == 0": not ev or sum(ev) == 0,
+                    f"min by (symbol) ({cap}) < 1.0": any(c < 1 for c in caps),
+                }
+                rows = full["openbb_rows"] if case == "full" else []
+                factors = full["incentive_factors"] if case == "full" else []
+                limits = [float(f["auto_leverage_multiplier_cap"]) for f in factors]
+                assert {name: results[expr] for name, expr in rules.items()} == {
+                    "Tier0CatalystScheduleEmpty": case != "full",
+                    "Tier0CatalystLeverageCapDelevered": any(c < 1 for c in limits),
+                    "Tier0CatalystFeedStale": False,
+                }
+                assert {i: results[expr] for i, expr in panels.items()} == {
+                    1: len(rows) if case in ("full", "empty") else None,
+                    2: None,
+                    3: max(limits, default=None),
+                    4: len(limits) or None,
+                    5: Counter(row["category"] for row in rows),
+                    6: [],
+                    7: limits,
+                    8: list(by_direction.values())
+                    if case == "full"
+                    else ([0] if case == "empty" else []),
+                }
+    finally:
+        provider.shutdown()
 
 
 def test_tv_cockpit_integrates_catalyst_schedule_lwc_v5() -> None:
@@ -180,6 +457,8 @@ def test_tv_cockpit_integrates_catalyst_schedule_lwc_v5() -> None:
 
 
 def test_docs_zensical_and_risk_sha256_invariants(tmp_path: pathlib.Path) -> None:
+    guide = (REPO_ROOT / "docs/catalyst_schedule.md").read_text()
+    assert "ascending; events in the same second share a time" in guide
     risk_sha = hashlib.sha256(
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
     ).hexdigest()
