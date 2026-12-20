@@ -2354,7 +2354,9 @@ def prune_and_archive_staged_presets(
     eff_duckdb = (
         duckdb_path if duckdb_path is not None else _resolve_tv_audit_duckdb_path(staged_path)
     )
-    ts_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    ts_now = (now_utc or datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC)).astimezone(
+        UTC
+    )
     now_ms = int(ts_now.timestamp() * 1000)
     cur_sess = (
         active_session.strip().upper()
@@ -3201,6 +3203,7 @@ def stage_symbol_from_live_quote(
         watchlist_path=watchlist_path,
         venue=venue,
         live_intake=False,
+        now_utc=now_utc,
         expected_source=cast(_IntakeSource, quote_res["payload"]["data_source"]),
         observed_data_source=quote_res["observed_data_source"],
         observed_data_ts_utc_ms=quote_res["observed_data_ts_utc_ms"],

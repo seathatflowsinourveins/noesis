@@ -1870,6 +1870,13 @@ def test_tv_ecosystem_convergence_widget(
     assert all(r["live_execution_enabled"] is False for r in conv_rows.values())
 
     # Manual 629B confirmations survive a failed scan. Scanner presets require the pack.
+    from unittest.mock import Mock
+
+    from tests.test_tv_automation import _valid_alert
+
+    from tier0_sota.tv import bridge
+
+    now = datetime(2026, 12, 9, 15, 1, tzinfo=UTC)
     listing = "/tier0/629b-paper-order/staged"
     for kind, reason in (
         ("good", None),
@@ -1911,24 +1918,37 @@ def test_tv_ecosystem_convergence_widget(
                 assert placeholder["reason"] == reason
                 assert "0 active" not in placeholder["data_source"]
 
-            manual = dict(
-                alert_id="manual",
-                symbol="NVDA",
-                session="RTH",
-                side="BUY",
-                trigger_price=120,
-                semi_auto_confirmed=False,
-                staged_at_utc="2026-12-09T15:00:00Z",
-            )
-            scan = dict(manual, alert_id="scan", symbol="AMD", staged_at_utc="2026-12-09T15:01:00Z")
-            (folder / "staged_tv_presets.json").write_text(json.dumps({"presets": [manual]}))
-            (folder / "staged_scan_presets.json").write_text(
-                json.dumps({"presets": [scan, dict(manual, symbol="DUP")]})
-            )
+            local.setattr(main, "datetime", Mock(wraps=datetime, now=Mock(return_value=now)))
+            for symbol, path, staged_at in (
+                ("NVDA", folder / "staged_tv_presets.json", now - timedelta(minutes=1)),
+                ("AMD", folder / "staged_scan_presets.json", now),
+            ):
+                bridge.stage_tv_alert_preset(
+                    _valid_alert(
+                        symbol=symbol,
+                        venue="ALPACA",
+                        session="RTH",
+                        order_type="STOP_MARKET",
+                        limit_collar_bps=0.0,
+                        data_source="alpaca_sip",
+                        ts_utc_ms=int(staged_at.timestamp() * 1000),
+                    ),
+                    venue="ALPACA",
+                    origin=bridge.PresetOrigin.SCAN,
+                    scan_snapshot={},
+                    staged_path=path,
+                    now_utc=staged_at,
+                )
+            manual = json.loads((folder / "staged_tv_presets.json").read_text())["presets"][0]
+            scan_path = folder / "staged_scan_presets.json"
+            scan_doc = json.loads(scan_path.read_text())
+            scan = scan_doc["presets"][0]
+            scan_doc["presets"].append(dict(manual, symbol="DUP"))
+            scan_path.write_text(json.dumps(scan_doc))
             rows = client.get(listing).json()
-            expected = [("manual", "NVDA", manual["staged_at_utc"])]
+            expected = [(manual["alert_id"], "NVDA", manual["staged_at_utc"])]
             if reason is None:
-                expected.insert(0, ("scan", "AMD", scan["staged_at_utc"]))
+                expected.insert(0, (scan["alert_id"], "AMD", scan["staged_at_utc"]))
             assert [
                 (row["alert_id"], row["symbol"], row["staged_at_utc"]) for row in rows
             ] == expected
@@ -1941,7 +1961,7 @@ def test_tv_ecosystem_convergence_widget(
                     json={"alert_id": row["alert_id"], "qty": 1, "dry_run": True},
                 )
                 assert preview.status_code == 200 and preview.json()["broker_calls"] == 0
-            main._FINOS_629B_SUBMIT_RECEIPTS["manual"] = {"status": "SUBMITTED"}
+            main._FINOS_629B_SUBMIT_RECEIPTS[manual["alert_id"]] = {"status": "SUBMITTED"}
             reviewed = client.get(listing).json()
             assert [row["submit_status"] for row in reviewed] == (
                 ["SUBMITTED"] if reason else ["PREVIEWED", "SUBMITTED"]
