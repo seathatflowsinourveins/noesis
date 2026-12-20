@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 
 import pytest
@@ -219,12 +218,11 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     assert refl_rep["present"] is True
     assert refl_rep["active_materialized"] is True
     assert refl_rep["risk_sha256_match"] is True
-    assert (manifests_dir / "compounding_self_reflection_manifest.json").is_file()
-    # The reflection opens its default Optuna store under the state root. The shared fixture
-    # points that at this test's own folder, so the store is written here and nowhere else.
-    state_root = pathlib.Path(os.environ["TIER0_STATE_ROOT"])
-    assert state_root.is_relative_to(tmp_path)
-    assert (state_root / "mlflow" / "optuna.db").is_file()
+    isolated = tmp_path / "reflection" / "offline"
+    assert (isolated / "compounding_self_reflection_manifest.json").is_file()
+    assert (isolated / "state" / "optuna.db").is_file()
+    assert not (manifests_dir / "compounding_self_reflection_manifest.json").exists()
+    assert not (manifests_dir / "compounding_feedback_policy_manifest.json").exists()
 
 
 def test_sim_vs_paper_parity_perold_order_and_notional_weighting(
@@ -1053,6 +1051,31 @@ def test_item678_dagster_schedules_stopped_offline_default_and_reflection_fit_pi
     assert isinstance(rep, dict)
     assert captured_kwargs["offline"] is True
     assert captured_kwargs["mode"] == "offline"
+    assert "manifest_dir" not in captured_kwargs
+
+    shared = tmp_path / "manifests"
+    shared.mkdir(exist_ok=True)
+    (shared / "compounding_self_reflection_manifest.json").write_text(
+        '{"generated_at_utc":"2026-10-01T21:00:00Z"}', encoding="utf-8"
+    )
+    with monkeypatch.context() as inactive:
+        inactive.setenv("TIER0_DAGSTER_ACTIVE_REFLECT", "0")
+        inactive.setenv("TIER0_DAGSTER_OFFLINE", "0")
+        from scripts import run_nonstop_compounding_loop as loop
+
+        destinations = []
+        inactive.setenv("TIER0_DAGSTER_NONSTOP_LOOP", "1")
+        inactive.setattr(
+            loop, "run_compounding_iteration", lambda **kw: destinations.append(kw["manifest_dir"])
+        )
+        lake = compounding_self_reflection_snapshot()
+        assert destinations == [shared]
+        assert isinstance(lake, dict)
+        assert lake["generated_at_utc"] == "2026-10-01T21:00:00Z"
+        inactive.setenv("TIER0_DAGSTER_OFFLINE", "1")
+        offline = compounding_self_reflection_snapshot()
+        assert isinstance(offline, dict)
+        assert offline["present"] is False
 
     # 3. FIT PIT cutoff (2026-10-01) accepts <= 2026-10-01 and rejects Oct 2-15 holdout fail-closed.
     assert assert_reflection_fit_date("2026-10-01").isoformat() == FIT_END_ISO

@@ -31,11 +31,9 @@ from evals.decimal_meter import (
 from evals.dspy_self_reflect import (
     DEFAULT_DIRECT_API_BASE,
     DEFAULT_DIRECT_MODEL,
-    _endpoint_reachable,
-    build_direct_dspy_lm,
     configure_safe_dspy_cache,
+    resolve_dspy_transport_plan,
     run_live_dspy_reflection,
-    verify_dspy_reflection_module,
 )
 from evals.pit_seal import (
     FIT_END_DATE,
@@ -130,6 +128,10 @@ def test_daily_budget_fail_closed_and_exact_decimal_5cat_meter() -> None:
 
 
 def test_endpoint_allowlist_direct_https_only_rejects_omniroute_and_live_ports() -> None:
+    from evals import prompt_cache_bank
+
+    assert not hasattr(prompt_cache_bank, "sdk_http_transport")
+
     anth = validate_provider_endpoint_url(DEFAULT_ANTHROPIC_API_BASE, provider="anthropic")
     assert anth.hostname == "api.anthropic.com"
     oai = validate_provider_endpoint_url(DEFAULT_OPENAI_API_BASE, provider="openai")
@@ -232,30 +234,13 @@ def test_sec_workload_schema_and_genai_model_label_ssot() -> None:
 
 
 def test_dspy_direct_cleanup_no_omniroute_and_pit_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    import http.client
 
     assert DEFAULT_DIRECT_API_BASE == "https://api.anthropic.com"
     assert "claude" in DEFAULT_DIRECT_MODEL
     assert configure_safe_dspy_cache() == {"enable_disk_cache": False, "enable_memory_cache": True}
-    lm = build_direct_dspy_lm()
-    assert lm.model == DEFAULT_DIRECT_MODEL
-    # Anthropic Claude 5.x models reject explicit temperature on the Messages API.
-    assert lm.kwargs.get("temperature") is None
-
-    # Claude 5.x and OpenAI reasoning models must omit temperature (earlier models keep 0.1).
-    for claude5_model in ("anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5"):
-        c5_lm = build_direct_dspy_lm(model=claude5_model)
-        assert c5_lm.kwargs.get("temperature") is None
-    claude4_lm = build_direct_dspy_lm(model="anthropic/claude-sonnet-4-6")
-    assert claude4_lm.kwargs.get("temperature") == 0.1
-    for reasoning_model in ("openai/o3-mini", "openai/gpt-5-mini", "openai/gpt-5.4"):
-        r_lm = build_direct_dspy_lm(model=reasoning_model)
-        assert r_lm.kwargs.get("temperature") is None
-    oai_chat_lm = build_direct_dspy_lm(model="openai/gpt-4o")
-    assert oai_chat_lm.kwargs.get("temperature") == 0.1
-
+    assert resolve_dspy_transport_plan()["dspy_model"] == DEFAULT_DIRECT_MODEL
     with pytest.raises(EndpointAllowlistError):
-        build_direct_dspy_lm(api_base="http://127.0.0.1:20128/v1")
+        resolve_dspy_transport_plan(api_base="http://127.0.0.1:20128/v1")
 
     # Static policy cutoff metadata is allowed ONLY under allow_policy_cutoff_mentions=True,
     # while ANY real holdout evidence/sample/trade/filing date in 2026-10-02..2026-10-15 fails.
@@ -293,49 +278,6 @@ def test_dspy_direct_cleanup_no_omniroute_and_pit_guard(monkeypatch: pytest.Monk
         with pytest.raises(SealedHoldoutViolationError):
             run_live_dspy_reflection(bad_payload, offline=True)
 
-    # Direct HTTPS provider reachability: 401 on /v1/models is reachable, 503/OSError is not.
-    captured_requests: list[tuple[str, str, dict[str, str]]] = []
-    status_to_return = [401]
-
-    class _FakeResp:
-        def __init__(self, code: int) -> None:
-            self.status = code
-
-        def read(self) -> bytes:
-            return b"{}"
-
-    class _FakeHTTPSConn:
-        def __init__(self, host: str, timeout: float = 2.0) -> None:
-            self.host = host
-            self.timeout = timeout
-
-        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
-            captured_requests.append((self.host, path, dict(headers or {})))
-
-        def getresponse(self) -> _FakeResp:
-            return _FakeResp(status_to_return[0])
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeHTTPSConn)
-    assert _endpoint_reachable("https://api.anthropic.com") is True
-    assert captured_requests[-1][0] == "api.anthropic.com"
-    assert captured_requests[-1][1] == "/v1/models"
-    assert captured_requests[-1][2].get("anthropic-version") == "2023-06-01"
-
-    assert _endpoint_reachable("https://api.openai.com") is True
-    assert captured_requests[-1][0] == "api.openai.com"
-    assert captured_requests[-1][1] == "/v1/models"
-
-    status_to_return[0] = 503
-    assert _endpoint_reachable("https://api.anthropic.com") is False
-
-    assert _endpoint_reachable("http://127.0.0.1:59999/v1") is False
-
-    status = verify_dspy_reflection_module()
-    assert status["ok"] is True
-
 
 def test_cold_import_and_ast_isolation_zero_trading_imports() -> None:
     for rel in (
@@ -371,101 +313,99 @@ def test_cold_import_and_ast_isolation_zero_trading_imports() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_build_direct_dspy_lm_omits_temperature_for_claude_5_models(
+def test_paid_dspy_builder_absent_and_fable_plan_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import dspy
+    from evals import dspy_self_reflect as reflect
 
-    captured: list[dict[str, Any]] = []
-    real_lm = dspy.LM
-
-    def _spy_lm(**kwargs: Any) -> dspy.LM:
-        captured.append(dict(kwargs))
-        return real_lm(**kwargs)
-
-    monkeypatch.setattr(dspy, "LM", _spy_lm)
-    lm = build_direct_dspy_lm(model="anthropic/claude-opus-5-5")
-    assert "temperature" not in captured[-1]
-    assert lm.kwargs.get("temperature") is None
-
-    build_direct_dspy_lm(model="anthropic/claude-sonnet-4-6")
-    assert captured[-1]["temperature"] == 0.1
-    assert captured[-1]["api_base"] == "https://api.anthropic.com/v1"
+    assert not hasattr(reflect, "_BudgetGuardedFableLM")
+    assert not hasattr(reflect, "build_direct_dspy_lm")
+    with pytest.raises(PermissionError):
+        reflect.resolve_dspy_transport_plan(model="anthropic/claude-fable-5-2")
 
 
-def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
+def test_dspy_gepa_bounded_sources_and_operational_timestamps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gap 3: Anthropic v1 api_base, :15000 MLflow default, operational metadata timestamp
-    filtering (strictly preserving Oct 2-15 sealed holdout), and runtime BaseCallback spend cap."""
+    from evals import dspy_self_reflect as reflect
+
+    monkeypatch.setattr(
+        reflect, "_http_json_request", lambda *a, **kw: pytest.fail("unbounded query")
+    )
+    with pytest.raises(ValueError):
+        reflect.collect_mlflow_xerj_reflection_examples()
+
     import inspect
+    from datetime import UTC, datetime
 
-    import dspy
     import evals.dspy_self_reflect as refl
-    from dspy.utils.callback import BaseCallback
     from evals.pit_seal import SealedHoldoutViolationError
 
-    # (b) Anthropic build_direct_dspy_lm passes endpoint.v1_base_url for dspy 3.5.0 lm15.
-    captured_lm_kwargs: list[dict[str, Any]] = []
-    real_lm = dspy.LM
+    assert (
+        inspect.signature(refl.compile_gepa_reflection_program).parameters["mlflow_url"].default
+        == "http://127.0.0.1:15000"
+    )
+    assert refl._sanitize_operational_doc_for_reflection(
+        {
+            "created_at_utc": "2026-11-26T04:00:00Z",
+            "nested": {"updated_at_utc": "2026-11-27T04:00:00Z", "result": 17},
+        },
+        context="operational",
+    ) == {"nested": {"result": 17}}
+    cutoff = datetime(2026, 10, 2, tzinfo=UTC)
 
-    def _spy_lm(**kwargs: Any) -> dspy.LM:
-        captured_lm_kwargs.append(dict(kwargs))
-        return real_lm(**kwargs)
-
-    monkeypatch.setattr(dspy, "LM", _spy_lm)
-    build_direct_dspy_lm(model="anthropic/claude-opus-5-5")
-    assert captured_lm_kwargs[-1]["api_base"] == "https://api.anthropic.com/v1"
-
-    # (c) compile_gepa_reflection_program defaults mlflow_url to :15000.
-    sig = inspect.signature(refl.compile_gepa_reflection_program)
-    assert sig.parameters["mlflow_url"].default == "http://127.0.0.1:15000"
-
-    # (a) Post-wall operational metadata timestamps (created_at_utc) do NOT trip holdout guard.
-    def _mock_http_ok(
-        method: str, url: str, *, payload: dict[str, Any] | None = None, timeout: float = 4.0
-    ) -> dict[str, Any] | None:
-        del method, payload, timeout
+    def bounded(method: str, url: str, *, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         if "experiments/search" in url:
             return {"experiments": [{"experiment_id": "1"}]}
+        assert payload is not None
         if "runs/search" in url:
+            end = int(cutoff.timestamp() * 1000)
+            assert f"attributes.end_time < {end}" in payload["filter"]
             return {
                 "runs": [
-                    {
-                        "data": {
-                            "metrics": [{"key": "mean_bps", "value": 14.2}],
-                            "params": [
-                                {"key": "created_at_utc", "value": "2026-11-26T15:50:51-05:00"},
-                                {"key": "profile", "value": "core_24x5"},
-                            ],
-                        }
-                    }
+                    {"info": {"end_time": ts}, "data": {"metrics": [{"key": key, "value": 0.6}]}}
+                    for ts, key in [
+                        (None, "x"),
+                        (end, "inspect_accuracy"),
+                        (end - 1, "x"),
+                        (end - 1, "inspect_accuracy"),
+                    ]
                 ]
             }
-        if "tier0-compounding-lessons" in url:
-            return {
-                "hits": {
-                    "hits": [
-                        {
-                            "_id": "lesson-2026-11-27T10:00:00Z",
-                            "_source": {
-                                "created_at_utc": "2026-11-26T15:50:51-05:00",
-                                "updated_at_utc": "2026-11-27T09:15:00-05:00",
-                                "lesson": "Pre-wall 2026-09-25 mean_bps=12.5 dsr=0.97",
-                                "risk_sha256_match": True,
-                            },
-                        }
+        assert payload["query"]["range"]["timestamp_utc"]["lt"] == cutoff.isoformat()
+        return {
+            "hits": {
+                "hits": [
+                    {"_source": src}
+                    for src in [
+                        {},
+                        {"timestamp_utc": cutoff.isoformat(), "risk_sha256_match": True},
+                        {"timestamp_utc": "2026-05-01T00:00:00Z"},
+                        {"timestamp_utc": "2026-05-01T00:00:00Z", "risk_sha256_match": False},
                     ]
-                }
+                ]
             }
-        return None
+        }
 
-    monkeypatch.setattr(refl, "_http_json_request", _mock_http_ok)
-    monkeypatch.setattr(refl, "_endpoint_reachable", lambda _url: False)
-    receipt = refl.compile_gepa_reflection_program(offline=False)
-    assert receipt["status"] == "endpoint_unreachable"
-    assert receipt["source_counts"]["xerj_docs"] == 1
-    assert receipt["source_counts"]["mlflow_runs"] == 1
+    monkeypatch.setattr(refl, "_http_json_request", bounded)
+    examples, counts = refl.collect_mlflow_xerj_reflection_examples(before_utc=cutoff)
+    assert counts == {
+        "mlflow_runs": 1,
+        "xerj_docs": 1,
+        "control_examples": 0,
+        "undated_mlflow_runs": 1,
+        "undated_xerj_docs": 1,
+    }
+    assert [x.paper_farm_snapshot for x in examples] == [
+        "inspect_accuracy=0.6",
+        "risk_sha256_match=False",
+    ]
+    assert all("philosophy_aligned" not in ex for ex in examples)
+    for example in examples:
+        score, _ = refl.philosophy_convergence_metric(
+            example, refl.dspy.Prediction(philosophy_aligned=True)
+        )
+        assert score == 0
 
     # (a) Sealed Oct 2-15 holdout evidence MUST still fail closed (in body OR created_at_utc).
     for bad_source in (
@@ -495,77 +435,15 @@ def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
         ) -> dict[str, Any] | None:
             del method, payload, timeout
             if "tier0-compounding-lessons" in url:
+                _hit["_source"].update(
+                    timestamp_utc="2026-05-01T00:00:00Z", risk_sha256_match=False
+                )
                 return {"hits": {"hits": [_hit]}}
             return None
 
         monkeypatch.setattr(refl, "_http_json_request", _mock_http_bad)
         with pytest.raises(SealedHoldoutViolationError):
-            refl.compile_gepa_reflection_program(offline=False)
+            refl.collect_mlflow_xerj_reflection_examples(before_utc=cutoff)
 
-    # (c) DailyBudgetSpendCapCallback is a BaseCallback that aborts mid-compile on spend cap breach.
-    cb = refl.DailyBudgetSpendCapCallback(
-        provider="anthropic",
-        model="anthropic/claude-opus-5-5",
-        daily_budget_usd=Decimal("0.01"),
-    )
-    assert isinstance(cb, BaseCallback)
-    # Claude Opus 5.5 list price is USD 4.00 / 20.00 per 1M tokens:
-    # 1,000 input ($0.004) + 100 output ($0.002) = $0.0060 <= $0.01 -> allowed.
-    cb.meter_entry(
-        {"uuid": "call-1", "usage": {"input_tokens": 1000, "output_tokens": 100}},
-    )
-    assert cb.lm_calls == 1
-    assert cb.cumulative_spend_usd == Decimal("0.0060")
-    # Duplicate metering of same uuid must not double-count.
-    cb.meter_entry(
-        {"uuid": "call-1", "usage": {"input_tokens": 1000, "output_tokens": 100}},
-    )
-    assert cb.lm_calls == 1
-    # Second call pushes total to $0.012 > $0.01 -> DailyBudgetExceededError.
-    with pytest.raises(DailyBudgetExceededError):
-        cb.meter_entry(
-            {"uuid": "call-2", "usage": {"input_tokens": 1000, "output_tokens": 100}},
-        )
-
-    # End-to-end compile_gepa_reflection_program runtime abort via installed LM spend cap.
-    monkeypatch.setattr(refl, "_http_json_request", _mock_http_ok)
-    monkeypatch.setattr(refl, "_endpoint_reachable", lambda _url: True)
-
-    class _FakeExpensiveLM:
-        model = "anthropic/claude-opus-5-5"
-
-        def __init__(self) -> None:
-            self.history: list[dict[str, Any]] = []
-
-        def update_history(self, entry: dict[str, Any]) -> None:
-            self.history.append(entry)
-
-    fake_lm = _FakeExpensiveLM()
-    monkeypatch.setattr(refl, "build_direct_dspy_lm", lambda **_kw: fake_lm)
-
-    def _expensive_forward(
-        _self: Any,
-        *,
-        philosophy_charter: str,
-        optuna_trial_summary: str,
-        paper_farm_snapshot: str,
-    ) -> dspy.Prediction:
-        del philosophy_charter, optuna_trial_summary, paper_farm_snapshot
-        fake_lm.update_history(
-            {
-                "uuid": f"run-{len(fake_lm.history)}",
-                "usage": {"input_tokens": 10_000, "output_tokens": 5_000},
-            }
-        )
-        return dspy.Prediction(
-            lesson_summary="mean_bps=12.4 dsr=0.96 under 1000 rpm scarcity.",
-            recommended_action="Keep Nautilus v2 trailing and capital utilization.",
-            philosophy_aligned=True,
-        )
-
-    monkeypatch.setattr(refl.Tier0SelfReflectionProgram, "forward", _expensive_forward)
-    with pytest.raises(DailyBudgetExceededError):
-        refl.compile_gepa_reflection_program(
-            daily_budget_usd=Decimal("0.05"),
-            offline=False,
-        )
+    with pytest.raises(PermissionError):
+        refl.compile_gepa_reflection_program(offline=False)

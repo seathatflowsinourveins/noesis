@@ -948,17 +948,21 @@ def test_t2_f6_02_dspy_disk_cache_remains_disabled() -> None:
     assert res["enable_disk_cache"] is False
 
 
-def test_t2_f6_03_unreachable_omniroute_returns_none_never_fabricates() -> None:
+def test_t2_f6_03_unreachable_omniroute_returns_none_never_fabricates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T2-F6-03: Unreachable loopback OmniRoute returns None scores and never fabricates."""
-    dspy_res = run_live_dspy_reflection(
-        {"optuna": {}, "paper_farm": {}, "inspect": {}},
-        api_base="http://127.0.0.1:59999/v1",
-        offline=False,
-    )
-    assert dspy_res["executed_live"] is False
-    assert dspy_res["status"] == "endpoint_unreachable"
-    assert dspy_res["metric_score"] is None
+    with pytest.raises(PermissionError):
+        run_live_dspy_reflection(
+            {"optuna": {}, "paper_farm": {}, "inspect": {}},
+            api_base="http://127.0.0.1:59999/v1",
+            offline=False,
+        )
 
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr("http.client.HTTPConnection.request", unavailable)
     judge_res = probe_omniroute_llm_judge(
         {"weighted_score": 85.0},
         live_enabled=True,

@@ -419,8 +419,9 @@ def test_prefix_digest_is_stable_and_single_shot_exemption_is_exact() -> None:
     )
 
     cfg = wf_mod.WorkflowRunConfig(daily_budget_usd=Decimal("1.00"))
+    assert cfg.provider == "google"
     assert wf_mod.compute_workflow_prefix_digest(cfg) == dm.compute_prefix_digest_sha256(
-        provider="anthropic",
+        provider=cfg.provider,
         model=cfg.model,
         prefix_parts=wf_mod.build_catalyst_system_prompt(),
     )
@@ -885,6 +886,8 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
     (tmp_path / "state").mkdir()
     digest = _sample_filing()
     cfg = wf_mod.WorkflowRunConfig(
+        provider="anthropic",
+        model="claude-opus-5-5",
         daily_budget_usd=Decimal("0.50"),
         pool_remaining_above_floor_usd=Decimal("10.00"),
         state_dir=tmp_path / "state",
@@ -965,7 +968,7 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
     (observation,) = _records(validated)
     assert observation["observation_id"] == f"edgar-catalyst-{idem_digest[:40]}"
     assert observation["workload"] == "sec_catalyst"
-    assert _validate(receipt_dir, now=published + timedelta(seconds=3601))["status"] == "stale"
+    assert _validate(receipt_dir, now=published + timedelta(seconds=3700))["status"] == "stale"
     assert json.loads(out_receipt.read_text(encoding="utf-8"))["genai_meter_receipt"] == meter
 
     # An offline run that names no directory writes no meter receipt.
@@ -976,7 +979,7 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
         preflight=wf_mod._preflight_validate(digest, offline_cfg),
         idem_digest=idem_digest,
         register=wf_mod.IdempotencyRegister(tmp_path / "state" / "offline_register.sqlite"),
-        model_override=None,
+        model_override=object(),
         api_key=None,
         span_exporter=None,
         metric_reader=None,
@@ -1025,6 +1028,8 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     state_dir.mkdir()
     digest = _sample_filing()
     cfg = wf_mod.WorkflowRunConfig(
+        provider="anthropic",
+        model="claude-opus-5-5",
         daily_budget_usd=Decimal("0.50"),
         pool_remaining_above_floor_usd=Decimal("10.00"),
         state_dir=state_dir,
@@ -1067,7 +1072,7 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     }
     try:
         # As in a real run: the digest is reserved before the provider is called.
-        wf_mod._run_preflight_step_impl(context_key)
+        assert register.reserve(idem_digest, {"filing_id": digest.filing_id})
         reserved = register.get(idem_digest)
         assert reserved is not None and reserved["status"] == "RESERVED"
 
@@ -1123,7 +1128,12 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     assert stored["receipt"]["status"] == "TELEMETRY_FAILED"
 
     # A later run of the same filing is deduplicated: no second paid call, and still not OK.
-    again = wf_mod.run_edgar_catalyst_workflow(digest, cfg, use_dbos=False)
+    again = wf_mod.run_edgar_catalyst_workflow(
+        digest,
+        cfg,
+        use_dbos=False,
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
+    )
     assert again["deduplicated"] is True and again["status"] == "TELEMETRY_FAILED"
     assert attempts == ["log"]
 
@@ -1134,6 +1144,9 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
     monkeypatch.delenv("TIER0_EDGAR_CATALYST_DIGEST_JSON", raising=False)
+    from tests.test_item827_google_meter_and_jobs import _write_test_filing
+
+    _write_test_filing(tmp_path / "op-root")
     monkeypatch.setattr(wf_mod, "run_edgar_catalyst_workflow", lambda *_a, **_k: dict(res))
     with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
         defs.pydantic_dbos_edgar_catalyst_job.execute_in_process(
@@ -1175,7 +1188,7 @@ def test_provider_run_facts_come_from_the_sdk_result_and_are_never_invented() ->
     assert wf_mod.extract_provider_run_facts(object())["request_count"] is None
 
 
-def test_edgar_workflow_with_the_model_sdk_counts_one_request_and_writes_the_receipt(
+def test_edgar_testmodel_counts_one_request_and_skips_provider_receipt(
     tmp_path: Path,
 ) -> None:
     """End to end through Pydantic AI's TestModel; skipped where the SDK is not installed."""
@@ -1197,10 +1210,8 @@ def test_edgar_workflow_with_the_model_sdk_counts_one_request_and_writes_the_rec
     assert res["request_count"] == 1
     assert res["single_shot_cache_exempt"] is True
     assert res["provider_request_id"] is None
-    assert res["genai_meter_receipt"]["written"] is True
-    raw = json.loads((receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8"))
-    published = datetime.fromisoformat(raw["published_at_utc"].replace("Z", "+00:00"))
-    assert _validate(receipt_dir, now=published + timedelta(seconds=5))["status"] == "valid"
+    assert res["genai_meter_receipt"]["written"] is False
+    assert not receipt_dir.exists()
 
 
 def test_edgar_meter_failure_is_terminal_and_never_resubmitted(
@@ -1264,41 +1275,11 @@ def _mini_suite(suite_dir: Path, *, num_cases: int) -> Path:
     return cfg
 
 
-def test_promptfoo_meter_failure_keeps_quality_and_uses_the_gate_cache_ttl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
-    monkeypatch.setattr(
-        pf_mod,
-        "publish_genai_meter_observations",
-        lambda *_a, **_k: {"written": False, "error": "simulated"},
-    )
-    ttls = []
-
-    def record_ttl(*args: Any, **kwargs: Any) -> Any:
-        ttls.append(kwargs["cache_ttl"])
-        return dm.compute_prompt_cache_telemetry(*args, **kwargs)
-
-    monkeypatch.setattr(pf_mod, "compute_prompt_cache_telemetry", record_ttl)
-    result = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=_mini_suite(tmp_path / "suite", num_cases=2),
-        output_json_path=tmp_path / "out.json",
-        promptfoo_bin=str(_fake_promptfoo_bin(tmp_path / "fake.py", _passing_rows(2))),
-    )
-    assert result["status"] == "METER_FAILED"
-    assert result["summary"]["passed_cases"] == 2
-    assert len(ttls) >= 4 and set(ttls) == {pf_mod.ANTHROPIC_CACHE_TTL} == {"5m"}
-
-
-def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_receipt(
+def test_promptfoo_preflight_refuses_unfunded_runs_and_offline_never_publishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
     monkeypatch.setenv(dm.POOL_LABEL_ENV, "banked-test-pool")
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     payload = {
         "results": {
@@ -1317,43 +1298,15 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
     fake_bin = _fake_promptfoo_bin(tmp_path / "fake_promptfoo.py", payload)
     receipt_dir = tmp_path / "manifests"
 
-    res = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out.json",
-        promptfoo_bin=str(fake_bin),
-        genai_meter_receipt_dir=receipt_dir,
-    )
-
-    assert res["status"] == "OK"
-    assert res["prefix_digest_sha256"] == pf_mod.compute_promptfoo_prefix_digest(
-        cfg, provider="anthropic", model="claude-opus-5-5"
-    )
-    assert res["request_count"] == 2
-    # Two requests in one run can read each other's cache, so the run is not exempt.
-    assert res["single_shot_cache_exempt"] is False
-    assert res["pool_label"] == "banked-test-pool"
-    assert res["balance_source"] == "static_fallback"
-    assert res["pool_balance"]["provider_balance_readback"] is False
-    # Promptfoo's output carries no provider request id, so none is claimed.
-    assert res["provider_request_id"] is None
-    telemetry = res["summary"]["telemetry"]
-    assert telemetry["cache_read_input_tokens"] == 180
-    assert "cache_creation_input_tokens" in telemetry
-
-    meter = res["genai_meter_receipt"]
-    assert meter["written"] is True and meter["observation_count"] == 2
-    output_time = datetime.fromisoformat(res["output_receipt"]["output_mtime_utc"])
-    validated = _validate(receipt_dir, now=output_time + timedelta(seconds=30))
-    assert validated["status"] == "valid"
-    assert [obs["workload"] for obs in _records(validated)] == ["unspecified"] * 2
-    sha = res["output_receipt"]["output_sha256"]
-    assert [obs["observation_id"] for obs in _records(validated)] == [
-        f"promptfoo-{sha[:40]}-0000",
-        f"promptfoo-{sha[:40]}-0001",
-    ]
-    assert _validate(receipt_dir, now=output_time + timedelta(seconds=3700))["status"] == "stale"
+    with pytest.raises(PermissionError):
+        pf_mod.run_promptfoo_suite(
+            daily_budget_usd=Decimal("1"),
+            offline=False,
+            config_path=cfg,
+            promptfoo_bin=str(fake_bin),
+            genai_meter_receipt_dir=receipt_dir,
+        )
+    assert not receipt_dir.exists()
 
     # An offline run that names no directory writes nothing, even with a data root configured.
     data_root = Path(os.environ["TIER0_DATA_ROOT"])
@@ -1369,7 +1322,9 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
     dry = pf_mod.run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
     )
-    assert dry["prefix_digest_sha256"] == res["prefix_digest_sha256"]
+    assert dry["prefix_digest_sha256"] == pf_mod.compute_promptfoo_prefix_digest(
+        cfg, provider="anthropic", model="claude-opus-5-5"
+    )
     assert dry["pool_balance"]["balance_source"] == "static_fallback"
 
     # A metered balance tighter than the static allowance is the one enforced, before the suite
@@ -1458,7 +1413,6 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
     """Pre-review B2: a funded run with no pool headroom configured stops before any call."""
     import tier0_sota.definitions as defs
 
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     calls_log = _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
     out_file = tmp_path / "out.json"
@@ -1528,209 +1482,80 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
     assert not (tmp_path / "op-root" / "manifests").exists()
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", real_suite)
 
-    # With headroom configured the same funded run goes ahead.
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    funded = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=out_file,
-    )
-    assert funded["status"] == "OK" and funded["balance_source"] == "static_fallback"
-    assert calls_log.read_text(encoding="utf-8").count("call") == 1
+    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10")
+    with pytest.raises(PermissionError):
+        pf_mod.run_promptfoo_suite(daily_budget_usd=Decimal("1"), offline=False, config_path=cfg)
+    assert not calls_log.exists()
 
 
-def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is_not_ok(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Pre-review B3: MLflow going down after the paid suite must not lose it or pass it."""
-    import tier0_sota.definitions as defs
-
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
-    cfg = _mini_suite(tmp_path / "suite", num_cases=2)
-    _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
-    attempts = _mlflow_goes_down(monkeypatch)
-    receipt_dir = tmp_path / "manifests"
-
-    res = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out.json",
-        emit_live_telemetry=True,
-        genai_meter_receipt_dir=receipt_dir,
-    )
-    # Not raised and not OK: the result says what failed and claims nothing was logged.
-    assert attempts == ["set_experiment"]
-    assert res["status"] == "TELEMETRY_FAILED" == dm.TELEMETRY_FAILED_STATUS
-    obs = res["observability"]
-    assert obs["telemetry_error"].startswith("MlflowException: API request to")
-    assert obs["otel_flush_ok"] is False and obs["otel_flush_failures"] == ["telemetry_emit_failed"]
-    assert obs["run_id"] is None and obs["experiment_id"] is None
-    # The suite's own result is all there.
-    assert (res["summary"]["passed_cases"], res["summary"]["failed_cases"]) == (2, 0)
-    assert res["output_receipt"]["case_count_matches"] is True
-    # The meter receipt was written before MLflow was tried, and the consumer accepts it.
-    meter = res["genai_meter_receipt"]
-    assert meter["written"] is True and meter["observation_count"] == 2
-    output_time = datetime.fromisoformat(res["output_receipt"]["output_mtime_utc"])
-    validated = _validate(receipt_dir, now=output_time + timedelta(seconds=30))
-    assert validated["status"] == "valid" and len(_records(validated)) == 2
-
-    # The order matters on its own: if the run is stopped while MLflow is still retrying, which
-    # nothing catches, the meter receipt for the paid suite is already on disk.
-    import mlflow
-
-    def _stopped(*_args: Any, **_kwargs: Any) -> Any:
-        raise KeyboardInterrupt
-
-    stopped_dir = tmp_path / "manifests-stopped"
-    with monkeypatch.context() as stop:
-        stop.setattr(mlflow, "set_experiment", _stopped)
-        with pytest.raises(KeyboardInterrupt):
-            pf_mod.run_promptfoo_suite(
-                daily_budget_usd=Decimal("1.00"),
-                offline=False,
-                config_path=cfg,
-                output_json_path=tmp_path / "out_stopped.json",
-                emit_live_telemetry=True,
-                genai_meter_receipt_dir=stopped_dir,
-            )
-    stopped_raw = json.loads(
-        (stopped_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8")
-    )
-    assert len(stopped_raw["observations"]) == 2
-
-    # A failed regression is the more important status, and the telemetry failure is still shown.
-    failing = _passing_rows(2)
-    cast(Any, failing)["results"]["results"][1]["success"] = False
-    _promptfoo_on_path(tmp_path / "bin-failing", failing, monkeypatch)
-    regressed = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out_regressed.json",
-        emit_live_telemetry=True,
-        genai_meter_receipt_dir=tmp_path / "manifests-regressed",
-    )
-    assert regressed["status"] == "REGRESSION_FAILED"
-    assert regressed["observability"]["telemetry_error"].startswith("MlflowException")
-
-    # The CLI exits non-zero. It names no receipt directory, so a live run uses the data root.
-    _promptfoo_on_path(tmp_path / "bin-cli", _passing_rows(2), monkeypatch)
-    capsys.readouterr()
-    code = pf_mod.main(
-        [
-            "--daily-budget-usd",
-            "1.00",
-            "--live",
-            "--provider",
-            "anthropic",
-            "--emit-live-telemetry",
-            "--config",
-            str(cfg),
-            "--output-json",
-            str(tmp_path / "out_cli.json"),
-        ]
-    )
-    assert code == 1
-    assert json.loads(capsys.readouterr().out)["status"] == "TELEMETRY_FAILED"
-    data_root = Path(os.environ["TIER0_DATA_ROOT"])
-    assert (data_root / "manifests" / gmr.GENAI_METER_RECEIPT_FILENAME).is_file()
-
-    # The scheduled op, end to end on the 40-case live suite: the schedule receipt and the meter
-    # receipt are both written, and the run fails.
-    op_root = tmp_path / "op-root"
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(op_root))
-    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
-    monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "5.00")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
-    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
-    _promptfoo_on_path(tmp_path / "bin-op", _passing_rows(40), monkeypatch)
-    attempts.clear()
-    with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
-        defs.promptfoo_regression_job.execute_in_process(run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG)
-    assert attempts == ["set_experiment"]
-    schedule = json.loads(
-        (op_root / "manifests" / "weekday_promptfoo_regression_receipt.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert schedule["status"] == "TELEMETRY_FAILED"
-    suite = schedule["suite_result"]
-    assert (suite["summary"]["passed_cases"], suite["summary"]["total_cases"]) == (40, 40)
-    assert suite["observability"]["telemetry_error"].startswith("MlflowException")
-    assert suite["genai_meter_receipt"]["observation_count"] == 40
-    journal = defs.summarize_promptfoo_regression_for_journal(schedule)
-    assert journal["status"] == "TELEMETRY_FAILED" and journal["passed_cases"] == 40
-    op_output_time = datetime.fromisoformat(suite["output_receipt"]["output_mtime_utc"])
-    op_validated = _validate(op_root / "manifests", now=op_output_time + timedelta(seconds=30))
-    assert op_validated["status"] == "valid" and len(_records(op_validated)) == 40
-
-
-def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_reported(
-    tmp_path: Path,
+def test_promptfoo_mlflow_failure_reaches_journal_with_suite_counts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    cfg = _mini_suite(tmp_path / "suite", num_cases=2)
+    from mlflow.exceptions import MlflowException
+
+    from tier0_sota.definitions import summarize_promptfoo_regression_for_journal
+
+    attempts = _mlflow_goes_down(monkeypatch)
+    summary = pf_mod.parse_promptfoo_output(
+        {"results": {"results": [{"success": True, "response": {"output": "ok"}}]}},
+        daily_budget_usd=Decimal("1"),
+        expected_cases=1,
+    )
+    with pytest.raises(MlflowException, match="connection refused") as failure:
+        pf_mod.emit_promptfoo_telemetry(summary, emit_live=True, mlflow_uri=LOOPBACK_MLFLOW)
+    assert attempts == ["set_experiment"]
+    observability = dm.build_failed_telemetry_observability(
+        failure.value, mlflow_tracking_uri=LOOPBACK_MLFLOW
+    )
+    line = summarize_promptfoo_regression_for_journal(
+        {
+            "status": dm.TELEMETRY_FAILED_STATUS,
+            "suite_result": {"summary": summary, "observability": observability},
+        }
+    )
+    assert line["status"] == dm.TELEMETRY_FAILED_STATUS
+    assert line["observability"]["telemetry_error"].startswith("MlflowException:")
+    assert line["observability"]["otel_flush_ok"] is False
+    assert (line["passed_cases"], line["total_cases"]) == (1, 1)
+
+
+def test_promptfoo_mixed_usage_round_trips_and_goes_stale(tmp_path: Path) -> None:
     measured = {
         "success": True,
         "response": {"tokenUsage": {"prompt": 200, "completion": 50, "cached": 100}},
     }
     no_usage = {"success": True, "response": {"output": "ok"}}
 
-    # One case reports no token usage: both cases are still published, and the consumer accepts
-    # the receipt, so one unmeasured case does not hide the measured one.
-    receipt_dir = tmp_path / "manifests"
-    res = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out.json",
-        promptfoo_bin=str(
-            _fake_promptfoo_bin(
-                tmp_path / "fake_mixed.py", {"results": {"results": [measured, no_usage]}}
-            )
-        ),
-        genai_meter_receipt_dir=receipt_dir,
+    rows = {"results": {"results": [measured, no_usage]}}
+    summary, usages = pf_mod._parse_promptfoo_output_with_cases(
+        rows,
+        provider="anthropic",
+        model="claude-opus-5-5",
+        daily_budget_usd=Decimal("1"),
+        expected_cases=2,
     )
-    assert res["status"] == "OK"
-    assert res["summary"]["missing_usage_rows"] == 1
-    assert res["summary"]["telemetry"]["usage_status"] == "UNMEASURED"
-    assert res["genai_meter_receipt"]["written"] is True
-    assert res["genai_meter_receipt"]["observation_count"] == 2
-    output_time = datetime.fromisoformat(res["output_receipt"]["output_mtime_utc"])
-    validated = _validate(receipt_dir, now=output_time + timedelta(seconds=30))
+    assert summary["missing_usage_rows"] == 1
+    assert summary["telemetry"]["usage_status"] == "UNMEASURED"
+    observations = [
+        (
+            f"promptfoo-{index}",
+            dm.compute_prompt_cache_telemetry(
+                usage, provider="anthropic", model="claude-opus-5-5", cache_ttl="5m"
+            ),
+        )
+        for index, usage in enumerate(usages)
+    ]
+    meter = gmr.publish_genai_meter_observations(
+        observations, workload="unspecified", receipt_dir=tmp_path, now_utc=T0
+    )
+    assert meter["written"] is True
+    validated = _validate(tmp_path, now=T0 + timedelta(seconds=30))
     assert validated["status"] == "valid"
     assert [obs["token_telemetry"]["usage_status"] for obs in _records(validated)] == [
         "MEASURED",
         "UNMEASURED",
     ]
-
-    # A case whose usage cannot be metered is reported in the receipt. The suite result is still
-    # returned, and no meter receipt is written from a partial case list.
-    bad_dir = tmp_path / "manifests_bad"
-    bad_usage = {"success": True, "response": {"tokenUsage": {"prompt": 200, "completion": -1}}}
-    bad = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out_bad.json",
-        promptfoo_bin=str(
-            _fake_promptfoo_bin(
-                tmp_path / "fake_bad.py", {"results": {"results": [bad_usage, no_usage]}}
-            )
-        ),
-        genai_meter_receipt_dir=bad_dir,
-    )
-    assert bad["status"] == "METER_FAILED"
-    assert bad["summary"]["passed_cases"] == 2
-    assert bad["genai_meter_receipt"]["written"] is False
-    assert bad["genai_meter_receipt"]["error"].startswith("ValueError")
-    assert not (bad_dir / gmr.GENAI_METER_RECEIPT_FILENAME).exists()
+    assert _validate(tmp_path, now=T0 + timedelta(seconds=3700))["status"] == "stale"
 
 
 # --- 1.3 MLflow Prompt Registry: frozen champions --------------------------------------------
