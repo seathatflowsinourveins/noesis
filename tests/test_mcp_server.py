@@ -3162,11 +3162,13 @@ def test_personal_tradingview_endpoint_left_every_shared_profile_and_launcher() 
     shared = [*_project_mcp_config_files(), REPO_ROOT / ".codex" / "config.toml"]
     shared += sorted((REPO_ROOT / ".codex" / "mcp-lanes").glob("*.toml"))
     shared += [REPO_ROOT / "justfile", REPO_ROOT / "orca.yaml"]
+    tv_lane_mcp = REPO_ROOT / ".claude" / "mcp-lanes" / "tv.mcp.json"
     for path in shared:
         if path.is_file():
             text = path.read_text(encoding="utf-8")
             assert "tradingview-official" not in text, path
-            assert "mcp.tradingview.com" not in text, path
+            if path != tv_lane_mcp:
+                assert "mcp.tradingview.com" not in text, path
 
 
 _BLOCK_PROMETHEUS = """

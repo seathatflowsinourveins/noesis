@@ -461,6 +461,13 @@ def test_orca_recorded_version_strings_agree() -> None:
         assert match is not None, f"Missing Orca version pin in {path_label}"
         versions[path_label] = match.group(1)
     assert len(set(versions.values())) == 1, f"Orca version drift across files: {versions}"
+    assert "127.0.0.1:16768" in orca_yaml, "orca.yaml missing WSL loopback bind 127.0.0.1:16768"
+    assert "/mnt/z/noesis remains the canonical primary repo mount" not in orca_yaml, (
+        "orca.yaml must reflect native ~/noesis checkout, not stale /mnt/z/noesis primary mount"
+    )
+    assert "19 bots (7 Mac + 12 WSL)" not in orca_yaml, (
+        "orca.yaml must not hardcode mutable fleet bot counts"
+    )
 
 
 def test_single_instruction_source_no_forbidden_copies() -> None:
@@ -849,6 +856,18 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         "https://paper-api.alpaca.markets"
     )
 
+    tv_mcp_raw = (REPO_ROOT / ".claude" / "mcp-lanes" / "tv.mcp.json").read_text(encoding="utf-8")
+    assert "9223" not in tv_mcp_raw, "tv.mcp.json must never reference banned CDP port 9223"
+    tv_mcp_servers = json.loads(tv_mcp_raw)["mcpServers"]
+    assert tv_mcp_servers["tradingview"] == {
+        "type": "http",
+        "url": "https://mcp.tradingview.com/mcp",
+    }
+    pine_srv = tv_mcp_servers["pinescript-mcp"]
+    assert pine_srv["type"] == "stdio"
+    assert pine_srv["command"] == "uvx"
+    assert "pinescript-mcp==0.7.7" in pine_srv["args"]
+
 
 def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
     """ADR-0033 Step 4: undocumented ORCA_WORKSPACES_DIR is absent; --worktree-base-path noted."""
@@ -902,6 +921,51 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     codex_gk.write_text(codex_gk.read_text(encoding="utf-8") + "# hand-edit\n", encoding="utf-8")
     temp_rendered = render_generated_runtime_agent_files(tmp_path)
     assert codex_gk.read_text(encoding="utf-8") != temp_rendered[codex_gk]
+
+    skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
+    lock_entries = skills_lock["skills"]
+    total_skills = len(lock_entries)
+    upstream_sha_skills = sum(
+        1 for item in lock_entries if re.fullmatch(r"[0-9a-f]{40}", str(item.get("commit_sha", "")))
+    )
+    local_directive_skills = sum(
+        1 for item in lock_entries if str(item.get("commit_sha", "")) == "local"
+    )
+    assert upstream_sha_skills + local_directive_skills == total_skills
+
+    required_agent_tokens = (
+        "upstream-map.toml",
+        "self_invention_debt_register",
+        "Delete-to-Add",
+        "UPSTREAM_SKILLS_LOCK.json",
+        f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream SHAs "
+        f"+ `{local_directive_skills}` local directives",
+        "test_w63_zero_self_invention_provenance_gate.py",
+        "paper trading itself is never gated",
+        "LIVE_EXECUTION_ENABLED=false",
+    )
+    forbidden_agent_claims = (
+        "46/46",
+        "enacted live tier-1",
+        "ungated 24/5 autonomous paper compounding reflection",
+    )
+    for role in expected_claude_roles:
+        claude_text = (AGENTS_DIR / f"{role}.md").read_text(encoding="utf-8")
+        codex_text = (REPO_ROOT / ".codex" / "agents" / f"{role}.toml").read_text(encoding="utf-8")
+        omp_text = (REPO_ROOT / ".omp" / "agents" / f"{role}.md").read_text(encoding="utf-8")
+        for label, body in (("claude", claude_text), ("codex", codex_text), ("omp", omp_text)):
+            body_lower = body.lower()
+            assert "arbitrary loc cap" not in body_lower, (
+                f"{label} agent {role} retains unqualified 'arbitrary LOC cap' wording"
+            )
+            for forbidden in forbidden_agent_claims:
+                assert forbidden not in body_lower, (
+                    f"{label} agent {role} retains false #584 claim {forbidden!r}"
+                )
+            for token in required_agent_tokens:
+                assert token in body, (
+                    f"{label} agent {role} missing required harness token {token!r}"
+                )
 
 
 @pytest.mark.skipif(shutil.which("just") is None or os.name == "nt", reason="Unix just required")

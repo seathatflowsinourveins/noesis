@@ -308,7 +308,13 @@ def test_harness_ssot_and_scoped_mcp_lanes() -> None:
             "xerj",
         ],
         "paper.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
-        "tv.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
+        "tv.mcp.json": [
+            "codebase-memory",
+            "nautilus-engine",
+            "pinescript-mcp",
+            "tradingview",
+            "xerj",
+        ],
         "gate.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
     }
     for fname, expected_servers in expected_lanes.items():
