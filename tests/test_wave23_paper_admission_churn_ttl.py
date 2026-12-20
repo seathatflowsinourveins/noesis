@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -12,6 +13,7 @@ from unittest import mock
 
 import pytest
 from alpaca.data.enums import DataFeed
+from alpaca.trading.models import Order
 from tests import test_execution_auto_reverse_reentry as reversals
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, _api_error
@@ -209,15 +211,62 @@ def test_unchanged_final_price_does_not_waive_ttl(tmp_path: Path) -> None:
                 [SimpleNamespace(id="other", client_order_id=missing.client_order_id)],
             ),
             (101, "get_all_positions", [SimpleNamespace(symbol="NVDA", qty="NaN")]),
-            (132, "get_orders", None),
         ):
             with mock.patch.object(broker, method, return_value=result):
                 assert _poll(missing, clock) == "CANCEL_OUTCOME_UNKNOWN"
             assert _poll(missing, clock + 1) == "CANCEL_OUTCOME_UNKNOWN"
+        # Even if the other half of the read fails, observed shares restart the wait.
+        with (
+            mock.patch.object(
+                broker, "get_all_positions", return_value=[SimpleNamespace(symbol="NVDA", qty="-1")]
+            ),
+            mock.patch.object(broker, "get_orders", side_effect=OSError),
+        ):
+            assert _poll(missing, 132) == "CANCEL_OUTCOME_UNKNOWN"
+        assert _poll(missing, 133) == "CANCEL_OUTCOME_UNKNOWN"
+        for elapsed in range(135, 163, 2):
+            if elapsed % 10 == 3:
+                with mock.patch.object(
+                    broker, "get_all_positions", side_effect=_api_error(500, "fault")
+                ):
+                    assert _poll(missing, elapsed) == "CANCEL_OUTCOME_UNKNOWN"
+            else:
+                assert _poll(missing, elapsed) == "CANCEL_OUTCOME_UNKNOWN"
         assert _poll(missing, 162.9) == "CANCEL_OUTCOME_UNKNOWN"
+        with mock.patch.object(broker, "get_orders", return_value=None):
+            assert _poll(missing, 163) == "CANCEL_OUTCOME_UNKNOWN"
         assert not missing.completed
         assert _poll(missing, 163) == "TTL_CONFIRMED_FLAT"
         assert missing.completed
+
+    # A terminal order can lack a usable fill quantity on every poll.
+    payload = broker.inspect_order(missing.broker_order_id).model_dump()
+    live_broker = tiers._live_sim(start=_NOW)
+    live = replace(
+        missing, lane=tiers._live_lane(tmp_path / "live", live_broker), qty=1, completed=False
+    )
+    for status, qty in (("canceled", None), ("expired", None), ("filled", "0")):
+        terminal = Order.model_validate({**payload, "status": status, "filled_qty": qty})
+        waiting = replace(missing, completed=False, flat_since_mono=None)
+        with mock.patch.object(broker, "get_order_by_id", return_value=terminal):
+            assert _poll(waiting, 5) == "CANCEL_OUTCOME_UNKNOWN"
+            assert _poll(waiting, 34.9) == "CANCEL_OUTCOME_UNKNOWN"
+            assert _poll(waiting, 35) == "TTL_CONFIRMED_FLAT"
+            assert waiting.completed
+        with (
+            mock.patch.object(ex, "is_live_micro_1share_enabled", return_value=True),
+            mock.patch.object(live_broker, "get_order_by_id", return_value=terminal),
+            mock.patch.object(live_broker, "get_all_positions") as positions,
+        ):
+            assert _poll(replace(live), 5) == ("FILLED" if status == "filled" else "TERMINAL")
+            positions.assert_not_called()
+    with (
+        mock.patch.object(ex, "is_live_micro_1share_enabled", return_value=True),
+        mock.patch.object(live_broker, "get_order_by_id", side_effect=_api_error(404, "missing")),
+        mock.patch.object(live_broker, "get_all_positions") as positions,
+    ):
+        assert _poll(live, 5) == "ORDER_MISSING"
+        positions.assert_not_called()
 
     broker, held = _resting_entry(tmp_path / "held")
     guard = ex.Guard(

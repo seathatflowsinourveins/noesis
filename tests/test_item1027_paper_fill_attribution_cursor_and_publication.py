@@ -1325,6 +1325,20 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
     assert all(row["end_utc"] == t_end.isoformat() for row in saved)
     assert len(record_path.read_text(encoding="utf-8").splitlines()) == 1
 
+    rec.on_hold_active(
+        now_utc=t_start, cause="last", positions=["ALPACA_PA1:AMD"], held_lanes=[PA1]
+    )
+    with (
+        rec.record_path.open("a", encoding="utf-8") as output,
+        patch.object(Path, "open") as opening,
+    ):
+        opening.return_value.__enter__.return_value = output
+        opening.return_value.__exit__.side_effect = OSError("close failed")
+        with pytest.raises(OSError, match="close failed"):
+            rec.on_hold_cleared(now_utc=t_end)
+    rec.flush_pending()
+    assert len(rec.record_path.read_text().splitlines()) == 65
+
 
 # ---------------------------------------------------------------------------
 # 7. Backfill command (synthetic fixtures only, defaults dry-run)

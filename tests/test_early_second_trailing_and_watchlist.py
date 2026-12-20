@@ -182,6 +182,19 @@ def _make_fake_broker(
             if getattr(req, "stop_price", None) is not None:
                 ord_obj.status = SimpleNamespace(value="new")
                 self.open_orders.append(ord_obj)
+            elif legs and st == "filled":
+                # The OTO parent filled and its child reserves the entire position.
+                qty = Decimal(ord_obj.filled_qty)
+                self.positions.append(
+                    SimpleNamespace(
+                        symbol=ord_obj.symbol,
+                        side="short" if side_val == "sell" else "long",
+                        qty=str(-qty if side_val == "sell" else qty),
+                        qty_available="0",
+                        avg_entry_price=fill_px,
+                        current_price=fill_px,
+                    )
+                )
             self._orders_by_id[oid] = ord_obj
             self._orders_by_cid[cid] = ord_obj
             return ord_obj
@@ -1233,8 +1246,7 @@ def test_run_execution_and_guard_side_parity_prevents_cross_wiring(
     handle_eval_seen = threading.Event()
 
     def _fake_eval_mtf(*_args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
-        syms = list(kwargs.get("symbols") or [])
-        if "WARM" in syms or len(syms) > 1 or kwargs.get("ref_price_by_symbol") is None:
+        if kwargs.get("ref_price_by_symbol") is None:
             refresh_eval_seen.set()
         else:
             handle_eval_seen.set()
@@ -1297,17 +1309,16 @@ def test_run_execution_and_guard_side_parity_prevents_cross_wiring(
         def run(self) -> None:
             assert self.subscribed.wait(15)
             if self.feed == DataFeed.SIP:
-                # 1) Populate LiveMTFSyncBuffer, then trigger a second refresh() pass.
+                # Keep the warm-up print subscribed across stream reconciliation.
                 asyncio.run(
                     self.callback(
                         SimpleNamespace(
-                            symbol="WARM", price=50.0, size=100, timestamp=datetime.now(UTC)
+                            symbol="SPY", price=50.0, size=100, timestamp=datetime.now(UTC)
                         )
                     )
                 )
                 _write_movers((datetime.now(UTC) - timedelta(milliseconds=50)).isoformat())
                 assert refresh_eval_seen.wait(15)
-                time.sleep(0.2)
                 # 2) Fire MRNA trade tick to exercise handle() and Guard instantiation.
                 asyncio.run(
                     self.callback(
@@ -1337,6 +1348,7 @@ def test_run_execution_and_guard_side_parity_prevents_cross_wiring(
     submitted = [r for ln in farm.lanes.values() for r in ln.trading_client.submitted_requests]
     assert len(submitted) == 1
     assert submitted[0].side.value == "sell"
+    _assert_short_fill(farm, submitted[0])
 
     status_doc = json.loads((tmp_path / "paper_farm_execution_status.json").read_text("utf-8"))
     mrna_snaps = [
@@ -1977,10 +1989,8 @@ def test_run_execution_paper_reconcile_completes_with_a_postwall_live_bundle(
 
     def scenario(harness: _PaperSupervisorHarness, on_trade: Any) -> None:
         harness.wait_status(lambda d: d["reconcile_health"]["last_completed_pass_utc"])
-        # A print fills the live MTF buffer, so the next generation's pass evaluates the bundle.
-        asyncio.run(
-            on_trade(SimpleNamespace(symbol="WARM", price=50.0, size=100, timestamp=_now()))
-        )
+        # SPY stays subscribed, so the buffer retains the print until the next generation.
+        asyncio.run(on_trade(SimpleNamespace(symbol="SPY", price=50.0, size=100, timestamp=_now())))
         generation = harness.write_scan()
         assert refresh_eval_seen.wait(15)
         harness.wait_status(
@@ -2005,11 +2015,20 @@ def test_run_execution_paper_reconcile_completes_with_a_postwall_live_bundle(
     submitted = harness.submitted_orders()
     assert len(submitted) == 1
     assert submitted[0].side.value == "sell"
+    _assert_short_fill(harness.farm, submitted[0])
     snap = next(s for s in status_doc["active_positions"] if s["symbol"] == "MRNA")
     assert snap["side"] == "SHORT"
     # Ordinary lane sizing: the post-wall bundle levered nothing.
     assert snap["auto_leverage"] is None
     assert snap["opportunity_leverage"] is None
+
+
+def _assert_short_fill(farm: paper_farm.PaperFarmCoordinator, request: Any) -> None:
+    (position,) = [
+        p for lane in farm.lanes.values() for p in lane.trading_client.get_all_positions()
+    ]
+    assert position.symbol == request.symbol
+    assert Decimal(position.qty) == -Decimal(str(request.qty))
 
 
 def _now() -> datetime:
