@@ -1991,6 +1991,14 @@ def _collect_live_executor_hold_state(
     return {
         "present": bool(cov_doc or exec_doc),
         "generated_at_utc": hold_generated_at,
+        # A hold update does not date the independent coverage audit.
+        "coverage_at_utc": cov_src.get("generated_at_utc"),
+        "coverage_clear": (
+            cov_src.get("complete") is True
+            and cov_src.get("all_shares_protected") is True
+            and exec_unprotected == 0
+            and hold_active is not True
+        ),
         "hold_active": hold_active,
         "holds_total": holds_total,
         "unprotected_shares_count": exec_unprotected,
@@ -2005,9 +2013,27 @@ _LIVE_OBSERVATION_MAX_AGE_SECONDS = 180
 
 
 def _live_observation_fresh(doc: Mapping[str, Any]) -> bool:
-    observed = _parse_receipt_iso_utc(doc.get("generated_at_utc"))
+    return _live_timestamp_fresh(_parse_receipt_iso_utc(doc.get("generated_at_utc")))
+
+
+def _live_timestamp_fresh(observed: float | None) -> bool:
     return observed is not None and (
         -5 <= datetime.now(UTC).timestamp() - observed <= _LIVE_OBSERVATION_MAX_AGE_SECONDS
+    )
+
+
+def _fresh_executor_clear(telemetry: Mapping[str, Any]) -> bool:
+    """A complete audit can retire an older observer gap, including its symbol rows."""
+    executor = telemetry.get("executor_hold")
+    if not isinstance(executor, dict) or executor.get("coverage_clear") is not True:
+        return False
+    observed = _parse_receipt_iso_utc(telemetry.get("generated_at_utc"))
+    audited = _parse_receipt_iso_utc(executor.get("coverage_at_utc"))
+    return (
+        observed is not None
+        and audited is not None
+        and observed < audited
+        and _live_timestamp_fresh(audited)
     )
 
 
@@ -2027,7 +2053,9 @@ def _live_position_rows(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     source = manifest.get("live_tier1_telemetry")
     if not isinstance(source, dict) or not isinstance(rows := source.get("open_positions"), list):
         return []
-    return rows if _live_observation_fresh(source) else _live_gap_rows(rows)
+    if _live_observation_fresh(source):
+        return rows
+    return [] if _fresh_executor_clear(source) else _live_gap_rows(rows)
 
 
 def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
@@ -2156,9 +2184,15 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
             count = None
         total = protected = extended = None
 
+    observer_hold = doc.get("entry_hold")
     return {
         "present": present,
         "stale": bool(doc) and not present,
+        "observer_clear": all_protected is True
+        and position_sum("unprotected_shares") == 0
+        and not (isinstance(observer_hold, dict) and observer_hold.get("held") is True),
+        "observer_hold_released": isinstance(observer_hold, dict)
+        and observer_hold.get("held") is False,
         "read_only": doc.get("read_only") if present else None,
         "live_execution_enabled": doc.get("live_execution_enabled") if present else None,
         "generated_at_utc": generated_at,
@@ -2470,6 +2504,8 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
     obs_open = _live_quantity(telemetry.get("open_positions_count"))
     obs_all_raw = telemetry.get("all_shares_protected")
     if not obs_present:
+        if _fresh_executor_clear(telemetry):
+            obs_unprotected = obs_all_raw = None
         obs_unprotected = obs_unprotected or None
         if not obs_unprotected or (obs_ratio is not None and obs_ratio >= 1.0):
             obs_ratio = None
@@ -2488,13 +2524,28 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
     exec_open = _live_quantity(exec_hold.get("open_positions_count"))
     exec_total = _live_quantity(exec_hold.get("total_open_shares"))
     exec_protected = _live_quantity(exec_hold.get("protected_shares_count"))
-    exec_reports_gap = hold_active is True or (
-        exec_unprotected is not None and exec_unprotected > 0.0
-    )
-
     obs_ts = _parse_receipt_iso_utc(telemetry.get("generated_at_utc")) if obs_present else None
     exec_ts = _parse_receipt_iso_utc(exec_hold.get("generated_at_utc"))
     observer_predates_executor = obs_ts is not None and exec_ts is not None and obs_ts < exec_ts
+    # Preserve the established fresh-source precedence. Only supersede expired
+    # adverse evidence, and require an explicit release for a stale hold.
+    if (
+        exec_stale
+        and telemetry.get("observer_clear") is True
+        and obs_ts is not None
+        and exec_ts is not None
+        and obs_ts > exec_ts
+    ):
+        audited = _parse_receipt_iso_utc(exec_hold.get("coverage_at_utc"))
+        if not exec_unprotected or (
+            audited is not None and audited < obs_ts and not _live_timestamp_fresh(audited)
+        ):
+            exec_unprotected = None
+            if hold_active and telemetry.get("observer_hold_released") is True:
+                hold_active = False
+    exec_reports_gap = hold_active is True or (
+        exec_unprotected is not None and exec_unprotected > 0.0
+    )
 
     nan = float("nan")
     values: dict[str, float] = {
