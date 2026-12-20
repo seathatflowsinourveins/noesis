@@ -12,14 +12,6 @@ from tier0_sota.tv.bridge import (
     sync_tv_audit_duckdb_snapshot,
     validate_tv_alert_payload,
 )
-from tier0_sota.tv.cv_e2e_verifier import (
-    CvCaptureArtifact,
-    CvE2EReceipt,
-    CvPixelAndOcrAudit,
-    VlmVisualVerdict,
-    summarize_cv_batch,
-    verify_cv_e2e_capture,
-)
 from tier0_sota.tv.publisher import (
     SubMinuteAlertReceipt,
     build_subminute_alert_receipt,
@@ -51,14 +43,8 @@ from tier0_sota.tv.tickets import (
 )
 
 __all__ = [
-    "CvCaptureArtifact",
-    "CvE2EReceipt",
-    "CvPixelAndOcrAudit",
     "SubMinuteAlertReceipt",
-    "VlmVisualVerdict",
     "build_subminute_alert_receipt",
-    "summarize_cv_batch",
-    "verify_cv_e2e_capture",
     "write_subminute_alert_receipt",
     "MULTI_SITUATION_SETUP_PLAYBOOK",
     "TvAlertV1",

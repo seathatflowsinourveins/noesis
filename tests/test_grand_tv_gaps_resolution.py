@@ -450,6 +450,16 @@ def test_grader_blocked_duplicate_all_losses_and_window() -> None:
     t = datetime(2026, 12, 8, 15, tzinfo=UTC)
     pkt = _make_packet(case_id="CASE_A", bar_ts_utc=t)
     valid = aam.AlertAfterEventInput(packet=pkt, entry_price_ref=Decimal(100))
+    # A partial packet still yields a blocked row and a counted age violation.
+    partial = aam.AlertAfterEventInput(
+        packet={"case_id": "MISSING", "symbol": "NVDA", "bar_ts_utc": t, "filed_at_utc": t},
+        entry_price_ref=Decimal(100),
+    )
+    rejected = aam.build_alert_after_performance_manifest([partial], [], generated_at_utc=t)
+    summary = rejected["cohort_summary"]
+    assert summary["graded_count"] == 0
+    assert summary["false_positive_audit"]["by_fp_root_cause"]["ALERT_AGE_OUT_OF_BOUNDS"] == 1
+
     bars = [
         aam.AlertAfterBar(symbol="NVDA", bar_ts_utc=t + timedelta(minutes=m), close=Decimal(99))
         for m in (1, 5, 15, 60)
@@ -548,6 +558,19 @@ def test_overnight_nested_scanner_presets(tmp_path, monkeypatch):
                 assert "schedule" in r["execution_mechanism_label"]
             staged = tv_bridge.validate_tv_alert_payload(ticket["tv_alert_preset"], venue=venue)
             assert staged["execution_mechanism"] == expected["execution_mechanism"]
+    # An explicit SELL overrides a positive move. The reversal is at the readiness boundary.
+    ranking = scanner.build_grand_market_ranking(
+        [{"symbol": "CBRS", "side": "SELL", "last_price": 40.0, "daily_change_pct": 7.0}],
+        reversal_by_symbol={
+            "CBRS": {"reversal_stage": "AT_DECISIVE_REVERSAL", "reconcile_confidence": 0.55}
+        },
+        calibration_study_path=tmp_path / "absent.json",
+        generated_at_utc="2026-12-08T15:00:00+00:00",
+    )
+    [ranked] = ranking["top_candidates"] + ranking["disarmed_candidates"]
+    assert ranked["side"] == "SELL"
+    assert ranked["reversal_convergence"]["auto_reverse_ready"] is True
+
     for pine in (REPO_ROOT / "pine").glob("*24x5.pine"):
         clock = next(
             line for line in pine.read_text().splitlines() if line.startswith("display_clock =")
