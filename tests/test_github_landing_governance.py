@@ -4916,7 +4916,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-18T21:27:38Z",
+        "measured_at": "2026-12-20T03:08:07Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 11211,
@@ -5002,6 +5002,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_patterns[bad_yfinance_import.py]"
             ),
             "tests/test_ast_grep_evals_upstream_guard.py::test_live_evals_pass_ast_grep_scan",
+            (
+                "tests/test_dual_machine_remote.py::test_remote_profiles_exclude_openclaw_from_"
+                "default_grants"
+            ),
             (
                 "tests/test_hypothesis_stateful_invariants.py::TestBankedApiPoolLedgerStateMachine:"
                 ":runTest"
@@ -5491,7 +5495,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
-            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q --junitxml=.g"
+            "python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q --junitxml=.g"
             "ithub/test-durations-delta.xml tests/test_ast_grep_evals_upstream_guard.py::test_evals"
             "_ast_grep_allows_pinned_upstreams_and_httpx2 tests/test_ast_grep_evals_upstream_guard."
             "py::test_evals_ast_grep_detects_forbidden_patterns[bad_aliased_eval.py] tests/test_ast"
@@ -5693,14 +5697,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "o tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r9_p1_04_live_edgar_header_ex"
             "ception_fails_closed_no_eod_fallback tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
             "st_w7_r9_p2_01_filing_property_raising_value_error_fails_closed"
+            " tests/test_dual_machine_remote.py::test_remote_profiles_exclude_openclaw_from_"
+            "default_grants"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "13b33b20c853cfad918f4849afdbea00d9f4ab208d3b36e3e9a594f3058bf211",
-        "delta_pairs_sha256": "e1af0ad4d31ca0aa40ee7c18347f23deb7ee7eb49722c35b05a01942ea8d3ca8",
+        "junit_xml_sha256": "9af82085b8c7e3bdc22a41e5b42a6f5bd64ab8713d779d89623bbb1cfae8af49",
+        "delta_pairs_sha256": "f5889b68c3abf4621165e62a4881ba754bfebf617716807a8b774358663e35b2",
     },
-    "pair_count": 11349,
-    "pairs_sha256": "5c48aaa87035f1eb2910e8caf8353d3b77edecc83bf449d6790a3c321b0cb322",
-    "provenance_sha256": "6029bf8cea78df2fecb43ebc2f466b65e2cdf553729f0b5891e16fe4cc643f93",
+    "pair_count": 11350,
+    "pairs_sha256": "f7cd046c08e084c8714018ca611ee71869f634457f62cda1800b2b8501350a5b",
+    "provenance_sha256": "2c078821e3b554c9179742fa8925a2b504812847709e8ef5bce418e9df6fd08e",
 }
 
 
