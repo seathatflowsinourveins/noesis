@@ -522,7 +522,6 @@
         "evals/prompt_cache_bank.py",
         "evals/prompt_registry.py",
         "evals/promptfoo_live/**",
-        "evals/sota_frameworks_power_router.py",
         "evals/symbolic_risk_crosshair.py",
         "evals/t4_promptfoo/**",
         "evals/tier0_inspect_eval.py",

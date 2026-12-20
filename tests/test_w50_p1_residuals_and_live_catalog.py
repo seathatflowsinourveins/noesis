@@ -33,7 +33,6 @@ from typing import Any
 
 import pytest
 from evals import dspy_self_reflect as dsr
-from evals import sota_frameworks_power_router as pr
 from evals import tier0_inspect_eval as inspect_eval
 from evals import tiers_review_policy as trp
 from scripts import orca_account_failover as failover
@@ -293,18 +292,6 @@ def test_gap_omni_1_fable_max_maps_to_live_xhigh_wire_slug_across_policy_dspy_an
         dsr.validate_frontier_model_and_tokens(
             "anthropic/claude-fable-5-2-max", transport_mode="omniroute-direct"
         )
-
-
-def test_gap_omni_1_power_router_separates_ide_effort_aliases_from_omniroute_wire_slugs() -> None:
-    assert "gemini-4-neon-xhigh" in pr.IDE_ONLY_EFFORT_MODEL_IDS
-    assert "gemini-4-hydrogen-high" in pr.IDE_ONLY_EFFORT_MODEL_IDS
-    with pytest.raises(pr.ForbiddenTransportError):
-        pr.format_omniroute_model_slug(pr.VendorFamily.GOOGLE, "gemini-4-neon-xhigh")
-
-    reg = pr.build_dec17_2026_pool_registry(as_of_utc="2026-12-17T02:00:00Z")
-    pools = {p.pool_id: p for p in reg.pools}
-    assert pr._select_reviewer_model_for_pool(pools["OMNI-GEMINI-5X"]) == "gemini-4-neon"
-    assert pr._select_reviewer_model_for_pool(pools["MAC-AGY-ULTRA"]) == "gemini-4-neon-xhigh"
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +572,6 @@ def test_w50_zero_runtime_asserts_and_immutable_risk_kernel_sha256() -> None:
         "src/tier0_sota/tv/bridge.py",
         "evals/tiers_review_policy.py",
         "evals/dspy_self_reflect.py",
-        "evals/sota_frameworks_power_router.py",
         "scripts/orca_account_failover.py",
         "scripts/sync_manifest.py",
     )

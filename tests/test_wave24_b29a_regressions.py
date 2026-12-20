@@ -2038,6 +2038,7 @@ def test_f4_promptfoo_dry_run_prices_boundary_without_dispatch(
     assert ledger.path.read_bytes() == ledger_before
 
 
+@pytest.mark.parametrize("model", ["gemini-3.5-flash-lite", "gemini-3.8-flash"])
 def test_f4_gemini3_and_embedding_unaffected_after_2027_01_12_and_naive_rejected(
     model: str,
 ) -> None:
