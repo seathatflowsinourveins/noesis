@@ -44,6 +44,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
 from tier0_sota.openbb_backend import display_store, movers
+from tier0_sota.openbb_backend.build_native_dashboard_manifest import (
+    CADDY_PORT,
+    DEFAULT_OPENBB_PORT,
+)
 from tier0_sota.openbb_backend.observations import number
 
 _HTTP_PROBE_ERRORS: tuple[type[BaseException], ...] = (
@@ -101,7 +105,7 @@ ROOT_PATH = Path(__file__).parent.resolve()
 VALKEY_HOST = os.environ.get("TIER0_VALKEY_HOST", "127.0.0.1")
 VALKEY_PORT = int(os.environ.get("TIER0_VALKEY_PORT", "6379"))
 OPENBB_HOST = os.environ.get("OPENBB_HOST", "127.0.0.1")
-OPENBB_PORT = int(os.environ.get("OPENBB_PORT", "6900"))
+OPENBB_PORT = int(os.environ.get("OPENBB_PORT", str(DEFAULT_OPENBB_PORT)))
 
 app = FastAPI(
     title="Tier-0 SOTA Upstream-Native FINOS Workspace Backend",
@@ -118,6 +122,8 @@ app.add_middleware(
     allow_origins=[
         "http://127.0.0.1:1420",
         "http://localhost:1420",
+        "http://127.0.0.1:11420",
+        "http://localhost:11420",
         "http://noesis:1420",
         "http://noesis.tail3224ad.ts.net:1420",
         "https://noesis.tail3224ad.ts.net:1420",
@@ -207,10 +213,10 @@ WIDGETS: dict[str, dict[str, Any]] = {
     },
     "tier0_iframe_optuna_dashboard": {
         "name": "Optuna Dashboard (Native Upstream HPO · Pareto · Importance)",
-        "description": "Direct unmodified Optuna Dashboard (:8080/dashboard) embedded via FINOS native iframe.",  # noqa: E501
+        "description": "Direct unmodified Optuna Dashboard (:18080/dashboard) embedded via FINOS native iframe.",  # noqa: E501
         "category": "Tier-0 Upstream Control Planes",
         "type": "iframe",
-        "endpoint": "http://127.0.0.1:8080/dashboard",
+        "endpoint": "http://127.0.0.1:18080/dashboard",
         "gridData": {"w": 20, "h": 18},
     },
     "tier0_iframe_allure_test_report": {
@@ -246,12 +252,6 @@ WIDGETS: dict[str, dict[str, Any]] = {
                 "type": "text",
                 "options": [
                     {"label": "All Hypotheses", "value": "ALL"},
-                    {"label": "H114", "value": "H114"},
-                    {"label": "H113", "value": "H113"},
-                    {"label": "H112", "value": "H112"},
-                    {"label": "H111", "value": "H111"},
-                    {"label": "H110", "value": "H110"},
-                    {"label": "H109", "value": "H109"},
                 ],
             },
             {
@@ -269,16 +269,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
             },
         ],
     },
-    # --- Tab 2: Live 24/5 Execution & Valkey Blotters ---
-    "tier0_finos_live_tier1": {
-        "name": "FINOS AgGrid Live Tier-1 Lossless Protection Stream (aggrid-livegrid)",
-        "description": "Strictly read-only sanitized ADR-0029 Tier-1 protection stream via Valkey + /ws/finos_live_tier1.",  # noqa: E501
-        "category": "Tier-0 Live Execution",
-        "type": "aggrid-livegrid",
-        "endpoint": "tier0/finos-live-tier1",
-        "data": {"streamEndpoint": "/ws/finos_live_tier1"},
-        "gridData": {"w": 40, "h": 12},
-    },
+    # --- Tab 1: Operate · Paper Execution ---
     "tier0_finos_live_positions": {
         "name": "FINOS AgGrid Live 24/5 Positions & Guard Stream (aggrid-livegrid)",
         "description": "Real-time Valkey (tier0:live:execution) + 1s mtime upserts via /ws/finos_live_positions.",  # noqa: E501
@@ -484,10 +475,10 @@ WIDGETS: dict[str, dict[str, Any]] = {
     # --- Tab 3: Live Pipeline Lineage & Official Portals ---
     "tier0_iframe_dagster_lineage": {
         "name": "Dagster Live Asset Lineage Graph (Native Upstream UI)",
-        "description": "Direct unmodified Dagster webserver (:3000/) replacing hand-drawn React Flow diagrams.",  # noqa: E501
+        "description": "Direct unmodified Dagster webserver (:13000/) replacing hand-drawn React Flow diagrams.",  # noqa: E501
         "category": "Tier-0 Upstream Control Planes",
         "type": "iframe",
-        "endpoint": "http://127.0.0.1:3000/",
+        "endpoint": "http://127.0.0.1:13000/",
         "gridData": {"w": 20, "h": 20},
     },
     "tier0_iframe_zensical_adrs": {
@@ -572,7 +563,6 @@ WIDGETS: dict[str, dict[str, Any]] = {
                 "description": "Pre-wall Nautilus study artifact set",
                 "options": [
                     {"label": "Pre-Wall 60D (PREWALL_60D)", "value": "PREWALL_60D"},
-                    {"label": "H110 Payoff Parity (H110)", "value": "H110"},
                     {"label": "Bear 2022 Sample (BEAR_2022)", "value": "BEAR_2022"},
                 ],
             },
@@ -840,32 +830,16 @@ WIDGETS: dict[str, dict[str, Any]] = {
 
 
 PROMPTS: dict[str, dict[str, Any]] = {
-    "tier0_live_tier1_lossless_audit": {
-        "name": "Live Tier-1 Lossless Coverage Audit",
-        "label": "Live Tier-1 Lossless Audit",
+    "tier0_paper_positions_audit": {
+        "name": "PAPER Positions & Protection Audit",
+        "label": "PAPER Protection Audit",
         "category": "Risk & Protection (Read-Only)",
         "read_only": True,
         "order_execution_allowed": False,
-        "target_widgets": ["tier0_finos_live_tier1", "tier0_finos_live_positions"],
+        "target_widgets": ["tier0_finos_live_positions", "tier0_paper_farm_status"],
         "prompt": (
-            "Strictly read-only (zero order actions): Inspect tier0_finos_live_tier1 and "
-            "tier0_finos_live_positions. Verify unprotected_shares == 0 and Rule-612 <= 2.00%."
-        ),
-    },
-    "tier0_prewall_six_gate_review": {
-        "name": "Pre-Wall 6-Gate Falsification & Verbatim Tearsheets Review",
-        "label": "Pre-Wall 6-Gate & Tearsheets",
-        "category": "Quant Research (Read-Only)",
-        "read_only": True,
-        "order_execution_allowed": False,
-        "target_widgets": [
-            "tier0_prewall_trial_and_six_gate_scoreboard",
-            "tier0_tearsheets_and_mlflow_index",
-        ],
-        "prompt": (
-            "Strictly read-only pre-wall (<= 2026-10-15) audit: Compare H109..H114 in "
-            "tier0_prewall_trial_and_six_gate_scoreboard and list matching verbatim tearsheets "
-            "in tier0_tearsheets_and_mlflow_index."
+            "Strictly read-only (zero order actions): Inspect tier0_finos_live_positions and "
+            "tier0_paper_farm_status. Verify paper_only=true and lossless_unprotected_shares == 0."
         ),
     },
     "tier0_execution_tca_and_alerts": {
@@ -1484,54 +1458,54 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
     {
         "plane": "Local OSI",
         "portal": "MLflow 3 Tracking & Backtest Manifest",
-        "port": 5000,
-        "url": "http://127.0.0.1:5000/",
-        "probe_url": "http://127.0.0.1:5000/health",
+        "port": 15000,
+        "url": "http://127.0.0.1:15000/",
+        "probe_url": "http://127.0.0.1:15000/health",
         "role": "Canonical experiment runs, side-by-side metrics & HTML tearsheet artifacts",
         "embed_mode": "Native Browser Tab (XFO=SAMEORIGIN)",
     },
     {
         "plane": "Local OSI",
         "portal": "Optuna Unified Dashboard",
-        "port": 8080,
-        "url": "http://127.0.0.1:8080/dashboard",
-        "probe_url": "http://127.0.0.1:8080/api/studies",
+        "port": 18080,
+        "url": "http://127.0.0.1:18080/dashboard",
+        "probe_url": "http://127.0.0.1:18080/api/studies",
         "role": "HPO studies, Pareto fronts, slice/contour/importance plots",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
     {
         "plane": "Local OSI",
         "portal": "Dagster Asset Lineage & Orchestrator",
-        "port": 3000,
-        "url": "http://127.0.0.1:3000/",
-        "probe_url": "http://127.0.0.1:3000/server_info",
+        "port": 13000,
+        "url": "http://127.0.0.1:13000/",
+        "probe_url": "http://127.0.0.1:13000/server_info",
         "role": "Real live Asset Lineage Graph, PIT audit & frontier watch triggers",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
     {
         "plane": "Local OSI",
         "portal": "Grafana 13 + Prometheus + Alertmanager + OTel",
-        "port": 3001,
-        "url": "http://127.0.0.1:3001/",
-        "probe_url": "http://127.0.0.1:3001/api/health",
+        "port": 13001,
+        "url": "http://127.0.0.1:13001/",
+        "probe_url": "http://127.0.0.1:13001/api/health",
         "role": "24/5 time-series telemetry, TCA envelope & 17 Prometheus alert rules",
         "embed_mode": "Native Browser Tab (XFO=deny)",
     },
     {
         "plane": "Local OSI",
         "portal": "Caddy Unmodified Tearsheets",
-        "port": 8793,
-        "url": "http://127.0.0.1:8793/tearsheets/",
-        "probe_url": "http://127.0.0.1:8793/tearsheets/",
+        "port": CADDY_PORT,
+        "url": f"http://127.0.0.1:{CADDY_PORT}/tearsheets/",
+        "probe_url": f"http://127.0.0.1:{CADDY_PORT}/tearsheets/",
         "role": "Unmodified NautilusTrader v2, skfolio CPCV, ml4t-diagnostic & SHAP HTMLs",
         "embed_mode": "Verbatim Plotly + Native Tab",
     },
     {
         "plane": "Local OSI",
         "portal": "Allure Report 3 Test Dashboard",
-        "port": 8793,
-        "url": "http://127.0.0.1:8793/test-reports/allure/",
-        "probe_url": "http://127.0.0.1:8793/test-reports/allure/",
+        "port": CADDY_PORT,
+        "url": f"http://127.0.0.1:{CADDY_PORT}/test-reports/allure/",
+        "probe_url": f"http://127.0.0.1:{CADDY_PORT}/test-reports/allure/",
         "role": "Upstream pytest, Z3 SMT & CrossHair verification reports",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
@@ -1556,27 +1530,27 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
     {
         "plane": "Local OSI",
         "portal": "Zensical Living MADR 4.0 ADR Docs",
-        "port": 8010,
-        "url": "http://127.0.0.1:8010/",
-        "probe_url": "http://127.0.0.1:8010/",
+        "port": 18010,
+        "url": "http://127.0.0.1:18010/",
+        "probe_url": "http://127.0.0.1:18010/",
         "role": "Living architecture ADRs, venue RPM & Rule-612 specifications",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
     {
         "plane": "Local OSI",
         "portal": "Inspect AI Safety Eval Viewer",
-        "port": 7575,
-        "url": "http://127.0.0.1:7575/",
-        "probe_url": "http://127.0.0.1:7575/",
+        "port": 17575,
+        "url": "http://127.0.0.1:17575/",
+        "probe_url": "http://127.0.0.1:17575/",
         "role": "7/7 deterministic safety, risk-kernel & harness invariant evals",
         "embed_mode": "Native Browser Tab (XFO=DENY)",
     },
     {
         "plane": "Local OSI",
         "portal": "FINOS Workspace Institutional Shell",
-        "port": 1420,
-        "url": "http://127.0.0.1:1420/",
-        "probe_url": "http://127.0.0.1:1420/",
+        "port": 11420,
+        "url": "http://127.0.0.1:11420/",
+        "probe_url": "http://127.0.0.1:11420/",
         "role": "Self-hosted Apache-2.0 institutional terminal (successor to OpenBB Workspace Pro)",
         "embed_mode": "Host Shell",
     },
@@ -3291,9 +3265,11 @@ def paper_farm() -> list[dict[str, Any]]:
                 "pending_reverse_count": runtime["pending_reverse_count"],
                 "rapid_reentries_admitted_total": _safe_int(counters.get("reentries"), 0),
                 "auto_reverses_dispatched_total": _safe_int(counters.get("reverses"), 0),
-                "adverse_below_entry_cuts_total": _safe_int(
-                    counters.get("adverse_below_entry_cuts"),
-                    wave8["adverse_below_entry_cuts_total"],
+                "adverse_below_entry_cuts_total": (
+                    counters["adverse_below_entry_cuts"]
+                    if type(counters.get("adverse_below_entry_cuts")) is int
+                    and counters["adverse_below_entry_cuts"] >= 0
+                    else None
                 ),
                 "micro_live_1share_enabled": wave8["micro_live_1share_enabled"],
                 "micro_live_max_qty": wave8["micro_live_max_qty"],

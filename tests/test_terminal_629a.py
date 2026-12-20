@@ -67,7 +67,7 @@ from tier0_sota.terminal.router import create_terminal_app
 from tier0_sota.tv import publisher
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_APPS_JSON_SHA256 = "fa05ce6149f5090a0699a90e0f1dddfdbfa91e1e5b0f7ff5790a156c698f490e"
+EXPECTED_APPS_JSON_SHA256 = "3e837ab1a9f5e88fe19fdb7a1e8d50df9e56c706ca09d552cb2c22d9a22cffbf"
 
 
 def _load_mcp_module() -> Any:
@@ -730,13 +730,221 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
 
     widgets = client.get("/widgets.json").json()
     apps = client.get("/apps.json").json()
-    assert len(widgets) == 32
+    assert len(widgets) == 31
     assert len(apps) == 1
-    assert len(apps[0]["tabs"]) == 6
-    apps_sha = hashlib.sha256(
-        (REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "apps.json").read_bytes()
-    ).hexdigest()
-    assert apps_sha == EXPECTED_APPS_JSON_SHA256
+    assert len(apps[0]["tabs"]) == 2
+    apps_bytes = (REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "apps.json").read_bytes()
+    assert hashlib.sha256(apps_bytes).hexdigest() == EXPECTED_APPS_JSON_SHA256
+
+    # Clean 2-tab Operate-mode invariants: 0 forbidden tokens, 0 stale refs, 0 overlaps.
+    apps_text = apps_bytes.decode("utf-8")
+    widgets_text = json.dumps(widgets)
+    manifest_src = (
+        REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "build_native_dashboard_manifest.py"
+    ).read_text(encoding="utf-8")
+    prompts_text = json.dumps(client.get("/prompts.json").json())
+    for token in (
+        "tier0_finos_live_tier1",
+        "357054653",
+        "11-GICS",
+        ":2718",
+        ":2719",
+        ":12720",
+        ":12736",
+    ):
+        assert token not in apps_text
+        assert token not in widgets_text
+        assert token not in prompts_text
+        assert token not in manifest_src
+    for stale_h in ("H109", "H110", "H111", "H112", "H113", "H114"):
+        assert stale_h not in apps_text
+        assert stale_h not in widgets_text
+        assert stale_h not in prompts_text
+    mounted_ids = [item["i"] for tab in apps[0]["tabs"].values() for item in tab["layout"]]
+    assert len(mounted_ids) == len(set(mounted_ids)) == 14
+    assert "tier0_finos_live_tier1" not in mounted_ids
+    assert all(wid in widgets for wid in mounted_ids)
+    for tab in apps[0]["tabs"].values():
+        items = tab["layout"]
+        for i, a in enumerate(items):
+            for b in items[i + 1 :]:
+                ox = a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
+                oy = a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+                assert not (ox and oy)
+
+    # P2 #17 & P2-1: check port defaults & overrides in isolated subprocesses (no reload leak).
+    import os
+    import subprocess
+    import sys
+
+    from tier0_sota.openbb_backend import build_native_dashboard_manifest as bndm
+
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k not in ("OPENBB_PORT", "CADDY_PORT")},
+        "PYTHONPATH": str(REPO_ROOT / "src"),
+    }
+    probe_code = (
+        "from tier0_sota.openbb_backend import build_native_dashboard_manifest as m; "
+        "print(m.DEFAULT_OPENBB_PORT, m.OPENBB_PORT, m.DEFAULT_CADDY_PORT, m.CADDY_PORT)"
+    )
+    res_def = subprocess.run(
+        [sys.executable, "-c", probe_code], env=base_env, capture_output=True, text=True, check=True
+    )
+    assert res_def.stdout.strip() == "16900 16900 18793 18793"
+    res_ovr = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        env={**base_env, "OPENBB_PORT": "16999", "CADDY_PORT": "18794"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_ovr.stdout.strip() == "16900 16999 18793 18794"
+    assert "lossless_unprotected_shares == 0" in apps_text
+    assert (
+        "lossless_unprotected_shares == 0"
+        in client.get("/prompts.json").json()["tier0_paper_positions_audit"]["prompt"]
+    )
+
+    assert bndm._admitted_watchlist_id("357054653") == "UNKNOWN"
+    assert bndm._admitted_watchlist_id(None) == "UNKNOWN"
+    assert bndm._admitted_watchlist_id("357504680") == "357504680"
+    assert bndm._admitted_watchlist_id("357553990") == "357553990"
+
+    # P2-p5: exercise build_manifest directly with stubbed probes & malformed/valid inputs.
+    import tempfile
+    from unittest.mock import patch
+
+    apps_file = Path(bndm.__file__).parent / "apps.json"
+    orig_read_text = Path.read_text
+    with tempfile.TemporaryDirectory() as td:
+        tmp_root = Path(td)
+        receipt_path = tmp_root / "tv_mcp_sync_receipt.json"
+        empty_ts = tmp_root / "tearsheets"
+        empty_ts.mkdir()
+        malformed_apps = json.dumps([{"tabs": {"t1": {"layout": []}}}])
+
+        def _read_apps_malformed(
+            self: Path,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> str:
+            if self == apps_file:
+                return malformed_apps
+            return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "official_tv_mcp": {"authenticated": False, "status": "OFFLINE"},
+                    "cloud_watchlist": {"watchlist_id": "357054653", "symbol_count": 99},
+                    "pine_cloud_validations": {"a": 1},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(bndm, "_http_probe", return_value=(0, "OFFLINE", b"")),
+            patch.object(bndm, "TV_RECEIPT_PATH", receipt_path),
+            patch.object(bndm, "TEARSHEETS_DIR", empty_ts),
+            patch.object(Path, "read_text", _read_apps_malformed),
+        ):
+            bad_doc = bndm.build_manifest(openbb_widgets_count=31)
+        bad_by_id = {s["surface_id"]: s for s in bad_doc["surfaces"]}
+        assert "tabs=UNKNOWN" in bad_by_id["openbb_backend"]["counts_summary"]
+        assert bad_by_id["tradingview_mcp_pine"]["counts_summary"] == (
+            "pine_v6=1/4 | watchlist_id=UNKNOWN"
+        )
+        assert "99" not in bad_by_id["tradingview_mcp_pine"]["counts_summary"]
+
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "official_tv_mcp": {"authenticated": True, "status": "UP"},
+                    "cloud_watchlist": {"watchlist_id": "357504680", "symbol_count": 12},
+                    "pine_cloud_validations": {"a": 1, "b": 2},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(bndm, "_http_probe", return_value=(0, "OFFLINE", b"")),
+            patch.object(bndm, "TV_RECEIPT_PATH", receipt_path),
+            patch.object(bndm, "TEARSHEETS_DIR", empty_ts),
+        ):
+            ok_doc = bndm.build_manifest(openbb_widgets_count=31)
+        ok_by_id = {s["surface_id"]: s for s in ok_doc["surfaces"]}
+        assert "tabs=2" in ok_by_id["openbb_backend"]["counts_summary"]
+        assert ok_by_id["tradingview_mcp_pine"]["counts_summary"] == (
+            "pine_v6=2/4 | watchlist_id=357504680 (12 syms)"
+        )
+
+        # P1-p5: /tier0/paper-farm never turns invalid/missing/bool/negative cuts into 0 or LIVE 83.
+        live_dir = tmp_root / "live_manifests"
+        paper_dir = tmp_root / "paper_manifests"
+        live_dir.mkdir()
+        paper_dir.mkdir()
+        now_iso = datetime.now(UTC).isoformat()
+        (live_dir / "paper_farm_execution_status.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": now_iso,
+                    "paper_only": False,
+                    "adverse_below_entry_cuts_total": 83,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (paper_dir / "paper_farm_live_performance_manifest.json").write_text(
+            json.dumps({"generated_at_utc": now_iso, "paper_only": True, "per_lane": {}}),
+            encoding="utf-8",
+        )
+        (paper_dir / "paper_farm_live_auto_entry_status.json").write_text(
+            json.dumps({"generated_at_utc": now_iso, "paper_only": True, "accounts": {}}),
+            encoding="utf-8",
+        )
+        cut_cases: list[tuple[dict[str, object], int | None]] = [
+            ({"adverse_below_entry_cuts": "UNKNOWN"}, None),
+            ({}, None),
+            ({"adverse_below_entry_cuts": None}, None),
+            ({"adverse_below_entry_cuts": True}, None),
+            ({"adverse_below_entry_cuts": False}, None),
+            ({"adverse_below_entry_cuts": -1}, None),
+            ({"adverse_below_entry_cuts": 0}, 0),
+            ({"adverse_below_entry_cuts": 5}, 5),
+        ]
+        with (
+            patch.object(openbb_main, "MANIFEST_DIR", paper_dir),
+            patch.object(openbb_main, "LIVE_MANIFEST_DIR", live_dir),
+        ):
+            for counters, expected in cut_cases:
+                (paper_dir / "paper_farm_execution_status.json").write_text(
+                    json.dumps(
+                        {
+                            "generated_at_utc": now_iso,
+                            "status": "SUPERVISING",
+                            "active_session": "RTH",
+                            "paper_only": True,
+                            "rate_budget_live_rpm": {
+                                "per_account": {"ALPACA_PA1": {"counters": counters}}
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                pf_resp = client.get("/tier0/paper-farm")
+                assert pf_resp.status_code == 200
+                pa1 = next(r for r in pf_resp.json() if r["account"] == "ALPACA_PA1")
+                assert pa1["adverse_below_entry_cuts_total"] is expected
+
+    assert "18080" in widgets["tier0_iframe_optuna_dashboard"]["endpoint"]
+    assert "13000" in widgets["tier0_iframe_dagster_lineage"]["endpoint"]
+    assert (
+        client.get("/health", headers={"Origin": "http://127.0.0.1:11420"}).headers.get(
+            "access-control-allow-origin"
+        )
+        == "http://127.0.0.1:11420"
+    )
 
     # Verify :1420 CORS compatibility
     cors_resp = client.get("/health", headers={"Origin": "http://127.0.0.1:1420"})
