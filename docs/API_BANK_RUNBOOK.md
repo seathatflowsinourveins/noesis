@@ -56,7 +56,7 @@ fnox set --global --profile banked_api GEMINI_API_KEY --provider age
 # fnox set --profile banked_api ANTHROPIC_API_KEY --provider age -c fnox.local.toml
 ```
 
-> **Fail-Closed Google Key Rule (`evals/decimal_meter.py` vs CI `run-gemini-cli`):** Use **`GEMINI_API_KEY`** exclusively for Google banked runs. For all local and SDK banked runs, **never** set `GOOGLE_API_KEY`, `PALM_API_KEY`, `VERTEX_API_KEY`, or `GOOGLE_GENAI_USE_VERTEXAI` — `resolve_google_api_key()` fails closed if any of those variables is present (even empty) to prevent silent billing against an unintended account. In GitHub Actions (`multi-model-sota.yml`), upstream `google-github-actions/run-gemini-cli@f77273f4` internally exports `GOOGLE_API_KEY=""` and `GOOGLE_GENAI_USE_VERTEXAI="false"` inside its composite run step; the workflow isolates `GEMINI_API_KEY` strictly inside the protected `sota-evals` job (`gemini-google-banked`, explicit `provider=google-gemini` only; zero `GEMINI_API_KEY` in `sota-automation`), omits `google_api_key`, sets `use_vertex_ai: "false"` and `use_gemini_code_assist: "false"`, and pins `settings.security.auth.selectedType = "gemini-api-key"` so Gemini CLI authenticates strictly via `GEMINI_API_KEY`.
+> **Fail-Closed Google Key Rule (`evals/decimal_meter.py`):** Use **`GEMINI_API_KEY`** exclusively for Google banked runs. For all local and SDK banked runs, **never** set `GOOGLE_API_KEY`, `PALM_API_KEY`, `VERTEX_API_KEY`, or `GOOGLE_GENAI_USE_VERTEXAI` — `resolve_google_api_key()` fails closed if any of those variables is present (even empty) to prevent silent billing against an unintended account.
 
 Verify profile configuration without echoing secret values:
 
@@ -141,18 +141,6 @@ uv run --no-sync python -m evals.banked_api_pool_ledger adjust \
 
 ---
 
-## 5. Budget-Capped GitHub Actions Environment (`sota-evals`)
+## 5. Offline GitHub Actions
 
-For opt-in CI evaluation runs, scope banked API keys strictly to a dedicated, protected GitHub Actions environment (`sota-evals`) with hard provider-console monthly spend caps (`$25` floor / `$0` unapproved card liability) and required human reviewers:
-
-```bash
-# Interactive hidden-input secret upload (zero plaintext values in shell history)
-gh secret set --env sota-evals ANTHROPIC_API_KEY
-gh secret set --env sota-evals OPENAI_API_KEY
-gh secret set --env sota-evals GEMINI_API_KEY
-
-# Verify secret names only (never prints values)
-gh secret list --env sota-evals
-```
-
-Keep default PR CI (`t4-promptfoo.yml`, `ci.yml`) credential-free and offline; never inject `sota-evals` secrets into untrusted pull request runs or `sota-automation` jobs (`.github/workflows/multi-model-sota.yml` splits `gemini-omniroute` in `sota-automation` with zero `GEMINI_API_KEY` from `gemini-google-banked` in protected `sota-evals` gated strictly on `inputs.provider == 'google-gemini'`).
+Keep default PR CI (`t4-promptfoo.yml`, `ci.yml`) credential-free and offline. Never inject `sota-evals` secrets into untrusted pull request runs or `sota-automation` jobs. Reviews run through Orca.

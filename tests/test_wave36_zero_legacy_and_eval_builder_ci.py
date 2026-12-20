@@ -293,16 +293,11 @@ def test_zero_active_auto_or_combo_routing_defaults_across_repo() -> None:
     assert violations == [], f"Active auto/* or combo/* default slugs detected: {violations}"
 
     # Also verify resolved runtime defaults directly (immune to dynamic string construction).
-    import inspect as py_inspect
 
     from scripts import orca_account_failover as failover_mod
     from tests.e2e_catalyst.fixtures import judge_rubrics as judge_mod
 
-    judge_default = str(
-        py_inspect.signature(judge_mod.probe_omniroute_llm_judge).parameters["model"].default
-    )
-    assert not judge_default.lower().startswith(("auto/", "combo/")), judge_default
-    assert judge_default in judge_mod.APPROVED_OMNIROUTE_JUDGE_MODELS
+    assert not hasattr(judge_mod, "probe_omniroute_llm_judge")
     assert failover_mod.SOTA_STOCK_COMBOS == ()
     assert not failover_mod._ALLOWLISTED_STOCK_COMBOS
     opencode_doc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
@@ -394,7 +389,7 @@ def test_sota_eval_builder_workflow_security_and_contract(tmp_path: pathlib.Path
 
     # Run each workflow command separately so set -e cannot hide the second rejection.
     setup, normal, optimized = gate.rstrip().rsplit("\n", 2)
-    for folder in ("promptfoo_live", "pr_review_eval_v2"):
+    for folder in ("promptfoo_live", "pr_review_eval_v2", "lane_upstream_wiring"):
         shutil.copytree(REPO_ROOT / "evals" / folder, tmp_path / "evals" / folder)
     for rel in (
         "pyproject.toml",

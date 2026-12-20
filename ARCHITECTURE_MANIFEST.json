@@ -521,7 +521,7 @@
     },
     "fitness_bound_accepted_ratio": "52/52",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "cd66ea5c758340b0a7d483a62e804cfefd734a3426685b36f709c8e610e1d807"
+    "corpus_sha256": "4402a7ec23186f61cb6e2815cf5242344cc33b1b10093ee8ab228c922e84a78e"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -880,7 +880,6 @@
         ".github/workflows/security.yml",
         ".github/workflows/docs.yml",
         ".github/workflows/release.yml",
-        ".github/workflows/multi-model-sota.yml",
         ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
@@ -1056,7 +1055,6 @@
     "security_workflow": ".github/workflows/security.yml",
     "docs_workflow": ".github/workflows/docs.yml",
     "release_workflow": ".github/workflows/release.yml",
-    "multi_model_workflow": ".github/workflows/multi-model-sota.yml",
     "ecosystem_setup": "scripts/setup_clean_ecosystem.ps1",
     "lane_launcher": "scripts/launch_clean_lanes.ps1",
     "paper_farm": "scripts/run_live_paper_farm.ps1",
@@ -1149,7 +1147,6 @@
     ".github/workflows/dependabot-auto-merge.yml",
     ".github/workflows/dependency-review.yml",
     ".github/workflows/docs.yml",
-    ".github/workflows/multi-model-sota.yml",
     ".github/workflows/policy-gate.yml",
     ".github/workflows/pr-auto-update.yml",
     ".github/workflows/release.yml",
@@ -1331,7 +1328,6 @@
     "evals/REVIEW.md",
     "evals/__init__.py",
     "evals/advisory_contract.py",
-    "evals/banked_api_failover.py",
     "evals/banked_api_pool_ledger.py",
     "evals/banked_api_sota/README.md",
     "evals/banked_api_sota/__init__.py",
@@ -1894,7 +1890,6 @@
     "tests/test_wave3_tv_console_and_parity.py",
     "tests/test_wave3_zero_legacy_and_sentinel_review.py",
     "tests/test_wave41_dec16_live_capture_fixes.py",
-    "tests/test_wave43_banked_api_failover.py",
     "tests/test_wave44_orca_account_failover.py",
     "tests/test_wave5_sentinel_catalyst_planner_wiring.py",
     "tests/test_wave5_sentinel_r2_adversarial_hardening.py",
