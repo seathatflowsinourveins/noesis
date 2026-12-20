@@ -1061,7 +1061,15 @@ def test_item678_dagster_schedules_stopped_offline_default_and_reflection_fit_pi
     with monkeypatch.context() as inactive:
         inactive.setenv("TIER0_DAGSTER_ACTIVE_REFLECT", "0")
         inactive.setenv("TIER0_DAGSTER_OFFLINE", "0")
+        from scripts import run_nonstop_compounding_loop as loop
+
+        destinations = []
+        inactive.setenv("TIER0_DAGSTER_NONSTOP_LOOP", "1")
+        inactive.setattr(
+            loop, "run_compounding_iteration", lambda **kw: destinations.append(kw["manifest_dir"])
+        )
         lake = compounding_self_reflection_snapshot()
+        assert destinations == [shared]
         assert isinstance(lake, dict)
         assert lake["generated_at_utc"] == "2026-10-01T21:00:00Z"
         inactive.setenv("TIER0_DAGSTER_OFFLINE", "1")

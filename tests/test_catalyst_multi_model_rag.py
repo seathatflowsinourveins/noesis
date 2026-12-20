@@ -45,7 +45,6 @@ from tier0_sota.catalyst_research import (
     catalyst_research_gepa_metric,
     configure_catalyst_research_dspy_cache,
     execute_xerj_reindex_alias_migration,
-    maintain_catalyst_memory_staleness,
     recall_catalyst_memory_docs,
     replay_catalyst_research_run,
     resolve_ecosystem_peers,
@@ -563,22 +562,17 @@ def test_xerj_768d_crud_staleness_and_384d_reindex_alias_migration() -> None:
         offline=True,
         store=local_store,
     )
+    local_store["undated"] = {"title": "BIOT", "known_at_ns": None}
+    counts: dict[str, int] = {}
     recalled = recall_catalyst_memory_docs(
+        source_counts=counts,
         query="BIOT AdCom",
         as_of_ns=AS_OF_NS,
         offline=True,
         store=local_store,
     )
+    assert counts["undated_xerj_docs"] == 1
     assert [d["doc_id"] for d in recalled] == ["cat_biot_adcom_001"]
-
-    staleness = maintain_catalyst_memory_staleness(
-        as_of_ns=AS_OF_NS,
-        max_age_seconds=5 * 86400,
-        offline=True,
-        store=local_store,
-    )
-    assert staleness["stale_doc_ids"] == ["cat_biot_adcom_001"]
-    assert staleness["pit_violations"] == ["cat_future_trap"]
 
 
 def test_operator_checkpoint_replay_peer_resolution_and_factor_adjust(tmp_path: Path) -> None:
@@ -956,15 +950,9 @@ def test_live_xerj_upsert_384d_refusal_http_404_vs_500_recall_and_staleness() ->
     assert "doc_future_pit" not in recalled_ids
     assert recalled_ids == ["doc_fresh_ok", "doc_bad_cits_int", "doc_bad_cits_str"]
 
-    stale_live = maintain_catalyst_memory_staleness(
-        as_of_ns=AS_OF_NS,
-        max_age_seconds=3600,
-        offline=False,
-        http_transport=transport_search,
-    )
-    assert stale_live["fresh_doc_ids"] == ["doc_bad_cits_int", "doc_bad_cits_str", "doc_fresh_ok"]
-    assert stale_live["pit_violations"] == ["doc_future_pit"]
-    assert stale_live["invalid_citations"] == ["doc_bad_cits_int", "doc_bad_cits_str"]
+    from tier0_sota import catalyst_research
+
+    assert not hasattr(catalyst_research, "maintain_catalyst_memory_staleness")
 
 
 def test_operator_tool_skill_gates_and_factor_pit_low_confidence_bounds(

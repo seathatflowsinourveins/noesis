@@ -1680,6 +1680,7 @@ def recall_catalyst_memory_docs(
     xerj_url: str = DEFAULT_XERJ_URL,
     store: Mapping[str, dict[str, Any]] | None = None,
     http_transport: Any | None = None,
+    source_counts: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Recall PIT-safe catalyst memory documents from offline store or live XERJ :9200."""
     clean_query = _require_non_empty_str(query, "query")
@@ -1705,7 +1706,11 @@ def recall_catalyst_memory_docs(
 
     def known_by_cutoff(doc: Mapping[str, Any]) -> bool:
         known = doc.get("known_at_ns")
-        return type(known) is int and 0 < known <= as_of_ns
+        if type(known) is not int or known <= 0:
+            if source_counts is not None:
+                source_counts["undated_xerj_docs"] = source_counts.get("undated_xerj_docs", 0) + 1
+            return False
+        return known <= as_of_ns
 
     if offline:
         src_store = store if store is not None else _OFFLINE_MEMORY_STORE.get(clean_index, {})
@@ -1752,96 +1757,6 @@ def recall_catalyst_memory_docs(
             continue
         results.append(dict(src) | {"_score": hit.get("_score")})
     return results[:lim]
-
-
-def maintain_catalyst_memory_staleness(
-    *,
-    index_name: str = DEFAULT_CATALYST_RAG_INDEX,
-    as_of_ns: int,
-    max_age_seconds: int = 7 * 86400,
-    prewall_enforced: bool = True,
-    offline: bool = True,
-    store: MutableMapping[str, dict[str, Any]] | None = None,
-    xerj_url: str = DEFAULT_XERJ_URL,
-    http_transport: Any | None = None,
-) -> dict[str, Any]:
-    """Audit XERJ catalyst memory docs for PIT violations, citation validity, and staleness."""
-    assert_catalyst_pit_safe(
-        known_at_ns=as_of_ns,
-        as_of_ns=as_of_ns,
-        prewall_enforced=prewall_enforced,
-        context="maintain_catalyst_memory_staleness",
-    )
-    max_age = _reject_bool_int(max_age_seconds, "max_age_seconds")
-    if max_age <= 0:
-        raise ValueError(f"max_age_seconds must be > 0, got {max_age}")
-    clean_index = _require_non_empty_str(index_name, "index_name")
-
-    docs: dict[str, dict[str, Any]]
-    if offline:
-        target = store if store is not None else _OFFLINE_MEMORY_STORE.get(clean_index, {})
-        docs = {k: dict(v) for k, v in target.items()}
-    else:
-        _ensure_repo_root_on_sys_path()
-        from evals.catalyst_research_eval import xerj_http_request
-
-        resp = xerj_http_request(
-            "POST",
-            f"{xerj_url.rstrip('/')}/{clean_index}/_search",
-            payload={"size": 200, "query": {"match_all": {}}},
-            http_transport=http_transport,
-        )
-        hits = ((resp or {}).get("hits") or {}).get("hits", [])
-        docs = {}
-        for hit in hits:
-            if isinstance(hit, Mapping) and isinstance(hit.get("_source"), Mapping):
-                src = dict(hit["_source"])
-                did = str(src.get("doc_id") or hit.get("_id") or "")
-                if did:
-                    docs[did] = src
-
-    max_age_ns = max_age * 1_000_000_000
-    stale_ids: list[str] = []
-    fresh_ids: list[str] = []
-    pit_violations: list[str] = []
-    invalid_citations: list[str] = []
-
-    for doc_id, doc in sorted(docs.items()):
-        cits = doc.get("citations")
-        if isinstance(cits, (str, bytes, Mapping)) or not isinstance(cits, Sequence) or not cits:
-            invalid_citations.append(doc_id)
-        else:
-            for raw_cit in cits:
-                try:
-                    UpstreamCitationV1.model_validate(raw_cit)
-                except Exception:  # noqa: BLE001
-                    invalid_citations.append(doc_id)
-                    break
-
-        known_ns = doc.get("known_at_ns")
-        if isinstance(known_ns, int) and not isinstance(known_ns, bool):
-            if known_ns > as_of_ns:
-                pit_violations.append(doc_id)
-                continue
-            if (as_of_ns - known_ns) > max_age_ns:
-                stale_ids.append(doc_id)
-            else:
-                fresh_ids.append(doc_id)
-        else:
-            fresh_ids.append(doc_id)
-
-    return {
-        "index_name": clean_index,
-        "as_of_ns": as_of_ns,
-        "max_age_seconds": max_age,
-        "total_docs": len(docs),
-        "fresh_docs": len(fresh_ids),
-        "stale_docs": len(stale_ids),
-        "fresh_doc_ids": fresh_ids,
-        "stale_doc_ids": stale_ids,
-        "pit_violations": pit_violations,
-        "invalid_citations": invalid_citations,
-    }
 
 
 def resolve_ecosystem_peers(
@@ -2565,7 +2480,6 @@ __all__ = [
     "catalyst_research_gepa_metric",
     "configure_catalyst_research_dspy_cache",
     "execute_xerj_reindex_alias_migration",
-    "maintain_catalyst_memory_staleness",
     "omniroute_direct_dspy_model_id",
     "recall_catalyst_memory_docs",
     "replay_catalyst_research_run",

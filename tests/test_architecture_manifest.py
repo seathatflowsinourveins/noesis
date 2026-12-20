@@ -755,6 +755,15 @@ def test_nautilus_mcp_watchlist_v2_movers_fallback(
     assert bad_res["ok"] is False
 
 
+def test_retired_pine_digest_cannot_supply_the_new_script(tmp_path: pathlib.Path) -> None:
+    from scripts.run_compounding_reflection import _collect_tv_compounding_summary
+
+    summary = _collect_tv_compounding_summary(
+        tmp_path, {"tv_half_auto": {"pine_omni_sha256": "ab" * 32}}
+    )
+    assert "tier0_pure_upstream_sota_24x5.pine" not in summary["pine_shas"]
+
+
 def test_compounding_reflection_paper_farm_nested_schema(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -867,7 +876,7 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
     monkeypatch.setattr(rcr, "_http_request", _fake_http)
     # mode="lake" is the path that logs to MLflow; feed it the module's own pre-wall fixture.
     monkeypatch.setattr(
-        rcr, "_load_lake_prewall_dataset", lambda _root: rcr._build_offline_prewall_dataset()
+        rcr, "_load_lake_prewall_dataset", lambda _, **_kw: rcr._build_offline_prewall_dataset()
     )
 
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))

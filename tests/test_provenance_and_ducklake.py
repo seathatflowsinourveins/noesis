@@ -8,6 +8,7 @@ import json
 import tomllib
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import mlflow
 import mlflow.tracking._tracking_service.utils as tracking_utils
@@ -209,6 +210,35 @@ def test_canonical_dossier_writer_and_merit_resolution(tmp_path: Path) -> None:
     assert ev.dossier.doc is not None and ev.dossier.doc["hypothesis_id"] == "H109_TEST"
 
 
+def test_lake_rescores_after_another_study_appends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import run_compounding_reflection as rcr
+
+    ledger = tmp_path / prov.DEFAULT_TRIAL_LEDGER_FILENAME
+    ledger.write_bytes(b'{"K_counted_at_freeze":100}\n')
+    monkeypatch.setattr(
+        rcr, "_load_lake_prewall_dataset", lambda _, **_kw: rcr._build_offline_prewall_dataset()
+    )
+    monkeypatch.setattr(rcr, "_http_reachable", lambda *_a, **_kw: False)
+
+    def race(path: Path, **kwargs: Any) -> dict[str, Any]:
+        prov.append_trial_ledger_entry(
+            path, study_id="other", trials_evaluated=3, prior_k=100, compounding_run_id="other"
+        )
+        return prov.append_trial_ledger_entry(path, **kwargs)
+
+    monkeypatch.setattr(rcr, "append_trial_ledger_entry", race)
+    report = rcr.run_compounding_reflection(manifest_dir=tmp_path)
+    assert prov.read_trial_ledger_cumulative_k(ledger) == 106
+    assert report["trial_ledger"]["initial_cumulative_k"] == 100
+    assert report["trial_ledger"]["prior_cumulative_k"] == 103
+    assert report["trial_ledger"]["cumulative_trials_total"] == 106
+    assert report["provenance"]["n_trials_cumulative"] == 106
+    for score in report["cross_leg_falsification"].values():
+        assert score["n_trials_total"] == 106
+
+
 def test_optuna_single_db_namespacing_and_trial_ledger_cumulative_k(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -255,12 +285,14 @@ def test_optuna_single_db_namespacing_and_trial_ledger_cumulative_k(
     ):
         path = lake / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        frame.write_parquet(path)
+        undated = frame.head(2).with_columns(pl.lit(None, dtype=pl.Int64).alias("t_ns"))
+        pl.concat([frame, undated], how="vertical_relaxed").write_parquet(path)
 
     monkeypatch.setattr(rcr, "_http_reachable", lambda *_a, **_kw: False)
     rep = rcr.run_compounding_reflection()
     assert rep["data_source"] == "prewall_lake_parquet"
     assert rep["dataset_provenance"]["days_loaded"] == ["2026-10-01"]
+    assert rep["dataset_provenance"]["undated_rows"] == {"bars": 2, "quotes": 2, "trades": 2}
     assert rep["trial_ledger"]["prior_cumulative_k"] == 1764
     assert rep["trial_ledger"]["ledger_appended"] is True
     assert Path(rep["trial_ledger"]["ledger_path"]) == ledger

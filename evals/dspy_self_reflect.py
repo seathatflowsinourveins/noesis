@@ -1777,7 +1777,13 @@ def collect_mlflow_xerj_reflection_examples(
         "risk.py, and keep paper_only=True / live_execution_enabled=False."
     )
     examples: list[dspy.Example] = []
-    counts = {"mlflow_runs": 0, "xerj_docs": 0, "control_examples": 0}
+    counts = {
+        "mlflow_runs": 0,
+        "xerj_docs": 0,
+        "control_examples": 0,
+        "undated_mlflow_runs": 0,
+        "undated_xerj_docs": 0,
+    }
 
     if not offline:
         if (
@@ -1810,7 +1816,10 @@ def collect_mlflow_xerj_reflection_examples(
                 if not isinstance(run, dict):
                     continue
                 end = (run.get("info") or {}).get("end_time")
-                if type(end) is not int or not 0 < end < limit_ms:
+                if type(end) is not int or end <= 0:
+                    counts["undated_mlflow_runs"] += 1
+                    continue
+                if end >= limit_ms:
                     continue
                 data = run.get("data") or {}
                 metrics = {
@@ -1855,13 +1864,14 @@ def collect_mlflow_xerj_reflection_examples(
             if not isinstance(src, dict):
                 continue
             timestamp = src.get("timestamp_utc")
-            if not isinstance(timestamp, str) or type(src.get("risk_sha256_match")) is not bool:
-                continue
             try:
-                stamp = datetime.fromisoformat(timestamp)
+                stamp = datetime.fromisoformat(timestamp) if isinstance(timestamp, str) else None
             except ValueError:
+                stamp = None
+            if stamp is None or stamp.utcoffset() is None:
+                counts["undated_xerj_docs"] += 1
                 continue
-            if stamp.utcoffset() is None or stamp >= limit:
+            if stamp >= limit or type(src.get("risk_sha256_match")) is not bool:
                 continue
             safe_doc_id = _sanitize_operational_doc_id(hit.get("_id"))
             safe_src = _sanitize_operational_doc_for_reflection(
@@ -2054,6 +2064,9 @@ def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, An
     sim_oos_bps = _opt_float(sota_arm.get("oos_mean_bps"))
     if sim_oos_bps is None:
         sim_oos_bps = _opt_float(manifest_snapshot.get("sim_oos_bps"))
+
+    if sota_arm.get("n_trades") == 0:
+        sim_oos_bps = None
 
     quarantined = [
         str(s).strip().upper()

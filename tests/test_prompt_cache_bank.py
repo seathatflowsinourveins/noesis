@@ -381,7 +381,13 @@ def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
 
     monkeypatch.setattr(refl, "_http_json_request", bounded)
     examples, counts = refl.collect_mlflow_xerj_reflection_examples(before_utc=cutoff)
-    assert counts == {"mlflow_runs": 1, "xerj_docs": 1, "control_examples": 0}
+    assert counts == {
+        "mlflow_runs": 1,
+        "xerj_docs": 1,
+        "control_examples": 0,
+        "undated_mlflow_runs": 1,
+        "undated_xerj_docs": 1,
+    }
     assert [x.paper_farm_snapshot for x in examples] == [
         "inspect_accuracy=0.6",
         "risk_sha256_match=False",

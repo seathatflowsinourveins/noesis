@@ -213,7 +213,11 @@ def test_sota_closed_loop_v2_signals_strictly_causal_and_prewall_guarded(
 
     with monkeypatch.context() as patch:
         patch.setattr(pl.LazyFrame, "collect", capture)
-        slices = reflection._load_lake_multi_l1_slices(tmp_path, preferred_symbols=("TEST",))
+        undated: dict[Path, int] = {}
+        slices = reflection._load_lake_multi_l1_slices(
+            tmp_path, preferred_symbols=("TEST",), undated=undated
+        )
+    assert sorted(undated.values()) == [1, 1]
     assert len(slices) == 1 and all(f.height == 10 for f in slices[0][1:])
     assert len(plans) >= 2 and all("SELECTION" in p or "FILTER" in p for p in plans[:2])
 
@@ -491,7 +495,34 @@ def test_dspy_performance_health_gating_and_risk_invariants() -> None:
             )
 
     from evals.dspy_self_reflect import run_live_dspy_reflection, verify_dspy_reflection_module
+    from scripts import run_compounding_reflection as reflection
 
+    empty = reflection.run_prewall_ab_benchmark(
+        [], cost_bps_1x=Decimal("1"), enable_sim_modules=False
+    )
+    arm = empty["sota_closed_loop_v2"]
+    assert arm["n_trades"] == 0
+    assert all(
+        arm[key] is None
+        for key in (
+            "profit_factor",
+            "mean_return_bps",
+            "oos_mean_bps",
+            "win_rate",
+            "expectancy_bps",
+        )
+    )
+    assert empty["delta_oos_bps"] is None and empty["sota_beats_baseline"] is None
+    assert (
+        reflect.assess_performance_health({"sim_ab_benchmark": empty})["performance_health_status"]
+        == "UNKNOWN"
+    )
+    assert (
+        reflect.assess_performance_health(
+            {"sim_ab_benchmark": {"sota_closed_loop_v2": {"n_trades": 0, "oos_mean_bps": 0}}}
+        )["performance_health_status"]
+        == "UNKNOWN"
+    )
     missing = run_live_dspy_reflection({}, offline=True)
     assert missing["performance_health_status"] == "UNKNOWN"
     assert missing["remediation_required"] is None
