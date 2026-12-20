@@ -265,6 +265,21 @@ class PaidApiFableDailyLedger:
 
 
 class PaidApiFableRuntimeBudgetGuard:
+    """Keep the old DSPy interface closed until the caller is removed."""
+
+    fable_model: str
+    cache_write_ttl: CacheWriteTtlMode
+    default_max_output_tokens: int
+
+    def reserve_call(
+        self,
+        *,
+        max_output_tokens: int | None = None,
+        estimated_input_tokens: int | None = None,
+        num_choices: int = 1,
+    ) -> Decimal:
+        raise PermissionError("Fable is prohibited")
+
     def __init__(
         self,
         receipt: PaidApiFableGuardReceipt,

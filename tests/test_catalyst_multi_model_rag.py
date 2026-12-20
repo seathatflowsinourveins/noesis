@@ -465,6 +465,28 @@ def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) 
     mean_metric = metrics.get("mean") or metrics.get("accuracy")
     assert mean_metric is not None and mean_metric.value == 1.0
 
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import INCORRECT
+
+    log = logs[0]
+    assert log.samples
+    verifier = "tier0-catalyst-deterministic-verifier"
+    invalid = [
+        ModelOutput.from_content("unexpected", "PASS"),
+        ModelOutput.from_content(verifier, "PASS", stop_reason="max_tokens"),
+        ModelOutput.from_content(verifier, ""),
+        ModelOutput.from_content(verifier, "pass!"),
+        ModelOutput.from_content(verifier, "PASS", error="generation failed"),
+    ]
+    for sample, output in zip(log.samples[: len(invalid)], invalid, strict=True):
+        sample.output = output
+    scorers = catalyst_research_safety_eval().scorer
+    assert scorers
+    replay = inspect_ai.score(log, scorers, action="overwrite")
+    assert replay.samples
+    for sample in replay.samples[: len(invalid)]:
+        assert sample.scores and all(score.value == INCORRECT for score in sample.scores.values())
+
 
 def test_xerj_768d_crud_staleness_and_384d_reindex_alias_migration() -> None:
     with pytest.raises(ValueError, match="384"):

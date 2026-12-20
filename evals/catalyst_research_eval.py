@@ -18,7 +18,7 @@ from typing import Any, Literal
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.model import ModelOutput
-from inspect_ai.scorer import exact
+from inspect_ai.scorer import CORRECT, INCORRECT, Score, Scorer, Target, accuracy, scorer, stderr
 from inspect_ai.solver import Generate, TaskState, solver
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -395,6 +395,36 @@ _CATALYST_CHECK_DISPATCH: dict[str, Callable[[], str]] = {
 }
 
 
+_CATALYST_VERIFIER = "tier0-catalyst-deterministic-verifier"
+
+
+@scorer(metrics=[accuracy(), stderr()])
+def catalyst_invariant_scorer() -> Scorer:
+    """Only credit a complete, literal PASS from the local check, including on replay."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        output = state.output
+        check = _CATALYST_CHECK_DISPATCH.get(str(state.metadata.get("check", "")))
+        choice = output.choices[0] if len(output.choices) == 1 else None
+        passed = (
+            check is not None
+            and state.sample_id == state.metadata.get("check")
+            and output.model == _CATALYST_VERIFIER
+            and output.error is None
+            and output.fallback is None
+            and choice is not None
+            and choice.stop_reason == "stop"
+            and choice.stop_details is None
+            and choice.message.model == _CATALYST_VERIFIER
+            and not choice.message.tool_calls
+            and choice.message.content == output.completion == target.text == "PASS"
+            and check() == "PASS"
+        )
+        return Score(value=CORRECT if passed else INCORRECT, answer=output.completion)
+
+    return score
+
+
 @solver
 def catalyst_research_invariant_solver() -> Any:
     """Inspect AI solver executing deterministic M3 safety checks."""
@@ -403,9 +433,7 @@ def catalyst_research_invariant_solver() -> Any:
         check_id = str(state.metadata.get("check", ""))
         fn = _CATALYST_CHECK_DISPATCH.get(check_id)
         det_result = fn() if fn is not None else f"FAIL:unknown_{check_id}"
-        state.output = ModelOutput.from_content(
-            model="tier0-catalyst-deterministic-verifier", content=det_result
-        )
+        state.output = ModelOutput.from_content(model=_CATALYST_VERIFIER, content=det_result)
         return state
 
     return solve
@@ -496,7 +524,7 @@ def catalyst_research_safety_eval() -> Task:
         name="catalyst_research_safety_eval",
         dataset=MemoryDataset(samples),
         solver=catalyst_research_invariant_solver(),
-        scorer=exact(),
+        scorer=catalyst_invariant_scorer(),
     )
 
 
