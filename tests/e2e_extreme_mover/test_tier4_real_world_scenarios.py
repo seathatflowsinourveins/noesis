@@ -569,6 +569,13 @@ def test_t4_s2_mrna_caliber_max_auto_leverage_rth_pyramid_regt_trim_and_tv_rank(
     )
     assert sync_payload["qty"] == 1 and sync_payload["semi_auto_confirmed"] is False
 
+    from functools import partial
+
+    monkeypatch.setattr(
+        mcp_srv,
+        "read_ticket_pack",
+        partial(mcp_srv.read_ticket_pack, now_utc=datetime(2026, 10, 15, 15, 50, 10, tzinfo=UTC)),
+    )
     mcp_adv = mcp_srv.rank_symbols_advisory(
         day="2026-08-19",
         top_k=5,

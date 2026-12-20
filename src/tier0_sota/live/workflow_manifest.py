@@ -3066,10 +3066,14 @@ def build_1000rpm_lossless_workflow_manifest(
     degraded_reasons: list[str] = []
     missing_or_corrupt_core = False
 
-    from tier0_sota.tv.tickets import read_ticket_pack
+    from tier0_sota.tv.tickets import pack_error, read_ticket_pack
 
     pack = m_dir / "tv_sota_pack"
-    state, checked = read_ticket_pack(pack, now_utc=now)
+    try:
+        state, checked = read_ticket_pack(pack, now_utc=now)
+    except (Exception, SystemExit) as exc:
+        # A failed observer must not interrupt the independent paper cycle.
+        state, checked = {"available": False, "reason": pack_error(exc), "age_secs": None}, {}
     for key, path in source_paths.items():
         if path.parent == pack:
             if key not in checked:

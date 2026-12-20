@@ -8160,6 +8160,12 @@ def test_run_cycle_runs_ibkr_health_concurrently_without_stalling_scanner(
             perf = json.loads((root / "paper_farm_live_performance_manifest.json").read_bytes())
             tv = perf["tv_half_auto"]
             assert tv["reason"] == expected_error
+            if fault_case == "reader exit":
+                workflow = json.loads(
+                    (root / "1000rpm_lossless_workflow_manifest.json").read_bytes()
+                )
+                tier = workflow["tiers"]["tier2_tv_half_auto"]
+                assert tier["reason"] == expected_error and tier["tickets_count"] is None
             for key in (
                 "tickets_count",
                 "unusual_vol_count",
