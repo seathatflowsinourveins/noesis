@@ -877,7 +877,7 @@ def resolve_banked_api_transport(
             raise ValueError(f"model must be a string, got {type(model).__name__}")
         norm_model = model.strip().lower()
         if "fable" in norm_model:
-            raise PermissionError("Fable is prohibited on banked transports")
+            raise PermissionError("0% Fable policy prohibits this model on banked transports")
         if (
             norm_model == "combo"
             or norm_model.startswith("combo/")

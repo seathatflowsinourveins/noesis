@@ -1386,6 +1386,12 @@ def validate_workload_policy(
         single_case_min=gemini4_single_case_min_output_tokens,
         multi_symbol_batch_min=gemini4_multi_symbol_batch_min_output_tokens,
     )
+    validate_fable_weekly_cap(
+        workload.model,
+        fable_weekly_utilization_pct=fable_weekly_utilization_pct,
+        env=env,
+        allow_unreported_dry_run=allow_unreported_fable_dry_run,
+    )
     resolve_workload_pricing(workload)
     env_spec = validate_environment_isolation(
         provider=workload.provider,
@@ -1395,12 +1401,6 @@ def validate_workload_policy(
         env=env,
         live_execution_enabled=live_execution_enabled,
         paper_only=paper_only,
-    )
-    validate_fable_weekly_cap(
-        workload.model,
-        fable_weekly_utilization_pct=fable_weekly_utilization_pct,
-        env=env,
-        allow_unreported_dry_run=allow_unreported_fable_dry_run,
     )
     _validate_fnox_command_template(workload)
 

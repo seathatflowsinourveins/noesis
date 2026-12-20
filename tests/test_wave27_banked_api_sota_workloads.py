@@ -707,15 +707,27 @@ def test_fable_weekly_50_percent_cap_enforced_fail_closed(tmp_path: Path) -> Non
         }
     )
 
-    # <= 50% passes.
-    ok_49 = planner.admit_workload(
-        fable_w, fable_weekly_utilization_pct=Decimal("49.5"), env=env, now=clock
+    # A reading within the subscription cap cannot admit an unpriced paid model.
+    for pct in (Decimal("49.5"), Decimal("50")):
+        with pytest.raises(
+            planner.CatalogValidationError,
+            match="missing pricing_override for anthropic/'claude-fable-5-2'",
+        ):
+            planner.admit_workload(fable_w, fable_weekly_utilization_pct=pct, env=env, now=clock)
+
+    override = planner.PricingOverrideSpec(
+        input_usd_per_1m="1",
+        output_usd_per_1m="1",
+        cache_read_multiplier="1",
+        max_input_tokens=1_000_000,
     )
-    assert ok_49.admitted is True
-    ok_50 = planner.admit_workload(
-        fable_w, fable_weekly_utilization_pct=Decimal("50"), env=env, now=clock
-    )
-    assert ok_50.admitted is True
+    with pytest.raises(ValueError, match="Fable is prohibited"):
+        planner.admit_workload(
+            fable_w.model_copy(update={"pricing_override": override}),
+            fable_weekly_utilization_pct=Decimal("49.5"),
+            env=env,
+            now=clock,
+        )
 
     # > 50% or missing telemetry fails closed.
     for bad_pct in (Decimal("50.01"), Decimal("55"), Decimal("82"), None):
