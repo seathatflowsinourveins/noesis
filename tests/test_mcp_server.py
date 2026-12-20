@@ -431,7 +431,8 @@ def test_manifest_tools_refuse_secret_and_out_of_root_paths(
         assert pf_bad["ok"] is False
         assert "Refused" in pf_bad["error"]
 
-    # 2. Outside-temp non-manifest path (even with a valid manifest filename) is refused.
+    # 2. Keep the isolated HOME outside this MCP instance's allowed temp root.
+    monkeypatch.setattr(mcp_srv, "gettempdir", lambda: str(tmp_path))
     outside_named = Path.home() / "live_watchlist_manifest.json"
     wl_out = mcp_srv.get_live_watchlist_manifest(str(outside_named))
     assert wl_out["ok"] is False
