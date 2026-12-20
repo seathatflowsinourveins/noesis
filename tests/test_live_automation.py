@@ -8724,13 +8724,19 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
     assert "tier0_live_open_positions_count NaN" in tel_absent["prometheus_text"]
     assert "tier0_live_all_shares_protected NaN" in tel_absent["prometheus_text"]
 
+    from datetime import timedelta
+
+    from tests.test_item736_pr319_prom_mntz_finos_openbb import _collect_otel_points
+
+    # Sunday before the overnight open. The observer's claimed session must be overridden.
+    observed = datetime(2026, 11, 29, 7, 12, 17, tzinfo=UTC)
     # 2. Live Tier-1 manifest with 1 unprotected share & 0 extended-hours stop shares.
     tier1_path = tmp_path / "live_account_tier1_telemetry_manifest.json"
     tier1_path.write_text(
         json.dumps(
             {
                 "schema_version": "tier0.live-account-tier1-telemetry.v1",
-                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "generated_at_utc": observed.isoformat(),
                 "active_session": "OVERNIGHT",
                 "read_only": True,
                 "live_execution_enabled": False,
@@ -8759,19 +8765,24 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
         ),
         encoding="utf-8",
     )
-    m_gap = aggregate_paper_farm_performance(tmp_path)
+    with mock.patch.object(performance, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = observed + timedelta(seconds=30)
+        m_gap = aggregate_paper_farm_performance(tmp_path)
+        clock.now.return_value = observed + timedelta(seconds=65)
+        tel_gap = record_paper_farm_telemetry(m_gap)
+        clock.now.return_value = observed + timedelta(seconds=181)
+        _, expired = performance.export_prometheus_metrics(m_gap)
+        points = _collect_otel_points(m_gap)
+        aged = performance._collect_live_tier1_telemetry(tmp_path)
     t1 = m_gap["live_tier1_telemetry"]
     assert t1["present"] is True
     assert t1["observer_reported_session"] == "OVERNIGHT"
-    assert t1["active_session"] == engine.classify_us_equity_session_et(
-        int(datetime.fromisoformat(t1["generated_at_utc"]).timestamp() * 1e9)
-    )
+    assert t1["active_session"] == "CLOSED"
     assert t1["open_positions_count"] == 2
     assert t1["unprotected_shares_count"] == 1.0
     assert t1["extended_hours_protected_ratio"] == 0.0
     assert t1["all_shares_protected"] is False
 
-    tel_gap = record_paper_farm_telemetry(m_gap)
     prom_txt = tel_gap["prometheus_text"]
     assert "tier0_live_telemetry_present 1.0" in prom_txt
     assert "tier0_live_unprotected_shares_count 1.0" in prom_txt
@@ -8789,6 +8800,20 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
     assert "tier0_live_position_rule612_compliant{" not in prom_txt
     assert 'tier0_live_position_unprotected_shares{side="LONG",symbol="ANT"} 1.0' in prom_txt
     assert 'tier0_live_position_unprotected_shares{side="LONG",symbol="NVDA"} 0.0' in prom_txt
+
+    assert "tier0_live_unprotected_shares_count 1.0" in expired
+    assert "tier0_live_extended_hours_protected_ratio 0.0" in expired
+    assert "tier0_live_open_positions_count 2.0" in expired
+    assert 'tier0_live_position_unprotected_shares{side="LONG",symbol="ANT"} 1.0' in expired
+    assert 'symbol="NVDA"' not in expired
+    assert "tier0_live_telemetry_stale 1.0" in expired
+    assert "tier0_live_telemetry_present 0.0" in expired
+    assert points["tier0.live.position.unprotected_shares"] == [
+        ({"symbol": "ANT", "side": "LONG"}, 1.0)
+    ]
+    assert aged["unprotected_shares_count"] == 1 and aged["stale"] is True
+    assert aged["all_shares_protected"] is False
+    assert [p["symbol"] for p in aged["open_positions"]] == ["ANT"]
 
     # An incomplete row set cannot establish a flat account or complete coverage.
     tier1_path.write_text(

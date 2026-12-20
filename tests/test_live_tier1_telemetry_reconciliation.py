@@ -256,9 +256,11 @@ def test_reconciles_synthetic_tick_supervised_and_gain_lock_across_offhours(
     )
     # Keep the producer and consumer on the same synthetic clock across session cases.
     with patch("tier0_sota.live.performance.datetime", wraps=datetime) as clock:
-        clock.now.return_value = _NOW + timedelta(seconds=60)
-        perf_t1 = _collect_live_tier1_telemetry(manifest_dir)
-        clock.now.return_value = _NOW + timedelta(seconds=61)
+        for age in (61, 65, 180):
+            clock.now.return_value = _NOW + timedelta(seconds=age)
+            perf_t1 = _collect_live_tier1_telemetry(manifest_dir)
+            assert perf_t1["present"] and perf_t1["all_shares_protected"] is True
+        clock.now.return_value = _NOW + timedelta(seconds=181)
         expired = _collect_live_tier1_telemetry(manifest_dir)
     assert expired["unprotected_shares_count"] is None
     assert expired["all_shares_protected"] is None

@@ -2000,20 +2000,49 @@ def _collect_live_executor_hold_state(
     }
 
 
+# Allow for the 60s observer timer, scheduling jitter and the independent export cycle.
+_LIVE_OBSERVATION_MAX_AGE_SECONDS = 180
+
+
 def _live_observation_fresh(doc: Mapping[str, Any]) -> bool:
-    """Match OpenBB live evidence limits at collection and again at export."""
     observed = _parse_receipt_iso_utc(doc.get("generated_at_utc"))
-    return observed is not None and -5 <= datetime.now(UTC).timestamp() - observed <= 60
+    return observed is not None and (
+        -5 <= datetime.now(UTC).timestamp() - observed <= _LIVE_OBSERVATION_MAX_AGE_SECONDS
+    )
+
+
+def _live_gap_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expired positions can report a gap but never establish a clean symbol or position."""
+    return [
+        {"symbol": row["symbol"], "side": row.get("side"), "unprotected_shares": gap}
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("symbol")
+        and (gap := _live_quantity(row.get("unprotected_shares"))) is not None
+        and gap > 0
+    ]
+
+
+def _live_position_rows(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    source = manifest.get("live_tier1_telemetry")
+    if not isinstance(source, dict) or not isinstance(rows := source.get("open_positions"), list):
+        return []
+    return rows if _live_observation_fresh(source) else _live_gap_rows(rows)
 
 
 def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
     """Summarize the observer snapshot. Missing observations stay unknown."""
     doc = _read_json_safe(manifest_dir / "live_account_tier1_telemetry_manifest.json")
-    executor_hold = _collect_live_executor_hold_state(manifest_dir, doc)
-    present = bool(doc)
+    present = _live_observation_fresh(doc)
     generated_at = doc.get("generated_at_utc")
-    if not _live_observation_fresh(doc):
-        doc = {}
+    # Only adverse observations survive expiry. A stale embedded clear cannot stand in
+    # for an absent executor, nor can the old timestamp establish the current session.
+    fallback = doc if present else {}
+    if not present:
+        hold = doc.get("entry_hold")
+        if isinstance(hold, dict) and hold.get("held") is True:
+            fallback = {"entry_hold": hold, "generated_at_utc": generated_at}
+    executor_hold = _collect_live_executor_hold_state(manifest_dir, fallback)
     audit = doc.get("lossless_coverage_audit")
     totals = (audit if isinstance(audit, dict) else {}) | doc
 
@@ -2066,8 +2095,8 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
     elif totals.get("all_live_shares_protected") is False:
         all_protected = False
 
-    session = doc.get("active_session")
-    if isinstance(generated_at, str):
+    session = doc.get("active_session") if present else None
+    if present and isinstance(generated_at, str):
         try:
             observed = datetime.fromisoformat(generated_at)
             if observed.utcoffset() is not None:
@@ -2116,13 +2145,25 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
                 }
             )
 
+    if not present:
+        per_sym_positions = _live_gap_rows(per_sym_positions)
+        gap = sum(row["unprotected_shares"] for row in per_sym_positions)
+        unprotected = max(unprotected or 0.0, gap) or None
+        all_protected = False if unprotected or all_protected is False else None
+        if not unprotected or ratio == 1.0:
+            ratio = None
+        if not unprotected or not count:
+            count = None
+        total = protected = extended = None
+
     return {
         "present": present,
-        "read_only": doc.get("read_only"),
-        "live_execution_enabled": doc.get("live_execution_enabled"),
+        "stale": bool(doc) and not present,
+        "read_only": doc.get("read_only") if present else None,
+        "live_execution_enabled": doc.get("live_execution_enabled") if present else None,
         "generated_at_utc": generated_at,
         "active_session": session,
-        "observer_reported_session": doc.get("active_session"),
+        "observer_reported_session": doc.get("active_session") if present else None,
         "open_positions_count": int(count) if count is not None else None,
         "total_open_shares": total,
         "protected_shares_count": protected,
@@ -2421,23 +2462,35 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
     raw_exec = telemetry.get("executor_hold")
     exec_hold = raw_exec if isinstance(raw_exec, dict) else {}
 
-    obs_unprotected = (
-        _live_quantity(telemetry.get("unprotected_shares_count")) if obs_present else None
+    obs_stale = telemetry.get("stale") is True or (
+        telemetry.get("present") is True and not obs_present
     )
-    obs_ratio = (
-        _live_quantity(telemetry.get("extended_hours_protected_ratio")) if obs_present else None
-    )
-    obs_open = _live_quantity(telemetry.get("open_positions_count")) if obs_present else None
-    obs_all_raw = telemetry.get("all_shares_protected") if obs_present else None
+    obs_unprotected = _live_quantity(telemetry.get("unprotected_shares_count"))
+    obs_ratio = _live_quantity(telemetry.get("extended_hours_protected_ratio"))
+    obs_open = _live_quantity(telemetry.get("open_positions_count"))
+    obs_all_raw = telemetry.get("all_shares_protected")
+    if not obs_present:
+        obs_unprotected = obs_unprotected or None
+        if not obs_unprotected or (obs_ratio is not None and obs_ratio >= 1.0):
+            obs_ratio = None
+        if not obs_unprotected or not obs_open:
+            obs_open = None
+        obs_all_raw = False if obs_unprotected or obs_all_raw is False else None
     obs_all_protected: bool | None = obs_all_raw if isinstance(obs_all_raw, bool) else None
 
     hold_active_raw = exec_hold.get("hold_active")
     hold_active: bool | None = hold_active_raw if isinstance(hold_active_raw, bool) else None
+    exec_stale = not _live_observation_fresh(exec_hold)
+    if hold_active is False and exec_stale:
+        hold_active = None
     holds_total = _live_nonneg_int(exec_hold.get("holds_total")) or 0
     exec_unprotected = _live_quantity(exec_hold.get("unprotected_shares_count"))
     exec_open = _live_quantity(exec_hold.get("open_positions_count"))
     exec_total = _live_quantity(exec_hold.get("total_open_shares"))
     exec_protected = _live_quantity(exec_hold.get("protected_shares_count"))
+    exec_reports_gap = hold_active is True or (
+        exec_unprotected is not None and exec_unprotected > 0.0
+    )
 
     obs_ts = _parse_receipt_iso_utc(telemetry.get("generated_at_utc")) if obs_present else None
     exec_ts = _parse_receipt_iso_utc(exec_hold.get("generated_at_utc"))
@@ -2445,7 +2498,8 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
 
     nan = float("nan")
     values: dict[str, float] = {
-        "telemetry_present": float(telemetry.get("present") is True),
+        "telemetry_present": float(obs_present),
+        "telemetry_stale": float(obs_stale or (exec_stale and exec_reports_gap)),
         "unprotected_shares_count": (
             float(obs_unprotected) if obs_unprotected is not None else nan
         ),
@@ -2457,9 +2511,6 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
         "protective_hold_active": float(hold_active) if hold_active is not None else nan,
     }
 
-    exec_reports_gap = hold_active is True or (
-        exec_unprotected is not None and exec_unprotected > 0.0
-    )
     if exec_reports_gap:
         # Broker observer disagrees when it has a contemporaneous (or untimestamped) snapshot
         # asserting 0 open positions, 0 unprotected shares, or all-protected while the executor
@@ -2467,7 +2518,7 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
         obs_asserts_clear = obs_present and (
             obs_unprotected == 0.0 or obs_open == 0.0 or obs_all_protected is True
         )
-        if obs_asserts_clear and not observer_predates_executor:
+        if obs_asserts_clear and not observer_predates_executor and not exec_stale:
             values["unprotected_shares_count"] = nan
             values["extended_hours_protected_ratio"] = nan
             values["open_positions_count"] = nan
@@ -2476,7 +2527,7 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
 
         obs_current_unprot = (
             obs_unprotected
-            if obs_present and not observer_predates_executor and obs_unprotected is not None
+            if not observer_predates_executor and obs_unprotected is not None
             else None
         )
         obs_current_open = (
@@ -2515,6 +2566,8 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
             eff_ratio = obs_ratio
         elif exec_total is not None and exec_total > 0.0 and exec_protected is not None:
             eff_ratio = round(min(exec_total, exec_protected) / exec_total, 6)
+            if exec_stale and eff_ratio == 1.0:
+                eff_ratio = nan
         else:
             eff_ratio = nan
 
@@ -2530,6 +2583,8 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
             state = "unprotected"
         return values, state, holds_total
 
+    if not obs_present and obs_all_protected is False:
+        return values, "unprotected", holds_total
     if not obs_present or obs_unprotected is None or obs_all_protected is None:
         return values, "unknown", holds_total
     if obs_unprotected > 0.0 or obs_all_protected is False:
@@ -4507,7 +4562,8 @@ def export_prometheus_metrics(
 
     live_gauges, live_coverage_state, live_holds_total = _live_coverage_metrics(manifest)
     for key, description in (
-        ("telemetry_present", "Whether a readable Tier-1 broker observer manifest is present"),
+        ("telemetry_present", "Whether a current Tier-1 broker observer manifest is present"),
+        ("telemetry_stale", "Expired observer evidence or retained stale executor gap or hold"),
         ("unprotected_shares_count", "Live shares lacking active protective stop coverage"),
         ("extended_hours_protected_ratio", "Live share coverage ratio from extended-hours stops"),
         ("open_positions_count", "Live account open positions count"),
@@ -4628,12 +4684,7 @@ def _emit_persymbol_prometheus_gauges(
     manifest: dict[str, Any],
     reg: CollectorRegistry,
 ) -> None:
-    live_src = manifest.get("live_tier1_telemetry")
-    live_positions = (
-        live_src.get("open_positions")
-        if isinstance(live_src, dict) and _live_observation_fresh(live_src)
-        else []
-    )
+    live_positions = _live_position_rows(manifest)
     ps_src = manifest.get("persymbol_telemetry")
     ps = ps_src if isinstance(ps_src, dict) else {}
 
@@ -6437,12 +6488,7 @@ _RULE612_OTEL_SNAPSHOTS: WeakKeyDictionary[Any, dict[tuple[str, str], float]] = 
 
 
 def _emit_persymbol_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
-    live_src = manifest.get("live_tier1_telemetry")
-    live_positions = (
-        live_src.get("open_positions")
-        if isinstance(live_src, dict) and _live_observation_fresh(live_src)
-        else []
-    )
+    live_positions = _live_position_rows(manifest)
     ps_src = manifest.get("persymbol_telemetry")
     ps = ps_src if isinstance(ps_src, dict) else {}
 

@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from alpaca.common.exceptions import APIError
 from prometheus_client.parser import text_string_to_metric_families
@@ -105,14 +106,38 @@ def test_control_a_refused_stop_attach_hold_never_exports_zero_unprotected(
     shared_dir = root / "manifests"
     shared_dir.mkdir(parents=True, exist_ok=True)
     # A stale flat observer alone cannot establish coverage, even before any executor exists.
-    stale_obs_ts = datetime.now(UTC) - timedelta(seconds=60)
-    _write_flat_observer(shared_dir, generated_at_utc=stale_obs_ts)
+    stale_obs_ts = datetime.now(UTC) - timedelta(seconds=181)
+    _write_flat_observer(shared_dir, generated_at_utc=stale_obs_ts, entry_hold={"held": False})
+
+    with patch("tier0_sota.live.performance.datetime", wraps=datetime) as clock:
+        clock.now.return_value = stale_obs_ts + timedelta(seconds=65)
+        current = aggregate_paper_farm_performance(shared_dir)
+        _, prom = export_prometheus_metrics(current)
+        assert "tier0_live_protective_hold_active 0.0" in prom
+        clock.now.return_value = stale_obs_ts + timedelta(seconds=181)
+        _, prom = export_prometheus_metrics(current)
+        assert "tier0_live_protective_hold_active NaN" in prom
+        assert "tier0_live_telemetry_present 0.0" in prom
+        _assert_one_hot_state(_prom_samples(prom), "unknown")
 
     stale = aggregate_paper_farm_performance(shared_dir)
     assert stale["live_tier1_telemetry"]["all_shares_protected"] is None
     assert stale["live_tier1_telemetry"]["open_positions_count"] is None
     _, prom = export_prometheus_metrics(stale)
     _assert_one_hot_state(_prom_samples(prom), "unknown")
+    snapshot = stale["live_tier1_telemetry"]
+    assert snapshot["executor_hold"]["hold_active"] is None
+    assert snapshot["active_session"] is None and snapshot["present"] is False
+    assert "tier0_live_telemetry_present 0.0" in prom
+    assert "tier0_live_protective_hold_active NaN" in prom
+
+    _write_flat_observer(shared_dir, generated_at_utc=stale_obs_ts, entry_hold={"held": True})
+    held = aggregate_paper_farm_performance(shared_dir)
+    _, prom = export_prometheus_metrics(held)
+    assert "tier0_live_protective_hold_active 1.0" in prom
+    assert "tier0_live_telemetry_stale 1.0" in prom
+    assert "tier0_live_all_shares_protected 1.0" not in prom
+    _write_flat_observer(shared_dir, generated_at_utc=stale_obs_ts)
 
     live_sim = tiers._live_sim(session="RTH")
     live_sim.open_position("NVDA", 10, "100.00")
