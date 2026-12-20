@@ -10231,7 +10231,9 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     frontier = bp.get("starred_frontier_landscape_summary") or {}
     l15 = bp.get("l15_formal_audit_summary") or {}
     mcp_eco = bp.get("mcp_ecosystem") if isinstance(bp.get("mcp_ecosystem"), Mapping) else {}
-    naut_tools_n = int((mcp_eco or {}).get("nautilus_engine_tools_count") or 12)
+    naut_tools_n = _strict_nonneg_int((mcp_eco or {}).get("nautilus_engine_tools_count"))
+    # The local detector also returns zero when the script is unavailable.
+    tool_count = f"`{naut_tools_n}` tools, " if naut_tools_n else ""
     mcp_parity = str((mcp_eco or {}).get("runtime_configs_parity") or "6/6")
 
     def _is_accepted_fit_summary(summary: Any) -> bool:
@@ -10426,7 +10428,7 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         "## 5. MCP Ecosystem (Zero CDP)\n"
         f"- **Repo 4-Stdio Core (`{mcp_parity}` runtime config parity):** `codebase-memory`, "
         "`xerj` (`:9200`), "
-        f"`nautilus-engine` (`{naut_tools_n}` tools, `ALPACA_PAPER_1000` + TV manifests), "
+        f"`nautilus-engine` ({tool_count}`ALPACA_PAPER_1000` + TV manifests), "
         "`edgartools`.\n"
         "- **User Official TradingView MCP:** `https://mcp.tradingview.com/mcp` "
         "(Streamable HTTP + OAuth 2.1 — Watchlists CRUD, Alerts CRUD, Pine v6 Validate "

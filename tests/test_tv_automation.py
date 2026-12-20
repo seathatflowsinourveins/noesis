@@ -8008,6 +8008,14 @@ def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
             "historical_early_mover_audit_summary": {"present": True, "recall_at_top15": 0.88},
         }
     )
+    # The server's tool set changes. An unmeasured layout has no count to advertise.
+    assert "`nautilus-engine` (`ALPACA_PAPER_1000`" in qs_legacy
+    for count in (None, 0, 7):
+        rendered = tickets_mod.render_tv_layout_quickstart_markdown(
+            {"mcp_ecosystem": {"nautilus_engine_tools_count": count}}
+        )
+        prefix = f"`{count}` tools, " if count else ""
+        assert f"`nautilus-engine` ({prefix}`ALPACA_PAPER_1000`" in rendered
     assert "Held back" in qs_legacy
     assert "99.0%" not in qs_legacy and "88.0%" not in qs_legacy
 
