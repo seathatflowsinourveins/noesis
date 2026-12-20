@@ -2314,9 +2314,6 @@ _OPPOSING_INVERSE_FAMILIES: tuple[tuple[frozenset[str], frozenset[str]], ...] = 
 
 def _build_opposing_inverse_pair_map() -> dict[str, frozenset[str]]:
     pairs: dict[str, set[str]] = {}
-    for underlying, inverse in SINGLE_STOCK_INVERSE_ETF_MAP.items():
-        pairs.setdefault(underlying, set()).add(inverse)
-        pairs.setdefault(inverse, set()).add(underlying)
     for bull_group, bear_group in _OPPOSING_INVERSE_FAMILIES:
         for sym in bull_group:
             pairs.setdefault(sym, set()).update(bear_group)
@@ -3655,8 +3652,6 @@ class Guard:
     strategy_assignment: PaperLaneEntryPlan | None = None
     entry_origin: str = ""
     adverse_below_entry_ticks: int = 0
-    early_below_entry_reason: str | None = field(default=None, init=False)
-    _adverse_ticks_early_v1: bool = field(default=False, init=False, repr=False)
     adverse_macro_regime: int | None = None
     adverse_below_entry_cut: bool = False
     adverse_cut_trigger_px: Decimal | None = None
@@ -5424,7 +5419,6 @@ class Guard:
             ),
             "adverse_below_entry_cut": bool(self.adverse_below_entry_cut),
             "adverse_below_entry_ticks": int(self.adverse_below_entry_ticks),
-            "early_below_entry_reason": self.early_below_entry_reason,
             **self.adverse_cut_attribution(),
         }
 
@@ -7948,43 +7942,17 @@ class Guard:
                 return None
         return bid, ask
 
-    def _early_below_entry_v1_gate(self) -> tuple[bool, str]:
-        """Use the more restrictive liquidity tier from the entry plan and current scan."""
+    def _early_below_entry_v1_eligible(self) -> bool:
+        """Spec §1.1: flag on a PAPER non-live lane, and a lifecycle the harness opened itself."""
         if not paper_early_below_entry_autosell_enabled(self.lane):
-            return False, "PAPER_LANE_OR_FLAG_DISABLED"
-        if (
+            return False
+        return not (
             self.adopted_external
             or self._synthetic_parent
             or self.entry_origin == _ADOPTED_EXTERNAL_ORIGIN
             or self.adoption_anchor_price is not None
             or str(self.client_id).startswith("adopted-")
-        ):
-            return False, "ADOPTED_POSITION"
-        plan = self.strategy_assignment
-        if self.symbol_quality_tier is None and plan is None:
-            # Pre-tier PAPER guards retain the original spread-only V1 policy.
-            return True, "UNTIERED_COMPAT"
-        tiers = (self.symbol_quality_tier, plan.symbol_quality_tier if plan else None)
-        rank = max(
-            (
-                _QUALITY_TIER_SORT_RANK.get(str(tier).strip().upper(), 3)
-                for tier in tiers
-                if tier is not None
-            ),
-            default=3,
         )
-        if rank == _QUALITY_TIER_SORT_RANK["TIER_1"]:
-            return True, "HIGH_LIQUIDITY_TIER_1"
-        if rank == _QUALITY_TIER_SORT_RANK["TIER_2"]:
-            return True, "HIGH_LIQUIDITY_TIER_2"
-        if rank == _QUALITY_TIER_SORT_RANK["TIER_3"]:
-            return False, "SCARCE_TIER_3"
-        return False, "UNKNOWN_QUALITY_TIER"
-
-    def _early_below_entry_v1_eligible(self) -> bool:
-        """Record the gate decision separately from attribution of an actual exit."""
-        eligible, self.early_below_entry_reason = self._early_below_entry_v1_gate()
-        return eligible
 
     def _early_below_entry_elapsed_secs(self) -> Decimal | None:
         """Seconds from the broker fill to the print being judged; None when unknowable.
@@ -8065,12 +8033,7 @@ class Guard:
         opposing_regime = self.adverse_macro_regime is not None and (
             (long and self.adverse_macro_regime < 0) or (not long and self.adverse_macro_regime > 0)
         )
-        early_v1 = self._early_below_entry_v1_eligible()
-        if early_v1 != self._adverse_ticks_early_v1:
-            # A print confirmed against one tolerance cannot confirm the other.
-            self.adverse_below_entry_ticks = 0
-            self._adverse_ticks_early_v1 = early_v1
-        if early_v1:
+        if self._early_below_entry_v1_eligible():
             fill_px = self._filled_entry_price()
             if fill_px is None:
                 self.adverse_below_entry_ticks = 0
@@ -18568,8 +18531,6 @@ def _merge_guard_runtime_state(
     guard.adverse_below_entry_ticks = max(
         int(guard.adverse_below_entry_ticks), int(prev.adverse_below_entry_ticks)
     )
-    guard._adverse_ticks_early_v1 = prev._adverse_ticks_early_v1
-    guard.early_below_entry_reason = prev.early_below_entry_reason
     if guard.adverse_macro_regime is None:
         guard.adverse_macro_regime = prev.adverse_macro_regime
     guard.adverse_below_entry_cut = bool(

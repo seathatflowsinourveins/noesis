@@ -70,35 +70,39 @@ means continuous protection. Slippage and losses remain possible. A stop
 breach takes precedence over a discretionary cut. Both use the existing exit
 ladder, which retains control of any resting protective order.
 
-**Before the first profit lock**, [Guard](../src/tier0_sota/live/execution.py)
-distinguishes symbol liquidity from live authority. The following policies
-apply while shares are filled, `lock_tier == 0` and gain protection is unarmed.
-
-| Position | Below-entry decision |
-| --- | --- |
-| LIVE, adopted positions, or PAPER with the flag off | Keep the [non-noise cut](adr/ADR-0037.md). Require three adverse prints beyond the symbol's trail or one with an opposing macro regime. |
-| Harness-opened PAPER with the flag on and high liquidity (`TIER_1` or `TIER_2`) | `EARLY_BELOW_ENTRY_V1` can fast-sell just below entry or cover a short just above its fill. Wait five seconds, then require two adverse prints, an opposing regime or twice the spread tolerance. |
-| Scarce `TIER_3` or an unrecognized tier | Keep the non-noise cut even with a tight quote. The more restrictive of the plan and scan classifications wins. |
-
-The PAPER flag is `TIER0_PAPER_EARLY_BELOW_ENTRY_AUTOSELL_ENABLED`. The
-session tolerance uses the fresh NBBO spread, then a measured spread or
-session fallback. A fresh bid above a long fill or ask below a short fill
-vetoes the early cut. Status reports `early_below_entry_reason` separately
-from a latched `adverse_cut_mode`. Legacy guards with neither a plan nor
-a tier retain the original spread policy under `UNTIERED_COMPAT`.
+**Before the first profit lock**, while shares are filled, `lock_tier == 0`
+and gain protection is unarmed, [Guard](../src/tier0_sota/live/execution.py)
+enforces `LIVE` exclusion on `EARLY_BELOW_ENTRY_V1` under
+[ADR-0037](adr/ADR-0037.md). `LIVE` positions, adopted positions, and `PAPER`
+positions with `TIER0_PAPER_EARLY_BELOW_ENTRY_AUTOSELL_ENABLED` off keep the
+[non-noise cut](adr/ADR-0037.md) (requiring three adverse prints beyond the
+symbol's calibrated trail, or one print with an opposing macro regime).
+Harness-opened `PAPER` positions with the flag on may use
+`EARLY_BELOW_ENTRY_V1` after a five-second settle grace, using a fresh NBBO
+spread, measured spread or session fallback tolerance (vetoed when a fresh bid
+is above a long fill or a fresh ask is below a short fill) and requiring two
+adverse prints, an opposing macro regime or twice the spread tolerance. Neither
+path modifies a resting broker stop; both route exits through the exit ladder.
 
 **At a climax**, flatten first and verify broker flatness before admitting
-an opposing leg. Prefer a permitted easy-to-borrow (ETB) short. Otherwise
-consider a long inverse ETF from [the routing map](../src/tier0_sota/live/paper_farm.py).
-Check the target's own quote, session eligibility and opposing positions.
-Rapid auto re-entry requires fresh admission after the lane cooldown. An
-adverse cut gets the loss cooldown. Keep `LIVE_EXECUTION_ENABLED=false` by
-default and autonomous Live Tier 3 owner-gated. The one-share E2E stage
-keeps sizing flags off under [ADR-0045](adr/ADR-0045.md).
+an opposing leg. Prefer a verified easy-to-borrow (ETB) short. Otherwise
+consider a long inverse ETF from [the routing map](../src/tier0_sota/live/paper_farm.py),
+where `SQQQ` remains the fallback alongside existing `NVDS` (with `SOXS` for
+semiconductor sector hints). Check the target's own quote, session eligibility
+and opposing positions. Rapid auto re-entry requires fresh admission after the
+lane cooldown, and an adverse cut gets the loss cooldown. Keep
+`LIVE_EXECUTION_ENABLED=false` by default and autonomous Live Tier 3
+owner-gated. The one-share E2E stage keeps sizing flags off under
+[ADR-0045](adr/ADR-0045.md).
 
 **After the exit**, fully autonomous 24/5 PAPER lanes remain ungated by
-live merit and use upstream OSI strategy libraries. The [adaptive handbook](COMPOUNDING_SELF_REFLECTION_LOOP.md#how-a-losing-preset-changes-the-handbook)
-explains how `compounding_feedback.py` records bleed quarantine, how
-`BE+fee` is recalibrated and how Optuna, skfolio and MAPIE evaluate new
-presets. JEV Trader stays in shadow while the planned thin wrapper moves
-evaluation and non-deterministic reflection to Inspect AI, DSPy and GEPA.
+live merit and use upstream OSI strategy libraries. The linked handbook
+learning section in [COMPOUNDING_SELF_REFLECTION_LOOP.md](COMPOUNDING_SELF_REFLECTION_LOOP.md#how-a-losing-preset-changes-the-handbook)
+is **planned, not running** (no paper profit or loss may change a preset until
+the paper ledger is reconciled with the broker by execution id): both host
+compounding loops (`tier0-early-mover-compound` and `tier0-compounding-loop`)
+are frozen (skipped by `ConditionPathExists=/etc/noesis/item111-d5-research-authorized`)
+and do not write served tuning or calibration files, and fitting uses data up
+to `2026-10-01` with `2026-10-02` to `2026-10-15` not read (exposed and closed
+to further reads). JEV Trader stays in shadow while the planned thin wrapper
+moves evaluation and non-deterministic reflection to Inspect AI, DSPy and GEPA.
