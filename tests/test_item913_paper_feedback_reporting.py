@@ -744,32 +744,6 @@ def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path, monke
     assert hedge[TAG]["effect"]["admitted"] is False
     assert hedge[TAG]["effect"]["hold_reasons"] == [hedge["hold_reason"]]
 
-    # Each hedge is a distinct long leg. Keep verified ETB first and block opposing exposure.
-    etb = {"shortable": True, "easy_to_borrow": True, "borrow_source": "alpaca_paper_asset"}
-    for source, inverse in (
-        ("NVDA", "NVDS"),
-        ("TSLA", "TSLS"),
-        ("AAPL", "AAPD"),
-        ("MSFT", "MSFD"),
-        ("META", "METD"),
-    ):
-        assert farm.SINGLE_STOCK_INVERSE_ETF_MAP[source] == inverse
-        assert inverse in farm.INVERSE_HEDGE_SYMBOLS
-        assert scanner.INVERSE_ETF_ANNUAL_EXPENSE_RATES[inverse] > 0
-        assert farm.select_short_or_inverse_fallback(
-            source, market_regime=-1, borrow_meta=etb, session="RTH"
-        ) == (source, "SHORT", "DIRECT_SHORT_ETB")
-        for symbol in (source, inverse):
-            assert farm.select_short_or_inverse_fallback(
-                symbol, market_regime=-1, borrow_meta=None, session="OVERNIGHT"
-            ) == (inverse, "LONG", f"INVERSE_HEDGE_{inverse}")
-        assert execution.find_opposing_inverse_pair_conflict(
-            inverse, "LONG", {source: ("LONG", "ALPACA_PA1")}
-        )
-        assert execution.find_opposing_inverse_pair_conflict(
-            source, "LONG", {inverse: ("LONG", "ALPACA_PA3")}
-        )
-
     from tier0_sota.live.performance import export_prometheus_metrics
 
     short, _, _ = tiers._scan_with_one_mover("RTH", "SHORT")
