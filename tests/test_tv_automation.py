@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -16,7 +16,7 @@ from typing import Any
 import jsonschema
 import pytest
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
-from tests.tv_pack_fixtures import refresh_with_payload
+from tests.tv_pack_fixtures import refresh_with_payload, scan_json
 
 from tier0_sota.tv import (
     MULTI_SITUATION_SETUP_PLAYBOOK,
@@ -343,7 +343,7 @@ def test_bridge_live_intake_xnys_and_borrow_gate(monkeypatch: pytest.MonkeyPatch
     assert ok_sell["side"] == "SELL" and ok_sell["semi_auto_confirmed"] is False
 
 
-def test_tickets_strict_extreme_filter_rungs_and_short_routing(tmp_path: Path) -> None:
+def test_tickets_strict_extreme_filter_rungs_and_short_routing() -> None:
     movers = {
         "generated_at_utc": "2026-11-25T14:35:00Z",
         "feed_sources": ["alpaca_screener", "alpaca_sip"],
@@ -391,11 +391,8 @@ def test_tickets_strict_extreme_filter_rungs_and_short_routing(tmp_path: Path) -
     filtered = filter_extreme_movers(movers["entries"], regime_int=-1)
     assert [x["symbol"] for x in filtered] == ["NVDA", "MEME", "SOXS"]
 
-    movers_path = tmp_path / "movers.json"
-    movers_path.write_text(json.dumps(movers), encoding="utf-8")
-    out_dir = tmp_path / "out"
     rth_ts = datetime(2026, 11, 25, 14, 35, tzinfo=UTC)
-    doc = refresh_tickets_from_paths(movers_path=movers_path, out_dir=out_dir, now_utc=rth_ts)
+    doc = build_half_auto_tickets(movers, now_utc=rth_ts)
 
     assert doc["schema_validated_count"] == 3
     assert doc["charter_guards"]["live_execution_enabled"] is False
@@ -493,7 +490,7 @@ def test_live_scan_stages_only_fresh_completed_mover_bars(tmp_path: Path) -> Non
         "bar_close_utc": "2026-11-25T15:00:00Z",
     }
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-25T15:00:03Z",
@@ -514,7 +511,10 @@ def test_live_scan_stages_only_fresh_completed_mover_bars(tmp_path: Path) -> Non
     assert first["symbol"] == "NVDA" and first["qty"] == 1 and first["semi_auto_confirmed"] is False
     assert first["data_source"] == "alpaca_sip" and refresh(ts)[0]["alert_id"] == first["alert_id"]
     assert refresh(ts.replace(minute=1)) == []
-    assert refresh(ts.replace(day=26)) == []
+    stale = refresh_tickets_from_paths(
+        movers_path=movers_path, out_dir=out, venue="ALPACA", now_utc=ts.replace(day=26)
+    )
+    assert stale["error"] == "STALE_MOVERS_TIMESTAMP"
 
 
 def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) -> None:
@@ -528,7 +528,7 @@ def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) 
     pack_dir = tmp_path / "tv_sota_pack"
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-25T15:00:03Z",
@@ -572,7 +572,7 @@ def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) 
     assert len(rows) == 2
     assert all(r[1] == 1 and r[2] is False for r in rows)
 
-    manifest = aggregate_paper_farm_performance(tmp_path)
+    manifest = aggregate_paper_farm_performance(tmp_path, now_utc=ts)
     tv_meta = manifest["tv_half_auto"]
     assert tv_meta["semi_auto_confirmed"] is False
     assert tv_meta["live_execution_enabled"] is False
@@ -602,7 +602,7 @@ def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) 
         staged_path=tmp_path / "staged_tv_presets.json",
         watchlist_path=movers_path,
     )
-    manifest2 = aggregate_paper_farm_performance(tmp_path)
+    manifest2 = aggregate_paper_farm_performance(tmp_path, now_utc=ts)
     assert manifest2["tv_half_auto"]["duckdb_audit_rows"] == 3
 
     telemetry = record_paper_farm_telemetry(manifest)
@@ -686,7 +686,7 @@ def test_xnys_holiday_early_close_and_overnight_alpaca_short_routing(
     on_now = datetime(2026, 11, 27, 1, 1, 10, tzinfo=UTC)
     v2_movers_path = tmp_path / "movers_overnight.json"
     v2_movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T01:01:05Z",
@@ -805,7 +805,7 @@ def test_live_v2_action_gate_graduation_prior_close_borrow_and_pairs(tmp_path: P
     on_now = datetime(2026, 11, 27, 1, 10, 10, tzinfo=UTC)
     movers_path = tmp_path / "movers_v2.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T01:10:05Z",
@@ -960,7 +960,7 @@ def test_darkpool_unusual_vol_6section_watchlist_and_compounding_manifest(tmp_pa
     rth_now = datetime(2026, 11, 25, 15, 0, 10, tzinfo=UTC)
     movers_path = tmp_path / "movers_darkpool.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-25T15:00:05Z",
@@ -1130,7 +1130,7 @@ def test_watchlist_fallback_standby_presets_and_tv_order_template(tmp_path: Path
     on_now = datetime(2026, 11, 27, 2, 22, 10, tzinfo=UTC)
     movers_path = tmp_path / "movers_quiet_overnight.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T02:22:05Z",
@@ -1440,7 +1440,7 @@ def test_zero_ticket_refresh_migrates_existing_legacy_duckdb_and_exports_parquet
     on_now = datetime(2026, 11, 27, 2, 22, 10, tzinfo=UTC)
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T02:22:05Z",
@@ -1540,7 +1540,7 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
     )
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T02:22:05Z",
@@ -1853,6 +1853,13 @@ def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
     assert "'--dry-run'" in ps1_src
     assert "--profile live" not in ps1_src and "'--profile', 'live'" not in ps1_src
     assert "| tv-confirm-paper |" in ps1_src
+    sync = ps1_src.split("function tv-sync-pine {")[1].split("\n}")[0]
+    assert "--sync-pine" in sync and "Invoke-Tier0Python" in sync and "Copy-Item" not in sync
+    assert "$LASTEXITCODE" in sync and "throw" in sync
+    assert all(
+        "-ErrorAction Stop" in line for line in ps1_src.splitlines() if "Set-Clipboard" in line
+    )
+    assert "Copy failed" in ps1_src
 
     sh_path = REPO_ROOT / "scripts" / "tv_console.sh"
     sh_src = sh_path.read_text(encoding="utf-8")
@@ -1961,7 +1968,7 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
         ],
     }
     movers_path = tmp_path / "movers_neutral_sell.json"
-    movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
+    movers_path.write_text(scan_json(movers_doc), encoding="utf-8")
     bundle_path = tmp_path / "bundle_neutral_sell.json"
     bundle_path.write_text(
         json.dumps(
@@ -2082,7 +2089,7 @@ def test_governed_top15_uses_iex_otc_prefixes_and_preserves_separate_manual_pres
     ]
     movers_path = tmp_path / "movers_16.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T03:21:05Z",
@@ -2147,7 +2154,7 @@ def test_metadata_propagation_carryover_notice_and_venue_order_handles_parity(
     out_dir = tmp_path / "tv_sota_pack"
     movers_path = tmp_path / "movers_meta.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T04:23:05Z",
@@ -2587,7 +2594,7 @@ def test_engine_coordination_manifest_active_positions_and_1000rpm_pack_sync(
     )
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-25T15:00:05Z",
@@ -2753,7 +2760,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
     out_dir.mkdir(parents=True, exist_ok=True)
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-25T14:35:04Z",
@@ -3018,7 +3025,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
 
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-25T13:05:05Z",
@@ -3279,7 +3286,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert comp["historical_early_mover_audit_summary"]["present"] is True
     assert comp["historical_early_mover_audit_summary"]["nvda_peak_px"] == pytest.approx(171.50)
     assert comp["tv_cloud_mcp_sync_summary"]["present"] is True
-    assert comp["tv_cloud_mcp_sync_summary"]["compiled_pass_count"] == 1
+    assert comp["tv_cloud_mcp_sync_summary"]["compiled_pass_count"] == 0
     assert comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] == 3
     assert comp["starred_frontier_landscape_summary"]["present"] is True
     assert comp["starred_frontier_landscape_summary"]["mapie_empirical_coverage"] == pytest.approx(
@@ -3312,7 +3319,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     quick_md = (out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(encoding="utf-8")
     cards_md = (out_dir / "TV_ORDER_PRESET_CARDS.md").read_text(encoding="utf-8")
     tickets_md = (out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md").read_text(encoding="utf-8")
-    assert "85.0%" in quick_md and "1/1 PASS" in quick_md
+    assert "85.0%" in quick_md and "0/1 verified" in quick_md
     assert "http://127.0.0.1:16900/widgets.json" in quick_md
     assert "Dagster Asset Lineage" in quick_md
     assert "starred_frontier_landscape_manifest.json" in quick_md
@@ -3525,7 +3532,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     # active broker adoption, and liquid >= $10 setup signals (plus a sub-$10 ticker excluded).
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T10:58:35+00:00",
@@ -3773,6 +3780,27 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
         ).hexdigest()
     )
     assert omni["sha256_matches_cloud"] is False
+    from tier0_sota.tv.tickets import _summarize_tv_cloud_mcp_sync
+
+    for match, status, count in (
+        (False, "PASS", 0),
+        (None, "PASS", 0),
+        (True, "FAILED", 0),
+        (True, "PASS", 0),
+    ):
+        validation = dict(omni, status=status, ok=True, sha256_matches_cloud=match)
+        if match:
+            validation["sha256"] = validation["local_sha256"]
+        if match is None:
+            del validation["sha256_matches_cloud"]
+        summary = _summarize_tv_cloud_mcp_sync(
+            {
+                "official_tv_mcp": {"authenticated": True},
+                "pine_cloud_validations": {"script.pine": validation},
+            }
+        )
+        assert summary["compiled_pass_count"] == count
+        assert summary["official_tv_mcp_status"] is None
     assert receipt["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 48
     assert receipt["local_mcp_parity"]["nautilus_engine"]["tools_count"] == 11
     assert receipt["live_pack_counts"]["session_early_ignition_count"] >= 3
@@ -3794,7 +3822,9 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     assert delta["pending_append_symbols_count"] == delta["desired_count"]
 
 
-def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(tmp_path: Path) -> None:
+def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     """Quota errors never flip to SYNCED; CBOE/BATS equivalence is scoped to cloud delta."""
     from tier0_sota.tv.tickets import EXCHANGE_PREFIX_ALIASES, refresh_tv_mcp_sync_receipt
 
@@ -3847,6 +3877,134 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(tmp_path: Path) -> None:
     assert refreshed["watchlist_delta"]["pending_append_symbols"] == ["NASDAQ:TSLA"]
     assert refreshed["watchlist_delta"]["pending_append_symbols_count"] == 1
     assert EXCHANGE_PREFIX_ALIASES["BATS"] == "BATS"
+    from tier0_sota.tv import tickets
+
+    for value in (
+        "https://www.tradingview.com/watchlists/357054653/",
+        "id=357054653",
+        "0357054653",
+        "357054653.0",
+        Decimal("357054653.0"),
+        {357054653},
+    ):
+        with subtests.test(value=value), pytest.raises(ValueError, match="alias"):
+            tickets._reject_retired_watchlists({"cloud_watchlists": [{"alias": value}]})
+    with subtests.test("harmless amounts"):
+        tickets._reject_retired_watchlists(
+            {"dollar_vol": 357054653, "note": "357054653", "retired_watchlist_ids": ["357054653"]}
+        )
+
+    now = datetime.now(UTC)
+    ((name, digest),) = synced_shas.items()
+    passed = {
+        "status": "PASS",
+        "sha256": digest,
+        "local_sha256": digest,
+        "sha256_matches_cloud": True,
+        "runtime_verified_today": True,
+        "verified_at_utc": now.isoformat(),
+    }
+    ok = {"authenticated": True, "status": "OK", "checked_at_utc": "2026-12-09T15:00:00Z"}
+    baseline = {
+        "official_tv_mcp": ok,
+        "pine_cloud_validations": {name: passed},
+        "pine_destination_parity_ok": True,
+    }
+    for change in (
+        {"status": "FAILED"},
+        {"errors": ["failed"]},
+        {"verbatim_error": "failed"},
+        {"error_count": False},
+        {"non_repainting_verified": False},
+        {"verified_at_utc": "2020-01-01T00:00:00Z"},
+        {"sha256": "b" * 64},
+        {"status": "unknown"},
+        {"runtime_verified_today": None},
+        {"local_sha256": "b" * 64},
+        {"pine_destination_parity_ok": False},
+    ):
+        with subtests.test(change=change):
+            check = passed | change
+            if check["runtime_verified_today"] is None:
+                del check["runtime_verified_today"]
+            cloud = baseline | {"pine_cloud_validations": {name: check}}
+            conv = tickets.build_tv_upstream_sota_convergence_manifest(
+                {}, pine_shas=synced_shas, tv_cloud_sync=cloud, now_utc=now
+            )
+            official = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
+            assert (
+                not official["cloud_pine_all_sha256_matched"]
+                and official["cloud_pine_sha256_matches_count"] == 0
+            )
+            assert tickets._summarize_tv_cloud_mcp_sync(cloud)["compiled_pass_count"] == 0
+    for check in (
+        {"scripts": {name: {"status": "FAILED"}}},
+        {"official_tv_mcp": dict(ok, status="ok")},
+        {"official_tv_mcp": dict(ok, cloud_compiler_status="FAILED")},
+        {"official_tv_mcp": "FAILED", "authenticated": True},
+        {"pine_cloud_validations": [passed]},
+        {"pine_cloud_validations": {}, "compile_results": [passed]},
+    ):
+        with subtests.test(check=check):
+            assert (
+                tickets._summarize_tv_cloud_mcp_sync(baseline | check)["compiled_pass_count"] == 0
+            )
+    with subtests.test("quota"):
+        assert (
+            tickets._summarize_tv_cloud_mcp_sync(
+                baseline | {"official_tv_mcp": ok | {"status": expected_quota_status}}
+            )["compiled_pass_count"]
+            == 1
+        )
+    for stamp in ("2026-12-09T10:25:00-05:00", None):
+        with subtests.test(stamp=stamp):
+            (out_dir / "tv_mcp_sync_receipt.json").write_text(json.dumps(baseline))
+            (out_dir / "tv_cloud_mcp_sync_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "official_tv_mcp": {
+                            "authenticated": False,
+                            "status": "FAILED",
+                            "checked_at_utc": stamp,
+                        }
+                    }
+                )
+            )
+            updated = refresh_tv_mcp_sync_receipt(
+                out_dir=out_dir,
+                manifest_dir=manifest_dir,
+                doc={},
+                order_presets={},
+                watchlist_payload={},
+                pine_shas=synced_shas,
+                write=False,
+            )
+            assert updated["official_tv_mcp"]["authenticated"] is False
+            assert tickets._summarize_tv_cloud_mcp_sync(updated)["compiled_pass_count"] == 0
+
+    for nested in (
+        {"active": {"id": 357054653}},
+        [{"id": "357054653"}],
+        {"other": [{"alias": 357054653}]},
+    ):
+        cloud = {
+            "authenticated": True,
+            "cloud_watchlist": {"id": 357504680},
+            "cloud_watchlists": nested,
+        }
+        (out_dir / "tv_cloud_mcp_sync_manifest.json").write_text(json.dumps(cloud))
+        with pytest.raises(ValueError, match="Retired"):
+            refresh_tv_mcp_sync_receipt(
+                out_dir=out_dir,
+                manifest_dir=manifest_dir,
+                doc={},
+                order_presets={},
+                watchlist_payload={},
+                pine_shas=synced_shas,
+                write=False,
+            )
+        with pytest.raises(ValueError, match="Retired"):
+            tickets.build_tv_upstream_sota_convergence_manifest({}, tv_cloud_sync=cloud)
 
 
 def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
@@ -3999,10 +4157,12 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
 
     # Verify unified preset-setup skips locked SQQQ/TQQQ & stages fresh unlocked movers.
     (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T11:05:05Z",
+                "status": "AVAILABLE",
+                "ranked_count": 3,
                 "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
                 "pin_symbols": ["SOXL", "SOXS", "TQQQ", "SQQQ"],
                 "macro_regime": {"regime": 0, "regime_label": "NEUTRAL"},
@@ -4435,7 +4595,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
     )
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": bar_ts,
@@ -4913,10 +5073,12 @@ def test_sunday_reopen_only_stages_observed_overnight_bars(
         )
     ]
     (tmp_path / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now.isoformat(),
+                "status": "AVAILABLE",
+                "ranked_count": len(rows),
                 "feed_sources": ["alpaca_boats"],
                 "entries": rows,
             }
@@ -4995,7 +5157,9 @@ def test_tickets_cli_pack_follows_input_manifest_dir(
 
     manifests = tmp_path / "isolated-input"
     manifests.mkdir()
-    (manifests / "live_whole_market_movers_manifest.json").write_text('{"entries":[]}')
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        scan_json({"generated_at_utc": datetime.now(UTC).isoformat(), "entries": []})
+    )
     monkeypatch.setattr("sys.argv", ["tickets", "--manifest-dir", str(manifests)])
     monkeypatch.setattr(tickets, "DEFAULT_MANIFEST_DIR", tmp_path / "not-selected")
     tickets.main()
@@ -5043,7 +5207,7 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
     now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now_utc.isoformat(),
@@ -5632,7 +5796,7 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
         "grand_market_ranking": grand_ranking,
     }
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
-    movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
+    movers_path.write_text(scan_json(movers_doc), encoding="utf-8")
 
     # Seed ground-truth tv_mcp_sync_receipt.json with nested official_tv_mcp + pine validations.
     out_dir = tmp_path / "tv_sota_pack"
@@ -5661,6 +5825,8 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
                 "pine_cloud_validations": {
                     "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine": {
                         "script_id": "USER;pure_upstream",
+                        "runtime_verified_today": True,
+                        "verified_at_utc": now_utc.isoformat(),
                         "sha256": omni_sha,
                         "status": "PASS",
                         "error_count": 0,
@@ -6060,7 +6226,7 @@ def test_wave3_dual_watchlists_mega_trend_alerts_and_1000rpm_gain_protect(
         ],
         "grand_market_ranking": grand_ranking,
     }
-    movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
+    movers_path.write_text(scan_json(movers_doc), encoding="utf-8")
 
     _, wl_payload = refresh_with_payload(
         movers_path=movers_path,
@@ -6562,7 +6728,7 @@ def test_item400_f2_refresh_pack_atomic_on_alert_refusal(tmp_path: Path) -> None
 
     # Prior run succeeds (including reconcile_target_price = 4001.0!).
     movers_path.write_text(
-        json.dumps(_mk_movers("FQZB", bar_iso="2025-10-15T15:30:00+00:00", target_lev=1.0)),
+        scan_json(_mk_movers("FQZB", bar_iso="2025-10-15T15:30:00+00:00", target_lev=1.0)),
         encoding="utf-8",
     )
     refresh_tickets_from_paths(
@@ -6579,7 +6745,8 @@ def test_item400_f2_refresh_pack_atomic_on_alert_refusal(tmp_path: Path) -> None
     governed_files = [
         fname
         for key, fname in artifacts.items()
-        if key not in {"audit_duckdb", "audit_parquet"} and not str(fname).startswith("..")
+        if key not in {"audit_duckdb", "audit_parquet", "mcp_sync_receipt_json"}
+        and not str(fname).startswith("..")
     ]
     governed_files.append("tv_compounding_manifest.json")
     prior_snapshots = {
@@ -6589,7 +6756,7 @@ def test_item400_f2_refresh_pack_atomic_on_alert_refusal(tmp_path: Path) -> None
 
     # Second run carries a forbidden port under a kept key (target_leverage_factor = 4001.0).
     movers_path.write_text(
-        json.dumps(_mk_movers("FQZC", bar_iso="2025-10-15T15:31:00+00:00", target_lev=4001.0)),
+        scan_json(_mk_movers("FQZC", bar_iso="2025-10-15T15:31:00+00:00", target_lev=4001.0)),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="live broker endpoint"):
@@ -6601,7 +6768,9 @@ def test_item400_f2_refresh_pack_atomic_on_alert_refusal(tmp_path: Path) -> None
             now_utc=t2,
         )
 
-    # Every regenerated document must remain byte-identical to the prior run and none missing.
+    fault = json.loads((pack_dir / "tv_mcp_sync_receipt.json").read_bytes())
+    assert fault["complete"] is False and fault["error"] == "ValueError"
+    # Every other regenerated document must remain byte-identical and none missing.
     for fname, expected_bytes in prior_snapshots.items():
         target_path = pack_dir / fname
         assert target_path.is_file(), f"Missing regenerated pack file after refusal: {fname}"
@@ -6745,7 +6914,7 @@ def test_item400_f4_pack_payloads_have_stable_key_sets_and_pass_schemas(tmp_path
     fixed_now = datetime(2025, 10, 15, 15, 30, 5, tzinfo=UTC)
     bar_iso = "2025-10-15T15:30:00+00:00"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": bar_iso,
@@ -6833,7 +7002,7 @@ def test_item400_f4_pack_payloads_have_stable_key_sets_and_pass_schemas(tmp_path
 
 
 def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
 ) -> None:
     """Sealed src/-only releases lack release/pine; sync must resolve TIER0_REPO_ROOT or cwd."""
     import tier0_sota.tv.tickets as tickets_mod
@@ -6878,6 +7047,118 @@ def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
     out_cwd = tmp_path / "pack_cwd"
     shas_cwd = tickets_mod.sync_pine_scripts_to_pack(out_cwd)
     assert shas_cwd == expected
+
+    import errno
+
+    from tests.tv_pack_fixtures import available_scan
+
+    now = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    movers = tmp_path / "movers.json"
+    scan = available_scan({"entries": []}, now)
+    movers.write_text(json.dumps(scan))
+    name = next(iter(expected))
+    receipt = "tv_mcp_sync_receipt.json"
+
+    def publish(pack: Path) -> dict[str, Any]:
+        return refresh_tickets_from_paths(movers_path=movers, out_dir=pack, now_utc=now)
+
+    with subtests.test("release identity"):
+        assert expected == tickets_mod.PINE_SHA256
+        assert {p.name for p in (REPO_ROOT / "pine").rglob("*.pine")} == set(expected)
+        git = shutil.which("git")
+        assert git
+        committed = subprocess.check_output(
+            [git, "ls-tree", "-r", "--name-only", "HEAD", "--", "pine"],
+            cwd=REPO_ROOT,
+            text=True,
+            timeout=5,
+        )
+        assert {
+            Path(path).name: hashlib.sha256(
+                subprocess.check_output([git, "show", f"HEAD:{path}"], cwd=REPO_ROOT, timeout=5)
+            ).hexdigest()
+            for path in committed.splitlines()
+            if path.lower().endswith(".pine")
+        } == expected
+    with subtests.test("missing git"), monkeypatch.context() as local:
+        local.setattr(
+            subprocess, "check_output", lambda *a, **kw: pytest.fail("refresh spawned Git")
+        )
+        assert publish(tmp_path / "nogit")["ok"]
+    with subtests.test("receipt freshness"):
+        pack = tmp_path / "clock"
+        result = publish(pack)
+        for seconds, reason in ((180, None), (181, "STALE_PACK"), (-6, "INVALID_PACK_CLOCK")):
+            state, docs = tickets_mod.read_ticket_pack(
+                pack, now_utc=now + timedelta(seconds=seconds)
+            )
+            assert state["reason"] == reason and state["age_secs"] == seconds
+            assert bool(docs) == (reason is None)
+        state, docs = tickets_mod.read_ticket_pack(
+            pack, refresh=dict(result, pack_id="other"), now_utc=now
+        )
+        assert state["reason"] == "PACK_GENERATION_MISMATCH" and not docs
+    with subtests.test("dirty checkout"), monkeypatch.context() as local:
+        clone = tmp_path / "dirty"
+        shutil.copytree(REPO_ROOT / "pine", clone / "pine")
+        (clone / "pine" / tickets_mod.CANONICAL_PINE_REL_PATHS[name]).write_text("wrong")
+        local.chdir(clone)
+        result = publish(tmp_path / "not-created")
+        assert name in result["mismatched_pine_files"]
+        assert (
+            "the checkout's script is not the one this release was built with" in result["reason"]
+        )
+        assert not (tmp_path / "not-created").exists()
+    for variant in ("link", "extra", "race", "full"):
+        with subtests.test(variant=variant), monkeypatch.context() as local:
+            pack = tmp_path / variant
+            pack.mkdir()
+            login = {"authenticated": True, "status": "OK"}
+            evidence = {"official_tv_mcp": login, "scripts": {name: {"status": "PASS"}}}
+            (pack / receipt).write_text(json.dumps(evidence))
+            if variant == "link":
+                (pack / "linked").symlink_to(out_env, target_is_directory=True)
+            if variant == "extra":
+                (pack / "rogue.pine").write_text("old")
+            replace = os.replace
+
+            def disrupt(
+                src: Any,
+                dst: Any,
+                variant: str = variant,
+                pack: Path = pack,
+                replace: Any = replace,
+            ) -> None:
+                if Path(dst).name == "live_half_auto_tickets.json":
+                    if variant == "full":
+                        raise OSError(errno.ENOSPC, "full")
+                    if variant == "race":
+                        (pack / name).write_text("tampered")
+                        (pack / "late.PINE").write_text("extra")
+                replace(src, dst)
+
+            local.setattr(os, "replace", disrupt)
+            if variant == "full":
+                with pytest.raises(OSError):
+                    publish(pack)
+                assert not list(pack.glob("tmp*"))
+            else:
+                assert publish(pack).get("ok") is False
+            saved = json.loads((pack / receipt).read_bytes())
+            assert saved["ok"] is False and saved["complete"] is False
+            assert all(saved[key] == val for key, val in evidence.items())
+    for patch in [
+        dict(schema_version="bad"),
+        dict(status="UNAVAILABLE"),
+        dict(ranked_count=42),
+        dict(status="AVAILABLE", reason="FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"),
+        dict(status="AVAILABLE", scan_clock_evidence={}),
+    ]:
+        with subtests.test(patch=patch):
+            movers.write_text(json.dumps(scan | patch))
+            invalid = tmp_path / "invalid"
+            assert publish(invalid).get("ok") is False
+            assert not (invalid / "live_half_auto_tickets.json").exists()
 
     # 4. Compounding & convergence manifests preserve 1/1 parity under a sealed release.
     stub_doc: dict[str, Any] = {
@@ -7147,6 +7428,27 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         == {}
     )
 
+    for login, verified in (
+        ({}, False),
+        ({"authenticated": "true"}, False),
+        ({"authenticated": True, "ok": False}, False),
+        ({"authenticated": True, "official_tv_mcp": {"status": "FAILED"}}, False),
+        ({"authenticated": True}, False),
+        ({"official_tv_mcp": {"authenticated": True, "status": "OK"}}, True),
+    ):
+        cloud = dict(
+            login,
+            scripts={"x.pine": {"status": "FAILED"}},
+            watchlist_sync_payload={"watchlist_id": 357504680},
+        )
+        conv = tv_tickets.build_tv_upstream_sota_convergence_manifest({}, tv_cloud_sync=cloud)
+        official = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
+        assert official["authenticated"] is verified
+        assert official["verified_cloud_watchlists"] == (
+            {"active": "357504680"} if verified else {}
+        )
+
+    # Both modes expose the same eleven tools.
     all_tools = asyncio.run(mcp_srv.mcp.list_tools())
     assert len(all_tools) == 11
     assert "stage_semi_auto_order_preset" not in {tool.name for tool in all_tools}
@@ -7409,7 +7711,7 @@ def test_item1041_seven_display_conditions_pine_readback_and_import_hint_section
     )
     movers_path = m_dir / "movers.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "generated_at_utc": "2026-12-14T15:00:00Z",
                 "active_session": "RTH",
@@ -7705,6 +8007,14 @@ def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
             "historical_early_mover_audit_summary": {"present": True, "recall_at_top15": 0.88},
         }
     )
+    # The server's tool set changes. An unmeasured layout has no count to advertise.
+    assert "`nautilus-engine` (`ALPACA_PAPER_1000`" in qs_legacy
+    for count in (None, 0, 7):
+        rendered = tickets_mod.render_tv_layout_quickstart_markdown(
+            {"mcp_ecosystem": {"nautilus_engine_tools_count": count}}
+        )
+        prefix = f"`{count}` tools, " if count else ""
+        assert f"`nautilus-engine` ({prefix}`ALPACA_PAPER_1000`" in rendered
     assert "Held back" in qs_legacy
     assert "99.0%" not in qs_legacy and "88.0%" not in qs_legacy
 
@@ -8066,7 +8376,9 @@ def test_overnight_display_evidence_and_schedule() -> None:
         assert item["execution_mechanism_label"] == "observed fallback"
 
 
-def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> None:
+def test_console_verifies_four_current_scripts_before_sync(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     import sys
 
     from tier0_sota.tv.tickets import CANONICAL_PINE_REL_PATHS, CANONICAL_PINE_SCRIPTS
@@ -8088,6 +8400,68 @@ def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> No
             [bash, str(console), "sync-pine"], env=env | extra, text=True, capture_output=True
         )
 
+    for prepare, command, code in [
+        ("_tier0_copy_clipboard(){ return 22; }", "tv_copy_pure_upstream", 22),
+        (
+            "_tier0_fnox_paper_run(){ echo staged; }; "
+            "_tier0_copy_clipboard(){ cat >/dev/null; return 23; }",
+            "tv_stage NVDA BUY",
+            23,
+        ),
+        ("tv_tickets(){ return 17; }", "tv_copy_landscape_watchlist", 17),
+        (
+            "tv_tickets(){ :; }; clip.exe(){ :; }; wslpath(){ return 18; }",
+            "tv_copy_high_liq_watchlist",
+            18,
+        ),
+        ("_tier0_fnox_paper_run(){ return 19; }", "tv_stage NVDA BUY", 19),
+        ("_tier0_python(){ echo false; }", "tv_stage NVDA BUY 100 99", 1),
+        (
+            "_tier0_python(){ echo fake; }; "
+            "fake(){ if [[ $2 == -c ]]; then echo payload; else return 21; fi; }",
+            "tv_stage NVDA BUY 100 99",
+            21,
+        ),
+    ]:
+        with subtests.test(command=command, code=code):
+            result = subprocess.run(
+                [
+                    bash,
+                    "-c",
+                    'source "$1"; _tier0_copy_clipboard(){ cat >/dev/null; }; '
+                    + prepare
+                    + "; if "
+                    + command
+                    + "; then exit 0; else exit $?; fi",
+                    "_",
+                    str(console),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            assert result.returncode == code and "[OK]" not in result.stdout, result
+
+    # Deliberately expose no clipboard program, independent of host packages.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for cmd in ("dirname", "uname", "cat"):
+        path = shutil.which(cmd)
+        assert path
+        (tools / cmd).symlink_to(path)
+    copied = subprocess.run(
+        [bash, str(console), "copy-pure-upstream"],
+        env=env | {"PATH": str(tools)},
+        text=True,
+        capture_output=True,
+    )
+    assert copied.returncode != 0 and "Copied" not in copied.stdout
+    assert "Copy failed" in copied.stderr and CANONICAL_PINE_SCRIPTS[0] in copied.stderr
+    help_text = subprocess.check_output(
+        [sys.executable, "-m", "tier0_sota.tv.tickets", "--help"], text=True, env=env
+    )
+    assert "four-script" not in help_text and "committed" in help_text
+
     pack.mkdir()
     mount = tmp_path / "mountinfo"
     for fs in ("9p", "drvfs"):
@@ -8107,7 +8481,7 @@ def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> No
     first.unlink()
     unexpected_legacy = pack / "tier0_omni_sota_24x5.pine"
     unexpected_legacy.write_text("legacy")
-    assert sync().returncode != 0 and list(pack.iterdir()) == [unexpected_legacy]
+    assert sync().returncode != 0 and list(pack.glob("*.pine")) == [unexpected_legacy]
     unexpected_legacy.unlink()
     current = sync()
     assert current.returncode == 0, current.stderr
@@ -8122,7 +8496,7 @@ def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> No
             ).hexdigest()
         )
 
-    # Isolate a stale checkout. Read-only Git access binds its files to this exact tree.
+    # Isolate a stale checkout without Git metadata.
     clone = tmp_path / "copy"
     (clone / "scripts").mkdir(parents=True)
     shutil.copyfile(console, clone / "scripts" / console.name)
@@ -8131,12 +8505,6 @@ def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> No
         clone / "src/tier0_sota",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    git = shutil.which("git")
-    assert git
-    env["GIT_DIR"] = subprocess.check_output(
-        [git, "-C", str(REPO_ROOT), "rev-parse", "--absolute-git-dir"], text=True
-    ).strip()
-    env["GIT_WORK_TREE"] = str(clone)
     console = clone / "scripts" / console.name
     empty = tmp_path / "missing"
     env["TIER0_PACK_DIR"] = str(empty)

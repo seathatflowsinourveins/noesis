@@ -21,7 +21,7 @@ import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
-from tests.tv_pack_fixtures import refresh_with_payload
+from tests.tv_pack_fixtures import refresh_with_payload, scan_json
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -717,7 +717,7 @@ def test_tv_watchlist_7_field_ranking_and_legacy_order_preservation(tmp_path: Pa
     }
     movers_path = tmp_path / "manifests" / "live_whole_market_movers_manifest.json"
     movers_path.parent.mkdir(parents=True, exist_ok=True)
-    movers_path.write_text(json.dumps(movers), encoding="utf-8")
+    movers_path.write_text(scan_json(movers), encoding="utf-8")
     out_dir = tmp_path / "manifests" / "tv_sota_pack"
 
     doc, sync_payload = refresh_with_payload(

@@ -50,6 +50,7 @@ from scripts import nautilus_mcp_server as mcp_mod
 from scripts import refresh_live_tier1_telemetry as telemetry_mod
 from scripts import run_multi_runtime_convergence as convergence_mod
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, SimSession
+from tests.tv_pack_fixtures import scan_clock
 
 from tier0_sota import engine, risk
 from tier0_sota import provenance as prov
@@ -1730,8 +1731,10 @@ def test_tier1_f5_tickets_preset_setup_microstructure_bva_passes(tmp_path: Path)
     _write_json(
         manifests / "live_whole_market_movers_manifest.json",
         {
-            "schema_version": "tier0.live-whole-market-movers.v1",
-            "generated_at_utc": now_ovn.isoformat(),
+            "schema_version": "tier0.whole-market-movers.v2",
+            **scan_clock(now_ovn.isoformat()),
+            "status": "AVAILABLE",
+            "ranked_count": 1,
             "feed_sources": ["alpaca_boats", "alpaca_sip"],
             "macro_regime": {"regime": 1},
             "entries": [
@@ -2330,6 +2333,10 @@ def test_tier2_f3_tickets_preset_setup_skips_spread_above_session_cap(tmp_path: 
         _write_json(
             manifests / "live_whole_market_movers_manifest.json",
             {
+                "schema_version": "tier0.whole-market-movers.v2",
+                **scan_clock(ts.isoformat()),
+                "status": "AVAILABLE",
+                "ranked_count": 1,
                 "feed_sources": ["alpaca_boats", "alpaca_sip"],
                 "macro_regime": {"regime": 1},
                 "entries": [
@@ -2532,6 +2539,10 @@ def test_tier2_f5_tickets_preset_setup_skips_sub_10_dollar_and_non_overnight_tra
     _write_json(
         manifests / "live_whole_market_movers_manifest.json",
         {
+            "schema_version": "tier0.whole-market-movers.v2",
+            **scan_clock(ovn_now.isoformat()),
+            "status": "AVAILABLE",
+            "ranked_count": 2,
             "feed_sources": ["alpaca_boats", "alpaca_sip"],
             "macro_regime": {"regime": 1},
             "entries": [
@@ -2971,7 +2982,9 @@ def test_tier3_f1_f5_tickets_preset_setup_1000rpm_vs_200rpm_handle_alignment(
             manifests / "live_whole_market_movers_manifest.json",
             {
                 "schema_version": "tier0.whole-market-movers.v2",
-                "generated_at_utc": ovn_now.isoformat(),
+                **scan_clock(ovn_now.isoformat()),
+                "status": "AVAILABLE",
+                "ranked_count": 1,
                 "feed_sources": ["alpaca_boats"],
                 "macro_regime": {"regime": 1},
                 "entries": [
@@ -3754,8 +3767,10 @@ def test_tier4_scenario3_ci_tv_boats_microstructure_staging_and_fail_closed_live
     _write_json(
         manifests / "live_whole_market_movers_manifest.json",
         {
-            "schema_version": "tier0.live-whole-market-movers.v1",
-            "generated_at_utc": ovn_now.isoformat(),
+            "schema_version": "tier0.whole-market-movers.v2",
+            **scan_clock(ovn_now.isoformat()),
+            "status": "AVAILABLE",
+            "ranked_count": 3,
             "feed_sources": ["alpaca_boats", "alpaca_sip"],
             "macro_regime": {"regime": 1},
             "entries": [

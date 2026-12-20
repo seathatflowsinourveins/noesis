@@ -449,8 +449,12 @@ def test_observer_wire_and_funded_consumer(tmp_path, monkeypatch, state, common_
         assert TAG.encode() not in b"".join(files)
         return [*files, _encoded(merged)]
 
-    control = cycle(True)
-    actual = cycle(False)
+    # Both scans serialize the duration of their sweep. Keep the scanner clock fixed
+    # without changing the process clock used by worker threads and test timeouts.
+    with patch.object(scanner, "time", wraps=scanner.time) as clock:
+        clock.monotonic.return_value = runner.time.monotonic()
+        control = cycle(True)
+        actual = cycle(False)
     assert control == actual
     status = json.loads((root / "paper_farm_live_auto_entry_status.json").read_bytes())
     # Neither funded merit reader opens the PAPER observer status.
