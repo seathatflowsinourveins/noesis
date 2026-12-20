@@ -1307,12 +1307,22 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     fi
     last_applied_file="$state_root/prod_sync_last_applied_sha"
     release_file="$state_root/prod_sync_release_base_sha"
-    for marker in "$last_applied_file" "$release_file"; do
-      if [[ -L "$marker" || ( -e "$marker" && ( ! -f "$marker" || ! -r "$marker" ) ) ]]; then
+    read_marker() {
+      local marker="$1" sha
+      if [[ ! -e "$marker" && ! -L "$marker" ]]; then echo "$2"; return; fi
+      if [[ -L "$marker" || ! -f "$marker" || ! -r "$marker" ]] ||
+         ! sha="$(cat "$marker")" || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
         echo "prod-sync FAIL: invalid or unrelated marker $marker" >&2
-        exit 1
+        return 1
       fi
-    done
+      echo "$sha"
+    }
+    diff_base="$(read_marker "$last_applied_file" "$before")"
+    release_base="$(read_marker "$release_file" "$diff_base")"
+    if [[ "$mode" == apply && -d "$state_root" && ! -w "$state_root" ]]; then
+      echo "prod-sync FAIL: unable to write display marker in $state_root" >&2
+      exit 1
+    fi
     inspect="$repo"
     if [[ "$mode" == dry-run ]]; then
       after="$(git -C "$repo" rev-parse origin/main)"
@@ -1357,15 +1367,12 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       echo "prod-sync FAIL: incoming origin/main risk.py SHA-256 mismatch (${incoming_risk_sha})" >&2
       exit 1
     fi
-    read_marker() {
-      local sha
-      sha="$(cat "$1")"
-      if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]] || ! git -C "$inspect" merge-base --is-ancestor "$sha" "$after"; then
-        echo "prod-sync FAIL: invalid or unrelated marker $1" >&2
-        return 1
+    for sha in "$diff_base" "$release_base"; do
+      if ! git -C "$inspect" merge-base --is-ancestor "$sha" "$after"; then
+        echo "prod-sync FAIL: invalid or unrelated marker $sha" >&2
+        exit 1
       fi
-      echo "$sha"
-    }
+    done
     write_marker() {
       mkdir -p "$state_root"
       local tmp
@@ -1374,10 +1381,6 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
         return 1
       fi
     }
-    diff_base="$before"
-    if [[ -f "$last_applied_file" ]]; then diff_base="$(read_marker "$last_applied_file")"; fi
-    release_base="$diff_base"
-    if [[ -f "$release_file" ]]; then release_base="$(read_marker "$release_file")"; fi
     changed="$(git -C "$inspect" diff --no-renames --name-only "$diff_base..$after")"
     pending="$(git -C "$inspect" diff --no-renames --name-only "$release_base..$after")"
     echo "prod-sync repo=$repo mode=$mode before=${before:0:8} diff_base=${diff_base:0:8} after=${after:0:8}"
@@ -1391,7 +1394,19 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     unit_files="$(git -C "$inspect" ls-tree -r --name-only "$after" -- docker/systemd ops/systemd)"
     directives='^(ExecStart(Pre|Post)?=|WorkingDirectory=|Environment(File)?=|[[:blank:]]+)'
     checkout='(TIER0_REPO_ROOT|(HOME\}?|%h|~|/home/[^/ ]+)/noesis([^[:alnum:]_.-]|$))'
-    matches="$(git -C "$inspect" grep -lE "$directives.*$checkout" "$after" -- 'docker/systemd/*.service' 'ops/systemd/*.service' || [[ $? == 1 ]])"
+    services=('docker/systemd/*.service' 'ops/systemd/*.service')
+    dropins=('docker/systemd/*.service.d/*.conf' 'ops/systemd/*.service.d/*.conf')
+    matching_services() {
+      # Map each drop-in back to its parent before matching against the unit list.
+      { git -C "$inspect" grep -lE "$1" "$after" -- "${services[@]}" "${dropins[@]}" || [[ $? == 1 ]]; } |
+        sed -E 's|[.]service[.]d/[^/]+[.]conf$|.service|'
+    }
+    matches="$(matching_services "$directives.*$checkout")"
+    paper_exec='fnox[[:blank:]]+exec[[:blank:]]+--profile([[:blank:]]+|=)paper([[:blank:]]|$)'
+    paper_units="$(matching_services "^(ExecStart(Pre|Post)?=.*|[[:blank:]]+([^#;[:blank:]].*)?)\b$paper_exec")"
+    # Timers inherit the scope of the paired service in this repository.
+    user_scope='^(WantedBy=default[.]target$|# Install path: ~/[.]config/systemd/user/|ExecStart=%h/[.]local/bin/)'
+    user_units="$(git -C "$inspect" grep -lE "$user_scope" "$after" -- "${services[@]}" || [[ $? == 1 ]])"
     code_paths='^(src/|scripts/|evals/|ops/openbb-|docker/marimo/|pyproject[.]toml$|uv[.]lock$)'
     inputs="$(awk -F/ -v paths="$code_paths" '$0 ~ paths && !seen[$1]++ {printf " %s", $1}' <<< "$pending")"
     checkout_units=()
@@ -1399,11 +1414,17 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       [[ "$rel" == *.service || "$rel" == *.timer ]] || continue
       unit="${rel##*/}"
       dst="$systemd_dir/$unit"
+      scope=()
+      if grep -Fxq "$after:${rel%.*}.service" <<< "$user_units"; then
+        dst="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
+        scope=(--user)
+      fi
       reason=""
       account=""
       case "$unit" in
         *paper-farm-*|*live-*|*24x5-*|*workstation-sota-guard*) account="[ACCOUNT] " ;;
       esac
+      if grep -Fxq "$after:$rel" <<< "$paper_units"; then account="[ACCOUNT] "; fi
       if grep -Fxq "$after:$rel" <<< "$matches"; then
         timer="${rel%.service}.timer"
         label="$account$rel"
@@ -1414,8 +1435,8 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       if grep -Fxq "$rel" <<< "$pending"; then reason+=" unit file changed"; fi
       if [[ -f "$dst" ]]; then
         if ! git -C "$inspect" show "$after:$rel" | cmp -s - "$dst"; then reason+=" installed file differs"; fi
-        if systemctl is-active --quiet "$unit" 2>/dev/null; then
-          if started="$(systemctl show --timestamp=us+utc -p ActiveEnterTimestamp --value "$unit" 2>/dev/null)" &&
+        if systemctl "${scope[@]}" is-active --quiet "$unit" 2>/dev/null; then
+          if started="$(systemctl "${scope[@]}" show --timestamp=us+utc -p ActiveEnterTimestamp --value "$unit" 2>/dev/null)" &&
              [[ -n "$started" ]] && start_ns="$(date -d "$started" +%s%N 2>/dev/null)" &&
              file_ns="$(date -r "$dst" +%s%N 2>/dev/null)" && [[ "$start_ns$file_ns" =~ ^[0-9]+$ ]]; then
             if [[ "$file_ns" -gt "$start_ns" ]]; then reason+=" installed file newer than last start"; fi
@@ -1470,10 +1491,6 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     if [[ "$mode" == apply ]]; then
       if [[ "$diff_base" != "$before" && -n "$changed" ]]; then
         echo "[NOTICE] Display marker trails HEAD, repeating display work since ${diff_base:0:8} after an incomplete update."
-      fi
-      if [[ "$diff_base" != "$after" && -d "$state_root" && ! -w "$state_root" ]]; then
-        echo "prod-sync FAIL: unable to write display marker in $state_root" >&2
-        exit 1
       fi
       if [[ ! -f "$release_file" && "$diff_base" != "$after" ]]; then write_marker "$release_file" "$release_base"; fi
       if [[ "$before" != "$after" && ! -f "$last_applied_file" ]]; then write_marker "$last_applied_file" "$before"; fi
@@ -3154,7 +3171,7 @@ pr-review-full base="origin/main":
       pids+=("$!")
     }
     launch codex bash -c 'just codex-review "$1/codex.md" "$2" --ephemeral >"$1/codex.log" 2>&1' _ "$out" "$prompt"
-    launch claude bash -c 'claude -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob --add-dir "$1" --no-session-persistence -- "$2" >"$1/claude.md" 2>"$1/claude.log"' _ "$out" "$prompt"
+    launch claude bash -c 'env -u ANTHROPIC_API_KEY claude --model claude-opus-5-5 -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob --add-dir "$1" --no-session-persistence -- "$2" >"$1/claude.md" 2>"$1/claude.log"' _ "$out" "$prompt"
     launch omp bash -c 'just omp-review "$2" >"$1/omp.md" 2>"$1/omp.log"' _ "$out" "$prompt"
     launch opencode bash -c 'just opencode-agent paper-gatekeeper "$2" >"$1/opencode.md" 2>"$1/opencode.log"' _ "$out" "$prompt"
     launch pi bash -c 'just review-pi "$2" >"$1/pi.json" 2>"$1/pi.log"' _ "$out" "$prompt"
