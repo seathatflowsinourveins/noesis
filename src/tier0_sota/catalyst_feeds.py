@@ -223,17 +223,6 @@ def _extract_float(raw: Any, default: float) -> float:
     return val if math.isfinite(val) else default
 
 
-def _extract_int(raw: Any, default: int) -> int:
-    if raw is None or isinstance(raw, bool):
-        return default
-    if isinstance(raw, str) and not raw.strip():
-        return default
-    try:
-        return int(raw)
-    except (TypeError, ValueError, OverflowError):
-        return default
-
-
 def _slug(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", value.strip()).strip("_") or "NA"
 
@@ -342,9 +331,9 @@ def _citation_for_incentive(
 
 def _load_symbol_lookup(df: pl.DataFrame) -> dict[int, dict[str, str]]:
     return {
-        int(row["cik"]): {
+        row["cik"]: {
             "symbol": row["symbol"].strip().upper(),
-            "sic": str(row.get("sic") or "0000").strip() or "0000",
+            "sic": (row.get("sic") or "0000").strip() or "0000",
         }
         for row in df.iter_rows(named=True)
     }
@@ -595,12 +584,10 @@ def load_ipo_schedule(
         sec_filings=resolved_sec,
         sec_symbols=resolved_sym,
     )
-    return _ipo_events(tables, as_of_ns, default_lockup_days)
+    return _ipo_events(tables, as_of_ns)
 
 
-def _ipo_events(
-    tables: dict[str, pl.DataFrame], as_of_ns: int, default_lockup_days: int = 180
-) -> list[CatalystEventV1]:
+def _ipo_events(tables: dict[str, pl.DataFrame], as_of_ns: int) -> list[CatalystEventV1]:
     citation = _citation_for_sec(_ns_to_utc_dt(as_of_ns))
     sym_lookup = _load_symbol_lookup(tables.get("sec_symbols", pl.DataFrame()))
     withdrawn_ciks: set[int] = set()
@@ -610,10 +597,10 @@ def _ipo_events(
     ipo_rows: list[dict[str, Any]] = []
     if (ipo_df := tables.get("ipo_events")) is not None:
         for row in ipo_df.iter_rows(named=True):
-            sym = str(row.get("symbol") or "").strip().upper()
-            cik_val = _extract_int(row.get("cik"), 0)
-            form_val = str(row.get("form") or "").strip().upper()
-            is_withdrawn = bool(row.get("withdrawn")) or form_val == "RW"
+            sym = (row.get("symbol") or "").strip().upper()
+            cik_val = row.get("cik") or 0
+            form_val = (row.get("form") or "").strip().upper()
+            is_withdrawn = row.get("withdrawn", False) or form_val == "RW"
             if is_withdrawn:
                 if cik_val > 0:
                     withdrawn_ciks.add(cik_val)
@@ -627,12 +614,12 @@ def _ipo_events(
     if (filings := tables.get("sec_filings")) is not None:
         sec_df = filings.filter(pl.col("form").is_in(sorted(_IPO_SEC_FORMS)))
         for row in sec_df.iter_rows(named=True):
-            accepted_ns = int(row["_accepted_ns"])
+            accepted_ns = row["_accepted_ns"]
             acc_dt = _ns_to_utc_dt(accepted_ns)
-            known_ns = int(row["known_at_ns"])
-            cik_val = _extract_int(row.get("cik"), 0)
-            form_val = str(row.get("form") or "").strip().upper()
-            filed_str = str(row.get("filed") or acc_dt.date().isoformat()).strip()
+            known_ns = row["known_at_ns"]
+            cik_val = row.get("cik") or 0
+            form_val = (row.get("form") or "").strip().upper()
+            filed_str = (row["_ipo_filed"] or acc_dt.date().isoformat()).strip()
             if form_val == "RW":
                 if cik_val > 0:
                     withdrawn_ciks.add(cik_val)
@@ -642,19 +629,19 @@ def _ipo_events(
                 continue
             dedup_key = (cik_val, form_val, filed_str)
             prev = sec_ipo_records.get(dedup_key)
-            if prev is None or known_ns >= int(prev["known_at_ns"]):
+            if prev is None or known_ns >= prev["known_at_ns"]:
                 sec_ipo_records[dedup_key] = row
     events_by_id: dict[str, CatalystEventV1] = {}
 
     for row in ipo_rows:
-        sym = str(row.get("symbol") or "").strip().upper()
-        cik_val = _extract_int(row.get("cik"), 0)
+        sym = (row.get("symbol") or "").strip().upper()
+        cik_val = row.get("cik") or 0
         if not _SYMBOL_RE.fullmatch(sym) or sym in withdrawn_symbols or cik_val in withdrawn_ciks:
             continue
-        known_ns = int(row["known_at_ns"])
-        offer_px = _extract_float(row.get("offer_price"), 0.0)
-        lockup_days = _extract_int(row.get("lockup_days"), default_lockup_days)
-        form_val = str(row.get("form") or "424B4").strip().upper()
+        known_ns = row["known_at_ns"]
+        offer_px = row["offer_price"] if row.get("offer_price") is not None else 0.0
+        lockup_days = row["lockup_days"]
+        form_val = (row.get("form") or "424B4").strip().upper()
         sector = sym_lookup.get(cik_val, {}).get("sic", "IPO")
         for kind, session in (("DEBUT", row["debut_date"]), ("LOCKUP", row["lockup_expiry_date"])):
             if session is None:
@@ -672,7 +659,7 @@ def _ipo_events(
                 else {
                     "form": form_val,
                     "offer_price": offer_px,
-                    "exchange": str(row.get("exchange") or "XNYS"),
+                    "exchange": row.get("exchange") or "XNYS",
                 }
             )
             events_by_id[event_id] = CatalystEventV1(
@@ -702,9 +689,9 @@ def _ipo_events(
         sym = sym_info["symbol"] if sym_info else f"CIK{cik_val}"
         if sym in withdrawn_symbols:
             continue
-        accepted_ns = int(rec["_accepted_ns"])
+        accepted_ns = rec["_accepted_ns"]
         acc_dt = _ns_to_utc_dt(accepted_ns)
-        known_ns = int(rec["known_at_ns"])
+        known_ns = rec["known_at_ns"]
         ev_id = f"EVT_IPO_SEC_{sym}_{_slug(form_val)}_{filed_str}"
         events_by_id[ev_id] = CatalystEventV1(
             event_id=ev_id,
@@ -888,6 +875,65 @@ _IPO_DATES = ("debut_date", "lockup_expiry_date")
 _DAYS = ("filed", "filing_date", "date", "observation_date", "vintage_date", *_IPO_DATES)
 
 
+_OPTIONAL = {
+    "sec_filings": "items accession_number accession_no file_number file_no",
+    "sec_symbols": "sic exchange",
+    "ipo_events": "cik form exchange withdrawn lockup_days offer_price",
+    "fda_catalysts": (
+        "cik sic event_type status headline adcom_vote_yes adcom_vote_no "
+        "ep_rubric_base trial_id phase"
+    ),
+    "incentive_calendar": "symbol direction sector sub_type title impact_score binary_risk_flag",
+}
+_INTS = {"cik", "lockup_days", "adcom_vote_yes", "adcom_vote_no"}
+_NUMBERS = {
+    "value",
+    "offer_price",
+    "ep_rubric_base",
+    "impact_score",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+}
+_FLAGS = {"withdrawn", "binary_risk_flag"}
+
+
+def _typed_inputs(lf: pl.LazyFrame, source: str, schema: pl.Schema) -> pl.LazyFrame:
+    """Convert only the fields used by this source. Time fields need the original precision."""
+    fields = set(_REQUIRED[source].split()) | set(_OPTIONAL.get(source, "").split())
+    columns: dict[str, pl.Expr] = {}
+    for name, dtype in schema.items():
+        raw = pl.col(name)
+        if name in (*_CLOCKS, *_DAYS, *_PLANS):
+            columns[name] = raw
+        elif name not in fields:
+            continue
+        elif name in _FLAGS:
+            columns[name] = (raw != "" if dtype == pl.String else raw.cast(pl.Boolean)).fill_null(
+                False
+            )
+        elif name in _NUMBERS or name in _INTS:
+            # Preserve main's optional defaults and per-symbol price gap handling.
+            if dtype == pl.Boolean:
+                raw = pl.lit(None)
+            elif dtype == pl.String:
+                raw = raw.str.strip_chars()
+            if name in _INTS:
+                columns[name] = raw.cast(pl.Int64, strict=False)
+                if name == "cik":
+                    columns["_cik_error"] = pl.when(
+                        raw.is_not_null() & columns[name].is_null()
+                    ).then(pl.lit(name))
+            else:
+                num = raw.cast(pl.Float64, strict=False)
+                columns[name] = num if source == "ohlcv" else pl.when(num.is_finite()).then(num)
+        else:
+            columns[name] = raw.cast(pl.String)
+    return lf.select(**columns)
+
+
 def _schema_problem(source: str, schema: pl.Schema) -> str | None:
     """Check structure even for empty files. Null columns are handled per row."""
     for name in _REQUIRED[source].split():
@@ -898,7 +944,12 @@ def _schema_problem(source: str, schema: pl.Schema) -> str | None:
         and not {"debut_date", "filing_date", "withdrawn", "form"} & schema.keys()
     ):
         return "debut_date"
+    fields = set(_REQUIRED[source].split()) | set(_OPTIONAL.get(source, "").split())
     for name, dtype in schema.items():
+        if name not in fields and name not in (*_CLOCKS, *_DAYS, *_PLANS):
+            continue
+        if dtype.is_nested() or dtype == pl.Binary:
+            return name
         if dtype in (pl.Null, pl.String):
             continue
         if name in ("known_at_ns", "cik"):
@@ -917,7 +968,7 @@ def _schema_problem(source: str, schema: pl.Schema) -> str | None:
             if dtype != pl.Date and not isinstance(dtype, pl.Datetime):
                 return name
         elif name in ("symbol", "form", "category", "citation_source", "spdx_license") or (
-            dtype.is_nested() and name in _REQUIRED[source].split()
+            name in _INTS | _NUMBERS | _FLAGS and not (dtype.is_numeric() or dtype == pl.Boolean)
         ):
             return name
     return None
@@ -980,6 +1031,9 @@ def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> p
             bad = ns.is_null()
         elif name in _IPO_DATES:
             normalized[name] = day
+            # Preserve the distinction between an absent plan and a sealed instant.
+            # Neither a fallback filing date nor a derived expiry can replace the latter.
+            normalized[f"_{name}_allowed"] = ns.is_null() | _allowed_ns(ns, False)
             bad = present & day.is_null()
         else:
             cutoff = _ns_to_utc_dt(as_of_ns).date()
@@ -1005,6 +1059,8 @@ def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> p
                 if name != "filed" and not (name == "date" and dtype.is_integer()):
                     normalized[name] = day
         errors.append(pl.when(bad).then(pl.lit(name)))
+    if "_cik_error" in schema:
+        errors.append(pl.col("_cik_error"))
     if clocks:
         normalized["known_at_ns"] = pl.max_horizontal(clocks)
     return lf.with_columns(
@@ -1020,35 +1076,33 @@ def _ipo_plans(lf: pl.LazyFrame, default_lockup_days: int) -> pl.LazyFrame:
     calendar = get_xnys_calendar()
     sessions = pl.lit(pl.Series(calendar.sessions.to_numpy()).cast(pl.Date))
 
-    def optional(name: str) -> pl.Expr:
-        return pl.col(name) if name in schema else pl.lit(None)
+    def optional(name: str, dtype: pl.DataType | type[pl.DataType] = pl.Date) -> pl.Expr:
+        return pl.col(name) if name in schema else pl.lit(None, dtype)
 
     def roll(day: pl.Expr) -> pl.Expr:
         valid = day.is_between(calendar.first_session.date(), calendar.last_session.date())
         index = pl.when(valid).then(sessions.search_sorted(day))
         return sessions.gather(index)
 
-    raw = pl.coalesce(optional("debut_date"), optional("filing_date")).cast(pl.Date)
-    explicit = optional("lockup_expiry_date").cast(pl.Date)
-    days = optional("lockup_days")
-    if schema.get("lockup_days") == pl.String:
-        days = days.str.strip_chars()
-    elif schema.get("lockup_days") == pl.Boolean:
-        days = pl.lit(None)
-    days = days.cast(pl.Int64, strict=False).fill_null(default_lockup_days)
+    raw = pl.coalesce(optional("debut_date"), optional("filing_date"))
+    explicit = optional("lockup_expiry_date")
+    days = optional("lockup_days", pl.Int64).fill_null(default_lockup_days)
     session = roll(raw)
-    debut = pl.when(_allowed_day(session, False)).then(session)
+    debut = pl.when(
+        optional("_debut_date_allowed", pl.Boolean).fill_null(True) & _allowed_day(session, False)
+    ).then(session)
     expiry = roll(pl.coalesce(explicit, debut + pl.duration(days=days)))
-    lockup = pl.when(_allowed_day(expiry, False)).then(expiry)
-    flag = optional("withdrawn")
-    if schema.get("withdrawn") == pl.String:
-        flag = flag != ""
-    withdrawn = flag.cast(pl.Boolean, strict=False).fill_null(False) | (
-        optional("form").cast(pl.String).str.strip_chars().str.to_uppercase() == "RW"
+    lockup = pl.when(
+        optional("_lockup_expiry_date_allowed", pl.Boolean).fill_null(True)
+        & _allowed_day(expiry, False)
+    ).then(expiry)
+    withdrawn = optional("withdrawn", pl.Boolean).fill_null(False) | (
+        optional("form", pl.String).str.strip_chars().str.to_uppercase() == "RW"
     ).fill_null(False)
     return lf.filter(
         debut.is_not_null() | lockup.is_not_null() | (session.is_null() & explicit.is_null())
     ).with_columns(
+        lockup_days=days,
         debut_date=debut,
         lockup_expiry_date=lockup,
         _bad_column=pl.coalesce(
@@ -1062,7 +1116,7 @@ def _ipo_plans(lf: pl.LazyFrame, default_lockup_days: int) -> pl.LazyFrame:
 def _scan_filings(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> pl.LazyFrame:
     schema = lf.collect_schema()
     lf = lf.with_columns(
-        form=pl.col("form").cast(pl.String).str.strip_chars().str.to_uppercase(),
+        form=pl.col("form").str.strip_chars().str.to_uppercase(),
         items=pl.col("items") if schema.get("items") == pl.String else pl.lit(None, pl.String),
         filed=pl.col("filed") if "filed" in schema else pl.lit(""),
     ).filter(pl.col("form").is_in(sorted(_EXPANDED_SEC_FORMS)))
@@ -1071,9 +1125,29 @@ def _scan_filings(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> pl
         r"^[\s,]*[1-9]\.[0-9]{2}(?:\s*,[\s,]*[1-9]\.[0-9]{2})*[\s,]*$"
     )
     broken = pl.col("form").is_in(["8-K", "8-K/A"]) & ~valid_items.fill_null(False)
+    # SEC labels use Polars text. IPO IDs historically use Python datetime precision.
+    filed = pl.col("filed").cast(pl.String).fill_null("")
+    dtype = schema.get("filed")
+    ipo_filed = filed
+    if isinstance(dtype, pl.Datetime):
+        fmt = "%Y-%m-%d %H:%M:%S%.6f" + ("%:z" if dtype.time_zone else "")
+        ipo_filed = pl.col("filed").dt.strftime(fmt).str.replace(".000000", "", literal=True)
     return lf.with_columns(
+        filed=filed,
+        _ipo_filed=ipo_filed,
+        items=pl.col("items").fill_null(""),
+        **{
+            canonical: pl.col(alias)
+            for canonical, alias in (
+                ("accession_number", "accession_no"),
+                ("file_number", "file_no"),
+            )
+            if canonical not in schema and alias in schema
+        },
         _bad_column=pl.coalesce("_bad_column", pl.when(broken).then(pl.lit("items"))),
-        _error=pl.when(pl.col("_bad_column").is_not_null())
+        _error=pl.when(pl.col("_bad_column") == "cik")
+        .then(pl.lit("cik"))
+        .when(pl.col("_bad_column").is_not_null())
         .then(pl.lit("time"))
         .when(broken)
         .then(pl.lit("items")),
@@ -1092,12 +1166,18 @@ def _read_tables(
     counts = {"unreadable_time_count": 0, "unreadable_items_count": 0}
     warnings: list[str] = []
     for source, path in sources.items():
-        if path is None or (isinstance(path, Path) and not path.is_file()):
+        if path is None:
             continue
         label = path.name if isinstance(path, Path) else source
         unavailable, unreadable = f"{source}_unavailable", f"{source}_unreadable_count"
-        counts[unavailable] = counts[unreadable] = 0
         try:
+            if isinstance(path, Path) and not path.is_file():
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                raise OSError("Not a regular file")
+            counts[unavailable] = counts[unreadable] = 0
             lf = path.lazy() if isinstance(path, pl.DataFrame) else pl.scan_parquet(path)
             schema = lf.collect_schema()
             problem = _schema_problem(source, schema)
@@ -1106,31 +1186,38 @@ def _read_tables(
                 warnings.append(f"{label} {problem} unavailable=1")
                 continue
             scan = _scan_filings if source == "sec_filings" else _schedule_rows
-            lf = scan(lf, as_of_ns, prewall_enforced)
+            lf = scan(_typed_inputs(lf, source, schema), as_of_ns, prewall_enforced)
             if source == "ipo_events":
                 lf = _ipo_plans(lf, default_lockup_days)
             elif source == "alfred_macro_vintages":
-                value = pl.col("value").cast(pl.Float64, strict=False)
-                lf = lf.with_columns(
-                    value=value,
+                lf = lf.filter(
+                    pl.col("vintage_date").is_null()
+                    | (
+                        pl.col("vintage_date").cast(pl.Datetime("us"))
+                        + pl.duration(hours=12, minutes=30)
+                        <= _ns_to_utc_dt(as_of_ns).replace(tzinfo=None)
+                    ),
+                ).with_columns(
+                    series_id=pl.col("series_id").fill_null("NONE").str.to_uppercase(),
                     _bad_column=pl.coalesce(
                         "_bad_column",
                         pl.when(
                             (pl.col("vintage_date") < _EPOCH_UTC.date())
                             & pl.lit("known_at_ns" not in schema)
                         ).then(pl.lit("vintage_date")),
-                        pl.when(~value.is_finite().fill_null(False)).then(pl.lit("value")),
+                        pl.when(pl.col("value").is_null()).then(pl.lit("value")),
                     ),
                 )
-            elif source == "ohlcv":
-                lf = lf.with_columns(pl.col("symbol").cast(pl.String))
             elif source == "sec_symbols":
                 lf = lf.with_columns(
-                    cik=pl.col("cik").cast(pl.Int64, strict=False),
-                    symbol=pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase(),
+                    symbol=pl.col("symbol").str.strip_chars().str.to_uppercase(),
                     **{k: pl.lit(None, pl.String) for k in ("sic", "exchange") if k not in schema},
                 ).filter(
-                    pl.col("cik").is_not_null(), pl.col("symbol").str.contains(_SYMBOL_RE.pattern)
+                    pl.col("_bad_column").is_not_null()
+                    | (
+                        pl.col("cik").is_not_null()
+                        & pl.col("symbol").str.contains(_SYMBOL_RE.pattern)
+                    )
                 )
             bad = pl.col("_bad_column").is_not_null()
             # Evaluate the diagnostics and clean projection together so they share a scan.
@@ -1141,12 +1228,13 @@ def _read_tables(
                 ]
             )
         except (OSError, pl.exceptions.PolarsError):
+            counts[unreadable] = 0
             counts[unavailable] = 1
             warnings.append(f"{label} parquet unavailable=1")
             continue
         for column, n in errors.iter_rows():
             counts[unreadable] += n
-            if source == "sec_filings":
+            if source == "sec_filings" and column != "cik":
                 counts[
                     "unreadable_items_count" if column == "items" else "unreadable_time_count"
                 ] += n
@@ -1209,39 +1297,18 @@ def _sec_events(
         .select(
             "cik",
             "symbol",
-            pl.col("sic").cast(pl.String).fill_null("0000").alias("sic"),
-            pl.col("exchange").cast(pl.String).fill_null("UNKNOWN").alias("exchange"),
+            pl.col("sic").fill_null("0000"),
+            pl.col("exchange").fill_null("UNKNOWN"),
         )
     )
     if want_syms is not None:
         sym_lf = sym_lf.filter(pl.col("symbol").is_in(sorted(want_syms)))
-
-    fil_scan = tables["sec_filings"].lazy()
-    fil_cols = set(fil_scan.collect_schema().names())
-    sec_select: list[pl.Expr] = [
-        pl.col("cik").cast(pl.Int64, strict=False),
-        pl.col("filed").cast(pl.String).fill_null(""),
-        pl.col("_accepted_ns"),
-        pl.col("known_at_ns"),
-        pl.col("form"),
-        pl.col("items").cast(pl.String).fill_null(""),
-    ]
-    if "accession_number" in fil_cols:
-        sec_select.append(pl.col("accession_number").cast(pl.String).fill_null(""))
-    elif "accession_no" in fil_cols:
-        sec_select.append(
-            pl.col("accession_no").cast(pl.String).fill_null("").alias("accession_number")
-        )
-    if "file_number" in fil_cols:
-        sec_select.append(pl.col("file_number").cast(pl.String).fill_null(""))
-    elif "file_no" in fil_cols:
-        sec_select.append(pl.col("file_no").cast(pl.String).fill_null("").alias("file_number"))
+    fil_lf = tables["sec_filings"].lazy()
     min_filed_iso = (
         (as_of_dt - timedelta(days=max(1, int(lookback_days)) + 2)).date().isoformat()
         if lookback_days is not None
         else None
     )
-    fil_lf = fil_scan.select(sec_select)
     if min_filed_iso is not None:
         fil_lf = fil_lf.filter((pl.col("filed") == "") | (pl.col("filed") >= min_filed_iso))
     if min_known_ns is not None:
@@ -1255,13 +1322,13 @@ def _sec_events(
 
     events_by_id: dict[str, CatalystEventV1] = {}
     for row in joined.iter_rows(named=True):
-        accepted_ns = int(row["_accepted_ns"])
-        known_ns = int(row["known_at_ns"])
+        accepted_ns = row["_accepted_ns"]
+        known_ns = row["known_at_ns"]
         acc_dt = _ns_to_utc_dt(accepted_ns)
-        sym = str(row["symbol"]).strip().upper()
-        form = str(row["form"]).strip().upper()
-        filed = str(row["filed"] or acc_dt.date().isoformat()).strip()
-        items_raw = str(row.get("items") or "").strip()
+        sym = row["symbol"].strip().upper()
+        form = row["form"].strip().upper()
+        filed = (row["filed"] or acc_dt.date().isoformat()).strip()
+        items_raw = (row.get("items") or "").strip()
         items = (
             [tok.strip() for tok in items_raw.split(",") if tok.strip()]
             if form.startswith("8-K")
@@ -1320,8 +1387,8 @@ def _sec_events(
             score = Decimal("55.00")
             binary = False
 
-        acc_no = str(row.get("accession_number") or "").strip()
-        file_no = str(row.get("file_number") or "").strip().upper()
+        acc_no = (row.get("accession_number") or "").strip()
+        file_no = (row.get("file_number") or "").strip().upper()
         items_norm = sorted(set(_SEC_8K_ITEM_CODE_RE.findall(items_raw))) if items else []
         suffix_parts: list[str] = []
         if acc_no:
@@ -1336,7 +1403,7 @@ def _sec_events(
         candidate = CatalystEventV1(
             event_id=ev_id,
             symbol=sym,
-            sector=str(row.get("sic") or "SEC").strip() or "SEC",
+            sector=(row.get("sic") or "SEC").strip() or "SEC",
             category=CatalystCategory.SEC_FILING,
             sub_type=f"SEC_{_slug(form)}",
             title=f"{sym} SEC Form {form} ({filed})",
@@ -1348,15 +1415,15 @@ def _sec_events(
             impact_score=score,
             binary_risk_flag=binary,
             metadata={
-                "cik": int(row["cik"]),
+                "cik": row["cik"],
                 "form": form,
                 "filed": filed,
                 "accepted": _ns_to_utc_iso_exact(accepted_ns),
                 "items": items_raw,
                 "accession_number": acc_no,
                 "file_number": file_no,
-                "sic": str(row.get("sic") or ""),
-                "exchange": str(row.get("exchange") or ""),
+                "sic": row.get("sic") or "",
+                "exchange": row.get("exchange") or "",
             },
             citation=citation,
         )
@@ -1412,35 +1479,35 @@ def _fda_events(df: pl.DataFrame, as_of_ns: int) -> list[CatalystEventV1]:
     # PIT revision resolution: keep single latest row per event_id with known_at_ns <= as_of_ns
     latest_rows: dict[str, dict[str, Any]] = {}
     for row in df.iter_rows(named=True):
-        known_ns = int(row["known_at_ns"])
-        spdx = str(row.get("spdx_license") or "")
-        cit_src = str(row.get("citation_source") or "")
+        known_ns = row["known_at_ns"]
+        spdx = row.get("spdx_license") or ""
+        cit_src = row.get("citation_source") or ""
         if not cit_src.strip() or not is_allowed_spdx_and_source(spdx, cit_src):
             continue
-        eid = str(row.get("event_id") or "").strip()
+        eid = (row.get("event_id") or "").strip()
         if not eid:
             continue
         prev = latest_rows.get(eid)
-        if prev is None or known_ns >= int(prev["known_at_ns"]):
+        if prev is None or known_ns >= prev["known_at_ns"]:
             latest_rows[eid] = dict(row)
 
     events: list[CatalystEventV1] = []
     for eid, row in latest_rows.items():
         target_dt = row["target_date_utc"]
-        known_ns = int(row["known_at_ns"])
-        sym = str(row.get("symbol") or "").strip().upper()
+        known_ns = row["known_at_ns"]
+        sym = (row.get("symbol") or "").strip().upper()
         if not _SYMBOL_RE.fullmatch(sym):
             continue
-        ev_type = str(row.get("event_type") or "PDUFA").strip().upper()
-        status = str(row.get("status") or "").strip().upper()
-        headline = str(row.get("headline") or f"{sym} {ev_type}").strip()
+        ev_type = (row.get("event_type") or "PDUFA").strip().upper()
+        status = (row.get("status") or "").strip().upper()
+        headline = (row.get("headline") or f"{sym} {ev_type}").strip()
         if not ev_type or not headline:
             continue
-        yes_v = _extract_int(row.get("adcom_vote_yes"), 0)
-        no_v = _extract_int(row.get("adcom_vote_no"), 0)
-        ep_base = _extract_float(row.get("ep_rubric_base"), 75.0)
-        spdx = str(row["spdx_license"]).strip()
-        cit_src = str(row["citation_source"]).strip()
+        yes_v = row.get("adcom_vote_yes") or 0
+        no_v = row.get("adcom_vote_no") or 0
+        ep_base = row["ep_rubric_base"] if row.get("ep_rubric_base") is not None else 75.0
+        spdx = row["spdx_license"].strip()
+        cit_src = row["citation_source"].strip()
 
         ep = score_stockbee_ep_catalyst(
             catalyst_type="fda_approval",
@@ -1466,7 +1533,7 @@ def _fda_events(df: pl.DataFrame, as_of_ns: int) -> list[CatalystEventV1]:
             CatalystEventV1(
                 event_id=eid,
                 symbol=sym,
-                sector=str(row.get("sic") or "2834").strip() or "2834",
+                sector=(row.get("sic") or "2834").strip() or "2834",
                 category=CatalystCategory.FDA_CATALYST,
                 sub_type=ev_type,
                 title=headline,
@@ -1478,10 +1545,10 @@ def _fda_events(df: pl.DataFrame, as_of_ns: int) -> list[CatalystEventV1]:
                 impact_score=_decimal_score(ep["composite_score"]),
                 binary_risk_flag=True,
                 metadata={
-                    "cik": _extract_int(row.get("cik"), 0),
-                    "sic": str(row.get("sic") or "2834"),
-                    "trial_id": str(row.get("trial_id") or ""),
-                    "phase": str(row.get("phase") or ""),
+                    "cik": row.get("cik") or 0,
+                    "sic": row.get("sic") or "2834",
+                    "trial_id": row.get("trial_id") or "",
+                    "phase": row.get("phase") or "",
                     "status": status,
                     "adcom_vote_yes": yes_v,
                     "adcom_vote_no": no_v,
@@ -1507,46 +1574,46 @@ def _incentive_events(
     macro = category == CatalystCategory.MACRO_INCENTIVE
     events: list[CatalystEventV1] = []
     for row in df.iter_rows(named=True):
-        cat_str = str(row.get("category") or "").strip().upper()
+        cat_str = (row.get("category") or "").strip().upper()
         if cat_str != category.value:
             continue
-        known_ns = int(row["known_at_ns"])
-        spdx = str(row.get("spdx_license") or "")
-        cit_src = str(row.get("citation_source") or "")
+        known_ns = row["known_at_ns"]
+        spdx = row.get("spdx_license") or ""
+        cit_src = row.get("citation_source") or ""
         if not cit_src.strip() or not is_allowed_spdx_and_source(spdx, cit_src):
             continue
         sched_dt = row["scheduled_date_utc"]
-        eid = str(row.get("event_id") or "").strip()
+        eid = (row.get("event_id") or "").strip()
         sym_raw = row.get("symbol")
-        sym = str(sym_raw).strip().upper() if sym_raw is not None and str(sym_raw).strip() else None
+        sym = sym_raw.strip().upper() if sym_raw is not None and sym_raw.strip() else None
         direction = (
-            str(row.get("direction") or ("TWO_SIDED_VOL" if macro else "NEUTRAL")).strip().upper()
+            (row.get("direction") or ("TWO_SIDED_VOL" if macro else "NEUTRAL")).strip().upper()
         )
         if not eid or (sym and not _SYMBOL_RE.fullmatch(sym)) or direction not in CatalystDirection:
             continue
-        if any(row.get(k) and not str(row[k]).strip() for k in ("title", "sector", "sub_type")):
+        if any(row.get(k) and not row[k].strip() for k in ("title", "sector", "sub_type")):
             continue
         events.append(
             CatalystEventV1(
                 event_id=eid,
                 symbol=sym,
-                sector=str(row.get("sector") or ("MACRO" if macro else "POLICY")).strip().upper(),
+                sector=(row.get("sector") or ("MACRO" if macro else "POLICY")).strip().upper(),
                 category=category,
-                sub_type=str(
-                    row.get("sub_type") or ("MACRO_EVENT" if macro else "POLICY_INCENTIVE")
-                )
+                sub_type=(row.get("sub_type") or ("MACRO_EVENT" if macro else "POLICY_INCENTIVE"))
                 .strip()
                 .upper(),
-                title=str(row.get("title") or eid).strip(),
+                title=(row.get("title") or eid).strip(),
                 scheduled_date_utc=sched_dt,
                 known_at_ns=known_ns,
                 event_window_start_utc=sched_dt - timedelta(hours=4 if macro else 6),
                 event_window_end_utc=sched_dt + timedelta(hours=4 if macro else 12),
                 direction=CatalystDirection(direction),
                 impact_score=_decimal_score(
-                    _extract_float(row.get("impact_score"), 75.0 if macro else 70.0)
+                    row["impact_score"]
+                    if row.get("impact_score") is not None
+                    else (75.0 if macro else 70.0)
                 ),
-                binary_risk_flag=bool(row.get("binary_risk_flag")),
+                binary_risk_flag=row.get("binary_risk_flag", False),
                 metadata={"source": cit_src},
                 citation=_citation_for_incentive(cit_src, spdx, _ns_to_utc_dt(as_of_ns)),
             )
@@ -1602,14 +1669,9 @@ def _macro_events(
         wall = min(as_of_d, date.fromisoformat(DISCOVERY_WALL_ISO))
         vint_df = (
             vintages.lazy()
-            .with_columns(
-                pl.col("series_id").cast(pl.String).str.to_uppercase(),
-            )
             .filter(
                 pl.col("vintage_date") <= wall,
                 pl.col("observation_date") <= wall,
-                pl.col("vintage_date").cast(pl.Datetime("us")) + pl.duration(hours=12, minutes=30)
-                <= as_of_dt.replace(tzinfo=None),
             )
             .sort(["series_id", "observation_date", "vintage_date"])
             .group_by(["series_id", "observation_date"], maintain_order=True)
@@ -1621,10 +1683,10 @@ def _macro_events(
                 vint_df.sort(["series_id", "vintage_date"]).group_by("series_id").last()
             )
             for row in latest_by_series.iter_rows(named=True):
-                sid = str(row["series_id"]).strip().upper()
+                sid = row["series_id"].strip().upper()
                 vin_d: date = row["vintage_date"]
                 vin_dt = datetime(vin_d.year, vin_d.month, vin_d.day, 12, 30, tzinfo=UTC)
-                vin_ns = max(int(row.get("known_at_ns") or 0), _dt_to_ns(vin_dt))
+                vin_ns = max(row.get("known_at_ns") or 0, _dt_to_ns(vin_dt))
                 eid = f"EVT_MACRO_ALFRED_{sid}_{vin_d.isoformat()}"
                 events_by_id[eid] = CatalystEventV1(
                     event_id=eid,
@@ -1642,9 +1704,9 @@ def _macro_events(
                     binary_risk_flag=False,
                     metadata={
                         "series_id": sid,
-                        "observation_date": str(row["observation_date"]),
+                        "observation_date": row["observation_date"].isoformat(),
                         "vintage_date": vin_d.isoformat(),
-                        "value": float(row["value"]),
+                        "value": row["value"],
                     },
                     citation=_citation_for_incentive("alfred-fredapi", "MIT", as_of_dt),
                 )
@@ -1726,20 +1788,12 @@ def _has_price_bar_gap(bars: Sequence[Mapping[str, Any]]) -> str | None:
             val = bar.get(col)
             if isinstance(val, bool) or val is None:
                 return f"bar[{idx}].{col} missing or boolean"
-            try:
-                num = float(val)
-            except (TypeError, ValueError):
-                return f"bar[{idx}].{col} non-numeric"
-            if not math.isfinite(num) or num <= 0.0:
+            if not math.isfinite(val) or val <= 0.0:
                 return f"bar[{idx}].{col} non-positive or non-finite ({val!r})"
         vol = bar.get("volume", 0.0)
         if isinstance(vol, bool) or vol is None:
             return f"bar[{idx}].volume missing or boolean"
-        try:
-            v_num = float(vol)
-        except (TypeError, ValueError):
-            return f"bar[{idx}].volume non-numeric"
-        if not math.isfinite(v_num) or v_num < 0.0:
+        if not math.isfinite(vol) or vol < 0.0:
             return f"bar[{idx}].volume negative or non-finite ({vol!r})"
     return None
 
@@ -1842,10 +1896,8 @@ def _pead_events(
                 continue
 
             recent_20 = sym_bars[-20:]
-            adv20_usd = sum(float(b["close"]) * float(b["volume"]) for b in recent_20) / len(
-                recent_20
-            )
-            last_close = float(sym_bars[-1]["close"])
+            adv20_usd = sum(b["close"] * b["volume"] for b in recent_20) / len(recent_20)
+            last_close = sym_bars[-1]["close"]
             if last_close <= min_price or adv20_usd < min_adv20_usd:
                 continue
 
@@ -1854,8 +1906,8 @@ def _pead_events(
             if not post_bars or not pre_bars:
                 continue
 
-            prev_c = float(pre_bars[-1]["close"])
-            earn_open = float(post_bars[0]["open"])
+            prev_c = pre_bars[-1]["close"]
+            earn_open = post_bars[0]["open"]
             gap_pct = ((earn_open - prev_c) / prev_c) * 100.0
             if not math.isfinite(gap_pct) or not math.isfinite(adv20_usd) or gap_pct < min_gap_pct:
                 continue
@@ -1867,11 +1919,11 @@ def _pead_events(
                 weekly_buckets.setdefault((iso.year, iso.week), []).append(b)
             weekly_candles = [
                 {
-                    "open": float(grp[0]["open"]),
-                    "high": max(float(x["high"]) for x in grp),
-                    "low": min(float(x["low"]) for x in grp),
-                    "close": float(grp[-1]["close"]),
-                    "volume": sum(float(x["volume"]) for x in grp),
+                    "open": grp[0]["open"],
+                    "high": max(x["high"] for x in grp),
+                    "low": min(x["low"] for x in grp),
+                    "close": grp[-1]["close"],
+                    "volume": sum(x["volume"] for x in grp),
                 }
                 for _, grp in sorted(weekly_buckets.items())
             ]

@@ -685,6 +685,10 @@ def test_feed_filing_clocks_and_items(tmp_path: Path, monkeypatch: pytest.Monkey
         )
         return feeds.load_unified_catalyst_schedule(as_of_ns=clock, prewall_enforced=False)
 
+    mixed = run(accepted=[stamp, stamp], cik=["invalid", "1"], form=["S-1", "S-3"])
+    assert mixed.metadata["sec_filings_unreadable_count"] == 1
+    assert mixed.metadata["unreadable_time_count"] == 0
+    assert [e.symbol for e in mixed.events] == ["ABC"]
     missing = run(accepted=[None], known_at_ns=[known])
     assert not missing.events and missing.metadata["unreadable_time_count"] == 1
     valid = run(
@@ -699,7 +703,7 @@ def test_feed_filing_clocks_and_items(tmp_path: Path, monkeypatch: pytest.Monkey
     assert all(e.event_window_end_utc == datetime(2026, 10, 2, 7, tzinfo=UTC) for e in filings)
 
 
-def test_feed_plan_and_bar_instants(tmp_path: Path) -> None:
+def test_feed_plan_and_bar_instants(tmp_path: Path, subtests: pytest.Subtests) -> None:
     known = _iso_ns("2026-09-01T12:00:00Z")
     path = tmp_path / "fda.parquet"
     for target in (
@@ -728,6 +732,38 @@ def test_feed_plan_and_bar_instants(tmp_path: Path) -> None:
                 )
             else:
                 assert not events
+
+    ipo = tmp_path / "ipo_events.parquet"
+    for column in ("debut_date", "lockup_expiry_date"):
+        for plan, allowed in (
+            ("2026-10-15T23:00:00-04:00", False),
+            ("2026-10-16T01:00:00Z", False),
+            ("2026-10-16T03:59:59.9999999991Z", False),
+            (datetime(2026, 10, 15, 23, tzinfo=feeds._SEC_EASTERN_TZ), False),
+            ("2026-10-16", True),
+            (date(2026, 10, 16), True),
+            ("2026-10-16T04:00:00Z", True),
+        ):
+            with subtests.test(column, plan=plan):
+                pl.DataFrame(
+                    {
+                        "symbol": ["AAA"],
+                        "debut_date": ["2026-04-07"],
+                        "known_at_ns": [known],
+                        column: [plan],
+                    }
+                ).write_parquet(ipo)
+                for prewall in (True, False):
+                    events = feeds.load_ipo_schedule(
+                        ipo_events_path=ipo, as_of_ns=known, prewall_enforced=prewall
+                    )
+                    days = [e.scheduled_date_utc.date() for e in events]
+                    if column == "debut_date":
+                        assert days == ([date(2026, 10, 16), date(2027, 4, 14)] if allowed else [])
+                    else:
+                        assert days == [date(2026, 4, 7)] + (
+                            [date(2026, 10, 16)] if allowed else []
+                        )
 
 
 def test_feed_daily_bar_wall() -> None:
@@ -919,6 +955,18 @@ def test_feed_bad_input_is_loud(
             with subtests.test("missing columns", height=bad.height):
                 bad.write_parquet(path)
                 assert load().metadata[f"{source}_unavailable"] == 1
+    for kind in ("directory", "dangling link"):
+        with subtests.test(kind):
+            path.unlink()
+            if kind == "directory":
+                path.mkdir()
+            else:
+                path.symlink_to(tmp_path / "missing-target")
+            assert load().metadata[f"{source}_unavailable"] == 1
+        if path.is_dir():
+            path.rmdir()
+            first.write_parquet(path)
+    path.unlink()
     with subtests.test("unreadable file"):
         path.write_bytes(b"DO_NOT_PRINT")
         assert load().metadata[f"{source}_unavailable"] == 1
@@ -928,15 +976,28 @@ def test_feed_caller_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
 ) -> None:
     """The paper aggregation and telemetry pipeline must finish even with a damaged lake."""
+    from functools import partial
+
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
-    from tier0_sota.live import performance
+    from tier0_sota.live import compounding_feedback, performance
 
+    # No concurrent file writers in this synthetic lake. Avoid sleeping on absent manifests.
+    monkeypatch.setattr(
+        compounding_feedback,
+        "read_json_retry",
+        partial(compounding_feedback.read_json_retry, retry_secs=0.0),
+    )
     seen: list[feeds.FeedSchedule] = []
     loader = feeds.load_unified_catalyst_schedule
 
     def capture(**kwargs: Any) -> feeds.FeedSchedule:
+        # Paper supplies the six public tables. Include the optional bar input
+        # in the same real loader call for the type matrix below.
+        bars = kwargs["ipo_events_path"].with_name("ohlcv.parquet")
+        if bars.is_file():
+            kwargs["ohlcv_path"] = bars
         schedule = loader(**kwargs)
         seen.append(schedule)
         return schedule
@@ -961,6 +1022,25 @@ def test_feed_caller_errors(
     incentive = no_source.rename({"target_date_utc": "scheduled_date_utc"}).with_columns(
         category=pl.lit("NON_MARKET_INCENTIVE")
     )
+
+    def publish(mdir: Path) -> set[str]:
+        reader = InMemoryMetricReader()
+        provider = MeterProvider(metric_readers=[reader])
+        seen.clear()
+        try:
+            perf = performance.aggregate_paper_farm_performance(
+                mdir, prom_output_path=mdir / "metrics.prom", meter_provider=provider
+            )
+            data = reader.get_metrics_data()
+            assert data and perf and (mdir / "metrics.prom").is_file()
+            metrics = {
+                m.name for r in data.resource_metrics for s in r.scope_metrics for m in s.metrics
+            }
+            assert {"tier0.catalyst.events_total", "tier0.host.tmp.used_pct"} <= metrics
+            return metrics
+        finally:
+            provider.shutdown()
+
     expected: set[str] = set()
     for label, source, frame, bad, unavailable in [
         ("healthy", "ipo_events", good, 0, 0),
@@ -997,31 +1077,82 @@ def test_feed_caller_errors(
                 path.write_bytes(b"not parquet")
             else:
                 frame.write_parquet(path)
-            reader = InMemoryMetricReader()
-            provider = MeterProvider(metric_readers=[reader])
-            seen.clear()
-            try:
-                perf = performance.aggregate_paper_farm_performance(
-                    mdir, prom_output_path=mdir / "metrics.prom", meter_provider=provider
-                )
-                data = reader.get_metrics_data()
-                assert data and perf and (mdir / "metrics.prom").is_file()
-                metrics = {
-                    m.name
-                    for r in data.resource_metrics
-                    for s in r.scope_metrics
-                    for m in s.metrics
-                }
-                assert {"tier0.catalyst.events_total", "tier0.host.tmp.used_pct"} <= metrics
-                if label == "healthy":
-                    expected = metrics
-                assert metrics == expected
-                if label in ("source", "incentive", "licence"):
-                    assert [e.event_id for e in seen[-1].events if e.symbol] == ["F2"]
-                assert seen[-1].metadata[f"{source}_unreadable_count"] == bad
-                assert seen[-1].metadata[f"{source}_unavailable"] == unavailable
-            finally:
-                provider.shutdown()
+            metrics = publish(mdir)
+            if label == "healthy":
+                expected = metrics
+            assert metrics == expected
+            if label in ("source", "incentive", "licence"):
+                assert [e.event_id for e in seen[-1].events if e.symbol] == ["F2"]
+            assert seen[-1].metadata[f"{source}_unreadable_count"] == bad
+            assert seen[-1].metadata[f"{source}_unavailable"] == unavailable
+
+    # Exercise both incompatible physical types at every input used by a reader.
+    root = tmp_path / "matrix"
+    pub = root / "public-tables"
+    pub.mkdir(parents=True)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(root))
+    frames = {
+        "sec_filings": pl.DataFrame(
+            {"cik": [1], "form": ["10-K"], "accepted": [known], "filed": ["2026-09-25"]}
+        ),
+        "sec_symbols": pl.DataFrame({"cik": [1], "symbol": ["ABC"]}),
+        "ipo_events": good,
+        "fda_catalysts": fda.tail(1),
+        "incentive_calendar": incentive.tail(1).with_columns(event_id=pl.lit("POLICY")),
+        "alfred_macro_vintages": pl.DataFrame(
+            {
+                "series_id": ["GDP"],
+                "vintage_date": ["2026-09-15"],
+                "observation_date": ["2026-08-01"],
+                "value": [1.0],
+            }
+        ),
+        "ohlcv": pl.DataFrame(
+            {
+                "symbol": ["ABC"],
+                "date": ["2026-09-25"],
+                **{k: [1.0] for k in ("open", "high", "low", "close", "volume")},
+            }
+        ),
+    }
+    extras = {
+        "sec_filings": "items accession_number accession_no file_number file_no",
+        "sec_symbols": "sic exchange",
+        "ipo_events": (
+            "form cik exchange withdrawn filing_date lockup_expiry_date lockup_days offer_price"
+        ),
+        "fda_catalysts": (
+            "cik sic event_type status headline adcom_vote_yes adcom_vote_no "
+            "ep_rubric_base trial_id phase"
+        ),
+        "incentive_calendar": "direction sector sub_type title impact_score binary_risk_flag",
+    }
+    for name, frame in frames.items():
+        frame.write_parquet(pub / f"{name}.parquet")
+    metrics_dir = root / "manifests"
+    metrics_dir.mkdir()
+    baseline = publish(metrics_dir)
+    assert baseline == expected and not any(seen[-1].metadata.values())
+    for name, frame in frames.items():
+        path = pub / f"{name}.parquet"
+        columns = (
+            set(frame.columns)
+            | set(extras.get(name, "").split())
+            | {"known_at_ns", "accepted_at_utc"}
+        )
+        for field in sorted(columns):
+            for value in (["bad"], b"\xff\xfe"):
+                with subtests.test(name, field=field, kind=type(value).__name__):
+                    frame.with_columns(pl.lit(value).alias(field)).write_parquet(path)
+                    assert publish(metrics_dir) == baseline
+                    result = seen[-1]
+                    assert result.metadata[f"{name}_unavailable"] == 1
+                    assert sum(result.metadata.values()) == 1
+                    assert any(
+                        e.event_id == ("POLICY" if name == "fda_catalysts" else "F2")
+                        for e in result.events
+                    )
+        frame.write_parquet(path)
 
 
 def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
