@@ -217,6 +217,20 @@ adr = "ADR-0045"
 feature = "OPA tests for the launch flags, limits, stage transitions and PR separation"
 why = "Exercise the policy against consistent states and individual violations"
 
+[files."policy/zero_self_invention_future_gate.rego"]
+how = "integrate"
+upstream = "open-policy-agent/opa"
+adr = "ADR-0058"
+feature = "Declarative OPA Rego v1 ZSI, anti-stagnation compounding, and pure-OSI loopback dashboard policy"
+why = "Fail closed on unmapped runtime Python, debt ratchet drift, unsafe broker/port/library configs, deterministic loss repetition, and non-loopback or custom HTML/JS/CSS dashboards"
+
+[files."policy/zero_self_invention_future_gate_test.rego"]
+how = "integrate"
+upstream = "open-policy-agent/opa"
+adr = "ADR-0058"
+feature = "Standalone OPA Rego v1 unit and negative-control test suite for ZSI and compounding policy"
+why = "Verify every ZSI, debt ratchet, authority normalization, and compounding rule fails closed via opa test --fail-on-empty"
+
 [files."policy/input.jq"]
 how = "integrate"
 upstream = "jqlang/jq"

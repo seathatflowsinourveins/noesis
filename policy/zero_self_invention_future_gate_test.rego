@@ -267,3 +267,16 @@ test_alpaca_trailing_dot_and_empty_userinfo_denied if {
 	bad_ui := json.patch(base_input, [{"op": "add", "path": "/endpoints/-", "value": empty_ui}])
 	not zsi.allow with input as bad_ui
 }
+
+test_alpaca_empty_port_denied if {
+	empty_port := concat("", [concat(".", ["https://api", "alpaca", "markets"]), ":/v2/orders"])
+	bad := json.patch(base_input, [{"op": "add", "path": "/endpoints/-", "value": empty_port}])
+	not zsi.allow with input as bad
+}
+
+test_malformed_retired_runners_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/upstream_map/self_invention_debt_register/retired_runners", "value": [null]}])
+	not zsi.allow with input as bad
+	bad_runner := json.patch(base_input, [{"op": "replace", "path": "/upstream_map/self_invention_debt_register/runners", "value": [{"path": "  "}]}])
+	not zsi.allow with input as bad_runner
+}

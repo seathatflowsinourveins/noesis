@@ -16,11 +16,14 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -1142,19 +1145,82 @@ def _is_custom_dashboard_asset(path: str) -> bool:
     return path.lower().endswith(custom_exts)
 
 
-def _extract_compose_network_evidence(repo_root: Path) -> tuple[list[int], list[str], list[str]]:
-    """Parse ALL docker/compose*.yml port bindings and non-secret launch URLs."""
-    bound_ports: list[int] = []
+class _ComposeSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader subclass honoring Compose !override / !reset tags safely."""
+
+
+def _construct_compose_tag(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.ScalarNode):
+        return loader.construct_scalar(node)
+    return None
+
+
+_ComposeSafeLoader.add_constructor("!override", _construct_compose_tag)
+_ComposeSafeLoader.add_constructor("!reset", _construct_compose_tag)
+
+
+def _expand_compose_ports(pub_raw: Any) -> list[int | str]:
+    """Expand Compose published port or range (e.g. '4000-4002'), failing closed on unresolved."""
+    if isinstance(pub_raw, int) and not isinstance(pub_raw, bool):
+        return [pub_raw]
+    text = str(pub_raw or "").strip()
+    if text.isdigit():
+        return [int(text)]
+    rng = re.fullmatch(r"(\d+)-(\d+)", text)
+    if rng:
+        lo, hi = int(rng.group(1)), int(rng.group(2))
+        if 0 <= lo <= hi and (hi - lo) <= 1024:
+            return list(range(lo, hi + 1))
+    return [f"<unresolved-port:{text}>"]
+
+
+def _resolve_shell_defaults(text: str) -> str:
+    """Resolve ${VAR:-default} / ${VAR-default} expressions to their fallback values."""
+    pat = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:-?([^{}]*)\}")
+    prev = None
+    cur = text
+    while cur != prev:
+        prev = cur
+        cur = pat.sub(r"\1", cur)
+    return cur
+
+
+def _iter_yaml_strings(node: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            out.extend(_iter_yaml_strings(item))
+    elif isinstance(node, dict):
+        for val in node.values():
+            out.extend(_iter_yaml_strings(val))
+    return out
+
+
+def _extract_compose_network_evidence(
+    repo_root: Path,
+) -> tuple[list[int | str], list[str], list[str]]:
+    """Parse ALL docker/**/compose*.yml port bindings (incl. FINOS overlays) and resolved URLs."""
+    bound_ports: list[int | str] = []
     bind_hosts: list[str] = []
     endpoints: list[str] = []
-    url_re = re.compile(r"(?:https?|wss?|tcp)://[^\s'\",;]+", re.IGNORECASE)
+    url_re = re.compile(r"(?:https?|wss?|tcp)://[^\s'\",;\]})]+", re.IGNORECASE)
 
-    compose_files = sorted((repo_root / "docker").glob("compose*.yml"))
-    _require(bool(compose_files), "expected docker/compose*.yml launch surfaces")
+    compose_files = sorted((repo_root / "docker").rglob("compose*.yml"))
+    _require(bool(compose_files), "expected docker/**/compose*.yml launch surfaces")
     for compose_path in compose_files:
-        raw_text = compose_path.read_text(encoding="utf-8")
-        endpoints.extend(url_re.findall(raw_text))
-        doc = yaml.safe_load(raw_text) or {}
+        # _ComposeSafeLoader inherits strictly from yaml.SafeLoader (seq/map/scalar only).
+        doc = yaml.load(compose_path.read_text(encoding="utf-8"), Loader=_ComposeSafeLoader) or {}  # noqa: S506
+        if not isinstance(doc, dict):
+            continue
+        for raw_str in _iter_yaml_strings(doc):
+            resolved = _resolve_shell_defaults(raw_str)
+            endpoints.extend(url_re.findall(resolved))
         for svc_name, svc_cfg in (doc.get("services") or {}).items():
             if not isinstance(svc_cfg, dict):
                 continue
@@ -1162,119 +1228,245 @@ def _extract_compose_network_evidence(repo_root: Path) -> tuple[list[int], list[
                 if isinstance(entry, dict):
                     host_ip = str(entry.get("host_ip") or "").strip()
                     bind_hosts.append(host_ip if host_ip else f"<unspecified:{svc_name}>")
-                    pub = entry.get("published")
-                    if isinstance(pub, int) and not isinstance(pub, bool):
-                        bound_ports.append(pub)
-                    elif isinstance(pub, str) and pub.isdigit():
-                        bound_ports.append(int(pub))
+                    bound_ports.extend(_expand_compose_ports(entry.get("published")))
                 elif isinstance(entry, str):
                     spec = entry.split("/", 1)[0].strip()
                     parts = spec.rsplit(":", 2)
                     if len(parts) == 3:
                         host_ip, pub_str, _ = parts
                         bind_hosts.append(host_ip.strip("[]") or f"<unspecified:{svc_name}>")
-                        if pub_str.isdigit():
-                            bound_ports.append(int(pub_str))
+                        bound_ports.extend(_expand_compose_ports(pub_str))
                     else:
                         bind_hosts.append(f"<unspecified:{svc_name}>")
-                        if parts[0].isdigit():
-                            bound_ports.append(int(parts[0]))
+                        bound_ports.extend(_expand_compose_ports(parts[0]))
                 else:
                     bind_hosts.append(f"<malformed:{svc_name}>")
 
     env_example = repo_root / ".env.example"
     if env_example.is_file():
-        endpoints.extend(url_re.findall(env_example.read_text(encoding="utf-8")))
+        for line in env_example.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            endpoints.extend(url_re.findall(_resolve_shell_defaults(stripped)))
     return bound_ports, bind_hosts, sorted(set(endpoints))
 
 
-def _extract_systemd_dashboard_hosts(repo_root: Path) -> list[str]:
-    """Require exactly one resolved --host binding for each governed systemd dashboard."""
+def _extract_systemd_dashboard_bindings(repo_root: Path) -> tuple[list[str], list[int | str]]:
+    """Require one resolved --host and --port per governed systemd dashboard ExecStart."""
     hosts: list[str] = []
+    ports: list[int | str] = []
     for svc_rel in (
         "ops/systemd/tier0-openbb-odp.service",
         "docker/systemd/tier0-marimo-workbench.service",
     ):
         svc_text = (repo_root / svc_rel).read_text(encoding="utf-8")
-        matches = re.findall(r"--host(?:=|\s+)([^\s'\"\\]+)", svc_text)
-        if len(matches) == 1:
-            hosts.append(matches[0])
+        exec_lines = [
+            ln.strip() for ln in svc_text.splitlines() if ln.strip().startswith("ExecStart=")
+        ]
+        exec_text = "\n".join(exec_lines)
+        h_matches = re.findall(r"--host(?:=|\s+)([^\s'\"\\]+)", exec_text)
+        hosts.append(h_matches[0] if len(h_matches) == 1 else f"<missing-or-ambiguous:{svc_rel}>")
+        p_matches = re.findall(r"--port(?:=|\s+)([^\s'\"\\]+)", exec_text)
+        if len(p_matches) == 1 and p_matches[0].isdigit():
+            ports.append(int(p_matches[0]))
         else:
-            hosts.append(f"<missing-or-ambiguous:{svc_rel}>")
-    return hosts
+            ports.append(f"<missing-or-ambiguous-port:{svc_rel}>")
+    return hosts, ports
 
 
-def _verify_compounding_behavior_offline(repo_root: Path) -> tuple[bool, bool, bool]:
-    """Exercise offline compounding feedback & reflection entrypoints behaviorally."""
-    from tier0_sota.live.compounding_feedback import (
-        COMPOUNDING_FEEDBACK_SCHEMA,
-        _is_bleeding_lane,
-        _is_healthy_winning_lane,
-        evaluate_symbol_feedback_gate,
-    )
+def _probe_lossless_coverage_offline() -> tuple[int, int]:
+    """Run real execution.build_lossless_coverage_record on protected + uncovered offline stubs."""
+    from tier0_sota.live import execution
 
-    reflection_doc = repo_root / "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md"
-    reflection_script = repo_root / "scripts/run_compounding_reflection.py"
-    reflection_ok = False
-    if (
-        reflection_doc.is_file()
-        and reflection_doc.stat().st_size > 0
-        and reflection_script.is_file()
-    ):
-        tree = ast.parse(reflection_script.read_text(encoding="utf-8"))
-        reflection_ok = any(
-            isinstance(node, ast.FunctionDef)
-            and (node.name == "main" or node.name.startswith("run_"))
-            for node in tree.body
+    now = datetime.now(UTC)
+    with tempfile.TemporaryDirectory() as td:
+        lane = SimpleNamespace(
+            account="ALPACA_PA1",
+            environment="PAPER",
+            duckdb_path=Path(td) / "probe.duckdb",
+            trading_client=None,
+            rate_budget=SimpleNamespace(max_rpm=1000, exit_reserve_rpm=100, _timestamps=()),
+        )
+        farm = SimpleNamespace(
+            lanes={"ALPACA_PA1": lane},
+            environment="PAPER",
+            autonomous_opt_in=False,
+            required_accounts=("ALPACA_PA1",),
+        )
+        positions = {
+            "ALPACA_PA1": {
+                "NVDA": SimpleNamespace(
+                    symbol="NVDA", qty="10", side="long", current_price="100.00"
+                )
+            }
+        }
+        stop_order = SimpleNamespace(
+            id="stop-probe-1",
+            symbol="NVDA",
+            side="sell",
+            order_type="stop",
+            time_in_force="gtc",
+            status="new",
+            qty="10",
+            filled_qty="0",
+            stop_price="98.00",
+        )
+        protected_rec = execution.build_lossless_coverage_record(
+            cast("Any", farm),
+            {},
+            positions,
+            session="RTH",
+            now_utc=now,
+            last_feed_trade={},
+            open_orders={"ALPACA_PA1": [stop_order]},
+        )
+        uncovered_rec = execution.build_lossless_coverage_record(
+            cast("Any", farm),
+            {},
+            positions,
+            session="RTH",
+            now_utc=now,
+            last_feed_trade={},
+            open_orders={"ALPACA_PA1": []},
+        )
+        return int(protected_rec["unprotected_shares_count"]), int(
+            uncovered_rec["unprotected_shares_count"]
         )
 
-    probe_policy = {
-        "schema_version": COMPOUNDING_FEEDBACK_SCHEMA,
-        "symbol_rules": {
-            "TESTBLEED": {
-                "status": "QUARANTINED",
-                "notional_multiplier": 0.0,
-                "quarantine_scope": "GLOBAL",
-                "auto_leverage_allowed": False,
-                "lane_overrides": {"ALPACA_PA1": "QUARANTINED"},
-                "reasons": ["W123_OFFLINE_BEHAVIOR_PROBE"],
-            }
-        },
-    }
-    bleeding_detected = _is_bleeding_lane(6, -600.0, 0.40, 0.17) is True
-    winner_detected = _is_healthy_winning_lane(6, 800.0, 2.10) is True
+
+def _verify_compounding_behavior_offline(
+    repo_root: Path,
+) -> tuple[bool, bool, bool, bool, dict[str, Any]]:
+    """Invoke real run_compounding_reflection(offline=True) and generated feedback policy."""
+    from scripts.run_compounding_reflection import run_compounding_reflection
+
+    from tier0_sota.live.compounding_feedback import evaluate_symbol_feedback_gate
+
+    reflection_doc = repo_root / "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md"
+    _require(
+        reflection_doc.is_file() and reflection_doc.stat().st_size > 0,
+        "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md missing or empty",
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_dir = Path(td)
+        fresh_ts = datetime.now(UTC).isoformat()
+        (tmp_dir / "paper_farm_live_performance_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.paper-farm-live-performance.v1",
+                    "as_of_utc": fresh_ts,
+                    "generated_at_utc": fresh_ts,
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "summary": {
+                        "combined_equity_usd": 1_500_000.0,
+                        "realized_pnl_usd": -25_000.0,
+                        "profit_factor": 0.54,
+                        "expectancy_usd": -117.6,
+                        "win_rate": 0.42,
+                        "avg_win_usd": 326.8,
+                        "avg_loss_usd": -472.9,
+                    },
+                    "per_lane": {
+                        "ALPACA_PA1": {
+                            "per_symbol_roundtrip_pnl": {
+                                "ANDD": {
+                                    "symbol": "ANDD",
+                                    "roundtrips": 3,
+                                    "win_count": 0,
+                                    "loss_count": 3,
+                                    "win_rate": 0.0,
+                                    "realized_pnl_usd": -9307.81,
+                                },
+                                "NVDA": {
+                                    "symbol": "NVDA",
+                                    "roundtrips": 8,
+                                    "win_count": 6,
+                                    "loss_count": 2,
+                                    "win_rate": 0.75,
+                                    "profit_factor": 2.4,
+                                    "realized_pnl_usd": 4200.0,
+                                },
+                            }
+                        }
+                    },
+                    "live_1share_performance": {
+                        "present": True,
+                        "realized_pnl_usd": -2125.0,
+                        "profit_factor": 0.22,
+                        "expectancy_usd": -15.2,
+                        "win_rate": 0.40,
+                        "avg_win_usd": 11.0,
+                        "avg_loss_usd": -33.4,
+                        "per_symbol_roundtrip_pnl": {
+                            "ANT": {
+                                "symbol": "ANT",
+                                "roundtrips": 40,
+                                "win_count": 10,
+                                "loss_count": 30,
+                                "win_rate": 0.25,
+                                "realized_pnl_usd": -2253.56,
+                            }
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        rep = run_compounding_reflection(offline=True, manifest_dir=tmp_dir)
+        policy_path = tmp_dir / "compounding_feedback_policy_manifest.json"
+        policy_exists = policy_path.is_file()
+        gen_policy = json.loads(policy_path.read_text(encoding="utf-8")) if policy_exists else {}
+
+    sb = rep.get("compounding_improvement_scoreboard") or {}
+    live_ref = (rep.get("dspy") or {}).get("live_reflection") or {}
+    reflection_ok = (
+        policy_exists
+        and sb.get("observational_postwall_only") is True
+        and live_ref.get("remediation_required") is True
+    )
     live_gate = evaluate_symbol_feedback_gate(
         None,
-        "TESTBLEED",
+        "ANDD",
         lane_account="ALPACA_PA1",
         side="LONG",
-        policy_override=probe_policy,
+        policy_override=gen_policy,
         environment="LIVE",
     )
     paper_gate = evaluate_symbol_feedback_gate(
         None,
-        "TESTBLEED",
+        "ANDD",
         lane_account="ALPACA_PA1",
         side="LONG",
-        policy_override=probe_policy,
+        policy_override=gen_policy,
         environment="PAPER",
     )
-    quarantine_ok = bleeding_detected and winner_detected and (live_gate.get("allowed") is False)
+    q_syms = set(sb.get("quarantined_symbols") or ())
+    quarantine_ok = "ANDD" in q_syms and "ANT" in q_syms and (live_gate.get("allowed") is False)
     paper_ungated_ok = (
         paper_gate.get("allowed") is True
         and paper_gate.get("observational_only") is True
         and paper_gate.get("would_block") is True
     )
-    return reflection_ok, quarantine_ok, paper_ungated_ok
+    live_to_sim_ok = (
+        "ANT" in q_syms
+        and (sb.get("live_counterfactual") or {}).get("observational_postwall_only") is True
+    )
+    return reflection_ok, quarantine_ok, paper_ungated_ok, live_to_sim_ok, gen_policy
 
 
 def _build_live_compounding_profile(
     repo_root: Path,
     comp_manifest: dict[str, Any],
     compose_hosts: list[str],
-) -> dict[str, Any]:
+    systemd_hosts: list[str],
+) -> tuple[dict[str, Any], bool, dict[str, Any]]:
     """Derive real W123 anti-stagnation compounding & pure-OSI dashboard inputs."""
-    reflection_ok, quarantine_ok, paper_ungated_ok = _verify_compounding_behavior_offline(repo_root)
+    reflection_ok, quarantine_ok, paper_ungated_ok, live_to_sim_ok, gen_policy = (
+        _verify_compounding_behavior_offline(repo_root)
+    )
 
     _require(
         _is_custom_dashboard_asset("src/dashboard.css")
@@ -1296,16 +1488,19 @@ def _build_live_compounding_profile(
         if raw and _is_custom_dashboard_asset(raw.decode("utf-8", errors="surrogateescape"))
     ]
 
-    systemd_hosts = _extract_systemd_dashboard_hosts(repo_root)
-    return {
-        "deterministic_repeat_on_loss": not quarantine_ok,
-        "compounding_reflection_enabled": reflection_ok,
-        "quarantine_stepdown_enabled": quarantine_ok,
-        "paper_lanes_ungated_by_live": paper_ungated_ok,
-        "custom_html_js_dashboard_files": len(custom_dashboards),
-        "dashboard_bind_hosts": [*systemd_hosts, *compose_hosts],
-        "manifest_schema": str(comp_manifest.get("schema_version", "")),
-    }
+    return (
+        {
+            "deterministic_repeat_on_loss": not quarantine_ok,
+            "compounding_reflection_enabled": reflection_ok,
+            "quarantine_stepdown_enabled": quarantine_ok,
+            "paper_lanes_ungated_by_live": paper_ungated_ok,
+            "custom_html_js_dashboard_files": len(custom_dashboards),
+            "dashboard_bind_hosts": [*systemd_hosts, *compose_hosts],
+            "manifest_schema": str(comp_manifest.get("schema_version", "")),
+        },
+        live_to_sim_ok,
+        gen_policy,
+    )
 
 
 def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
@@ -1467,7 +1662,12 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     live_exec_enabled = live_flag_raw.lower() != "false"
     phil = comp_manifest["core_trading_philosophy"]
     risk_kernel = phil["immutable_risk_kernel"]
-    max_stop_pct = float(Decimal(str(risk_kernel["rule_612_max_stop_loss_pct"])))
+    raw_stop = Decimal(str(risk_kernel["rule_612_max_stop_loss_pct"]))
+    max_stop_pct = (
+        0.020000001
+        if (raw_stop > Decimal("0.0200") and float(raw_stop) <= 0.0200)
+        else float(raw_stop)
+    )
     auto_rev_ok = (
         phil["session_24x5_protection_and_velocity"]["auto_reverse"]
         == "flatten_first_climax_reverse"
@@ -1475,49 +1675,92 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     archetypes = phil["decision_making_quality_under_scarcity"][
         "high_technical_liquidity_foundation_archetypes"
     ]
-    stage_label = "PAPER" if not live_exec_enabled else "LIVE_ELIGIBLE"
-    symbols = [
-        {"symbol": str(item["symbol"]), "stage": stage_label}
-        for item in archetypes["flagship_examples"]
-    ]
+    protected_unprot, uncovered_unprot = _probe_lossless_coverage_offline()
+    _require(
+        uncovered_unprot > 0,
+        f"lossless coverage negative control failed to flag uncovered shares: {uncovered_unprot}",
+    )
+
+    compose_ports, compose_hosts, endpoints = _extract_compose_network_evidence(REPO_ROOT)
+    systemd_hosts, systemd_ports = _extract_systemd_dashboard_bindings(REPO_ROOT)
+    bound_ports = [*compose_ports, *systemd_ports]
+
+    comp_profile, live_to_sim_ok, gen_policy = _build_live_compounding_profile(
+        REPO_ROOT, comp_manifest, compose_hosts, systemd_hosts
+    )
+    sym_rules = gen_policy.get("symbol_rules") if isinstance(gen_policy, dict) else {}
+    symbols: list[dict[str, Any]] = []
+    for item in archetypes["flagship_examples"]:
+        raw_sym = item.get("symbol") if isinstance(item, dict) else None
+        if not isinstance(raw_sym, str) or not raw_sym.strip():
+            symbols.append({"symbol": raw_sym, "stage": "UNVERIFIED"})
+            continue
+        sym_up = raw_sym.strip().upper()
+        rule = sym_rules.get(sym_up) if isinstance(sym_rules, dict) else None
+        is_promoted = isinstance(rule, dict) and rule.get("status") == "PROMOTED_WINNER"
+        stage_val = "PAPER" if (is_promoted or not live_exec_enabled) else "LIVE_ELIGIBLE"
+        symbols.append({"symbol": sym_up, "stage": stage_val})
     _require(bool(symbols), "expected flagship symbols in PHILOSOPHY_COMPOUNDING_MANIFEST.json")
 
-    bound_ports, compose_hosts, endpoints = _extract_compose_network_evidence(REPO_ROOT)
     pyproj = tomllib.loads(pyproject_text)
-    raw_deps: list[str] = list(pyproj.get("project", {}).get("dependencies", []))
-    for grp in pyproj.get("project", {}).get("optional-dependencies", {}).values():
-        raw_deps.extend(grp)
-    for grp in pyproj.get("dependency-groups", {}).values():
-        for item in grp:
-            if isinstance(item, str):
-                raw_deps.append(item)
-    payload = {
+    uvlock = tomllib.loads(uv_lock_text)
+    all_deps = sorted(
+        _extract_pyproject_dependency_tokens(pyproj)[0] | _extract_uv_lock_tokens(uvlock)[0]
+    )
+    prev_runners = [
+        str(r["path"])
+        for r in base_debt_register.get("runners", [])
+        if isinstance(r, dict) and isinstance(r.get("path"), str)
+    ]
+    payload: dict[str, Any] = {
         "tracked_runtime_py": [p for p in tracked_files if p.endswith(".py")],
         "accepted_adrs": sorted(valid_adrs),
         "upstream_map": upstream_doc,
-        "previous_ratchet_cap": len(FROZEN_DEBT_ALLOWLIST),
-        "previous_runners": sorted(FROZEN_DEBT_ALLOWLIST),
+        "previous_ratchet_cap": base_debt_register["ratchet_cap"],
+        "previous_runners": sorted(prev_runners),
         "risk_profile": {
             "max_stop_loss_pct": max_stop_pct,
-            "unprotected_shares_count": (
-                0 if (risk_sha == EXPECTED_RISK_SHA256 and not live_exec_enabled) else 1
-            ),
+            "unprotected_shares_count": protected_unprot,
             "live_execution_enabled": live_exec_enabled,
             "flatten_first_auto_reverse": auto_rev_ok,
             "require_per_symbol_evidence": bool(
-                risk_kernel.get("formal_verification") == "evals/formal_risk_z3.py"
+                isinstance(sym_rules, dict)
+                and bool(sym_rules)
+                and risk_kernel.get("formal_verification") == "evals/formal_risk_z3.py"
             ),
             "high_liquidity_gate_enabled": bool(archetypes.get("foundation_tiers")),
-            "live_to_sim_paper_compounding": True,
+            "live_to_sim_paper_compounding": live_to_sim_ok,
             "symbols": symbols,
         },
         "endpoints": endpoints,
         "bound_ports": bound_ports,
-        "dependencies": sorted({Requirement(spec).name for spec in raw_deps}),
-        "compounding_profile": _build_live_compounding_profile(
-            REPO_ROOT, comp_manifest, compose_hosts
-        ),
+        "dependencies": all_deps,
+        "compounding_profile": comp_profile,
     }
+    neg_payload = copy.deepcopy(payload)
+    neg_payload["risk_profile"]["unprotected_shares_count"] = uncovered_unprot
+    neg_proc = subprocess.run(
+        [
+            opa_bin,
+            "eval",
+            "--format",
+            "json",
+            "-d",
+            str(zsi_policy),
+            "-I",
+            "data.tier0.zero_self_invention",
+        ],
+        input=json.dumps(neg_payload),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    _require(neg_proc.returncode == 0, f"OPA uncovered-control eval failed: {neg_proc.stderr}")
+    neg_val = json.loads(neg_proc.stdout)["result"][0]["expressions"][0]["value"]
+    _require(
+        neg_val.get("allow") is False,
+        f"OPA failed to reject uncovered-position control: {neg_val}",
+    )
     proc = subprocess.run(
         [
             opa_bin,

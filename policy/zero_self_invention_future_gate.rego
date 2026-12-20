@@ -360,11 +360,30 @@ deny contains msg if {
 	msg := sprintf("invalid per-symbol promotion stage for %s: %v", [sym.symbol, sym.stage])
 }
 
+# Validate debt register entries fail closed (P2 #15).
+deny contains msg if {
+	some r in input.upstream_map.self_invention_debt_register.runners
+	not valid_runner_obj(r)
+	msg := sprintf("malformed debt register runner entry: %v", [r])
+}
+
+deny contains msg if {
+	some r in input.upstream_map.self_invention_debt_register.retired_runners
+	not valid_runner_obj(r)
+	msg := sprintf("malformed retired_runners entry: %v", [r])
+}
+
+valid_runner_obj(r) if {
+	is_object(r)
+	is_string(r.path)
+	count(trim_space(r.path)) > 0
+}
+
 # 4. Forbidden live broker host authority (not substring!), ports, normalized banned libs.
 deny contains msg if {
 	some ep in input.endpoints
 	is_string(ep)
-	regex.match(`(?i)^(?:https?|wss?|tcp)://(?:[^/@?#]*@)?api\.alpaca\.markets\.?(?::[0-9]+)?(?:[/?#]|$)`, trim_space(ep))
+	regex.match(`(?i)^(?:https?|wss?|tcp)://(?:[^/@?#]*@)?api\.alpaca\.markets\.?(?::[0-9]*)?(?:[/?#]|$)`, trim_space(ep))
 	msg := "live Alpaca endpoint authority prohibited"
 }
 

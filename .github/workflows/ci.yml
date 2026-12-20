@@ -277,6 +277,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv
@@ -311,6 +312,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv
@@ -597,6 +599,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv
@@ -642,6 +645,7 @@ jobs:
           tests/e2e_extreme_mover/test_tier1_feature_coverage.py::test_t1_f6_04_manifest_catalog_zensical_upstream_map_parity
           tests/e2e_extreme_mover/test_tier4_real_world_scenarios.py::test_t4_s6_full_tier0_governance_formal_risk_and_living_adr_verification
           tests/test_compounding_loop_convergence.py::test_dspy_performance_health_gating_and_risk_invariants
+          tests/test_w63_zero_self_invention_provenance_gate.py
 
       - name: Post-pytest manifest & clean-tree check
         run: uv run --no-sync python scripts/sync_manifest.py --check
