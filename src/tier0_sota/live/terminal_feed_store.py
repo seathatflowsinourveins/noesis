@@ -1428,7 +1428,6 @@ def build_attributable_mtf_bar_slots_for_symbol(
 
     # Validate pdb_date against authoritative XNYS trading calendar (reject holidays/weekends).
     auth_close_dt = _resolve_xnys_session_close_utc(pdb_date) if pdb_date is not None else None
-    as_of_ny_date = as_of_dt.astimezone(_NY_TZ).date()
     date_mismatch = (
         explicit_pdb_date is not None
         and pdb_close_dt is not None
@@ -1453,7 +1452,7 @@ def build_attributable_mtf_bar_slots_for_symbol(
                 else SOURCE_PRIOR_SESSION_NOT_PUBLISHED
             ),
         }
-    elif pdb_date >= as_of_ny_date or auth_close_dt > as_of_dt:
+    elif auth_close_dt > as_of_dt or pdb_close_dt > as_of_dt:
         slots[DAILY_TIMEFRAME_SLOT] = {
             "interval": DAILY_TIMEFRAME_SLOT,
             "prior_bar_state": BAR_STATE_UNAVAILABLE,
@@ -1466,10 +1465,29 @@ def build_attributable_mtf_bar_slots_for_symbol(
             ),
         }
     else:
+        from tier0_sota.engine import classify_us_equity_session_et, us_equity_session_bounds_et
+
         # Always stamp the authoritative XNYS session close (16:00 ET regular / 13:00 ET early).
         prior_close_iso = auth_close_dt.isoformat()
         source_ref_1d = _format_source_ref(finality_source_daily, sym, "1D", prior_close_iso)
-        current_session_date = as_of_ny_date.isoformat() if as_of_ny_date > pdb_date else None
+        # Match the publisher's session clock. Only the evening leg of OVERNIGHT rolls
+        # forward, and an already closed bar can be today's prior even before midnight.
+        local = as_of_dt.astimezone(_NY_TZ)
+        current_date = local.date()
+        if (
+            local.hour >= 20
+            and classify_us_equity_session_et(as_of_s * 1_000_000_000) == "OVERNIGHT"
+        ):
+            current_date += timedelta(days=1)
+        session = us_equity_session_bounds_et(current_date)
+        current_session_date = None
+        current_bar_state = BAR_STATE_UNAVAILABLE
+        if session is not None and current_date > pdb_date:
+            current_session_date = current_date.isoformat()
+            current_bar_state = (
+                BAR_STATE_PENDING if local < session.post_close else BAR_STATE_CLOSED
+            )
+
         daily_vote: int | None = None
         if (
             decided_1m.get("vote") is not None
@@ -1497,9 +1515,7 @@ def build_attributable_mtf_bar_slots_for_symbol(
                 "split_adjusted": bool(meta.get("split_adjusted", False)),
                 "split_factor": _safe_float(meta.get("split_factor")) or 1.0,
             },
-            "current_bar_state": (
-                BAR_STATE_PENDING if current_session_date is not None else BAR_STATE_UNAVAILABLE
-            ),
+            "current_bar_state": current_bar_state,
             "current_session_date": current_session_date,
             "current_session_1m_bar_close_utc": latest_1m_close_iso,
             "vote": daily_vote,
