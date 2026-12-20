@@ -100,8 +100,7 @@ _tier0_copy_clipboard() {
   elif command -v xclip >/dev/null 2>&1; then
     xclip -selection clipboard
   else
-    cat >/dev/null
-    printf '[INFO] No clipboard binary (pbcopy/clip.exe/wl-copy/xclip); file remains ready on disk.\n' >&2
+    return 1
   fi
 }
 
@@ -305,7 +304,10 @@ _tv_copy_pine_file() {
     printf '[ERR] Missing Pine script: %s\n' "$full" >&2
     return 1
   fi
-  _tier0_copy_clipboard < "$full"
+  if ! _tier0_copy_clipboard < "$full"; then
+    printf '[ERR] Copy failed. Open %s manually.\n' "$full" >&2
+    return 1
+  fi
   printf '[OK] Copied %s -> paste in TradingView (%s).\n' "$full" "$label"
 }
 
@@ -321,7 +323,10 @@ _tv_copy_named_watchlist() {
   if command -v clip.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
     clip_path="$(wslpath -w "$wl")"
   fi
-  printf '%s' "$clip_path" | _tier0_copy_clipboard
+  if ! printf '%s' "$clip_path" | _tier0_copy_clipboard; then
+    printf '[ERR] Copy failed. Import %s manually.\n' "$clip_path" >&2
+    return 1
+  fi
   printf '[OK] Refreshed %s (POSIX): %s\n' "$label" "$wl"
   if [[ "$clip_path" != "$wl" ]]; then
     printf '[OK] Copied Windows clipboard path: %s\n' "$clip_path"
@@ -342,7 +347,10 @@ tv_copy_watchlist() {
   if command -v clip.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
     clip_path="$(wslpath -w "$wl")"
   fi
-  printf '%s' "$clip_path" | _tier0_copy_clipboard
+  if ! printf '%s' "$clip_path" | _tier0_copy_clipboard; then
+    printf '[ERR] Copy failed. Import %s manually.\n' "$clip_path" >&2
+    return 1
+  fi
   printf '[OK] Verified display receipts via verify_display_bytes() (POSIX): %s\n' "$wl"
   if [[ "$clip_path" != "$wl" ]]; then
     printf '[OK] Copied Windows clipboard path: %s\n' "$clip_path"
@@ -603,7 +611,10 @@ tv_stage() {
     fi
     local q_res
     q_res="$(_tier0_fnox_paper_run "${q_args[@]}")"
-    printf '%s\n' "$q_res" | _tier0_copy_clipboard
+    printf '%s\n' "$q_res" | _tier0_copy_clipboard || {
+      printf '[ERR] Copy failed. Preset staged in %s/staged_tv_presets.json.\n' "$TIER0_PACK_DIR" >&2
+      return 1
+    }
     printf '%s\n' "$q_res"
     printf '[OK] Live-quoted, staged & copied to clipboard (qty=1, semi_auto_confirmed=false).\n'
     return 0
@@ -668,7 +679,10 @@ print(json.dumps(out))
   fi
   local res
   res="$(printf '%s\n' "$payload" | TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}")"
-  printf '%s\n' "$res" | _tier0_copy_clipboard
+  printf '%s\n' "$res" | _tier0_copy_clipboard || {
+    printf '[ERR] Copy failed. Preset staged in %s/staged_tv_presets.json.\n' "$TIER0_PACK_DIR" >&2
+    return 1
+  }
   printf '%s\n' "$res"
   printf '[OK] Staged & copied to clipboard (qty=1, semi_auto_confirmed=false).\n'
 }
@@ -1092,9 +1106,9 @@ sys.exit(0 if all_ok else 1)
 }
 
 tv_land() {
-  tv_tickets "$@"
-  tv_sync_pine
-  tv_copy_pure_upstream
+  tv_tickets "$@" || return $?
+  tv_sync_pine || return $?
+  tv_copy_pure_upstream || return $?
   printf '[TV-LAND] 3-Click TradingView Landing Checklist (display-only, qty=1, semi_auto_confirmed=false):\n'
   printf '  1. Pine Editor Ctrl+V -> Save (pure_upstream/tier0_pure_upstream_sota_24x5.pine is on clipboard; NOT the watchlist path)\n'
   printf '  2. Institutional 2-Pane: Pane 0 (VWAP, Right SVP<=20%%, Vol, T0_PURE_UPSTREAM card/vwap off) + Pane 1 (Volume delta ONLY; Technicals/RelVol DataWindow-only)\n'

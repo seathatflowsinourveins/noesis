@@ -1787,8 +1787,10 @@ def test_tier1_f5_tickets_preset_setup_microstructure_bva_passes(tmp_path: Path)
     _write_json(
         manifests / "live_whole_market_movers_manifest.json",
         {
-            "schema_version": "tier0.live-whole-market-movers.v1",
+            "schema_version": "tier0.whole-market-movers.v2",
             "generated_at_utc": now_ovn.isoformat(),
+            "status": "AVAILABLE",
+            "ranked_count": 1,
             "feed_sources": ["alpaca_boats", "alpaca_sip"],
             "macro_regime": {"regime": 1},
             "entries": [
@@ -2366,6 +2368,10 @@ def test_tier2_f3_tickets_preset_setup_skips_spread_above_session_cap(tmp_path: 
         _write_json(
             manifests / "live_whole_market_movers_manifest.json",
             {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": ts.isoformat(),
+                "status": "AVAILABLE",
+                "ranked_count": 1,
                 "feed_sources": ["alpaca_boats", "alpaca_sip"],
                 "macro_regime": {"regime": 1},
                 "entries": [
@@ -2562,6 +2568,10 @@ def test_tier2_f5_tickets_preset_setup_skips_sub_10_dollar_and_non_overnight_tra
     _write_json(
         manifests / "live_whole_market_movers_manifest.json",
         {
+            "schema_version": "tier0.whole-market-movers.v2",
+            "generated_at_utc": ovn_now.isoformat(),
+            "status": "AVAILABLE",
+            "ranked_count": 2,
             "feed_sources": ["alpaca_boats", "alpaca_sip"],
             "macro_regime": {"regime": 1},
             "entries": [
@@ -3002,6 +3012,8 @@ def test_tier3_f1_f5_tickets_preset_setup_1000rpm_vs_200rpm_handle_alignment(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": ovn_now.isoformat(),
+                "status": "AVAILABLE",
+                "ranked_count": 1,
                 "feed_sources": ["alpaca_boats"],
                 "macro_regime": {"regime": 1},
                 "entries": [
@@ -3770,8 +3782,10 @@ def test_tier4_scenario3_ci_tv_boats_microstructure_staging_and_fail_closed_live
     _write_json(
         manifests / "live_whole_market_movers_manifest.json",
         {
-            "schema_version": "tier0.live-whole-market-movers.v1",
+            "schema_version": "tier0.whole-market-movers.v2",
             "generated_at_utc": ovn_now.isoformat(),
+            "status": "AVAILABLE",
+            "ranked_count": 3,
             "feed_sources": ["alpaca_boats", "alpaca_sip"],
             "macro_regime": {"regime": 1},
             "entries": [

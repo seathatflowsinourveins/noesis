@@ -4919,7 +4919,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "measured_at": "2026-12-20T03:08:07Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
-        "unchanged_pair_count": 11211,
+        "unchanged_pair_count": 11195,
         "added_node_ids": [
             (
                 "tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_allows_pinned_ups"
@@ -5493,6 +5493,70 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_tv_publisher_contracts.py::test_governed_field_names_types_and_nullabil"
                 "ity[tv_watchlist_sync_payload.v2.schema.json-DisplayPayload]"
             ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_paper_tca_quote_covera"
+                "ge_duckdb_reproduces_dec16_contract"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_ledger_"
+                "detects_exact_dec16_pre398_regression"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_ledger_"
+                "passes_healthy_post398_and_flags_lag_or_holdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_early_ignition_"
+                "shadow_presets_enforces_safety_and_track1_exclusion"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_shadow_presets_"
+                "rejects_sealed_holdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_duckdb_session_lockdown_bloc"
+                "ks_external_access_re_enable"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_normalize_tca_causal_quote_p"
+                "rovenance_exact_contract"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_1_sealed_holdout_ny_timez"
+                "one_overnight_boundary_blocked"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_2_exact_integer_nanosecon"
+                "d_no_float53_lookahead_drift"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_1_sqlite_parsed_utc_max_n"
+                "egative_lag_and_corrupt_timestamp"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_2_shadow_record_rejects_n"
+                "an_inf_impossible_fill_and_track1_cost"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_3_rejects_bool_as_numeric"
+                "_and_malformed_scanner_strings"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_reserve_track2_early_ignitio"
+                "n_slots_prevents_track1_crowdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_scanner_wired_track2_reserva"
+                "tion_preserves_smallcap_under_track1_pressure"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_staged_preset_shadow_sidecar"
+                "_store_causality_lockdown_and_join"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_verify_risk_kernel_sha256_ma"
+                "tches_immutable_kernel"
+            ),
         ],
         "command": (
             "python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q --junitxml=.g"
@@ -5704,9 +5768,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "junit_xml_sha256": "9af82085b8c7e3bdc22a41e5b42a6f5bd64ab8713d779d89623bbb1cfae8af49",
         "delta_pairs_sha256": "f5889b68c3abf4621165e62a4881ba754bfebf617716807a8b774358663e35b2",
     },
-    "pair_count": 11350,
-    "pairs_sha256": "f7cd046c08e084c8714018ca611ee71869f634457f62cda1800b2b8501350a5b",
-    "provenance_sha256": "2c078821e3b554c9179742fa8925a2b504812847709e8ef5bce418e9df6fd08e",
+    "pair_count": 11334,
+    "pairs_sha256": "a1436ae2ff95ea8e66339102ae83905b54b08ac348365402a5f761918179ead1",
+    "provenance_sha256": "dc8623ba9e14d3043d530341905c256e28abf471477c20704c1b8e4de240b3ce",
 }
 
 

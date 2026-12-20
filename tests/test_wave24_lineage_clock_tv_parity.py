@@ -20,6 +20,7 @@ from tier0_sota.tv import bridge, tickets
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 _NOW = datetime(2026, 10, 14, 14, 0, tzinfo=UTC)
+_PRESET_NOW = datetime(2026, 9, 30, 14, 0, tzinfo=UTC)
 _RISK_SHA = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
 
@@ -568,7 +569,7 @@ def test_preset_setup_rejects_direct_and_redirected_9p_before_side_effects_and_a
             out_dir=direct_out,
             venue="ALPACA",
             venue_profile="ALPACA_PAPER_1000",
-            now_utc=_NOW,
+            now_utc=_PRESET_NOW,
             live_intake=False,
         )
     assert not direct_out.exists()
@@ -584,7 +585,7 @@ def test_preset_setup_rejects_direct_and_redirected_9p_before_side_effects_and_a
             out_dir=redirect_out,
             venue="ALPACA",
             venue_profile="ALPACA_PAPER_1000",
-            now_utc=_NOW,
+            now_utc=_PRESET_NOW,
             live_intake=False,
         )
     assert not redirect_target.exists()
@@ -596,7 +597,7 @@ def test_preset_setup_rejects_direct_and_redirected_9p_before_side_effects_and_a
         json.dumps(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
-                "generated_at_utc": _NOW.isoformat(),
+                "generated_at_utc": _PRESET_NOW.isoformat(),
                 "feed_sources": ["alpaca_sip"],
                 "entries": [],
                 "macro_regime": {"regime": 0},
@@ -604,12 +605,45 @@ def test_preset_setup_rejects_direct_and_redirected_9p_before_side_effects_and_a
         ),
         encoding="utf-8",
     )
+    movers_path = ext4_root / "live_whole_market_movers_manifest.json"
+    valid: dict[str, Any] = dict(
+        json.loads(movers_path.read_bytes()), status="AVAILABLE", ranked_count=0
+    )
+    for changes in (
+        {"schema_version": "tier0.whole-market-movers.invalid"},
+        {"status": "UNAVAILABLE"},
+        {"status": None},
+        {"available": False},
+        {"ranked_count": 12},
+        {"ranked_count": False},
+        {"status": "FAILED", "entries": [{"symbol": "XYZ"}], "ranked_count": 1},
+    ):
+        movers_path.write_text(json.dumps(valid | changes))
+        refused = tickets.run_preset_setup_automation(manifest_dir=ext4_root, now_utc=_PRESET_NOW)
+        assert not refused["ok"] and not (ext4_out / "live_half_auto_tickets.json").exists(), (
+            changes
+        )
+    # The scanner emits its feed and matching scan clock instead of a success status.
+    valid.pop("status")
+    movers_path.write_text(json.dumps(valid))
+    assert not tickets.run_preset_setup_automation(manifest_dir=ext4_root, now_utc=_PRESET_NOW)[
+        "ok"
+    ]
+    valid.update(
+        market_data_feed="sip",
+        scan_code_digest="a" * 64,
+        scan_clock_evidence={
+            "scan_code_digest": "a" * 64,
+            "generated_at_utc": valid["generated_at_utc"],
+        },
+    )
+    movers_path.write_text(json.dumps(valid))
     ok_res = tickets.run_preset_setup_automation(
         manifest_dir=ext4_root,
         out_dir=ext4_out,
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
-        now_utc=_NOW,
+        now_utc=_PRESET_NOW,
         live_intake=False,
     )
     assert ok_res["ok"] is True
@@ -640,7 +674,7 @@ def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_univers
             json.dumps(
                 {
                     "schema_version": "tier0.whole-market-movers.v2",
-                    "generated_at_utc": (_NOW - timedelta(hours=2)).isoformat(),
+                    "generated_at_utc": (_PRESET_NOW - timedelta(hours=2)).isoformat(),
                     "entries": [],
                 }
             ),
@@ -651,7 +685,7 @@ def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_univers
             json.dumps(
                 {
                     "schema_version": "tier0.whole-market-movers.v2",
-                    "generated_at_utc": (_NOW + timedelta(minutes=5)).isoformat(),
+                    "generated_at_utc": (_PRESET_NOW + timedelta(minutes=5)).isoformat(),
                     "entries": [],
                 }
             ),
@@ -662,7 +696,7 @@ def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_univers
             json.dumps(
                 {
                     "schema_version": "tier0.whole-market-movers.v2",
-                    "generated_at_utc": _NOW.isoformat(),
+                    "generated_at_utc": _PRESET_NOW.isoformat(),
                     "scan_id": "scan-A",
                     "entries": [],
                 }
@@ -679,7 +713,7 @@ def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_univers
         out_dir=out_dir,
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
-        now_utc=_NOW,
+        now_utc=_PRESET_NOW,
         live_intake=False,
     )
     assert bad["ok"] is False
@@ -718,7 +752,7 @@ def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_univers
         json.dumps(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
-                "generated_at_utc": _NOW.isoformat(),
+                "generated_at_utc": _PRESET_NOW.isoformat(),
                 "scan_id": "scan-empty-ok",
                 "feed_sources": ["alpaca_sip"],
                 "entries": [],
@@ -727,15 +761,27 @@ def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_univers
         ),
         encoding="utf-8",
     )
+    path = manifest_dir / "live_whole_market_movers_manifest.json"
+    valid = dict(json.loads(path.read_bytes()), status="AVAILABLE", ranked_count=0)
+    path.write_text(json.dumps(valid))
+    original = tickets.refresh_tickets_from_paths
+
+    def replace_before_refresh(**kwargs: Any) -> dict[str, Any]:
+        path.write_text(json.dumps(dict(valid, generated_at_utc="2026-01-01T00:00:00Z")))
+        return original(**kwargs)
+
+    monkeypatch.setattr(tickets, "refresh_tickets_from_paths", replace_before_refresh)
     good = tickets.run_preset_setup_automation(
         manifest_dir=manifest_dir,
         out_dir=out_dir,
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
-        now_utc=_NOW,
+        now_utc=_PRESET_NOW,
         live_intake=False,
     )
     assert good["ok"] is True
+    published = json.loads((out_dir / "live_half_auto_tickets.json").read_bytes())
+    assert published["movers_generated_at_utc"] == valid["generated_at_utc"]
     assert good["refreshed"] is True
     assert good["input_status"] == "VALID_EMPTY_UNIVERSE"
     assert good["refresh_status"] == "REFRESHED_EMPTY_UNIVERSE"
@@ -764,7 +810,7 @@ def test_preset_setup_cli_blocks_held_low_evidence_rows_and_admits_control(
     manifest_dir = tmp_path / "manifests"
     out_dir = manifest_dir / "tv_sota_pack"
     manifest_dir.mkdir(parents=True)
-    bar_close = _NOW
+    bar_close = _PRESET_NOW
     row = {
         "symbol": "NVDA",
         "side": "BUY",
@@ -782,7 +828,9 @@ def test_preset_setup_cli_blocks_held_low_evidence_rows_and_admits_control(
         json.dumps(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
-                "generated_at_utc": _NOW.isoformat(),
+                "generated_at_utc": _PRESET_NOW.isoformat(),
+                "status": "AVAILABLE",
+                "ranked_count": len(entries),
                 "feed_sources": ["alpaca_sip"],
                 "entries": entries,
                 "macro_regime": {"regime": 1},
@@ -794,7 +842,7 @@ def test_preset_setup_cli_blocks_held_low_evidence_rows_and_admits_control(
     monkeypatch.setattr(
         tickets,
         "run_preset_setup_automation",
-        lambda **kw: orig_run(**kw, now_utc=_NOW, live_intake=False),
+        lambda **kw: orig_run(**kw, now_utc=_PRESET_NOW, live_intake=False),
     )
     monkeypatch.setattr(
         sys,

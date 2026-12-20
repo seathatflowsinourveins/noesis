@@ -1853,6 +1853,13 @@ def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
     assert "'--dry-run'" in ps1_src
     assert "--profile live" not in ps1_src and "'--profile', 'live'" not in ps1_src
     assert "| tv-confirm-paper |" in ps1_src
+    sync = ps1_src.split("function tv-sync-pine {")[1].split("\n}")[0]
+    assert "--sync-pine" in sync and "Invoke-Tier0Python" in sync and "Copy-Item" not in sync
+    assert "$LASTEXITCODE" in sync and "throw" in sync
+    assert all(
+        "-ErrorAction Stop" in line for line in ps1_src.splitlines() if "Set-Clipboard" in line
+    )
+    assert "Copy failed" in ps1_src
 
     sh_path = REPO_ROOT / "scripts" / "tv_console.sh"
     sh_src = sh_path.read_text(encoding="utf-8")
@@ -3279,7 +3286,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert comp["historical_early_mover_audit_summary"]["present"] is True
     assert comp["historical_early_mover_audit_summary"]["nvda_peak_px"] == pytest.approx(171.50)
     assert comp["tv_cloud_mcp_sync_summary"]["present"] is True
-    assert comp["tv_cloud_mcp_sync_summary"]["compiled_pass_count"] == 1
+    assert comp["tv_cloud_mcp_sync_summary"]["compiled_pass_count"] == 0
     assert comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] == 3
     assert comp["starred_frontier_landscape_summary"]["present"] is True
     assert comp["starred_frontier_landscape_summary"]["mapie_empirical_coverage"] == pytest.approx(
@@ -3312,7 +3319,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     quick_md = (out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(encoding="utf-8")
     cards_md = (out_dir / "TV_ORDER_PRESET_CARDS.md").read_text(encoding="utf-8")
     tickets_md = (out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md").read_text(encoding="utf-8")
-    assert "85.0%" in quick_md and "1/1 PASS" in quick_md
+    assert "85.0%" in quick_md and "0/1 verified" in quick_md
     assert "http://127.0.0.1:16900/widgets.json" in quick_md
     assert "Dagster Asset Lineage" in quick_md
     assert "starred_frontier_landscape_manifest.json" in quick_md
@@ -3773,6 +3780,24 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
         ).hexdigest()
     )
     assert omni["sha256_matches_cloud"] is False
+    from tier0_sota.tv.tickets import _summarize_tv_cloud_mcp_sync
+
+    for match, status, count in (
+        (False, "PASS", 0),
+        (None, "PASS", 0),
+        (True, "FAILED", 0),
+        (True, "PASS", 1),
+    ):
+        validation = dict(omni, status=status, ok=True, sha256_matches_cloud=match)
+        if match:
+            validation["sha256"] = validation["local_sha256"]
+        if match is None:
+            del validation["sha256_matches_cloud"]
+        summary = _summarize_tv_cloud_mcp_sync(
+            {"authenticated": True, "pine_cloud_validations": {"script.pine": validation}}
+        )
+        assert summary["compiled_pass_count"] == count
+        assert summary["official_tv_mcp_status"] is None
     assert receipt["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 48
     assert receipt["local_mcp_parity"]["nautilus_engine"]["tools_count"] == 12
     assert receipt["live_pack_counts"]["session_early_ignition_count"] >= 3
@@ -3847,6 +3872,31 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(tmp_path: Path) -> None:
     assert refreshed["watchlist_delta"]["pending_append_symbols"] == ["NASDAQ:TSLA"]
     assert refreshed["watchlist_delta"]["pending_append_symbols_count"] == 1
     assert EXCHANGE_PREFIX_ALIASES["BATS"] == "BATS"
+    from tier0_sota.tv import tickets
+
+    for nested in (
+        {"active": {"id": 357054653}},
+        [{"id": "357054653"}],
+        {"other": [{"alias": 357054653}]},
+    ):
+        cloud = {
+            "authenticated": True,
+            "cloud_watchlist": {"id": 357504680},
+            "cloud_watchlists": nested,
+        }
+        (out_dir / "tv_cloud_mcp_sync_manifest.json").write_text(json.dumps(cloud))
+        with pytest.raises(ValueError, match="Retired"):
+            refresh_tv_mcp_sync_receipt(
+                out_dir=out_dir,
+                manifest_dir=manifest_dir,
+                doc={},
+                order_presets={},
+                watchlist_payload={},
+                pine_shas=synced_shas,
+                write=False,
+            )
+        with pytest.raises(ValueError, match="Retired"):
+            tickets.build_tv_upstream_sota_convergence_manifest({}, tv_cloud_sync=cloud)
 
 
 def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
@@ -4003,6 +4053,8 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-11-27T11:05:05Z",
+                "status": "AVAILABLE",
+                "ranked_count": 3,
                 "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
                 "pin_symbols": ["SOXL", "SOXS", "TQQQ", "SQQQ"],
                 "macro_regime": {"regime": 0, "regime_label": "NEUTRAL"},
@@ -4917,6 +4969,8 @@ def test_sunday_reopen_only_stages_observed_overnight_bars(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now.isoformat(),
+                "status": "AVAILABLE",
+                "ranked_count": len(rows),
                 "feed_sources": ["alpaca_boats"],
                 "entries": rows,
             }
@@ -7147,6 +7201,25 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         == {}
     )
 
+    for login, verified in (
+        ({}, False),
+        ({"authenticated": "true"}, False),
+        ({"authenticated": True, "ok": False}, False),
+        ({"authenticated": True, "official_tv_mcp": {"status": "FAILED"}}, False),
+        ({"authenticated": True}, True),
+    ):
+        cloud = dict(
+            login,
+            scripts={"x.pine": {"status": "FAILED"}},
+            watchlist_sync_payload={"watchlist_id": 357504680},
+        )
+        conv = tv_tickets.build_tv_upstream_sota_convergence_manifest({}, tv_cloud_sync=cloud)
+        official = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
+        assert official["authenticated"] is verified
+        assert official["verified_cloud_watchlists"] == (
+            {"active": "357504680"} if verified else {}
+        )
+
     # Preserve exact 12-tool stdio / 11-tool --read-only FastMCP parity.
     all_tools = asyncio.run(mcp_srv.mcp.list_tools())
     assert len(all_tools) == 12
@@ -8089,6 +8162,26 @@ def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> No
         return subprocess.run(
             [bash, str(console), "sync-pine"], env=env | extra, text=True, capture_output=True
         )
+
+    # Deliberately expose no clipboard program, independent of host packages.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for cmd in ("dirname", "uname", "cat"):
+        path = shutil.which(cmd)
+        assert path
+        (tools / cmd).symlink_to(path)
+    copied = subprocess.run(
+        [bash, str(console), "copy-pure-upstream"],
+        env=env | {"PATH": str(tools)},
+        text=True,
+        capture_output=True,
+    )
+    assert copied.returncode != 0 and "Copied" not in copied.stdout
+    assert "Copy failed" in copied.stderr and CANONICAL_PINE_SCRIPTS[0] in copied.stderr
+    help_text = subprocess.check_output(
+        [sys.executable, "-m", "tier0_sota.tv.tickets", "--help"], text=True, env=env
+    )
+    assert "four-script" not in help_text and "committed" in help_text
 
     pack.mkdir()
     mount = tmp_path / "mountinfo"

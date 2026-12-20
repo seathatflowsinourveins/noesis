@@ -1628,11 +1628,6 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
         if isinstance(compounding_doc.get("pine_shas"), dict)
         else {}
     )
-    if (
-        compounding_doc.get("pine_omni_sha256")
-        and "tier0_pure_upstream_sota_24x5.pine" not in pine_shas
-    ):
-        pine_shas["tier0_pure_upstream_sota_24x5.pine"] = str(compounding_doc["pine_omni_sha256"])
     top_symbols = (
         list(compounding_doc["top_symbols"])[:15]
         if isinstance(compounding_doc.get("top_symbols"), list) and compounding_doc["top_symbols"]

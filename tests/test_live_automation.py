@@ -3343,6 +3343,11 @@ def test_performance_grafana_breaker_and_tv_darkpool_prometheus_otel(
 
     pack = tmp_path / "tv_sota_pack"
     pack.mkdir(parents=True, exist_ok=True)
+    retired = {"tier0_omni_sota_24x5.pine": "b" * 64}
+    (pack / "tv_compounding_manifest.json").write_text(
+        json.dumps({"pine_omni_sha256": "b" * 64, "pine_shas": retired})
+    )
+    assert performance._collect_tv_half_auto_telemetry(tmp_path)["pine_shas"] == retired
     (tmp_path / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
@@ -7912,7 +7917,12 @@ def test_run_cycle_runs_ibkr_health_concurrently_without_stalling_scanner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """run_cycle decouples slow IBKR :4002 probe from scanner.scan() (fail-closed preserved)."""
+    from datetime import timedelta
+
+    from tests.alpaca_sim import FaultInjectingAlpacaSim
+
     from tier0_sota.live import runner
+    from tier0_sota.tv import tickets
 
     ibkr_started = threading.Event()
     scanner_ran_during_ibkr = threading.Event()
@@ -7931,9 +7941,12 @@ def test_run_cycle_runs_ibkr_health_concurrently_without_stalling_scanner(
             scanner_ran_during_ibkr.set()
             release_ibkr.set()
             doc = {
-                "ranked_count": 0,
+                "schema_version": "tier0.whole-market-movers.v2",
+                "status": "AVAILABLE",
+                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "ranked_count": 1,
                 "macro_regime": {"regime": 0, "regime_label": "NEUTRAL"},
-                "entries": [],
+                "entries": [{"symbol": "XYZ", "last_price": 20, "rank": 1}],
             }
             output_path.write_text(json.dumps(doc), encoding="utf-8")
             return doc
@@ -8011,36 +8024,88 @@ def test_run_cycle_runs_ibkr_health_concurrently_without_stalling_scanner(
     monkeypatch.setattr(dashboard, "LIVE_MANIFEST_DIR", tmp_path / "none")
     status = tmp_path / "paper_farm_live_auto_entry_status.json"
     current = dashboard.rpm_and_multifeed_conviction()[0]
+    assert current["observer_status"] == "OK" and current["scan_rows"] == 1
+    healthy = json.loads(status.read_text())
     status.write_text(
         json.dumps(
-            {
-                "generated_at_utc": "2026-01-01T00:00:00Z",
-                "scan_rows": 731,
-                "macro_regime": {"regime_label": "OLD_REGIME"},
-            }
+            dict(
+                healthy,
+                generated_at_utc=(datetime.now(UTC) - timedelta(seconds=136)).isoformat(),
+                scan_rows=731,
+            )
         )
     )
     old = dashboard.rpm_and_multifeed_conviction()[0]
+    assert old["observer_status"] == "STALE" and old["observer_age_secs"] > 135
+    assert old["scan_rows"] is None and old["conviction_regime"] == "UNKNOWN"
 
     def fail_refresh(**_kwargs: Any) -> None:
         raise ValueError("hash verification failed")
 
     monkeypatch.setattr(runner, "refresh_tickets_from_paths", fail_refresh)
-    before = datetime.now(UTC)
-    with pytest.raises(ValueError, match="hash verification"):
-        runner.run_cycle(tmp_path, top_k=5, pins=("SPY",))
-    failed = json.loads(status.read_text())
-    row = dashboard.rpm_and_multifeed_conviction()[0]
-    assert (old["scan_rows"], row["scan_rows"], failed.get("status")) == (None, None, "UNAVAILABLE")
-    assert old["observer_status"] == "STALE" and old["observer_age_secs"] > 180
-    assert current["observer_status"] == "OK" and current["scan_rows"] == 0
-    assert row["observer_status"] == "UNAVAILABLE"
-    assert row["conviction_regime"] == old["conviction_regime"] == "UNKNOWN"
-    assert datetime.fromisoformat(failed["failed_at_utc"]) >= before
-    assert failed["generated_at_utc"] == failed["failed_at_utc"]
-    assert failed["error"] == "ValueError"
-    with pytest.raises(dashboard._InvalidEvidence, match="OBSERVER_UNAVAILABLE"):
-        dashboard._check_paper_lane("ALPACA_PA1", datetime.now(UTC), {}, failed, {}, {}, "RTH")
+    result = runner.run_cycle(tmp_path, top_k=5, pins=("SPY",))
+    assert result["ticket_refresh"]["error"] == "ValueError"
+    assert json.loads(status.read_text())["ticket_refresh"] == result["ticket_refresh"]
+    monkeypatch.setattr(runner, "refresh_tickets_from_paths", tickets.refresh_tickets_from_paths)
+    calls = []
+    canonical = tickets.CANONICAL_PINE_SCRIPTS[0]
+    for kind in ("canonical", "mixed", "retired"):
+        root = tmp_path / kind
+        pack = root / "tv_sota_pack"
+        pack.mkdir(parents=True)
+        if kind != "retired":
+            assert tickets.sync_pine_scripts_to_pack(pack)
+        extra = pack / "tier0_omni_sota_24x5.pine"
+        if kind != "canonical":
+            extra.write_text("retired")
+        receipt = pack / "tv_mcp_sync_receipt.json"
+        receipt.write_text(json.dumps({"paper_only": True}))
+        before = {
+            f.name: (f.stat().st_ino, f.stat().st_mtime_ns, f.read_bytes())
+            for f in pack.glob("*.pine")
+        }
+        target = root / status.name
+        target.write_bytes(status.read_bytes())
+        res = runner.run_cycle(root, top_k=5, pins=())
+        fresh = json.loads(target.read_text())
+        assert fresh["scan_rows"] == 1 and fresh["prom_metrics_written"]
+        assert fresh["ticket_refresh"] == res["ticket_refresh"]
+        assert fresh["ticket_refresh"]["ok"] is (kind == "canonical")
+        assert (pack / "live_half_auto_tickets.json").exists() is (kind == "canonical")
+        if kind != "canonical":
+            assert {f.name for f in pack.iterdir()} == set(before) | {receipt.name}
+            assert before == {
+                f.name: (f.stat().st_ino, f.stat().st_mtime_ns, f.read_bytes())
+                for f in pack.glob("*.pine")
+            }
+            assert fresh["ticket_refresh"]["unexpected_pine_files"] == [extra.name]
+            fault = json.loads(receipt.read_text())
+            assert fault["unexpected_pine_files"] == [extra.name]
+            assert fault["pine_destination_parity_ok"] is False
+            assert fault["missing_pine_files"] == ([canonical] if kind == "retired" else [])
+            assert fresh["tickets"] is None and not fresh["tv_half_auto"]
+        monkeypatch.setattr(dashboard, "MANIFEST_DIR", root)
+        row = dashboard.rpm_and_multifeed_conviction()[0]
+        assert row["scan_rows"] == 1 and row["conviction_regime"] == "NEUTRAL"
+        # Exercise the paper lane and simulated native protective exit with each pack in place.
+        sim = FaultInjectingAlpacaSim()
+        sim.set_price("NVDA", "100.00")
+        lane = AlpacaPaperLane("ALPACA_PA1", root, sim, CrossLaneSymbolLock())
+        entry = lane.submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100"),
+            session="RTH",
+            client_order_id="sim-ticket-independence",
+        )
+        assert entry and entry["protective_stop_mode"] == "NATIVE_OTO_STOP"
+        (stop,) = sim.inspect_orders("open", "NVDA")
+        assert Decimal(str(stop.stop_price)) == Decimal(str(entry["stop_price"]))
+        sim.set_price("NVDA", str(Decimal(str(stop.stop_price)) - Decimal("0.01")))
+        assert sim.inspect_order(stop.id).status.value == "filled"
+        assert sim.inspect_position("NVDA") is None
+        calls.append([c.payload for c in sim.calls("submit_order")])
+    assert calls[0] == calls[1] == calls[2]
 
     # PermissionError from ibkr_health MUST still propagate fail-closed!
     def _live_refusal(_adapter: Any) -> bool:

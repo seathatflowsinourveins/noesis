@@ -3424,15 +3424,20 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
     auto_doc = auto if isinstance(auto, dict) else {}
     now = datetime.now(UTC)
     observer_age = _parse_utc_age_secs(auto_doc.get("generated_at_utc"), now)
+    ticket_failed = _as_dict(auto_doc.get("ticket_refresh")).get("ok") is False
+    counts = (
+        ("scan_rows",)
+        if ticket_failed
+        else ("scan_rows", "unusual_vol_count", "darkpool_hits_count")
+    )
     if observer_age is None or observer_age < -_PAPER_FUTURE_SKEW_SECS:
         observer_status = "UNKNOWN"
-    elif not _fresh(auto_doc, now, paper=True):
+    elif observer_age > 3 * 45:  # docker/systemd/tier0-paper-farm-observe.timer
         observer_status = "STALE"
     elif auto_doc.get("status") == "UNAVAILABLE":
         observer_status = "UNAVAILABLE"
     elif auto_doc.get("status") != "OK" or any(
-        type(auto_doc.get(key)) is not int or auto_doc[key] < 0
-        for key in ("scan_rows", "unusual_vol_count", "darkpool_hits_count")
+        type(auto_doc.get(key)) is not int or auto_doc[key] < 0 for key in counts
     ):
         observer_status = "UNKNOWN"
     else:
@@ -3585,9 +3590,10 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
             ),
             "observer_age_secs": observer_age,
             "observer_status": observer_status,
+            "ticket_refresh": auto_doc.get("ticket_refresh"),
             "scan_rows": auto_doc.get("scan_rows"),
-            "unusual_vol_count": auto_doc.get("unusual_vol_count"),
-            "darkpool_hits_count": auto_doc.get("darkpool_hits_count"),
+            "unusual_vol_count": None if ticket_failed else auto_doc.get("unusual_vol_count"),
+            "darkpool_hits_count": None if ticket_failed else auto_doc.get("darkpool_hits_count"),
             **_extract_gain_protect_fields(exe_src, rpm_info, account=acct),
             "paper_only": is_paper,
             "live_execution_enabled": bool(exe_src.get("live_execution_enabled", False)),

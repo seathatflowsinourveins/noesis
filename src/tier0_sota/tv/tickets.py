@@ -4181,9 +4181,11 @@ def render_tv_movers_first_watchlist(
 
 def _atomic_write_text(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, encoding="utf-8", newline="\n", delete=False
+    ) as tmp:
+        tmp.write(text)
+    os.replace(tmp.name, path)
     return path
 
 
@@ -4283,6 +4285,108 @@ def read_destination_pine_shas(out_dir: Path) -> dict[str, str]:
     return dest_shas
 
 
+def _committed_pine_shas(source: Path) -> tuple[str, dict[str, str]]:
+    # Pin source digests to one local Git tree. Neither file times nor
+    # a previous pack's cloud receipt establish this checkout's identity.
+    git = shutil.which("git")
+    if git is None:
+        raise ValueError("Git is required to verify the local Pine tree")
+    tree = subprocess.check_output(  # noqa: S603 - fixed local Git plumbing, no shell
+        [git, "-C", str(source.parent), "rev-parse", "HEAD^{tree}"], text=True
+    ).strip()
+    expected = {
+        name: hashlib.sha256(
+            subprocess.check_output(  # noqa: S603 - fixed tree and canonical names
+                [
+                    git,
+                    "-C",
+                    str(source.parent),
+                    "show",
+                    f"{tree}:pine/{CANONICAL_PINE_REL_PATHS[name]}",
+                ]
+            )
+        ).hexdigest()
+        for name in CANONICAL_PINE_SCRIPTS
+    }
+    return tree, expected
+
+
+def _pine_pack_fault(
+    out_dir: Path,
+    *,
+    now_utc: datetime | None,
+    write: bool,
+    expected: Mapping[str, str] | None = None,
+    sync_failed: bool = False,
+) -> dict[str, Any] | None:
+    """Allow first sync into an empty directory. Reject drift before pruning or publishing."""
+    if any(path.is_symlink() for path in (out_dir, *out_dir.parents)):
+        raise ValueError("Refusing redirected Pine destination")
+    present: set[str] = set()
+    unexpected = []
+    if out_dir.exists():
+        for path in out_dir.rglob("*.pine", case_sensitive=False):
+            name = path.relative_to(out_dir).as_posix()
+            if (
+                name not in CANONICAL_PINE_SCRIPTS
+                or path.is_symlink()
+                or not path.is_file()
+                or path.stat().st_nlink != 1
+            ):
+                unexpected.append(name)
+            else:
+                present.add(name)
+    missing = sorted(set(CANONICAL_PINE_SCRIPTS) - present)
+    mismatched = sorted(
+        name
+        for name in present
+        if expected is not None and _read_regular_file_sha256(out_dir / name) != expected.get(name)
+    )
+    if not (unexpected or mismatched or (present and missing) or sync_failed):
+        return None
+    fault = {
+        "schema_version": "tier0.tv-mcp-sync-receipt.v1",
+        "generated_at_utc": (now_utc or datetime.now(UTC)).isoformat(),
+        "ok": False,
+        "error": "PINE_PACK_MISMATCH",
+        "pine_destination_parity_ok": False,
+        "unexpected_pine_files": sorted(unexpected),
+        "missing_pine_files": missing,
+        "mismatched_pine_files": mismatched,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "semi_auto_confirmed": False,
+        "order_eligible": False,
+        "display_only": True,
+    }
+    if write:
+        receipt = out_dir / "tv_mcp_sync_receipt.json"
+        if receipt.is_symlink() or (
+            receipt.exists() and (not receipt.is_file() or receipt.stat().st_nlink != 1)
+        ):
+            raise ValueError("Refusing redirected Pine receipt")
+        _atomic_write_text(receipt, json.dumps(fault, indent=2) + "\n")
+    return fault
+
+
+def _prepare_pine_pack(
+    out_dir: Path, now_utc: datetime | None, *, sync: bool
+) -> tuple[dict[str, str], dict[str, Any] | None]:
+    source = _resolve_repo_pine_dir()
+    _, expected = _committed_pine_shas(source)
+    fault = _pine_pack_fault(out_dir, now_utc=now_utc, write=True, expected=expected)
+    if fault:
+        return {}, fault
+    synced = sync_pine_scripts_to_pack(
+        out_dir, repo_pine_dir=source, write=sync, expected_shas=expected
+    )
+    if synced != expected:
+        return {}, _pine_pack_fault(
+            out_dir, now_utc=now_utc, write=True, expected=expected, sync_failed=True
+        )
+    return synced, None
+
+
 def sync_pine_scripts_to_pack(
     out_dir: Path,
     *,
@@ -4294,21 +4398,22 @@ def sync_pine_scripts_to_pack(
     src_dir = _resolve_repo_pine_dir(repo_pine_dir)
     if not _is_native_pine_source_dir(src_dir) or not _has_complete_canonical_pine_suite(src_dir):
         return {}
-    for path in (src_dir, out_dir) if write else (src_dir,):
-        if any(parent.is_symlink() for parent in (path, *path.parents)):
-            return {}
-        found = list(path.rglob("*.pine")) if path.exists() else []
-        if path == src_dir and len(found) != len(CANONICAL_PINE_SCRIPTS):
-            return {}
-        if any(
-            f.is_symlink()
-            or any(anc.is_symlink() for anc in f.parents)
-            or not f.is_file()
-            or f.stat().st_nlink != 1
-            or f.name not in CANONICAL_PINE_SCRIPTS
-            for f in found
-        ):
-            return {}
+    if write and _pine_pack_fault(out_dir, now_utc=None, write=False, expected=expected_shas):
+        return {}
+    if any(parent.is_symlink() for parent in (src_dir, *src_dir.parents)):
+        return {}
+    found = list(src_dir.rglob("*.pine", case_sensitive=False))
+    if len(found) != len(CANONICAL_PINE_SCRIPTS):
+        return {}
+    if any(
+        f.is_symlink()
+        or any(anc.is_symlink() for anc in f.parents)
+        or not f.is_file()
+        or f.stat().st_nlink != 1
+        or f.name not in CANONICAL_PINE_SCRIPTS
+        for f in found
+    ):
+        return {}
     if write and not _is_native_pine_target_dir(out_dir):
         return {}
     contents = {
@@ -4316,12 +4421,8 @@ def sync_pine_scripts_to_pack(
         for name in CANONICAL_PINE_SCRIPTS
     }
     source_shas = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
-    if expected_shas is not None:
-        if source_shas != expected_shas:
-            return {}
-        present = {f.name for f in out_dir.rglob("*.pine")} if out_dir.exists() else set()
-        if present and present != set(expected_shas):
-            return {}
+    if expected_shas is not None and source_shas != expected_shas:
+        return {}
     if write:
         out_dir.mkdir(parents=True, exist_ok=True)
         if not _is_native_pine_source_dir(out_dir):
@@ -7301,6 +7402,66 @@ def _collect_watchlist_pair_candidates(
             )
 
 
+def _reject_retired_watchlists(value: Any) -> None:
+    """Inspect all receipt fields, including unknown wrappers and plural lists."""
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            _reject_retired_watchlists(key)
+            _reject_retired_watchlists(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _reject_retired_watchlists(child)
+    elif isinstance(value, float) and value.is_integer():
+        _reject_retired_watchlists(int(value))
+    elif str(value).strip() in RETIRED_TV_WATCHLIST_IDS:
+        raise ValueError(f"Retired watchlist ID {value!r}")
+
+
+def _cloud_authenticated(doc: Mapping[str, Any]) -> bool:
+    raw = doc.get("official_tv_mcp")
+    official = raw if isinstance(raw, Mapping) else {}
+    flags = [source["authenticated"] for source in (official, doc) if "authenticated" in source]
+    statuses = (official.get("status"), doc.get("official_tv_mcp_status"), doc.get("status"))
+    return (
+        bool(flags)
+        and all(flag is True for flag in flags)
+        and all(
+            source.get(k, True) is True for source in (official, doc) for k in ("ok", "success")
+        )
+        and not any(
+            source.get(k) for source in (official, doc) for k in ("error", "verbatim_error")
+        )
+        and all(
+            status
+            in (
+                None,
+                "OK",
+                "AUTHENTICATED",
+                "AUTHENTICATED_VERIFIED_LIVE",
+                "VERIFIED_OAUTH_CONNECTED",
+                "SYNCED",
+                "SYNCED_LIVE_VERIFIED",
+            )
+            for status in statuses
+        )
+    )
+
+
+def _cloud_compile_passed(entry: Mapping[str, Any]) -> bool:
+    statuses = [
+        str(entry[key]).upper()
+        for key in ("status", "pinescript_mcp_status", "cloud_compiler_status")
+        if key in entry
+    ]
+    return (
+        (bool(statuses) or entry.get("ok") is True)
+        and all(status in {"PASS", "OK", "VALID", "VERIFIED_PASS"} for status in statuses)
+        and all(entry.get(key, True) is True for key in ("ok", "passed", "valid", "parity_ok"))
+        and entry.get("error_count", 0) == 0
+        and not entry.get("error")
+    )
+
+
 def _resolve_watchlist_pair_from_docs(
     *docs: Any,
     label_prefix: str,
@@ -7311,6 +7472,7 @@ def _resolve_watchlist_pair_from_docs(
     alert_cands: list[Any] = []
     seen: set[tuple[int, str | None]] = set()
     for doc in docs:
+        _reject_retired_watchlists(doc)
         _collect_watchlist_pair_candidates(
             doc, active_cands, alert_cands, seen, active_records=active_records
         )
@@ -7334,24 +7496,21 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
     )
     compiled_total = 0
     compiled_pass = 0
+    authenticated = _cloud_authenticated(doc)
 
     def _script_verified(v: Any) -> bool:
         if not isinstance(v, Mapping):
             return False
-        st = str(
-            v.get("status")
-            or v.get("pinescript_mcp_status")
-            or v.get("cloud_compiler_status")
-            or ""
-        ).upper()
+        digest = v.get("sha256")
         return (
-            v.get("ok") is True
-            or v.get("passed") is True
-            or v.get("valid") is True
-            or v.get("parity_ok") is True
-            or v.get("non_repainting_verified") is True
-            or st in {"PASS", "OK", "VALID", "VERIFIED_PASS", "READY_TO_PUSH"}
-            or _opt_int(v.get("error_count"), min_val=0) == 0
+            authenticated
+            and doc.get("pine_destination_parity_ok") is not False
+            and v.get("sha256_matches_cloud") is True
+            and v.get("runtime_verified_today", True) is True
+            and isinstance(digest, str)
+            and re.fullmatch("[0-9a-f]{64}", digest) is not None
+            and digest == v.get("local_sha256")
+            and _cloud_compile_passed(v)
         )
 
     if isinstance(compiles, Mapping):
@@ -7429,7 +7588,7 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
         "present": True,
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
-        "official_tv_mcp_status": official_status or ("OK" if compiled_pass else "UNKNOWN"),
+        "official_tv_mcp_status": official_status or None,
         "official_tv_mcp_error": (
             official.get("verbatim_error") or official.get("error") or official.get("message")
         ),
@@ -8738,18 +8897,17 @@ def refresh_tv_mcp_sync_receipt(
     require_complete_pine_pack: bool = False,
 ) -> dict[str, Any]:
     """Refresh tv_mcp_sync_receipt.json timestamp & local counts while preserving Cloud MCP."""
+    fault = _pine_pack_fault(out_dir, now_utc=now_utc, write=write)
+    if fault:
+        return fault
     receipt_path = out_dir / "tv_mcp_sync_receipt.json"
     cloud_path = out_dir / "tv_cloud_mcp_sync_manifest.json"
     existing_receipt = _read_json_optional(receipt_path)
     cloud_manifest = _read_json_optional(cloud_path)
-    if not existing_receipt and not cloud_manifest and out_dir == (manifest_dir / "tv_sota_pack"):
-        existing_receipt = _read_json_optional(
-            manifest_dir / "tv_sota_pack" / "tv_mcp_sync_receipt.json"
-        )
-        cloud_manifest = _read_json_optional(
-            manifest_dir / "tv_sota_pack" / "tv_cloud_mcp_sync_manifest.json"
-        )
-    if not existing_receipt and not cloud_manifest:
+    if existing_receipt.get("error") == "PINE_PACK_MISMATCH":
+        existing_receipt = {}
+    _reject_retired_watchlists((existing_receipt, cloud_manifest, watchlist_payload))
+    if not existing_receipt and not cloud_manifest and not receipt_path.exists():
         return {}
 
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
@@ -8775,16 +8933,15 @@ def refresh_tv_mcp_sync_receipt(
     rec_off: dict[str, Any] = dict(raw_rec_off) if isinstance(raw_rec_off, Mapping) else {}
     cld_off: dict[str, Any] = dict(raw_cld_off) if isinstance(raw_cld_off, Mapping) else {}
     if rec_off or cld_off:
-        merged_off = {**cld_off, **rec_off}
+        merged_off = rec_off or cld_off
         if cld_off.get("checked_at_utc") and (
             not rec_off.get("checked_at_utc")
             or str(cld_off["checked_at_utc"]) > str(rec_off.get("checked_at_utc") or "")
         ):
-            merged_off["checked_at_utc"] = cld_off["checked_at_utc"]
-            if cld_off.get("status"):
-                merged_off["status"] = cld_off["status"]
-            if cld_off.get("verbatim_error"):
-                merged_off["verbatim_error"] = cld_off["verbatim_error"]
+            # Never attach an earlier login or successful status to a newer observation.
+            merged_off = cld_off
+            refreshed.pop("authenticated", None)
+            refreshed.pop("official_tv_mcp_status", None)
         off_status_upper = str(merged_off.get("status") or "").upper()
         off_err_upper = str(merged_off.get("verbatim_error") or "").upper()
         off_quota_deferred = (
@@ -8840,24 +8997,24 @@ def refresh_tv_mcp_sync_receipt(
             f"mismatched_or_missing={sorted(set(pine_hash_mismatches))}"
         )
 
-    if "pine_cloud_validations" in existing_receipt and isinstance(
-        existing_receipt["pine_cloud_validations"], Mapping
+    for field in (
+        "pine_cloud_validations",
+        "scripts",
+        "compile_results",
+        "pine_scripts",
+        "validated_scripts",
     ):
+        raw_scripts = refreshed.get(field, cloud_manifest.get(field))
+        if not isinstance(raw_scripts, Mapping):
+            continue
         updated_vals: dict[str, Any] = {}
-        for k, v in existing_receipt["pine_cloud_validations"].items():
+        for k, v in raw_scripts.items():
             if isinstance(v, Mapping):
                 entry = dict(v)
                 fname = Path(str(k)).name
-                local_sha = effective_pine_shas.get(fname)
-                if local_sha:
-                    entry["local_sha256"] = local_sha
-                    if entry.get("sha256"):
-                        entry["sha256_matches_cloud"] = str(entry["sha256"]) == local_sha
-                    else:
-                        entry["sha256_matches_cloud"] = False
-                else:
-                    entry["local_sha256"] = None
-                    entry["sha256_matches_cloud"] = False
+                local_sha = verified_parity_shas.get(fname)
+                entry["local_sha256"] = local_sha
+                entry["sha256_matches_cloud"] = bool(local_sha and entry.get("sha256") == local_sha)
                 # This refresh rewrites the receipt every tick without contacting the cloud,
                 # so it can only withdraw the flag: it stays true while the cloud's own
                 # verification timestamp is from today, and is never set to true here.
@@ -8866,14 +9023,16 @@ def refresh_tv_mcp_sync_receipt(
                         entry.get("verified_at_utc"), now_utc=ts_utc
                     )
                     entry["runtime_verified_today"] = (
-                        entry["runtime_verified_today"] is True and still_today
+                        entry["runtime_verified_today"] is True
+                        and still_today
+                        and entry["sha256_matches_cloud"] is True
+                        and _cloud_compile_passed(entry)
+                        and _cloud_authenticated(refreshed)
                     )
                 updated_vals[str(k)] = entry
             else:
                 updated_vals[str(k)] = v
-        refreshed["pine_cloud_validations"] = updated_vals
-    elif "scripts" not in refreshed and cloud_manifest.get("scripts") is not None:
-        refreshed["scripts"] = cloud_manifest["scripts"]
+        refreshed[field] = updated_vals
     refreshed["pine_destination_shas"] = dict(effective_pine_shas)
     refreshed["pine_destination_parity_ok"] = (
         len(verified_parity_shas) == len(CANONICAL_PINE_SCRIPTS) and not pine_hash_mismatches
@@ -8972,6 +9131,7 @@ def refresh_tickets_from_paths(
     venue: str = "IBKR",
     venue_profile: str | None = None,
     now_utc: datetime | None = None,
+    _validated_inputs: tuple[bytes, bytes | None] | None = None,
 ) -> dict[str, Any]:
     """Load local mover/bundle manifests and atomically emit full TV SOTA Pack artifacts."""
     if not _is_native_pine_target_dir(out_dir):
@@ -8984,7 +9144,13 @@ def refresh_tickets_from_paths(
         raise ValueError("diagnostics require both directory and receipt pin")
     if diagnostics_dir is not None:
         publisher._require_native(movers_path)
-    movers_bytes = movers_path.read_bytes()
+    if _validated_inputs is None:
+        movers_bytes = movers_path.read_bytes()
+        bundle_bytes = (
+            bundle_path.read_bytes() if bundle_path is not None and bundle_path.is_file() else None
+        )
+    else:
+        movers_bytes, bundle_bytes = _validated_inputs
     diagnostic_files: dict[str, bytes] = {}
     diagnostics: dict[str, Any] = {
         "available": False,
@@ -9001,13 +9167,12 @@ def refresh_tickets_from_paths(
     ):
         raise ValueError("unverified diagnostic artifacts in ticket pack")
     movers = json.loads(movers_bytes)
-    bundle = (
-        json.loads(bundle_path.read_text(encoding="utf-8"))
-        if bundle_path is not None and bundle_path.is_file()
-        else None
-    )
+    bundle = json.loads(bundle_bytes) if bundle_bytes is not None else None
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)
     manifest_dir = movers_path.parent
+    pine_shas, fault = _prepare_pine_pack(out_dir, now_utc, sync=True)
+    if fault:
+        return fault
     audit_db_path = out_dir / "tv_half_auto_audit.duckdb"
     prune_reports: list[dict[str, Any]] = []
     for staged_cand in (
@@ -9108,14 +9273,6 @@ def refresh_tickets_from_paths(
             "presets": presets,
         }
 
-    # Sync canonical Pine scripts to destination BEFORE building receipt/layout/convergence,
-    # keeping `synced_pine_shas` immutable so receipt write verifies on-disk parity against sync.
-    synced_pine_shas = sync_pine_scripts_to_pack(out_dir, write=True)
-    if not _is_native_pine_source_dir(out_dir):
-        raise ValueError(
-            f"Refusing to write TV SOTA pack after non-native destination check: {out_dir}"
-        )
-    pine_shas = dict(synced_pine_shas)
     ex_map = _build_exchange_map_from_movers(movers, manifest_dir=manifest_dir)
     grand_ranking = _resolve_grand_market_ranking(movers, manifest_dir=manifest_dir)
     workflow_manifest = _read_json_optional(
@@ -9181,6 +9338,8 @@ def refresh_tickets_from_paths(
         now_utc=now_utc,
         write=False,
     )
+    if refreshed_receipt.get("error") == "PINE_PACK_MISMATCH":
+        return refreshed_receipt
     if refreshed_receipt:
         tv_cloud_sync = refreshed_receipt
         watchlist_payload = build_tv_watchlist_sync_payload(
@@ -9233,6 +9392,31 @@ def refresh_tickets_from_paths(
         movers_first_watchlist_text=wl_movers_first_txt,
     )
 
+    fault = _pine_pack_fault(
+        out_dir,
+        now_utc=now_utc,
+        write=True,
+        expected=pine_shas,
+        sync_failed=read_destination_pine_shas(out_dir) != pine_shas,
+    )
+    if fault:
+        return fault
+    if refreshed_receipt:
+        refreshed_receipt = refresh_tv_mcp_sync_receipt(
+            out_dir=out_dir,
+            manifest_dir=manifest_dir,
+            doc=doc,
+            order_presets=order_presets,
+            watchlist_payload=watchlist_payload,
+            pine_shas=pine_shas,
+            staged_manual_count=len(manual_staged),
+            now_utc=now_utc,
+            write=True,
+            require_complete_pine_pack=True,
+        )
+        if refreshed_receipt.get("error") == "PINE_PACK_MISMATCH":
+            return refreshed_receipt
+
     # All validations passed; commit audit state and regenerated pack artifacts together.
     persisted_audit = False
     if staged_scan_doc is not None:
@@ -9272,21 +9456,6 @@ def refresh_tickets_from_paths(
         out_dir / "tier0_sota_tv_landscape_extreme_movers_live.txt", wl_landscape_txt
     )
     _atomic_write_text(out_dir / "tier0_sota_tv_high_liq_mid_large_caps_live.txt", wl_high_liq_txt)
-    if refreshed_receipt:
-        refreshed_receipt = refresh_tv_mcp_sync_receipt(
-            out_dir=out_dir,
-            manifest_dir=manifest_dir,
-            doc=doc,
-            order_presets=order_presets,
-            watchlist_payload=watchlist_payload,
-            pine_shas=synced_pine_shas,
-            staged_manual_count=len(manual_staged),
-            now_utc=now_utc,
-            write=True,
-            require_complete_pine_pack=True,
-        )
-    pine_shas = read_destination_pine_shas(out_dir)
-
     artifacts_map = {
         "tickets_json": "live_half_auto_tickets.json",
         "tickets_md": "LIVE_HALF_AUTO_ORDER_TICKETS.md",
@@ -10006,7 +10175,7 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     c_tr_cnt = cloud.get("technicals_ratings_count", 0)
     cloud_line = (
         "- **TradingView Cloud MCP Sync Receipt:** "
-        f"Pine v6 Cloud Compile `{c_pass}/{c_tot} PASS` · "
+        f"Pine v6 Cloud Compile `{c_pass}/{c_tot} verified` · "
         f"Cloud Watchlist `{c_wl_name}` (`id={c_wl_id}`, `{c_wl_cnt}` syms) · "
         f"Cloud Backtests `{c_bt_cnt}` · Technicals Ratings `{c_tr_cnt}`\n"
         if cloud.get("present")
@@ -11121,6 +11290,7 @@ def build_tv_upstream_sota_convergence_manifest(
         or {}
     )
     cloud_compiles: dict[str, Any] = {}
+    cloud_auth = _cloud_authenticated(cloud_doc)
     cloud_sha_matches = 0
     cloud_sha_mismatches: list[str] = []
     if isinstance(raw_compiles, Mapping):
@@ -11131,7 +11301,11 @@ def build_tv_upstream_sota_convergence_manifest(
                 local_sha = shas_map.get(fname)
                 if local_sha and entry.get("sha256"):
                     entry["local_sha256"] = local_sha
-                    matches = str(entry["sha256"]) == local_sha
+                    matches = (
+                        cloud_auth
+                        and str(entry["sha256"]) == local_sha
+                        and local_sha == repo_shas.get(fname)
+                    )
                     entry["sha256_matches_cloud"] = matches
                     if matches:
                         cloud_sha_matches += 1
@@ -11145,18 +11319,7 @@ def build_tv_upstream_sota_convergence_manifest(
             else:
                 cloud_compiles[str(k)] = v
 
-    raw_auth = official_mcp.get("authenticated")
-    if not isinstance(raw_auth, bool):
-        raw_auth = cloud_doc.get("authenticated")
-    if isinstance(raw_auth, bool):
-        cloud_auth = raw_auth
-    else:
-        cloud_auth = bool(cloud_compiles and not official_mcp.get("verbatim_error"))
-    cloud_status = str(
-        official_mcp.get("status")
-        or cloud_doc.get("status")
-        or ("VERIFIED_OAUTH_CONNECTED" if cloud_auth else "AWAITING_OAUTH_CLOUD_RECEIPT")
-    )
+    cloud_status = official_mcp.get("status") or cloud_doc.get("official_tv_mcp_status")
 
     wl_active = ((watchlist_payload or {}).get("watchlists") or {}).get("active") or {}
     wl_alert = ((watchlist_payload or {}).get("watchlists") or {}).get("alert_bound") or {}
@@ -11254,7 +11417,9 @@ def build_tv_upstream_sota_convergence_manifest(
                 "cloud_pine_compiles": cloud_compiles,
                 "cloud_pine_sha256_matches_count": cloud_sha_matches,
                 "cloud_pine_sha256_mismatches": cloud_sha_mismatches,
-                "cloud_pine_all_sha256_matched": bool(cloud_compiles and not cloud_sha_mismatches),
+                "cloud_pine_all_sha256_matched": bool(
+                    cloud_auth and cloud_compiles and cloud_sha_matches == len(cloud_compiles)
+                ),
                 "execution_boundary": (
                     "Display/watchlists/alerts/Pine compile & deep backtesting only — "
                     "zero direct broker order execution via TradingView MCP."
@@ -11320,55 +11485,76 @@ def _validate_preset_setup_movers_input(
     bundle_path: Path,
     *,
     now_utc: datetime,
-) -> tuple[bool, str, dict[str, Any]]:
+) -> tuple[str, tuple[bytes, bytes | None] | None]:
     """Distinguish unavailable/stale/mismatched inputs from a current receipt-backed universe."""
     from tier0_sota.live.paper_farm import _lineage_id
+    from tier0_sota.live.stage_manifest import is_valid_sha256_hex
 
     if not movers_path.is_file():
-        return False, "UNAVAILABLE_MOVERS_MISSING", {}
+        return "UNAVAILABLE_MOVERS_MISSING", None
     try:
-        raw_movers = json.loads(movers_path.read_text(encoding="utf-8"))
+        movers_bytes = movers_path.read_bytes()
+        raw_movers = json.loads(movers_bytes)
     except (OSError, ValueError):
-        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+        return "UNAVAILABLE_MOVERS_INVALID", None
     if not isinstance(raw_movers, Mapping):
-        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+        return "UNAVAILABLE_MOVERS_INVALID", None
     raw_entries = raw_movers.get("entries")
-    if not isinstance(raw_entries, list):
-        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+    if (
+        raw_movers.get("schema_version") != "tier0.whole-market-movers.v2"
+        or not isinstance(raw_entries, list)
+        or not all(isinstance(row, Mapping) for row in raw_entries)
+    ):
+        return "UNAVAILABLE_MOVERS_INVALID", None
 
     gen_raw = raw_movers.get("generated_at_utc")
     if not isinstance(gen_raw, str) or not gen_raw.strip():
-        return False, "STALE_MOVERS_MISSING_TIMESTAMP", {}
+        return "STALE_MOVERS_MISSING_TIMESTAMP", None
     try:
         gen_dt = datetime.fromisoformat(gen_raw.strip().replace("Z", "+00:00"))
     except ValueError:
-        return False, "STALE_MOVERS_INVALID_TIMESTAMP", {}
+        return "STALE_MOVERS_INVALID_TIMESTAMP", None
     if gen_dt.tzinfo is None:
-        return False, "STALE_MOVERS_NAIVE_TIMESTAMP", {}
+        return "STALE_MOVERS_NAIVE_TIMESTAMP", None
     age_ms = (now_utc - gen_dt.astimezone(UTC)).total_seconds() * 1000.0
     if age_ms < -1000.0:
-        return False, "FUTURE_MOVERS_TIMESTAMP", {}
+        return "FUTURE_MOVERS_TIMESTAMP", None
     if age_ms > float(MAX_INPUT_AGE_MS):
-        return False, "STALE_MOVERS_TIMESTAMP", {}
+        return "STALE_MOVERS_TIMESTAMP", None
 
+    bundle_bytes = None
     if bundle_path.is_file():
         try:
-            raw_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+            bundle_bytes = bundle_path.read_bytes()
+            raw_bundle = json.loads(bundle_bytes)
         except (OSError, ValueError):
-            return False, "MISMATCHED_BUNDLE_INVALID", {}
+            return "MISMATCHED_BUNDLE_INVALID", None
         if not isinstance(raw_bundle, Mapping):
-            return False, "MISMATCHED_BUNDLE_INVALID", {}
+            return "MISMATCHED_BUNDLE_INVALID", None
         m_scan = _lineage_id(raw_movers.get("scan_id"))
         b_scan = _lineage_id(raw_bundle.get("scan_id") or raw_bundle.get("source_scan_id"))
         if m_scan is not None and b_scan is not None and m_scan != b_scan:
-            return False, "MISMATCHED_BUNDLE_SCAN_ID", {}
+            return "MISMATCHED_BUNDLE_SCAN_ID", None
 
-    if len(raw_entries) == 0:
-        schema_v = str(raw_movers.get("schema_version") or "").strip()
-        if not schema_v.startswith("tier0.whole-market-movers."):
-            return False, "UNAVAILABLE_EMPTY_UNRECEIPTED", {}
-        return True, "VALID_EMPTY_UNIVERSE", dict(raw_movers)
-    return True, "VALID", dict(raw_movers)
+    count = raw_movers.get("ranked_count")
+    if type(count) is not int or count != len(raw_entries):
+        return "UNAVAILABLE_MOVERS_COUNT", None
+    # ExtremeMoverScanner emits a completed v2 manifest with feed and bound clock
+    # evidence. Only the unavailable boundary response carries an explicit status.
+    if "status" in raw_movers:
+        available = raw_movers["status"] in ("AVAILABLE", "OK")
+    else:
+        clock = raw_movers.get("scan_clock_evidence")
+        available = (
+            bool(raw_movers.get("market_data_feed"))
+            and isinstance(clock, Mapping)
+            and clock.get("generated_at_utc") == gen_raw
+            and is_valid_sha256_hex(raw_movers.get("scan_code_digest"))
+            and clock.get("scan_code_digest") == raw_movers["scan_code_digest"]
+        )
+    if not available or raw_movers.get("available", True) is not True:
+        return "UNAVAILABLE_MOVERS_STATUS", None
+    return ("VALID" if raw_entries else "VALID_EMPTY_UNIVERSE"), (movers_bytes, bundle_bytes)
 
 
 def run_preset_setup_automation(
@@ -11409,6 +11595,9 @@ def run_preset_setup_automation(
             )
     else:
         ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    _, fault = _prepare_pine_pack(eff_out_dir, ts_utc, sync=False)
+    if fault:
+        return {**fault, "refreshed": False, "refresh_status": fault["error"], "prune_ok": False}
     eff_out_dir.mkdir(parents=True, exist_ok=True)
     active_sess = current_et_session(ts_utc.astimezone(NY_TZ))
     audit_db_path = eff_out_dir / "tv_half_auto_audit.duckdb"
@@ -11434,11 +11623,12 @@ def run_preset_setup_automation(
 
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     bundle_path = manifest_dir / "live_lane_order_preset_bundle.json"
-    input_valid, input_status, movers = _validate_preset_setup_movers_input(
+    input_status, inputs = _validate_preset_setup_movers_input(
         movers_path,
         bundle_path,
         now_utc=ts_utc,
     )
+    movers = json.loads(inputs[0]) if inputs is not None else {}
     exec_doc = _read_json_optional(manifest_dir / "paper_farm_execution_status.json")
     locked_syms: set[str] = set()
     for sym in exec_doc.get("managed_symbols") or ():
@@ -11509,7 +11699,7 @@ def run_preset_setup_automation(
 
     # 3. Stage top fresh unlocked current-session high-potential movers (qty=1, confirmed=False).
     if (
-        input_valid
+        inputs is not None
         and active_sess != "CLOSED"
         and movers.get("entries")
         and len(kept_presets) < target_cap
@@ -11725,14 +11915,20 @@ def run_preset_setup_automation(
                 payload["shortable"] = True
                 payload["easy_to_borrow"] = True
             try:
-                staged_row = stage_tv_alert_preset(
-                    payload,
-                    staged_path=staged_path,
-                    watchlist_path=movers_path,
-                    venue=vu,
-                    live_intake=eff_live_intake,
-                    expected_source=source,
-                )
+                # The bridge takes a path. Give it the approved generation even if a new scan lands.
+                with tempfile.NamedTemporaryFile(
+                    dir=eff_out_dir, delete_on_close=False
+                ) as snapshot:
+                    snapshot.write(inputs[0])
+                    snapshot.close()
+                    staged_row = stage_tv_alert_preset(
+                        payload,
+                        staged_path=staged_path,
+                        watchlist_path=Path(snapshot.name),
+                        venue=vu,
+                        live_intake=eff_live_intake,
+                        expected_source=source,
+                    )
             except ValueError:
                 continue
             newly_staged.append(staged_row)
@@ -11740,15 +11936,23 @@ def run_preset_setup_automation(
 
     # 4. Refresh the entire tv_sota_pack/ only when movers input is valid and current.
     refreshed_doc: dict[str, Any] | None = None
-    if input_valid:
+    if inputs is not None:
         refreshed_doc = refresh_tickets_from_paths(
+            _validated_inputs=inputs,
             movers_path=movers_path,
-            bundle_path=bundle_path if bundle_path.is_file() else None,
+            bundle_path=bundle_path,
             out_dir=eff_out_dir,
             venue=vu,
             venue_profile=vp,
             now_utc=ts_utc,
         )
+    if refreshed_doc and refreshed_doc.get("ok") is False:
+        return {
+            **refreshed_doc,
+            "refreshed": False,
+            "refresh_status": refreshed_doc["error"],
+            "prune_ok": True,
+        }
     refreshed = refreshed_doc is not None
     refresh_status = (
         ("REFRESHED_EMPTY_UNIVERSE" if input_status == "VALID_EMPTY_UNIVERSE" else "REFRESHED")
@@ -11792,7 +11996,7 @@ def main() -> None:
     p.add_argument("--out-dir", type=Path, help="Defaults to <manifest-dir>/tv_sota_pack")
     p.add_argument("--diagnostics-dir", type=Path)
     p.add_argument("--diagnostics-sha256")
-    p.add_argument("--sync-pine", type=Path, help="Sync only the committed four-script pack")
+    p.add_argument("--sync-pine", type=Path, help="Sync only the committed Pine script pack")
     p.add_argument("--venue", default="IBKR")
     p.add_argument(
         "--venue-profile",
@@ -11826,28 +12030,7 @@ def main() -> None:
         source = a.sync_pine
         if source.name != "pine" or not _is_native_pine_source_dir(source):
             p.error("Missing or redirected Pine source")
-        # Pin all four source digests to one local Git tree. Neither file times nor
-        # a previous pack's cloud receipt establish this checkout's identity.
-        git = shutil.which("git")
-        if git is None:
-            p.error("Git is required to verify the local Pine tree")
-        tree = subprocess.check_output(  # noqa: S603 - fixed local Git plumbing, no shell
-            [git, "-C", str(source.parent), "rev-parse", "HEAD^{tree}"], text=True
-        ).strip()
-        expected = {
-            name: hashlib.sha256(
-                subprocess.check_output(  # noqa: S603 - fixed tree and canonical names
-                    [
-                        git,
-                        "-C",
-                        str(source.parent),
-                        "show",
-                        f"{tree}:pine/{CANONICAL_PINE_REL_PATHS[name]}",
-                    ]
-                )
-            ).hexdigest()
-            for name in CANONICAL_PINE_SCRIPTS
-        }
+        tree, expected = _committed_pine_shas(source)
         if source.absolute() != _REPO_PINE_DIR.absolute():
             p.error("Pine source belongs to a different checkout")
         if (
@@ -11891,6 +12074,9 @@ def main() -> None:
         venue=a.venue,
         venue_profile=a.venue_profile,
     )
+    if doc.get("ok") is False:
+        print(json.dumps(doc, indent=2))
+        raise SystemExit(1)
     print(
         f"HALF_AUTO_REFRESH_OK=1 SESSION={doc['active_session']} "
         f"VENUE_PROFILE={doc['venue_profile']} "

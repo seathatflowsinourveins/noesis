@@ -6591,12 +6591,25 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             movers_doc=scan,
             tca_allows_entry=tca_ok,
         )
-        tickets = refresh_tickets_from_paths(
-            movers_path=movers_path,
-            bundle_path=bundle_path,
-            out_dir=manifest_dir / "tv_sota_pack",
-            venue="ALPACA",
-        )
+        ticket_count = standby_count = None
+        try:
+            tickets = refresh_tickets_from_paths(
+                movers_path=movers_path,
+                bundle_path=bundle_path,
+                out_dir=manifest_dir / "tv_sota_pack",
+                venue="ALPACA",
+            )
+            if tickets.get("ok") is False:
+                ticket_refresh = tickets
+            else:
+                standby_count = len(tickets.get("standby_presets") or ())
+                ticket_count = tickets["staged_count"]
+                ticket_refresh = {"ok": True}
+        except Exception as exc:
+            # The pack is optional display output. Keep account and protection evidence current.
+            LOG.exception("TradingView ticket refresh failed")
+            ticket_refresh = {"ok": False, "error": type(exc).__name__}
+            ticket_count = standby_count = None
         otlp_url = (
             os.environ.get("TIER0_OTLP_METRICS_URL", "http://127.0.0.1:4318/v1/metrics").strip()
             or None
@@ -6615,7 +6628,7 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             otlp_endpoint=otlp_url,
             genai_expected_content_sha256=expected_genai_sha,
         )
-        tv_meta = perf.get("tv_half_auto") or {}
+        tv_meta = (perf.get("tv_half_auto") or {}) if ticket_refresh["ok"] else {}
         venue_handles = coord.get("venue_order_handles") or {}
         ibkr_status = _read_json_dict(farm.ibkr.status_path)
         ibkr_ready = ibkr_status.get("ready") is True
@@ -6628,10 +6641,15 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             "ibkr_tcp_reachable": reachable,
             "ibkr_gateway_ready": ibkr_ready,
             "scan_rows": scan["ranked_count"],
-            "tickets": tickets["staged_count"],
-            "standby_presets": len(tickets.get("standby_presets") or ()),
-            "unusual_vol_count": int(tv_meta.get("unusual_vol_count") or 0),
-            "darkpool_hits_count": int(tv_meta.get("darkpool_hits_count") or 0),
+            "ticket_refresh": ticket_refresh,
+            "tickets": ticket_count,
+            "standby_presets": standby_count,
+            "unusual_vol_count": int(tv_meta.get("unusual_vol_count") or 0)
+            if ticket_refresh["ok"]
+            else None,
+            "darkpool_hits_count": int(tv_meta.get("darkpool_hits_count") or 0)
+            if ticket_refresh["ok"]
+            else None,
             "tv_coordination_evaluated": int(coord.get("staged_alerts_evaluated") or 0),
             "tv_coordination_ready": int(coord.get("ready_for_operator_confirm_count") or 0),
             "active_positions_count": int(coord.get("active_positions_count") or 0),

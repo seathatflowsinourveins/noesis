@@ -390,6 +390,8 @@ def test_preset_setup_filters_illiquid_spreads_sub10_and_non_overnight(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now.isoformat(),
+                "status": "AVAILABLE",
+                "ranked_count": len(rows),
                 "feed_sources": ["alpaca_boats"],
                 "entries": rows,
             }
