@@ -107,6 +107,7 @@ from evals.pit_seal import (
     assert_no_sealed_holdout_evidence,
     assert_pit_holdout_seal,
 )
+from tier0_sota import paper_jev_shadow_advisor as _shadow
 
 # ---------------------------------------------------------------------------
 # Immutable Safety Locks & ADR-0048 Constants
@@ -778,12 +779,7 @@ def _format_decimal_canonical(value: Decimal) -> str:
         )
     if len(value.as_tuple().digits) > 50:
         raise JevDecisionEngineError("Decimal exceeds 50-digit canonical serialization bound")
-    with localcontext(_DEC_CTX):
-        normalized = value.normalize()
-        rendered = format(normalized, "f")
-    if "." in rendered:
-        rendered = rendered.rstrip("0").rstrip(".")
-    return "0" if rendered in {"", "-0"} else rendered
+    return _shadow.format_exact_decimal(value)
 
 
 def _format_utc_datetime(dt: datetime) -> str:
@@ -997,31 +993,45 @@ class HistoricalBaseRateEvidence(BaseModel):
         return self
 
 
-def _base_rate_evidence_payload(
-    *,
-    schema_version: str,
-    track: str,
-    window_start_utc: datetime,
-    window_end_utc: datetime,
-    label_horizon_seconds: int,
-    allow_postwall_live: bool,
-    n_observations: int,
-    n_positives: int,
-    empirical_base_rate: Decimal,
-    dataset_sha256: str,
-) -> dict[str, Any]:
-    return {
-        "schema_version": schema_version,
-        "track": track,
-        "window_start_utc": window_start_utc,
-        "window_end_utc": window_end_utc,
-        "label_horizon_seconds": label_horizon_seconds,
-        "allow_postwall_live": allow_postwall_live,
-        "n_observations": n_observations,
-        "n_positives": n_positives,
-        "empirical_base_rate": empirical_base_rate,
-        "dataset_sha256": dataset_sha256,
-    }
+def _evidence_window(start: datetime, end: datetime, allow_postwall_live: bool) -> datetime:
+    if type(allow_postwall_live) is not bool:
+        raise PitIntegrityError("allow_postwall_live must be a strict bool")
+    _format_utc_datetime(start)
+    _format_utc_datetime(end)
+    _assert_window_excludes_sealed_holdout(
+        start, end, allow_postwall_live=allow_postwall_live, label="Base-rate evidence window"
+    )
+    return end.astimezone(UTC)
+
+
+def _historical_window(
+    start: datetime, end: datetime, allow_postwall_live: bool, *, horizon: int
+) -> datetime:
+    """Both the raw and realized label windows must clear the sealed holdout."""
+    if type(horizon) is not int or horizon < MIN_CALIBRATION_HORIZON_SECONDS:
+        raise PitIntegrityError(
+            f"label_horizon_seconds must be an int >= {MIN_CALIBRATION_HORIZON_SECONDS}"
+        )
+    realized = _evidence_window(start, end, allow_postwall_live) + timedelta(seconds=horizon)
+    _assert_window_excludes_sealed_holdout(
+        start,
+        realized,
+        allow_postwall_live=allow_postwall_live,
+        label="Base-rate evidence realized horizon window",
+    )
+    return realized
+
+
+def _empirical_rate(n_observations: int, n_positives: int) -> Decimal:
+    if type(n_observations) is not int or type(n_positives) is not int:
+        raise PriorShiftCalibrationError("n_observations and n_positives must be strict ints")
+    if n_observations < MIN_BASE_RATE_OBSERVATIONS or not (0 < n_positives < n_observations):
+        raise PriorShiftCalibrationError(
+            f"Require 0 < n_positives ({n_positives}) < n_observations ({n_observations}) "
+            f">= {MIN_BASE_RATE_OBSERVATIONS}"
+        )
+    with localcontext(_DEC_CTX):
+        return Decimal(n_positives) / Decimal(n_observations)
 
 
 def verify_historical_base_rate_evidence(
@@ -1041,43 +1051,13 @@ def verify_historical_base_rate_evidence(
         raise PriorShiftCalibrationError(
             f"Base-rate evidence track {evidence.track!r} != expected {expected_track!r}"
         )
-    if type(evidence.allow_postwall_live) is not bool:
-        raise PitIntegrityError("allow_postwall_live must be a strict bool")
-    if (
-        type(evidence.label_horizon_seconds) is not int
-        or evidence.label_horizon_seconds < MIN_CALIBRATION_HORIZON_SECONDS
-    ):
-        raise PitIntegrityError(
-            f"label_horizon_seconds must be an int >= {MIN_CALIBRATION_HORIZON_SECONDS}"
-        )
-    if type(evidence.n_observations) is not int or type(evidence.n_positives) is not int:
-        raise PriorShiftCalibrationError("n_observations and n_positives must be strict ints")
-    if evidence.n_observations < MIN_BASE_RATE_OBSERVATIONS or not (
-        0 < evidence.n_positives < evidence.n_observations
-    ):
-        raise PriorShiftCalibrationError(
-            f"Require 0 < n_positives ({evidence.n_positives}) < "
-            f"n_observations ({evidence.n_observations}) >= {MIN_BASE_RATE_OBSERVATIONS}"
-        )
-
-    _format_utc_datetime(evidence.window_start_utc)
-    _format_utc_datetime(evidence.window_end_utc)
-    realized_end_utc = evidence.window_end_utc.astimezone(UTC) + timedelta(
-        seconds=evidence.label_horizon_seconds
-    )
-    _assert_window_excludes_sealed_holdout(
+    realized_end_utc = _historical_window(
         evidence.window_start_utc,
         evidence.window_end_utc,
-        allow_postwall_live=evidence.allow_postwall_live,
-        label="Base-rate evidence window",
+        evidence.allow_postwall_live,
+        horizon=evidence.label_horizon_seconds,
     )
-    # P0-3: Realized label horizon end MUST also clear & never straddle the sealed holdout!
-    _assert_window_excludes_sealed_holdout(
-        evidence.window_start_utc,
-        realized_end_utc,
-        allow_postwall_live=evidence.allow_postwall_live,
-        label="Base-rate evidence realized horizon window",
-    )
+    expected_rate = _empirical_rate(evidence.n_observations, evidence.n_positives)
     if decision_ts_utc is not None:
         _format_utc_datetime(decision_ts_utc)
         if realized_end_utc >= decision_ts_utc.astimezone(UTC):
@@ -1098,25 +1078,16 @@ def verify_historical_base_rate_evidence(
         max_sig_digits=50,
     )
     with localcontext(_DEC_CTX):
-        expected_rate = Decimal(evidence.n_positives) / Decimal(evidence.n_observations)
         if abs(stored_rate - expected_rate) > Decimal("1e-30"):
             raise PriorShiftCalibrationError(
                 f"empirical_base_rate mismatch: expected {expected_rate}, got {stored_rate}"
             )
-    expected_sha = canonical_sha256(
-        _base_rate_evidence_payload(
-            schema_version=evidence.schema_version,
-            track=evidence.track,
-            window_start_utc=evidence.window_start_utc,
-            window_end_utc=evidence.window_end_utc,
-            label_horizon_seconds=evidence.label_horizon_seconds,
-            allow_postwall_live=evidence.allow_postwall_live,
-            n_observations=evidence.n_observations,
-            n_positives=evidence.n_positives,
-            empirical_base_rate=stored_rate,
-            dataset_sha256=evidence.dataset_sha256,
-        )
+    payload = _extract_model_fields(
+        evidence, HistoricalBaseRateEvidence, exc_cls=PriorShiftCalibrationError
     )
+    payload.pop("evidence_sha256")
+    payload["empirical_base_rate"] = stored_rate
+    expected_sha = canonical_sha256(payload)
     if not _safe_compare_digest(evidence.evidence_sha256, expected_sha):
         raise PriorShiftCalibrationError("HistoricalBaseRateEvidence SHA-256 mismatch")
     return True
@@ -1134,57 +1105,14 @@ def build_historical_base_rate_evidence(
     allow_postwall_live: bool = False,
 ) -> HistoricalBaseRateEvidence:
     """Construct a PIT-sealed HistoricalBaseRateEvidence record with label-horizon embargo."""
-    if type(allow_postwall_live) is not bool:
-        raise PitIntegrityError("allow_postwall_live must be a strict bool")
-    if (
-        type(label_horizon_seconds) is not int
-        or label_horizon_seconds < MIN_CALIBRATION_HORIZON_SECONDS
-    ):
-        raise PitIntegrityError(
-            f"label_horizon_seconds must be an int >= {MIN_CALIBRATION_HORIZON_SECONDS}"
-        )
-    if type(n_observations) is not int or type(n_positives) is not int:
-        raise PriorShiftCalibrationError("n_observations and n_positives must be strict ints")
-    if n_observations < MIN_BASE_RATE_OBSERVATIONS or not (0 < n_positives < n_observations):
-        raise PriorShiftCalibrationError(
-            f"Require 0 < n_positives ({n_positives}) < n_observations ({n_observations}) "
-            f">= {MIN_BASE_RATE_OBSERVATIONS}"
-        )
-    _format_utc_datetime(window_start_utc)
-    _format_utc_datetime(window_end_utc)
-    realized_end_utc = window_end_utc.astimezone(UTC) + timedelta(seconds=label_horizon_seconds)
-    _assert_window_excludes_sealed_holdout(
-        window_start_utc,
-        window_end_utc,
-        allow_postwall_live=allow_postwall_live,
-        label="Base-rate window",
+    _historical_window(
+        window_start_utc, window_end_utc, allow_postwall_live, horizon=label_horizon_seconds
     )
-    _assert_window_excludes_sealed_holdout(
-        window_start_utc,
-        realized_end_utc,
-        allow_postwall_live=allow_postwall_live,
-        label="Base-rate realized horizon window",
-    )
+    empirical_rate = _empirical_rate(n_observations, n_positives)
     ds_sha = _require_canonical_sha256(
         dataset_sha256, field_name="dataset_sha256", exc_cls=PriorShiftCalibrationError
     )
-    with localcontext(_DEC_CTX):
-        empirical_rate = Decimal(n_positives) / Decimal(n_observations)
-    ev_sha = canonical_sha256(
-        _base_rate_evidence_payload(
-            schema_version="tier0.historical-base-rate-evidence.v1",
-            track=track,
-            window_start_utc=window_start_utc,
-            window_end_utc=window_end_utc,
-            label_horizon_seconds=label_horizon_seconds,
-            allow_postwall_live=allow_postwall_live,
-            n_observations=n_observations,
-            n_positives=n_positives,
-            empirical_base_rate=empirical_rate,
-            dataset_sha256=ds_sha,
-        )
-    )
-    return HistoricalBaseRateEvidence(
+    fields: dict[str, Any] = dict(
         track=track,
         window_start_utc=window_start_utc,
         window_end_utc=window_end_utc,
@@ -1194,7 +1122,10 @@ def build_historical_base_rate_evidence(
         n_positives=n_positives,
         empirical_base_rate=empirical_rate,
         dataset_sha256=ds_sha,
-        evidence_sha256=ev_sha,
+    )
+    schema = HistoricalBaseRateEvidence.model_fields["schema_version"].default
+    return HistoricalBaseRateEvidence(
+        **fields, evidence_sha256=canonical_sha256(dict(schema_version=schema, **fields))
     )
 
 
@@ -1222,31 +1153,6 @@ class ModelBaseRateEvidence(BaseModel):
         return self
 
 
-def _model_base_rate_evidence_payload(
-    *,
-    schema_version: str,
-    track: str,
-    model_id: str,
-    window_start_utc: datetime,
-    window_end_utc: datetime,
-    allow_postwall_live: bool,
-    n_predictions: int,
-    empirical_model_base_rate: Decimal,
-    predictions_sha256: str,
-) -> dict[str, Any]:
-    return {
-        "schema_version": schema_version,
-        "track": track,
-        "model_id": model_id,
-        "window_start_utc": window_start_utc,
-        "window_end_utc": window_end_utc,
-        "allow_postwall_live": allow_postwall_live,
-        "n_predictions": n_predictions,
-        "empirical_model_base_rate": empirical_model_base_rate,
-        "predictions_sha256": predictions_sha256,
-    }
-
-
 def verify_model_base_rate_evidence(
     evidence: ModelBaseRateEvidence,
     *,
@@ -1272,8 +1178,9 @@ def verify_model_base_rate_evidence(
             f"ModelBaseRateEvidence.model_id {evidence.model_id!r} != expected "
             f"{expected_model_id!r}"
         )
-    if type(evidence.allow_postwall_live) is not bool:
-        raise PitIntegrityError("allow_postwall_live must be strict bool")
+    end = _evidence_window(
+        evidence.window_start_utc, evidence.window_end_utc, evidence.allow_postwall_live
+    )
     if (
         type(evidence.n_predictions) is not int
         or evidence.n_predictions < MIN_BASE_RATE_OBSERVATIONS
@@ -1281,17 +1188,9 @@ def verify_model_base_rate_evidence(
         raise PriorShiftCalibrationError(
             f"n_predictions must be an int >= {MIN_BASE_RATE_OBSERVATIONS}"
         )
-    _format_utc_datetime(evidence.window_start_utc)
-    _format_utc_datetime(evidence.window_end_utc)
-    _assert_window_excludes_sealed_holdout(
-        evidence.window_start_utc,
-        evidence.window_end_utc,
-        allow_postwall_live=evidence.allow_postwall_live,
-        label="Model base-rate evidence window",
-    )
     if decision_ts_utc is not None:
         _format_utc_datetime(decision_ts_utc)
-        if evidence.window_end_utc.astimezone(UTC) >= decision_ts_utc.astimezone(UTC):
+        if end >= decision_ts_utc.astimezone(UTC):
             raise PitIntegrityError(
                 "Model base-rate window_end_utc must strictly precede decision_ts_utc"
             )
@@ -1305,19 +1204,12 @@ def verify_model_base_rate_evidence(
         field_name="empirical_model_base_rate",
         max_sig_digits=50,
     )
-    expected_sha = canonical_sha256(
-        _model_base_rate_evidence_payload(
-            schema_version=evidence.schema_version,
-            track=evidence.track,
-            model_id=evidence.model_id,
-            window_start_utc=evidence.window_start_utc,
-            window_end_utc=evidence.window_end_utc,
-            allow_postwall_live=evidence.allow_postwall_live,
-            n_predictions=evidence.n_predictions,
-            empirical_model_base_rate=rate,
-            predictions_sha256=evidence.predictions_sha256,
-        )
+    payload = _extract_model_fields(
+        evidence, ModelBaseRateEvidence, exc_cls=PriorShiftCalibrationError
     )
+    payload.pop("evidence_sha256")
+    payload["empirical_model_base_rate"] = rate
+    expected_sha = canonical_sha256(payload)
     if not _safe_compare_digest(evidence.evidence_sha256, expected_sha):
         raise PriorShiftCalibrationError("ModelBaseRateEvidence SHA-256 mismatch")
     return True
@@ -1335,21 +1227,11 @@ def build_model_base_rate_evidence(
     """Build a PIT-sealed ModelBaseRateEvidence from unlabelled raw TDM predictions."""
     if not isinstance(model_id, str) or not model_id.strip():
         raise PriorShiftCalibrationError("model_id must be a non-empty string")
-    if type(allow_postwall_live) is not bool:
-        raise PitIntegrityError("allow_postwall_live must be strict bool")
+    _evidence_window(window_start_utc, window_end_utc, allow_postwall_live)
     if len(unlabelled_raw_predictions) < MIN_BASE_RATE_OBSERVATIONS:
         raise PriorShiftCalibrationError(
             f"unlabelled_raw_predictions requires >= {MIN_BASE_RATE_OBSERVATIONS} samples"
         )
-    _format_utc_datetime(window_start_utc)
-    _format_utc_datetime(window_end_utc)
-    _assert_window_excludes_sealed_holdout(
-        window_start_utc,
-        window_end_utc,
-        allow_postwall_live=allow_postwall_live,
-        label="Model base-rate window",
-    )
-
     parsed = [
         _require_open_unit_interval(v, field_name=f"unlabelled_raw_predictions[{i}]")
         for i, v in enumerate(unlabelled_raw_predictions)
@@ -1359,20 +1241,7 @@ def build_model_base_rate_evidence(
     _require_open_unit_interval(mean_p, field_name="empirical_model_base_rate", max_sig_digits=50)
     preds_sha = canonical_sha256(parsed)
     cleaned_model = model_id.strip()
-    ev_sha = canonical_sha256(
-        _model_base_rate_evidence_payload(
-            schema_version="tier0.model-base-rate-evidence.v1",
-            track=track,
-            model_id=cleaned_model,
-            window_start_utc=window_start_utc,
-            window_end_utc=window_end_utc,
-            allow_postwall_live=allow_postwall_live,
-            n_predictions=len(parsed),
-            empirical_model_base_rate=mean_p,
-            predictions_sha256=preds_sha,
-        )
-    )
-    return ModelBaseRateEvidence(
+    fields: dict[str, Any] = dict(
         track=track,
         model_id=cleaned_model,
         window_start_utc=window_start_utc,
@@ -1381,7 +1250,10 @@ def build_model_base_rate_evidence(
         n_predictions=len(parsed),
         empirical_model_base_rate=mean_p,
         predictions_sha256=preds_sha,
-        evidence_sha256=ev_sha,
+    )
+    schema = ModelBaseRateEvidence.model_fields["schema_version"].default
+    return ModelBaseRateEvidence(
+        **fields, evidence_sha256=canonical_sha256(dict(schema_version=schema, **fields))
     )
 
 
@@ -1404,43 +1276,10 @@ def _compute_prior_shift_50d(
             raise PriorShiftCalibrationError(
                 f"Calibrated probability collapsed outside (0, 1): {calibrated_p}"
             )
-        hist_odds = historical_base_rate / (_ONE - historical_base_rate)
-        model_odds = model_base_rate / (_ONE - model_base_rate)
-        log_odds_shift = hist_odds.ln() - model_odds.ln()
+        log_odds_shift = _shadow._log_odds_shift(historical_base_rate, model_base_rate)
         if not log_odds_shift.is_finite():
             raise PriorShiftCalibrationError("Non-finite log_odds_shift computed")
         return calibrated_p, log_odds_shift
-
-
-def _calibrated_prob_digest_payload(
-    *,
-    schema_version: str,
-    prior_shifted: bool,
-    identity_shift: bool,
-    raw_p: Decimal,
-    model_base_rate: Decimal,
-    historical_base_rate: Decimal,
-    calibrated_p: Decimal,
-    log_odds_shift: Decimal,
-    source_id: str,
-    calibration_regime: str,
-    base_rate_evidence_sha256: str | None,
-    model_base_rate_evidence_sha256: str | None,
-) -> dict[str, Any]:
-    return {
-        "schema_version": schema_version,
-        "prior_shifted": prior_shifted,
-        "identity_shift": identity_shift,
-        "raw_p": raw_p,
-        "model_base_rate": model_base_rate,
-        "historical_base_rate": historical_base_rate,
-        "calibrated_p": calibrated_p,
-        "log_odds_shift": log_odds_shift,
-        "source_id": source_id,
-        "calibration_regime": calibration_regime,
-        "base_rate_evidence_sha256": base_rate_evidence_sha256,
-        "model_base_rate_evidence_sha256": model_base_rate_evidence_sha256,
-    }
 
 
 class CalibratedProbability(BaseModel):
@@ -1470,6 +1309,20 @@ class CalibratedProbability(BaseModel):
         return self
 
 
+def _calibrated_prob_digest_payload(**fields: Any) -> dict[str, Any]:
+    """The v1 seal binds nested evidence by digest only."""
+    excluded = {"calibration_receipt_sha256", "base_rate_evidence", "model_base_rate_evidence"}
+    return {k: fields[k] for k in CalibratedProbability.model_fields.keys() - excluded}
+
+
+def _calibration_source(source_id: str, calibration_regime: str) -> tuple[str, str]:
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise PriorShiftCalibrationError("source_id must be a non-empty string")
+    if not isinstance(calibration_regime, str) or not calibration_regime.strip():
+        raise PriorShiftCalibrationError("calibration_regime must be a non-empty string")
+    return source_id.strip(), calibration_regime.strip()
+
+
 def verify_calibrated_probability(receipt: CalibratedProbability) -> bool:
     """Recompute 50-digit Bayes prior shift, embedded evidence bindings, & SHA-256."""
     if not isinstance(receipt, CalibratedProbability):
@@ -1482,10 +1335,7 @@ def verify_calibrated_probability(receipt: CalibratedProbability) -> bool:
         raise UnshiftedProbabilityError("CalibratedProbability.prior_shifted must be True")
     if type(receipt.identity_shift) is not bool:
         raise UnshiftedProbabilityError("CalibratedProbability.identity_shift must be strict bool")
-    if not isinstance(receipt.source_id, str) or not receipt.source_id.strip():
-        raise PriorShiftCalibrationError("source_id must be a non-empty string")
-    if not isinstance(receipt.calibration_regime, str) or not receipt.calibration_regime.strip():
-        raise PriorShiftCalibrationError("calibration_regime must be a non-empty string")
+    _calibration_source(receipt.source_id, receipt.calibration_regime)
 
     raw_p = _require_open_unit_interval(receipt.raw_p, field_name="raw_p", max_sig_digits=50)
     pi_model = _require_open_unit_interval(
@@ -1562,27 +1412,36 @@ def verify_calibrated_probability(receipt: CalibratedProbability) -> bool:
                 f"log_odds_shift mismatch: expected {expected_log_shift}, got {log_shift}"
             )
 
-    expected_sha = canonical_sha256(
-        _calibrated_prob_digest_payload(
-            schema_version=receipt.schema_version,
-            prior_shifted=receipt.prior_shifted,
-            identity_shift=receipt.identity_shift,
-            raw_p=raw_p,
-            model_base_rate=pi_model,
-            historical_base_rate=pi_hist,
-            calibrated_p=cal_p,
-            log_odds_shift=log_shift,
-            source_id=receipt.source_id,
-            calibration_regime=receipt.calibration_regime,
-            base_rate_evidence_sha256=receipt.base_rate_evidence_sha256,
-            model_base_rate_evidence_sha256=receipt.model_base_rate_evidence_sha256,
-        )
+    fields = _extract_model_fields(
+        receipt, CalibratedProbability, exc_cls=UnshiftedProbabilityError
     )
+    fields.update(
+        raw_p=raw_p,
+        model_base_rate=pi_model,
+        historical_base_rate=pi_hist,
+        calibrated_p=cal_p,
+        log_odds_shift=log_shift,
+    )
+    expected_sha = canonical_sha256(_calibrated_prob_digest_payload(**fields))
     if not _safe_compare_digest(receipt.calibration_receipt_sha256, expected_sha):
         raise UnshiftedProbabilityError(
             "CalibratedProbability SHA-256 receipt mismatch (possible tampering)"
         )
     return True
+
+
+def _resolve_prior(
+    value: NumericInput | None, empirical: Decimal | None, name: str, evidence_name: str
+) -> Decimal:
+    if value is None:
+        if empirical is None:
+            raise PriorShiftCalibrationError(f"Provide {name} or {evidence_name}")
+        return empirical
+    rate = _require_open_unit_interval(value, field_name=name, max_sig_digits=50)
+    with localcontext(_DEC_CTX):
+        if empirical is not None and abs(rate - empirical) > Decimal("1e-24"):
+            raise PriorShiftCalibrationError(f"{name} disagrees with {evidence_name}")
+    return rate
 
 
 def prior_shift_probability(
@@ -1596,52 +1455,26 @@ def prior_shift_probability(
     calibration_regime: str = "historical_base_rate",
 ) -> CalibratedProbability:
     """Apply 1-parameter Bayes odds/log-odds prior shift in 50-digit Decimal (arXiv:2611.26716)."""
-    if not isinstance(source_id, str) or not source_id.strip():
-        raise PriorShiftCalibrationError("source_id must be a non-empty string")
-    if not isinstance(calibration_regime, str) or not calibration_regime.strip():
-        raise PriorShiftCalibrationError("calibration_regime must be a non-empty string")
-
+    cleaned_source, cleaned_regime = _calibration_source(source_id, calibration_regime)
     raw_dec = _require_open_unit_interval(p_raw, field_name="p_raw", max_sig_digits=50)
-
-    model_ev_sha: str | None = None
     if model_base_rate_evidence is not None:
         verify_model_base_rate_evidence(model_base_rate_evidence)
-        model_ev_sha = model_base_rate_evidence.evidence_sha256
-        if pi_model is None:
-            model_dec = model_base_rate_evidence.empirical_model_base_rate
-        else:
-            model_dec = _require_open_unit_interval(
-                pi_model, field_name="pi_model", max_sig_digits=50
-            )
-            with localcontext(_DEC_CTX):
-                if abs(model_dec - model_base_rate_evidence.empirical_model_base_rate) > Decimal(
-                    "1e-24"
-                ):
-                    raise PriorShiftCalibrationError(
-                        "pi_model disagrees with model_base_rate_evidence"
-                    )
-    else:
-        if pi_model is None:
-            raise PriorShiftCalibrationError("Provide pi_model or model_base_rate_evidence")
-        model_dec = _require_open_unit_interval(pi_model, field_name="pi_model", max_sig_digits=50)
-
-    hist_ev_sha: str | None = None
     if base_rate_evidence is not None:
         verify_historical_base_rate_evidence(base_rate_evidence)
-        hist_ev_sha = base_rate_evidence.evidence_sha256
-        if pi_hist is None:
-            hist_dec = base_rate_evidence.empirical_base_rate
-        else:
-            hist_dec = _require_open_unit_interval(pi_hist, field_name="pi_hist", max_sig_digits=50)
-            with localcontext(_DEC_CTX):
-                if abs(hist_dec - base_rate_evidence.empirical_base_rate) > Decimal("1e-24"):
-                    raise PriorShiftCalibrationError(
-                        "pi_hist disagrees with base_rate_evidence.empirical_base_rate"
-                    )
-    else:
-        if pi_hist is None:
-            raise PriorShiftCalibrationError("Provide pi_hist or base_rate_evidence")
-        hist_dec = _require_open_unit_interval(pi_hist, field_name="pi_hist", max_sig_digits=50)
+    model_dec = _resolve_prior(
+        pi_model,
+        model_base_rate_evidence.empirical_model_base_rate
+        if model_base_rate_evidence is not None
+        else None,
+        "pi_model",
+        "model_base_rate_evidence",
+    )
+    hist_dec = _resolve_prior(
+        pi_hist,
+        base_rate_evidence.empirical_base_rate if base_rate_evidence is not None else None,
+        "pi_hist",
+        "base_rate_evidence",
+    )
 
     if (
         base_rate_evidence is not None
@@ -1654,28 +1487,9 @@ def prior_shift_probability(
         )
 
     calibrated_p, log_odds_shift = _compute_prior_shift_50d(raw_dec, model_dec, hist_dec)
-    identity_shift = model_dec == hist_dec
-    cleaned_source = source_id.strip()
-    cleaned_regime = calibration_regime.strip()
-    digest = canonical_sha256(
-        _calibrated_prob_digest_payload(
-            schema_version="tier0.calibrated-probability.v1",
-            prior_shifted=True,
-            identity_shift=identity_shift,
-            raw_p=raw_dec,
-            model_base_rate=model_dec,
-            historical_base_rate=hist_dec,
-            calibrated_p=calibrated_p,
-            log_odds_shift=log_odds_shift,
-            source_id=cleaned_source,
-            calibration_regime=cleaned_regime,
-            base_rate_evidence_sha256=hist_ev_sha,
-            model_base_rate_evidence_sha256=model_ev_sha,
-        )
-    )
-    return CalibratedProbability(
+    fields: dict[str, Any] = dict(
         prior_shifted=True,
-        identity_shift=identity_shift,
+        identity_shift=model_dec == hist_dec,
         raw_p=raw_dec,
         model_base_rate=model_dec,
         historical_base_rate=hist_dec,
@@ -1685,10 +1499,19 @@ def prior_shift_probability(
         calibration_regime=cleaned_regime,
         base_rate_evidence=base_rate_evidence,
         model_base_rate_evidence=model_base_rate_evidence,
-        base_rate_evidence_sha256=hist_ev_sha,
-        model_base_rate_evidence_sha256=model_ev_sha,
-        calibration_receipt_sha256=digest,
+        base_rate_evidence_sha256=(
+            base_rate_evidence.evidence_sha256 if base_rate_evidence is not None else None
+        ),
+        model_base_rate_evidence_sha256=(
+            model_base_rate_evidence.evidence_sha256
+            if model_base_rate_evidence is not None
+            else None
+        ),
     )
+    payload = _calibrated_prob_digest_payload(
+        schema_version=CalibratedProbability.model_fields["schema_version"].default, **fields
+    )
+    return CalibratedProbability(**fields, calibration_receipt_sha256=canonical_sha256(payload))
 
 
 class CalibrationBin(BaseModel):
@@ -1758,72 +1581,30 @@ def compute_ece(
         parsed_outcomes.append(y_dec)
 
     n = len(parsed_probs)
-    n_dec = Decimal(n)
-    n_bins_dec = Decimal(n_bins)
-    bucket_probs: list[list[Decimal]] = [[] for _ in range(n_bins)]
-    bucket_outcomes: list[list[Decimal]] = [[] for _ in range(n_bins)]
-
     with localcontext(_DEC_CTX):
-        for p_dec, y_dec in zip(parsed_probs, parsed_outcomes, strict=True):
-            b_idx = n_bins - 1 if p_dec == _ONE else min(int(p_dec * n_bins_dec), n_bins - 1)
-            bucket_probs[b_idx].append(p_dec)
-            bucket_outcomes[b_idx].append(y_dec)
-
-        ece = _ZERO
-        bins_out: list[CalibrationBin] = []
-        for idx in range(n_bins):
-            lower = Decimal(idx) / n_bins_dec
-            upper = Decimal(idx + 1) / n_bins_dec
-            cnt = len(bucket_probs[idx])
-            if cnt == 0:
-                bins_out.append(
-                    CalibrationBin(
-                        bin_index=idx,
-                        lower_bound=lower,
-                        upper_bound=upper,
-                        count=0,
-                        mean_confidence=None,
-                        empirical_accuracy=None,
-                        abs_gap=_ZERO,
-                    )
-                )
-            else:
-                cnt_dec = Decimal(cnt)
-                conf = sum(bucket_probs[idx], _ZERO) / cnt_dec
-                acc = sum(bucket_outcomes[idx], _ZERO) / cnt_dec
-                gap = abs(acc - conf)
-                ece += (cnt_dec / n_dec) * gap
-                bins_out.append(
-                    CalibrationBin(
-                        bin_index=idx,
-                        lower_bound=lower,
-                        upper_bound=upper,
-                        count=cnt,
-                        mean_confidence=conf,
-                        empirical_accuracy=acc,
-                        abs_gap=gap,
-                    )
-                )
-
-        brier = (
-            sum(
-                ((p - y) * (p - y) for p, y in zip(parsed_probs, parsed_outcomes, strict=True)),
-                _ZERO,
-            )
-            / n_dec
+        brier, ece, bins = _shadow._decimal_calibration_metrics(
+            parsed_probs, parsed_outcomes, n_bins
         )
-        mean_pred = sum(parsed_probs, _ZERO) / n_dec
-        emp_rate = sum(parsed_outcomes, _ZERO) / n_dec
-
-    return EceReport(
-        n_samples=n,
-        n_bins=n_bins,
-        ece=ece,
-        brier_score=brier,
-        mean_predicted_prob=mean_pred,
-        empirical_base_rate=emp_rate,
-        bins=tuple(bins_out),
-    )
+        return EceReport(
+            n_samples=n,
+            n_bins=n_bins,
+            ece=ece,
+            brier_score=brier,
+            mean_predicted_prob=sum(parsed_probs, _ZERO) / n,
+            empirical_base_rate=sum(parsed_outcomes, _ZERO) / n,
+            bins=tuple(
+                CalibrationBin(
+                    bin_index=i,
+                    lower_bound=Decimal(i) / n_bins,
+                    upper_bound=Decimal(i + 1) / n_bins,
+                    count=count,
+                    mean_confidence=confidence,
+                    empirical_accuracy=accuracy,
+                    abs_gap=gap,
+                )
+                for i, (count, confidence, accuracy, gap) in enumerate(bins)
+            ),
+        )
 
 
 class HistoricalPriorShiftCalibrator:
@@ -1844,14 +1625,11 @@ class HistoricalPriorShiftCalibrator:
             decision_ts_utc=decision_ts_utc,
             expected_track=base_rate_evidence.track,
         )
-        if not isinstance(source_id, str) or not source_id.strip():
-            raise PriorShiftCalibrationError("source_id must be a non-empty string")
-        if not isinstance(calibration_regime, str) or not calibration_regime.strip():
-            raise PriorShiftCalibrationError("calibration_regime must be a non-empty string")
         self._base_rate_evidence = base_rate_evidence
         self._model_base_rate_evidence = model_base_rate_evidence
-        self._source_id = source_id.strip()
-        self._calibration_regime = calibration_regime.strip()
+        self._source_id, self._calibration_regime = _calibration_source(
+            source_id, calibration_regime
+        )
         self._decision_ts_utc = decision_ts_utc
 
     @property
@@ -1929,44 +1707,62 @@ class CalibratedDecisionEv(BaseModel):
         return self
 
 
-def _ev_digest_payload(ev_fields: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "schema_version": ev_fields["schema_version"],
-        "paper_only": ev_fields["paper_only"],
-        "live_execution_enabled": ev_fields["live_execution_enabled"],
-        "order_eligible": ev_fields["order_eligible"],
-        "semi_auto_confirmed": ev_fields["semi_auto_confirmed"],
-        "calibration_receipt_sha256": ev_fields["calibration_receipt_sha256"],
-        "win_payoff_bps": ev_fields["win_payoff_bps"],
-        "loss_payoff_bps": ev_fields["loss_payoff_bps"],
-        "roundtrip_cost_bps": ev_fields["roundtrip_cost_bps"],
-        "net_win_bps": ev_fields["net_win_bps"],
-        "net_loss_bps": ev_fields["net_loss_bps"],
-        "gross_ev_bps": ev_fields["gross_ev_bps"],
-        "net_ev_bps": ev_fields["net_ev_bps"],
-        "net_payoff_ratio_b": ev_fields["net_payoff_ratio_b"],
-        "full_kelly_risk_fraction": ev_fields["full_kelly_risk_fraction"],
-        "kelly_fraction_scale": ev_fields["kelly_fraction_scale"],
-        "max_risk_fraction": ev_fields["max_risk_fraction"],
-        "max_notional_fraction": ev_fields["max_notional_fraction"],
-        "bounded_risk_fraction": ev_fields["bounded_risk_fraction"],
-        "bounded_notional_fraction": ev_fields["bounded_notional_fraction"],
-        "allow_unattested_shift": ev_fields["allow_unattested_shift"],
-        "edge_positive": ev_fields["edge_positive"],
+def _ev_digest_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep v1 defaults and bind the nested calibration by its verified digest."""
+    excluded = {"calibrated_probability", "ev_receipt_sha256"}
+    payload = {
+        name: fields.get(name, field.default)
+        for name, field in CalibratedDecisionEv.model_fields.items()
+        if name not in excluded
     }
+    probability = fields["calibrated_probability"]
+    payload["calibration_receipt_sha256"] = probability.calibration_receipt_sha256
+    return payload
 
 
 def _compute_ev_values(
     calibrated_prob: CalibratedProbability,
     *,
-    win_payoff_bps: Decimal,
-    loss_payoff_bps: Decimal,
-    roundtrip_cost_bps: Decimal,
-    kelly_fraction_scale: Decimal,
-    max_risk_fraction: Decimal,
-    max_notional_fraction: Decimal,
+    win_payoff_bps: NumericInput,
+    loss_payoff_bps: NumericInput,
+    roundtrip_cost_bps: NumericInput,
+    kelly_fraction_scale: NumericInput,
+    max_risk_fraction: NumericInput,
+    max_notional_fraction: NumericInput,
     allow_unattested_shift: bool,
+    max_sig_digits: int = _MAX_DECIMAL_SIGNIFICANT_DIGITS,
 ) -> dict[str, Any]:
+    def bounded(value: NumericInput, name: str, upper: Decimal) -> Decimal:
+        dec = _to_finite_decimal(
+            value,
+            field_name=name,
+            exc_cls=PriorShiftCalibrationError,
+            max_sig_digits=max_sig_digits,
+        )
+        if not _ZERO < dec <= upper:
+            raise PriorShiftCalibrationError(f"{name} must lie in (0, {upper}], got {dec}")
+        return dec
+
+    win_payoff_bps = bounded(win_payoff_bps, "win_payoff_bps", MAX_PAYOFF_BPS)
+    loss_payoff_bps = bounded(loss_payoff_bps, "loss_payoff_bps", MAX_PAYOFF_BPS)
+    roundtrip_cost_bps = _to_finite_decimal(
+        roundtrip_cost_bps,
+        field_name="roundtrip_cost_bps",
+        exc_cls=PriorShiftCalibrationError,
+        max_sig_digits=max_sig_digits,
+    )
+    if roundtrip_cost_bps < _ZERO:
+        raise PriorShiftCalibrationError(
+            f"roundtrip_cost_bps must be >= 0, got {roundtrip_cost_bps}"
+        )
+    kelly_fraction_scale = bounded(
+        kelly_fraction_scale, "kelly_fraction_scale", MAX_FRACTIONAL_KELLY_CAP
+    )
+    max_risk_fraction = bounded(max_risk_fraction, "max_risk_fraction", MAX_ALLOWED_RISK_FRACTION)
+    max_notional_fraction = bounded(
+        max_notional_fraction, "max_notional_fraction", MAX_ALLOWED_NOTIONAL_FRACTION
+    )
+
     with localcontext(_DEC_CTX):
         p = calibrated_prob.calibrated_p
         q = _ONE - p
@@ -1991,12 +1787,7 @@ def _compute_ev_values(
         edge_positive = net_ev_bps > _ZERO
 
     return {
-        "schema_version": "tier0.calibrated-decision-ev.v1",
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "order_eligible": False,
-        "semi_auto_confirmed": False,
-        "calibration_receipt_sha256": calibrated_prob.calibration_receipt_sha256,
+        "calibrated_probability": calibrated_prob,
         "win_payoff_bps": win_payoff_bps,
         "loss_payoff_bps": loss_payoff_bps,
         "roundtrip_cost_bps": roundtrip_cost_bps,
@@ -2054,70 +1845,16 @@ def verify_calibrated_decision_ev(ev: CalibratedDecisionEv) -> bool:
         ev.calibrated_probability, allow_unattested_shift=ev.allow_unattested_shift
     )
 
-    win_bps = _to_finite_decimal(
-        ev.win_payoff_bps,
-        field_name="win_payoff_bps",
-        exc_cls=PriorShiftCalibrationError,
-        max_sig_digits=50,
-    )
-    loss_bps = _to_finite_decimal(
-        ev.loss_payoff_bps,
-        field_name="loss_payoff_bps",
-        exc_cls=PriorShiftCalibrationError,
-        max_sig_digits=50,
-    )
-    cost_bps = _to_finite_decimal(
-        ev.roundtrip_cost_bps,
-        field_name="roundtrip_cost_bps",
-        exc_cls=PriorShiftCalibrationError,
-        max_sig_digits=50,
-    )
-    k_scale = _to_finite_decimal(
-        ev.kelly_fraction_scale,
-        field_name="kelly_fraction_scale",
-        exc_cls=PriorShiftCalibrationError,
-        max_sig_digits=50,
-    )
-    max_risk = _to_finite_decimal(
-        ev.max_risk_fraction,
-        field_name="max_risk_fraction",
-        exc_cls=PriorShiftCalibrationError,
-        max_sig_digits=50,
-    )
-    max_notional = _to_finite_decimal(
-        ev.max_notional_fraction,
-        field_name="max_notional_fraction",
-        exc_cls=PriorShiftCalibrationError,
-        max_sig_digits=50,
-    )
-    if not (_ZERO < win_bps <= MAX_PAYOFF_BPS) or not (_ZERO < loss_bps <= MAX_PAYOFF_BPS):
-        raise PriorShiftCalibrationError(
-            f"win_payoff_bps and loss_payoff_bps must lie in (0, {MAX_PAYOFF_BPS}]"
-        )
-    if cost_bps < _ZERO:
-        raise PriorShiftCalibrationError("roundtrip_cost_bps must be >= 0")
-    if not (_ZERO < k_scale <= MAX_FRACTIONAL_KELLY_CAP):
-        raise PriorShiftCalibrationError(
-            f"kelly_fraction_scale must lie in (0, {MAX_FRACTIONAL_KELLY_CAP}]"
-        )
-    if not (_ZERO < max_risk <= MAX_ALLOWED_RISK_FRACTION):
-        raise PriorShiftCalibrationError(
-            f"max_risk_fraction must lie in (0, {MAX_ALLOWED_RISK_FRACTION}]"
-        )
-    if not (_ZERO < max_notional <= MAX_ALLOWED_NOTIONAL_FRACTION):
-        raise PriorShiftCalibrationError(
-            f"max_notional_fraction must lie in (0, {MAX_ALLOWED_NOTIONAL_FRACTION}]"
-        )
-
     expected = _compute_ev_values(
         ev.calibrated_probability,
-        win_payoff_bps=win_bps,
-        loss_payoff_bps=loss_bps,
-        roundtrip_cost_bps=cost_bps,
-        kelly_fraction_scale=k_scale,
-        max_risk_fraction=max_risk,
-        max_notional_fraction=max_notional,
+        win_payoff_bps=ev.win_payoff_bps,
+        loss_payoff_bps=ev.loss_payoff_bps,
+        roundtrip_cost_bps=ev.roundtrip_cost_bps,
+        kelly_fraction_scale=ev.kelly_fraction_scale,
+        max_risk_fraction=ev.max_risk_fraction,
+        max_notional_fraction=ev.max_notional_fraction,
         allow_unattested_shift=ev.allow_unattested_shift,
+        max_sig_digits=50,
     )
     tol = Decimal("1e-24")
     with localcontext(_DEC_CTX):
@@ -2144,34 +1881,8 @@ def verify_calibrated_decision_ev(ev: CalibratedDecisionEv) -> bool:
     if ev.edge_positive is not expected["edge_positive"]:
         raise ReceiptVerificationError("CalibratedDecisionEv.edge_positive mismatch")
 
-    expected_sha = canonical_sha256(
-        _ev_digest_payload(
-            {
-                "schema_version": ev.schema_version,
-                "paper_only": ev.paper_only,
-                "live_execution_enabled": ev.live_execution_enabled,
-                "order_eligible": ev.order_eligible,
-                "semi_auto_confirmed": ev.semi_auto_confirmed,
-                "calibration_receipt_sha256": ev.calibrated_probability.calibration_receipt_sha256,
-                "win_payoff_bps": ev.win_payoff_bps,
-                "loss_payoff_bps": ev.loss_payoff_bps,
-                "roundtrip_cost_bps": ev.roundtrip_cost_bps,
-                "net_win_bps": ev.net_win_bps,
-                "net_loss_bps": ev.net_loss_bps,
-                "gross_ev_bps": ev.gross_ev_bps,
-                "net_ev_bps": ev.net_ev_bps,
-                "net_payoff_ratio_b": ev.net_payoff_ratio_b,
-                "full_kelly_risk_fraction": ev.full_kelly_risk_fraction,
-                "kelly_fraction_scale": ev.kelly_fraction_scale,
-                "max_risk_fraction": ev.max_risk_fraction,
-                "max_notional_fraction": ev.max_notional_fraction,
-                "bounded_risk_fraction": ev.bounded_risk_fraction,
-                "bounded_notional_fraction": ev.bounded_notional_fraction,
-                "allow_unattested_shift": ev.allow_unattested_shift,
-                "edge_positive": ev.edge_positive,
-            }
-        )
-    )
+    fields = _extract_model_fields(ev, CalibratedDecisionEv, exc_cls=ReceiptVerificationError)
+    expected_sha = canonical_sha256(_ev_digest_payload(fields))
     if not _safe_compare_digest(ev.ev_receipt_sha256, expected_sha):
         raise ReceiptVerificationError("CalibratedDecisionEv SHA-256 mismatch")
     return True
@@ -2195,85 +1906,18 @@ def compute_calibrated_decision_ev(
     verify_calibrated_probability(calibrated_prob)
     _require_attested_shift_evidence(calibrated_prob, allow_unattested_shift=allow_unattested_shift)
 
-    win_bps = _to_finite_decimal(
-        win_payoff_bps, field_name="win_payoff_bps", exc_cls=PriorShiftCalibrationError
-    )
-    loss_bps = _to_finite_decimal(
-        loss_payoff_bps, field_name="loss_payoff_bps", exc_cls=PriorShiftCalibrationError
-    )
-    cost_bps = _to_finite_decimal(
-        roundtrip_cost_bps, field_name="roundtrip_cost_bps", exc_cls=PriorShiftCalibrationError
-    )
-    k_scale = _to_finite_decimal(
-        kelly_fraction_scale,
-        field_name="kelly_fraction_scale",
-        exc_cls=PriorShiftCalibrationError,
-    )
-    max_risk = _to_finite_decimal(
-        max_risk_fraction,
-        field_name="max_risk_fraction",
-        exc_cls=PriorShiftCalibrationError,
-    )
-    max_notional = _to_finite_decimal(
-        max_notional_fraction,
-        field_name="max_notional_fraction",
-        exc_cls=PriorShiftCalibrationError,
-    )
-
-    if not (_ZERO < win_bps <= MAX_PAYOFF_BPS):
-        raise PriorShiftCalibrationError(
-            f"win_payoff_bps must lie in (0, {MAX_PAYOFF_BPS}], got {win_bps}"
-        )
-    if not (_ZERO < loss_bps <= MAX_PAYOFF_BPS):
-        raise PriorShiftCalibrationError(
-            f"loss_payoff_bps must lie in (0, {MAX_PAYOFF_BPS}], got {loss_bps}"
-        )
-    if cost_bps < _ZERO:
-        raise PriorShiftCalibrationError(f"roundtrip_cost_bps must be >= 0, got {cost_bps}")
-    if not (_ZERO < k_scale <= MAX_FRACTIONAL_KELLY_CAP):
-        raise PriorShiftCalibrationError(
-            f"kelly_fraction_scale must lie in (0, {MAX_FRACTIONAL_KELLY_CAP}], got {k_scale}"
-        )
-    if not (_ZERO < max_risk <= MAX_ALLOWED_RISK_FRACTION):
-        raise PriorShiftCalibrationError(
-            f"max_risk_fraction must lie in (0, {MAX_ALLOWED_RISK_FRACTION}], got {max_risk}"
-        )
-    if not (_ZERO < max_notional <= MAX_ALLOWED_NOTIONAL_FRACTION):
-        raise PriorShiftCalibrationError(
-            f"max_notional_fraction must lie in (0, {MAX_ALLOWED_NOTIONAL_FRACTION}], "
-            f"got {max_notional}"
-        )
-
     vals = _compute_ev_values(
         calibrated_prob,
-        win_payoff_bps=win_bps,
-        loss_payoff_bps=loss_bps,
-        roundtrip_cost_bps=cost_bps,
-        kelly_fraction_scale=k_scale,
-        max_risk_fraction=max_risk,
-        max_notional_fraction=max_notional,
+        win_payoff_bps=win_payoff_bps,
+        loss_payoff_bps=loss_payoff_bps,
+        roundtrip_cost_bps=roundtrip_cost_bps,
+        kelly_fraction_scale=kelly_fraction_scale,
+        max_risk_fraction=max_risk_fraction,
+        max_notional_fraction=max_notional_fraction,
         allow_unattested_shift=allow_unattested_shift,
     )
-    digest = canonical_sha256(_ev_digest_payload(vals))
     return CalibratedDecisionEv(
-        calibrated_probability=calibrated_prob,
-        win_payoff_bps=vals["win_payoff_bps"],
-        loss_payoff_bps=vals["loss_payoff_bps"],
-        roundtrip_cost_bps=vals["roundtrip_cost_bps"],
-        net_win_bps=vals["net_win_bps"],
-        net_loss_bps=vals["net_loss_bps"],
-        gross_ev_bps=vals["gross_ev_bps"],
-        net_ev_bps=vals["net_ev_bps"],
-        net_payoff_ratio_b=vals["net_payoff_ratio_b"],
-        full_kelly_risk_fraction=vals["full_kelly_risk_fraction"],
-        kelly_fraction_scale=vals["kelly_fraction_scale"],
-        max_risk_fraction=vals["max_risk_fraction"],
-        max_notional_fraction=vals["max_notional_fraction"],
-        bounded_risk_fraction=vals["bounded_risk_fraction"],
-        bounded_notional_fraction=vals["bounded_notional_fraction"],
-        allow_unattested_shift=vals["allow_unattested_shift"],
-        edge_positive=vals["edge_positive"],
-        ev_receipt_sha256=digest,
+        **vals, ev_receipt_sha256=canonical_sha256(_ev_digest_payload(vals))
     )
 
 
@@ -4364,8 +4008,18 @@ def _mapie_geometry(scores: tuple[Decimal, ...], point: Decimal, alpha: Decimal)
     """Apply MAPIE's finite-sample correction to ordinals so ties and Decimal digits survive."""
     # MAPIE 1.6 exposes only float bounds through predict_interval. Use its own
     # correction on one-based positions to recover the exact Decimal at that rank.
+    import mapie
     from mapie.conformity_scores import AbsoluteConformityScore
-    from mapie.utils import _compute_regression_quantile
+
+    version = getattr(mapie, "__version__", None)
+    if not isinstance(version, str) or not re.fullmatch(r"1\.6\.\d+", version):
+        raise JevDecisionEngineError(
+            f"MAPIE >=1.6,<1.7 required, got {version!r}. Revalidate the private quantile API."
+        )
+    try:
+        from mapie.utils import _compute_regression_quantile
+    except ImportError as err:
+        raise JevDecisionEngineError("MAPIE _compute_regression_quantile unavailable") from err
 
     with localcontext(_DEC_CTX):
         coverage = _ONE - alpha

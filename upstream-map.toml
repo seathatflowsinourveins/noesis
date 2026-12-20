@@ -1067,7 +1067,7 @@ upstream = "mapie"
 adr = "ADR-0056"
 secondary_upstreams = ["pydantic", "numpy"]
 disposition = "frozen_self_invention_debt"
-feature = "Frozen 6,441-LOC JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
+feature = "Frozen 6,095-LOC JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
 why = "MAPIE 1.6.0 supplies absolute scores, corrected regression quantiles and interval bounds. SplitConformalRegressor confirms eligible samples. JEV retains Decimal precision, PIT checks and v1 receipt attestations."
 
 [files."evals/lane_upstream_wiring/verify_lane_wiring.py"]
@@ -1671,7 +1671,7 @@ path = "evals/jev_decision_engine.py"
 adr = "ADR-0056"
 status = "frozen_delete_to_add"
 replacement_targets = ["mapie", "inspect-ai", "pydantic"]
-retirement_plan = "Freeze at 6,441 LOC (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
+retirement_plan = "Freeze at 6,095 LOC (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
 
 [[self_invention_debt_register.runners]]
 path = "evals/pr_review_eval_v2/ast_diff_context.py"
