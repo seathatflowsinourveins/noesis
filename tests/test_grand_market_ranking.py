@@ -12,6 +12,7 @@ from typing import Any
 import polars as pl
 import pytest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.tv_pack_fixtures import scan_json
 
 from tier0_sota import discovery as disc
 from tier0_sota.live import paper_farm, runner, scanner
@@ -868,7 +869,7 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
         "first_hint_unusual_volume_movers": [candidates[0], candidates[1]],
         "grand_market_ranking": grand_doc,
     }
-    movers_path.write_text(json.dumps(movers_doc, indent=2), encoding="utf-8")
+    movers_path.write_text(scan_json(movers_doc, indent=2), encoding="utf-8")
 
     # 1) Paper farm ingestion quarantines disarmed MU and keeps NVDA grand-ranking fields.
     paper_rows = paper_farm._paper_scanner_rows(movers_doc, {})

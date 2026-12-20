@@ -1530,44 +1530,44 @@ def _collect_executed_tv_alert_ids(
     return executed
 
 
-def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
-    """Read TV Half-Auto pack, compounding manifest, movers & DuckDB audit (semi_auto=False)."""
-    pack_dir = manifest_dir / "tv_sota_pack"
-    tickets_doc = _read_json_safe(pack_dir / "live_half_auto_tickets.json")
-    compounding_doc = _read_json_safe(pack_dir / "tv_compounding_manifest.json")
+def _collect_tv_half_auto_telemetry(
+    manifest_dir: Path,
+    *,
+    ticket_refresh: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    from tier0_sota.tv.tickets import pack_error, read_ticket_pack
+
+    try:
+        state, docs = read_ticket_pack(
+            manifest_dir / "tv_sota_pack", refresh=ticket_refresh, now_utc=now_utc
+        )
+        return _tv_figures(manifest_dir, state, docs)
+    except (Exception, SystemExit) as exc:
+        # Preserve independent execution/protection and scanner figures.
+        return _tv_figures(
+            manifest_dir, {"available": False, "reason": pack_error(exc), "age_secs": None}, {}
+        )
+
+
+def _tv_figures(
+    manifest_dir: Path, state: dict[str, Any], docs: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    tickets_doc = docs.get("live_half_auto_tickets", {})
+    compounding_doc = docs.get("tv_compounding_manifest", {})
     movers_doc = _read_json_safe(manifest_dir / "live_whole_market_movers_manifest.json")
-    cockpit_doc = _read_json_safe(pack_dir / "finos_tv_cockpit.json")
-    coord_doc = _read_json_safe(pack_dir / "tv_engine_coordination_manifest.json")
+    cockpit_doc = docs.get("finos_tv_cockpit", {})
+    coord_doc = docs.get("tv_engine_coordination_manifest", {})
     exec_doc = _read_json_safe(manifest_dir / "paper_farm_execution_status.json")
-    scan_presets_doc = _read_json_safe(pack_dir / "staged_scan_presets.json")
-    manual_presets_doc = _read_json_safe(pack_dir / "staged_tv_presets.json") or _read_json_safe(
-        manifest_dir / "staged_tv_presets.json"
-    )
+    scan_presets_doc = docs.get("staged_scan_presets", {})
+    manual_presets_doc = docs.get("staged_tv_presets", {})
     tickets_list = tickets_doc.get("tickets")
     standby_list = tickets_doc.get("standby_presets")
     scan_list = scan_presets_doc.get("presets")
     manual_list = manual_presets_doc.get("presets")
     movers_entries = movers_doc.get("entries")
 
-    audit_ids: set[str] = set()
-    for audit_db in (
-        pack_dir / "tv_half_auto_audit.duckdb",
-        manifest_dir / "tv_half_auto_audit.duckdb",
-    ):
-        if audit_db.is_file():
-            try:
-                with open_bounded_duckdb(audit_db, read_only=True) as conn:
-                    tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
-                    if "tv_staged_presets" in tables:
-                        for (aid,) in conn.execute(
-                            "SELECT DISTINCT alert_id FROM tv_staged_presets"
-                        ).fetchall():
-                            if aid is not None:
-                                audit_ids.add(str(aid))
-            except (OSError, duckdb.Error):
-                continue
-    audit_rows = len(audit_ids)
-
+    audit_rows = compounding_doc.get("duckdb_audit_rows")
     t_items = (
         [t for t in tickets_list if isinstance(t, dict)] if isinstance(tickets_list, list) else []
     )
@@ -1628,11 +1628,6 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
         if isinstance(compounding_doc.get("pine_shas"), dict)
         else {}
     )
-    if (
-        compounding_doc.get("pine_omni_sha256")
-        and "tier0_pure_upstream_sota_24x5.pine" not in pine_shas
-    ):
-        pine_shas["tier0_pure_upstream_sota_24x5.pine"] = str(compounding_doc["pine_omni_sha256"])
     top_symbols = (
         list(compounding_doc["top_symbols"])[:15]
         if isinstance(compounding_doc.get("top_symbols"), list) and compounding_doc["top_symbols"]
@@ -1763,7 +1758,8 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
             staged_stale_n += 1
         else:
             staged_active_n += 1
-    return {
+    figures: dict[str, Any] = {
+        **state,
         "schema_version": "tier0.tv-half-auto-telemetry.v1",
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
@@ -1794,7 +1790,7 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
         "feed_sources": feed_sources,
         "pine_omni_sha256": compounding_doc.get("pine_omni_sha256"),
         "pine_shas": pine_shas,
-        "order_presets_present": (pack_dir / "tv_order_presets.json").is_file(),
+        "order_presets_present": "order_presets_json" in (compounding_doc.get("artifacts") or {}),
         "finos_tv_cockpit_present": bool(cockpit_doc),
         "coordination_present": bool(coord_doc),
         "coordination_evaluated_count": int(coord_doc.get("staged_alerts_evaluated") or 0),
@@ -1813,6 +1809,37 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
         "generated_at_et": tickets_doc.get("generated_at_et")
         or compounding_doc.get("generated_at_et"),
     }
+    if not state["available"]:
+        for key in (
+            "tickets_count",
+            "ready_tickets_count",
+            "standby_presets_count",
+            "schema_validated_count",
+            "staged_scan_presets_count",
+            "staged_manual_presets_count",
+            "staged_presets_total",
+            "staged_alert_active_count",
+            "staged_alert_stale_count",
+            "duckdb_audit_rows",
+            "unusual_vol_count",
+            "darkpool_hits_count",
+            "darkpool_trf_covered_count",
+            "pine_shas",
+            "order_presets_present",
+            "finos_tv_cockpit_present",
+            "coordination_present",
+            "top_symbols",
+            "tv_openbb_rows",
+        ):
+            figures[key] = None
+    if not coord_doc:
+        for key in (
+            "coordination_evaluated_count",
+            "coordination_ready_count",
+            "coordination_blocked_count",
+        ):
+            figures[key] = None
+    return figures
 
 
 def _live_quantity(raw: Any, *, absolute: bool = False) -> float | None:
@@ -3436,6 +3463,7 @@ class PaperPerformanceAggregator:
         live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
         flat_anchors: Mapping[str, datetime | str | None] | None = None,
         anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+        ticket_refresh: Mapping[str, Any] | None = None,
         publication_generation_id: str | None = None,
     ) -> dict[str, Any]:
         """Aggregate the lanes into the performance manifest and the FINOS export.
@@ -3605,7 +3633,9 @@ class PaperPerformanceAggregator:
             "submitted_vs_filled_ratio": tca_summary["submitted_vs_filled_ratio"],
         }
         now_iso = datetime.now(UTC).isoformat()
-        tv_half_auto = _collect_tv_half_auto_telemetry(self.manifest_dir)
+        tv_half_auto = _collect_tv_half_auto_telemetry(
+            self.manifest_dir, ticket_refresh=ticket_refresh, now_utc=now_utc
+        )
         worker = _read_json_safe(self.manifest_dir / "paper_farm_execution_status.json")
         heartbeat = worker.get("generated_at_utc", "")
         try:
@@ -4083,7 +4113,7 @@ def build_finos_openbb_export(
         "paper_only": True,
         "live_execution_enabled": False,
         "openbb_rows": [per_lane[a] for a in accts],
-        "tv_openbb_rows": list((tv_half_auto or {}).get("tv_openbb_rows") or []),
+        "tv_openbb_rows": (tv_half_auto or {}).get("tv_openbb_rows"),
         "active_positions": list((tv_half_auto or {}).get("active_trailed_positions") or []),
         "venue_order_handles": dict((tv_half_auto or {}).get("venue_order_handles") or {}),
         "summary": summary,
@@ -4094,6 +4124,88 @@ def build_finos_openbb_export(
         "tv_half_auto": tv_half_auto or {},
         "live_tier1_telemetry": dict(live_tier1_telemetry or {}),
     }
+
+
+_TV_PACK_GAUGES = (
+    (
+        "tickets_count",
+        "tier0_tv_half_auto_tickets_count",
+        "tier0.tv_half_auto.tickets_count",
+        "TradingView Half-Auto extreme-mover tickets generated (qty=1, semi_auto_confirmed=false)",
+    ),
+    (
+        "ready_tickets_count",
+        "tier0_tv_half_auto_ready_tickets_count",
+        "tier0.tv_half_auto.ready_tickets_count",
+        "TradingView Half-Auto READY_HALF_AUTO actionable tickets count",
+    ),
+    (
+        "standby_presets_count",
+        "tier0_tv_half_auto_standby_presets_count",
+        "tier0.tv_half_auto.standby_presets_count",
+        "TradingView Half-Auto MONITOR_ONLY standby ranked presets count",
+    ),
+    (
+        "staged_presets_total",
+        "tier0_tv_half_auto_staged_presets_count",
+        "tier0.tv_half_auto.staged_presets_count",
+        "TradingView Half-Auto staged semi-auto presets total",
+    ),
+    (
+        "schema_validated_count",
+        "tier0_tv_half_auto_schema_validated_count",
+        "tier0.tv_half_auto.schema_validated_count",
+        "TradingView Half-Auto schema-validated alert tickets count",
+    ),
+    (
+        "duckdb_audit_rows",
+        "tier0_tv_half_auto_duckdb_audit_rows",
+        "tier0.tv_half_auto.duckdb_audit_rows",
+        "TradingView Half-Auto DuckDB persisted audit preset count",
+    ),
+    (
+        "unusual_vol_count",
+        "tier0_tv_half_auto_unusual_vol_count",
+        "tier0.tv_half_auto.unusual_vol_count",
+        "TradingView Half-Auto unusual volume buildup symbols count",
+    ),
+    (
+        "darkpool_hits_count",
+        "tier0_tv_half_auto_darkpool_hits_count",
+        "tier0.tv_half_auto.darkpool_hits_count",
+        "TradingView Half-Auto FINRA TRF darkpool hits (>=35% TRF ratio)",
+    ),
+    (
+        "darkpool_trf_covered_count",
+        "tier0_tv_half_auto_darkpool_trf_covered_count",
+        "tier0.tv_half_auto.darkpool_trf_covered_count",
+        "Symbols with non-null FINRA TRF darkpool telemetry coverage",
+    ),
+    (
+        "coordination_evaluated_count",
+        "tier0_tv_engine_coordination_evaluated_count",
+        "tier0.tv_engine_coordination.evaluated_count",
+        "Staged TradingView presets evaluated against Paper Farm & Nautilus SANDBOX parity",
+    ),
+    (
+        "coordination_ready_count",
+        "tier0_tv_engine_coordination_ready_count",
+        "tier0.tv_engine_coordination.ready_count",
+        "Staged TradingView presets ready for manual operator confirmation (semi_auto=false)",
+    ),
+    (
+        "staged_alert_active_count",
+        "tier0_staged_alert_active_count",
+        "tier0.staged_alert.active_count",
+        "Active current-session venue-stamped unexecuted staged TV presets",
+    ),
+    (
+        "staged_alert_stale_count",
+        "tier0_staged_alert_stale_count",
+        "tier0.staged_alert.stale_count",
+        "Stale cross-session, legacy, or already-executed staged TV presets requiring cleanup",
+    ),
+)
 
 
 def export_prometheus_metrics(
@@ -4380,51 +4492,9 @@ def export_prometheus_metrics(
     ).set(float(summary.get("submitted_vs_filled_ratio") or 0.0))
 
     tv_doc = manifest.get("tv_half_auto", {})
-    Gauge(
-        "tier0_tv_half_auto_tickets_count",
-        "TradingView Half-Auto extreme-mover tickets generated (qty=1, semi_auto_confirmed=false)",
-        registry=reg,
-    ).set(float(tv_doc.get("tickets_count") or 0))
-    Gauge(
-        "tier0_tv_half_auto_ready_tickets_count",
-        "TradingView Half-Auto READY_HALF_AUTO actionable tickets count",
-        registry=reg,
-    ).set(float(tv_doc.get("ready_tickets_count") or 0))
-    Gauge(
-        "tier0_tv_half_auto_standby_presets_count",
-        "TradingView Half-Auto MONITOR_ONLY standby ranked presets count",
-        registry=reg,
-    ).set(float(tv_doc.get("standby_presets_count") or 0))
-    Gauge(
-        "tier0_tv_half_auto_staged_presets_count",
-        "TradingView Half-Auto staged semi-auto presets total",
-        registry=reg,
-    ).set(float(tv_doc.get("staged_presets_total") or 0))
-    Gauge(
-        "tier0_tv_half_auto_schema_validated_count",
-        "TradingView Half-Auto schema-validated alert tickets count",
-        registry=reg,
-    ).set(float(tv_doc.get("schema_validated_count") or 0))
-    Gauge(
-        "tier0_tv_half_auto_duckdb_audit_rows",
-        "TradingView Half-Auto DuckDB persisted audit preset count",
-        registry=reg,
-    ).set(float(tv_doc.get("duckdb_audit_rows") or 0))
-    Gauge(
-        "tier0_tv_half_auto_unusual_vol_count",
-        "TradingView Half-Auto unusual volume buildup symbols count",
-        registry=reg,
-    ).set(float(tv_doc.get("unusual_vol_count") or 0))
-    Gauge(
-        "tier0_tv_half_auto_darkpool_hits_count",
-        "TradingView Half-Auto FINRA TRF darkpool hits (>=35% TRF ratio)",
-        registry=reg,
-    ).set(float(tv_doc.get("darkpool_hits_count") or 0))
-    Gauge(
-        "tier0_tv_half_auto_darkpool_trf_covered_count",
-        "Symbols with non-null FINRA TRF darkpool telemetry coverage",
-        registry=reg,
-    ).set(float(tv_doc.get("darkpool_trf_covered_count") or 0))
+    for key, prom_name, _, description in _TV_PACK_GAUGES:
+        if tv_doc.get(key) is not None:
+            Gauge(prom_name, description, registry=reg).set(float(tv_doc[key]))
     Gauge(
         "tier0_scanner_ranked_count",
         "Whole-market live extreme-mover scanner ranked entries count",
@@ -4440,16 +4510,6 @@ def export_prometheus_metrics(
         "Causal SPY/QQQ/SOXX/RSP market regime (-1 crash, 0 neutral, +1 bull)",
         registry=reg,
     ).set(float(tv_doc.get("macro_regime") or 0))
-    Gauge(
-        "tier0_tv_engine_coordination_evaluated_count",
-        "Staged TradingView presets evaluated against Paper Farm & Nautilus SANDBOX parity",
-        registry=reg,
-    ).set(float(tv_doc.get("coordination_evaluated_count") or 0))
-    Gauge(
-        "tier0_tv_engine_coordination_ready_count",
-        "Staged TradingView presets ready for manual operator confirmation (semi_auto=false)",
-        registry=reg,
-    ).set(float(tv_doc.get("coordination_ready_count") or 0))
     Gauge(
         "tier0_paper_farm_active_trailed_positions",
         "Active trailed positions managed across Paper Farm guards",
@@ -4599,17 +4659,6 @@ def export_prometheus_metrics(
         p_mode = str(pos.get("order_mode") or "STOP_LIMIT").strip().upper()
         g_pos_tier.labels(p_sym, p_acct, p_sess, p_mode).set(float(pos.get("lock_tier") or 0))
         g_pos_fast.labels(p_sym, p_acct).set(1.0 if pos.get("fast_sell_armed") is True else 0.0)
-
-    Gauge(
-        "tier0_staged_alert_active_count",
-        "Active current-session venue-stamped unexecuted staged TV presets",
-        registry=reg,
-    ).set(float(tv_doc.get("staged_alert_active_count") or 0))
-    Gauge(
-        "tier0_staged_alert_stale_count",
-        "Stale cross-session, legacy, or already-executed staged TV presets requiring cleanup",
-        registry=reg,
-    ).set(float(tv_doc.get("staged_alert_stale_count") or 0))
 
     live_gauges, live_coverage_state, live_holds_total = _live_coverage_metrics(manifest)
     for key, description in (
@@ -5113,33 +5162,9 @@ def record_otel_metrics(
 
         tv_doc = manifest.get("tv_half_auto", {})
         tv_attrs = {"lane": "half-auto-tv", "semi_auto_confirmed": "false"}
-        meter.create_gauge("tier0.tv_half_auto.tickets_count", unit="").set(
-            float(tv_doc.get("tickets_count") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_half_auto.ready_tickets_count", unit="").set(
-            float(tv_doc.get("ready_tickets_count") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_half_auto.standby_presets_count", unit="").set(
-            float(tv_doc.get("standby_presets_count") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_half_auto.staged_presets_count", unit="").set(
-            float(tv_doc.get("staged_presets_total") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_half_auto.schema_validated_count", unit="").set(
-            float(tv_doc.get("schema_validated_count") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_half_auto.duckdb_audit_rows", unit="").set(
-            float(tv_doc.get("duckdb_audit_rows") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_half_auto.unusual_vol_count", unit="").set(
-            float(tv_doc.get("unusual_vol_count") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_half_auto.darkpool_hits_count", unit="").set(
-            float(tv_doc.get("darkpool_hits_count") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_half_auto.darkpool_trf_covered_count", unit="").set(
-            float(tv_doc.get("darkpool_trf_covered_count") or 0), tv_attrs
-        )
+        for key, _, otel_name, _ in _TV_PACK_GAUGES:
+            if tv_doc.get(key) is not None:
+                meter.create_gauge(otel_name, unit="").set(float(tv_doc[key]), tv_attrs)
         meter.create_gauge("tier0.scanner.ranked_count", unit="").set(
             float(tv_doc.get("scanner_ranked_count") or 0), tv_attrs
         )
@@ -5148,12 +5173,6 @@ def record_otel_metrics(
         )
         meter.create_gauge("tier0.scanner.macro_regime", unit="").set(
             float(tv_doc.get("macro_regime") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_engine_coordination.evaluated_count", unit="").set(
-            float(tv_doc.get("coordination_evaluated_count") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.tv_engine_coordination.ready_count", unit="").set(
-            float(tv_doc.get("coordination_ready_count") or 0), tv_attrs
         )
         meter.create_gauge("tier0.paper_farm.active_trailed_positions", unit="").set(
             float(tv_doc.get("active_trailed_positions_count") or 0), sum_attrs
@@ -5271,13 +5290,6 @@ def record_otel_metrics(
                 1.0 if pos.get("fast_sell_armed") is True else 0.0,
                 {"symbol": p_sym, "account": p_acct},
             )
-
-        meter.create_gauge("tier0.staged_alert.active_count", unit="").set(
-            float(tv_doc.get("staged_alert_active_count") or 0), tv_attrs
-        )
-        meter.create_gauge("tier0.staged_alert.stale_count", unit="").set(
-            float(tv_doc.get("staged_alert_stale_count") or 0), tv_attrs
-        )
 
         t1_attrs = {"lane": "live", "tier": "tier1_read_only"}
         live_gauges_ot, live_cov_state_ot, live_holds_total_ot = _live_coverage_metrics(manifest)
@@ -6698,6 +6710,7 @@ def aggregate_paper_farm_performance(
     live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
     flat_anchors: Mapping[str, datetime | str | None] | None = None,
     anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+    ticket_refresh: Mapping[str, Any] | None = None,
     publication_generation_id: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate Paper Farm performance manifest, TCA summary, FINOS/OpenBB & telemetry."""
@@ -6717,6 +6730,7 @@ def aggregate_paper_farm_performance(
         flat_anchors=flat_anchors,
         anchored_exclusions=anchored_exclusions,
         publication_generation_id=publication_generation_id,
+        ticket_refresh=ticket_refresh,
     )
 
 

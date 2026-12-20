@@ -16,7 +16,6 @@ Exercises 6 full real-world scenarios across F1..F6:
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -36,7 +35,7 @@ from alpaca.trading.requests import GetAssetsRequest, MarketOrderRequest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.e2e_extreme_mover import _helpers
 from tests.e2e_extreme_mover.conftest import FakeMarketDataTransport, FakeStockDataStream
-from tests.tv_pack_fixtures import refresh_with_payload
+from tests.tv_pack_fixtures import refresh_with_payload, scan_json
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -518,7 +517,7 @@ def test_t4_s2_mrna_caliber_max_auto_leverage_rth_pyramid_regt_trim_and_tv_rank(
     movers_path = tmp_path / "manifests" / "live_whole_market_movers_manifest.json"
     movers_path.parent.mkdir(parents=True, exist_ok=True)
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-10-15T15:50:05Z",
@@ -729,7 +728,7 @@ def test_t4_s3_market_wide_us_equities_stocks_and_etfs_spike_wave(
     movers_path.parent.mkdir(parents=True, exist_ok=True)
     bar_ts = "2026-10-15T14:30:00Z"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-10-15T14:30:05Z",
