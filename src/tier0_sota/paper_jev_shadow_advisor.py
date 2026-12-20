@@ -993,8 +993,8 @@ def write_shadow_decision_receipt(
         raise ValueError("output_path contains control characters")
     raw = Path(output_path)
     name = raw.name
-    if name in ("", ".", "..") or ".." in raw.parts:
-        raise ValueError(f"Invalid receipt path: {raw}")
+    if raw.parts[-2:] != ("receipts", "shadow.jsonl") or ".." in raw.parts:
+        raise ValueError("Shadow receipt must be written to receipts/shadow.jsonl")
     dir_fd = _open_pinned_dir_fd(raw.parent)
     lock_fd = -1
     try:
@@ -1016,7 +1016,8 @@ def write_shadow_decision_receipt(
             raise ValueError(f"Refusing symlink or invalid receipt path: {raw}") from exc
         if rfd >= 0:
             with os.fdopen(rfd, "rb") as fh:
-                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                info = os.fstat(fh.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError(f"Receipt path is not a regular file: {raw}")
                 existing = fh.read()
         if existing and not existing.endswith(b"\n"):

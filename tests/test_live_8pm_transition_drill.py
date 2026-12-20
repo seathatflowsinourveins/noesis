@@ -206,7 +206,8 @@ def test_rule612_unknown_positions_do_not_publish_zero(tmp_path: Path) -> None:
         {"symbol": "MU"},
     ]
     (tmp_path / "live_account_tier1_telemetry_manifest.json").write_text(
-        json.dumps({"open_positions": rows}), encoding="utf-8"
+        json.dumps({"generated_at_utc": datetime.now(UTC).isoformat(), "open_positions": rows}),
+        encoding="utf-8",
     )
     manifest = performance.aggregate_paper_farm_performance(tmp_path)
     expected = {"ANT": 1.0, "SOXS": 0.0}
@@ -242,7 +243,13 @@ def test_rule612_unknown_positions_do_not_publish_zero(tmp_path: Path) -> None:
         # Reused MeterProvider must never emit stale Rule-612 values when positions turn unknown.
         def _read_rule612(open_positions: list[dict[str, Any]]) -> dict[str, float]:
             (tmp_path / "live_account_tier1_telemetry_manifest.json").write_text(
-                json.dumps({"open_positions": open_positions}), encoding="utf-8"
+                json.dumps(
+                    {
+                        "generated_at_utc": datetime.now(UTC).isoformat(),
+                        "open_positions": open_positions,
+                    }
+                ),
+                encoding="utf-8",
             )
             performance.record_otel_metrics(
                 performance.aggregate_paper_farm_performance(tmp_path),

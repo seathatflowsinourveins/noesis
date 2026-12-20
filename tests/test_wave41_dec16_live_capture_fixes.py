@@ -22,7 +22,9 @@ Covers:
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -589,33 +591,117 @@ def test_duckdb_session_lockdown_blocks_external_access_re_enable() -> None:
         con.close()
 
 
-def test_scanner_wired_track2_reservation_preserves_smallcap_under_track1_pressure() -> None:
-    """Verify scanner.py imports and invokes reserve_track2_early_ignition_slots cleanly."""
-    from tier0_sota.live import scanner as scanner_mod
+# Exact funded reader, 8805ec2a:src/tier0_sota/live/execution.py:157-212.
+# The sorted src digest is d079b85d3ee8. CI needs neither Git history nor a release mount.
+def _merge_scanner_candidate_rows(
+    doc: Mapping[str, Any],
+    *,
+    default_session: str = "RTH",
+) -> dict[str, dict[str, Any]]:
+    """Merge ``entries`` with ``first_hint_unusual_volume_movers`` & ``early_stage_ignition_movers``."""  # noqa: E501
+    rows: dict[str, dict[str, Any]] = {}
+    for raw in doc.get("entries") or ():
+        if not isinstance(raw, Mapping):
+            continue
+        sym = str(raw.get("symbol") or "").strip().upper()
+        if sym and sym not in rows:
+            rows[sym] = dict(raw) | {"symbol": sym}
+    fallback_gen = doc.get("generated_at_utc")
+    for pool_key, src_tag in (
+        ("first_hint_unusual_volume_movers", "first_hint"),
+        ("early_stage_ignition_movers", "early_stage_ignition"),
+    ):
+        for raw in doc.get(pool_key) or ():
+            if not isinstance(raw, Mapping):
+                continue
+            sym = str(raw.get("symbol") or "").strip().upper()
+            if not sym or sym in rows:
+                continue
+            item = dict(raw)
+            item["symbol"] = sym
+            raw_side = str(item.get("side") or "").strip().upper()
+            if raw_side not in {"BUY", "SELL"}:
+                raw_chg = item.get("daily_change_pct")
+                if raw_chg is None:
+                    raw_chg = item.get("session_move_pct")
+                try:
+                    chg_f = float(raw_chg) if raw_chg is not None else 0.0
+                except (TypeError, ValueError):
+                    chg_f = 0.0
+                item["side"] = "SELL" if chg_f < 0.0 else "BUY"
+            else:
+                item["side"] = raw_side
+            if not item.get("session"):
+                item["session"] = default_session
+            if not item.get("bar_close_utc") and fallback_gen is not None:
+                item["bar_close_utc"] = fallback_gen
+            item["extreme_mover_eligible"] = True
+            item["_early_pool_source"] = src_tag
+            raw_natr = item.get("natr_pct")
+            natr_ok = False
+            if raw_natr not in (None, "") and not isinstance(raw_natr, bool):
+                try:
+                    natr_f = float(raw_natr)
+                    natr_ok = math.isfinite(natr_f) and natr_f > 0.0
+                except (TypeError, ValueError):
+                    natr_ok = False
+            if not natr_ok:
+                item["natr_pct"] = 0.015
+            rows[sym] = item
+    return rows
 
-    src_text = Path(scanner_mod.__file__).read_text(encoding="utf-8")
-    assert "reserve_track2_early_ignition_slots" in src_text
-    # Exercise exact scanner.py call shape with 18 Track-1 + 2 Track-2 candidates
-    t1 = [
-        _make_mover(
-            f"T1_{i:02d}",
-            price=50.0 + i,
-            price_tier="INSTITUTIONAL_GE10",
-            early_stage_score=90.0 - i,
+
+def test_scanner_wired_track2_reservation_preserves_smallcap_under_track1_pressure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The adapter can reserve TIN, but must never change the shared scanner publication."""
+    from types import SimpleNamespace
+
+    from tier0_sota.live import scanner
+    from tier0_sota.tv import dec16_live_capture_adapter as adapter
+
+    now = datetime(2026, 9, 30, 15, 0, tzinfo=UTC)
+    leaders = [f"LEA{chr(65 + i)}" for i in range(15)]
+    snapshots = {}
+    for symbol in [*leaders, "TIN"]:
+        px = 5.0 if symbol == "TIN" else 55.0
+        snapshots[symbol] = SimpleNamespace(
+            latest_quote=SimpleNamespace(timestamp=now, bid_price=px - 0.01, ask_price=px + 0.01),
+            latest_trade=SimpleNamespace(timestamp=now, price=px),
+            daily_bar=SimpleNamespace(open=px * 0.98, close=px, volume=1_000_000, vwap=px),
+            previous_daily_bar=SimpleNamespace(close=px * 0.95, volume=500_000),
         )
-        for i in range(18)
-    ]
-    t2 = [
-        _make_mover(
-            "ABSI", price=7.96, price_tier="SMALLCAP_EARLY_1_TO_10", early_stage_score=40.0
-        ),
-        _make_mover(
-            "SNDU", price=3.46, price_tier="SMALLCAP_EARLY_1_TO_10", early_stage_score=38.0
-        ),
-    ]
-    res = reserve_track2_early_ignition_slots([*t1, *t2], t1[:15])
-    assert len(res) == 15
-    assert {"ABSI", "SNDU"}.issubset({r["symbol"] for r in res})
+    monkeypatch.setattr(
+        scanner.ExtremeMoverScanner,
+        "_load_nms_universe",
+        lambda *_: dict.fromkeys(snapshots, "NASDAQ"),
+    )
+    path = tmp_path / "live_whole_market_movers_manifest.json"
+
+    def published() -> tuple[list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
+        source = scanner.ExtremeMoverScanner(
+            data_client=SimpleNamespace(
+                get_stock_snapshot=lambda _: snapshots,
+                get_stock_bars=lambda _: SimpleNamespace(data={}),
+            ),
+            enable_sec_pit_catalysts=False,
+            paper_feedback_reporting=True,
+            pin_symbols=(),
+            universe_cache_path=tmp_path / "cache.json",
+        )
+        source.scan(now_utc=now, output_path=path)
+        shared = json.loads(path.read_text())
+        assert shared["full_market_sweep_summary"]["early_stage_count"] == 16
+        return shared["early_stage_ignition_movers"], list(
+            _merge_scanner_candidate_rows(shared).items()
+        )
+
+    enabled = published()
+    monkeypatch.setattr(adapter, "reserve_track2_early_ignition_slots", lambda _, pool: pool)
+    baseline = published()
+    assert [row["symbol"] for row in baseline[0]] == leaders
+    assert "TIN" not in dict(baseline[1])
+    assert enabled == baseline
 
 
 # ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from alpaca.common.exceptions import APIError
 from prometheus_client.parser import text_string_to_metric_families
@@ -83,11 +84,59 @@ def test_control_a_refused_stop_attach_hold_never_exports_zero_unprotected(
     2. Contemporaneous broker-flat observer (``obs_ts >= hold_ts``) disagrees with the open hold:
        exporter must report unknown (``NaN``) + ``source_disagreement`` state, never ``0.0``.
     """
+    from tier0_sota.live.performance import _live_coverage_metrics
+
+    for timestamp in ("2026-01-01T00:00:00Z", None, "invalid", "2099-01-01T00:00:00Z"):
+        gauges, state, _ = _live_coverage_metrics(
+            {
+                "live_tier1_telemetry": {
+                    "present": True,
+                    "generated_at_utc": timestamp,
+                    "unprotected_shares_count": 0,
+                    "all_shares_protected": True,
+                    "open_positions_count": 0,
+                }
+            }
+        )
+        assert state == "unknown"
+        assert math.isnan(gauges["unprotected_shares_count"])
+        assert math.isnan(gauges["all_shares_protected"])
+
     root = tmp_path / "case_a"
     shared_dir = root / "manifests"
     shared_dir.mkdir(parents=True, exist_ok=True)
-    # Seed a stale pre-hold flat observer snapshot (60s before the hold).
-    stale_obs_ts = datetime.now(UTC) - timedelta(seconds=60)
+    # A stale flat observer alone cannot establish coverage, even before any executor exists.
+    stale_obs_ts = datetime.now(UTC) - timedelta(seconds=181)
+    _write_flat_observer(shared_dir, generated_at_utc=stale_obs_ts, entry_hold={"held": False})
+
+    with patch("tier0_sota.live.performance.datetime", wraps=datetime) as clock:
+        clock.now.return_value = stale_obs_ts + timedelta(seconds=65)
+        current = aggregate_paper_farm_performance(shared_dir)
+        _, prom = export_prometheus_metrics(current)
+        assert "tier0_live_protective_hold_active 0.0" in prom
+        clock.now.return_value = stale_obs_ts + timedelta(seconds=181)
+        _, prom = export_prometheus_metrics(current)
+        assert "tier0_live_protective_hold_active NaN" in prom
+        assert "tier0_live_telemetry_present 0.0" in prom
+        _assert_one_hot_state(_prom_samples(prom), "unknown")
+
+    stale = aggregate_paper_farm_performance(shared_dir)
+    assert stale["live_tier1_telemetry"]["all_shares_protected"] is None
+    assert stale["live_tier1_telemetry"]["open_positions_count"] is None
+    _, prom = export_prometheus_metrics(stale)
+    _assert_one_hot_state(_prom_samples(prom), "unknown")
+    snapshot = stale["live_tier1_telemetry"]
+    assert snapshot["executor_hold"]["hold_active"] is None
+    assert snapshot["active_session"] is None and snapshot["present"] is False
+    assert "tier0_live_telemetry_present 0.0" in prom
+    assert "tier0_live_protective_hold_active NaN" in prom
+
+    _write_flat_observer(shared_dir, generated_at_utc=stale_obs_ts, entry_hold={"held": True})
+    held = aggregate_paper_farm_performance(shared_dir)
+    _, prom = export_prometheus_metrics(held)
+    assert "tier0_live_protective_hold_active 1.0" in prom
+    assert "tier0_live_telemetry_stale 1.0" in prom
+    assert "tier0_live_all_shares_protected 1.0" not in prom
     _write_flat_observer(shared_dir, generated_at_utc=stale_obs_ts)
 
     live_sim = tiers._live_sim(session="RTH")
@@ -345,7 +394,7 @@ def test_observer_embedded_entry_hold_disagreement_and_paper_doc_rejection(tmp_p
     live_dir = tmp_path / "live" / "manifests"
     shared_dir.mkdir(parents=True)
     live_dir.mkdir(parents=True)
-    now = datetime(2026, 12, 16, 14, 26, 40, tzinfo=UTC)
+    now = datetime.now(UTC)
     # Paper-only coverage file placed in live_dir must be ignored (reject path).
     (live_dir / "lossless_coverage_manifest.json").write_text(
         json.dumps(

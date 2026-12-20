@@ -1011,9 +1011,85 @@ if (Test-Path -LiteralPath $PaperScript) {
 }
 
 if (Test-Path -LiteralPath $PerfManifestPath) {
+    # Match the OPEN guard in preflight_resume.sh. JsonElement enforces case and JSON types.
+    function Read-PublicationObject([string]$Text) {
+        $document = [System.Text.Json.JsonDocument]::Parse($Text)
+        try {
+            if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+                throw "Expected a publication object"
+            }
+            return $document.RootElement.Clone()
+        } finally {
+            $document.Dispose()
+        }
+    }
+    function Get-PublicationUtc([System.Text.Json.JsonElement]$Stamp) {
+        if ($Stamp.GetString() -cnotmatch 'T.*(Z|[+-]00:00)$') { throw "Expected a UTC timestamp" }
+        return $Stamp.GetDateTimeOffset()
+    }
     try {
-        $perfDoc = Get-Content -LiteralPath $PerfManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $PerfManifestOk = ($perfDoc.paper_only -eq $true -and $perfDoc.live_execution_enabled -eq $false)
+        $maxAge = $env:PAPER_FARM_MANIFEST_MAX_AGE_SECONDS
+        if ([string]::IsNullOrEmpty($maxAge)) { $maxAge = '600' }
+        if ($maxAge -cnotmatch '^[0-9]+$' -or [long]$maxAge -le 0) { throw "Invalid age limit" }
+        $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+        $perfDoc = Read-PublicationObject ([IO.File]::ReadAllText($PerfManifestPath, $utf8))
+        $generation = $perfDoc.GetProperty('publication_generation_id').GetString()
+        $generated = Get-PublicationUtc $perfDoc.GetProperty('generated_at_utc')
+        $age = ([DateTimeOffset]::UtcNow - $generated).TotalSeconds
+        if ($perfDoc.GetProperty('schema_version').GetString() -cne 'tier0.paper-farm-live-performance.v1' -or
+            !$perfDoc.GetProperty('paper_only').GetBoolean() -or
+            $perfDoc.GetProperty('live_execution_enabled').GetBoolean() -or
+            !$perfDoc.GetProperty('paper_live_deployed').GetBoolean() -or
+            $perfDoc.GetProperty('paper_live_deployed_blockers').GetArrayLength() -ne 0 -or
+            $perfDoc.GetProperty('execution_status').GetString() -cnotin 'SUPERVISING', 'ORDER_ACKNOWLEDGED' -or
+            [string]::IsNullOrWhiteSpace($generation) -or $generation.Length -gt 512 -or
+            $age -lt -60 -or $age -gt [long]$maxAge) { throw "Unsafe or stale paper publication" }
+
+        # Only a complete final record can invalidate or precede the current inventory checks.
+        $lastFailure = $null
+        $failurePath = Join-Path $ManifestDir 'observer_failed_intervals.jsonl'
+        try {
+            $stream = [IO.File]::OpenRead($failurePath)
+            try {
+                $offset = [Math]::Max(0L, $stream.Length - 65536L)
+                $stream.Position = $offset
+                $bytes = [IO.BinaryReader]::new($stream).ReadBytes(65536)
+                if ($bytes.Length -lt 2 -or $bytes[-1] -ne 10) { throw "Incomplete failure record" }
+                $start = [Array]::LastIndexOf($bytes, [byte]10, $bytes.Length - 2) + 1
+                if ($offset -gt 0 -and $start -eq 0) { throw "Oversized failure record" }
+                $failure = Read-PublicationObject ($utf8.GetString($bytes, $start, $bytes.Length - 1 - $start))
+                $lastFailure = Get-PublicationUtc $failure.GetProperty('failed_at_utc')
+            } finally {
+                $stream.Dispose()
+            }
+        } catch [IO.FileNotFoundException] {
+            # The observer creates this log on its first failure.
+        }
+
+        foreach ($alias in 'ALPACA_PA1', 'ALPACA_PA2', 'ALPACA_PA3') {
+            $lanePath = Join-Path $ManifestDir ($alias.ToLowerInvariant() + '_live_automation_status.json')
+            if ([IO.FileInfo]::new($lanePath).Length -gt 1MB) { throw "Oversized lane status" }
+            $lane = Read-PublicationObject ([IO.File]::ReadAllText($lanePath, $utf8))
+            $proof = $perfDoc.GetProperty('per_lane').GetProperty($alias)
+            $checked = Get-PublicationUtc $lane.GetProperty('inventory_checked_at_utc')
+            if ($lane.GetProperty('account_alias').GetString() -cne $alias -or
+                $lane.GetProperty('reconcile_status').GetString() -cne 'OK' -or
+                !$lane.GetProperty('reconcile_caught_up').GetBoolean() -or
+                $lane.GetProperty('reconcile_cycle_backlog_remaining').GetBoolean() -or
+                $checked -ne (Get-PublicationUtc $proof.GetProperty('inventory_checked_at_utc')) -or
+                $checked -gt $generated -or ([DateTimeOffset]::UtcNow - $checked).TotalSeconds -gt [long]$maxAge -or
+                ($null -ne $lastFailure -and $checked -le $lastFailure)) { throw "Unverified lane $alias" }
+            foreach ($row in $lane, $proof) {
+                if (!$generation.Equals($row.GetProperty('publication_generation_id').GetString()) -or
+                    !$row.GetProperty('inventory_parity_ok').GetBoolean() -or
+                    $row.GetProperty('inventory_parity_reason').GetString() -cne 'ok' -or
+                    $row.GetProperty('reconcile_faults').GetInt64() -ne 0 -or
+                    $row.GetProperty('reconcile_parked_fills_count').GetInt64() -ne 0) {
+                    throw "Unmatched publication or inventory fault for $alias"
+                }
+            }
+        }
+        $PerfManifestOk = $true
     } catch {
         $PerfManifestOk = $false
     }

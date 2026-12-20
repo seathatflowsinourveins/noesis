@@ -2557,6 +2557,8 @@ def _check_paper_lane(
     ibkr: dict[str, Any],
     session: str,
 ) -> None:
+    if auto.get("status") == "UNAVAILABLE":
+        raise _InvalidEvidence("OBSERVER_UNAVAILABLE")
     for doc, field in ((auto, "accounts"), (perf, "per_lane")):
         if (
             not _fresh(doc, now, True)
@@ -3420,6 +3422,23 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
     paper_doc = paper_exe if isinstance(paper_exe, dict) else {}
     live_doc = live_exe if isinstance(live_exe, dict) else {}
     auto_doc = auto if isinstance(auto, dict) else {}
+    now = datetime.now(UTC)
+    observer_age = _parse_utc_age_secs(auto_doc.get("generated_at_utc"), now)
+    if observer_age is None or observer_age < -_PAPER_FUTURE_SKEW_SECS:
+        observer_status = "UNKNOWN"
+    elif not _fresh(auto_doc, now, paper=True):
+        observer_status = "STALE"
+    elif auto_doc.get("status") == "UNAVAILABLE":
+        observer_status = "UNAVAILABLE"
+    elif auto_doc.get("status") != "OK" or any(
+        type(auto_doc.get(key)) is not int or auto_doc[key] < 0
+        for key in ("scan_rows", "unusual_vol_count", "darkpool_hits_count")
+    ):
+        observer_status = "UNKNOWN"
+    else:
+        observer_status = "OK"
+    if observer_status != "OK":
+        auto_doc = {}
     perf_doc = perf if isinstance(perf, dict) else {}
     wf_doc = workflow if isinstance(workflow, dict) else {}
 
@@ -3564,9 +3583,11 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
             "feed_delta_bps": (
                 _num(feeds.get("delta_bps"), 2) if feeds.get("delta_bps") is not None else None
             ),
-            "scan_rows": _safe_int(auto_doc.get("scan_rows"), 0),
-            "unusual_vol_count": _safe_int(auto_doc.get("unusual_vol_count"), 0),
-            "darkpool_hits_count": _safe_int(auto_doc.get("darkpool_hits_count"), 0),
+            "observer_age_secs": observer_age,
+            "observer_status": observer_status,
+            "scan_rows": auto_doc.get("scan_rows"),
+            "unusual_vol_count": auto_doc.get("unusual_vol_count"),
+            "darkpool_hits_count": auto_doc.get("darkpool_hits_count"),
             **_extract_gain_protect_fields(exe_src, rpm_info, account=acct),
             "paper_only": is_paper,
             "live_execution_enabled": bool(exe_src.get("live_execution_enabled", False)),
