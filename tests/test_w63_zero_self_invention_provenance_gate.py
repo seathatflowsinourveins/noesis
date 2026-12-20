@@ -172,7 +172,7 @@ _PORT_FLAGS: frozenset[str] = frozenset(
         "--api-port",
     }
 )
-_COLON_PORT_RE = re.compile(r"(?<![A-Za-z0-9_:]):(\d{2,5})(?:/|$|(?=\s)|\b)")
+_COLON_PORT_RE = re.compile(r"(?<!:):(\d{2,5})(?=[/,\s]|$|\b)")
 _WILDCARD_OR_HOST_PORT_RE = re.compile(
     r"^(0\.0\.0\.0|::|\[::\]|\*|\[::1\]|127\.0\.0\.1|localhost)(?::(\d{1,5}))?$",
     re.IGNORECASE,
@@ -1337,14 +1337,16 @@ def validate_alpaca_url_authority(
     if not raw_authority:
         return None
 
-    if any(
-        ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
-        for ch in raw_authority
-    ):
-        return "ambiguous_url_authority_whitespace"
-    if "\\" in raw_authority:
-        return "ambiguous_url_authority_backslash"
-    if raw_authority.count("@") > 1:
+    decoded_authority = unquote(raw_authority)
+    for auth_view in (raw_authority, decoded_authority):
+        if any(
+            ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+            for ch in auth_view
+        ):
+            return "ambiguous_url_authority_whitespace"
+        if "\\" in auth_view:
+            return "ambiguous_url_authority_backslash"
+    if decoded_authority.count("@") > 1 or ("@" in decoded_authority and "@" not in raw_authority):
         return "ambiguous_url_authority_multi_at"
 
     try:
@@ -1557,8 +1559,15 @@ def _inspect_command_network_tokens(
                         errors.append(f"non_loopback_command_bind:{scope}:{flag_name}={flag_val}")
                 elif host_l not in _LOOPBACK_BIND_HOSTS:
                     errors.append(f"non_loopback_command_bind:{scope}:{flag_name}={flag_val}")
-            elif (
-                flag_name in _PORT_FLAGS and flag_val.isdigit() and int(flag_val) in forbidden_ports
+            elif flag_name in _PORT_FLAGS and (
+                (flag_val.isdigit() and int(flag_val) in forbidden_ports)
+                or (
+                    ":" in flag_val
+                    and any(
+                        int(m.group(1)) in forbidden_ports
+                        for m in _COLON_PORT_RE.finditer(flag_val)
+                    )
+                )
             ):
                 errors.append(f"forbidden_command_port:{scope}:{flag_name}={flag_val}")
             idx += 1
@@ -1913,6 +1922,7 @@ def _assert_w126_firewall_and_network_self_tests(tmp_path: Path) -> None:
         "https://api.\talpaca.markets",
         "https://api. alpaca.markets",
         "https://api%2ealpaca%2emarkets",
+        "https://paper-api.alpaca.markets%40api.alpaca.markets",
         "https://api.alpaca.markets\\@paper-api.alpaca.markets",
         "wss://api.alpaca.markets/stream",
     ):
@@ -2045,8 +2055,8 @@ def _assert_w126_firewall_and_network_self_tests(tmp_path: Path) -> None:
     (systemd_root / "ops" / "systemd" / "good.service").write_text(
         "[Service]\n"
         "ExecStart=/usr/bin/env bash -lc "
-        '\'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" '
-        "&& exec uvicorn app:app --host 127.0.0.1 --port 6901'\n",
+        '\'if ! ss -lntH | grep -qE ":(4001|7496|8798|8796)\\b"; then '
+        "exec uvicorn app:app --host 127.0.0.1 --port 6901; fi'\n",
         encoding="utf-8",
     )
     _require(
@@ -2060,7 +2070,9 @@ def _assert_w126_firewall_and_network_self_tests(tmp_path: Path) -> None:
         "ExecStart=/usr/bin/uvicorn app:app \\\n"
         "    --host 0.0.0.0 \\\n"
         "    --port 9223\n"
-        "ExecStart=/usr/bin/websockify :: 127.0.0.1:4001\n",
+        "ExecStart=/usr/bin/websockify :: 127.0.0.1:4001\n"
+        "ExecStart=/usr/bin/socat TCP-LISTEN:4001,fork TCP:127.0.0.1:4002\n"
+        "ExecStart=/usr/bin/docker run -p 127.0.0.1:4001:4001 alpine\n",
         encoding="utf-8",
     )
     systemd_errs = validate_systemd_network_hardening(systemd_root)
@@ -2081,6 +2093,16 @@ def _assert_w126_firewall_and_network_self_tests(tmp_path: Path) -> None:
     )
     _require(
         "forbidden_command_port:docker/systemd/multi-exec.service:ExecStart#3:127.0.0.1:4001"
+        in systemd_errs,
+        str(systemd_errs),
+    )
+    _require(
+        "forbidden_command_port:docker/systemd/multi-exec.service:ExecStart#4:TCP-LISTEN:4001,fork"
+        in systemd_errs,
+        str(systemd_errs),
+    )
+    _require(
+        "forbidden_command_port:docker/systemd/multi-exec.service:ExecStart#5:-p=127.0.0.1:4001:4001"
         in systemd_errs,
         str(systemd_errs),
     )
