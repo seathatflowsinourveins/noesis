@@ -1996,7 +1996,11 @@ def _assess_google_response(
         flags.append("served_model_mismatch")
     if facts["service_tier"] is not None and facts["service_tier"] != "standard":
         flags.append("service_tier_not_standard")
-    usage_dict = extract_usage_for_decimal_meter(usage_obj, provider="google")
+    usage_dict = (
+        None
+        if "served_model_mismatch" in flags
+        else extract_usage_for_decimal_meter(usage_obj, provider="google")
+    )
     telemetry = compute_prompt_cache_telemetry(
         usage_dict,
         provider="google",

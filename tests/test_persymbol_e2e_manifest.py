@@ -13,6 +13,7 @@ from typing import Any
 import duckdb
 import polars as pl
 import pytest
+from tests.tv_pack_fixtures import complete_pack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -1170,6 +1171,7 @@ def test_persymbol_4lane_unified_summary_provenance_and_tca_parity(
     manifests = tmp_path / "manifests"
     pack_dir = manifests / "tv_sota_pack"
     pack_dir.mkdir(parents=True)
+    complete_pack(pack_dir)
 
     # 1. Pre-wall calibration DuckDB + H114 per_symbol dossier.
     cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
@@ -1647,7 +1649,7 @@ def test_h117_fails_closed_against_forged_verdict_or_non_canonical_gates(tmp_pat
 
 
 def test_persymbol_e2e_manifest_top_level_integer_counts(tmp_path: Path, capsys) -> None:
-    """Top-level postwall/parity/live/tv symbol counts must always be ints, never None."""
+    """A missing pack has no known TV count. Independent counts remain available."""
     manifests = tmp_path / "manifests"
     manifests.mkdir()
     doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
@@ -1655,10 +1657,10 @@ def test_persymbol_e2e_manifest_top_level_integer_counts(tmp_path: Path, capsys)
         ("postwall_paper_tca_symbols", "postwall_paper_tca_by_symbol"),
         ("tca_parity_symbols", "per_symbol_tca_parity"),
         ("live_tier1_symbols", "per_symbol_live_tier1"),
-        ("tv_staged_symbols", "per_symbol_tv_staged"),
     ):
         assert isinstance(doc[key], int) and not isinstance(doc[key], bool)
         assert doc[key] == len(doc[dict_key]) == 0
+    assert doc["tv_staged_symbols"] is None and doc["ticket_pack"]["reason"]
 
     (manifests / "tca_parity_reconciliation_manifest.json").write_text(
         json.dumps(
@@ -1676,7 +1678,8 @@ def test_persymbol_e2e_manifest_top_level_integer_counts(tmp_path: Path, capsys)
         encoding="utf-8",
     )
     tv_pack = manifests / "tv_sota_pack"
-    tv_pack.mkdir()
+    tv_pack.mkdir(parents=True)
+    complete_pack(tv_pack)
     (tv_pack / "staged_tv_presets.json").write_text(
         json.dumps({"presets": [{"symbol": "SOXL"}, {"symbol": "NVDA"}, {"symbol": "SNDK"}]}),
         encoding="utf-8",
@@ -1699,6 +1702,14 @@ def test_persymbol_e2e_manifest_top_level_integer_counts(tmp_path: Path, capsys)
     assert written_doc["tca_parity_symbols"] == 2
     assert written_doc["live_tier1_symbols"] == 1
     assert written_doc["tv_staged_symbols"] == 3
+    (tv_pack / "tv_mcp_sync_receipt.json").write_text('{"error":"REFRESH_FAILED"}')
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        '{"entries":[{"symbol":"NVDA"}]}'
+    )
+    failed = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    assert failed["ticket_pack"]["reason"] == "REFRESH_FAILED"
+    assert failed["tv_staged_symbols"] is None
+    assert failed["per_symbol_tv_staged"]["NVDA"]["staged_presets_count"] is None
 
 
 def test_persymbol_e2e_manifest_nonzero_distinct_counts_with_s5_and_duckdb_replay(
@@ -1809,6 +1820,7 @@ def test_persymbol_e2e_manifest_nonzero_distinct_counts_with_s5_and_duckdb_repla
     # 5. TV staged -> 5 symbols (SOXL, NVDA, SNDK, TQQQ, AMD).
     tv_pack = manifests / "tv_sota_pack"
     tv_pack.mkdir(parents=True)
+    complete_pack(tv_pack)
     (tv_pack / "staged_tv_presets.json").write_text(
         json.dumps(
             {

@@ -1869,11 +1869,14 @@ def test_tv_ecosystem_convergence_widget(
     assert all(r["firewall_verified"] is True for r in conv_rows.values())
     assert all(r["live_execution_enabled"] is False for r in conv_rows.values())
 
-    # 629B lists the records available for confirmation even without a current scan.
+    # Manual 629B confirmations survive a failed scan. Scanner presets require the pack.
     listing = "/tier0/629b-paper-order/staged"
     for kind, reason in (
         ("good", None),
         ("bad", "PINE_PACK_MISMATCH"),
+        ("stale", "STALE_PACK"),
+        ("damaged", "JSONDecodeError"),
+        ("failed", "REFRESH_FAILED"),
         ("missing", "PACK_MISSING"),
     ):
         with subtests.test(pack=kind), monkeypatch.context() as local:
@@ -1892,10 +1895,21 @@ def test_tv_ecosystem_convergence_widget(
                 )
                 if kind == "bad":
                     (folder / "foreign.pine").write_text("retired")
+                elif kind == "stale":
+                    complete_pack(folder, datetime.now(UTC) - timedelta(minutes=10))
+                elif kind == "damaged":
+                    (folder / "finos_tv_cockpit.json").write_text("{")
+                elif kind == "failed":
+                    (folder / "tv_mcp_sync_receipt.json").write_text('{"error":"REFRESH_FAILED"}')
             (placeholder,) = client.get(listing).json()
             assert placeholder["alert_id"] == "MARKET_CLOSED_STANDBY"
             assert placeholder["session"] == ("RTH" if kind == "good" else "UNKNOWN")
             assert placeholder["session"] in placeholder["data_source"]
+            with subtests.test(empty=kind):
+                assert placeholder["qty"] is None and placeholder["trigger_price"] is None
+                assert placeholder["stop_price"] is None
+                assert placeholder["reason"] == reason
+                assert "0 active" not in placeholder["data_source"]
 
             manual = dict(
                 alert_id="manual",
@@ -1912,13 +1926,15 @@ def test_tv_ecosystem_convergence_widget(
                 json.dumps({"presets": [scan, dict(manual, symbol="DUP")]})
             )
             rows = client.get(listing).json()
-            assert [(row["alert_id"], row["symbol"], row["staged_at_utc"]) for row in rows] == [
-                ("scan", "AMD", scan["staged_at_utc"]),
-                ("manual", "NVDA", manual["staged_at_utc"]),
-            ]
+            expected = [("manual", "NVDA", manual["staged_at_utc"])]
+            if reason is None:
+                expected.insert(0, ("scan", "AMD", scan["staged_at_utc"]))
+            assert [
+                (row["alert_id"], row["symbol"], row["staged_at_utc"]) for row in rows
+            ] == expected
             for row in rows:
                 assert row["available"] is (reason is None) and row["reason"] == reason
-                assert (row["age_secs"] is None) is (kind == "missing")
+                assert (row["age_secs"] is None) is (kind in {"missing", "failed"})
                 assert row["submit_status"] == "STAGED_AWAITING_PREVIEW"
                 preview = client.post(
                     "/tier0/629b-paper-order/preview",
@@ -1927,7 +1943,9 @@ def test_tv_ecosystem_convergence_widget(
                 assert preview.status_code == 200 and preview.json()["broker_calls"] == 0
             main._FINOS_629B_SUBMIT_RECEIPTS["manual"] = {"status": "SUBMITTED"}
             reviewed = client.get(listing).json()
-            assert [row["submit_status"] for row in reviewed] == ["PREVIEWED", "SUBMITTED"]
+            assert [row["submit_status"] for row in reviewed] == (
+                ["SUBMITTED"] if reason else ["PREVIEWED", "SUBMITTED"]
+            )
             assert all(row["preview_active"] and "preview_token" not in row for row in reviewed)
             if reason:
                 assert (

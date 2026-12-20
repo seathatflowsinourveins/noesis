@@ -312,7 +312,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
     },
     "tier0_finos_live_after_alert_rank": {
         "name": "After-Alert Performance & Live Symbol Ranking (aggrid-livegrid)",
-        "description": "Live keyed leaderboard over Valkey pub/sub (tier0:live:after_alert_rank) joining shared-gate live rank, open-alert MTM bps, and DuckLake 1.1 mature scorecard.",  # noqa: E501
+        "description": "Live keyed leaderboard over Valkey pub/sub (tier0:live:after_alert_rank) joining shared-gate live rank, open-alert MTM bps, and DuckLake 1.1 observations (bar-close grade, not yet checked).",  # noqa: E501
         "category": "Tier-0 Live Execution",
         "type": "aggrid-livegrid",
         "endpoint": "tier0/finos-live-after-alert-rank",
@@ -1729,18 +1729,18 @@ def _staged_preset_rows(
                 "symbol": "STANDBY",
                 "side": "FLAT",
                 "session": str(tvc.get("active_session") or "CLOSED"),
-                "venue_profile": str(tvc.get("venue_profile") or "ALPACA_PAPER_1000"),
+                "venue_profile": tvc.get("venue_profile"),
                 "calibrated_category": "MARKET_CLOSED_STANDBY",
                 "script_kind": "standby",
-                "trigger_price": 0.0,
-                "stop_price": 0.0,
-                "min_trailing_pct": 0.0,
+                "trigger_price": None,
+                "stop_price": None,
+                "min_trailing_pct": None,
                 "order_type": "NONE",
-                "limit_collar_bps": 0.0,
+                "limit_collar_bps": None,
                 "trailing_schedule": "STANDBY",
-                "qty": 0,
+                "qty": None,
                 "semi_auto_confirmed": False,
-                "data_source": f"session={tvc.get('active_session', 'CLOSED')} (0 active staged alerts)",  # noqa: E501
+                "data_source": f"session={tvc.get('active_session', 'CLOSED')}",
                 "staged_at_utc": str(tvc.get("generated_at_utc") or ""),
             }
         )
@@ -5992,18 +5992,23 @@ def _query_unified_summary_parquet(sym_f: str, scope_f: str) -> dict[str, Any] |
                 con.close()
 
 
-def _load_staged_tv_by_symbol() -> dict[str, list[dict[str, Any]]]:
+def _load_staged_tv_by_symbol() -> tuple[dict[str, list[dict[str, Any]]], str | None]:
+    state, docs = read_ticket_pack(TV_PACK_DIR)
     by_sym: dict[str, list[dict[str, Any]]] = {}
-    for fname in ("staged_tv_presets.json", "staged_scan_presets.json"):
-        doc = _load_json(TV_PACK_DIR / fname, {})
-        for row in doc.get("presets") or []:
+    for key in _STAGED_SOURCES:
+        if key not in docs:
+            continue
+        presets = docs[key].get("presets")
+        if not isinstance(presets, list):
+            return {}, "MISSING_TV_FIGURES"
+        for row in presets:
             if not isinstance(row, dict):
                 continue
             sym = str(row.get("symbol") or "").upper()
             if not sym:
                 continue
             by_sym.setdefault(sym, []).append(row)
-    return by_sym
+    return by_sym, state["reason"]
 
 
 @app.get("/tier0/persymbol-unified-scorecard")
@@ -6015,9 +6020,17 @@ def persymbol_unified_scorecard(
     sym_f = _norm_filter(symbol)
     scope_f = _norm_filter(scope) or "ALL_SORTED"
     live_by_sym, raw = _raw_telemetry()
+    tv_by_sym, tv_reason = _load_staged_tv_by_symbol()
     from_parquet = _query_unified_summary_parquet(sym_f, scope_f)
     if from_parquet is not None:
         # Materialized observer columns may outlive their source. Refresh all of them.
+        cached = ("tv_staged_tickets_count", "tv_staged_presets_count")
+        from_parquet["columnDefs"] = [
+            col for col in from_parquet["columnDefs"] if col["field"] not in cached
+        ] + [
+            {"field": "tv_staged", "headerName": "TV Staged", "type": "numericColumn"},
+            {"field": "tv_reason", "headerName": "TV unavailable"},
+        ]
         for col in from_parquet["columnDefs"]:
             if col["field"].startswith("live_"):
                 col["headerName"] = f"Raw {col['headerName']} (Unverified)"
@@ -6025,7 +6038,12 @@ def persymbol_unified_scorecard(
             {"field": "protection_reason", "headerName": "Unverified telemetry"}
         )
         for record in from_parquet["rowData"]:
-            position = live_by_sym.get(_key(record.get("symbol")), {})
+            for key in cached:
+                record.pop(key, None)
+            symbol_key = _key(record.get("symbol"))
+            record["tv_staged"] = len(tv_by_sym.get(symbol_key, [])) if tv_reason is None else None
+            record["tv_reason"] = tv_reason
+            position = live_by_sym.get(symbol_key, {})
             for key in record:
                 if key.startswith("live_"):
                     field = key.removeprefix("live_tier1_")
@@ -6091,7 +6109,6 @@ def persymbol_unified_scorecard(
         for p in _as_list(exec_doc.get("active_positions"))
         if isinstance(p, dict) and p.get("symbol")
     }
-    tv_by_sym = _load_staged_tv_by_symbol()
 
     symbols_seen: list[str] = []
     seen_set: set[str] = set()
@@ -6154,7 +6171,8 @@ def persymbol_unified_scorecard(
                 "live_unprot_shares": lv.get("unprotected_shares"),
                 "live_r612_ok": lv.get("existing_stops_rule_612_compliant"),
                 "paper_active_lock": _safe_int(pp.get("lock_tier")) if pp else None,
-                "tv_staged": len(tv),
+                "tv_staged": len(tv) if tv_reason is None else None,
+                "tv_reason": tv_reason,
                 "source_mode": "FALLBACK_MANIFEST_V1",
             }
         )
@@ -6187,6 +6205,7 @@ def persymbol_unified_scorecard(
         {"field": "live_r612_ok", "headerName": "Raw Live R612 OK (Unverified)"},
         {"field": "paper_active_lock", "headerName": "Paper Lock Tier", "type": "numericColumn"},
         {"field": "tv_staged", "headerName": "TV Staged", "type": "numericColumn"},
+        {"field": "tv_reason", "headerName": "TV unavailable"},
         {"field": "source_mode", "headerName": "Source"},
     ]
     return {
@@ -6392,7 +6411,7 @@ def persymbol_trailing_live_protection(symbol: str = "NVDA") -> list[dict[str, A
     for p in _as_list(exec_doc.get("active_positions")):
         if isinstance(p, dict) and p.get("symbol"):
             paper_by_sym.setdefault(str(p["symbol"]).upper(), []).append(p)
-    tv_by_sym = _load_staged_tv_by_symbol()
+    tv_by_sym, tv_reason = _load_staged_tv_by_symbol()
 
     symbols: list[str]
     if sym_f:
@@ -6441,7 +6460,8 @@ def persymbol_trailing_live_protection(symbol: str = "NVDA") -> list[dict[str, A
                 "paper_lock_tier": _safe_int(pp0.get("lock_tier")) if pp0 else None,
                 "paper_active_stop": _opt_num(pp0.get("active_stop"), 2) if pp0 else None,
                 "paper_order_mode": str(pp0.get("order_mode") or ""),
-                "tv_staged_count": len(tvs),
+                "tv_staged_count": len(tvs) if tv_reason is None else None,
+                "tv_reason": tv_reason,
                 "tv_latest_alert_id": str((tvs[0] if tvs else {}).get("alert_id") or ""),
             }
         )
@@ -8106,14 +8126,14 @@ _FINOS_AFTER_ALERT_RANK_COLS: list[dict[str, Any]] = [
     {"field": "shared_gate_eligible", "headerName": "Gate Elig", "width": 100},
     {"field": "shared_gate_disarmed", "headerName": "Disarmed", "width": 95},
     {"field": "open_alert_mtm_bps", "headerName": "Open MTM bps", "width": 125},
-    {"field": "mature_alert_count", "headerName": "Mature N", "width": 95},
+    {
+        "field": "mature_alert_count",
+        "headerName": "N (bar-close grade, not yet checked)",
+        "width": 320,
+    },
     {"field": "mfe_bps", "headerName": "MFE bps", "width": 105},
     {"field": "mae_bps", "headerName": "MAE bps", "width": 105},
-    {"field": "net_expectancy_bps", "headerName": "Net Exp bps", "width": 120},
-    {"field": "profit_factor", "headerName": "PF", "width": 85},
-    {"field": "rule612_survival", "headerName": "R612 Surv", "width": 105},
     {"field": "tca_shortfall_bps", "headerName": "TCA bps", "width": 100},
-    {"field": "compounding_verdict", "headerName": "Verdict", "width": 135},
     {"field": "calibration_pin", "headerName": "Cal Pin", "width": 140},
     {"field": "watched_alert_identity", "headerName": "Watched ID", "width": 200},
     {"field": "ducklake_snapshot_version", "headerName": "DL Ver", "width": 85},
@@ -8186,6 +8206,7 @@ def _build_live_after_alert_rank_rows(
     from tier0_sota.live.after_alert_manifest import (
         AFTER_ALERT_LIVE_RANK_SCHEMA,
         AFTER_ALERT_MANIFEST_FILENAME,
+        AfterAlertLiveRankRowV1,
         _inspect_watched_identity,
         _parse_strict_utc_iso,
         _validate_doc_temporal_bounds,
@@ -8451,7 +8472,7 @@ def _build_live_after_alert_rank_rows(
         for raw in manifest_doc["rows"]:
             if not isinstance(raw, dict):
                 continue
-            row = dict(raw)
+            row = {k: v for k, v in raw.items() if k in AfterAlertLiveRankRowV1.model_fields}
             sym = str(row.get("symbol") or "").strip().upper()
             if not sym:
                 continue
@@ -8478,8 +8499,6 @@ def _build_live_after_alert_rank_rows(
                 row["shared_gate_entry_authorized_short"] = (
                     live_available and bool(auth_map.get("SHORT", False)) and not is_disarmed
                 )
-                if is_disarmed:
-                    row["compounding_verdict"] = "QUARANTINE"
             else:
                 # Fail-closed: malformed standalone/movers OR missing live gate clears eligibility.
                 row["shared_gate_eligible"] = False
@@ -8628,9 +8647,12 @@ def _assert_629b_paper_only_account(target_account: str) -> str:
 def finos_629b_staged_presets() -> list[dict[str, Any]]:
     """Read-only GET listing staged paper presets plus active 629B preview/submit state."""
     # Preview and submit look up these records independently of the script pack.
-    staged = {key: _load_json(TV_PACK_DIR / f"{key}.json", {}) for key in _STAGED_SOURCES}
     state, docs = read_ticket_pack(TV_PACK_DIR)
-    base_rows = _staged_preset_rows(docs | staged, state)
+    if not state["available"]:
+        manual = TV_PACK_DIR / "staged_tv_presets.json"
+        if not manual.is_symlink() and not TV_PACK_DIR.is_symlink():
+            docs = {"staged_tv_presets": _as_dict(_load_json(manual, {}))}
+    base_rows = _staged_preset_rows(docs, state)
     now = datetime.now(UTC)
     enriched: list[dict[str, Any]] = []
     with _FINOS_629B_LOCK:

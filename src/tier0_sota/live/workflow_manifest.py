@@ -1377,6 +1377,12 @@ def _read_json_with_meta(
             SourceManifestRefV1(path=str(path), present=True, fresh=False),
             "corrupt",
         )
+    return _source_meta(path, raw, now_utc=now_utc, max_age_secs=max_age_secs)
+
+
+def _source_meta(
+    path: Path, raw: Any, *, now_utc: datetime, max_age_secs: float
+) -> tuple[dict[str, Any] | None, SourceManifestRefV1, str | None]:
     if not isinstance(raw, dict):
         return (
             None,
@@ -3060,8 +3066,26 @@ def build_1000rpm_lossless_workflow_manifest(
     degraded_reasons: list[str] = []
     missing_or_corrupt_core = False
 
+    from tier0_sota.tv.tickets import pack_error, read_ticket_pack
+
+    pack = m_dir / "tv_sota_pack"
+    try:
+        state, checked = read_ticket_pack(pack, now_utc=now)
+    except (Exception, SystemExit) as exc:
+        # A failed observer must not interrupt the independent paper cycle.
+        state, checked = {"available": False, "reason": pack_error(exc), "age_secs": None}, {}
     for key, path in source_paths.items():
-        doc, ref, err_kind = _read_json_with_meta(path, now_utc=now, max_age_secs=max_age_secs)
+        if path.parent == pack:
+            if key not in checked:
+                docs[key] = None
+                refs[key] = SourceManifestRefV1(path=str(path), present=False, fresh=False)
+                degraded_reasons.append(f"{state['reason'] or 'missing'}:{key}")
+                continue
+            doc, ref, err_kind = _source_meta(
+                path, checked[key], now_utc=now, max_age_secs=max_age_secs
+            )
+        else:
+            doc, ref, err_kind = _read_json_with_meta(path, now_utc=now, max_age_secs=max_age_secs)
         docs[key] = doc
         refs[key] = ref
         if err_kind in ("missing", "corrupt"):
@@ -3477,24 +3501,25 @@ def build_1000rpm_lossless_workflow_manifest(
     tv_cloud: dict[str, Any] = dict(raw_cloud) if isinstance(raw_cloud, Mapping) else {}
     raw_lanes = tv_comp.get("paper_farm_lanes_summary") if isinstance(tv_comp, Mapping) else None
     tv_lanes: dict[str, Any] = dict(raw_lanes) if isinstance(raw_lanes, Mapping) else {}
-    staged_presets_raw = (staged_tv or {}).get("presets")
-    staged_presets_total = _coalesce_int(
-        _opt_int((tv_comp or {}).get("staged_presets_total")),
-        default=len(staged_presets_raw) if isinstance(staged_presets_raw, list) else 0,
-    )
     tier2_state = {
+        "reason": state["reason"],
         "venue_profile": _opt_str((tv_comp or {}).get("venue_profile")) or paper_alpaca_vp,
         "semi_auto_confirmed": bool((tv_comp or {}).get("semi_auto_confirmed") is True),
         "micro_live_1share_enabled": micro_live_1share_enabled,
         "micro_live_max_qty": micro_live_max_qty,
-        "tickets_count": _opt_int((tv_comp or {}).get("tickets_count")) or 0,
-        "ready_tickets_count": _opt_int((tv_comp or {}).get("ready_tickets_count")) or 0,
-        "staged_presets_total": staged_presets_total,
-        "coordination_ready_count": _opt_int(tv_lanes.get("ready_for_operator_confirm_count")) or 0,
-        "cloud_watchlist_symbol_count": _opt_int(tv_cloud.get("cloud_watchlist_symbol_count")) or 0,
+        "tickets_count": _opt_int((tv_comp or {}).get("tickets_count")),
+        "ready_tickets_count": _opt_int((tv_comp or {}).get("ready_tickets_count")),
+        "staged_presets_total": _opt_int((tv_comp or {}).get("staged_presets_total")),
+        "coordination_ready_count": _opt_int(tv_lanes.get("ready_for_operator_confirm_count")),
+        "cloud_watchlist_symbol_count": _opt_int(tv_cloud.get("cloud_watchlist_symbol_count")),
         "tv_compounding_generated_at_et": _opt_str((tv_comp or {}).get("generated_at_et")),
         "early_movers_summary": movers_summary,
     }
+
+    if any(
+        value is None for key, value in tier2_state.items() if key.endswith(("_count", "_total"))
+    ):
+        tier2_state["reason"] = state["reason"] or "MISSING_TV_FIGURES"
 
     raw_legs = live_promo.get("legs") if isinstance(live_promo, Mapping) else None
     legs_map: dict[str, Any] = dict(raw_legs) if isinstance(raw_legs, Mapping) else {}

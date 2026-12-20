@@ -473,7 +473,25 @@ def _build_sip_bars_for_alerts(alerts: list[SipAlertEvent]) -> list[SipBar]:
 
 def _serialize_sip_summary(summary: SipCohortSummary) -> dict[str, Any]:
     """Convert `SipCohortSummary` into JSON-safe dict preserving exact Decimal strings."""
-    return json.loads(summary.model_dump_json())
+    horizons = {
+        key: {"n_graded", "mean_bps", "horizon_minutes", "horizon_label"}
+        for key in type(summary).model_fields
+        if key.startswith("horizon_")
+    }
+    return {
+        "grade_note": "bar-close grade, not yet checked",
+        **summary.model_dump(
+            mode="json",
+            include={
+                "mode": True,
+                "n_total": True,
+                "n_right_censored": True,
+                "n_horizon_shortfall": True,
+                "order_eligible": True,
+                **horizons,
+            },
+        ),
+    }
 
 
 def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:
