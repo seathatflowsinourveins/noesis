@@ -3,9 +3,10 @@ package tier0.zero_self_invention
 import rego.v1
 
 # Declarative OSI OPA Rego v1 permanent future-prevention policy for `noesis`.
-# Separate package from `policy/live_surface.rego` (`package live_surface`) so
-# base-anchored `policy-gate.yml` (`opa test policy -v`) evaluates both without
-# coupling or touching `ARCHITECTURE_MANIFEST.json` / `src/tier0_sota/risk.py`.
+# Separate package from `policy/live_surface.rego` (`package live_surface`).
+# Fails closed on missing/malformed inputs, omitted fields, unaccepted ADRs,
+# normalized banned/firewalled packages, non-zero unprotected shares, or URL
+# authority spoofing.
 
 sole_own_logic_path := "src/tier0_sota/risk.py"
 
@@ -25,14 +26,15 @@ banned_libraries := {
 	"mlfinlab",
 	"tcapy",
 	"vollib",
-	"py_vollib",
+	"py-vollib",
 	"abides",
-	"tradingview_ta",
-	"tradingview_screener",
+	"tradingview-ta",
+	"tradingview-screener",
 	"tvdatafeed",
-	"tradingview_scraper",
-	"pandas_datareader",
+	"tradingview-scraper",
+	"pandas-datareader",
 	"talib",
+	"ta-lib",
 	"vectorbt",
 	"zipline",
 	"pypfopt",
@@ -48,7 +50,7 @@ banned_libraries := {
 	"finrl",
 	"fingpt",
 	"rdagent",
-	"rd_agent",
+	"rd-agent",
 	"sktime",
 	"freqtrade",
 	"ccxt",
@@ -56,7 +58,7 @@ banned_libraries := {
 	"jesse",
 	"pybroker",
 	"pynecore",
-	"pandas_ta",
+	"pandas-ta",
 }
 
 firewalled_pr_review_frameworks := {
@@ -66,12 +68,15 @@ firewalled_pr_review_frameworks := {
 	"kodus",
 	"klaussy-agents",
 	"klaussy",
+	"klaussy-review",
 	"pr-af",
 	"agentfield",
 	"proval",
 	"block-review",
 	"zeroshot",
 	"mira-reviewer",
+	"mira-ai",
+	"mira",
 	"legoreview",
 	"lego-review",
 }
@@ -80,18 +85,52 @@ forbidden_live_ports := {4001, 7496, 8796, 8798, 9223}
 
 valid_promotion_stages := {"SIM", "PAPER", "LIVE_ELIGIBLE"}
 
+normalize_pkg(name) := lower(regex.replace(trim_space(name), `[-_.]+`, "-"))
+
 default allow := false
 
+required_input_valid if {
+	is_array(input.tracked_runtime_py)
+	is_array(input.accepted_adrs)
+	is_object(input.upstream_map)
+	is_object(input.upstream_map.files)
+	is_object(input.upstream_map.self_invention_debt_register)
+	is_number(input.upstream_map.self_invention_debt_register.ratchet_cap)
+	is_array(input.upstream_map.self_invention_debt_register.runners)
+	is_array(input.upstream_map.self_invention_debt_register.retired_runners)
+	is_number(input.previous_ratchet_cap)
+	is_array(input.previous_runners)
+	is_object(input.risk_profile)
+	is_number(input.risk_profile.max_stop_loss_pct)
+	is_number(input.risk_profile.unprotected_shares_count)
+	is_boolean(input.risk_profile.live_execution_enabled)
+	is_boolean(input.risk_profile.flatten_first_auto_reverse)
+	is_boolean(input.risk_profile.require_per_symbol_evidence)
+	is_boolean(input.risk_profile.high_liquidity_gate_enabled)
+	is_boolean(input.risk_profile.live_to_sim_paper_compounding)
+	is_array(input.risk_profile.symbols)
+	is_array(input.endpoints)
+	is_array(input.bound_ports)
+	is_array(input.dependencies)
+}
+
 allow if {
+	required_input_valid
 	count(deny) == 0
 }
 
-# 1. Runtime Python provenance: 100% mapped; sole own-logic == risk.py.
+deny contains "missing or malformed required OPA input schema" if {
+	not required_input_valid
+}
+
+# 1. Runtime Python provenance: 100% mapped; valid ADR; sole own-logic == risk.py.
 deny contains msg if {
 	some path, entry in input.upstream_map.files
 	endswith(path, ".py")
 	not valid_py_entry(path, entry)
-	msg := sprintf("invalid provenance entry for %s (how=%v)", [path, entry.how])
+	how := object.get(entry, "how", "<missing>")
+	adr := object.get(entry, "adr", "<missing>")
+	msg := sprintf("invalid provenance entry for %s (how=%v, adr=%v)", [path, how, adr])
 }
 
 valid_py_entry(path, entry) if {
@@ -99,6 +138,8 @@ valid_py_entry(path, entry) if {
 	path != sole_own_logic_path
 	is_string(entry.upstream)
 	count(trim_space(entry.upstream)) > 0
+	is_string(entry.adr)
+	entry.adr in input.accepted_adrs
 }
 
 valid_py_entry(path, entry) if {
@@ -106,6 +147,8 @@ valid_py_entry(path, entry) if {
 	entry.how == "own-logic"
 	is_string(entry.upstream)
 	entry.upstream == "own-logic"
+	is_string(entry.adr)
+	entry.adr in input.accepted_adrs
 }
 
 deny contains msg if {
@@ -114,7 +157,7 @@ deny contains msg if {
 	msg := sprintf("unmapped runtime Python file violates ZSI gate: %s", [path])
 }
 
-# 2. Debt register monotonic ratchet (<= 6) and zero resurrection of retired runners.
+# 2. Strict monotonic debt register ratchet (<= 6, <= previous, zero-slack, no new IDs).
 deny contains msg if {
 	reg := input.upstream_map.self_invention_debt_register
 	reg.ratchet_cap > 6
@@ -123,8 +166,35 @@ deny contains msg if {
 
 deny contains msg if {
 	reg := input.upstream_map.self_invention_debt_register
-	count(reg.runners) > reg.ratchet_cap
-	msg := sprintf("noesis debt runners (%d) exceed ratchet_cap (%d)", [count(reg.runners), reg.ratchet_cap])
+	reg.ratchet_cap > input.previous_ratchet_cap
+	msg := sprintf("noesis debt register ratchet_cap increased: %d > %d", [reg.ratchet_cap, input.previous_ratchet_cap])
+}
+
+deny contains msg if {
+	reg := input.upstream_map.self_invention_debt_register
+	count(reg.runners) != reg.ratchet_cap
+	msg := sprintf("noesis debt runners (%d) violate zero-slack ratchet_cap (%d)", [count(reg.runners), reg.ratchet_cap])
+}
+
+deny contains msg if {
+	runner_paths := {r.path | some r in input.upstream_map.self_invention_debt_register.runners}
+	count(runner_paths) != count(input.upstream_map.self_invention_debt_register.runners)
+	msg := "noesis debt register contains duplicate runner paths"
+}
+
+deny contains msg if {
+	prev_set := {p | some p in input.previous_runners}
+	some r in input.upstream_map.self_invention_debt_register.runners
+	not r.path in prev_set
+	msg := sprintf("noesis debt register admitted unapproved runner: %s", [r.path])
+}
+
+deny contains msg if {
+	cur_set := {r.path | some r in input.upstream_map.self_invention_debt_register.runners}
+	some p in input.previous_runners
+	p in input.tracked_runtime_py
+	not p in cur_set
+	msg := sprintf("noesis frozen runner dropped while still tracked: %s", [p])
 }
 
 deny contains msg if {
@@ -139,15 +209,20 @@ deny contains msg if {
 	msg := sprintf("manifest-retired runner resurrected on disk: %s", [runner.path])
 }
 
-# 3. Lossless adaptive per-symbol & risk boundary invariants (fail-closed defaults).
+# 3. Lossless adaptive per-symbol & risk boundary invariants (exact fail-closed checks).
 deny contains msg if {
 	input.risk_profile.max_stop_loss_pct > 0.0200
 	msg := sprintf("max_stop_loss_pct exceeds Rule-612 cap 0.0200: %v", [input.risk_profile.max_stop_loss_pct])
 }
 
 deny contains msg if {
-	input.risk_profile.unprotected_shares_count > 0
-	msg := sprintf("unprotected_shares_count must be 0: %d", [input.risk_profile.unprotected_shares_count])
+	input.risk_profile.max_stop_loss_pct <= 0
+	msg := sprintf("max_stop_loss_pct must be positive: %v", [input.risk_profile.max_stop_loss_pct])
+}
+
+deny contains msg if {
+	input.risk_profile.unprotected_shares_count != 0
+	msg := sprintf("unprotected_shares_count must be exactly 0: %v", [input.risk_profile.unprotected_shares_count])
 }
 
 deny contains msg if {
@@ -181,12 +256,11 @@ deny contains msg if {
 	msg := sprintf("invalid per-symbol promotion stage for %s: %v", [sym.symbol, sym.stage])
 }
 
-# 4. Forbidden live broker endpoints/ports, TradingView CDP :9223, banned libs & PR tools.
+# 4. Forbidden live broker host authority (not substring!), ports, normalized banned libs.
 deny contains msg if {
 	some ep in input.endpoints
-	contains(lower(ep), "api.alpaca.markets")
-	not contains(lower(ep), "paper-api.alpaca.markets")
-	msg := sprintf("live Alpaca endpoint prohibited: %s", [ep])
+	regex.match(`(?i)^(?:https?|wss?|tcp)://(?:[^/@?#]+@)?api\.alpaca\.markets(?::[0-9]+)?(?:[/?#]|$)`, trim_space(ep))
+	msg := "live Alpaca endpoint authority prohibited"
 }
 
 deny contains msg if {
@@ -197,12 +271,12 @@ deny contains msg if {
 
 deny contains msg if {
 	some dep in input.dependencies
-	lower(dep) in banned_libraries
+	normalize_pkg(dep) in banned_libraries
 	msg := sprintf("banned or legacy trading library prohibited: %s", [dep])
 }
 
 deny contains msg if {
 	some dep in input.dependencies
-	lower(dep) in firewalled_pr_review_frameworks
+	normalize_pkg(dep) in firewalled_pr_review_frameworks
 	msg := sprintf("firewalled PR review framework prohibited: %s", [dep])
 }

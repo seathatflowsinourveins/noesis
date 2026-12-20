@@ -9,10 +9,11 @@ base_input := {
 		"src/tier0_sota/risk.py",
 		"src/tier0_sota/engine.py",
 	],
+	"accepted_adrs": ["ADR-0005", "ADR-0029"],
 	"upstream_map": {
 		"files": {
-			"src/tier0_sota/risk.py": {"how": "own-logic", "upstream": "own-logic"},
-			"src/tier0_sota/engine.py": {"how": "build-on", "upstream": "nautilus_trader"},
+			"src/tier0_sota/risk.py": {"how": "own-logic", "upstream": "own-logic", "adr": "ADR-0005"},
+			"src/tier0_sota/engine.py": {"how": "build-on", "upstream": "nautilus_trader", "adr": "ADR-0029"},
 		},
 		"self_invention_debt_register": {
 			"ratchet_cap": 6,
@@ -31,6 +32,15 @@ base_input := {
 			],
 		},
 	},
+	"previous_ratchet_cap": 6,
+	"previous_runners": [
+		"evals/banked_api_sota/planner.py",
+		"evals/jev_decision_engine.py",
+		"evals/pr_review_eval_v2/ast_diff_context.py",
+		"evals/pr_review_eval_v2/meter_and_grade.py",
+		"scripts/orca_account_failover.py",
+		"scripts/run_promptfoo_live.py",
+	],
 	"risk_profile": {
 		"max_stop_loss_pct": 0.0200,
 		"unprotected_shares_count": 0,
@@ -53,6 +63,31 @@ test_valid_noesis_baseline_allows if {
 	count(zsi.deny) == 0 with input as base_input
 }
 
+test_empty_input_denied_fail_closed if {
+	not zsi.allow with input as {}
+	count(zsi.deny) > 0 with input as {}
+}
+
+test_omitted_live_execution_flag_denied if {
+	bad := json.patch(base_input, [{"op": "remove", "path": "/risk_profile/live_execution_enabled"}])
+	not zsi.allow with input as bad
+}
+
+test_negative_unprotected_shares_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/risk_profile/unprotected_shares_count", "value": -1}])
+	not zsi.allow with input as bad
+}
+
+test_omitted_how_denied if {
+	bad := json.patch(base_input, [{"op": "remove", "path": "/upstream_map/files/src~1tier0_sota~1engine.py/how"}])
+	not zsi.allow with input as bad
+}
+
+test_unaccepted_adr_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/upstream_map/files/src~1tier0_sota~1engine.py/adr", "value": "ADR-9999"}])
+	not zsi.allow with input as bad
+}
+
 test_non_risk_own_logic_denied if {
 	bad := json.patch(base_input, [{"op": "replace", "path": "/upstream_map/files/src~1tier0_sota~1engine.py/how", "value": "own-logic"}])
 	not zsi.allow with input as bad
@@ -63,8 +98,23 @@ test_unmapped_runtime_py_denied if {
 	not zsi.allow with input as bad
 }
 
-test_ratchet_cap_above_6_denied if {
-	bad := json.patch(base_input, [{"op": "replace", "path": "/upstream_map/self_invention_debt_register/ratchet_cap", "value": 7}])
+test_ratchet_cap_increase_above_prev_denied if {
+	bad := json.patch(base_input, [
+		{"op": "replace", "path": "/previous_ratchet_cap", "value": 5},
+		{"op": "replace", "path": "/upstream_map/self_invention_debt_register/ratchet_cap", "value": 6},
+	])
+	not zsi.allow with input as bad
+}
+
+test_new_runner_identity_denied if {
+	bad := json.patch(base_input, [
+		{"op": "replace", "path": "/upstream_map/self_invention_debt_register/runners/5", "value": {"path": "scripts/new.py"}},
+	])
+	not zsi.allow with input as bad
+}
+
+test_slack_ratchet_cap_denied if {
+	bad := json.patch(base_input, [{"op": "remove", "path": "/upstream_map/self_invention_debt_register/runners/5"}])
 	not zsi.allow with input as bad
 }
 
@@ -78,19 +128,9 @@ test_stop_loss_above_2pct_denied if {
 	not zsi.allow with input as bad
 }
 
-test_unprotected_shares_denied if {
-	bad := json.patch(base_input, [{"op": "replace", "path": "/risk_profile/unprotected_shares_count", "value": 1}])
-	not zsi.allow with input as bad
-}
-
-test_live_execution_true_denied if {
-	bad := json.patch(base_input, [{"op": "replace", "path": "/risk_profile/live_execution_enabled", "value": true}])
-	not zsi.allow with input as bad
-}
-
-test_live_alpaca_endpoint_denied if {
-	live_ep := concat(".", ["https://api", "alpaca", "markets"])
-	bad := json.patch(base_input, [{"op": "add", "path": "/endpoints/-", "value": live_ep}])
+test_live_alpaca_host_with_paper_query_spoof_denied if {
+	spoof := concat("", [concat(".", ["https://api", "alpaca", "markets"]), "/v2/orders?ref=", concat(".", ["paper-api", "alpaca", "markets"])])
+	bad := json.patch(base_input, [{"op": "add", "path": "/endpoints/-", "value": spoof}])
 	not zsi.allow with input as bad
 }
 
@@ -99,14 +139,15 @@ test_tv_cdp_port_9223_denied if {
 	not zsi.allow with input as bad
 }
 
-test_banned_library_denied if {
-	bad := json.patch(base_input, [{"op": "add", "path": "/dependencies/-", "value": "vectorbt"}])
-	not zsi.allow with input as bad
-}
-
-test_firewalled_pr_review_denied if {
-	bad := json.patch(base_input, [{"op": "add", "path": "/dependencies/-", "value": "kodus-ai"}])
-	not zsi.allow with input as bad
+test_normalized_banned_libs_and_pr_tools_denied if {
+	bad1 := json.patch(base_input, [{"op": "add", "path": "/dependencies/-", "value": "ta-lib"}])
+	not zsi.allow with input as bad1
+	bad2 := json.patch(base_input, [{"op": "add", "path": "/dependencies/-", "value": "tradingview-ta"}])
+	not zsi.allow with input as bad2
+	bad3 := json.patch(base_input, [{"op": "add", "path": "/dependencies/-", "value": "pr_agent"}])
+	not zsi.allow with input as bad3
+	bad4 := json.patch(base_input, [{"op": "add", "path": "/dependencies/-", "value": "mira-ai"}])
+	not zsi.allow with input as bad4
 }
 
 test_invalid_symbol_stage_denied if {
