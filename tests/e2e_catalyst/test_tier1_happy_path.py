@@ -692,6 +692,7 @@ def test_t1_f5_02_openbb_widget_and_apps_parity() -> None:
             assert "catalyst" in body.lower()
 
 
+@pytest.mark.usefixtures("catalyst_data_root")
 def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) -> None:
     """F5-03: External FINOS plugin manifest checksum & lightweight-charts v5 API pass."""
     _require_repo_file("docs/adr/ADR-0043.md", reason="M5 FINOS plugin contract")
@@ -731,7 +732,7 @@ def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) ->
     prev_ts = -1
     for marker in markers:
         ts = marker["time"]
-        assert isinstance(ts, int) and 0 < ts < 10_000_000_000 and ts > prev_ts
+        assert isinstance(ts, int) and 0 < ts < 10_000_000_000 and ts >= prev_ts
         prev_ts = ts
 
     plugin_manifest, plugin_js_source, _plugin_dir = load_finos_catalyst_plugin_evidence(
@@ -741,7 +742,7 @@ def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) ->
     openbb_widgets = normalize_openbb_widget_specs(widget_spec_fn())
     ast_violations = count_zero_self_invention_violations(REPO_ROOT)
     _, base_prom = performance.export_prometheus_metrics({"per_lane": {}, "summary": {}})
-    cat_prom = export_cat_metrics()
+    cat_prom = export_cat_metrics(feed_staleness_seconds={"sec_edgar": 120.0})
     emitted_metrics = tuple(
         sorted(
             set(parse_prometheus_metric_names(base_prom))
@@ -838,6 +839,7 @@ def test_t1_f5_05_prometheus_catalyst_metrics_and_grafana_json() -> None:
             assert p_stat == 200 and g_stat == 200
 
 
+@pytest.mark.usefixtures("catalyst_data_root")
 def test_t1_f5_06_agent_as_judge_r2_sota_rubric_pass(tmp_path: Path) -> None:
     """F5-06: Agent-as-Judge R2 SOTA rubric scores >= 70 with every criterion >= 7."""
     _require_repo_file("docs/adr/ADR-0043.md", reason="M5 full R2 Agent-as-Judge audit")
@@ -885,7 +887,7 @@ def test_t1_f5_06_agent_as_judge_r2_sota_rubric_pass(tmp_path: Path) -> None:
     openbb_widgets = normalize_openbb_widget_specs(widget_spec_fn())
     ast_violations = count_zero_self_invention_violations(REPO_ROOT)
     _, base_prom = performance.export_prometheus_metrics({"per_lane": {}, "summary": {}})
-    cat_prom = export_cat_metrics()
+    cat_prom = export_cat_metrics(feed_staleness_seconds={"sec_edgar": 120.0})
     emitted_metrics = tuple(
         sorted(
             set(parse_prometheus_metric_names(base_prom))

@@ -710,6 +710,19 @@ def test_justfile_selects_setup_uv_project_environment(
     just_bin = shutil.which("just")
     assert just_bin is not None
     env = dict(os.environ)
+    if pathlib.Path(just_bin).resolve().name == "mise":
+        assert env["MISE_OFFLINE"] == "1" and env["MISE_AUTO_INSTALL"] == "0"
+        empty = tmp_path / "empty-mise"
+        empty.mkdir()
+        missing = subprocess.run(  # noqa: S603
+            [just_bin, "--version"],
+            cwd=REPO_ROOT,
+            env={**env, "MISE_DATA_DIR": str(empty)},
+            capture_output=True,
+            text=True,
+        )
+        assert missing.returncode != 0 and "just" in missing.stderr
+        assert not any(empty.iterdir())
     env["UV_PROJECT_ENVIRONMENT"] = (tmp_path / "custom-worker-isolated-venv").as_posix()
     proc = subprocess.run(  # noqa: S603
         [just_bin, "--evaluate", "UV_PROJECT_ENVIRONMENT"],

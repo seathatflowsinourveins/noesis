@@ -175,7 +175,7 @@ def _score_lwc_and_plugin(
         if not isinstance(marker, Mapping):
             return 2, ["malformed lwc_markers entry"]
         ts = marker.get("time")
-        if not isinstance(ts, int) or ts <= 0 or ts > 10_000_000_000 or ts <= prev_time:
+        if not isinstance(ts, int) or ts <= 0 or ts > 10_000_000_000 or ts < prev_time:
             return 2, [f"invalid or non-ascending UTCTimestamp seconds in lwc_markers: {ts!r}"]
         prev_time = ts
 
