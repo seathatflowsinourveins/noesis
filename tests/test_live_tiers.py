@@ -2306,7 +2306,7 @@ def test_tv_confirm_paper_handoff_refuses_a_live_lane(
         "reentry_cooldown_secs": 60,
         "strategy_id": "SignalExecutionStrategy",
         "semi_auto_confirmed": False,
-        "data_source": "tradingview_pine_v6",
+        "data_source": "alpaca_sip",
     }
 
     def stage(manifest_dir: Path) -> str:
@@ -2315,6 +2315,7 @@ def test_tv_confirm_paper_handoff_refuses_a_live_lane(
             staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
             watchlist_path=manifest_dir / "missing_wl.json",
             venue="ALPACA",
+            expected_source="alpaca_sip",
             live_intake=False,
         )
         return str(staged["alert_id"])
@@ -14810,7 +14811,7 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
     assert counts == {
         "AAA": ("SYNTHETIC_TICK_SUPERVISED", 10, 0, 10, 0),
         "BBB": ("SYNTHETIC_TICK_SUPERVISED", 10, 0, 10, 0),
-        "CCC": ("UNPROTECTED:DATA_STALE", 7, 0, 0, 7),
+        "CCC": ("UNPROTECTED:PROCESS_ONLY_DATA_STALE", 7, 0, 0, 7),
         "DDD": ("UNPROTECTED:NO_GUARD", 5, 0, 0, 5),
         "EEE": ("SYNTHETIC_TICK_SUPERVISED", 2, 0, 2, 0),
         "FFF": ("SYNTHETIC_TICK_SUPERVISED", 8, 0, 8, 0),
@@ -14950,7 +14951,7 @@ def test_overnight_coverage_requires_current_eligible_supervision(tmp_path: Path
     prior = now - timedelta(days=1)
     execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=prior)
     execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=prior, source="REST")
-    assert row()["unprotected_reason"] == "DATA_STALE"
+    assert row()["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
     execution.drive_guard_price(
         guard, Decimal("100"), "OVERNIGHT", trade_ts=now - timedelta(seconds=2)
     )
@@ -16633,7 +16634,7 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
 
     # Same 20s old exchange print via STREAM (not REST) stays DATA_STALE (> 5s).
     cov_guard.last_price_source = "STREAM"
-    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+    assert cov_row()["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
 
     # REST_QUOTE > 30s exchange age stays fail-closed DATA_STALE even with fresh mono tick.
     execution.drive_guard_price(
@@ -16643,7 +16644,7 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
         trade_ts=now_cov - timedelta(seconds=31),
         source="REST_QUOTE",
     )
-    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+    assert cov_row()["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
 
     # Both stream and REST failing (> 5s monotonic age) stays strict DATA_STALE.
     execution.drive_guard_price(
@@ -16654,7 +16655,7 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
         source="REST_QUOTE",
     )
     cov_guard.last_price_mono -= 6.0
-    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+    assert cov_row()["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
 
 
 def test_wave9_live1_preserves_60s_cooldown_and_1share_cap(

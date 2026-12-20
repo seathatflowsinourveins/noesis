@@ -57,6 +57,10 @@ def _confirmed(
         qty=1,
         semi_auto_confirmed=False,
     )
+    if case == "pine":
+        payload["data_source"] = "tradingview_pine_v6"
+    elif case == "missing":
+        payload["data_source"] = "alpaca_sip"
     if live:
         payload["venue_profile"] = ex.engine.LIVE_TIERED_VENUE_ID
     get = sim.get_order_by_id
@@ -152,6 +156,8 @@ def _confirmed(
 
 @pytest.mark.parametrize("live", [True, False])
 def test_confirmed_fill_missing_child(tmp_path: Path, live: bool) -> None:
+    with pytest.raises(PermissionError, match="TradingView"):
+        _confirmed(tmp_path / "legacy", "pine", live=live)
     receipt, sim, farm = _confirmed(tmp_path, "missing", live=live)
     assert receipt["protection_status"] == "PROTECTION_PENDING"
     assert receipt["eligible_qty"] == 0 and receipt["unresolved_qty"] == 3

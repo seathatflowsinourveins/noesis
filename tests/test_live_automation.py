@@ -2735,7 +2735,7 @@ def _stage_sample_tv_preset(
         "reentry_cooldown_secs": 60,
         "strategy_id": "SignalExecutionStrategy",
         "semi_auto_confirmed": False,
-        "data_source": "tradingview_pine_v6",
+        "data_source": "alpaca_boats" if session == "OVERNIGHT" else "alpaca_sip",
     }
     if rvol is not None:
         payload["rvol"] = rvol
@@ -2748,6 +2748,7 @@ def _stage_sample_tv_preset(
         staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
         watchlist_path=manifest_dir / "missing_wl.json",
         venue=venue,
+        expected_source="alpaca_boats" if session == "OVERNIGHT" else "alpaca_sip",
         live_intake=False,
     )
 

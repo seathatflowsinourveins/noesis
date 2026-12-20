@@ -809,13 +809,14 @@ def test_submit_confirmed_tv_preset_and_mcp_surfacing(
         "reentry_cooldown_secs": 60,
         "strategy_id": "SignalExecutionStrategy",
         "semi_auto_confirmed": False,
-        "data_source": "tradingview_pine_v6",
+        "data_source": "alpaca_sip",
     }
     staged = stage_tv_alert_preset(
         alert_preset,
         staged_path=staged_path,
         watchlist_path=tmp_path / "missing_wl.json",
         venue="ALPACA",
+        expected_source="alpaca_sip",
         live_intake=False,
     )
     alert_id = str(staged["alert_id"])

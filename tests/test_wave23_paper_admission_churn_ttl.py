@@ -187,8 +187,29 @@ def test_unchanged_final_price_does_not_waive_ttl(tmp_path: Path) -> None:
     sim, tracker = _resting_entry(tmp_path, Decimal("100.10"))
     assert _poll(tracker, 1.6) == "NOOP_UNCHANGED"
     assert not tracker.completed and not sim.calls("replace_order_by_id")
-    assert _poll(tracker, 4.0) == "TTL_CANCELED_UNFILLED"
+    sim.defer_cancels()
+    assert _poll(tracker, 4.0) == "CANCEL_PENDING"
+    assert not tracker.completed
+    sim.complete_cancel()
+    assert _poll(tracker, 5.0) == "TTL_CANCELED_UNFILLED"
+    assert tracker.completed
     assert sim.inspect_order(tracker.broker_order_id).status.value == "canceled"
+
+    for fill in ("partial", "full"):
+        broker, pending = _resting_entry(tmp_path / fill)
+        broker.defer_cancels()
+        assert _poll(pending, 4.0) == "CANCEL_PENDING"
+        assert not pending.completed
+        if fill == "partial":
+            broker.fill_partial(pending.broker_order_id, 1)
+            broker.complete_cancel()
+            assert _poll(pending, 5.0) == "TTL_CANCELED_PARTIAL"
+            assert pending.filled_qty == 1
+        else:
+            broker.fill(pending.broker_order_id)
+            assert _poll(pending, 5.0) == "FILLED"
+            assert pending.filled_qty == pending.qty
+        assert pending.completed
 
 
 def test_passive_steps_never_move_original_expiry(tmp_path: Path) -> None:

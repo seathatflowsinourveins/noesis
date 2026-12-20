@@ -1230,7 +1230,9 @@ def test_eod_1550_regt_trim_supervision_e2e_and_flatten(tmp_path: pathlib.Path) 
         now_utc=sim.now,
         last_feed_trade={DataFeed.SIP: sim.now},
     )
-    assert cov_inflight["unprotected_shares_count"] == 0
+    assert cov_inflight["unprotected_shares_count"] == 1500
+    assert cov_inflight["natively_protected_shares"] == 1500
+    assert cov_inflight["synthetically_supervised_shares"] == 0
     assert cov_inflight["entry_hold_positions"] == []
     # Calling again while exit-regt-trim- is working must NEVER emit a duplicate trim!
     assert execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now) == [
@@ -1798,7 +1800,8 @@ def test_eod_regt_trim_price_dip_submit_failure_and_quiet_tape_flatten(
             now_utc=flat_sim.now,
             last_feed_trade={},
         )
-        assert cov_flat["unprotected_shares_count"] == 0
+        assert cov_flat["unprotected_shares_count"] == (0 if auto_fill else 1)
+        assert cov_flat["all_shares_protected"] is auto_fill
         assert cov_flat["entry_hold_positions"] == []
 
     # (d) Reviewer Minor 3: desired_stop_qty == 0 cancels target_stop instead of qty=0 replace.
@@ -2219,7 +2222,13 @@ def test_multi_symbol_eod_1550_regt_trim_account_aggregate_and_concurrent_pyrami
         now_utc=sim.now,
         last_feed_trade={DataFeed.SIP: sim.now},
     )
-    assert cov_inflight["unprotected_shares_count"] == 0
+    assert cov_inflight["unprotected_shares_count"] == 1200
+    for row in cov_inflight["share_protection_table"]:
+        assert row["unprotected_shares_count"] == row["exit_in_flight_shares"]
+        assert (
+            row["unprotected_shares_count"] + row["natively_protected_shares"]
+            == row["whole_shares"]
+        )
 
     sim.auto_fill = True
     sim.advance(1)

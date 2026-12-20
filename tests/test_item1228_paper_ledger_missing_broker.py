@@ -370,6 +370,10 @@ def test_a4_ghost_404_row_does_not_survive_second_restore_and_is_not_silent(
     _seed_open_entry_row(pa1, cid="ghost-rebuild-404", symbol="NVDA", side="LONG")
 
     positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+    positions[pa1.account]["NVDA"] = SimpleNamespace(symbol="NVDA", qty="NaN")
+    execution.restore_guards(farm, positions, now_utc=_NOW)
+    assert _open_rows(pa1) and not _quarantine_rows(pa1)
+    del positions[pa1.account]["NVDA"]
     guards1 = execution.restore_guards(farm, positions, now_utc=_NOW)
     assert guards1 == {}
     assert _open_rows(pa1) == []
@@ -400,6 +404,11 @@ def test_b1_orphaned_stop_leg_released_after_settle_and_lifecycle_ended(tmp_path
     now_after = sim.now
     positions = runner.refresh_accounts(farm, now_after, "RTH", publish=False)
 
+    for code in (404, 422, 429, 504):
+        sim.fail_next("cancel_order_by_id", code)
+        guards = execution.restore_guards(farm, positions, now_utc=now_after)
+        assert guards["NVDA"].position_flat_observed
+        assert _open_rows(pa1) and not pa1.counters.get("orphan_stop_leg_releases")
     cancel_calls: list[tuple[Any, str]] = []
     orig_cancel = pa1.broker_cancel
 
@@ -432,6 +441,11 @@ def test_b2_orphan_stop_leg_never_supervised_or_ratcheted_with_broker_replace(
     sim = sims["ALPACA_PA1"]
     now_after = sim.now
     positions = runner.refresh_accounts(farm, now_after, "RTH", publish=False)
+    sim.defer_cancels(child.id)
+    waiting = execution.restore_guards(farm, positions, now_utc=now_after)
+    assert waiting["NVDA"].position_flat_observed
+    assert _open_rows(pa1) and not pa1.counters.get("orphan_stop_leg_releases")
+    sim.complete_cancel(child.id)
 
     replace_calls: list[Any] = []
     orig_replace = pa1.broker_replace
@@ -714,6 +728,20 @@ def test_c2_incomplete_read_keeps_row_and_stop(tmp_path: Path) -> None:
     assert "NVDA" in guards2
     assert sims2["ALPACA_PA1"].get_order_by_id(child.id).status.value == "new"
     assert len(_open_rows(pa1_2)) == 1
+
+    sim = sims2[pa1_2.account]
+    sim.open_position("NVDA", _parent.filled_qty, "100")
+    positions = runner.refresh_accounts(farm2, sim.now, "RTH", publish=False)
+    for attrs in ({"qty": "NaN"}, {"qty": "bad"}, {}, {"qty": None}):
+        positions[pa1_2.account]["NVDA"] = SimpleNamespace(symbol="NVDA", side="long", **attrs)
+        guards = execution.restore_guards(farm2, positions, now_utc=sim.now)
+        assert sim.get_order_by_id(child.id).status.value == "new"
+        assert "NVDA" in guards and _open_rows(pa1_2)
+        record = execution.build_lossless_coverage_record(
+            farm2, guards, positions, session="RTH", now_utc=sim.now, last_feed_trade={}
+        )
+        assert not record["all_shares_protected"]
+        assert record["positions_unreadable"] == ["ALPACA_PA1:NVDA"]
 
 
 def test_c3_fresh_fill_under_10s_is_kept(tmp_path: Path) -> None:

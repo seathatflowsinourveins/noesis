@@ -1328,7 +1328,11 @@ def _arm_guard_from_paper_cancel_outcome(
                     type(pos_exc).__name__,
                 )
         pos_id = _position_identity(pos) if pos is not None else None
-        if pos_id is not None and pos_id[:2] == (guard.symbol, guard.side) and pos_id[2] > 0:
+        if pos_id == "unknown":
+            LOG.warning(
+                "Unknown position on %s/%s, protecting confirmed fill", lane.account, guard.symbol
+            )
+        if isinstance(pos_id, tuple) and pos_id[:2] == (guard.symbol, guard.side) and pos_id[2] > 0:
             arm_qty = pos_id[2]
             qty_available = _available_qty(pos, long=guard.side == "LONG")
             current_price = (
@@ -1409,12 +1413,28 @@ def reconcile_pending_entry_repeg(
         order = broker.get_order_by_id(repeg.broker_order_id)
     except APIError as exc:
         if exc.status_code in (404, 422):
+            if repeg.supervises_ttl:
+                return "CANCEL_OUTCOME_UNKNOWN"
             repeg.completed = True
             return "ORDER_MISSING"
         raise
     status = _enum_text(getattr(order, "status", ""))
+    if repeg.supervises_ttl and str(getattr(order, "id", "")) != str(repeg.broker_order_id):
+        return "ORDER_UNCONFIRMED"
+    if repeg.supervises_ttl and repeg.cancel_outcome and status in TERMINAL - {"filled"}:
+        filled = _parse_finite_decimal(getattr(order, "filled_qty", None))
+        if filled is None or filled < 0 or (repeg.filled_qty or 0) > filled:
+            return "CANCEL_OUTCOME_UNKNOWN"
+        repeg.filled_qty = filled
+        repeg.filled_avg_price = _parse_positive_decimal(getattr(order, "filled_avg_price", None))
+        repeg.completed = True
+        repeg._guard_armed_by_repeg = False
+        if guard is not None:
+            guard.parent = order
+        return "TTL_CANCELED_PARTIAL" if filled else "TTL_CANCELED_UNFILLED"
     if status == "filled":
         repeg.completed = True
+        repeg._guard_armed_by_repeg = False
         repeg.filled_qty = runner._finite_decimal(getattr(order, "filled_qty", None))
         repeg.filled_avg_price = _parse_positive_decimal(getattr(order, "filled_avg_price", None))
         repeg.cancel_outcome = "filled"
@@ -1451,6 +1471,11 @@ def reconcile_pending_entry_repeg(
             readback_on_404=True,
             readback_on_success=True,
         )
+        if cancel_res.readback_order is not None and str(
+            getattr(cancel_res.readback_order, "id", "")
+        ) != str(repeg.broker_order_id):
+            repeg.cancel_outcome = "cancel outcome unknown"
+            return "CANCEL_OUTCOME_UNKNOWN"
         if cancel_res.outcome == "filled":
             repeg.filled_qty = cancel_res.filled_qty
             repeg.filled_avg_price = cancel_res.filled_avg_price
@@ -1483,7 +1508,7 @@ def reconcile_pending_entry_repeg(
             repeg.cancel_outcome = "partially_filled"
             repeg.fill_race = cancel_res.fill_race
             repeg.fill_tag = cancel_res.tag
-            repeg.completed = True
+            repeg.completed = cancel_res.readback_status in TERMINAL
             if guard is not None:
                 _arm_guard_from_paper_cancel_outcome(
                     repeg.lane,
@@ -1493,8 +1518,13 @@ def reconcile_pending_entry_repeg(
                     now_utc=repeg_ttl_now_utc,
                 )
                 repeg._guard_armed_by_repeg = True
-            return "TTL_CANCELED_PARTIAL"
+            return "TTL_CANCELED_PARTIAL" if repeg.completed else "CANCEL_OUTCOME_UNKNOWN"
         if cancel_res.outcome == "canceled":
+            if (repeg.filled_qty or 0) > 0 or (
+                _parse_finite_decimal(getattr(order, "filled_qty", None)) or 0
+            ) > 0:
+                repeg.cancel_outcome = "cancel outcome unknown"
+                return "CANCEL_OUTCOME_UNKNOWN"
             repeg.filled_qty = Decimal("0")
             repeg.filled_avg_price = None
             repeg.cancel_outcome = "canceled"
@@ -1508,7 +1538,6 @@ def reconcile_pending_entry_repeg(
             repeg.cancel_position_qty = cancel_res.position_qty
             repeg.filled_qty = cancel_res.filled_qty
             repeg.filled_avg_price = cancel_res.filled_avg_price
-            repeg.completed = True
             if guard is not None:
                 _arm_guard_from_paper_cancel_outcome(
                     repeg.lane,
@@ -1519,9 +1548,9 @@ def reconcile_pending_entry_repeg(
                 )
                 repeg._guard_armed_by_repeg = True
             return "CANCEL_OUTCOME_UNKNOWN"
-        # Non-fill 422 where order is still working with 0 fills: do not record unfilled.
+        # Acknowledgement alone does not release the symbol.
         repeg.cancel_outcome = "still_working"
-        return "CANCEL_REFUSED"
+        return "CANCEL_PENDING" if cancel_res.canceled else "CANCEL_REFUSED"
     if repeg.repeg_count >= repeg.max_repegs:
         repeg.completed = not repeg.supervises_ttl
         return "MAX_REPEGS_REACHED"
@@ -5966,7 +5995,10 @@ class Guard:
         except OSError as exc:
             self._note_protection_fault("PARTIAL_COVER_POS_IO", exc)
             return False
-        exposure = Decimal(str(pos.qty))
+        exposure = _parse_finite_decimal(getattr(pos, "qty", None))
+        if exposure is None:
+            self._note_protection_fault("POSITION_UNKNOWN", record_only=True)
+            return False
         if exposure == 0:
             self._end_lifecycle_when_flat()
             return False
@@ -6389,7 +6421,10 @@ class Guard:
         except OSError as exc:
             self._note_protection_fault("DEFERRED_RESTORE_POS_IO", exc)
             return "DEFERRED"
-        exposure = Decimal(str(pos.qty))
+        exposure = _parse_finite_decimal(getattr(pos, "qty", None))
+        if exposure is None:
+            self._note_protection_fault("POSITION_UNKNOWN", record_only=True)
+            return "DEFERRED"
         if exposure == 0:
             self._end_lifecycle_when_flat()
             return "FLAT"
@@ -7506,7 +7541,11 @@ class Guard:
                 self.position_grew_since_fetch = False
                 self._clear_child_fill_event()
                 return
-            raw_qty = abs(Decimal(str(getattr(pos, "qty", "0") or "0")))
+            quantity = _parse_finite_decimal(getattr(pos, "qty", None))
+            if quantity is None:
+                self._note_protection_fault("POSITION_UNKNOWN", record_only=True)
+                return
+            raw_qty = abs(quantity)
             avg_px = getattr(pos, "avg_entry_price", None)
             exit_side_str = "sell" if self.side == "LONG" else "buy"
             # R12 P1-1: Stage child fetch and replacement-chain traversal locally before publishing
@@ -9369,7 +9408,10 @@ class Guard:
                 raise
             self._end_lifecycle_when_flat()
             return None
-        exposure = Decimal(str(position.qty))
+        exposure = _parse_finite_decimal(getattr(position, "qty", None))
+        if exposure is None:
+            self._note_protection_fault("POSITION_UNKNOWN", record_only=True)
+            return None
         if exposure == 0:
             return None
         long = self.side == "LONG"
@@ -9779,7 +9821,10 @@ class Guard:
                         raise
                     self._end_lifecycle_when_flat()
                     return
-                exposure = Decimal(str(position.qty))
+                exposure = _parse_finite_decimal(getattr(position, "qty", None))
+                if exposure is None:
+                    self._note_protection_fault("POSITION_UNKNOWN", record_only=True)
+                    return
                 if exposure == 0:
                     return
                 if (exposure > 0) != long:
@@ -10170,7 +10215,7 @@ def _regime_holdings(guard: Guard, positions: Any) -> _RegimeHoldings | None:
     sides: dict[str, tuple[risk.Side, str]] = {}
     for pos in positions:
         identity = _position_identity(pos)
-        if identity is None:
+        if not isinstance(identity, tuple):
             return None
         symbol, side, _ = identity
         if symbol in sides:
@@ -12529,7 +12574,7 @@ def _ensure_guard_stop_coverage(
             LOG.warning("Stop reservation read failed for %s: %s", tag, type(read_error).__name__)
             return [*result, tag + "VERIFY_FAULT"]
         free = _available_qty(pos, long=guard.side == "LONG")
-        if held is None or held[:2] != (guard.symbol, guard.side) or free is None:
+        if not isinstance(held, tuple) or held[:2] != (guard.symbol, guard.side) or free is None:
             return [*result, tag + "VERIFY_FAULT"]
         # Do not replay the rejected size on another stale pair. A smaller
         # free balance supersedes the generic backoff, even if now zero.
@@ -12861,6 +12906,18 @@ def _ensure_guard_stop_coverage(
     return [tag + ("STOP_RESIZED" if new_qty != current_qty else "STOP_REPRICED")]
 
 
+def _paper_orphan_cancel_confirmed(lane: AlpacaPaperLane, order_id: Any, now_s: float) -> bool:
+    """Reserve the read before requesting cancellation. Only the exact terminal leg settles."""
+    if not _consume_read_slot(lane, now_s):
+        return False
+    result = cancel_paper_order_with_readback(
+        lane, order_id, readback_on_404=True, readback_on_success=True
+    )
+    return result.readback_status in TERMINAL and str(
+        getattr(result.readback_order, "id", "")
+    ) == str(order_id)
+
+
 def ensure_native_protective_stops(
     farm: PaperFarmCoordinator,
     guards: dict[str, Guard],
@@ -12927,7 +12984,12 @@ def ensure_native_protective_stops(
         held_symbols: set[str] = set()
         listed_symbols: set[str] = set()
         for pos in positions:
-            listed_symbols.add(str(getattr(pos, "symbol", "") or "").strip().upper())
+            listed_sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+            listed_symbols.add(listed_sym)
+            if pos is None or _position_identity(pos) == "unknown":
+                actions.append(f"{acct}:{listed_sym}:POSITION_UNKNOWN")
+                held_symbols.add(listed_sym)
+                continue
             parsed = _parse_position_for_adoption(pos)
             if parsed is None:
                 continue
@@ -13034,7 +13096,7 @@ def ensure_native_protective_stops(
                 )
             )
         for sym, guard in guards.items():
-            if guard.lane is not lane or sym in held_symbols:
+            if guard.lane is not lane or sym in held_symbols or "" in listed_symbols:
                 continue
             if guard.lifecycle_closed:
                 actions.append(f"{acct}:{sym}:LIFECYCLE_ENDED")
@@ -13051,7 +13113,7 @@ def ensure_native_protective_stops(
         # so one wrong position list never costs a held position its stop.
         for order in open_orders:
             orphan_sym = str(getattr(order, "symbol", "") or "").strip().upper()
-            if orphan_sym in listed_symbols or not _is_harness_stop(order):
+            if "" in listed_symbols or orphan_sym in listed_symbols or not _is_harness_stop(order):
                 continue
             if _enum_text(getattr(order, "status", "")) not in _WORKING_ORDER_STATUSES:
                 continue
@@ -13065,9 +13127,14 @@ def ensure_native_protective_stops(
                 actions.append(f"{acct}:{orphan_sym}:DEFERRED_RATE_BUDGET")
                 continue
             try:
-                lane.broker_cancel(order.id)
+                if lane.environment == "PAPER":
+                    if not _paper_orphan_cancel_confirmed(lane, order.id, now_utc.timestamp()):
+                        actions.append(f"{acct}:{orphan_sym}:STOP_ORPHAN_PENDING")
+                        continue
+                else:
+                    lane.broker_cancel(order.id)
             except APIError as exc:
-                if exc.status_code not in (404, 422):
+                if lane.environment == "PAPER" or exc.status_code not in (404, 422):
                     LOG.warning(
                         "Orphan stop release refused for %s on %s (HTTP %s): %s",
                         orphan_sym,
@@ -13504,18 +13571,28 @@ def _read_startup_coverage_snapshots(
     return snapshots
 
 
-def _position_identity(pos: Any) -> tuple[str, risk.Side, Decimal] | None:
-    """``(symbol, side, absolute quantity)`` of a broker position; ``None`` when it holds none."""
-    sym = str(getattr(pos, "symbol", "") or "").strip().upper()
-    try:
-        raw_qty = Decimal(str(getattr(pos, "qty", "0") or "0"))
-    except (InvalidOperation, ValueError):
+def _position_identity(pos: Any) -> tuple[str, risk.Side, Decimal] | Literal["unknown"] | None:
+    """Only an absent position or an explicit zero establishes flatness."""
+    if pos is None:
         return None
-    if not sym or not raw_qty.is_finite() or raw_qty == 0:
+    sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+    raw_qty = _parse_finite_decimal(getattr(pos, "qty", None))
+    if not sym or raw_qty is None:
+        return "unknown"
+    if raw_qty == 0:
         return None
     raw_side = _enum_text(getattr(pos, "side", ""))
     side: risk.Side = "SHORT" if (raw_qty < 0 or raw_side in ("short", "sell")) else "LONG"
     return sym, side, abs(raw_qty)
+
+
+def _unreadable_positions(positions: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    return sorted(
+        f"{acct}:{sym}"
+        for acct, lane_positions in positions.items()
+        for sym, pos in (lane_positions or {}).items()
+        if pos is None or _position_identity(pos) == "unknown"
+    )
 
 
 def _synthetic_coverage_gap(
@@ -13596,7 +13673,7 @@ def _coverage_rows(
         lane_orders = open_orders.get(acct)
         for pos in (positions.get(acct) or {}).values():
             ident = _position_identity(pos)
-            if ident is None:
+            if not isinstance(ident, tuple):
                 continue
             sym, side, abs_qty = ident
             whole = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
@@ -13631,10 +13708,8 @@ def _coverage_rows(
             non_marketable_stop_limit_qty = Decimal("0")
             unknown_stop_qty = Decimal("0")
             exit_qty = Decimal("0")
-            market_exit_qty = Decimal("0")
-            regt_trim_exit_qty = Decimal("0")
-            regt_trim_market_exit_qty = Decimal("0")
-            corrective_rth_exit_qty = Decimal("0")
+            paper_trim_qty = Decimal("0")
+            paper_market_trim_qty = Decimal("0")
             stop_ids: list[str] = []
             stop_classifications: list[dict[str, Any]] = []
             gtc_stop_classes = _classify_open_stop_orders(
@@ -13676,22 +13751,22 @@ def _coverage_rows(
                 remaining = _order_remaining_qty(order) or Decimal("0")
                 kind = _order_type_text(order)
                 tif = _enum_text(getattr(order, "time_in_force", None))
-                if (session == "RTH" and kind in {"market", "limit"}) or (
+                if session == "RTH" or (
                     session in {"PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"}
                     and kind == "limit"
                     and getattr(order, "extended_hours", False) is True
                     and tif in {"day", "gtc"}
                 ):
                     exit_qty += remaining
-                    is_regt_trim = order_cid.startswith(_REGT_TRIM_EXIT_PREFIX)
-                    if is_regt_trim:
-                        regt_trim_exit_qty += remaining
-                    elif session == "RTH":
-                        corrective_rth_exit_qty += remaining
-                    if session == "RTH" and kind == "market":
-                        market_exit_qty += remaining
-                        if is_regt_trim:
-                            regt_trim_market_exit_qty += remaining
+                    if (
+                        session == "RTH"
+                        and lane.environment == "PAPER"
+                        and order_cid.startswith(_REGT_TRIM_EXIT_PREFIX)
+                        and kind in {"market", "limit"}
+                    ):
+                        paper_trim_qty += remaining
+                        if kind == "market":
+                            paper_market_trim_qty += remaining
             resting_shares = min(whole, int(resting))
             native_shares = resting_shares if session == "RTH" else 0
             price_age = guard.price_age_secs(now_mono) if guard is not None else None
@@ -13704,9 +13779,7 @@ def _coverage_rows(
                 or unknown_stop_qty > Decimal("0")
             )
             unverified_corrective_rth_exit = bool(
-                session == "RTH"
-                and corrective_rth_exit_qty > Decimal("0")
-                and resting_shares < whole
+                session == "RTH" and exit_qty > paper_trim_qty and resting_shares < whole
             )
             residual_market_unverified = bool(
                 stop_limit_non_exec
@@ -13720,15 +13793,7 @@ def _coverage_rows(
                     )
                 )
             )
-            market_covered = (
-                0
-                if (
-                    guard is None or residual_market_unverified or bool(guard.protection_fault_code)
-                )
-                else (min(remainder, int(regt_trim_market_exit_qty)) if session == "RTH" else 0)
-            )
-            unbacked_remainder = remainder - market_covered
-            if unbacked_remainder:
+            if remainder:
                 reason = (
                     _synthetic_coverage_gap(guard, session, now_utc, now_mono)
                     if lane_orders is not None
@@ -13749,7 +13814,18 @@ def _coverage_rows(
                         reason = "DEFERRED_STOP_FILLED_UNCOVERED"
                     elif guard is not None and guard.crossed_stop_cover_shortfall:
                         reason = "CROSSED_STOP_COVER_SHORTFALL"
-            synthetic_shares = remainder if not reason else market_covered
+            # Preserve PAPER admission for a reserved Reg T trim. Its unsold shares
+            # still have no executable floor, even with a fresh process heartbeat.
+            trim_allows_entry = (
+                paper_trim_qty >= remainder > 0
+                and guard is not None
+                and not guard.protection_fault_code
+                and not residual_market_unverified
+                and (not reason or paper_market_trim_qty >= remainder)
+            )
+            if remainder and paper_trim_qty and not reason:
+                reason = "RTH_EXIT_UNFILLED"
+            synthetic_shares = remainder if not reason else 0
             unprotected_shares = remainder - synthetic_shares
             # Record the process arm independently of price freshness and heartbeat.
             # A resting GTC is dormant off hours. An arm alone grants no coverage.
@@ -13772,6 +13848,8 @@ def _coverage_rows(
                     and arm.broker_order_id == parent_id
                 ):
                     process_only_armed = min(arm.qty, max(0, int(remainder - exit_qty)))
+                    if process_only_armed and reason == "DATA_STALE":
+                        reason = "PROCESS_ONLY_DATA_STALE"
             if whole < 1:
                 owner_held_transition: str | None = "FRACTIONAL_SHARES_NO_GTC_STOP"
             elif native_shares >= whole:
@@ -13854,7 +13932,7 @@ def _coverage_rows(
                 rows[-1]["reserved_exit_shares"] = str(reserved) if reserved is not None else None
                 if guard is not None and guard.paper_oco_fault:
                     rows[-1]["paper_oco_fault"] = guard.paper_oco_fault
-                if synthetic_shares > market_covered:
+                if synthetic_shares:
                     rows[-1]["stop_supervision"] = "PROCESS_ONLY"
             key = f"{acct}:{sym}"
             offhours_crossed_price_supervised = (
@@ -13870,11 +13948,7 @@ def _coverage_rows(
                     )
                 )
             )
-            creditable_exit_qty = (
-                Decimal("0")
-                if residual_market_unverified
-                else (regt_trim_exit_qty if session == "RTH" else exit_qty)
-            )
+            creditable_exit_qty = Decimal("0") if residual_market_unverified else exit_qty
             if (
                 whole >= 1
                 and key not in skipped
@@ -13885,7 +13959,7 @@ def _coverage_rows(
                         resting_shares + creditable_exit_qty < whole
                         and not offhours_crossed_price_supervised
                     )
-                    or (session != "CLOSED" and unprotected_shares > 0)
+                    or (session != "CLOSED" and unprotected_shares > 0 and not trim_allows_entry)
                 )
             ):
                 gaps.append(key)
@@ -13898,9 +13972,12 @@ def _ledger_broker_delta(
 ) -> dict[str, Any]:
     """Open ledger lifecycles against broker positions of one lane, by symbol and side."""
     broker_side: dict[str, str] = {}
-    for pos in lane_positions.values():
+    unknown: set[str] = set()
+    for sym, pos in lane_positions.items():
         ident = _position_identity(pos)
-        if ident is not None:
+        if pos is None or ident == "unknown":
+            unknown.add(sym)
+        elif ident is not None:
             broker_side[ident[0]] = ident[1]
     ledger_side: dict[str, str] = {}
     readable = True
@@ -13917,7 +13994,7 @@ def _ledger_broker_delta(
             readable = False
     return {
         "ledger_readable": readable,
-        "ledger_open_not_at_broker": sorted(set(ledger_side) - set(broker_side)),
+        "ledger_open_not_at_broker": sorted(set(ledger_side) - set(broker_side) - unknown),
         "broker_position_not_in_ledger": sorted(set(broker_side) - set(ledger_side)),
         "side_mismatch": sorted(
             sym
@@ -14039,6 +14116,7 @@ def build_lossless_coverage_record(
         }
     inputs = {
         "session": session,
+        "positions_unreadable": _unreadable_positions(positions),
         "positions": sorted(
             (row["account"], row["symbol"], row["side"], row["position_qty"]) for row in rows
         ),
@@ -14077,6 +14155,7 @@ def build_lossless_coverage_record(
             unprotected == 0
             and fractional == 0
             and not inputs["orders_unreadable"]
+            and not inputs["positions_unreadable"]
             and set(positions) >= set(farm.required_accounts)
         ),
         "position_shares_total": sum(row["whole_shares"] for row in rows),
@@ -14112,6 +14191,7 @@ def build_lossless_coverage_record(
         "offhours_exit_note": _OFFHOURS_EXIT_NOTE,
         "entry_hold_positions": gaps,
         "orders_unreadable_accounts": inputs["orders_unreadable"],
+        "positions_unreadable": inputs["positions_unreadable"],
         "ledger_broker_delta": {
             acct: _ledger_broker_delta(lane, positions.get(acct) or {})
             for acct, lane in sorted(farm.lanes.items())
@@ -14206,7 +14286,6 @@ class EntryHoldRecorder:
             now_utc.astimezone(UTC) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
         )
         ep = self._active
-        self._active = None
         start_dt: datetime = ep["_start_dt"]
         duration_secs = max(0.0, round((ts_utc - start_dt).total_seconds(), 6))
         record = {
@@ -14226,6 +14305,7 @@ class EntryHoldRecorder:
         with self.record_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
             fh.flush()
+        self._active = None
         return record
 
 
@@ -17417,16 +17497,10 @@ def _pending_reverse_is_paper(candidate: PendingReverseCandidate) -> bool:
 def _parse_position_for_adoption(
     pos: Any,
 ) -> tuple[str, risk.Side, Decimal, Decimal, Decimal] | None:
-    sym = str(getattr(pos, "symbol", "") or "").strip().upper()
-    if not sym:
+    identity = _position_identity(pos)
+    if not isinstance(identity, tuple):
         return None
-    raw_qty = Decimal(str(getattr(pos, "qty", "0") or "0"))
-    if not raw_qty.is_finite() or raw_qty == Decimal("0"):
-        return None
-    raw_side = str(getattr(pos, "side", "") or "").strip().lower()
-    side: risk.Side = (
-        "SHORT" if (raw_qty < Decimal("0") or raw_side in ("short", "sell")) else "LONG"
-    )
+    sym, side, abs_qty = identity
     raw_entry = getattr(pos, "avg_entry_price", None) or getattr(pos, "current_price", None)
     if raw_entry in (None, "", "0", 0):
         return None
@@ -17439,7 +17513,7 @@ def _parse_position_for_adoption(
         cand_curr = Decimal(str(raw_curr))
         if cand_curr.is_finite() and cand_curr > Decimal("0"):
             curr_px = cand_curr
-    return sym, side, abs(raw_qty), entry_px, curr_px
+    return sym, side, abs_qty, entry_px, curr_px
 
 
 def _adoption_ineligible_reason(pos: Any, broker: Any, abs_qty: Decimal) -> str | None:
@@ -18322,6 +18396,9 @@ def _broker_read_completeness(
     ]
     if missing:
         return False, f"INCOMPLETE_BROKER_READ_MISSING_LANES:{','.join(sorted(missing))}"
+    unknown = _unreadable_positions(positions)
+    if unknown:
+        return False, f"POSITION_UNKNOWN:{','.join(unknown)}"
     return True, None
 
 
@@ -18503,13 +18580,17 @@ def _pending_entry_guard(
     """Use net inventory for exits while the original parent is unresolved."""
     lane.symbol_lock.retain_entry(symbol, lane.account, cid)
     identity = _position_identity(pos)
-    held = identity[2] if identity and identity[:2] == (symbol, side) else Decimal(0)
+    held = (
+        identity[2]
+        if isinstance(identity, tuple) and identity[:2] == (symbol, side)
+        else Decimal(0)
+    )
     parent = SimpleNamespace(
         id=cid,
         client_order_id=cid,
         symbol=symbol,
         status=SimpleNamespace(value="pending_new"),
-        filled_qty=str(held),
+        filled_qty=None if identity == "unknown" else str(held),
         filled_avg_price=getattr(pos, "avg_entry_price", None),
         legs=[],
         submitted_at=None,
@@ -18584,6 +18665,9 @@ def _reconcile_entry_handoff(
     broker = lane.trading_client
     pos = next((p for p in positions if getattr(p, "symbol", None) == symbol), None)
     identity = _position_identity(pos)
+    if identity == "unknown":
+        LOG.warning("Entry handoff deferred for %s/%s, position unknown", lane.account, symbol)
+        return
     if identity and identity[:2] == (symbol, guard.side):
         guard.parent.filled_qty = str(identity[2])
         guard.parent.filled_avg_price = getattr(pos, "avg_entry_price", None)
@@ -18946,6 +19030,19 @@ def restore_guards(
         ) in rows:
             lane_pos_map = positions.get(acct)
             pos = lane_pos_map.get(sym) if isinstance(lane_pos_map, Mapping) else None
+            position_unknown = not isinstance(lane_pos_map, Mapping) or (
+                sym in lane_pos_map and (pos is None or _position_identity(pos) == "unknown")
+            )
+            previous = prev_map.get(sym)
+            if (
+                position_unknown
+                and previous is not None
+                and previous.lane is lane
+                and previous.client_id == cid
+            ):
+                guards[sym] = previous
+                lane.last_ledger_reconcile_deferral_reason = incomplete_read_reason
+                continue
             entry_plan = None
             if assignment and lane.environment == "PAPER":
                 try:
@@ -18995,7 +19092,7 @@ def restore_guards(
                         guard.parent.id = working.id
                         held = _position_identity(pos)
                         if (
-                            held
+                            isinstance(held, tuple)
                             and held[0] == sym
                             and _order_status_text(working) in TERMINAL
                             and (
@@ -19056,7 +19153,7 @@ def restore_guards(
                     # protects the net holding under restricted authority.
                     held = _position_identity(pos)
                     if (
-                        held is None
+                        not isinstance(held, tuple)
                         or held[:2] != (sym, side)
                         or open_count != 1
                         or not cid
@@ -19103,6 +19200,8 @@ def restore_guards(
                         continue
             if parent is None:
                 if pos is None:
+                    if not isinstance(lane_pos_map, Mapping) or sym in lane_pos_map:
+                        continue
                     _close_flat_entry_decision(lane, sym=sym, cid=cid, prev_map=prev_map)
                     continue
                 parsed = _parse_position_for_adoption(pos)
@@ -19429,7 +19528,9 @@ def restore_guards(
                     freshly_filled = 0 <= fill_age < _FRESH_FILL_SETTLE_SECS
                 fill_settled = fill_age >= _FRESH_FILL_SETTLE_SECS
             held_ident = _position_identity(pos)
-            if held_ident is not None:
+            if position_unknown and isinstance(lane_pos_map, Mapping):
+                LOG.warning("Keeping protective stop for %s/%s, position unknown", acct, sym)
+            elif held_ident is not None:
                 guard.position_flat_observed = False
             elif (
                 lane.environment == "PAPER"
@@ -19462,33 +19563,21 @@ def restore_guards(
                         guard.position_flat_observed = True
                     else:
                         child_id = guard.child.id
+                        guard.position_flat_observed = True
                         released = False
                         try:
-                            lane.broker_cancel(child_id)
-                            released = True
-                        except APIError as exc:
-                            if exc.status_code in (404, 422):
-                                released = True
-                                LOG.warning(
-                                    "Orphan stop leg cancel race for %s on %s (%s): HTTP %s",
-                                    sym,
-                                    acct,
-                                    child_id,
-                                    exc.status_code,
-                                )
-                            else:
-                                lane.counters["orphan_stop_leg_cancel_faults"] = (
-                                    lane.counters.get("orphan_stop_leg_cancel_faults", 0) + 1
-                                )
-                                guard.position_flat_observed = True
-                                LOG.warning(
-                                    "Orphan stop leg cancel refused for %s on %s (%s, %s): %s",
-                                    sym,
-                                    acct,
-                                    child_id,
-                                    exc.status_code,
-                                    exc,
-                                )
+                            released = lane.rate_budget.try_consume(
+                                ref_now.timestamp(), is_exit=True
+                            ) and _paper_orphan_cancel_confirmed(
+                                lane, child_id, ref_now.timestamp()
+                            )
+                        except (APIError, OSError) as exc:
+                            lane.counters["orphan_stop_leg_cancel_faults"] = (
+                                lane.counters.get("orphan_stop_leg_cancel_faults", 0) + 1
+                            )
+                            LOG.warning(
+                                "Orphan stop cancel failed for %s on %s: %s", sym, acct, exc
+                            )
                         if released:
                             lane.counters["orphan_stop_leg_releases"] = (
                                 lane.counters.get("orphan_stop_leg_releases", 0) + 1
@@ -23082,6 +23171,14 @@ def run_execution(
         found = {tag.rpartition(":")[2] for tag in tags if tag.rpartition(":")[0] == key}
         guard = guards.get(key.partition(":")[2])
         filled_at = getattr(guard.parent, "filled_at", None) if guard is not None else None
+        if (
+            "FLAT" in found
+            and guard is not None
+            and guard.lane.environment == "PAPER"
+            and guard.child is not None
+            and str(guard.child.id) in guard.lane.cancel_outcomes
+        ):
+            return "orphan stop awaiting terminal read", 0.0
         if "FLAT" in found and isinstance(filled_at, datetime):
             if filled_at.tzinfo is None:
                 filled_at = filled_at.replace(tzinfo=UTC)
@@ -23322,8 +23419,11 @@ def run_execution(
             orders: dict[str, list[Any] | None] = {
                 acct: lane_orders for acct, (_positions, lane_orders) in snapshots.items()
             }
-            complete = not read_faults and all(
-                orders.get(acct) is not None for acct in farm.required_accounts
+            unknown_positions = _unreadable_positions(positions)
+            complete = (
+                not read_faults
+                and not unknown_positions
+                and all(orders.get(acct) is not None for acct in farm.required_accounts)
             )
             rows, gaps = _coverage_rows(
                 farm,
@@ -23386,7 +23486,7 @@ def run_execution(
                 [row[key] for key in sorted(row) if not key.endswith("_age_secs")] for row in rows
             ]
             digest = hashlib.sha256(
-                json.dumps([stated, gaps, complete], default=str).encode()
+                json.dumps([stated, gaps, complete, unknown_positions], default=str).encode()
             ).hexdigest()
             due = observed_mono - last_coverage_write >= LOSSLESS_COVERAGE_REPORT_SECS
             if digest == last_coverage_hash and not due and hold_report_status is None:
@@ -23421,6 +23521,7 @@ def run_execution(
                 "rate_budget": record["rate_budget"],
                 "accounts_not_read": record["accounts_not_read"],
                 "orders_unreadable_accounts": record["orders_unreadable_accounts"],
+                "positions_unreadable": record["positions_unreadable"],
                 "entry_hold_positions": gaps,
                 "fractional_unprotected_qty": record["fractional_unprotected_qty"],
                 "generated_at_utc": record["generated_at_utc"],
@@ -28082,6 +28183,8 @@ def submit_confirmed_tv_preset_paper(
             raise PermissionError(
                 "Staged TV preset changed after preview confirmation (preset_sha256 mismatch)"
             )
+    if raw_preset.get("data_source") == "tradingview_pine_v6":
+        raise PermissionError("TradingView presets are display only")
     if raw_preset.get("semi_auto_confirmed") is not False:
         raise PermissionError("Staged TV preset must retain semi_auto_confirmed=False")
     refuse_live_endpoints(raw_preset)
@@ -28584,6 +28687,8 @@ def submit_confirmed_tv_preset_live(
     from tier0_sota.tv.bridge import refuse_live_endpoints, validate_tv_alert_payload
 
     raw_preset, staged_source = _load_staged_tv_preset(evidence_dir, alert_id)
+    if raw_preset.get("data_source") == "tradingview_pine_v6":
+        raise PermissionError("TradingView presets are display only")
     if raw_preset.get("semi_auto_confirmed") is not False:
         raise PermissionError("Staged TV preset must retain semi_auto_confirmed=False")
     refuse_live_endpoints(raw_preset)

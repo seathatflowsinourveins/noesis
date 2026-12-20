@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -145,8 +146,39 @@ def test_paper_adoption_preserves_entry_permission(tmp_path: Path) -> None:
     assert lane.entry_hold_reason("AUTONOMOUS_ENTRY") is None
     sim = clients[lane.account]
     sim.open_position(_SYMBOL, 3, "100")
+    sim.fail_next("submit_order", 429)
     (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
-    assert guard.adopted_external and tiers._stop_cover_qty(sim, _SYMBOL) == Decimal(3)
+    assert guard.adopted_external and not tiers._resting_stops(sim, _SYMBOL)
+    assert len(sim.calls("submit_order")) == 1
+    guard.next_stop_attach_mono = 0
+    execution.ensure_native_protective_stops(farm, {_SYMBOL: guard}, session="RTH", now_utc=sim.now)
+    assert len(sim.calls("submit_order")) == 2
+    assert tiers._stop_cover_qty(sim, _SYMBOL) == Decimal(3)
+    execution.drive_guard_price(guard, Decimal("100"), "RTH", trade_ts=sim.now, now_utc=sim.now)
+    for kind in ("market", "limit"):
+        order = SimpleNamespace(
+            symbol=_SYMBOL,
+            side="sell",
+            status="partially_filled",
+            type=kind,
+            client_order_id="exit-regt-trim-synthetic",
+            qty="4",
+            filled_qty="1",
+            id="trim",
+            time_in_force="day",
+        )
+        rows, gaps = execution._coverage_rows(
+            farm,
+            {_SYMBOL: guard},
+            {lane.account: {_SYMBOL: sim.get_open_position(_SYMBOL)}},
+            {lane.account: [order]},
+            session="RTH",
+            now_utc=sim.now,
+        )
+        assert rows[0]["exit_in_flight_shares"] == 3
+        assert rows[0]["unprotected_shares_count"] == 3
+        assert rows[0]["synthetically_supervised_shares"] == 0
+        assert gaps == []
     assert lane.entry_hold_reason("AUTONOMOUS_ENTRY") is None
 
 
@@ -191,3 +223,24 @@ def test_process_arming_alone_never_grants_coverage(tmp_path: Path) -> None:
     execution.ensure_native_protective_stops(farm, guards, session="AFTER_HOURS", now_utc=now)
     assert tiers._stop_cover_qty(sim, _SYMBOL) == 3
     check(3)  # The resting GTC cannot execute in this session.
+    execution.drive_guard_price(
+        guard,
+        Decimal("100"),
+        "AFTER_HOURS",
+        trade_ts=now - timedelta(seconds=120),
+        source="REST_QUOTE",
+        now_utc=now,
+    )
+    rows, gaps = execution._coverage_rows(
+        farm,
+        guards,
+        tiers._broker_positions(sim),
+        {lane.account: sim.inspect_orders("open", _SYMBOL)},
+        session="AFTER_HOURS",
+        now_utc=now,
+    )
+    assert rows[0]["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
+    assert rows[0]["unprotected_shares_count"] == 3
+    assert rows[0]["process_only_armed_shares"] == 3
+    assert rows[0]["synthetically_supervised_shares"] == 0
+    assert gaps == [f"{lane.account}:{_SYMBOL}"]

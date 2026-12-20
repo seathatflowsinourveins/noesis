@@ -7290,9 +7290,7 @@ _DEFER_CANCEL_422_REFUSAL_COUNT: ContextVar[bool] = ContextVar(
     "_defer_cancel_422_refusal_count", default=False
 )
 _PAPER_CANCEL_OUTCOMES_MAX = 256
-_PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES = frozenset(
-    {"canceled", "expired", "rejected", "done_for_day"}
-)
+_PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES = frozenset({"canceled", "expired", "rejected"})
 
 
 @dataclass(frozen=True)
@@ -7491,7 +7489,7 @@ def cancel_paper_order_with_readback(
             outcome_label = "partially_filled"
             fill_race = not canceled
             tag = "fill race" if fill_race else None
-        elif canceled or rb_status in _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES:
+        elif rb_status in _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES and rb_filled_raw == 0:
             outcome_label = "canceled"
             fill_race = False
             tag = None
@@ -11488,6 +11486,9 @@ class PaperFarmCoordinator:
                 k, s = resolve_alpaca_env_creds(acct)
                 if k and s:
                     client = at.TradingClient(k, s, paper=True)
+                    # alpaca-py 0.45.0 TradingClient omits retry options, and RESTClient
+                    # ignores retry_attempts=0. Only the budgeted supervisor may retry.
+                    client._retry = 0
                     if self.data_client is None:
                         self.data_client = ad.StockHistoricalDataClient(k, s)
             if client is not None:
