@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 import yaml
@@ -321,7 +323,7 @@ def test_zero_banned_wrappers_in_workflows_and_new_eval_surfaces() -> None:
         assert hits == [], f"Banned wrapper hit in {path.relative_to(REPO_ROOT)}: {hits}"
 
 
-def test_sota_eval_builder_workflow_security_and_contract() -> None:
+def test_sota_eval_builder_workflow_security_and_contract(tmp_path: pathlib.Path) -> None:
     wf_path = REPO_ROOT / ".github" / "workflows" / "sota-eval-builder-and-lane-convergence.yml"
     assert wf_path.is_file()
     raw_text = wf_path.read_text(encoding="utf-8")
@@ -389,3 +391,40 @@ def test_sota_eval_builder_workflow_security_and_contract() -> None:
         "test_dec17_regression_corpus_syntax_blinding_and_zero_legacy",
     ):
         assert f"::{contract}" in gate
+
+    # Run each workflow command separately so set -e cannot hide the second rejection.
+    setup, normal, optimized = gate.rstrip().rsplit("\n", 2)
+    for folder in ("promptfoo_live", "pr_review_eval_v2"):
+        shutil.copytree(REPO_ROOT / "evals" / folder, tmp_path / "evals" / folder)
+    for rel in (
+        "pyproject.toml",
+        "scripts/run_promptfoo_live.py",
+        "scripts/sota_upstream_convergence_gate.py",
+        *re.findall(r"tests/\w+\.py(?=::)", gate),
+    ):
+        (tmp_path / rel).parent.mkdir(exist_ok=True)
+        shutil.copyfile(REPO_ROOT / rel, tmp_path / rel)
+    for module in (REPO_ROOT / "evals").glob("*.py"):
+        shutil.copyfile(module, tmp_path / "evals" / module.name)
+
+    env = dict(os.environ, UV_OFFLINE="1", UV_PROJECT_ENVIRONMENT=sys.prefix)
+    bash = shutil.which("bash")
+    assert bash
+    for expected_rc in (0, 1):
+        if expected_rc:
+            (tmp_path / "evals/pr_review_eval_v2/W37_REVIEW_MD_UPGRADE_PATCH.md").unlink()
+        for mode, command in enumerate((normal, optimized)):
+            env["PYTEST_ADDOPTS"] = (
+                f"-p no:cacheprovider --color=no --basetemp=t-{expected_rc}-{mode}"
+            )
+            run = subprocess.run(
+                [bash, "-c", setup + "\n" + command],
+                cwd=tmp_path,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            assert run.returncode == expected_rc, run.stdout + run.stderr
+            assert ("1 failed, 3 passed" if expected_rc else "4 passed") in run.stdout, run.stdout

@@ -26,14 +26,13 @@ header = " ".join(next(sys.stdin, "").split())
 expected = "State Recv-Q Send-Q Local Address:Port Peer Address:Port"
 if header not in (expected, expected + " Process"):
     sys.exit("missing ss header")
-count = 0
-for count, line in enumerate(sys.stdin, 1):
+for line in sys.stdin:
     fields = line.split()
     if len(fields) != 5 or fields[0] != "LISTEN" or not all(q.isdecimal() for q in fields[1:3]):
         sys.exit("invalid ss row")
     for index in (3, 4):
         host, _, port = fields[index].rpartition(":")
-        match = re.fullmatch(r"(?:\[([^\]]+)\]|([^][%]+))(?:%[\w.-]+)?", host)
+        match = re.fullmatch(r"(?:\[([^\]]+)\]|([^][%]+))(?:%[\w.@-]+)?", host)
         if not match:
             sys.exit("invalid ss address")
         address = match[1] or match[2]
@@ -45,8 +44,6 @@ for count, line in enumerate(sys.stdin, 1):
             sys.exit("invalid ss port")
         if index == 3 and int(port) in (0, 4001, 7496, 8798, 8796):
             sys.exit(f"forbidden listener on port {port}")
-if not count:
-    sys.exit("no ss rows")
 '; then
   echo "FAIL-CLOSED: missing, malformed or unsafe ss -lnt table" >&2
   exit 2

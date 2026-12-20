@@ -1,6 +1,6 @@
 # Promptfoo 0.127.0 ignores maxRetries for Anthropic. SDK 1.12.0 defaults to two retries.
 # Use only for dry runs and cost projections until zero retries can be guaranteed.
-description: "Noesis Wave 13 Live Promptfoo 0.126.0 Pre-Wall SEC, Reflection & Harness Regression"
+description: "Noesis Wave 13 Live Promptfoo 0.127.0 Pre-Wall SEC, Reflection & Harness Regression"
 providers:
   - id: anthropic:messages:claude-opus-5-5
     config:

@@ -1272,8 +1272,8 @@ def _probe_local_mac_broker_ports() -> list[str]:
     if lines and lines[0][:3] == ["Active", "Internet", "connections"]:
         lines.pop(0)
     header = ["Proto", "Recv-Q", "Send-Q", "Local", "Address", "Foreign", "Address", "(state)"]
-    if not lines or lines[0][: len(header)] != header or len(lines) < 2:
-        return ["netstat probe missing TCP header or rows"]
+    if not lines or lines[0][: len(header)] != header:
+        return ["netstat probe missing TCP header"]
 
     states = {
         "CLOSED",

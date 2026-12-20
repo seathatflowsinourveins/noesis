@@ -565,14 +565,19 @@ def test_wsl_bootstrap_and_sitecustomize_align_to_12_threads_multi_mode(tmp_path
     if bash and os.name != "nt":
         header = "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
         safe = "LISTEN 0 128 [fe80::1%eth0]:4002 [::]:*\n"
+        veth = "LISTEN 0 128 fe80::1%veth0@if2:8080 [::]:*\n"
         # Override ss inside bash, including when the host has a real ss binary.
         for output, rc, expected in (
+            (header.removesuffix(" Process\n"), 0, 0),
+            (header, 0, 0),
             (header + safe, 0, 0),
+            (header + veth, 0, 0),
+            (header + veth.replace("8080", "4001"), 0, 2),
             (header + "LISTEN 0 128 [::]:8080 [::]:*", 0, 0),
             (header + "LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*", 0, 0),
             (header + safe, 1, 2),
             ("", 0, 2),
-            (header, 0, 2),
+            (header.replace("Peer", "Foreign"), 0, 2),
             (safe, 0, 2),
             (header + safe + "garbage", 0, 2),
             (header + safe.replace("4002", "oops"), 0, 2),
@@ -1184,8 +1189,16 @@ def test_ext4_tmpdir_loopback_mac_broker_ports_and_wslconfig_80gb_hold(
         patch.setattr(mod.shutil, "which", lambda _: "/fake/netstat")
         proc = subprocess.CompletedProcess(["netstat"], 0, stdout=header + safe)
         patch.setattr(mod.subprocess, "run", lambda *a, **kw: proc)
-        assert mod._probe_local_mac_broker_ports() == []
-        for output in ("", header, safe, header + safe + "bad", header + safe.replace("443", "x")):
+        for output in (header, header + safe, header + "tcp6 0 0 ::1.443 ::1.4001 ESTABLISHED"):
+            proc.stdout = output
+            assert mod._probe_local_mac_broker_ports() == []
+        for output in (
+            "",
+            "wrong header",
+            safe,
+            header + safe + "bad",
+            header + safe.replace("443", "x"),
+        ):
             proc.stdout = output
             assert mod._probe_local_mac_broker_ports(), output
         for listener in ("tcp4 0 0 *.4001 *.* LISTEN 128", safe.replace("443", "7497")):

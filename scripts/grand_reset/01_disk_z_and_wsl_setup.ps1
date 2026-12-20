@@ -110,7 +110,6 @@ if ($Connections.Count -eq 0) {
     throw "Fail-closed: Get-NetTCPConnection returned no rows."
 }
 foreach ($Connection in $Connections) {
-    if ($Connection.LocalPort -eq 0) { throw "Fail-closed: invalid local TCP port." }
     foreach ($Port in @($Connection.LocalPort, $Connection.RemotePort)) {
         if ($Port -notmatch '^[0-9]{1,5}$' -or [int]$Port -gt 65535) {
             throw "Fail-closed: unreadable TCP port."
@@ -119,6 +118,7 @@ foreach ($Connection in $Connections) {
             throw "Fail-closed: forbidden live broker port detected ($Port)."
         }
     }
+    if ([int]$Connection.LocalPort -eq 0) { throw "Fail-closed: invalid local TCP port." }
 }
 
 # Size from physical host capacity, not the previous WSL VM limits. On small hosts

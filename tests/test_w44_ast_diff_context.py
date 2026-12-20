@@ -104,7 +104,7 @@ def test_opt_in_prompt_backwards_compatibility_and_zero_corpus_blinding_leaks() 
     assert AST_CONTEXT_HEADING not in u5_base
 
     # Opt-in include_ast_context=True appends _ConformalDisarmer for udiff-05,
-    # leaves clean case-04 and bash cases unbloated, and yields 0 blinding leaks across all 12.
+    # leaves clean case-04 and bash cases unbloated, and yields 0 blinding leaks across the corpus.
     u5_expanded = build_blinded_user_prompt(
         by_id["udiff-05"], include_ast_context=True, repo_root=REPO_ROOT
     )
@@ -697,7 +697,7 @@ def test_w45_review_prompt_profiles_legacy_byte_identity_ast_contract_v3_and_bli
     assert AST_CONTEXT_HEADING in u5_usr_ast
     assert "class _ConformalDisarmer:" in u5_usr_ast
 
-    # Blinding audit MUST return 0 leaks across all 12 cases for all profile/AST combinations.
+    # Blinding audit MUST return 0 leaks across all cases for all profile/AST combinations.
     for profile in ("legacy_v2", "ast_contract_v3"):
         assert audit_corpus_blinding([], review_prompt_profile=profile) == []
         assert (

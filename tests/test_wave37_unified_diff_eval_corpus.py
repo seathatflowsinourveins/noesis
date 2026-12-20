@@ -35,11 +35,17 @@ def _load_cases() -> list[dict]:
 
 def test_corpus_structure_syntax_validity_and_zero_blinding_leaks() -> None:
     cases = _load_cases()
-    assert len(cases) == 12
+    assert len(cases) == 11
+    assert {c["vars"]["case_id"] for c in cases} == {
+        *(f"udiff-{i:02d}" for i in range(1, 7)),
+        "udiff-08",
+        *(f"case-{i:02d}" for i in range(1, 5)),
+    }
+    assert len({c["vars"]["unified_diff"] for c in cases}) == len(cases)
     bug_cases = [c for c in cases if c["vars"]["expected_verdict"] == "FIND_BUG"]
     clean_cases = [c for c in cases if c["vars"]["expected_verdict"] == "CLEAN_NO_P0_P1"]
     assert len(bug_cases) == 7
-    assert len(clean_cases) == 5
+    assert len(clean_cases) == 4
     assert {c["vars"]["source_pr"] for c in bug_cases} == {423, 428, 434, 435, 437, 438, 439}
     assert {c["vars"]["source_pr"] for c in clean_cases} == {395, 437, 438, 439}
 

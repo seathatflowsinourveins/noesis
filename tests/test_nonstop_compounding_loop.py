@@ -467,6 +467,7 @@ foreach ($probe in @(
     { @() }
     { throw 'probe failed' }
     { [pscustomobject]@{LocalPort=0; RemotePort=0} }
+    { [pscustomobject]@{LocalPort='00'; RemotePort=0} }
     {
         [pscustomobject]@{LocalPort=443; RemotePort=0}
         [pscustomobject]@{LocalPort='oops'; RemotePort=0}
