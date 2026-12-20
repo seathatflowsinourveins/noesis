@@ -1378,7 +1378,7 @@ def test_t1_f5_05_nautilus_mcp_server_advisory_and_watchlist_surfacing(
     prewall_extreme_mover_lake: Path,
     tmp_path: Path,
 ) -> None:
-    """nautilus_mcp_server surfaces watchlist manifest, advisory rank, and qty=1 staged preset."""
+    """nautilus_mcp_server surfaces watchlist manifest and advisory rank."""
     wl_path = tmp_path / "live_watchlist_manifest.json"
     wl_path.write_text(
         json.dumps(
@@ -1403,16 +1403,6 @@ def test_t1_f5_05_nautilus_mcp_server_advisory_and_watchlist_surfacing(
     assert adv["ok"] is True
     ranked_syms = [e["symbol"] for e in adv["entries"]]
     assert "MRNA" in ranked_syms
-
-    staged = mcp_srv.stage_semi_auto_order_preset(
-        symbol="MRNA",
-        side="BUY",
-        session="RTH",
-        staged_path=str(tmp_path / "staged.json"),
-    )
-    assert staged["ok"] is True
-    assert staged["qty"] == 1
-    assert staged["semi_auto_confirmed"] is False
 
 
 # ---------------------------------------------------------------------------

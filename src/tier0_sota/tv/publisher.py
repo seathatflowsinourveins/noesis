@@ -3064,77 +3064,6 @@ def _write_tick(
     )
 
 
-def _run_decision11_post_hook(
-    *,
-    out: Path,
-    generation: Generation,
-    committed_published_at_utc: str,
-    committed_publisher_code_digest: str,
-    release: Path,
-    post_hook: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Fail-closed publisher post-hook bound to the exact committed tick under writer lock."""
-    from tier0_sota.tv import bridge as tv_bridge
-
-    source_kind = str(post_hook.get("source_kind") or "LICENSED_LOCAL")
-    if source_kind not in ("LICENSED_LOCAL", "ORIGINAL_SYNTHETIC"):
-        raise PublicationFailure("decision11-intake")
-    staged_path = post_hook.get("staged_path")
-    eff_staged = (
-        None
-        if post_hook.get("no_stage")
-        else Path(staged_path)
-        if staged_path is not None
-        else (
-            Path(os.environ["TIER0_DATA_ROOT"])
-            / "manifests"
-            / "tv_sota_pack"
-            / "staged_tv_presets.json"
-            if os.environ.get("TIER0_DATA_ROOT")
-            else tv_bridge.DEFAULT_PACK_STAGED_PATH
-        )
-    )
-    intake_db_path = post_hook.get("intake_db_path")
-    lane_profile = post_hook.get("lane_profile")
-    try:
-        result = tv_bridge.ingest_decision11_publisher_manifest(
-            out / ALERT_FILE,
-            receipt_path=out / (ALERT_FILE + ".receipt.json"),
-            expected_companion_published_at_utc=committed_published_at_utc,
-            expected_publisher_code_digest=committed_publisher_code_digest,
-            movers_doc=generation.movers.document,
-            movers_sha256=generation.movers.sha256,
-            ranking_doc=generation.embedded,
-            standalone_ranking_doc=(
-                generation.standalone.document if generation.standalone is not None else None
-            ),
-            standalone_ranking_sha256=(
-                generation.standalone.sha256 if generation.standalone is not None else None
-            ),
-            calibration_pin=(
-                generation.calibration.document if generation.calibration is not None else None
-            ),
-            calibration_raw_bytes=(
-                generation.calibration.data if generation.calibration is not None else None
-            ),
-            calibration_sha256=generation.calibration_sha256,
-            release_dir=release,
-            intake_db_path=Path(intake_db_path) if intake_db_path is not None else None,
-            staged_path=eff_staged,
-            source_kind=source_kind,  # type: ignore[arg-type]
-            transfer_mode="UNATTENDED",
-            lane_profile=str(lane_profile) if lane_profile is not None else None,
-            retained_acquisition_evidence=post_hook.get("retained_acquisition_evidence"),
-            receiver_clock_evidence=post_hook.get("receiver_clock_evidence"),
-            clock_offset_evidence=post_hook.get("clock_offset_evidence"),
-        )
-    except Exception as exc:
-        raise PublicationFailure("decision11-intake") from exc
-    if not result.get("ok"):
-        raise PublicationFailure("decision11-intake")
-    return result
-
-
 def publish_generation(
     *,
     movers: Path,
@@ -3147,14 +3076,9 @@ def publish_generation(
     prepare: Callable[[Generation, Path], tuple[str, Callable[[], Evaluation]]],
     attempt: _Attempt | None = None,
     prepared_event_ids: Sequence[str] | None = None,
-    decision11_post_hook: Mapping[str, Any] | None = None,
 ) -> tuple[str, str, str]:
     """Run the complete publication under one durable-state writer lock."""
     verify_schema_pins(Path(__file__).parent)
-    if decision11_post_hook is not None:
-        sk = str(decision11_post_hook.get("source_kind") or "LICENSED_LOCAL")
-        if sk not in ("LICENSED_LOCAL", "ORIGINAL_SYNTHETIC"):
-            raise PublicationFailure("decision11-intake")
     if prepare is _prepare_publication:
         gates = _gate_functions()
         release_digest = _verified_release(gates, release)
@@ -3193,17 +3117,6 @@ def publish_generation(
             raise
         except (OSError, ValueError, duckdb.Error) as exc:
             raise PublicationFailure("export") from exc
-        if decision11_post_hook is not None:
-            if verdict != "pass":
-                raise PublicationFailure("decision11-intake")
-            _run_decision11_post_hook(
-                out=out,
-                generation=generation,
-                committed_published_at_utc=stamp,
-                committed_publisher_code_digest=digest,
-                release=release,
-                post_hook=decision11_post_hook,
-            )
     return digest, stamp, verdict
 
 
@@ -4232,16 +4145,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("ALPACA_PAPER_1000", "ALPACA_PAPER_200", "IBKR_PAPER_4002"),
         default=None,
     )
-    command.add_argument("--ingest-decision11", action="store_true")
-    command.add_argument("--staged-path", type=Path, default=None)
-    command.add_argument("--intake-db-path", type=Path, default=None)
-    command.add_argument(
-        "--source-kind",
-        choices=("LICENSED_LOCAL", "ORIGINAL_SYNTHETIC"),
-        default="LICENSED_LOCAL",
-    )
-    command.add_argument("--lane-profile", default=None)
-    command.add_argument("--entitlement-ref", default=None)
 
     verify_cmd = subparsers.add_parser("verify-display")
     verify_cmd.add_argument("--out-dir", type=Path, required=True)
@@ -4320,19 +4223,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile=args.venue_profile,
             )
 
-    post_hook: dict[str, Any] | None = None
-    if args.ingest_decision11:
-        retained_acq: dict[str, Any] | None = None
-        if args.entitlement_ref:
-            retained_acq = {"entitlement_ref": str(args.entitlement_ref).strip()}
-        post_hook = {
-            "staged_path": args.staged_path,
-            "intake_db_path": args.intake_db_path,
-            "source_kind": args.source_kind,
-            "lane_profile": args.lane_profile,
-            "retained_acquisition_evidence": retained_acq,
-        }
-
     try:
         digest, stamp, verdict = publish_generation(
             movers=args.movers,
@@ -4344,7 +4234,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             calibration_sha256=args.calibration_sha256,
             prepare=prepare,
             attempt=attempt,
-            decision11_post_hook=post_hook,
         )
     except PublicationFailure as exc:
         print(attempt.code_digest, attempt.meta_instant, "failed", str(exc))

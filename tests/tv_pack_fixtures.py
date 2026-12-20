@@ -47,7 +47,8 @@ def scan_json(doc: dict[str, Any], **kwargs: Any) -> str:
 
 def complete_pack(pack: Path) -> None:
     """Seed current local evidence for dashboards with synthetic ticket data."""
-    assert tickets.sync_pine_scripts_to_pack(pack)
+    if not tickets.sync_pine_scripts_to_pack(pack):
+        raise AssertionError("Could not seed the committed Pine script in the test pack")
     for key in (
         "live_half_auto_tickets",
         "tv_compounding_manifest",

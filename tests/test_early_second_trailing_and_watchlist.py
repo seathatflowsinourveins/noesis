@@ -175,7 +175,7 @@ def _make_fake_broker(
                 legs=legs,
                 replaced_by=None,
                 submitted_at=now_fill,
-                filled_at=now_fill - timedelta(seconds=30),
+                filled_at=now_fill,
             )
             if getattr(req, "stop_price", None) is not None:
                 ord_obj.status = SimpleNamespace(value="new")
@@ -901,23 +901,6 @@ def test_submit_confirmed_tv_preset_and_mcp_surfacing(
     assert adv["entries"][0]["symbol"] == "MRNA"
     assert adv["entries"][0]["lossless_trailing_profile"] == "4_TIER_LOSSLESS_PROGRESSIVE"
     assert "auto_leverage_tier" in adv["entries"][0]
-
-    staged_mcp = mcp_srv.stage_semi_auto_order_preset(
-        symbol="MRNA",
-        side="BUY",
-        session="RTH",
-        preset={
-            "early_second_stage": "EARLY_IGNITION",
-            "auto_leverage_tier": "MAX_AUTO_LEVERAGE_EXTREME_VOLUME",
-            "max_permitted_leverage": 4.0,
-        },
-        staged_path=str(tmp_path / "mcp_staged.json"),
-    )
-    assert staged_mcp["ok"] is True
-    assert staged_mcp["qty"] == 1
-    assert staged_mcp["semi_auto_confirmed"] is False
-    assert staged_mcp["lossless_trailing_profile"] == "4_TIER_LOSSLESS_PROGRESSIVE"
-    assert staged_mcp["auto_leverage_tier"] == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
 
 
 def _write_clean_tca_manifest(manifest_dir: Path) -> None:

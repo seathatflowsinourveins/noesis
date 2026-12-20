@@ -157,7 +157,6 @@ extend_exclude = [
     "\\.claude/skills",
     "site",
     "^docker/marimo/scratchpad\\.py$",
-    "^docker/marimo/post_alert_sota_cockpit\\.py$",
     "^ops/openbb-odp/",
 ]
 non_dev_dependency_groups = ["evals"]

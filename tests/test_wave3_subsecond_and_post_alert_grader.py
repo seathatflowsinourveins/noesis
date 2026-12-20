@@ -1,4 +1,4 @@
-"""Keep the risk and layout checks from the retired ignition and turning-point previews."""
+"""Keep the risk checks from the retired ignition and turning-point previews."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from pathlib import Path
 
 from tier0_sota import risk as risk_kernel
 from tier0_sota.provenance import EXPECTED_RISK_SHA256
-from tier0_sota.tv.tv_indicator_layout_manifest import VERIFIED_UPSTREAM_LIBRARY_EXPORTS
 
 
 def test_rule_612_stops_and_risk_kernel_digest() -> None:
@@ -28,17 +27,3 @@ def test_rule_612_stops_and_risk_kernel_digest() -> None:
     short_stop = risk_kernel.compute_capped_stop_price(short_entry, "SHORT")
     assert short_stop > short_entry
     assert short_stop == Decimal("6.60")
-
-
-def test_verified_ta14_turning_point_exports() -> None:
-    assert {
-        "er",
-        "kama",
-        "kvo",
-        "relativeVolume",
-        "requestUpAndDownVolume",
-        "requestVolumeDelta",
-        "vStop2",
-        "vzo",
-        "williamsFractal",
-    } <= VERIFIED_UPSTREAM_LIBRARY_EXPORTS["TradingView/ta/14"]

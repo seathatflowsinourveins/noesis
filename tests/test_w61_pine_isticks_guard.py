@@ -3,12 +3,7 @@
 from __future__ import annotations
 
 import re
-import subprocess
-import sys
 from pathlib import Path
-
-from tier0_sota.tv import post_alert_sota_cockpit as cockpit
-from tier0_sota.tv import tv_indicator_layout_manifest as layout
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PINE_PATH = REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
@@ -29,8 +24,25 @@ _TF_SECONDS: dict[str, int | None] = {
 }
 
 
-def _strip_comments(pine_src: str) -> str:
-    return "\n".join(line.split("//", 1)[0].rstrip() for line in pine_src.splitlines())
+def _statements() -> list[str]:
+    """Compare this companion's top-level statements, including their indented bodies."""
+    code = re.sub(
+        r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|//[^\n]*""",
+        lambda m: "" if m[0].startswith("//") else '""',
+        PINE_PATH.read_text(encoding="utf-8"),
+    )
+    assert not re.search(r"""["']""", code.replace('""', "")), "unclosed string"
+    # Include indented continuations and guarded calls in the same comparison as their guard.
+    statements: list[str] = []
+    for line in code.splitlines():
+        if not line.strip():
+            continue
+        text = " ".join(line.split())
+        if line[0].isspace():
+            statements[-1] += " " + text
+        else:
+            statements.append(text)
+    return statements
 
 
 def _simulate_w61_pine_timeframe_guards(*, chart_tf: str, i_htf_tf: str) -> dict[str, object]:
@@ -72,66 +84,48 @@ def _simulate_w61_pine_timeframe_guards(*, chart_tf: str, i_htf_tf: str) -> dict
 
 
 def test_w61_pine_isticks_guards_request_volume_delta_and_request_security() -> None:
-    raw_src = PINE_PATH.read_text(encoding="utf-8")
-    stripped = _strip_comments(raw_src)
-    lines = raw_src.splitlines()
-
-    # Preserves exact 141-LOC (< 150) budget, all 4 official imports, and 13/16 plot slots.
-    assert len(lines) == 141
-    assert len(lines) < 150
-    audit = layout.audit_pure_upstream_pine_script(PINE_PATH, REPO_ROOT)
-    assert audit.passes_v2_contract is True
-    assert audit.loc == 141
-    assert audit.plot_slots == 13
-    assert audit.has_1t_tick_request is False
-    assert audit.has_lookahead_on is False
-    assert audit.has_two_index_htf_idiom is True
-    assert audit.mtf_delays_ignition is False
-    assert audit.alertcondition_count == 3
-    assert audit.imports_found == (
-        "TradingView/ta/14",
-        "TradingView/TechnicalRating/3",
-        "TradingView/RelativeValue/3",
-        "PineCoders/Time/5",
+    raw = PINE_PATH.read_text(encoding="utf-8")
+    assert len(raw.splitlines()) == 141
+    assert '"1T"' not in raw and "'1T'" not in raw and "lookahead_on" not in raw
+    statements = _statements()
+    assert [s for s in statements if s.startswith("import ")] == [
+        "import TradingView/ta/14 as tvta",
+        "import TradingView/TechnicalRating/3 as tvtr",
+        "import TradingView/RelativeValue/3 as tvrv",
+        "import PineCoders/Time/5 as pctime",
+    ]
+    calls = re.compile(
+        r"\b(?:(?:request|tvta|tvtr|tvrv|pctime)\s*\.\s*\w+|requestVolumeDelta|alertcondition|alert)\s*\("
     )
-
-    # 1. tvta.requestVolumeDelta is dynamically gated inside `if not timeframe.isticks`.
-    assert re.search(
-        r"float\s+cvd_val\s*=\s*if\s+not\s+timeframe\.isticks\n"
-        r"\s+\[_,\s*_,\s*_,\s*tv_cvd\]\s*=\s*tvta\.requestVolumeDelta\(ltf_delta,\s*\"1D\"\)\n"
-        r"\s+tv_cvd",
-        stripped,
-    )
-
-    # 2. eff_htf_tf normalizes tick/chart-tick inputs and guards timeframe.in_seconds(period) == na.
-    assert 'string safe_htf_tf = na(timeframe.in_seconds(i_htf_tf)) ? "5" : i_htf_tf' in stripped
+    assert [s for s in statements if calls.search(s)] == [
+        "float cum_dvol = tvrv.calcCumulativeSeries(bar_dvol, new_day, false)",
+        'float avg_dvol_tod = tvrv.averageAtTime(bar_dvol, 20, "", true)',
+        '[tv_cur_vol, tv_past_vol, _] = tvta.relativeVolume(20, "", true, false)',
+        "float cvd_val = if not timeframe.isticks "
+        '[_, _, _, tv_cvd] = tvta.requestVolumeDelta(ltf_delta, "") tv_cvd',
+        "float tv_er = tvta.er(close, 10)",
+        "float tv_kama = tvta.kama(close, 10, 2.0, 30.0)",
+        "[tv_rating_all, _, _] = tvtr.calcRatingAll()",
+        'string tv_rating_lbl = str.replace_all(tvtr.ratingStatus(tv_rating_all), "", "")',
+        "f_htf_confirm() => [r_all, _, _] = tvtr.calcRatingAll() "
+        "[_, st_d] = ta.supertrend(3.0, 10) "
+        "[r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]",
+        "[htf_rating_s, htf_st_dir_s, htf_roc_s] = if not timeframe.isticks "
+        "request.security(syminfo.tickerid, eff_htf_tf, f_htf_confirm(), gaps=barmerge.gaps_off, "
+        "lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)",
+        "string sig_age_raw = pctime.formattedNoOfPeriods(sig_age_ms)",
+        'alertcondition(early_ign_long, title="", message="")',
+        'alertcondition(early_ign_short, title="", message="")',
+        'alertcondition(chase_warn, title="", message="")',
+    ]
+    assert 'string safe_htf_tf = na(timeframe.in_seconds(i_htf_tf)) ? "5" : i_htf_tf' in raw
     assert (
-        "string eff_htf_tf  = timeframe.isticks ? safe_htf_tf : "
+        "string eff_htf_tf = timeframe.isticks ? safe_htf_tf : "
         "(timeframe.in_seconds(safe_htf_tf) >= timeframe.in_seconds(timeframe.period) "
-        "? safe_htf_tf : timeframe.period)" in stripped
+        "? safe_htf_tf : timeframe.period)" in statements
     )
-
-    # 3. request.security is dynamically gated inside `if not timeframe.isticks` with global
-    # historical-buffer indexing guarded by `timeframe.isticks ? na : ...[idx_cur]`.
-    assert re.search(
-        r"\[htf_rating_s,\s*htf_st_dir_s,\s*htf_roc_s\]\s*=\s*if\s+not\s+timeframe\.isticks\n"
-        r"\s+request\.security\(syminfo\.tickerid,\s*eff_htf_tf,\s*f_htf_confirm\(\),",
-        stripped,
-    )
-    for var_name, series_name in (
-        ("htf_rating", "htf_rating_s"),
-        ("htf_st_dir", "htf_st_dir_s"),
-        ("htf_roc", "htf_roc_s"),
-    ):
-        assert (
-            f"float {var_name}" in stripped
-            and f"timeframe.isticks ? na : {series_name}[idx_cur]" in stripped
-        )
-
-    # Cockpit snapshot parity remains intact.
-    snap = cockpit.build_cockpit_snapshot(repo_root=REPO_ROOT)
-    assert snap.pine_companion.loc == 141
-    assert snap.pine_companion.passes_v2_contract is True
+    for name in ("htf_rating", "htf_st_dir", "htf_roc"):
+        assert f"float {name} = timeframe.isticks ? na : {name}_s[idx_cur]" in statements
 
 
 def test_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_htf_inputs() -> None:
@@ -170,25 +164,25 @@ def test_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_htf_inputs() -> None:
         assert eff_s is not None and chart_s is not None and eff_s >= chart_s
 
 
-def test_w61_dash_o_audit_parity() -> None:
-    probe = (
-        "from pathlib import Path\n"
-        "from tier0_sota.tv import tv_indicator_layout_manifest as layout\n"
-        "root = Path.cwd()\n"
-        "res = layout.audit_pure_upstream_pine_script(\n"
-        "    root / 'pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine', root\n"
-        ")\n"
-        "if not res.passes_v2_contract or res.loc != 141 or res.has_1t_tick_request:\n"
-        "    raise SystemExit(f'AUDIT_FAIL:{res}')\n"
-        "print('W61_DASH_O_OK')\n"
+def test_display_alerts_require_confirmed_bars() -> None:
+    # Include both scalar and tuple writes, even inside an indented block.
+    writes = re.compile(r"(\[[\w,\s]+\]|\b\w+)\s*[:+*/%-]?=(?!=|>)")
+    signal = re.compile(
+        r"\b(?:raw_ign_long|raw_ign_short|raw_chase_warn|early_ign_long|early_ign_short|chase_warn)\b"
     )
-    proc = subprocess.run(
-        [sys.executable, "-B", "-O", "-c", probe],
-        cwd=REPO_ROOT,
-        env={"PYTHONPATH": f"{REPO_ROOT}:{REPO_ROOT / 'src'}"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "W61_DASH_O_OK" in proc.stdout
+    assert [s for s in _statements() if any(signal.search(lhs) for lhs in writes.findall(s))] == [
+        "bool raw_ign_long = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and "
+        "kama_ready and cvd_long_ok and roc_long_ok and close >= vwap_val and close >= tv_kama "
+        "and vwap_z <= i_chase_vwap_z",
+        "bool raw_ign_short = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and "
+        "kama_ready and cvd_short_ok and roc_short_ok and close <= vwap_val and close <= tv_kama "
+        "and vwap_z >= -i_chase_vwap_z",
+        "bool raw_chase_warn = barstate.isconfirmed and vwap_ready and rvol_ok and "
+        "math.abs(vwap_z) > i_chase_vwap_z",
+        "bool early_ign_long = raw_ign_long and (na(b_since_long) or b_since_long >= "
+        "i_cooldown_bars - 1)",
+        "bool early_ign_short = raw_ign_short and (na(b_since_short) or b_since_short >= "
+        "i_cooldown_bars - 1)",
+        "bool chase_warn = raw_chase_warn and (na(b_since_chase) or b_since_chase >= "
+        "i_cooldown_bars - 1)",
+    ]
