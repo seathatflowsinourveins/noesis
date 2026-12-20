@@ -1236,6 +1236,36 @@ def test_eod_1550_regt_trim_supervision_e2e_and_flatten(tmp_path: pathlib.Path) 
     assert cov_inflight["natively_protected_shares"] == 1500
     assert cov_inflight["synthetically_supervised_shares"] == 0
     assert cov_inflight["entry_hold_positions"] == []
+    # 658d1c61 allowed a reverse with a fresh guard even when the trim held entries.
+    for status in ("pending_new", "held", "pending_replace", "new", "accepted", "partially_filled"):
+        for qty in (2, 3):
+            trim = SimpleNamespace(
+                symbol="NVDA",
+                side="sell",
+                status=status,
+                type="market",
+                client_order_id="exit-regt-trim-x",
+                qty=str(qty),
+                filled_qty="0",
+                id="x1",
+                time_in_force="day",
+            )
+            for env in ("LIVE", "PAPER"):
+                with mock.patch.object(type(lane), "environment", new=env):
+                    (row,), gaps = execution._coverage_rows(
+                        farm,
+                        guards,
+                        {lane.account: {"NVDA": SimpleNamespace(symbol="NVDA", qty="3")}},
+                        {lane.account: [trim]},
+                        session="RTH",
+                        now_utc=sim.now,
+                    )
+                confirmed = status in {"new", "accepted", "partially_filled"}
+                assert gaps == (
+                    [] if env == "PAPER" and confirmed and qty == 3 else ["ALPACA_PA1:NVDA"]
+                )
+                assert row["unprotected_shares_count"] == 3
+                assert row["entry_unprotected_shares_count"] == (0 if env == "PAPER" else 3)
     # Calling again while exit-regt-trim- is working must NEVER emit a duplicate trim!
     assert execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now) == [
         "ALPACA_PA1:NVDA:REGT_TRIM_IN_FLIGHT"

@@ -1377,22 +1377,26 @@ def _unconfirmed_paper_entry(
     if repeg.ttl_secs is None or now_mono - repeg.submitted_mono < repeg.ttl_secs:
         return unresolved
     repeg.cancel_outcome = "cancel outcome unknown"
-    first, repeg.flat_since_mono = repeg.flat_since_mono, None
     if not callable(getattr(lane.trading_client, "get_all_positions", None)):
         return unresolved
-    pair, fault = _read_lane_broker_snapshot_pair(lane.account, lane, now_s)
-    if pair is None:
-        return unresolved
-    positions, orders = pair
+    # A failed read is neutral, but shares seen before an order-book fault still
+    # invalidate an earlier flat observation.
+    positions: list[Any] = []
+    pair, fault = _read_lane_broker_snapshot_pair(
+        lane.account, lane, now_s, observed_positions=positions
+    )
     for pos in positions:
         symbol = str(getattr(pos, "symbol", "") or "").strip().upper()
         if not symbol:
-            return unresolved
+            fault = "POSITION_UNKNOWN"
         if symbol != repeg.symbol:
             continue
         identity = _position_identity(pos)
         if identity is None:
             continue
+        repeg.flat_since_mono = None
+        if pair is None:
+            return unresolved
         if isinstance(identity, tuple) and identity[1] == repeg.side and guard is not None:
             _arm_guard_from_paper_cancel_outcome(
                 lane,
@@ -1411,23 +1415,28 @@ def _unconfirmed_paper_entry(
                 ),
                 session=repeg.session,
                 now_utc=datetime.fromtimestamp(now_s, tz=UTC),
-                open_orders=orders,
+                open_orders=pair[1],
             )
         return "CANCEL_OUTCOME_UNKNOWN"
-    if fault:
+    if pair is None:
         return unresolved
-    for order in orders:
+    for order in pair[1]:
         oid = str(getattr(order, "id", "") or "").strip()
         cid = str(getattr(order, "client_order_id", "") or "").strip()
-        if (
-            not oid
-            or not cid
-            or oid == str(repeg.broker_order_id)
-            or cid in {repeg.client_order_id, repeg.entry_client_id}
-        ):
+        if oid == str(repeg.broker_order_id) or cid in {
+            repeg.client_order_id,
+            repeg.entry_client_id,
+        }:
+            repeg.flat_since_mono = None
             return unresolved
-    if first is None or now_mono - first < 30:
-        repeg.flat_since_mono = now_mono if first is None else first
+        if not oid or not cid:
+            fault = "ORDER_UNKNOWN"
+    if fault:
+        return unresolved
+    if repeg.flat_since_mono is None:
+        repeg.flat_since_mono = now_mono
+        return unresolved
+    if now_mono - repeg.flat_since_mono < 30:
         return unresolved
     if guard is not None:
         _close_flat_entry_decision(
@@ -1505,6 +1514,7 @@ def reconcile_pending_entry_repeg(
     if repeg.supervises_ttl and str(getattr(order, "id", "")) != str(repeg.broker_order_id):
         return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch, "ORDER_UNCONFIRMED")
     if repeg.supervises_ttl and status in TERMINAL:
+        repeg.flat_since_mono = None
         filled = _parse_finite_decimal(getattr(order, "filled_qty", None))
         if (
             filled is None
@@ -13001,12 +13011,31 @@ def _ensure_guard_stop_coverage(
     return [tag + ("STOP_RESIZED" if new_qty != current_qty else "STOP_REPRICED")]
 
 
+_MAX_PENDING_ORPHAN_CANCELS = 64
+_ORPHAN_CANCEL_WAIT_SECS = 60
+
+
+def _forget_orphan_cancel(lane: AlpacaPaperLane, oid: str, *, reason: str = "") -> None:
+    lane.pending_orphan_cancels.pop(oid, None)
+    lane.__dict__.get("_orphan_cancel_deadlines", {}).pop(oid, None)
+    if reason:
+        LOG.error(
+            "Orphan stop %s cancel unconfirmed (%s), leaving for open-book reconciliation",
+            oid,
+            reason,
+        )
+
+
 def _paper_orphan_cancel_confirmed(
     lane: AlpacaPaperLane, order_id: Any, now_s: float, *, standalone_symbol: str | None = None
 ) -> bool:
     """Spend the exit slot immediately. Only the confirming GET can wait for read room."""
     oid = str(order_id)
     pending: dict[str, str | None] = lane.__dict__.setdefault("pending_orphan_cancels", {})
+    deadlines: dict[str, float] = lane.__dict__.setdefault("_orphan_cancel_deadlines", {})
+    if oid in pending and now_s >= deadlines[oid]:
+        _forget_orphan_cancel(lane, oid, reason="timeout")
+        return False
     if oid not in pending:
         if not lane.rate_budget.try_consume(now_s, is_exit=True):
             lane.counters["stop_attach_deferred_total"] = (
@@ -13018,7 +13047,10 @@ def _paper_orphan_cancel_confirmed(
         except APIError as exc:
             if exc.status_code not in (404, 422):
                 raise
+        if len(pending) >= _MAX_PENDING_ORPHAN_CANCELS:
+            _forget_orphan_cancel(lane, next(iter(pending)), reason="capacity")
         pending[oid] = standalone_symbol
+        deadlines[oid] = now_s + _ORPHAN_CANCEL_WAIT_SECS
     if not _consume_read_slot(lane, now_s):
         return False
     try:
@@ -13032,7 +13064,7 @@ def _paper_orphan_cancel_confirmed(
     if status in TERMINAL or status in _WORKING_ORDER_STATUSES:
         # A confirmed working order needs another cancel next cycle. Pending
         # cancellation and inconclusive reads need only another read.
-        pending.pop(oid, None)
+        _forget_orphan_cancel(lane, oid)
     if status in TERMINAL:
         lane.cancel_outcomes.pop(oid, None)
         return True
@@ -13072,6 +13104,11 @@ def ensure_native_protective_stops(
         lane.assert_integrity()
         broker = lane.trading_client
         open_orders: list[Any] | None
+        if lane.environment == "PAPER":
+            # Also retire tracked OTO requests whose guard no longer calls the helper.
+            for oid, deadline in tuple(lane.__dict__.get("_orphan_cancel_deadlines", {}).items()):
+                if now_utc.timestamp() >= deadline:
+                    _forget_orphan_cancel(lane, oid, reason="timeout")
         if snapshots is not None:
             if acct not in snapshots:
                 continue
@@ -13238,6 +13275,8 @@ def ensure_native_protective_stops(
         }
         for order in open_orders:
             orphan_sym = str(getattr(order, "symbol", "") or "").strip().upper()
+            if lane.environment == "PAPER" and not orphan_sym:
+                continue
             if "" in listed_symbols or orphan_sym in listed_symbols or not _is_harness_stop(order):
                 continue
             if _enum_text(getattr(order, "status", "")) not in _WORKING_ORDER_STATUSES:
@@ -13578,6 +13617,7 @@ def _read_lane_broker_snapshot_pair(
     reserve_when_short: bool = False,
     first_class: bool = False,
     entry_recovery: bool = False,
+    observed_positions: list[Any] | None = None,
 ) -> tuple[tuple[list[Any], list[Any]] | None, str | None]:
     """Read one lane's ``(positions, open_orders)`` using two budgeted read slots (R14).
 
@@ -13619,9 +13659,14 @@ def _read_lane_broker_snapshot_pair(
     try:
         raw_positions = lane.trading_client.get_all_positions()
         positions = list(raw_positions or ())
+        if observed_positions is not None:
+            observed_positions.extend(positions)
     except (APIError, OSError) as exc:
         LOG.warning("Broker snapshot: positions of %s unreadable: %s", acct, exc)
         return None, f"{acct}:*:READ_FAULT"
+    # An invalid inventory response cannot establish flatness for orphan cleanup.
+    if lane.environment == "PAPER" and not isinstance(raw_positions, list):
+        return None, f"{acct}:*:READ_INCOMPLETE"
     open_orders, complete = _read_open_order_book(lane.trading_client)
     if open_orders is None:
         LOG.warning("Broker snapshot: open orders of %s unreadable", acct)
@@ -13840,6 +13885,7 @@ def _coverage_rows(
             unknown_stop_qty = Decimal("0")
             exit_qty = Decimal("0")
             paper_trim_qty = Decimal("0")
+            all_paper_trim_qty = Decimal("0")
             paper_market_trim_qty = Decimal("0")
             stop_ids: list[str] = []
             stop_classifications: list[dict[str, Any]] = []
@@ -13899,10 +13945,12 @@ def _coverage_rows(
                     if (
                         session == "RTH"
                         and lane.environment == "PAPER"
-                        and confirmed
                         and order_cid.startswith(_REGT_TRIM_EXIT_PREFIX)
                         and kind in {"market", "limit"}
                     ):
+                        all_paper_trim_qty += remaining
+                        if not confirmed:
+                            continue
                         paper_trim_qty += remaining
                         if kind == "market":
                             paper_market_trim_qty += remaining
@@ -13932,6 +13980,7 @@ def _coverage_rows(
                     )
                 )
             )
+            supervised_trim = False
             if remainder:
                 reason = (
                     _synthetic_coverage_gap(guard, session, now_utc, now_mono)
@@ -13939,6 +13988,16 @@ def _coverage_rows(
                     else "ORDERS_UNREADABLE"
                 )
                 if not reason and session == "RTH":
+                    # Before #554 a fresh guard supervised the entire remainder
+                    # for reversals, even for pending or undersized paper trims.
+                    supervised_trim = (
+                        exit_qty == all_paper_trim_qty > 0
+                        and not stop_limit_non_exec
+                        and guard is not None
+                        and not guard.paper_oco_fault
+                        and not guard.deferred_residual_exit
+                        and not guard.crossed_stop_cover_shortfall
+                    )
                     if guard is not None and guard.paper_oco_fault:
                         reason = guard.paper_oco_fault
                     elif limit_blocked_stop_qty > Decimal("0"):
@@ -14041,7 +14100,7 @@ def _coverage_rows(
                     "process_only_armed_shares": process_only_armed,
                     "unprotected_shares_count": unprotected_shares,
                     "entry_unprotected_shares_count": 0
-                    if trim_allows_entry
+                    if trim_allows_entry or supervised_trim
                     else unprotected_shares,
                     "fractional_unprotected_qty": str(abs_qty - whole),
                     "mode": mode,
@@ -14461,7 +14520,8 @@ class EntryHoldRecorder:
             self.record_path.parent.mkdir(parents=True, exist_ok=True)
             with self.record_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(self._pending[0], sort_keys=True) + "\n")
-            last = self._pending.popleft()
+                fh.flush()
+                last = self._pending.popleft()
         return last
 
 
@@ -19688,7 +19748,7 @@ def restore_guards(
                 and guard.child is not None
                 and _order_status_text(guard.child) in TERMINAL
             ):
-                lane.pending_orphan_cancels.pop(str(guard.child.id), None)
+                _forget_orphan_cancel(lane, str(guard.child.id))
                 lane.cancel_outcomes.pop(str(guard.child.id), None)
             held_ident = _position_identity(pos)
             if position_unknown and isinstance(lane_pos_map, Mapping):
