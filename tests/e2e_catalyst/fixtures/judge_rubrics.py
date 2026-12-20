@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import http.client
 import json
-import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -74,15 +72,9 @@ class JudgeRubricReport:
     publication_status: str
     findings: tuple[str, ...]
 
-
-@dataclass(frozen=True)
-class OmniRouteJudgeResponse:
-    """Fail-closed live LLM-as-judge adapter receipt (never fabricates offline scores)."""
-
-    status: str
-    llm_score: float | None
-    model: str | None
-    rationale: str | None
+    def __post_init__(self) -> None:
+        if isinstance(self.weighted_score, bool) or not 0 <= self.weighted_score <= 100:
+            raise ValueError("Rubric score outside 0–100")
 
 
 def _score_native_widgets(openbb_widgets: Sequence[Mapping[str, Any]]) -> tuple[int, list[str]]:
@@ -297,6 +289,8 @@ def evaluate_r2_sota_rubric(
     }
 
     criterion_scores = {key: val[0] for key, val in checks.items()}
+    if any(type(value) is not int or not 0 <= value <= 10 for value in criterion_scores.values()):
+        raise ValueError("Rubric criterion outside 0–10")
     all_findings = [msg for _, msgs in checks.values() for msg in msgs]
     weighted_score = round(
         sum(criterion_scores[k] * 10.0 * R2_RUBRIC_CRITERIA[k] for k in R2_RUBRIC_CRITERIA),
@@ -312,132 +306,3 @@ def evaluate_r2_sota_rubric(
         publication_status="pass" if passed else "fail",
         findings=tuple(all_findings),
     )
-
-
-DEFAULT_OMNIROUTE_JUDGE_MODEL: str = "gemini/gemini-4-carbon"
-DEFAULT_OMNIROUTE_JUDGE_MAX_TOKENS: int = 8192
-# Exact verified live `:20128` non-Fable frontier wire IDs allowed for live LLM-as-judge calls.
-APPROVED_OMNIROUTE_JUDGE_MODELS: frozenset[str] = frozenset(
-    {
-        "gemini/gemini-4-carbon",
-        "gemini/gemini-4-neon",
-        "gemini/gemini-4-hydrogen",
-        "openai/gpt-6.3-astra",
-        "anthropic/claude-opus-5-5",
-        "anthropic/claude-sonnet-5-5",
-        "anthropic/claude-haiku-5-5",
-    }
-)
-_BANNED_JUDGE_MODEL_SEGMENTS: tuple[str, ...] = ("auto/", "combo/")
-
-
-def _validate_omniroute_judge_model(model: str) -> str:
-    """Enforce exact live `:20128` non-Fable frontier allowlist fail-closed for live judge."""
-    if not isinstance(model, str):
-        raise ValueError(f"OmniRoute judge model must be a non-empty string, got {model!r}")
-    cleaned = model.strip()
-    if not cleaned:
-        raise ValueError("OmniRoute judge model must be non-empty")
-    lowered = cleaned.lower()
-    if (
-        lowered in {"auto", "combo"}
-        or lowered.startswith(_BANNED_JUDGE_MODEL_SEGMENTS)
-        or any(
-            token in lowered
-            for token in ("/auto/", "/combo/", ":auto/", ":combo/", "auto:", "combo:")
-        )
-    ):
-        raise ValueError(
-            f"Banned auto/* or combo/* model slug rejected fail-closed for live judge: {model!r}; "
-            f"use an explicit frontier model such as {DEFAULT_OMNIROUTE_JUDGE_MODEL!r}."
-        )
-    if cleaned not in APPROVED_OMNIROUTE_JUDGE_MODELS:
-        raise ValueError(
-            f"Unapproved OmniRoute `:20128` judge model rejected fail-closed: {model!r}; "
-            f"allowed={sorted(APPROVED_OMNIROUTE_JUDGE_MODELS)}."
-        )
-    return cleaned
-
-
-def probe_omniroute_llm_judge(
-    rubric_summary: Mapping[str, Any],
-    *,
-    live_enabled: bool,
-    host: str = "127.0.0.1",
-    port: int = 20128,
-    model: str = DEFAULT_OMNIROUTE_JUDGE_MODEL,
-    max_tokens: int = DEFAULT_OMNIROUTE_JUDGE_MAX_TOKENS,
-    timeout_s: float = 15.0,
-) -> OmniRouteJudgeResponse:
-    """Optionally invoke live loopback OmniRoute LLM-as-judge; fail-closed offline."""
-    validated_model = _validate_omniroute_judge_model(model)
-    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
-        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
-    if not live_enabled:
-        return OmniRouteJudgeResponse(
-            status="skipped_offline",
-            llm_score=None,
-            model=None,
-            rationale="TIER0_E2E_LIVE!=1; live LLM judge skipped without fabricating a score.",
-        )
-
-    auth_header = os.environ.get("OMNIROUTE_API_KEY", "").strip()
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if auth_header:
-        headers["Authorization"] = f"Bearer {auth_header}"
-
-    payload = {
-        "model": validated_model,
-        "temperature": 0.0,
-        "max_tokens": max_tokens,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Score the Tier-0 R2 catalyst dashboard evidence JSON from 0 to 100. "
-                    'Reply strictly as JSON: {"score": <number>, "rationale": "<short>"}.'
-                ),
-            },
-            {"role": "user", "content": json.dumps(dict(rubric_summary), default=str)},
-        ],
-    }
-
-    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
-    try:
-        conn.request("POST", "/v1/chat/completions", body=json.dumps(payload), headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="replace")
-        if resp.status >= 400:
-            return OmniRouteJudgeResponse(
-                status="omniroute_unreachable",
-                llm_score=None,
-                model=validated_model,
-                rationale=f"HTTP {resp.status} from OmniRoute loopback",
-            )
-        parsed = json.loads(raw)
-        choices = parsed.get("choices", [])
-        if not choices:
-            return OmniRouteJudgeResponse(
-                status="omniroute_empty_response",
-                llm_score=None,
-                model=validated_model,
-                rationale="choices empty",
-            )
-        text = str(choices[0].get("message", {}).get("content", "")).strip()
-        verdict = json.loads(text)
-        score_val = float(verdict["score"])
-        return OmniRouteJudgeResponse(
-            status="scored_live",
-            llm_score=score_val,
-            model=str(parsed.get("model", validated_model)),
-            rationale=str(verdict.get("rationale", "")),
-        )
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
-        return OmniRouteJudgeResponse(
-            status="omniroute_unreachable",
-            llm_score=None,
-            model=validated_model,
-            rationale=f"fail-closed OmniRoute error: {exc}",
-        )
-    finally:
-        conn.close()

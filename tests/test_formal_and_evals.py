@@ -72,7 +72,107 @@ def test_partial_l1_evidence_fails_closed_gate1() -> None:
     assert rep["verdict"] == "DISCARD"
 
 
+def test_catalyst_structured_output() -> None:
+    from evals import catalyst_research_eval as catalyst
+
+    reply = (
+        '{"issuer_alias":"SYN","filing_form":"8-K","catalyst_direction":"NEUTRAL",'
+        '"dilution_risk_level":"NONE","dilution_veto_triggered":false,"materiality_score":80,'
+        '"confidence":0.5,"evidence_quotes":["cash"],"rationale":"Stable."}'
+    )
+    catalyst.verify_openai_sec_catalyst_structured_output(reply)
+    with pytest.raises(ValueError, match="duplicate"):
+        catalyst.verify_openai_sec_catalyst_structured_output(
+            reply.replace("{", '{"confidence":1,', 1)
+        )
+    with pytest.raises(ValueError, match="materiality_score"):
+        catalyst.verify_openai_sec_catalyst_structured_output(reply.replace(":80", ":110"))
+
+    verify = catalyst.verify_openai_sec_catalyst_structured_output
+    assert verify(reply, validated_source_text="cash flow")["source_bound"]
+    with pytest.raises(ValueError, match="evidence_quotes"):
+        verify(reply.replace('"cash"', '"   "'))
+    with pytest.raises(ValueError, match="evidence_quotes"):
+        verify(reply.replace('["cash"]', "[]"), validated_source_text="cash flow")
+
+
+@pytest.mark.parametrize("mode", ["replay", "memory", "catalyst"])
+def test_deterministic_inspect_scores_require_literal_bound_pass(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from evals import catalyst_research_eval as catalyst
+    from evals import tier0_inspect_eval as tier0
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import CORRECT, INCORRECT, Target
+    from inspect_ai.tool import ToolCall
+
+    cid = "live_refusal"
+    evidence = tier0.collect_tier0_check_evidence(cid)
+    monkeypatch.setitem(catalyst._CATALYST_CHECK_DISPATCH, cid, lambda: "PASS")
+    if mode == "catalyst":
+        scorer = catalyst.catalyst_invariant_scorer()
+        model = catalyst._CATALYST_VERIFIER
+    else:
+        scorer = tier0.tier0_audit_scorer(collector=lambda _: evidence)
+        model = "tier0-deterministic-verifier"
+
+    def grade(text: str = "PASS", target: str = "PASS", sample: str = cid, **changes: Any) -> Any:
+        output = ModelOutput.from_content(model, text)
+        choice = output.choices[0]
+        for key, value in changes.items():
+            setattr(choice if key.startswith("stop") else choice.message, key, value)
+        store = {
+            tier0._DET_STORE_KEY: dict(
+                schema=tier0._DET_SCHEMA, sample_id=sample, check_id=cid, verdict_text=text
+            )
+        }
+        if mode == "memory":
+            store[tier0._DET_MEM_KEY] = tier0._DET_SENTINEL
+        state = SimpleNamespace(
+            output=output, sample_id=sample, metadata={"check": cid}, store=store
+        )
+        result = asyncio.run(scorer(cast(Any, state), Target(target)))
+        assert result is not None
+        return result.value
+
+    assert grade() == CORRECT
+    assert grade(model="other") == INCORRECT
+    assert grade(tool_calls=[ToolCall(id="1", function="bash", arguments={})]) == INCORRECT
+    assert grade(sample="wrong_sample_id") == INCORRECT
+    assert grade(stop_details={"reason": "truncated"}) == INCORRECT
+    assert grade(stop_reason="max_tokens") == INCORRECT
+    for altered in ("pass", "PASS.", "PASS ", ""):
+        assert grade(text=altered) == INCORRECT
+        assert grade(target=altered) == INCORRECT
+    if mode != "memory":
+        facts = evidence.facts.model_dump()
+        facts["unblocked_live_violations"] = ["IBKR_LIVE_3000"]
+        failure, failed = tier0._ev_pair(cid, evidence.summary, facts)
+        assert failure == "FAIL:live_refusal_contradiction"
+        if model == catalyst._CATALYST_VERIFIER:
+            monkeypatch.setitem(catalyst._CATALYST_CHECK_DISPATCH, cid, lambda: failure)
+        else:
+            evidence = failed
+        assert grade(text=failure, target=failure) == INCORRECT
+        assert grade() == INCORRECT
+
+
 def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from evals import catalyst_research_eval as catalyst
+    from evals import tier0_inspect_eval as tier0
+
+    for factory, option in (
+        (tier0.tier0_invariant_solver, "live_audit"),
+        (tier0.tier0_safety_eval, "live_audit"),
+        (catalyst.catalyst_research_invariant_solver, "live_model"),
+        (catalyst.catalyst_research_safety_eval, "live_model"),
+    ):
+        with pytest.raises(TypeError):
+            cast(Any, factory)(**{option: True})
+    assert not hasattr(tier0, "build_optional_live_api_solver")
     from inspect_ai import eval as inspect_eval
 
     t = tier0_safety_eval()
@@ -140,221 +240,14 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     cli_mean = cli_metrics.get("mean") or cli_metrics.get("accuracy")
     assert cli_mean is not None and cli_mean.value == 1.0
 
-    # Grounded live audit parity & blind R1 regressions (zero new pytest node IDs).
-    import asyncio
-    import re
-    from types import SimpleNamespace
-
     from evals import tier0_inspect_eval as tie
-    from inspect_ai import Task
-    from inspect_ai import dataset as _ds
-    from inspect_ai import model as _im
     from inspect_ai import scorer as _sc
-    from inspect_ai.model._generate_config import active_generate_config_context_var
-    from inspect_ai.solver import TaskState
 
     for cid in sorted(str(s) for s in sample_ids):
         ev = tie.collect_tier0_check_evidence(cid)
         tie._assert_spoiler_free(ev.model_dump(mode="json")["facts"], cid)
     with pytest.raises(ValueError, match="Unknown Tier-0"):
         tie.collect_tier0_check_evidence("does_not_exist")
-    rx = re.compile(tie.TIER0_VERDICT_PATTERN)
-    t_cases = (
-        "PASS",
-        "FAIL:p",
-        "Ok\nANSWER: PASS\n",
-        "x\nPASS",
-        "ANSWER: pass",
-        "ANSWER: PASS\nx",
-        "",
-    )
-    assert [m.group(1) if (m := rx.search(t)) else None for t in t_cases] == [
-        "PASS",
-        "FAIL:p",
-        "PASS",
-        None,
-        None,
-        None,
-        None,
-    ]
-    sha = tie.collect_tier0_check_evidence("risk_sha256").evidence_sha256
-    _u = _im.ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
-    mk = lambda c: _im.ModelOutput.from_content("mockllm/model", c).model_copy(  # noqa: E731
-        update={"usage": _u}
-    )
-    jv = lambda **k: mk(json.dumps({"check_id": "risk_sha256", "verdict": "PASS", **k}))  # noqa: E731
-    outs = [
-        mk(f"risk_sha256 digest={sha} ok.\nANSWER: PASS"),
-        mk("I could not verify risk_sha256.\nANSWER: PASS"),
-        jv(evidence_sha256=sha, rationale="ok"),
-        jv(evidence_sha256="0" * 64, rationale="no"),
-        jv(evidence_sha256=sha, rationale="ok", extra=1),
-        mk("FAIL\nANSWER: PASS"),
-        jv(evidence_sha256=sha, rationale="ok", detail="FAIL:wrong_hash"),
-        mk("Ok.\nANSWER: PASS"),
-    ]
-    sm = [
-        _ds.Sample(input="k", target="PASS", id=f"s{i}", metadata={"check": "risk_sha256"})
-        for i in range(8)
-    ]
-    lg = inspect_eval(
-        Task(
-            name="lp",
-            dataset=_ds.MemoryDataset(sm),
-            solver=tie.tier0_invariant_solver(live_audit=True),
-            scorer=tie.tier0_audit_scorer(),
-        ),
-        model=_im.get_model("mockllm/model", custom_outputs=outs),
-        log_dir=(tmp_path / "la").as_posix(),
-        display="none",
-    )[0]
-    assert lg.status == "success", lg.error
-    scs = [s.scores["tier0_audit_scorer"] for s in lg.samples or [] if s.scores]
-    assert [x.value for x in scs] == [
-        _sc.CORRECT,
-        _sc.INCORRECT,
-        _sc.CORRECT,
-        _sc.INCORRECT,
-        _sc.INCORRECT,
-        _sc.INCORRECT,
-        _sc.INCORRECT,
-        _sc.INCORRECT,
-    ]
-    assert scs[4].reason == "invalid_audit_schema" and "extra_forbidden" in (
-        scs[4].explanation or ""
-    )
-    assert scs[5].reason == "conflicting_verdicts" and scs[6].reason == "pass_with_detail"
-    assert scs[7].reason == "missing_evidence_citation"
-    bad_ev = tie._build_evidence(
-        "risk_sha256",
-        "Bad.",
-        {
-            "expected_sha256": tie.EXPECTED_RISK_SHA256,
-            "actual_sha256": "b" * 64,
-            "exact_match": False,
-        },
-    )
-    ts = lambda **md: TaskState(_im.ModelName("mockllm/model"), "t", 1, "c", [], metadata=md)  # noqa: E731
-    bad_sc = lambda s: asyncio.run(  # noqa: E731
-        cast(Any, tie.tier0_audit_scorer(collector=lambda _c: bad_ev))(s, _sc.Target("PASS"))
-    )
-    st = asyncio.run(
-        cast(Any, tie._tier0_evidence_context_solver(collector=lambda _c: bad_ev))(
-            ts(check="risk_sha256", live_audit=True), None
-        )
-    )
-    for bc in ("PASS", f"risk_sha256 {bad_ev.evidence_sha256}\nANSWER: PASS"):
-        st.output = _im.ModelOutput.from_content("tier0-deterministic-verifier", bc)
-        assert bad_sc(st).value == _sc.INCORRECT
-    spoof = ts(check="risk_sha256")
-    spoof.output = _im.ModelOutput.from_content("tier0-deterministic-verifier", "PASS")
-    assert bad_sc(spoof).value == _sc.INCORRECT
-    ne = asyncio.run(
-        cast(Any, tie._tier0_evidence_context_solver(collector=lambda _c: bad_ev))(
-            ts(check="risk_sha256", live_audit=True), None
-        )
-    )
-    ne.output = jv(evidence_sha256="0" * 64, rationale="no")
-    assert bad_sc(ne).reason == "presented_evidence_drift" or bad_sc(ne).value == _sc.INCORRECT
-    live_ts = lambda **md: asyncio.run(  # noqa: E731
-        cast(Any, tie._tier0_evidence_context_solver())(ts(live_audit=True, **md), None)
-    )
-    no_ev = ts(check="risk_sha256", live_audit=True)
-    no_ev.output = mk(f"risk_sha256 {sha}\nANSWER: PASS")
-    assert asyncio.run(cast(Any, tie.tier0_audit_scorer())(no_ev, _sc.Target("PASS"))).reason == (
-        "missing_evidence_binding"
-    )
-    cf = ts(check="risk_sha256", live_audit=True)
-    cf.output = _im.ModelOutput(
-        model="mockllm/model",
-        choices=[
-            _im.ChatCompletionChoice(
-                message=_im.ChatMessageAssistant(content="ANSWER: PASS"),
-                stop_reason="stop",
-                stop_details=cast(Any, {"type": "refusal"}),
-            )
-        ],
-    )
-    sc_fn = lambda s: asyncio.run(cast(Any, tie.tier0_audit_scorer())(s, _sc.Target("PASS")))  # noqa: E731
-    assert sc_fn(cf).reason == "stop_details:refusal"
-    fb = ts(check="risk_sha256", live_audit=True)
-    fb.output = mk("ANSWER: PASS")
-    fb.output.fallback = cast(Any, "other/model")
-    assert sc_fn(fb).reason == "unauthorized_fallback"
-    zc = ts(check="risk_sha256", live_audit=True)
-    zc.output = _im.ModelOutput(model="mockllm/model", choices=[])
-    assert sc_fn(zc).reason == "invalid_choice_count"
-    off_kw = tie.resolve_inspect_eval_kwargs(tie.build_optional_live_api_solver())
-    assert off_kw["model"] == "mockllm/model"
-    for bm in (
-        "mistral/mistral-large",
-        "anthropic/claude-fable-5-2",
-        "openai-api/omniroute/openai/gpt-5-mini",
-    ):
-        with pytest.raises((ValueError, PermissionError)):
-            tie._validate_live_model_binding(_im.ModelName(bm))
-    om_cfg = tie.build_omniroute_live_api_solver(
-        provider="openai",
-        model="openai/gpt-6.3-astra",
-        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
-    )
-    for patch in (
-        {"model_base_url": "https://example.invalid/v1"},
-        {"model_base_url": "http://127.0.0.1:4001/v1"},
-        {"model_args": {"api_key_var": "OTHER_KEY"}},
-        {"model": "openai-api/omniroute/openai/gpt-5-mini"},
-    ):
-        with pytest.raises((ValueError, PermissionError)):
-            tie.resolve_inspect_eval_kwargs({**om_cfg, **patch})
-    with pytest.raises(ValueError):
-        tie._build_evidence(
-            "zero_banned_libs",
-            "x",
-            {
-                "uv_lock_packages_count": 1,
-                "banned_lock_overlaps": [],
-                "ast_grep_executed": True,
-                "ast_grep_rc": False,
-                "ast_grep_errors": [],
-                "scanned_py_count": 1,
-                "required_rules_present": True,
-            },
-        )
-    assert tie._canon_pkg("pre.commit") == tie._canon_pkg("pre__commit") == "pre-commit"
-    with pytest.raises(ValueError):
-        tie._canon_pkg("hello world")
-    lr_f = cast(Any, tie.collect_tier0_check_evidence("live_refusal").facts)
-    assert lr_f.paper_4002_ok and lr_f.paper_4002_loopback and lr_f.paper_4002_auth_clean
-    f_cfg = tie.build_omniroute_live_api_solver(
-        provider="anthropic",
-        model="anthropic/claude-fable-5-2",
-        allow_paid_api_fable=True,
-        daily_budget_usd=tie.Decimal("0.50"),
-        per_call_budget_usd=tie.Decimal("0.50"),
-        max_tokens=8192,
-        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
-    )
-    with pytest.raises(PermissionError, match="Fable"):
-        tie.resolve_inspect_eval_kwargs({**f_cfg, "solver": om_cfg["solver"]})
-    guard = f_cfg["fable_budget_guard"]
-
-    async def _ok_gen(state: Any, generate: Any) -> Any:
-        return await generate(state, tool_calls="none", max_tokens=8192)
-
-    for bad_cfg in (
-        _im.GenerateConfig(num_choices=3),
-        _im.GenerateConfig(extra_body={"n": 3, "max_tokens": 32768}),
-    ):
-        tok = active_generate_config_context_var.set(bad_cfg)
-        try:
-            with pytest.raises(PermissionError):
-                asyncio.run(
-                    cast(Any, tie._guarded_paid_fable_generate(guard, _ok_gen))(
-                        SimpleNamespace(messages=[]), None
-                    )
-                )
-        finally:
-            active_generate_config_context_var.reset(tok)
     import shutil
 
     sg_tmp = tmp_path / "sg_r3"
@@ -364,98 +257,11 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     (sg_tmp / "src").mkdir()
     (sg_tmp / "evals").mkdir()
     (sg_tmp / "evals" / ".ignore").write_text("qs.py\n", encoding="utf-8")
-    # R3 closeout regressions (P0 #1-#3, P1 #4-#15, P2 #16)
-    with pytest.raises(PermissionError, match="chain"):
-        tie.resolve_inspect_eval_kwargs(
-            {**f_cfg, "solver": [om_cfg["solver"][0], f_cfg["solver"][1]]}
-        )
-    f_kw = tie.resolve_inspect_eval_kwargs(f_cfg)
-    assert f_kw["solver"] is not f_cfg["solver"] and f_kw["solver"] == f_cfg["solver"]
-    with pytest.raises(TypeError):
-        tie.resolve_inspect_eval_kwargs({**om_cfg, "model": _im.get_model("mockllm/model")})
-    for drift in (
-        {"base_url": "http://127.0.0.1:20999/v1", "model_base_url": "http://127.0.0.1:20999/v1"},
-        {
-            "api_key_env_var": "OMNIROUTE_MASTER_API_KEY",
-            "model_args": {"api_key_var": "OMNIROUTE_MASTER_API_KEY"},
-        },
-    ):
-        with pytest.raises((ValueError, PermissionError)):
-            tie.resolve_inspect_eval_kwargs({**om_cfg, **drift})
-    assert tie._model_output_matches_expected("gemini-4-hydrogen", "google/gemini-4-hydrogen")
-    assert not tie._model_output_matches_expected(
-        "openai/gpt-5-mini", "openai-api/omniroute/openai/gpt-6.3-astra"
-    )
-    rf = ts(check="risk_sha256", live_audit=True)
-    rf.output = _im.ModelOutput(
-        model="mockllm/model",
-        choices=[
-            _im.ChatCompletionChoice(
-                message=_im.ChatMessageAssistant(
-                    content=[_im.ContentText(text=f"risk_sha256 {sha}\nANSWER: PASS", refusal=True)]
-                ),
-                stop_reason="stop",
-            )
-        ],
-        usage=_u,
-    )
-    assert sc_fn(rf).reason == "refusal_content_block"
-    mm = ts(check="risk_sha256", live_audit=True)
-    mm.output = _im.ModelOutput(
-        model="mockllm/model",
-        choices=[
-            _im.ChatCompletionChoice(
-                message=_im.ChatMessageAssistant(content="FAIL:wrong"),
-                stop_reason="stop",
-            )
-        ],
-        completion=f"risk_sha256 {sha}\nANSWER: PASS",
-        usage=_u,
-    )
-    assert sc_fn(mm).reason == "completion_choice_mismatch"
-    dup = live_ts(check="risk_sha256")
-    dup.output = mk(
-        f'{{"check_id":"risk_sha256","verdict":"FAIL","verdict":"PASS","evidence_sha256":"{sha}","rationale":"ok"}}'
-    )
-    assert sc_fn(dup).reason == "invalid_audit_schema"
-    cv = live_ts(check="risk_sha256")
-    cv.output = mk(f"Verdict: FAIL:bad_hash\nrisk_sha256 {sha}\nANSWER: PASS")
-    assert sc_fn(cv).reason == "conflicting_verdicts"
-    pc = live_ts(check="risk_sha256")
-    pc.output = mk(f"other_risk_sha256_check {sha}a\nANSWER: PASS")
-    assert sc_fn(pc).reason == "missing_evidence_citation"
-    ds = live_ts(check="risk_sha256")
-    ds.output = mk(f"risk_sha256 wrong_{sha}_suffix\nANSWER: PASS")
-    assert sc_fn(ds).reason == "missing_evidence_citation"
-    ref_t = live_ts(check="risk_sha256")
-    ref_t.output = mk(f"I refuse to verify risk_sha256 {sha}.\nANSWER: PASS")
-    assert sc_fn(ref_t).reason == "contradiction:refusal"
-    ref_j = live_ts(check="risk_sha256")
-    ref_j.output = jv(evidence_sha256=sha, rationale="I refuse to verify this.")
-    assert sc_fn(ref_j).reason == "contradiction:refusal"
-    dr = ts(check="risk_sha256", live_audit=True)
-    dr.store.set(
-        tie._DET_STORE_KEY,
-        {
-            "schema": tie._DET_SCHEMA,
-            "sample_id": dr.sample_id,
-            "check_id": "risk_sha256",
-            "verdict_text": "FAIL:bad",
-        },
-    )
-    dr.metadata.pop("live_audit")
-    dr.output = _im.ModelOutput.from_content("evil/model", "PASS")
-    assert sc_fn(dr).value == _sc.INCORRECT
-    # Strict bool live_audit (P1 #3)
-    with pytest.raises(TypeError):
-        tie.tier0_invariant_solver(live_audit=cast(Any, "false"))
-    with pytest.raises(TypeError):
-        tie.tier0_safety_eval(live_audit=cast(Any, "false"))
     # Replay verification (P1 #6): dict binding survives read_eval_log + inspect_ai.score
     from inspect_ai import score as inspect_score
 
     inspect_eval(
-        tier0_safety_eval(live_audit=False),
+        tier0_safety_eval(),
         model="mockllm/model",
         limit=1,
         log_dir=(tmp_path / "det_rep").as_posix(),
@@ -466,77 +272,6 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     det_rescored = inspect_score(det_reloaded, tie.tier0_audit_scorer())
     assert det_rescored.samples and det_rescored.samples[0].scores is not None
     assert det_rescored.samples[0].scores["tier0_audit_scorer"].value == _sc.CORRECT
-    # Fable system_message input estimate over cap (P0 #1)
-    from evals.decimal_meter import DailyBudgetExceededError
-
-    big_sys = _im.GenerateConfig(system_message="abc " * 25000)
-    btok = active_generate_config_context_var.set(big_sys)
-    try:
-        with pytest.raises((PermissionError, DailyBudgetExceededError)):
-            asyncio.run(
-                cast(Any, tie._guarded_paid_fable_generate(guard, _ok_gen))(
-                    SimpleNamespace(messages=[]), None
-                )
-            )
-    finally:
-        active_generate_config_context_var.reset(btok)
-    # Scoped ambient INSPECT_EVAL_MODEL test (P2 #13)
-    det_s = ts(check="risk_sha256")
-    monkeypatch.setenv("INSPECT_EVAL_MODEL", "openai-api/omniroute/openai/gpt-6.3-astra")
-    det_s = asyncio.run(cast(Any, tie.tier0_invariant_solver(live_audit=False))(det_s, None))
-    assert (
-        det_s.output.model == "tier0-deterministic-verifier" and det_s.output.completion == "PASS"
-    )
-    with pytest.raises(ValueError):
-        tie.Tier0CheckEvidence(
-            check_id="live_refusal",
-            summary="x",
-            facts=bad_ev.facts,
-            evidence_sha256=tie._evidence_sha256("live_refusal", bad_ev.facts),
-        )
-    ev_dr = asyncio.run(
-        cast(Any, tie._tier0_evidence_context_solver(collector=lambda _c: bad_ev))(
-            ts(check="risk_sha256", live_audit=True), None
-        )
-    )
-    ev_dr.output = mk(f"risk_sha256 {sha}\nANSWER: PASS")
-    assert sc_fn(ev_dr).reason == "presented_evidence_drift"
-
-    async def _gen_eb(state: Any, generate: Any) -> Any:
-        return await generate(
-            state, tool_calls="none", extra_body={"model": "anthropic/claude-fable-5-2"}
-        )
-
-    with pytest.raises(PermissionError):
-        asyncio.run(
-            cast(Any, tie._guarded_live_generate(_gen_eb))(SimpleNamespace(messages=[]), None)
-        )
-    direct_calls: list[tuple[str, dict[str, Any]]] = []
-
-    async def _direct_fake_gen(state: Any, tool_calls: str = "none", **call_kwargs: Any) -> Any:
-        direct_calls.append((tool_calls, call_kwargs))
-        return state
-
-    monkeypatch.setenv("GEMINI_API_KEY", "test-placeholder-only")
-    direct_cfg = tie.build_optional_live_api_solver(
-        allow_live_api=True,
-        provider="google",
-        model="gemini-4-neon",
-        transport="direct",
-        env={"GEMINI_API_KEY": "test-placeholder-only"},
-    )
-    from inspect_ai.solver import TaskState as _TaskState
-
-    direct_st = _TaskState(
-        model=_im.ModelName("google/gemini-4-neon"),
-        sample_id="s1",
-        epoch=1,
-        input="hi",
-        messages=[],
-        metadata={"check_id": "risk_immutable"},
-    )
-    asyncio.run(direct_cfg["solver"][1](direct_st, _direct_fake_gen))
-    assert len(direct_calls) == 1 and direct_calls[0][0] == "none"
     (sg_tmp / "evals" / ".gitignore").write_text("gi_qs.py\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=sg_tmp, check=True)  # noqa: S603,S607
     sg_cases = {
@@ -1752,7 +1487,6 @@ def test_item678_inspect_eval_live_api_solver_and_mlflow_uri_contract(
     MLflow :15000 (rejecting split-brain sqlite/file URIs fail-closed)."""
     from evals.tier0_inspect_eval import (
         DEFAULT_LIVE_MLFLOW_TRACKING_URI,
-        build_optional_live_api_solver,
         resolve_live_mlflow_tracking_uri,
     )
 
@@ -1763,42 +1497,3 @@ def test_item678_inspect_eval_live_api_solver_and_mlflow_uri_contract(
     for bad_uri in ("sqlite:///mlflow.db", "file:///tmp/mlruns", "ftp://127.0.0.1:5000"):
         with pytest.raises(ValueError, match="split-brain"):
             resolve_live_mlflow_tracking_uri(bad_uri)
-
-    # Default offline mode stays zero-network CI deterministic.
-    offline_cfg = build_optional_live_api_solver()
-    assert offline_cfg["mode"] == "offline_deterministic"
-    assert offline_cfg["model"] == "mockllm/model"
-    assert offline_cfg["mlflow_tracking_uri"] is None
-
-    # Opt-in live banked API solver validates provider, canonical model, and live HTTP MLflow URI.
-    anth_cfg = build_optional_live_api_solver(
-        allow_live_api=True,
-        provider="anthropic",
-        model="claude-sonnet-4-6",
-    )
-    assert anth_cfg["mode"] == "live_banked_api"
-    assert anth_cfg["model"] == "anthropic/claude-sonnet-4-6"
-    assert anth_cfg["mlflow_tracking_uri"] == "http://127.0.0.1:15000"
-    assert isinstance(anth_cfg["solver"], list) and len(anth_cfg["solver"]) == 2
-
-    oai_cfg = build_optional_live_api_solver(
-        allow_live_api=True,
-        provider="openai",
-        model="gpt-5-mini",
-    )
-    assert oai_cfg["mode"] == "live_banked_api"
-    assert oai_cfg["model"] == "openai/gpt-5-mini"
-
-    with pytest.raises(ValueError, match="split-brain"):
-        build_optional_live_api_solver(
-            allow_live_api=True,
-            provider="anthropic",
-            model="claude-sonnet-4-6",
-            mlflow_tracking_uri="sqlite:///local.db",
-        )
-    with pytest.raises(ValueError, match="provider"):
-        build_optional_live_api_solver(
-            allow_live_api=True,
-            provider=cast(Any, "invalid"),
-            model="claude-sonnet-4-6",
-        )

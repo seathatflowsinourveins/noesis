@@ -776,11 +776,11 @@ def _validate_threshold_pct(threshold_pct: float) -> float:
 def _validate_fable_threshold_pct(fable_threshold_pct: float) -> float:
     if isinstance(fable_threshold_pct, bool) or not isinstance(fable_threshold_pct, (int, float)):
         raise ValueError(
-            f"fable_threshold_pct must be a finite number in (0, 100], got {fable_threshold_pct!r}"
+            f"fable_threshold_pct must be a finite number in (0, 50], got {fable_threshold_pct!r}"
         )
     val = float(fable_threshold_pct)
-    if not math.isfinite(val) or val <= 0.0 or val > 100.0:
-        raise ValueError(f"fable_threshold_pct must be in (0, 100], got {fable_threshold_pct!r}")
+    if not math.isfinite(val) or val <= 0.0 or val > DEFAULT_FABLE_THRESHOLD_PCT:
+        raise ValueError(f"fable_threshold_pct must be in (0, 50], got {fable_threshold_pct!r}")
     return val
 
 
@@ -1435,6 +1435,7 @@ def _evaluate_claude_fable_candidate_status(
     max_snapshot_age_s: float,
 ) -> tuple[bool, bool]:
     """Return ``(fable_eligible, fable_over_cap)`` decoupled from general Opus health."""
+    _validate_fable_threshold_pct(fable_threshold_pct)
     fable_pct = cand.get("fable_weekly_used_pct")
     if not isinstance(fable_pct, (int, float)) or isinstance(fable_pct, bool):
         return (False, False)

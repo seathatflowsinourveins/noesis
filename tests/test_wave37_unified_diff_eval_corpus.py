@@ -9,13 +9,10 @@ from pathlib import Path
 
 import pytest
 from evals.pr_review_eval_v2.meter_and_grade import (
-    FRONTIER_PRICING,
     MIN_NEON_HIGH_OUTPUT_TOKENS,
     MIN_NEON_MEDIUM_OUTPUT_TOKENS,
     MIN_NEON_VISIBLE_HEADROOM_TOKENS,
     MIN_THINKING_OUTPUT_TOKENS,
-    BudgetExhaustedError,
-    WorstCaseDecimalBudgetGuard,
     audit_corpus_blinding,
     build_blinded_user_prompt,
     grade_unified_diff_review,
@@ -147,42 +144,35 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
     assert MIN_NEON_MEDIUM_OUTPUT_TOKENS == 8192
     assert MIN_NEON_HIGH_OUTPUT_TOKENS == 16384
     assert MIN_NEON_VISIBLE_HEADROOM_TOKENS == 2048
+    from evals.decimal_meter import resolve_model_pricing
+
     for model, effort, min_out in (
         ("gemini-4-neon", "high", MIN_NEON_HIGH_OUTPUT_TOKENS),
         ("gemini-4-neon", "medium", MIN_NEON_MEDIUM_OUTPUT_TOKENS),
         ("openai/gpt-6.3-astra", "high", MIN_THINKING_OUTPUT_TOKENS),
         ("anthropic/claude-opus-5-5", "adaptive", MIN_THINKING_OUTPUT_TOKENS),
-        ("anthropic/claude-opus-5-5-high", "high", MIN_THINKING_OUTPUT_TOKENS),
     ):
         spec = validate_reviewer_model_policy(
-            model, max_output_tokens=min_out, effort_or_thinking=effort
+            model, total_input_tokens=10000, max_output_tokens=min_out, effort_or_thinking=effort
         )
-        assert spec == FRONTIER_PRICING[model]
-
-    from evals.decimal_meter import resolve_model_pricing
-
-    canonical_carbon = resolve_model_pricing("google", "gemini-4-carbon")
-    carbon_spec = FRONTIER_PRICING["gemini-4-carbon"]
-    assert carbon_spec.input_usd_per_1m == canonical_carbon.input_usd_per_1m == Decimal("4.00")
-    assert carbon_spec.output_usd_per_1m == canonical_carbon.output_usd_per_1m == Decimal("20.00")
-    assert (
-        carbon_spec.cache_read_multiplier
-        == canonical_carbon.cache_read_multiplier
-        == Decimal("0.05")
-    )
+        assert spec.output_usd_per_1m > 0
 
     # Wave 42C regression: explicit thinking_budget=3072 inside max_output_tokens=5120 leaves
     # >= 2048 visible tokens and is accepted; tight budgets, non-positive budgets, and bools fail.
     spec_bounded = validate_reviewer_model_policy(
         "gemini-4-neon",
+        total_input_tokens=10000,
         max_output_tokens=5120,
         effort_or_thinking="adaptive",
         thinking_budget=3072,
     )
-    assert spec_bounded == FRONTIER_PRICING["gemini-4-neon"]
+    assert spec_bounded == resolve_model_pricing(
+        "google", "gemini-4-neon", total_input_tokens=10000
+    )
     with pytest.raises(ValueError, match="2048"):
         validate_reviewer_model_policy(
             "gemini-4-neon",
+            total_input_tokens=10000,
             max_output_tokens=5120,
             effort_or_thinking="adaptive",
             thinking_budget=3500,
@@ -191,6 +181,7 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
         with pytest.raises(ValueError, match="thinking_budget"):
             validate_reviewer_model_policy(
                 "gemini-4-neon",
+                total_input_tokens=10000,
                 max_output_tokens=5120,
                 effort_or_thinking="adaptive",
                 thinking_budget=bad_budget,
@@ -202,12 +193,18 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
         for short_out in (4096, 8192):
             with pytest.raises(ValueError, match="16384"):
                 validate_reviewer_model_policy(
-                    "gemini-4-neon", max_output_tokens=short_out, effort_or_thinking=effort
+                    "gemini-4-neon",
+                    total_input_tokens=10000,
+                    max_output_tokens=short_out,
+                    effort_or_thinking=effort,
                 )
 
     with pytest.raises(ValueError, match="8192"):
         validate_reviewer_model_policy(
-            "gemini-4-neon", max_output_tokens=4096, effort_or_thinking="medium"
+            "gemini-4-neon",
+            total_input_tokens=10000,
+            max_output_tokens=4096,
+            effort_or_thinking="medium",
         )
 
     for model, effort in (
@@ -215,11 +212,16 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
         ("anthropic/claude-opus-5-5", "adaptive"),
     ):
         with pytest.raises(ValueError, match="4096"):
-            validate_reviewer_model_policy(model, max_output_tokens=1536, effort_or_thinking=effort)
+            validate_reviewer_model_policy(
+                model, total_input_tokens=10000, max_output_tokens=1536, effort_or_thinking=effort
+            )
 
     with pytest.raises(ValueError, match="gemini-4-hydrogen.*LOW.*banned"):
         validate_reviewer_model_policy(
-            "gemini-4-hydrogen", max_output_tokens=4096, effort_or_thinking="low"
+            "gemini-4-hydrogen",
+            total_input_tokens=10000,
+            max_output_tokens=4096,
+            effort_or_thinking="low",
         )
 
     for bad in (
@@ -234,84 +236,37 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
         "combo/auto",
     ):
         with pytest.raises(ValueError):
-            validate_reviewer_model_policy(bad, max_output_tokens=4096, effort_or_thinking="high")
+            validate_reviewer_model_policy(
+                bad, total_input_tokens=10000, max_output_tokens=4096, effort_or_thinking="high"
+            )
 
 
 def test_worst_case_decimal_budget_guard_mathematically_prevents_overshoot() -> None:
-    guard = WorstCaseDecimalBudgetGuard(Decimal("0.25000000"))
+    from evals.decimal_meter import resolve_model_pricing
+    from evals.pr_review_eval_v2 import meter_and_grade
 
-    # P1-1 regression: odd input 1003 * 1.50 = 1504.5 MUST ceiling-round to 1505 (not 1504).
-    # Wave 40A: gemini-4-neon HIGH requires 16384 out (1505*$3 + 16384*$15)/1e6 = $0.25027500;
-    # gemini-4-neon MEDIUM requires 8192 out (1505*$3 + 8192*$15)/1e6 = $0.12739500.
-    ceiling_guard = WorstCaseDecimalBudgetGuard(Decimal("0.35000000"))
-    r_ceil = ceiling_guard.reserve(
-        "gemini-4-neon",
-        estimated_input_tokens=1003,
-        max_output_tokens=MIN_NEON_HIGH_OUTPUT_TOKENS,
-        effort_or_thinking="high",
-    )
-    assert r_ceil.estimated_input_tokens == 1505
-    assert r_ceil.reserved_usd == Decimal("0.25027500")
-    ceiling_guard.release(r_ceil)
-
-    r_med = ceiling_guard.reserve(
-        "gemini-4-neon",
-        estimated_input_tokens=1003,
-        max_output_tokens=MIN_NEON_MEDIUM_OUTPUT_TOKENS,
-        effort_or_thinking="medium",
-    )
-    assert r_med.estimated_input_tokens == 1505
-    assert r_med.reserved_usd == Decimal("0.12739500")
-    ceiling_guard.release(r_med)
-
-    # Reserve openai/gpt-6.3-astra: 3000 in ($0.015) + 4096 out ($0.12288) = $0.13788 <= $0.25.
-    r1 = guard.reserve(
-        "openai/gpt-6.3-astra",
-        estimated_input_tokens=2000,
-        max_output_tokens=4096,
-        effort_or_thinking="high",
-    )
-    assert r1.reserved_usd == Decimal("0.13788000")
-    with pytest.raises(BudgetExhaustedError):
-        guard.reserve(
+    assert not hasattr(meter_and_grade, "WorstCaseDecimalBudgetGuard")
+    assert not (REPO_ROOT / "evals/banked_api_failover.py").exists()
+    assert not hasattr(meter_and_grade, "FRONTIER_PRICING")
+    for n, out, expected in [(10000, 1000, "0.12"), (100000, 4096, "0.96384")]:
+        profile = validate_reviewer_model_policy(
             "openai/gpt-6.3-astra",
-            estimated_input_tokens=2000,
+            total_input_tokens=n,
             max_output_tokens=4096,
             effort_or_thinking="high",
         )
-
-    c_list, c_eff = guard.settle(r1, prompt_tokens=1600, billed_output_tokens=400, cached_tokens=0)
-    assert c_list == Decimal("0.02000000")
-    assert c_eff == Decimal("0.02000000")
-    assert guard.available_usd == Decimal("0.23000000")
-
-    r2 = guard.reserve(
-        "anthropic/claude-opus-5-5",
-        estimated_input_tokens=2000,
-        max_output_tokens=4096,
-        effort_or_thinking="adaptive",
-    )
-    guard.settle(r2, prompt_tokens=2500, billed_output_tokens=3000, cached_tokens=500)
-    assert guard.spent_list_usd == Decimal("0.09000000")
-    assert guard.spent_effective_usd < guard.spent_list_usd
-
-    # Drain close to cap and verify gemini-4-neon MEDIUM (8192) blocks strictly before overshoot.
-    r3 = guard.reserve(
-        "gemini-4-neon",
-        estimated_input_tokens=2000,
-        max_output_tokens=MIN_NEON_MEDIUM_OUTPUT_TOKENS,
-        effort_or_thinking="medium",
-    )
-    guard.settle(r3, prompt_tokens=4000, billed_output_tokens=8000, cached_tokens=0)
-    assert guard.spent_list_usd == Decimal("0.22200000")
-    with pytest.raises(BudgetExhaustedError):
-        guard.reserve(
-            "gemini-4-neon",
-            estimated_input_tokens=2000,
-            max_output_tokens=MIN_NEON_MEDIUM_OUTPUT_TOKENS,
-            effort_or_thinking="medium",
+        assert profile == resolve_model_pricing("openai", "gpt-6.3-astra", total_input_tokens=n)
+        assert (n * profile.input_usd_per_1m + out * profile.output_usd_per_1m) / Decimal(
+            1000000
+        ) == Decimal(expected)
+        assert profile.cache_read_multiplier == Decimal("0.05")
+    with pytest.raises(ValueError):
+        validate_reviewer_model_policy(
+            "gemini-4-carbon",
+            total_input_tokens=1048577,
+            max_output_tokens=8192,
+            effort_or_thinking="high",
         )
-    assert guard.spent_list_usd <= guard.cap_usd
 
 
 def test_mechanism_coupled_grader_rejects_decoy_and_accepts_genuine_catches() -> None:
@@ -370,6 +325,31 @@ def test_mechanism_coupled_grader_rejects_decoy_and_accepts_genuine_catches() ->
     assert real_res.mechanism_matched is True
     assert real_res.impact_matched is True
 
+    answer = json.loads(real_catch)
+    valid = answer["findings"][0]
+    extra = dict(
+        valid,
+        lines="8710",
+        summary="A separate check is missing here.",
+        repro="Run the second check.",
+    )
+    for other in (
+        dict(valid, file="totally/wrong/nonexistent.py"),
+        dict(valid, file="./" + valid["file"]),
+        dict(valid, lines="???"),
+        dict(valid, repro=" "),
+        dict(reversed(list(valid.items()))),
+    ):
+        for pair in ([valid, other], [other, valid]):
+            result = grade_unified_diff_review(
+                json.dumps(dict(answer, findings=pair)), cases["udiff-01"]
+            )
+            assert not result.passed and result.score == 0.0, pair
+    for pair in ([valid, extra], [extra, valid]):
+        assert grade_unified_diff_review(
+            json.dumps(dict(answer, findings=pair)), cases["udiff-01"]
+        ).passed
+
     clean_ok = json.dumps(
         {
             "case_id": "udiff-06",
@@ -380,6 +360,21 @@ def test_mechanism_coupled_grader_rejects_decoy_and_accepts_genuine_catches() ->
         }
     )
     assert grade_unified_diff_review(clean_ok, cases["udiff-06"]).passed is True
+    for bad in (
+        clean_ok.replace("{", '{"extra": true,', 1),
+        clean_ok.replace("{", '{"severity": "P0",', 1),
+        clean_ok.replace('"rule_gap_recommendation": ""', '"rule_gap_recommendation": null'),
+        clean_ok.replace('"rule_gap_recommendation": ""', '"different": ""'),
+        f"```json{clean_ok}```",
+        "",
+    ):
+        assert not grade_unified_diff_review(bad, cases["udiff-06"]).passed
+    for bad in (
+        real_catch.replace('"file":', '"file": "ignored", "file":'),
+        real_catch.replace('"file":', '"extra": null, "file":'),
+        real_catch.replace('"lines": "8708, 8753-8757"', '"lines": 8708'),
+    ):
+        assert not grade_unified_diff_review(bad, cases["udiff-01"]).passed
 
     clean_fp = json.dumps(
         {
@@ -454,3 +449,26 @@ def test_review_md_upgrade_patch_doc_covers_all_three_target_contracts() -> None
         "WorstCaseDecimalBudgetGuard",
     ):
         assert required in text, f"Missing expected reference {required!r} in W37 patch doc"
+
+
+def test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor() -> None:
+    """Standalone PR review on gemini-4-carbon enforces >= 8192 token floor (fail-closed)."""
+    from evals.pr_review_eval_v2 import validate_reviewer_model_policy
+
+    for tokens in (4096, 8191):
+        with pytest.raises(ValueError, match="8192"):
+            validate_reviewer_model_policy(
+                "gemini-4-carbon",
+                total_input_tokens=1000,
+                max_output_tokens=tokens,
+                effort_or_thinking="high",
+            )
+    for standalone, tokens in ((True, 8192), (False, 4096)):
+        profile = validate_reviewer_model_policy(
+            "gemini-4-carbon",
+            total_input_tokens=1000,
+            max_output_tokens=tokens,
+            effort_or_thinking="high",
+            standalone_pr_review=standalone,
+        )
+        assert profile.input_usd_per_1m == Decimal(4)
