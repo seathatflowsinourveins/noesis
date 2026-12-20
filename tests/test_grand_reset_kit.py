@@ -3995,7 +3995,7 @@ def _extract_parsed_urls(text: str) -> set[tuple[str, str, str, str]]:
 
 
 def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
-    """Verify ibkr-up and prod-sync reference ibkr-paper-novnc/6080 and forbid live/CDP ports."""
+    """Both forbid live/CDP ports. Only the explicit IBKR recipe can open a 2FA window."""
     just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     forbidden_ports = (*LIVE_PORTS, "9223")
     ibkr_url_tuple = ("http", "127.0.0.1:6080", "/vnc.html", "autoconnect=true")
@@ -4009,6 +4009,16 @@ def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
         body = bodies["unix"]
         for port in forbidden_ports:
             assert port in body, f"{recipe_name} missing forbidden-port guard for {port}"
+        if recipe_name == "prod-sync":
+            assert ibkr_url_tuple not in _extract_parsed_urls(body)
+            for forbidden in (
+                "ibkr-paper-novnc.service",
+                "NOESIS_LOGIN_DRY_RUN",
+                "setsid",
+                "xdg-open",
+            ):
+                assert forbidden not in body
+            continue
         assert "ibkr-paper-novnc.service" in body, f"{recipe_name} missing ibkr-paper-novnc.service"
         assert ibkr_url_tuple in _extract_parsed_urls(body), (
             f"{recipe_name} missing 6080/vnc.html?autoconnect=true"
@@ -4060,8 +4070,7 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     # Local Openbox-enabled build derived from pinned upstream digest; service-level env_file is
     # omitted so zero unlisted or process-level keys can ever enter the container environment.
     # Pin pull_policy: never so cold hosts skip registry pull and build locally from Dockerfile,
-    # while warm hosts reuse the cached local tag without unnecessary rebuilds; prod-sync builds
-    # explicitly on Dockerfile change.
+    # while warm hosts reuse the cached local tag. Release Ops owns Dockerfile rebuilds.
     assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1c"
     assert svc.get("pull_policy") == "never"
     assert svc.get("pull_policy") not in {None, "build", "always", "missing"}
