@@ -361,6 +361,18 @@ def test_concurrent_atomic_jsonl_symlink_defenses_p1_1_p1_2_and_secrets(tmp_path
         "POST_INCENTIVE_CHASE_TRAP",
     )
 
+    served = tmp_path / "manifests/live_whole_market_movers_manifest.json"
+    served.parent.mkdir()
+    served.write_text('{"entries":[]}')
+    with pytest.raises(ValueError, match="receipt"):
+        mod.write_shadow_decision_receipt(d_ok, served)
+    alias = tmp_path / "alias/receipts/shadow.jsonl"
+    alias.parent.mkdir(parents=True)
+    alias.hardlink_to(served)
+    with pytest.raises(ValueError, match="regular file"):
+        mod.write_shadow_decision_receipt(d_ok, alias)
+    assert served.read_text() == '{"entries":[]}'
+
     # Astra P1-1 regression: concurrent multi-threaded appends lose ZERO receipts
     log = tmp_path / "receipts/shadow.jsonl"
     decisions = [
@@ -384,29 +396,31 @@ def test_concurrent_atomic_jsonl_symlink_defenses_p1_1_p1_2_and_secrets(tmp_path
     assert seen_ids == {f"sig-{i:02d}" for i in range(12)}
 
     # Astra P1-2 regression: leaf, dangling leaf, lock, & ancestor symlinks rejected with 0 writes
-    leaf_link = tmp_path / "leaf.jsonl"
+    leaf_link = tmp_path / "leaf/receipts/shadow.jsonl"
+    leaf_link.parent.mkdir(parents=True)
     leaf_link.symlink_to(log)
     with pytest.raises(ValueError, match="symlink"):
         mod.write_shadow_decision_receipt(d_ok, leaf_link)
 
-    dangling_leaf = tmp_path / "dangling.jsonl"
+    dangling_leaf = tmp_path / "dangling/receipts/shadow.jsonl"
+    dangling_leaf.parent.mkdir(parents=True)
     dangling_leaf.symlink_to(tmp_path / "nonexistent_target.jsonl")
     with pytest.raises(ValueError, match="symlink"):
         mod.write_shadow_decision_receipt(d_ok, dangling_leaf)
     assert not (tmp_path / "nonexistent_target.jsonl").exists()
 
-    lock_dir = tmp_path / "lock_attack"
-    lock_dir.mkdir()
-    (lock_dir / ".target.jsonl.lock").symlink_to(log)
+    lock_dir = tmp_path / "lock_attack/receipts"
+    lock_dir.mkdir(parents=True)
+    (lock_dir / ".shadow.jsonl.lock").symlink_to(log)
     with pytest.raises(ValueError, match="symlink"):
-        mod.write_shadow_decision_receipt(d_ok, lock_dir / "target.jsonl")
+        mod.write_shadow_decision_receipt(d_ok, lock_dir / "shadow.jsonl")
 
     real_dir = tmp_path / "real_target"
     real_dir.mkdir()
     sym_parent = tmp_path / "sym_parent"
     sym_parent.symlink_to(real_dir)
     with pytest.raises(ValueError, match="symlink"):
-        mod.write_shadow_decision_receipt(d_ok, sym_parent / "nested/shadow.jsonl")
+        mod.write_shadow_decision_receipt(d_ok, sym_parent / "receipts/shadow.jsonl")
     assert not list(real_dir.iterdir())
 
     # Secret scrubbing fail-closed

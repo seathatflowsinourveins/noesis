@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -253,7 +254,17 @@ def test_reconciles_synthetic_tick_supervised_and_gain_lock_across_offhours(
     (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         payload_text, encoding="utf-8"
     )
-    perf_t1 = _collect_live_tier1_telemetry(manifest_dir)
+    # Keep the producer and consumer on the same synthetic clock across session cases.
+    with patch("tier0_sota.live.performance.datetime", wraps=datetime) as clock:
+        for age in (61, 65, 180):
+            clock.now.return_value = _NOW + timedelta(seconds=age)
+            perf_t1 = _collect_live_tier1_telemetry(manifest_dir)
+            assert perf_t1["present"] and perf_t1["all_shares_protected"] is True
+        clock.now.return_value = _NOW + timedelta(seconds=181)
+        expired = _collect_live_tier1_telemetry(manifest_dir)
+    assert expired["unprotected_shares_count"] is None
+    assert expired["all_shares_protected"] is None
+    assert expired["extended_hours_protected_ratio"] is None
     assert perf_t1["unprotected_shares_count"] == 0.0
     assert perf_t1["extended_hours_protected_ratio"] == 1.0
     assert perf_t1["all_shares_protected"] is True

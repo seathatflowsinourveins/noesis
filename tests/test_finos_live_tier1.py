@@ -1588,6 +1588,8 @@ def test_rpm_and_multifeed_conviction_widget_and_endpoint(
     (manifest_dir / "paper_farm_live_auto_entry_status.json").write_text(
         json.dumps(
             {
+                "generated_at_utc": _fresh_ts(),
+                "status": "OK",
                 "session": "PRE_MARKET",
                 "scan_rows": 15,
                 "unusual_vol_count": 15,
@@ -1630,6 +1632,8 @@ def test_rpm_and_multifeed_conviction_widget_and_endpoint(
     assert rows["ALPACA_PA2"]["entry_hold"] is False
     assert "PA2" in rows["ALPACA_PA2"]["handbook_variant"]
     assert "PA3" in rows["ALPACA_PA3"]["handbook_variant"]
+    assert rows["ALPACA_PA1"]["observer_status"] == "OK"
+    assert rows["ALPACA_PA1"]["observer_age_secs"] <= 180
     assert rows["ALPACA_PA1"]["conviction_regime"] == "BULL / RISK_ON_EXPANSION"
     assert rows["ALPACA_PA1"]["multi_feed_delta_status"] == "CONVERGED"
     assert rows["ALPACA_LIVE1"]["rest_polls"] == 209
@@ -1740,6 +1744,23 @@ def test_rpm_and_multifeed_conviction_widget_and_endpoint(
     assert rows2["ALPACA_PA1"]["realized_pnl_usd"] == 240.5
     assert rows2["ALPACA_PA1"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
     assert rows2["ALPACA_LIVE1"]["realized_pnl_usd"] == 1.25
+
+    auto_path = manifest_dir / "paper_farm_live_auto_entry_status.json"
+    valid = json.loads(auto_path.read_text())
+    for field, value in (
+        ("status", None),
+        ("unusual_vol_count", -9),
+        ("darkpool_hits_count", True),
+    ):
+        partial = valid | {field: value}
+        if value is None:
+            del partial[field]
+        auto_path.write_text(json.dumps(partial))
+        row = main.rpm_and_multifeed_conviction()[0]
+        assert row["observer_status"] == "UNKNOWN"
+        assert all(
+            row[k] is None for k in ("scan_rows", "unusual_vol_count", "darkpool_hits_count")
+        )
 
     mtf_resp = client.get("/tier0/multi-interval-sota-decisions")
     assert mtf_resp.status_code == 200
