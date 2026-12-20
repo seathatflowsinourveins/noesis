@@ -1205,6 +1205,22 @@ adr = "ADR-0018"
 feature = "Node native node:test unit suite for evals/t4_promptfoo/verify-results.cjs"
 why = "Thin 47-LOC CI unit test executed in t4-promptfoo.yml."
 
+[files."docker/marimo/scratchpad.py"]
+how = "build-on"
+upstream = "marimo"
+adr = "ADR-0021"
+secondary_upstreams = ["duckdb", "pyarrow"]
+feature = "Read-only DuckDB SQL and per-symbol pre-wall workbench notebook (127.0.0.1:12718)"
+why = "Native marimo[sql]==0.26.0 app querying read-only DuckDB/Parquet manifests with bounded thread/memory config and zero custom web server."
+
+[files."ops/openbb-odp/app.py"]
+how = "integrate"
+upstream = "openbb"
+adr = "ADR-0038"
+secondary_upstreams = ["fastapi", "openbb-workspace"]
+feature = "Thin 110-LOC FINOS Workspace widget-type mapper middleware over official OpenBB ODP API"
+why = "Wraps official Apache-2.0 openbb_platform_api.main:app to map legacy ODP widget types on GET /widgets.json for loopback FINOS Workspace (:1420) without custom UI."
+
 [files."evals/tier0_inspect_eval.py"]
 how = "integrate"
 upstream = "inspect-ai"
@@ -1212,15 +1228,6 @@ adr = "ADR-0018"
 secondary_upstreams = ["mlflow", "pydantic"]
 feature = "Canonical Inspect AI 0.3.297 Tier-0 safety & philosophy convergence evaluation suite"
 why = "Authoritative Inspect AI safety CI gate executed in ci.yml, release.yml, and compounding-sota-audit.yml (tested by 10 tests)."
-
-[files."evals/tiers_review_policy.py"]
-how = "integrate"
-upstream = "omniroute"
-adr = "ADR-0057"
-secondary_upstreams = ["decimal"]
-disposition = "frozen_self_invention_debt"
-feature = "Legacy Tier-S opposite-family reviewer policy engine (frozen in debt register)"
-why = "The legacy opposite-family review selector still overlaps native review routing."
 
 [files."scripts/archive_worktree_env.sh"]
 how = "integrate"
@@ -1645,12 +1652,12 @@ feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 
 why = "Operator CLI wrapping tier0_sota.tv.tickets and admitted TradingView/pinescript-mcp display contracts (zero CDP, semi_auto_confirmed=false)."
 
 [self_invention_debt_register]
-ratchet_cap = 7
+ratchet_cap = 6
 policy = "ratchet_only_delete_to_add"
 primary_upstream_replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "inspect-ai", "promptfoo"]
 e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
 e2_held_pilot_target = "laude-institute/rev-engine@028dbfa442ae58b55d9299c8030c7dab30428b2e (Apache-2.0; held at E2 pilot pending BLOCKER-REV-1 MAX_OUTPUT_TOKENS cap & BLOCKER-REV-2 REVIEW.md discovery)"
-note = "Ratchet-only freeze of 7 remaining legacy custom runners scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
+note = "Ratchet-only freeze of 6 remaining legacy custom runners scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
 
 [[self_invention_debt_register.runners]]
 path = "evals/banked_api_sota/planner.py"
@@ -1679,13 +1686,6 @@ adr = "ADR-0057"
 status = "frozen_delete_to_add"
 replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo", "laude-institute/rev-engine"]
 retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
-
-[[self_invention_debt_register.runners]]
-path = "evals/tiers_review_policy.py"
-adr = "ADR-0057"
-status = "frozen_delete_to_add"
-replacement_targets = ["laude-institute/rev-engine", "alibaba/open-code-review"]
-retirement_plan = "Freeze in [self_invention_debt_register]; replace custom opposite-family seat planning with declarative rev-engine config, then delete."
 
 [[self_invention_debt_register.runners]]
 path = "scripts/orca_account_failover.py"
@@ -1720,6 +1720,16 @@ retired_date = "2026-12-20"
 retired_loc = 1139
 replacement_targets = ["cheaper-inference/OmniRoute", "stablyai/orca", "jdx/fnox"]
 retirement_note = "Removed the unfunded three-tier executor after Promptfoo dropped the final import. Paid jobs must reserve against the shared pool ledger."
+
+[[self_invention_debt_register.retired_runners]]
+path = "evals/tiers_review_policy.py"
+adr = "ADR-0057"
+status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
+retired_date = "2026-12-20"
+retired_loc = 572
+replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine"]
+retirement_note = "W120 Delete-to-Add retirement: deleted 572-LOC legacy opposite-family seat-planning engine (replaced by alibaba/open-code-review v1.14.11 + declarative REVIEW.md) and relocated only the tiny shared model-token floor and strict-bool helpers called by dspy_self_reflect.py and meter_and_grade.py into evals/decimal_meter.py; ratcheted ratchet_cap 7 -> 6."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"

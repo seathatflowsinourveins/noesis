@@ -524,7 +524,6 @@
         "evals/symbolic_risk_crosshair.py",
         "evals/t4_promptfoo/**",
         "evals/tier0_inspect_eval.py",
-        "evals/tiers_review_policy.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_promptfoo_live.py",
         "src/tier0_sota/catalyst_research.py"

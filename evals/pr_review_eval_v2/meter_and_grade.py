@@ -23,7 +23,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from evals.decimal_meter import GenAiProvider, ModelPricing, resolve_model_pricing
+from evals.decimal_meter import (
+    GenAiProvider,
+    ModelPricing,
+    resolve_model_pricing,
+    validate_gemini_carbon_output_tokens,
+)
 from evals.lane_upstream_wiring.verify_lane_wiring import loads_json_strict
 from evals.pr_review_eval_v2.ast_diff_context import (
     DEFAULT_AST_CONTEXT_MAX_CHARS,
@@ -276,8 +281,6 @@ def validate_reviewer_model_policy(
                 "for safe headroom above observed 3,095-token PR-review demand (proven in W40A)"
             )
     elif clean == "gemini-4-carbon" and standalone_pr_review:
-        from evals.tiers_review_policy import validate_gemini_carbon_output_tokens
-
         validate_gemini_carbon_output_tokens(max_output_tokens)
     elif max_output_tokens < MIN_THINKING_OUTPUT_TOKENS:
         raise ValueError(
