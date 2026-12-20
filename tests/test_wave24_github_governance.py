@@ -142,6 +142,9 @@ def test_offline_contracts_install_both_sdks_and_reject_skips(tmp_path: Path) ->
         "item827_google_meter_and_jobs",
         "item827_edgar_google_sdk",
         "wave24_github_governance",
+        "wave24_b29a_regressions",
+        "item425_option_a_observability_and_clean_install",
+        "item736_sota_dagster_otel",
     ):
         assert f"tests/test_{suite}.py" in llm
     assert "--no-group research" in mcp

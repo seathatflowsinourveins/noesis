@@ -66,8 +66,8 @@ repos:
         language: system
         pass_filenames: true
         require_serial: true
-        # Python, JSON, Markdown and Tsx (including sgconfig.yml languageGlobs).
-        files: '(?i)\.(py[3iw]?|json|md|markdown|[cm]?[jt]sx?)$'
+        # Include YAML and shell alongside the sgconfig.yml languageGlobs.
+        files: '(?i)\.(py[3iw]?|json|md|markdown|[cm]?[jt]sx?|ya?ml|sh|bash)$'
       - id: ast-grep-rules
         name: ast-grep full scan on rule or config changes
         entry: *ast-scan
