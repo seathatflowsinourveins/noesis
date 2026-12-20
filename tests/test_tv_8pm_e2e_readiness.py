@@ -957,7 +957,34 @@ def test_tickets_and_watchlist_sync_propagate_mtf_and_historical_bridge_safely(
 def test_overnight_alert_blueprints_and_convergence_preserve_safety_guards(tmp_path: Path) -> None:
     """Overnight 24/5 alert blueprints safely route SHORT via IBKR with 50bp collar."""
     from tier0_sota.tv.bridge import validate_tv_alert_payload
-    from tier0_sota.tv.tickets import refresh_tickets_from_paths
+    from tier0_sota.tv.tickets import (
+        build_tv_alert_and_screener_blueprints,
+        build_tv_grand_rank_alerts_document,
+        render_tv_alerts_and_screener_playbook_markdown,
+    )
+
+    candidate = {"symbol": "NVDA", "last_price": 136.0, "spread_bps": 11.0}
+    afternoon = _BELL.replace(hour=14, minute=50)
+    reopened = _BELL + timedelta(seconds=1)
+    for now_et, raw, reported, template in (
+        (afternoon, current_et_session(afternoon), "CLOSED", "RTH"),
+        (reopened, current_et_session(reopened), "OVERNIGHT", "OVERNIGHT"),
+        (reopened, "unknown", "OVERNIGHT", "OVERNIGHT"),
+        (reopened, " closed ", "CLOSED", "RTH"),
+    ):
+        bp = build_tv_alert_and_screener_blueprints(
+            {"active_session": raw},
+            grand_ranking={"top_candidates": [candidate]},
+            now_utc=now_et.astimezone(UTC),
+        )
+        grand = build_tv_grand_rank_alerts_document(bp)
+        assert bp["active_session"] == grand["active_session"] == reported
+        assert f"**Session:** `{reported}`" in render_tv_alerts_and_screener_playbook_markdown(bp)
+        assert {
+            bridge.TvAlertV1.model_validate(t["payload"]).session
+            for t in bp["tv_alert_v1_templates"]
+        } == {template}
+        assert {a["payload"]["session"] for a in grand["alerts"]} == {template}
 
     # 2026-11-30T01:30:00Z = Sunday 20:30 ET (OVERNIGHT session).
     now_utc = datetime(2026, 11, 30, 1, 30, 0, tzinfo=UTC)

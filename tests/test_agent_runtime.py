@@ -976,7 +976,7 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     research_raw = research_mcp_path.read_text(encoding="utf-8")
     assert re.search(r"(?:^|//|[^a-z0-9.-])api\.alpaca\.markets", research_raw) is None
     research_doc = json.loads(research_raw)["mcpServers"]
-    assert {"mlflow", "optuna", "alpaca-paper", "tradingview"}.issubset(research_doc.keys())
+    assert {"mlflow", "optuna", "alpaca-paper", "pinescript-mcp"}.issubset(research_doc.keys())
     assert research_doc["alpaca-paper"]["env"]["LIVE_EXECUTION_ENABLED"] == "false"
     assert research_doc["alpaca-paper"]["env"]["APCA_API_BASE_URL"] == (
         "https://paper-api.alpaca.markets"
@@ -993,6 +993,11 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     assert pine_srv["type"] == "stdio"
     assert pine_srv["command"] == "uvx"
     assert "pinescript-mcp==0.7.7" in pine_srv["args"]
+
+    # `just claude-lane tv --with-plugins` loads the research overlay last.
+    merged = tv_mcp_servers | research_doc
+    assert merged["tradingview"] == tv_mcp_servers["tradingview"]
+    assert merged["pinescript-mcp"] == pine_srv
 
 
 def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
@@ -1793,7 +1798,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         "mlflow",
         "nautilus-engine",
         "optuna",
-        "tradingview",
+        "pinescript-mcp",
         "xerj",
     ]
 
