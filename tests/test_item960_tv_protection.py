@@ -132,6 +132,7 @@ def _confirmed(
     (staged / "staged_tv_presets.json").write_text(
         json.dumps({"presets": [payload], "preset_contracts_by_alert_id": {alert: contract}})
     )
+    assert ex._load_staged_tv_preset(staged, alert)[0] == payload  # display stays available
     with (
         mock.patch.object(ex.runner, "verify_live_environment", return_value=False),
         mock.patch.object(ex, "cost_calibration_allows_entry", return_value=True),

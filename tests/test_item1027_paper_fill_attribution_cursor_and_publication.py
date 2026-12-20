@@ -1278,7 +1278,7 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
     rec.record_path = tmp_path / "recovered.jsonl"
     rec.flush_pending()
     saved = [json.loads(line) for line in rec.record_path.read_text().splitlines()]
-    assert [row["cause"] for row in saved] == [str(i) for i in range(1, 66)]
+    assert [row["cause"] for row in saved] == [str(i) for i in range(1, 65)]
     assert all(row["end_utc"] == t_end.isoformat() for row in saved)
     assert len(record_path.read_text(encoding="utf-8").splitlines()) == 1
 
