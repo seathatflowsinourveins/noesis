@@ -492,6 +492,9 @@ def test_dspy_performance_health_gating_and_risk_invariants() -> None:
 
     from evals.dspy_self_reflect import run_live_dspy_reflection, verify_dspy_reflection_module
 
+    missing = run_live_dspy_reflection({}, offline=True)
+    assert missing["performance_health_status"] == "UNKNOWN"
+    assert missing["remediation_required"] is None
     wiring = verify_dspy_reflection_module()
     assert wiring["ok"] is True
 

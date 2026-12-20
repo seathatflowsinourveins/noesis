@@ -387,6 +387,11 @@ def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
         "risk_sha256_match=False",
     ]
     assert all("philosophy_aligned" not in ex for ex in examples)
+    for example in examples:
+        score, _ = refl.philosophy_convergence_metric(
+            example, refl.dspy.Prediction(philosophy_aligned=True)
+        )
+        assert score == 0
 
     # (a) Sealed Oct 2-15 holdout evidence MUST still fail closed (in body OR created_at_utc).
     for bad_source in (

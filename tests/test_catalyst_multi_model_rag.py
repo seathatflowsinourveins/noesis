@@ -413,6 +413,7 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
     )
     good_res = catalyst_research_gepa_metric(gold, good_pred)
     assert good_res.score >= 0.85
+    assert catalyst_research_gepa_metric(dspy.Example(), good_pred).score == 0
 
     banned_pred = dspy.Prediction(
         synthesized_brief="Use yfinance and BSL-1.1 feed for BIOT.",

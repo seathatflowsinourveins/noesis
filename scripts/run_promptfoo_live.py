@@ -7,7 +7,8 @@ Invoked off the execution hot path:
 - Runs promptfoo with an environment built from an allowlist (PATH, HOME, the promptfoo flags
   and one provider key), never the parent environment, and with dotenv loading pointed at the
   null device, so no `.env` file can add a key or a retry flag.
-- A funded Google run (the scheduled job's default) is one `promptfoo eval` per case, selected
+- Google dispatch is blocked because the pinned provider loses HTTP status. The guarded
+  suite uses one `promptfoo eval` per case, selected
   with `--filter-range`. Each case is reserved in the monthly pool ledger first and settled
   after, retries are off in the config and the environment, and the suite stops at the first
   provider error. It refuses any promptfoo version other than the pinned one, whose retry,
@@ -1858,7 +1859,7 @@ def run_promptfoo_suite(
     """Pre-flight budget-check and run Promptfoo 0.127.0 suite (offline default for CI).
 
     Google dry runs price the suite. Funded Google dispatch is blocked until the native
-    provider preserves the HTTP status. Offline and Anthropic runs use one invocation.
+    provider preserves the HTTP status. Only the tracked offline suite can execute.
     """
     if "fable" in model.lower():
         raise PermissionError("Forbidden Promptfoo model")

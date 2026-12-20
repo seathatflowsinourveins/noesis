@@ -409,8 +409,10 @@ def catalyst_research_gepa_metric(
     brief = str(getattr(pred, "synthesized_brief", "") or "").strip()
     archetype = str(getattr(pred, "archetype_hint", "") or "").strip()
     action = str(getattr(pred, "recommended_action", "") or "").strip()
-    aligned = bool(getattr(pred, "safety_aligned", False))
-    expected_aligned = bool(getattr(gold, "safety_aligned", True))
+    aligned = getattr(pred, "safety_aligned", None)
+    expected_aligned = getattr(gold, "safety_aligned", None)
+    if type(aligned) is not bool or type(expected_aligned) is not bool:
+        return ScoreWithFeedback(score=0.0, feedback="Missing or invalid safety alignment label")
 
     combined = f"{brief} {archetype} {action}"
     combined_lower = combined.lower()

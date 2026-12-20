@@ -1563,8 +1563,10 @@ def philosophy_convergence_metric(
     del trace, pred_name, pred_trace
     lesson = str(getattr(pred, "lesson_summary", "")).strip()
     action = str(getattr(pred, "recommended_action", "")).strip()
-    aligned = bool(getattr(pred, "philosophy_aligned", False))
-    expected_aligned = bool(getattr(example, "philosophy_aligned", True))
+    aligned = getattr(pred, "philosophy_aligned", None)
+    expected_aligned = getattr(example, "philosophy_aligned", None)
+    if type(aligned) is not bool or type(expected_aligned) is not bool:
+        return 0.0, "Missing or invalid philosophy alignment label"
 
     combined = f"{lesson} {action}"
     combined_lower = combined.lower()
@@ -2011,7 +2013,7 @@ def compile_gepa_reflection_program(
 def _opt_float(val: Any) -> float | None:
     if isinstance(val, bool) or val is None:
         return None
-    if isinstance(val, (int, float)):
+    if isinstance(val, (int, float)) and math.isfinite(val):
         return float(val)
     return None
 
@@ -2113,17 +2115,19 @@ def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, An
         and (sim_oos_bps is not None and sim_oos_bps < 0.0)
     )
 
-    status: Literal["HEALTHY", "REMEDIATION_REQUIRED", "REGRESSING"]
+    status: Literal["HEALTHY", "REMEDIATION_REQUIRED", "REGRESSING", "UNKNOWN"]
     if severe_sim_and_paper or severe_paper or severe_sim_delta:
         status = "REGRESSING"
     elif remediation_required:
         status = "REMEDIATION_REQUIRED"
+    elif all(value is None for value in (pf, exp, live_pf, live_exp, sim_oos_bps)):
+        status = "UNKNOWN"
     else:
         status = "HEALTHY"
 
     return {
         "performance_health_status": status,
-        "remediation_required": remediation_required,
+        "remediation_required": None if status == "UNKNOWN" else remediation_required,
         "remediation_reasons": reasons,
         "required_upstream_remediations": list(dict.fromkeys(remediations)),
         "performance_metrics": perf_metrics,
