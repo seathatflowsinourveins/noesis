@@ -1,6 +1,6 @@
 ---
 name: memory-rag-evolution
-description: AAIF AGENTS.md SSOT, XERJ (WSL :19200 / int :9200), Zensical --strict (WSL :18010 / int :8010) ADRs, sync_manifest & skills lock specialist.
+description: AAIF AGENTS.md SSOT, XERJ (WSL :19200 / container :9200), Zensical --strict (WSL :18010 / Tailnet :8010 / container :8000) ADRs, sync_manifest & skills lock specialist.
 tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*
 disallowedTools: Agent
 model: sonnet

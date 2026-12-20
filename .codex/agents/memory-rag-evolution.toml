@@ -1,6 +1,6 @@
 # Generated from .claude/agents/memory-rag-evolution.md by scripts/sync_manifest.py --write. Do not edit by hand.
 name = "memory-rag-evolution"
-description = "AAIF AGENTS.md SSOT, XERJ (WSL :19200 / int :9200), Zensical --strict (WSL :18010 / int :8010) ADRs, sync_manifest & skills lock specialist."
+description = "AAIF AGENTS.md SSOT, XERJ (WSL :19200 / container :9200), Zensical --strict (WSL :18010 / Tailnet :8010 / container :8000) ADRs, sync_manifest & skills lock specialist."
 model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 developer_instructions = """

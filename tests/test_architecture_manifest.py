@@ -1844,13 +1844,54 @@ def _split_markdown_table_row(row_line: str) -> list[str]:
     return cells
 
 
+_ADR0005_EXPECTED_MATRIX_DISTS: tuple[tuple[str, str | None], ...] = (
+    ("nautilus_trader", "nautilus-trader"),
+    ("skfolio", "skfolio"),
+    ("QuantLib", None),
+    ("PyrateLimiter", "pyrate-limiter"),
+    ("aiolimiter", None),
+    ("MAPIE", "mapie"),
+)
+_ADR0005_COMPANION_STACK_DISTS: tuple[tuple[str, str, str], ...] = (
+    ("Z3Prover/z3", "z3-solver", "uv.lock"),
+    ("pschanely/CrossHair", "crosshair-tool", "justfile"),
+    ("HypothesisWorks/hypothesis", "hypothesis", "uv.lock"),
+    ("boxed/mutmut", "mutmut", "justfile"),
+    ("ast-grep/ast-grep", "ast-grep-cli", "uv.lock+mise.lock"),
+)
+
+
+def _load_justfile_and_mise_companion_pins() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Load crosshair-tool/mutmut pins from justfile and ast-grep pin from mise.lock."""
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    just_vers: dict[str, set[str]] = {}
+    for pkg, ver in _ADR0005_PKG_EQ_RE.findall(just_text):
+        just_vers.setdefault(_normalize_lock_pkg_name(pkg), set()).add(ver)
+
+    mise_lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
+    mise_vers: dict[str, set[str]] = {}
+    for tool_name, entries in (mise_lock.get("tools") or {}).items():
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("version"):
+                    mise_vers.setdefault(_normalize_lock_pkg_name(tool_name), set()).add(
+                        str(entry["version"])
+                    )
+    return just_vers, mise_vers
+
+
 def _audit_adr0005_osi_risk_matrix(
     lines: list[str],
     lock_vers: dict[str, set[str]],
     upstream_map_files_count: int,
     quantlib_manifest_ver: str,
+    just_vers: dict[str, set[str]] | None = None,
+    mise_vers: dict[str, set[str]] | None = None,
 ) -> list[str]:
-    """Validate ADR-0005 OSI risk matrix pins against uv.lock, upstream-map, and SOTA manifest."""
+    """Validate ADR-0005 OSI risk matrix & companion stack pins bound by candidate distribution."""
+    if just_vers is None or mise_vers is None:
+        just_vers, mise_vers = _load_justfile_and_mise_companion_pins()
+
     errors: list[str] = []
     full_text = "\n".join(lines)
     if f"`1/{upstream_map_files_count}` total `upstream-map.toml` entries" not in full_text:
@@ -1873,9 +1914,13 @@ def _audit_adr0005_osi_risk_matrix(
         if not stripped.startswith("|"):
             break
         rows.append((lineno, _split_markdown_table_row(stripped)))
-    if len(rows) < 6:
-        errors.append(f"ADR-0005.md: expected >= 6 OSI matrix rows, found {len(rows)}")
+    if len(rows) < len(_ADR0005_EXPECTED_MATRIX_DISTS):
+        errors.append(
+            f"ADR-0005.md: expected >= {len(_ADR0005_EXPECTED_MATRIX_DISTS)} OSI matrix rows, "
+            f"found {len(rows)}"
+        )
 
+    seen_candidates: set[str] = set()
     for lineno, cells in rows:
         if len(cells) != 5:
             errors.append(f"ADR-0005.md:{lineno} malformed OSI matrix row")
@@ -1884,27 +1929,114 @@ def _audit_adr0005_osi_risk_matrix(
         if _ADR0005_UNVERIFIED_LATEST_RE.search(pin_cell) is not None:
             errors.append(f"ADR-0005.md:{lineno} unverified latest claim in {pin_cell!r}")
 
+        matched_spec = next(
+            (
+                (cand_key, expected_dist)
+                for cand_key, expected_dist in _ADR0005_EXPECTED_MATRIX_DISTS
+                if cand_key in candidate_cell
+            ),
+            None,
+        )
+        if matched_spec is None:
+            errors.append(f"ADR-0005.md:{lineno} unrecognized OSI candidate {candidate_cell!r}")
+            continue
+        cand_key, expected_dist = matched_spec
+        seen_candidates.add(cand_key)
+
         is_absent = "absent from `uv.lock`" in pin_cell.lower()
         pkg_pins = _ADR0005_PKG_EQ_RE.findall(pin_cell)
-        if is_absent:
+        if expected_dist is None:
+            if not is_absent:
+                errors.append(f"ADR-0005.md:{lineno} {cand_key} must state absent from uv.lock")
             if pkg_pins:
                 errors.append(
                     f"ADR-0005.md:{lineno} uninstalled candidate asserts exact pin {pkg_pins}"
                 )
-            if "QuantLib" in candidate_cell and f"`{quantlib_manifest_ver}`" not in pin_cell:
+            if cand_key == "QuantLib" and f"`{quantlib_manifest_ver}`" not in pin_cell:
                 errors.append(
                     f"ADR-0005.md:{lineno} QuantLib pin mismatch vs "
                     f"manifest={quantlib_manifest_ver}"
                 )
         else:
+            if is_absent:
+                errors.append(
+                    f"ADR-0005.md:{lineno} locked candidate {cand_key} marked absent from uv.lock"
+                )
             if not pkg_pins:
                 errors.append(f"ADR-0005.md:{lineno} missing `pkg==ver` pin in {pin_cell!r}")
+            found_expected = False
             for raw_pkg, ver in pkg_pins:
                 norm_pkg = _normalize_lock_pkg_name(raw_pkg)
+                if norm_pkg != expected_dist:
+                    errors.append(
+                        f"ADR-0005.md:{lineno} {cand_key} wrong distribution {norm_pkg!r} "
+                        f"(expected {expected_dist!r})"
+                    )
+                    continue
+                found_expected = True
                 if norm_pkg not in lock_vers or ver not in lock_vers[norm_pkg]:
                     errors.append(
                         f"ADR-0005.md:{lineno} {norm_pkg} adr={ver} "
                         f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+            if pkg_pins and not found_expected:
+                errors.append(
+                    f"ADR-0005.md:{lineno} {cand_key} missing expected distribution "
+                    f"{expected_dist!r}"
+                )
+
+    for cand_key, _expected_dist in _ADR0005_EXPECTED_MATRIX_DISTS:
+        if cand_key not in seen_candidates:
+            errors.append(f"ADR-0005.md: missing expected OSI matrix row for {cand_key!r}")
+
+    # Validate companion formal verification & AST firewall bullets right below the OSI matrix.
+    for bullet_key, expected_dist, source_kind in _ADR0005_COMPANION_STACK_DISTS:
+        matched_line = next(
+            (
+                (idx + 1, line)
+                for idx, line in enumerate(lines[header_idx + 2 :], start=header_idx + 2)
+                if f"`{bullet_key}`" in line and line.lstrip().startswith("- ")
+            ),
+            None,
+        )
+        if matched_line is None:
+            errors.append(f"ADR-0005.md: missing companion stack bullet for {bullet_key!r}")
+            continue
+        b_lineno, b_line = matched_line
+        b_pins = _ADR0005_PKG_EQ_RE.findall(b_line)
+        if not b_pins:
+            errors.append(f"ADR-0005.md:{b_lineno} {bullet_key} missing `pkg==ver` pin")
+            continue
+        for raw_pkg, ver in b_pins:
+            norm_pkg = _normalize_lock_pkg_name(raw_pkg)
+            if norm_pkg != expected_dist:
+                errors.append(
+                    f"ADR-0005.md:{b_lineno} {bullet_key} wrong distribution {norm_pkg!r} "
+                    f"(expected {expected_dist!r})"
+                )
+                continue
+            if source_kind == "uv.lock":
+                if ver not in lock_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+            elif source_kind == "justfile":
+                if ver not in just_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in justfile={sorted(just_vers.get(norm_pkg, set()))}"
+                    )
+            elif source_kind == "uv.lock+mise.lock":
+                if ver not in lock_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+                if ver not in mise_vers.get("ast-grep", set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} ast-grep adr={ver} "
+                        f"not in mise.lock={sorted(mise_vers.get('ast-grep', set()))}"
                     )
     return errors
 
@@ -2165,6 +2297,24 @@ def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> Non
         (
             adr0005_text.replace("`nautilus-trader==2.0.0rc10`", "`nautilus-trader==9.9.9`"),
             "nautilus-trader adr=9.9.9",
+        ),
+        # A582 P2-E distribution binding: substituting an unrelated locked package (mapie==1.6.0)
+        # into the PyrateLimiter, skfolio, or companion stack rows MUST fail closed!
+        (
+            adr0005_text.replace("`pyrate-limiter==4.5.1`", "`mapie==1.6.0`"),
+            "PyrateLimiter wrong distribution 'mapie' (expected 'pyrate-limiter')",
+        ),
+        (
+            adr0005_text.replace("`skfolio==1.15.6`", "`mapie==1.6.0`"),
+            "skfolio wrong distribution 'mapie' (expected 'skfolio')",
+        ),
+        (
+            adr0005_text.replace("`z3-solver==5.5.0.0`", "`mapie==1.6.0`"),
+            "Z3Prover/z3 wrong distribution 'mapie' (expected 'z3-solver')",
+        ),
+        (
+            adr0005_text.replace("`crosshair-tool==0.0.114`", "`crosshair-tool==99.99.99`"),
+            "crosshair-tool adr=99.99.99",
         ),
     ):
         matrix_errs = _audit_adr0005_osi_risk_matrix(

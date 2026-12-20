@@ -65,7 +65,7 @@ def _http_probe(
 
 def _probe_mlflow() -> tuple[int, str, int, int]:
     code, st, raw = _http_probe(
-        "http://127.0.0.1:5000/api/2.0/mlflow/experiments/search",
+        "http://127.0.0.1:15000/api/2.0/mlflow/experiments/search",
         method="POST",
         payload={"max_results": 100},
     )
@@ -82,7 +82,7 @@ def _probe_mlflow() -> tuple[int, str, int, int]:
         if page_token:
             body["page_token"] = page_token
         rc, _, rraw = _http_probe(
-            "http://127.0.0.1:5000/api/2.0/mlflow/runs/search",
+            "http://127.0.0.1:15000/api/2.0/mlflow/runs/search",
             method="POST",
             payload=body,
         )
@@ -241,8 +241,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "mlflow",
             "name": "MLflow 3 Tracking Server",
-            "port": 5000,
-            "url": "http://127.0.0.1:5000/",
+            "port": 15000,
+            "url": "http://127.0.0.1:15000/",
             "http_status": mlf_code,
             "status": mlf_st,
             "primary_role": "Pre-wall experiment runs, parameters, metrics & artifact lineage",

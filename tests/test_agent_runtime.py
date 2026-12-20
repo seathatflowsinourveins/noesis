@@ -433,6 +433,46 @@ def test_bootstrap_env_isolates_non_prod_wsl_worker_venvs(tmp_path: pathlib.Path
     assert not shared_venv.exists()
 
 
+_STALE_PRIMARY_MOUNT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "canonical_mnt_z_primary",
+        re.compile(
+            r"(?i)(?:`/mnt/z/noesis`|/mnt/z/noesis)\s+(?:stays|remains|is)\s+the\s+canonical\s+primary"
+        ),
+    ),
+    (
+        "keeping_mnt_z_primary",
+        re.compile(
+            r"(?i)keeping\s+(?:`/mnt/z/noesis`|/mnt/z/noesis)\s+as\s+the\s+canonical\s+primary"
+        ),
+    ),
+    (
+        "prescribed_home_workspaces_flag",
+        re.compile(r"(?i)--worktree-base-path\s+[\"`']?\$HOME/workspaces\b"),
+    ),
+    (
+        "default_home_workspaces_worktrees",
+        re.compile(
+            r"(?i)(?:default\s+to\s+native\s+linux\s+`?ext4`?\s+`?\$HOME/workspaces`?|"
+            r"native\s+`?ext4`?\s+`?\$HOME/workspaces`?\s+lane\s+worktrees)"
+        ),
+    ),
+)
+
+
+def _validate_native_primary_mount_guidance(rel_path: str, text: str) -> list[str]:
+    """Reject current-tense /mnt/z/noesis primary mount or local $HOME/workspaces prescriptions."""
+    errors: list[str] = []
+    for err_code, pattern in _STALE_PRIMARY_MOUNT_PATTERNS:
+        if pattern.search(text) is not None:
+            errors.append(f"{rel_path}:{err_code}")
+    if "~/noesis" not in text:
+        errors.append(f"{rel_path}:missing_native_primary_home_noesis")
+    if "worktreeBasePath" not in text:
+        errors.append(f"{rel_path}:missing_worktreeBasePath")
+    return errors
+
+
 def _validate_orca_yaml_doc(doc: object) -> list[str]:
     """Validate parsed orca.yaml runtime keys (A584 P2-2: comments alone must not pass)."""
     errors: list[str] = []
@@ -454,6 +494,7 @@ def _validate_orca_yaml_doc(doc: object) -> list[str]:
 def test_orca_recorded_version_strings_agree() -> None:
     """ADR-0033 Step 5: Orca CLI version recorded across all 5 repository files must agree."""
     orca_yaml = (REPO_ROOT / "orca.yaml").read_text(encoding="utf-8")
+    runbook_text = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
     layer_manifest = (REPO_ROOT / "docs" / "ARCHITECTURE_LAYER_MANIFEST.md").read_text(
         encoding="utf-8"
     )
@@ -481,13 +522,46 @@ def test_orca_recorded_version_strings_agree() -> None:
     assert len(set(versions.values())) == 1, f"Orca version drift across files: {versions}"
     assert "127.0.0.1:16768" in orca_yaml, "orca.yaml missing WSL loopback bind 127.0.0.1:16768"
     assert ":6768" in orca_yaml, "orca.yaml missing Windows Tailscale Serve pairing port :6768"
-    assert "worktreeBasePath" in orca_yaml, "orca.yaml missing ADR-0033 worktreeBasePath guidance"
-    assert "/mnt/z/noesis remains the canonical primary repo mount" not in orca_yaml, (
-        "orca.yaml must reflect native ~/noesis checkout, not stale /mnt/z/noesis primary mount"
-    )
     assert "19 bots (7 Mac + 12 WSL)" not in orca_yaml, (
         "orca.yaml must not hardcode mutable fleet bot counts"
     )
+
+    # A584 P1-3: both orca.yaml and docs/AGENT_HARNESS_RUNBOOK.md must reflect native ~/noesis
+    # and the selected setup's worktreeBasePath, rejecting stale /mnt/z/noesis primary claims.
+    assert _validate_native_primary_mount_guidance("orca.yaml", orca_yaml) == []
+    assert (
+        _validate_native_primary_mount_guidance("docs/AGENT_HARNESS_RUNBOOK.md", runbook_text) == []
+    )
+    for bad_rel, bad_snippet, expected_code in (
+        (
+            "docs/AGENT_HARNESS_RUNBOOK.md",
+            "~/noesis worktreeBasePath (`orca project setup-update --worktree-base-path "
+            "$HOME/workspaces` while `/mnt/z/noesis` stays the canonical primary mount)",
+            "canonical_mnt_z_primary",
+        ),
+        (
+            "docs/AGENT_HARNESS_RUNBOOK.md",
+            "~/noesis worktreeBasePath isolated native `ext4` `$HOME/workspaces` lane worktrees",
+            "default_home_workspaces_worktrees",
+        ),
+        (
+            "docs/AGENT_HARNESS_RUNBOOK.md",
+            "~/noesis worktreeBasePath New linked worktrees default to native Linux `ext4` "
+            "`$HOME/workspaces`, keeping `/mnt/z/noesis` as the canonical primary repo mount",
+            "keeping_mnt_z_primary",
+        ),
+        (
+            "orca.yaml",
+            "# ~/noesis worktreeBasePath /mnt/z/noesis remains the canonical primary repo mount",
+            "canonical_mnt_z_primary",
+        ),
+    ):
+        neg_mount_errs = _validate_native_primary_mount_guidance(bad_rel, bad_snippet)
+        assert any(expected_code in err for err in neg_mount_errs), (
+            bad_rel,
+            expected_code,
+            neg_mount_errs,
+        )
 
     parsed_orca = yaml.safe_load(orca_yaml)
     assert not _validate_orca_yaml_doc(parsed_orca), _validate_orca_yaml_doc(parsed_orca)
@@ -586,6 +660,20 @@ _LANE_NEGATED_ZSI_RE = re.compile(
     r"(?i)\b(?:skip|omit|ignore|bypass|waive|disable|never\s+enforce|do\s+not\s+enforce)\b"
     r"[^\n.;]{0,60}\bPure-Upstream\s+Zero-Self-Invention\b"
 )
+_RATCHET_CAP_INT_RE = re.compile(r"\bratchet_cap\s*<=\s*(\d+)\b")
+
+
+def _validate_exact_ratchet_cap(scope: str, text: str, expected_cap: int) -> list[str]:
+    """Require at least one `ratchet_cap <= N` and reject any integer N != expected_cap."""
+    matches = list(_RATCHET_CAP_INT_RE.finditer(text))
+    if not matches:
+        return [f"{scope}:missing_ratchet_cap"]
+    errors: list[str] = []
+    for match in matches:
+        found_cap = int(match.group(1))
+        if found_cap != expected_cap:
+            errors.append(f"{scope}:ratchet_cap_mismatch:{found_cap}!=expected:{expected_cap}")
+    return errors
 
 
 def _validate_lane_command_contract(
@@ -618,7 +706,6 @@ def _validate_lane_command_contract(
         "upstream-map.toml",
         "src/tier0_sota/risk.py",
         "[self_invention_debt_register]",
-        f"ratchet_cap <= {ratchet_cap}",
         "UPSTREAM_SKILLS_LOCK.json",
         f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream SHAs "
         f"+ `{local_directive_skills}` local directives",
@@ -627,6 +714,7 @@ def _validate_lane_command_contract(
     for token in required_tokens:
         if token not in visible:
             errors.append(f"{lane_name}:missing_token:{token}")
+    errors.extend(_validate_exact_ratchet_cap(lane_name, visible, ratchet_cap))
 
     if (
         "46/46` SHA-locked upstream skills" in visible
@@ -773,8 +861,14 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         (
             "paper",
             ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 60"),
+            f"paper:ratchet_cap_mismatch:60!=expected:{ratchet_cap}",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
             paper_base.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 999"),
-            f"paper:missing_token:ratchet_cap <= {ratchet_cap}",
+            f"paper:ratchet_cap_mismatch:999!=expected:{ratchet_cap}",
         ),
         (
             "paper",
@@ -961,7 +1055,6 @@ def _validate_runtime_agent_policy(
         "src/tier0_sota/risk.py",
         "self_invention_debt_register",
         "Delete-to-Add",
-        f"ratchet_cap <= {ratchet_cap}",
         "UPSTREAM_SKILLS_LOCK.json",
         expected_skills_phrase,
         "pytest tests/test_w63_zero_self_invention_provenance_gate.py",
@@ -975,6 +1068,7 @@ def _validate_runtime_agent_policy(
     for token in required_tokens:
         if token not in body:
             errors.append(f"{label}:{role}:missing_token:{token}")
+    errors.extend(_validate_exact_ratchet_cap(f"{label}:{role}", body, ratchet_cap))
 
     if role == "paper-gatekeeper" and ("plan" not in body_lower or "read-only" not in body_lower):
         errors.append(f"{label}:{role}:gatekeeper_not_readonly_plan")
@@ -1035,11 +1129,23 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     )
     assert upstream_sha_skills + local_directive_skills == total_skills
 
+    opencode_agents = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))[
+        "agents"
+    ]
     for role in expected_claude_roles:
         claude_text = (AGENTS_DIR / f"{role}.md").read_text(encoding="utf-8")
         codex_text = (REPO_ROOT / ".codex" / "agents" / f"{role}.toml").read_text(encoding="utf-8")
         omp_text = (REPO_ROOT / ".omp" / "agents" / f"{role}.md").read_text(encoding="utf-8")
-        for label, body in (("claude", claude_text), ("codex", codex_text), ("omp", omp_text)):
+        opencode_entry = opencode_agents[role]
+        opencode_text = (
+            f"{opencode_entry.get('description', '')}\n{opencode_entry.get('system', '')}"
+        )
+        for label, body in (
+            ("claude", claude_text),
+            ("codex", codex_text),
+            ("omp", omp_text),
+            ("opencode", opencode_text),
+        ):
             errs = _validate_runtime_agent_policy(
                 role,
                 label,
@@ -1051,14 +1157,20 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
             )
             assert not errs, f"Agent policy violations: {errs}"
 
-    # Negative controls (A584 P1-1, P1-4, P2-1): synchronized false policy claims MUST fail closed.
+    # Negative controls (A582 P2-A, A584 P1-1, P1-4, P2-1): synchronized false policy claims
+    # including prefix-matching ratchet_cap <= 60 and ratchet_cap <= 999 MUST fail closed.
     sample_body = (AGENTS_DIR / "paper-farm-operator.md").read_text(encoding="utf-8")
     tv_body = (AGENTS_DIR / "tv-pine-specialist.md").read_text(encoding="utf-8")
     neg_mutations = [
         (
             "paper-farm-operator",
+            sample_body.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 60"),
+            f"ratchet_cap_mismatch:60!=expected:{ratchet_cap}",
+        ),
+        (
+            "paper-farm-operator",
             sample_body.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 999"),
-            f"missing_token:ratchet_cap <= {ratchet_cap}",
+            f"ratchet_cap_mismatch:999!=expected:{ratchet_cap}",
         ),
         (
             "paper-farm-operator",
