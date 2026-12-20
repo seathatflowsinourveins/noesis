@@ -5,26 +5,21 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from alpaca.data.enums import DataFeed
-from alpaca.data.models import (
-    BarSet,
-    Quote,
-    Trade,
-)
+from alpaca.data.models import BarSet, Quote, Trade
+from tests.movers_support import candidate, minute, scanner, terminal
 
-from tier0_sota.openbb_backend import observations
+from tier0_sota.openbb_backend import movers, observations
 from tier0_sota.openbb_backend.observations import (
+    NA,
     Observation,
     coverage,
+    exact_minutes,
     first_observations,
 )
 
 NOW = datetime(2026, 12, 14, 2, 3, tzinfo=UTC)  # 21:03 ET
 SIP = DataFeed.SIP
 BOATS = DataFeed.BOATS
-
-
-def test_971_no_unused_tape_calculations() -> None:
-    assert not {"outcomes", "seconds_moves"}.intersection(vars(observations))
 
 
 def trade(ident: int, stamp: datetime, price: float, condition: str = "T") -> Observation:
@@ -34,9 +29,14 @@ def trade(ident: int, stamp: datetime, price: float, condition: str = "T") -> Ob
     return Observation(event, SIP, stamp, stamp)
 
 
-def test_e28697_late_receipt_at_2103() -> None:
+def test_e28697_four_events_at_2103() -> None:
     late = replace(trade(1, NOW, 80), executed=NOW - timedelta(minutes=16), feed=BOATS)
+    fresh = trade(2, NOW + timedelta(seconds=1), 12)
+    fields = first_observations([late, fresh, late, fresh])
     assert late.source_delay_s == 960 and late.executed != late.received
+    assert fields["first_observed_print_source"] == "boats"
+    assert fields["first_eligible_print_source"] == "sip"
+    assert not {"outcomes", "seconds_moves"}.intersection(vars(observations))
 
 
 @pytest.mark.parametrize(
@@ -49,6 +49,39 @@ def test_e28899_late_2054_print(condition: str, minute: bool, daily: bool) -> No
     assert isinstance(late.event, Trade)
     assert late.received == now and late.source_delay_s == 600 and late.event.size == 10
     assert late.price_eligible() is minute and late.price_eligible(daily=True) is daily
+
+
+def test_e28935_nanosecond_ids_and_replays() -> None:
+    # Equal Python timestamps must not let a replay displace the first eligible receipt.
+    records = [
+        Trade(
+            "RAYZ",
+            {
+                "t": f"2026-12-14T02:03:00.00000000{i}Z",
+                "i": i,
+                "p": 10,
+                "s": 12,
+                "x": "Q",
+                "z": "C",
+                "c": ["I" if i == 1 else "T"],
+            },
+        )
+        for i in (1, 2)
+    ]
+    assert records[0].timestamp == records[1].timestamp and records[0].id != records[1].id
+    odd, eligible = [Observation(event, SIP, NOW, NOW) for event in records]
+    replay = replace(eligible, received=NOW + timedelta(seconds=1))
+    fields = first_observations([odd, replay, eligible])
+    assert fields["first_eligible_print_utc"] == NOW.isoformat()
+
+
+def test_e28935_original_and_updated_outcomes() -> None:
+    bars = [minute("GLIM", i, 10, now=NOW) for i in range(2)]
+    record = {"symbol": "GLIM", "closed_bars": {"1m": bars}}
+    assert exact_minutes(record, SIP, NOW, None)["minute_outcome"] == "ORIGINAL"
+    bars.append(bars[0] | {"is_updated": True, "revision_count": 1})
+    revised = exact_minutes(record, SIP, NOW, None)
+    assert revised["minute_outcome"] == "REVISED" and revised["move_1m_pct"] == NA
 
 
 @pytest.mark.parametrize(
@@ -69,6 +102,25 @@ def test_e28935_capped_page(capped: bool, more: bool) -> None:
 def test_e28935_sip_ats_and_delayed_separate(feed: DataFeed) -> None:
     start = replace(trade(1, NOW - timedelta(seconds=5), 10), feed=feed)
     assert start.price_eligible() is (feed == SIP)
+
+
+def test_e28846_halt_and_duplicate() -> None:
+    stamp = NOW.isoformat()
+    item = candidate("GLIM", stamp)
+    scan = scanner([item, item], stamp)
+    feed = terminal(["GLIM"], stamp, session="OVERNIGHT")
+    feed["symbols"]["GLIM"]["halted"] = True
+    (row,) = movers.project(
+        scan,
+        feed,
+        movers.validate_scan(scan),
+        NOW,
+        movers.current_feed(NOW),
+        {"GLIM": "stock"},
+        "invented",
+    )
+    assert row["loaded"] == 1 and row["ranked"] == 0
+    assert row["drop_reason"] == "halted" and row["rank"] == NA
 
 
 def test_971_distinct_first_print_eligible_price_and_valid_quote() -> None:
