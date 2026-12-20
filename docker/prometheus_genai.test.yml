@@ -1942,14 +1942,17 @@ tests:
       - series: 'up{job="tier0_sota_telemetry",exported_job="otel-collector"}'
         values: '0+0x8'
       - series: 'otelcol_process_memory_rss{job="tier0_sota_telemetry"}'
-        values: '450000000+0x8'
+        values: '786432000+0x6 838860800+0x6'
       - series: 'otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry",receiver="filelog"}'
         values: '0 0 10 20 30 40 50 60 70'
     alert_rule_test:
       - eval_time: 4m
         alertname: Tier0OtelCollectorTargetDown
         exp_alerts: []
-      - eval_time: 4m
+      - eval_time: 3m
+        alertname: Tier0OtelCollectorHighMemoryRss
+        exp_alerts: []
+      - eval_time: 6m30s
         alertname: Tier0OtelCollectorHighMemoryRss
         exp_alerts:
           - exp_labels:
@@ -1957,8 +1960,8 @@ tests:
               category: risk_ops
               lane: workstation
             exp_annotations:
-              summary: "Tier-0 OTel collector RSS exceeded 384 MiB (429.2MiB vs 512 MiB limit)"
-              description: "telemetry-exporter RSS approached the 512 MiB container cgroup limit for 3m; inspect filelog volume or OTLP burst rate."
+              summary: "Tier-0 OTel collector RSS exceeded 750 MiB (800MiB vs 1000 MiB limit)"
+              description: "telemetry-exporter RSS exceeded 75% of the 1000 MiB container limit for 3m. Inspect filelog volume or OTLP burst rate."
       - eval_time: 4m
         alertname: Tier0OtelCollectorMemoryRefusingData
         exp_alerts:

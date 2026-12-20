@@ -3464,6 +3464,9 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
     )
     write_shim(
         "systemctl",
+        'if [[ "$1" == --user && ( "$2" == is-active || "$2" == show ) ]]; then\n'
+        '  echo "$*" >> "$HOME/user-queries"; shift\n'
+        "fi\n"
         'if [[ "$CASE" == inactive && "$*" == *openbb-backend* ]]; then exit 3; fi\n'
         'if [[ "$CASE" == bus && "$1" == show ]]; then exit 1; fi\n'
         'if [[ "$CASE" == bad-time && "$1" == show ]]; then echo invalid; exit 0; fi\n'
@@ -3761,10 +3764,24 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
                             shutil.copyfile(REPO_ROOT / rel, seed / rel)
                     (seed / path).write_text("[Service]\nWorkingDirectory=%h/noesis/lab\n")
                     (seed / "ops/systemd/demo.service").write_text(
-                        "[Service]\nEnvironment=ROOT=$HOME/noesis\n"
+                        "# fnox exec --profile paper\n[Service]\nEnvironment=ROOT=$HOME/noesis\n"
                     )
                     (seed / "ops/systemd/unrelated.service").write_text(
                         "# /noesis\nExecStart=/bin/true\n"
+                    )
+                    system = seed / "docker/systemd"
+                    for name in ("tier0-compounding-loop", "tier0-early-mover-compound"):
+                        service = f"docker/systemd/{name}.service"
+                        shutil.copyfile(REPO_ROOT / service, seed / service)
+                    (system / "dropin.service").write_text("[Service]\nExecStart=/bin/true\n")
+                    dropins = system / "dropin.service.d"
+                    dropins.mkdir()
+                    (dropins / "10-checkout.conf").write_text(
+                        "[Service]\nEnvironment=TIER0_REPO_ROOT=%h/noesis\n"
+                        "WorkingDirectory=%h/noesis\n"
+                    )
+                    (system / "renamed.service").write_text(
+                        "[Service]\nExecStart=fnox exec --profile paper -- %h/noesis/run\n"
                     )
                 else:
                     (seed / path).write_text(
@@ -3792,6 +3809,15 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
 
             if case == "receipt-dir":
                 receipt.mkdir()
+            daemon = "tier0-wsl-24x5-daemon"
+            if case in {"ops", "script"}:
+                user_units = home / ".config/systemd/user"
+                user_units.mkdir(parents=True)
+                for ext in ("service", "timer"):
+                    filename = f"{daemon}.{ext}"
+                    shutil.copyfile(seed / "ops/systemd" / filename, user_units / filename)
+                if case == "script":
+                    (user_units / f"{daemon}.service").write_text("local edit\n")
             initial_git = snapshot(checkout / ".git")
             notices, calls, plan = run_case(case, home, old)
             if case == "dry":
@@ -3839,11 +3865,33 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
             if case == "receipt-dir":
                 assert "installed lock unknown" in plan
             if case in {"ops", "script"}:
+                with subtests.test(control="user units"):
+                    assert not any(daemon in line and "missing locally" in line for line in notices)
+                    assert any(
+                        daemon in line and "installed file differs" in line for line in notices
+                    ) == (case == "script")
+                    queries = (home / "user-queries").read_text().splitlines()
+                    for ext in ("service", "timer"):
+                        for verb in ("is-active", "show"):
+                            assert any(
+                                q.startswith(f"--user {verb} ") and q.endswith(f"{daemon}.{ext}")
+                                for q in queries
+                            )
                 heading = "load their code from the checkout"
                 assert plan.count(heading) == 2
                 first, second = plan.split(heading)[1:]
                 assert "Fast-forward" in first
                 for section in (first.split("Fast-forward")[0], second):
+                    with subtests.test(control="drop-in"):
+                        assert section.count("  docker/systemd/dropin.service\n") == 1
+                    with subtests.test(control="paper profile"):
+                        for name in (
+                            "tier0-compounding-loop",
+                            "tier0-early-mover-compound",
+                            "renamed",
+                        ):
+                            assert f"[ACCOUNT] docker/systemd/{name}.service" in section
+                        assert "[ACCOUNT] ops/systemd/demo.service" not in section
                     assert "custom.service" in section and "demo.service" in section
                     assert "unrelated.service" not in section
                     for name in (
@@ -3878,7 +3926,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
                 assert not any("uv.lock" in line or paper in line for line in acknowledged)
 
     # Refusal must preserve every file, including remote-tracking refs and FETCH_HEAD.
-    for case in ("marker-dir", "release-dir", "diverged", "no-units", "risk"):
+    for case in ("marker-dir", "release-dir", "broken", "readonly", "diverged", "no-units", "risk"):
         with subtests.test(reject=case):
             home = tmp_path / case
             checkout = home / "noesis"
@@ -3893,6 +3941,13 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
                     else "prod_sync_release_base_sha"
                 )
                 (home / "tier0-sota-state" / filename).mkdir(parents=True)
+            state = home / "tier0-sota-state"
+            if case == "broken":
+                state.mkdir()
+                (state / "prod_sync_last_applied_sha").write_text("not-a-sha\n")
+            if case == "readonly":
+                state.mkdir(mode=0o555)
+            previous_state = snapshot(state)
             if case == "risk":
                 (seed / "src/tier0_sota/risk.py").write_text("# mismatched digest\n")
             if case == "diverged":
@@ -3915,8 +3970,13 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
                 mountinfo_path=mountinfo,
             )
             assert refused.returncode != 0, refused.stdout
-            if case.endswith("-dir"):
+            if case.endswith("-dir") or case == "broken":
                 assert "invalid or unrelated marker" in refused.stderr
+            if case == "readonly":
+                assert "unable to write display marker" in refused.stderr
+            if case in {"broken", "readonly"}:
+                assert snapshot(state) == previous_state and snapshot(checkout) == previous
+                assert not (home / "remote").exists()
             if case == "no-units":
                 assert not (home / "remote").exists()
                 assert "non-canonical checkout" in refused.stderr
@@ -4266,7 +4326,8 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         "chmod 700",
         "Refusing protected credential path in review diff",
         "just codex-review",
-        "claude -p --permission-mode plan --strict-mcp-config",
+        "launch claude bash -c 'env -u ANTHROPIC_API_KEY claude --model claude-opus-5-5 "
+        "-p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob",
         "just omp-review",
         "just opencode-agent paper-gatekeeper",
         "just review-pi",
