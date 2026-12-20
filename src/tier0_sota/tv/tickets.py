@@ -29,6 +29,7 @@ from tier0_sota import risk as _risk
 from tier0_sota.tv.bridge import (
     DEFAULT_MANIFEST_DIR,
     MAX_INPUT_AGE_MS,
+    PresetOrigin,
     TvAlertV1,
     build_session_broker_metadata,
     compute_session_initial_stop,
@@ -37,6 +38,7 @@ from tier0_sota.tv.bridge import (
     prune_and_archive_staged_presets,
     refuse_live_endpoints,
     stage_tv_alert_preset,
+    staged_contract,
     sync_active_session_stop_and_collar,
     sync_tv_audit_duckdb_snapshot,
     validate_tv_alert_payload,
@@ -3208,10 +3210,10 @@ def render_tickets_markdown(doc: Mapping[str, Any]) -> str:
                 f"| `{p.get('order_type', '—')}` | `{float(p.get('trigger_price', 0.0)):.2f}` "
                 f"| `{float(p.get('stop_price', 0.0)):.2f}` | `{collar_f:.0f}bp` "
                 f"| `{p.get('trailing_schedule', '—')}` | `{kind_lbl}` / `{preset_lbl}` "
-                f"| `{p.get('data_source', 'tradingview_pine_v6')}` | `false` |"
+                f"| `{p.get('data_source') or 'unknown'}` | `false` |"
             )
         manual_sec = (
-            "\n## Pine / Manual Staged Alerts (`staged_tv_presets.json`, `qty=1`, "
+            "\n## Staged Scan and Manual Presets (`staged_tv_presets.json`, `qty=1`, "
             "`semi_auto_confirmed=false`)\n\n"
             f"{m_hdr}" + "\n".join(m_rows) + "\n"
         )
@@ -9371,6 +9373,7 @@ def _publish_tickets(
                     now_utc=now_utc,
                 )
             )
+    restored = [aid for report in prune_reports for aid in report.pop("restored_alert_ids", [])]
     manual_staged = _load_manual_staged_presets(out_dir, manifest_dir)
     paper_coord = _collect_paper_farm_coordination(manifest_dir, bundle, out_dir=out_dir)
     # Item 1041 / 667: never fall back to quarantined Dec 4 calibration manifest.
@@ -9412,7 +9415,7 @@ def _publish_tickets(
     early_ignition_presets: list[dict[str, Any]] = []
     meta_by_id: dict[str, dict[str, Any]] = {}
     if movers.get("schema_version") == "tier0.whole-market-movers.v2":
-        # Replace only the scanner-owned snapshot; manual/Pine intake has its own history.
+        # Replace only the scanner-owned snapshot.
         macro_regime_int = int((doc.get("macro_regime") or {}).get("regime", 0))
         for t in doc["tickets"]:
             if _row_is_held(t):
@@ -9436,6 +9439,9 @@ def _publish_tickets(
                 else:
                     extreme_presets.append(validated)
                 meta_by_id[str(validated["alert_id"])] = {
+                    "source": "scanner_early_ignition"
+                    if t.get("preset_tier") == "SESSION_EARLY_IGNITION_PRESET"
+                    else "scanner_tickets",
                     "action_gate": t.get("action_gate"),
                     "reverse_short_mode": t.get("reverse_short_mode"),
                     "archetype": t.get("archetype"),
@@ -9453,6 +9459,9 @@ def _publish_tickets(
             "semi_auto_confirmed": False,
             "extreme_mover_confirmed_count": len(extreme_presets),
             "session_early_ignition_count": len(early_ignition_presets),
+            "preset_contracts_by_alert_id": {
+                row["alert_id"]: staged_contract(row, origin=PresetOrigin.SCAN) for row in presets
+            },
             "presets": presets,
         }
 
@@ -9578,25 +9587,14 @@ def _publish_tickets(
     # All validations passed; commit audit state and regenerated pack artifacts together.
     persisted_audit = False
     if staged_scan_doc is not None:
-        _atomic_write_text(
-            out_dir / "staged_scan_presets.json", json.dumps(staged_scan_doc, indent=2) + "\n"
+        persist_tv_presets_duckdb(
+            audit_db_path,
+            staged_scan_doc["presets"],
+            source="scanner_tickets",
+            meta_by_alert_id=meta_by_id,
+            publication=(out_dir / "staged_scan_presets.json", staged_scan_doc),
         )
-        if extreme_presets:
-            persist_tv_presets_duckdb(
-                audit_db_path,
-                extreme_presets,
-                source="scanner_tickets",
-                meta_by_alert_id=meta_by_id,
-            )
-            persisted_audit = True
-        if early_ignition_presets:
-            persist_tv_presets_duckdb(
-                audit_db_path,
-                early_ignition_presets,
-                source="scanner_early_ignition",
-                meta_by_alert_id=meta_by_id,
-            )
-            persisted_audit = True
+        persisted_audit = True
 
     if not persisted_audit and audit_db_path.is_file():
         sync_tv_audit_duckdb_snapshot(audit_db_path)
@@ -9707,7 +9705,7 @@ def _publish_tickets(
         ok=True, complete=True, pack_id=pack_id, coordination_written=coordination_written
     )
     _atomic_write_text(out_dir / _RECEIPT, json.dumps(refreshed_receipt, indent=2) + "\n")
-    return {**doc, "ok": True, "pack_id": pack_id}
+    return {**doc, "ok": True, "pack_id": pack_id, "restored_alert_ids": restored}
 
 
 def _select_primary_focus_row(
@@ -10496,7 +10494,7 @@ def _build_validated_alert_template(
     ts_utc: datetime,
     extra_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Construct & validate one TvAlertV1 webhook template via bridge.validate_tv_alert_payload."""
+    """Build a display-only TvAlertV1 example for the operator."""
     eff_venue = venue
     eff_vp = venue_profile
     if session == "OVERNIGHT" and eff_venue == "ALPACA" and side == "SELL":
@@ -10554,7 +10552,7 @@ def _build_validated_alert_template(
     return {
         "template_id": template_id,
         "title": title,
-        "pine_script": "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+        "display_only": True,
         "validated_by_bridge": True,
         "payload": payload,
     }
@@ -11262,6 +11260,10 @@ def build_tv_alert_and_screener_blueprints(
         "disarmed_false_alarms_count": len(disarmed_bp_reasons),
         "disarm_reasons": disarmed_bp_reasons,
         "first_hint_summary": fh_sum,
+        "pine_messages": (
+            "The committed Pine script emits display messages only. "
+            "These examples cannot stage an order."
+        ),
         "tv_alert_v1_templates": templates,
         "grand_rank_alerts_count": len(grand_alert_cands),
         "grand_rank_alerts_by_type": grand_alerts_by_type,
@@ -11347,9 +11349,7 @@ def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> st
 
     tpl_rows = "\n".join(
         f"| `{t['template_id']}` | `{t['payload']['symbol']}` | `{t['payload']['side']}` "
-        f"| `{t['payload']['session']}` | `{t['payload']['order_type']}` "
-        f"| `{t['payload']['limit_collar_bps']} bps` | `{t['pine_script']}` "
-        f"| `semi_auto=false, qty=1` |"
+        f"| `{t['payload']['session']}` |"
         for t in (bp.get("tv_alert_v1_templates") or [])
         if isinstance(t, Mapping)
     )
@@ -11381,12 +11381,13 @@ def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> st
         "| Plot Series | Condition | Pine v6 Script(s) | Signal |\n"
         "|---|---|---|---|\n"
         f"{pine_flag_rows}\n\n"
-        "## 3. Schema-Validated `TvAlertV1` Webhook Templates\n\n"
-        "- **Alert Conditions vs. Inbound Wires:** Pine `alertcondition()` messages "
-        "(`tier0.tv-display-alert.v1`) are display-only; only the `alert()` templates "
-        "are candidate inbound wires.\n\n"
-        "| Template ID | Symbol | Side | Session | Order Type | Collar | Script | Guards |\n"
-        "|---|---|---|---|---|---:|---|---|\n"
+        "## 3. Display-only alert examples\n\n"
+        "The committed Pine script sends only display-only `alertcondition()` messages "
+        "(`tier0.tv-display-alert.v1`). "
+        "The bridge checks and stores pasted examples for display only. "
+        "Only scan-backed presets can be confirmed.\n\n"
+        "| Example | Symbol | Side | Session |\n"
+        "|---|---|---|---|\n"
         f"{tpl_rows}\n"
     )
 
@@ -11761,8 +11762,9 @@ def _setup_locked(
     audit_db_path = eff_out_dir / "tv_half_auto_audit.duckdb"
 
     # 1. Prune stale cross-session, legacy, and already-executed alerts into DuckDB audit.
+    restored: list[str] = []
     if root_staged.is_file() and root_staged.resolve() != staged_path.resolve():
-        prune_and_archive_staged_presets(
+        root_report = prune_and_archive_staged_presets(
             staged_path=root_staged,
             manifest_dir=manifest_dir,
             duckdb_path=audit_db_path,
@@ -11770,6 +11772,7 @@ def _setup_locked(
             active_session=active_sess,
             always_write=True,
         )
+        restored.extend(root_report.get("restored_alert_ids", []))
     prune_report = prune_and_archive_staged_presets(
         staged_path=staged_path,
         manifest_dir=manifest_dir,
@@ -11778,6 +11781,7 @@ def _setup_locked(
         active_session=active_sess,
         always_write=True,
     )
+    restored.extend(prune_report.pop("restored_alert_ids", []))
 
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     bundle_path = manifest_dir / "live_lane_order_preset_bundle.json"
@@ -11796,59 +11800,9 @@ def _setup_locked(
         if isinstance(pos, Mapping) and str(pos.get("symbol") or "").strip():
             locked_syms.add(str(pos["symbol"]).strip().upper())
 
-    # 2. Re-enrich any surviving fresh staged presets so 100% carry full 4-session 24/5 specs.
-    kept_doc = _read_json_optional(staged_path)
-    kept_presets: list[dict[str, Any]] = []
-    revalidation_refused: list[dict[str, str]] = []
-    upgraded = False
-    for raw_p in kept_doc.get("presets") or ():
-        if not isinstance(raw_p, Mapping) or not raw_p.get("symbol"):
-            continue
-        p_dict = dict(raw_p)
-        if (
-            not isinstance(p_dict.get("session_order_presets"), Mapping)
-            or len(p_dict["session_order_presets"]) < 4
-        ):
-            p_venue = str(p_dict.get("venue") or vu).strip().upper()
-            try:
-                enriched = validate_tv_alert_payload(
-                    p_dict, watchlist_manifest=movers or None, venue=p_venue, live_intake=False
-                )
-                enriched["alert_id"] = str(p_dict.get("alert_id") or enriched["alert_id"])
-                if p_dict.get("staged_at_utc"):
-                    enriched["staged_at_utc"] = str(p_dict["staged_at_utc"])
-                kept_presets.append(enriched)
-                upgraded = True
-            except ValueError as exc:
-                revalidation_refused.append(
-                    {
-                        "alert_id": str(p_dict.get("alert_id") or "").strip(),
-                        "symbol": str(p_dict.get("symbol") or "").strip().upper(),
-                        "reason": str(exc),
-                    }
-                )
-                kept_presets.append(p_dict)
-        else:
-            kept_presets.append(p_dict)
-    if upgraded:
-        _atomic_write_text(
-            staged_path,
-            json.dumps(
-                {
-                    "schema_version": "tier0.staged-tv-presets.v1",
-                    "updated_at_utc": ts_utc.isoformat(),
-                    "last_pruned_at_utc": ts_utc.isoformat(),
-                    "active_session": active_sess,
-                    "paper_only": True,
-                    "semi_auto_confirmed": False,
-                    "live_execution_enabled": False,
-                    "pruned_counts": prune_report["pruned_counts"],
-                    "presets": kept_presets,
-                },
-                indent=2,
-            )
-            + "\n",
-        )
+    # The locked prune already validated every surviving row and its writer contract.
+    kept_presets = _read_json_optional(staged_path).get("presets", [])
+    revalidation_refused = prune_report["refused_records"]
 
     staged_syms = {str(p["symbol"]).strip().upper() for p in kept_presets if p.get("symbol")}
     newly_staged: list[dict[str, Any]] = []
@@ -12073,22 +12027,18 @@ def _setup_locked(
                 payload["shortable"] = True
                 payload["easy_to_borrow"] = True
             try:
-                # The bridge takes a path. Give it the approved generation even if a new scan lands.
-                with tempfile.NamedTemporaryFile(
-                    dir=eff_out_dir, delete_on_close=False
-                ) as snapshot:
-                    snapshot.write(inputs[0])
-                    snapshot.close()
-                    staged_row = stage_tv_alert_preset(
-                        payload,
-                        staged_path=staged_path,
-                        watchlist_path=Path(snapshot.name),
-                        venue=vu,
-                        live_intake=eff_live_intake,
-                        expected_source=source,
-                    )
+                staged_row = stage_tv_alert_preset(
+                    payload,
+                    origin=PresetOrigin.SCAN,
+                    scan_snapshot=movers,
+                    staged_path=staged_path,
+                    venue=vu,
+                    live_intake=eff_live_intake,
+                    expected_source=source,
+                )
             except ValueError:
                 continue
+            restored.extend(staged_row.pop("restored_alert_ids", []))
             newly_staged.append(staged_row)
             staged_syms.add(sym)
 
@@ -12133,6 +12083,7 @@ def _setup_locked(
         "live_execution_enabled": False,
         "qty": 1,
         "prune_summary": prune_report,
+        "restored_alert_ids": restored,
         "revalidation_refused_count": len(revalidation_refused),
         "revalidation_refused": revalidation_refused,
         "newly_staged_count": len(newly_staged),
@@ -12238,6 +12189,11 @@ def main() -> None:
         f"VENUE_PROFILE={doc['venue_profile']} "
         f"TICKETS={len(doc['tickets'])} STANDBY={len(doc.get('standby_presets', []))} "
         f"SCHEMA_OK={doc['schema_validated_count']}"
+        + (
+            " RESTORED_ALERT_IDS=" + ",".join(doc["restored_alert_ids"])
+            if doc.get("restored_alert_ids")
+            else ""
+        )
     )
 
 

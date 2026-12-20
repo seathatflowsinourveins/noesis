@@ -263,12 +263,10 @@ function tv-ingest {
         [string]$File,
         [switch]$Clipboard,
         [ValidateSet('IBKR', 'ALPACA')][string]$Venue = 'IBKR',
-        [switch]$LiveIntake,
         [string]$StagedPath    = (Join-Path $script:Tier0PackDir 'staged_tv_presets.json'),
         [string]$WatchlistPath = (Join-Path $script:Tier0Manifest 'live_whole_market_movers_manifest.json')
     )
     $bridgeArgs = @('-B', '-m', 'tier0_sota.tv.bridge', '--staged-path', $StagedPath, '--watchlist-path', $WatchlistPath, '--venue', $Venue)
-    if ($LiveIntake) { $bridgeArgs += '--live-intake' }
     if ($Clipboard -or -not $File) {
         $raw = Get-Clipboard -Raw
         if ([string]::IsNullOrWhiteSpace($raw)) { throw 'Clipboard is empty; pass -File or copy alert JSON first.' }
@@ -280,20 +278,19 @@ function tv-ingest {
     }
     if ($LASTEXITCODE -ne 0) { throw 'tv.bridge validation failed' }
     $res
-    Write-Host "[OK] Ingested & audited TV alert preset(s) (qty=1, semi_auto_confirmed=false)." -ForegroundColor Green
+    Write-Host "[OK] Stored for display only. Nothing was staged." -ForegroundColor Green
 }
 
-function tv-stage {
+function tv-show {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Symbol,
         [ValidateSet('BUY', 'SELL')][string]$Side = 'BUY',
-        [Parameter(Mandatory)][double]$Price,
-        [Parameter(Mandatory)][double]$StopPrice,
-        [double]$NatrPct = 0.012,
+        [Parameter(Mandatory)][string]$Price,
+        [Parameter(Mandatory)][string]$StopPrice,
+        [string]$NatrPct = '0.012',
         [ValidateSet('IBKR', 'ALPACA')][string]$Venue = 'IBKR',
         [ValidateSet('', 'IBKR_PAPER_4002', 'ALPACA_PAPER_200', 'ALPACA_PAPER_1000', 'IBKR_LIVE_3000', 'ALPACA_LIVE_PRO_LINE_1000', 'ALPACA_LIVE_ELITE_SMART_ROUTER')][string]$VenueProfile = '',
-        [switch]$LiveIntake,
         [string]$StagedPath    = (Join-Path $script:Tier0PackDir 'staged_tv_presets.json'),
         [string]$WatchlistPath = (Join-Path $script:Tier0Manifest 'live_whole_market_movers_manifest.json')
     )
@@ -310,7 +307,7 @@ sym, side, price, stop, natr_pct, venue, *profile = sys.argv[1:]
 now_ms = (int(time.time()) // 60) * 60_000
 sess = classify_us_equity_session_et(now_ms * 1_000_000)
 if sess == 'CLOSED':
-    raise SystemExit('Refused tv-stage: XNYS 24/5 market session is CLOSED')
+    raise SystemExit('Refused tv-show: XNYS 24/5 market session is CLOSED')
 natr = Decimal(natr_pct)
 sched, profiles = select_pooled_trailing_schedule(natr)
 prof = get_session_protection_profile(sess, profiles)
@@ -324,11 +321,11 @@ payload = {
     'venue': venue,
     'session': sess,
     'order_type': prof.order_mode,
-    'trigger_price': float(price),
-    'stop_price': float(stop),
+    'trigger_price': price,
+    'stop_price': stop,
     'limit_collar_bps': int(prof.limit_collar_bps),
     'trailing_schedule': sched,
-    'natr_pct': float(natr),
+    'natr_pct': natr_pct,
     'auto_reverse': True,
     'auto_reentry': True,
     'reentry_cooldown_secs': 60,
@@ -344,15 +341,12 @@ print(json.dumps(payload))
     $pyArgs = @('-B', '-c', $pyCode, $sym, $Side, [string]$Price, [string]$StopPrice, [string]$NatrPct, $Venue)
     if ($VenueProfile) { $pyArgs += $VenueProfile }
     $raw = Invoke-Tier0Python -Arguments $pyArgs
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to compose staged alert JSON' }
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to compose display alert JSON' }
     $bridgeArgs = @('-B', '-m', 'tier0_sota.tv.bridge', '--ingest-stdin', '--staged-path', $StagedPath, '--watchlist-path', $WatchlistPath, '--venue', $Venue)
-    if ($LiveIntake) { $bridgeArgs += '--live-intake' }
     $res = Invoke-Tier0Python -Arguments $bridgeArgs -StdinText $raw
     if ($LASTEXITCODE -ne 0) { throw 'tv.bridge validation failed' }
-    try { ($res -join "`n") | Set-Clipboard -ErrorAction Stop }
-    catch { throw "Copy failed. Open $StagedPath manually. $_" }
     $res
-    Write-Host "[OK] Staged & copied to clipboard (qty=1, semi_auto_confirmed=false)." -ForegroundColor Green
+    Write-Host "[OK] Stored for display only. Nothing was staged." -ForegroundColor Green
 }
 
 function tv-prune-stale {
@@ -509,4 +503,4 @@ function tv-e2e {
     }
 }
 
-Write-Host "[TV-SOTA] Loaded: tv-land | tv-tickets | tv-presets | tv-preset-setup | tv-prune-stale | tv-audit | tv-layout | tv-watchlist-payload | tv-mcp-status | tv-handles | tv-stage | tv-ingest | tv-confirm-paper | tv-sync-pine | tv-copy-pure-upstream | tv-copy-watchlist | tv-portals | tv-e2e" -ForegroundColor Cyan
+Write-Host "[TV-SOTA] Loaded: tv-land | tv-tickets | tv-presets | tv-preset-setup | tv-prune-stale | tv-audit | tv-layout | tv-watchlist-payload | tv-mcp-status | tv-handles | tv-show | tv-ingest | tv-confirm-paper | tv-sync-pine | tv-copy-pure-upstream | tv-copy-watchlist | tv-portals | tv-e2e" -ForegroundColor Cyan

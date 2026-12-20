@@ -40,7 +40,7 @@ Every `UpstreamCitationV1` enforces OSI-compliant SPDX licensing (`MIT`, `Apache
 ## 3. Declarative Portal & Observability Surfaces (R2)
 
 - **Declarative Schedule Export (`src/tier0_sota/live/performance.py`):**
-  - `build_finos_catalyst_schedule_export(...)` writes `tier0.finos-catalyst-schedule.v1` JSON (`openbb_rows`, strictly ascending integer `UTCTimestamp` seconds in `lwc_markers`, `incentive_factors`, `research_insights`, `upstream_citations`).
+  - `build_finos_catalyst_schedule_export(...)` writes `tier0.finos-catalyst-schedule.v1` JSON (`openbb_rows`, `lwc_markers`, `incentive_factors`, `research_insights`, `upstream_citations`). Marker times in integer `UTCTimestamp` seconds are ascending; events in the same second share a time.
   - `build_openbb_catalyst_widget_specs()` exposes native `aggrid-table` and `iframe` widget specifications (zero `markdown`/`mermaid`/`reactflow`).
   - `export_catalyst_prometheus_metrics(...)` and `record_otel_metrics(...)` emit `tier0_catalyst_events_total`, `tier0_catalyst_feed_staleness_seconds`, and `tier0_catalyst_incentive_leverage_cap`.
 - **OpenBB (`:6900`) & Checksum-Pinned FINOS Plugin (`:1420`):**

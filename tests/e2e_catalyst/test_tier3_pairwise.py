@@ -831,6 +831,7 @@ def test_t3_08_r3_r4_dspy_gepa_reflection_updates_archetype_hints_safely() -> No
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("catalyst_data_root")
 def test_t3_09_r1_r4_r2_pipeline_to_finos_schedule_openbb_and_lwc_v5(
     pit_catalyst_bundle: PITCatalystUniverseBundle,
     tmp_path: Path,
@@ -995,6 +996,7 @@ def test_t3_11_r3_r2_adr0043_citations_zensical_build_and_headless_chrome_dom(
     assert "ADR-0043" in adr_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.usefixtures("catalyst_data_root")
 def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
     tmp_path: Path,
 ) -> None:
@@ -1029,12 +1031,13 @@ def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
         purpose="R3+R2 Prometheus catalyst metrics",
     )
 
-    payload = invoke_schedule_exporter(
-        exporter,
+    insight = {"insight_id": "offline-review", "synthesized_brief": "Test research brief"}
+    payload = exporter(
+        research_insights=[insight],
         as_of_ns=DEFAULT_AS_OF_NS,
         output_path=tmp_path / "finos_catalyst_schedule.json",
     )
-    assert payload["research_insights"], "research_insights must be populated in M5 payload"
+    assert payload["research_insights"] == [insight]
     panel_metrics = extract_grafana_panel_metrics(grafana_path)
     assert panel_metrics, "Grafana catalyst dashboard must reference tier0_* metrics"
 
@@ -1050,7 +1053,7 @@ def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
     openbb_widgets = normalize_openbb_widget_specs(widget_spec_fn())
     ast_violations = count_zero_self_invention_violations(REPO_ROOT)
     _, base_prom = performance.export_prometheus_metrics({"per_lane": {}, "summary": {}})
-    cat_prom = export_cat_metrics()
+    cat_prom = export_cat_metrics(feed_staleness_seconds={"sec_edgar": 120.0})
     emitted_metrics = tuple(
         sorted(
             set(parse_prometheus_metric_names(base_prom))

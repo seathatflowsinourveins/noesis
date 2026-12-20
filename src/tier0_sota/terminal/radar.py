@@ -134,11 +134,7 @@ def _extract_catalyst_map(
             "catalyst_source": source,
         }
 
-    # 1. Explicit events or cat_doc["events"]
-    events_src: list[Mapping[str, Any]] = list(explicit_events or ())
-    if not events_src and isinstance(cat_doc, Mapping) and isinstance(cat_doc.get("events"), list):
-        events_src = [e for e in cat_doc["events"] if isinstance(e, Mapping)]
-    for ev in events_src:
+    for ev in explicit_events or ():
         sym = str(ev.get("symbol") or "").strip().upper()
         knowable = str(
             ev.get("knowable_at_utc") or ev.get("published_at_utc") or ev.get("event_utc") or ""
@@ -383,7 +379,12 @@ def build_linked_radar_rows(
         expected_generated_at_utc=expected_gen_utc,
         expected_scan_code_digest=expected_digest,
     )
-    cat_doc = None if catalyst_events else _load_json(mdir / "finos_catalyst_schedule.json")
+    from tier0_sota.catalysts import read_finos_catalyst_schedule
+
+    cat_doc = None
+    if not catalyst_events:
+        path = mdir / "finos_catalyst_schedule.json"
+        cat_doc = read_finos_catalyst_schedule((_load_json(path) or {}) if path.exists() else None)
     cat_by_sym = _extract_catalyst_map(
         cat_doc=cat_doc if isinstance(cat_doc, Mapping) else None,
         explicit_events=catalyst_events,
@@ -1013,6 +1014,7 @@ def build_linked_radar_rows(
 
     return {
         "schema_version": "noesis.terminal-radar.v1",
+        "catalyst_summary": cat_doc["summary"] if cat_doc else None,
         "generation_hash": manifest.generation_hash,
         "asof_utc": manifest.asof_utc,
         "session": session_name,

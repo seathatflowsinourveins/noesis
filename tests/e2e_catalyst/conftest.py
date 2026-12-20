@@ -624,9 +624,11 @@ def _e2e_no_live_broker_access(no_live_broker_access: Any) -> Any:
 
 @pytest.fixture
 def catalyst_data_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Provide an isolated TIER0_DATA_ROOT inside tmp_path."""
+    """Supply the six real feed schemas for the dashboard contracts."""
+    from tests.test_catalyst_schedule import _build_m2_fixture_dir
+
     root = tmp_path / "catalyst-data-root"
-    root.mkdir(parents=True, exist_ok=True)
+    _build_m2_fixture_dir(root / "public-tables")
     monkeypatch.setenv("TIER0_DATA_ROOT", str(root))
     return root
 

@@ -78,7 +78,9 @@ def test_first_completed_overnight_bar(
 
     def stage(close: datetime) -> dict[str, Any]:
         return bridge.stage_tv_alert_preset(
-            _alert(close),
+            _alert(close, data_source="alpaca_boats"),
+            expected_source="alpaca_boats",
+            origin=bridge.PresetOrigin.SCAN,
             staged_path=staged,
             watchlist_path=tmp_path / "watchlist.json",
             venue="ALPACA",
@@ -283,18 +285,18 @@ def test_console_replays_into_isolated_data_root(
         cmd, input=json.dumps(_alert()), text=True, capture_output=True, check=True, env=env
     )
     pack = tmp_path / "data" / "manifests" / "tv_sota_pack"
-    bundle = json.loads((pack / "staged_tv_presets.json").read_text())
-    assert bundle["presets"] == json.loads(result.stdout)["presets"]
-    (row,) = bundle["presets"]
+    assert not (pack / "staged_tv_presets.json").exists()
+    assert json.loads(result.stdout)["staged_count"] == 0
+    (row,) = json.loads(result.stdout)["display_alerts"]
     assert (row["ts_utc_ms"], row["symbol"]) == (_alert()["ts_utc_ms"], "SOXX")
     assert row["qty"] == 1 and row["semi_auto_confirmed"] is False
     result = subprocess.run(
         [bash, str(_CONSOLE), "audit"], env=env, capture_output=True, text=True, check=True
     )
     audit = json.loads(result.stdout)
-    assert audit["audit_rows"] == 1 and audit["by_status"] == {"ACTIVE_STAGED": 1}
+    assert audit["audit_rows"] == 0 and audit["by_status"] == {}
 
-    # Refresh at the replay timestamp keeps the same alert_id staged and active.
+    # Refresh at the replay timestamp cannot promote a display alert.
     manifests = pack.parent
     movers = {"entries": [], "generated_at_utc": _FIRST_CLOSE.astimezone(UTC).isoformat()}
     movers_path = manifests / "live_whole_market_movers_manifest.json"
@@ -308,14 +310,13 @@ def test_console_replays_into_isolated_data_root(
         venue="ALPACA",
         now_utc=_FIRST_CLOSE.astimezone(UTC),
     )
-    refreshed_bundle = json.loads((pack / "staged_tv_presets.json").read_text())
-    assert [p["alert_id"] for p in refreshed_bundle["presets"]] == [row["alert_id"]]
+    assert not (pack / "staged_tv_presets.json").exists()
     refreshed_audit = json.loads(
         subprocess.run(
             [bash, str(_CONSOLE), "audit"], env=env, capture_output=True, text=True, check=True
         ).stdout
     )
-    assert refreshed_audit["by_status"] == {"ACTIVE_STAGED": 1}
+    assert refreshed_audit["by_status"] == {}
 
     # Exercise the operator E2E without the authenticated scan or recursion into pytest.
     movers["generated_at_utc"] = datetime.now(UTC).isoformat()
@@ -443,13 +444,14 @@ def test_overnight_boats_zero_manual_price_stage_and_sip_delta(tmp_path: Path) -
     now_utc = (_FIRST_CLOSE + timedelta(hours=2)).astimezone(UTC)
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now_utc.isoformat(),
                 "entries": [
                     {
                         "symbol": "SOXL",
+                        "side": "LONG",
                         "natr_pct": 0.014,
                         "setup_archetype": "EARLY_EP_MOMENTUM_BURST",
                         "pair_symbol": "SOXS",

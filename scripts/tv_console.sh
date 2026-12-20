@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tier-0 SOTA TradingView Operator Console — macOS/WSL2/Linux parity (display-only, semi_auto_confirmed=false).
 # ToU-compliant helpers for Pine v6 sync/clipboard, Order Preset cards, Half-Auto extreme-mover
-# tickets, 6-section watchlist generation, alert staging, and E2E verification (zero CDP, zero live ports).
+# tickets, 6-section watchlist generation, display-only alert intake, and E2E verification (zero CDP, zero live ports).
 
 set -euo pipefail
 
@@ -370,13 +370,16 @@ tv_copy_high_liq_watchlist() {
 }
 
 tv_ingest() {
-  if [[ $# -lt 1 ]]; then
-    printf 'Usage: tv_ingest <file.json|-> [IBKR|ALPACA] [--live-intake]\n' >&2
+  if [[ "${2:-}" == "--live-intake" ]]; then
+    printf '[ERR] --live-intake was removed. Alerts are display-only.\n' >&2
+    return 2
+  fi
+  if [[ $# -lt 1 || $# -gt 2 ]]; then
+    printf 'Usage: tv_ingest <file.json|-> [IBKR|ALPACA]\n' >&2
     return 2
   fi
   local file_path="$1"
   local venue="${2:-IBKR}"
-  local live_flag="${3:-}"
   local py
   py="$(_tier0_python)"
   local args=(
@@ -390,27 +393,20 @@ tv_ingest() {
   else
     args+=(--ingest-file "$file_path")
   fi
-  if [[ "$live_flag" == "--live-intake" ]]; then
-    args+=(--live-intake)
-  fi
   TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}"
 }
 
 tv_ingest_clip() {
   local venue="IBKR"
-  local live_flag=""
   local arg
   for arg in "$@"; do
     case "$arg" in
-      --live-intake)
-        live_flag="--live-intake"
-        ;;
       IBKR|ALPACA|ibkr|alpaca)
         venue="$(_tier0_upper "$arg")" || return $?
         ;;
       *)
-        printf 'Usage: tv_ingest_clip [IBKR|ALPACA] [--live-intake]\n' >&2
+        printf 'Usage: tv_ingest_clip [IBKR|ALPACA]\n' >&2
         return 2
         ;;
     esac
@@ -421,22 +417,7 @@ tv_ingest_clip() {
     printf '[ERR] Clipboard is empty; copy TradingView alert JSON first.\n' >&2
     return 1
   fi
-  local py
-  py="$(_tier0_python)"
-  local args=(
-    -B -m tier0_sota.tv.bridge
-    --ingest-stdin
-    --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json"
-    --watchlist-path "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json"
-    --venue "$venue"
-  )
-  if [[ -n "$live_flag" ]]; then
-    args+=("$live_flag")
-  fi
-  printf '%s\n' "$raw_json" \
-    | TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 \
-      PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}"
-  printf '[OK] Ingested & audited TV alert preset(s) from clipboard (qty=1, semi_auto_confirmed=false).\n'
+  printf '%s\n' "$raw_json" | tv_ingest - "$venue"
 }
 
 _tier0_fnox_paper_run() {
@@ -527,8 +508,18 @@ tv_quote() {
 }
 
 tv_stage() {
+  _tier0_scan_or_show stage "$@"
+}
+
+tv_show() {
+  _tier0_scan_or_show show "$@"
+}
+
+_tier0_scan_or_show() {
+  local mode="$1"
+  shift
   if [[ $# -lt 1 ]]; then
-    printf 'Usage: tv_stage <SYMBOL> [BUY|SELL] [<PRICE> <STOP_PRICE>] [NATR_PCT=0.012] [IBKR|ALPACA] [--venue-profile <PROFILE>] [--live-intake|--live-quote]\n' >&2
+    printf 'Usage: tv_stage <SYMBOL> [BUY|SELL] [--live-quote] or tv_show <SYMBOL> [BUY|SELL] <PRICE> <STOP_PRICE> [NATR_PCT] [IBKR|ALPACA] [--venue-profile <PROFILE>]\n' >&2
     return 2
   fi
   local symbol option
@@ -542,22 +533,21 @@ tv_stage() {
   fi
   local price=""
   local stop_price=""
-  local auto_quote="0"
-  if [[ $# -ge 2 && "$1" =~ ^[0-9]+([.][0-9]+)?$ && "$2" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  if [[ "$mode" == "show" && $# -ge 2 && "$1" =~ ^[0-9]+([.][0-9]+)?$ && "$2" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     price="$1"
     stop_price="$2"
     shift 2
-  else
-    auto_quote="1"
+  elif [[ "$mode" == "show" ]]; then
+    printf '[ERR] tv_show requires a price and stop price.\n' >&2
+    return 2
   fi
   local natr_pct="0.012"
   local venue="ALPACA"
-  if [[ "$auto_quote" == "0" ]]; then
+  if [[ "$mode" == "show" ]]; then
     venue="IBKR"
   fi
   local venue_profile=""
-  local live_flag=""
-  if [[ "$auto_quote" == "0" && $# -gt 0 && "$1" != "--live-intake" && "$1" != "--live-quote" && "$1" != --venue-profile* ]]; then
+  if [[ "$mode" == "show" && $# -gt 0 && "$1" != "--live-quote" && "$1" != --venue-profile* ]]; then
     option="$(_tier0_upper "$1")" || return $?
     if [[ "$option" != "IBKR" && "$option" != "ALPACA" ]]; then
       natr_pct="$1"
@@ -566,13 +556,16 @@ tv_stage() {
   fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --live-intake)
-        live_flag="--live-intake"
+      --live-quote)
+        if [[ "$mode" != "stage" ]]; then
+          printf '[ERR] tv_show uses typed prices and cannot accept --live-quote. Use tv_quote for a quote.\n' >&2
+          return 2
+        fi
         shift
         ;;
-      --live-quote)
-        auto_quote="1"
-        shift
+      --live-intake)
+        printf '[ERR] --live-intake was removed. Alerts are display-only.\n' >&2
+        return 2
         ;;
       --venue-profile)
         if [[ $# -lt 2 ]]; then
@@ -591,7 +584,7 @@ tv_stage() {
         shift
         ;;
       *)
-        printf '[ERR] Unknown option for tv_stage: %s\n' "$1" >&2
+        printf '[ERR] Unknown option. Use tv_show for typed prices. Got %s\n' "$1" >&2
         return 2
         ;;
     esac
@@ -600,7 +593,7 @@ tv_stage() {
     printf '[ERR] Side must be BUY or SELL, got: %s\n' "$side" >&2
     return 2
   fi
-  if [[ "$auto_quote" == "1" ]]; then
+  if [[ "$mode" == "stage" ]]; then
     local q_args=(
       python -B -m tier0_sota.tv.bridge
       --stage-symbol "$symbol"
@@ -613,7 +606,11 @@ tv_stage() {
       q_args+=(--venue-profile "$venue_profile")
     fi
     local q_res
-    q_res="$(_tier0_fnox_paper_run "${q_args[@]}")" || return $?
+    q_res="$(_tier0_fnox_paper_run "${q_args[@]}")" || {
+      local rc=$?
+      printf '%s\n' "$q_res" >&2
+      return "$rc"
+    }
     printf '%s\n' "$q_res" | _tier0_copy_clipboard || {
       local rc=$?
       printf '[ERR] Copy failed. Preset staged in %s/staged_tv_presets.json.\n' "$TIER0_PACK_DIR" >&2
@@ -639,7 +636,7 @@ sym, side, price_s, stop_s, natr_s, venue, vp = sys.argv[1:8]
 now_ms = (int(time.time()) // 60) * 60_000
 sess = classify_us_equity_session_et(now_ms * 1_000_000)
 if sess == "CLOSED":
-    raise SystemExit("Refused tv_stage: XNYS 24/5 market session is CLOSED")
+    raise SystemExit("Refused tv_show: XNYS 24/5 market session is CLOSED")
 natr = Decimal(str(natr_s))
 sched, profiles = select_pooled_trailing_schedule(natr)
 prof = get_session_protection_profile(sess, profiles)
@@ -653,11 +650,11 @@ out = {
     "venue": venue,
     "session": sess,
     "order_type": prof.order_mode,
-    "trigger_price": float(price_s),
-    "stop_price": float(stop_s),
+    "trigger_price": price_s,
+    "stop_price": stop_s,
     "limit_collar_bps": int(prof.limit_collar_bps),
     "trailing_schedule": sched,
-    "natr_pct": float(natr),
+    "natr_pct": natr_s,
     "auto_reverse": True,
     "auto_reentry": True,
     "reentry_cooldown_secs": 60,
@@ -671,25 +668,7 @@ if vp:
 print(json.dumps(out))
 ' "$symbol" "$side" "$price" "$stop_price" "$natr_pct" "$venue" "$venue_profile"
   )" || return $?
-  local args=(
-    -B -m tier0_sota.tv.bridge
-    --ingest-stdin
-    --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json"
-    --watchlist-path "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json"
-    --venue "$venue"
-  )
-  if [[ -n "$live_flag" ]]; then
-    args+=("$live_flag")
-  fi
-  local res
-  res="$(printf '%s\n' "$payload" | TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}")" || return $?
-  printf '%s\n' "$res" | _tier0_copy_clipboard || {
-    local rc=$?
-    printf '[ERR] Copy failed. Preset staged in %s/staged_tv_presets.json.\n' "$TIER0_PACK_DIR" >&2
-    return "$rc"
-  }
-  printf '%s\n' "$res"
-  printf '[OK] Staged & copied to clipboard (qty=1, semi_auto_confirmed=false).\n'
+  printf '%s\n' "$payload" | tv_ingest - "$venue"
 }
 
 tv_prune_stale() {
@@ -847,7 +826,7 @@ _tier0_confirm_parse_and_resolve() {
     if [[ -n "$refresh_flag" ]]; then
       resolve_args+=("$refresh_flag")
     fi
-    _CONF_ALERT_ID="$(_tier0_fnox_paper_run "${resolve_args[@]}")"
+    _CONF_ALERT_ID="$(_tier0_fnox_paper_run "${resolve_args[@]}")" || return $?
   fi
 }
 
@@ -1118,7 +1097,7 @@ tv_land() {
   printf '  1. Pine Editor Ctrl+V -> Save (pure_upstream/tier0_pure_upstream_sota_24x5.pine is on clipboard; NOT the watchlist path)\n'
   printf '  2. Institutional 2-Pane: Pane 0 (VWAP, Right SVP<=20%%, Vol, T0_PURE_UPSTREAM card/vwap off) + Pane 1 (Volume delta ONLY; Technicals/RelVol DataWindow-only)\n'
   printf '  3. Obtain the private governed display pair and verify both receipts before import.\n'
-  printf '  4. Optional: tv_copy_pure_upstream | tv_presets | tv_handles | tv_ingest_clip | tv_stage | tv_confirm_paper <alert_id> --dry-run\n'
+  printf '  4. Optional: tv_copy_pure_upstream | tv_presets | tv_handles | tv_ingest_clip | tv_show | tv_stage | tv_confirm_paper <alert_id> --dry-run\n'
 }
 
 tv_e2e() {
@@ -1242,6 +1221,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     ingest-clip|tv-ingest-clip) tv_ingest_clip "$@" ;;
     quote|tv-quote) tv_quote "$@" ;;
     stage|tv-stage) tv_stage "$@" ;;
+    show|tv-show) tv_show "$@" ;;
     preset-setup|tv-preset-setup) tv_preset_setup "$@" ;;
     prune-stale|tv-prune-stale) tv_prune_stale "$@" ;;
     confirm-paper|tv-confirm-paper) tv_confirm_paper "$@" ;;
@@ -1253,7 +1233,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     portals) tv_portals ;;
     e2e) tv_e2e "$@" ;;
     *)
-      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|pine-ci|handles|sync-pine|copy-pure-upstream|watchlist|landscape-watchlist|high-liq-watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
+      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|pine-ci|handles|sync-pine|copy-pure-upstream|watchlist|landscape-watchlist|high-liq-watchlist|ingest|ingest-clip|quote|stage|show|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
       exit 2
       ;;
   esac

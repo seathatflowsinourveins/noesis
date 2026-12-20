@@ -1954,14 +1954,20 @@ def test_tv_ecosystem_convergence_widget(
 
 
 def test_adr0043_catalyst_schedule_widgets_and_endpoints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
 ) -> None:
     manifest_dir, _live_dir = _setup_dirs(tmp_path, monkeypatch)
     (manifest_dir / "finos_catalyst_schedule.json").write_text(
         json.dumps(
             {
                 "schema_version": "tier0.finos-catalyst-schedule.v1",
-                "as_of_ns": 1792008000000000000,
+                "as_of_ns": 1790899199999999999,
+                "metadata": {
+                    "unreadable_time_count": 0,
+                    "unreadable_items_count": 0,
+                    "fda_catalysts_unavailable": 0,
+                    "fda_catalysts_unreadable_count": 0,
+                },
                 "prewall_enforced": True,
                 "category_counts": {"FDA_CATALYST": 1},
                 "openbb_rows": [
@@ -1972,15 +1978,17 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "category": "FDA_CATALYST",
                         "sub_type": "PDUFA_ADCOM",
                         "title": "BIOT AdCom 11-2",
-                        "scheduled_date_utc": "2026-10-15T14:00:00+00:00",
-                        "known_at_ns": 1791921600000000000,
+                        "scheduled_date_utc": "2026-11-02T14:00:00+00:00",
+                        "known_at_ns": 1790800000000000000,
                         "direction": "LONG",
                         "impact_score": 94.0,
                         "binary_risk_flag": True,
                         "citation_id": "cit_openfda",
                     }
                 ],
-                "lwc_markers": [{"time": 1792072800, "text": "BIOT: PDUFA_ADCOM"}],
+                "lwc_markers": [
+                    {"event_id": "EVT_FDA_BIOT", "time": 1793628000, "text": "BIOT: PDUFA_ADCOM"}
+                ],
                 "incentive_factors": [
                     {
                         "symbol": "BIOT",
@@ -2012,6 +2020,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "citation_id": "cit_openfda",
                         "source_repo_or_api": "FDA/openFDA",
                         "spdx_license": "CC0-1.0",
+                        "retrieved_at_utc": "2026-10-10T00:00:00Z",
                     }
                 ],
             }
@@ -2038,7 +2047,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     full_resp = client.get("/tier0/catalyst-schedule/full")
     assert full_resp.status_code == 200
     assert full_resp.json()["schema_version"] == "tier0.finos-catalyst-schedule.v1"
-    assert full_resp.json()["lwc_markers"][0]["time"] == 1792072800
+    assert full_resp.json()["lwc_markers"][0]["time"] == 1793628000
 
     sched_resp = client.get("/tier0/catalyst-schedule", params={"category": "FDA_CATALYST"})
     assert sched_resp.status_code == 200
@@ -2052,6 +2061,166 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     ins_resp = client.get("/tier0/catalyst-research-insights")
     assert ins_resp.status_code == 200
     assert ins_resp.json()[0]["osi_licenses"] == "CC0-1.0"
+    path = manifest_dir / "finos_catalyst_schedule.json"
+    original = path.read_text()
+    with subtests.test("filtered"):
+        response = client.get("/tier0/catalyst-schedule?category=SEC_FILING")
+        assert response.json() == []
+        assert response.headers["X-Catalyst-Status"] == "empty"
+        assert "category" in response.headers["X-Catalyst-Reason"]
+    with subtests.test("symbol-less"):
+        doc = json.loads(original)
+        doc["openbb_rows"][0]["symbol"] = None
+        doc["research_insights"] = doc["incentive_factors"] = []
+        path.write_text(json.dumps(doc))
+        for table in ("incentive-factors", "research-insights"):
+            response = client.get(f"/tier0/catalyst-{table}")
+            assert response.json() == []
+            assert response.headers["X-Catalyst-Status"] == "empty"
+            assert response.headers["X-Catalyst-Reason"]
+    with subtests.test("full headers"):
+        assert full_resp.headers["X-Catalyst-Status"] == full_resp.json()["summary"]["status"]
+        assert full_resp.headers["X-Catalyst-Reason"] == full_resp.json()["summary"]["reason"]
+
+    from tier0_sota.catalyst_research import CatalystResearchSynthesisV1
+    from tier0_sota.live import performance
+
+    sealed = 1790899200000000000
+    with subtests.test("ISO timestamp in research synthesis"):
+        doc = json.loads(original)
+        synthesis = CatalystResearchSynthesisV1(
+            as_of_ns=doc["as_of_ns"],
+            query="BIOT",
+            models_used=("offline",),
+            synthesized_brief="Filed 2026-10-05T14:00:00+00:00",
+            confidence=None,
+        )
+        doc["research_insights"] = [synthesis.model_dump(mode="json")]
+        path.write_text(json.dumps(doc))
+        assert main.get_catalyst_schedule_full()["summary"]["status"] == "unavailable"
+    with subtests.test("ISO timestamp in matching event IDs"):
+        path.write_text(original.replace("EVT_FDA_BIOT", "EVT_BIOT_2026-10-05T14:00:00Z"))
+        assert main.get_catalyst_schedule_full()["summary"]["status"] == "unavailable"
+    with subtests.test("letter suffix"):
+        path.write_text(original.replace("BIOT AdCom 11-2", "BIOT 2026-10-05B"))
+        assert main.get_catalyst_schedule_full()["openbb_rows"][0]["title"] == "BIOT 2026-10-05B"
+    with subtests.test("sealed date in matching event IDs"):
+        path.write_text(original.replace("EVT_FDA_BIOT", "EVT_SEC_TEST_8-K_2026-10-10"))
+        assert main.get_catalyst_schedule_full()["summary"]["status"] == "unavailable"
+    for table, key, value in [
+        ("research_insights", "observed_at_utc", "2026-10-05T14:00:00+00:00"),
+        ("research_insights", "synthesized_brief", "Filed 2026-10-05T14:00:00Z"),
+        ("openbb_rows", "title", "Filed 2026-10-05T14:00:00Z"),
+        ("lwc_markers", "text", "BIOT: 2026-10-05T14:00:00Z"),
+        ("openbb_rows", "title", "Filed 2026-10-05T14"),
+        ("openbb_rows", "title", "Oct filing (2026-10-02)"),
+        ("openbb_rows", "title", "ACME NDA 2026/10/05 approval"),
+        ("openbb_rows", "title", "ACME NDA 2026_10_05 approval"),
+        ("openbb_rows", "event_id", "EVT_2026-10-15"),
+        ("lwc_markers", "event_id", "EVT_UNKNOWN"),
+        ("lwc_markers", "event_id", None),
+        ("openbb_rows", "metadata", {"links": ["SEC_2026_10_03"]}),
+        ("openbb_rows", "category", None),
+        ("openbb_rows", "direction", []),
+        ("lwc_markers", "text", "BIOT: 2026-10-10"),
+        ("research_insights", "synthesized_brief", "2026-10-14"),
+        ("research_insights", "cited_event_ids", ["unknown"]),
+        ("incentive_factors", "active_event_ids", ["unknown"]),
+        ("incentive_factors", "symbol", None),
+        ("incentive_factors", "archetype_hint", ["bad"]),
+        ("incentive_factors", "auto_leverage_multiplier_cap", None),
+        ("incentive_factors", "auto_leverage_multiplier_cap", "NaN"),
+        ("incentive_factors", "auto_leverage_multiplier_cap", True),
+        *(
+            (table, key, sealed)
+            for table in ("incentive_factors", "research_insights")
+            for key in ("known_at_ns", "as_of_ns")
+        ),
+    ]:
+        with subtests.test(table, field=key, value=value):
+            doc = json.loads(original)
+            if value is None:
+                del doc[table][0][key]
+            else:
+                doc[table][0][key] = value
+            path.write_text(json.dumps(doc))
+            full = main.get_catalyst_schedule_full()
+            assert full["summary"]["status"] == "unavailable" and "BIOT" not in json.dumps(full)
+            _, prom = performance.export_prometheus_metrics({"catalyst_schedule": doc})
+            assert not any(line.startswith("tier0_catalyst_") for line in prom.splitlines())
+
+    for case in (
+        "missing",
+        "old",
+        "as_of",
+        "scheduled",
+        "known",
+        "marker",
+        "empty",
+        "counts",
+        "orphan",
+        "marker only",
+    ):
+        with subtests.test(case):
+            doc = json.loads(original)
+            if case == "old":
+                del doc["metadata"]
+            elif case == "as_of":
+                doc["as_of_ns"] = sealed
+            elif case == "counts":
+                doc["category_counts"]["FDA_CATALYST"] = -1
+            elif case == "orphan":
+                doc["openbb_rows"] = []
+            elif case == "marker only":
+                doc["openbb_rows"] = doc["incentive_factors"] = doc["research_insights"] = []
+                doc["category_counts"] = {}
+            elif case == "scheduled":
+                doc["openbb_rows"][0]["scheduled_date_utc"] = "2026-10-02T00:00:00Z"
+            elif case == "known":
+                doc["openbb_rows"][0]["known_at_ns"] = 1790899200000000000
+            elif case == "marker":
+                doc["lwc_markers"][0]["time"] = 1792072800
+            elif case == "empty":
+                for key, value in doc.items():
+                    if isinstance(value, list):
+                        doc[key] = []
+                doc["category_counts"] = {}
+                for name in (
+                    "ipo_events",
+                    "sec_symbols",
+                    "sec_filings",
+                    "incentive_calendar",
+                    "alfred_macro_vintages",
+                ):
+                    doc["metadata"][f"{name}_unavailable"] = 0
+                    doc["metadata"][f"{name}_unreadable_count"] = 0
+            if case == "missing":
+                path.unlink()
+            else:
+                path.write_text(json.dumps(doc))
+            refused = main.get_catalyst_schedule_full()
+            assert "BIOT" not in json.dumps(refused)
+            expected = {"missing": "No catalyst export file", "empty": "No events"}.get(
+                case, "Refused"
+            )
+            assert refused["summary"]["reason"].startswith(expected)
+            assert refused["as_of_ns"] == (doc["as_of_ns"] if case == "empty" else None)
+            full_response = client.get("/tier0/catalyst-schedule/full")
+            assert full_response.headers["X-Catalyst-Reason"].startswith(expected)
+            assert full_response.headers["X-Catalyst-Status"] == refused["summary"]["status"]
+            if case == "empty":
+                assert refused["summary"]["status"] == "empty"
+                assert refused["prewall_enforced"] is True
+            else:
+                assert refused["summary"]["status"] == "unavailable"
+                assert refused["prewall_enforced"] is None
+            for endpoint in ("schedule", "incentive-factors", "research-insights"):
+                response = client.get(f"/tier0/catalyst-{endpoint}")
+                assert response.json() == []
+                assert response.headers["X-Catalyst-Reason"].startswith(expected)
+            assert main.get_catalyst_schedule() == []
+            assert main.get_catalyst_incentive_factors() == []
+            assert main.get_catalyst_research_insights() == []
     _assert_no_forbidden_keys(
         [sched_resp.json(), fac_resp.json(), ins_resp.json(), client.get("/apps.json").json()]
     )

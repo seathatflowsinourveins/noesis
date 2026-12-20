@@ -14,9 +14,10 @@ import sys
 import threading
 import time
 from collections.abc import Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
+from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast, get_args
@@ -492,6 +493,12 @@ def is_tv_display_alert_payload(payload: Any) -> bool:
     )
 
 
+def _decimal_text(value: Decimal) -> str:
+    # Decimal.normalize() rounds at the ambient context precision.
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate a read-only tier0.tv-display-alert.v1 payload fail-closed (never stageable)."""
     if not isinstance(payload, Mapping):
@@ -502,13 +509,13 @@ def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, A
     except ValidationError as exc:
         raise ValueError(f"Invalid TV display alert schema: {exc}") from exc
 
-    trig_exact = format(m.trigger_price.normalize(), "f")
     trig_float = float(m.trigger_price)
     if not math.isfinite(trig_float) or trig_float <= 0.0 or trig_float >= 1e9:
         raise ValueError(
-            f"trigger_price {trig_exact!r} cannot be represented within (0, 1e9) without "
+            f"trigger_price {m.trigger_price!r} cannot be represented within (0, 1e9) without "
             "float underflow or upper-bound overflow"
         )
+    trig_exact = _decimal_text(m.trigger_price)
     digest_src = (
         f"{TV_DISPLAY_ALERT_SCHEMA_VERSION}:{m.signal}:{m.symbol}:{m.side}:{trig_exact}:{m.qty}"
     )
@@ -609,6 +616,8 @@ def refuse_live_endpoints(payload: Mapping[str, Any]) -> None:
             continue
         if isinstance(val, Mapping):
             for k, v in val.items():
+                if k in ("origin", "preset_contracts_by_alert_id"):
+                    raise ValueError("Alert cannot supply its staging origin")
                 key_str = str(k)
                 _check_endpoint_str(key_str, key_is_endpoint=False)
                 is_endpoint_key = key_str.lower() not in _ENDPOINT_KEY_EXEMPT_PRICE_KEYS and bool(
@@ -736,15 +745,51 @@ def _check_live_intake(
             raise ValueError("Stale or future watchlist borrow observation")
 
 
-def _atomic_write_json(path: Path, payload: Any) -> Path:
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def read_staged_document(path: Path) -> dict[str, Any]:
+    def exact_number(text: str) -> float | str:
+        # A hand edit below float precision must still change the stored row.
+        value = float(text)
+        return value if Decimal(str(value)) == Decimal(text) else text
+
+    doc = json.loads(
+        _read_regular_bytes_nofollow(path), object_pairs_hook=_unique_keys, parse_float=exact_number
+    )
+    if not isinstance(doc, dict) or not isinstance(doc.get("presets"), list):
+        raise ValueError("Invalid staged document")
+    return doc
+
+
+def _require_native(path: Path) -> None:
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    check = validate_operational_data_root_filesystem(path)
+    if not check["ok"]:
+        raise ValueError(f"Refused staging filesystem: {check['reason']}")
+
+
+@contextmanager
+def _prepared_json(path: Path, payload: Any) -> Generator[Path]:
+    """Prepare a durable, same-filesystem replacement without publishing it."""
     if path.is_dir():
         raise ValueError("Expected a file destination")
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent, prefix=f"{path.name}.tmp.") as td:
         tmp = Path(td) / path.name
-        tmp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    return path
+        with tmp.open("w", encoding="utf-8") as out:
+            json.dump(payload, out, indent=2, allow_nan=False)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        yield tmp
 
 
 def _resolve_tv_audit_duckdb_path(staged_path: Path) -> Path:
@@ -798,6 +843,40 @@ def _opt_db_str(val: Any) -> str | None:
         return None
     s = str(val).strip()
     return s or None
+
+
+class PresetOrigin(Enum):
+    """Issued by the staging caller, never deserialized from an alert."""
+
+    SCAN = "scan"
+    MANUAL_SCAN = "manual_scan"
+
+
+def staged_contract(preset: Mapping[str, Any], *, origin: PresetOrigin) -> dict[str, Any]:
+    if not isinstance(origin, PresetOrigin):
+        raise ValueError("Unknown staging origin")
+    contract = extract_active_preset_contract(preset)
+    # Preserve the funded path's feed restrictions when issuing and matching a contract.
+    policy = contract["market_data_source_policy"] or {}
+    feed = preset.get("data_source")
+    if (
+        feed not in ("alpaca_sip", "alpaca_boats", "alpaca_screener")
+        or policy.get("declared_data_source", feed) != feed
+    ):
+        raise ValueError("No matching scan feed for staged origin")
+    return {**contract, "origin": origin.value, "scan_feed": feed}
+
+
+def require_staged_origin(row: Mapping[str, Any], doc: Mapping[str, Any]) -> None:
+    contracts = doc.get("preset_contracts_by_alert_id")
+    contract = contracts.get(row.get("alert_id")) if isinstance(contracts, Mapping) else None
+    if doc.get("semi_auto_confirmed") is True:
+        raise ValueError("Staged manifest is already confirmed")
+    if not isinstance(contract, Mapping) or "origin" in row:
+        raise ValueError("Missing or misplaced staged origin")
+    origin = PresetOrigin(contract.get("origin"))
+    if contract != staged_contract(row, origin=origin):
+        raise ValueError("Staged origin contract mismatch")
 
 
 def extract_active_preset_contract(
@@ -869,8 +948,12 @@ def extract_active_preset_contract(
         "venue_profile": _opt_db_str(preset.get("venue_profile")),
         "session": sess,
         "order_type": _opt_db_str(preset.get("order_type")),
-        "trigger_price": _opt_db_float(preset.get("trigger_price")),
-        "stop_price": _opt_db_float(preset.get("stop_price")),
+        "trigger_price": preset.get("trigger_price"),
+        "stop_price": preset.get("stop_price"),
+        "stop_distance_pct": preset.get("stop_distance_pct"),
+        "ts_utc_ms": preset.get("ts_utc_ms"),
+        "min_trailing_pct": preset.get("min_trailing_pct"),
+        "staged_at_utc": preset.get("staged_at_utc"),
         "limit_collar_bps": _opt_db_float(preset.get("limit_collar_bps")),
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
@@ -882,6 +965,12 @@ def extract_active_preset_contract(
     }
 
 
+def _ensure_presets_table(conn: Any) -> None:
+    conn.execute(_DUCKDB_BASE_SCHEMA_SQL)
+    for alter_sql in _DUCKDB_ALTER_STMTS:
+        conn.execute(alter_sql)
+
+
 def persist_tv_presets_duckdb(
     duckdb_path: Path,
     presets: Sequence[Mapping[str, Any]],
@@ -890,14 +979,26 @@ def persist_tv_presets_duckdb(
     meta_by_alert_id: Mapping[str, Mapping[str, Any]] | None = None,
     status: str | None = None,
     input_form: str | None = None,
-) -> None:
-    """Batch-persist schema-validated semi-auto TV presets (qty=1, semi_auto_confirmed=False)."""
-    if not presets:
-        return
+    publication: tuple[Path, Mapping[str, Any]] | None = None,
+    restore_only: bool = False,
+) -> list[str]:
+    """Persist the batch and return IDs recovered from validated staged rows."""
+    if not presets and not publication:
+        return []
+    _require_native(duckdb_path)
+    if publication:
+        _require_native(publication[0])
+        if not presets and not publication[1].get("presets") and not duckdb_path.exists():
+            with _prepared_json(*publication) as tmp:
+                os.replace(tmp, publication[0])
+            return []
+    document = publication[1] if publication else {}
+    contracts = document.get("preset_contracts_by_alert_id", {})
     rows: list[tuple[Any, ...]] = []
     contract_rows: list[tuple[Any, ...]] = []
     now_iso = datetime.now(UTC).isoformat()
-    for preset in presets:
+
+    def append_row(preset: Mapping[str, Any], *, restoring: bool = False) -> None:
         refuse_live_endpoints(preset)
         qty_val = preset.get("qty")
         if (
@@ -909,11 +1010,17 @@ def persist_tv_presets_duckdb(
                 "Refused TV audit persistence unless qty=1 and semi_auto_confirmed=False"
             )
         aid = str(preset["alert_id"])
-        meta = (meta_by_alert_id or {}).get(aid) or {}
+        meta = {} if restoring else (meta_by_alert_id or {}).get(aid) or {}
         row_status = (
             _opt_db_str(status or meta.get("status") or preset.get("status")) or "ACTIVE_STAGED"
         )
-        c_doc = extract_active_preset_contract(preset, input_form=input_form)
+        if restoring:
+            row_status = "ACTIVE_STAGED"
+        c_doc = (
+            contracts.get(aid)
+            or meta.get("archived_contract")
+            or extract_active_preset_contract(preset, input_form=input_form)
+        )
         raw_ds = _opt_db_str(preset.get("data_source"))
         default_ds = "tradingview_pine_v6" if c_doc["input_form"] == "tv_alert_v1" else "unknown"
         rows.append(
@@ -931,7 +1038,7 @@ def persist_tv_presets_duckdb(
                 str(preset["trailing_schedule"]),
                 False,
                 raw_ds or default_ds,
-                source,
+                "restored_from_staged_file" if restoring else meta.get("source", source),
                 str(preset.get("staged_at_utc") or now_iso),
                 _opt_db_str(preset.get("setup_archetype") or meta.get("archetype")),
                 _opt_db_int(preset.get("macro_regime")),
@@ -951,7 +1058,8 @@ def persist_tv_presets_duckdb(
             )
         )
         if (
-            c_doc["broker_entry_order"] is not None
+            restoring
+            or c_doc["broker_entry_order"] is not None
             or c_doc["broker_protective_order"] is not None
             or c_doc["market_data_source_policy"] is not None
         ):
@@ -975,27 +1083,67 @@ def persist_tv_presets_duckdb(
 
     from tier0_sota.live.paper_farm import open_bounded_duckdb
 
+    for preset in presets:
+        append_row(preset)
+    retained = {item["alert_id"]: item for item in document.get("presets", ())}
+    for row in rows:
+        retained.pop(row[0], None)
+    restored: list[str] = []
+
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     parquet_path = duckdb_path.with_name("tv_staged_presets.parquet")
-    with open_bounded_duckdb(duckdb_path) as conn:
-        conn.execute(_DUCKDB_BASE_SCHEMA_SQL)
-        for alter_sql in _DUCKDB_ALTER_STMTS:
-            conn.execute(alter_sql)
+    with open_bounded_duckdb(duckdb_path) as conn, ExitStack() as files:
+        _ensure_presets_table(conn)
         conn.execute(_DUCKDB_CONTRACTS_SCHEMA_SQL)
         conn.execute("BEGIN TRANSACTION")
         try:
-            conn.executemany(_DUCKDB_INSERT_SQL, rows)
+            if retained:
+                found = conn.execute(
+                    "SELECT alert_id FROM tv_staged_presets WHERE alert_id IN (SELECT unnest(?))",
+                    [list(retained)],
+                ).fetchall()
+                for (key,) in found:
+                    retained.pop(key)
+                for key, item in retained.items():
+                    _check_staged_row(item, document)
+                    append_row(item, restoring=True)
+                    restored.append(key)
+            if restore_only and not rows:
+                # A healthy refresh with no pruning should not republish the file.
+                conn.execute("ROLLBACK")
+                return []
+            for refused in document.get("refused_records", ()):
+                conn.execute(
+                    "UPDATE tv_staged_presets SET status='REFUSED' WHERE alert_id=?",
+                    [refused["alert_id"]],
+                )
+            if rows:
+                conn.executemany(_DUCKDB_INSERT_SQL, rows)
             if contract_rows:
                 conn.executemany(_DUCKDB_CONTRACTS_INSERT_SQL, contract_rows)
+            td = files.enter_context(
+                TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.")
+            )
+            tmp_pq = Path(td) / parquet_path.name
+            conn.table("tv_staged_presets").write_parquet(str(tmp_pq))
+            with tmp_pq.open("rb") as snapshot:
+                os.fsync(snapshot.fileno())
+            tmp_json = files.enter_context(_prepared_json(*publication)) if publication else None
             conn.execute("COMMIT")
-        except Exception:
+        except BaseException:
             with suppress(Exception):
                 conn.execute("ROLLBACK")
             raise
-        with TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.") as td:
-            tmp_pq = Path(td) / "tv_staged_presets.parquet"
-            conn.table("tv_staged_presets").write_parquet(str(tmp_pq))
-            os.replace(tmp_pq, parquet_path)
+        # Only the final JSON rename makes a preset actionable. An interrupted
+        # publication can leave audit history ahead of the order desk.
+        if restored:
+            logging.getLogger(__name__).warning(
+                "Restored staged audit rows: %s", ", ".join(restored)
+            )
+        os.replace(tmp_pq, parquet_path)
+        if publication and tmp_json is not None:
+            os.replace(tmp_json, publication[0])
+    return restored
 
 
 def persist_tv_preset_duckdb(
@@ -1069,6 +1217,7 @@ def _staged_file_lock(
     staged_path: Path, *, attempts: int = _STAGED_LOCK_ATTEMPTS
 ) -> Generator[None]:
     """Serialize staged JSON + DuckDB read/merge/write across threads and OS processes."""
+    _require_native(staged_path)
     staged_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = staged_path.with_name(f".{staged_path.name}.lock").resolve()
     path_lock = _get_staged_path_rlock(lock_path)
@@ -1108,67 +1257,72 @@ def _staged_file_lock(
                 depths.pop(lock_path, None)
 
 
+def _check_staged_row(item: Mapping[str, Any], doc: Mapping[str, Any]) -> None:
+    checked = validate_tv_alert_payload(item, venue=str(item.get("venue")))
+    if checked["alert_id"] != item.get("alert_id") or item.get("semi_auto_confirmed") is not False:
+        raise ValueError("Invalid staged alert ID or confirmation")
+    if _parse_iso_utc(item.get("staged_at_utc")) is None:
+        raise ValueError("Missing staged timestamp")
+    json.dumps(item, allow_nan=False)
+    require_staged_origin(item, doc)
+
+
+def _refusal(item: Mapping[str, Any], reason: str) -> dict[str, str]:
+    return {
+        "alert_id": str(item.get("alert_id") or ""),
+        "symbol": str(item.get("symbol") or ""),
+        "status": "REFUSED",
+        "reason": reason,
+    }
+
+
 def persist_staged_preset_record(
     staged_path: Path,
     preset: Mapping[str, Any],
     *,
-    source: str = "tv_bridge",
-    status: str = "ACTIVE_STAGED",
-    input_form: str | None = None,
+    origin: PresetOrigin,
+    restored_alert_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Commit DuckDB audit first, then merge-upsert staged JSON preserving prior tickets."""
-    aid = str(preset.get("alert_id") or "").strip()
-    if not aid:
-        raise ValueError("Staged preset must carry a stable non-empty alert_id")
-    contract = extract_active_preset_contract(preset, input_form=input_form)
+    """Revalidate retained tickets. Never create an origin for an old row."""
+    aid = str(preset["alert_id"])
+    contract = staged_contract(preset, origin=origin)
     with _staged_file_lock(staged_path):
-        existing: Mapping[str, Any] = {}
-        if staged_path.is_file():
-            loaded = json.loads(staged_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, Mapping):
-                existing = loaded
-        merged_presets: dict[str, Any] = {}
-        legacy_idx = 0
-        raw_existing_presets = existing.get("presets")
-        if isinstance(raw_existing_presets, list):
-            for item in raw_existing_presets:
-                if not isinstance(item, Mapping):
-                    continue
-                item_aid = str(item.get("alert_id") or "").strip()
-                key = item_aid if item_aid else f"__legacy_{legacy_idx}"
-                if not item_aid:
-                    legacy_idx += 1
-                merged_presets[key] = dict(item)
-        merged_presets[aid] = dict(preset)
-
-        raw_contracts = existing.get("preset_contracts_by_alert_id")
-        merged_contracts: dict[str, Any] = (
-            {str(k): v for k, v in raw_contracts.items()}
-            if isinstance(raw_contracts, Mapping)
-            else {}
-        )
-        merged_contracts[aid] = contract
-
-        # Commit durable DuckDB audit + Parquet snapshot BEFORE publishing active JSON ticket.
-        persist_tv_preset_duckdb(
+        existing = read_staged_document(staged_path) if staged_path.is_file() else {}
+        retained: dict[str, Any] = {}
+        contracts: dict[str, Any] = {}
+        refused = []
+        for item in existing.get("presets", []):
+            if not isinstance(item, dict):
+                refused.append(_refusal({}, "Invalid staged row"))
+                continue
+            try:
+                _check_staged_row(item, existing)
+            except (ValueError, TypeError, ArithmeticError) as exc:
+                refused.append(_refusal(item, str(exc)))
+                continue
+            key = item["alert_id"]
+            retained[key] = item
+            contracts[key] = existing["preset_contracts_by_alert_id"][key]
+        retained[aid] = preset
+        contracts[aid] = contract
+        document = {
+            "schema_version": "tier0.staged-tv-presets.v1",
+            "updated_at_utc": datetime.now(UTC).isoformat(),
+            "paper_only": True,
+            "semi_auto_confirmed": False,
+            "live_execution_enabled": False,
+            "presets": list(retained.values()),
+            "preset_contracts_by_alert_id": contracts,
+            "refused_records": refused,
+        }
+        _check_staged_row(preset, document)
+        restored = persist_tv_presets_duckdb(
             _resolve_tv_audit_duckdb_path(staged_path),
-            preset,
-            source=source,
-            status=status,
-            input_form=contract["input_form"],
+            [preset],
+            publication=(staged_path, document),
         )
-        _atomic_write_json(
-            staged_path,
-            {
-                "schema_version": "tier0.staged-tv-presets.v1",
-                "updated_at_utc": datetime.now(UTC).isoformat(),
-                "paper_only": True,
-                "semi_auto_confirmed": False,
-                "live_execution_enabled": False,
-                "presets": list(merged_presets.values()),
-                "preset_contracts_by_alert_id": merged_contracts,
-            },
-        )
+        if restored_alert_ids is not None:
+            restored_alert_ids.extend(restored)
     return contract
 
 
@@ -1180,9 +1334,7 @@ def sync_tv_audit_duckdb_snapshot(duckdb_path: Path) -> bool:
 
     parquet_path = duckdb_path.with_name("tv_staged_presets.parquet")
     with open_bounded_duckdb(duckdb_path) as conn:
-        conn.execute(_DUCKDB_BASE_SCHEMA_SQL)
-        for alter_sql in _DUCKDB_ALTER_STMTS:
-            conn.execute(alter_sql)
+        _ensure_presets_table(conn)
         with TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.") as td:
             tmp_pq = Path(td) / "tv_staged_presets.parquet"
             conn.table("tv_staged_presets").write_parquet(str(tmp_pq))
@@ -2139,6 +2291,22 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.astimezone(UTC) if dt.tzinfo is not None else None
 
 
+def _expired(
+    item: Mapping[str, Any], now: datetime, session: str, max_age_ms: int | None = None
+) -> bool:
+    staged = _parse_iso_utc(item.get("staged_at_utc"))
+    bar_ms = _opt_db_int(item.get("ts_utc_ms"))
+    return (
+        item.get("session") != session
+        or (
+            max_age_ms is not None
+            and bar_ms is not None
+            and int(now.timestamp() * 1000) - bar_ms > max_age_ms
+        )
+        or (staged is not None and now - staged > timedelta(hours=_ARCHIVE_STALE_AGE_HOURS))
+    )
+
+
 def prune_and_archive_staged_presets(
     *,
     staged_path: Path = DEFAULT_PACK_STAGED_PATH,
@@ -2202,7 +2370,7 @@ def prune_and_archive_staged_presets(
             }
 
         try:
-            raw_doc = json.loads(staged_path.read_text(encoding="utf-8"))
+            raw_doc = read_staged_document(staged_path)
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(
                 f"Unable to read staged presets manifest {staged_path}: {exc}"
@@ -2229,24 +2397,22 @@ def prune_and_archive_staged_presets(
         archived_summary: list[dict[str, str]] = []
         seen_ids: set[str] = set()
 
+        refused_records: list[dict[str, str]] = []
         for raw_item in raw_presets:
             if not isinstance(raw_item, Mapping):
+                refused_records.append(_refusal({}, "Invalid staged row"))
                 continue
             item = dict(raw_item)
             aid = str(item.get("alert_id") or "").strip()
             aid_low = aid.lower()
-            sym = str(item.get("symbol") or "").strip().upper()
             if aid_low and aid_low in seen_ids:
                 continue
             if aid_low:
                 seen_ids.add(aid_low)
 
             vp = str(item.get("venue_profile") or "").strip().upper()
-            row_sess = str(item.get("session") or "").strip().upper()
             row_qty = item.get("qty")
             row_confirmed = item.get("semi_auto_confirmed")
-            row_ts_ms = _opt_db_int(item.get("ts_utc_ms"))
-            staged_dt = _parse_iso_utc(item.get("staged_at_utc"))
 
             archive_status: str | None = None
             if aid_low and aid_low in exec_ids:
@@ -2259,29 +2425,22 @@ def prune_and_archive_staged_presets(
                 or row_qty != 1
             ):
                 archive_status = "LEGACY_PRUNED"
-            elif (
-                row_sess != cur_sess
-                or (
-                    max_age_ms is not None
-                    and row_ts_ms is not None
-                    and now_ms - row_ts_ms > max_age_ms
-                )
-                or (
-                    staged_dt is not None
-                    and ts_now - staged_dt > timedelta(hours=_ARCHIVE_STALE_AGE_HOURS)
-                )
-            ):
+            elif _expired(item, ts_now, cur_sess, max_age_ms):
                 archive_status = "EXPIRED_SESSION"
 
             if archive_status is not None:
                 pruned_counts[archive_status] += 1
                 archived_records.append((item, archive_status))
             else:
+                try:
+                    _check_staged_row(item, raw_doc)
+                except (ValueError, TypeError, ArithmeticError) as exc:
+                    refused_records.append(_refusal(item, str(exc)))
+                    continue
                 kept.append(item)
 
         safe_to_archive: list[dict[str, Any]] = []
         archive_meta: dict[str, dict[str, Any]] = {}
-        refused_records: list[dict[str, str]] = []
         for rec, st in archived_records:
             aid = str(rec.get("alert_id") or "").strip()
             sym = str(rec.get("symbol") or "").strip().upper()
@@ -2309,9 +2468,16 @@ def prune_and_archive_staged_presets(
                     }
                 )
                 continue
+            archived_contract = existing_contracts.get(aid)
             try:
-                refuse_live_endpoints(rec)
-            except ValueError as exc:
+                if isinstance(archived_contract, Mapping) and "origin" in archived_contract:
+                    _check_staged_row(rec, raw_doc)
+                else:
+                    # Legacy rows may be archived, never promoted to active presets.
+                    archived_contract = None
+                    validate_tv_alert_payload(rec, venue=str(rec.get("venue") or "IBKR"))
+                    json.dumps(rec, allow_nan=False)
+            except (ValueError, TypeError, ArithmeticError) as exc:
                 refused_records.append(
                     {
                         "alert_id": aid,
@@ -2330,41 +2496,32 @@ def prune_and_archive_staged_presets(
                 "pair_symbol": rec.get("pair_symbol"),
                 "script_kind": rec.get("script_kind"),
                 "order_preset_id": rec.get("order_preset_id"),
+                "archived_contract": archived_contract,
             }
-        if safe_to_archive:
-            persist_tv_presets_duckdb(
+        restored: list[str] = []
+        rewrite = bool(archived_records or refused_records or always_write)
+        if rewrite or kept:
+            kept_contracts = {row["alert_id"]: existing_contracts[row["alert_id"]] for row in kept}
+            document = {
+                "refused_records": refused_records,
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "updated_at_utc": ts_now.isoformat(),
+                "last_pruned_at_utc": ts_now.isoformat(),
+                "active_session": cur_sess,
+                "paper_only": True,
+                "semi_auto_confirmed": False,
+                "live_execution_enabled": False,
+                "pruned_counts": pruned_counts,
+                "presets": kept,
+                "preset_contracts_by_alert_id": kept_contracts,
+            }
+            restored = persist_tv_presets_duckdb(
                 eff_duckdb,
                 safe_to_archive,
                 source="tv_bridge_prune",
                 meta_by_alert_id=archive_meta,
-            )
-
-        kept_contracts: dict[str, Any] = {}
-        for kept_item in kept:
-            kept_aid = str(kept_item.get("alert_id") or "").strip()
-            if not kept_aid:
-                continue
-            existing_c = existing_contracts.get(kept_aid)
-            if isinstance(existing_c, Mapping):
-                kept_contracts[kept_aid] = dict(existing_c)
-            else:
-                kept_contracts[kept_aid] = extract_active_preset_contract(kept_item)
-
-        if archived_records or always_write:
-            _atomic_write_json(
-                staged_path,
-                {
-                    "schema_version": "tier0.staged-tv-presets.v1",
-                    "updated_at_utc": ts_now.isoformat(),
-                    "last_pruned_at_utc": ts_now.isoformat(),
-                    "active_session": cur_sess,
-                    "paper_only": True,
-                    "semi_auto_confirmed": False,
-                    "live_execution_enabled": False,
-                    "pruned_counts": pruned_counts,
-                    "presets": kept,
-                    "preset_contracts_by_alert_id": kept_contracts,
-                },
+                publication=(staged_path, document),
+                restore_only=not rewrite,
             )
 
     return {
@@ -2378,6 +2535,7 @@ def prune_and_archive_staged_presets(
         "refused_records": refused_records,
         "pruned_counts": pruned_counts,
         "archived_alert_ids": archived_summary,
+        "restored_alert_ids": restored,
         "kept_alert_ids": [str(p.get("alert_id") or "") for p in kept],
         "paper_only": True,
         "semi_auto_confirmed": False,
@@ -2456,7 +2614,13 @@ def validate_tv_alert_payload(
         _check_live_intake(m, vu, now_ms, prof, wl_entry, expected_source)
 
     resolved_vp = m.venue_profile or _resolve_default_paper_venue_profile(vu)
-    trig_norm = Decimal(str(float(m.trigger_price)))
+    # Keep the historical spelling for losslessly round-trippable scanner prices.
+    trigger = float(m.trigger_price)
+    if not 0 < trigger < 1e9:
+        raise ValueError("Trigger price outside representable range")
+    trig_norm = Decimal(_decimal_text(m.trigger_price))
+    if trig_norm == trig_norm.to_integral_value():
+        trig_norm = trig_norm.quantize(Decimal("0.0"))
     digest_src = (
         f"{m.symbol}:{m.ts_utc_ms}:{m.side}:{m.session}:{trig_norm}:{q_stop}:{m.trailing_schedule}"
     )
@@ -2594,7 +2758,7 @@ def validate_tv_alert_payload(
         "venue_profile": resolved_vp,
         "session": m.session,
         "order_type": m.order_type,
-        "trigger_price": float(m.trigger_price),
+        "trigger_price": trigger if Decimal(str(trigger)) == m.trigger_price else str(trig_norm),
         "stop_price": float(q_stop),
         "stop_distance_pct": float(stop_dist_pct),
         "limit_collar_bps": m.limit_collar_bps
@@ -2647,9 +2811,24 @@ def validate_tv_alert_payload(
     return staged
 
 
+def _check_replay_bar(preset: Mapping[str, Any]) -> None:
+    # Preview may replay a historical bar under an overnight profile, but cannot
+    # stage a sub-minute, closed-market, or cross-session bell bar.
+    if preset["session"] == "OVERNIGHT":
+        close_ms = preset["ts_utc_ms"]
+        if close_ms % 60_000 != 0:
+            raise ValueError("Expected a confirmed whole-minute bar close")
+        close_session = _eng.classify_us_equity_session_et(close_ms * 1_000_000)
+        if close_session == "CLOSED":
+            raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
+        _check_bar_start(close_ms, close_session)
+
+
 def stage_tv_alert_preset(
     payload: Mapping[str, Any],
     *,
+    origin: PresetOrigin,
+    scan_snapshot: Mapping[str, Any] | None = None,
     staged_path: Path = DEFAULT_STAGED_PATH,
     watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
     venue: str = "IBKR",
@@ -2659,7 +2838,11 @@ def stage_tv_alert_preset(
     observed_data_ts_utc_ms: int | None = None,
 ) -> dict[str, Any]:
     """Validate, prune stale/executed on live intake, deduplicate, and atomically stage preset."""
-    wl_data = _load_watchlist_manifest(watchlist_path)
+    if not isinstance(origin, PresetOrigin):
+        raise ValueError("Unknown staging origin")
+    wl_data = (
+        scan_snapshot if scan_snapshot is not None else _load_watchlist_manifest(watchlist_path)
+    )
     preset = validate_tv_alert_payload(
         payload,
         watchlist_manifest=wl_data,
@@ -2669,30 +2852,24 @@ def stage_tv_alert_preset(
         observed_data_source=observed_data_source,
         observed_data_ts_utc_ms=observed_data_ts_utc_ms,
     )
-    # Preview may replay a historical bar under an overnight profile, but cannot
-    # stage a sub-minute, closed-market, or cross-session bell bar.
-    if not live_intake and preset["session"] == "OVERNIGHT":
-        close_ms = preset["ts_utc_ms"]
-        if close_ms % 60_000 != 0:
-            raise ValueError("Expected a confirmed whole-minute bar close")
-        close_session = _eng.classify_us_equity_session_et(close_ms * 1_000_000)
-        if close_session == "CLOSED":
-            raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
-        _check_bar_start(close_ms, close_session)
+    if not live_intake:
+        _check_replay_bar(preset)
+    restored: list[str] = []
     with _staged_file_lock(staged_path):
         if live_intake and staged_path.is_file():
-            prune_and_archive_staged_presets(
+            report = prune_and_archive_staged_presets(
                 staged_path=staged_path,
                 now_utc=datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC),
             )
+            restored.extend(report.get("restored_alert_ids", []))
         persist_staged_preset_record(
             staged_path,
             preset,
-            source="tv_bridge",
-            status="ACTIVE_STAGED",
-            input_form="tv_alert_v1",
+            origin=origin,
+            restored_alert_ids=restored,
         )
-    return preset
+    # Recovery is a receipt for this run and never part of the stored alert.
+    return {**preset, "restored_alert_ids": restored} if restored else preset
 
 
 def _build_alpaca_paper_data_client() -> Any:
@@ -2775,7 +2952,14 @@ def fetch_live_quote_stage_inputs(
     if session == "OVERNIGHT":
         _check_bar_start(bar_ms, session)
 
-    wl_data = _load_watchlist_manifest(watchlist_path)
+    # Watchlist metadata is optional for quoting. Staging independently requires
+    # a current validated scan, including when the input is missing or damaged.
+    try:
+        wl_data = _load_watchlist_manifest(watchlist_path)
+    except (OSError, ValueError):
+        wl_data = None
+    if not isinstance(wl_data, Mapping) or not isinstance(wl_data.get("entries"), list):
+        wl_data = None
     wl_entry = _lookup_watchlist_entry(wl_data, sym) or {}
     natr_raw = wl_entry.get("natr_pct")
     try:
@@ -2940,6 +3124,18 @@ def fetch_live_quote_stage_inputs(
     }
 
 
+def _current_scan(path: Path, now: datetime) -> dict[str, Any]:
+    from tier0_sota.tv.tickets import _validated_scan
+
+    _, inputs = _validated_scan(
+        path, path.with_name("live_lane_order_preset_bundle.json"), now_utc=now
+    )
+    try:
+        return json.loads(inputs[0], object_pairs_hook=_unique_keys) if inputs else {}
+    except ValueError:
+        return {}
+
+
 def stage_symbol_from_live_quote(
     symbol: str,
     *,
@@ -2961,8 +3157,24 @@ def stage_symbol_from_live_quote(
         data_client=data_client,
         now_utc=now_utc,
     )
+    scan = _current_scan(watchlist_path, now_utc or datetime.now(UTC))
+    sides = {"BUY", "LONG"} if side.strip().upper() == "BUY" else {"SELL", "SHORT", "SELL_SHORT"}
+    if not any(
+        str(row.get("symbol", "")).strip().upper() == symbol.strip().upper()
+        and str(row.get("side", "")).strip().upper() in sides
+        for row in scan.get("entries", ())
+    ):
+        return {
+            "ok": False,
+            "reused": False,
+            "feed": quote_res["feed"],
+            "quote": quote_res["quote"],
+            "message": "Current scan does not hold this symbol and side. Nothing was staged.",
+        }
     preset = stage_tv_alert_preset(
         quote_res["payload"],
+        origin=PresetOrigin.MANUAL_SCAN,
+        scan_snapshot=scan,
         staged_path=staged_path,
         watchlist_path=watchlist_path,
         venue=venue,
@@ -2975,6 +3187,7 @@ def stage_symbol_from_live_quote(
         "ok": True,
         "reused": False,
         "alert_id": preset["alert_id"],
+        "restored_alert_ids": preset.pop("restored_alert_ids", []),
         "feed": quote_res["feed"],
         "quote": quote_res["quote"],
         "preset": preset,
@@ -2997,39 +3210,47 @@ def resolve_or_stage_symbol_alert(
     raw = symbol_or_alert_id.strip()
     if not raw:
         raise ValueError("symbol_or_alert_id must be non-empty")
-    if _HEX_ALERT_ID_RE.match(raw):
-        return {"ok": True, "reused": True, "alert_id": raw.lower()}
-
-    sym = TvAlertV1._clean_symbol(raw)
+    by_id = bool(_HEX_ALERT_ID_RE.fullmatch(raw))
+    sym = "" if by_id else TvAlertV1._clean_symbol(raw)
     side_u = side.strip().upper()
     vu = venue.strip().upper()
     now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     cur_sess = _eng.classify_us_equity_session_et(int(now.timestamp() * 1_000_000_000))
-    if not refresh_quote and cur_sess != "CLOSED":
+    if (by_id or not refresh_quote) and cur_sess != "CLOSED":
         for cand_path in (staged_path, staged_path.parent / "staged_scan_presets.json"):
             if not cand_path.is_file():
                 continue
-            try:
-                doc = json.loads(cand_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            doc = read_staged_document(cand_path)
+            if doc.get("semi_auto_confirmed") is True:
                 continue
-            for row in doc.get("presets", ()):
+            for row in doc["presets"]:
                 if not isinstance(row, Mapping):
                     continue
-                if (
-                    str(row.get("symbol") or "").strip().upper() == sym
-                    and str(row.get("side") or "").strip().upper() == side_u
-                    and str(row.get("venue") or "").strip().upper() == vu
-                    and str(row.get("session") or "").strip().upper() == cur_sess
-                    and row.get("semi_auto_confirmed") is False
-                    and row.get("alert_id")
+                if by_id:
+                    if row.get("alert_id") != raw.lower():
+                        continue
+                elif (
+                    row.get("symbol") != sym or row.get("side") != side_u or row.get("venue") != vu
                 ):
-                    return {
-                        "ok": True,
-                        "reused": True,
-                        "alert_id": str(row["alert_id"]),
-                        "preset": dict(row),
-                    }
+                    continue
+                if _expired(row, now, cur_sess):
+                    continue
+                try:
+                    _check_staged_row(row, doc)
+                except (ValueError, TypeError, ArithmeticError):
+                    continue
+                return {
+                    "ok": True,
+                    "reused": True,
+                    "alert_id": row["alert_id"],
+                    "preset": dict(row),
+                }
+    if by_id:
+        return {
+            "ok": False,
+            "reused": False,
+            "message": "No eligible active ID. Nothing was staged.",
+        }
     return stage_symbol_from_live_quote(
         sym,
         side=cast(Literal["BUY", "SELL"], side_u),
@@ -3044,27 +3265,97 @@ def resolve_or_stage_symbol_alert(
     )
 
 
+def _alert_batch(raw: bytes | str) -> list[Any]:
+    def invalid_number(value: str) -> None:
+        raise ValueError(f"Invalid JSON number {value}")
+
+    decoded = json.loads(
+        raw, object_pairs_hook=_unique_keys, parse_float=Decimal, parse_constant=invalid_number
+    )
+    if decoded == []:
+        raise ValueError("Alert batch must not be empty")
+    return decoded if isinstance(decoded, list) else [decoded]
+
+
+def _ingest_alerts(
+    raw: bytes | str, *, staged_path: Path, watchlist_path: Path, venue: str
+) -> dict[str, Any]:
+    """Validate the full batch before storing it outside the order-facing tables."""
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    items = _alert_batch(raw)
+    receipt: dict[str, Any]
+    if any(is_tv_display_alert_payload(item) for item in items):
+        if not all(is_tv_display_alert_payload(item) for item in items):
+            raise ValueError("Cannot mix display and TvAlertV1 messages")
+        receipt = _build_read_only_display_alert_receipt(items)
+    else:
+        wl = _load_watchlist_manifest(watchlist_path)
+        alerts = [
+            {
+                **validate_tv_alert_payload(item, watchlist_manifest=wl, venue=venue),
+                "order_eligible": False,
+                "stageable": False,
+            }
+            for item in items
+        ]
+        for alert in alerts:
+            _check_replay_bar(alert)
+            alert.pop("staged_at_utc")
+        receipt = {
+            "ok": True,
+            "mode": "display_only",
+            "display_alerts": alerts,
+            "display_alert_count": len(alerts),
+            "order_eligible": False,
+            "staged_count": 0,
+            "presets": [],
+        }
+    receipt["message"] = "Stored for display only. Nothing was staged."
+    # A scan can legitimately share an ID with a pasted wire. Do not upsert by ID.
+    rows = [
+        (
+            item.get("alert_id") or item.get("display_alert_id"),
+            json.dumps(item, allow_nan=False, default=str),
+        )
+        for item in receipt["display_alerts"]
+    ]
+    db = _resolve_tv_audit_duckdb_path(staged_path)
+    _require_native(db)
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with open_bounded_duckdb(db) as conn:
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            _ensure_presets_table(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS tv_display_alerts (alert_id VARCHAR, "
+                "status VARCHAR, payload JSON, received_at TIMESTAMPTZ)"
+            )
+            conn.executemany(
+                "INSERT INTO tv_display_alerts VALUES (?, 'DISPLAY_ONLY', ?, CURRENT_TIMESTAMP)",
+                rows,
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return receipt
+
+
 def ingest_alerts_file(
     alert_file: Path,
     *,
     staged_path: Path = DEFAULT_STAGED_PATH,
     watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
     venue: str = "IBKR",
-    live_intake: bool = False,
 ) -> list[dict[str, Any]]:
-    """Ingest one alert JSON object or list of alert objects from disk."""
-    raw = json.loads(alert_file.read_text(encoding="utf-8"))
-    items = raw if isinstance(raw, list) else [raw]
-    return [
-        stage_tv_alert_preset(
-            cast(Mapping[str, Any], i),
-            staged_path=staged_path,
-            watchlist_path=watchlist_path,
-            venue=venue,
-            live_intake=live_intake,
-        )
-        for i in items
-    ]
+    """Store alerts for display only and return the checked rows."""
+    return _ingest_alerts(
+        _read_regular_bytes_nofollow(alert_file),
+        staged_path=staged_path,
+        watchlist_path=watchlist_path,
+        venue=venue,
+    )["display_alerts"]
 
 
 def _first_hint_rank_score(entry: Mapping[str, Any]) -> float:
@@ -3153,7 +3444,9 @@ def stage_first_hint_top_candidates(
     if not watchlist_path.is_file():
         raise ValueError(f"Missing watchlist/movers manifest: {watchlist_path}")
 
-    movers_doc = _load_watchlist_manifest(watchlist_path) or {}
+    movers_doc = _current_scan(watchlist_path, now_utc or datetime.now(UTC))
+    if not movers_doc:
+        raise ValueError("A current movers scan is required for first-hint staging")
     candidates = _extract_first_hint_candidates(movers_doc)
     resolved_vp = (
         venue_profile.strip().upper() if venue_profile else _resolve_default_paper_venue_profile(vu)
@@ -3356,6 +3649,8 @@ def stage_first_hint_top_candidates(
         staged.append(
             stage_tv_alert_preset(
                 payload,
+                origin=PresetOrigin.SCAN,
+                scan_snapshot=movers_doc,
                 staged_path=staged_path,
                 watchlist_path=watchlist_path,
                 venue=vu,
@@ -3367,6 +3662,7 @@ def stage_first_hint_top_candidates(
     return {
         "ok": True,
         "staged_count": len(staged),
+        "restored_alert_ids": [aid for row in staged for aid in row.pop("restored_alert_ids", [])],
         "disarmed_false_alarms_count": len(disarmed_records),
         "disarm_reasons": disarmed_records,
         "decisive_min_score": float(min_decisive_score),
@@ -3460,7 +3756,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--side", default="BUY", choices=("BUY", "SELL", "buy", "sell"))
     p.add_argument("--refresh-quote", action="store_true")
     p.add_argument("--print-alert-id", action="store_true")
-    p.add_argument("--live-intake", action="store_true")
     a = p.parse_args(argv)
     if a.stage_first_hint_top is not None:
         res = stage_first_hint_top_candidates(
@@ -3469,7 +3764,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             watchlist_path=a.watchlist_path,
             venue=a.venue,
             venue_profile=a.venue_profile,
-            live_intake=a.live_intake,
         )
         print(json.dumps(res, indent=2))
         return
@@ -3511,6 +3805,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 venue_profile=a.venue_profile,
                 refresh_quote=a.refresh_quote,
             )
+        if not res["ok"]:
+            print(json.dumps(res, indent=2), file=sys.stderr if a.print_alert_id else sys.stdout)
+            raise SystemExit(1)
         if a.print_alert_id:
             if "quote" in res:
                 q = res["quote"]
@@ -3526,52 +3823,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(json.dumps(res, indent=2))
         return
     if a.validate_display_alert is not None:
-        if a.live_intake:
-            raise ValueError(
-                "tier0.tv-display-alert.v1 is strictly read-only display telemetry and "
-                "cannot enter --live-intake"
-            )
-        if a.validate_display_alert == "-":
-            raw_disp = json.loads(sys.stdin.read())
-        else:
-            raw_disp = json.loads(
-                _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode("utf-8")
-            )
-        disp_items = raw_disp if isinstance(raw_disp, list) else [raw_disp]
-        print(json.dumps(_build_read_only_display_alert_receipt(disp_items), indent=2))
-        return
-    if a.ingest_stdin or a.ingest_file is not None:
-        if a.ingest_stdin:
-            raw = json.loads(sys.stdin.read())
-        else:
-            raw = json.loads(_read_regular_bytes_nofollow(a.ingest_file).decode("utf-8"))
-        items = raw if isinstance(raw, list) else [raw]
-        has_display = any(is_tv_display_alert_payload(item) for item in items)
-        if has_display:
-            if a.live_intake:
-                raise ValueError(
-                    "tier0.tv-display-alert.v1 is strictly read-only display telemetry and "
-                    "cannot enter --live-intake"
-                )
-            if not all(is_tv_display_alert_payload(item) for item in items):
-                raise ValueError(
-                    "Cannot mix read-only tier0.tv-display-alert.v1 with stageable "
-                    "tier0.tv-alert.v1 payloads in one batch"
-                )
-            print(json.dumps(_build_read_only_display_alert_receipt(items), indent=2))
-            return
-        # Stage the exact already-parsed immutable batch (zero file-reopen TOCTOU).
-        staged = [
-            stage_tv_alert_preset(
-                cast(Mapping[str, Any], item),
-                staged_path=a.staged_path,
-                watchlist_path=a.watchlist_path,
-                venue=a.venue,
-                live_intake=a.live_intake,
-            )
-            for item in items
-        ]
-    print(json.dumps({"ok": True, "staged_count": len(staged), "presets": staged}, indent=2))
+        path = a.validate_display_alert
+        data = sys.stdin.read() if path == "-" else _read_regular_bytes_nofollow(Path(path))
+        result = _build_read_only_display_alert_receipt(_alert_batch(data))
+    else:
+        data = sys.stdin.read() if a.ingest_stdin else _read_regular_bytes_nofollow(a.ingest_file)
+        result = _ingest_alerts(
+            data, staged_path=a.staged_path, watchlist_path=a.watchlist_path, venue=a.venue
+        )
+    print(json.dumps(result, indent=2, allow_nan=False, default=str))
 
 
 if __name__ == "__main__":
