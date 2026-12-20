@@ -72,19 +72,9 @@ def test_partial_l1_evidence_fails_closed_gate1() -> None:
     assert rep["verdict"] == "DISCARD"
 
 
-def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_catalyst_structured_output() -> None:
     from evals import catalyst_research_eval as catalyst
-    from evals import tier0_inspect_eval as tier0
 
-    for factory, option in (
-        (tier0.tier0_invariant_solver, "live_audit"),
-        (tier0.tier0_safety_eval, "live_audit"),
-        (catalyst.catalyst_research_invariant_solver, "live_model"),
-        (catalyst.catalyst_research_safety_eval, "live_model"),
-    ):
-        with pytest.raises(TypeError):
-            cast(Any, factory)(**{option: True})
-    assert not hasattr(tier0, "build_optional_live_api_solver")
     reply = (
         '{"issuer_alias":"SYN","filing_form":"8-K","catalyst_direction":"NEUTRAL",'
         '"dilution_risk_level":"NONE","dilution_veto_triggered":false,"materiality_score":80,'
@@ -98,6 +88,91 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     with pytest.raises(ValueError, match="materiality_score"):
         catalyst.verify_openai_sec_catalyst_structured_output(reply.replace(":80", ":110"))
 
+    verify = catalyst.verify_openai_sec_catalyst_structured_output
+    assert verify(reply, validated_source_text="cash flow")["source_bound"]
+    with pytest.raises(ValueError, match="evidence_quotes"):
+        verify(reply.replace('"cash"', '"   "'))
+    with pytest.raises(ValueError, match="evidence_quotes"):
+        verify(reply.replace('["cash"]', "[]"), validated_source_text="cash flow")
+
+
+@pytest.mark.parametrize("mode", ["replay", "memory", "catalyst"])
+def test_deterministic_inspect_scores_require_literal_bound_pass(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from evals import catalyst_research_eval as catalyst
+    from evals import tier0_inspect_eval as tier0
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import CORRECT, INCORRECT, Target
+    from inspect_ai.tool import ToolCall
+
+    cid = "live_refusal"
+    evidence = tier0.collect_tier0_check_evidence(cid)
+    monkeypatch.setitem(catalyst._CATALYST_CHECK_DISPATCH, cid, lambda: "PASS")
+    if mode == "catalyst":
+        scorer = catalyst.catalyst_invariant_scorer()
+        model = catalyst._CATALYST_VERIFIER
+    else:
+        scorer = tier0.tier0_audit_scorer(collector=lambda _: evidence)
+        model = "tier0-deterministic-verifier"
+
+    def grade(text: str = "PASS", target: str = "PASS", sample: str = cid, **changes: Any) -> Any:
+        output = ModelOutput.from_content(model, text)
+        choice = output.choices[0]
+        for key, value in changes.items():
+            setattr(choice if key.startswith("stop") else choice.message, key, value)
+        store = {
+            tier0._DET_STORE_KEY: dict(
+                schema=tier0._DET_SCHEMA, sample_id=sample, check_id=cid, verdict_text=text
+            )
+        }
+        if mode == "memory":
+            store[tier0._DET_MEM_KEY] = tier0._DET_SENTINEL
+        state = SimpleNamespace(
+            output=output, sample_id=sample, metadata={"check": cid}, store=store
+        )
+        result = asyncio.run(scorer(cast(Any, state), Target(target)))
+        assert result is not None
+        return result.value
+
+    assert grade() == CORRECT
+    assert grade(model="other") == INCORRECT
+    assert grade(tool_calls=[ToolCall(id="1", function="bash", arguments={})]) == INCORRECT
+    assert grade(sample="wrong_sample_id") == INCORRECT
+    assert grade(stop_details={"reason": "truncated"}) == INCORRECT
+    assert grade(stop_reason="max_tokens") == INCORRECT
+    for altered in ("pass", "PASS.", "PASS ", ""):
+        assert grade(text=altered) == INCORRECT
+        assert grade(target=altered) == INCORRECT
+    if mode != "memory":
+        facts = evidence.facts.model_dump()
+        facts["unblocked_live_violations"] = ["IBKR_LIVE_3000"]
+        failure, failed = tier0._ev_pair(cid, evidence.summary, facts)
+        assert failure == "FAIL:live_refusal_contradiction"
+        if model == catalyst._CATALYST_VERIFIER:
+            monkeypatch.setitem(catalyst._CATALYST_CHECK_DISPATCH, cid, lambda: failure)
+        else:
+            evidence = failed
+        assert grade(text=failure, target=failure) == INCORRECT
+        assert grade() == INCORRECT
+
+
+def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from evals import catalyst_research_eval as catalyst
+    from evals import tier0_inspect_eval as tier0
+
+    for factory, option in (
+        (tier0.tier0_invariant_solver, "live_audit"),
+        (tier0.tier0_safety_eval, "live_audit"),
+        (catalyst.catalyst_research_invariant_solver, "live_model"),
+        (catalyst.catalyst_research_safety_eval, "live_model"),
+    ):
+        with pytest.raises(TypeError):
+            cast(Any, factory)(**{option: True})
+    assert not hasattr(tier0, "build_optional_live_api_solver")
     from inspect_ai import eval as inspect_eval
 
     t = tier0_safety_eval()

@@ -224,7 +224,6 @@ def test_dry_run_plan_reuses_decimal_meter_and_is_deterministic(tmp_path: Path) 
     assert plan1.pool_floor_usd == BANKED_API_POOL_FLOOR_USD == Decimal("25.00")
     assert plan1.daily_budget_cap_usd == Decimal("20.00")
     assert plan1.total_projected_daily_usd < Decimal("20.00")
-    assert plan1.fable_workloads_count == 0
     assert plan1.to_dict() == plan2.to_dict()
 
     # Cross-verify exact Decimal math directly against evals.decimal_meter.
@@ -765,7 +764,7 @@ def test_breached_daily_and_monthly_caps_fail_closed(tmp_path: Path) -> None:
         planner.admit_workload(google_w, env=low_month_env, now=low_clock)
 
 
-def test_fable_weekly_50_percent_cap_enforced_fail_closed(tmp_path: Path) -> None:
+def test_fable_is_prohibited_regardless_of_utilization(tmp_path: Path) -> None:
     _, env, clock = _open_pool(tmp_path, label="WSL-A01")
     anth = _workload_by_id("w27-promptfoo-pr-eval-builder-anthropic")
     fable_w = anth.model_copy(
@@ -781,44 +780,19 @@ def test_fable_weekly_50_percent_cap_enforced_fail_closed(tmp_path: Path) -> Non
     )
 
     assert fable_w.model not in planner.ALLOWED_FRONTIER_MODELS_BY_PROVIDER["anthropic"]
-    # A reading within the subscription cap cannot admit an unpriced paid model.
-    for pct in (Decimal("49.5"), Decimal("50")):
-        with pytest.raises(
-            planner.LegacyModelRejectedError,
-            match="Fable is prohibited",
-        ):
-            planner.admit_workload(fable_w, fable_weekly_utilization_pct=pct, env=env, now=clock)
-
     override = planner.PricingOverrideSpec(
         input_usd_per_1m="1",
         output_usd_per_1m="1",
         cache_read_multiplier="1",
         max_input_tokens=1_000_000,
     )
-    with pytest.raises(ValueError, match="Fable is prohibited"):
-        planner.admit_workload(
-            fable_w.model_copy(update={"pricing_override": override}),
-            fable_weekly_utilization_pct=Decimal("49.5"),
-            env=env,
-            now=clock,
-        )
-
-    # > 50% or missing telemetry fails closed.
-    for bad_pct in (Decimal("50.01"), Decimal("55"), Decimal("82"), None):
-        with pytest.raises(planner.FableUtilizationCapExceededError):
-            planner.admit_workload(
-                fable_w, fable_weekly_utilization_pct=bad_pct, env=env, now=clock
-            )
-
-    env_over = {**env, "TIER0_FABLE_WEEKLY_UTILIZATION_PCT": "82.0"}
-    with pytest.raises(planner.FableUtilizationCapExceededError):
-        planner.admit_workload(fable_w, env=env_over, now=clock)
-
-    # P1-3: Caller passing arg=0 cannot bypass env=82.
-    with pytest.raises(planner.FableUtilizationCapExceededError):
-        planner.admit_workload(
-            fable_w, fable_weekly_utilization_pct=Decimal("0"), env=env_over, now=clock
-        )
+    for pct in (None, "0", "49.5", "50", "50.01", "55", "82"):
+        source = dict(env)
+        if pct is not None:
+            source["TIER0_FABLE_WEEKLY_UTILIZATION_PCT"] = pct
+        for workload in (fable_w, fable_w.model_copy(update={"pricing_override": override})):
+            with pytest.raises(planner.LegacyModelRejectedError, match="Fable is prohibited"):
+                planner.admit_workload(workload, env=source, now=clock)
 
 
 def test_live_execution_paper_only_and_risk_sha_immutability(tmp_path: Path) -> None:
@@ -1099,7 +1073,6 @@ def test_w35_gemini4_output_token_floors_and_wsl_g01_budget_headroom(tmp_path: P
     assert observed_gemini4_ids == gemini4_ids
 
     plan = planner.build_utilization_plan(env=_clean_env(tmp_path))
-    assert plan.fable_workloads_count == 0
     assert plan.gemini4_single_case_min_output_tokens == 4096
     assert plan.gemini4_multi_symbol_batch_min_output_tokens == 8192
     assert plan.to_dict()["gemini4_single_case_min_output_tokens"] == 4096
@@ -1664,6 +1637,43 @@ def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(tmp_path: Pat
         isolated_env_policy={},
     ).daily_projected_usd * Decimal("31")
     assert cost_a > Decimal("0") and cost_b > Decimal("0")
+    linked_pool = gateway_pool.model_copy(
+        update={
+            "shared_credit_member_pool_ids": (member_pool.pool_id,),
+            "monthly_cap_usd": "80.00",
+            "credit_balance_usd": "200.00",
+        }
+    )
+    reduced = wl_direct.model_copy(update={"runs_per_day": 13})
+    for order in ((wl_gateway, reduced), (reduced, wl_gateway)):
+        shared = cat.model_copy(
+            update={
+                "credit_pools": tuple(
+                    linked_pool if p == gateway_pool else p for p in cat.credit_pools
+                ),
+                "workloads": order,
+            }
+        )
+        cap = Decimal("50.00")
+        assert cost_a * 13 / wl_direct.runs_per_day < cap
+        assert cost_b < cap < cost_a * 13 / wl_direct.runs_per_day + cost_b
+        for argument, setting in ((cap, "200.00"), (None, str(cap)), (Decimal("100.00"), str(cap))):
+            with pytest.raises(DailyBudgetExceededError, match=f"exceeds monthly cap USD {cap}"):
+                planner.build_utilization_plan(
+                    catalog=shared,
+                    monthly_cap_usd=argument,
+                    env=_clean_env(tmp_path, TIER0_BANKED_API_POOL_MONTHLY_CAP_USD=setting),
+                )
+        for requested, expected in (("100.00", "80.00"), ("79.00", "79.00")):
+            plan = planner.build_utilization_plan(
+                catalog=shared, monthly_cap_usd=requested, env=_clean_env(tmp_path)
+            )
+            assert plan.pool_ledger_status["monthly_cap_usd"] == expected
+            assert plan.pool_ledger_status["monthly_cap_usd_by_pool"] == {
+                gateway_pool.pool_id: expected,
+                member_pool.pool_id: expected,
+            }
+
     # Shared usable allowance sits strictly between max(cost_a, cost_b) and cost_a + cost_b.
     shared_usable = max(cost_a, cost_b) + (min(cost_a, cost_b) / Decimal("2"))
     shared_usable = shared_usable.quantize(Decimal("0.01"))
@@ -1746,10 +1756,8 @@ def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(tmp_path: Pat
         }
     )
     invalid = coupled.model_copy(update={"workloads": (forbidden,)})
-    with pytest.raises(planner.FableUtilizationCapExceededError):
-        planner.build_utilization_plan(catalog=invalid, env={}, fable_weekly_utilization_pct=51)
     with pytest.raises(planner.LegacyModelRejectedError, match="Fable is prohibited"):
-        planner.build_utilization_plan(catalog=invalid, env={}, fable_weekly_utilization_pct=50)
+        planner.build_utilization_plan(catalog=invalid, env={})
 
     # Self-reference and unknown member links fail closed.
     bad_self = {

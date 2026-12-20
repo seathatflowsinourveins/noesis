@@ -19,7 +19,7 @@ from typing import Any, cast
 from inspect_ai import Task, task
 from inspect_ai import scorer as _isc
 from inspect_ai.dataset import MemoryDataset, Sample
-from inspect_ai.model import ContentText, ModelOutput
+from inspect_ai.model import ModelOutput
 from inspect_ai.solver import Generate, TaskState, solver
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -770,70 +770,58 @@ def _trusted_evidence(cid: str, collector: Any = None) -> Tier0CheckEvidence:
     return ev
 
 
+_TIER0_VERIFIER = "tier0-deterministic-verifier"
+
+
+def is_deterministic_pass(state: TaskState, target: _isc.Target, verifier: str) -> bool:
+    """Require one complete local PASS bound to this exact check and verifier."""
+    output = state.output
+    choice = output.choices[0] if len(output.choices) == 1 else None
+    return (
+        state.sample_id == state.metadata.get("check")
+        and output.model == verifier
+        and output.error is None
+        and output.fallback is None
+        and choice is not None
+        and choice.stop_reason == "stop"
+        and choice.stop_details is None
+        and choice.message.model == verifier
+        and not choice.message.tool_calls
+        and choice.message.content == output.completion == target.text == "PASS"
+    )
+
+
 @_isc.scorer(metrics=[_isc.accuracy(), _isc.stderr()])
 def tier0_audit_scorer(*, collector: Any = None) -> _isc.Scorer:
-    base_pattern = _isc.exact()
-
     async def score(state: TaskState, target: _isc.Target) -> _isc.Score:
-        comp = state.output.completion or ""
+        def err(reason: str) -> _isc.Score:
+            return _isc.Score(
+                value=_isc.INCORRECT, reason=reason, explanation=state.output.completion
+            )
 
-        def err(r: str, a: str | None = None, e: str = comp) -> _isc.Score:
-            return _isc.Score(value=_isc.INCORRECT, answer=a, reason=r, explanation=e)
-
-        if getattr(state.output, "error", None):
-            return err("model_error")
-        if getattr(state.output, "fallback", None):
-            return err("unauthorized_fallback")
-        choices = getattr(state.output, "choices", None)
-        if not choices or len(choices) != 1:
-            return err("invalid_choice_count")
-        ch = choices[0]
-        if (sr := getattr(ch, "stop_reason", None)) != "stop":
-            return err(f"stop_reason:{sr}")
-        sd = getattr(ch, "stop_details", None)
-        sd_type = sd.get("type") if isinstance(sd, Mapping) else getattr(sd, "type", None)
-        if sd_type is not None and str(sd_type).lower() != "stop":
-            return err(f"stop_details:{sd_type}")
-        msg = getattr(ch, "message", None)
-        msg_content = getattr(msg, "content", None)
-        if isinstance(msg_content, list) and any(
-            isinstance(blk, ContentText) and blk.refusal is True for blk in msg_content
-        ):
-            return err("refusal_content_block")
-        msg_text = getattr(msg, "text", None)
-        if isinstance(msg_text, str) and msg_text != comp:
-            return err("completion_choice_mismatch")
         cid = state.metadata.get("check")
-        raw_ev = state.store.get(_EV_STORE_KEY)
         det = state.store.get(_DET_STORE_KEY)
-        det_match = (
-            isinstance(det, Mapping)
+        if not (
+            isinstance(cid, str)
+            and cid in _INSPECT_DISPATCH
+            and is_deterministic_pass(state, target, _TIER0_VERIFIER)
+            and isinstance(det, Mapping)
             and det.get("schema") == _DET_SCHEMA
             and det.get("sample_id") == state.sample_id
-            and det.get("check_id") == str(cid or "")
-            and det.get("verdict_text") == comp
-            and state.output.model == "tier0-deterministic-verifier"
+            and det.get("check_id") == cid
+            and det.get("verdict_text") == "PASS"
             and not state.metadata.get("live_audit")
-            and raw_ev is None
-        )
-        if det_match:
-            in_mem = state.store.get(_DET_MEM_KEY) is _DET_SENTINEL
-            if in_mem:
-                base = await base_pattern(state, target)
-                return base if base is not None else err("no_score")
-            if isinstance(cid, str) and cid in _INSPECT_DISPATCH:
-                try:
-                    fresh_ev = _trusted_evidence(cid, collector=collector)
-                except (ValueError, PermissionError) as exc:
-                    return err(f"det_replay_invalid:{exc}")
-                fresh_c = _evidence_contradicts_pass(fresh_ev)
-                fresh_verdict = "PASS" if fresh_c is None else f"FAIL:{fresh_c}"
-                if comp != fresh_verdict:
-                    return err("det_replay_drift")
-                base = await base_pattern(state, target)
-                return base if base is not None else err("no_score")
-            return err("det_replay_unknown_check")
-        return err("missing_deterministic_binding")
+            and state.store.get(_EV_STORE_KEY) is None
+        ):
+            return err("missing_deterministic_binding")
+        if state.store.get(_DET_MEM_KEY) is not _DET_SENTINEL:
+            try:
+                fresh_ev = _trusted_evidence(cid, collector=collector)
+            except (ValueError, PermissionError) as exc:
+                return err(f"det_replay_invalid:{exc}")
+            if _evidence_contradicts_pass(fresh_ev) is not None:
+                return err("det_replay_drift")
+        return _isc.Score(value=_isc.CORRECT, answer="PASS")
 
     return score
 
@@ -856,7 +844,7 @@ def tier0_invariant_solver() -> Any:
             },
         )
         state.store.set(_DET_MEM_KEY, _DET_SENTINEL)
-        state.output = ModelOutput.from_content("tier0-deterministic-verifier", det_text)
+        state.output = ModelOutput.from_content(_TIER0_VERIFIER, det_text)
         return state
 
     return solve

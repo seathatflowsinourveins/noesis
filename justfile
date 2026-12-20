@@ -2547,7 +2547,7 @@ _pr-codex:
     just codex-review "{{review_dir}}/codex.md" "{{review_prompt}}" --ephemeral > "{{review_dir}}/codex.log" 2>&1
 
 _pr-claude:
-    claude -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob --add-dir "{{review_dir}}" --no-session-persistence -- "{{review_prompt}}" > "{{review_dir}}/claude.md" 2> "{{review_dir}}/claude.log"
+    env -u ANTHROPIC_API_KEY claude --model claude-opus-5-5 -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob --add-dir "{{review_dir}}" --no-session-persistence -- "{{review_prompt}}" > "{{review_dir}}/claude.md" 2> "{{review_dir}}/claude.log"
 
 _pr-pi:
     just review-pi "{{review_prompt}}" > "{{review_dir}}/pi.json" 2> "{{review_dir}}/pi.log"

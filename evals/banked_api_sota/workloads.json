@@ -20,7 +20,6 @@
     "dotenv_path": "/dev/null",
     "pool_floor_usd": "25.00",
     "daily_budget_cap_usd": "20.00",
-    "fable_weekly_cap_pct": "50",
     "gemini4_single_case_min_output_tokens": 4096,
     "gemini4_multi_symbol_batch_min_output_tokens": 8192,
     "immutable_risk_kernel": "src/tier0_sota/risk.py",

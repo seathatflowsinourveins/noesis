@@ -76,6 +76,10 @@ def test_unknown_model_cannot_spend(provider: dm.GenAiProvider) -> None:
             )
         with pytest.raises(PermissionError):
             dm.resolve_banked_api_transport(model=name, env={})
+        with pytest.raises(ValueError, match="Fable is prohibited"):
+            dm.compute_prompt_cache_telemetry(
+                None, provider=provider, model=name, allow_unpriced=True
+            )
 
     with pytest.raises(ValueError, match="Unknown model pricing"):
         dm._assert_projected_spend_within_budget(
@@ -86,6 +90,49 @@ def test_unknown_model_cannot_spend(provider: dm.GenAiProvider) -> None:
             daily_budget_usd=Decimal("1"),
             is_batch=False,
         )
+
+
+def test_pinned_pricing_cannot_be_overridden() -> None:
+    zero = dm.ModelPricing(Decimal("0"), Decimal("0"), Decimal("0"))
+    model = "google/gemini-4-carbon"
+    with pytest.raises(ValueError, match="pinned"):
+        dm.resolve_model_pricing("google", model, pricing_override=zero)
+    with pytest.raises(ValueError, match="pinned"):
+        dm.compute_prompt_cache_telemetry(
+            None, provider="google", model=model, pricing_override=zero, allow_unpriced=True
+        )
+    with pytest.raises(ValueError, match="pinned"):
+        dm._assert_projected_spend_within_budget(
+            provider="google",
+            model=model,
+            pricing_override=zero,
+            estimated_input_tokens=1,
+            max_output_tokens=1,
+            is_batch=False,
+            daily_budget_usd=Decimal(1),
+        )
+    assert dm.resolve_model_pricing("google", "future-unpriced", pricing_override=zero) == zero
+
+
+def test_projected_spend_rejects_invalid_token_counts() -> None:
+    counts: dict[str, Any] = dict(
+        estimated_input_tokens=1,
+        max_output_tokens=1,
+        estimated_cache_write_1h_tokens=0,
+        estimated_cache_write_5m_tokens=0,
+    )
+    for field in counts:
+        for invalid in (-1, True, False):
+            values = counts.copy()
+            values[field] = invalid
+            with pytest.raises(ValueError, match=field):
+                dm._assert_projected_spend_within_budget(
+                    provider="anthropic",
+                    model="claude-opus-5-5",
+                    is_batch=False,
+                    daily_budget_usd=Decimal(1),
+                    **values,
+                )
 
 
 def test_astra_long_context_and_write_costs() -> None:

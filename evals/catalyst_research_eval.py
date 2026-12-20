@@ -402,25 +402,16 @@ _CATALYST_VERIFIER = "tier0-catalyst-deterministic-verifier"
 def catalyst_invariant_scorer() -> Scorer:
     """Only credit a complete, literal PASS from the local check, including on replay."""
 
+    from evals.tier0_inspect_eval import is_deterministic_pass
+
     async def score(state: TaskState, target: Target) -> Score:
-        output = state.output
         check = _CATALYST_CHECK_DISPATCH.get(str(state.metadata.get("check", "")))
-        choice = output.choices[0] if len(output.choices) == 1 else None
         passed = (
             check is not None
-            and state.sample_id == state.metadata.get("check")
-            and output.model == _CATALYST_VERIFIER
-            and output.error is None
-            and output.fallback is None
-            and choice is not None
-            and choice.stop_reason == "stop"
-            and choice.stop_details is None
-            and choice.message.model == _CATALYST_VERIFIER
-            and not choice.message.tool_calls
-            and choice.message.content == output.completion == target.text == "PASS"
+            and is_deterministic_pass(state, target, _CATALYST_VERIFIER)
             and check() == "PASS"
         )
-        return Score(value=CORRECT if passed else INCORRECT, answer=output.completion)
+        return Score(value=CORRECT if passed else INCORRECT, answer=state.output.completion)
 
     return score
 
@@ -839,8 +830,10 @@ def verify_openai_sec_catalyst_structured_output(
         raise ValueError(f"confidence must be number in [0, 1], got {conf!r}")
 
     quotes: list[str] = parsed["evidence_quotes"]
-    if type(quotes) is not list or not all(type(q) is str for q in quotes):
-        raise ValueError("evidence_quotes must be a list of strings")
+    if type(quotes) is not list or not all(type(q) is str and q.strip() for q in quotes):
+        raise ValueError("evidence_quotes must be a list of non-empty strings")
+    if validated_source_text is not None and not quotes:
+        raise ValueError("evidence_quotes required for source verification")
 
     rationale = parsed["rationale"]
     if type(rationale) is not str or not rationale.strip():
@@ -956,7 +949,7 @@ def verify_openai_sec_catalyst_structured_output(
                     f"Unattributed evidence_quotes[{quote_idx}] not found in "
                     f"validated_source_text: {quote!r}"
                 )
-        source_bound = bool(quotes)
+        source_bound = True
 
     return {
         **parsed,

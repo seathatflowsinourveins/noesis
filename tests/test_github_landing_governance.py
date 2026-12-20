@@ -1038,9 +1038,13 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
     assert "[parallel]\n_pr-reviews: _pr-codex _pr-claude _pr-pi _pr-reviewdog" in just
     assert "_pr-codex:\n    just codex-review " in just
     assert "_pr-pi:\n    just review-pi " in just
-    assert "claude -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob" in just
     claude = just.split("_pr-claude:\n", 1)[1].split("\n\n", 1)[0]
+    assert claude.strip().startswith("env -u ANTHROPIC_API_KEY claude --model claude-opus-5-5 -p ")
+    assert "--permission-mode plan --strict-mcp-config --tools Read,Grep,Glob" in claude
     assert '--add-dir "{{review_dir}}" --no-session-persistence' in claude
+    playbook = (REPO_ROOT / "docs/POST_RESTART_RESUME_PLAYBOOK.md").read_text(encoding="utf-8")
+    for retired in ("sota-automation", "sota-evals", "anthropic-banked-sota", "multi-model-sota"):
+        assert retired not in playbook
     dog = just.split("_pr-reviewdog:\n", 1)[1].split("\n\n", 1)[0]
     for arg in (
         "--output-format=rdjson",

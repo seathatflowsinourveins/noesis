@@ -325,6 +325,31 @@ def test_mechanism_coupled_grader_rejects_decoy_and_accepts_genuine_catches() ->
     assert real_res.mechanism_matched is True
     assert real_res.impact_matched is True
 
+    answer = json.loads(real_catch)
+    valid = answer["findings"][0]
+    extra = dict(
+        valid,
+        lines="8710",
+        summary="A separate check is missing here.",
+        repro="Run the second check.",
+    )
+    for other in (
+        dict(valid, file="totally/wrong/nonexistent.py"),
+        dict(valid, file="./" + valid["file"]),
+        dict(valid, lines="???"),
+        dict(valid, repro=" "),
+        dict(reversed(list(valid.items()))),
+    ):
+        for pair in ([valid, other], [other, valid]):
+            result = grade_unified_diff_review(
+                json.dumps(dict(answer, findings=pair)), cases["udiff-01"]
+            )
+            assert not result.passed and result.score == 0.0, pair
+    for pair in ([valid, extra], [extra, valid]):
+        assert grade_unified_diff_review(
+            json.dumps(dict(answer, findings=pair)), cases["udiff-01"]
+        ).passed
+
     clean_ok = json.dumps(
         {
             "case_id": "udiff-06",

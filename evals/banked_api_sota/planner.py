@@ -49,6 +49,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from evals.banked_api_pool_ledger import (  # noqa: E402
     BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD,
+    POOL_MONTHLY_CAP_ENV,
     LedgerState,
     PoolLedger,
     PoolLedgerCapExceededError,
@@ -84,10 +85,8 @@ DEFAULT_CATALOG_PATH: Path = Path(__file__).resolve().with_name("workloads.json"
 EXPECTED_RISK_PY_SHA256: str = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 DEFAULT_DAILY_BUDGET_CAP_USD: Decimal = Decimal("20.00")
 MAX_DAILY_BUDGET_CAP_USD: Decimal = Decimal("20.00")
-MAX_FABLE_WEEKLY_UTILIZATION_PCT: Decimal = Decimal("50")
 GEMINI4_SINGLE_CASE_MIN_OUTPUT_TOKENS: int = 4096
 GEMINI4_MULTI_SYMBOL_BATCH_MIN_OUTPUT_TOKENS: int = 8192
-FABLE_WEEKLY_UTILIZATION_ENV: str = "TIER0_FABLE_WEEKLY_UTILIZATION_PCT"
 ALLOWED_AUTH_MODE: Literal["api-key"] = "api-key"
 ALLOWED_TRANSPORT_MODE: Literal["direct"] = BANKED_API_TRANSPORT_DIRECT
 REQUIRED_FNOX_PROFILE: Literal["banked_api"] = "banked_api"
@@ -144,7 +143,6 @@ _LEGACY_MODEL_RE: re.Pattern[str] = re.compile(
     r"^gpt-(?:3|4|5|6\.[012])\b|"
     r"^claude-(?:3|4)\b|"
     r"^(?:claude-)?(?:opus|sonnet|haiku)-4\b|"
-    r"^claude-fable-5-1\b|"
     r"^(?:text-embedding-ada-002|ada-002|embedding-001|embedding-2-preview|text-embedding-3-small)\b"
     r")",
     re.IGNORECASE,
@@ -300,10 +298,6 @@ class LegacyModelRejectedError(BankedApiPlannerError):
     """Raised when a workload requests a legacy or unapproved non-frontier model."""
 
 
-class FableUtilizationCapExceededError(BankedApiPlannerError):
-    """Raised when a Fable workload exceeds or cannot prove <= 50% weekly utilization."""
-
-
 class AuthTransportIsolationError(PermissionError):
     """Raised when interactive OAuth, OmniRoute, .env leakage, or key conflicts are detected."""
 
@@ -453,7 +447,6 @@ class GlobalGuardrailsSpec(BaseModel):
     dotenv_path: str
     pool_floor_usd: str
     daily_budget_cap_usd: str
-    fable_weekly_cap_pct: str
     gemini4_single_case_min_output_tokens: int = Field(
         default=GEMINI4_SINGLE_CASE_MIN_OUTPUT_TOKENS,
         ge=GEMINI4_SINGLE_CASE_MIN_OUTPUT_TOKENS,
@@ -770,6 +763,8 @@ def validate_model_frontier_policy(provider: GenAiProvider, model: str) -> str:
     if not isinstance(model, str) or not model.strip():
         raise LegacyModelRejectedError("model must be a non-empty string")
     raw = model.strip()
+    if "fable" in raw.casefold():
+        raise LegacyModelRejectedError("Fable is prohibited on paid routes")
     segments = [seg.strip() for seg in re.split(r"[/:]", raw.lower()) if seg.strip()]
     if "combo" in segments or raw.lower().startswith("combo"):
         raise AuthTransportIsolationError(
@@ -785,8 +780,6 @@ def validate_model_frontier_policy(provider: GenAiProvider, model: str) -> str:
             f"Model {model!r} must be a bare canonical frontier model ID (no prefix routing)"
         )
     norm = _normalize_model_id(raw)
-    if "fable" in norm:
-        raise LegacyModelRejectedError("Fable is prohibited on paid routes")
     allowed = ALLOWED_FRONTIER_MODELS_BY_PROVIDER.get(provider, frozenset())
     if norm not in allowed:
         raise LegacyModelRejectedError(
@@ -810,59 +803,6 @@ def resolve_workload_pricing(workload: WorkloadSpec) -> tuple[ModelPricing, Mode
             "evals.decimal_meter; custom pricing_override is disallowed"
         )
     return resolve_model_pricing(workload.provider, norm_model, total_input_tokens=total_in), None
-
-
-def validate_fable_weekly_cap(
-    model: str,
-    *,
-    fable_weekly_utilization_pct: Decimal | int | str | None = None,
-    env: Mapping[str, str] | None = None,
-    allow_unreported_dry_run: bool = False,
-) -> Decimal | None:
-    """Strictly enforce Fable <= 50% weekly cap when `claude-fable-5-2` is requested."""
-    source = os.environ if env is None else env
-    arg_pct: Decimal | None = None
-    if fable_weekly_utilization_pct is not None:
-        arg_pct = _parse_finite_decimal(
-            fable_weekly_utilization_pct, name="fable_weekly_utilization_pct"
-        )
-        if arg_pct < Decimal("0") or arg_pct > Decimal("100"):
-            raise FableUtilizationCapExceededError(
-                f"fable_weekly_utilization_pct must be in [0, 100], got {arg_pct}"
-            )
-
-    raw_env_pct = source.get(FABLE_WEEKLY_UTILIZATION_ENV)
-    env_pct: Decimal | None = None
-    if raw_env_pct is not None and raw_env_pct.strip() != "":
-        env_pct = _parse_finite_decimal(raw_env_pct, name=FABLE_WEEKLY_UTILIZATION_ENV)
-        if env_pct < Decimal("0") or env_pct > Decimal("100"):
-            raise FableUtilizationCapExceededError(
-                f"{FABLE_WEEKLY_UTILIZATION_ENV} must be in [0, 100], got {env_pct}"
-            )
-
-    # Fail-closed conservative bound: neither caller arg nor env may relax the other.
-    parsed_pct: Decimal | None
-    if arg_pct is not None and env_pct is not None:
-        parsed_pct = max(arg_pct, env_pct)
-    else:
-        parsed_pct = arg_pct if arg_pct is not None else env_pct
-
-    norm = _normalize_model_id(model)
-    if "fable" in norm and not _LEGACY_MODEL_RE.search(norm):
-        if parsed_pct is None:
-            if allow_unreported_dry_run:
-                return None
-            raise FableUtilizationCapExceededError(
-                "Workload requesting claude-fable-5-2 requires verified "
-                f"fable_weekly_utilization_pct <= {MAX_FABLE_WEEKLY_UTILIZATION_PCT}% "
-                "(fail-closed)"
-            )
-        if parsed_pct > MAX_FABLE_WEEKLY_UTILIZATION_PCT:
-            raise FableUtilizationCapExceededError(
-                f"Fable weekly utilization {parsed_pct}% exceeds strict "
-                f"{MAX_FABLE_WEEKLY_UTILIZATION_PCT}% cap; refusing claude-fable-5-2 workload"
-            )
-    return parsed_pct
 
 
 def validate_environment_isolation(
@@ -1074,13 +1014,6 @@ def validate_global_guardrails(guardrails: GlobalGuardrailsSpec) -> None:
     if daily_cap <= Decimal("0") or daily_cap > MAX_DAILY_BUDGET_CAP_USD:
         raise DailyBudgetExceededError(
             f"global_guardrails.daily_budget_cap_usd={daily_cap} exceeds {MAX_DAILY_BUDGET_CAP_USD}"
-        )
-    fable_cap = _parse_finite_decimal(
-        guardrails.fable_weekly_cap_pct, name="global_guardrails.fable_weekly_cap_pct"
-    )
-    if fable_cap != MAX_FABLE_WEEKLY_UTILIZATION_PCT:
-        raise FableUtilizationCapExceededError(
-            f"global_guardrails.fable_weekly_cap_pct must be {MAX_FABLE_WEEKLY_UTILIZATION_PCT}"
         )
     _validate_gemini4_floor_bounds(
         single_case_min=guardrails.gemini4_single_case_min_output_tokens,
@@ -1297,8 +1230,6 @@ def validate_workload_policy(
     *,
     pools_by_id: Mapping[str, CreditPoolSpec] | None = None,
     env: Mapping[str, str] | None = None,
-    fable_weekly_utilization_pct: Decimal | int | str | None = None,
-    allow_unreported_fable_dry_run: bool = False,
     catalog_budget: Decimal = DEFAULT_DAILY_BUDGET_CAP_USD,
     live_execution_enabled: bool = False,
     paper_only: bool = True,
@@ -1342,12 +1273,6 @@ def validate_workload_policy(
             f"Workload {workload.workload_id}: causal_known_at_ns_enforced must be True"
         )
 
-    validate_fable_weekly_cap(
-        workload.model,
-        fable_weekly_utilization_pct=fable_weekly_utilization_pct,
-        env=env,
-        allow_unreported_dry_run=allow_unreported_fable_dry_run,
-    )
     validate_model_frontier_policy(workload.provider, workload.model)
     validate_output_token_contract(
         workload,
@@ -1483,9 +1408,6 @@ class UtilizationPlan:
     pool_floor_usd: Decimal
     total_projected_daily_usd: Decimal
     daily_headroom_remaining_usd: Decimal
-    fable_weekly_cap_pct: Decimal
-    fable_weekly_utilization_pct: Decimal | None
-    fable_workloads_count: int
     provider_totals_usd: dict[str, str]
     pool_allocations_usd: dict[str, str]
     pool_balance_status: dict[str, Any]
@@ -1513,13 +1435,6 @@ class UtilizationPlan:
             "pool_floor_usd": str(self.pool_floor_usd),
             "total_projected_daily_usd": str(self.total_projected_daily_usd),
             "daily_headroom_remaining_usd": str(self.daily_headroom_remaining_usd),
-            "fable_weekly_cap_pct": str(self.fable_weekly_cap_pct),
-            "fable_weekly_utilization_pct": (
-                str(self.fable_weekly_utilization_pct)
-                if self.fable_weekly_utilization_pct is not None
-                else None
-            ),
-            "fable_workloads_count": self.fable_workloads_count,
             "gemini4_single_case_min_output_tokens": self.gemini4_single_case_min_output_tokens,
             "gemini4_multi_symbol_batch_min_output_tokens": (
                 self.gemini4_multi_symbol_batch_min_output_tokens
@@ -1593,25 +1508,34 @@ def _resolve_daily_budget_cap(daily_budget_usd: Decimal | str | None) -> Decimal
     return validated
 
 
-def _resolve_clamped_monthly_cap_usd(
+def _effective_monthly_caps(
+    pools_by_id: Mapping[str, CreditPoolSpec],
     *,
     env: Mapping[str, str],
     monthly_cap_usd: Decimal | str | None,
-    pool_spec: CreditPoolSpec | None,
-) -> Decimal:
-    """Resolve UTC monthly pool cap and fail closed above the frontier/pool ceiling."""
-    resolved = resolve_pool_monthly_cap_usd(env=env, override=monthly_cap_usd)
-    ceiling = BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD
-    if pool_spec is not None:
-        pool_cap = _parse_finite_decimal(
-            pool_spec.monthly_cap_usd, name=f"{pool_spec.pool_id}.monthly_cap_usd"
-        )
-        ceiling = min(ceiling, pool_cap)
-    if resolved > ceiling:
+) -> dict[str, Decimal]:
+    """Use the tightest applicable limit for each independent credit."""
+    _validate_shared_credit_links(pools_by_id)
+    limits = [resolve_pool_monthly_cap_usd(env=env, override=monthly_cap_usd)]
+    if monthly_cap_usd is not None and POOL_MONTHLY_CAP_ENV in env:
+        limits.append(resolve_pool_monthly_cap_usd(env=env))
+    if max(limits) > BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD:
         raise PoolLedgerCapExceededError(
-            f"monthly_cap_usd={resolved} exceeds strict pool ceiling USD {ceiling}"
+            f"monthly_cap_usd={max(limits)} exceeds strict pool ceiling USD "
+            f"{BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD}"
         )
-    return resolved
+    limit = min(limits)
+    caps = {
+        pid: min(limit, _parse_finite_decimal(pool.monthly_cap_usd, name=f"{pid}.monthly_cap_usd"))
+        for pid, pool in pools_by_id.items()
+    }
+    for pid, pool in pools_by_id.items():
+        if pool.shared_credit_member_pool_ids:
+            group = (pid, *pool.shared_credit_member_pool_ids)
+            cap = min(caps[member] for member in group)
+            for member in group:
+                caps[member] = cap
+    return caps
 
 
 def _pool_day_total_usd(state: LedgerState, now: datetime) -> Decimal:
@@ -1757,10 +1681,9 @@ def _enforce_shared_credit_ceilings(
     pools_by_id: Mapping[str, CreditPoolSpec],
     pool_totals: Mapping[str, Decimal],
     *,
-    effective_monthly_cap_by_pool: Mapping[str, Decimal] | None = None,
+    effective_monthly_cap_by_pool: Mapping[str, Decimal],
 ) -> None:
     """Enforce order-independent coupled 31-day ceilings across shared-credit pool members."""
-    _validate_shared_credit_links(pools_by_id)
     for pool in pools_by_id.values():
         if not pool.shared_credit_member_pool_ids:
             continue
@@ -1774,14 +1697,7 @@ def _enforce_shared_credit_ceilings(
         )
         floor = _parse_finite_decimal(pool.pool_floor_usd, name=f"{pool.pool_id}.pool_floor_usd")
         usable_above_floor = balance - floor
-        monthly_cap = _parse_finite_decimal(
-            pool.monthly_cap_usd, name=f"{pool.pool_id}.monthly_cap_usd"
-        )
-        if effective_monthly_cap_by_pool:
-            for pid in member_ids:
-                override_cap = effective_monthly_cap_by_pool.get(pid)
-                if override_cap is not None and override_cap < monthly_cap:
-                    monthly_cap = override_cap
+        monthly_cap = effective_monthly_cap_by_pool[pool.pool_id]
         if coupled_31d > usable_above_floor:
             raise DailyBudgetExceededError(
                 f"Shared credit pool {pool.pool_id} members={list(member_ids)}: "
@@ -1804,7 +1720,6 @@ def build_utilization_plan(
     daily_budget_usd: Decimal | str | None = None,
     monthly_cap_usd: Decimal | str | None = None,
     static_headroom_raw: str = "",
-    fable_weekly_utilization_pct: Decimal | int | str | None = None,
     env: Mapping[str, str] | None = None,
     now: datetime | None = None,
     require_ledger: bool = False,
@@ -1849,16 +1764,12 @@ def build_utilization_plan(
     running_daily = Decimal("0")
     provider_totals: dict[str, Decimal] = {}
     pool_totals: dict[str, Decimal] = {}
-    fable_count = 0
-    observed_fable_pct: Decimal | None = None
 
     for workload in selected:
         env_spec = validate_workload_policy(
             workload,
             pools_by_id=pools_by_id,
             env=source,
-            fable_weekly_utilization_pct=fable_weekly_utilization_pct,
-            allow_unreported_fable_dry_run=False,
             catalog_budget=Decimal(loaded_catalog.global_guardrails.daily_budget_cap_usd),
             live_execution_enabled=live_execution_enabled,
             paper_only=paper_only,
@@ -1869,17 +1780,6 @@ def build_utilization_plan(
                 loaded_catalog.global_guardrails.gemini4_multi_symbol_batch_min_output_tokens
             ),
         )
-        fable_pct = validate_fable_weekly_cap(
-            workload.model,
-            fable_weekly_utilization_pct=fable_weekly_utilization_pct,
-            env=source,
-            allow_unreported_dry_run=False,
-        )
-        if fable_pct is not None:
-            observed_fable_pct = fable_pct
-        if "fable" in _normalize_model_id(workload.model):
-            fable_count += 1
-
         proj = _project_workload_cost(
             workload,
             daily_budget_cap_usd=resolved_daily_cap,
@@ -1905,15 +1805,10 @@ def build_utilization_plan(
         )
 
     selected_pools = {w.pool_id for w in selected}
-    single_pool_spec = pools_by_id[next(iter(selected_pools))] if len(selected_pools) == 1 else None
-    resolved_monthly_cap = _resolve_clamped_monthly_cap_usd(
-        env=source,
-        monthly_cap_usd=monthly_cap_usd,
-        pool_spec=single_pool_spec,
+    effective_caps = _effective_monthly_caps(
+        pools_by_id, env=source, monthly_cap_usd=monthly_cap_usd
     )
-    effective_caps = (
-        {next(iter(selected_pools)): resolved_monthly_cap} if len(selected_pools) == 1 else None
-    )
+    resolved_monthly_cap = min(effective_caps[pid] for pid in selected_pools)
     _enforce_shared_credit_ceilings(
         pools_by_id,
         pool_totals,
@@ -1994,6 +1889,9 @@ def build_utilization_plan(
         ledger_status = {
             "status": "DRY_RUN_PROJECTION_ONLY",
             "ledger_required_for_dispatch": True,
+            "monthly_cap_usd_by_pool": {
+                pid: str(effective_caps[pid]) for pid in sorted(selected_pools)
+            },
             "monthly_cap_usd": str(resolved_monthly_cap),
         }
         admitted = False
@@ -2009,9 +1907,6 @@ def build_utilization_plan(
         pool_floor_usd=BANKED_API_POOL_FLOOR_USD,
         total_projected_daily_usd=running_daily,
         daily_headroom_remaining_usd=effective_plan_daily_cap - running_daily,
-        fable_weekly_cap_pct=MAX_FABLE_WEEKLY_UTILIZATION_PCT,
-        fable_weekly_utilization_pct=observed_fable_pct,
-        fable_workloads_count=fable_count,
         provider_totals_usd={k: str(provider_totals[k]) for k in sorted(provider_totals)},
         pool_allocations_usd={k: str(pool_totals[k]) for k in sorted(pool_totals)},
         pool_balance_status=balance_status,
@@ -2034,7 +1929,6 @@ def admit_workload(
     daily_budget_usd: Decimal | str | None = None,
     monthly_cap_usd: Decimal | str | None = None,
     static_headroom_raw: str = "",
-    fable_weekly_utilization_pct: Decimal | int | str | None = None,
     env: Mapping[str, str] | None = None,
     now: datetime | None = None,
     live_execution_enabled: bool = False,
@@ -2056,8 +1950,6 @@ def admit_workload(
         workload,
         pools_by_id=pools_by_id,
         env=source,
-        fable_weekly_utilization_pct=fable_weekly_utilization_pct,
-        allow_unreported_fable_dry_run=False,
         catalog_budget=Decimal(loaded_catalog.global_guardrails.daily_budget_cap_usd),
         live_execution_enabled=live_execution_enabled,
         paper_only=paper_only,
@@ -2078,12 +1970,10 @@ def admit_workload(
             "(fail-closed)"
         )
 
-    pool_spec = pools_by_id[workload.pool_id]
-    resolved_monthly_cap = _resolve_clamped_monthly_cap_usd(
-        env=source,
-        monthly_cap_usd=monthly_cap_usd,
-        pool_spec=pool_spec,
+    effective_caps = _effective_monthly_caps(
+        pools_by_id, env=source, monthly_cap_usd=monthly_cap_usd
     )
+    resolved_monthly_cap = effective_caps[workload.pool_id]
     ledger = PoolLedger.from_env(env=source, monthly_cap_usd=resolved_monthly_cap)
     if ledger.pool != workload.pool_id:
         raise CatalogValidationError(
@@ -2099,14 +1989,15 @@ def admit_workload(
     pool_day_total = _pool_day_total_usd(state, clock)
     projection = _project_workload_cost(
         workload,
-        daily_budget_cap_usd=effective_daily_cap,
+        # Match build_utilization_plan: check shared credit before the ledger's daily limit.
+        daily_budget_cap_usd=resolved_daily_cap,
         prior_daily_spend_usd=pool_day_total,
         isolated_env_policy=env_spec,
     )
     _enforce_shared_credit_ceilings(
         pools_by_id,
         {workload.pool_id: projection.daily_projected_usd},
-        effective_monthly_cap_by_pool={workload.pool_id: resolved_monthly_cap},
+        effective_monthly_cap_by_pool=effective_caps,
     )
     ledger.check_daily_cap(
         {"__pool_day__": pool_day_total},
@@ -2181,7 +2072,7 @@ def main(argv: list[str] | None = None) -> int:
     mode_group.add_argument(
         "--admit",
         action="store_true",
-        help="Enforce full live admission including PoolLedger, $25 floor, and Fable <= 50% cap.",
+        help="Enforce full live admission including PoolLedger and the $25 floor.",
     )
     parser.add_argument("--catalog", type=Path, default=None, help="Path to workloads.json")
     parser.add_argument(
@@ -2212,12 +2103,6 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional monthly pool cap override in USD.",
     )
-    parser.add_argument(
-        "--fable-weekly-utilization-pct",
-        type=_cli_decimal,
-        default=None,
-        help=f"Observed Fable weekly utilization percent (<= {MAX_FABLE_WEEKLY_UTILIZATION_PCT}).",
-    )
     args = parser.parse_args(argv)
 
     try:
@@ -2227,7 +2112,6 @@ def main(argv: list[str] | None = None) -> int:
             provider=args.provider,
             daily_budget_usd=args.daily_budget_usd,
             monthly_cap_usd=args.monthly_cap_usd,
-            fable_weekly_utilization_pct=args.fable_weekly_utilization_pct,
             require_ledger=bool(args.admit),
         )
         output_text = json.dumps(plan.to_dict(), indent=2, sort_keys=True)

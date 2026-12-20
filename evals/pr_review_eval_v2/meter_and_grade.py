@@ -746,15 +746,22 @@ def grade_unified_diff_review(raw_output: str, case_vars: Mapping[str, Any]) -> 
         str(case_vars.get("parseable_source") or ""),
     ]
 
-    valid_findings = 0
-    best_mech = False
+    seen: set[tuple[str, str, str, str]] = set()
     for item in findings:
+        key = (item["file"], item["lines"], item["summary"], item["repro"])
+        if key in seen:
+            return GradeResult(False, 0.0, "Duplicate finding", False, False, got_verdict)
+        seen.add(key)
         norm_file = _normalize_repo_path(item.get("file"))
         if norm_file not in allowed_files or norm_file != item["file"]:
             return GradeResult(False, 0.0, "Invalid finding file", False, False, got_verdict)
         lines_val = item["lines"]
         if not re.search(r"(?:\d|[A-Za-z_]{2,})", lines_val):
             return GradeResult(False, 0.0, "Invalid finding lines", False, False, got_verdict)
+
+    valid_findings = 0
+    best_mech = False
+    for item in findings:
         cleaned_summary = _strip_verbatim_echo(str(item.get("summary") or ""), ref_blocks)
         cleaned_repro = _strip_verbatim_echo(str(item.get("repro") or ""), ref_blocks)
         if (
