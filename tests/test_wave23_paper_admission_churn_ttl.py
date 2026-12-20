@@ -6,13 +6,15 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import pytest
 from alpaca.data.enums import DataFeed
 from tests import test_execution_auto_reverse_reentry as reversals
 from tests import test_live_tiers as tiers
-from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, _api_error
 
 from tier0_sota.live import execution as ex
 from tier0_sota.live import paper_farm as pf
@@ -187,8 +189,80 @@ def test_unchanged_final_price_does_not_waive_ttl(tmp_path: Path) -> None:
     sim, tracker = _resting_entry(tmp_path, Decimal("100.10"))
     assert _poll(tracker, 1.6) == "NOOP_UNCHANGED"
     assert not tracker.completed and not sim.calls("replace_order_by_id")
-    assert _poll(tracker, 4.0) == "TTL_CANCELED_UNFILLED"
+    sim.defer_cancels()
+    assert _poll(tracker, 4.0) == "CANCEL_PENDING"
+    assert not tracker.completed
+    sim.complete_cancel()
+    assert _poll(tracker, 5.0) == "TTL_CANCELED_UNFILLED"
+    assert tracker.completed
     assert sim.inspect_order(tracker.broker_order_id).status.value == "canceled"
+
+    broker, missing = _resting_entry(tmp_path / "missing")
+    with mock.patch.object(broker, "get_order_by_id", side_effect=_api_error(404, "missing")):
+        assert _poll(missing, 5) == "CANCEL_OUTCOME_UNKNOWN"
+        broker.external_cancel(missing.broker_order_id)
+        assert _poll(missing, 40) == "CANCEL_OUTCOME_UNKNOWN"
+        for clock, method, result in (
+            (
+                70,
+                "get_orders",
+                [SimpleNamespace(id="other", client_order_id=missing.client_order_id)],
+            ),
+            (101, "get_all_positions", [SimpleNamespace(symbol="NVDA", qty="NaN")]),
+            (132, "get_orders", None),
+        ):
+            with mock.patch.object(broker, method, return_value=result):
+                assert _poll(missing, clock) == "CANCEL_OUTCOME_UNKNOWN"
+            assert _poll(missing, clock + 1) == "CANCEL_OUTCOME_UNKNOWN"
+        assert _poll(missing, 162.9) == "CANCEL_OUTCOME_UNKNOWN"
+        assert not missing.completed
+        assert _poll(missing, 163) == "TTL_CONFIRMED_FLAT"
+        assert missing.completed
+
+    broker, held = _resting_entry(tmp_path / "held")
+    guard = ex.Guard(
+        lane=held.lane,
+        client_id=held.entry_client_id,
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("98.50"),
+        stop=Decimal("98.50"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        parent=broker.inspect_order(held.broker_order_id),
+    )
+    broker.external_cancel(held.broker_order_id)
+    broker.open_position("NVDA", 2, "100.00")
+    with mock.patch.object(broker, "get_order_by_id", return_value=SimpleNamespace(id="other")):
+        assert (
+            ex.reconcile_pending_entry_repeg(
+                held,
+                guard=guard,
+                data=None,
+                feed=DataFeed.SIP,
+                now_mono=15,
+                now_utc=broker.now,
+            )
+            == "CANCEL_OUTCOME_UNKNOWN"
+        )
+    assert not held.completed and tiers._stop_cover_qty(broker, "NVDA") == 2
+
+    for fill in ("partial", "full"):
+        broker, pending = _resting_entry(tmp_path / fill)
+        broker.defer_cancels()
+        assert _poll(pending, 4.0) == "CANCEL_PENDING"
+        assert not pending.completed
+        if fill == "partial":
+            broker.fill_partial(pending.broker_order_id, 1)
+            broker.complete_cancel()
+            assert _poll(pending, 5.0) == "TTL_CANCELED_PARTIAL"
+            assert pending.filled_qty == 1
+        else:
+            broker.fill(pending.broker_order_id)
+            assert _poll(pending, 5.0) == "FILLED"
+            assert pending.filled_qty == pending.qty
+        assert pending.completed
 
 
 def test_passive_steps_never_move_original_expiry(tmp_path: Path) -> None:

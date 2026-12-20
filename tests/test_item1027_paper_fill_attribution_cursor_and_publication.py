@@ -1287,6 +1287,10 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
     )
     assert not record_path.exists()
 
+    rec.record_path = tmp_path
+    with pytest.raises(IsADirectoryError):
+        rec.on_hold_cleared(now_utc=t_end)
+    rec.record_path = record_path
     written = rec.on_hold_cleared(now_utc=t_end)
     assert written is not None
     lines = [json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines()]
@@ -1306,6 +1310,19 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
     }
     # Clearing again when not held writes nothing.
     assert rec.on_hold_cleared(now_utc=t_end + timedelta(seconds=5)) is None
+
+    rec.record_path = tmp_path
+    for index in range(65):
+        rec.on_hold_active(
+            now_utc=t_start, cause=str(index), positions=["ALPACA_PA1:AMD"], held_lanes=[PA1]
+        )
+        with pytest.raises(IsADirectoryError):
+            rec.on_hold_cleared(now_utc=t_end)
+    rec.record_path = tmp_path / "recovered.jsonl"
+    rec.flush_pending()
+    saved = [json.loads(line) for line in rec.record_path.read_text().splitlines()]
+    assert [row["cause"] for row in saved] == [str(i) for i in range(1, 65)]
+    assert all(row["end_utc"] == t_end.isoformat() for row in saved)
     assert len(record_path.read_text(encoding="utf-8").splitlines()) == 1
 
 
@@ -1315,8 +1332,48 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
 
 
 def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from tier0_sota.live import scanner
+
+    calls: list[int] = []
+
+    def throttled(*args: Any, **kwargs: Any) -> requests.Response:
+        calls.append(status)
+        response = requests.Response()
+        response.status_code = status
+        response._content = b'{"code":42910000,"message":"synthetic throttling"}'
+        return response
+
+    with monkeypatch.context() as mp:
+        mp.setattr(requests.Session, "request", throttled)
+        mp.setattr(
+            scanner, "resolve_alpaca_env_creds", lambda _: ("synthetic-id", "synthetic-value")
+        )
+        (tmp_path / "throttled").mkdir()
+        farm = paper_farm.PaperFarmCoordinator(tmp_path / "throttled")
+        lane = farm.lanes[PA1]
+        mp.setattr(lane.trading_client, "_retry_wait", 0)
+        _seed_decisions(
+            lane.duckdb_path, [("noesis-d", "NVDA", "LONG", "PAPER_MODE1_EARLY_MOMENTUM")]
+        )
+        for status in (429, 504):
+            calls.clear()
+            with pytest.raises(APIError):
+                runner.backfill_lane_fills_since_anchor(
+                    lane,
+                    _SyntheticQuotes(102.0),
+                    manifest_dir=tmp_path,
+                    audit_ref="RD-A",
+                    anchor_utc=ANCHOR_UTC,
+                    max_pages=1,
+                    max_lookups=1,
+                )
+            assert calls == [status]
+
     # Unreadable inventory, exhausted pagination and a colliding dry-run receipt.
     evidence = tmp_path / "evidence"
     evidence.mkdir()

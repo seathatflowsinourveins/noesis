@@ -7,6 +7,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -337,9 +338,116 @@ def test_hftbacktest_multi_order_risk_adverse_and_prob_queue_sensitivity() -> No
     assert rep_slices["side"] == "SELL"
 
 
+def test_offline_reflection_atomic_summary_ignores_precreated_tmp_symlink(tmp_path: Path) -> None:
+    from scripts import run_compounding_reflection as rcr
+
+    destination = tmp_path / "offline" / "compounding_self_reflection_manifest.json"
+    destination.parent.mkdir()
+    shared = tmp_path / "manifests" / "paper_farm_live_performance_manifest.json"
+    shared.parent.mkdir()
+    shared.write_bytes(b"unchanged")
+    destination.with_suffix(".tmp").symlink_to(shared)
+    rcr._write_json_atomic(destination, {"fresh": True})
+    assert shared.read_bytes() == b"unchanged"
+    assert not destination.is_symlink()
+
+
+@pytest.mark.parametrize("target", ["optuna_db", "inspect_log_dir", "manifest_dir"])
+def test_offline_reflection_refuses_shared_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    from scripts import run_compounding_reflection as rcr
+
+    state = tmp_path / "state"
+    monkeypatch.setenv("TIER0_STATE_ROOT", str(state))
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setattr(
+        rcr, "_build_offline_prewall_dataset", lambda: pytest.fail("shared state admitted")
+    )
+    kwargs: dict[str, Any] = {target: state / "artifact"}
+    with pytest.raises(ValueError, match="shared state"):
+        rcr.run_compounding_reflection(offline=True, **kwargs)
+    assert not state.exists()
+
+
+def test_lake_reflection_lock_refuses_second_run_and_releases_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import run_compounding_reflection as rcr
+
+    def concurrent(_lake: Path, **_kwargs: object) -> None:
+        with monkeypatch.context() as inner:
+            inner.setattr(
+                rcr,
+                "_load_lake_prewall_dataset",
+                lambda *_a, **_kw: pytest.fail("second run admitted"),
+            )
+            with pytest.raises(RuntimeError, match="lake reflection already running"):
+                rcr.run_compounding_reflection(manifest_dir=tmp_path)
+
+    monkeypatch.setattr(rcr, "_load_lake_prewall_dataset", concurrent)
+    with pytest.raises(ValueError, match="ledger accounting"):
+        rcr.run_compounding_reflection(manifest_dir=tmp_path, write_ledger=False)
+    for _ in range(2):
+        with pytest.raises(FileNotFoundError, match="lake dataset"):
+            rcr.run_compounding_reflection(manifest_dir=tmp_path)
+
+
+def test_reflection_blank_ledger_lines_and_size_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from scripts import run_compounding_reflection as rcr
+
+    ledger = tmp_path / "history"
+    ledger.write_bytes(b'\n{"K_counted_at_freeze":1764}\n  \n')
+    assert rcr._read_reflection_trial_count(ledger) == 1764
+    original = ledger.stat()
+
+    def changed(path: Path, *, floor_k: int) -> int:
+        with path.open("ab") as stream:
+            stream.write(b"\n")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return 1764
+
+    monkeypatch.setattr(rcr, "read_trial_ledger_cumulative_k", changed)
+    with pytest.raises(ValueError, match="ledger changed"):
+        rcr._read_reflection_trial_count(ledger)
+
+
 def test_compounding_reflection_unified_optuna_storage_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from scripts import run_compounding_reflection as rcr
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    ledger = tmp_path / "manifests" / rcr.DEFAULT_TRIAL_LEDGER_FILENAME
+    ledger.parent.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            rcr,
+            "_load_lake_prewall_dataset",
+            lambda *_a, **_kw: pytest.fail("invalid ledger admitted"),
+        )
+        for broken in (
+            "{",
+            "[]",
+            "{}",
+            '\ufeff{"cumulative_K_after":2000}',
+            '{"counted_in_K":true,"trials_evaluated":-1}',
+        ):
+            ledger.write_text('{"K_counted_at_freeze":1764}\n' + broken + "\n", encoding="utf-8")
+            with pytest.raises(ValueError, match="ledger.*line 2"):
+                rcr.run_compounding_reflection()
+        ledger.write_bytes(b"")
+        with pytest.raises(ValueError, match="Empty trial ledger"):
+            rcr.run_compounding_reflection()
+        ledger.unlink()
+        ledger.mkdir()
+        with pytest.raises(OSError):
+            rcr.run_compounding_reflection()
+
     env_url = f"sqlite:///{(tmp_path / 'env_optuna.db').as_posix()}"
     monkeypatch.setenv("TIER0_OPTUNA_STORAGE_URL", env_url)
     url, path_s = _resolve_optuna_storage_url(tmp_path, custom_manifest_dir=False)

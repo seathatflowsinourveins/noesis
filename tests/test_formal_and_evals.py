@@ -1444,7 +1444,11 @@ def test_scanner_sec_pit_catalysts_and_frontier_telemetry_wiring(
     assert triggers["l14_alertmanager_9093_live"] is True
     assert triggers["l15_crosshair_symbolic_verified"] is True
 
-    refl_rep = run_compounding_reflection(offline=True, manifest_dir=manifests_dir)
+    import shutil
+
+    isolated = tmp_path / "offline-results"
+    shutil.copytree(manifests_dir, isolated)
+    refl_rep = run_compounding_reflection(offline=True, manifest_dir=isolated)
     # Its default Optuna store and Inspect logs sit inside this test's own folder.
     assert Path(refl_rep["optuna"]["storage_path"]).resolve().is_relative_to(tmp_path.resolve())
     assert Path(refl_rep["optuna"]["storage_path"]).is_file()

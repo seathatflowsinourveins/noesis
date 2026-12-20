@@ -177,7 +177,7 @@ def test_edgar_workflow_three_live_wiring_fixes(
     res = run_edgar_catalyst_workflow(
         _sample_digest(),
         cfg,
-        model_override="spy-model",
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
         mlflow_logger=lambda _payload: ("10", "run-736"),
         use_dbos=False,
     )
@@ -394,6 +394,9 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
         promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
     monkeypatch.setenv("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", "10.00")
 
+    from tests.test_item827_google_meter_and_jobs import _write_test_filing
+
+    _write_test_filing(tmp_path)
     # 6. Passing execution for pydantic_dbos_edgar_catalyst_job (mocked runner, zero network).
     captured_edgar: dict[str, Any] = {}
 

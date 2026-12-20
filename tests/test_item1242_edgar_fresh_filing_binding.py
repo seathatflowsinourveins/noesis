@@ -33,6 +33,7 @@ from tests.test_item827_google_meter_and_jobs import (
     _job_env,
     _unit,
     _unit_inline_python,
+    _write_test_filing,
 )
 
 import tier0_sota.definitions as defs
@@ -192,6 +193,7 @@ def _run_systemd_inline(
     wrapper_body: str,
 ) -> subprocess.CompletedProcess[str]:
     unit_code = _unit_inline_python(_unit(_EDGAR_SERVICE))
+    _write_test_filing(data_root)
     env = {
         "PATH": os.environ.get("PATH", ""),
         "PYTHONPATH": f"{REPO_ROOT}{os.pathsep}{REPO_ROOT / 'src'}",
@@ -574,6 +576,7 @@ def test_item1242_end_to_end_systemd_and_dagster_mismatched_brief_and_positive_c
     # B. Positive two-tick control in Dagster: genuine matching brief -> OK then REUSED (zero cost).
     dag_root = tmp_path / "dag-pos-root"
     (dag_root / "manifests").mkdir(parents=True, exist_ok=True)
+    _write_test_filing(dag_root)
     dag_ledger = dag_root / "manifests" / pool.ledger.path.name
     dag_ledger.write_bytes(pool.ledger.path.read_bytes())
     dag_ledger.chmod(0o600)
