@@ -77,13 +77,56 @@ HOLDOUT_END_EXCLUSIVE_NS: Final = (
 )
 
 
-def _allowed_time() -> pl.Expr:
+def _allowed_time(frame: pl.DataFrame) -> pl.Expr:
+    ts = frame.get_column("ts_ns")
+    if not ts.dtype.is_integer() or ts.null_count() or (ts <= 0).any():
+        raise ValueError("ts_ns must contain positive integer nanoseconds")
     return (pl.col("ts_ns") < PREWALL_HOLDOUT_START_UTC_NS) | (
         pl.col("ts_ns") >= HOLDOUT_END_EXCLUSIVE_NS
     )
 
 
+def _positive_finite(frame: pl.DataFrame, *names: str) -> pl.Expr:
+    schema = frame.schema
+    for name in names:
+        if name not in schema or (schema[name] != pl.Null and not schema[name].is_numeric()):
+            raise ValueError(f"{name} must be numeric")
+    values = pl.col(*names).cast(pl.Float64)
+    return pl.all_horizontal(values.is_finite() & (values > 0)).fill_null(False)
+
+
+def _valid_trade(frame: pl.DataFrame) -> pl.Expr:
+    return _positive_finite(frame, "price", "size")
+
+
+def _valid_quote(frame: pl.DataFrame, *, classified: bool = False) -> pl.Expr:
+    # Lee-Ready verifies both sizes but only carries the prices forward.
+    sizes = ("bid_size", "ask_size")
+    if classified and not set(sizes).intersection(frame.columns):
+        return _positive_finite(frame, "bid", "ask") & (pl.col("ask") > pl.col("bid"))
+    return _positive_finite(frame, "bid", "ask", *sizes) & (pl.col("ask") > pl.col("bid"))
+
+
+def _signed_trades(frame: pl.DataFrame) -> pl.DataFrame:
+    return frame.filter(
+        _allowed_time(frame),
+        _valid_trade(frame),
+        _valid_quote(frame, classified=True),
+        pl.col("quote_valid"),
+        pl.col("aggressor_sign").is_in([-1, 1]),
+    )
+
+
+def _ratio(numerator: float, denominator: float) -> float:
+    if denominator <= 0 or not math.isfinite(denominator):
+        return 0.0
+    value = numerator / denominator
+    return value if math.isfinite(value) else 0.0
+
+
 def _check_clock(ts_ns: int) -> None:
+    if type(ts_ns) is not int or ts_ns <= 0:
+        raise ValueError("as_of_ns must be a positive non-bool integer")
     if PREWALL_HOLDOUT_START_UTC_NS <= ts_ns < HOLDOUT_END_EXCLUSIVE_NS:
         raise ValueError("timestamp inside sealed holdout")
 
@@ -94,7 +137,9 @@ _RANK_WEIGHTS: Final[tuple[float, float, float, float, float]] = (0.30, 0.25, 0.
 class SubSecondIgnitionConfig(BaseModel):
     """Causal threshold configuration for Track 1 and Track 2 sub-second ignition."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, allow_inf_nan=False, revalidate_instances="always"
+    )
 
     max_quote_age_ns: int = Field(default=5 * _NS_PER_SEC, gt=0)
     min_ofi_norm_5s_t1: float = Field(default=0.25, ge=0.0, le=1.0)
@@ -117,7 +162,9 @@ class SubSecondIgnitionConfig(BaseModel):
 class SubSecondIgnitionSnapshot(BaseModel):
     """Typed, strictly advisory sub-second ignition snapshot for one symbol at ``as_of_ns``."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, allow_inf_nan=False, revalidate_instances="always"
+    )
 
     schema_version: Literal["tier0.tv-subsecond-ignition.v1"] = SCHEMA_VERSION
     symbol: str
@@ -194,8 +241,6 @@ def compute_rth_elapsed_fraction(as_of_ns: int, *, session: str = "RTH") -> floa
     can be annualized to full-session pace without microsecond opening-print inflation.
     Outside RTH, on weekends, or for non-RTH sessions, returns ``1.0`` (no intraday inflation).
     """
-    if isinstance(as_of_ns, bool) or not isinstance(as_of_ns, int) or as_of_ns <= 0:
-        raise ValueError(f"as_of_ns must be a positive non-bool integer, got {as_of_ns!r}")
     _check_clock(as_of_ns)
     if session.strip().upper() != "RTH":
         return 1.0
@@ -229,6 +274,8 @@ def classify_symbol_track(
     and explicit prior-day/ADV dollar volume (``adv_dollar_vol``) so liquid ``>= $10`` early-RTH
     movers are not misrouted into Track 2, while strictly keeping ``< $10`` stocks in Track 2.
     """
+    if as_of_ns is not None:
+        _check_clock(as_of_ns)
     if adverse_selection_watch:
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
 
@@ -262,14 +309,12 @@ def classify_symbol_track(
             return TRACK_2_SMALL_CAP_EARLY_EXTREME
         tod_frac = max(frac_val, MIN_TOD_RTH_FRACTION)
     elif as_of_ns is not None:
-        if isinstance(as_of_ns, bool) or not isinstance(as_of_ns, int) or as_of_ns <= 0:
-            return TRACK_2_SMALL_CAP_EARLY_EXTREME
         tod_frac = compute_rth_elapsed_fraction(as_of_ns, session=session)
 
     if adv_val is not None:
         effective_dollar_vol = max(adv_val, dv_val if dv_val is not None else 0.0)
     else:
-        effective_dollar_vol = float(dv_val) / tod_frac if dv_val is not None else 0.0
+        effective_dollar_vol = _ratio(dv_val, tod_frac) if dv_val is not None else 0.0
 
     if not math.isfinite(effective_dollar_vol) or effective_dollar_vol < TRACK_1_MIN_DOLLAR_VOL_USD:
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
@@ -309,16 +354,21 @@ def classify_lee_ready_strict_pit(
         missing = sorted(required_quote_cols - set(quotes.columns))
         raise ValueError(f"quotes missing required columns: {missing}")
 
-    trades = trades.filter(_allowed_time())
-    quotes = quotes.filter(_allowed_time())
+    if type(max_quote_age_ns) is not int or max_quote_age_ns <= 0:
+        raise ValueError("max_quote_age_ns must be a positive integer")
+    trades = trades.filter(_allowed_time(trades))
+    quotes = quotes.filter(_allowed_time(quotes))
     _check_symbols(trades, quotes)
+    trades = trades.filter(_valid_trade(trades))
+    # Keep just the timestamp of a bad quote so ASOF cannot revive an older book.
+    quotes = quotes.select("ts_ns", pl.when(_valid_quote(quotes)).then(pl.col("bid", "ask")))
     with duckdb.connect(":memory:", config={"threads": 2, "memory_limit": "256MB"}) as conn:
         conn.register("_t", trades.with_row_index("_trade_seq"))
         conn.register("_q", quotes)
         joined_tuples = conn.execute(
             """
             WITH eligible_quotes AS (
-                SELECT ts_ns AS quote_ts_ns, bid, ask, bid_size, ask_size FROM _q
+                SELECT ts_ns AS quote_ts_ns, bid, ask FROM _q
                 WHERE ts_ns < $start OR ts_ns >= $finish
             )
             SELECT
@@ -328,9 +378,7 @@ def classify_lee_ready_strict_pit(
                 t.size,
                 q.quote_ts_ns,
                 q.bid,
-                q.ask,
-                q.bid_size,
-                q.ask_size
+                q.ask
             FROM _t AS t
             ASOF LEFT JOIN eligible_quotes AS q
               ON q.quote_ts_ns < t.ts_ns
@@ -344,7 +392,7 @@ def classify_lee_ready_strict_pit(
     prev_price: float | None = None
     prev_tick_sign = 0
 
-    for _seq, raw_t_ns, raw_px, raw_sz, q_ns, bid, ask, bid_sz, ask_sz in joined_tuples:
+    for _seq, raw_t_ns, raw_px, raw_sz, q_ns, bid, ask in joined_tuples:
         t_ns = int(raw_t_ns)
         px = float(raw_px)
         sz = float(raw_sz)
@@ -353,35 +401,20 @@ def classify_lee_ready_strict_pit(
             q_ns is not None
             and bid is not None
             and ask is not None
-            and bid_sz is not None
-            and ask_sz is not None
-            and math.isfinite(px)
-            and px > 0.0
-            and math.isfinite(sz)
-            and sz > 0.0
-            and math.isfinite(float(bid))
-            and math.isfinite(float(ask))
-            and float(bid) > 0.0
-            and float(ask) > float(bid)
-            and math.isfinite(float(bid_sz))
-            and math.isfinite(float(ask_sz))
-            and float(bid_sz) > 0.0
-            and float(ask_sz) > 0.0
             and 0 < (t_ns - int(q_ns)) <= max_quote_age_ns
         )
 
         # Causal tick test sign updates strictly from prior trade prices
-        if prev_price is not None and math.isfinite(px):
+        if prev_price is not None:
             if px > prev_price:
                 prev_tick_sign = 1
             elif px < prev_price:
                 prev_tick_sign = -1
-        if math.isfinite(px) and px > 0.0:
-            prev_price = px
+        prev_price = px
 
         if quote_valid:
-            mid = 0.5 * (float(bid) + float(ask))
-            spread_bps = ((float(ask) - float(bid)) / mid) * 10_000.0
+            mid = 0.5 * float(bid) + 0.5 * float(ask)
+            spread_bps = _ratio(float(ask) - float(bid), mid) * 10_000.0
             if px > mid:
                 sign = 1
             elif px < mid:
@@ -427,15 +460,7 @@ def classify_lee_ready_strict_pit(
 
 def compute_cks_ofi(quotes: pl.DataFrame) -> tuple[float, float]:
     """Compute Cont-Kukanov-Stoikov OFI and normalized OFI in [-1, 1] over sorted valid quotes."""
-    valid = quotes.filter(
-        _allowed_time(),
-        pl.col("bid").is_finite()
-        & pl.col("ask").is_finite()
-        & (pl.col("bid") > 0.0)
-        & (pl.col("ask") > pl.col("bid"))
-        & (pl.col("bid_size") > 0.0)
-        & (pl.col("ask_size") > 0.0),
-    ).sort("ts_ns")
+    valid = quotes.filter(_allowed_time(quotes), _valid_quote(quotes)).sort("ts_ns")
     if valid.height < 2:
         return 0.0, 0.0
 
@@ -467,22 +492,22 @@ def compute_cks_ofi(quotes: pl.DataFrame) -> tuple[float, float]:
         depth_sum += bs_cur + as_cur
         prev = cur
 
-    norm = max(-1.0, min(1.0, ofi_sum / depth_sum)) if depth_sum > 0.0 else 0.0
-    return ofi_sum, norm
+    if not math.isfinite(ofi_sum) or not math.isfinite(depth_sum):
+        return 0.0, 0.0
+    return ofi_sum, max(-1.0, min(1.0, _ratio(ofi_sum, depth_sum)))
 
 
 def compute_volume_clock_vpin(classified_trades: pl.DataFrame, *, n_buckets: int = 5) -> float:
     """Compute volume-clock VPIN over valid classified trades in [0.0, 1.0]."""
-    valid = classified_trades.filter(
-        _allowed_time(),
-        pl.col("quote_valid") & (pl.col("aggressor_sign") != 0) & (pl.col("size") > 0.0),
-    )
+    valid = _signed_trades(classified_trades)
     if valid.is_empty():
         return 0.0
-    total_vol = float(valid["size"].sum())
-    if total_vol <= 0.0:
+    total_vol = float(valid["size"].cast(pl.Float64).sum())
+    if not math.isfinite(total_vol) or total_vol <= 0.0:
         return 0.0
-    bucket_vol = total_vol / float(max(1, n_buckets))
+    if type(n_buckets) is not int or n_buckets <= 0:
+        raise ValueError("n_buckets must be a positive integer")
+    bucket_vol = total_vol / n_buckets
     if bucket_vol <= 0.0:
         return 0.0
 
@@ -509,8 +534,8 @@ def compute_volume_clock_vpin(classified_trades: pl.DataFrame, *, n_buckets: int
                 cur_filled = 0.0
 
     if not imbalances:
-        return max(0.0, min(1.0, abs(cur_buy - cur_sell) / total_vol))
-    vpin = sum(imbalances) / (float(len(imbalances)) * bucket_vol)
+        return max(0.0, min(1.0, _ratio(abs(cur_buy - cur_sell), total_vol)))
+    vpin = _ratio(sum(imbalances), len(imbalances) * bucket_vol)
     return max(0.0, min(1.0, vpin))
 
 
@@ -543,10 +568,7 @@ def detect_subsecond_changepoints_with_status(
     min_seg = max(2, int(skchange_min_segment_length))
     min_skchange_trades = max(2 * min_seg, 10)
 
-    valid = classified_trades.filter(
-        _allowed_time(),
-        pl.col("quote_valid") & (pl.col("aggressor_sign") != 0) & (pl.col("size") > 0.0),
-    ).sort("ts_ns")
+    valid = _signed_trades(classified_trades).sort("ts_ns")
     if valid.height < 6:
         return SubSecondChangepointResult(
             river_adwin_changepoint=False,
@@ -658,20 +680,28 @@ def evaluate_subsecond_ignition(
     config: SubSecondIgnitionConfig | None = None,
 ) -> SubSecondIgnitionSnapshot:
     """Evaluate causal 1s/5s/15s/60s ignition for one symbol strictly at ``as_of_ns``."""
-    cfg = config or SubSecondIgnitionConfig()
+    _check_clock(as_of_ns)
+    if mtf_direction is not None and type(mtf_direction) is not int:
+        raise ValueError("mtf_direction must be an integer or None")
+    cfg = SubSecondIgnitionConfig.model_validate(config if config is not None else {})
     sym = symbol.strip().upper()
     if not sym:
         raise ValueError("symbol must be non-empty")
 
-    _check_clock(as_of_ns)
-    pit = _allowed_time() & (pl.col("ts_ns") <= as_of_ns)
-    t_pit = trades.filter(pit).sort("ts_ns")
-    q_pit = quotes.filter(pit).sort("ts_ns")
+    pit = pl.col("ts_ns") <= as_of_ns
+    t_pit = trades.filter(_allowed_time(trades), pit)
+    q_pit = quotes.filter(_allowed_time(quotes), pit)
     _check_symbols(t_pit, q_pit, sym)
+    # Dropping a corrupt tick must not turn a broken window into an ignition.
+    recent = pl.col("ts_ns") > as_of_ns - 60 * _NS_PER_SEC
+    invalid_row = (
+        not t_pit.filter(recent, ~_valid_trade(t_pit)).is_empty()
+        or not q_pit.filter(recent, ~_valid_quote(q_pit)).is_empty()
+    )
     classified = classify_lee_ready_strict_pit(t_pit, q_pit, max_quote_age_ns=cfg.max_quote_age_ns)
 
     t_5s = classified.filter(pl.col("ts_ns") > (as_of_ns - 5 * _NS_PER_SEC))
-    t_60s = classified.filter(pl.col("ts_ns") > (as_of_ns - 60 * _NS_PER_SEC))
+    t_60s = classified.filter(recent)
     valid_5s = t_5s.filter(pl.col("quote_valid"))
     rejected_5s = t_5s.height - valid_5s.height
 
@@ -680,29 +710,30 @@ def evaluate_subsecond_ignition(
         q_pit.filter(pl.col("ts_ns") > (as_of_ns - 5 * _NS_PER_SEC))
     )
     ofi_15s, _ = compute_cks_ofi(q_pit.filter(pl.col("ts_ns") > (as_of_ns - 15 * _NS_PER_SEC)))
-    ofi_60s, _ = compute_cks_ofi(q_pit.filter(pl.col("ts_ns") > (as_of_ns - 60 * _NS_PER_SEC)))
+    ofi_60s, _ = compute_cks_ofi(q_pit.filter(recent))
 
     buy_vol_5s = float(valid_5s.filter(pl.col("aggressor_sign") > 0)["size"].sum())
     sell_vol_5s = float(valid_5s.filter(pl.col("aggressor_sign") < 0)["size"].sum())
     tot_vol_5s = float(valid_5s["size"].sum())
-    one_sided_pressure = (buy_vol_5s - sell_vol_5s) / tot_vol_5s if tot_vol_5s > 0.0 else 0.0
+    one_sided_pressure = _ratio(buy_vol_5s - sell_vol_5s, tot_vol_5s)
 
     signs_5s = [int(x) for x in valid_5s["aggressor_sign"].to_list()]
     max_buy_streak, max_sell_streak = _max_one_sided_streaks(signs_5s)
 
-    dollar_vol_5s = (
-        float((valid_5s["price"] * valid_5s["size"]).sum()) if valid_5s.height > 0 else 0.0
-    )
+    dollar_vol_5s = float((valid_5s["price"] * valid_5s["size"]).sum())
+    if not math.isfinite(dollar_vol_5s):
+        dollar_vol_5s = 0.0
     baseline = _coerce_non_bool_finite_float(baseline_5s_volume)
-    rvol_5s = tot_vol_5s / max(baseline, 1.0) if baseline is not None and baseline > 0 else 0.0
+    rvol_5s = (
+        _ratio(tot_vol_5s, max(baseline, 1.0)) if baseline is not None and baseline > 0 else 0.0
+    )
     tot_vol_60s = float(t_60s.filter(pl.col("quote_valid"))["size"].sum())
-    avg_5s_in_60s = tot_vol_60s / 12.0 if tot_vol_60s > 0.0 else 0.0
-    burst_ratio = (tot_vol_5s / avg_5s_in_60s) if avg_5s_in_60s > 0.0 else 0.0
+    burst_ratio = _ratio(tot_vol_5s, tot_vol_60s / 12.0)
     vpin = compute_volume_clock_vpin(t_60s, n_buckets=cfg.vpin_buckets)
     cp_result = detect_subsecond_changepoints_with_status(t_60s)
     rth_frac = compute_rth_elapsed_fraction(as_of_ns, session=session)
 
-    last_price = float(t_pit["price"][-1]) if t_pit.height > 0 else 0.0
+    last_price = float(classified["price"][-1]) if classified.height else 0.0
     spread_bps = (
         float(valid_5s["spread_bps"][-1])
         if valid_5s.height > 0 and valid_5s["spread_bps"][-1] is not None
@@ -745,6 +776,8 @@ def evaluate_subsecond_ignition(
 
     daily = _coerce_non_bool_finite_float(daily_change_pct)
     z_score = _coerce_non_bool_finite_float(vwap_z)
+    session_volume = _coerce_non_bool_finite_float(session_dollar_vol)
+    adv_volume = _coerce_non_bool_finite_float(adv_dollar_vol)
     chase_reason: str | None = None
     if baseline is None or baseline <= 0:
         chase_reason = "invalid_baseline_5s_volume"
@@ -752,12 +785,12 @@ def evaluate_subsecond_ignition(
         chase_reason = "invalid_daily_change_pct"
     elif vwap_z is not None and z_score is None:
         chase_reason = "invalid_vwap_z"
-    elif (
-        session_dollar_vol is not None and _coerce_non_bool_finite_float(session_dollar_vol) is None
-    ):
+    elif session_dollar_vol is not None and (session_volume is None or session_volume < 0):
         chase_reason = "invalid_session_dollar_vol"
-    elif adv_dollar_vol is not None and _coerce_non_bool_finite_float(adv_dollar_vol) is None:
+    elif adv_dollar_vol is not None and (adv_volume is None or adv_volume < 0):
         chase_reason = "invalid_adv_dollar_vol"
+    elif invalid_row:
+        chase_reason = "invalid_market_row"
     elif z_score is not None and abs(z_score) >= max_vz:
         chase_reason = f"vwap_z_extended:{z_score:.2f}"
     elif abs(daily) >= max_chg:
@@ -822,8 +855,6 @@ def evaluate_subsecond_ignition(
 def _snapshots_to_frame(
     snapshots: Sequence[SubSecondIgnitionSnapshot],
 ) -> pl.DataFrame:
-    for snap in snapshots:
-        _check_clock(snap.as_of_ns)
     schema: dict[str, Any] = {
         "symbol": pl.String,
         "track": pl.String,
@@ -839,7 +870,12 @@ def _snapshots_to_frame(
         "max_sell_sweep_streak": pl.Int64,
         "order_eligible": pl.Boolean,
     }
-    return pl.DataFrame([s.model_dump(include=set(schema)) for s in snapshots], schema=schema)
+    rows = []
+    for snap in snapshots:
+        _check_clock(snap.as_of_ns)
+        # model_copy(update=...) bypasses Pydantic's constructor validation.
+        rows.append(SubSecondIgnitionSnapshot.model_validate(snap).model_dump(include=set(schema)))
+    return pl.DataFrame(rows, schema=schema)
 
 
 def rank_subsecond_ignition_polars(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -55,6 +56,102 @@ def _make_buy_burst(
     return pl.DataFrame(trades), pl.DataFrame(quotes)
 
 
+def _check_numeric_inputs(params: dict[str, Any], subtests: pytest.Subtests) -> None:
+    """Exercise the same bad inputs on a firing burst and a non-firing book."""
+    clean = subsec.evaluate_subsecond_ignition(**params)
+    # Optional volume estimates can be zero or absent. Daily change, VWAP z and
+    # direction are signed. The baseline and decision clock must be positive.
+    optional = {"session_dollar_vol", "adv_dollar_vol", "vwap_z", "mtf_direction"}
+    signed = {"daily_change_pct", "vwap_z", "mtf_direction"}
+    scalar_fields = sorted(optional | signed | {"as_of_ns", "baseline_5s_volume"})
+    # Track classification allows a missing price/spread (Track 2), missing
+    # estimates, no clock, or no elapsed fraction. Zero spread/volume is legal.
+    track: dict[str, Any] = dict(
+        last_price=140.0,
+        spread_bps=4.0,
+        dollar_vol=450_000_000.0,
+        adv_dollar_vol=450_000_000.0,
+        as_of_ns=params["as_of_ns"],
+        rth_elapsed_fraction=0.5,
+    )
+    for value in (math.nan, math.inf, -math.inf, 0, -1, None, True):
+        for source in ("trades", "quotes"):
+            frame = params[source]
+            for column in frame.columns:
+                with subtests.test(
+                    book=clean.signal_side, source=source, column=column, value=value
+                ):
+                    # No raw field accepts zero or None. Keep booleans typed, since
+                    # a mixed numerical Series would convert True to 1 before the call.
+                    bad = pl.lit(value)
+                    if value is not True:
+                        bad = (
+                            pl.when(pl.col("ts_ns") == frame["ts_ns"][-1])
+                            .then(bad)
+                            .otherwise(pl.col(column))
+                        )
+                    changed = frame.with_columns(bad.alias(column))
+                    inputs: dict[str, Any] = {**params, source: changed}
+                    if column == "ts_ns" or value is True:
+                        with pytest.raises(ValueError, match=column):
+                            subsec.evaluate_subsecond_ignition(**inputs)
+                    else:
+                        snap = subsec.evaluate_subsecond_ignition(**inputs)
+                        assert not snap.ignition_fired and snap.signal_side == "NONE"
+                        assert snap.chase_reason == "invalid_market_row"
+                        assert (
+                            snap.last_price
+                            == params["trades"]["price"][-2 if source == "trades" else -1]
+                        )
+        for field in scalar_fields:
+            with subtests.test(book=clean.signal_side, scalar=field, value=value):
+                valid = (
+                    (value is None and field in optional)
+                    or (value == 0 and field in optional | signed)
+                    or (value == -1 and field in signed)
+                )
+                inputs = {**params, field: value}
+                if field in ("as_of_ns", "mtf_direction") and not valid:
+                    with pytest.raises(ValueError, match=field):
+                        subsec.evaluate_subsecond_ignition(**inputs)
+                else:
+                    snap = subsec.evaluate_subsecond_ignition(**inputs)
+                    assert snap.signal_side == (clean.signal_side if valid else "NONE")
+                    if not valid:
+                        assert snap.chase_reason == f"invalid_{field}"
+        for field in track:
+            with subtests.test(book=clean.signal_side, track=field, value=value):
+                inputs = {**track, field: value}
+                if field == "as_of_ns" and value is not None:
+                    with pytest.raises(ValueError, match=field):
+                        subsec.classify_symbol_track(**inputs)
+                else:
+                    liquid = (value is None and field not in {"last_price", "spread_bps"}) or (
+                        value == 0 and field in {"spread_bps", "dollar_vol", "adv_dollar_vol"}
+                    )
+                    assert subsec.classify_symbol_track(**inputs) == (
+                        subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+                        if liquid
+                        else subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+                    )
+        for field in subsec.SubSecondIgnitionConfig.model_fields:
+            with subtests.test(book=clean.signal_side, config=field, value=value):
+                # No setting accepts None. Only OFI and pressure floors allow zero.
+                update: dict[str, Any] = {field: value}
+                if value == 0 and field.startswith(("min_ofi_norm_", "min_one_sided_pressure_")):
+                    cfg = subsec.SubSecondIgnitionConfig(**update)
+                    assert (
+                        subsec.evaluate_subsecond_ignition(**params, config=cfg).signal_side
+                        == clean.signal_side
+                    )
+                else:
+                    with pytest.raises(ValueError, match=field):
+                        subsec.SubSecondIgnitionConfig(**update)
+                    copied = subsec.SubSecondIgnitionConfig().model_copy(update=update)
+                    with pytest.raises(ValueError, match=field):
+                        subsec.evaluate_subsecond_ignition(**params, config=copied)
+
+
 def test_lee_ready_strict_pit_and_bad_quote_rejection(subtests: pytest.Subtests) -> None:
     """Lee-Ready enforces strict quote_ts < trade_ts and rejects locked/crossed/stale books."""
     t0 = _utc_ns("2026-09-25T14:00:00Z")
@@ -106,6 +203,23 @@ def test_lee_ready_strict_pit_and_bad_quote_rejection(subtests: pytest.Subtests)
     res = subsec.classify_lee_ready_strict_pit(trades, quotes, max_quote_age_ns=5 * _NS)
     assert res["quote_valid"].to_list() == [False, True, False, False, True, False]
     assert res["aggressor_sign"].to_list() == [0, 1, 0, 0, 1, 0]
+    with subtests.test(control="no valid trade"):
+        missing = trades.with_columns(price=pl.lit(None))
+        assert subsec.classify_lee_ready_strict_pit(missing, quotes).is_empty()
+        snap = subsec.evaluate_subsecond_ignition(
+            symbol="ABC",
+            trades=missing,
+            quotes=quotes,
+            as_of_ns=t0 + 4 * _NS,
+            baseline_5s_volume=1.0,
+        )
+        assert snap.last_price == 0.0 and not snap.ignition_fired
+    for column in ("price", "size", "bid", "ask"):
+        with subtests.test(classified=column):
+            invalid = res.with_columns(pl.lit(math.inf).alias(column))
+            assert subsec.compute_volume_clock_vpin(invalid) == 0.0
+            result = subsec.detect_subsecond_changepoints_with_status(invalid)
+            assert result.skchange_backend_detail == "valid_trades=0<min_required=10"
 
     start = _utc_ns("2026-10-02T00:00:00Z")
     end = _utc_ns("2026-10-16T04:00:00Z")
@@ -221,6 +335,53 @@ def test_subsecond_ignition_track_split_chase_reject_nonblocking_mtf_and_rank_pa
         baseline_5s_volume=800.0,
         session_dollar_vol=450_000_000.0,
     )
+    quiet = q_nvda.with_columns(
+        bid=pl.col("bid").reverse() - 1.0,
+        ask=pl.col("ask").reverse() - 1.0,
+        bid_size=pl.lit(200.0),
+        ask_size=pl.lit(100.0),
+    )
+
+    def changed_burst(**overrides: Any) -> subsec.SubSecondIgnitionSnapshot:
+        return subsec.evaluate_subsecond_ignition(**(params | overrides))
+
+    quiet_params: dict[str, Any] = {**params, "quotes": quiet}
+    clean = subsec.evaluate_subsecond_ignition(**quiet_params)
+    assert clean.ofi_norm_5s == -1.0 and not clean.ignition_fired
+    with subtests.test(control="infinite quote"):
+        corrupt = quiet.tail(1).with_columns(
+            ts_ns=pl.lit(as_of), bid=pl.lit(141.0), ask=pl.lit(141.04), bid_size=pl.lit(math.inf)
+        )
+        contaminated = pl.concat([quiet, corrupt])
+        snap = changed_burst(quotes=contaminated)
+        assert not snap.ignition_fired and snap.ofi_norm_5s == -1.0
+        assert subsec.compute_cks_ofi(contaminated) == subsec.compute_cks_ofi(quiet)
+    with subtests.test(control="trailing NaN trade"):
+        tail = t_nvda.tail(1).with_columns(ts_ns=pl.lit(as_of), price=pl.lit(math.nan))
+        snap = changed_burst(trades=pl.concat([t_nvda, tail]))
+        assert snap.last_price == snap_aligned.last_price and not snap.ignition_fired
+    for field in ("session_dollar_vol", "adv_dollar_vol"):
+        with subtests.test(control="negative volume", field=field):
+            snap = changed_burst(**{field: -500.0})
+            assert not snap.ignition_fired and snap.chase_reason == f"invalid_{field}"
+    for source, bad in (
+        ("quotes", q_nvda.with_columns(bid_size=pl.lit(1e308))),
+        ("trades", t_nvda.with_columns(size=pl.lit(1e308))),
+    ):
+        with subtests.test(overflow=source):
+            snap = changed_burst(**{source: bad})
+            assert not snap.ignition_fired
+            assert all(math.isfinite(x) for x in snap.model_dump().values() if isinstance(x, float))
+            if source == "quotes":
+                assert snap.ofi_norm_5s == 0.0
+            else:
+                assert snap.one_sided_pressure == snap.rvol_5s == snap.vpin == 0.0
+                assert snap.volume_burst_ratio_5s_vs_60s == 0.0
+    for rank in (subsec.rank_subsecond_ignition_polars, subsec.rank_subsecond_ignition_duckdb):
+        with subtests.test(rank=rank.__name__), pytest.raises(ValueError, match="finite"):
+            rank([clean, snap_aligned.model_copy(update={"vpin": math.nan})])
+    for inputs in (params, quiet_params):
+        _check_numeric_inputs(inputs, subtests)
     for source in ("trades", "quotes"):
         for column in ("symbol", "ticker"):
             foreign = params[source].with_columns(pl.lit("ZZZ").alias(column))
@@ -347,6 +508,15 @@ def test_early_rth_time_of_day_track_routing_and_adv_handling() -> None:
     ts_093005_edt = _utc_ns("2026-09-25T13:30:05Z")
     ts_premarket = _utc_ns("2026-09-25T12:30:00Z")  # 08:30 EDT
     ts_weekend = _utc_ns("2026-09-26T14:00:00Z")  # Saturday
+    for price, fraction in ((5.0, None), (140.0, 0.5)):
+        with pytest.raises(ValueError, match="sealed"):
+            subsec.classify_symbol_track(
+                last_price=price,
+                dollar_vol=50_000_000.0,
+                spread_bps=4.0,
+                as_of_ns=_utc_ns("2026-10-02T00:01:00Z"),
+                rth_elapsed_fraction=fraction,
+            )
 
     expected_5m_frac = 5.0 / 390.0
     assert subsec.compute_rth_elapsed_fraction(ts_0935_edt) == pytest.approx(expected_5m_frac)

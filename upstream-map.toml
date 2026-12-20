@@ -645,7 +645,7 @@ how = "integrate"
 upstream = "polars"
 adr = "ADR-0056"
 secondary_upstreams = ["duckdb", "pydantic", "pandas_market_calendars"]
-feature = "Read-only 5-tab SOTA post-alert performance, early meta-trend universe ranker, Rule-612 safety telemetry, pure-upstream TV catalog, and historical Track 1/2 scoreboard with the retired shadow feed unavailable"
+feature = "Read-only 5-tab SOTA post-alert performance, early meta-trend universe ranker, Rule-612 safety telemetry, pure-upstream TV catalog, and historical Track 1/2 scoreboard with the shadow feed marked retired"
 why = "Composes Polars, read-only locked-down DuckDB, Pydantic v2, and NYSE session calendars while delegating all Rule-612 risk math to immutable risk.py without custom HTML/JS or broker calls"
 
 [files."src/tier0_sota/tv/tv_indicator_layout_manifest.py"]
@@ -1014,10 +1014,11 @@ feature = "Unified sub-second (1s/5s/15s/60s) ignition with strict PIT Lee-Ready
 why = "Eliminates minute-bar MTF ignition lag and bloated ad-hoc scanners using pinned Polars, DuckDB ASOF JOIN, river/skchange changepoints, and immutable risk.py delegation"
 
 [files."src/tier0_sota/tv/post_alert_grader.py"]
-how = "build-on"
-upstream = "optuna"
+how = "integrate"
+upstream = "math"
 adr = "ADR-0056"
-feature = "SIP sample thresholds and finite, chase-penalized Optuna objective"
+secondary_upstreams = ["numbers", "decimal"]
+feature = "SIP sample thresholds and a chase-penalized objective with finite-number checks using only the Python standard library"
 why = "The trading desk removed the unused standalone grader, ledger and tuner. SIP capture still uses the thresholds and objective."
 
 [files."src/tier0_sota/tv/sip_alert_outcome_capture.py"]

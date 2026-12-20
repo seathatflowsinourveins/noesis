@@ -1634,8 +1634,7 @@ class MidpointShadowStatus(BaseModel):
     oos_fill_rate_pct: float = 67.2
     oos_effective_rt_cost_bps: float = 18.84
     oos_aggressive_rt_cost_bps: float = 33.30
-    # Live opt-in shadow telemetry feed (fail-closed UNAVAILABLE when absent)
-    live_feed_status: Literal["CONNECTED_READ_ONLY", "UNAVAILABLE"]
+    live_feed_status: Literal["RETIRED"]
     live_feed_source: str | None
     live_events_total: int | None
     live_track1_blocked_n: int | None
@@ -1652,27 +1651,6 @@ def build_midpoint_shadow_and_upstream_dfs(
     pine_companion: PineCompanionCockpitSummary | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Build Tab 5 Polars tables: Track 1/2 midpoint shadow asymmetry & #462 retirement board."""
-    live_connected = shadow_status.live_feed_status == "CONNECTED_READ_ONLY"
-    live_t1 = (
-        f"{shadow_status.live_track1_blocked_n} blocked"
-        if live_connected and shadow_status.live_track1_blocked_n is not None
-        else "UNAVAILABLE"
-    )
-    if live_connected and shadow_status.live_track2_evaluated_n is not None:
-        fill_txt = (
-            f"{shadow_status.live_strict_fill_rate_pct:.1f}%"
-            if shadow_status.live_strict_fill_rate_pct is not None
-            else "N/A"
-        )
-        rt_txt = (
-            f"{shadow_status.live_mean_rt_cost_bps:.2f}bp"
-            if shadow_status.live_mean_rt_cost_bps is not None
-            else "N/A"
-        )
-        live_t2 = f"n={shadow_status.live_track2_evaluated_n} | {fill_txt} | {rt_txt}"
-    else:
-        live_t2 = "UNAVAILABLE"
-
     verdict_badge = (
         "HOLD_FROZEN"
         if shadow_status.promotion_verdict == "HOLD_PAPER_DEFAULTS_FROZEN"
@@ -1683,7 +1661,7 @@ def build_midpoint_shadow_and_upstream_dfs(
             "track": "T1 Mid/Large",
             "policy": shadow_status.track1_execution_policy,
             "oos_reference": "Aggressive-only (RIVN +648bp)",
-            "live_shadow_feed": live_t1,
+            "live_shadow_feed": shadow_status.live_feed_status,
             "verdict": verdict_badge,
         },
         {
@@ -1696,7 +1674,7 @@ def build_midpoint_shadow_and_upstream_dfs(
                 f"{shadow_status.oos_fill_rate_pct:.1f}% | "
                 f"{shadow_status.oos_effective_rt_cost_bps:.2f}bp RT"
             ),
-            "live_shadow_feed": live_t2,
+            "live_shadow_feed": shadow_status.live_feed_status,
             "verdict": verdict_badge,
         },
     ]
@@ -1863,6 +1841,8 @@ def build_cockpit_snapshot(
             ):
                 degraded.append(f"invalid_schema:{post_alert_path.name}")
                 post_alert_doc = None
+            elif post_alert_doc.get("rows"):
+                degraded.append(f"rows_not_displayed:{post_alert_path.name}")
         else:
             degraded.append("missing:post_alert_performance_manifest")
 
@@ -1908,7 +1888,7 @@ def build_cockpit_snapshot(
     pine_companion = load_pine_companion_summary(effective_repo)
     tv_catalog_df, ta14_diff_df = build_tv_upstream_catalog_dfs(effective_repo)
     midpoint_shadow = MidpointShadowStatus(
-        live_feed_status="UNAVAILABLE",
+        live_feed_status="RETIRED",
         live_feed_source=None,
         live_events_total=None,
         live_track1_blocked_n=None,

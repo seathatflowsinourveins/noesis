@@ -196,6 +196,27 @@ def test_full_cockpit_snapshot_tracks_safety_optuna_and_tv_blueprint(tmp_path: P
     assert t1.post_incentive_chase_trap == 0
     assert t1.promotion_gate_status == t2.promotion_gate_status == "INSUFFICIENT_SAMPLE"
     assert snap.post_alert_records_df.is_empty()
+    event = publisher.AlertAfterEventInput(
+        packet={
+            "case_id": "UNSHOWN",
+            "symbol": "NVDA",
+            "bar_ts_utc": FIXED_NOW_UTC,
+            "filed_at_utc": FIXED_NOW_UTC,
+        },
+        entry_price_ref=Decimal("100"),
+    )
+    manifest = publisher.build_alert_after_performance_manifest(
+        [event], [], generated_at_utc=FIXED_NOW_UTC
+    )
+    assert len(manifest["rows"]) == 1
+    _write_json(data_root / "manifests" / publisher.ALERT_AFTER_MANIFEST_FILENAME, manifest)
+    populated = cockpit.build_cockpit_snapshot(
+        data_root=data_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert populated.safety.degraded_notices == (
+        f"rows_not_displayed:{publisher.ALERT_AFTER_MANIFEST_FILENAME}",
+    )
+    assert populated.post_alert_records_df.is_empty()
     assert snap.optuna_cpcv_df.height == 1
     assert snap.optuna_cpcv_df["verdict"].to_list() == ["ACCEPTED"]
 
@@ -786,7 +807,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
 def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
     tmp_path: Path,
 ) -> None:
-    """Tab 5 exposes Track 1/2 asymmetry, W38A OOS baseline, UNAVAILABLE live feed & W39E board."""
+    """Tab 5 exposes Track 1/2 asymmetry, W38A OOS baseline, RETIRED live feed & W39E board."""
     data_root = _build_synthetic_data_root(tmp_path)
     snap = cockpit.build_cockpit_snapshot(
         data_root=data_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
@@ -805,15 +826,15 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
     assert ms.oos_fill_rate_pct == 67.2
     assert ms.oos_effective_rt_cost_bps == 18.84
     assert ms.oos_aggressive_rt_cost_bps == 33.30
-    assert ms.live_feed_status == "UNAVAILABLE"
+    assert ms.live_feed_status == "RETIRED"
     assert ms.live_events_total is None
 
     shadow_rows = {r["track"]: r for r in snap.midpoint_shadow_df.to_dicts()}
     assert shadow_rows["T1 Mid/Large"]["policy"] == "TRACK1_PASSIVE_ENTRY_FORBIDDEN"
-    assert "UNAVAILABLE" in shadow_rows["T1 Mid/Large"]["live_shadow_feed"]
+    assert "RETIRED" in shadow_rows["T1 Mid/Large"]["live_shadow_feed"]
     assert "+13.54bp" in shadow_rows["T2 Small-Cap"]["oos_reference"]
     assert "67.2%" in shadow_rows["T2 Small-Cap"]["oos_reference"]
-    assert "UNAVAILABLE" in shadow_rows["T2 Small-Cap"]["live_shadow_feed"]
+    assert "RETIRED" in shadow_rows["T2 Small-Cap"]["live_shadow_feed"]
     assert shadow_rows["T1 Mid/Large"]["verdict"] == "HOLD_FROZEN"
     assert shadow_rows["T2 Small-Cap"]["verdict"] == "HOLD_FROZEN"
 
@@ -1120,7 +1141,7 @@ def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path
     snap = cockpit.build_cockpit_snapshot(
         data_root=tmp_path, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
     )
-    assert snap.midpoint_shadow.live_feed_status == "UNAVAILABLE"
+    assert snap.midpoint_shadow.live_feed_status == "RETIRED"
     assert snap.midpoint_shadow.live_events_total is None
     assert all(t.mature_n == 0 for t in snap.track_progress)
     notices = snap.safety.degraded_notices
