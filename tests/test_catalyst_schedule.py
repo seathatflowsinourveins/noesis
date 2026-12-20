@@ -662,7 +662,9 @@ def test_feed_count_contract(bad: dict[str, Any]) -> None:
 def test_feed_seal_before_count(tmp_path: Path, cols: dict[str, Any], errors: int) -> None:
     path = tmp_path / "sec_filings.parquet"
     pl.DataFrame({"cik": 1, "form": "S-3", **cols}).write_parquet(path)
-    rows = feeds._scan_filings(path, _iso_ns("2026-10-20T12:00:00Z"), False).collect()
+    rows = feeds._scan_filings(
+        pl.scan_parquet(path), _iso_ns("2026-10-20T12:00:00Z"), False
+    ).collect()
     assert rows["_error"].to_list() == ["time"] * errors
 
 
@@ -691,7 +693,7 @@ def test_feed_filing_clocks_and_items(tmp_path: Path, monkeypatch: pytest.Monkey
         form=["10-K", " 8-K ", "8-K/A"],
         items=["Item 1A", "2.02, 7.01,", "2.02,,7.01"],
     )
-    assert valid.metadata == {"unreadable_time_count": 0, "unreadable_items_count": 0}
+    assert not any(valid.metadata.values())
     filings = [e for e in valid.events if e.category == cat.CatalystCategory.SEC_FILING]
     assert {e.metadata["form"] for e in filings} == {"10-K", "8-K", "8-K/A"}
     assert all(e.event_window_end_utc == datetime(2026, 10, 2, 7, tzinfo=UTC) for e in filings)
@@ -733,6 +735,11 @@ def test_feed_daily_bar_wall() -> None:
     bars = pl.DataFrame({"date": [date(2026, 10, 16)]}).lazy()
     assert feeds._schedule_rows(bars, clock - 1, False).collect().is_empty()
     assert feeds._schedule_rows(bars, clock, False).collect().height == 1
+    for name in ("date", "vintage_date", "observation_date", "filing_date", "known_at_ns"):
+        frame = pl.DataFrame(
+            {name: ["2026-10-05T12:00:00Z", "2026-10-16T03:59:59Z", "2026-09-30T12:00:00Z"]}
+        )
+        assert feeds._schedule_rows(frame.lazy(), clock, False).collect().height == 1
 
 
 def test_feed_optional_acceptance_and_vintage(
@@ -771,6 +778,62 @@ def test_feed_optional_acceptance_and_vintage(
             0 if clock < publication else 4
         )
 
+    pl.DataFrame(
+        {"symbol": ["DERIVED"], "debut_date": ["2026-10-05"], "known_at_ns": [publication]}
+    ).write_parquet(root / "ipo_events.parquet")
+    assert not feeds.load_ipo_schedule(ipo_events_path=root / "ipo_events.parquet", as_of_ns=later)
+    # Neither invalid clocks nor price defaults may resurrect a sealed plan.
+    pl.DataFrame(
+        {
+            "symbol": ["DERIVED", "SEALED", "BROKEN", "BOTH"],
+            "debut_date": ["2026-10-05"] * 4,
+            "known_at_ns": [str(publication), str(publication), "bad", str(publication)],
+            "offer_price": ["1", "bad_price", "2", "3"],
+            "lockup_expiry_date": [None, "2026-10-10", None, "2027-01-08"],
+        }
+    ).write_parquet(root / "ipo_events.parquet")
+    schedule = feeds.load_unified_catalyst_schedule(as_of_ns=later)
+    assert [
+        (e.symbol, e.scheduled_date_utc.date())
+        for e in schedule.events
+        if e.category == cat.CatalystCategory.IPO_SCHEDULE
+    ] == [("BOTH", date(2027, 1, 8))]
+    assert not any(schedule.metadata.values())
+
+    # Keep the valid series even if a vintage cannot produce a positive publication clock.
+    pl.DataFrame(
+        {
+            "series_id": ["OLD", "MALFORMED", "OK"],
+            "observation_date": [date(1950, 1, 1)] * 3,
+            "vintage_date": [date(1950, 1, 1), date(2026, 9, 15), date(2026, 9, 15)],
+            "value": ["2.0", "bad", "3.0"],
+        }
+    ).write_parquet(root / "alfred_macro_vintages.parquet")
+    vintages = feeds.load_unified_catalyst_schedule(as_of_ns=later)
+    assert vintages.metadata["alfred_macro_vintages_unreadable_count"] == 2
+    assert [
+        e.metadata["series_id"] for e in vintages.events if e.sub_type.startswith("ALFRED_")
+    ] == ["OK"]
+
+    # Numeric defaults and withdrawal flags have the same meaning as on the offline reader.
+    pl.DataFrame(
+        {
+            "symbol": ["ANN", "WITHD", "OUT"],
+            "known_at_ns": [publication] * 3,
+            "debut_date": ["2026-09-01", None, "2600-01-01"],
+            "withdrawn": ["", "yes", ""],
+            "lockup_days": [" 14 ", None, None],
+            "offer_price": ["unknown", None, None],
+        }
+    ).write_parquet(root / "ipo_events.parquet")
+    mixed = feeds.load_unified_catalyst_schedule(as_of_ns=later)
+    assert mixed.metadata["ipo_events_unreadable_count"] == 1
+    assert [
+        (e.symbol, e.scheduled_date_utc.date())
+        for e in mixed.events
+        if e.category == cat.CatalystCategory.IPO_SCHEDULE
+    ] == [("ANN", date(2026, 9, 1)), ("ANN", date(2026, 9, 15))]
+
 
 @pytest.mark.parametrize(
     ("table", "column"),
@@ -786,7 +849,15 @@ def test_feed_optional_acceptance_and_vintage(
         ("fda_catalysts", "target_date_utc"),
     ],
 )
-def test_feed_bad_input_is_loud(tmp_path: Path, table: str, column: str) -> None:
+def test_feed_bad_input_is_loud(
+    tmp_path: Path,
+    table: str,
+    column: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    subtests: pytest.Subtests,
+) -> None:
+    monkeypatch.setattr(feeds, "DEFAULT_MARKET_DATA_ROOT", tmp_path)
     paths = _build_m2_fixture_dir(tmp_path / "public-tables")
     bars = tmp_path / "bars.parquet"
     pl.DataFrame(
@@ -797,7 +868,9 @@ def test_feed_bad_input_is_loud(tmp_path: Path, table: str, column: str) -> None
         }
     ).write_parquet(bars)
     path = bars if table == "bars" else paths[table]
+    source = {"bars": "ohlcv", "alfred": "alfred_macro_vintages"}.get(table, table)
     first = pl.read_parquet(path).head(1)
+    # The third row is sealed by a separate column and cannot reach diagnostics.
     known = _iso_ns("2026-09-01T12:00:00Z")
     sealed = _iso_ns("2026-10-05T12:00:00Z")
     other = "accepted_at_utc" if column == "known_at_ns" else "known_at_ns"
@@ -807,43 +880,148 @@ def test_feed_bad_input_is_loud(tmp_path: Path, table: str, column: str) -> None
         else [known, known, sealed]
     )
     frame = pl.concat([first] * 3).with_columns(pl.Series(other, clocks))
-    for broken in (
-        frame.with_columns(pl.lit("DO_NOT_PRINT").alias(column)),
-        frame.with_columns(pl.lit(True).alias(column)),
-        frame.drop(column),
-    ):
-        if column == "accepted_at_utc" and column not in broken:
-            continue
-        broken.write_parquet(path)
-        with pytest.raises(ValueError) as exc:
-            feeds.load_unified_catalyst_schedule(
-                as_of_ns=AS_OF_OCT14_NS,
-                ipo_events_path=paths["ipo_events"],
-                sec_filings_path=paths["sec_filings"],
-                sec_symbols_path=paths["sec_symbols"],
-                fda_catalysts_path=paths["fda_catalysts"],
-                incentive_calendar_path=paths["incentive_calendar"],
-                alfred_vintages_path=paths["alfred"],
-                ohlcv_path=bars,
+
+    def load() -> feeds.FeedSchedule:
+        caplog.clear()
+        result = feeds.load_unified_catalyst_schedule(as_of_ns=AS_OF_OCT14_NS, ohlcv_path=bars)
+        assert result.events
+        logs = [r.getMessage() for r in caplog.records if r.name == feeds.__name__]
+        assert len(logs) == 1 and "DO_NOT_PRINT" not in logs[0]
+        assert path.name in logs[0]
+        return result
+
+    with subtests.test("malformed clock"):
+        clock = "known_at_ns" if column == "cik" else column
+        if column == "cik":
+            frame = frame.with_columns(
+                pl.Series(
+                    "accepted_at_utc", ["2026-09-01T12:00:00Z"] * 2 + ["2026-10-05T00:00:00Z"]
+                )
             )
-        message = str(exc.value)
-        assert path.name in message and column in message and "2 rows" in message
-        assert "DO_NOT_PRINT" not in message
+        frame.with_columns(pl.lit("DO_NOT_PRINT").alias(clock)).write_parquet(path)
+        assert load().metadata[f"{source}_unreadable_count"] == 2
+        assert f"{clock} unreadable=2" in caplog.text
+    with subtests.test("empty valid schema"):
+        first.clear().write_parquet(path)
+        empty = feeds.load_unified_catalyst_schedule(as_of_ns=AS_OF_OCT14_NS, ohlcv_path=bars)
+        assert empty.metadata[f"{source}_unavailable"] == 0
+        assert empty.metadata[f"{source}_unreadable_count"] == 0
+    with subtests.test("incompatible schema"):
+        frame.with_columns(pl.lit(True).alias(column)).write_parquet(path)
+        assert load().metadata[f"{source}_unavailable"] == 1
+        assert column in caplog.text
+    if column != "accepted_at_utc":
+        for bad in (
+            frame.drop(column),
+            frame.clear().drop(column),
+            pl.DataFrame(schema={"foo": pl.String}),
+        ):
+            with subtests.test("missing columns", height=bad.height):
+                bad.write_parquet(path)
+                assert load().metadata[f"{source}_unavailable"] == 1
+    with subtests.test("unreadable file"):
+        path.write_bytes(b"DO_NOT_PRINT")
+        assert load().metadata[f"{source}_unavailable"] == 1
 
 
-def test_feed_caller_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tier0_sota.live.performance import _resolve_catalyst_schedule_and_factors
+def test_feed_caller_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
+    """The paper aggregation and telemetry pipeline must finish even with a damaged lake."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
-    root = tmp_path / "prewall-lake" / "public-tables"
-    root.mkdir(parents=True)
-    pl.DataFrame(
-        {"symbol": ["ABC"], "debut_date": ["2026-09-01"], "known_at_ns": ["bad"]}
-    ).write_parquet(root / "ipo_events.parquet")
-    for caller in (definitions.catalyst_schedule_asset, _resolve_catalyst_schedule_and_factors):
-        with pytest.raises(ValueError, match=r"ipo_events.parquet.*known_at_ns.*1 row"):
-            caller()
-    assert not (tmp_path / "manifests" / "finos_catalyst_schedule.json").exists()
+    from tier0_sota.live import performance
+
+    seen: list[feeds.FeedSchedule] = []
+    loader = feeds.load_unified_catalyst_schedule
+
+    def capture(**kwargs: Any) -> feeds.FeedSchedule:
+        schedule = loader(**kwargs)
+        seen.append(schedule)
+        return schedule
+
+    monkeypatch.setattr(feeds, "load_unified_catalyst_schedule", capture)
+    monkeypatch.setattr(performance, "collect_workstation_resource_telemetry", lambda **_: {})
+    known = _iso_ns("2026-09-25T12:00:00Z")
+    good = pl.DataFrame({"symbol": ["GOOD"], "debut_date": ["2026-09-01"], "known_at_ns": [known]})
+    fda = pl.DataFrame(
+        {
+            "event_id": ["F1", "F2"],
+            "symbol": ["AAA", "BBB"],
+            "target_date_utc": ["2026-09-20", "2026-09-21"],
+            "known_at_ns": [known] * 2,
+            "spdx_license": ["", "CC0-1.0"],
+            "citation_source": ["openfda"] * 2,
+        }
+    )
+    no_source = fda.with_columns(
+        spdx_license=pl.lit("CC0-1.0"), citation_source=pl.Series(["", "openfda"])
+    )
+    incentive = no_source.rename({"target_date_utc": "scheduled_date_utc"}).with_columns(
+        category=pl.lit("NON_MARKET_INCENTIVE")
+    )
+    expected: set[str] = set()
+    for label, source, frame, bad, unavailable in [
+        ("healthy", "ipo_events", good, 0, 0),
+        ("broken", "ipo_events", good.with_columns(known_at_ns=pl.lit("bad")), 1, 0),
+        (
+            "withdrawn",
+            "ipo_events",
+            pl.DataFrame(
+                {
+                    "symbol": ["WITHD", "GOOD"],
+                    "debut_date": [None, "2026-09-01"],
+                    "withdrawn": [True, False],
+                    "known_at_ns": [known] * 2,
+                }
+            ),
+            0,
+            0,
+        ),
+        ("licence", "fda_catalysts", fda, 0, 0),
+        ("source", "fda_catalysts", no_source, 0, 0),
+        ("incentive", "incentive_calendar", incentive, 0, 0),
+        ("schema", "alfred_macro_vintages", pl.DataFrame(schema={"foo": pl.String}), 0, 1),
+        ("corrupt", "ipo_events", None, 0, 1),
+    ]:
+        with subtests.test(label):
+            root = tmp_path / label
+            pub = root / "prewall-lake" / "public-tables"
+            pub.mkdir(parents=True)
+            mdir = root / "manifests"
+            mdir.mkdir()
+            monkeypatch.setenv("TIER0_DATA_ROOT", str(root))
+            path = pub / f"{source}.parquet"
+            if frame is None:
+                path.write_bytes(b"not parquet")
+            else:
+                frame.write_parquet(path)
+            reader = InMemoryMetricReader()
+            provider = MeterProvider(metric_readers=[reader])
+            seen.clear()
+            try:
+                perf = performance.aggregate_paper_farm_performance(
+                    mdir, prom_output_path=mdir / "metrics.prom", meter_provider=provider
+                )
+                data = reader.get_metrics_data()
+                assert data and perf and (mdir / "metrics.prom").is_file()
+                metrics = {
+                    m.name
+                    for r in data.resource_metrics
+                    for s in r.scope_metrics
+                    for m in s.metrics
+                }
+                assert {"tier0.catalyst.events_total", "tier0.host.tmp.used_pct"} <= metrics
+                if label == "healthy":
+                    expected = metrics
+                assert metrics == expected
+                if label in ("source", "incentive", "licence"):
+                    assert [e.event_id for e in seen[-1].events if e.symbol] == ["F2"]
+                assert seen[-1].metadata[f"{source}_unreadable_count"] == bad
+                assert seen[-1].metadata[f"{source}_unavailable"] == unavailable
+            finally:
+                provider.shutdown()
 
 
 def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -925,6 +1103,14 @@ def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.Monkey
         collected.append(result)
         return result
 
+    collect_all = pl.collect_all
+
+    def spy_all(*args: Any, **kwargs: Any) -> list[pl.DataFrame]:
+        frames = collect_all(*args, **kwargs)
+        collected.extend(frames)
+        return frames
+
+    monkeypatch.setattr(pl, "collect_all", spy_all)
     monkeypatch.setattr(pl.LazyFrame, "collect", spy)
     for cutoff, prewall in ((cat.EFFECTIVE_PREWALL_NS, True), (end, False)):
         collected.clear()
@@ -940,7 +1126,7 @@ def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.Monkey
         assert {
             e.known_at_ns for e in schedule.events if e.sub_type.startswith("IPO_FILING")
         } == allowed
-        assert schedule.metadata == {"unreadable_time_count": 0, "unreadable_items_count": 0}
+        assert not any(schedule.metadata.values())
         assert {
             "target_date_utc",
             "scheduled_date_utc",
@@ -966,7 +1152,9 @@ def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.Monkey
                     assert set(frame[name]) == {dates[0]}
 
 
-def test_ipo_sec_fda_macro_nonmarket_polymarket_pit_feeds(tmp_path: Path) -> None:
+def test_ipo_sec_fda_macro_nonmarket_polymarket_pit_feeds(
+    tmp_path: Path, subtests: pytest.Subtests, caplog: pytest.LogCaptureFixture
+) -> None:
     paths = _build_m2_fixture_dir(tmp_path / "lake")
 
     assert not hasattr(feeds, "load_polymarket_pit_odds")
@@ -1081,6 +1269,54 @@ def test_ipo_sec_fda_macro_nonmarket_polymarket_pit_feeds(tmp_path: Path) -> Non
         "EVT_NONMKT_SECTOR_ONLY",
     }
 
+    for table, field in (
+        ("sec_symbols", "cik"),
+        ("sec_symbols", "symbol"),
+        ("incentive_calendar", "spdx_license"),
+        ("fda_catalysts", "citation_source"),
+    ):
+        with subtests.test(table, field=field):
+            path = paths[table]
+            df = pl.read_parquet(path)
+            pl.concat(
+                [df, df.head(1).with_columns(pl.lit(None, dtype=df.schema[field]).alias(field))]
+            ).write_parquet(path)
+            if table == "sec_symbols":
+                rows = feeds.load_sec_catalyst_schedule(
+                    sec_filings_path=paths["sec_filings"],
+                    sec_symbols_path=path,
+                    as_of_ns=AS_OF_OCT14_NS,
+                )
+                assert rows == sec_events
+                assert all(e.symbol != "NONE" for e in rows)
+            elif table == "incentive_calendar":
+                assert (
+                    feeds.load_non_market_incentive_schedule(
+                        incentive_calendar_path=path, as_of_ns=AS_OF_OCT14_NS
+                    )
+                    == nonmkt_events
+                )
+            else:
+                assert (
+                    feeds.load_fda_catalyst_schedule(
+                        fda_catalysts_path=path, as_of_ns=AS_OF_OCT14_NS
+                    )
+                    == fda_t1
+                )
+    with subtests.test("standalone loader"):
+        caplog.clear()
+        table_path = paths["fda_catalysts"]
+        rows = pl.read_parquet(table_path)
+        pl.concat(
+            [rows, rows.head(1).with_columns(known_at_ns=pl.lit(None, dtype=pl.Int64))]
+        ).write_parquet(table_path)
+        assert (
+            feeds.load_fda_catalyst_schedule(fda_catalysts_path=table_path, as_of_ns=AS_OF_OCT14_NS)
+            == fda_t1
+        )
+        assert len([r for r in caplog.records if r.name == feeds.__name__]) == 1
+        assert "known_at_ns" in caplog.text
+
 
 def test_unified_schedule_builder_and_duckdb_persistence(tmp_path: Path) -> None:
     paths = _build_m2_fixture_dir(tmp_path / "lake")
@@ -1117,6 +1353,22 @@ def test_unified_schedule_builder_and_duckdb_persistence(tmp_path: Path) -> None
     )
     assert not epoch_bars
     assert any(e.symbol == "NVDA" and e.sub_type == "PEAD_BREAKOUT" for e in pead_events)
+
+    # A bad bar is symbol-local. An unrelated NaN never affects NVDA.
+    for symbol, price in (("NVDA", None), ("OTHER", float("nan"))):
+        extra = ohlcv.head(1).with_columns(
+            symbol=pl.lit(symbol), close=pl.lit(price, dtype=pl.Float64)
+        )
+        rows, summary = feeds.load_pead_catalyst_schedule(
+            sec_filings_path=paths["sec_filings"],
+            sec_symbols_path=paths["sec_symbols"],
+            ohlcv_df=pl.concat([ohlcv, extra]),
+            as_of_ns=AS_OF_OCT14_NS,
+        )
+        if symbol == "NVDA":
+            assert not rows and summary["price_bar_gap_exclusions"][0]["symbol"] == "NVDA"
+        else:
+            assert rows == pead_events and not summary["price_bar_gap_exclusions"]
 
     # Bad bar triggers fail-closed PriceBarGap exclusion
     bad_ohlcv = pl.DataFrame(
@@ -1249,6 +1501,7 @@ def test_discovery_extensions_and_unreadable_filing_counts(tmp_path: Path) -> No
     assert not schedule.events
     assert schedule.metadata["unreadable_time_count"] == 2
     assert schedule.metadata["unreadable_items_count"] == 2
+    assert schedule.metadata["sec_filings_unreadable_count"] == 4
     plain = cat.build_catalyst_schedule(events=(), as_of_ns=AS_OF_OCT14_NS)
     assert schedule.model_dump() == plain.model_dump()
     assert schedule.model_dump_json() == plain.model_dump_json()
