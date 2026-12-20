@@ -28,11 +28,13 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import duckdb
 import pytest
@@ -1270,7 +1272,7 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
 
 
 def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # Unreadable inventory, exhausted pagination and a colliding dry-run receipt.
     evidence = tmp_path / "evidence"
@@ -1290,6 +1292,15 @@ def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture
         )
 
     agreement = backfill()["reconciliation"]["net_share_agreement_apart_from_residuals"]
+    with patch.object(probe, "get_all_positions", return_value=None):
+        missing = backfill()["reconciliation"]["net_share_agreement_apart_from_residuals"]
+        assert missing["agrees"] is None and missing["reason"] == "live_positions_unreadable"
+        assert missing["broker_net_qty_by_symbol"] is None
+
+    with patch.object(sys, "argv", ["runner", "--help"]), pytest.raises(SystemExit) as help_exit:
+        runner.main()
+    assert help_exit.value.code == 0
+    assert "--receipt-path" not in capsys.readouterr().out
     probe.positions.clear()
     probe.fills = [{"id": "unseen", "transaction_time": T0.isoformat()}]
     cut = backfill(max_pages=0)

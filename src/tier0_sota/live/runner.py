@@ -7989,7 +7989,6 @@ def _run_backfill_since_anchor_cli(args: argparse.Namespace) -> dict[str, Any]:
         audit_ref=str(args.audit_ref),
         anchor_utc=args.anchor_utc,
         dry_run=dry_run,
-        receipt_path=args.receipt_path,
         max_lookups=args.max_lookups,
     )
 
@@ -8083,7 +8082,6 @@ def main() -> None:
     p.add_argument(
         "--apply", action="store_true", help="With --backfill-since-anchor, apply writes"
     )
-    p.add_argument("--receipt-path", type=Path, default=None)
     p.add_argument("--audit-ref", default=None)
     p.add_argument("--activity-id", action="append", default=None)
     p.add_argument("--max-rows", type=int, default=_DEFAULT_ADJUDICATE_MAX_ROWS)
