@@ -340,6 +340,33 @@ def test_hftbacktest_multi_order_risk_adverse_and_prob_queue_sensitivity() -> No
 def test_compounding_reflection_unified_optuna_storage_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from scripts import run_compounding_reflection as rcr
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    ledger = tmp_path / "manifests" / rcr.DEFAULT_TRIAL_LEDGER_FILENAME
+    ledger.parent.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            rcr, "_load_lake_prewall_dataset", lambda *_: pytest.fail("invalid ledger admitted")
+        )
+        for broken in (
+            "{",
+            "[]",
+            "{}",
+            '\ufeff{"cumulative_K_after":2000}',
+            '{"counted_in_K":true,"trials_evaluated":-1}',
+        ):
+            ledger.write_text('{"K_counted_at_freeze":1764}\n' + broken + "\n", encoding="utf-8")
+            with pytest.raises(ValueError, match="ledger.*line 2"):
+                rcr.run_compounding_reflection()
+        ledger.write_bytes(b"")
+        with pytest.raises(ValueError, match="Empty trial ledger"):
+            rcr.run_compounding_reflection()
+        ledger.unlink()
+        ledger.mkdir()
+        with pytest.raises(OSError):
+            rcr.run_compounding_reflection()
+
     env_url = f"sqlite:///{(tmp_path / 'env_optuna.db').as_posix()}"
     monkeypatch.setenv("TIER0_OPTUNA_STORAGE_URL", env_url)
     url, path_s = _resolve_optuna_storage_url(tmp_path, custom_manifest_dir=False)

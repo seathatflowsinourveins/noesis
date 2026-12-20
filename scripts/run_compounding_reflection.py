@@ -994,6 +994,48 @@ def _summarize_six_gate_report(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _read_reflection_trial_count(path: Path) -> int:
+    """Validate the ledger before using provenance's tolerant cumulative count."""
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
+        return 0
+
+    totals = {"K_counted_at_freeze", "cumulative_K_after"}
+    increments = {"trials_evaluated", "n_trials_added"}
+    with stream:
+        before = os.fstat(stream.fileno())
+        if not before.st_size:
+            raise ValueError(f"Empty trial ledger {path}")
+        for line, raw in enumerate(stream, 1):
+            error = f"Invalid trial ledger {path} at line {line}"
+            try:
+                row = json.loads(raw.decode("utf-8"))
+            except ValueError as exc:
+                raise ValueError(error) from exc
+            # Appending after an unterminated record would corrupt both records.
+            if not isinstance(row, dict) or not raw.endswith(b"\n"):
+                raise ValueError(error)
+            for key in (totals | increments) & row.keys():
+                if type(row[key]) is not int or row[key] < 0:
+                    raise ValueError(error)
+            for key in ("counted_in_K", "is_trial"):
+                if key in row and not isinstance(row[key], bool):
+                    raise ValueError(error)
+            if "counted_in_K" not in row and totals.isdisjoint(row):
+                raise ValueError(error)
+            if row.get("counted_in_K") and increments.isdisjoint(row):
+                raise ValueError(error)
+
+        count = read_trial_ledger_cumulative_k(path, floor_k=0)
+        after = path.stat()
+        if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+            raise ValueError(f"Trial ledger changed while reading {path}")
+        return count
+
+
 def run_compounding_reflection(
     *,
     offline: bool = False,
@@ -1014,20 +1056,31 @@ def run_compounding_reflection(
 
     data_root = _default_data_root()
     default_manifest_dir = (data_root / "manifests").resolve()
+    input_manifest_dir = manifest_dir if manifest_dir is not None else default_manifest_dir
+    # The cockpit consumes the lake summary. Offline artifacts stay isolated from paper.
     target_manifest_dir = (
-        manifest_dir if manifest_dir is not None else data_root / "reflection" / resolved_mode
+        data_root / "reflection" / "offline"
+        if is_offline and manifest_dir is None
+        else input_manifest_dir
     )
+    resolved_ledger_path = ledger_path or input_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME
+    effective_write_ledger = not is_offline if write_ledger is None else write_ledger
     if is_offline:
+        if (
+            effective_write_ledger
+            and resolved_ledger_path.resolve()
+            == (default_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME).resolve()
+        ):
+            raise ValueError("Offline reflection cannot append to the ledger in shared manifests")
         for path in (
             target_manifest_dir,
             optuna_db or target_manifest_dir / "state" / "optuna.db",
             inspect_log_dir or target_manifest_dir / "state" / "inspect-logs",
-            ledger_path or target_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME,
+            resolved_ledger_path if effective_write_ledger else None,
         ):
             if path is not None and path.resolve().is_relative_to(default_manifest_dir):
                 raise ValueError("Offline reflection cannot write to shared manifests")
-    if manifest_dir is None and target_manifest_dir.resolve().is_relative_to(default_manifest_dir):
-        raise ValueError("Shared manifest output requires an explicit target")
+    prior_ledger_k = _read_reflection_trial_count(resolved_ledger_path)
     target_manifest_dir.mkdir(parents=True, exist_ok=True)
     # Only treat manifest_dir as isolated when it differs from canonical <data_root>/manifests
     custom_dir = target_manifest_dir.resolve() != default_manifest_dir
@@ -1043,13 +1096,6 @@ def run_compounding_reflection(
     resolved_inspect_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_lake = lake_root if lake_root is not None else (data_root / "prewall-lake")
-    resolved_ledger_path = (
-        ledger_path
-        if ledger_path is not None
-        else (target_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME)
-    )
-    effective_write_ledger = (not is_offline) if write_ledger is None else bool(write_ledger)
-
     l1_slices: list[tuple[str, pl.DataFrame, pl.DataFrame]] = []
     ab_cohort: list[dict[str, Any]] = []
     if resolved_mode == "offline":
@@ -1134,7 +1180,6 @@ def run_compounding_reflection(
 
     leg_signals = _split_signals_by_leg(signals_by_ts)
     profile_names = list(STRATEGY_PROFILES.keys())
-    prior_ledger_k = read_trial_ledger_cumulative_k(resolved_ledger_path, floor_k=0)
 
     sim_cost_1x = TCA_CALIBRATED_COST_BPS_1X if not is_offline else Decimal("4.0")
     sim_cost_2x = TCA_CALIBRATED_COST_BPS_2X if not is_offline else Decimal("8.0")
@@ -1411,7 +1456,7 @@ def run_compounding_reflection(
     dspy_status = verify_dspy_reflection_module()
     omniroute_reachable = None
 
-    paper_manifest_path = target_manifest_dir / "paper_farm_live_performance_manifest.json"
+    paper_manifest_path = input_manifest_dir / "paper_farm_live_performance_manifest.json"
     paper_doc: dict[str, Any] = {}
     if paper_manifest_path.is_file():
         paper_doc = json.loads(paper_manifest_path.read_text(encoding="utf-8"))
@@ -1436,11 +1481,11 @@ def run_compounding_reflection(
         }
     else:
         paper_summary = {"present": False, "paper_only": None, "live_execution_enabled": None}
-    tv_half_auto_summary = _collect_tv_compounding_summary(target_manifest_dir, paper_doc)
+    tv_half_auto_summary = _collect_tv_compounding_summary(input_manifest_dir, paper_doc)
     starred_doc = _read_json_optional(
-        target_manifest_dir / "starred_frontier_landscape_manifest.json"
+        input_manifest_dir / "starred_frontier_landscape_manifest.json"
     )
-    l15_doc = _read_json_optional(target_manifest_dir / "l15_supply_chain_and_formal_audit.json")
+    l15_doc = _read_json_optional(input_manifest_dir / "l15_supply_chain_and_formal_audit.json")
 
     def _sub_dict(doc: dict[str, Any], key: str) -> dict[str, Any]:
         val = doc.get(key)
@@ -1494,9 +1539,11 @@ def run_compounding_reflection(
 
     from tier0_sota.live.compounding_feedback import build_compounding_feedback_policy
 
-    feedback_policy = build_compounding_feedback_policy(target_manifest_dir, write_manifest=True)
+    feedback_policy = build_compounding_feedback_policy(
+        input_manifest_dir, write_manifest=manifest_dir is not None
+    )
     tca_parity_doc = _read_json_optional(
-        target_manifest_dir / "tca_parity_reconciliation_manifest.json"
+        input_manifest_dir / "tca_parity_reconciliation_manifest.json"
     )
     tca_parity_summary: dict[str, Any] = {
         "present": bool(tca_parity_doc),
@@ -1892,7 +1939,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--offline", action="store_true", help="Alias for --mode offline (skips network portals)."
     )
-    parser.add_argument("--manifest-dir", type=Path, default=None, help="Manifest output directory")
+    parser.add_argument(
+        "--manifest-dir",
+        type=Path,
+        default=None,
+        help="Read inputs and publish the summary and feedback policy in this directory",
+    )
     parser.add_argument("--optuna-db", type=Path, default=None, help="Optuna SQLite storage path")
     parser.add_argument(
         "--inspect-log-dir", type=Path, default=None, help="Inspect AI log directory"

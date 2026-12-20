@@ -1316,8 +1316,8 @@ def compounding_self_reflection_snapshot() -> dict[str, object]:
     offline_mode = os.environ.get("TIER0_DAGSTER_OFFLINE", "1").strip() != "0"
     mode: Literal["offline", "lake"] = "offline" if offline_mode else "lake"
     data_root = _resolve_data_root()
-    manifests_dir = data_root / "reflection" / mode
-    if manifests_dir.resolve().is_relative_to((data_root / "manifests").resolve()):
+    loop_dir = data_root / "reflection" / mode
+    if loop_dir.resolve().is_relative_to((data_root / "manifests").resolve()):
         raise ValueError("Dagster reflection cannot write to shared manifests")
 
     if active:
@@ -1328,7 +1328,8 @@ def compounding_self_reflection_snapshot() -> dict[str, object]:
             mode=mode,
         )
     else:
-        manifest_path = manifests_dir / "compounding_self_reflection_manifest.json"
+        summary_dir = loop_dir if offline_mode else data_root / "manifests"
+        manifest_path = summary_dir / "compounding_self_reflection_manifest.json"
         if not manifest_path.is_file():
             return {"present": False, "path": str(manifest_path)}
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1337,7 +1338,7 @@ def compounding_self_reflection_snapshot() -> dict[str, object]:
         from scripts.run_nonstop_compounding_loop import run_compounding_iteration
 
         run_compounding_iteration(
-            manifest_dir=manifests_dir,
+            manifest_dir=loop_dir,
             skip_calibration=offline_mode,
             skip_reflection=True,
             dry_run=offline_mode,
@@ -1361,7 +1362,7 @@ def compounding_self_reflection_snapshot() -> dict[str, object]:
         "inspect_accuracy": payload.get("inspect", {}).get("accuracy"),
         "risk_sha256_match": payload.get("safety", {}).get("risk_sha256_match"),
         "tv_half_auto": payload.get("tv_half_auto"),
-        "nonstop_compounding_loop": _summarize_nonstop_compounding_state(manifests_dir),
+        "nonstop_compounding_loop": _summarize_nonstop_compounding_state(loop_dir),
     }
 
 

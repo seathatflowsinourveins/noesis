@@ -1053,6 +1053,22 @@ def test_item678_dagster_schedules_stopped_offline_default_and_reflection_fit_pi
     assert captured_kwargs["mode"] == "offline"
     assert "manifest_dir" not in captured_kwargs
 
+    shared = tmp_path / "manifests"
+    shared.mkdir(exist_ok=True)
+    (shared / "compounding_self_reflection_manifest.json").write_text(
+        '{"generated_at_utc":"2026-10-01T21:00:00Z"}', encoding="utf-8"
+    )
+    with monkeypatch.context() as inactive:
+        inactive.setenv("TIER0_DAGSTER_ACTIVE_REFLECT", "0")
+        inactive.setenv("TIER0_DAGSTER_OFFLINE", "0")
+        lake = compounding_self_reflection_snapshot()
+        assert isinstance(lake, dict)
+        assert lake["generated_at_utc"] == "2026-10-01T21:00:00Z"
+        inactive.setenv("TIER0_DAGSTER_OFFLINE", "1")
+        offline = compounding_self_reflection_snapshot()
+        assert isinstance(offline, dict)
+        assert offline["present"] is False
+
     # 3. FIT PIT cutoff (2026-10-01) accepts <= 2026-10-01 and rejects Oct 2-15 holdout fail-closed.
     assert assert_reflection_fit_date("2026-10-01").isoformat() == FIT_END_ISO
     for holdout_day in ("2026-10-02", "2026-10-08", "2026-10-14", "2026-10-15"):

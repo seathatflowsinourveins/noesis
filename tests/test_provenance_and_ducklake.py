@@ -245,43 +245,60 @@ def test_optuna_single_db_namespacing_and_trial_ledger_cumulative_k(
     )
     assert prov.read_trial_ledger_cumulative_k(ledger) == 1764
 
-    # Keep the live namespace intact while exercising the same K in an isolated copy.
-    expected_db = state_root / "mlflow" / "optuna.db"
-    assert rcr._default_optuna_db(canon_manifests, False) == expected_db
-    assert rcr._default_inspect_log_dir(canon_manifests, False) == state_root / "inspect-logs"
-    with pytest.raises(ValueError, match="shared manifests"):
-        rcr.run_compounding_reflection(
-            offline=True, manifest_dir=canon_manifests, write_ledger=True
-        )
-    isolated = tmp_path / "offline-reflection"
-    isolated.mkdir()
-    isolated_ledger = isolated / ledger.name
-    isolated_ledger.write_bytes(ledger.read_bytes())
-    rep = rcr.run_compounding_reflection(
-        offline=True,
-        mode="offline",
-        manifest_dir=isolated,
-        write_ledger=True,
+    # The default lake path must discover both the shared ledger and real Parquet scans.
+    lake = data_root / "prewall-lake"
+    bars, _, quotes, trades, _ = rcr._build_offline_prewall_dataset()
+    for frame, rel in (
+        (bars, "alpaca-sip/raw/bars-1min/2026-10-01/bars.parquet"),
+        (quotes, "published-orb/quotes/NVDA/2026-10-01.parquet"),
+        (trades, "published-orb/trades/NVDA/2026-10-01.parquet"),
+    ):
+        path = lake / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.write_parquet(path)
+
+    monkeypatch.setattr(rcr, "_http_reachable", lambda *_a, **_kw: False)
+    rep = rcr.run_compounding_reflection()
+    assert rep["data_source"] == "prewall_lake_parquet"
+    assert rep["dataset_provenance"]["days_loaded"] == ["2026-10-01"]
+    assert rep["trial_ledger"]["prior_cumulative_k"] == 1764
+    assert rep["trial_ledger"]["ledger_appended"] is True
+    assert Path(rep["trial_ledger"]["ledger_path"]) == ledger
+    assert prov.read_trial_ledger_cumulative_k(ledger) == 1767
+    assert not (data_root / "reflection" / "lake" / ledger.name).exists()
+    assert Path(rep["optuna"]["storage_path"]) == state_root / "mlflow" / "optuna.db"
+    assert Path(rep["inspect"]["log_dir"]) == state_root / "inspect-logs"
+    assert (
+        Path(rep["manifest_path"]) == canon_manifests / "compounding_self_reflection_manifest.json"
     )
-    assert Path(rep["optuna"]["storage_path"]) == isolated / "state" / "optuna.db"
-    assert not expected_db.exists()
-    assert Path(rep["inspect"]["log_dir"]) == isolated / "state" / "inspect-logs"
-    assert prov.read_trial_ledger_cumulative_k(ledger) == 1764
+    assert not (canon_manifests / "compounding_feedback_policy_manifest.json").exists()
+
+    from tier0_sota.openbb_backend import main as cockpit
+
+    monkeypatch.setattr(cockpit, "MANIFEST_DIR", canon_manifests)
+    assert any(
+        row["source"] == "REFLECTION_LOOP" and row["k_trials"] == 1767
+        for row in cockpit.prewall_trial_six_gate_scoreboard()
+    )
+    assert any(
+        row["venue_or_model"].startswith("REFLECTION_L1")
+        for row in cockpit.sim_vs_paper_tca_reconciliation()
+    )
 
     # Study name must be namespaced by (mode, data_digest[:8]) with populated user_attrs.
     digest = rep["dataset_provenance"]["dataset_digest"]
-    expected_study = f"tier0_sota_trailing_robustness_v2_offline_{digest[:8]}"
+    expected_study = f"tier0_sota_trailing_robustness_v2_lake_{digest[:8]}"
     assert rep["optuna"]["study_name"] == expected_study
     assert rep["provenance"]["schema_version"] == prov.BACKTEST_RUN_MANIFEST_SCHEMA
     assert rep["compounding_run_id"] == rep["provenance"]["compounding_run_id"]
     assert rep["cross_leg_falsification"]["COMBINED"]["n_trials_total"] == 1767
-    assert prov.read_trial_ledger_cumulative_k(isolated_ledger) == 1767
+    assert rep["provenance"]["n_trials_cumulative"] == 1767
 
     storage = optuna.storages.RDBStorage(url=rep["optuna"]["storage_url"])
     try:
         loaded_study = optuna.load_study(study_name=expected_study, storage=storage)
         attrs = loaded_study.user_attrs
-        assert attrs["mode"] == "offline"
+        assert attrs["mode"] == "lake"
         assert attrs["data_digest"] == digest
         assert attrs["compounding_run_id"] == rep["compounding_run_id"]
         assert "git_commit" in attrs and "split_window" in attrs

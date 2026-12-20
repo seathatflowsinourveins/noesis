@@ -760,7 +760,12 @@ def test_compounding_reflection_paper_farm_nested_schema(
 ) -> None:
     from scripts import run_compounding_reflection as rcr
 
-    perf_path = tmp_path / "paper_farm_live_performance_manifest.json"
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    ledger = manifests / rcr.DEFAULT_TRIAL_LEDGER_FILENAME
+    ledger.write_text('{"K_counted_at_freeze":1764}\n', encoding="utf-8")
+    perf_path = manifests / "paper_farm_live_performance_manifest.json"
     perf_path.write_text(
         json.dumps(
             {
@@ -778,7 +783,29 @@ def test_compounding_reflection_paper_farm_nested_schema(
         ),
         encoding="utf-8",
     )
-    rep = rcr.run_compounding_reflection(offline=True, manifest_dir=tmp_path)
+    for name in (
+        "starred_frontier_landscape_manifest.json",
+        "l15_supply_chain_and_formal_audit.json",
+        "tca_parity_reconciliation_manifest.json",
+    ):
+        (manifests / name).write_text('{"schema_version":"fixture"}', encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in manifests.iterdir()}
+    with pytest.raises(ValueError, match="shared manifests"):
+        rcr.run_compounding_reflection(offline=True, write_ledger=True)
+    with pytest.raises(ValueError, match="shared manifests"):
+        rcr.run_compounding_reflection(offline=True, manifest_dir=manifests, write_ledger=True)
+    rep = rcr.run_compounding_reflection(offline=True)
+    assert rep["starred_frontier_landscape"]["present"] is True
+    assert rep["l15_formal_supply_chain_audit"]["present"] is True
+    assert rep["compounding_improvement_scoreboard"]["tca_parity_summary"]["present"] is True
+    assert rep["trial_ledger"]["prior_cumulative_k"] == 1764
+    assert rep["trial_ledger"]["ledger_appended"] is False
+    assert rep["cross_leg_falsification"]["COMBINED"]["n_trials_total"] == 1767
+    assert {p.name: p.read_bytes() for p in manifests.iterdir()} == before
+    isolated = tmp_path / "reflection" / "offline"
+    assert pathlib.Path(rep["manifest_path"]).parent == isolated
+    assert pathlib.Path(rep["optuna"]["storage_path"]) == isolated / "state" / "optuna.db"
+    assert pathlib.Path(rep["inspect"]["log_dir"]) == isolated / "state" / "inspect-logs"
     assert rep["paper_farm"]["present"] is True
     assert rep["paper_farm"]["combined_equity_usd"] == 400000.0
     assert rep["paper_farm"]["accounts_count"] == 4
@@ -843,6 +870,9 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
         rcr, "_load_lake_prewall_dataset", lambda _root: rcr._build_offline_prewall_dataset()
     )
 
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    storage_url = f"sqlite:///{tmp_path / 'lake-study.db'}"
+    monkeypatch.setenv("TIER0_OPTUNA_STORAGE_URL", storage_url)
     manifest_dir = tmp_path / "manifests"
     pack_dir = manifest_dir / "tv_sota_pack"
     pack_dir.mkdir(parents=True)
@@ -893,12 +923,15 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
 
     rep = rcr.run_compounding_reflection(
         mode="lake",
-        manifest_dir=manifest_dir,
         lake_root=tmp_path / "lake",
         mlflow_uri=mlflow_uri,
         xerj_url="http://127.0.0.1:9",
     )
 
+    assert rep["paper_farm"]["present"] is True
+    assert rep["optuna"]["storage_url"] == storage_url
+    policy = manifest_dir / "compounding_feedback_policy_manifest.json"
+    assert not policy.exists()
     assert rep["mode"] == "lake" and rep["offline"] is False
     assert rep["data_source"] == "offline_deterministic_fixture"
     assert "error" not in rep["mlflow"], rep["mlflow"]
@@ -935,6 +968,17 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
     assert rep["dspy"]["live_reflection"]["status"] == "skipped_offline"
     assert ("GET", health_url) in calls
     assert {method for method, _url in calls} == {"GET"}
+
+    # The nonstop loop explicitly supplies --manifest-dir. Reuse the same Optuna study.
+    named = rcr.run_compounding_reflection(
+        manifest_dir=manifest_dir,
+        lake_root=tmp_path / "lake",
+        mlflow_uri=mlflow_uri,
+        xerj_url="http://127.0.0.1:9",
+    )
+    assert named["optuna"]["trials_total"] == 2 * len(rcr.STRATEGY_PROFILES)
+    assert named["paper_farm"]["present"] is True
+    assert policy.is_file()
 
 
 def test_adr_madr4_frontmatter_schema_and_sections() -> None:
