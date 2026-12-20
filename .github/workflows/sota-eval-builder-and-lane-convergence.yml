@@ -21,6 +21,9 @@ on:
       - "upstream-map.toml"
       - "tests/test_wave36_zero_legacy_and_eval_builder_ci.py"
       - "tests/test_api_bank_scaffolding.py"
+      - "tests/test_promptfoo_live.py"
+      - "tests/test_wave37_unified_diff_eval_corpus.py"
+      - "tests/test_w53_dec17_eval_builder_and_adrs.py"
   push:
     branches: [main]
     paths:
@@ -37,6 +40,9 @@ on:
       - "upstream-map.toml"
       - "tests/test_wave36_zero_legacy_and_eval_builder_ci.py"
       - "tests/test_api_bank_scaffolding.py"
+      - "tests/test_promptfoo_live.py"
+      - "tests/test_wave37_unified_diff_eval_corpus.py"
+      - "tests/test_w53_dec17_eval_builder_and_adrs.py"
   workflow_dispatch:
 
 permissions: {}
@@ -139,53 +145,15 @@ jobs:
           uv run --no-sync pytest -q tests/test_api_bank_scaffolding.py tests/test_wave36_zero_legacy_and_eval_builder_ci.py
           uv run --no-sync python -O -m pytest -q tests/test_api_bank_scaffolding.py tests/test_wave36_zero_legacy_and_eval_builder_ci.py
 
-      - name: Validate offline /eval-builder corpus contract (W26-compatible)
+      - name: Validate Promptfoo packets and both evals/pr_review_eval_v2 corpora
         shell: bash
         run: |
           set -euo pipefail
-          uv run --no-sync python -B - <<'PYEOF'
-          import json
-          from pathlib import Path
-
-          root = Path(".")
-          if not (root / "REVIEW.md").is_file():
-              raise SystemExit("Root REVIEW.md missing")
-          promptfoo_cases = root / "evals" / "promptfoo_live" / "cases.json"
-          cases = json.loads(promptfoo_cases.read_text(encoding="utf-8"))
-          if not isinstance(cases, list) or len(cases) < 40:
-              raise SystemExit(
-                  f"Expected >=40 Promptfoo cases, got {type(cases).__name__} "
-                  f"len={len(cases) if isinstance(cases, list) else -1}"
-              )
-          for idx, item in enumerate(cases):
-              if not isinstance(item, dict) or not isinstance(item.get("vars"), dict):
-                  raise SystemExit(f"Malformed Promptfoo case at index {idx}")
-              if not isinstance(item["vars"].get("packet_json"), str):
-                  raise SystemExit(f"Missing packet_json string at Promptfoo case index {idx}")
-
-          w26_dir = root / "evals/pr_review_eval"
-          if w26_dir.is_dir():
-              for req in ("cases.json", "promptfooconfig.yaml", "grade_pr_review.cjs", "offline_provider.cjs"):
-                  if not (w26_dir / req).is_file():
-                      raise SystemExit(f"Missing W26 /eval-builder asset: {req}")
-              pr_cases = json.loads((w26_dir / "cases.json").read_text(encoding="utf-8"))
-              if not isinstance(pr_cases, list) or len(pr_cases) < 10:
-                  raise SystemExit(
-                      f"Expected >=10 /eval-builder cases, got "
-                      f"{len(pr_cases) if isinstance(pr_cases, list) else -1}"
-                  )
-              verdicts = [
-                  case.get("vars", {}).get("expected_verdict")
-                  for case in pr_cases
-                  if isinstance(case, dict)
-              ]
-              if verdicts.count("FIND_BUG") < 5 or verdicts.count("CLEAN_NO_P0_P1") < 5:
-                  raise SystemExit(
-                      f"Imbalanced W26 /eval-builder corpus: "
-                      f"FIND_BUG={verdicts.count('FIND_BUG')} "
-                      f"CLEAN_NO_P0_P1={verdicts.count('CLEAN_NO_P0_P1')}"
-                  )
-              print(f"EVAL_BUILDER_W26_CORPUS_OK cases={len(pr_cases)}")
-          else:
-              print(f"EVAL_BUILDER_PRE_W26_BASELINE_OK promptfoo_cases={len(cases)}")
-          PYEOF
+          tests=(
+            tests/test_promptfoo_live.py::test_promptfoo_live_assets_present_and_40_cases_well_formed
+            tests/test_wave37_unified_diff_eval_corpus.py::test_corpus_structure_syntax_validity_and_zero_blinding_leaks
+            tests/test_wave37_unified_diff_eval_corpus.py::test_review_md_upgrade_patch_doc_covers_all_three_target_contracts
+            tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression_corpus_syntax_blinding_and_zero_legacy
+          )
+          uv run --no-sync pytest -q "${tests[@]}"
+          uv run --no-sync python -O -m pytest -q "${tests[@]}"

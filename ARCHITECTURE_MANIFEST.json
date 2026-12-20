@@ -521,7 +521,7 @@
     },
     "fitness_bound_accepted_ratio": "52/52",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "dc39457e82f8d921f33d2821034730fc2ed815c2b2f4e0cb5d35942a98f1c3d0"
+    "corpus_sha256": "2284e5a0904c05cf46a2274330c72258f5f85f30bb8a3379aa60cd4f91376114"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1018,7 +1018,6 @@
         "ag-grid-community"
       ],
       "watches": [
-        "perspective",
         "rerun",
         "mosaic",
         "FDC3",

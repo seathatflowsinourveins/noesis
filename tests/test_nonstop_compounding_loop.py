@@ -458,12 +458,32 @@ if (-not (Get-PSDrive Z -ErrorAction SilentlyContinue)) {
     New-PSDrive -Name Z -PSProvider FileSystem -Root $env:USERPROFILE | Out-Null
 }
 function New-Item { } # Do not create setup directories, even on a real Disk Z.
-function Get-NetTCPConnection { @() }
+function Get-NetTCPConnection { & $probe }
 function Get-CimInstance { @{ NumberOfLogicalProcessors=64; TotalPhysicalMemory=128GB } }
 function wsl { $global:LASTEXITCODE=0 }
 $setup = Join-Path $env:TEST_REPO 'scripts/grand_reset/01_disk_z_and_wsl_setup.ps1'
 $verify = Join-Path $env:TEST_REPO 'scripts/grand_reset/verify_grand_reset.ps1'
 $before = Get-Content .wslconfig -Raw
+foreach ($probe in @(
+    { @() }
+    { throw 'probe failed' }
+    { [pscustomobject]@{LocalPort=0; RemotePort=0} }
+    { [pscustomobject]@{LocalPort='00'; RemotePort=0} }
+    {
+        [pscustomobject]@{LocalPort=443; RemotePort=0}
+        [pscustomobject]@{LocalPort='oops'; RemotePort=0}
+    }
+    { [pscustomobject]@{LocalPort=4001; RemotePort=0} }
+    { [pscustomobject]@{LocalPort=443; RemotePort=8796} }
+)) {
+    try { & $setup -DryRun }
+    catch {
+        if ($_.Exception.Message -notmatch '^(Fail-closed:|probe failed)') { throw }
+        continue
+    }
+    throw "Setup accepted invalid TCP evidence: $probe"
+}
+$probe = { [pscustomobject]@{LocalPort=443; RemotePort=0} }
 & $setup -DryRun
 if ((Get-Content .wslconfig -Raw) -cne $before) { throw 'dry run changed the profile' }
 & $setup
@@ -619,7 +639,8 @@ def test_wslconfig_parser_parity(
     }
     caller = (
         f"$PSNativeCommandUseErrorActionPreference=${native_errors}; "
-        "function Get-NetTCPConnection { @() }; function Invoke-WebRequest { throw 'offline' }; "
+        "function Get-NetTCPConnection { [pscustomobject]@{LocalPort=443; RemotePort=0} }; "
+        "function Invoke-WebRequest { throw 'offline' }; "
         "function gitleaks { $global:LASTEXITCODE=0 }; "
     )
     verify = '& "$env:TEST_SCRIPTS/verify_grand_reset.ps1" -RepoRoot $PWD -ManifestDir $PWD -Json'

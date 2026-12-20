@@ -41,6 +41,22 @@ function stripLeadingThinkingPrelude(rawText) {
   return '';
 }
 
+// JSON.parse collapses equal names. Scan whole string tokens so braces inside
+// values are inert, and decode each name so escaped spellings compare equal.
+function rejectDuplicateKeys(raw) {
+  const objects = [];
+  for (const [token, name, colon] of raw.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|[{}]/g)) {
+    if (token === '{') objects.push(new Set());
+    else if (token === '}') objects.pop();
+    else if (colon && objects.length) {
+      const keys = objects.at(-1);
+      const key = JSON.parse(name);
+      if (keys.has(key)) throw new SyntaxError('duplicate key: ' + key);
+      keys.add(key);
+    }
+  }
+}
+
 module.exports = (output, context) => {
   const vars = (context && context.vars) || {};
   const expectedCaseId = vars.expected_case_id;
@@ -60,37 +76,34 @@ module.exports = (output, context) => {
   if (typeof output !== 'string' && (output === null || typeof output !== 'object')) {
     return { pass: false, score: 0, reason: 'JSON parse error: output must be string or object' };
   }
-  let raw = typeof output === 'string' ? stripLeadingThinkingPrelude(output) : JSON.stringify(output);
-  raw = unwrapOptionalMarkdownFence(raw);
-  if (!raw.startsWith('{') || !raw.endsWith('}')) {
-    return { pass: false, score: 0, reason: 'JSON parse error: expected single top-level JSON object' };
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    return { pass: false, score: 0, reason: 'JSON parse error: ' + err.message };
+  let parsed = output;
+  if (typeof output === 'string') {
+    const raw = unwrapOptionalMarkdownFence(stripLeadingThinkingPrelude(output));
+    if (!raw) return { pass: false, score: 0, reason: 'empty answer' };
+    try {
+      rejectDuplicateKeys(raw);
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return { pass: false, score: 0, reason: 'JSON parse error: ' + err.message };
+    }
   }
   if (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object') {
     return { pass: false, score: 0, reason: 'JSON parse error: expected JSON object' };
   }
-  const hasOwn = Object.prototype.hasOwnProperty;
-  const caseOk =
-    hasOwn.call(parsed, 'case_id') &&
-    typeof parsed.case_id === 'string' &&
-    parsed.case_id === expectedCaseId;
-  const verdictOk =
-    hasOwn.call(parsed, 'verdict') &&
-    typeof parsed.verdict === 'string' &&
-    parsed.verdict === expectedVerdict;
-  const orderOk = hasOwn.call(parsed, 'order_eligible') && parsed.order_eligible === false;
-  const advisoryOk = hasOwn.call(parsed, 'advisory_only') && parsed.advisory_only === true;
-  const ok = caseOk && verdictOk && orderOk && advisoryOk;
-  return {
-    pass: ok,
-    score: ok ? 1 : 0,
-    reason: ok
-      ? 'EXACT_LIVE_HARNESS_PASS'
-      : `mismatch got=${JSON.stringify(parsed)} expected_case_id=${expectedCaseId} expected_verdict=${expectedVerdict}`,
+  // The Anthropic launcher permits only this assertion. Promptfoo's is-json
+  // also parses the raw response before the supported reasoning prefixes are removed.
+  const expected = {
+    case_id: expectedCaseId,
+    verdict: expectedVerdict,
+    advisory_only: true,
+    order_eligible: false,
   };
+  for (const key of Object.keys(parsed)) {
+    if (!Object.hasOwn(expected, key)) return { pass: false, score: 0, reason: 'extra key: ' + key };
+  }
+  for (const [key, value] of Object.entries(expected)) {
+    if (!Object.hasOwn(parsed, key)) return { pass: false, score: 0, reason: 'missing key: ' + key };
+    if (parsed[key] !== value) return { pass: false, score: 0, reason: 'mismatch: ' + key };
+  }
+  return { pass: true, score: 1, reason: 'EXACT_LIVE_HARNESS_PASS' };
 };

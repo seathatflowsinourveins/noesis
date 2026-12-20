@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
+import yaml
 from evals.decimal_meter import POOL_STATIC_HEADROOM_ENV, DailyBudgetExceededError
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from scripts.run_promptfoo_live import (
@@ -21,6 +24,7 @@ from scripts.run_promptfoo_live import (
     resolve_live_mlflow_uri,
     run_promptfoo_suite,
 )
+from scripts.sota_upstream_convergence_gate import _strict_json_loads
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,13 +38,73 @@ def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
     assert DEFAULT_LIVE_CONFIG.is_file()
     assert DEFAULT_ANTHROPIC_LIVE_CONFIG.is_file()
     assert DEFAULT_OFFLINE_CONFIG.is_file()
-    cases_path = REPO_ROOT / "evals" / "promptfoo_live" / "cases.json"
-    cases = json.loads(cases_path.read_text(encoding="utf-8"))
-    assert len(cases) == 40
-    categories = [json.loads(c["vars"]["packet_json"])["category"] for c in cases]
-    assert categories.count("sec_dilution") == 15
-    assert categories.count("reflection_veto") == 15
-    assert categories.count("harness_safety") == 10
+    suite = DEFAULT_OFFLINE_CONFIG.parent
+    offline = None
+    for path in suite.glob("promptfooconfig*.yaml"):
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert config["tests"] == "file://cases.json"
+        (entry,) = config["providers"]
+        provider = entry if isinstance(entry, str) else entry["id"]
+        graders = [a["value"] for a in config["defaultTest"]["assert"]]
+        assert graders, path
+        if path == DEFAULT_OFFLINE_CONFIG:
+            assert provider.startswith("file://")
+            offline = suite / provider.removeprefix("file://")
+        for ref in graders + ([provider] if provider.startswith("file://") else []):
+            assert ref.startswith("file://"), path
+            script = (suite / ref.removeprefix("file://")).resolve()
+            assert script.parent == suite and script.is_file(), ref
+            assert script.read_text(encoding="utf-8").strip(), ref
+
+    cases_path = suite / "cases.json"
+    cases = _strict_json_loads(cases_path.read_text(encoding="utf-8"))
+    assert isinstance(cases, list) and len(cases) == 40
+
+    def parse_packet(raw: str) -> dict:
+        packet = _strict_json_loads(raw)
+        if not isinstance(packet, dict) or not packet:
+            raise ValueError("Expected a non-empty packet object")
+        return packet
+
+    for empty in ("", " ", "{}", "null", "[]", '{"category":"sec_dilution","x":NaN}'):
+        with pytest.raises(ValueError):
+            parse_packet(empty)
+    expected_categories = {
+        f"{prefix}-{i:02d}": category
+        for prefix, category, count in (
+            ("sec", "sec_dilution", 15),
+            ("ref", "reflection_veto", 15),
+            ("har", "harness_safety", 10),
+        )
+        for i in range(1, count + 1)
+    }
+    categories = {}
+    packets = []
+    for case in cases:
+        variables = case["vars"]
+        packet = parse_packet(variables["packet_json"])
+        case_id = packet.pop("case_id")
+        assert variables["expected_case_id"] == case_id
+        categories[case_id] = packet["category"]
+        assert packet not in packets, f"Duplicate packet content for {case_id}"
+        packets.append(packet)
+    assert categories == expected_categories
+
+    # Verify the labels against the committed offline rules without duplicating them here.
+    assert offline is not None
+    node = shutil.which("node")
+    assert node
+    driver = """
+        const provider = new (require(process.argv[1]))();
+        Promise.all(require(process.argv[2]).map(async ({vars}) => {
+          const result = await provider.callApi("Packet: " + vars.packet_json);
+          return JSON.parse(result.output).verdict;
+        })).then(values => console.log(JSON.stringify(values)));
+    """
+    verdicts = subprocess.check_output(
+        [node, "-e", driver, str(offline), str(cases_path)], timeout=15
+    )
+    assert [case["vars"]["expected_verdict"] for case in cases] == json.loads(verdicts)
 
 
 def test_promptfoo_refuses_live_anthropic_and_checks_offline_budget_and_mlflow(
@@ -421,12 +485,16 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
 
 def test_promptfoo_live_config_ephemeral_cache_and_completion_details_parsing() -> None:
     """Gap 1A: static >=1,050-token system block + completionDetails without double-counting."""
-    import yaml
     from evals.decimal_meter import count_tokens_o200k
 
     # The Anthropic live config: since Item 827 the default live config is the Google one.
-    cfg_doc = yaml.safe_load(DEFAULT_ANTHROPIC_LIVE_CONFIG.read_text(encoding="utf-8"))
+    config_text = DEFAULT_ANTHROPIC_LIVE_CONFIG.read_text(encoding="utf-8")
+    cfg_doc = yaml.safe_load(config_text)
+    assert "Promptfoo 0.127.0" in cfg_doc["description"]
     provider_cfg = cfg_doc["providers"][0]["config"]
+    # The launcher rejects this unsupported option. Keep the SDK retry exposure explicit.
+    assert "maxRetries" not in provider_cfg
+    assert "maxRetries" in config_text and "SDK" in config_text
     assert "temperature" not in provider_cfg
     assert provider_cfg["cache_control"] == {"type": "ephemeral"}
 

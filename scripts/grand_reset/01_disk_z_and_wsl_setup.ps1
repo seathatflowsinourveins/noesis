@@ -105,12 +105,20 @@ $RepoRoot = if ($env:TIER0_REPO_ROOT -and (Test-Path (Join-Path $env:TIER0_REPO_
 }
 $ForbiddenLivePorts = @(4001, 7496, 8798, 8796)
 
-$ListeningLive = @(
-    Get-NetTCPConnection -ErrorAction SilentlyContinue |
-        Where-Object { $_.LocalPort -in $ForbiddenLivePorts -or $_.RemotePort -in $ForbiddenLivePorts }
-)
-if ($ListeningLive.Count -gt 0) {
-    throw "Fail-closed: forbidden live broker port detected ($($ListeningLive.LocalPort -join ','))."
+$Connections = @(Get-NetTCPConnection -ErrorAction Stop)
+if ($Connections.Count -eq 0) {
+    throw "Fail-closed: Get-NetTCPConnection returned no rows."
+}
+foreach ($Connection in $Connections) {
+    foreach ($Port in @($Connection.LocalPort, $Connection.RemotePort)) {
+        if ($Port -notmatch '^[0-9]{1,5}$' -or [int]$Port -gt 65535) {
+            throw "Fail-closed: unreadable TCP port."
+        }
+        if ([int]$Port -in $ForbiddenLivePorts) {
+            throw "Fail-closed: forbidden live broker port detected ($Port)."
+        }
+    }
+    if ([int]$Connection.LocalPort -eq 0) { throw "Fail-closed: invalid local TCP port." }
 }
 
 # Size from physical host capacity, not the previous WSL VM limits. On small hosts

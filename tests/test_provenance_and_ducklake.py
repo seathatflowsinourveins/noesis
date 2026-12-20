@@ -443,7 +443,7 @@ def test_ducklake_l11_watch_admission_and_l10_perspective_hygiene() -> None:
     assert dl_cand["graduated_to"] == "L1"
     assert dl_cand["version"] == "1.1"
 
-    # Zero paper-only L10 winner drift: perspective moved to L10 watches in both manifests.
+    # An optional SDK pin does not make Perspective an active dashboard integration.
     assert "finos/perspective" not in sota["active_winners_by_layer"]["L10"]["winners"]
     assert "finos/perspective" in sota["active_winners_by_layer"]["L10"]["watches"]
 
@@ -452,7 +452,22 @@ def test_ducklake_l11_watch_admission_and_l10_perspective_hygiene() -> None:
     assert "duckdb/ducklake" not in up["layers"]["L1"]["watches"]
     assert "duckdb/ducklake" not in up["layers"]["L11"]["watches"]
     assert "perspective" not in up["layers"]["L10"]["winners"]
-    assert "perspective" in up["layers"]["L10"]["watches"]
+    assert "perspective" not in up["layers"]["L10"]["watches"]
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    group = "l10-dashboards"
+    pin = "perspective-python==5.12.0"
+    assert pin in project["dependency-groups"][group]
+    assert group not in project["tool"]["uv"]["default-groups"]
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    assert any(f"{p['name']}=={p['version']}" == pin for p in lock["package"])
+    for path in ("upstream-map.toml", "docs/adr/ADR-0021.md"):
+        record = (REPO_ROOT / path).read_text(encoding="utf-8")
+        assert any(pin in line and group in line for line in record.splitlines())
+    for adr in ("ADR-0011.md", "ADR-0038.md"):
+        record = (REPO_ROOT / "docs/adr" / adr).read_text(encoding="utf-8")
+        assert any(
+            "tier0-openbb-backend" in line and "16900" in line for line in record.splitlines()
+        )
 
     watches = defs_mod._evaluate_upstream_watch_triggers(today_utc=date(2026, 12, 10))
     dl_watch = watches["ducklake_l11_pilot"]
