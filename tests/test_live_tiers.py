@@ -14162,6 +14162,10 @@ def _run_p3_supervisor(
         (execution, "STOP_COVERAGE_RECONCILE_SECS", cadence),
         (execution, "STREAM_RESTART_BACKOFF_BASE_SECS", 0.0),
     ]
+    if "GUARD_PRICE_REST_FALLBACK_SECS" not in (constants or {}):
+        # Pin REST price fallback unless a caller explicitly opts in via ``constants`` so
+        # slow runners cannot trigger wall-clock REST keepalive polls against _FreshQuotes.
+        patches.append((execution, "GUARD_PRICE_REST_FALLBACK_SECS", 3600.0))
     if now_utc is None or host_session is not None:
         patches.append(
             (
