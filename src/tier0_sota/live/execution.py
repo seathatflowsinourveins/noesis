@@ -1211,6 +1211,7 @@ class PendingEntryRepeg:
     fill_race: bool = False
     fill_tag: str | None = None
     cancel_position_qty: Decimal | None = None
+    flat_since_mono: float | None = None
     _guard_armed_by_repeg: bool = False
     entry_client_id: str = field(init=False)
 
@@ -1283,6 +1284,7 @@ def _arm_guard_from_paper_cancel_outcome(
     *,
     session: str,
     now_utc: datetime,
+    open_orders: list[Any] | None = None,
 ) -> list[str]:
     """Arm ``guard`` from a PAPER cancel 422 read-back fill or fallback position read.
 
@@ -1345,7 +1347,10 @@ def _arm_guard_from_paper_cancel_outcome(
             current_price = res.filled_avg_price
     else:
         return []
-    open_orders = _read_open_orders(broker) if callable(getattr(broker, "get_orders", None)) else []
+    if open_orders is None:
+        open_orders = (
+            _read_open_orders(broker) if callable(getattr(broker, "get_orders", None)) else []
+        )
     if open_orders is None:
         return []
     return _ensure_guard_stop_coverage(
@@ -1358,6 +1363,83 @@ def _arm_guard_from_paper_cancel_outcome(
         session=session,
         now_utc=now_utc,
     )
+
+
+def _unconfirmed_paper_entry(
+    repeg: PendingEntryRepeg,
+    guard: Guard | None,
+    now_mono: float,
+    now_s: float,
+    unresolved: str = "CANCEL_OUTCOME_UNKNOWN",
+) -> str:
+    """Settle an untraceable TTL order only after two complete, separated flat reads."""
+    lane = repeg.lane
+    if repeg.ttl_secs is None or now_mono - repeg.submitted_mono < repeg.ttl_secs:
+        return unresolved
+    repeg.cancel_outcome = "cancel outcome unknown"
+    first, repeg.flat_since_mono = repeg.flat_since_mono, None
+    if not callable(getattr(lane.trading_client, "get_all_positions", None)):
+        return unresolved
+    pair, fault = _read_lane_broker_snapshot_pair(lane.account, lane, now_s)
+    if pair is None:
+        return unresolved
+    positions, orders = pair
+    for pos in positions:
+        symbol = str(getattr(pos, "symbol", "") or "").strip().upper()
+        if not symbol:
+            return unresolved
+        if symbol != repeg.symbol:
+            continue
+        identity = _position_identity(pos)
+        if identity is None:
+            continue
+        if isinstance(identity, tuple) and identity[1] == repeg.side and guard is not None:
+            _arm_guard_from_paper_cancel_outcome(
+                lane,
+                guard,
+                PaperCancelOutcome(
+                    order_id=str(repeg.broker_order_id),
+                    symbol=symbol,
+                    canceled=False,
+                    status_code=None,
+                    outcome="cancel_outcome_unknown",
+                    position=pos,
+                    position_qty=identity[2],
+                    position_avg_price=_parse_positive_decimal(
+                        getattr(pos, "avg_entry_price", None)
+                    ),
+                ),
+                session=repeg.session,
+                now_utc=datetime.fromtimestamp(now_s, tz=UTC),
+                open_orders=orders,
+            )
+        return "CANCEL_OUTCOME_UNKNOWN"
+    if fault:
+        return unresolved
+    for order in orders:
+        oid = str(getattr(order, "id", "") or "").strip()
+        cid = str(getattr(order, "client_order_id", "") or "").strip()
+        if (
+            not oid
+            or not cid
+            or oid == str(repeg.broker_order_id)
+            or cid in {repeg.client_order_id, repeg.entry_client_id}
+        ):
+            return unresolved
+    if first is None or now_mono - first < 30:
+        repeg.flat_since_mono = now_mono if first is None else first
+        return unresolved
+    if guard is not None:
+        _close_flat_entry_decision(
+            lane,
+            sym=repeg.symbol,
+            cid=repeg.entry_client_id,
+            prev_map={repeg.symbol: guard},
+            default_cause="TTL_CONFIRMED_FLAT",
+        )
+        guard.lifecycle_closed = True
+    repeg.completed = True
+    return "TTL_CONFIRMED_FLAT"
 
 
 def reconcile_pending_entry_repeg(
@@ -1407,31 +1489,40 @@ def reconcile_pending_entry_repeg(
                 return "LIVE_QTY_CAP_REFUSED"
     broker = repeg.lane.trading_client
     now_epoch = time.time() if now_s is None else now_s
+    now_m = time.monotonic() if now_mono is None else now_mono
     if repeg.lane.environment == "PAPER" and not _consume_read_slot(repeg.lane, now_epoch):
         return "RATE_LIMITED"
     try:
         order = broker.get_order_by_id(repeg.broker_order_id)
-    except APIError as exc:
-        if exc.status_code in (404, 422):
-            if repeg.supervises_ttl:
-                return "CANCEL_OUTCOME_UNKNOWN"
+    except (APIError, OSError) as exc:
+        if repeg.supervises_ttl:
+            return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch)
+        if isinstance(exc, APIError) and exc.status_code in (404, 422):
             repeg.completed = True
             return "ORDER_MISSING"
         raise
     status = _enum_text(getattr(order, "status", ""))
     if repeg.supervises_ttl and str(getattr(order, "id", "")) != str(repeg.broker_order_id):
-        return "ORDER_UNCONFIRMED"
-    if repeg.supervises_ttl and repeg.cancel_outcome and status in TERMINAL - {"filled"}:
+        return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch, "ORDER_UNCONFIRMED")
+    if repeg.supervises_ttl and status in TERMINAL:
         filled = _parse_finite_decimal(getattr(order, "filled_qty", None))
-        if filled is None or filled < 0 or (repeg.filled_qty or 0) > filled:
-            return "CANCEL_OUTCOME_UNKNOWN"
-        repeg.filled_qty = filled
-        repeg.filled_avg_price = _parse_positive_decimal(getattr(order, "filled_avg_price", None))
-        repeg.completed = True
-        repeg._guard_armed_by_repeg = False
-        if guard is not None:
-            guard.parent = order
-        return "TTL_CANCELED_PARTIAL" if filled else "TTL_CANCELED_UNFILLED"
+        if (
+            filled is None
+            or filled < (repeg.filled_qty or 0)
+            or (status == "filled" and not filled)
+        ):
+            return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch)
+        if status != "filled":
+            repeg.filled_qty = filled
+            repeg.filled_avg_price = _parse_positive_decimal(
+                getattr(order, "filled_avg_price", None)
+            )
+            repeg.completed = True
+            repeg._guard_armed_by_repeg = False
+            if guard is not None:
+                guard.parent = order
+            return "TTL_CANCELED_PARTIAL" if filled else "TTL_CANCELED_UNFILLED"
+    repeg.flat_since_mono = None
     if status == "filled":
         repeg.completed = True
         repeg._guard_armed_by_repeg = False
@@ -1453,7 +1544,6 @@ def reconcile_pending_entry_repeg(
         return "TERMINAL"
     if status in {"pending_new", "pending_replace", "pending_cancel"}:
         return "PENDING_REPLACE"
-    now_m = time.monotonic() if now_mono is None else now_mono
     if (
         repeg.lane.environment != "LIVE"
         and repeg.ttl_secs is not None
@@ -27712,8 +27802,17 @@ def run_execution(
                             )
                             for rp_sym, repeg_item in list(pending_entry_repegs.items()):
                                 guard_obj = guards.get(rp_sym)
-                                if not repeg_item.matches_guard(guard_obj):
+                                if not repeg_item.matches_guard(guard_obj) and (
+                                    guard_obj is not None
+                                    or not (repeg_item.supervises_ttl and repeg_item.cancel_outcome)
+                                ):
                                     pending_entry_repegs.pop(rp_sym, None)
+                                    if repeg_item.supervises_ttl and repeg_item.cancel_outcome:
+                                        farm.symbol_lock.settle_entry(
+                                            rp_sym,
+                                            repeg_item.lane.account,
+                                            repeg_item.entry_client_id,
+                                        )
                                     continue
                                 try:
                                     rp_outcome = reconcile_pending_entry_repeg(
@@ -27732,7 +27831,17 @@ def run_execution(
                                     rp_outcome = "ERROR"
                                 if repeg_item.completed:
                                     pending_entry_repegs.pop(rp_sym, None)
-                                if rp_outcome == "TTL_CANCELED_UNFILLED":
+                                if repeg_item.supervises_ttl:
+                                    owner = repeg_item.lane.account
+                                    cid = repeg_item.entry_client_id
+                                    if repeg_item.completed:
+                                        farm.symbol_lock.settle_entry(rp_sym, owner, cid)
+                                        repeg_item.lane.cancel_outcomes.pop(
+                                            str(repeg_item.broker_order_id), None
+                                        )
+                                    elif repeg_item.cancel_outcome:
+                                        farm.symbol_lock.retain_entry(rp_sym, owner, cid)
+                                if rp_outcome in {"TTL_CANCELED_UNFILLED", "TTL_CONFIRMED_FLAT"}:
                                     farm.symbol_lock.release(rp_sym, repeg_item.lane.account)
                                 elif rp_outcome in (
                                     "FILLED",
