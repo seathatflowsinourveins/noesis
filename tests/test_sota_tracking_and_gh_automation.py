@@ -1067,6 +1067,7 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
             _gh_a, viols_a = track_mod._audit_github_automation(anc_repo, offline=True)
         assert "redirected_github_workflows_dir" in viols_a, viols_a
         if name == "anc_gh":
+            assert "redirected_protect_main_ruleset_path" in viols_a, viols_a
             assert _gh_a["protect_main_ruleset_present"] is False
             assert _gh_a["protect_main_ruleset_active_ok"] is False
 
@@ -1088,8 +1089,8 @@ def test_strict_cli_rejects_non_workflow_call_job_and_step_reusable_workflow(
             gh_dir = dest / ".github"
             gh_dir.mkdir()
             for entry in (REPO_ROOT / ".github").iterdir():
-                if entry.name == "workflows":
-                    shutil.copytree(entry, gh_dir / "workflows")
+                if entry.name in {"workflows", "rulesets"}:
+                    shutil.copytree(entry, gh_dir / entry.name)
                 else:
                     (gh_dir / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
             return True
@@ -1253,6 +1254,125 @@ def test_strict_cli_rejects_non_workflow_call_job_and_step_reusable_workflow(
     redir_viols = redir_doc["sota_policy_violations"]
     assert "redirected_workflow_path:compounding-sota-audit.yml" in redir_viols, redir_viols
 
+    # F3: Permissions-only compounding-sota-audit.yml fails strict CLI structure check.
+    trunc_repo = tmp_path / "truncated-compounding-audit"
+    _clone_repo(trunc_repo)
+    (trunc_repo / ".github" / "workflows" / "compounding-sota-audit.yml").write_text(
+        "permissions: {}\n", encoding="utf-8"
+    )
+    trunc_rc, trunc_out, trunc_err = _run_strict_cli_isolated(
+        ["--repo-root", str(trunc_repo), "--offline", "--strict", "--json", "--output", ""],
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert trunc_rc == 1, trunc_out + trunc_err
+    trunc_doc = json.loads(trunc_out)
+    assert trunc_doc["ok"] is False
+    trunc_viols = trunc_doc["sota_policy_violations"]
+    assert "invalid_workflow_structure:compounding-sota-audit.yml" in trunc_viols, trunc_viols
+
+    # F1: Invalid regular snapshot fails closed, and redirected/non-regular protect-main.json
+    #     (external leaf, repo-relative leaf, non-regular dir, rulesets parent, .github ancestor)
+    #     fails strict CLI, standalone convergence (empty proc paths), and the shared snapshot
+    #     check with zero reads of any redirected target.
+    bad_reg_repo = tmp_path / "rs-invalid-regular"
+    _clone_repo(bad_reg_repo)
+    (bad_reg_repo / ".github" / "rulesets" / "protect-main.json").write_text("{}\n", "utf-8")
+    bad_reg_rc, bad_reg_out, bad_reg_err = _run_strict_cli_isolated(
+        ["--repo-root", str(bad_reg_repo), "--offline", "--strict", "--json", "--output", ""],
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert bad_reg_rc == 1, bad_reg_out + bad_reg_err
+    bad_reg_doc = json.loads(bad_reg_out)
+    assert bad_reg_doc["ok"] is False
+    assert bad_reg_doc["github_automation"]["protect_main_ruleset_present"] is True
+    assert bad_reg_doc["github_automation"]["protect_main_ruleset_active_ok"] is False
+    bad_reg_conv = conv_mod.run_repo_parity_audit(bad_reg_repo, proc_net_paths=())
+    assert bad_reg_conv["ok"] is False
+    assert bad_reg_conv["checks"]["github_governance_and_cli_lifecycle"]["ruleset_ok"] is False
+
+    for rs_case in ("ext_leaf", "repo_rel_leaf", "nonregular_dir", "rulesets_dir", "gh_ancestor"):
+        rs_repo = tmp_path / f"rs-{rs_case}"
+        _clone_repo(rs_repo)
+        rs_file = rs_repo / ".github" / "rulesets" / "protect-main.json"
+        rs_bytes = rs_file.read_bytes()
+        forbidden_roots: list[Path] = []
+        try:
+            if rs_case == "ext_leaf":
+                ext_target = tmp_path / f"outside-{rs_case}.json"
+                ext_target.write_bytes(rs_bytes)
+                rs_file.unlink()
+                rs_file.symlink_to(ext_target)
+                forbidden_roots.append(ext_target.resolve())
+            elif rs_case == "repo_rel_leaf":
+                rel_copy = rs_repo / "policy-copy.json"
+                rel_copy.write_bytes(rs_bytes)
+                rs_file.unlink()
+                rs_file.symlink_to(Path("../../policy-copy.json"))
+                forbidden_roots.append(rel_copy.resolve())
+            elif rs_case == "nonregular_dir":
+                rs_file.unlink()
+                rs_file.mkdir()
+                forbidden_roots.append(rs_file.resolve())
+            elif rs_case == "rulesets_dir":
+                ext_dir = tmp_path / f"outside-rulesets-{rs_case}"
+                shutil.move(str(rs_repo / ".github" / "rulesets"), str(ext_dir))
+                (rs_repo / ".github" / "rulesets").symlink_to(ext_dir, target_is_directory=True)
+                forbidden_roots.append(ext_dir.resolve())
+            else:
+                ext_gh = tmp_path / f"outside-gh-{rs_case}"
+                shutil.move(str(rs_repo / ".github"), str(ext_gh))
+                (rs_repo / ".github").symlink_to(ext_gh, target_is_directory=True)
+                forbidden_roots.append(ext_gh.resolve())
+        except OSError as exc:
+            if os.name == "nt":
+                pytest.skip(f"symlinks unavailable: {exc}")
+            raise
+
+        def _forbid_rs_read(
+            self: Path,
+            *args: Any,
+            _roots: list[Path] = forbidden_roots,
+            _case: str = rs_case,
+            **kwargs: Any,
+        ) -> str:
+            res = self.resolve()
+            if any(res == r or res.is_relative_to(r) for r in _roots):
+                raise AssertionError(f"Redirected ruleset target was read ({_case}): {self}")
+            return orig_read_text(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "read_text", _forbid_rs_read)
+            rs_rc, rs_out, rs_err = _run_strict_cli_isolated(
+                ["--repo-root", str(rs_repo), "--offline", "--strict", "--json", "--output", ""],
+                monkeypatch=mp,
+                capsys=capsys,
+            )
+            conv_rs = conv_mod.run_repo_parity_audit(rs_repo, proc_net_paths=())
+            snap_p, snap_e = conv_mod.resolve_unredirected_ruleset_snapshot(rs_repo)
+        assert rs_rc == 1, (rs_case, rs_out + rs_err)
+        rs_doc = json.loads(rs_out)
+        assert rs_doc["ok"] is False, rs_case
+        assert rs_doc["github_automation"]["protect_main_ruleset_present"] is False, rs_case
+        assert rs_doc["github_automation"]["protect_main_ruleset_active_ok"] is False, rs_case
+        assert "redirected_protect_main_ruleset_path" in rs_doc["sota_policy_violations"], (
+            rs_case,
+            rs_doc["sota_policy_violations"],
+        )
+        assert conv_rs["ok"] is False, rs_case
+        conv_gov = conv_rs["checks"]["github_governance_and_cli_lifecycle"]
+        assert conv_gov["ruleset_ok"] is False, rs_case
+        assert "redirected_protect_main_ruleset_path" in conv_gov["ruleset_errors"], (
+            rs_case,
+            conv_gov["ruleset_errors"],
+        )
+        assert snap_p is None and snap_e == "redirected_protect_main_ruleset_path", (
+            rs_case,
+            snap_p,
+            snap_e,
+        )
+
 
 def test_strict_cli_enforces_yaml12_on_key_and_workflow_call_event_schema(
     tmp_path: Path,
@@ -1271,8 +1391,8 @@ def test_strict_cli_enforces_yaml12_on_key_and_workflow_call_event_schema(
         gh_dir = repo_copy / ".github"
         gh_dir.mkdir()
         for entry in (REPO_ROOT / ".github").iterdir():
-            if entry.name == "workflows":
-                shutil.copytree(entry, gh_dir / "workflows")
+            if entry.name in {"workflows", "rulesets"}:
+                shutil.copytree(entry, gh_dir / entry.name)
             else:
                 (gh_dir / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
     except OSError:

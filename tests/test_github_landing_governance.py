@@ -102,7 +102,11 @@ def _triggers(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def test_ruleset_snapshot_states_the_landing_decision() -> None:
-    ruleset = json.loads(RULESET_SNAPSHOT.read_text(encoding="utf-8"))
+    from scripts.run_multi_runtime_convergence import resolve_unredirected_ruleset_snapshot
+
+    snap_path, snap_err = resolve_unredirected_ruleset_snapshot(REPO_ROOT)
+    assert snap_err is None and snap_path == RULESET_SNAPSHOT
+    ruleset = json.loads(snap_path.read_text(encoding="utf-8"))
     assert ruleset["name"] == "protect-main"
     assert ruleset["target"] == "branch"
     assert ruleset["enforcement"] == "active"

@@ -23,7 +23,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 _STALE_CI_GEMINI_GUIDE_RE = re.compile(
     r"\bci\s+gemini\s+jobs?\s+"
-    r"(?:(?:explicitly|automatically|always|still)\s+)?"
+    r"(?:(?:now|explicitly|automatically|always|still|also|already)\s+)*"
     r"(?:include|load|read)s?\b[^.!?\n]*?(?:review\.md|context\.filename|the\s+guide)",
     re.IGNORECASE,
 )
@@ -33,9 +33,10 @@ _BLANKET_CLAUDE_FABLE_CAP_RE = re.compile(
     re.IGNORECASE,
 )
 _CLAUSE_SPLIT_RE = re.compile(r"[,;]|\b(?:and|but|while)\b", re.IGNORECASE)
-_DIRECT_NEGATION_RE = re.compile(
+_EXCEED_CAP_RE = re.compile(r"\b(?:exceed|surpass|breach|cross|go\s+over)\w*\b", re.IGNORECASE)
+_DIRECT_CAP_DENIAL_RE = re.compile(
     r"\b(?:do\s+not|does\s+not|don't|doesn't|never|not|no\s+longer)\s+"
-    r"(?!forget\b|fail\b|skip\b|omit\b)",
+    r"(?:keep|cap|limit|restrict|impose|enforce|apply|hold|bound)\w*\b",
     re.IGNORECASE,
 )
 
@@ -93,7 +94,9 @@ def _assert_review_md_sections(markdown_text: str, risk_sha: str) -> None:
     for sentence in re.split(r"[\n.!?]+", normalized_operative):
         for match in _BLANKET_CLAUDE_FABLE_CAP_RE.finditer(sentence):
             local_prefix = _CLAUSE_SPLIT_RE.split(sentence[: match.start()])[-1]
-            if not _DIRECT_NEGATION_RE.search(local_prefix):
+            if _EXCEED_CAP_RE.search(match.group(0)) or not _DIRECT_CAP_DENIAL_RE.search(
+                local_prefix
+            ):
                 raise AssertionError(
                     f"Overbroad active blanket Claude cap in operative prose: {sentence.strip()!r}"
                 )
@@ -237,8 +240,13 @@ def test_wave16_canonical_review_md_contract() -> None:
     retired_ci_gemini_claim = (
         'CI Gemini jobs explicitly include `"REVIEW.md"` in `context.fileName`.'
     )
-    with pytest.raises(AssertionError, match="Retired CI Gemini"):
-        _assert_review_md_sections(f"{text}\n{retired_ci_gemini_claim}\n", risk_sha)
+    for bad_ci_claim in (
+        retired_ci_gemini_claim,
+        "CI Gemini jobs now explicitly include `REVIEW.md` in `context.fileName` "
+        "and load it by default.",
+    ):
+        with pytest.raises(AssertionError, match="Retired CI Gemini"):
+            _assert_review_md_sections(f"{text}\n{bad_ci_claim}\n", risk_sha)
     _assert_review_md_sections(f"{text}\nCI Gemini jobs no longer load the guide.\n", risk_sha)
     _assert_review_md_sections(f"{text}\n<!-- {retired_ci_gemini_claim} -->\n", risk_sha)
     _assert_review_md_sections(
@@ -254,15 +262,17 @@ def test_wave16_canonical_review_md_contract() -> None:
         "Check usage first and keep total Claude usage\n**<= 50% of the weekly Fable budget**.",
         "Do not forget to check usage, and keep total Claude usage "
         "**<= 50% of the weekly Fable budget**.",
+        "Do not let total Claude usage exceed 50% of the weekly Fable budget.",
     ):
         with pytest.raises(AssertionError, match="blanket Claude cap"):
             _assert_review_md_sections(f"{text}\n{bad_addition}\n", risk_sha)
-    # Direct negation and inert HTML comment/fenced examples must remain allowed.
-    _assert_review_md_sections(
-        f"{text}\n- Policy note: this repo does **not** keep total Claude usage "
-        "**<= 50% of the weekly Fable budget**; the 50% cap applies to Fable alone.\n",
-        risk_sha,
-    )
+    # Direct denial and inert HTML comment/fenced examples must remain allowed.
+    for allowed_denial in (
+        "- Policy note: this repo does **not** keep total Claude usage "
+        "**<= 50% of the weekly Fable budget**; the 50% cap applies to Fable alone.",
+        "- Do not limit total Claude usage to 50% of the weekly Fable budget.",
+    ):
+        _assert_review_md_sections(f"{text}\n{allowed_denial}\n", risk_sha)
     _assert_review_md_sections(f"{text}\n<!-- {old_active_fable_sentence} -->\n", risk_sha)
     _assert_review_md_sections(
         f"{text}\n```markdown\n{old_active_fable_sentence}\n```\n",

@@ -44,6 +44,7 @@ from scripts.run_multi_runtime_convergence import (  # noqa: E402
     _build_cli_json_summary,
     invocation_id,
     orca_status,
+    resolve_unredirected_ruleset_snapshot,
     run_convergence_audit,
 )
 from scripts.sync_manifest import EXPECTED_RISK_SHA256, codex_normal_speed_default  # noqa: E402
@@ -87,6 +88,10 @@ _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 _WORKFLOW_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _SCHEDULE_ENTRY_KEYS: frozenset[str] = frozenset({"cron", "timezone"})
 _SCHEDULE_TIMEZONE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*$")
+_REQUIRED_COMPOUNDING_AUDIT_TRIGGERS: frozenset[str] = frozenset(
+    {"push", "pull_request", "schedule", "workflow_dispatch"}
+)
+_REQUIRED_COMPOUNDING_AUDIT_JOB = "compounding-sota-audit"
 
 # Exact GitHub Actions workflow trigger events per official GitHub `workflow-v1.0.json`.
 _GITHUB_WORKFLOW_EVENTS: frozenset[str] = frozenset(
@@ -914,7 +919,6 @@ def _audit_github_automation(
     *,
     offline: bool,
 ) -> tuple[dict[str, Any], list[str]]:
-    ruleset_path = repo_root / ".github" / "rulesets" / "protect-main.json"
     violations: list[str] = []
     records: list[WorkflowAuditRecordV1] = []
     workflow_texts: dict[str, str] = {}
@@ -963,6 +967,18 @@ def _audit_github_automation(
                     unpinned.append(ref)
             if unpinned:
                 violations.append(f"workflow_unpinned_actions:{wf_path.name}:{unpinned}")
+            if wf_path.name == "compounding-sota-audit.yml":
+                jobs = loaded.get("jobs")
+                audit_job = (
+                    jobs.get(_REQUIRED_COMPOUNDING_AUDIT_JOB) if isinstance(jobs, Mapping) else None
+                )
+                audit_steps = audit_job.get("steps") if isinstance(audit_job, Mapping) else None
+                if not (
+                    set(triggers) >= _REQUIRED_COMPOUNDING_AUDIT_TRIGGERS
+                    and isinstance(audit_steps, list)
+                    and bool(audit_steps)
+                ):
+                    violations.append("invalid_workflow_structure:compounding-sota-audit.yml")
             records.append(
                 WorkflowAuditRecordV1(
                     file=wf_path.name,
@@ -980,13 +996,11 @@ def _audit_github_automation(
     if "compounding-sota-audit.yml" not in workflow_texts:
         violations.append("missing_workflow:compounding-sota-audit.yml")
 
-    github_redirected = (repo_root / ".github").is_symlink()
-    ruleset_present = not github_redirected and ruleset_path.is_file()
+    ruleset_path, ruleset_err = resolve_unredirected_ruleset_snapshot(repo_root)
+    ruleset_present = ruleset_path is not None
     ruleset_active_ok = False
-    if github_redirected:
-        pass
-    elif not ruleset_present:
-        violations.append("missing_protect_main_ruleset_snapshot")
+    if ruleset_err is not None or ruleset_path is None:
+        violations.append(ruleset_err or "missing_protect_main_ruleset_snapshot")
     else:
         try:
             ruleset_doc = json.loads(ruleset_path.read_text(encoding="utf-8"))
