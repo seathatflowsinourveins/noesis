@@ -27,7 +27,6 @@ pytest_cache_flag := if os_family() == "windows" {
 pytest_thread_vars := "OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS BLIS_NUM_THREADS POLARS_MAX_THREADS RAYON_NUM_THREADS TIER0_DUCKDB_THREADS TIER0_LGBM_THREADS TIER0_CATBOOST_THREAD_COUNT"
 ast_threads := env("TIER0_AST_THREADS", env("RAYON_NUM_THREADS", "6"))
 uv_run := cache_prefix + "uv run --no-sync"
-tv_denied_tools := "mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets"
 
 # Show available upstream tasks
 default:
@@ -2312,7 +2311,10 @@ claude-lane lane *args:
         pass_args+=("$arg")
       fi
     done
-    if [[ "$profile" == tv ]]; then mcp_configs+=(--disallowedTools "{{tv_denied_tools}}"); fi
+    if [[ "$profile" == tv ]]; then
+      tv_denied_tools="mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets"
+      mcp_configs+=(--disallowedTools "$tv_denied_tools")
+    fi
     exec claude --mcp-config "${mcp_configs[@]}" --strict-mcp-config ${pass_args[@]+"${pass_args[@]}"}
 
 # Launch Claude Code strictly scoped to a compounding lane MCP profile (--strict-mcp-config, optional --with-plugins, ADR-0033)
@@ -2340,7 +2342,8 @@ claude-lane lane *args:
     if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
         raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
     cfgs = [f".claude/mcp-lanes/{lane_map[lane]}.mcp.json"]
-    denials = ["--disallowedTools", "{{tv_denied_tools}}"] if lane_map[lane] == "tv" else []
+    tv_denied_tools = "mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets"
+    denials = ["--disallowedTools", tv_denied_tools] if lane_map[lane] == "tv" else []
     pass_args = []
     for arg in sys.argv[2:]:
         if arg == "--with-plugins":

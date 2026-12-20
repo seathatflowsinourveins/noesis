@@ -4913,9 +4913,9 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
     start = just_text.index(marker) + len(marker)
     end = just_text.index("\n# Launch Claude Code with opt-in", start)
     script_body = textwrap.dedent(just_text[start:end])
-    denied = re.search(r'^tv_denied_tools := "([^"]+)"$', just_text, re.MULTILINE)
-    assert denied is not None
-    script_body = script_body.replace("{{tv_denied_tools}}", denied[1])
+    agent = (REPO_ROOT / ".claude/agents/tv-pine-specialist.md").read_text(encoding="utf-8")
+    denied = yaml.safe_load(agent.split("---", 2)[1])["disallowedTools"].split(", ")
+    assert denied[0] == "Agent" and len(denied[1:]) == 10
 
     script_file = tmp_path / "win_claude_lane.py"
     script_file.write_text(script_body, encoding="utf-8")
@@ -4954,7 +4954,7 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
                 "--mcp-config",
                 *configs,
                 "--disallowedTools",
-                denied[1],
+                ",".join(denied[1:]),
                 "--strict-mcp-config",
                 *trailing,
             ]
