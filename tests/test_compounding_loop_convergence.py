@@ -523,6 +523,13 @@ def test_dspy_performance_health_gating_and_risk_invariants() -> None:
         )["performance_health_status"]
         == "UNKNOWN"
     )
+    neutral = {"roundtrips": 0, "profit_factor": 1.0, "expectancy_usd": 0.0}
+    no_trades = reflect.assess_performance_health(
+        {"performance_metrics": neutral, "live_performance_metrics": neutral}
+    )
+    assert no_trades["performance_health_status"] == "UNKNOWN"
+    assert no_trades["performance_metrics"]["profit_factor"] is None
+    assert no_trades["performance_metrics"]["expectancy_usd"] is None
     missing = run_live_dspy_reflection({}, offline=True)
     assert missing["performance_health_status"] == "UNKNOWN"
     assert missing["remediation_required"] is None

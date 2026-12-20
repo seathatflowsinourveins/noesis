@@ -798,6 +798,10 @@ def test_compounding_reflection_paper_farm_nested_schema(
         "tca_parity_reconciliation_manifest.json",
     ):
         (manifests / name).write_text('{"schema_version":"fixture"}', encoding="utf-8")
+    (manifests / "starred_frontier_landscape_manifest.json").write_text(
+        '{"summary":{"engines_verified_pass":0},"engines":{"one":{"status":"FAILED"}}}',
+        encoding="utf-8",
+    )
     before = {p.name: p.read_bytes() for p in manifests.iterdir()}
     with pytest.raises(ValueError, match="shared manifests"):
         rcr.run_compounding_reflection(offline=True, write_ledger=True)
@@ -805,6 +809,12 @@ def test_compounding_reflection_paper_farm_nested_schema(
         rcr.run_compounding_reflection(offline=True, manifest_dir=manifests, write_ledger=True)
     rep = rcr.run_compounding_reflection(offline=True)
     assert rep["starred_frontier_landscape"]["present"] is True
+    assert rep["starred_frontier_landscape"]["engines_verified_pass"] == 0
+    for key in ("paper_counterfactual", "live_counterfactual"):
+        cohort = rep["compounding_improvement_scoreboard"][key]
+        assert cohort["baseline_roundtrips"] == 0
+        assert cohort["baseline_expectancy_usd"] is None
+        assert cohort["avoided_bleed_usd"] is None
     assert rep["l15_formal_supply_chain_audit"]["present"] is True
     assert rep["compounding_improvement_scoreboard"]["tca_parity_summary"]["present"] is True
     assert rep["trial_ledger"]["prior_cumulative_k"] == 1764

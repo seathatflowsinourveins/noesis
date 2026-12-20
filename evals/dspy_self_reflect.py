@@ -1428,6 +1428,8 @@ def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, An
         summary_block = pf_block.get("summary")
         perf_src = summary_block if isinstance(summary_block, dict) else pf_block
 
+    if perf_src.get("roundtrips") == 0:
+        perf_src = {}
     perf_metrics: dict[str, float | None] = {
         "realized_pnl_usd": _opt_float(perf_src.get("realized_pnl_usd")),
         "profit_factor": _opt_float(perf_src.get("profit_factor")),
@@ -1444,6 +1446,8 @@ def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, An
         manifest_snapshot["paper_farm"].get("live_1share_performance"), dict
     ):
         live_src = manifest_snapshot["paper_farm"]["live_1share_performance"]
+    if live_src.get("roundtrips") == 0:
+        live_src = {}
     live_pf = _opt_float(live_src.get("profit_factor"))
     live_exp = _opt_float(live_src.get("expectancy_usd"))
 

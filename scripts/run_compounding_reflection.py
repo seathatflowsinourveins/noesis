@@ -1604,27 +1604,27 @@ def _run_reflection(
     starred_summary_block = _sub_dict(starred_doc, "summary")
     starred_versions = _sub_dict(starred_doc, "versions")
     starred_engines = _sub_dict(starred_doc, "engines") or _sub_dict(starred_doc, "capabilities")
-    starred_all_ok = bool(
-        starred_summary_block.get("all_engines_pass")
-        or starred_doc.get("all_ok")
-        or starred_doc.get("ok")
-        or (
-            bool(starred_engines)
-            and all(
-                (v.get("status") == "VERIFIED_PASS" if isinstance(v, dict) else bool(v))
-                for v in starred_engines.values()
-            )
+    verified = sum(
+        (v.get("status") == "VERIFIED_PASS" if isinstance(v, dict) else v is True)
+        for v in starred_engines.values()
+    )
+    starred_all_ok = (
+        starred_summary_block.get(
+            "all_engines_pass",
+            starred_doc.get(
+                "all_ok",
+                starred_doc.get("ok", bool(starred_engines) and verified == len(starred_engines)),
+            ),
         )
+        is True
     )
     starred_frontier_summary: dict[str, Any] = {
         "present": bool(starred_doc),
         "schema_version": starred_doc.get("schema_version"),
         "generated_at_utc": starred_doc.get("generated_at_utc"),
         "all_engines_ok": starred_all_ok,
-        "engines_verified_pass": int(
-            starred_summary_block.get("engines_verified_pass") or len(starred_engines)
-        ),
-        "engines_total": int(starred_summary_block.get("engines_total") or len(starred_engines)),
+        "engines_verified_pass": starred_summary_block.get("engines_verified_pass", verified),
+        "engines_total": starred_summary_block.get("engines_total", len(starred_engines)),
         "graduated_packages": list(
             starred_doc.get("graduated_packages") or sorted(starred_versions)
         ),
@@ -1669,6 +1669,13 @@ def _run_reflection(
         **dict(feedback_policy.get("live_counterfactual") or {}),
         "observational_postwall_only": True,
     }
+    for cohort in (paper_cf, live_cf):
+        for group in ("baseline", "filtered"):
+            if cohort.get(f"{group}_roundtrips") == 0:
+                for field in ("pf", "expectancy_usd", "pnl_usd"):
+                    cohort[f"{group}_{field}"] = None
+        if cohort.get("baseline_roundtrips") == 0:
+            cohort["avoided_bleed_usd"] = None
     quarantined_symbols = list(feedback_policy.get("quarantined_symbols") or ())
     stepped_down_symbols = list(feedback_policy.get("stepped_down_symbols") or ())
     promoted_winners = list(
@@ -1677,23 +1684,25 @@ def _run_reflection(
 
     sim_delta_oos = sim_ab_benchmark["delta_oos_bps"]
     sota_oos_bps = sim_ab_benchmark["sota_closed_loop_v2"]["oos_mean_bps"]
-    paper_avoided_bleed = float(paper_cf.get("avoided_bleed_usd") or 0.0)
-    live_avoided_bleed = float(live_cf.get("avoided_bleed_usd") or 0.0)
-    paper_baseline_pnl = float(paper_cf.get("baseline_pnl_usd") or 0.0)
+    avoided = [
+        v
+        for v in (paper_cf.get("avoided_bleed_usd"), live_cf.get("avoided_bleed_usd"))
+        if v is not None
+    ]
+    paper_baseline_pnl = paper_cf.get("baseline_pnl_usd")
 
     compounding_verdict: Literal["IMPROVING", "PLATEAU", "REGRESSING", "UNKNOWN"]
     if sim_delta_oos is None or sota_oos_bps is None:
         compounding_verdict = "UNKNOWN"
     elif sim_delta_oos < -1.0 or (
         sota_oos_bps < 0.0
-        and paper_avoided_bleed <= 0.0
-        and live_avoided_bleed <= 0.0
+        and len(avoided) == 2
+        and max(avoided) <= 0.0
+        and paper_baseline_pnl is not None
         and paper_baseline_pnl < 0.0
     ):
         compounding_verdict = "REGRESSING"
-    elif sim_delta_oos > 0.5 and (
-        sota_oos_bps > 0.0 or paper_avoided_bleed > 0.0 or live_avoided_bleed > 0.0
-    ):
+    elif sim_delta_oos > 0.5 and (sota_oos_bps > 0.0 or any(v > 0.0 for v in avoided)):
         compounding_verdict = "IMPROVING"
     else:
         compounding_verdict = "PLATEAU"
@@ -1715,6 +1724,7 @@ def _run_reflection(
     paper_perf_summary = _sub_dict(paper_doc, "summary")
     live_perf_summary = _sub_dict(paper_doc, "live_1share_performance")
     performance_metrics = {
+        "roundtrips": paper_perf_summary.get("roundtrips"),
         "realized_pnl_usd": paper_perf_summary.get("realized_pnl_usd"),
         "profit_factor": paper_perf_summary.get("profit_factor"),
         "expectancy_usd": paper_perf_summary.get("expectancy_usd"),
@@ -1723,6 +1733,7 @@ def _run_reflection(
         "avg_loss_usd": paper_perf_summary.get("avg_loss_usd"),
     }
     live_performance_metrics = {
+        "roundtrips": live_perf_summary.get("roundtrips"),
         "realized_pnl_usd": live_perf_summary.get("realized_pnl_usd"),
         "profit_factor": live_perf_summary.get("profit_factor"),
         "expectancy_usd": live_perf_summary.get("expectancy_usd"),
