@@ -31,12 +31,17 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
 from tests import movers_support
 
-from tier0_sota.live.ranking_contract import MTF_TIMEFRAME_SLOTS, RISK_KERNEL_SHA256
+from tier0_sota.live.ranking_contract import (
+    MTF_TIMEFRAME_SLOTS,
+    RISK_KERNEL_SHA256,
+    evaluate_mtf_bar_inventory,
+)
 from tier0_sota.live.terminal_feed_store import (
     TERMINAL_FEED_MANIFEST_FILENAME,
     attach_attributable_mtf_bar_slots,
@@ -59,6 +64,7 @@ from tier0_sota.terminal.overlays import (
 )
 from tier0_sota.terminal.radar import build_radar_benchmark_fixture
 from tier0_sota.terminal.router import create_terminal_app
+from tier0_sota.tv import publisher
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_APPS_JSON_SHA256 = "fa05ce6149f5090a0699a90e0f1dddfdbfa91e1e5b0f7ff5790a156c698f490e"
@@ -504,7 +510,7 @@ def test_radar_10k_benchmark_fixture_timing() -> None:
     assert elapsed_ms < 2000.0  # Generous CI guard; typically ~20-40ms
 
 
-def test_hook_a_and_hook_b_producer_invariants(tmp_path: Path) -> None:
+def test_hook_a_and_hook_b_producer_invariants(tmp_path: Path, subtests: pytest.Subtests) -> None:
     """Hook A feed snapshot helper & Hook B attributable slot builder obey strict finality."""
     asof_dt = datetime(2026, 10, 15, 15, 0, 0, tzinfo=UTC)
     bucket_open_ns = int((asof_dt - timedelta(minutes=1)).timestamp()) * 1_000_000_000
@@ -554,6 +560,75 @@ def test_hook_a_and_hook_b_producer_invariants(tmp_path: Path) -> None:
     )
     assert slots["1m"]["bar_complete"] is True
     assert slots["1D"]["prior_bar_state"] == "UNAVAILABLE"
+
+    # Neither a future exchange close nor a future source timestamp can establish a prior.
+    for scan, source in (
+        (asof_dt.isoformat(), "2026-10-15T04:00:00Z"),
+        ("2026-10-15T21:00:00Z", "2026-10-15T21:01:00Z"),
+    ):
+        premature = build_attributable_mtf_bar_slots_for_symbol(
+            symbol="NVDA",
+            scan_id="scan-hook-b",
+            as_of_utc=scan,
+            feed_symbol_state=snap["symbols"]["NVDA"],
+            snap_meta_rec={"pdb_timestamp_utc": source, "prev_close": 100},
+        )["1D"]
+        assert premature["reason"] == "SOURCE_BAR_CLOSE_INVALID"
+        assert premature["prior_bar_state"] == "UNAVAILABLE"
+
+    ny = ZoneInfo("America/New_York")
+    # Local publication time, prior XNYS date, expected current date and state.
+    for local, prior, current, state in (
+        ("2026-12-18 19:59", "2026-12-17", "2026-12-18", "PENDING"),
+        ("2026-12-18 20:00", "2026-12-17", "2026-12-18", "CLOSED"),
+        ("2026-12-18 20:00", "2026-12-18", None, "UNAVAILABLE"),
+        ("2026-12-19 12:00", "2026-12-18", None, "UNAVAILABLE"),
+        ("2026-12-20 19:59", "2026-12-18", None, "UNAVAILABLE"),
+        ("2026-12-20 20:00", "2026-12-18", "2026-12-21", "PENDING"),
+        ("2026-12-21 02:00", "2026-12-18", "2026-12-21", "PENDING"),
+        ("2026-12-21 08:00", "2026-12-18", "2026-12-21", "PENDING"),
+        ("2026-12-21 10:00", "2026-12-18", "2026-12-21", "PENDING"),
+        ("2026-12-21 20:00", "2026-12-21", "2026-12-22", "PENDING"),
+        ("2026-07-09 22:00", "2026-07-08", "2026-07-10", "PENDING"),
+        # MLK Day and Good Friday block the preceding overnight session.
+        ("2026-01-18 20:00", "2026-01-16", None, "UNAVAILABLE"),
+        ("2026-01-19 12:00", "2026-01-16", None, "UNAVAILABLE"),
+        ("2026-01-19 20:00", "2026-01-16", "2026-01-20", "PENDING"),
+        ("2026-04-02 20:00", "2026-04-02", None, "UNAVAILABLE"),
+        ("2026-04-02 20:00", "2026-04-01", "2026-04-02", "CLOSED"),
+        # Christmas Eve has a 13:00 regular close and a 17:00 post-market close.
+        ("2026-12-24 16:59", "2026-12-23", "2026-12-24", "PENDING"),
+        ("2026-12-24 17:00", "2026-12-23", "2026-12-24", "CLOSED"),
+        ("2026-12-24 17:00", "2026-12-24", None, "UNAVAILABLE"),
+    ):
+        with subtests.test(local=local, prior=prior):
+            instant = datetime.fromisoformat(local).replace(tzinfo=ny).astimezone(UTC)
+            stamp = instant.isoformat()
+            slots = build_attributable_mtf_bar_slots_for_symbol(
+                symbol="NVDA",
+                scan_id="scan-hook-b",
+                as_of_utc=stamp,
+                snap_meta_rec={"pdb_timestamp_utc": f"{prior}T05:00:00Z", "prev_close": 100},
+            )
+            inventory = evaluate_mtf_bar_inventory(
+                slots, symbol="NVDA", scan_id="scan-hook-b", as_of_utc=stamp
+            )
+            row = publisher._meta_row(
+                {
+                    "symbol": "NVDA",
+                    "eligible": False,
+                    "disarmed": False,
+                    "disarm_reasons": [],
+                    "extreme_mover_eligible": False,
+                    "mtf_inventory": inventory,
+                },
+                {},
+                None,
+            )
+            publisher._check_bar_times(row, instant, instant)
+            day = row.timeframes.daily
+            assert (day.prior_session_date, day.prior_bar_state) == (prior, "CLOSED")
+            assert (day.current_session_date, day.current_bar_state) == (current, state)
 
 
 def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> None:
