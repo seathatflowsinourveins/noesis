@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import copy
 import gc
 import hashlib
 import json
@@ -35,6 +36,7 @@ import duckdb
 from alpaca.common.enums import BaseURL, Sort
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockQuotesRequest, StockTradesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
 
@@ -3678,6 +3680,15 @@ def _backfill_qty_outcome(
     }
 
 
+def _backfill_data_client(data: Any) -> Any:
+    """Share the transport but limit each backfill lookup to one SDK attempt."""
+    if isinstance(data, StockHistoricalDataClient):
+        # alpaca-py 0.45 ignores retry_attempts=0. Never mutate the engine's client.
+        data = copy.copy(data)
+        data._retry = 0
+    return data
+
+
 def backfill_skipped_fills(
     lane: AlpacaPaperLane,
     data: Any,
@@ -3745,6 +3756,7 @@ def backfill_skipped_fills(
     )
     broker = lane.trading_client
     id_filter = set(id_list)
+    data = _backfill_data_client(data)
     with _observe_cycle_lock(
         Path(manifest_dir) / ".paper_farm_observe_cycle.lock",
         attempts=lock_attempts,
@@ -7521,6 +7533,7 @@ def backfill_lane_fills_since_anchor(
     """
     audit_s = _validate_paper_adjudication_lane(lane, audit_ref)
     target_receipt = Path(manifest_dir) / f"{lane.account.lower()}_backfill_receipt.json"
+    data = _backfill_data_client(data)
     if receipt_path is not None and Path(receipt_path) != target_receipt:
         raise ValueError(f"Backfill receipt must be written to {target_receipt}")
     if target_receipt.is_symlink() or (

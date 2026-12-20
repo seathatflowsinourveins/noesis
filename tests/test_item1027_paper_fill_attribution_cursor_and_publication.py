@@ -39,6 +39,8 @@ from unittest.mock import patch
 import duckdb
 import pytest
 import requests
+from alpaca.common.exceptions import APIError
+from alpaca.data.historical import StockHistoricalDataClient
 
 from tier0_sota.live import execution, merit, paper_farm, performance, runner
 
@@ -1496,6 +1498,27 @@ def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture
     )
 
     receipt_path = tmp_path / "alpaca_pa1_backfill_receipt.json"
+    # Count transport attempts in the real SDK for an exit midpoint. The caller may
+    # share its client with the running paper engine and must retain its own retries.
+    data = StockHistoricalDataClient("synthetic", "synthetic")
+    retries = data._retry
+    attempts = []
+    for code in (429, 504):
+        response = requests.Response()
+        response.status_code = code
+        response._content = b'{"message":"synthetic"}'
+        with (
+            patch.object(data._session, "request", return_value=response) as request,
+            patch("alpaca.common.rest.time.sleep"),
+            pytest.raises(APIError),
+        ):
+            runner.backfill_lane_fills_since_anchor(
+                lane, data, manifest_dir=tmp_path, audit_ref="ITEM-1432", anchor_utc=ANCHOR_UTC
+            )
+        assert "/quotes" in request.call_args.args[1]
+        attempts.append(request.call_count)
+        assert data._retry == retries
+    assert attempts == [1, 1]
     # 1) Default call MUST be dry_run=True and mutate nothing.
     with caplog.at_level("WARNING"):
         dry = runner.backfill_lane_fills_since_anchor(
