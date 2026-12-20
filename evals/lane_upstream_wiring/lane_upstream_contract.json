@@ -5,7 +5,6 @@
     "noesis_main_sha": "61270442",
     "mac_sota_ecosystem_main_sha": "57299f2",
     "agy_sota_convergence_main_sha": "2d651d6",
-    "dot_github_head_sha": "868a03f",
     "observed_codex_cli_version": "0.179.0",
     "observed_orca_cli_version": "1.4.315"
   },
@@ -71,11 +70,12 @@
     ],
     "dot_github_org_seal_lock": {
       "org_repo": "native-agent-stack/.github",
+      "status": "retired_legacy_org_pending_archive",
       "current_head_sha": "868a03f",
       "write_locked": true,
       "seal_holder": "MASTER Home",
       "seal_reference": "msg_b5659d23366f",
-      "policy": "Zero direct commits or pushes to native-agent-stack/.github while MASTER Home holds org seal; emit offline single-batch readiness brief only."
+      "policy": "Retired legacy org repository (19/19 sibling repos archived); permanently write-locked pending archive. Zero direct commits, pushes, or re-introduction of active cross-repo dependencies on native-agent-stack/.github; active cross-repo governance spans strictly noesis, mac-sota-ecosystem, and agy-sota-convergence."
     }
   },
   "prohibited_patterns": {
@@ -228,12 +228,6 @@
           "manifest/compounding_manifest.v2.json#L0,L2,L7",
           "REVIEW.md",
           "main@2d651d6"
-        ],
-        "dot_github": [
-          "ECOSYSTEM_ORG_MANIFEST.json",
-          "REVIEW.md",
-          ".pre-commit-config.yaml",
-          "UPSTREAM.md"
         ]
       },
       "path_globs": [
@@ -505,10 +499,6 @@
           "docs/adrs/ADR-0008-L6-durable-cloud-workflows-and-frameworks.md",
           "docs/adrs/ADR-0010",
           "docs/adrs/ADR-0011"
-        ],
-        "dot_github": [
-          "ECOSYSTEM_ORG_MANIFEST.json",
-          "UPSTREAM.md"
         ]
       },
       "path_globs": [
@@ -680,10 +670,6 @@
           "pyproject.toml#[project.dependencies]",
           "uv.lock",
           "policy/live_surface.rego"
-        ],
-        "dot_github": [
-          "ECOSYSTEM_ORG_MANIFEST.json#executionFirewall",
-          "ECOSYSTEM_ORG_MANIFEST.json#compoundingPromotionStages"
         ]
       },
       "path_globs": [
@@ -1191,17 +1177,6 @@
         "agy_sota_convergence": [
           ".github/workflows/sota-convergence-gates.yml",
           "REVIEW.md"
-        ],
-        "dot_github": [
-          "ECOSYSTEM_ORG_MANIFEST.json",
-          ".github/workflows/reusable-sota-gate.yml",
-          ".github/workflows/reusable-multi-model-review.yml",
-          ".github/workflows/reusable-agy-sota-practice.yml",
-          ".github/workflows/reusable-sota-lane-maintenance.yml",
-          ".github/workflows/weekly-upstream-drift.yml",
-          "scripts/merge_gate.py",
-          "scripts/check_upstream_drift.py",
-          "REVIEW.md"
         ]
       },
       "path_globs": [
@@ -1271,7 +1246,7 @@
       ],
       "required_native_review_rubric": [
         "Enforce 40-char immutable SHA pins on every GitHub Action and step-security/harden-runner isolation.",
-        "Confirm single-batch org seal discipline: zero direct pushes to native-agent-stack/.github while MASTER Home seal holds.",
+        "Enforce permanent write-lock and decoupling from retired native-agent-stack/.github: zero direct pushes and zero active cross-repo lane dependencies on the retired legacy org.",
         "Enforce opposite-family PR review (0 P0 / 0 P1), squash-merge with branch deletion, and zero --admin / --no-verify bypasses.",
         "Verify verify_lane_wiring.py --check passes with 100% upstream-map.toml + pyproject.toml/uv.lock parity."
       ],

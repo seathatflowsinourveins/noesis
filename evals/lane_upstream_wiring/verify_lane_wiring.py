@@ -46,6 +46,13 @@ IMMUTABLE_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19
 ALLOWED_LANE_KINDS: frozenset[str] = frozenset(
     {"harness", "eval", "trading", "cockpit", "governance"}
 )
+ACTIVE_CROSS_REPO_ALIGNMENT_REPOS: frozenset[str] = frozenset(
+    {"noesis", "mac_sota_ecosystem", "agy_sota_convergence"}
+)
+RETIRED_DOT_GITHUB_ORG_REPO: str = "native-agent-stack/.github"
+RETIRED_DOT_GITHUB_STATUSES: frozenset[str] = frozenset(
+    {"retired_legacy_org_pending_archive", "archived"}
+)
 REQUIRED_LANE_KINDS: Mapping[str, str] = {
     "harness_agentic_loop": "harness",
     "eval_and_durable_agent": "eval",
@@ -636,6 +643,20 @@ def validate_contract_dict(raw: Mapping[str, Any]) -> dict[str, LaneContract]:
         raise ContractValidationError(
             "global_clean_merge_gate_rules.dot_github_org_seal_lock.write_locked must be true"
         )
+    if seal_lock.get("org_repo") != RETIRED_DOT_GITHUB_ORG_REPO:
+        raise ContractValidationError(
+            "global_clean_merge_gate_rules.dot_github_org_seal_lock.org_repo "
+            f"must be {RETIRED_DOT_GITHUB_ORG_REPO!r}"
+        )
+    seal_status = seal_lock.get("status")
+    if not isinstance(seal_status, str) or seal_status not in RETIRED_DOT_GITHUB_STATUSES:
+        raise ContractValidationError(
+            "global_clean_merge_gate_rules.dot_github_org_seal_lock.status must be one of "
+            f"{sorted(RETIRED_DOT_GITHUB_STATUSES)}"
+        )
+    _require_nonempty_str(
+        seal_lock, "policy", context="global_clean_merge_gate_rules.dot_github_org_seal_lock"
+    )
 
     critical_prefixes = _require_str_list(raw, "critical_path_prefixes", context="$")
     missing_prefixes = MANDATORY_CRITICAL_PATH_PREFIXES - set(critical_prefixes)
@@ -721,7 +742,19 @@ def validate_contract_dict(raw: Mapping[str, Any]) -> dict[str, LaneContract]:
         for rk, rv in cross_align.items():
             if not isinstance(rk, str) or not isinstance(rv, list) or not rv:
                 raise ContractValidationError(f"{ctx}.cross_repo_alignments.{rk} invalid")
-            normalized_align[rk] = [str(item) for item in rv]
+            if rk not in ACTIVE_CROSS_REPO_ALIGNMENT_REPOS:
+                raise ContractValidationError(
+                    f"{ctx}.cross_repo_alignments.{rk} is not an active sovereign repo "
+                    f"(allowed: {sorted(ACTIVE_CROSS_REPO_ALIGNMENT_REPOS)}; "
+                    f"{RETIRED_DOT_GITHUB_ORG_REPO} is retired)"
+                )
+            items = [str(item) for item in rv]
+            if any(RETIRED_DOT_GITHUB_ORG_REPO in item.lower() for item in items):
+                raise ContractValidationError(
+                    f"{ctx}.cross_repo_alignments.{rk} must not reference retired "
+                    f"{RETIRED_DOT_GITHUB_ORG_REPO}"
+                )
+            normalized_align[rk] = items
 
         raw_repos = lane_raw.get("upstream_repos")
         if not isinstance(raw_repos, list) or not raw_repos:
@@ -741,6 +774,11 @@ def validate_contract_dict(raw: Mapping[str, Any]) -> dict[str, LaneContract]:
                 raise ContractValidationError(
                     f"{rctx}.upstream_repo_url {rurl!r} must be a valid HTTPS URL"
                 )
+            if RETIRED_DOT_GITHUB_ORG_REPO in rurl.lower():
+                raise ContractValidationError(
+                    f"{rctx}.upstream_repo_url must not reference retired "
+                    f"{RETIRED_DOT_GITHUB_ORG_REPO}"
+                )
             rlayer = _require_nonempty_str(repo_raw, "upstream_map_layer", context=rctx)
             if rlayer not in layers:
                 raise ContractValidationError(
@@ -751,6 +789,11 @@ def validate_contract_dict(raw: Mapping[str, Any]) -> dict[str, LaneContract]:
             if rparity not in ALLOWED_PARITY_SOURCES:
                 raise ContractValidationError(f"{rctx}.parity_source {rparity!r} unknown")
             rflow = _require_nonempty_str(repo_raw, "native_workflow", context=rctx)
+            if RETIRED_DOT_GITHUB_ORG_REPO in rflow.lower():
+                raise ContractValidationError(
+                    f"{rctx}.native_workflow must not reference retired "
+                    f"{RETIRED_DOT_GITHUB_ORG_REPO}"
+                )
             if "cooldown_note" in repo_raw:
                 raise ContractValidationError(
                     f"{rctx}.cooldown_note must use structured cooldown_hold"

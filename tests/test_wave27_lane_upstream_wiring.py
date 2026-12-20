@@ -71,8 +71,58 @@ def test_structured_cooldown_holds_and_org_seal_rules(tmp_path: Path) -> None:
     assert rules["forbid_admin_bypass"] is True
     assert rules["forbid_no_verify"] is True
     assert rules["require_squash_delete_branch"] is True
+    assert rules["dot_github_org_seal_lock"]["org_repo"] == "native-agent-stack/.github"
+    assert rules["dot_github_org_seal_lock"]["status"] == "retired_legacy_org_pending_archive"
     assert rules["dot_github_org_seal_lock"]["write_locked"] is True
     assert rules["dot_github_org_seal_lock"]["seal_reference"] == "msg_b5659d23366f"
+    assert "native-agent-stack/.github" in rules["dot_github_org_seal_lock"]["policy"]
+    assert "dot_github_head_sha" not in raw["baseline_refs"]
+    active_sovereign_repos = {"noesis", "mac_sota_ecosystem", "agy_sota_convergence"}
+    for lane_id, lane in lanes.items():
+        assert "dot_github" not in lane.cross_repo_alignments, lane_id
+        assert set(lane.cross_repo_alignments) <= active_sovereign_repos, lane_id
+
+    # Negative controls: retired dot_github must stay write-locked and absent from active lanes.
+    reintroduced_dot_github: dict[str, Any] = copy.deepcopy(raw)
+    reintroduced_dot_github["lanes"]["cross_repo_org_governance"]["cross_repo_alignments"][
+        "dot_github"
+    ] = ["ECOSYSTEM_ORG_MANIFEST.json"]
+    with pytest.raises(ContractValidationError, match="not an active sovereign repo"):
+        validate_contract_dict(reintroduced_dot_github)
+
+    unretired_lock: dict[str, Any] = copy.deepcopy(raw)
+    unretired_lock["global_clean_merge_gate_rules"]["dot_github_org_seal_lock"]["status"] = "active"
+    with pytest.raises(ContractValidationError, match="dot_github_org_seal_lock.status"):
+        validate_contract_dict(unretired_lock)
+
+    malformed_lock_status: dict[str, Any] = copy.deepcopy(raw)
+    malformed_lock_status["global_clean_merge_gate_rules"]["dot_github_org_seal_lock"][
+        "status"
+    ] = {}
+    with pytest.raises(ContractValidationError, match="dot_github_org_seal_lock.status"):
+        validate_contract_dict(malformed_lock_status)
+
+    retired_upstream_url: dict[str, Any] = copy.deepcopy(raw)
+    retired_upstream_url["lanes"]["cross_repo_org_governance"]["upstream_repos"][0][
+        "upstream_repo_url"
+    ] = "https://github.com/native-agent-stack/.github"
+    with pytest.raises(ContractValidationError, match="must not reference retired"):
+        validate_contract_dict(retired_upstream_url)
+
+    retired_upstream_wf: dict[str, Any] = copy.deepcopy(raw)
+    retired_upstream_wf["lanes"]["cross_repo_org_governance"]["upstream_repos"][0][
+        "native_workflow"
+    ] = "uses: native-agent-stack/.github/.github/workflows/reusable-sota-gate.yml@868a03f"
+    with pytest.raises(ContractValidationError, match="must not reference retired"):
+        validate_contract_dict(retired_upstream_wf)
+
+    unlocked_dot_github: dict[str, Any] = copy.deepcopy(raw)
+    unlocked_dot_github["global_clean_merge_gate_rules"]["dot_github_org_seal_lock"][
+        "write_locked"
+    ] = False
+    with pytest.raises(ContractValidationError, match="write_locked must be true"):
+        validate_contract_dict(unlocked_dot_github)
+
     assert "weekly_cap_model" not in rules["targeted_selective_claude"]
     assert "fable" not in json.dumps(rules).lower()
 
@@ -644,6 +694,28 @@ def _lane_upstream_contract_schema() -> dict[str, Any]:
                     "forbid_no_verify": {"const": True},
                 },
             },
+            "cross_repo_alignments": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": False,
+                "properties": {
+                    "noesis": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "minLength": 1},
+                    },
+                    "mac_sota_ecosystem": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "minLength": 1},
+                    },
+                    "agy_sota_convergence": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
         },
     }
     return {
@@ -681,6 +753,7 @@ def _lane_upstream_contract_schema() -> dict[str, Any]:
                     "forbid_admin_bypass",
                     "forbid_no_verify",
                     "require_squash_delete_branch",
+                    "dot_github_org_seal_lock",
                 ],
                 "properties": {
                     "max_p0_findings": {"const": 0},
@@ -688,6 +761,19 @@ def _lane_upstream_contract_schema() -> dict[str, Any]:
                     "forbid_admin_bypass": {"const": True},
                     "forbid_no_verify": {"const": True},
                     "require_squash_delete_branch": {"const": True},
+                    "dot_github_org_seal_lock": {
+                        "type": "object",
+                        "required": ["org_repo", "status", "write_locked", "policy"],
+                        "properties": {
+                            "org_repo": {"const": "native-agent-stack/.github"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["retired_legacy_org_pending_archive", "archived"],
+                            },
+                            "write_locked": {"const": True},
+                            "policy": {"type": "string", "minLength": 1},
+                        },
+                    },
                 },
             },
             "prohibited_patterns": {"type": "object", "minProperties": 1},
@@ -741,6 +827,12 @@ def test_lane_upstream_contract_passes_draft_2020_12_jsonschema() -> None:
     Draft202012Validator(schema, format_checker=FormatChecker()).validate(doc)
     total_repos = sum(len(doc["lanes"][name]["upstream_repos"]) for name in _REQUIRED_LANE_NAMES)
     assert total_repos >= 65
+    bad_dot_github = copy.deepcopy(doc)
+    bad_dot_github["lanes"]["harness_agentic_loop"]["cross_repo_alignments"]["dot_github"] = [
+        "ECOSYSTEM_ORG_MANIFEST.json"
+    ]
+    with pytest.raises(jsonschema.ValidationError):
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(bad_dot_github)
 
 
 @pytest.mark.parametrize(
