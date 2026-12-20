@@ -23,10 +23,13 @@ from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
 from tier0_sota import engine, risk
 from tier0_sota.live import execution
 from tier0_sota.live.paper_farm import (
+    INVERSE_HEDGE_SYMBOLS,
+    SINGLE_STOCK_INVERSE_ETF_MAP,
     AlpacaLiveVenueCoordinator,
     PaperFarmCoordinator,
     _ensure_entry_decisions_table,
     open_bounded_duckdb,
+    select_short_or_inverse_fallback,
 )
 
 # Legitimate pre-cutover OVERNIGHT BOATS instant: Thu 2026-12-03 22:00 ET.
@@ -539,6 +542,23 @@ def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path)
 
 def test_overnight_alpaca_inverse_etf_substitution_soxs_and_sqqq(tmp_path: Path) -> None:
     """OVERNIGHT Alpaca reverses substitute SOXS/SQQQ LONG and respect opposing pair guard."""
+    # Green tape requires a confirmed peak for both fallback and direct inverse legs.
+    green = {"mtf_sync_state": "PULLBACK_LONG_DIP", "benchmark_daily_pct": {"QQQ": 3.25}}
+    for symbol in ("AAPL", "MSFT", "META", "TSLA", "NVDA", *sorted(INVERSE_HEDGE_SYMBOLS)):
+        direct = symbol in INVERSE_HEDGE_SYMBOLS
+        side = "BUY" if direct else "SELL"
+        inverse = symbol if direct else SINGLE_STOCK_INVERSE_ETF_MAP[symbol]
+        for confirmed in (False, True):
+            route = select_short_or_inverse_fallback(
+                symbol,
+                market_regime=-1,
+                borrow_meta={"side": side, "peak_confirmed": confirmed},
+                session="OVERNIGHT",
+                mtf_sync=green,
+            )
+            expected = (inverse, "LONG", f"INVERSE_HEDGE_{inverse}") if confirmed else None
+            assert route == expected, (symbol, confirmed)
+
     now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
     pa1 = _FakePaperBroker(overnight_symbols={"SOXS", "SQQQ", "AMD", "QQQ"})
     pa3 = _FakePaperBroker(overnight_symbols={"SOXS", "SQQQ", "AMD", "QQQ"})
@@ -999,6 +1019,67 @@ def test_fail_closed_breaker_exit_reserve_tca_quote_and_live_refusal(tmp_path: P
         now_utc=now,
     )
     assert (ok_q, r_q) == (False, "QUOTE_MICROSTRUCTURE_REJECTED")
+
+    # A tight book alone cannot grant the early PAPER cut to a scarce symbol.
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv(execution.PAPER_EARLY_BELOW_ENTRY_AUTOSELL_ENV, "true")
+        guard = _make_closed_or_open_guard(
+            farm3, child_status="new", reverse_flatten=False, now_utc=now
+        )
+        guard.triggered = False
+        guard.last_trade_ts = now
+        guard.non_noise_min_trail_pct = Decimal("0.003")
+
+        def cut(price: str) -> bool:
+            return guard._evaluate_adverse_below_entry_cut(
+                Decimal(price), Decimal("140"), eff_lock_tier=0, filled=Decimal("10")
+            )
+
+        for tier in ("TIER_3", "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", "TIER_10", ""):
+            guard.symbol_quality_tier = tier
+            assert guard.note_nbbo_quote("139.91", "139.93")
+            assert not cut("139.92") and not cut("139.92")
+            assert guard.adverse_below_entry_ticks == 0
+            assert guard.to_position_snapshot("RTH")["early_below_entry_reason"] == (
+                "SCARCE_TIER_3" if tier.startswith("TIER_3") else "UNKNOWN_QUALITY_TIER"
+            )
+            # The wider, three-print protective cut is still available.
+            assert not cut("139.50") and not cut("139.50") and cut("139.50")
+            assert guard._adverse_cut_candidate is not None
+            assert guard._adverse_cut_candidate["mode"] == execution.ADVERSE_CUT_MODE_LEGACY
+
+        for tier, reason in (
+            ("TIER_1", "HIGH_LIQUIDITY_TIER_1"),
+            ("TIER_1_MEGA_FLAGSHIP_LIQUID", "HIGH_LIQUIDITY_TIER_1"),
+            ("TIER_2", "HIGH_LIQUIDITY_TIER_2"),
+            ("TIER_2_MID_INSTITUTIONAL_LIQUID", "HIGH_LIQUIDITY_TIER_2"),
+        ):
+            guard.symbol_quality_tier = tier
+            assert guard.note_nbbo_quote("140.01", "140.03")
+            assert not cut("139.50")  # A contradictory fresh bid vetoes even a sharp print.
+            assert guard.note_nbbo_quote("139.91", "139.93")
+            assert not cut("139.92") and cut("139.92")
+            assert guard._adverse_cut_candidate is not None
+            assert guard._adverse_cut_candidate["mode"] == execution.ADVERSE_CUT_MODE_EARLY_V1
+            assert guard.to_position_snapshot("RTH")["early_below_entry_reason"] == reason
+
+        # A restrictive entry plan wins over the scan. Never pool ticks across modes.
+        plan = execution.resolve_lane_entry_plan(
+            farm3.lanes,
+            symbol="NVDA",
+            side="LONG",
+            session="RTH",
+            market_rows={"NVDA": {"last_price": 140, "natr_pct": "0.02"}},
+        )
+        assert plan is not None
+        guard.strategy_assignment = plan.model_copy(update={"symbol_quality_tier": "TIER_3"})
+        assert not cut("139.50") and guard.adverse_below_entry_ticks == 1
+        assert guard.early_below_entry_reason == "SCARCE_TIER_3"
+        guard.strategy_assignment = plan.model_copy(update={"symbol_quality_tier": "TIER_2"})
+        guard.symbol_quality_tier = None
+        assert not cut("139.92") and guard.adverse_below_entry_ticks == 1
+        assert guard.early_below_entry_reason == "HIGH_LIQUIDITY_TIER_2"
+        assert guard.stop == Decimal("137.20")
 
     # 5. Non-paper / live_execution_enabled=True raises PermissionError fail-closed.
     bad_pending = execution.PendingReverseCandidate(

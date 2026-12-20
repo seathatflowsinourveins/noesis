@@ -59,3 +59,46 @@ flowchart LR
 - **TradingView Watchlist Ranking & FastMCP (`src/tier0_sota/tv/tickets.py`, `scripts/nautilus_mcp_server.py`):**
   - `_build_order_level_row`, `build_half_auto_tickets`, `render_tv_movers_first_watchlist`, and `build_tv_watchlist_sync_payload` surface all 7 M4 ranking fields (`early_second_stage`, `mtf_sync_score`, `symbol_quality_score`, `confidence_score`, `auto_leverage_tier`, `max_permitted_leverage`, `lossless_trailing_profile`) and prioritize `MRNA`-caliber profiles ahead of weaker setups via `_sort_by_m4_priority` while preserving legacy insertion order and pinning `zero_cdp=True`, `paper_only=True`, `semi_auto_confirmed=False`, `live_execution_enabled=False`, `qty=1`.
   - `scripts/nautilus_mcp_server.py` (`11/11` read-only FastMCP tools) surfaces `lossless_trailing_profile` and M2/M3/M4 ranking across `get_engine_backbone_status`, `get_live_watchlist_manifest` and `rank_symbols_advisory` (with graceful bar-derived fallback when optional PIT tables are absent).
+
+### Per-symbol protection and re-entry
+
+**Live Tier 1** under [ADR-0029](adr/ADR-0029.md) covers unattended protection
+and exits on owner-opened positions and their lineage. From first fill to
+confirmed flat, require `unprotected_shares_count == 0`. Adapt the trail to
+the symbol's volatility, spread, session and calibrated noise floor. Lossless
+means continuous protection. Slippage and losses remain possible. A stop
+breach takes precedence over a discretionary cut. Both use the existing exit
+ladder, which retains control of any resting protective order.
+
+**Before the first profit lock**, [Guard](../src/tier0_sota/live/execution.py)
+distinguishes symbol liquidity from live authority. The following policies
+apply while shares are filled, `lock_tier == 0` and gain protection is unarmed.
+
+| Position | Below-entry decision |
+| --- | --- |
+| LIVE, adopted positions, or PAPER with the flag off | Keep the [non-noise cut](adr/ADR-0037.md). Require three adverse prints beyond the symbol's trail or one with an opposing macro regime. |
+| Harness-opened PAPER with the flag on and high liquidity (`TIER_1` or `TIER_2`) | `EARLY_BELOW_ENTRY_V1` can fast-sell just below entry or cover a short just above its fill. Wait five seconds, then require two adverse prints, an opposing regime or twice the spread tolerance. |
+| Scarce `TIER_3` or an unrecognized tier | Keep the non-noise cut even with a tight quote. The more restrictive of the plan and scan classifications wins. |
+
+The PAPER flag is `TIER0_PAPER_EARLY_BELOW_ENTRY_AUTOSELL_ENABLED`. The
+session tolerance uses the fresh NBBO spread, then a measured spread or
+session fallback. A fresh bid above a long fill or ask below a short fill
+vetoes the early cut. Status reports `early_below_entry_reason` separately
+from a latched `adverse_cut_mode`. Legacy guards with neither a plan nor
+a tier retain the original spread policy under `UNTIERED_COMPAT`.
+
+**At a climax**, flatten first and verify broker flatness before admitting
+an opposing leg. Prefer a permitted easy-to-borrow (ETB) short. Otherwise
+consider a long inverse ETF from [the routing map](../src/tier0_sota/live/paper_farm.py).
+Check the target's own quote, session eligibility and opposing positions.
+Rapid auto re-entry requires fresh admission after the lane cooldown. An
+adverse cut gets the loss cooldown. Keep `LIVE_EXECUTION_ENABLED=false` by
+default and autonomous Live Tier 3 owner-gated. The one-share E2E stage
+keeps sizing flags off under [ADR-0045](adr/ADR-0045.md).
+
+**After the exit**, fully autonomous 24/5 PAPER lanes remain ungated by
+live merit and use upstream OSI strategy libraries. The [adaptive handbook](COMPOUNDING_SELF_REFLECTION_LOOP.md#how-a-losing-preset-changes-the-handbook)
+explains how `compounding_feedback.py` records bleed quarantine, how
+`BE+fee` is recalibrated and how Optuna, skfolio and MAPIE evaluate new
+presets. JEV Trader stays in shadow while the planned thin wrapper moves
+evaluation and non-deterministic reflection to Inspect AI, DSPy and GEPA.

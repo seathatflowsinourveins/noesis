@@ -168,6 +168,11 @@ INVERSE_ETF_ANNUAL_EXPENSE_RATES: dict[str, float] = {
     "SDOW": 0.0095,
     "NVD": 0.0115,
     "NVDS": 0.0115,
+    # Direxion Daily Bear 1X net expenses for single-stock inverse fallback legs.
+    "TSLS": 0.0095,
+    "AAPD": 0.0096,
+    "MSFD": 0.0102,
+    "METD": 0.0102,
 }
 CORE_REGIME_BENCHMARKS = ("SPY", "QQQ", "SOXX")
 EQUITY_BENCHMARKS = ("SPY", "QQQ", "SOXX", "RSP")

@@ -433,6 +433,24 @@ def test_bootstrap_env_isolates_non_prod_wsl_worker_venvs(tmp_path: pathlib.Path
     assert not shared_venv.exists()
 
 
+def _validate_orca_yaml_doc(doc: object) -> list[str]:
+    """Validate parsed orca.yaml runtime keys (A584 P2-2: comments alone must not pass)."""
+    errors: list[str] = []
+    if not isinstance(doc, dict):
+        return ["orca_yaml:not_a_mapping"]
+    if doc.get("setupAgentStartupPolicy") != "wait-for-setup":
+        errors.append(f"orca_yaml:bad_startup_policy:{doc.get('setupAgentStartupPolicy')!r}")
+    scripts = doc.get("scripts")
+    if not isinstance(scripts, dict):
+        errors.append("orca_yaml:missing_scripts_mapping")
+    else:
+        if scripts.get("setup") != "bash scripts/bootstrap_env.sh":
+            errors.append(f"orca_yaml:bad_setup_script:{scripts.get('setup')!r}")
+        if scripts.get("archive") != "bash scripts/archive_worktree_env.sh":
+            errors.append(f"orca_yaml:bad_archive_script:{scripts.get('archive')!r}")
+    return errors
+
+
 def test_orca_recorded_version_strings_agree() -> None:
     """ADR-0033 Step 5: Orca CLI version recorded across all 5 repository files must agree."""
     orca_yaml = (REPO_ROOT / "orca.yaml").read_text(encoding="utf-8")
@@ -462,12 +480,26 @@ def test_orca_recorded_version_strings_agree() -> None:
         versions[path_label] = match.group(1)
     assert len(set(versions.values())) == 1, f"Orca version drift across files: {versions}"
     assert "127.0.0.1:16768" in orca_yaml, "orca.yaml missing WSL loopback bind 127.0.0.1:16768"
+    assert ":6768" in orca_yaml, "orca.yaml missing Windows Tailscale Serve pairing port :6768"
+    assert "worktreeBasePath" in orca_yaml, "orca.yaml missing ADR-0033 worktreeBasePath guidance"
     assert "/mnt/z/noesis remains the canonical primary repo mount" not in orca_yaml, (
         "orca.yaml must reflect native ~/noesis checkout, not stale /mnt/z/noesis primary mount"
     )
     assert "19 bots (7 Mac + 12 WSL)" not in orca_yaml, (
         "orca.yaml must not hardcode mutable fleet bot counts"
     )
+
+    parsed_orca = yaml.safe_load(orca_yaml)
+    assert not _validate_orca_yaml_doc(parsed_orca), _validate_orca_yaml_doc(parsed_orca)
+    # Negative controls: mutated startup policy, archive script, or non-mapping YAML fail closed.
+    assert _validate_orca_yaml_doc({"setupAgentStartupPolicy": "immediate", "scripts": {}})
+    assert _validate_orca_yaml_doc(
+        {
+            "setupAgentStartupPolicy": "wait-for-setup",
+            "scripts": {"setup": "bash scripts/bootstrap_env.sh", "archive": "true"},
+        }
+    )
+    assert _validate_orca_yaml_doc(["not-a-dict"])
 
 
 def test_single_instruction_source_no_forbidden_copies() -> None:
@@ -890,6 +922,74 @@ def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
     assert "archive: bash scripts/archive_worktree_env.sh" in orca_yaml
 
 
+def _validate_runtime_agent_policy(
+    role: str,
+    label: str,
+    body: str,
+    *,
+    ratchet_cap: int,
+    total_skills: int,
+    upstream_sha_skills: int,
+    local_directive_skills: int,
+) -> list[str]:
+    """Validate A584 P1-1..P1-4 & P2-1 policy facts on canonical & generated runtime agents."""
+    errors: list[str] = []
+    body_lower = body.lower()
+    if "arbitrary loc cap" in body_lower:
+        errors.append(f"{label}:{role}:arbitrary_loc_cap")
+    if re.search(r"100%\s*`?\s*tracked\s+`?\.py", body_lower):
+        errors.append(f"{label}:{role}:false_100pct_tracked_py")
+    if re.search(r"(?:z:\\sota-data|/mnt/z/sota-data)", body_lower):
+        errors.append(f"{label}:{role}:obsolete_drvfs_sota_data")
+
+    forbidden_claims = (
+        "46/46",
+        "enacted live tier-1",
+        "ungated 24/5 autonomous paper compounding reflection",
+    )
+    for claim in forbidden_claims:
+        if claim in body_lower:
+            errors.append(f"{label}:{role}:forbidden_claim:{claim}")
+
+    expected_skills_phrase = (
+        f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream commit SHAs "
+        f"+ `{local_directive_skills}` local `TIER0_GOVERNANCE_DIRECTIVE` entries"
+    )
+    required_tokens = (
+        "upstream-map.toml",
+        "all governed runtime `.py` files",
+        "src/tier0_sota/risk.py",
+        "self_invention_debt_register",
+        "Delete-to-Add",
+        f"ratchet_cap <= {ratchet_cap}",
+        "UPSTREAM_SKILLS_LOCK.json",
+        expected_skills_phrase,
+        "pytest tests/test_w63_zero_self_invention_provenance_gate.py",
+        "paper trading stays ungated",
+        "PAPER K2 drawdown record-only, LIVE enforces",
+        "2026-12-01",
+        "LIVE_EXECUTION_ENABLED=false",
+        "freshness",
+        "protection evidence",
+    )
+    for token in required_tokens:
+        if token not in body:
+            errors.append(f"{label}:{role}:missing_token:{token}")
+
+    if role == "paper-gatekeeper" and ("plan" not in body_lower or "read-only" not in body_lower):
+        errors.append(f"{label}:{role}:gatekeeper_not_readonly_plan")
+    if role == "tv-pine-specialist":
+        if "just tv-confirm-paper" in body_lower or "just tv-confirm-live" in body_lower:
+            errors.append(f"{label}:{role}:confirm_cmd_in_refresh")
+        if "operator-only" not in body_lower or "publisher receipts" not in body_lower:
+            errors.append(f"{label}:{role}:missing_tv_receipt_boundary")
+    if role == "pit-data-engineer" and (
+        "2026-10-01" not in body or "TIER0_MARKET_DATA_ROOT" not in body
+    ):
+        errors.append(f"{label}:{role}:missing_pit_cutoff_or_lake_root")
+    return errors
+
+
 def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Path) -> None:
     """ADR-0033 Step 6: Codex, OMP, and OpenCode agent copies match sync_manifest generator."""
     from scripts.sync_manifest import render_generated_runtime_agent_files
@@ -922,6 +1022,8 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     temp_rendered = render_generated_runtime_agent_files(tmp_path)
     assert codex_gk.read_text(encoding="utf-8") != temp_rendered[codex_gk]
 
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    ratchet_cap = int(upstream_map["self_invention_debt_register"]["ratchet_cap"])
     skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
     lock_entries = skills_lock["skills"]
     total_skills = len(lock_entries)
@@ -933,39 +1035,73 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     )
     assert upstream_sha_skills + local_directive_skills == total_skills
 
-    required_agent_tokens = (
-        "upstream-map.toml",
-        "self_invention_debt_register",
-        "Delete-to-Add",
-        "UPSTREAM_SKILLS_LOCK.json",
-        f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream SHAs "
-        f"+ `{local_directive_skills}` local directives",
-        "test_w63_zero_self_invention_provenance_gate.py",
-        "paper trading itself is never gated",
-        "LIVE_EXECUTION_ENABLED=false",
-    )
-    forbidden_agent_claims = (
-        "46/46",
-        "enacted live tier-1",
-        "ungated 24/5 autonomous paper compounding reflection",
-    )
     for role in expected_claude_roles:
         claude_text = (AGENTS_DIR / f"{role}.md").read_text(encoding="utf-8")
         codex_text = (REPO_ROOT / ".codex" / "agents" / f"{role}.toml").read_text(encoding="utf-8")
         omp_text = (REPO_ROOT / ".omp" / "agents" / f"{role}.md").read_text(encoding="utf-8")
         for label, body in (("claude", claude_text), ("codex", codex_text), ("omp", omp_text)):
-            body_lower = body.lower()
-            assert "arbitrary loc cap" not in body_lower, (
-                f"{label} agent {role} retains unqualified 'arbitrary LOC cap' wording"
+            errs = _validate_runtime_agent_policy(
+                role,
+                label,
+                body,
+                ratchet_cap=ratchet_cap,
+                total_skills=total_skills,
+                upstream_sha_skills=upstream_sha_skills,
+                local_directive_skills=local_directive_skills,
             )
-            for forbidden in forbidden_agent_claims:
-                assert forbidden not in body_lower, (
-                    f"{label} agent {role} retains false #584 claim {forbidden!r}"
-                )
-            for token in required_agent_tokens:
-                assert token in body, (
-                    f"{label} agent {role} missing required harness token {token!r}"
-                )
+            assert not errs, f"Agent policy violations: {errs}"
+
+    # Negative controls (A584 P1-1, P1-4, P2-1): synchronized false policy claims MUST fail closed.
+    sample_body = (AGENTS_DIR / "paper-farm-operator.md").read_text(encoding="utf-8")
+    tv_body = (AGENTS_DIR / "tv-pine-specialist.md").read_text(encoding="utf-8")
+    neg_mutations = [
+        (
+            "paper-farm-operator",
+            sample_body.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 999"),
+            f"missing_token:ratchet_cap <= {ratchet_cap}",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body.replace("all governed runtime `.py` files", "`100%` tracked `.py`"),
+            "false_100pct_tracked_py",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\n46/46 SHA-locked upstream skills\n",
+            "forbidden_claim:46/46",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\nenacted live Tier-1 protection\n",
+            "forbidden_claim:enacted live tier-1",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\nungated 24/5 autonomous paper compounding reflection\n",
+            "forbidden_claim:ungated 24/5 autonomous paper compounding reflection",
+        ),
+        (
+            "tv-pine-specialist",
+            tv_body + "\njust tv-confirm-live\n",
+            "confirm_cmd_in_refresh",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\nZ:\\sota-data\\manifests\n",
+            "obsolete_drvfs_sota_data",
+        ),
+    ]
+    for neg_role, neg_text, expected_err in neg_mutations:
+        neg_errs = _validate_runtime_agent_policy(
+            neg_role,
+            "claude",
+            neg_text,
+            ratchet_cap=ratchet_cap,
+            total_skills=total_skills,
+            upstream_sha_skills=upstream_sha_skills,
+            local_directive_skills=local_directive_skills,
+        )
+        assert any(expected_err in err for err in neg_errs), (neg_role, expected_err, neg_errs)
 
 
 @pytest.mark.skipif(shutil.which("just") is None or os.name == "nt", reason="Unix just required")
