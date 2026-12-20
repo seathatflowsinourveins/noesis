@@ -980,23 +980,25 @@ def persist_tv_presets_duckdb(
     status: str | None = None,
     input_form: str | None = None,
     publication: tuple[Path, Mapping[str, Any]] | None = None,
-) -> None:
-    """Batch-persist schema-validated semi-auto TV presets (qty=1, semi_auto_confirmed=False)."""
+    restore_only: bool = False,
+) -> list[str]:
+    """Persist the batch and return IDs recovered from validated staged rows."""
     if not presets and not publication:
-        return
+        return []
     _require_native(duckdb_path)
     if publication:
         _require_native(publication[0])
         if not presets and not publication[1].get("presets") and not duckdb_path.exists():
             with _prepared_json(*publication) as tmp:
                 os.replace(tmp, publication[0])
-            return
+            return []
     document = publication[1] if publication else {}
     contracts = document.get("preset_contracts_by_alert_id", {})
     rows: list[tuple[Any, ...]] = []
     contract_rows: list[tuple[Any, ...]] = []
     now_iso = datetime.now(UTC).isoformat()
-    for preset in presets:
+
+    def append_row(preset: Mapping[str, Any], *, restoring: bool = False) -> None:
         refuse_live_endpoints(preset)
         qty_val = preset.get("qty")
         if (
@@ -1008,10 +1010,12 @@ def persist_tv_presets_duckdb(
                 "Refused TV audit persistence unless qty=1 and semi_auto_confirmed=False"
             )
         aid = str(preset["alert_id"])
-        meta = (meta_by_alert_id or {}).get(aid) or {}
+        meta = {} if restoring else (meta_by_alert_id or {}).get(aid) or {}
         row_status = (
             _opt_db_str(status or meta.get("status") or preset.get("status")) or "ACTIVE_STAGED"
         )
+        if restoring:
+            row_status = "ACTIVE_STAGED"
         c_doc = (
             contracts.get(aid)
             or meta.get("archived_contract")
@@ -1034,7 +1038,7 @@ def persist_tv_presets_duckdb(
                 str(preset["trailing_schedule"]),
                 False,
                 raw_ds or default_ds,
-                meta.get("source", source),
+                "restored_from_staged_file" if restoring else meta.get("source", source),
                 str(preset.get("staged_at_utc") or now_iso),
                 _opt_db_str(preset.get("setup_archetype") or meta.get("archetype")),
                 _opt_db_int(preset.get("macro_regime")),
@@ -1054,7 +1058,8 @@ def persist_tv_presets_duckdb(
             )
         )
         if (
-            c_doc["broker_entry_order"] is not None
+            restoring
+            or c_doc["broker_entry_order"] is not None
             or c_doc["broker_protective_order"] is not None
             or c_doc["market_data_source_policy"] is not None
         ):
@@ -1078,6 +1083,13 @@ def persist_tv_presets_duckdb(
 
     from tier0_sota.live.paper_farm import open_bounded_duckdb
 
+    for preset in presets:
+        append_row(preset)
+    retained = {item["alert_id"]: item for item in document.get("presets", ())}
+    for row in rows:
+        retained.pop(row[0], None)
+    restored: list[str] = []
+
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     parquet_path = duckdb_path.with_name("tv_staged_presets.parquet")
     with open_bounded_duckdb(duckdb_path) as conn, ExitStack() as files:
@@ -1085,6 +1097,21 @@ def persist_tv_presets_duckdb(
         conn.execute(_DUCKDB_CONTRACTS_SCHEMA_SQL)
         conn.execute("BEGIN TRANSACTION")
         try:
+            if retained:
+                found = conn.execute(
+                    "SELECT alert_id FROM tv_staged_presets WHERE alert_id IN (SELECT unnest(?))",
+                    [list(retained)],
+                ).fetchall()
+                for (key,) in found:
+                    retained.pop(key)
+                for key, item in retained.items():
+                    _check_staged_row(item, document)
+                    append_row(item, restoring=True)
+                    restored.append(key)
+            if restore_only and not rows:
+                # A healthy refresh with no pruning should not republish the file.
+                conn.execute("ROLLBACK")
+                return []
             for refused in document.get("refused_records", ()):
                 conn.execute(
                     "UPDATE tv_staged_presets SET status='REFUSED' WHERE alert_id=?",
@@ -1094,16 +1121,6 @@ def persist_tv_presets_duckdb(
                 conn.executemany(_DUCKDB_INSERT_SQL, rows)
             if contract_rows:
                 conn.executemany(_DUCKDB_CONTRACTS_INSERT_SQL, contract_rows)
-            retained = {item["alert_id"] for item in document.get("presets", ())} - {
-                row[0] for row in rows
-            }
-            if retained:
-                found = conn.execute(
-                    "SELECT alert_id FROM tv_staged_presets WHERE alert_id IN (SELECT unnest(?))",
-                    [list(retained)],
-                ).fetchall()
-                if retained != {row[0] for row in found}:
-                    raise ValueError("Cannot publish retained presets without audit rows")
             td = files.enter_context(
                 TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.")
             )
@@ -1119,9 +1136,14 @@ def persist_tv_presets_duckdb(
             raise
         # Only the final JSON rename makes a preset actionable. An interrupted
         # publication can leave audit history ahead of the order desk.
+        if restored:
+            logging.getLogger(__name__).warning(
+                "Restored staged audit rows: %s", ", ".join(restored)
+            )
         os.replace(tmp_pq, parquet_path)
         if publication and tmp_json is not None:
             os.replace(tmp_json, publication[0])
+    return restored
 
 
 def persist_tv_preset_duckdb(
@@ -1259,6 +1281,7 @@ def persist_staged_preset_record(
     preset: Mapping[str, Any],
     *,
     origin: PresetOrigin,
+    restored_alert_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Revalidate retained tickets. Never create an origin for an old row."""
     aid = str(preset["alert_id"])
@@ -1293,11 +1316,13 @@ def persist_staged_preset_record(
             "refused_records": refused,
         }
         _check_staged_row(preset, document)
-        persist_tv_presets_duckdb(
+        restored = persist_tv_presets_duckdb(
             _resolve_tv_audit_duckdb_path(staged_path),
             [preset],
             publication=(staged_path, document),
         )
+        if restored_alert_ids is not None:
+            restored_alert_ids.extend(restored)
     return contract
 
 
@@ -2473,7 +2498,9 @@ def prune_and_archive_staged_presets(
                 "order_preset_id": rec.get("order_preset_id"),
                 "archived_contract": archived_contract,
             }
-        if archived_records or refused_records or always_write:
+        restored: list[str] = []
+        rewrite = bool(archived_records or refused_records or always_write)
+        if rewrite or kept:
             kept_contracts = {row["alert_id"]: existing_contracts[row["alert_id"]] for row in kept}
             document = {
                 "refused_records": refused_records,
@@ -2488,12 +2515,13 @@ def prune_and_archive_staged_presets(
                 "presets": kept,
                 "preset_contracts_by_alert_id": kept_contracts,
             }
-            persist_tv_presets_duckdb(
+            restored = persist_tv_presets_duckdb(
                 eff_duckdb,
                 safe_to_archive,
                 source="tv_bridge_prune",
                 meta_by_alert_id=archive_meta,
                 publication=(staged_path, document),
+                restore_only=not rewrite,
             )
 
     return {
@@ -2507,6 +2535,7 @@ def prune_and_archive_staged_presets(
         "refused_records": refused_records,
         "pruned_counts": pruned_counts,
         "archived_alert_ids": archived_summary,
+        "restored_alert_ids": restored,
         "kept_alert_ids": [str(p.get("alert_id") or "") for p in kept],
         "paper_only": True,
         "semi_auto_confirmed": False,
@@ -2825,18 +2854,22 @@ def stage_tv_alert_preset(
     )
     if not live_intake:
         _check_replay_bar(preset)
+    restored: list[str] = []
     with _staged_file_lock(staged_path):
         if live_intake and staged_path.is_file():
-            prune_and_archive_staged_presets(
+            report = prune_and_archive_staged_presets(
                 staged_path=staged_path,
                 now_utc=datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC),
             )
+            restored.extend(report.get("restored_alert_ids", []))
         persist_staged_preset_record(
             staged_path,
             preset,
             origin=origin,
+            restored_alert_ids=restored,
         )
-    return preset
+    # Recovery is a receipt for this run and never part of the stored alert.
+    return {**preset, "restored_alert_ids": restored} if restored else preset
 
 
 def _build_alpaca_paper_data_client() -> Any:
@@ -3154,6 +3187,7 @@ def stage_symbol_from_live_quote(
         "ok": True,
         "reused": False,
         "alert_id": preset["alert_id"],
+        "restored_alert_ids": preset.pop("restored_alert_ids", []),
         "feed": quote_res["feed"],
         "quote": quote_res["quote"],
         "preset": preset,
@@ -3628,6 +3662,7 @@ def stage_first_hint_top_candidates(
     return {
         "ok": True,
         "staged_count": len(staged),
+        "restored_alert_ids": [aid for row in staged for aid in row.pop("restored_alert_ids", [])],
         "disarmed_false_alarms_count": len(disarmed_records),
         "disarm_reasons": disarmed_records,
         "decisive_min_score": float(min_decisive_score),

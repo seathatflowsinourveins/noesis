@@ -641,11 +641,23 @@ def _check_staged_rewrites(
             _load_staged_tv_preset(tmp_path, row["alert_id"], for_confirmation=True)
     with subtests.test("retained ID absent from audit store"):
         dest = tmp_path / "absent" / "staged_tv_presets.json"
-        with pytest.raises(ValueError, match="audit"):
-            bridge.persist_tv_presets_duckdb(
-                dest.with_suffix(".duckdb"), [], publication=(dest, raw_doc)
-            )
-        assert not dest.exists()
+        audit = dest.with_suffix(".duckdb")
+        restored = bridge.persist_tv_presets_duckdb(audit, [], publication=(dest, raw_doc))
+        assert restored == [row["alert_id"]]
+        restored_row = bridge.load_tv_staged_preset_audit_record(audit, row["alert_id"])
+        assert (
+            restored_row
+            and restored_row["contract"] == raw_doc["preset_contracts_by_alert_id"][row["alert_id"]]
+        )
+        assert restored_row["source"] == "restored_from_staged_file"
+        assert json.loads(dest.read_text()) == raw_doc
+        audit.unlink()
+        bad = {**row, "alert_id": "bad-retained-id"}
+        dest.write_text(json.dumps({**raw_doc, "presets": [row, bad]}))
+        report = prune_and_archive_staged_presets(staged_path=dest, duckdb_path=audit, now_utc=now)
+        assert report["restored_alert_ids"] == [row["alert_id"]]
+        assert [r["alert_id"] for r in report["refused_records"]] == [bad["alert_id"]]
+        assert bridge.load_tv_staged_preset_audit_record(audit, bad["alert_id"]) is None
 
     for edit in (
         {"trigger_price": "140.00000000000000001"},
@@ -801,6 +813,9 @@ def _check_publication_interrupts(tmp_path: Path, subtests: pytest.Subtests) -> 
                     staged_path=staged,
                     watchlist_path=root / "missing",
                 )
+                # Remove the prior audit entry. Its restoration and the new
+                # preset must commit together even if the writer is killed.
+                db.unlink()
                 proc = subprocess.run(
                     [
                         sys.executable,
@@ -824,6 +839,11 @@ def _check_publication_interrupts(tmp_path: Path, subtests: pytest.Subtests) -> 
                 assert aid not in ids or audited is not None
                 assert proc.stdout.splitlines() == sequence[:step]
                 assert (audited is not None) == (step >= 3)
+                restored = bridge.load_tv_staged_preset_audit_record(db, prior["alert_id"])
+                assert (restored is not None) == (step >= 3)
+                if restored:
+                    assert restored["source"] == "restored_from_staged_file"
+                    assert restored["contract"]["origin"] == "scan"
                 assert (aid in ids) == (step == 5)
                 if aid in ids:
                     assert (
@@ -4605,10 +4625,173 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
             tickets.build_tv_upstream_sota_convergence_manifest({}, tv_cloud_sync=cloud)
 
 
-def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
-    tmp_path: Path,
+def _check_missing_audit_row(
+    root: Path,
+    scenario: str,
+    route: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import duckdb
+
+    from tier0_sota.live.execution import _load_staged_tv_preset
+
+    now = datetime(2026, 2, 4, 15, 2, tzinfo=UTC)
+    monkeypatch.setattr(
+        "tier0_sota.tv.bridge.time.time_ns", lambda: int(now.timestamp()) * 1_000_000_000
+    )
+    pack = root / "tv_sota_pack"
+    staged = (root if scenario == "3C" else pack) / "staged_tv_presets.json"
+    db = pack / "tv_half_auto_audit.duckdb"
+    movers = root / "live_whole_market_movers_manifest.json"
+
+    def stage(symbol: str, *, expired: bool = False) -> dict[str, Any]:
+        bar = now.replace(hour=13 if expired else 15, minute=0)
+        return stage_tv_alert_preset(
+            _valid_alert(
+                symbol=symbol,
+                venue="ALPACA",
+                venue_profile="ALPACA_PAPER_1000",
+                ts_utc_ms=int(bar.timestamp() * 1000),
+                data_source="alpaca_sip",
+                session="PRE_MARKET" if expired else "RTH",
+                order_type="STOP_LIMIT" if expired else "STOP_MARKET",
+                limit_collar_bps=35.0 if expired else 0.0,
+            ),
+            origin=PresetOrigin.SCAN,
+            venue="ALPACA",
+            staged_path=staged,
+            watchlist_path=root / "missing",
+        )
+
+    nvda = stage("NVDA")["alert_id"]
+    missing = [nvda]
+    if scenario == "3A":
+        amd = stage("AMD", expired=True)["alert_id"]
+        db.unlink()
+        if route == "stage":
+            # Direct replay keeps both rows until a prune runs.
+            missing.append(amd)
+    elif scenario == "3B":
+        backup = root / "older.duckdb"
+        shutil.copy2(db, backup)
+        missing = [stage("AMD")["alert_id"]]
+        shutil.copy2(backup, db)
+    elif scenario == "3C":
+        assert not pack.exists() and (root / db.name).is_file()
+        if route in ("stage", "prune"):
+            pack.mkdir()
+    else:
+        db.write_bytes(b"corrupt DuckDB")
+
+    original = staged.read_bytes()
+    restored_rows = None
+    for cycle in range(3):
+        stamp = now + timedelta(minutes=cycle)
+        movers.write_text(
+            scan_json(
+                {
+                    "generated_at_utc": stamp.isoformat(),
+                    "feed_sources": ["alpaca_sip"],
+                    "entries": [
+                        {
+                            "symbol": "SOXL",
+                            "side": "LONG",
+                            "last_price": 38.50,
+                            "natr_pct": 0.015,
+                            "rvol": 3.2,
+                            "rvol_normalized": 3.2,
+                            "change_pct": 4.2,
+                            "session_move_pct": 4.2,
+                            "dollar_volume": 50_000_000,
+                            "spread_bps": 4.0,
+                            "score": 88.0,
+                            "extreme_mover_eligible": True,
+                            "setup_archetype": "EARLY_EP_MOMENTUM_BURST",
+                        }
+                    ],
+                }
+            )
+        )
+        caplog.clear()
+        try:
+            if route == "refresh":
+                result = refresh_tickets_from_paths(
+                    movers_path=movers, out_dir=pack, venue="ALPACA", now_utc=stamp
+                )
+            elif route == "setup":
+                result = run_preset_setup_automation(
+                    manifest_dir=root, out_dir=pack, now_utc=stamp, live_intake=False
+                )
+            elif route == "prune":
+                result = prune_and_archive_staged_presets(
+                    staged_path=staged,
+                    manifest_dir=root,
+                    duckdb_path=db,
+                    now_utc=stamp,
+                    always_write=True,
+                )
+            else:
+                result = stage("MSFT")
+        except duckdb.Error:
+            if scenario != "corrupt":
+                raise
+            assert staged.read_bytes() == original and db.read_bytes() == b"corrupt DuckDB"
+            return
+        assert scenario != "corrupt" and result.get("ok", True)
+        assert sorted(result.get("restored_alert_ids", [])) == (
+            sorted(missing) if cycle == 0 else []
+        )
+        doc = json.loads(staged.read_text())
+        assert "restored_alert_ids" not in doc
+        for key in missing:
+            assert caplog.text.count(key) == (1 if cycle == 0 else 0)
+            row, _ = _load_staged_tv_preset(root, key, for_confirmation=True)
+            assert row in doc["presets"]
+        with duckdb.connect(str(db), read_only=True) as conn:
+            stored = conn.execute(
+                "SELECT alert_id, source, status, contract_json, updated_at_utc "
+                "FROM tv_staged_presets JOIN tv_staged_preset_contracts USING (alert_id) "
+                "WHERE alert_id IN (SELECT unnest(?)) ORDER BY alert_id",
+                [missing],
+            ).fetchall()
+            assert len(stored) == len(missing)
+            for key, source, status, contract, _ in stored:
+                assert source == "restored_from_staged_file" and status == "ACTIVE_STAGED"
+                assert json.loads(contract) == doc["preset_contracts_by_alert_id"][key]
+            if restored_rows is not None:
+                assert stored == restored_rows
+            restored_rows = stored
+            if scenario == "3A" and route != "stage":
+                assert conn.execute(
+                    "SELECT status FROM tv_staged_presets WHERE symbol='AMD'"
+                ).fetchone() == ("EXPIRED_SESSION",)
+            if scenario == "3B":
+                assert conn.execute(
+                    "SELECT source FROM tv_staged_presets WHERE alert_id=?", [nvda]
+                ).fetchone() == ("tv_bridge",)
+            for item in doc["presets"]:
+                assert conn.execute(
+                    "SELECT 1 FROM tv_staged_presets WHERE alert_id=?", [item["alert_id"]]
+                ).fetchone() == (1,)
+
+
+def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
+    tmp_path: Path,
+    subtests: pytest.Subtests,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import duckdb
+
+    for scenario in ("3A", "3B", "3C", "corrupt"):
+        for route in ("refresh", "prune", "setup", "stage"):
+            with (
+                subtests.test(scenario=scenario, route=route),
+                pytest.MonkeyPatch.context() as clock,
+            ):
+                _check_missing_audit_row(
+                    tmp_path / scenario / route, scenario, route, caplog, clock
+                )
 
     manifest_dir = tmp_path / "manifests"
     pack_dir = manifest_dir / "tv_sota_pack"

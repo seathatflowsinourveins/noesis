@@ -9373,6 +9373,7 @@ def _publish_tickets(
                     now_utc=now_utc,
                 )
             )
+    restored = [aid for report in prune_reports for aid in report.pop("restored_alert_ids", [])]
     manual_staged = _load_manual_staged_presets(out_dir, manifest_dir)
     paper_coord = _collect_paper_farm_coordination(manifest_dir, bundle, out_dir=out_dir)
     # Item 1041 / 667: never fall back to quarantined Dec 4 calibration manifest.
@@ -9704,7 +9705,7 @@ def _publish_tickets(
         ok=True, complete=True, pack_id=pack_id, coordination_written=coordination_written
     )
     _atomic_write_text(out_dir / _RECEIPT, json.dumps(refreshed_receipt, indent=2) + "\n")
-    return {**doc, "ok": True, "pack_id": pack_id}
+    return {**doc, "ok": True, "pack_id": pack_id, "restored_alert_ids": restored}
 
 
 def _select_primary_focus_row(
@@ -11761,8 +11762,9 @@ def _setup_locked(
     audit_db_path = eff_out_dir / "tv_half_auto_audit.duckdb"
 
     # 1. Prune stale cross-session, legacy, and already-executed alerts into DuckDB audit.
+    restored: list[str] = []
     if root_staged.is_file() and root_staged.resolve() != staged_path.resolve():
-        prune_and_archive_staged_presets(
+        root_report = prune_and_archive_staged_presets(
             staged_path=root_staged,
             manifest_dir=manifest_dir,
             duckdb_path=audit_db_path,
@@ -11770,6 +11772,7 @@ def _setup_locked(
             active_session=active_sess,
             always_write=True,
         )
+        restored.extend(root_report.get("restored_alert_ids", []))
     prune_report = prune_and_archive_staged_presets(
         staged_path=staged_path,
         manifest_dir=manifest_dir,
@@ -11778,6 +11781,7 @@ def _setup_locked(
         active_session=active_sess,
         always_write=True,
     )
+    restored.extend(prune_report.pop("restored_alert_ids", []))
 
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     bundle_path = manifest_dir / "live_lane_order_preset_bundle.json"
@@ -12034,6 +12038,7 @@ def _setup_locked(
                 )
             except ValueError:
                 continue
+            restored.extend(staged_row.pop("restored_alert_ids", []))
             newly_staged.append(staged_row)
             staged_syms.add(sym)
 
@@ -12078,6 +12083,7 @@ def _setup_locked(
         "live_execution_enabled": False,
         "qty": 1,
         "prune_summary": prune_report,
+        "restored_alert_ids": restored,
         "revalidation_refused_count": len(revalidation_refused),
         "revalidation_refused": revalidation_refused,
         "newly_staged_count": len(newly_staged),
@@ -12183,6 +12189,11 @@ def main() -> None:
         f"VENUE_PROFILE={doc['venue_profile']} "
         f"TICKETS={len(doc['tickets'])} STANDBY={len(doc.get('standby_presets', []))} "
         f"SCHEMA_OK={doc['schema_validated_count']}"
+        + (
+            " RESTORED_ALERT_IDS=" + ",".join(doc["restored_alert_ids"])
+            if doc.get("restored_alert_ids")
+            else ""
+        )
     )
 
 
