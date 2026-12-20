@@ -46,6 +46,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from tier0_sota import engine as _eng
 from tier0_sota import risk as _risk
+from tier0_sota.live.alert_after_manifest import (
+    ALERT_AFTER_MANIFEST_FILENAME,
+    ALERT_AFTER_MANIFEST_SCHEMA,
+)
 from tier0_sota.tv import tv_indicator_layout_manifest as _tv_layout
 
 SCHEMA_VERSION: Final[Literal["tier0.tv-post-alert-sota-cockpit.v1"]] = (
@@ -1630,8 +1634,7 @@ class MidpointShadowStatus(BaseModel):
     oos_fill_rate_pct: float = 67.2
     oos_effective_rt_cost_bps: float = 18.84
     oos_aggressive_rt_cost_bps: float = 33.30
-    # Live opt-in shadow telemetry feed (fail-closed UNAVAILABLE when absent)
-    live_feed_status: Literal["CONNECTED_READ_ONLY", "UNAVAILABLE"]
+    live_feed_status: Literal["RETIRED"]
     live_feed_source: str | None
     live_events_total: int | None
     live_track1_blocked_n: int | None
@@ -1642,171 +1645,12 @@ class MidpointShadowStatus(BaseModel):
     live_mean_rt_cost_bps: float | None
 
 
-def _read_midpoint_shadow_duckdb(db_path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    """Read-only locked-down DuckDB summary of ``w39_midpoint_passive_shadow_telemetry``."""
-    if not db_path.is_file():
-        return None, None
-    try:
-        with duckdb.connect(
-            str(db_path),
-            read_only=True,
-            config=_build_readonly_duckdb_config(),
-        ) as conn:
-            conn.execute("SET python_enable_replacements = false")
-            conn.execute("SET lock_configuration = true")
-            tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
-            if "w39_midpoint_passive_shadow_telemetry" not in tables:
-                return None, "missing_table:w39_midpoint_passive_shadow_telemetry"
-            row = conn.execute(
-                "SELECT "
-                "count(*), "
-                "coalesce(sum(CASE WHEN status = 'TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED' "
-                "THEN 1 ELSE 0 END), 0), "
-                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
-                "THEN 1 ELSE 0 END), 0), "
-                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
-                "AND strict_through_filled THEN 1 ELSE 0 END), 0), "
-                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
-                "AND at_or_through_filled THEN 1 ELSE 0 END), 0), "
-                "avg(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
-                "AND strict_through_filled THEN effective_rt_cost_bps END) "
-                "FROM w39_midpoint_passive_shadow_telemetry"
-            ).fetchone()
-            if row is None:
-                return None, None
-            total = int(row[0] or 0)
-            t1_blk = int(row[1] or 0)
-            t2_eval = int(row[2] or 0)
-            strict_n = int(row[3] or 0)
-            aot_n = int(row[4] or 0)
-            rt_cost = _safe_float(row[5])
-            strict_rate = round((strict_n / t2_eval) * 100.0, 2) if t2_eval > 0 else None
-            aot_rate = round((aot_n / t2_eval) * 100.0, 2) if t2_eval > 0 else None
-            illusion = (
-                round(aot_rate - strict_rate, 2)
-                if strict_rate is not None and aot_rate is not None
-                else None
-            )
-            return (
-                {
-                    "source": db_path.name,
-                    "total_events": total,
-                    "track1_blocked_n": t1_blk,
-                    "track2_evaluated_n": t2_eval,
-                    "strict_fill_rate_pct": strict_rate,
-                    "at_or_through_fill_rate_pct": aot_rate,
-                    "queue_illusion_pct": illusion,
-                    "mean_rt_cost_bps": round(rt_cost, 2) if rt_cost is not None else None,
-                },
-                None,
-            )
-    except Exception as exc:  # noqa: BLE001
-        return None, sanitize_display_text(f"corrupt:{db_path.name}:{type(exc).__name__}")
-
-
-def _extract_pct_metric(doc: Mapping[str, Any], pct_key: str, frac_key: str) -> float | None:
-    pct_val = _first_finite_float(doc, (pct_key,))
-    if pct_val is not None:
-        return round(pct_val, 2)
-    frac_val = _first_finite_float(doc, (frac_key,))
-    if frac_val is not None:
-        return round(frac_val * 100.0, 2)
-    return None
-
-
-def _parse_midpoint_shadow_json(
-    doc: Mapping[str, Any],
-    source_name: str,
-) -> dict[str, Any] | None:
-    summary = doc.get("summary") if isinstance(doc.get("summary"), Mapping) else doc
-    if not isinstance(summary, Mapping):
-        return None
-    raw_total = summary.get("total_events")
-    if type(raw_total) is not int or raw_total < 0:
-        return None
-    raw_t1 = summary.get("track1_blocked_n")
-    raw_t2 = summary.get("track2_evaluated_n")
-    strict_pct = _extract_pct_metric(summary, "strict_fill_rate_pct", "strict_through_fill_rate")
-    aot_pct = _extract_pct_metric(summary, "at_or_through_fill_rate_pct", "at_or_through_fill_rate")
-    illusion_pct = _extract_pct_metric(
-        summary, "queue_illusion_pct", "queue_priority_fill_rate_illusion"
-    )
-    if illusion_pct is None and strict_pct is not None and aot_pct is not None:
-        illusion_pct = round(aot_pct - strict_pct, 2)
-    rt_cost = _first_finite_float(summary, ("mean_effective_rt_cost_bps", "mean_rt_cost_bps"))
-    return {
-        "source": source_name,
-        "total_events": raw_total,
-        "track1_blocked_n": raw_t1 if type(raw_t1) is int and raw_t1 >= 0 else 0,
-        "track2_evaluated_n": raw_t2 if type(raw_t2) is int and raw_t2 >= 0 else 0,
-        "strict_fill_rate_pct": strict_pct,
-        "at_or_through_fill_rate_pct": aot_pct,
-        "queue_illusion_pct": illusion_pct,
-        "mean_rt_cost_bps": round(rt_cost, 2) if rt_cost is not None else None,
-    }
-
-
-def build_midpoint_shadow_status(
-    live_shadow_stats: Mapping[str, Any] | None = None,
-) -> MidpointShadowStatus:
-    """Build fail-closed ``MidpointShadowStatus`` separating OOS baseline from live feed."""
-    if not isinstance(live_shadow_stats, Mapping):
-        return MidpointShadowStatus(
-            live_feed_status="UNAVAILABLE",
-            live_feed_source=None,
-            live_events_total=None,
-            live_track1_blocked_n=None,
-            live_track2_evaluated_n=None,
-            live_strict_fill_rate_pct=None,
-            live_at_or_through_fill_rate_pct=None,
-            live_queue_illusion_pct=None,
-            live_mean_rt_cost_bps=None,
-        )
-    raw_total = live_shadow_stats.get("total_events")
-    raw_t1 = live_shadow_stats.get("track1_blocked_n")
-    raw_t2 = live_shadow_stats.get("track2_evaluated_n")
-    return MidpointShadowStatus(
-        live_feed_status="CONNECTED_READ_ONLY",
-        live_feed_source=sanitize_display_text(live_shadow_stats.get("source") or "shadow"),
-        live_events_total=raw_total if type(raw_total) is int else 0,
-        live_track1_blocked_n=raw_t1 if type(raw_t1) is int else 0,
-        live_track2_evaluated_n=raw_t2 if type(raw_t2) is int else 0,
-        live_strict_fill_rate_pct=_safe_float(live_shadow_stats.get("strict_fill_rate_pct")),
-        live_at_or_through_fill_rate_pct=_safe_float(
-            live_shadow_stats.get("at_or_through_fill_rate_pct")
-        ),
-        live_queue_illusion_pct=_safe_float(live_shadow_stats.get("queue_illusion_pct")),
-        live_mean_rt_cost_bps=_safe_float(live_shadow_stats.get("mean_rt_cost_bps")),
-    )
-
-
 def build_midpoint_shadow_and_upstream_dfs(
     shadow_status: MidpointShadowStatus,
     *,
     pine_companion: PineCompanionCockpitSummary | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Build Tab 5 Polars tables: Track 1/2 midpoint shadow asymmetry & #462 retirement board."""
-    live_connected = shadow_status.live_feed_status == "CONNECTED_READ_ONLY"
-    live_t1 = (
-        f"{shadow_status.live_track1_blocked_n} blocked"
-        if live_connected and shadow_status.live_track1_blocked_n is not None
-        else "UNAVAILABLE"
-    )
-    if live_connected and shadow_status.live_track2_evaluated_n is not None:
-        fill_txt = (
-            f"{shadow_status.live_strict_fill_rate_pct:.1f}%"
-            if shadow_status.live_strict_fill_rate_pct is not None
-            else "N/A"
-        )
-        rt_txt = (
-            f"{shadow_status.live_mean_rt_cost_bps:.2f}bp"
-            if shadow_status.live_mean_rt_cost_bps is not None
-            else "N/A"
-        )
-        live_t2 = f"n={shadow_status.live_track2_evaluated_n} | {fill_txt} | {rt_txt}"
-    else:
-        live_t2 = "UNAVAILABLE"
-
     verdict_badge = (
         "HOLD_FROZEN"
         if shadow_status.promotion_verdict == "HOLD_PAPER_DEFAULTS_FROZEN"
@@ -1817,7 +1661,7 @@ def build_midpoint_shadow_and_upstream_dfs(
             "track": "T1 Mid/Large",
             "policy": shadow_status.track1_execution_policy,
             "oos_reference": "Aggressive-only (RIVN +648bp)",
-            "live_shadow_feed": live_t1,
+            "live_shadow_feed": shadow_status.live_feed_status,
             "verdict": verdict_badge,
         },
         {
@@ -1830,7 +1674,7 @@ def build_midpoint_shadow_and_upstream_dfs(
                 f"{shadow_status.oos_fill_rate_pct:.1f}% | "
                 f"{shadow_status.oos_effective_rt_cost_bps:.2f}bp RT"
             ),
-            "live_shadow_feed": live_t2,
+            "live_shadow_feed": shadow_status.live_feed_status,
             "verdict": verdict_badge,
         },
     ]
@@ -1946,7 +1790,6 @@ def build_cockpit_snapshot(
         "six_gate_verdicts": 0,
         "error": None,
     }
-    live_shadow_stats: dict[str, Any] | None = None
 
     if manifests_dir is None or not manifests_dir.is_dir():
         data_root_status = "DEGRADED_NO_DATA_ROOT"
@@ -1987,17 +1830,19 @@ def build_cockpit_snapshot(
         else:
             degraded.append("missing:paper_farm_live_performance_manifest.json")
 
-        post_alert_path = _discover_first_existing(
-            [
-                manifests_dir / "w33_power_hour_alert_after_manifest.json",
-                manifests_dir / "w30_live_alert_after_performance_manifest.json",
-                manifests_dir / "alert_after_performance_manifest.json",
-            ]
-        )
+        post_alert_path = _discover_first_existing([manifests_dir / ALERT_AFTER_MANIFEST_FILENAME])
         if post_alert_path is not None:
             post_alert_doc, err = _safe_load_json(post_alert_path)
             if err:
                 degraded.append(err)
+            elif (
+                post_alert_doc is None
+                or post_alert_doc.get("schema_version") != ALERT_AFTER_MANIFEST_SCHEMA
+            ):
+                degraded.append(f"invalid_schema:{post_alert_path.name}")
+                post_alert_doc = None
+            elif post_alert_doc.get("rows"):
+                degraded.append(f"rows_not_displayed:{post_alert_path.name}")
         else:
             degraded.append("missing:post_alert_performance_manifest")
 
@@ -2034,33 +1879,6 @@ def build_cockpit_snapshot(
         if sim_db_path is not None:
             sim_db_stats = _read_sim_prewall_duckdb_stats(sim_db_path)
 
-        shadow_json_path = _discover_first_existing(
-            [
-                manifests_dir / "w39_midpoint_passive_shadow_manifest.json",
-                manifests_dir / "w39_midpoint_passive_shadow_summary.json",
-            ]
-        )
-        if shadow_json_path is not None:
-            shadow_doc, err = _safe_load_json(shadow_json_path)
-            if err:
-                degraded.append(err)
-            elif shadow_doc is not None:
-                parsed_shadow = _parse_midpoint_shadow_json(shadow_doc, shadow_json_path.name)
-                if parsed_shadow is not None:
-                    live_shadow_stats = parsed_shadow
-                else:
-                    degraded.append(f"invalid_schema:{shadow_json_path.name}")
-        else:
-            shadow_db_path = _discover_first_existing(
-                [manifests_dir / "w39_midpoint_passive_shadow.duckdb"]
-            )
-            if shadow_db_path is not None:
-                parsed_db, db_err = _read_midpoint_shadow_duckdb(shadow_db_path)
-                if db_err:
-                    degraded.append(db_err)
-                elif parsed_db is not None:
-                    live_shadow_stats = parsed_db
-
     ranker_df = build_early_mover_ranker_df(movers_doc, finos_tv_doc)
     track_progress, post_alert_records_df = build_post_alert_progress(post_alert_doc)
     optuna_cpcv_df = build_optuna_cpcv_df(optuna_doc, sim_db_stats)
@@ -2069,7 +1887,17 @@ def build_cockpit_snapshot(
     effective_repo = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
     pine_companion = load_pine_companion_summary(effective_repo)
     tv_catalog_df, ta14_diff_df = build_tv_upstream_catalog_dfs(effective_repo)
-    midpoint_shadow = build_midpoint_shadow_status(live_shadow_stats)
+    midpoint_shadow = MidpointShadowStatus(
+        live_feed_status="RETIRED",
+        live_feed_source=None,
+        live_events_total=None,
+        live_track1_blocked_n=None,
+        live_track2_evaluated_n=None,
+        live_strict_fill_rate_pct=None,
+        live_at_or_through_fill_rate_pct=None,
+        live_queue_illusion_pct=None,
+        live_mean_rt_cost_bps=None,
+    )
     midpoint_shadow_df, retirement_board_df = build_midpoint_shadow_and_upstream_dfs(
         midpoint_shadow,
         pine_companion=pine_companion,
