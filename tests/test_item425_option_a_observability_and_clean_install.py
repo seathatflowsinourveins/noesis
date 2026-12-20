@@ -3871,17 +3871,23 @@ USED=1024; report_tmpfs_usage "$PWD"
 def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_old(
     tmp_path: Path,
 ) -> None:
-    from tier0_sota.tv.tickets import refresh_tv_mcp_sync_receipt
+    from tier0_sota.tv.tickets import refresh_tv_mcp_sync_receipt, sync_pine_scripts_to_pack
 
     out_dir = tmp_path / "pack"
     manifest_dir = tmp_path / "manifests"
     out_dir.mkdir()
     manifest_dir.mkdir()
+    hashes = sync_pine_scripts_to_pack(out_dir)
+    (script,) = hashes
     # Refresh at 15:00 New York time on 2026-12-09 (20:00 UTC). All ids are synthetic.
     now = datetime(2026, 12, 9, 20, 0, tzinfo=UTC)
 
     def _entry(verified_at: str | None, flag: Any = True) -> dict[str, Any]:
-        entry: dict[str, Any] = {"script_id": "SYNTHETIC-SCRIPT-0001", "sha256": "abc"}
+        entry: dict[str, Any] = {
+            "script_id": "SYNTHETIC-SCRIPT-0001",
+            "sha256": hashes[script],
+            "status": "PASS",
+        }
         if verified_at is not None:
             entry["verified_at_utc"] = verified_at
         if flag is not None:
@@ -3891,6 +3897,7 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
     validations = {
         "same_day.pine": _entry("2026-12-09T14:35:00.318872+00:00"),
         "same_day_offset.pine": _entry("2026-12-09T09:35:00-05:00"),
+        "failed.pine": dict(_entry("2026-12-09T14:35:00Z"), status="FAILED"),
         "two_days_old.pine": _entry("2026-12-07T20:00:00+00:00"),
         "last_evening_ny.pine": _entry("2026-12-09T03:00:00Z"),
         "no_timestamp.pine": _entry(None),
@@ -3901,39 +3908,44 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
         "truthy_not_true.pine": _entry("2026-12-09T14:35:00Z", flag="yes"),
         "no_flag.pine": _entry("2026-12-09T14:35:00Z", flag=None),
     }
-    (out_dir / "tv_mcp_sync_receipt.json").write_text(
-        json.dumps(
-            {
-                "display_only": False,
-                "order_eligible": True,
-                "pine_cloud_validations": validations,
-            }
-        ),
-        encoding="utf-8",
-    )
 
-    refreshed = refresh_tv_mcp_sync_receipt(
-        out_dir=out_dir,
-        manifest_dir=manifest_dir,
-        doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
-        order_presets={"symbol_order_cards": []},
-        watchlist_payload={
-            "watchlists": {
-                "active": {"symbols": ["NASDAQ:NVDA"], "symbol_count": 1},
-                "alert_bound": {"symbol_count": 0},
-            }
-        },
-        pine_shas={"same_day.pine": "abc"},
-        now_utc=now,
-    )
+    def refresh(entries: dict[str, Any]) -> dict[str, Any]:
+        (out_dir / "tv_mcp_sync_receipt.json").write_text(
+            json.dumps(
+                {
+                    "official_tv_mcp": {"authenticated": True, "status": "OK"},
+                    "display_only": False,
+                    "order_eligible": True,
+                    "pine_cloud_validations": entries,
+                }
+            ),
+            encoding="utf-8",
+        )
 
-    flags = {
-        name: entry.get("runtime_verified_today")
-        for name, entry in refreshed["pine_cloud_validations"].items()
-    }
+        return refresh_tv_mcp_sync_receipt(
+            out_dir=out_dir,
+            manifest_dir=manifest_dir,
+            doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+            order_presets={"symbol_order_cards": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"symbols": ["NASDAQ:NVDA"], "symbol_count": 1},
+                    "alert_bound": {"symbol_count": 0},
+                }
+            },
+            pine_shas=hashes,
+            now_utc=now,
+        )
+
+    flags = {}
+    for case, entry in validations.items():
+        result = refresh({script: entry})["pine_cloud_validations"][script]
+        assert result.get("verified_at_utc") == entry.get("verified_at_utc")
+        flags[case] = result.get("runtime_verified_today")
     assert flags == {
         "same_day.pine": True,
         "same_day_offset.pine": True,
+        "failed.pine": False,
         "two_days_old.pine": False,
         "last_evening_ny.pine": False,
         "no_timestamp.pine": False,
@@ -3945,20 +3957,21 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
         "truthy_not_true.pine": False,
         "no_flag.pine": None,
     }
-    assert "runtime_verified_today" not in refreshed["pine_cloud_validations"]["no_flag.pine"]
-    # The cloud's own timestamp is kept as it was.
-    assert (
-        refreshed["pine_cloud_validations"]["two_days_old.pine"]["verified_at_utc"]
-        == "2026-12-07T20:00:00+00:00"
-    )
+    refreshed = refresh({script: validations["two_days_old.pine"]})
     assert refreshed["display_only"] is True
     assert refreshed["order_eligible"] is False
     assert refreshed["live_execution_enabled"] is False
     on_disk = json.loads((out_dir / "tv_mcp_sync_receipt.json").read_text(encoding="utf-8"))
     assert on_disk["display_only"] is True and on_disk["order_eligible"] is False
-    assert on_disk["pine_cloud_validations"]["two_days_old.pine"]["runtime_verified_today"] is False
+    assert on_disk["pine_cloud_validations"][script]["runtime_verified_today"] is False
 
     # The next day's refresh withdraws what was true the day before.
+    assert (
+        refresh({script: validations["same_day.pine"]})["pine_cloud_validations"][script][
+            "runtime_verified_today"
+        ]
+        is True
+    )
     next_day = refresh_tv_mcp_sync_receipt(
         out_dir=out_dir,
         manifest_dir=manifest_dir,
@@ -3970,7 +3983,7 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
                 "alert_bound": {"symbol_count": 0},
             }
         },
-        pine_shas={},
+        pine_shas=hashes,
         now_utc=now + timedelta(days=1),
     )
     assert not any(
