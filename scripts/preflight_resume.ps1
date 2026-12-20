@@ -100,9 +100,10 @@ function Record-Gate {
         [bool]$Passed,
         [string]$Detail,
         [hashtable]$Meta = @{},
-        [switch]$Unknown
+        [switch]$Unknown,
+        [switch]$Closed
     )
-    $ok = ($Passed -and -not $Unknown)
+    $ok = if ($Closed -and $Passed -and !$Unknown) { $null } else { $Passed -and !$Unknown }
     $entry = [ordered]@{
         ok     = $ok
         detail = $Detail
@@ -114,12 +115,12 @@ function Record-Gate {
         $entry["status"] = "UNKNOWN"
     }
     $Gates[$Name] = $entry
-    if (-not $ok) {
+    if ($false -eq $ok) {
         $Failures.Add($(if ($Unknown) { "${Name}: UNKNOWN $Detail" } else { "${Name}: $Detail" }))
     }
     if (-not $Json) {
-        $tag = if ($Unknown) { "UNKNOWN" } elseif ($ok) { "OK" } else { "FAIL" }
-        $color = if ($ok) { "Green" } else { "Red" }
+        $tag = if ($null -eq $ok) { "CLOSED" } elseif ($Unknown) { "UNKNOWN" } elseif ($ok) { "OK" } else { "FAIL" }
+        $color = if ($null -eq $ok) { "Yellow" } elseif ($ok) { "Green" } else { "Red" }
         Write-Host ("[{0}] {1}: {2}" -f $tag, $Name, $Detail) -ForegroundColor $color
     }
 }
@@ -281,19 +282,16 @@ function Resolve-PreflightVerdict {
     param(
         [int]$FailureCount,
         [int]$GatesTotal,
-        [string[]]$CandidateLanes = @()
+        [string[]]$CandidateLanes = @(),
+        [switch]$PaperClosed
     )
-    $passed = ($FailureCount -eq 0 -and $GatesTotal -gt 0)
+    $healthy = $FailureCount -eq 0 -and $GatesTotal -gt 0
+    $passed = $healthy -and !$PaperClosed -and $CandidateLanes.Count -gt 0
     $lanes = [string[]]@()
-    if ($passed) {
-        $lanes = [string[]]@($CandidateLanes)
-    }
-    if ($lanes.Count -eq 0) {
-        $passed = $false
-    }
+    if ($passed) { $lanes = $CandidateLanes }
     return [pscustomobject]@{
         Passed        = $passed
-        Verdict       = $(if ($passed) { "PASS" } else { "FAIL" })
+        Verdict       = $(if ($passed) { "PASS" } elseif ($healthy -and $PaperClosed) { "CLOSED" } else { "FAIL" })
         ReadyLanes    = $lanes
         ReadyLanesCsv = $(if ($lanes.Count -eq 0) { "none" } else { $lanes -join "," })
     }
@@ -988,43 +986,39 @@ Record-Gate -Name "git_status_and_origin" `
     }
 
 # 12. Paper Farm preflight readiness
-$PaperScript = Join-Path $RepoRoot "scripts\run_live_paper_farm.ps1"
-$PaperPreflightOk = $false
-$PaperPreflightOut = "missing script"
+# Use the same calendar and paper endpoint checks as the Bash gate, in the required WSL distro.
+$PaperPreflightOut = "WSL unavailable"
+$PaperPreflightOk = $PerfManifestOk = $PaperClosed = $false
+$SessionReason = ""
 $PerfManifestPath = Join-Path $ManifestDir "paper_farm_live_performance_manifest.json"
-$PerfManifestOk = $false
-
-if (Test-Path -LiteralPath $PaperScript) {
-    $prevRepoEnv = $env:TIER0_REPO_ROOT
-    $prevDataEnv = $env:TIER0_DATA_ROOT
-    try {
-        $env:TIER0_REPO_ROOT = $RepoRoot
-        $env:TIER0_DATA_ROOT = $DataRoot
-        $pfRaw = & pwsh -NoProfile -ExecutionPolicy Bypass -File $PaperScript -Mode preflight -ManifestDir $ManifestDir 2>&1
-        $pfExit = $LASTEXITCODE
-        $PaperPreflightOut = ((@($pfRaw) -join " ").Trim())
-        $PaperPreflightOk = ($pfExit -eq 0 -and $PaperPreflightOut -match 'PREFLIGHT_OK')
-    } finally {
-        $env:TIER0_REPO_ROOT = $prevRepoEnv
-        $env:TIER0_DATA_ROOT = $prevDataEnv
-    }
+if ($WslCheckOk) {
+    $probe = 'source scripts/preflight_resume.sh || exit 1
+        py=.venv/bin/python
+        [[ -x "$py" ]] || py="$HOME/noesis/.venv/bin/python"
+        dir=$(wslpath -u "$1") || exit 1
+        paper_farm_preflight "$py" "$PWD" "$dir"'
+    $PaperPreflightOut = (& wsl.exe -d $ExpectedWslDistro --cd $RepoRoot --exec bash -c ($probe.Replace("`r", "")) -- $ManifestDir 2>&1) -join " "
+    $PaperPreflightOk = $LASTEXITCODE -eq 0 -and $PaperPreflightOut.Trim() -cmatch 'PREFLIGHT_OK .* session=(OPEN|weekend|holiday|nightly_pause|early_close)$'
+    if ($PaperPreflightOk) { $SessionReason = $Matches[1] }
 }
 
 if (Test-Path -LiteralPath $PerfManifestPath) {
-    # Match the OPEN guard in preflight_resume.sh. JsonElement enforces case and JSON types.
-    function Read-PublicationObject([string]$Text) {
-        $document = [System.Text.Json.JsonDocument]::Parse($Text)
-        try {
-            if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
-                throw "Expected a publication object"
-            }
-            return $document.RootElement.Clone()
-        } finally {
-            $document.Dispose()
+    # JsonElement enforces case and JSON types. Reject duplicate keys before any lookup.
+    function Read-PublicationJson([string]$Text) {
+        if ([Environment]::Version.Major -ge 10) {
+            return [System.Text.Json.JsonElement]::Parse($Text, [System.Text.Json.JsonDocumentOptions]@{ AllowDuplicateProperties = $false })
         }
+        # PowerShell before 7.6 lacks System.Text.Json's duplicate check.
+        $settings = [Newtonsoft.Json.Linq.JsonLoadSettings]@{ DuplicatePropertyNameHandling = 'Error' }
+        $null = [Newtonsoft.Json.Linq.JToken]::Parse($Text, $settings)
+        $document = [System.Text.Json.JsonDocument]::Parse($Text)
+        try { return $document.RootElement.Clone() } finally { $document.Dispose() }
     }
     function Get-PublicationUtc([System.Text.Json.JsonElement]$Stamp) {
-        if ($Stamp.GetString() -cnotmatch 'T.*(Z|[+-]00:00)$') { throw "Expected a UTC timestamp" }
+        if ($Stamp.GetString() -cnotmatch 'T.*([Zz]|[+-]00:00)\z') { throw "Expected a UTC timestamp" }
+        if ($Stamp.GetString().EndsWith('z')) {
+            $Stamp = Read-PublicationJson ($Stamp.GetRawText() -creplace 'z"$','Z"')
+        }
         return $Stamp.GetDateTimeOffset()
     }
     try {
@@ -1032,16 +1026,22 @@ if (Test-Path -LiteralPath $PerfManifestPath) {
         if ([string]::IsNullOrEmpty($maxAge)) { $maxAge = '600' }
         if ($maxAge -cnotmatch '^[0-9]+$' -or [long]$maxAge -le 0) { throw "Invalid age limit" }
         $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
-        $perfDoc = Read-PublicationObject ([IO.File]::ReadAllText($PerfManifestPath, $utf8))
+        $perfDoc = Read-PublicationJson ([IO.File]::ReadAllText($PerfManifestPath, $utf8))
         $generation = $perfDoc.GetProperty('publication_generation_id').GetString()
         $generated = Get-PublicationUtc $perfDoc.GetProperty('generated_at_utc')
+        $deployed = $perfDoc.GetProperty('paper_live_deployed').GetBoolean()
+        $status = $perfDoc.GetProperty('execution_status').GetString()
+        $blockers = @($perfDoc.GetProperty('paper_live_deployed_blockers').EnumerateArray() | ForEach-Object { $_.GetString() })
+        $closed = $SessionReason -cin 'weekend','holiday','nightly_pause','early_close' -and
+            !$deployed -and $status -ceq 'CLOSED' -and $blockers -ccontains 'SUPERVISOR:CLOSED' -and
+            @($blockers -cnotmatch '\A(?:SUPERVISOR:CLOSED|ALPACA_PA[123]:worker_fills=[0-9]+)\z').Count -eq 0
+        $open = $SessionReason -cin 'OPEN','nightly_pause' -and $deployed -and !$blockers.Count -and
+            $status -cin 'SUPERVISING','ORDER_ACKNOWLEDGED'
         $age = ([DateTimeOffset]::UtcNow - $generated).TotalSeconds
         if ($perfDoc.GetProperty('schema_version').GetString() -cne 'tier0.paper-farm-live-performance.v1' -or
             !$perfDoc.GetProperty('paper_only').GetBoolean() -or
             $perfDoc.GetProperty('live_execution_enabled').GetBoolean() -or
-            !$perfDoc.GetProperty('paper_live_deployed').GetBoolean() -or
-            $perfDoc.GetProperty('paper_live_deployed_blockers').GetArrayLength() -ne 0 -or
-            $perfDoc.GetProperty('execution_status').GetString() -cnotin 'SUPERVISING', 'ORDER_ACKNOWLEDGED' -or
+            !($open -or $closed) -or
             [string]::IsNullOrWhiteSpace($generation) -or $generation.Length -gt 512 -or
             $age -lt -60 -or $age -gt [long]$maxAge) { throw "Unsafe or stale paper publication" }
 
@@ -1057,7 +1057,7 @@ if (Test-Path -LiteralPath $PerfManifestPath) {
                 if ($bytes.Length -lt 2 -or $bytes[-1] -ne 10) { throw "Incomplete failure record" }
                 $start = [Array]::LastIndexOf($bytes, [byte]10, $bytes.Length - 2) + 1
                 if ($offset -gt 0 -and $start -eq 0) { throw "Oversized failure record" }
-                $failure = Read-PublicationObject ($utf8.GetString($bytes, $start, $bytes.Length - 1 - $start))
+                $failure = Read-PublicationJson ($utf8.GetString($bytes, $start, $bytes.Length - 1 - $start))
                 $lastFailure = Get-PublicationUtc $failure.GetProperty('failed_at_utc')
             } finally {
                 $stream.Dispose()
@@ -1069,7 +1069,7 @@ if (Test-Path -LiteralPath $PerfManifestPath) {
         foreach ($alias in 'ALPACA_PA1', 'ALPACA_PA2', 'ALPACA_PA3') {
             $lanePath = Join-Path $ManifestDir ($alias.ToLowerInvariant() + '_live_automation_status.json')
             if ([IO.FileInfo]::new($lanePath).Length -gt 1MB) { throw "Oversized lane status" }
-            $lane = Read-PublicationObject ([IO.File]::ReadAllText($lanePath, $utf8))
+            $lane = Read-PublicationJson ([IO.File]::ReadAllText($lanePath, $utf8))
             $proof = $perfDoc.GetProperty('per_lane').GetProperty($alias)
             $checked = Get-PublicationUtc $lane.GetProperty('inventory_checked_at_utc')
             if ($lane.GetProperty('account_alias').GetString() -cne $alias -or
@@ -1090,12 +1090,13 @@ if (Test-Path -LiteralPath $PerfManifestPath) {
             }
         }
         $PerfManifestOk = $true
+        $PaperClosed = $closed
     } catch {
         $PerfManifestOk = $false
     }
 }
 Record-Gate -Name "paper_farm_preflight" `
-    -Passed ($PaperPreflightOk -and $PerfManifestOk) `
+    -Passed ($PaperPreflightOk -and $PerfManifestOk) -Closed:$PaperClosed `
     -Detail "preflight=$PaperPreflightOk manifest_safe=$PerfManifestOk output=$PaperPreflightOut" `
     -Meta @{
         preflight_ok      = $PaperPreflightOk
@@ -1244,7 +1245,8 @@ Invoke-ResticBackupGate
 # Build & atomically write workstation_preflight_resume_manifest.json
 $GatesPassed = @($Gates.Values | Where-Object { $_.ok }).Count
 $GatesTotal = $Gates.Count
-$VerdictInfo = Resolve-PreflightVerdict -FailureCount $Failures.Count -GatesTotal $GatesTotal -CandidateLanes $CandidateLanes
+$VerdictInfo = Resolve-PreflightVerdict -FailureCount $Failures.Count -GatesTotal $GatesTotal -CandidateLanes $CandidateLanes `
+    -PaperClosed:($Gates.Contains('paper_farm_preflight') -and $null -eq $Gates['paper_farm_preflight'].ok)
 $AllPassed = $VerdictInfo.Passed
 $Verdict = $VerdictInfo.Verdict
 $ReadyLanes = $VerdictInfo.ReadyLanes
@@ -1301,6 +1303,7 @@ if ($Json) {
 }
 
 if (-not $AllPassed) {
+    if ($Verdict -eq "CLOSED") { exit 0 }
     exit 1
 }
 exit 0

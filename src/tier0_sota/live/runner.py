@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import copy
 import gc
 import hashlib
 import json
@@ -16,8 +17,10 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import weakref
@@ -33,6 +36,7 @@ import duckdb
 from alpaca.common.enums import BaseURL, Sort
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockQuotesRequest, StockTradesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
 
@@ -3676,6 +3680,15 @@ def _backfill_qty_outcome(
     }
 
 
+def _backfill_data_client(data: Any) -> Any:
+    """Share the transport but limit each backfill lookup to one SDK attempt."""
+    if isinstance(data, StockHistoricalDataClient):
+        # alpaca-py 0.45 ignores retry_attempts=0. Never mutate the engine's client.
+        data = copy.copy(data)
+        data._retry = 0
+    return data
+
+
 def backfill_skipped_fills(
     lane: AlpacaPaperLane,
     data: Any,
@@ -3743,6 +3756,7 @@ def backfill_skipped_fills(
     )
     broker = lane.trading_client
     id_filter = set(id_list)
+    data = _backfill_data_client(data)
     with _observe_cycle_lock(
         Path(manifest_dir) / ".paper_farm_observe_cycle.lock",
         attempts=lock_attempts,
@@ -6426,14 +6440,13 @@ def _observer_publication(
                 )
             ],
         )
-        try:
-            yield observer
-        except Exception as exc:
+
+        def publish_failure(exc: Exception | None) -> None:
             failed_at = datetime.now(UTC).isoformat()
             failure = {
                 **observer.evidence(),
                 "status": "UNAVAILABLE",
-                "error": type(exc).__name__,
+                "error": "SIGTERM" if exc is None else type(exc).__name__,
                 "failed_at_utc": failed_at,
             }
             try:
@@ -6448,17 +6461,44 @@ def _observer_publication(
                     },
                 )
             except Exception as status_error:
-                exc.add_note(f"Observer failure status write failed: {type(status_error).__name__}")
-                LOG.exception("Could not publish observer failure status")
+                if exc is not None:
+                    exc.add_note(
+                        f"Observer failure status write failed: {type(status_error).__name__}"
+                    )
+                    LOG.exception("Could not publish observer failure status")
             try:
                 with (manifest_dir / "observer_failed_intervals.jsonl").open(
                     "a", encoding="utf-8"
                 ) as log:
                     log.write(json.dumps(failure) + "\n")
             except Exception as log_error:
-                exc.add_note(f"Observer failure log append failed: {type(log_error).__name__}")
-                LOG.exception("Could not append observer failure interval")
+                if exc is not None:
+                    exc.add_note(f"Observer failure log append failed: {type(log_error).__name__}")
+                    LOG.exception("Could not append observer failure interval")
+
+        def terminate(signum: int, _frame: Any) -> None:
+            # Unwinding a ThreadPoolExecutor waits for stuck workers. Publish
+            # under the cycle lock and let the kernel terminate the process.
+            signal.signal(signum, signal.SIG_DFL)
+            try:
+                publish_failure(None)
+            finally:
+                signal.raise_signal(signum)
+
+        handle_term = (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        )
+        if handle_term:
+            signal.signal(signal.SIGTERM, terminate)
+        try:
+            yield observer
+        except Exception as exc:
+            publish_failure(exc)
             raise
+        finally:
+            if handle_term:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[str, Any]:
@@ -7499,6 +7539,7 @@ def backfill_lane_fills_since_anchor(
     """
     audit_s = _validate_paper_adjudication_lane(lane, audit_ref)
     target_receipt = Path(manifest_dir) / f"{lane.account.lower()}_backfill_receipt.json"
+    data = _backfill_data_client(data)
     if receipt_path is not None and Path(receipt_path) != target_receipt:
         raise ValueError(f"Backfill receipt must be written to {target_receipt}")
     if target_receipt.is_symlink() or (
