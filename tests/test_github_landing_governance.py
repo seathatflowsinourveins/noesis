@@ -4916,10 +4916,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T05:48:42Z",
+        "measured_at": "2026-12-20T06:21:02Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
-        "unchanged_pair_count": 10937,
+        "unchanged_pair_count": 10756,
         "added_node_ids": [
             (
                 "tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_allows_pi"
@@ -5007,6 +5007,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "rom_default_grants"
             ),
             (
+                "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f6_mcp_smoke_cl"
+                "i_returns_11_tools_and_fail_closed"
+            ),
+            (
                 "tests/test_hypothesis_stateful_invariants.py::TestBankedApiPoolLedgerState"
                 "Machine::runTest"
             ),
@@ -5017,6 +5021,21 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_hypothesis_stateful_invariants.py::TestImmutableRiskKernelState"
                 "Machine::runTest"
+            ),
+            "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
+            "tests/test_mcp_server.py::test_manifests_ranking",
+            "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
+            (
+                "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_sid"
+                "e[default]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_sid"
+                "e[read-only]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_entry_registers_exactly_two_tools_"
+                "and_keeps_eleven_stdio"
             ),
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rul"
@@ -5075,7 +5094,8 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_tv_publisher_contracts.py::test_nested_nullability_drift_is_rej"
                 "ected_by_shape_parity"
             ),
-            ("tests/test_w61_pine_isticks_guard.py::test_w61_dash_o_audit_parity"),
+            ("tests/test_tv_publisher_integration.py::test_publisher_has_no_decision11_intake"),
+            ("tests/test_w61_pine_isticks_guard.py::test_display_alerts_require_confirmed_bars"),
             (
                 "tests/test_w61_pine_isticks_guard.py::test_w61_pine_isticks_guards_request"
                 "_volume_delta_and_request_security"
@@ -5296,16 +5316,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "ses_draft_2020_12_jsonschema"
             ),
             (
-                "tests/test_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_real_pillow_png_"
-                "luma_and_blank_frame_rejection"
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces"
+                "_are_absent"
             ),
             (
                 "tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_a"
                 "nd_risk_kernel_digest"
-            ),
-            (
-                "tests/test_wave3_subsecond_and_post_alert_grader.py::test_verified_ta14_tu"
-                "rning_point_exports"
             ),
             (
                 "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_schedule_a"
@@ -5445,6 +5461,67 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "removed_node_ids": [
+            (
+                "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f5_mcp_stage_se"
+                "mi_auto_preset_forces_qty1_and_unconfirmed"
+            ),
+            (
+                "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f6_mcp_smoke_cl"
+                "i_returns_12_tools_and_fail_closed"
+            ),
+            "tests/test_mcp_server.py::test_fastmcp_registry_all_10_tools_and_dispatch",
+            "tests/test_mcp_server.py::test_manifests_ranking_and_semi_auto_staging",
+            (
+                "tests/test_mcp_server.py::test_mcp_stage_preset_24x5_session_parity_and_wa"
+                "tchlist_tv_sync"
+            ),
+            (
+                "tests/test_mcp_server.py::test_mcp_stage_preset_4session_minimal_and_v1_pa"
+                "rity_and_broker_transparency"
+            ),
+            ("tests/test_mcp_server.py::test_mcp_stage_preset_fail_closed_adversarial_matrix"),
+            (
+                "tests/test_mcp_server.py::test_r2_p1_3_minimal_v1_atomic_merge_duckdb_read"
+                "back_and_concurrency"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r2_p1_4_p1_5_p1_7_p1_8_p1_9_p1_10_comprehen"
+                "sive_contract_hardening"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r2_p1_6_mcp_protocol_boundary_rejects_coerc"
+                "ed_outer_qty"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r3_f1_rth_oto_entry_limit_vs_stop_risk_cap_"
+                "both_forms_and_sides"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r3_f2_explicit_stop_synchronizes_active_ses"
+                "sion_stop_and_collar"
+            ),
+            ("tests/test_mcp_server.py::test_r3_f3_rth_entry_limit_collar_matches_5bps_ssot"),
+            (
+                "tests/test_mcp_server.py::test_r3_f6_persisted_v1_rows_carry_broker_metada"
+                "ta_and_validate"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r3_f7_minimal_sell_enforces_watchlist_borro"
+                "w_gate_all_sessions"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r3_f9_f10_minimal_ts_utc_ms_age_pruning_and"
+                "_unknown_duckdb_data_source"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r5_p1_4_minimal_rth_staging_uses_shared_sto"
+                "p_contract_through_live_intake"
+            ),
+            ("tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side"),
+            (
+                "tests/test_mcp_server.py::test_readonly_entry_registers_exactly_two_tools_"
+                "and_keeps_twelve_stdio"
+            ),
             (
                 "tests/test_sip_alert_outcome_capture.py::test_immutable_safety_locks_and_r"
                 "isk_kernel_sha256"
@@ -5947,6 +6024,635 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "rd_blocked[us.anthropic.claude-sonnet-4-20250514-v1:0]"
             ),
             (
+                "tests/test_stage400_decision11_local_intake.py::test_conflicting_payload_r"
+                "etry_fails_closed_leaving_first_receipt_untouched"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_entry_four_of_five_un"
+                "animity_emits_zero_presets_while_five_of_five_qualified_succeeds"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_entry_with_abstaining"
+                "_calibration_fails_closed_zero_presets"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[0000000000000000000000000000000000000000000000000000"
+                "000000000000]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[123456]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                "AAAAAAAAAAAA]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[None]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[not-a-sha256]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[attested_false-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[bar_complete_false-<lambda>"
+                "]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[forming_bar-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[future_bar_close-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[h04_floored_quote-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[h04_relabeled-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[h04_self_asserted-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[h04_unattested_src-<lambda>"
+                "]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[off_grid_close-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[placeholder_true-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[tv_finality_source-<lambda>"
+                "]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[unattested_no_finality-<lam"
+                "bda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[wrong_scan_id-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[wrong_symbol-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_licensed_local_sip_bo"
+                "ats_ibkr_and_daily_positive_diagnostics"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>0]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>10]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>11]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>12]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>1]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>2]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>3]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>4]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>5]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>6]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>7]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>8]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>9]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_master_synthetic_pape"
+                "r_diagnostic_two_ids_one_bar_one_retry_zero_presets"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[   ]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[1]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[AUTO]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[None]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[SIGNAL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[diagnostic]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[entry]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_1_licensed_local_r"
+                "ejects_synthetic_bars_generator_seed_unjoined_source_and_missing_ref"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_2_disarmed_ineligi"
+                "ble_missing_or_mismatched_governing_row_fails_closed"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_3_receipt_time_fre"
+                "shness_boundaries_and_unclosed_bar_at_receipt_fail_closed"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_4_and_p1_5_exact_p"
+                "ublisher_preview_event_id_join_and_non_mega_trigger_dispatch"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_4_pinned_buy_event"
+                "_id_vectors_and_long_short_rejection"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_6_contradictory_ta"
+                "rget_bar_and_mtf_slot_copy_fails_closed"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_1000-ALPACA_PA1-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_1000-ALPACA_PA2-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_1000-ALPACA_PA3-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_1000-IBKR_DU_4002-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_200-ALPACA_PA1-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_200-ALPACA_PA2-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_200-ALPACA_PA3-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_200-IBKR_DU_4002-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[IBKR_PAPER_4002-ALPACA_PA1-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[IBKR_PAPER_4002-ALPACA_PA2-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[IBKR_PAPER_4002-ALPACA_PA3-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[IBKR_PAPER_4002-IBKR_DU_4002-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[APPROACHING_REVERSA"
+                "L_EARLY_WARN-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[APPROACHING_REVERSA"
+                "L_EARLY_WARN-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[DECISIVE_REVERSAL_R"
+                "ECONCILE_AUTO_REVERSE-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[DECISIVE_REVERSAL_R"
+                "ECONCILE_AUTO_REVERSE-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[EARLY_EXTREME_VOL_B"
+                "REAKPOINT-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[EARLY_EXTREME_VOL_B"
+                "REAKPOINT-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[MEGA_TREND_MTF_UNAN"
+                "IMOUS-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[MEGA_TREND_MTF_UNAN"
+                "IMOUS-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_1_retained_prod"
+                "ucer_evidence_positive_controls"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_2_and_p1_5_posi"
+                "tive_controls"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_2_publisher_wit"
+                "hholds_preview_on_the_same_retained_rows"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_3_retained_cloc"
+                "k_custody_controls"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_4_publisher_wit"
+                "hholds_preview_when_retained_trigger_absent"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_agreement_b_vs_held"
+                "_a_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_agreement_b_vs_held"
+                "_a_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_delayed_sip_bars_al"
+                "paca_sip_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_delayed_sip_bars_al"
+                "paca_sip_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_delayed_sip_incomin"
+                "g_alpaca_sip_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_held_rights_ref_abs"
+                "ent_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_held_rights_ref_abs"
+                "ent_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_held_rights_ref_con"
+                "flict]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_2_volume_retained_tar"
+                "get_forming_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_2_volume_retained_tar"
+                "get_forming_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_2_volume_retained_tar"
+                "get_unavailable_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_3_cached_gate_clock_a"
+                "_incoming_b_no_retained]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_3_cached_gate_clock_a"
+                "_retained_b_incoming_b]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_mega_retained_buy_i"
+                "ncoming_sell]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_mega_retained_sell_"
+                "incoming_buy]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_no_retained_candida"
+                "te_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_retained_missing_ap"
+                "proaching_reversal_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_retained_missing_de"
+                "cisive_reversal_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_retained_missing_vo"
+                "lume_breakpoint_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_retained_missing_vo"
+                "lume_breakpoint_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_volume_retained_buy"
+                "_incoming_sell]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_volume_retained_sel"
+                "l_incoming_buy]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_5_daily_one_minute_co"
+                "py_fin_ref_differ]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_5_mega_fin_refs_agree"
+                "_but_contradict_outer]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_5_mega_target_vs_copy"
+                "_fin_ref_differ]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_1_cached_gate_b"
+                "ound_to_exact_producer_observation"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_1_held_movers_m"
+                "anifest_alone_is_re_evaluated_not_trusted"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_raw_mover_wit"
+                "hout_side_is_not_required_to_copy_ranked_fields"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[APPROACHING_REVE"
+                "RSAL_EARLY_WARN-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[APPROACHING_REVE"
+                "RSAL_EARLY_WARN-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[DECISIVE_REVERSA"
+                "L_RECONCILE_AUTO_REVERSE-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[DECISIVE_REVERSA"
+                "L_RECONCILE_AUTO_REVERSE-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[EARLY_EXTREME_VO"
+                "L_BREAKPOINT-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[EARLY_EXTREME_VO"
+                "L_BREAKPOINT-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[MEGA_TREND_MTF_U"
+                "NANIMOUS-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[MEGA_TREND_MTF_U"
+                "NANIMOUS-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "ranked_contradictions_still_refuse[ranked_opposite_side]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "ranked_contradictions_still_refuse[ranked_trigger_missing]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "ranked_contradictions_still_refuse[raw_opposite_side]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "ranked_contradictions_still_refuse[raw_other_scan]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_3_contradiction"
+                "_inside_an_inventory_slot_refuses"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_3_single_and_du"
+                "plicated_target_explicit_reference_contradiction[False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_3_single_and_du"
+                "plicated_target_explicit_reference_contradiction[True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_1_cached_gate_b"
+                "inds_current_scan_ranked_trigger"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_contradictory"
+                "_receiver_supplied_candidate_slot_refuses"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[consistent-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[consistent-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[different_retained_minute-F"
+                "alse]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[different_retained_minute-T"
+                "rue]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[different_retained_primary-"
+                "False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[different_retained_primary-"
+                "True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[timeframe_scoped_outer_targ"
+                "et_bar_nested-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[timeframe_scoped_outer_targ"
+                "et_bar_nested-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_short_sell_qualified_"
+                "entry_positive_and_wrong_side_calibration_abstain"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_strict_schema_symbol_"
+                "identity_scan_binding_and_isolated_root_checks"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq1]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq2]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq3]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq4]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq5]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[ORIGINAL_SYNTHETIC-acq6]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[ORIGINAL_SYNTHETIC-acq7]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[ORIGINAL_SYNTHETIC-acq8]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[TRADINGVIEW_SCRAPE-acq0]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_wave1b_bridge_cli_dup"
+                "licate_recovery_refuses_expired_envelope"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_wave1b_bridge_cli_ing"
+                "est_decision11_diagnostic_entry_and_fail_closed"
+            ),
+            (
                 "tests/test_tv_publisher_contracts.py::test_governed_field_names_types_and_"
                 "nullability[live_meta_trend_manifest.v1.schema.json-MetaManifest]"
             ),
@@ -5961,6 +6667,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_tv_publisher_contracts.py::test_governed_field_names_types_and_"
                 "nullability[tv_watchlist_sync_payload.v2.schema.json-DisplayPayload]"
+            ),
+            (
+                "tests/test_tv_publisher_integration.py::test_wave1b_duplicate_recovery_ref"
+                "uses_expired_and_recovers_interrupted_commit_window"
+            ),
+            (
+                "tests/test_tv_publisher_integration.py::test_wave1b_publisher_decision11_p"
+                "ost_hook_stages_and_is_idempotent"
             ),
             (
                 "tests/test_upstream_vs_custom_ab.py::test_ab_engine_uses_pinned_upstreams_"
@@ -6421,6 +7135,62 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "or_strictly_separate_from_missing_horizon"
             ),
             (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_active_positions_track_"
+                "consistency_and_fail_closed_missing_floors"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_empty_missing_and_corru"
+                "pt_manifests_fail_closed_gracefully"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_full_cockpit_snapshot_t"
+                "racks_safety_optuna_and_tv_blueprint"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_promotion_gate_nyse_cal"
+                "endar_zero_preservation_and_fallbacks"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_rule612_subpenny_and_pe"
+                "nny_delegation_plus_redaction_and_risk_tamper"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_side_normalization_buy_"
+                "sell_short_stop_and_fail_closed_unknown"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_tab5_midpoint_shadow_fa"
+                "il_closed_unavailable_and_w39e_scoreboard"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_tab5_midpoint_shadow_js"
+                "on_duckdb_and_corrupt_fail_closed"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_zero_asserts_ast_hygien"
+                "e_and_marimo_notebook_contract"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_actual_admitted_vs_"
+                "gated_target_admission_separation"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_auditor_catches_pin"
+                "e_regressions_fail_closed"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_pinescript_mcp_077_"
+                "static_parse_on_v2_pine"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_risk_kernel_tamper_"
+                "blocks_manifest_and_zero_asserts_in_src"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_track1_and_track2_l"
+                "ayouts_zero_custom_indicators_and_screener_parity"
+            ),
+            (
                 "tests/test_wave39_midpoint_passive_shadow.py::test_adr0026_cold_import_sta"
                 "ys_free_of_hftbacktest_and_pandera"
             ),
@@ -6467,6 +7237,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_wave39_midpoint_passive_shadow.py::test_track2_rule612_penny_an"
                 "d_subpenny_midpoint_quantization_and_stops"
+            ),
+            (
+                "tests/test_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_pass_fail_blocke"
+                "d_and_zero_cdp"
+            ),
+            (
+                "tests/test_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_zero_banned_impo"
+                "rts_and_risk_kernel_immutable"
             ),
             (
                 "tests/test_wave3_subsecond_and_post_alert_grader.py::test_append_only_duck"
@@ -6598,222 +7376,241 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
-            "taskset -c 44-59 nice -n 10 unshare --user --map-current-user --net python -m "
-            "pytest -p no:xdist -p no:cacheprovider --basetemp=$base --tb=short -q --junitx"
-            "ml=.github/test-durations-delta.xml tests/test_ast_grep_evals_upstream_guard.p"
-            "y::test_evals_ast_grep_allows_pinned_upstreams_and_httpx2 'tests/test_ast_grep"
-            "_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_a"
-            "liased_eval.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_"
-            "grep_detects_forbidden_patterns[bad_backslash_import_litellm.py]' 'tests/test_"
-            "ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patter"
-            "ns[bad_backslash_multi_import_litellm.py]' 'tests/test_ast_grep_evals_upstream"
-            "_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_alias_fs"
-            "tring.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_d"
-            "etects_forbidden_patterns[bad_getattr_alias_import_module.py]' 'tests/test_ast"
-            "_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns["
-            "bad_getattr_alias_join_list.py]' 'tests/test_ast_grep_evals_upstream_guard.py:"
-            ":test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_alias_join_suffix."
-            "py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects"
-            "_forbidden_patterns[bad_getattr_alias_split_imp.py]' 'tests/test_ast_grep_eval"
-            "s_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getatt"
-            "r_x_module_import_module.py]' 'tests/test_ast_grep_evals_upstream_guard.py::te"
-            "st_evals_ast_grep_detects_forbidden_patterns[bad_getattribute_alias_split.py]'"
-            " 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_for"
-            "bidden_patterns[bad_import_module_litellm.py]' 'tests/test_ast_grep_evals_upst"
-            "ream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_langchain_fr"
-            "om_import.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_gr"
-            "ep_detects_forbidden_patterns[bad_litellm_import.py]' 'tests/test_ast_grep_eva"
-            "ls_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_live_"
-            "exec_true.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_gr"
-            "ep_detects_forbidden_patterns[bad_multi_import_litellm.py]' 'tests/test_ast_gr"
-            "ep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad"
-            "_nonliteral_exec.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals"
-            "_ast_grep_detects_forbidden_patterns[bad_nonliteral_import_module.py]' 'tests/"
-            "test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_p"
-            "atterns[bad_sys_modules_alias.py]' 'tests/test_ast_grep_evals_upstream_guard.p"
-            "y::test_evals_ast_grep_detects_forbidden_patterns[bad_yfinance_import.py]' tes"
-            "ts/test_ast_grep_evals_upstream_guard.py::test_live_evals_pass_ast_grep_scan t"
-            "ests/test_dual_machine_remote.py::test_remote_profiles_exclude_openclaw_from_d"
-            "efault_grants tests/test_hypothesis_stateful_invariants.py::TestBankedApiPoolL"
-            "edgerStateMachine::runTest tests/test_hypothesis_stateful_invariants.py::TestD"
-            "etPreGateAndTvAlertStateMachine::runTest tests/test_hypothesis_stateful_invari"
-            "ants.py::TestImmutableRiskKernelStateMachine::runTest tests/test_tv_pine_v6_an"
-            "d_bridge.py::test_pure_upstream_pine_delegates_rule612_math_to_immutable_risk_"
-            "kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_v6_compani"
-            "on_contract_loc_plots_and_alerts 'tests/test_tv_publisher_contracts.py::test_f"
-            "ixture_payloads_validate_and_fail_closed_under_jsonschema[live_meta_trend_mani"
-            "fest.v1.schema.json-meta-rows-not-an-array]' 'tests/test_tv_publisher_contract"
-            "s.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[tv_alert"
-            "_publication.v1.schema.json-alert-alerts-not-an-array]' 'tests/test_tv_publish"
-            "er_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonsche"
-            "ma[tv_publication_receipt.v1.schema.json-receipt-byte_length-not-an-integer]' "
-            "'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fail"
-            "_closed_under_jsonschema[tv_watchlist_sync_payload.v2.schema.json-display-sect"
-            "ions-not-an-array]' 'tests/test_tv_publisher_contracts.py::test_governed_schem"
-            "as_are_valid_draft_2020_12_with_model_parity[live_meta_trend_manifest.v1.schem"
-            "a.json-MetaManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_sch"
-            "emas_are_valid_draft_2020_12_with_model_parity[tv_alert_publication.v1.schema."
-            "json-AlertManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_sche"
-            "mas_are_valid_draft_2020_12_with_model_parity[tv_publication_receipt.v1.schema"
-            ".json-PublicationReceipt]' 'tests/test_tv_publisher_contracts.py::test_governe"
-            "d_schemas_are_valid_draft_2020_12_with_model_parity[tv_subminute_alert_receipt"
-            ".v1.schema.json-SubMinuteAlertReceipt]' 'tests/test_tv_publisher_contracts.py:"
-            ":test_governed_schemas_are_valid_draft_2020_12_with_model_parity[tv_watchlist_"
-            "sync_payload.v2.schema.json-DisplayPayload]' tests/test_tv_publisher_contracts"
-            ".py::test_nested_nullability_drift_is_rejected_by_shape_parity tests/test_w61_"
-            "pine_isticks_guard.py::test_w61_dash_o_audit_parity tests/test_w61_pine_istick"
-            "s_guard.py::test_w61_pine_isticks_guards_request_volume_delta_and_request_secu"
-            "rity tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_"
-            "5m_1d_and_tick_htf_inputs tests/test_w63_zero_self_invention_provenance_gate.p"
-            "y::test_w63_constitutional_agents_md_and_review_md_codify_provenance_law tests"
-            "/test_w63_zero_self_invention_provenance_gate.py::test_w63_live_repo_zero_self"
-            "_invention_provenance_gate_passes tests/test_w63_zero_self_invention_provenanc"
-            "e_gate.py::test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runne"
-            "r_fail_gate 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_n"
-            "egative_firewalled_pr_review_frameworks_blocked_in_deps[Agent-Field/pr-af-pr-a"
-            "f]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_"
-            "firewalled_pr_review_frameworks_blocked_in_deps[LegoX/LegoReview-legoreview]' "
-            "'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_fire"
-            "walled_pr_review_frameworks_blocked_in_deps[The-PR-Agent/pr-agent-pr-agent]' '"
-            "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firew"
-            "alled_pr_review_frameworks_blocked_in_deps[block/review-block-review]' 'tests/"
-            "test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_"
-            "pr_review_frameworks_blocked_in_deps[kodustech/kodus-ai-kodus-ai]' 'tests/test"
-            "_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_r"
-            "eview_frameworks_blocked_in_deps[miracodeai/mira-mira-reviewer]' 'tests/test_w"
-            "63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_rev"
-            "iew_frameworks_blocked_in_deps[seoes/proval-proval]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_framewor"
-            "ks_blocked_in_deps[steph-dove/klaussy-agents-klaussy-agents]' 'tests/test_w63_"
-            "zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review"
-            "_frameworks_blocked_in_deps[the-open-engine/zeroshot-zeroshot]' tests/test_w63"
-            "_zero_self_invention_provenance_gate.py::test_w63_negative_invalid_how_own_log"
-            "ic_and_missing_adr_fail_gate 'tests/test_w63_zero_self_invention_provenance_ga"
-            "te.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_cus"
-            "tom_eval.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63"
-            "_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]' 'test"
-            "s/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_"
-            "synthetic_file_fails_gate[evals/unmapped_harness.mjs]' 'tests/test_w63_zero_se"
-            "lf_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fai"
-            "ls_gate[pine/pure_upstream/unmapped_indicator.pine]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails"
-            "_gate[scripts/unmapped_custom_runner.py]' 'tests/test_w63_zero_self_invention_"
-            "provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[scrip"
-            "ts/unmapped_helper.sh]' 'tests/test_w63_zero_self_invention_provenance_gate.py"
-            "::test_w63_negative_unmapped_synthetic_file_fails_gate[src/tier0_sota/unmapped"
-            "_helper.py]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6"
-            "_p1_5_executable_init_py_rhs_and_annotation_cannot_bypass_provenance tests/tes"
-            "t_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_6_non_ascii_and_qu"
-            "oted_tracked_paths_discovered_via_nul_delimited_git tests/test_w63_zero_self_i"
-            "nvention_provenance_gate.py::test_w7_r6_p1_7_pr_review_firewall_blocks_build_s"
-            "ystem_requires_and_workflow_run_steps tests/test_w63_zero_self_invention_prove"
-            "nance_gate.py::test_w7_r6_p2_5_base_debt_register_retrieval_failure_fails_clos"
-            "ed tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_d_boil"
-            "erplate_init_blocks_arbitrary_subscripts_and_shadowed_typing tests/test_w63_ze"
-            "ro_self_invention_provenance_gate.py::test_w7_r7_p1_e_workflow_run_firewall_do"
-            "es_not_truncate_at_quoted_hash tests/test_w63_zero_self_invention_provenance_g"
-            "ate.py::test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_lf_paths tests/"
-            "test_w63_zero_self_invention_provenance_gate.py::test_w7_r8_p1_03_unquoted_cmd"
-            "sub_hash_suffix_does_not_hide_pr_agent tests/test_w89_upstream_discovery_and_p"
-            "romotion_sota.py::TestLivePromotionStateMachine::runTest tests/test_w89_upstre"
-            "am_discovery_and_promotion_sota.py::test_compute_causal_market_regime_prefix_n"
-            "on_lookahead 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_de"
-            "tect_skchange_regime_anomalies_rejects_bad_inputs[empty]' 'tests/test_w89_upst"
-            "ream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_re"
-            "jects_bad_inputs[nan_value]' 'tests/test_w89_upstream_discovery_and_promotion_"
-            "sota.py::test_detect_skchange_regime_anomalies_rejects_bad_inputs[neg_inf]' 't"
-            "ests/test_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_r"
-            "egime_anomalies_rejects_bad_inputs[pos_inf]' tests/test_w89_upstream_discovery"
-            "_and_promotion_sota.py::test_detect_skchange_regime_anomalies_stationary_and_s"
-            "hift tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_b"
-            "ar_schema_and_causal_validation_pass 'tests/test_w89_upstream_discovery_and_pr"
-            "omotion_sota.py::test_discovery_validate_causal_bars_rejects_invalid_frames[in"
-            "verted_high_low]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::te"
-            "st_discovery_validate_causal_bars_rejects_invalid_frames[nan_close]' 'tests/te"
-            "st_w89_upstream_discovery_and_promotion_sota.py::test_discovery_validate_causa"
-            "l_bars_rejects_invalid_frames[negative_volume]' 'tests/test_w89_upstream_disco"
-            "very_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_invali"
-            "d_frames[non_positive_open]' 'tests/test_w89_upstream_discovery_and_promotion_"
-            "sota.py::test_discovery_validate_causal_bars_rejects_invalid_frames[post_wall_"
-            "timestamp]' tests/test_w89_upstream_discovery_and_promotion_sota.py::test_live"
-            "_promotion_paper_to_promoted_to_demoted_liveness tests/test_w89_upstream_disco"
-            "very_and_promotion_sota.py::test_river_adwin_detects_step_shift_and_ignores_st"
-            "ationary tests/test_w89_upstream_discovery_and_promotion_sota.py::test_rupture"
-            "s_pelt_threshold_parity_short_and_shifted tests/test_wave27_banked_api_sota_wo"
-            "rkloads.py::test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders 'te"
-            "sts/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschem"
-            "a_rejects_governance_drift[allow_admin_bypass]' 'tests/test_wave27_lane_upstre"
-            "am_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance_drift["
-            "bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_"
-            "contract_jsonschema_rejects_governance_drift[missing_trading_lane]' 'tests/tes"
-            "t_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejec"
-            "ts_governance_drift[non_https_upstream_url]' 'tests/test_wave27_lane_upstream_"
-            "wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance_drift[non"
-            "zero_p0_cap]' tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_co"
-            "ntract_passes_draft_2020_12_jsonschema tests/test_wave3_cv_e2e_verifier.py::te"
-            "st_cv_e2e_verifier_real_pillow_png_luma_and_blank_frame_rejection tests/test_w"
-            "ave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_and_risk_kernel_d"
-            "igest tests/test_wave3_subsecond_and_post_alert_grader.py::test_verified_ta14_"
-            "turning_point_exports tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r"
-            "2_p1_01_schedule_and_space_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_"
-            "12_p1_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedul"
-            "e_before_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_"
-            "03_simultaneous_s3_filings_without_accession_do_not_collapse tests/test_wave6_"
-            "sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared_accession_dilution_veto_"
-            "is_order_invariant tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p"
-            "1_08_convergence_gate_blocks_annassign_annotation_bypass tests/test_wave6_sent"
-            "inel_r1_12_p1_closure.py::test_w6_r3_iso_comma_fractional_ns_and_lowercase_t_r"
-            "eject_lookahead tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_push"
-            "down_blocks_lowercase_t_and_unparseable_nonempty_before_collect tests/test_wav"
-            "e6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_01_week_date_plus_1ns_rejected_"
-            "fail_closed tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_02_ma"
-            "lformed_tz_minutes_rejected_fail_closed tests/test_wave6_sentinel_r1_12_p1_clo"
-            "sure.py::test_w6_r4_p1_03_polars_basic_iso_z_and_row_order_preserve_s3_veto te"
-            "sts/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_malfor"
-            "med_double_colon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_12_"
-            "p1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_an"
-            "d_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p1_01_decl"
-            "ared_property_raising_attribute_error_fails_closed tests/test_wave6_sentinel_r"
-            "1_12_p1_closure.py::test_w7_r10_p1_02_unverified_s3_header_error_blocks_cataly"
-            "st_confirmed tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p1_03_"
-            "duplicate_424b5_never_fabricates_debt_exemption_across_records tests/test_wave"
-            "6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_01_load_sec_catalyst_schedule_p"
-            "reserves_exact_ns_acceptance tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
-            "st_w7_r5_p1_01_subnanosecond_trigger_floors_never_admits_future_filing tests/t"
-            "est_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_trai"
-            "ling_zero_s3_still_blocks tests/test_wave6_sentinel_r1_12_p1_closure.py::test_"
-            "w7_r5_p1_03_minute_precision_iso_parses_in_python_and_blocks_s3 tests/test_wav"
-            "e6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_04_non_ascii_unicode_digits_rej"
-            "ected_python_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7"
-            "_r5_p1_05_and_06_polars_rejects_leap_second_and_ns_overflow_years tests/test_w"
-            "ave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p2_01_boundary_overflow_fails_cl"
-            "osed_without_exceptions tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7"
-            "_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polars t"
-            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p1_02_multi_timestamp"
-            "_rw_cannot_clear_active_s3_veto tests/test_wave6_sentinel_r1_12_p1_closure.py:"
-            ":test_w7_r6_p2_01_polars_clamps_typed_datetime_and_pre_epoch_utc_window tests/"
-            "test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r7_p1_a_multi_timestamp_rw_ob"
-            "ject_wrapper_and_offline_parquet tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w7_r7_p2_a_huge_known_at_ns_fails_closed_without_overflow_error tests/t"
-            "est_wave6_sentinel_r1_12_p1_closure.py::test_w7_r8_p1_01_older_rw_with_later_k"
-            "nown_at_ns_never_clears_newer_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash tests/t"
-            "est_wave6_sentinel_r1_12_p1_closure.py::test_w7_r8_p2_02_property_raising_valu"
-            "e_error_on_backing_fails_closed tests/test_wave6_sentinel_r1_12_p1_closure.py:"
-            ":test_w7_r9_p1_01_02_acceptance_ns_never_promoted_from_known_at_ns tests/test_"
-            "wave6_sentinel_r1_12_p1_closure.py::test_w7_r9_p1_03_duplicate_8k_benign_befor"
-            "e_atm_never_drops_dilution_veto tests/test_wave6_sentinel_r1_12_p1_closure.py:"
-            ":test_w7_r9_p1_04_live_edgar_header_exception_fails_closed_no_eod_fallback tes"
-            "ts/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r9_p2_01_filing_property_r"
-            "aising_value_error_fails_closed"
+            "taskset -c 44-59 nice -n 10 unshare --user --map-current-user --net uv run"
+            " --frozen --no-sync python -m pytest -p no:xdist -p no:cacheprovider --bas"
+            'etemp="$T/run" --tb=short -q --junitxml=.github/test-durations-delta.xml t'
+            "ests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_allows_pin"
+            "ned_upstreams_and_httpx2 'tests/test_ast_grep_evals_upstream_guard.py::tes"
+            "t_evals_ast_grep_detects_forbidden_patterns[bad_aliased_eval.py]' 'tests/t"
+            "est_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidde"
+            "n_patterns[bad_backslash_import_litellm.py]' 'tests/test_ast_grep_evals_up"
+            "stream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_backsl"
+            "ash_multi_import_litellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py"
+            "::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_alias_fstring"
+            ".py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_de"
+            "tects_forbidden_patterns[bad_getattr_alias_import_module.py]' 'tests/test_"
+            "ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pa"
+            "tterns[bad_getattr_alias_join_list.py]' 'tests/test_ast_grep_evals_upstrea"
+            "m_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_ali"
+            "as_join_suffix.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eva"
+            "ls_ast_grep_detects_forbidden_patterns[bad_getattr_alias_split_imp.py]' 't"
+            "ests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_fo"
+            "rbidden_patterns[bad_getattr_x_module_import_module.py]' 'tests/test_ast_g"
+            "rep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pattern"
+            "s[bad_getattribute_alias_split.py]' 'tests/test_ast_grep_evals_upstream_gu"
+            "ard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_import_module_l"
+            "itellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_g"
+            "rep_detects_forbidden_patterns[bad_langchain_from_import.py]' 'tests/test_"
+            "ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pa"
+            "tterns[bad_litellm_import.py]' 'tests/test_ast_grep_evals_upstream_guard.p"
+            "y::test_evals_ast_grep_detects_forbidden_patterns[bad_live_exec_true.py]' "
+            "'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_"
+            "forbidden_patterns[bad_multi_import_litellm.py]' 'tests/test_ast_grep_eval"
+            "s_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_no"
+            "nliteral_exec.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eval"
+            "s_ast_grep_detects_forbidden_patterns[bad_nonliteral_import_module.py]' 't"
+            "ests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_fo"
+            "rbidden_patterns[bad_sys_modules_alias.py]' 'tests/test_ast_grep_evals_ups"
+            "tream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_yfinanc"
+            "e_import.py]' tests/test_ast_grep_evals_upstream_guard.py::test_live_evals"
+            "_pass_ast_grep_scan tests/test_dual_machine_remote.py::test_remote_profile"
+            "s_exclude_openclaw_from_default_grants tests/test_e2e_1000rpm_ecosystem_re"
+            "solution.py::test_tier1_f6_mcp_smoke_cli_returns_11_tools_and_fail_closed "
+            "tests/test_hypothesis_stateful_invariants.py::TestBankedApiPoolLedgerState"
+            "Machine::runTest tests/test_hypothesis_stateful_invariants.py::TestDetPreG"
+            "ateAndTvAlertStateMachine::runTest tests/test_hypothesis_stateful_invarian"
+            "ts.py::TestImmutableRiskKernelStateMachine::runTest tests/test_mcp_server."
+            "py::test_fastmcp_registry_all_11_tools_and_dispatch tests/test_mcp_server."
+            "py::test_manifests_ranking tests/test_mcp_server.py::test_mcp_watchlist_tv"
+            "_sync 'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_ser"
+            "ver_side[default]' 'tests/test_mcp_server.py::test_read_only_stdio_omits_t"
+            "he_stager_server_side[read-only]' tests/test_mcp_server.py::test_readonly_"
+            "entry_registers_exactly_two_tools_and_keeps_eleven_stdio tests/test_tv_pin"
+            "e_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_math_to_immu"
+            "table_risk_kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_"
+            "pine_v6_companion_contract_loc_plots_and_alerts 'tests/test_tv_publisher_c"
+            "ontracts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonsche"
+            "ma[live_meta_trend_manifest.v1.schema.json-meta-rows-not-an-array]' 'tests"
+            "/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fail_c"
+            "losed_under_jsonschema[tv_alert_publication.v1.schema.json-alert-alerts-no"
+            "t-an-array]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_"
+            "validate_and_fail_closed_under_jsonschema[tv_publication_receipt.v1.schema"
+            ".json-receipt-byte_length-not-an-integer]' 'tests/test_tv_publisher_contra"
+            "cts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[tv"
+            "_watchlist_sync_payload.v2.schema.json-display-sections-not-an-array]' 'te"
+            "sts/test_tv_publisher_contracts.py::test_governed_schemas_are_valid_draft_"
+            "2020_12_with_model_parity[live_meta_trend_manifest.v1.schema.json-MetaMani"
+            "fest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_va"
+            "lid_draft_2020_12_with_model_parity[tv_alert_publication.v1.schema.json-Al"
+            "ertManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas"
+            "_are_valid_draft_2020_12_with_model_parity[tv_publication_receipt.v1.schem"
+            "a.json-PublicationReceipt]' 'tests/test_tv_publisher_contracts.py::test_go"
+            "verned_schemas_are_valid_draft_2020_12_with_model_parity[tv_subminute_aler"
+            "t_receipt.v1.schema.json-SubMinuteAlertReceipt]' 'tests/test_tv_publisher_"
+            "contracts.py::test_governed_schemas_are_valid_draft_2020_12_with_model_par"
+            "ity[tv_watchlist_sync_payload.v2.schema.json-DisplayPayload]' tests/test_t"
+            "v_publisher_contracts.py::test_nested_nullability_drift_is_rejected_by_sha"
+            "pe_parity tests/test_tv_publisher_integration.py::test_publisher_has_no_de"
+            "cision11_intake tests/test_w61_pine_isticks_guard.py::test_display_alerts_"
+            "require_confirmed_bars tests/test_w61_pine_isticks_guard.py::test_w61_pine"
+            "_isticks_guards_request_volume_delta_and_request_security tests/test_w61_p"
+            "ine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_ht"
+            "f_inputs tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_c"
+            "onstitutional_agents_md_and_review_md_codify_provenance_law tests/test_w63"
+            "_zero_self_invention_provenance_gate.py::test_w63_live_repo_zero_self_inve"
+            "ntion_provenance_gate_passes tests/test_w63_zero_self_invention_provenance"
+            "_gate.py::test_w63_negative_debt_register_cap_overflow_and_new_unmapped_ru"
+            "nner_fail_gate 'tests/test_w63_zero_self_invention_provenance_gate.py::tes"
+            "t_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[Agent-Field"
+            "/pr-af-pr-af]' 'tests/test_w63_zero_self_invention_provenance_gate.py::tes"
+            "t_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[LegoX/LegoR"
+            "eview-legoreview]' 'tests/test_w63_zero_self_invention_provenance_gate.py:"
+            ":test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[The-PR-"
+            "Agent/pr-agent-pr-agent]' 'tests/test_w63_zero_self_invention_provenance_g"
+            "ate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps["
+            "block/review-block-review]' 'tests/test_w63_zero_self_invention_provenance"
+            "_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_dep"
+            "s[kodustech/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_proven"
+            "ance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in"
+            "_deps[miracodeai/mira-mira-reviewer]' 'tests/test_w63_zero_self_invention_"
+            "provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_bloc"
+            "ked_in_deps[seoes/proval-proval]' 'tests/test_w63_zero_self_invention_prov"
+            "enance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_"
+            "in_deps[steph-dove/klaussy-agents-klaussy-agents]' 'tests/test_w63_zero_se"
+            "lf_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_fr"
+            "ameworks_blocked_in_deps[the-open-engine/zeroshot-zeroshot]' tests/test_w6"
+            "3_zero_self_invention_provenance_gate.py::test_w63_negative_invalid_how_ow"
+            "n_logic_and_missing_adr_fail_gate 'tests/test_w63_zero_self_invention_prov"
+            "enance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals"
+            "/unmapped_custom_eval.py]' 'tests/test_w63_zero_self_invention_provenance_"
+            "gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapp"
+            "ed_grader.cjs]' 'tests/test_w63_zero_self_invention_provenance_gate.py::te"
+            "st_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_harness."
+            "mjs]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_neg"
+            "ative_unmapped_synthetic_file_fails_gate[pine/pure_upstream/unmapped_indic"
+            "ator.pine]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w"
+            "63_negative_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_run"
+            "ner.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_"
+            "negative_unmapped_synthetic_file_fails_gate[scripts/unmapped_helper.sh]' '"
+            "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_u"
+            "nmapped_synthetic_file_fails_gate[src/tier0_sota/unmapped_helper.py]' test"
+            "s/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_5_executa"
+            "ble_init_py_rhs_and_annotation_cannot_bypass_provenance tests/test_w63_zer"
+            "o_self_invention_provenance_gate.py::test_w7_r6_p1_6_non_ascii_and_quoted_"
+            "tracked_paths_discovered_via_nul_delimited_git tests/test_w63_zero_self_in"
+            "vention_provenance_gate.py::test_w7_r6_p1_7_pr_review_firewall_blocks_buil"
+            "d_system_requires_and_workflow_run_steps tests/test_w63_zero_self_inventio"
+            "n_provenance_gate.py::test_w7_r6_p2_5_base_debt_register_retrieval_failure"
+            "_fails_closed tests/test_w63_zero_self_invention_provenance_gate.py::test_"
+            "w7_r7_p1_d_boilerplate_init_blocks_arbitrary_subscripts_and_shadowed_typin"
+            "g tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_e_w"
+            "orkflow_run_firewall_does_not_truncate_at_quoted_hash tests/test_w63_zero_"
+            "self_invention_provenance_gate.py::test_w7_r7_p2_c_git_ls_files_raw_bytes_"
+            "preserves_cr_vs_lf_paths tests/test_w63_zero_self_invention_provenance_gat"
+            "e.py::test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent "
+            "tests/test_w89_upstream_discovery_and_promotion_sota.py::TestLivePromotion"
+            "StateMachine::runTest tests/test_w89_upstream_discovery_and_promotion_sota"
+            ".py::test_compute_causal_market_regime_prefix_non_lookahead 'tests/test_w8"
+            "9_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_an"
+            "omalies_rejects_bad_inputs[empty]' 'tests/test_w89_upstream_discovery_and_"
+            "promotion_sota.py::test_detect_skchange_regime_anomalies_rejects_bad_input"
+            "s[nan_value]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::te"
+            "st_detect_skchange_regime_anomalies_rejects_bad_inputs[neg_inf]' 'tests/te"
+            "st_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regi"
+            "me_anomalies_rejects_bad_inputs[pos_inf]' tests/test_w89_upstream_discover"
+            "y_and_promotion_sota.py::test_detect_skchange_regime_anomalies_stationary_"
+            "and_shift tests/test_w89_upstream_discovery_and_promotion_sota.py::test_di"
+            "scovery_bar_schema_and_causal_validation_pass 'tests/test_w89_upstream_dis"
+            "covery_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_"
+            "invalid_frames[inverted_high_low]' 'tests/test_w89_upstream_discovery_and_"
+            "promotion_sota.py::test_discovery_validate_causal_bars_rejects_invalid_fra"
+            "mes[nan_close]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::"
+            "test_discovery_validate_causal_bars_rejects_invalid_frames[negative_volume"
+            "]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discover"
+            "y_validate_causal_bars_rejects_invalid_frames[non_positive_open]' 'tests/t"
+            "est_w89_upstream_discovery_and_promotion_sota.py::test_discovery_validate_"
+            "causal_bars_rejects_invalid_frames[post_wall_timestamp]' tests/test_w89_up"
+            "stream_discovery_and_promotion_sota.py::test_live_promotion_paper_to_promo"
+            "ted_to_demoted_liveness tests/test_w89_upstream_discovery_and_promotion_so"
+            "ta.py::test_river_adwin_detects_step_shift_and_ignores_stationary tests/te"
+            "st_w89_upstream_discovery_and_promotion_sota.py::test_ruptures_pelt_thresh"
+            "old_parity_short_and_shifted tests/test_wave27_banked_api_sota_workloads.p"
+            "y::test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders 'tests/t"
+            "est_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema"
+            "_rejects_governance_drift[allow_admin_bypass]' 'tests/test_wave27_lane_ups"
+            "tream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance"
+            "_drift[bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py::test_lan"
+            "e_upstream_contract_jsonschema_rejects_governance_drift[missing_trading_la"
+            "ne]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contra"
+            "ct_jsonschema_rejects_governance_drift[non_https_upstream_url]' 'tests/tes"
+            "t_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_r"
+            "ejects_governance_drift[nonzero_p0_cap]' tests/test_wave27_lane_upstream_w"
+            "iring.py::test_lane_upstream_contract_passes_draft_2020_12_jsonschema test"
+            "s/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are"
+            "_absent tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612"
+            "_stops_and_risk_kernel_digest tests/test_wave6_sentinel_r1_12_p1_closure.p"
+            "y::test_w6_r2_p1_01_schedule_and_space_iso_preserve_exact_ns tests/test_wa"
+            "ve6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_ac"
+            "ceptance_and_schedule_before_collect tests/test_wave6_sentinel_r1_12_p1_cl"
+            "osure.py::test_w6_r2_p1_03_simultaneous_s3_filings_without_accession_do_no"
+            "t_collapse tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04"
+            "_shared_accession_dilution_veto_is_order_invariant tests/test_wave6_sentin"
+            "el_r1_12_p1_closure.py::test_w6_r2_p1_08_convergence_gate_blocks_annassign"
+            "_annotation_bypass tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_"
+            "r3_iso_comma_fractional_ns_and_lowercase_t_reject_lookahead tests/test_wav"
+            "e6_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_blocks_lowercase_t_an"
+            "d_unparseable_nonempty_before_collect tests/test_wave6_sentinel_r1_12_p1_c"
+            "losure.py::test_w6_r4_p1_01_week_date_plus_1ns_rejected_fail_closed tests/"
+            "test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_02_malformed_tz_min"
+            "utes_rejected_fail_closed tests/test_wave6_sentinel_r1_12_p1_closure.py::t"
+            "est_w6_r4_p1_03_polars_basic_iso_z_and_row_order_preserve_s3_veto tests/te"
+            "st_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_malforme"
+            "d_double_colon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_1"
+            "2_p1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_pyt"
+            "hon_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_"
+            "p1_01_declared_property_raising_attribute_error_fails_closed tests/test_wa"
+            "ve6_sentinel_r1_12_p1_closure.py::test_w7_r10_p1_02_unverified_s3_header_e"
+            "rror_blocks_catalyst_confirmed tests/test_wave6_sentinel_r1_12_p1_closure."
+            "py::test_w7_r10_p1_03_duplicate_424b5_never_fabricates_debt_exemption_acro"
+            "ss_records tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_0"
+            "1_load_sec_catalyst_schedule_preserves_exact_ns_acceptance tests/test_wave"
+            "6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_01_subnanosecond_trigger_flo"
+            "ors_never_admits_future_filing tests/test_wave6_sentinel_r1_12_p1_closure."
+            "py::test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks tests/"
+            "test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precision"
+            "_iso_parses_in_python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_clo"
+            "sure.py::test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_pol"
+            "ars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06"
+            "_polars_rejects_leap_second_and_ns_overflow_years tests/test_wave6_sentine"
+            "l_r1_12_p1_closure.py::test_w7_r5_p2_01_boundary_overflow_fails_closed_wit"
+            "hout_exceptions tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_"
+            "p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polars t"
+            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p1_02_multi_times"
+            "tamp_rw_cannot_clear_active_s3_veto tests/test_wave6_sentinel_r1_12_p1_clo"
+            "sure.py::test_w7_r6_p2_01_polars_clamps_typed_datetime_and_pre_epoch_utc_w"
+            "indow tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r7_p1_a_multi"
+            "_timestamp_rw_object_wrapper_and_offline_parquet tests/test_wave6_sentinel"
+            "_r1_12_p1_closure.py::test_w7_r7_p2_a_huge_known_at_ns_fails_closed_withou"
+            "t_overflow_error tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r8"
+            "_p1_01_older_rw_with_later_known_at_ns_never_clears_newer_s3 tests/test_wa"
+            "ve6_sentinel_r1_12_p1_closure.py::test_w7_r8_p2_01_uint64_oversized_known_"
+            "at_ns_parquet_does_not_crash tests/test_wave6_sentinel_r1_12_p1_closure.py"
+            "::test_w7_r8_p2_02_property_raising_value_error_on_backing_fails_closed te"
+            "sts/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r9_p1_01_02_acceptanc"
+            "e_ns_never_promoted_from_known_at_ns tests/test_wave6_sentinel_r1_12_p1_cl"
+            "osure.py::test_w7_r9_p1_03_duplicate_8k_benign_before_atm_never_drops_dilu"
+            "tion_veto tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r9_p1_04_"
+            "live_edgar_header_exception_fails_closed_no_eod_fallback tests/test_wave6_"
+            "sentinel_r1_12_p1_closure.py::test_w7_r9_p2_01_filing_property_raising_val"
+            "ue_error_fails_closed"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "af8e97751a4143aa296bc560bb085bc3883dab77e3cd81597e8454654e688069",
-        "delta_pairs_sha256": ("dc955e843765502934da90a5a12a910c5db19a6c6b9a7fde98ea408d6e078d34"),
+        "junit_xml_sha256": "39503cd07ac01b360d56a6ac3acdbe73012828bf94cb0751879e5a8bc92e67aa",
+        "delta_pairs_sha256": ("816b37354ef397e583433e051653a666e2dc1b58f8a9288cbe9d71852c37a6d5"),
     },
-    "pair_count": 11065,
-    "pairs_sha256": "16a572865dd28b8c25f23e5d1534f7c817b0540a920b54e970629432ae48096f",
-    "provenance_sha256": "4980b1393a4009bf04d8faae5305a7d63b43e2f31ae3da9fbed76988218f7943",
+    "pair_count": 10891,
+    "pairs_sha256": "be93d940968d4eebba2d319a3cd9cabfed93145260102edccb6a0bbe04043edb",
+    "provenance_sha256": "ec4bb52c45b65ba200ed28034ace238b77626a770c354d70b77795de168c00e7",
 }
 
 
