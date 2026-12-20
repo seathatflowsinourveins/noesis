@@ -11,6 +11,7 @@ import ast
 import contextlib
 import copy
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -71,69 +72,9 @@ FIREWALLED_PR_REVIEW_FRAMEWORKS: dict[str, tuple[str, ...]] = {
     "LegoX/LegoReview": ("legoreview", "lego-review"),
 }
 
-# Canonical normalized banned distributions enforced in upstream-map.toml, pyproject.toml, uv.lock.
-REQUIRED_BANNED_DISTRIBUTIONS: frozenset[str] = frozenset(
-    {
-        "abides",
-        "alphalens",
-        "alphalens-reloaded",
-        "backtesting",
-        "backtrader",
-        "bandit",
-        "black",
-        "ccxt",
-        "clearml",
-        "dash",
-        "deepeval",
-        "fingpt",
-        "finrl",
-        "flake8",
-        "freqtrade",
-        "gradio",
-        "hummingbot",
-        "ib-async",
-        "isort",
-        "jesse",
-        "mkdocs",
-        "mkdocs-material",
-        "mlfinlab",
-        "mypy",
-        "neptune",
-        "nicegui",
-        "osv-scanner",
-        "pandas-datareader",
-        "pandas-ta",
-        "pandas-ta-classic",
-        "pre-commit",
-        "prefect",
-        "py-vollib",
-        "pybroker",
-        "pynecore",
-        "pypfopt",
-        "pyportfolioopt",
-        "pyright",
-        "quantstats",
-        "rd-agent",
-        "rdagent",
-        "riskfolio",
-        "riskfolio-lib",
-        "sktime",
-        "streamlit",
-        "ta-lib",
-        "talib",
-        "tcapy",
-        "tradingview-scraper",
-        "tradingview-screener",
-        "tradingview-ta",
-        "tvdatafeed",
-        "vectorbt",
-        "vollib",
-        "wandb",
-        "yfinance",
-        "zipline",
-        "zipline-reloaded",
-    }
-)
+# The lane contract also bans two library-only names (abides, talib) and two other packages.
+CONTRACT_ONLY_PACKAGES = frozenset({"abides", "talib", "cdp-tradingview-mcp", "flake8-bugbear"})
+BANNED_PACKAGE_CANARIES = frozenset({"yfinance", "backtrader", "ta-lib", "streamlit"})
 
 FORBIDDEN_BROKER_AND_CDP_PORTS: frozenset[int] = frozenset({4001, 7496, 8796, 8798, 9223})
 FORBIDDEN_LIVE_ALPACA_HOSTS: frozenset[str] = frozenset({"api.alpaca.markets"})
@@ -1247,6 +1188,8 @@ def validate_banned_distribution_firewall(
     upstream_doc: dict[str, Any],
     pyproject_text: str,
     uv_lock_text: str,
+    *,
+    contract_names: list[str] | None = None,
 ) -> list[str]:
     """Verify upstream-map.toml banned-dist parity and zero banned dists in pyproject/uv.lock."""
     errors: list[str] = []
@@ -1272,14 +1215,27 @@ def validate_banned_distribution_firewall(
     if dup_pkgs:
         errors.append(f"duplicate_banned_packages:{sorted(dup_pkgs)}")
 
+    if contract_names is None:
+        path = REPO_ROOT / "evals/lane_upstream_wiring/lane_upstream_contract.json"
+        contract_names = json.loads(path.read_text(encoding="utf-8"))["prohibited_patterns"][
+            "banned_package_names"
+        ]
+    if not isinstance(contract_names, list) or not all(
+        isinstance(name, str) and name.strip() for name in contract_names
+    ):
+        return [*errors, "invalid_contract_banned_package_names"]
+    contract = {_normalize_pkg_name(name) for name in contract_names}
+    if missing := seen_pkgs - contract:
+        errors.append(f"missing_contract_packages:{sorted(missing)}")
+    if (extra := contract - seen_pkgs) != CONTRACT_ONLY_PACKAGES:
+        errors.append(f"unexpected_contract_only_packages:{sorted(extra)}")
+    if missing := BANNED_PACKAGE_CANARIES - seen_pkgs:
+        errors.append(f"missing_banned_package_canaries:{sorted(missing)}")
+
     declared_banned = set(seen_pkgs)
     for item in raw_libs:
         if isinstance(item, str) and item.strip():
             declared_banned.add(_normalize_pkg_name(item))
-
-    missing = sorted(REQUIRED_BANNED_DISTRIBUTIONS - declared_banned)
-    if missing:
-        errors.append(f"missing_banned_distributions:{missing}")
 
     py_pkgs, _ = _extract_pyproject_dependency_tokens(tomllib.loads(pyproject_text))
     lock_pkgs, _ = _extract_uv_lock_tokens(tomllib.loads(uv_lock_text))
@@ -1598,57 +1554,30 @@ def _inspect_command_network_tokens(
     return errors
 
 
-def _verify_caddyfile_loopback_only(
-    repo_root: Path,
-    svc_cfg: dict[str, Any],
-    forbidden_ports: frozenset[int],
-) -> list[str]:
-    """Verify the authorized tearsheets host-network Caddy service binds strictly 127.0.0.1."""
+def _verify_caddyfile_sites(repo_root: Path, forbidden_ports: frozenset[int]) -> list[str]:
+    """Check policy-supplied ports and require the loopback bind at site depth."""
+    # test_grand_reset_kit owns the mount, site count and bind targets. test_dual_machine_remote
+    # pins the site addresses and Tailscale hosts. A nested bind must not satisfy the site.
     errors: list[str] = []
-    vols = [str(v) for v in (svc_cfg.get("volumes") or [])]
-    if not any("./Caddyfile:/etc/caddy/Caddyfile" in v for v in vols):
-        errors.append("tearsheets_missing_caddyfile_mount")
-    caddy_path = repo_root / "docker" / "Caddyfile"
-    if not caddy_path.is_file():
-        return [*errors, "tearsheets_missing_caddyfile"]
-    raw_lines = [
-        ln.split("#", 1)[0].strip()
-        for ln in caddy_path.read_text(encoding="utf-8").splitlines()
-        if ln.split("#", 1)[0].strip()
-    ]
     depth = 0
-    in_site_block = False
     site_header = ""
     site_has_loopback_bind = False
-    site_count = 0
-    for line in raw_lines:
+    for raw in (repo_root / "docker/Caddyfile").read_text(encoding="utf-8").splitlines():
+        line = raw.partition("#")[0].strip()
         if depth == 0:
-            if line == "{":
+            if line.endswith("{"):
                 depth = 1
-                in_site_block = False
-            elif line.endswith("{"):
-                depth = 1
-                in_site_block = True
                 site_header = line[:-1].strip()
                 site_has_loopback_bind = False
-                site_count += 1
                 for port_m in _COLON_PORT_RE.finditer(site_header):
                     if int(port_m.group(1)) in forbidden_ports:
                         errors.append(f"tearsheets_caddyfile_forbidden_port:{site_header}")
             continue
-        if in_site_block and depth == 1 and line.startswith("bind "):
-            bind_targets = line.split()[1:]
-            if bind_targets == ["127.0.0.1"]:
-                site_has_loopback_bind = True
-            else:
-                errors.append(f"tearsheets_caddyfile_non_loopback_bind:{site_header}:{line}")
+        if depth == 1 and line.split() == ["bind", "127.0.0.1"]:
+            site_has_loopback_bind = True
         depth += line.count("{") - line.count("}")
-        if depth == 0 and in_site_block:
-            if not site_has_loopback_bind:
-                errors.append(f"tearsheets_caddyfile_missing_bind_loopback:{site_header}")
-            in_site_block = False
-    if site_count == 0:
-        errors.append("tearsheets_caddyfile_no_site_blocks")
+        if depth == 0 and site_header and not site_has_loopback_bind:
+            errors.append(f"tearsheets_caddyfile_missing_bind_loopback:{site_header}")
     return errors
 
 
@@ -1728,9 +1657,7 @@ def validate_compose_network_hardening(
             is_host_net = nm_lower == "host" or svc_name in dir_host_svcs or is_service_host_net
             if nm_lower == "host":
                 if (rel, svc_name) == AUTHORIZED_HOST_NETWORK_CADDY_SERVICE:
-                    errors.extend(
-                        _verify_caddyfile_loopback_only(repo_root, svc_cfg, forbidden_ports)
-                    )
+                    errors.extend(_verify_caddyfile_sites(repo_root, forbidden_ports))
                 else:
                     errors.append(f"forbidden_compose_network_mode_host:{scope}")
             elif is_service_host_net:
@@ -1909,6 +1836,21 @@ def _assert_w126_firewall_and_network_self_tests(tmp_path: Path) -> None:
     errs_dup = validate_banned_distribution_firewall(doc_dup, clean_py, clean_lock)
     _require("duplicate_banned_packages:['ib-async']" in errs_dup, str(errs_dup))
 
+    # A library alias must not mask a package dropped on either side.
+    packages = sorted(BANNED_PACKAGE_CANARIES)
+    contract = [*packages, *CONTRACT_ONLY_PACKAGES]
+    for mapped, names, expected in (
+        ([*packages, "Demo_Pkg"], contract, "missing_contract_packages"),
+        (packages, [*contract, "demo-pkg"], "unexpected_contract_only_packages"),
+        (packages, packages, "unexpected_contract_only_packages"),
+        ([], [], "missing_banned_package_canaries"),
+    ):
+        doc = {"rules": {"banned_packages": mapped, "banned_libraries": ["demo-pkg"]}}
+        errors = validate_banned_distribution_firewall(
+            doc, clean_py, clean_lock, contract_names=names
+        )
+        _require(any(e.startswith(f"{expected}:") for e in errors), str(errors))
+
     # 2. Strict live Alpaca URL authority parsing (NFKC/IDNA, multi-@, userinfo, whitespace/tab).
     for rejected_url in (
         "https://api.alpaca.markets",
@@ -2017,18 +1959,14 @@ def _assert_w126_firewall_and_network_self_tests(tmp_path: Path) -> None:
         str(compose_errs),
     )
 
-    # Cross-file override of authorized host-networked service + Caddyfile regression fail closed.
+    # A nested bind cannot protect the site, and a Compose override cannot widen the listener.
     caddy_root = tmp_path / "caddy_override_checks"
     (caddy_root / "docker").mkdir(parents=True)
     (caddy_root / "docker" / "Caddyfile").write_text(
-        "http://:18793 {\n  file_server\n}\n", encoding="utf-8"
+        "http://:18793 {\n  handle {\n    bind 127.0.0.1\n  }\n}\n", encoding="utf-8"
     )
     (caddy_root / "docker" / "compose.sota.yml").write_text(
-        "services:\n"
-        "  tearsheets:\n"
-        "    network_mode: host\n"
-        "    volumes:\n"
-        "      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n",
+        "services:\n  tearsheets:\n    network_mode: host\n",
         encoding="utf-8",
     )
     (caddy_root / "docker" / "compose.override.yaml").write_text(
@@ -2037,7 +1975,8 @@ def _assert_w126_firewall_and_network_self_tests(tmp_path: Path) -> None:
         '    command: ["caddy", "file-server", "--listen", "0.0.0.0:18793"]\n',
         encoding="utf-8",
     )
-    caddy_errs = validate_compose_network_hardening(caddy_root)
+    caddy_errs = validate_compose_network_hardening(caddy_root, forbidden_ports=frozenset({18793}))
+    _require("tearsheets_caddyfile_forbidden_port:http://:18793" in caddy_errs, str(caddy_errs))
     _require(
         any("tearsheets_caddyfile_missing_bind_loopback" in e for e in caddy_errs),
         str(caddy_errs),
