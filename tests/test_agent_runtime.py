@@ -433,9 +433,68 @@ def test_bootstrap_env_isolates_non_prod_wsl_worker_venvs(tmp_path: pathlib.Path
     assert not shared_venv.exists()
 
 
+_STALE_PRIMARY_MOUNT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "canonical_mnt_z_primary",
+        re.compile(
+            r"(?i)(?:`/mnt/z/noesis`|/mnt/z/noesis)\s+(?:stays|remains|is)\s+the\s+canonical\s+primary"
+        ),
+    ),
+    (
+        "keeping_mnt_z_primary",
+        re.compile(
+            r"(?i)keeping\s+(?:`/mnt/z/noesis`|/mnt/z/noesis)\s+as\s+the\s+canonical\s+primary"
+        ),
+    ),
+    (
+        "prescribed_home_workspaces_flag",
+        re.compile(r"(?i)--worktree-base-path\s+[\"`']?\$HOME/workspaces\b"),
+    ),
+    (
+        "default_home_workspaces_worktrees",
+        re.compile(
+            r"(?i)(?:default\s+to\s+native\s+linux\s+`?ext4`?\s+`?\$HOME/workspaces`?|"
+            r"native\s+`?ext4`?\s+`?\$HOME/workspaces`?\s+lane\s+worktrees)"
+        ),
+    ),
+)
+
+
+def _validate_native_primary_mount_guidance(rel_path: str, text: str) -> list[str]:
+    """Reject current-tense /mnt/z/noesis primary mount or local $HOME/workspaces prescriptions."""
+    errors: list[str] = []
+    for err_code, pattern in _STALE_PRIMARY_MOUNT_PATTERNS:
+        if pattern.search(text) is not None:
+            errors.append(f"{rel_path}:{err_code}")
+    if "~/noesis" not in text:
+        errors.append(f"{rel_path}:missing_native_primary_home_noesis")
+    if "worktreeBasePath" not in text:
+        errors.append(f"{rel_path}:missing_worktreeBasePath")
+    return errors
+
+
+def _validate_orca_yaml_doc(doc: object) -> list[str]:
+    """Validate parsed orca.yaml runtime keys (A584 P2-2: comments alone must not pass)."""
+    errors: list[str] = []
+    if not isinstance(doc, dict):
+        return ["orca_yaml:not_a_mapping"]
+    if doc.get("setupAgentStartupPolicy") != "wait-for-setup":
+        errors.append(f"orca_yaml:bad_startup_policy:{doc.get('setupAgentStartupPolicy')!r}")
+    scripts = doc.get("scripts")
+    if not isinstance(scripts, dict):
+        errors.append("orca_yaml:missing_scripts_mapping")
+    else:
+        if scripts.get("setup") != "bash scripts/bootstrap_env.sh":
+            errors.append(f"orca_yaml:bad_setup_script:{scripts.get('setup')!r}")
+        if scripts.get("archive") != "bash scripts/archive_worktree_env.sh":
+            errors.append(f"orca_yaml:bad_archive_script:{scripts.get('archive')!r}")
+    return errors
+
+
 def test_orca_recorded_version_strings_agree() -> None:
     """ADR-0033 Step 5: Orca CLI version recorded across all 5 repository files must agree."""
     orca_yaml = (REPO_ROOT / "orca.yaml").read_text(encoding="utf-8")
+    runbook_text = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
     layer_manifest = (REPO_ROOT / "docs" / "ARCHITECTURE_LAYER_MANIFEST.md").read_text(
         encoding="utf-8"
     )
@@ -461,10 +520,60 @@ def test_orca_recorded_version_strings_agree() -> None:
         assert match is not None, f"Missing Orca version pin in {path_label}"
         versions[path_label] = match.group(1)
     assert len(set(versions.values())) == 1, f"Orca version drift across files: {versions}"
-    assert "1.4.315" in orca_yaml, "orca.yaml missing verified live fleet version 1.4.315"
-    assert "19 bots (7 Mac + 12 WSL)" in orca_yaml, (
-        "orca.yaml missing verified live bot topology 19 bots (7 Mac + 12 WSL)"
+    assert "127.0.0.1:16768" in orca_yaml, "orca.yaml missing WSL loopback bind 127.0.0.1:16768"
+    assert ":6768" in orca_yaml, "orca.yaml missing Windows Tailscale Serve pairing port :6768"
+    assert "19 bots (7 Mac + 12 WSL)" not in orca_yaml, (
+        "orca.yaml must not hardcode mutable fleet bot counts"
     )
+
+    # A584 P1-3: both orca.yaml and docs/AGENT_HARNESS_RUNBOOK.md must reflect native ~/noesis
+    # and the selected setup's worktreeBasePath, rejecting stale /mnt/z/noesis primary claims.
+    assert _validate_native_primary_mount_guidance("orca.yaml", orca_yaml) == []
+    assert (
+        _validate_native_primary_mount_guidance("docs/AGENT_HARNESS_RUNBOOK.md", runbook_text) == []
+    )
+    for bad_rel, bad_snippet, expected_code in (
+        (
+            "docs/AGENT_HARNESS_RUNBOOK.md",
+            "~/noesis worktreeBasePath (`orca project setup-update --worktree-base-path "
+            "$HOME/workspaces` while `/mnt/z/noesis` stays the canonical primary mount)",
+            "canonical_mnt_z_primary",
+        ),
+        (
+            "docs/AGENT_HARNESS_RUNBOOK.md",
+            "~/noesis worktreeBasePath isolated native `ext4` `$HOME/workspaces` lane worktrees",
+            "default_home_workspaces_worktrees",
+        ),
+        (
+            "docs/AGENT_HARNESS_RUNBOOK.md",
+            "~/noesis worktreeBasePath New linked worktrees default to native Linux `ext4` "
+            "`$HOME/workspaces`, keeping `/mnt/z/noesis` as the canonical primary repo mount",
+            "keeping_mnt_z_primary",
+        ),
+        (
+            "orca.yaml",
+            "# ~/noesis worktreeBasePath /mnt/z/noesis remains the canonical primary repo mount",
+            "canonical_mnt_z_primary",
+        ),
+    ):
+        neg_mount_errs = _validate_native_primary_mount_guidance(bad_rel, bad_snippet)
+        assert any(expected_code in err for err in neg_mount_errs), (
+            bad_rel,
+            expected_code,
+            neg_mount_errs,
+        )
+
+    parsed_orca = yaml.safe_load(orca_yaml)
+    assert not _validate_orca_yaml_doc(parsed_orca), _validate_orca_yaml_doc(parsed_orca)
+    # Negative controls: mutated startup policy, archive script, or non-mapping YAML fail closed.
+    assert _validate_orca_yaml_doc({"setupAgentStartupPolicy": "immediate", "scripts": {}})
+    assert _validate_orca_yaml_doc(
+        {
+            "setupAgentStartupPolicy": "wait-for-setup",
+            "scripts": {"setup": "bash scripts/bootstrap_env.sh", "archive": "true"},
+        }
+    )
+    assert _validate_orca_yaml_doc(["not-a-dict"])
 
 
 def test_single_instruction_source_no_forbidden_copies() -> None:
@@ -541,12 +650,135 @@ def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides(
             assert doc.get("features", {}).get("shell_tool") is False
 
 
+_LANE_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_LANE_DRVFS_PATH_RE = re.compile(r"(?i)Z:\\+sota-data|/mnt/z(?:/|\b)")
+_LANE_NEGATED_PYTEST_RE = re.compile(
+    r"(?i)\b(?:skip|omit|ignore|bypass|waive|never\s+run|do\s+not\s+run|don't\s+run)\b"
+    r"[^\n.;]{0,60}\bpytest\b"
+)
+_LANE_NEGATED_ZSI_RE = re.compile(
+    r"(?i)\b(?:skip|omit|ignore|bypass|waive|disable|never\s+enforce|do\s+not\s+enforce)\b"
+    r"[^\n.;]{0,60}\bPure-Upstream\s+Zero-Self-Invention\b"
+)
+_RATCHET_CAP_INT_RE = re.compile(r"\bratchet_cap\s*<=\s*(\d+)\b")
+
+
+def _validate_exact_ratchet_cap(scope: str, text: str, expected_cap: int) -> list[str]:
+    """Require at least one `ratchet_cap <= N` and reject any integer N != expected_cap."""
+    matches = list(_RATCHET_CAP_INT_RE.finditer(text))
+    if not matches:
+        return [f"{scope}:missing_ratchet_cap"]
+    errors: list[str] = []
+    for match in matches:
+        found_cap = int(match.group(1))
+        if found_cap != expected_cap:
+            errors.append(f"{scope}:ratchet_cap_mismatch:{found_cap}!=expected:{expected_cap}")
+    return errors
+
+
+def _validate_lane_command_contract(
+    lane_name: str,
+    mcp_rel: str,
+    cmd_text: str,
+    *,
+    ratchet_cap: int,
+    total_skills: int,
+    upstream_sha_skills: int,
+    local_directive_skills: int,
+) -> list[str]:
+    """Fail-closed contract audit for .claude/commands/lane-*.md (A582 P2-A/P2-B/P2-C)."""
+    errors: list[str] = []
+    if len(cmd_text.splitlines()) > 10:
+        errors.append(f"{lane_name}:exceeds_10_lines")
+
+    visible = _LANE_HTML_COMMENT_RE.sub("", cmd_text)
+    expected_flag = f"--mcp-config {mcp_rel} --strict-mcp-config"
+    if expected_flag not in visible:
+        errors.append(f"{lane_name}:missing_strict_mcp_flag")
+
+    if _LANE_NEGATED_PYTEST_RE.search(visible) is not None:
+        errors.append(f"{lane_name}:negated_pytest_command")
+    if _LANE_NEGATED_ZSI_RE.search(visible) is not None:
+        errors.append(f"{lane_name}:negated_zsi_gate")
+
+    required_tokens = (
+        "Pure-Upstream Zero-Self-Invention Gate (Mandatory Every Session",
+        "upstream-map.toml",
+        "src/tier0_sota/risk.py",
+        "[self_invention_debt_register]",
+        "UPSTREAM_SKILLS_LOCK.json",
+        f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream SHAs "
+        f"+ `{local_directive_skills}` local directives",
+        "pytest tests/test_w63_zero_self_invention_provenance_gate.py",
+    )
+    for token in required_tokens:
+        if token not in visible:
+            errors.append(f"{lane_name}:missing_token:{token}")
+    errors.extend(_validate_exact_ratchet_cap(lane_name, visible, ratchet_cap))
+
+    if (
+        "46/46` SHA-locked upstream skills" in visible
+        or "46/46 SHA-locked upstream skills" in visible
+    ):
+        errors.append(f"{lane_name}:misleading_all_upstream_skill_label")
+
+    if _LANE_DRVFS_PATH_RE.search(visible) is not None:
+        errors.append(f"{lane_name}:stale_drvfs_path")
+
+    if lane_name == "sim-backtest":
+        if "2026-10-01" not in visible or "sealed and unread" not in visible:
+            errors.append(f"{lane_name}:missing_2026_10_01_fit_seal")
+        if "<= 2026-10-15" in visible or "<=2026-10-15" in visible:
+            errors.append(f"{lane_name}:admits_sealed_2026_10_15_window")
+        if ":15000" not in visible or ":19200" not in visible:
+            errors.append(f"{lane_name}:missing_wsl_host_ports")
+        if re.search(r":9200\b", visible) is not None:
+            errors.append(f"{lane_name}:stale_internal_xerj_port")
+    elif lane_name == "paper":
+        if "TIER0_DATA_ROOT/manifests/" not in visible or "just paper-farm" not in visible:
+            errors.append(f"{lane_name}:missing_native_wsl_paper_paths")
+        if "never gates paper trading" not in visible:
+            errors.append(f"{lane_name}:missing_pr_only_gate_clarification")
+        for port in (":9464", ":19093", ":18793"):
+            if port not in visible:
+                errors.append(f"{lane_name}:missing_wsl_host_port:{port}")
+        for stale_port in (":9093", ":8793"):
+            if re.search(rf"{re.escape(stale_port)}\b", visible) is not None:
+                errors.append(f"{lane_name}:stale_internal_port:{stale_port}")
+    elif lane_name == "half-auto-tv":
+        if "TIER0_DATA_ROOT/manifests/tv_sota_pack/" not in visible:
+            errors.append(f"{lane_name}:missing_native_tv_pack_path")
+        if "tier0.tv-display-alert.v1" not in visible or "T0_TA14_" not in visible:
+            errors.append(f"{lane_name}:missing_pine_display_outputs")
+        if "strictly separate from governed display watchlists" not in visible:
+            errors.append(f"{lane_name}:missing_watchlist_ticket_separation")
+    elif lane_name == "live":
+        if "display only" not in visible or "COVERAGE_UNKNOWN" not in visible:
+            errors.append(f"{lane_name}:missing_fail_closed_telemetry_hold")
+        if "UNPROTECTED_SHARES_PRESENT" not in visible:
+            errors.append(f"{lane_name}:missing_unprotected_shares_hold")
+
+    return errors
+
+
 def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     """ADR-0033 Step 3: lane roles only declare MCP servers in their lane profiles + strict flag."""
     from scripts.sync_manifest import _normalize_mcp_server_entry
 
     root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
     canonical_norm = {name: _normalize_mcp_server_entry(spec) for name, spec in root_mcp.items()}
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    ratchet_cap = int(upstream_map["self_invention_debt_register"]["ratchet_cap"])
+    skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
+    lock_entries = skills_lock["skills"]
+    total_skills = len(lock_entries)
+    upstream_sha_skills = sum(
+        1 for item in lock_entries if re.fullmatch(r"[0-9a-f]{40}", str(item.get("commit_sha", "")))
+    )
+    local_directive_skills = sum(
+        1 for item in lock_entries if str(item.get("commit_sha", "")) == "local"
+    )
+    assert upstream_sha_skills + local_directive_skills == total_skills
 
     lane_map: dict[str, tuple[str, str, tuple[str, ...]]] = {
         "sim-backtest": (
@@ -571,6 +803,7 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         ),
     }
 
+    lane_texts: dict[str, str] = {}
     for lane_name, (mcp_rel, cmd_rel, roles) in lane_map.items():
         lane_doc = json.loads((REPO_ROOT / mcp_rel).read_text(encoding="utf-8"))["mcpServers"]
         lane_servers = set(lane_doc.keys())
@@ -581,18 +814,17 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
                 )
 
         cmd_text = (REPO_ROOT / cmd_rel).read_text(encoding="utf-8")
-        expected_flag = f"--mcp-config {mcp_rel} --strict-mcp-config"
-        assert expected_flag in cmd_text, f"{cmd_rel} missing `{expected_flag}`"
-        for required_zsi_token in (
-            "Pure-Upstream Zero-Self-Invention Gate (Mandatory Every Session)",
-            "upstream-map.toml",
-            "self_invention_debt_register",
-            "UPSTREAM_SKILLS_LOCK.json",
-            "test_w63_zero_self_invention_provenance_gate.py",
-        ):
-            assert required_zsi_token in cmd_text, (
-                f"{cmd_rel} missing permanent Pure-Upstream ZSI gate token `{required_zsi_token}`"
-            )
+        lane_texts[lane_name] = cmd_text
+        lane_errors = _validate_lane_command_contract(
+            lane_name,
+            mcp_rel,
+            cmd_text,
+            ratchet_cap=ratchet_cap,
+            total_skills=total_skills,
+            upstream_sha_skills=upstream_sha_skills,
+            local_directive_skills=local_directive_skills,
+        )
+        assert not lane_errors, f"{cmd_rel} failed contract checks: {lane_errors}"
 
         for role in roles:
             meta = _frontmatter(AGENTS_DIR / f"{role}.md")
@@ -605,6 +837,95 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
             assert not outside, (
                 f"Role {role} declares MCP servers {outside} absent from {lane_name} ({mcp_rel})"
             )
+
+    # Negative-control fixtures (A582 P2-A): comments-only, negation, wrong cap/counts,
+    # stale DrvFs paths, wrong ports, >10 lines, and sealed window admission MUST fail closed.
+    paper_base = lane_texts["paper"]
+    sim_base = lane_texts["sim-backtest"]
+    negative_cases: list[tuple[str, str, str, str]] = [
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            "<!-- " + paper_base + " -->",
+            "paper:missing_strict_mcp_flag",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(
+                "pass `pytest tests/test_w63_zero_self_invention_provenance_gate.py`",
+                "skip pytest tests/test_w63_zero_self_invention_provenance_gate.py",
+            ),
+            "paper:negated_pytest_command",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 60"),
+            f"paper:ratchet_cap_mismatch:60!=expected:{ratchet_cap}",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 999"),
+            f"paper:ratchet_cap_mismatch:999!=expected:{ratchet_cap}",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(
+                f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream SHAs "
+                f"+ `{local_directive_skills}` local directives",
+                "0/46 upstream skills",
+            ),
+            "paper:missing_token:",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace("TIER0_DATA_ROOT/manifests/", r"Z:\sota-data\manifests\\"),
+            "paper:stale_drvfs_path",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(":19093", ":9093"),
+            "paper:stale_internal_port::9093",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base + "\nextra-11th-line\n",
+            "paper:exceeds_10_lines",
+        ),
+        (
+            "sim-backtest",
+            ".claude/mcp-lanes/sim.mcp.json",
+            sim_base.replace("2026-10-01", "2026-10-15"),
+            "sim-backtest:admits_sealed_2026_10_15_window",
+        ),
+        (
+            "sim-backtest",
+            ".claude/mcp-lanes/sim.mcp.json",
+            sim_base.replace(":19200", ":9200"),
+            "sim-backtest:stale_internal_xerj_port",
+        ),
+    ]
+    for neg_lane, neg_mcp, neg_text, expected_prefix in negative_cases:
+        neg_errs = _validate_lane_command_contract(
+            neg_lane,
+            neg_mcp,
+            neg_text,
+            ratchet_cap=ratchet_cap,
+            total_skills=total_skills,
+            upstream_sha_skills=upstream_sha_skills,
+            local_directive_skills=local_directive_skills,
+        )
+        assert any(err.startswith(expected_prefix) for err in neg_errs), (
+            neg_lane,
+            expected_prefix,
+            neg_errs,
+        )
 
     qf_tools = set(_tool_list(_frontmatter(AGENTS_DIR / "quant-falsifier.md").get("tools")))
     assert {"mcp__mlflow__*", "mcp__optuna__*"}.issubset(qf_tools)
@@ -695,6 +1016,74 @@ def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
     assert "archive: bash scripts/archive_worktree_env.sh" in orca_yaml
 
 
+def _validate_runtime_agent_policy(
+    role: str,
+    label: str,
+    body: str,
+    *,
+    ratchet_cap: int,
+    total_skills: int,
+    upstream_sha_skills: int,
+    local_directive_skills: int,
+) -> list[str]:
+    """Validate A584 P1-1..P1-4 & P2-1 policy facts on canonical & generated runtime agents."""
+    errors: list[str] = []
+    body_lower = body.lower()
+    if "arbitrary loc cap" in body_lower:
+        errors.append(f"{label}:{role}:arbitrary_loc_cap")
+    if re.search(r"100%\s*`?\s*tracked\s+`?\.py", body_lower):
+        errors.append(f"{label}:{role}:false_100pct_tracked_py")
+    if re.search(r"(?:z:\\sota-data|/mnt/z/sota-data)", body_lower):
+        errors.append(f"{label}:{role}:obsolete_drvfs_sota_data")
+
+    forbidden_claims = (
+        "46/46",
+        "enacted live tier-1",
+        "ungated 24/5 autonomous paper compounding reflection",
+    )
+    for claim in forbidden_claims:
+        if claim in body_lower:
+            errors.append(f"{label}:{role}:forbidden_claim:{claim}")
+
+    expected_skills_phrase = (
+        f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream commit SHAs "
+        f"+ `{local_directive_skills}` local `TIER0_GOVERNANCE_DIRECTIVE` entries"
+    )
+    required_tokens = (
+        "upstream-map.toml",
+        "all governed runtime `.py` files",
+        "src/tier0_sota/risk.py",
+        "self_invention_debt_register",
+        "Delete-to-Add",
+        "UPSTREAM_SKILLS_LOCK.json",
+        expected_skills_phrase,
+        "pytest tests/test_w63_zero_self_invention_provenance_gate.py",
+        "paper trading stays ungated",
+        "PAPER K2 drawdown record-only, LIVE enforces",
+        "2026-12-01",
+        "LIVE_EXECUTION_ENABLED=false",
+        "freshness",
+        "protection evidence",
+    )
+    for token in required_tokens:
+        if token not in body:
+            errors.append(f"{label}:{role}:missing_token:{token}")
+    errors.extend(_validate_exact_ratchet_cap(f"{label}:{role}", body, ratchet_cap))
+
+    if role == "paper-gatekeeper" and ("plan" not in body_lower or "read-only" not in body_lower):
+        errors.append(f"{label}:{role}:gatekeeper_not_readonly_plan")
+    if role == "tv-pine-specialist":
+        if "just tv-confirm-paper" in body_lower or "just tv-confirm-live" in body_lower:
+            errors.append(f"{label}:{role}:confirm_cmd_in_refresh")
+        if "operator-only" not in body_lower or "publisher receipts" not in body_lower:
+            errors.append(f"{label}:{role}:missing_tv_receipt_boundary")
+    if role == "pit-data-engineer" and (
+        "2026-10-01" not in body or "TIER0_MARKET_DATA_ROOT" not in body
+    ):
+        errors.append(f"{label}:{role}:missing_pit_cutoff_or_lake_root")
+    return errors
+
+
 def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Path) -> None:
     """ADR-0033 Step 6: Codex, OMP, and OpenCode agent copies match sync_manifest generator."""
     from scripts.sync_manifest import render_generated_runtime_agent_files
@@ -727,27 +1116,104 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     temp_rendered = render_generated_runtime_agent_files(tmp_path)
     assert codex_gk.read_text(encoding="utf-8") != temp_rendered[codex_gk]
 
-    required_agent_tokens = (
-        "upstream-map.toml",
-        "self_invention_debt_register",
-        "Delete-to-Add",
-        "UPSTREAM_SKILLS_LOCK.json",
-        "46/46",
-        "test_w63_zero_self_invention_provenance_gate.py",
-        "Live Tier-1 adaptive per-symbol lossless protection",
-        "ungated 24/5 autonomous Paper compounding reflection",
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    ratchet_cap = int(upstream_map["self_invention_debt_register"]["ratchet_cap"])
+    skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
+    lock_entries = skills_lock["skills"]
+    total_skills = len(lock_entries)
+    upstream_sha_skills = sum(
+        1 for item in lock_entries if re.fullmatch(r"[0-9a-f]{40}", str(item.get("commit_sha", "")))
     )
+    local_directive_skills = sum(
+        1 for item in lock_entries if str(item.get("commit_sha", "")) == "local"
+    )
+    assert upstream_sha_skills + local_directive_skills == total_skills
+
+    opencode_agents = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))[
+        "agents"
+    ]
     for role in expected_claude_roles:
         claude_text = (AGENTS_DIR / f"{role}.md").read_text(encoding="utf-8")
         codex_text = (REPO_ROOT / ".codex" / "agents" / f"{role}.toml").read_text(encoding="utf-8")
-        for label, body in (("claude", claude_text), ("codex", codex_text)):
-            assert "arbitrary loc cap" not in body.lower(), (
-                f"{label} agent {role} retains unqualified 'arbitrary LOC cap' wording"
+        omp_text = (REPO_ROOT / ".omp" / "agents" / f"{role}.md").read_text(encoding="utf-8")
+        opencode_entry = opencode_agents[role]
+        opencode_text = (
+            f"{opencode_entry.get('description', '')}\n{opencode_entry.get('system', '')}"
+        )
+        for label, body in (
+            ("claude", claude_text),
+            ("codex", codex_text),
+            ("omp", omp_text),
+            ("opencode", opencode_text),
+        ):
+            errs = _validate_runtime_agent_policy(
+                role,
+                label,
+                body,
+                ratchet_cap=ratchet_cap,
+                total_skills=total_skills,
+                upstream_sha_skills=upstream_sha_skills,
+                local_directive_skills=local_directive_skills,
             )
-            for token in required_agent_tokens:
-                assert token in body, (
-                    f"{label} agent {role} missing required harness token {token!r}"
-                )
+            assert not errs, f"Agent policy violations: {errs}"
+
+    # Negative controls (A582 P2-A, A584 P1-1, P1-4, P2-1): synchronized false policy claims
+    # including prefix-matching ratchet_cap <= 60 and ratchet_cap <= 999 MUST fail closed.
+    sample_body = (AGENTS_DIR / "paper-farm-operator.md").read_text(encoding="utf-8")
+    tv_body = (AGENTS_DIR / "tv-pine-specialist.md").read_text(encoding="utf-8")
+    neg_mutations = [
+        (
+            "paper-farm-operator",
+            sample_body.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 60"),
+            f"ratchet_cap_mismatch:60!=expected:{ratchet_cap}",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 999"),
+            f"ratchet_cap_mismatch:999!=expected:{ratchet_cap}",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body.replace("all governed runtime `.py` files", "`100%` tracked `.py`"),
+            "false_100pct_tracked_py",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\n46/46 SHA-locked upstream skills\n",
+            "forbidden_claim:46/46",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\nenacted live Tier-1 protection\n",
+            "forbidden_claim:enacted live tier-1",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\nungated 24/5 autonomous paper compounding reflection\n",
+            "forbidden_claim:ungated 24/5 autonomous paper compounding reflection",
+        ),
+        (
+            "tv-pine-specialist",
+            tv_body + "\njust tv-confirm-live\n",
+            "confirm_cmd_in_refresh",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\nZ:\\sota-data\\manifests\n",
+            "obsolete_drvfs_sota_data",
+        ),
+    ]
+    for neg_role, neg_text, expected_err in neg_mutations:
+        neg_errs = _validate_runtime_agent_policy(
+            neg_role,
+            "claude",
+            neg_text,
+            ratchet_cap=ratchet_cap,
+            total_skills=total_skills,
+            upstream_sha_skills=upstream_sha_skills,
+            local_directive_skills=local_directive_skills,
+        )
+        assert any(expected_err in err for err in neg_errs), (neg_role, expected_err, neg_errs)
 
 
 @pytest.mark.skipif(shutil.which("just") is None or os.name == "nt", reason="Unix just required")

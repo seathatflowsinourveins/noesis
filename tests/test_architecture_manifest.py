@@ -1817,6 +1817,241 @@ def _audit_adr_pin_table_lines(
     return checked_specs, checked_versions, verified_pairs, mismatches
 
 
+_ADR0005_OSI_MATRIX_HEADER = (
+    "| OSI Upstream Candidate | Repo & License | Verified Version & Pin Status "
+    "| Role in `noesis` | Primary-Source Falsification vs. `src/tier0_sota/risk.py` |"
+)
+_ADR0005_PKG_EQ_RE = re.compile(r"`?([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9][0-9A-Za-z.\-]+)`?")
+_ADR0005_UNVERIFIED_LATEST_RE = re.compile(r"(?i)\bPyPI\s+latest\b|\blatest\s+[0-9]+\.[0-9]+")
+
+
+def _split_markdown_table_row(row_line: str) -> list[str]:
+    """Split a Markdown table row on unescaped `|` outside backtick spans."""
+    inner = row_line.strip().strip("|")
+    cells: list[str] = []
+    buf: list[str] = []
+    in_code = False
+    for ch in inner:
+        if ch == "`":
+            in_code = not in_code
+            buf.append(ch)
+        elif ch == "|" and not in_code:
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    cells.append("".join(buf).strip())
+    return cells
+
+
+_ADR0005_EXPECTED_MATRIX_DISTS: tuple[tuple[str, str | None], ...] = (
+    ("nautilus_trader", "nautilus-trader"),
+    ("skfolio", "skfolio"),
+    ("QuantLib", None),
+    ("PyrateLimiter", "pyrate-limiter"),
+    ("aiolimiter", None),
+    ("MAPIE", "mapie"),
+)
+_ADR0005_COMPANION_STACK_DISTS: tuple[tuple[str, str, str], ...] = (
+    ("Z3Prover/z3", "z3-solver", "uv.lock"),
+    ("pschanely/CrossHair", "crosshair-tool", "justfile"),
+    ("HypothesisWorks/hypothesis", "hypothesis", "uv.lock"),
+    ("boxed/mutmut", "mutmut", "justfile"),
+    ("ast-grep/ast-grep", "ast-grep-cli", "uv.lock+mise.lock"),
+)
+
+
+def _load_justfile_and_mise_companion_pins() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Load crosshair-tool/mutmut pins from justfile and ast-grep pin from mise.lock."""
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    just_vers: dict[str, set[str]] = {}
+    for pkg, ver in _ADR0005_PKG_EQ_RE.findall(just_text):
+        just_vers.setdefault(_normalize_lock_pkg_name(pkg), set()).add(ver)
+
+    mise_lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
+    mise_vers: dict[str, set[str]] = {}
+    for tool_name, entries in (mise_lock.get("tools") or {}).items():
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("version"):
+                    mise_vers.setdefault(_normalize_lock_pkg_name(tool_name), set()).add(
+                        str(entry["version"])
+                    )
+    return just_vers, mise_vers
+
+
+def _audit_adr0005_osi_risk_matrix(
+    lines: list[str],
+    lock_vers: dict[str, set[str]],
+    upstream_map_files_count: int,
+    quantlib_manifest_ver: str,
+    just_vers: dict[str, set[str]] | None = None,
+    mise_vers: dict[str, set[str]] | None = None,
+) -> list[str]:
+    """Validate ADR-0005 OSI risk matrix & companion stack pins bound by candidate distribution."""
+    if just_vers is None or mise_vers is None:
+        just_vers, mise_vers = _load_justfile_and_mise_companion_pins()
+
+    errors: list[str] = []
+    full_text = "\n".join(lines)
+    if f"`1/{upstream_map_files_count}` total `upstream-map.toml` entries" not in full_text:
+        errors.append(
+            f"ADR-0005.md: expected `1/{upstream_map_files_count}` total "
+            "`upstream-map.toml` entries"
+        )
+
+    header_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == _ADR0005_OSI_MATRIX_HEADER:
+            header_idx = idx
+            break
+    if header_idx is None:
+        return [*errors, "ADR-0005.md: missing OSI Risk Convergence Matrix header"]
+
+    rows: list[tuple[int, list[str]]] = []
+    for lineno, line in enumerate(lines[header_idx + 2 :], start=header_idx + 3):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            break
+        rows.append((lineno, _split_markdown_table_row(stripped)))
+    if len(rows) < len(_ADR0005_EXPECTED_MATRIX_DISTS):
+        errors.append(
+            f"ADR-0005.md: expected >= {len(_ADR0005_EXPECTED_MATRIX_DISTS)} OSI matrix rows, "
+            f"found {len(rows)}"
+        )
+
+    seen_candidates: set[str] = set()
+    for lineno, cells in rows:
+        if len(cells) != 5:
+            errors.append(f"ADR-0005.md:{lineno} malformed OSI matrix row")
+            continue
+        candidate_cell, _repo_cell, pin_cell = cells[0], cells[1], cells[2]
+        if _ADR0005_UNVERIFIED_LATEST_RE.search(pin_cell) is not None:
+            errors.append(f"ADR-0005.md:{lineno} unverified latest claim in {pin_cell!r}")
+
+        matched_spec = next(
+            (
+                (cand_key, expected_dist)
+                for cand_key, expected_dist in _ADR0005_EXPECTED_MATRIX_DISTS
+                if cand_key in candidate_cell
+            ),
+            None,
+        )
+        if matched_spec is None:
+            errors.append(f"ADR-0005.md:{lineno} unrecognized OSI candidate {candidate_cell!r}")
+            continue
+        cand_key, expected_dist = matched_spec
+        seen_candidates.add(cand_key)
+
+        is_absent = "absent from `uv.lock`" in pin_cell.lower()
+        pkg_pins = _ADR0005_PKG_EQ_RE.findall(pin_cell)
+        if expected_dist is None:
+            if not is_absent:
+                errors.append(f"ADR-0005.md:{lineno} {cand_key} must state absent from uv.lock")
+            if pkg_pins:
+                errors.append(
+                    f"ADR-0005.md:{lineno} uninstalled candidate asserts exact pin {pkg_pins}"
+                )
+            if cand_key == "QuantLib" and f"`{quantlib_manifest_ver}`" not in pin_cell:
+                errors.append(
+                    f"ADR-0005.md:{lineno} QuantLib pin mismatch vs "
+                    f"manifest={quantlib_manifest_ver}"
+                )
+        else:
+            if is_absent:
+                errors.append(
+                    f"ADR-0005.md:{lineno} locked candidate {cand_key} marked absent from uv.lock"
+                )
+            if not pkg_pins:
+                errors.append(f"ADR-0005.md:{lineno} missing `pkg==ver` pin in {pin_cell!r}")
+            found_expected = False
+            for raw_pkg, ver in pkg_pins:
+                norm_pkg = _normalize_lock_pkg_name(raw_pkg)
+                if norm_pkg != expected_dist:
+                    errors.append(
+                        f"ADR-0005.md:{lineno} {cand_key} wrong distribution {norm_pkg!r} "
+                        f"(expected {expected_dist!r})"
+                    )
+                    continue
+                found_expected = True
+                if norm_pkg not in lock_vers or ver not in lock_vers[norm_pkg]:
+                    errors.append(
+                        f"ADR-0005.md:{lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+            if pkg_pins and not found_expected:
+                errors.append(
+                    f"ADR-0005.md:{lineno} {cand_key} missing expected distribution "
+                    f"{expected_dist!r}"
+                )
+
+    for cand_key, _expected_dist in _ADR0005_EXPECTED_MATRIX_DISTS:
+        if cand_key not in seen_candidates:
+            errors.append(f"ADR-0005.md: missing expected OSI matrix row for {cand_key!r}")
+
+    # Validate companion formal verification & AST firewall bullets right below the OSI matrix.
+    for bullet_key, expected_dist, source_kind in _ADR0005_COMPANION_STACK_DISTS:
+        matched_line = next(
+            (
+                (idx + 1, line)
+                for idx, line in enumerate(lines[header_idx + 2 :], start=header_idx + 2)
+                if f"`{bullet_key}`" in line and line.lstrip().startswith("- ")
+            ),
+            None,
+        )
+        if matched_line is None:
+            errors.append(f"ADR-0005.md: missing companion stack bullet for {bullet_key!r}")
+            continue
+        b_lineno, b_line = matched_line
+        b_pins = _ADR0005_PKG_EQ_RE.findall(b_line)
+        if not b_pins:
+            errors.append(f"ADR-0005.md:{b_lineno} {bullet_key} missing `pkg==ver` pin")
+            continue
+        for raw_pkg, ver in b_pins:
+            norm_pkg = _normalize_lock_pkg_name(raw_pkg)
+            if norm_pkg != expected_dist:
+                errors.append(
+                    f"ADR-0005.md:{b_lineno} {bullet_key} wrong distribution {norm_pkg!r} "
+                    f"(expected {expected_dist!r})"
+                )
+                continue
+            if source_kind == "uv.lock":
+                if ver not in lock_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+            elif source_kind == "justfile":
+                if ver not in just_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in justfile={sorted(just_vers.get(norm_pkg, set()))}"
+                    )
+            elif source_kind == "uv.lock+mise.lock":
+                if ver not in lock_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+                if ver not in mise_vers.get("ast-grep", set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} ast-grep adr={ver} "
+                        f"not in mise.lock={sorted(mise_vers.get('ast-grep', set()))}"
+                    )
+    return errors
+
+
+def _load_quantlib_manifest_version() -> str:
+    sota_doc = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    complements = sota_doc["us_equities_options_sota_convergence_audit"][
+        "paid_additive_us_options_sidecar"
+    ]["earned_trigger_local_options_pricing_complements"]
+    entry = next(item for item in complements if item.get("repo") == "lballabio/QuantLib")
+    return str(entry["version_reference"])
+
+
 def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
     """ADR pin-table pyproject.toml specs & locked versions must match pyproject/uv.lock."""
     declared_specs, lock_vers = _load_pyproject_and_lock_pins()
@@ -1833,6 +2068,19 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
         checked_specs += specs_n
         checked_versions += vers_n
         mismatches.extend(row_mismatches)
+
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    adr0005_lines = (
+        (REPO_ROOT / "docs" / "adr" / "ADR-0005.md").read_text(encoding="utf-8").splitlines()
+    )
+    mismatches.extend(
+        _audit_adr0005_osi_risk_matrix(
+            adr0005_lines,
+            lock_vers,
+            len(upstream_map["files"]),
+            _load_quantlib_manifest_version(),
+        )
+    )
 
     assert checked_specs >= 15, f"Expected >= 15 ADR pyproject specs, checked {checked_specs}"
     assert checked_versions >= 15, f"Expected >= 15 ADR locked versions, checked {checked_versions}"
@@ -2015,6 +2263,64 @@ def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> Non
         ],
     )
     assert any("mcp adr=9.9.9" in m for m in bad_mcp), bad_mcp
+
+    # 5. ADR-0005 OSI risk matrix negative controls (A582 P2-E): bogus/unverified pins MUST fail.
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    ql_ver = _load_quantlib_manifest_version()
+    adr0005_text = (REPO_ROOT / "docs" / "adr" / "ADR-0005.md").read_text(encoding="utf-8")
+    assert (
+        _audit_adr0005_osi_risk_matrix(
+            adr0005_text.splitlines(), lock_vers, len(upstream_map["files"]), ql_ver
+        )
+        == []
+    )
+    for bad_text, expected_substr in (
+        (
+            adr0005_text.replace(
+                "Absent from `uv.lock` and `pyproject.toml` "
+                "(external rejected reference only; unverified offline)",
+                "`aiolimiter==99.99.99` (absent from `uv.lock`)",
+            ),
+            "uninstalled candidate asserts exact pin",
+        ),
+        (
+            adr0005_text.replace("`pyrate-limiter==4.5.1`", "`pyrate-limiter==99.99.99`"),
+            "pyrate-limiter adr=99.99.99",
+        ),
+        (
+            adr0005_text.replace(
+                f"`{ql_ver}` watch-gated in `SOTA_STARRED_AND_BEYOND_MANIFEST.json:2080-2085`",
+                "PyPI latest 99.99.99",
+            ),
+            "unverified latest claim",
+        ),
+        (
+            adr0005_text.replace("`nautilus-trader==2.0.0rc10`", "`nautilus-trader==9.9.9`"),
+            "nautilus-trader adr=9.9.9",
+        ),
+        # A582 P2-E distribution binding: substituting an unrelated locked package (mapie==1.6.0)
+        # into the PyrateLimiter, skfolio, or companion stack rows MUST fail closed!
+        (
+            adr0005_text.replace("`pyrate-limiter==4.5.1`", "`mapie==1.6.0`"),
+            "PyrateLimiter wrong distribution 'mapie' (expected 'pyrate-limiter')",
+        ),
+        (
+            adr0005_text.replace("`skfolio==1.15.6`", "`mapie==1.6.0`"),
+            "skfolio wrong distribution 'mapie' (expected 'skfolio')",
+        ),
+        (
+            adr0005_text.replace("`z3-solver==5.5.0.0`", "`mapie==1.6.0`"),
+            "Z3Prover/z3 wrong distribution 'mapie' (expected 'z3-solver')",
+        ),
+        (
+            adr0005_text.replace("`crosshair-tool==0.0.114`", "`crosshair-tool==99.99.99`"),
+            "crosshair-tool adr=99.99.99",
+        ),
+    ):
+        matrix_errs = _audit_adr0005_osi_risk_matrix(
+            bad_text.splitlines(), lock_vers, len(upstream_map["files"]), ql_ver
+        )
+        assert any(expected_substr in err for err in matrix_errs), (expected_substr, matrix_errs)
 
 
 def test_adr_pin_tables_do_not_truncate_on_leading_indentation(
