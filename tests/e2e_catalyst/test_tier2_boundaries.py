@@ -139,7 +139,6 @@ def test_t2_f1_01_postwall_424b4_after_2026_10_15_rejected(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=PREWALL_CUTOFF_NS,
-        allow_network=False,
     )
     assert all(e.symbol != "POSTW" for e in events)
     with pytest.raises((ValueError, ValidationError)):
@@ -147,13 +146,14 @@ def test_t2_f1_01_postwall_424b4_after_2026_10_15_rejected(
 
 
 def test_t2_f1_02_weekend_holiday_180d_lockup_roll_via_exchange_calendars(
+    tmp_path: Path,
     pit_catalyst_bundle: PITCatalystUniverseBundle,
 ) -> None:
     """T2-F1-02: Weekend/holiday 180d lockup rolls forward to next XNYS session (HOLIX)."""
     xnys = xcals.get_calendar("XNYS")
-    # 2026-04-07 debut + 180 calendar days = 2026-10-04 (Sunday) -> rolls to 2026-10-05 (Monday)
-    assert not xnys.is_session("2026-10-04")
-    assert xnys.is_session("2026-10-05")
+    # 2026-03-31 debut + 180 calendar days = 2026-09-27 (Sunday) -> rolls to 2026-09-28 (Monday)
+    assert not xnys.is_session("2026-09-27")
+    assert xnys.is_session("2026-09-28")
 
     feeds_mod = require_module("tier0_sota.catalyst_feeds", reason="M2 IPO lockup holiday roll")
     load_ipo = require_attr(feeds_mod, "load_ipo_schedule")
@@ -162,15 +162,35 @@ def test_t2_f1_02_weekend_holiday_180d_lockup_roll_via_exchange_calendars(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     holix_lockups = [
         e for e in events if e.symbol == "HOLIX" and "LOCKUP" in str(e.sub_type).upper()
     ]
     assert holix_lockups
     lockup_date = holix_lockups[0].scheduled_date_utc.date()
-    assert lockup_date == date(2026, 10, 5)
+    assert lockup_date == date(2026, 9, 28)
     assert xnys.is_session(lockup_date.isoformat())
+
+    # April 7 + 180 days rolls to October 5. Only the debut can be published.
+    ipo = tmp_path / "ipo.parquet"
+    for lockup in (None, "2026-10-05", "2026-10-28"):
+        pl.DataFrame(
+            {
+                "symbol": ["AUTO"],
+                "known_at_ns": [iso_to_ns("2026-04-06T21:00:00Z")],
+                "debut_date": ["2026-04-07"],
+                "lockup_days": [180],
+                "lockup_expiry_date": [lockup],
+            }
+        ).write_parquet(ipo)
+        for prewall in (True, False):
+            rows = load_ipo(
+                ipo_events_path=ipo, as_of_ns=DEFAULT_AS_OF_NS, prewall_enforced=prewall
+            )
+            expected = [date(2026, 4, 7)]
+            if lockup == "2026-10-28":
+                expected.append(date(2026, 10, 28))
+            assert [e.scheduled_date_utc.date() for e in rows if e.symbol == "AUTO"] == expected
 
 
 def test_t2_f1_03_rw_withdrawal_cancels_ipo_debut(
@@ -186,7 +206,6 @@ def test_t2_f1_03_rw_withdrawal_cancels_ipo_debut(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     withd = [e for e in events if e.symbol == "WITHD"]
     assert all(
@@ -210,7 +229,6 @@ def test_t2_f1_04_offline_missing_parquet_fails_closed_zero_sockets(
             ipo_events_path=missing_ipo,
             sec_filings_path=missing_sec,
             as_of_ns=DEFAULT_AS_OF_NS,
-            allow_network=False,
         )
     assert no_live_broker_access.blocked_connects == []
 
@@ -229,7 +247,6 @@ def test_t2_f1_05_duplicate_s1a_filings_deduplicated(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     event_ids = [e.event_id for e in events]
     assert len(event_ids) == len(set(event_ids))
@@ -263,13 +280,25 @@ def test_t2_f2_01_known_at_ns_equal_as_of_plus_one_excluded(
     dir_enum = require_attr(catalysts_mod, "CatalystDirection")
     citation_cls = require_attr(catalysts_mod, "UpstreamCitationV1")
 
-    events = load_sec(
-        sec_filings_path=pit_catalyst_bundle.sec_filings_path,
-        sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
-        as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
-    )
-    assert all(e.symbol != "LOOKA" for e in events)
+    # Keep discovery's separate October control above. Isolate the clock from the seal.
+    filings = pit_lake_dir / "clock_only.parquet"
+    pl.DataFrame(
+        {
+            "cik": [9000012],
+            "filed": ["2026-09-30"],
+            "form": ["8-K"],
+            "items": ["2.02"],
+            "accepted": ["2026-09-30T20:00:00.000000001Z"],
+        }
+    ).write_parquet(filings)
+    clock = iso_to_ns("2026-09-30T20:00:00Z")
+    for delta in (0, 1):
+        events = load_sec(
+            sec_filings_path=filings,
+            sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
+            as_of_ns=clock + delta,
+        )
+        assert [e.symbol for e in events] == (["LOOKA"] if delta else [])
 
     future_event = event_cls(
         event_id="EVT_LOOKAHEAD_TRAP",
@@ -339,7 +368,6 @@ def test_t2_f2_03_malformed_empty_accepted_timestamp_quarantined(
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     assert all(e.symbol != "BADTS" for e in events)
 
@@ -420,7 +448,6 @@ def test_t2_f2_05_non_material_8k_901_only_filtered(
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     assert all(e.symbol != "NM901" for e in events)
 
@@ -433,23 +460,21 @@ def test_t2_f2_05_non_material_8k_901_only_filtered(
 def test_t2_f3_01_rescheduled_pdufa_pit_t0_vs_t1(
     pit_catalyst_bundle: PITCatalystUniverseBundle,
 ) -> None:
-    """T2-F3-01: Rescheduled PDUFA (RESCH) returns 2026-10-08 at t0 and 2027-01-08 at t1."""
+    """T2-F3-01: Rescheduled PDUFA (RESCH) returns September 29 at t0 and January 8 at t1."""
     feeds_mod = require_module("tier0_sota.catalyst_feeds", reason="M2 FDA PIT revision")
     load_fda = require_attr(feeds_mod, "load_fda_catalyst_schedule")
 
     t0_events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=iso_to_ns("2026-09-20T12:00:00Z"),
-        allow_network=False,
     )
     resch_t0 = [e for e in t0_events if e.symbol == "RESCH"]
     assert len(resch_t0) == 1
-    assert resch_t0[0].scheduled_date_utc.date() == date(2026, 10, 8)
+    assert resch_t0[0].scheduled_date_utc.date() == date(2026, 9, 29)
 
     t1_events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=iso_to_ns("2026-10-10T12:00:00Z"),
-        allow_network=False,
     )
     resch_t1 = [e for e in t1_events if e.symbol == "RESCH"]
     assert len(resch_t1) == 1
@@ -502,7 +527,6 @@ def test_t2_f3_03_split_6_6_adcom_two_sided_vol_with_haircut(
     events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     spltx = [e for e in events if e.symbol == "SPLTX"]
     assert spltx
@@ -527,7 +551,6 @@ def test_t2_f3_04_terminated_trial_routes_short_adverse(
     events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     termx = [e for e in events if e.symbol == "TERMX"]
     assert termx
@@ -594,7 +617,6 @@ def test_t2_f4_01_alfred_revision_after_cutoff_date_excluded(
         incentive_calendar_path=pit_catalyst_bundle.incentive_calendar_path,
         alfred_vintages_path=pit_catalyst_bundle.alfred_macro_vintages_path,
         as_of_ns=iso_to_ns("2026-10-01T12:00:00Z"),
-        allow_network=False,
     )
     assert all(e.known_at_ns <= iso_to_ns("2026-10-01T12:00:00Z") for e in events)
 
@@ -612,23 +634,6 @@ def test_t2_f4_02_stale_feed_increments_staleness_metric() -> None:
     assert "7200" in prom_text
 
 
-def test_t2_f4_03_stale_or_zero_volume_polymarket_snapshot_ignored(
-    pit_catalyst_bundle: PITCatalystUniverseBundle,
-) -> None:
-    """T2-F4-03: Future-dated or zero-volume Polymarket odds snapshots are ignored."""
-    feeds_mod = require_module("tier0_sota.catalyst_feeds", reason="M2 Polymarket filter")
-    load_pm = require_attr(feeds_mod, "load_polymarket_pit_odds")
-
-    snapshots = load_pm(
-        polymarket_odds_path=pit_catalyst_bundle.polymarket_odds_path,
-        as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
-    )
-    ids = {s["market_id"] for s in snapshots}
-    assert "PM_TRAP_FUTURE_LOOKAHEAD" not in ids
-    assert "PM_TRAP_ZERO_LIQUIDITY" not in ids
-
-
 def test_t2_f4_04_sector_only_tariff_scopes_strictly_to_matching_sector(
     pit_catalyst_bundle: PITCatalystUniverseBundle,
 ) -> None:
@@ -641,7 +646,6 @@ def test_t2_f4_04_sector_only_tariff_scopes_strictly_to_matching_sector(
     events = load_nonmkt(
         incentive_calendar_path=pit_catalyst_bundle.incentive_calendar_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     factor_impt = build_factor(
         symbol="IMPT",
@@ -671,7 +675,6 @@ def test_t2_f4_05_spdx_firewall_rejects_bsl11_elv2_and_yfinance(
     events = load_nonmkt(
         incentive_calendar_path=pit_catalyst_bundle.incentive_calendar_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     assert all(e.event_id != "EVT_TRAP_BAD_SPDX" for e in events)
     for banned_spdx, banned_repo in (

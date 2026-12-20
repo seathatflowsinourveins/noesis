@@ -60,7 +60,6 @@ from tests.e2e_catalyst.fixtures.judge_rubrics import (
 )
 from tests.e2e_catalyst.fixtures.pit_catalyst_universe import (
     PITCatalystUniverseBundle,
-    iso_to_ns,
 )
 
 from tier0_sota import conviction, discovery, engine, provenance, risk
@@ -138,8 +137,8 @@ def test_t1_f1_01_ipo_s1_424b4_effect_pipeline(
     events = load_ipo(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
+        sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     alph_events = [e for e in events if e.symbol == "ALPH"]
     assert alph_events, "Expected ALPH IPO debut/pricing events from S-1->424B4->EFFECT"
@@ -163,7 +162,6 @@ def test_t1_f1_02_ipo_exchange_calendars_debut_and_180d_lockup(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     lockx_lockups = [
         e for e in events if e.symbol == "LOCKX" and "LOCKUP" in str(e.sub_type).upper()
@@ -187,7 +185,6 @@ def test_t1_f1_03_ipo_deterministic_schedule_ordering_and_category_counts(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     sched_a = build_schedule(events=events, as_of_ns=DEFAULT_AS_OF_NS, prewall_enforced=True)
     sched_b = build_schedule(events=events, as_of_ns=DEFAULT_AS_OF_NS, prewall_enforced=True)
@@ -211,7 +208,6 @@ def test_t1_f1_04_ipo_lockup_short_or_two_sided_vol_polarity(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     lockx_lockups = [
         e for e in events if e.symbol == "LOCKX" and "LOCKUP" in str(e.sub_type).upper()
@@ -252,7 +248,6 @@ def test_t1_f1_05_ipo_parquet_duckdb_sha256_roundtrip(
         ipo_events_path=pit_catalyst_bundle.ipo_events_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     sched = build_schedule(events=events, as_of_ns=DEFAULT_AS_OF_NS, prewall_enforced=True)
     sched_json = sched.model_dump_json()
@@ -287,7 +282,6 @@ def test_t1_f2_01_sec_expanded_forms_pit_ingestion(
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     observed_forms = {str(e.metadata.get("form", e.sub_type)).upper() for e in events}
     for required_form in ("8-K", "SC 13D", "SC 13G", "13F-HR", "DEF 14A", "25-NSE"):
@@ -307,7 +301,6 @@ def test_t1_f2_02_sec_13d_long_vs_25nse_short_polarity(
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     acme_13d = [e for e in events if e.symbol == "ACME" and "13D" in str(e.sub_type).upper()]
     delt_25 = [e for e in events if e.symbol == "DELT" and "25" in str(e.sub_type).upper()]
@@ -330,7 +323,6 @@ def test_t1_f2_03_sec_h111_panel_and_s3_424b5_30d_dilution_veto(
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     dilu_events = [e for e in events if e.symbol == "DILU"]
     assert dilu_events, "Expected DILU S-3/424B5 events"
@@ -340,21 +332,18 @@ def test_t1_f2_03_sec_h111_panel_and_s3_424b5_30d_dilution_veto(
     assert factor.short_incentive_score > factor.long_incentive_score
 
 
-def test_t1_f2_04_sec_forward_periodic_10q_10k_windows(
+def test_t1_f2_04_sec_filing_dates_are_observed_only(
     pit_catalyst_bundle: PITCatalystUniverseBundle,
 ) -> None:
-    """F2-04: Project deterministic forward 10-Q/10-K filing windows from filer category."""
-    feeds_mod = require_module("tier0_sota.catalyst_feeds", reason="M2 forward SEC periodic")
-    project_windows = require_attr(feeds_mod, "project_periodic_sec_windows")
-
-    windows = project_windows(
+    """An issuer category alone cannot create a forecast in the schedule."""
+    feeds = require_module("tier0_sota.catalyst_feeds", reason="M2 SEC filing dates")
+    assert not hasattr(feeds, "project_periodic_sec_windows")
+    events = feeds.load_sec_catalyst_schedule(
         sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         as_of_ns=DEFAULT_AS_OF_NS,
     )
-    nvda_windows = [w for w in windows if w.symbol == "NVDA"]
-    assert nvda_windows, "Expected forward 10-Q/10-K window for Large accelerated filer NVDA"
-    assert all(w.known_at_ns <= DEFAULT_AS_OF_NS for w in nvda_windows)
+    assert events and all(event.metadata["accepted"] for event in events)
 
 
 def test_t1_f2_05_sec_upstream_citation_v1_completeness(
@@ -370,7 +359,6 @@ def test_t1_f2_05_sec_upstream_citation_v1_completeness(
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     assert events
     for ev in events:
@@ -401,7 +389,6 @@ def test_t1_f3_01_fda_pdufa_adcom_trials_openfda_ingestion(
     events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     assert any(e.symbol == "BIOT" and e.category == cat_enum.FDA_CATALYST for e in events)
     assert any(e.symbol == "CRLTX" and e.category == cat_enum.FDA_CATALYST for e in events)
@@ -418,7 +405,6 @@ def test_t1_f3_02_fda_stockbee_ep_94_rubric_ge_80(
     events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     biot_adcom = [e for e in events if e.symbol == "BIOT" and "ADCOM" in str(e.sub_type).upper()]
     assert biot_adcom
@@ -436,7 +422,6 @@ def test_t1_f3_03_fda_binary_risk_flag_and_event_window(
     events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     biot_events = [e for e in events if e.symbol == "BIOT"]
     assert biot_events
@@ -459,12 +444,10 @@ def test_t1_f3_04_fda_sic_2834_8k_crosslink_dedup(
         sec_filings_path=pit_catalyst_bundle.sec_filings_path,
         sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     fda_events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     sched = build_schedule(
         events=[*sec_events, *fda_events],
@@ -488,7 +471,6 @@ def test_t1_f3_05_fda_crl_clinical_hold_negative_text_deduction(
     events = load_fda(
         fda_catalysts_path=pit_catalyst_bundle.fda_catalysts_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     crl = [e for e in events if e.symbol == "CRLTX"]
     assert crl
@@ -532,7 +514,6 @@ def test_t1_f4_01_alfred_load_and_asof_pit_join_macro_incentive(
         incentive_calendar_path=pit_catalyst_bundle.incentive_calendar_path,
         alfred_vintages_path=pit_catalyst_bundle.alfred_macro_vintages_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     assert any(e.category == cat_enum.MACRO_INCENTIVE for e in events)
 
@@ -551,7 +532,6 @@ def test_t1_f4_02_macro_fomc_bls_bea_xnys_opex_calendar(
         incentive_calendar_path=pit_catalyst_bundle.incentive_calendar_path,
         alfred_vintages_path=pit_catalyst_bundle.alfred_macro_vintages_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     ids = {e.event_id for e in events}
     assert {"EVT_MACRO_FOMC", "EVT_MACRO_OPEX", "EVT_MACRO_CPI"} <= ids
@@ -570,7 +550,6 @@ def test_t1_f4_03_nonmarket_federal_register_tariff_and_usaspending_chips(
     events = load_nonmkt(
         incentive_calendar_path=pit_catalyst_bundle.incentive_calendar_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     by_id = {e.event_id: e for e in events}
     assert by_id["EVT_NONMKT_TARIFF"].category == cat_enum.NON_MARKET_INCENTIVE
@@ -579,27 +558,6 @@ def test_t1_f4_03_nonmarket_federal_register_tariff_and_usaspending_chips(
     assert by_id["EVT_NONMKT_CHIPS"].category == cat_enum.NON_MARKET_INCENTIVE
     assert by_id["EVT_NONMKT_CHIPS"].direction == dir_enum.LONG
     assert by_id["EVT_NONMKT_CHIPS"].symbol == "CHPS"
-
-
-def test_t1_f4_04_polymarket_pit_odds_078_weighting(
-    pit_catalyst_bundle: PITCatalystUniverseBundle,
-) -> None:
-    """F4-04: BrainDAO/mcp-polymarket PIT odds (0.78, $1.25M vol) attach cleanly to FOMC event."""
-    raw_pm = json.loads(pit_catalyst_bundle.polymarket_odds_path.read_text(encoding="utf-8"))
-    assert raw_pm[0]["probability"] == 0.78
-    assert raw_pm[0]["spdx_license"] == "MIT"
-
-    feeds_mod = require_module("tier0_sota.catalyst_feeds", reason="M2 Polymarket PIT odds")
-    load_pm = require_attr(feeds_mod, "load_polymarket_pit_odds")
-
-    snapshots = load_pm(
-        polymarket_odds_path=pit_catalyst_bundle.polymarket_odds_path,
-        as_of_ns=iso_to_ns("2026-09-16T12:00:00Z"),
-        allow_network=False,
-    )
-    fomc = [s for s in snapshots if s["event_id"] == "EVT_MACRO_FOMC"]
-    assert len(fomc) == 1
-    assert float(fomc[0]["probability"]) == pytest.approx(0.78)
 
 
 def test_t1_f4_05_dagster_asset_materialization_and_sqlglot_duckdb_store(
@@ -633,7 +591,6 @@ def test_t1_f4_05_dagster_asset_materialization_and_sqlglot_duckdb_store(
     events = load_nonmkt(
         incentive_calendar_path=pit_catalyst_bundle.incentive_calendar_path,
         as_of_ns=DEFAULT_AS_OF_NS,
-        allow_network=False,
     )
     schedule = build_schedule(events=events, as_of_ns=DEFAULT_AS_OF_NS, prewall_enforced=True)
     db_file = tmp_path / "catalyst_store.duckdb"
