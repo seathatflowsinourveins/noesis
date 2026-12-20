@@ -104,9 +104,9 @@ from evals.decimal_meter import (  # noqa: E402
     resolve_model_pricing,
 )
 from evals.genai_meter_receipt import (  # noqa: E402
-    GOOGLE_METER_RECEIPT_SKIPPED_REASON,
     genai_otel_attributes,
     publish_genai_meter_observation,
+    require_genai_meter_receipt_dir,
     resolve_genai_meter_receipt_dir,
 )
 from evals.pit_seal import (  # noqa: E402
@@ -118,12 +118,8 @@ from evals.pit_seal import (  # noqa: E402
     derive_issuer_alias,
 )
 from evals.prompt_cache_bank import (  # noqa: E402
-    DEFAULT_ANTHROPIC_API_BASE,
-    DEFAULT_OPENAI_API_BASE,
     SecFilingDigest,
-    _build_async_provider_sdk_client,
     _build_strict_async_sdk_http_client,
-    _resolve_provider_api_key,
 )
 
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
@@ -541,6 +537,33 @@ def _edgar_request_window_seconds(config: WorkflowRunConfig) -> float:
     return max(float(config.timeout_seconds), EDGAR_RESERVATION_BOUNDARY_MARGIN_SECONDS)
 
 
+def validate_original_edgar_settlement(original: Mapping[str, Any]) -> None:
+    """Only a measured, single-call original can substantiate funded reuse."""
+    run_id = original.get("run_id")
+    if (
+        not isinstance(run_id, str)
+        or not run_id.strip()
+        or original.get("offline", False) is not False
+    ):
+        raise RuntimeError("Missing funded EDGAR run identity")
+    telemetry = original.get("telemetry")
+    ledger = original.get("pool_ledger")
+    cost = telemetry.get("estimated_total_cost_usd") if isinstance(telemetry, Mapping) else None
+    if (
+        not isinstance(cost, str)
+        or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?", cost)
+        or Decimal(cost) <= 0
+    ):
+        raise RuntimeError("Missing or invalid original EDGAR cost")
+    if (
+        not isinstance(ledger, Mapping)
+        or ledger.get("settled_usd") != cost
+        or type(original.get("request_count")) is not int
+        or original["request_count"] != 1
+    ):
+        raise RuntimeError("Original EDGAR request or settlement mismatch")
+
+
 def _authenticate_existing_record(
     existing: Mapping[str, Any],
     *,
@@ -548,6 +571,7 @@ def _authenticate_existing_record(
     config: WorkflowRunConfig,
     expected_idem_digest: str,
     matched_via: Literal["direct", "legacy"],
+    funded: bool,
     now: datetime,
 ) -> dict[str, Any]:
     """Authenticate an existing SQLite register row before relabeling or returning it.
@@ -723,6 +747,10 @@ def _authenticate_existing_record(
             allow_postwall_live=config.allow_postwall_live,
             expected_filing_id=record_filing_id,
         )
+        if funded:
+            validate_original_edgar_settlement(original)
+        elif original.get("offline") is not True:
+            raise RuntimeError("Offline EDGAR requires a TestModel original")
         validate_edgar_reused_receipt_freshness(
             row_updated_at, now=now, max_age_seconds=config.dedup_max_age_seconds
         )
@@ -863,7 +891,6 @@ class IdempotencyRegister:
                 "SELECT idempotency_digest_sha256, status, receipt_json, updated_at_utc "
                 "FROM edgar_catalyst_idempotency "
                 "WHERE status IN ('COMPLETED', 'METER_FAILED') "
-                "AND json_extract(receipt_json, '$.run_id') IS NULL "
                 "ORDER BY updated_at_utc DESC"
             )
             for row_digest, status, raw, updated_at_utc in rows:
@@ -962,8 +989,8 @@ class WorkflowRunConfig:
     """Configuration for a single persistent off-hot-path SEC catalyst triage run."""
 
     daily_budget_usd: Decimal | None
-    provider: GenAiProvider = "anthropic"
-    model: str = DEFAULT_MODEL_ID
+    provider: GenAiProvider = "google"
+    model: str = DEFAULT_GOOGLE_MODEL_ID
     prior_daily_spend_usd: Decimal = Decimal("0")
     pool_remaining_above_floor_usd: Decimal | None = None
     max_output_tokens: int = 1024
@@ -995,6 +1022,8 @@ def resolve_edgar_catalyst_model(
     """Resolve explicit/env-configured EDGAR model; falls back to legacy provider default."""
     source = os.environ if env is None else env
     candidate = explicit.strip() or source.get(EDGAR_CATALYST_MODEL_ENV, "").strip()
+    if "fable" in candidate.lower():
+        raise PermissionError("Forbidden EDGAR model")
     if _normalize_model_id(candidate) == _GOOGLE_EMBEDDING_MODEL:
         raise ValueError("An embedding model cannot be used for generation")
     if candidate:
@@ -1068,6 +1097,8 @@ def _preflight_validate(
     This part needs no credential and no ledger, so a duplicate filing can still be answered
     from the register. What only a funded run needs is checked by `_funded_run_gate`.
     """
+    if "fable" in config.model.lower():
+        raise PermissionError("Forbidden EDGAR model")
     resolved_budget = _validate_required_daily_budget_usd(config.daily_budget_usd)
     transport = resolve_banked_api_transport(
         mode=config.transport,
@@ -1197,7 +1228,7 @@ def _funded_run_gate(
     It runs after the exits that make no call (a duplicate filing, a run already active).
     Google: the key rules, a full validation of the pool ledger, the daily budget against the
     job's ledger total for the current UTC day, and the monthly cap. The reserve itself is taken
-    immediately before dispatch. Anthropic and OpenAI require configured pool headroom.
+    immediately before dispatch. Other providers have no funded pool.
     Returns the config with `prior_daily_spend_usd` taken from the ledger.
     """
     resolve_banked_api_transport(
@@ -1205,17 +1236,12 @@ def _funded_run_gate(
         model=config.model,
         base_url=config.omniroute_base_url,
     )
-    pool_balance = preflight.get("pool_balance") or {}
     if config.provider != "google":
-        if pool_balance.get("remaining_above_floor_usd") is None:
-            raise DailyBudgetExceededError(
-                "A funded SEC catalyst run needs the banked-API pool headroom configured "
-                "(USD 25.00 pool floor; fail-closed): set "
-                "TIER0_BANKED_API_POOL_METERED_BALANCE_USD with "
-                "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
-                "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
-            )
-        return config
+        raise PermissionError("Only Google credits have a funded pool")
+    config = replace(
+        config,
+        genai_meter_receipt_dir=require_genai_meter_receipt_dir(config.genai_meter_receipt_dir),
+    )
     resolve_google_api_key(explicit_key=api_key)
     monthly_cap_usd = resolve_pool_monthly_cap_usd()
     ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
@@ -1460,71 +1486,6 @@ def _build_live_google_model(
         config.model, provider=provider
     )
     return model, guard
-
-
-def _build_live_pydantic_ai_model(config: WorkflowRunConfig, api_key: str | None = None) -> Any:
-    """Build strict Pydantic AI 2.79.0 model over httpx2 + official SDK with max_retries=0."""
-    if config.provider == "google":
-        raise ValueError("The Google model is built by _build_live_google_model with its guard")
-    transport = resolve_banked_api_transport(
-        mode=config.transport,
-        model=config.model,
-        base_url=config.omniroute_base_url,
-    )
-    http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
-    if config.provider == "anthropic":
-        anthropic_model_cls = importlib.import_module("pydantic_ai.models.anthropic").AnthropicModel
-        anthropic_provider_cls = importlib.import_module(
-            "pydantic_ai.providers.anthropic"
-        ).AnthropicProvider
-
-        key = _resolve_provider_api_key(explicit_key=api_key, env_var="ANTHROPIC_API_KEY")
-        if transport.mode == "omniroute-direct" and transport.base_url is not None:
-            anthropic_mod = importlib.import_module("anthropic")
-            sdk_client = anthropic_mod.AsyncAnthropic(
-                api_key=key,
-                base_url=transport.base_url,
-                max_retries=0,
-                timeout=float(config.timeout_seconds),
-                http_client=http_client,
-            )
-        else:
-            sdk_client = _build_async_provider_sdk_client(
-                "anthropic",
-                base_url=DEFAULT_ANTHROPIC_API_BASE,
-                api_key=key,
-                timeout=config.timeout_seconds,
-                http_client=http_client,
-            )
-        return anthropic_model_cls(
-            config.model, provider=anthropic_provider_cls(anthropic_client=sdk_client)
-        )
-
-    openai_model_cls = importlib.import_module("pydantic_ai.models.openai").OpenAIChatModel
-    openai_provider_cls = importlib.import_module("pydantic_ai.providers.openai").OpenAIProvider
-
-    key = _resolve_provider_api_key(explicit_key=api_key, env_var="OPENAI_API_KEY")
-    if transport.mode == "omniroute-direct" and transport.base_url is not None:
-        openai_mod = importlib.import_module("openai")
-        openai_base_url = (
-            transport.base_url if transport.base_url.endswith("/v1") else f"{transport.base_url}/v1"
-        )
-        sdk_client = openai_mod.AsyncOpenAI(
-            api_key=key,
-            base_url=openai_base_url,
-            max_retries=0,
-            timeout=float(config.timeout_seconds),
-            http_client=http_client,
-        )
-    else:
-        sdk_client = _build_async_provider_sdk_client(
-            "openai",
-            base_url=DEFAULT_OPENAI_API_BASE,
-            api_key=key,
-            timeout=config.timeout_seconds,
-            http_client=http_client,
-        )
-    return openai_model_cls(config.model, provider=openai_provider_cls(openai_client=sdk_client))
 
 
 def extract_usage_for_decimal_meter(
@@ -1924,11 +1885,12 @@ def _reserve_filing(ctx: _WorkflowRuntimeContext) -> None:
         )
         ctx.google_funding = ledger, reservation
 
-    funded_google = ctx.config.provider == "google" and ctx.model_override is None
+    funded_google = ctx.model_override is None
     if not ctx.register.reserve(
         ctx.idem_digest,
         {
             "filing_id": ctx.digest.filing_id,
+            "offline": ctx.model_override is not None,
             "run_id": ctx.config.run_id,
             "provider": ctx.config.provider,
             "model": ctx.config.model,
@@ -2047,15 +2009,24 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     is_google = ctx.config.provider == "google"
     guard: SingleRequestGuard | None = None
     if ctx.model_override is not None:
+        if (
+            type(ctx.model_override)
+            is not importlib.import_module("pydantic_ai.models.test").TestModel
+        ):
+            raise ValueError("Only a Pydantic AI TestModel object may be used offline")
         resolved_model = ctx.model_override
-    elif is_google:
+    else:
+        if (
+            not is_google
+            or ctx.google_funding is None
+            or ctx.config.genai_meter_receipt_dir is None
+        ):
+            raise PermissionError("Missing Google reservation or Item 500 receipt directory")
         resolved_model, guard = _build_live_google_model(
             ctx.config,
             ctx.api_key,
             max_request_bytes=int(pf["google_request_bound_bytes"]),
         )
-    else:
-        resolved_model = _build_live_pydantic_ai_model(ctx.config, api_key=ctx.api_key)
     agent: Any = agent_cls(
         model=resolved_model,
         output_type=prompted_output_cls(CatalystTriageBrief),
@@ -2085,7 +2056,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
 
     # Google. One model request per run, whatever the agent would otherwise do.
     usage_limits = pydantic_ai_mod.UsageLimits(request_limit=1)
-    if guard is None:
+    if ctx.model_override is not None:
         # A model was supplied by the caller: no provider is called, so nothing is reserved.
         result = agent.run_sync(prompt, model_settings=model_settings, usage_limits=usage_limits)
         brief = result.output
@@ -2106,7 +2077,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
 
     # The winning filing reservation owns this budget. Settle in the paid step
     # before any telemetry, budget reporting or receipt handling can fail.
-    if ctx.google_funding is None:
+    if ctx.google_funding is None or guard is None:
         raise RuntimeError("Missing funded Google reservation")
     ledger, reservation = ctx.google_funding
     clock = ctx.clock or _utc_now
@@ -2118,6 +2089,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     brief = None
     brief_validation_error: str | None = None
     settlement = None
+    result = None
     settle_now: datetime | None = None
     try:
         try:
@@ -2166,6 +2138,24 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
         settlement = ledger.settle(
             reservation, amount_usd=settle_usd, usage_source=settle_source, now=settle_now
         )
+        # The model step can fail or DBOS can stop before emit. Publish exactly
+        # once per reservation, including unmeasured usage on transport errors.
+        meter_receipt = publish_genai_meter_observation(
+            compute_prompt_cache_telemetry(
+                usage_dict,
+                provider="google",
+                model=ctx.config.model,
+                cache_ttl=GOOGLE_IMPLICIT_CACHE,
+                is_warmup=ctx.config.is_single_shot_cold_cache,
+                daily_budget_usd=ctx.config.daily_budget_usd,
+                prior_daily_spend_usd=ctx.config.prior_daily_spend_usd,
+                as_of=settle_now,
+            ),
+            workload="sec_catalyst",
+            observation_id=f"edgar-catalyst-{reservation.entry_id}",
+            receipt_dir=ctx.config.genai_meter_receipt_dir,
+            provider_event_at_utc=extract_provider_run_facts(result)["provider_event_at_utc"],
+        )
     if settlement.above_reserve:
         stop_flags.append("settle_above_reserve")
     submit_payload: dict[str, Any] = {
@@ -2174,6 +2164,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
         **extract_provider_run_facts(result),
         "google_response": facts,
         "stop_flags": stop_flags,
+        "genai_meter_receipt": meter_receipt,
         "pool_ledger": {**reservation.to_dict(), **settlement.to_dict()},
         "settled_at_utc": _format_utc_timestamp(settle_now),
     }
@@ -2226,29 +2217,16 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         "provider_request_id": sub.get("provider_request_id"),
         "provider_response_id": sub.get("provider_response_id"),
     }
-    # The provider call is done and paid for, so nothing after this point may lose it. The
-    # meter receipt goes first: the performance tick reads it. It is written for a live run or
-    # when a directory is named explicitly, never for an offline run that names none.
-    if ctx.config.provider == "google":
-        meter_receipt: dict[str, Any] = {
-            "written": False,
-            "status": "skipped",
-            "skipped_reason": GOOGLE_METER_RECEIPT_SKIPPED_REASON,
-            "observation_count": 0,
-            "error": None,
-        }
-    else:
-        meter_receipt = publish_genai_meter_observation(
-            telemetry,
-            workload="sec_catalyst",
-            observation_id=f"edgar-catalyst-{ctx.idem_digest[:40]}",
-            receipt_dir=(
-                resolve_genai_meter_receipt_dir(ctx.config.genai_meter_receipt_dir)
-                if ctx.config.emit_live_telemetry or ctx.config.genai_meter_receipt_dir is not None
-                else None
-            ),
-            provider_event_at_utc=sub.get("provider_event_at_utc"),
-        )
+    # A TestModel result must never be published as provider usage.
+    meter_receipt = sub.get("genai_meter_receipt") or publish_genai_meter_observation(
+        telemetry,
+        workload="sec_catalyst",
+        observation_id=f"edgar-catalyst-{ctx.idem_digest[:40]}",
+        receipt_dir=resolve_genai_meter_receipt_dir(ctx.config.genai_meter_receipt_dir)
+        if ctx.model_override is None
+        else None,
+        provider_event_at_utc=sub.get("provider_event_at_utc"),
+    )
     # MLflow and OTel logging can fail for reasons that have nothing to do with the call (the
     # tracking server is down). That is recorded and gives a status that is not OK; it is not
     # raised, because raising here would leave the paid call RESERVED with no receipt.
@@ -2294,7 +2272,9 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
             stop_flags.append("invalid_run_id")
     if stop_flags:
         status = f"{STOPPED_STATUS_PREFIX}{stop_flags[0].upper()}"
-    elif meter_receipt.get("error"):
+    elif meter_receipt.get("error") or (
+        ctx.model_override is None and not meter_receipt.get("written")
+    ):
         status = "METER_FAILED"
     receipt = {
         "schema_version": (
@@ -2305,6 +2285,7 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         "status": status,
         "deduplicated": False,
         "filing_id": ctx.digest.filing_id,
+        "offline": ctx.model_override is not None,
         "run_id": ctx.config.run_id,
         "idempotency_digest_sha256": ctx.idem_digest,
         "dbos_workflow_id": ctx.idem_digest if ctx.use_dbos else None,
@@ -2393,6 +2374,13 @@ def run_edgar_catalyst_workflow(
     preflight = _preflight_validate(digest, config, now=run_now)
     idem_digest = str(preflight["idempotency_digest_sha256"])
     funded = model_override is None
+    if not funded:
+        if type(model_override) is not importlib.import_module("pydantic_ai.models.test").TestModel:
+            raise ValueError("Only a Pydantic AI TestModel object may be used offline")
+        if config.emit_live_telemetry:
+            raise ValueError("A TestModel cannot emit live telemetry")
+    elif config.provider != "google":
+        raise PermissionError("Only Google credits have a funded pool")
 
     if funded and config.state_dir is None:
         # A paid invocation must never use a temporary register that disappears on exit.
@@ -2421,6 +2409,7 @@ def run_edgar_catalyst_workflow(
                 config=config,
                 expected_idem_digest=idem_digest,
                 matched_via=matched_via,
+                funded=funded,
                 now=run_now,
             )
 
@@ -2500,7 +2489,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--provider",
-        choices=("google", "anthropic", "openai"),
+        choices=("google",),
         default="google",
         help="Banked-API provider family (default: google).",
     )

@@ -193,7 +193,30 @@ def test_optuna_plateau_prevents_k_burn_and_respects_force_explore_and_new_diges
     assert parsed.force_explore is True
 
 
-def test_sota_closed_loop_v2_signals_strictly_causal_and_prewall_guarded() -> None:
+def test_sota_closed_loop_v2_signals_strictly_causal_and_prewall_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import run_compounding_reflection as reflection
+
+    for kind, cols in [("quotes", ["bp", "bs", "ap", "as"]), ("trades", ["p", "s"])]:
+        folder = tmp_path / "published-orb" / kind / "TEST"
+        folder.mkdir(parents=True)
+        pl.DataFrame(
+            {"t_ns": [1777636800000000000] * 10 + [None], **{c: [1] * 11 for c in cols}}
+        ).write_parquet(folder / "2026-05-01.parquet")
+    collect = pl.LazyFrame.collect
+    plans = []
+
+    def capture(frame: pl.LazyFrame, *args: Any, **kwargs: Any) -> Any:
+        plans.append(frame.explain())
+        return collect(frame, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pl.LazyFrame, "collect", capture)
+        slices = reflection._load_lake_multi_l1_slices(tmp_path, preferred_symbols=("TEST",))
+    assert len(slices) == 1 and all(f.height == 10 for f in slices[0][1:])
+    assert len(plans) >= 2 and all("SELECTION" in p or "FILTER" in p for p in plans[:2])
+
     from scripts.run_compounding_reflection import (
         _build_offline_ab_cohort,
         generate_sota_closed_loop_v2_signals,
@@ -243,6 +266,18 @@ def test_sota_closed_loop_v2_signals_strictly_causal_and_prewall_guarded() -> No
 def test_prewall_ab_benchmark_determinism_and_compounding_reflection_scoreboard(
     tmp_path: Path,
 ) -> None:
+    from scripts import run_compounding_reflection as reflection
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(reflection, "_default_data_root", lambda: tmp_path / "data")
+        patch.setattr(
+            reflection, "_resolve_optuna_storage_url", lambda *a: pytest.fail("unsafe target")
+        )
+        with pytest.raises(ValueError):
+            reflection.run_compounding_reflection(
+                offline=True, manifest_dir=tmp_path / "data" / "manifests"
+            )
+
     from scripts.run_compounding_reflection import (
         _build_offline_ab_cohort,
         run_compounding_reflection,
@@ -444,6 +479,17 @@ def test_nonstop_loop_stage4_calls_tca_sync_and_feedback_policy_summary(
 
 
 def test_dspy_performance_health_gating_and_risk_invariants() -> None:
+    from evals import dspy_self_reflect as reflect
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("http.client.HTTPSConnection", lambda *a, **kw: pytest.fail("provider probe"))
+        with pytest.raises(PermissionError):
+            reflect.run_live_dspy_reflection({}, env={})
+        with pytest.raises(PermissionError, match="DummyLM"):
+            reflect.Tier0SelfReflectionProgram().forward(
+                philosophy_charter="", optuna_trial_summary="", paper_farm_snapshot=""
+            )
+
     from evals.dspy_self_reflect import run_live_dspy_reflection, verify_dspy_reflection_module
 
     wiring = verify_dspy_reflection_module()

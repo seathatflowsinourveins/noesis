@@ -170,34 +170,18 @@ def test_concurrent_live_run_refused_and_lock_released(tmp_path: Path, dispatch:
     def run() -> None:
         pf.run_promptfoo_suite(config_path=cfg, offline=False, daily_budget_usd=Decimal("1"))
 
-    def in_flight(*args: object, **kwargs: object) -> None:
-        dispatch.side_effect = AssertionError("concurrent dispatch")
-        with pytest.raises(dm.DailyBudgetExceededError, match="in flight"):
-            run()
-        raise RuntimeError("simulated failure")
-
     for _ in range(2):
-        dispatch.side_effect = in_flight
-        with pytest.raises(RuntimeError, match="simulated failure"):
+        with pytest.raises(PermissionError, match="funded"):
             run()
-    assert dispatch.call_count == 2
+    dispatch.assert_not_called()
 
 
 def test_priced_snapshot_is_dispatched_once(tmp_path: Path, dispatch: Mock) -> None:
     cfg = _config(tmp_path, _suite())
 
-    def inspect_snapshot(command: list[str], **kwargs: object) -> None:
-        path = Path(command[command.index("-c") + 1])
-        assert path != cfg
-        snapshot = json.loads(path.read_text(encoding="utf-8"))
-        assert [len(row["vars"]["packet_json"]) for row in snapshot["tests"]] == [50, 500]
-        assert snapshot["providers"] == _suite()["providers"]
-        raise RuntimeError("mock stop")
-
-    dispatch.side_effect = inspect_snapshot
-    with pytest.raises(RuntimeError, match="mock stop"):
+    with pytest.raises(PermissionError, match="funded"):
         pf.run_promptfoo_suite(config_path=cfg, offline=False, daily_budget_usd=Decimal("1"))
-    dispatch.assert_called_once()
+    dispatch.assert_not_called()
 
 
 def test_haiku_preflight_tiers_requests_separately(

@@ -816,7 +816,6 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
 ) -> None:
     """A reflection run that reaches MLflow logs the TV counts it read into that run."""
     import mlflow
-    from evals import dspy_self_reflect
     from scripts import run_compounding_reflection as rcr
 
     health_url = f"{mlflow_uri}/health"
@@ -839,7 +838,6 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
         raise ConnectionRefusedError(url)
 
     monkeypatch.setattr(rcr, "_http_request", _fake_http)
-    monkeypatch.setattr(dspy_self_reflect, "_endpoint_reachable", lambda *_a, **_k: False)
     # mode="lake" is the path that logs to MLflow; feed it the module's own pre-wall fixture.
     monkeypatch.setattr(
         rcr, "_load_lake_prewall_dataset", lambda _root: rcr._build_offline_prewall_dataset()
@@ -934,7 +932,7 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
 
     # Nothing left the process: XERJ got no write and the DSPy step found the endpoint down.
     assert rep["xerj"]["pushed"] is False
-    assert rep["dspy"]["live_reflection"]["status"] == "endpoint_unreachable"
+    assert rep["dspy"]["live_reflection"]["status"] == "skipped_offline"
     assert ("GET", health_url) in calls
     assert {method for method, _url in calls} == {"GET"}
 

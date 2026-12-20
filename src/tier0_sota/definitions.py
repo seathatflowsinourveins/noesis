@@ -2171,7 +2171,7 @@ def _assert_off_hot_path_pool_ledger() -> dict[str, Any]:
 
 
 def _load_prewall_edgar_digest(manifests_dir: Path, explicit_path: str = "") -> Any:
-    """Load pre-wall SEC filing digest from JSON or deterministic FIT <= 2026-10-01 reference."""
+    """Require the configured pre-wall filing, including when using the standard path."""
     from evals.prompt_cache_bank import SecFilingDigest
 
     candidate_str = (
@@ -2180,35 +2180,29 @@ def _load_prewall_edgar_digest(manifests_dir: Path, explicit_path: str = "") -> 
     digest_path = (
         Path(candidate_str) if candidate_str else manifests_dir / "edgar_catalyst_input_digest.json"
     )
-    if candidate_str and not digest_path.is_file():
+    if not digest_path.is_file():
         raise FileNotFoundError(f"Configured SEC catalyst digest JSON not found: {digest_path}")
-    if digest_path.is_file():
-        raw = json.loads(digest_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"SEC catalyst digest JSON must be an object: {digest_path}")
-        raw_items = raw.get("items") or ("Item 2.02",)
-        return SecFilingDigest(
-            filing_id=str(raw["filing_id"]),
-            ticker=str(raw["ticker"]),
-            form_type=str(raw["form_type"]),
-            filing_date=str(raw["filing_date"]),
-            excerpt_text=str(raw["excerpt_text"]),
-            company_name=str(raw.get("company_name") or raw["ticker"]),
-            cik=str(raw["cik"]),
-            items=tuple(str(item) for item in raw_items),
-        )
+    raw = json.loads(digest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"SEC catalyst digest JSON must be an object: {digest_path}")
+    fields = ("filing_id", "ticker", "form_type", "filing_date", "excerpt_text", "cik")
+    for field in fields:
+        if not isinstance(raw.get(field), str) or not raw[field].strip():
+            raise ValueError(f"Missing or invalid SEC filing field {field}")
+    items = raw.get("items", [])
+    if not isinstance(items, list) or not all(
+        isinstance(item, str) and item.strip() for item in items
+    ):
+        raise ValueError("Invalid SEC filing items")
     return SecFilingDigest(
-        filing_id="acc-20260924-scheduled-ref-001",
-        ticker="NVDA",
-        form_type="8-K",
-        filing_date="2026-09-24",
-        excerpt_text=(
-            "Pre-wall FIT reference 8-K filed 2026-09-24 reporting quarterly operational "
-            "results with no equity dilution, no ATM shelf expansion, and no going-concern notice."
-        ),
-        company_name="NVIDIA Corp",
-        cik="0001045810",
-        items=("Item 2.02",),
+        filing_id=raw["filing_id"],
+        ticker=raw["ticker"],
+        form_type=raw["form_type"],
+        filing_date=raw["filing_date"],
+        excerpt_text=raw["excerpt_text"],
+        company_name=raw.get("company_name") or raw["ticker"],
+        cik=raw["cik"],
+        items=tuple(items),
     )
 
 
@@ -2247,11 +2241,10 @@ def _validate_edgar_workflow_receipt_for_schedule(
     brief for that filing, expected idempotency digest, and current invocation `run_id`.
     """
     from evals.edgar_catalyst_workflow import (
-        SUPPORTED_EDGAR_RECEIPT_SCHEMA_VERSIONS,
-        _stable_filing_id,
-        validate_authenticated_brief,
+        compute_v2_filing_idempotency_digest,
         validate_edgar_reused_receipt_freshness,
         validate_fresh_edgar_workflow_receipt,
+        validate_original_edgar_settlement,
     )
 
     if not isinstance(wf_receipt, Mapping):
@@ -2281,49 +2274,43 @@ def _validate_edgar_workflow_receipt_for_schedule(
         )
         return False, fresh_meta
 
-    schema_version = wf_receipt.get("schema_version")
-    if (
-        not isinstance(schema_version, str)
-        or schema_version not in SUPPORTED_EDGAR_RECEIPT_SCHEMA_VERSIONS
-    ):
-        raise RuntimeError(
-            f"Reused EDGAR receipt missing or unsupported schema_version: {schema_version!r}"
-        )
-    orig_id = wf_receipt.get("idempotency_digest_sha256")
-    if not isinstance(orig_id, str) or not re.fullmatch(r"[0-9a-f]{64}", orig_id):
-        raise RuntimeError(
-            f"Reused EDGAR receipt missing valid idempotency_digest_sha256: {orig_id!r}"
-        )
-    orig_filing_id = wf_receipt.get("filing_id")
-    if not isinstance(orig_filing_id, str) or not orig_filing_id.strip():
-        raise RuntimeError("Reused EDGAR receipt missing valid filing_id")
-    try:
-        orig_stable_id = _stable_filing_id(orig_filing_id)
-        req_stable_id = _stable_filing_id(expected_filing_id)
-    except ValueError as exc:
-        raise RuntimeError(f"Reused EDGAR receipt has invalid filing_id: {exc}") from exc
-    if orig_stable_id != req_stable_id:
-        raise RuntimeError(
-            f"Reused EDGAR receipt filing_id mismatch: {orig_filing_id!r} != {expected_filing_id!r}"
-        )
-    reused_run_id = wf_receipt.get("run_id")
-    if (
-        reused_run_id is not None
-        and expected_run_id is not None
-        and (
-            not isinstance(reused_run_id, str)
-            or not reused_run_id.strip()
-            or reused_run_id.strip() != expected_run_id.strip()
-        )
-    ):
-        raise RuntimeError(
-            f"Reused EDGAR receipt run_id mismatch: {reused_run_id!r} != {expected_run_id!r}"
-        )
-    validate_authenticated_brief(
-        wf_receipt.get("brief"),
-        allow_postwall_live=False,
-        expected_filing_id=orig_filing_id,
+    orig_id = compute_v2_filing_idempotency_digest(expected_filing_id)
+    if expected_idempotency_digest is not None and expected_idempotency_digest != orig_id:
+        raise RuntimeError("Reused EDGAR expected digest mismatch")
+    original = wf_receipt.get("original_receipt")
+    original_run = wf_receipt.get("original_run_id")
+    if not isinstance(original_run, str) or not original_run.strip():
+        raise RuntimeError("Missing original_run_id for reused EDGAR receipt")
+    validate_fresh_edgar_workflow_receipt(
+        original,
+        expected_filing_id=expected_filing_id,
+        expected_idempotency_digest=orig_id,
+        expected_run_id=original_run,
     )
+    if not isinstance(original, Mapping) or any(
+        wf_receipt.get(key) != original.get(key)
+        for key in (
+            "schema_version",
+            "filing_id",
+            "brief",
+            "idempotency_digest_sha256",
+            "dbos_workflow_id",
+        )
+    ):
+        raise RuntimeError("Reused EDGAR receipt conflicts with original filing or digest")
+    orig_filing_id = original["filing_id"]
+    if not expected_run_id or wf_receipt.get("run_id") != expected_run_id:
+        raise RuntimeError("Reused EDGAR receipt run_id mismatch")
+    if (
+        type(wf_receipt.get("request_count")) is not int
+        or wf_receipt["request_count"] != 0
+        or wf_receipt.get("dedup_cost_usd") != "0"
+    ):
+        raise RuntimeError("Reused EDGAR receipt must have zero requests and zero new cost")
+    validate_original_edgar_settlement(original)
+    for key in ("pool_ledger", "telemetry"):
+        if key in wf_receipt and wf_receipt[key] != original[key]:
+            raise RuntimeError("Reused EDGAR settlement conflicts with original")
     resolved_now = now_utc if now_utc is not None else datetime.now(UTC)
     validate_edgar_reused_receipt_freshness(
         wf_receipt.get("original_updated_at_utc"), now=resolved_now

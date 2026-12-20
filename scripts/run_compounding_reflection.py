@@ -38,7 +38,6 @@ from tier0_sota.discovery import (  # noqa: E402
     PreWallViolationError,
     assert_pre_wall_date,
     generate_upstream_reversal_signals,
-    load_minute_bars_day,
     parse_iso_date,
     validate_causal_bars,
 )
@@ -191,8 +190,10 @@ def assert_reflection_fit_frame(
             f"Reflection FIT PIT violation ({context}): missing timestamp column {ts_col!r}"
         )
     for col in cols_to_check:
+        if not frame[col].dtype.is_integer() or frame[col].null_count() or (frame[col] <= 0).any():
+            raise PreWallViolationError(f"Missing or invalid timestamp in {context}")
         max_val = frame[col].max()
-        if isinstance(max_val, (int, float)) and int(max_val) > FIT_END_CLOSE_UTC_NS:
+        if isinstance(max_val, (int, float)) and int(max_val) >= FIT_END_CLOSE_UTC_NS:
             raise PreWallViolationError(
                 f"Reflection FIT PIT violation ({context}): {col}={int(max_val)} exceeds "
                 f"FIT cutoff {FIT_END_ISO} ({FIT_END_CLOSE_UTC_NS})"
@@ -264,6 +265,22 @@ def _build_offline_prewall_dataset(
     return bars_df, signals_by_ts, quotes_df, trades_df, meta
 
 
+def _fit_l1_pair(q_path: Path, t_path: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
+    # Bound before slice/collect, even for mixed or mislabelled partitions.
+    within_fit = pl.col("t_ns").is_between(0, FIT_END_CLOSE_UTC_NS, closed="none")
+    quotes = (
+        pl.scan_parquet(q_path)
+        .filter(within_fit)
+        .select(["t_ns", "bp", "bs", "ap", "as"])
+        .head(5000)
+        .collect()
+    )
+    trades = (
+        pl.scan_parquet(t_path).filter(within_fit).select(["t_ns", "p", "s"]).head(2000).collect()
+    )
+    return quotes, trades
+
+
 def _load_lake_prewall_cohort(
     lake_root: Path,
     *,
@@ -316,13 +333,7 @@ def _load_lake_prewall_cohort(
                 assert_reflection_fit_date(fname[:10])
             except ValueError:
                 continue
-            q_cand = (
-                pl.scan_parquet(q_dir / fname)
-                .select(["t_ns", "bp", "bs", "ap", "as"])
-                .head(5000)
-                .collect()
-            )
-            t_cand = pl.scan_parquet(t_dir / fname).select(["t_ns", "p", "s"]).head(2000).collect()
+            q_cand, t_cand = _fit_l1_pair(q_dir / fname, t_dir / fname)
             assert_reflection_fit_frame(q_cand, ts_col="t_ns", context=f"quotes:{cand}:{fname}")
             assert_reflection_fit_frame(t_cand, ts_col="t_ns", context=f"trades:{cand}:{fname}")
             if q_cand.height >= 10 and t_cand.height >= 5:
@@ -337,7 +348,16 @@ def _load_lake_prewall_cohort(
     for day_iso in chosen_days:
         assert_reflection_fit_date(day_iso)
         try:
-            day_df = load_minute_bars_day(day_iso, symbols=l1_syms, root=lake_root)
+            day_df = validate_causal_bars(
+                pl.scan_parquet(str(bars_root / day_iso / "*.parquet"))
+                .filter(
+                    pl.col("symbol").is_in(l1_syms),
+                    pl.col("t_ns").is_between(
+                        0, FIT_END_CLOSE_UTC_NS - BAR_DURATION_NS, closed="none"
+                    ),
+                )
+                .collect()
+            )
         except FileNotFoundError:
             continue
         if day_df.height > 0:
@@ -763,13 +783,7 @@ def _load_lake_multi_l1_slices(
                 assert_reflection_fit_date(fname[:10])
             except ValueError:
                 continue
-            q_cand = (
-                pl.scan_parquet(q_dir / fname)
-                .select(["t_ns", "bp", "bs", "ap", "as"])
-                .head(5000)
-                .collect()
-            )
-            t_cand = pl.scan_parquet(t_dir / fname).select(["t_ns", "p", "s"]).head(2000).collect()
+            q_cand, t_cand = _fit_l1_pair(q_dir / fname, t_dir / fname)
             assert_reflection_fit_frame(q_cand, ts_col="t_ns", context=f"l1_quotes:{cand}:{fname}")
             assert_reflection_fit_frame(t_cand, ts_col="t_ns", context=f"l1_trades:{cand}:{fname}")
             if q_cand.height >= 10 and t_cand.height >= 5:
@@ -994,15 +1008,26 @@ def run_compounding_reflection(
     write_ledger: bool | None = None,
 ) -> dict[str, Any]:
     """Run Flywheel A (prewall-lake + cross-leg empirical PBO + Clarabel) & Flywheel B."""
-    resolved_mode: Literal["lake", "offline"] = (
-        mode if mode is not None else ("offline" if offline else "lake")
-    )
+    resolved_mode: Literal["lake", "offline"] = "offline" if offline else (mode or "lake")
     is_offline = bool(offline or resolved_mode == "offline")
     compounding_run_id = str(uuid.uuid4())
 
     data_root = _default_data_root()
     default_manifest_dir = (data_root / "manifests").resolve()
-    target_manifest_dir = manifest_dir if manifest_dir is not None else (data_root / "manifests")
+    target_manifest_dir = (
+        manifest_dir if manifest_dir is not None else data_root / "reflection" / resolved_mode
+    )
+    if is_offline:
+        for path in (
+            target_manifest_dir,
+            optuna_db or target_manifest_dir / "state" / "optuna.db",
+            inspect_log_dir or target_manifest_dir / "state" / "inspect-logs",
+            ledger_path or target_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME,
+        ):
+            if path is not None and path.resolve().is_relative_to(default_manifest_dir):
+                raise ValueError("Offline reflection cannot write to shared manifests")
+    if manifest_dir is None and target_manifest_dir.resolve().is_relative_to(default_manifest_dir):
+        raise ValueError("Shared manifest output requires an explicit target")
     target_manifest_dir.mkdir(parents=True, exist_ok=True)
     # Only treat manifest_dir as isolated when it differs from canonical <data_root>/manifests
     custom_dir = target_manifest_dir.resolve() != default_manifest_dir
@@ -1356,7 +1381,7 @@ def run_compounding_reflection(
         log_dir=resolved_inspect_dir.as_posix(),
         display="none",
     )
-    inspect_accuracy = 0.0
+    inspect_accuracy = None
     inspect_log_file = ""
     inspect_checks: dict[str, str] = {}
     if inspect_logs:
@@ -1384,9 +1409,7 @@ def run_compounding_reflection(
         inspect_suite = verify_inspect_safety_suite()
 
     dspy_status = verify_dspy_reflection_module()
-    omniroute_reachable = (
-        False if is_offline else _http_reachable("http://127.0.0.1:20128/v1/models")
-    )
+    omniroute_reachable = None
 
     paper_manifest_path = target_manifest_dir / "paper_farm_live_performance_manifest.json"
     paper_doc: dict[str, Any] = {}
@@ -1406,13 +1429,13 @@ def run_compounding_reflection(
         )
         paper_summary: dict[str, Any] = {
             "present": True,
-            "paper_only": bool(paper_doc.get("paper_only", True)),
-            "live_execution_enabled": bool(paper_doc.get("live_execution_enabled", False)),
+            "paper_only": paper_doc.get("paper_only"),
+            "live_execution_enabled": paper_doc.get("live_execution_enabled"),
             "combined_equity_usd": combined_equity_usd,
             "accounts_count": accounts_count,
         }
     else:
-        paper_summary = {"present": False, "paper_only": True, "live_execution_enabled": False}
+        paper_summary = {"present": False, "paper_only": None, "live_execution_enabled": None}
     tv_half_auto_summary = _collect_tv_compounding_summary(target_manifest_dir, paper_doc)
     starred_doc = _read_json_optional(
         target_manifest_dir / "starred_frontier_landscape_manifest.json"
@@ -1579,7 +1602,7 @@ def run_compounding_reflection(
                 "samples_count": inspect_suite.get("samples_count"),
             },
         },
-        offline=is_offline,
+        offline=True,
     )
 
     resolved_mlflow_uri = (
@@ -1632,16 +1655,16 @@ def run_compounding_reflection(
             )
             metrics_to_log: dict[str, float] = {
                 "optuna_best_value": float(best_value or 0.0),
-                "inspect_accuracy": inspect_accuracy,
+                **({"inspect_accuracy": inspect_accuracy} if inspect_accuracy is not None else {}),
                 "dspy_wiring_metric_score": float(dspy_status["metric_score"]),
                 "hft_events_replayed": float(hft_markout.get("events_replayed", 0)),
                 "n_trials_cumulative": float(effective_trials),
             }
             for leg in ("LONG", "SHORT", "COMBINED"):
                 f1_leg = cross_leg_falsification[leg]["falsification_1x"]
-                metrics_to_log[f"leg_{leg.lower()}_dsr"] = float(f1_leg.get("dsr") or 0.0)
-                metrics_to_log[f"leg_{leg.lower()}_hac_t"] = float(f1_leg.get("hac_t") or 0.0)
-                metrics_to_log[f"leg_{leg.lower()}_spa_p"] = float(f1_leg.get("spa_p") or 1.0)
+                for metric in ("dsr", "hac_t", "spa_p"):
+                    if f1_leg.get(metric) is not None:
+                        metrics_to_log[f"leg_{leg.lower()}_{metric}"] = float(f1_leg[metric])
                 if isinstance(f1_leg.get("pbo"), (int, float)):
                     metrics_to_log[f"leg_{leg.lower()}_empirical_pbo"] = float(f1_leg["pbo"])
             for s_name, w_val in (skfolio_portfolio.get("weights") or {}).items():

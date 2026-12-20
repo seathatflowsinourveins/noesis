@@ -55,10 +55,6 @@ DATA_ROOT_ENV: str = "TIER0_DATA_ROOT"
 OFF_HOT_PATH_EVAL_SOURCE_ID: str = "item500-catalyst-eval"
 OFF_HOT_PATH_EVAL_SOURCE_KIND: str = "provider_sync_meter"
 
-# Preserve the scheduled jobs' v1 publication policy and skip code for older live
-# readers. The current validator accepts Google receipts for offline round trips.
-GOOGLE_METER_RECEIPT_SKIPPED_REASON: str = "google_provider_not_accepted_by_live_meter_receipt"
-
 # These sets mirror the consumer's allowlists in `tier0_sota.live.performance`. A value outside
 # them makes the consumer report `identity_mismatch` or `invalid_observation`.
 ALLOWED_RECEIPT_SOURCE_IDS: frozenset[str] = frozenset(
@@ -287,6 +283,24 @@ def resolve_genai_meter_receipt_dir(
     return None
 
 
+def require_genai_meter_receipt_dir(explicit: Path | None = None) -> Path:
+    """Check the same lock, directory and atomic-write prerequisites before reserving."""
+    directory = resolve_genai_meter_receipt_dir(explicit)
+    if directory is None:
+        raise PermissionError("A funded run requires an Item 500 meter receipt directory")
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / GENAI_METER_RECEIPT_FILENAME
+    with _receipt_lock(directory / f".{target.name}.lock"):
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError("Invalid Item 500 meter receipt target")
+        with tempfile.TemporaryFile(dir=directory) as probe:
+            probe.write(b"{}")
+            probe.flush()
+            os.fsync(probe.fileno())
+    return directory
+
+
 def _load_verified_receipt(path: Path, *, source_id: str) -> dict[str, Any] | None:
     """Return the existing receipt only if it is intact and from the same source."""
     try:
@@ -508,7 +522,7 @@ __all__ = [
     "DEFAULT_RECEIPT_MAX_AGE_SECONDS",
     "GENAI_METER_RECEIPT_FILENAME",
     "GENAI_METER_RECEIPT_SCHEMA",
-    "GOOGLE_METER_RECEIPT_SKIPPED_REASON",
+    "require_genai_meter_receipt_dir",
     "OFF_HOT_PATH_EVAL_SOURCE_ID",
     "OFF_HOT_PATH_EVAL_SOURCE_KIND",
     "build_genai_meter_observation",

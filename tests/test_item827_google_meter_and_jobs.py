@@ -79,7 +79,6 @@ def _refuse_any_model_build(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         raise AssertionError("a provider client was built after a refusal should have fired")
 
     monkeypatch.setattr(wf, "_build_live_google_model", _never)
-    monkeypatch.setattr(wf, "_build_live_pydantic_ai_model", _never)
     return built
 
 
@@ -684,17 +683,15 @@ def test_edgar_refuses_an_unconfigured_pool_for_the_other_providers(
         state_dir=tmp_path / "edgar-state",
         mlflow_tracking_uri="http://127.0.0.1:9",
     )
-    with pytest.raises(dm.DailyBudgetExceededError, match="pool headroom configured"):
+    with pytest.raises(PermissionError, match="Google credits"):
         wf.run_edgar_catalyst_workflow(_digest(), config, use_dbos=False)
     assert built == []
-    # With headroom configured the same run passes the gate: the refusal was the pool and only it.
     from dataclasses import replace
 
     funded = replace(config, pool_remaining_above_floor_usd=Decimal("10.00"))
     preflight = wf._preflight_validate(_digest(), funded)
-    assert (
-        wf._funded_run_gate(funded, preflight, api_key=None, now=funded_google_pool.now) is funded
-    )
+    with pytest.raises(PermissionError, match="Google credits"):
+        wf._funded_run_gate(funded, preflight, api_key=None, now=funded_google_pool.now)
     # The Google ledger is not consulted for the other providers.
     assert "pool_ledger_preflight" not in preflight
     assert funded_google_pool.kinds() == ["opening"]
@@ -746,7 +743,16 @@ def test_otel_provider_name_for_google_comes_from_the_semantic_conventions() -> 
 # --- The Dagster ops: the second layer -----------------------------------------------------------
 
 
+def _write_test_filing(root: Path) -> None:
+    from dataclasses import asdict
+
+    path = root / "manifests" / "edgar_catalyst_input_digest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(asdict(_digest("scheduled-ref-001"))))
+
+
 def _job_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_test_filing(Path(os.environ["TIER0_DATA_ROOT"]))
     monkeypatch.setenv("TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD", "0.50")
     monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "2.50")
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
@@ -976,7 +982,24 @@ def test_edgar_schedule_marks_reuse_without_republishing_a_charge(
         "pool_ledger": {"settled_usd": "0.000645"},
         "provider_response_id": "prior",
     }
-    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", lambda *_a, **_k: old)
+    old.update(
+        idempotency_digest_sha256=wf.compute_v2_filing_idempotency_digest(old["filing_id"]),
+        original_run_id="original",
+        request_count=0,
+        dedup_cost_usd="0",
+    )
+    old["original_receipt"] = dict(
+        old,
+        run_id="original",
+        deduplicated=False,
+        request_count=1,
+        telemetry={"estimated_total_cost_usd": "0.000645"},
+    )
+    monkeypatch.setattr(
+        wf,
+        "run_edgar_catalyst_workflow",
+        lambda digest, config, **kw: dict(old, run_id=config.run_id),
+    )
     assert defs.pydantic_dbos_edgar_catalyst_job.execute_in_process().success
     path = (
         funded_google_pool.data_root
@@ -1050,8 +1073,9 @@ def test_promptfoo_job_runs_the_tracked_google_suite_through_the_ledger(
     suite = receipt["suite_result"]
     assert suite["provider_id"] == "google:gemini-4-hydrogen"
     assert Decimal(suite["pool_ledger"]["reserved_usd"]) == Decimal("1.9637265")
-    assert suite["genai_meter_receipt"]["status"] == "skipped"
-    assert list((pool.data_root / "manifests").glob("genai_otel_meter_receipt*")) == []
+    assert suite["genai_meter_receipt"]["written"] is True
+    meter = pool.data_root / "manifests" / suite["genai_meter_receipt"]["filename"]
+    assert len(json.loads(meter.read_text())["observations"]) == 40
     journal = defs.summarize_promptfoo_regression_for_journal(receipt)
     assert journal["stop"] is None
     assert journal["pool_ledger"]["pool"] == pool.label
@@ -1256,19 +1280,35 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
 
     orig_updated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
+    original: dict[str, Any] = {}
+
     def fake_workflow(digest: Any, config: Any, *, use_dbos: bool = True) -> dict[str, Any]:
         captured.append((digest, config, use_dbos))
         if len(captured) == 2:
             return {
-                "schema_version": "tier0.edgar-catalyst-workflow.v2",
-                "status": "OK",
+                **original,
                 "deduplicated": True,
-                "advisory_only": True,
-                "order_eligible": False,
-                "filing_id": digest.filing_id,
-                "idempotency_digest_sha256": "a" * 64,
+                "run_id": config.run_id,
+                "original_receipt": original,
                 "original_updated_at_utc": orig_updated_at,
                 "original_run_id": captured[0][1].run_id,
+                "request_count": 0,
+                "dedup_cost_usd": "0",
+            }
+        # The real preflight and gate: the unit's digest and config are ones they accept.
+        preflight = wf._preflight_validate(digest, config)
+        wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
+        original.update(
+            {
+                "schema_version": "tier0.edgar-catalyst-workflow.v2",
+                "status": "OK",
+                "deduplicated": False,
+                "filing_id": digest.filing_id,
+                "run_id": config.run_id,
+                "idempotency_digest_sha256": preflight["idempotency_digest_sha256"],
+                "dbos_workflow_id": preflight["idempotency_digest_sha256"],
+                "advisory_only": True,
+                "order_eligible": False,
                 "brief": {
                     "cik": "0001045810",
                     "accession": digest.filing_id,
@@ -1290,47 +1330,13 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
                     "allow_postwall_live": False,
                 },
                 "stop_flags": [],
-                "request_count": 0,
-                "dedup_cost_usd": "0",
+                "pool_ledger": {"settled_usd": "0.000645"},
+                "observability": {},
+                "request_count": 1,
+                "telemetry": {"estimated_total_cost_usd": "0.000645"},
             }
-        # The real preflight and gate: the unit's digest and config are ones they accept.
-        preflight = wf._preflight_validate(digest, config)
-        wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
-        return {
-            "schema_version": "tier0.edgar-catalyst-workflow.v2",
-            "status": "OK",
-            "deduplicated": False,
-            "filing_id": digest.filing_id,
-            "run_id": config.run_id,
-            "idempotency_digest_sha256": preflight["idempotency_digest_sha256"],
-            "dbos_workflow_id": preflight["idempotency_digest_sha256"],
-            "advisory_only": True,
-            "order_eligible": False,
-            "brief": {
-                "cik": "0001045810",
-                "accession": digest.filing_id,
-                "filed_at_utc": "2026-09-24T14:00:00+00:00",
-                "dilution_risk_pct": "0",
-                "going_concern": False,
-                "triage_verdict": "CLEAR_PASS",
-                "advisory": {
-                    "advisory_only": True,
-                    "action": "none",
-                    "size_multiplier": "1",
-                    "order_eligible": False,
-                    "alert_eligible": False,
-                    "broker_eligible": False,
-                    "live_risk_mutation_allowed": False,
-                    "l8_integration_enabled": False,
-                },
-                "rationale": "Clean pre-wall 8-K with zero dilution.",
-                "allow_postwall_live": False,
-            },
-            "stop_flags": [],
-            "pool_ledger": {"settled_usd": "0.000645"},
-            "observability": {},
-            "telemetry": {},
-        }
+        )
+        return original
 
     monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", fake_workflow)
     capsys.readouterr()
@@ -1353,7 +1359,7 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     reused_stdout = json.loads(capsys.readouterr().out)
     assert reused_stdout["status"] == "REUSED" and reused_stdout["deduplicated"] is True
     assert reused_stdout["request_count"] == 0 and reused_stdout["dedup_cost_usd"] == "0"
-    assert reused_stdout["original_receipt_id"] == "a" * 64
+    assert reused_stdout["original_receipt_id"] == original["idempotency_digest_sha256"]
     assert reused_stdout["original_updated_at_utc"] == orig_updated_at
     assert captured[1][0].filing_id == digest.filing_id
     assert config.run_id and captured[1][1].run_id != config.run_id
@@ -1366,7 +1372,7 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     assert receipt["run_id"] == captured[1][1].run_id
     assert receipt["original_run_id"] == config.run_id
     assert receipt["filing_id"] == digest.filing_id
-    assert receipt["original_receipt_id"] == "a" * 64
+    assert receipt["original_receipt_id"] == original["idempotency_digest_sha256"]
     assert receipt["original_updated_at_utc"] == orig_updated_at
     assert receipt["request_count"] == 0
     assert receipt["dedup_cost_usd"] == "0"

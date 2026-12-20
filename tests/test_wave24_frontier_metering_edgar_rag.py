@@ -78,6 +78,23 @@ def test_unknown_model_cannot_spend(provider: dm.GenAiProvider) -> None:
 
 
 def test_astra_long_context_and_write_costs() -> None:
+    from tier0_sota.catalyst_research import (
+        OmniRouteDirectPolicyError,
+        resolve_omniroute_direct_config,
+    )
+
+    with pytest.raises(OmniRouteDirectPolicyError, match="budget"):
+        resolve_omniroute_direct_config(
+            model="openai/gpt-6.3-astra",
+            estimated_input_tokens=300000,
+            daily_budget_usd=Decimal("3"),
+            env={
+                "OMNIROUTE_API_KEY": "synthetic-example-only",
+                "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+                "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD": "10",
+            },
+        )
+
     model = "gpt-6.3-astra"
     price = dm.resolve_model_pricing("openai", model, total_input_tokens=272_001)
     assert (price.input_usd_per_1m, price.output_usd_per_1m) == (16, 60)
@@ -430,6 +447,9 @@ def test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief(tmp_path: Pa
         },
         "advisory_only": True,
         "order_eligible": False,
+        "run_id": "original-001",
+        "request_count": 1,
+        "pool_ledger": {"settled_usd": "0.1"},
         "telemetry": {"estimated_total_cost_usd": "0.1"},
     }
     assert register.reserve(legacy_key, {})
@@ -592,6 +612,7 @@ def test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline(
                 },
                 "request_count": 1,
                 "telemetry": {"estimated_total_cost_usd": "0.000645"},
+                "pool_ledger": {"settled_usd": "0.000645"},
             }
             assert reg.reserve(
                 idem, {"filing_id": digest.filing_id, "run_id": cfg.run_id}, now=now_wall
@@ -709,6 +730,22 @@ def test_receipt_and_promptfoo_emit_both_provider_attributes() -> None:
 
 
 def test_reflection_uses_one_frontier_default_and_preserves_overrides() -> None:
+    from tier0_sota import catalyst_research as research
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(research, "resolve_ecosystem_peers", lambda **kw: [])
+        result = research.CatalystResearchOperator(
+            repo_root=Path.cwd()
+        ).synthesize_catalyst_research(
+            query="ABC synthetic",
+            events=[],
+            as_of_ns=1777636800000000000,
+            offline=True,
+            store={},
+            env={},
+        )
+        assert not result.models_used and result.confidence is None
+
     from tier0_sota.catalyst_research import OmniRouteDirectPolicyError
 
     result = run_catalyst_dspy_reflection("filing")
@@ -737,7 +774,14 @@ def test_causal_recall_filters_before_top_k_and_rechecks_xerj_hits() -> None:
     store["valid"] = valid
     query = "earnings report"
     assert recall_catalyst_memory_docs(query=query, store=store, limit=1, as_of_ns=100) == [valid]
-    assert len(recall_catalyst_memory_docs(query=query, store=store, limit=25)) == len(store)
+    with pytest.raises(ValueError):
+        recall_catalyst_memory_docs(query=query, store=store, limit=25)
+    with pytest.raises(ValueError):
+        recall_catalyst_memory_docs(
+            query=query,
+            offline=False,
+            http_transport=lambda *a, **kw: pytest.fail("unbounded recall"),
+        )
 
     def search(method: str, url: str, payload: Any, timeout: float) -> tuple[int, Any]:
         assert method == "POST" and url.endswith("/_search")

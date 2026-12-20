@@ -31,6 +31,7 @@ from tests.test_item827_google_meter_and_jobs import (
     _job_env,
     _unit,
     _unit_inline_python,
+    _write_test_filing,
 )
 
 import tier0_sota.definitions as defs
@@ -111,6 +112,7 @@ def _valid_receipt(
         "stop_flags": [] if stop_flags is None else stop_flags,
         "request_count": 1,
         "telemetry": {"estimated_total_cost_usd": "0.000645"},
+        "pool_ledger": {"settled_usd": "0.000645"},
     }
     if run_id is not None:
         payload["run_id"] = run_id
@@ -160,6 +162,7 @@ def _run_edgar_unit_under_python_o(
 
     When `optimize=True` runs under `python -O`; when `optimize=False` runs under normal `python`.
     """
+    _write_test_filing(data_root)
     unit_code = _unit_inline_python(_unit(_EDGAR_SERVICE))
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -344,6 +347,11 @@ def test_f1_edgar_service_fails_closed_under_python_o(
 
 
 def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool: Any) -> None:
+    from tier0_sota import definitions
+
+    with pytest.raises(FileNotFoundError):
+        definitions._load_prewall_edgar_digest(funded_google_pool.data_root)
+
     receipt_path = (
         funded_google_pool.data_root
         / "manifests"
@@ -378,7 +386,12 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
         "advisory_only": True,
         "order_eligible": False,
         "filing_id": "acc-20260924-scheduled-ref-001",
-        "idempotency_digest_sha256": "a" * 64,
+        "idempotency_digest_sha256": fresh_idem,
+        "dbos_workflow_id": fresh_idem,
+        "run_id": "__CURRENT_RUN_ID__",
+        "original_receipt": _valid_receipt(
+            filing_id=fresh["filing_id"], idem_digest=fresh_idem, run_id="run-orig-f1"
+        ),
         "original_updated_at_utc": orig_ts,
         "original_run_id": "run-orig-f1",
         "brief": _valid_brief("acc-20260924-scheduled-ref-001"),
@@ -388,6 +401,23 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
         "pool_ledger": {"settled_usd": "0.000645"},
         "provider_response_id": "prior-resp-f1",
     }
+    for inconsistent in (
+        {"idempotency_digest_sha256": "f" * 64},
+        {"original_run_id": "wrong"},
+        {"run_id": "wrong"},
+        {"request_count": False},
+        {"dedup_cost_usd": "1"},
+        {"pool_ledger": {"settled_usd": "1"}},
+        {"original_receipt": {**dedup["original_receipt"], "telemetry": {}}},
+        {"original_receipt": {**dedup["original_receipt"], "offline": True}},
+    ):
+        with pytest.raises(RuntimeError):
+            definitions._validate_edgar_workflow_receipt_for_schedule(
+                {**dedup, **inconsistent},
+                expected_filing_id=fresh["filing_id"],
+                expected_idempotency_digest=fresh_idem,
+                expected_run_id=fresh["run_id"],
+            )
     for optimize in (False, True):
         if receipt_path.exists():
             receipt_path.unlink()
@@ -431,11 +461,30 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
 def test_f1_edgar_service_real_sqlite_replay_reports_reused_both_modes(
     funded_google_pool: Any,
 ) -> None:
+    from tier0_sota import definitions
+
+    digest = _digest()
+    replay = _valid_receipt(filing_id=digest.filing_id, idem_digest="1" * 64)
+    replay.update(
+        deduplicated=True,
+        original_updated_at_utc=datetime.now(UTC).isoformat(),
+        request_count=7,
+        dedup_cost_usd="9",
+    )
+    with pytest.raises(RuntimeError):
+        definitions._validate_edgar_workflow_receipt_for_schedule(
+            replay,
+            expected_filing_id=digest.filing_id,
+            expected_idempotency_digest="2" * 64,
+            expected_run_id=replay["run_id"],
+        )
+
     pool = funded_google_pool
     manifests_dir = pool.data_root / "manifests"
     state_dir = manifests_dir / "edgar_catalyst_state"
     db_path = state_dir / "idempotency_register.sqlite"
     receipt_path = manifests_dir / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    _write_test_filing(pool.data_root)
     digest = defs._load_prewall_edgar_digest(manifests_dir)
     idem = wf.compute_filing_idempotency_digest(
         digest, provider="google", model="gemini-3.5-flash-lite"
@@ -1062,7 +1111,7 @@ def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
     legacy_receipt = _valid_receipt(
         filing_id=legacy_filing_id,
         idem_digest=legacy_key,
-        run_id=None,
+        run_id="legacy-run",
     )
     _seed_sqlite_row(
         tmp_path / "suffixed" / "idempotency_register.sqlite",
@@ -1085,7 +1134,7 @@ def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
     rotated_receipt = _valid_receipt(
         filing_id=legacy_filing_id,
         idem_digest=rotated_key,
-        run_id=None,
+        run_id="legacy-run",
     )
     rotated_receipt["telemetry"] = {
         "provider": "google",
@@ -1216,7 +1265,7 @@ def test_f2_preserves_meter_failed_reserved_two_tick_and_fresh_controls(
     first = wf.run_edgar_catalyst_workflow(
         fresh_d,
         cfg,
-        model_override="offline-spy",
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
         mlflow_logger=lambda _p: ("1", "run-ctrl-1"),
         use_dbos=False,
         clock=lambda: NOW,
@@ -1227,7 +1276,7 @@ def test_f2_preserves_meter_failed_reserved_two_tick_and_fresh_controls(
     second = wf.run_edgar_catalyst_workflow(
         fresh_d,
         replace(cfg, run_id="tick-2-run-id"),
-        model_override="offline-spy",
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
         use_dbos=False,
         clock=lambda: NOW + timedelta(minutes=5),
     )
@@ -1627,7 +1676,7 @@ def _install_offline_funded_google_edgar(
                     model_name="gemini-4-neon",
                     provider_details={"finish_reason": "STOP", "service_tier": "standard"},
                     provider_response_id="resp-f4-neon",
-                    timestamp=POST_2027_01_12_PLUS_1S,
+                    timestamp=datetime.now(UTC),
                 ),
             )
 

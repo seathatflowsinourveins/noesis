@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import ast
-import asyncio
 import json
 import shutil
 import subprocess
@@ -19,11 +18,6 @@ import evals.banked_api_sota.planner as planner
 import evals.dspy_self_reflect as dsr
 import pytest
 import tiktoken
-from dspy._vendor.lm15.types import Config as Lm15Config
-from dspy._vendor.lm15.types import Message as Lm15Message
-from dspy._vendor.lm15.types import Request as Lm15Request
-from dspy._vendor.lm15.types import TextPart as Lm15TextPart
-from evals.decimal_meter import DailyBudgetExceededError, project_google_worst_case_usd
 from evals.pr_review_eval_v2 import (
     UNIFIED_DIFF_SYSTEM_PROMPT,
     UNIFIED_DIFF_SYSTEM_PROMPT_AST_CONTRACT_V3,
@@ -197,174 +191,12 @@ def test_w58_workloads_catalog_enforces_4096_reasoning_floors_and_zero_embedding
 def test_w58_google_omniroute_dspy_pre_call_worst_case_guard_blocks_burst_overshoot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sync_dispatched: list[tuple[Any, Any]] = []
-    async_dispatched: list[tuple[Any, Any]] = []
-
-    def _fake_call(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
-        sync_dispatched.append((args, kwargs))
-        # Simulate Call 1 consuming 500 output tokens ($0.014 total) out of 8192 max_tokens.
-        self.history.append(
-            {
-                "uuid": f"google-call-{len(sync_dispatched)}",
-                "usage": {"prompt_tokens": 1000, "completion_tokens": 500},
-            }
-        )
-        return ["ok"]
-
-    async def _fake_acall(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
-        async_dispatched.append((args, kwargs))
-        self.history.append(
-            {
-                "uuid": f"google-acall-{len(async_dispatched)}",
-                "usage": {"prompt_tokens": 1000, "completion_tokens": 500},
-            }
-        )
-        return ["ok"]
-
-    monkeypatch.setattr(dspy.LM, "__call__", _fake_call)
-    monkeypatch.setattr(dspy.LM, "acall", _fake_acall)
-
-    # Wave 57 Track 2 regression: prior spend $0.3399955 under $0.40 daily cap MUST reject a
-    # gemini-4-carbon max_tokens=8192 call PRE-CALL (worst-case output is $0.16384 > $0.0600045),
-    # dispatching ZERO network calls.
-    lm_w57_burst = dsr.build_omniroute_dspy_lm(
-        model="gemini/gemini-4-carbon",
-        daily_budget_usd=Decimal("0.40"),
-        prior_daily_spend_usd=Decimal("0.3399955"),
-        env=_OMNI_ENV,
-    )
-    assert isinstance(lm_w57_burst, dspy.LM)
-    assert isinstance(lm_w57_burst, dsr._BudgetGuardedGoogleOmniRouteLM)
-
-    with pytest.raises(DailyBudgetExceededError, match="pre-call worst-case reservation rejected"):
-        lm_w57_burst("evaluate Track-2 cohort")
-    assert len(sync_dispatched) == 0
-
-    with pytest.raises(DailyBudgetExceededError, match="pre-call worst-case reservation rejected"):
-        asyncio.run(lm_w57_burst.acall("evaluate Track-2 cohort async"))
-    assert len(async_dispatched) == 0
-
-    # When budget permits worst-case reservation ($0.20 cap > ~$0.164 worst case), Call 1 succeeds
-    # and settles at actual measured usage ($0.014), leaving $0.186 > ~$0.164 so Call 2 succeeds,
-    # and Call 3 ($0.028 + ~$0.164 <= $0.20) succeeds while Call 4 ($0.042 + ~$0.164 > $0.20)
-    # is blocked PRE-CALL!
-    lm_settle = dsr.build_omniroute_dspy_lm(
-        model="gemini/gemini-4-carbon",
-        daily_budget_usd=Decimal("0.20"),
-        per_call_budget_usd=Decimal("0.18"),
-        env=_OMNI_ENV,
-    )
-    assert isinstance(lm_settle, dsr._BudgetGuardedGoogleOmniRouteLM)
-    assert lm_settle("short prompt 1") == ["ok"]
-    assert lm_settle.google_budget_guard.settled_spend_usd == Decimal("0.014")
-    assert asyncio.run(lm_settle.acall("short prompt 2")) == ["ok"]
-    assert lm_settle.google_budget_guard.settled_spend_usd == Decimal("0.028")
-    assert lm_settle("short prompt 3") == ["ok"]
-    assert lm_settle.google_budget_guard.settled_spend_usd == Decimal("0.042")
-
-    with pytest.raises(DailyBudgetExceededError, match="pre-call worst-case reservation rejected"):
-        lm_settle("short prompt 4 must block pre-call")
-    assert len(sync_dispatched) == 2
-    assert len(async_dispatched) == 1
-
-    # Copy preserves shared guard state and rejects protected overrides / multi-choice / None cap.
-    copied = lm_settle.copy(rollout_id=2)
-    with pytest.raises(DailyBudgetExceededError):
-        copied("copied must also block pre-call")
+    monkeypatch.setattr(dspy.LM, "__call__", lambda *a, **kw: pytest.fail("unfunded dispatch"))
+    assert not hasattr(dsr, "build_omniroute_dspy_lm")
     with pytest.raises(PermissionError):
-        lm_settle.copy(google_budget_guard=None)
-    with pytest.raises(PermissionError, match="multi-choice"):
-        lm_settle("hi", n=2)
-    with pytest.raises(ValueError, match="max_tokens=None"):
-        lm_settle("hi", max_tokens=None)
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        lm_settle("hi", max_completion_tokens=16384)
-
-    bad_req = Lm15Request(
-        model="openai/gemini/gemini-4-carbon",
-        messages=[Lm15Message(role="user", parts=[Lm15TextPart(text="hi")])],
-        config=Lm15Config(max_tokens=16384),
-    )
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        lm_settle(bad_req)
-
-    # DailyBudgetSpendCapCallback.on_lm_start blocks burst & concurrent overshoots (Astra P1-4).
-    cb = dsr.DailyBudgetSpendCapCallback(
-        provider="google",
-        model="gemini/gemini-4-carbon",
-        daily_budget_usd=Decimal("0.40"),
-        prior_daily_spend_usd=Decimal("0.3399955"),
-    )
-    expected_wc = project_google_worst_case_usd(
-        model="gemini-4-carbon",
-        input_bound_bytes=100,
-        max_output_tokens=8192,
-    )
-    assert Decimal("0.3399955") + expected_wc > Decimal("0.40")
-    with pytest.raises(DailyBudgetExceededError, match="pre-call worst-case reservation rejected"):
-        cb.on_lm_start("call-10", lm_w57_burst, {"prompt": "evaluate cohort"})
-
-    cb_conc = dsr.DailyBudgetSpendCapCallback(
-        provider="google",
-        model="gemini/gemini-4-carbon",
-        daily_budget_usd=Decimal("0.25"),
-    )
-    cb_conc.on_lm_start("call-A", lm_w57_burst, {"prompt": "first in-flight call"})
-    with pytest.raises(DailyBudgetExceededError, match="pre-call worst-case reservation rejected"):
-        cb_conc.on_lm_start("call-B", lm_w57_burst, {"prompt": "second concurrent in-flight call"})
-    cb_conc.on_lm_end("call-A", None, exception=RuntimeError("network timeout"))
-    assert cb_conc.cumulative_spend_usd > Decimal("0.16")
-
-    # Astra P1-3 & P2-1: overlapping async calls, failed calls, and huge/non-finite usage settle
-    # conservatively at worst-case reservation without masking provider exceptions or stranding.
-    gate = asyncio.Event()
-
-    async def _overlapping_acall(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
-        if args and args[0] == "fail-me":
-            raise RuntimeError("upstream_503")
-        if args and args[0] == "overflow-usage":
-            self.history.append(
-                {
-                    "uuid": "ovf-1",
-                    "usage": {"prompt_tokens": float("inf"), "completion_tokens": 10**30},
-                }
-            )
-            return ["ok"]
-        await gate.wait()
-        self.history.append(
-            {
-                "uuid": f"ovl-{len(self.history)}",
-                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
-            }
+        dsr.run_live_dspy_reflection(
+            {}, model="gemini/gemini-4-carbon", transport="omniroute-direct", env={}
         )
-        return ["ok"]
-
-    monkeypatch.setattr(dspy.LM, "acall", _overlapping_acall)
-    lm_conc = dsr.build_omniroute_dspy_lm(
-        model="gemini/gemini-4-carbon",
-        daily_budget_usd=Decimal("1.00"),
-        env=_OMNI_ENV,
-    )
-    assert isinstance(lm_conc, dsr._BudgetGuardedGoogleOmniRouteLM)
-    with pytest.raises(RuntimeError, match="upstream_503"):
-        asyncio.run(lm_conc.acall("fail-me"))
-    after_fail = lm_conc.google_budget_guard.settled_spend_usd
-    assert after_fail > Decimal("0.16")
-
-    assert asyncio.run(lm_conc.acall("overflow-usage")) == ["ok"]
-    after_ovf = lm_conc.google_budget_guard.settled_spend_usd
-    assert after_ovf - after_fail > Decimal("0.16")
-
-    async def _run_two_overlapping() -> None:
-        t1 = asyncio.create_task(lm_conc.acall("c1"))
-        t2 = asyncio.create_task(lm_conc.acall("c2"))
-        await asyncio.sleep(0)
-        gate.set()
-        await asyncio.gather(t1, t2)
-
-    asyncio.run(_run_two_overlapping())
-    # Both overlapping calls settle conservatively at worst-case (> $0.32 combined).
-    assert lm_conc.google_budget_guard.settled_spend_usd - after_ovf > Decimal("0.32")
 
 
 def test_w58_dash_o_subprocess_parity() -> None:
@@ -378,16 +210,10 @@ def test_w58_dash_o_subprocess_parity() -> None:
         "    'OMNIROUTE_BASE_URL': 'http://127.0.0.1:20128',\n"
         "    'OMNIROUTE_MASTER_API_KEY': 'omni-test-token-0000',\n"
         "}\n"
-        "lm = dsr.build_omniroute_dspy_lm(\n"
-        "    model='gemini/gemini-4-carbon',\n"
-        "    daily_budget_usd=Decimal('0.40'),\n"
-        "    prior_daily_spend_usd=Decimal('0.34'),\n"
-        "    env=env,\n"
-        ")\n"
         "try:\n"
-        "    lm('must block pre-call under python -O')\n"
-        "    raise SystemExit('BURST_OVERSHOOT_NOT_BLOCKED')\n"
-        "except DailyBudgetExceededError:\n"
+        "    dsr.run_live_dspy_reflection({},model='gemini/gemini-4-carbon',env=env)\n"
+        "    raise SystemExit('unfunded dispatch')\n"
+        "except PermissionError:\n"
         "    pass\n"
         "print('W58_DASH_O_OK')\n"
     )

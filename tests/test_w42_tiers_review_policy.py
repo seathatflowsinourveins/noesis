@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from dspy.clients.engines.lm15_engine import LM15Engine
 from evals import dspy_self_reflect as dsr
 from evals import tier0_inspect_eval as inspect_eval
 from evals import tiers_review_policy as trp
@@ -533,8 +532,8 @@ def test_paid_api_fable_default_fail_closed_vs_opt_in_credit_capped_policy() -> 
 
 def test_dspy_and_inspect_paid_api_fable_opt_in_and_runtime_per_call_metering() -> None:
     # Default allow_paid_api_fable=False stays 0% Fable fail-closed in BOTH DSPy and Inspect AI.
-    with pytest.raises(PermissionError, match="0% Fable"):
-        dsr.build_omniroute_dspy_lm(model="anthropic/claude-fable-5-2", env=_OMNI_ENV)
+    with pytest.raises(PermissionError):
+        dsr.resolve_dspy_transport_plan(model="anthropic/claude-fable-5-2", env=_OMNI_ENV)
     with pytest.raises(PermissionError, match="0% Fable"):
         inspect_eval.build_omniroute_live_api_solver(
             provider="anthropic",
@@ -542,123 +541,13 @@ def test_dspy_and_inspect_paid_api_fable_opt_in_and_runtime_per_call_metering() 
             env=_OMNI_ENV,
         )
 
-    # Explicit opt-in on omniroute-direct enforces >= 8192 for base Fable and >= 16384 for -high.
-    with pytest.raises(ValueError, match="8192"):
-        dsr.resolve_dspy_transport_plan(
-            model="anthropic/claude-fable-5-2",
-            transport="omniroute-direct",
-            allow_paid_api_fable=True,
-            daily_budget_usd=Decimal("2.00"),
-            per_call_budget_usd=Decimal("0.50"),
-            max_tokens=4096,
-            env=_OMNI_ENV,
-        )
-    with pytest.raises(ValueError, match="16384"):
-        dsr.build_omniroute_dspy_lm(
-            model="anthropic/claude-fable-5-2-high",
-            allow_paid_api_fable=True,
-            daily_budget_usd=Decimal("2.00"),
-            per_call_budget_usd=Decimal("1.00"),
-            max_tokens=8192,
-            env=_OMNI_ENV,
-        )
-
-    dspy_plan = dsr.resolve_dspy_transport_plan(
-        model="anthropic/claude-fable-5-2",
-        transport="omniroute-direct",
-        allow_paid_api_fable=True,
-        credits_only_fail_closed=True,
-        daily_budget_usd=Decimal("2.00"),
-        per_call_budget_usd=Decimal("0.50"),
-        max_tokens=8192,
-        env=_OMNI_ENV,
-    )
-    assert dspy_plan["transport_mode"] == "omniroute-direct"
-    assert dspy_plan["provider"] == "anthropic"
-    assert dspy_plan["wire_model"] == "anthropic/claude-fable-5-2"
-    assert dspy_plan["dspy_model"] == "openai/anthropic/claude-fable-5-2"
-    assert dspy_plan["fable_permitted"] is True
-    assert dspy_plan["credits_only_fail_closed"] is True
-    assert dspy_plan["max_tokens"] == 8192
-    assert dspy_plan["daily_budget_usd"] == "2.00"
-    assert dspy_plan["per_call_budget_usd"] == "0.50"
-    assert dspy_plan["projected_fable_call_usd"] == "0.32768"
-
-    dspy_lm = dsr.build_omniroute_dspy_lm(
-        model="anthropic/claude-fable-5-2",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("2.00"),
-        per_call_budget_usd=Decimal("0.50"),
-        env=_OMNI_ENV,
-    )
-    assert dspy_lm.model == "openai/anthropic/claude-fable-5-2"
-    assert dspy_lm.kwargs["max_tokens"] == 8192
-    assert "litellm" not in sys.modules
-    resolved_engine = str(LM15Engine(model_type="chat").resolve(dspy_lm.model))
-    assert "wire model 'anthropic/claude-fable-5-2'" in resolved_engine
-
-    dspy_lm_high = dsr.build_omniroute_dspy_lm(
-        model="anthropic/claude-fable-5-2-high",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("2.00"),
-        per_call_budget_usd=Decimal("1.00"),
-        env=_OMNI_ENV,
-    )
-    assert dspy_lm_high.model == "openai/anthropic/claude-fable-5-2-high"
-    assert dspy_lm_high.kwargs["max_tokens"] == 16_384
-
-    # Offline DSPy reflection and GEPA preflight also support opt-in Fable with credit caps.
-    refl = dsr.run_live_dspy_reflection(
-        {"optuna": {}},
-        model="anthropic/claude-fable-5-2",
-        transport="omniroute-direct",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("2.00"),
-        per_call_budget_usd=Decimal("0.50"),
-        offline=True,
-        env=_OMNI_ENV,
-    )
-    assert refl["status"] == "skipped_offline"
-    assert refl["fable_permitted"] is True
-    assert refl["max_tokens"] == 8192
-    assert refl["per_call_budget_usd"] == "0.50"
-
-    gepa = dsr.compile_gepa_reflection_program(
-        model="anthropic/claude-fable-5-2",
-        transport="omniroute-direct",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("2.00"),
-        per_call_budget_usd=Decimal("0.50"),
-        offline=True,
-        env=_OMNI_ENV,
-    )
-    assert gepa["status"] == "skipped_offline"
-    assert gepa["fable_permitted"] is True
-    assert gepa["max_tokens"] == 8192
-    assert gepa["per_call_budget_usd"] == "0.50"
-
-    # Runtime DailyBudgetSpendCapCallback enforces exact Decimal Fable pricing ($8/$40 per 1M)
-    # on BOTH base `claude-fable-5-2` AND `-high`/`-xhigh`/`-max` variants + per_call_budget_usd.
-    for fable_slug in ("anthropic/claude-fable-5-2", "anthropic/claude-fable-5-2-high"):
-        cb = dsr.DailyBudgetSpendCapCallback(
-            provider="anthropic",
-            model=fable_slug,
-            daily_budget_usd=Decimal("2.00"),
-            per_call_budget_usd=Decimal("0.05"),
-        )
-        # 1000 in ($0.008) + 500 out ($0.020) = $0.028 <= $0.05 per-call cap
-        cost_ok = cb.meter_entry(
-            {"uuid": f"{fable_slug}-1", "usage": {"prompt_tokens": 1000, "completion_tokens": 500}}
-        )
-        assert cost_ok == Decimal("0.028")
-        # 1000 in ($0.008) + 2000 out ($0.080) = $0.088 > $0.05 per-call cap (< $2.00 daily)
-        with pytest.raises(DailyBudgetExceededError, match="per-call spend cap"):
-            cb.meter_entry(
-                {
-                    "uuid": f"{fable_slug}-2",
-                    "usage": {"prompt_tokens": 1000, "completion_tokens": 2000},
-                }
+    for model in trp.PAID_API_OPT_IN_FABLE_MODELS:
+        with pytest.raises(PermissionError):
+            dsr.DailyBudgetSpendCapCallback(
+                provider="anthropic", model=model, daily_budget_usd=Decimal("2")
             )
+        with pytest.raises(PermissionError):
+            dsr.run_live_dspy_reflection({}, model=model, offline=True, env=_OMNI_ENV)
 
     # Inspect AI opt-in Fable requires explicit daily_budget_usd & >=8192 / >=16384 floors.
     with pytest.raises(DailyBudgetExceededError):
@@ -716,13 +605,6 @@ def test_dspy_and_inspect_paid_api_fable_opt_in_and_runtime_per_call_metering() 
 
     # Opt-in Fable MUST fail closed on direct transport, card fallback, and non-canonical slugs.
     with pytest.raises(PermissionError, match="omniroute-direct"):
-        dsr.build_direct_dspy_lm(
-            model="anthropic/claude-fable-5-2",
-            allow_paid_api_fable=True,
-            daily_budget_usd=Decimal("2.00"),
-            env={},
-        )
-    with pytest.raises(PermissionError, match="omniroute-direct"):
         inspect_eval.build_optional_live_api_solver(
             allow_live_api=True,
             provider="anthropic",
@@ -739,9 +621,9 @@ def test_dspy_and_inspect_paid_api_fable_opt_in_and_runtime_per_call_metering() 
         "openai/claude-fable-5-2",
     ):
         with pytest.raises((PermissionError, ValueError)):
-            dsr.build_omniroute_dspy_lm(
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct",
                 model=bad_fable_variant,
-                allow_paid_api_fable=True,
                 daily_budget_usd=Decimal("2.00"),
                 env=_OMNI_ENV,
             )
@@ -755,15 +637,21 @@ def test_dspy_and_inspect_paid_api_fable_opt_in_and_runtime_per_call_metering() 
 def test_gemini_4_carbon_8192_output_floor_across_policy_dspy_and_inspect() -> None:
     # Default max_tokens=None on gemini-4-carbon resolves to 8192 in DSPy AND Inspect AI,
     # while neon and hydrogen stay at 4096.
-    lm_carbon = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-carbon", env=_OMNI_ENV)
-    assert lm_carbon.model == "openai/gemini/gemini-4-carbon"
-    assert lm_carbon.kwargs["max_tokens"] == 8192
+    lm_carbon = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-4-carbon", env=_OMNI_ENV
+    )
+    assert lm_carbon["dspy_model"] == "openai/gemini/gemini-4-carbon"
+    assert lm_carbon["max_tokens"] == 8192
 
-    lm_neon = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-neon", env=_OMNI_ENV)
-    assert lm_neon.kwargs["max_tokens"] == 4096
+    lm_neon = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-4-neon", env=_OMNI_ENV
+    )
+    assert lm_neon["max_tokens"] == 4096
 
-    lm_hydrogen = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-hydrogen", env=_OMNI_ENV)
-    assert lm_hydrogen.kwargs["max_tokens"] == 4096
+    lm_hydrogen = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-4-hydrogen", env=_OMNI_ENV
+    )
+    assert lm_hydrogen["max_tokens"] == 4096
 
     cfg_carbon = inspect_eval.build_omniroute_live_api_solver(
         provider="google", model="gemini/gemini-4-carbon", env=_OMNI_ENV
@@ -792,7 +680,8 @@ def test_gemini_4_carbon_8192_output_floor_across_policy_dspy_and_inspect() -> N
                 carbon_max_output_tokens=cast(Any, bad_carbon_tokens),
             )
         with pytest.raises(ValueError):
-            dsr.build_omniroute_dspy_lm(
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct",
                 model="gemini/gemini-4-carbon",
                 max_tokens=cast(Any, bad_carbon_tokens),
                 tier_s_review=True,
@@ -831,57 +720,7 @@ def test_gemini_4_carbon_8192_output_floor_across_policy_dspy_and_inspect() -> N
 
 
 def test_tier_s_dspy_and_inspect_opposite_family_builders() -> None:
-    # 1. Google author -> primary is openai/gpt-6.3-astra; secondary spills to Opus by default,
-    # or routes to Fable when allow_paid_api_fable=True with strict Decimal caps.
-    lm_primary = dsr.build_tier_s_review_dspy_lm("google", env=_OMNI_ENV)
-    assert lm_primary.model == "openai/openai/gpt-6.3-astra"
-    assert lm_primary.kwargs["max_tokens"] == 4096
-
-    lm_secondary_default = dsr.build_tier_s_review_dspy_lm(
-        "google", reviewer_slot="secondary", env=_OMNI_ENV
-    )
-    assert lm_secondary_default.model == "openai/anthropic/claude-opus-5-5"
-
-    lm_secondary_fable = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("2.00"),
-        per_call_budget_usd=Decimal("0.50"),
-        env=_OMNI_ENV,
-    )
-    assert lm_secondary_fable.model == "openai/anthropic/claude-fable-5-2"
-
-    # 2. OpenAI author with google_preference="gemini-4-carbon":
-    # primary (claude-opus-5-5) accepts 4096 while secondary (carbon) enforces >= 8192.
-    lm_oai_primary = dsr.build_tier_s_review_dspy_lm(
-        "openai",
-        reviewer_slot="primary",
-        google_preference="gemini-4-carbon",
-        max_tokens=4096,
-        env=_OMNI_ENV,
-    )
-    assert lm_oai_primary.model == "openai/anthropic/claude-opus-5-5"
-    assert lm_oai_primary.kwargs["max_tokens"] == 4096
-
-    lm_oai_carbon = dsr.build_tier_s_review_dspy_lm(
-        "openai",
-        reviewer_slot="secondary",
-        google_preference="gemini-4-carbon",
-        env=_OMNI_ENV,
-    )
-    assert lm_oai_carbon.model == "openai/gemini/gemini-4-carbon"
-    assert lm_oai_carbon.kwargs["max_tokens"] == 8192
-
-    with pytest.raises(ValueError, match="8192"):
-        dsr.build_tier_s_review_dspy_lm(
-            "openai",
-            reviewer_slot="secondary",
-            google_preference="gemini-4-carbon",
-            max_tokens=4096,
-            env=_OMNI_ENV,
-        )
-
+    assert not hasattr(dsr, "build_tier_s_review_dspy_lm")
     # 3. 2-family author (Gemini + Claude) -> primary is ONLY disjoint Astra; secondary fails.
     inspect_3rd = inspect_eval.build_tier_s_review_inspect_solver(
         ["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
@@ -893,12 +732,6 @@ def test_tier_s_dspy_and_inspect_opposite_family_builders() -> None:
         "http://127.0.0.1:20128/v1"
     )
 
-    with pytest.raises(trp.NoDisjointReviewerFamilyError):
-        dsr.build_tier_s_review_dspy_lm(
-            ["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
-            reviewer_slot="secondary",
-            env=_OMNI_ENV,
-        )
     with pytest.raises(trp.NoDisjointReviewerFamilyError):
         inspect_eval.build_tier_s_review_inspect_solver(
             ["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
@@ -993,18 +826,6 @@ def test_astra_p1_2_single_pass_author_snapshot_for_generators_and_stateful_iter
             return iter(("openai", "google") if self.calls == 1 else ("anthropic", "google"))
 
     # Stateful iterable MUST be consumed strictly once and NEVER select an original author family.
-    dspy_authors = _MutatingAuthors()
-    dspy_resolved = dsr.resolve_tier_s_dspy_review_plan(
-        dspy_authors,
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("10.00"),
-        max_tokens=8192,
-        env=_OMNI_ENV,
-    )
-    assert dspy_authors.calls == 1
-    assert dspy_resolved["selected_reviewer"]["family"] == "anthropic"
-    assert dspy_resolved["selected_reviewer"]["wire_model"] == "anthropic/claude-fable-5-2"
-
     inspect_authors = _MutatingAuthors()
     inspect_cfg = inspect_eval.build_tier_s_review_inspect_solver(
         inspect_authors,
@@ -1018,16 +839,6 @@ def test_astra_p1_2_single_pass_author_snapshot_for_generators_and_stateful_iter
     assert inspect_cfg["model"] == "openai-api/omniroute/anthropic/claude-fable-5-2"
 
     # Single-use generators MUST succeed cleanly on explicit Fable/Carbon max_tokens paths too.
-    gen_dspy = (m for m in ("openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"))
-    lm_gen = dsr.build_tier_s_review_dspy_lm(
-        gen_dspy,
-        google_preference="gemini-4-carbon",
-        max_tokens=12_288,
-        env=_OMNI_ENV,
-    )
-    assert lm_gen.model == "openai/gemini/gemini-4-carbon"
-    assert lm_gen.kwargs["max_tokens"] == 12_288
-
     gen_inspect = (m for m in ("openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"))
     cfg_gen = inspect_eval.build_tier_s_review_inspect_solver(
         gen_inspect,
@@ -1045,7 +856,7 @@ def test_astra_p1_3_meter_entry_does_not_suppress_key_after_compute_exception(
     """Astra P1-3: a failed cost computation must NOT mark call_key as already metered."""
     cb = dsr.DailyBudgetSpendCapCallback(
         provider="anthropic",
-        model="anthropic/claude-fable-5-2",
+        model="anthropic/claude-opus-5-5",
         daily_budget_usd=Decimal("2.00"),
         per_call_budget_usd=Decimal("0.50"),
     )
@@ -1127,8 +938,9 @@ plan_2fam = trp.resolve_tier_s_review_plan(
 if plan_2fam.primary.wire_model != "openai/gpt-6.3-astra" or plan_2fam.secondary is not None:
     raise SystemExit("2-family disjoint selection failed under python -O")
 
-lm_c = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-carbon", env=omni_env)
-if lm_c.kwargs["max_tokens"] != 8192:
+lm_c = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-4-carbon", env=omni_env)
+if lm_c["max_tokens"] != 8192:
     raise SystemExit("Carbon default 8192 failed under python -O")
 
 cfg_f = inspect_eval.build_omniroute_live_api_solver(
@@ -1156,16 +968,6 @@ if cfg_fh["fable_permitted"] is not True or cfg_fh["max_tokens"] != 16384:
 # Negative fail-closed guards under python -O
 must_raise(
     ValueError,
-    lambda: dsr.build_omniroute_dspy_lm(
-        model="anthropic/claude-fable-5-2",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("2.00"),
-        max_tokens=4096,
-        env=omni_env,
-    ),
-)
-must_raise(
-    ValueError,
     lambda: inspect_eval.build_omniroute_live_api_solver(
         provider="anthropic",
         model="anthropic/claude-fable-5-2-high",
@@ -1186,22 +988,21 @@ must_raise(
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(model="anthropic/claude-fable-5-2", env=omni_env),
+    lambda: dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="anthropic/claude-fable-5-2", env=omni_env),
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_direct_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(
         model="anthropic/claude-fable-5-2",
-        allow_paid_api_fable=True,
         daily_budget_usd=Decimal("2.00"),
         env={},
     ),
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(transport="omniroute-direct",
         model="anthropic/claude-fable-5-2",
-        allow_paid_api_fable=True,
         credits_only_fail_closed=False,
         daily_budget_usd=Decimal("2.00"),
         env=omni_env,
@@ -1228,7 +1029,7 @@ must_raise(
 )
 must_raise(
     ValueError,
-    lambda: dsr.build_omniroute_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(transport="omniroute-direct",
         model="gemini/gemini-4-carbon", max_tokens=4096, tier_s_review=True, env=omni_env
     ),
 )
@@ -1286,8 +1087,6 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
     import asyncio
     from types import SimpleNamespace
 
-    import dspy
-
     # 1. Inspect AI paid-Fable solver (isolated ledger): 1st call ($0.32768 <= $0.50) dispatches;
     # 2nd call ($0.80536 > $0.50) raises DailyBudgetExceededError BEFORE invoking generate_fn.
     inspect_ledger = trp.PaidApiFableDailyLedger()
@@ -1325,53 +1124,7 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
     assert len(inspect_dispatches) == 1
     assert guard.calls_dispatched == 1
 
-    # 2. DSPy paid-Fable LM (isolated ledger): sync __call__, async acall, and .copy() all share
-    # the cumulative budget guard and fail closed BEFORE dispatching to dspy.LM.__call__/acall.
-    dspy_sync_calls: list[tuple[Any, dict[str, Any]]] = []
-    dspy_async_calls: list[tuple[Any, dict[str, Any]]] = []
-
-    def _fake_lm_call(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
-        dspy_sync_calls.append((args, kwargs))
-        return ["ok"]
-
-    async def _fake_lm_acall(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
-        dspy_async_calls.append((args, kwargs))
-        return ["ok"]
-
-    monkeypatch.setattr(dspy.LM, "__call__", _fake_lm_call)
-    monkeypatch.setattr(dspy.LM, "acall", _fake_lm_acall)
-
-    dspy_ledger = trp.PaidApiFableDailyLedger()
-    lm = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("0.50"),
-        per_call_budget_usd=Decimal("0.50"),
-        budget_ledger=dspy_ledger,
-        env=_OMNI_ENV,
-    )
-    assert isinstance(lm, dspy.LM)
-    assert isinstance(lm, dsr._BudgetGuardedFableLM)
-    assert lm("call-1") == ["ok"]
-    assert len(dspy_sync_calls) == 1
-    assert lm.fable_budget_guard.calls_dispatched == 1
-
-    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
-        lm("call-2-must-block")
-    assert len(dspy_sync_calls) == 1
-
-    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
-        asyncio.run(lm.acall("call-3-async-must-block"))
-    assert len(dspy_async_calls) == 0
-
-    copied = lm.copy(rollout_id=1)
-    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
-        copied("call-4-copied-must-block")
-    assert len(dspy_sync_calls) == 1
-
-    with pytest.raises(PermissionError, match="fable_budget_guard"):
-        lm.copy(fable_budget_guard=None)
+    assert not hasattr(dsr, "_BudgetGuardedFableLM")
 
 
 def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl(
@@ -1385,10 +1138,6 @@ def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl
     from types import SimpleNamespace
 
     import dspy
-    from dspy._vendor.lm15.types import Config as Lm15Config
-    from dspy._vendor.lm15.types import Message as Lm15Message
-    from dspy._vendor.lm15.types import Request as Lm15Request
-    from dspy._vendor.lm15.types import TextPart as Lm15TextPart
     from inspect_ai.model import GenerateConfig
 
     sync_calls: list[Any] = []
@@ -1404,68 +1153,6 @@ def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl
 
     monkeypatch.setattr(dspy.LM, "__call__", _fake_lm_call)
     monkeypatch.setattr(dspy.LM, "acall", _fake_lm_acall)
-
-    # Counterexample 1: DSPy max_completion_tokens=16384, typed Request(max_tokens=16384 / None),
-    # max_tokens=None, n=2, and giant prompt all fail closed BEFORE dispatch.
-    ce1_ledger = trp.PaidApiFableDailyLedger()
-    lm_ce1 = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("0.50"),
-        per_call_budget_usd=Decimal("0.50"),
-        budget_ledger=ce1_ledger,
-        env=_OMNI_ENV,
-    )
-    assert isinstance(lm_ce1, dsr._BudgetGuardedFableLM)
-
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        lm_ce1("hi", max_completion_tokens=16384)
-    with pytest.raises(ValueError, match="max_tokens=None"):
-        lm_ce1("hi", max_tokens=None)
-    with pytest.raises(ValueError, match="max_completion_tokens=None"):
-        lm_ce1("hi", max_completion_tokens=None)
-    with pytest.raises(PermissionError, match="multi-choice"):
-        lm_ce1("hi", n=2)
-    with pytest.raises(PermissionError, match="multi-choice"):
-        lm_ce1("hi", num_generations=2)
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        lm_ce1("x" * 150_000)
-
-    req_16k = Lm15Request(
-        model=lm_ce1.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        config=Lm15Config(max_tokens=16384),
-    )
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        asyncio.run(lm_ce1.acall(req_16k))
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        lm_ce1(None, request=req_16k)
-
-    req_none = Lm15Request(
-        model=lm_ce1.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        config=Lm15Config(max_tokens=None),
-    )
-    with pytest.raises(ValueError, match="Request.config.max_tokens"):
-        asyncio.run(lm_ce1.acall(req_none))
-    assert len(sync_calls) == 0 and len(async_calls) == 0
-
-    # Counterexample 2: lm.copy(__class__=dspy.LM) / __dict__ / kwargs / model / n=2 rejected.
-    with pytest.raises(PermissionError, match="__class__"):
-        lm_ce1.copy(__class__=dspy.LM)
-    with pytest.raises(PermissionError, match="__dict__"):
-        lm_ce1.copy(__dict__={})
-    with pytest.raises(PermissionError, match="kwargs"):
-        lm_ce1.copy(kwargs={"n": 4})
-    with pytest.raises(PermissionError, match="model"):
-        lm_ce1.copy(model="openai/gpt-6.3-astra")
-    with pytest.raises(ValueError, match="max_tokens=None"):
-        lm_ce1.copy(max_tokens=None)
-    with pytest.raises(PermissionError, match="multi-choice"):
-        lm_ce1.copy(n=2)
-    with pytest.raises(PermissionError, match="extra_body"):
-        lm_ce1.copy(extra_body={"n": True})
 
     # Counterexample 3: Inspect tool-loop multi-call bypass blocked — inner solver calling
     # generate() twice reserves on EVERY dispatch (2nd call fails closed BEFORE dispatch), and
@@ -1547,15 +1234,6 @@ def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl
             prior_daily_spend_usd=Decimal("0.15"),
             env=_OMNI_ENV,
         )
-        ind_dspy = dsr.build_tier_s_review_dspy_lm(
-            "google",
-            reviewer_slot="secondary",
-            allow_paid_api_fable=True,
-            daily_budget_usd=Decimal("0.50"),
-            per_call_budget_usd=Decimal("0.50"),
-            prior_daily_spend_usd=Decimal("0.15"),
-            env=_OMNI_ENV,
-        )
         ind_dispatches: list[Any] = []
 
         async def _fake_ind_gen(st: Any, **kw: Any) -> Any:
@@ -1565,10 +1243,9 @@ def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl
         asyncio.run(ind_inspect["solver"][-1](SimpleNamespace(messages=[]), _fake_ind_gen))
         assert len(ind_dispatches) == 1
 
-        # Independent DSPy builder sees the $0.47768 already spent in the shared default ledger!
         with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
-            ind_dspy("must-block-across-builders")
-        assert len(sync_calls) == 0
+            asyncio.run(ind_inspect["solver"][-1](SimpleNamespace(messages=[]), _fake_ind_gen))
+        assert len(ind_dispatches) == 1
     finally:
         trp.reset_default_paid_api_fable_daily_ledger()
 
@@ -1659,12 +1336,6 @@ def test_w4_sentinel_residual_3_counterexamples_extrabody_smuggling_and_whole_ob
     from types import SimpleNamespace
 
     import dspy
-    from dspy._vendor.lm15.types import CacheConfig as Lm15CacheConfig
-    from dspy._vendor.lm15.types import Config as Lm15Config
-    from dspy._vendor.lm15.types import FunctionTool as Lm15FunctionTool
-    from dspy._vendor.lm15.types import Message as Lm15Message
-    from dspy._vendor.lm15.types import Request as Lm15Request
-    from dspy._vendor.lm15.types import TextPart as Lm15TextPart
 
     sync_calls: list[Any] = []
     async_calls: list[Any] = []
@@ -1756,81 +1427,6 @@ def test_w4_sentinel_residual_3_counterexamples_extrabody_smuggling_and_whole_ob
         asyncio.run(g_tools(big_tool_state, fake_gen_cb))
     assert len(r2_dispatches) == 0
 
-    # 3. DSPy async typed Request with 153,999-char FunctionTool.description (plus schema,
-    # response_format, extensions, cache escalation, and smuggling keys) MUST fail closed!
-    lm_r3 = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("0.50"),
-        per_call_budget_usd=Decimal("0.50"),
-        budget_ledger=trp.PaidApiFableDailyLedger(),
-        env=_OMNI_ENV,
-    )
-    req_big_tool = Lm15Request(
-        model=lm_r3.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        tools=(
-            Lm15FunctionTool(
-                name="smuggle_tool",
-                description="x" * 153_999,
-                parameters={"type": "object", "properties": {}},
-            ),
-        ),
-        config=Lm15Config(max_tokens=8192),
-    )
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        asyncio.run(lm_r3.acall(req_big_tool))
-
-    req_big_schema = Lm15Request(
-        model=lm_r3.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        config=Lm15Config(
-            max_tokens=8192,
-            response_format={
-                "type": "json_schema",
-                "schema": {"type": "object", "description": "y" * 153_999},
-            },
-        ),
-    )
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        asyncio.run(lm_r3.acall(req_big_schema))
-
-    req_ext_smuggle = Lm15Request(
-        model=lm_r3.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        config=Lm15Config(
-            max_tokens=8192,
-            extensions={"openai": {"model": "anthropic/claude-fable-5-2"}},
-        ),
-    )
-    with pytest.raises(PermissionError, match="smuggling key 'model'"):
-        asyncio.run(lm_r3.acall(req_ext_smuggle))
-
-    req_cache_escalate = Lm15Request(
-        model=lm_r3.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        config=Lm15Config(
-            max_tokens=8192,
-            cache=Lm15CacheConfig(mode="auto", retention="long"),
-        ),
-    )
-    with pytest.raises(PermissionError, match="cache_write_ttl"):
-        asyncio.run(lm_r3.acall(req_cache_escalate))
-
-    shared_part = Lm15TextPart(text="z" * 2000)
-    req_shared_dag = Lm15Request(
-        model=lm_r3.model,
-        messages=(Lm15Message(role="user", parts=(shared_part,) * 80),),
-        config=Lm15Config(max_tokens=8192),
-    )
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        asyncio.run(lm_r3.acall(req_shared_dag))
-
-    with pytest.raises(PermissionError, match="smuggling key 'messages'"):
-        lm_r3("hi", extra_body={"messages": [{"role": "user", "content": "x" * 100}]})
-    with pytest.raises(PermissionError, match="smuggling key 'model'"):
-        lm_r3.copy(extra_body={"model": "anthropic/claude-fable-5-2"})
     assert len(sync_calls) == 0 and len(async_calls) == 0
 
 
@@ -1845,14 +1441,7 @@ def test_w4_sentinel_4_serialization_and_accounting_gaps_tooldef_pydantic_cache_
     from types import SimpleNamespace
 
     import dspy
-    from dspy._vendor.lm15.types import CacheConfig as Lm15CacheConfig
-    from dspy._vendor.lm15.types import Config as Lm15Config
-    from dspy._vendor.lm15.types import FunctionTool as Lm15FunctionTool
-    from dspy._vendor.lm15.types import Message as Lm15Message
-    from dspy._vendor.lm15.types import Request as Lm15Request
-    from dspy._vendor.lm15.types import TextPart as Lm15TextPart
     from inspect_ai.tool import ToolDef, tool
-    from pydantic import BaseModel, Field
 
     sync_calls: list[Any] = []
     async_calls: list[Any] = []
@@ -1910,75 +1499,6 @@ def test_w4_sentinel_4_serialization_and_accounting_gaps_tooldef_pydantic_cache_
             asyncio.run(g_td(st, fake_gen_cb))
     assert len(dispatches) == 0
 
-    # 2. DSPy lm.copy(tools=[large_tool]) (in self.kwargs) AND response_format=BigBaseModel
-    # (a Pydantic BaseModel class, not instance) MUST both fail closed BEFORE dispatch!
-    lm_s2 = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("0.50"),
-        per_call_budget_usd=Decimal("0.50"),
-        budget_ledger=trp.PaidApiFableDailyLedger(),
-        env=_OMNI_ENV,
-    )
-    big_fn_tool = Lm15FunctionTool(
-        name="copied_big_tool",
-        description="a" * 153_999,
-        parameters={"type": "object", "properties": {}},
-    )
-    lm_with_tools = lm_s2.copy(tools=[big_fn_tool])
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        lm_with_tools("hi")
-
-    class _GiantSchemaModel(BaseModel):
-        answer: str = Field(description="b" * 153_999)
-
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        lm_s2("hi", response_format=_GiantSchemaModel)
-
-    # 3. Ordinary prompt_cache=CacheConfig(mode="auto", retention="long") & provider-shaped
-    # prompt_cache_retention / cache_control kwargs MUST fail closed when receipt TTL="none"!
-    with pytest.raises(PermissionError, match="cache_write_ttl"):
-        lm_s2("hi", prompt_cache=Lm15CacheConfig(mode="auto", retention="long"))
-    with pytest.raises(PermissionError, match="cache_write_ttl"):
-        lm_s2("hi", prompt_cache_retention="24h")
-    with pytest.raises(PermissionError, match="cache_write_ttl"):
-        lm_s2("hi", cache_control={"type": "ephemeral", "ttl": "1h"})
-    with pytest.raises(PermissionError, match="cache_write_ttl"):
-        lm_s2.copy(prompt_cache_retention="24h")
-
-    # 4. Scalar leaves (50,001 integer enum values) MUST trigger fail-closed node limit
-    # (and smaller 45,000 int enums serialize to >250k chars -> DailyBudgetExceededError)!
-    req_50001_ints = Lm15Request(
-        model=lm_s2.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        tools=(
-            Lm15FunctionTool(
-                name="enum_bomb",
-                description="ints",
-                parameters={"type": "object", "enum": list(range(50_001))},
-            ),
-        ),
-        config=Lm15Config(max_tokens=8192),
-    )
-    with pytest.raises(ValueError, match="fail-closed node limit"):
-        asyncio.run(lm_s2.acall(req_50001_ints))
-
-    req_40000_ints = Lm15Request(
-        model=lm_s2.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        tools=(
-            Lm15FunctionTool(
-                name="enum_large",
-                description="ints",
-                parameters={"type": "object", "enum": list(range(10_000, 50_000))},
-            ),
-        ),
-        config=Lm15Config(max_tokens=8192),
-    )
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        asyncio.run(lm_s2.acall(req_40000_ints))
-
     # Inspect scalar leaf check (50,001 ints in state.input -> fail-closed node limit)
     g_ints: Any = inspect_eval._guarded_paid_fable_generate(
         trp.PaidApiFableRuntimeBudgetGuard(r1_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
@@ -2001,15 +1521,8 @@ def test_w4_sentinel_3_final_edge_cases_toctou_ttl_rank_and_json_string_framing(
     from types import SimpleNamespace
 
     import dspy
-    from dspy._vendor.lm15.types import CacheConfig as Lm15CacheConfig
-    from dspy._vendor.lm15.types import Config as Lm15Config
-    from dspy._vendor.lm15.types import FunctionTool as Lm15FunctionTool
-    from dspy._vendor.lm15.types import Message as Lm15Message
-    from dspy._vendor.lm15.types import Request as Lm15Request
-    from dspy._vendor.lm15.types import TextPart as Lm15TextPart
     from inspect_ai.tool import ToolDef, ToolSource
     from inspect_ai.tool._tool_def import tool_defs
-    from pydantic import BaseModel, Field
 
     sync_calls: list[Any] = []
     async_calls: list[Any] = []
@@ -2086,80 +1599,7 @@ def test_w4_sentinel_3_final_edge_cases_toctou_ttl_rank_and_json_string_framing(
         asyncio.run(g_fail(st_fail, disp_cb))
     assert fail_src.calls == 1
 
-    # 2. Strict cache TTL rank ladder: 1h receipt (rank=60) MUST reject 24h & long (rank=1440)
-    # and unknown TTL strings across kwargs, self.kwargs, extra_body, extensions, and copy()!
-    receipt_1h = trp.validate_paid_api_fable_opt_in(
-        allow_paid_api_fable=True,
-        transport_mode="omniroute-direct",
-        daily_budget_usd=Decimal("1.00"),
-        per_call_budget_usd=Decimal("0.60"),
-        max_output_tokens=8192,
-        cache_write_ttl="1h",
-    )
-    guard_1h = trp.PaidApiFableRuntimeBudgetGuard(
-        receipt_1h, budget_ledger=trp.PaidApiFableDailyLedger()
-    )
-    lm_1h = dsr._BudgetGuardedFableLM(
-        f"openai/anthropic/{trp.CANONICAL_FABLE_MODEL}",
-        api_base="http://127.0.0.1:20128/v1",
-        api_key="test-key",
-        max_tokens=8192,
-        fable_budget_guard=guard_1h,
-    )
-    with pytest.raises(PermissionError, match="rank=1440m"):
-        lm_1h("hi", prompt_cache_retention="24h")
-    with pytest.raises(PermissionError, match="rank=1440m"):
-        lm_1h("hi", prompt_cache=Lm15CacheConfig(mode="auto", retention="long"))
-    with pytest.raises(PermissionError, match="rank=1440m"):
-        lm_1h("hi", extra_body={"prompt_cache_retention": "24h"})
-    with pytest.raises(PermissionError, match="rank=1440m"):
-        lm_1h.copy(prompt_cache_retention="24h")
-    with pytest.raises(PermissionError, match="Unknown cache TTL"):
-        lm_1h("hi", prompt_cache_retention="7d")
-    req_ext_24h = Lm15Request(
-        model=lm_1h.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        config=Lm15Config(max_tokens=8192, extensions={"prompt_cache_retention": "24h"}),
-    )
-    with pytest.raises(PermissionError, match="rank=1440m"):
-        asyncio.run(lm_1h.acall(req_ext_24h))
-
-    # 3. Compact JSON string framing: 8,600 5-digit strings ("00000".."08599") serialize to
-    # >= 68,801 compact JSON chars ($0.511152 > $0.50 cap) — MUST fail closed on BOTH
-    # DSPy FunctionTool enum, DSPy Pydantic BaseModel class schema, and Inspect state.tools!
     enum_8600 = [f"{i:05d}" for i in range(8_600)]
-    lm_f3 = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("0.50"),
-        per_call_budget_usd=Decimal("0.50"),
-        budget_ledger=trp.PaidApiFableDailyLedger(),
-        env=_OMNI_ENV,
-    )
-    req_enum_8600 = Lm15Request(
-        model=lm_f3.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        tools=(
-            Lm15FunctionTool(
-                name="enum_str_8600",
-                description="s",
-                parameters={"type": "string", "enum": enum_8600},
-            ),
-        ),
-        config=Lm15Config(max_tokens=8192),
-    )
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        asyncio.run(lm_f3.acall(req_enum_8600))
-
-    enum_schema_extra: Any = {"enum": enum_8600}
-
-    class _Enum8600Model(BaseModel):
-        code: str = Field(json_schema_extra=enum_schema_extra)
-
-    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
-        lm_f3("hi", response_format=_Enum8600Model)
-
     g_enum: Any = inspect_eval._guarded_paid_fable_generate(
         trp.PaidApiFableRuntimeBudgetGuard(r1_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
         _plain_inner,
@@ -2210,55 +1650,17 @@ def test_w4_sentinel_3_final_edge_cases_toctou_ttl_rank_and_json_string_framing(
     assert cts.calls == 1
     assert cts_descs == ["short"]
 
-    # 5. Multi-field cache_control masking: {"retention": "5m", "ttl": "24h"} MUST NOT short-circuit
-    # on retention="5m" across kwargs, self.kwargs, extra_body, extensions, and copy()!
-    masked_cc: Any = {"retention": "5m", "ttl": "24h"}
-    with pytest.raises(PermissionError, match="max_rank=1440m"):
-        lm_1h("hi", cache_control=masked_cc)
-    with pytest.raises(PermissionError, match="max_rank=1440m"):
-        lm_1h("hi", extra_body={"cache_control": masked_cc})
-    with pytest.raises(PermissionError, match="max_rank=1440m"):
-        lm_1h.copy(cache_control=masked_cc)
-    with pytest.raises(PermissionError, match="max_rank=1440m"):
-        lm_1h("hi", cache_control={"mode": "off", "ttl": "24h"})
-    req_ext_masked = Lm15Request(
-        model=lm_1h.model,
-        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-        config=Lm15Config(max_tokens=8192, extensions={"cache_control": masked_cc}),
-    )
-    with pytest.raises(PermissionError, match="max_rank=1440m"):
-        asyncio.run(lm_1h.acall(req_ext_masked))
-
-    # 6. Sequence/nested & unknown-key/opaque-object cache_control MUST fail closed (no 5m fallback)
-    seq_masked: Any = [{"retention": "5m", "ttl": "24h"}]
-    seq_off_24h: Any = [{"mode": "off", "ttl": "24h"}]
-    doubly_nested: Any = [[{"retention": "5m"}, [{"ttl": "24h"}]]]
-    for bad_seq in (seq_masked, seq_off_24h, doubly_nested):
+    for control in (
+        {"retention": "5m", "ttl": "24h"},
+        [{"mode": "off", "ttl": "24h"}],
+        [[{"retention": "5m"}, [{"ttl": "24h"}]]],
+    ):
         with pytest.raises(PermissionError, match="max_rank=1440m"):
-            lm_1h("hi", cache_control=bad_seq)
-        with pytest.raises(PermissionError, match="max_rank=1440m"):
-            lm_1h("hi", extra_body={"cache_control": bad_seq})
-        with pytest.raises(PermissionError, match="max_rank=1440m"):
-            lm_1h.copy(cache_control=bad_seq)
-        req_ext_seq = Lm15Request(
-            model=lm_1h.model,
-            messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
-            config=Lm15Config(max_tokens=8192, extensions={"cache_control": bad_seq}),
-        )
-        with pytest.raises(PermissionError, match="max_rank=1440m"):
-            asyncio.run(lm_1h.acall(req_ext_seq))
-
-    with pytest.raises(PermissionError, match="Unrecognized cache config key"):
-        lm_1h("hi", cache_control={"custom_ttl": "24h"})
-    with pytest.raises(PermissionError, match="Unsupported opaque cache object type"):
-        lm_1h("hi", cache_control=SimpleNamespace(ttl="24h"))
-    with pytest.raises(PermissionError, match="Ambiguous non-empty cache mapping"):
-        lm_1h("hi", cache_control={"key": "opaque"})
-    cyclic_cc: list[Any] = []
-    cyclic_cc.append(cyclic_cc)
-    with pytest.raises(PermissionError, match="Cyclic cache option"):
-        lm_1h("hi", cache_control=cyclic_cc)
-
+            dsr._assert_dspy_cache_ttl_allowed(control, receipt_ttl="1h", context="offline")
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+    with pytest.raises(PermissionError, match="Cyclic"):
+        dsr._assert_dspy_cache_ttl_allowed(cyclic, receipt_ttl="1h", context="offline")
     assert len(sync_calls) == 0 and len(async_calls) == 0
 
 
@@ -2284,13 +1686,14 @@ def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_and_dspy_execution_kwarg
     assert gen_kw_high["reasoning_effort"] == "high"
     assert gen_kw_max["reasoning_effort"] == "max"
 
-    # 2. DSPy Astra effort forwarding (high vs max yield distinct lm.kwargs)
-    lm_high = dsr.build_tier_s_review_dspy_lm("google", astra_effort="high", env=_OMNI_ENV)
-    lm_max = dsr.build_tier_s_review_dspy_lm("google", astra_effort="max", env=_OMNI_ENV)
-    assert lm_high.kwargs["reasoning_effort"] == "high"
-    assert lm_max.kwargs["reasoning_effort"] == "max"
-    assert lm_high.kwargs != lm_max.kwargs
-
+    for effort in ("high", "max"):
+        plan = dsr.resolve_dspy_transport_plan(
+            model="openai/gpt-6.3-astra",
+            transport="omniroute-direct",
+            reasoning_effort=effort,
+            env=_OMNI_ENV,
+        )
+        assert plan["reasoning_effort"] == effort
     # 3. Paid Fable effort forwarding (high vs max on both Inspect AI & DSPy)
     fable_cfg_high = inspect_eval.build_tier_s_review_inspect_solver(
         "google",
@@ -2316,24 +1719,3 @@ def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_and_dspy_execution_kwarg
     inner_max = py_inspect.getclosurevars(fable_cfg_max["solver"][-1]).nonlocals["inner_generate"]
     assert py_inspect.getclosurevars(inner_high).nonlocals["kwargs"]["effort"] == "high"
     assert py_inspect.getclosurevars(inner_max).nonlocals["kwargs"]["effort"] == "max"
-
-    fable_lm_high = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        fable_effort="high",
-        daily_budget_usd=Decimal("2.50"),
-        per_call_budget_usd=Decimal("1.00"),
-        env=_OMNI_ENV,
-    )
-    fable_lm_max = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        fable_effort="max",
-        daily_budget_usd=Decimal("2.50"),
-        per_call_budget_usd=Decimal("1.00"),
-        env=_OMNI_ENV,
-    )
-    assert fable_lm_high.kwargs["reasoning_effort"] == "high"
-    assert fable_lm_max.kwargs["reasoning_effort"] == "max"

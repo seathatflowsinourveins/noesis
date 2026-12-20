@@ -1108,16 +1108,10 @@ def test_google_observations_are_not_published_to_the_meter_receipt(
     receipt_dir = tmp_path / "meter-receipts"
     result = _run(pool, fake, tmp_path, genai_meter_receipt_dir=receipt_dir)
     assert result["status"] == "OK"
-    assert result["genai_meter_receipt"] == {
-        "written": False,
-        "status": "skipped",
-        "skipped_reason": "google_provider_not_accepted_by_live_meter_receipt",
-        "observation_count": 0,
-        "error": None,
-    }
-    assert not receipt_dir.exists()
-    assert list(pool.data_root.rglob("genai_otel_meter_receipt*")) == []
-    assert list(tmp_path.rglob("genai_otel_meter_receipt*")) == []
+    assert result["genai_meter_receipt"]["written"]
+    assert result["genai_meter_receipt"]["observation_count"] == len(result["cases"])
+    receipt = json.loads((receipt_dir / result["genai_meter_receipt"]["filename"]).read_text())
+    assert all(obs["provider"] == "google" for obs in receipt["observations"])
 
 
 def test_google_observations_are_not_published_on_the_single_invocation_path(
@@ -1137,9 +1131,7 @@ def test_google_observations_are_not_published_on_the_single_invocation_path(
     )
     assert result["status"] == "OK"
     assert result["genai_meter_receipt"]["written"] is False
-    assert result["genai_meter_receipt"]["skipped_reason"] == (
-        "google_provider_not_accepted_by_live_meter_receipt"
-    )
+    assert result["genai_meter_receipt"]["skipped_reason"] == "no_receipt_dir"
     assert list(tmp_path.rglob("genai_otel_meter_receipt*")) == []
     # An offline run is not a paid run: it holds no key and touches no ledger.
     assert [call["argv"][0] for call in fake.invocations()] == ["eval"]

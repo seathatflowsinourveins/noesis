@@ -102,10 +102,10 @@ from evals.decimal_meter import (  # noqa: E402
     resolve_model_pricing,
 )
 from evals.genai_meter_receipt import (  # noqa: E402
-    GOOGLE_METER_RECEIPT_SKIPPED_REASON,
     genai_otel_attributes,
+    publish_genai_meter_observation,
     publish_genai_meter_observations,
-    resolve_genai_meter_receipt_dir,
+    require_genai_meter_receipt_dir,
 )
 from evals.pr_review_eval_v2.meter_and_grade import (  # noqa: E402
     LEGACY_OR_BANNED_MODEL_RE,
@@ -1187,6 +1187,8 @@ def load_paid_google_suite(
     if not isinstance(cases_data, list) or len(cases_data) == 0:
         raise ValueError(f"Promptfoo cases file must be a non-empty JSON list: {cases_path}")
 
+    if len(cases_data) > 40:
+        raise _contract_error(cfg, "paid suites allow at most 40 calls per run")
     template_bytes = len(prompt_template.encode("utf-8"))
     bounds: list[int] = []
     worst: list[Decimal] = []
@@ -1278,6 +1280,7 @@ class _PaidCaseOutcome:
     detail: str | None = None
     row: Mapping[str, Any] | None = None
     exit_code: int | None = None
+    telemetry: PromptCacheTelemetry | None = None
     usage_known: bool = False
     served_model: str | None = None
     service_tier: str | None = None
@@ -1316,6 +1319,7 @@ def _run_one_paid_google_case(
             **facts,
         )
 
+    _require_google_http_status()
     case = suite.cases[index]
     cmd = build_promptfoo_command(
         config_path=suite.config_path,
@@ -1428,7 +1432,7 @@ def _run_one_paid_google_case(
             **facts,
         )
     uncached, billed_output, cached = usage
-    cost = compute_prompt_cache_telemetry(
+    telemetry = compute_prompt_cache_telemetry(
         _case_usage_map(
             "google",
             uncached_input=uncached,
@@ -1441,7 +1445,8 @@ def _run_one_paid_google_case(
         is_batch=False,
         cache_ttl=GOOGLE_IMPLICIT_CACHE,
         as_of=settled_at,
-    ).estimated_total_cost_usd
+    )
+    cost = telemetry.estimated_total_cost_usd
     if cost is None:
         return _PaidCaseOutcome(
             settle_usd=reserved_usd,
@@ -1452,6 +1457,7 @@ def _run_one_paid_google_case(
     return _PaidCaseOutcome(
         settle_usd=cost,
         usage_source=USAGE_SOURCE_PROVIDER,
+        telemetry=telemetry,
         usage_known=True,
         settled_at=settled_at,
         **facts,
@@ -1499,10 +1505,14 @@ def _run_google_paid_suite(
     pool_balance: BankedPoolBalance | None,
     clock: Callable[[], datetime] | None,
     case_timeout_seconds: float,
+    genai_meter_receipt_dir: Path | None = None,
 ) -> dict[str, Any]:
     """The funded Google suite: refuse early, then reserve, run and settle one case at a time."""
+    meter_dir = None
+    meter_receipt: dict[str, Any] = {"written": False, "observation_count": 0}
     if not dry_run:
         _require_google_http_status()
+        meter_dir = require_genai_meter_receipt_dir(genai_meter_receipt_dir)
     now = clock or _utc_now
     started_preflight = now()
     single_case_window = max(
@@ -1677,6 +1687,19 @@ def _run_google_paid_suite(
                 usage_source=outcome.usage_source,
                 now=settle_now,
             )
+            meter_receipt = publish_genai_meter_observation(
+                outcome.telemetry
+                or compute_prompt_cache_telemetry(
+                    None,
+                    provider="google",
+                    model=model,
+                    cache_ttl=GOOGLE_IMPLICIT_CACHE,
+                    as_of=settle_now,
+                ),
+                workload="cross_family_eval",
+                observation_id=f"promptfoo-{reservation.entry_id}",
+                receipt_dir=meter_dir,
+            )
         settled_total += settlement.amount_usd
         with contextlib.suppress(OSError):
             case_output.unlink()
@@ -1685,6 +1708,9 @@ def _run_google_paid_suite(
             row_settled_at.append(settle_now)
         stop_status = outcome.stop_status
         detail = outcome.detail
+        if stop_status is None and not meter_receipt.get("written"):
+            stop_status = "METER_FAILED"
+            detail = meter_receipt.get("error")
         if stop_status is None and settlement.above_reserve:
             stop_status = f"{STOPPED_STATUS_PREFIX}SETTLE_ABOVE_RESERVE"
             detail = f"case {index} cost USD {settlement.amount_usd}, above its reserve"
@@ -1802,13 +1828,7 @@ def _run_google_paid_suite(
             ),
         },
         "cases": case_records,
-        "genai_meter_receipt": {
-            "written": False,
-            "status": "skipped",
-            "skipped_reason": GOOGLE_METER_RECEIPT_SKIPPED_REASON,
-            "observation_count": 0,
-            "error": None,
-        },
+        "genai_meter_receipt": meter_receipt,
     }
 
 
@@ -1834,26 +1854,22 @@ def run_promptfoo_suite(
     pool_balance: BankedPoolBalance | None = None,
     clock: Callable[[], datetime] | None = None,
     case_timeout_seconds: float = DEFAULT_CASE_TIMEOUT_SECONDS,
-    allow_omniroute_direct: bool = False,
 ) -> dict[str, Any]:
     """Pre-flight budget-check and run Promptfoo 0.127.0 suite (offline default for CI).
 
     Google dry runs price the suite. Funded Google dispatch is blocked until the native
     provider preserves the HTTP status. Offline and Anthropic runs use one invocation.
     """
+    if "fable" in model.lower():
+        raise PermissionError("Forbidden Promptfoo model")
     resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
     resolved_mlflow = resolve_live_mlflow_uri(mlflow_uri)
-    omniroute_base_url: str | None = None
     if not offline:
         transport = resolve_banked_api_transport(model=model)
         if transport.mode == "omniroute-direct":
-            if not dry_run and (not allow_omniroute_direct or provider == "google"):
+            if not dry_run:
                 raise PermissionError(
-                    "Promptfoo live runner strips custom API host env vars from its subprocess "
-                    "allowlist (no silent direct fallback when "
-                    "BANKED_API_TRANSPORT=omniroute-direct); pass allow_omniroute_direct=True "
-                    "for explicit-slug anthropic/openai loopback OmniRoute or use "
-                    "BANKED_API_TRANSPORT=direct"
+                    "Promptfoo refuses paid omniroute-direct dispatch, no silent direct fallback"
                 )
             if not isinstance(model, str) or not model.strip():
                 raise PermissionError(
@@ -1882,8 +1898,6 @@ def run_promptfoo_suite(
                     f"Model {model!r} is forbidden on BANKED_API_TRANSPORT=omniroute-direct "
                     "(explicit non-combo, non-auto, non-legacy, 0% Fable frontier slug required)"
                 )
-            if not dry_run:
-                omniroute_base_url = transport.base_url
     if config_path is not None:
         cfg = config_path
     elif offline:
@@ -1913,6 +1927,7 @@ def run_promptfoo_suite(
             metric_reader=metric_reader,
             pool_balance=pool_balance,
             clock=clock,
+            genai_meter_receipt_dir=genai_meter_receipt_dir,
             case_timeout_seconds=case_timeout_seconds,
         )
 
@@ -1993,41 +2008,17 @@ def run_promptfoo_suite(
                 "pool_balance": pool.to_dict(),
             }
 
-        resolved_key: str | None = None
         if not offline:
-            if omniroute_base_url is not None:
-                resolved_key = (
-                    os.environ.get("OMNIROUTE_API_KEY")
-                    or os.environ.get("OMNIROUTE_MASTER_API_KEY")
-                    or ""
-                ).strip()
-                if not resolved_key:
-                    raise PermissionError(
-                        "BANKED_API_TRANSPORT=omniroute-direct requires OMNIROUTE_API_KEY or "
-                        "OMNIROUTE_MASTER_API_KEY to be set (fail-closed; zero direct vendor key "
-                        "fallback)"
-                    )
-            else:
-                resolved_key = os.environ.get(_PROVIDER_KEY_ENV[provider])
-        env = build_promptfoo_subprocess_env(
-            provider=None if offline else provider,
-            api_key=resolved_key,
-            omniroute_base_url=None if offline else omniroute_base_url,
-        )
+            raise PermissionError("No funded Promptfoo provider outside the Google pool")
+        env = build_promptfoo_subprocess_env(provider=None, api_key=None)
         # Never silently reuse a stale output file from a prior run.
         if out_file.exists():
             out_file.unlink()
         pre_run_epoch = time.time()
 
-        with tempfile.TemporaryDirectory(prefix="promptfoo-") as directory:
-            if not offline:
-                snapshot = Path(directory) / "promptfooconfig.json"
-                snapshot.write_text(json.dumps(spec.config, allow_nan=False), encoding="utf-8")
-                cmd[cmd.index("-c") + 1] = str(snapshot)
-            # Retain the lock in the child even if this process exits early.
-            proc = subprocess.run(  # noqa: S603
-                cmd, env=env, capture_output=True, text=True, check=False, pass_fds=lock_fds
-            )
+        proc = subprocess.run(  # noqa: S603
+            cmd, env=env, capture_output=True, text=True, check=False, pass_fds=lock_fds
+        )
         if proc.returncode != 0 or not out_file.is_file():
             raise RuntimeError(
                 f"Promptfoo invocation failed (exit={proc.returncode}): {proc.stderr.strip()[:400]}"
@@ -2066,46 +2057,10 @@ def run_promptfoo_suite(
             # Promptfoo's JSON output carries no provider request id, so none is claimed.
             "provider_request_id": None,
         }
-        live_telemetry = emit_live_telemetry and not offline
-        # The suite has run and, when live, been paid for, so nothing after this point may lose it.
-        # The meter receipt goes first: the performance tick reads it.
-        # One observation per case: each is one provider chat call. Written for a live run or when
-        # a directory is named explicitly, never for an offline run that names none.
-        # A case without token usage is published as an unmeasured observation, which the consumer
-        # counts as absent rather than as zero tokens.
-        cache_ttl = _cache_ttl_for(provider)
-        meter_items: list[tuple[str, PromptCacheTelemetry]] = []
-        meter_build_error: str | None = None
-        try:
-            meter_items = [
-                (
-                    f"promptfoo-{output_sha256[:40]}-{index:04d}",
-                    compute_prompt_cache_telemetry(
-                        usage, provider=provider, model=model, is_batch=False, cache_ttl=cache_ttl
-                    ),
-                )
-                for index, usage in enumerate(case_usages)
-            ]
-        except (TypeError, ValueError) as exc:
-            # The suite has already run and been paid for: report this in the receipt, never raise.
-            meter_build_error = f"{type(exc).__name__}: {exc}"
+        # The tracked offline provider is synthetic and must not feed the live meter.
         meter_receipt = publish_genai_meter_observations(
-            meter_items,
-            workload="unspecified",
-            receipt_dir=(
-                resolve_genai_meter_receipt_dir(genai_meter_receipt_dir)
-                if provider != "google" and (live_telemetry or genai_meter_receipt_dir is not None)
-                else None
-            ),
-            source_generated_at_utc=output_mtime_utc,
+            [], workload="unspecified", receipt_dir=None
         )
-        if provider == "google":
-            meter_receipt["skipped_reason"] = GOOGLE_METER_RECEIPT_SKIPPED_REASON
-        if meter_build_error is not None:
-            meter_receipt["error"] = meter_build_error
-        # MLflow and OTel logging can fail for reasons that have nothing to do with the suite (the
-        # tracking server is down). That is recorded and gives a status that is not OK; it is not
-        # raised, so the caller still gets the case counts and writes its receipt.
         telemetry_failed = False
         try:
             obs = emit_promptfoo_telemetry(
@@ -2116,7 +2071,7 @@ def run_promptfoo_suite(
                 experiment_name=experiment_name,
                 otel_traces_url=otel_traces_url,
                 otel_metrics_url=otel_metrics_url,
-                emit_live=live_telemetry,
+                emit_live=False,
                 span_exporter=span_exporter,
                 metric_reader=metric_reader,
                 run_context=run_context,
