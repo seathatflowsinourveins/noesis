@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import random
+import signal
 import socket
 import subprocess
 import sys
@@ -321,6 +322,30 @@ def test_observer_sessions_are_opt_in(monkeypatch):
 
 
 def test_required_failure_keeps_source(tmp_path, monkeypatch):
+    killed = tmp_path / "terminated"
+    killed.mkdir()
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time\n"
+            "from pathlib import Path\n"
+            "from datetime import UTC, datetime\n"
+            "from tier0_sota.live.runner import _observer_publication\n"
+            "with _observer_publication(Path.cwd(), datetime.now(UTC), time.monotonic()):\n"
+            "    signal.raise_signal(signal.SIGTERM)",
+        ],
+        cwd=killed,
+        timeout=30,
+        check=False,
+    )
+    assert child.returncode == -signal.SIGTERM
+    status = json.loads((killed / "paper_farm_live_auto_entry_status.json").read_text())
+    interval = json.loads((killed / "observer_failed_intervals.jsonl").read_text())
+    assert status["status"] == interval["status"] == "UNAVAILABLE"
+    assert status["error"] == interval["error"] == "SIGTERM"
+    assert status["scan_rows"] is None and status["failed_at_utc"] == interval["failed_at_utc"]
+
     for name in (MOVERS, RANKING):
         (tmp_path / name).write_text('{"generated_at_utc":"2026-01-01T00:00:00+00:00"}')
     monkeypatch.setattr(runner, "verify_paper_environment", lambda: None)
@@ -340,10 +365,12 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         raise ReadTimeout("synthetic missing market")
 
     monkeypatch.setattr(scanner.ExtremeMoverScanner, "_discover_raw", fail)
+    previous = signal.getsignal(signal.SIGTERM)
     with pytest.raises(ReadTimeout):
         runner.run_cycle(tmp_path, top_k=1, pins=())
     failure = json.loads((tmp_path / "observer_failed_intervals.jsonl").read_text())
     assert failure["status"] == "UNAVAILABLE" and failure["stage_status"]["discover"] == "timeout"
+    assert signal.getsignal(signal.SIGTERM) == previous
     for name in (MOVERS, RANKING):
         assert json.loads((tmp_path / name).read_text()) == {
             "generated_at_utc": "2026-01-01T00:00:00+00:00"

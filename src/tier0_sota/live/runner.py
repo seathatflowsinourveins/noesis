@@ -16,8 +16,10 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import weakref
@@ -6409,6 +6411,10 @@ def publish_matched_observer_manifests(
         )
 
 
+class _ObserverTerminated(BaseException):
+    """Bypass stage-level Exception handlers on a scheduler timeout."""
+
+
 @contextlib.contextmanager
 def _observer_publication(
     manifest_dir: Path, activated: datetime, started: float
@@ -6426,14 +6432,28 @@ def _observer_publication(
                 )
             ],
         )
+
+        def terminate(_signum: int, _frame: Any) -> None:
+            raise _ObserverTerminated
+
+        handle_term = (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        )
         try:
-            yield observer
-        except Exception as exc:
+            if handle_term:
+                signal.signal(signal.SIGTERM, terminate)
+            try:
+                yield observer
+            finally:
+                if handle_term:
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        except (Exception, _ObserverTerminated) as exc:
             failed_at = datetime.now(UTC).isoformat()
             failure = {
                 **observer.evidence(),
                 "status": "UNAVAILABLE",
-                "error": type(exc).__name__,
+                "error": "SIGTERM" if isinstance(exc, _ObserverTerminated) else type(exc).__name__,
                 "failed_at_utc": failed_at,
             }
             try:
@@ -6458,6 +6478,8 @@ def _observer_publication(
             except Exception as log_error:
                 exc.add_note(f"Observer failure log append failed: {type(log_error).__name__}")
                 LOG.exception("Could not append observer failure interval")
+            if isinstance(exc, _ObserverTerminated):
+                signal.raise_signal(signal.SIGTERM)
             raise
 
 
