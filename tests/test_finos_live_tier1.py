@@ -1779,7 +1779,9 @@ def test_rpm_and_multifeed_conviction_widget_and_endpoint(
     assert mtf_rows["ALPACA_LIVE1"]["realized_pnl_usd"] == 1.25
 
 
-def test_tv_ecosystem_convergence_widget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tv_ecosystem_convergence_widget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
     manifest_dir, _ = _setup_dirs(tmp_path, monkeypatch)
     tv_pack = manifest_dir / "tv_sota_pack"
     tv_pack.mkdir(parents=True, exist_ok=True)
@@ -1866,6 +1868,71 @@ def test_tv_ecosystem_convergence_widget(tmp_path: Path, monkeypatch: pytest.Mon
     assert conv_rows["DECISIVE_MTF_DISARMER"]["disarmed_false_alarms_count"] == 3
     assert all(r["firewall_verified"] is True for r in conv_rows.values())
     assert all(r["live_execution_enabled"] is False for r in conv_rows.values())
+
+    # 629B lists the records available for confirmation even without a current scan.
+    listing = "/tier0/629b-paper-order/staged"
+    for kind, reason in (
+        ("good", None),
+        ("bad", "PINE_PACK_MISMATCH"),
+        ("missing", "PACK_MISSING"),
+    ):
+        with subtests.test(pack=kind), monkeypatch.context() as local:
+            root = tmp_path / kind
+            folder = root / "tv_sota_pack"
+            folder.mkdir(parents=True)
+            local.setattr(main, "MANIFEST_DIR", root)
+            local.setattr(main, "TV_PACK_DIR", folder)
+            local.setattr(main, "_FINOS_629B_PREVIEW_CACHE", {})
+            local.setattr(main, "_FINOS_629B_LATEST_PREVIEW_BY_ALERT", {})
+            local.setattr(main, "_FINOS_629B_SUBMIT_RECEIPTS", {})
+            if kind != "missing":
+                complete_pack(folder)
+                (folder / "tv_compounding_manifest.json").write_text(
+                    json.dumps({"active_session": "RTH"})
+                )
+                if kind == "bad":
+                    (folder / "foreign.pine").write_text("retired")
+            (placeholder,) = client.get(listing).json()
+            assert placeholder["alert_id"] == "MARKET_CLOSED_STANDBY"
+            assert placeholder["session"] == ("RTH" if kind == "good" else "UNKNOWN")
+            assert placeholder["session"] in placeholder["data_source"]
+
+            manual = dict(
+                alert_id="manual",
+                symbol="NVDA",
+                session="RTH",
+                side="BUY",
+                trigger_price=120,
+                semi_auto_confirmed=False,
+                staged_at_utc="2026-12-09T15:00:00Z",
+            )
+            scan = dict(manual, alert_id="scan", symbol="AMD", staged_at_utc="2026-12-09T15:01:00Z")
+            (folder / "staged_tv_presets.json").write_text(json.dumps({"presets": [manual]}))
+            (folder / "staged_scan_presets.json").write_text(
+                json.dumps({"presets": [scan, dict(manual, symbol="DUP")]})
+            )
+            rows = client.get(listing).json()
+            assert [(row["alert_id"], row["symbol"], row["staged_at_utc"]) for row in rows] == [
+                ("scan", "AMD", scan["staged_at_utc"]),
+                ("manual", "NVDA", manual["staged_at_utc"]),
+            ]
+            for row in rows:
+                assert row["available"] is (reason is None) and row["reason"] == reason
+                assert (row["age_secs"] is None) is (kind == "missing")
+                assert row["submit_status"] == "STAGED_AWAITING_PREVIEW"
+                preview = client.post(
+                    "/tier0/629b-paper-order/preview",
+                    json={"alert_id": row["alert_id"], "qty": 1, "dry_run": True},
+                )
+                assert preview.status_code == 200 and preview.json()["broker_calls"] == 0
+            main._FINOS_629B_SUBMIT_RECEIPTS["manual"] = {"status": "SUBMITTED"}
+            reviewed = client.get(listing).json()
+            assert [row["submit_status"] for row in reviewed] == ["PREVIEWED", "SUBMITTED"]
+            assert all(row["preview_active"] and "preview_token" not in row for row in reviewed)
+            if reason:
+                assert (
+                    client.get("/tier0/tv-half-auto-tickets").json()[0]["status"] == "UNAVAILABLE"
+                )
 
 
 def test_adr0043_catalyst_schedule_widgets_and_endpoints(

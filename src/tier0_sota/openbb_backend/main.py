@@ -1672,9 +1672,19 @@ def tv_staged_presets() -> list[dict[str, Any]]:
     state, docs = read_ticket_pack(TV_PACK_DIR)
     if not state["available"]:
         return [{**state, "status": "UNAVAILABLE", "symbol": None}]
+    return _staged_preset_rows(docs, state)
+
+
+_STAGED_SOURCES = ("staged_tv_presets", "staged_scan_presets")
+
+
+def _staged_preset_rows(
+    docs: dict[str, dict[str, Any]], state: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Preserve manual preset precedence and each preset's own staging timestamp."""
     combined: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    for fname in ("staged_tv_presets", "staged_scan_presets"):
+    for fname in _STAGED_SOURCES:
         doc = docs.get(fname, {})
         for row in doc.get("presets") or []:
             if not isinstance(row, dict):
@@ -1712,7 +1722,7 @@ def tv_staged_presets() -> list[dict[str, Any]]:
             )
     combined.sort(key=lambda item: item.get("staged_at_utc", ""), reverse=True)
     if not combined:
-        tvc = docs["tv_compounding_manifest"]
+        tvc = docs.get("tv_compounding_manifest", {"active_session": "UNKNOWN"})
         combined.append(
             {
                 "alert_id": "MARKET_CLOSED_STANDBY",
@@ -8617,7 +8627,10 @@ def _assert_629b_paper_only_account(target_account: str) -> str:
 @app.get("/tier0/629b-paper-order/staged")
 def finos_629b_staged_presets() -> list[dict[str, Any]]:
     """Read-only GET listing staged paper presets plus active 629B preview/submit state."""
-    base_rows = tv_staged_presets()
+    # Preview and submit look up these records independently of the script pack.
+    staged = {key: _load_json(TV_PACK_DIR / f"{key}.json", {}) for key in _STAGED_SOURCES}
+    state, docs = read_ticket_pack(TV_PACK_DIR)
+    base_rows = _staged_preset_rows(docs | staged, state)
     now = datetime.now(UTC)
     enriched: list[dict[str, Any]] = []
     with _FINOS_629B_LOCK:
