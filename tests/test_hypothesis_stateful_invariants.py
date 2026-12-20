@@ -481,6 +481,8 @@ class BankedApiPoolLedgerStateMachine(RuleBasedStateMachine):
         self.month_total += delta
         if delta > Decimal("0"):
             self.saw_positive_adjust = True
+            key = (self.current_day, "manual")
+            self.day_totals[key] = self.day_totals.get(key, Decimal("0")) + delta
 
     @invariant()
     def ledger_conservation_and_telemetry_hold(self) -> None:
@@ -502,7 +504,11 @@ class BankedApiPoolLedgerStateMachine(RuleBasedStateMachine):
 
         expected_day_total = self._current_day_total()
         assert Decimal(summary["pool_day_total_usd"]) == expected_day_total
-        assert expected_day_total <= self.daily_cap
+        # An operator may record spend beyond the cap. A reservation cannot take us over.
+        assert (
+            expected_day_total - self.day_totals.get((self.current_day, "manual"), Decimal("0"))
+            <= self.daily_cap
+        )
 
         unsettled = state.unsettled_reserves()
         assert len(unsettled) == len(self.pending)

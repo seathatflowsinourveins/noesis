@@ -64,6 +64,7 @@ def _confirmed(
     if live:
         payload["venue_profile"] = ex.engine.LIVE_TIERED_VENUE_ID
     payload = bridge.validate_tv_alert_payload(payload, venue="ALPACA")
+    payload["staged_at_utc"] = sim.now.isoformat()
     alert = payload["alert_id"]
     get = sim.get_order_by_id
     submit = sim.submit_order

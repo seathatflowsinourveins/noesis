@@ -545,7 +545,8 @@ jobs:
             -q -rs --junitxml="$RUNNER_TEMP/llm.xml" \
             tests/test_edgar_catalyst_workflow.py tests/test_item827_google_meter_and_jobs.py \
             tests/test_item827_edgar_google_sdk.py tests/test_wave24_github_governance.py \
-            tests/test_wave25_cicd_velocity_and_native_cli.py
+            tests/test_wave25_cicd_velocity_and_native_cli.py tests/test_wave24_b29a_regressions.py \
+            tests/test_item425_option_a_observability_and_clean_install.py tests/test_item736_sota_dagster_otel.py
 
       - name: Read-only MCP 2 and GitHub review loopback contracts
         shell: bash

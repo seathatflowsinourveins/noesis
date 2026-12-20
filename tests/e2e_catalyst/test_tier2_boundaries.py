@@ -11,7 +11,7 @@ import sys
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import exchange_calendars as xcals
 import polars as pl
@@ -23,7 +23,6 @@ from scripts.sync_manifest import (
     parse_and_validate_adrs,
     validate_adr_catalog_and_zensical_sync,
 )
-from tests.conftest import LiveBrokerAccessGuard
 from tests.e2e_catalyst._impl_loader import (
     is_strict_mode,
     require_attr,
@@ -49,6 +48,9 @@ from tests.e2e_catalyst.fixtures.pit_catalyst_universe import (
 )
 
 from tier0_sota import conviction, discovery, engine, risk
+
+if TYPE_CHECKING:
+    from tests.conftest import LiveBrokerAccessGuard
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 

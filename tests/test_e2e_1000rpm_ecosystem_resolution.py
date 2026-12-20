@@ -4161,6 +4161,7 @@ def test_r3_f5_concurrent_prune_and_stage_preserves_new_ticket_and_contracts(
     keep_a = bridge.stage_tv_alert_preset(
         _v1_alert("SOXL", "RTH", now_ms),
         origin=bridge.PresetOrigin.SCAN,
+        now_utc=now_utc,
         staged_path=staged_p,
         watchlist_path=wl_p,
         venue="ALPACA",
@@ -4168,6 +4169,7 @@ def test_r3_f5_concurrent_prune_and_stage_preserves_new_ticket_and_contracts(
     expired_x = bridge.stage_tv_alert_preset(
         _v1_alert("SOXL", "PRE_MARKET", now_ms - 3_600_000),
         origin=bridge.PresetOrigin.SCAN,
+        now_utc=now_utc,
         staged_path=staged_p,
         watchlist_path=wl_p,
         venue="ALPACA",
@@ -4200,6 +4202,7 @@ def test_r3_f5_concurrent_prune_and_stage_preserves_new_ticket_and_contracts(
             staged_b_holder["preset"] = bridge.stage_tv_alert_preset(
                 _v1_alert("NVDA", "RTH", now_ms),
                 origin=bridge.PresetOrigin.SCAN,
+                now_utc=now_utc,
                 staged_path=staged_p,
                 watchlist_path=wl_p,
                 venue="ALPACA",
@@ -4496,6 +4499,7 @@ def test_r4_p1_3_two_os_processes_prune_and_stage_without_fcntl(tmp_path: Path) 
     keep_soxl = bridge.stage_tv_alert_preset(
         _mk_alert("SOXL", "RTH", now_ms),
         origin=bridge.PresetOrigin.SCAN,
+        now_utc=now_utc,
         staged_path=staged_p,
         watchlist_path=wl_p,
         venue="ALPACA",
@@ -4503,6 +4507,7 @@ def test_r4_p1_3_two_os_processes_prune_and_stage_without_fcntl(tmp_path: Path) 
     expired = bridge.stage_tv_alert_preset(
         _mk_alert("SOXL", "PRE_MARKET", now_ms - 3_600_000),
         origin=bridge.PresetOrigin.SCAN,
+        now_utc=now_utc,
         staged_path=staged_p,
         watchlist_path=wl_p,
         venue="ALPACA",
@@ -4544,6 +4549,7 @@ Path({str(attempt)!r}).write_text("attempt", encoding="utf-8")
 res = bridge.stage_tv_alert_preset(
     alert,
     origin=bridge.PresetOrigin.SCAN,
+    now_utc=datetime(2026, 11, 18, 16, 5, 0, tzinfo=UTC),
     staged_path=Path({str(staged_p)!r}),
     watchlist_path=Path({str(wl_p)!r}),
     venue="ALPACA",

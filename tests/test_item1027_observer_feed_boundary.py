@@ -32,13 +32,12 @@ def _utc(local: str) -> datetime:
 
 @pytest.fixture
 def bars(monkeypatch):
+    upgrade = Mock(wraps=scanner._apply_closed_bar_true_avwap_upgrades)
+    monkeypatch.setattr(scanner, "_apply_closed_bar_true_avwap_upgrades", upgrade)
     monkeypatch.setattr(
-        scanner,
-        "_apply_closed_bar_true_avwap_upgrades",
-        lambda *a: pytest.fail("empty observer input reached ranking"),
-    )
-    monkeypatch.setattr(
-        scanner.ExtremeMoverScanner, "_discover_raw", lambda *a, **kw: {"ZZTEST": {"price": 20}}
+        scanner.ExtremeMoverScanner,
+        "_discover_raw",
+        lambda *a, **kw: {"ZZTEST": {"price": 20, "move": 0, "volume": 0, "tags": []}},
     )
     monkeypatch.setattr(
         scanner.ExtremeMoverScanner,
@@ -97,6 +96,8 @@ def test_empty_boundary_records_reason_without_publication(tmp_path, bars, local
     assert scan.observer is not None
     assert scan.observer.status["sip"] == REASON
     assert scan.observer.visible == {}
+    assert isinstance(scanner._apply_closed_bar_true_avwap_upgrades, Mock)
+    scanner._apply_closed_bar_true_avwap_upgrades.assert_not_called()
     assert {p: p.read_bytes() for p in tmp_path.iterdir()} == prior
 
 
@@ -120,6 +121,9 @@ def test_empty_boundary_records_reason_without_publication(tmp_path, bars, local
 def test_other_empty_bars_raise_for_selected_feed(tmp_path, bars, local, session, feed):
     now = _utc(local)
     assert scanner.eng.classify_us_equity_session_et(int(now.timestamp() * 1e9)) == session
+    if session == "CLOSED":
+        _check_closed_publication(tmp_path, now, bars)
+        return
     scan = _scanner(now, bars)
     with pytest.raises(RuntimeError, match=f"^Required {feed} bars unavailable$"):
         scan.scan(now_utc=now, output_path=tmp_path / MOVERS)
@@ -132,16 +136,34 @@ def test_other_empty_bars_raise_for_selected_feed(tmp_path, bars, local, session
     ("local", "feed"),
     [("2026-12-07 20:00", "BOATS"), ("2026-12-07 21:00", "SIP"), ("2026-12-11 20:00", "SIP")],
 )
-def test_missing_snapshots_still_raise(monkeypatch, bars, local, feed):
+def test_missing_snapshots_still_raise(tmp_path, monkeypatch, bars, local, feed):
     now = _utc(local)
     monkeypatch.setattr(
         scanner.ExtremeMoverScanner,
         "_sweep_full_market_movers",
         lambda *a, qualifying_out, persist_all_market_parquets: ([], [], {}, {}),
     )
+    if scanner.eng.classify_us_equity_session_et(int(now.timestamp() * 1e9)) == "CLOSED":
+        _check_closed_publication(tmp_path, now, bars)
+        return
     with pytest.raises(RuntimeError, match=f"Required whole-market snapshots unavailable.*{feed}"):
         _scanner(now, bars).scan(now_utc=now)
     bars.assert_not_called()
+
+
+def _check_closed_publication(tmp_path, now, bars):
+    scan = _scanner(now, bars)
+    result = scan.scan(now_utc=now, output_path=tmp_path / MOVERS)
+    assert scan.observer.status["sweep"] == scan.observer.status["sip"] == "ok"
+    assert {"movers", "ranking"} <= scan.observer.visible.keys()
+    movers = json.loads((tmp_path / MOVERS).read_text())
+    ranking = json.loads((tmp_path / RANKING).read_text())
+    assert movers["generated_at_utc"] == ranking["generated_at_utc"] == now.isoformat()
+    assert movers["grand_market_ranking"] == ranking
+    assert ranking["active_session"] == "CLOSED"
+    assert movers["market_data_feed"] == "sip"
+    assert movers["ranked_count"] == result["ranked_count"] == len(movers["entries"])
+    assert not any(row["extreme_mover_eligible"] for row in movers["entries"])
 
 
 @pytest.mark.parametrize("missing", ["client", "symbols", "request"])

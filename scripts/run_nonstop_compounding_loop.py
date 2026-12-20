@@ -1038,6 +1038,8 @@ def _run_stage_3_paper_tv_heartbeat(
     violations: list[str] = []
     warnings: list[str] = []
 
+    paper_verified: bool | None = True
+    disabled_verified: bool | None = True
     for label, doc, required in (
         ("tv_engine_coordination", coord, True),
         ("paper_farm_performance", perf, True),
@@ -1048,11 +1050,18 @@ def _run_stage_3_paper_tv_heartbeat(
         if doc is None:
             if required:
                 warnings.append(f"missing_manifest:{label}")
+                paper_verified = disabled_verified = None
             continue
         if doc.get("paper_only") is False:
             violations.append(f"paper_only_false:{label}")
+        elif required and doc.get("paper_only") is not True:
+            warnings.append(f"missing_or_invalid_paper_only:{label}")
+            paper_verified = None
         if doc.get("live_execution_enabled") is True:
             violations.append(f"live_execution_enabled_true:{label}")
+        elif required and doc.get("live_execution_enabled") is not False:
+            warnings.append(f"missing_or_invalid_live_execution_enabled:{label}")
+            disabled_verified = None
 
     if coord is not None:
         if coord.get("semi_auto_confirmed") is not False:
@@ -1114,10 +1123,10 @@ def _run_stage_3_paper_tv_heartbeat(
         "warnings": warnings,
         "paper_only_verified": False
         if any("paper_only" in v for v in violations)
-        else (True if coord else None),
+        else paper_verified,
         "live_execution_disabled_verified": False
         if any("live_execution" in v for v in violations)
-        else (True if coord else None),
+        else disabled_verified,
         "alpaca_venue_profile": alpaca_profile,
         "combined_paper_max_rpm": combined_max_rpm,
         "combined_exit_reserve_rpm": combined_exit_reserve_rpm,

@@ -601,6 +601,9 @@ def test_prometheus_premarket_session_gate_and_alertmanager_momentum_grouping() 
     }
     assert len(rules) >= 15
 
+    gate = rules["Tier0PaperSharedRankingGateBlocked"]
+    assert gate["for"] == "3m"
+    assert "tier0_paper_shared_ranking_gate_all_blocked" in gate["expr"]
     pm_rule = rules["Tier0PremarketMomentumIgnition"]
     pm_expr = str(pm_rule["expr"])
     assert 'session="PRE_MARKET"' in pm_expr

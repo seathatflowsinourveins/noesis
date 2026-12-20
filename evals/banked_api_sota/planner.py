@@ -1556,17 +1556,6 @@ def _effective_monthly_caps(
     return caps
 
 
-def _pool_day_total_usd(state: LedgerState, now: datetime) -> Decimal:
-    """Total UTC day spend across ALL jobs on the pool ledger."""
-    day = now.astimezone(UTC).date()
-    total = Decimal("0")
-    for entry in state.entries:
-        if entry.kind == "reserve" and entry.ts_utc.date() == day:
-            settle = state.settles_by_reserve.get(entry.entry_id)
-            total += settle.amount_usd if settle is not None else entry.amount_usd
-    return total
-
-
 def _compute_post_as_of_ledger_spend(
     state: LedgerState, balance: BankedPoolBalance, *, clock: datetime
 ) -> Decimal:
@@ -1884,7 +1873,7 @@ def build_utilization_plan(
         )
         effective_plan_daily_cap = min(resolved_daily_cap, ledger_daily_cap)
         state = ledger.read()
-        pool_day_total = _pool_day_total_usd(state, clock)
+        pool_day_total = state.pool_day_total_usd(clock)
         if pool_day_total + running_daily > effective_plan_daily_cap:
             raise DailyBudgetExceededError(
                 f"Pool {ledger.pool}: ledger day spend USD {pool_day_total} + projected "
@@ -2034,7 +2023,7 @@ def admit_workload(
     )
     effective_daily_cap = min(resolved_daily_cap, ledger_daily_cap)
     state = ledger.read()
-    pool_day_total = _pool_day_total_usd(state, clock)
+    pool_day_total = state.pool_day_total_usd(clock)
     projection = _project_workload_cost(
         workload,
         # Match build_utilization_plan: check shared credit before the ledger's daily limit.

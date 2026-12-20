@@ -68,6 +68,17 @@ groups:
           summary: "Tier-0 adopted manual/TV position lacks active hosted lossless trailing protection"
           description: "At least one adopted external Paper Farm position is not covered by an active trailed stop or extended-hours protection fell below 100%."
 
+      - alert: Tier0PaperSharedRankingGateBlocked
+        expr: max(tier0_paper_shared_ranking_gate_all_blocked) == 1 or max(tier0_paper_rule_201_state_corrupt) == 1
+        for: 3m
+        labels:
+          severity: warning
+          category: risk_ops
+          lane: paper
+        annotations:
+          summary: "Paper entry gate rejected the scan or all eligible rows, or Rule 201 state is unreadable"
+          description: "Check entry_scan_status and rule_201_reason in paper_farm_execution_status.json."
+
       - alert: Tier0EarlyMoverCompoundingStale
         expr: absent(tier0_scanner_ranked_count) or max(tier0_scanner_ranked_count) == 0
         for: 15m

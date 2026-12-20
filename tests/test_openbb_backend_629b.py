@@ -37,6 +37,31 @@ def _record() -> dict[str, Any]:
     }
 
 
+def _stage_629b(path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    from tests.test_tv_automation import _valid_alert
+
+    from tier0_sota.tv import bridge
+
+    now = datetime(2026, 2, 4, 20, 55, tzinfo=UTC)
+    monkeypatch.setattr(main, "datetime", Mock(wraps=datetime, now=Mock(return_value=now)))
+    row = bridge.validate_tv_alert_payload(
+        _valid_alert(
+            venue="ALPACA",
+            session="RTH",
+            order_type="STOP_MARKET",
+            limit_collar_bps=0.0,
+            ts_utc_ms=int(now.timestamp() * 1000),
+            data_source="alpaca_sip",
+        ),
+        venue="ALPACA",
+    )
+    row["staged_at_utc"] = now.isoformat()
+    aid = str(row["alert_id"])
+    contract = bridge.staged_contract(row, origin=bridge.PresetOrigin.SCAN)
+    path.write_text(json.dumps({"presets": [row], "preset_contracts_by_alert_id": {aid: contract}}))
+    return aid
+
+
 @pytest.fixture
 def recorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(main, "MANIFEST_DIR", tmp_path)
@@ -47,15 +72,7 @@ def recorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
         "_FINOS_629B_SUBMIT_RECEIPTS",
     ):
         monkeypatch.setattr(main, cache, {})
-    preset = {
-        "alert_id": "fixture",
-        "symbol": "TEST",
-        "side": "BUY",
-        "trigger_price": 100,
-        "semi_auto_confirmed": False,
-        "paper_only": True,
-    }
-    (tmp_path / "staged_tv_presets.json").write_text(json.dumps({"presets": [preset]}))
+    _stage_629b(tmp_path / "staged_tv_presets.json", monkeypatch)
     submit = Mock(
         return_value={
             "broker_order_id": "private-broker",
@@ -69,7 +86,10 @@ def recorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 
 def _preview(client: TestClient, *, dry_run: bool = False) -> dict[str, Any]:
-    order = {"alert_id": "fixture", "qty": 1, "dry_run": dry_run}
+    aid = json.loads((main.MANIFEST_DIR / "staged_tv_presets.json").read_text())["presets"][0][
+        "alert_id"
+    ]
+    order = {"alert_id": aid, "qty": 1, "dry_run": dry_run}
     response = client.post(PREVIEW, json=order)
     assert response.status_code == 200
     doc = response.json()
@@ -93,9 +113,32 @@ def test_submit_requires_enablement(recorder: Mock) -> None:
     assert response.json()["detail"] == "PAPER_629B_NOT_ENABLED"
 
 
-def test_preview_omits_phrase(recorder: Mock) -> None:
+def test_preview_omits_phrase(
+    recorder: Mock, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
     client = TestClient(main.app)
-    response = client.post(PREVIEW, json={"alert_id": "fixture", "dry_run": False})
+    path = main.MANIFEST_DIR / "staged_tv_presets.json"
+    staged = json.loads(path.read_text())
+    row = staged["presets"][0]
+    request = {"alert_id": row["alert_id"], "dry_run": False}
+    with subtests.test("prior session"), monkeypatch.context() as m:
+        tomorrow = datetime(2026, 2, 5, 14, 35, tzinfo=UTC)
+        m.setattr(main, "datetime", Mock(wraps=datetime, now=Mock(return_value=tomorrow)))
+        refused = client.post(PREVIEW, json=request)
+        assert refused.status_code == 403 and "expired" in refused.json()["detail"]
+    with subtests.test("display only"):
+        path.write_text(
+            json.dumps(
+                {
+                    "presets": [row | {"data_source": "tradingview_pine_v6"}],
+                    "preset_contracts_by_alert_id": {},
+                }
+            )
+        )
+        refused = client.post(PREVIEW, json=request)
+        assert refused.status_code == 403 and "display only" in refused.json()["detail"]
+    path.write_text(json.dumps(staged))
+    response = client.post(PREVIEW, json=request)
     assert response.status_code == 200
     assert response.json()["preview_token"]
     assert "confirm_phrase_required" not in response.json()
@@ -178,7 +221,7 @@ def test_enabled_submit_still_requires_bound_confirmation(tmp_path: Path, record
 
     expired = _preview(client)
     main._FINOS_629B_PREVIEW_CACHE[expired["preview_token"]]["expires_at_utc"] = (
-        datetime.now(UTC) - timedelta(seconds=1)
+        main.datetime.now(UTC) - timedelta(seconds=1)
     ).isoformat()
     assert client.post(SUBMIT, json=expired).status_code == 409
 

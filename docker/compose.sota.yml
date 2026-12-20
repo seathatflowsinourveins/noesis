@@ -146,6 +146,7 @@ services:
       - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/prewall-lake:/sota-data/prewall-lake:ro
       - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/nautilus-catalog:/sota-data/nautilus-catalog
       - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/manifests:/sota-data/manifests
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/reflection:/sota-data/reflection
       - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/duckdb:/sota-data/duckdb:ro
     environment:
       <<: *research-env
