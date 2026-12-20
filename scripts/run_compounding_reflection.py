@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import urllib.parse
 import uuid
 from collections.abc import Mapping, Sequence
@@ -38,7 +39,6 @@ from tier0_sota.discovery import (  # noqa: E402
     PreWallViolationError,
     assert_pre_wall_date,
     generate_upstream_reversal_signals,
-    load_minute_bars_day,
     parse_iso_date,
     validate_causal_bars,
 )
@@ -191,8 +191,10 @@ def assert_reflection_fit_frame(
             f"Reflection FIT PIT violation ({context}): missing timestamp column {ts_col!r}"
         )
     for col in cols_to_check:
+        if not frame[col].dtype.is_integer() or frame[col].null_count() or (frame[col] <= 0).any():
+            raise PreWallViolationError(f"Missing or invalid timestamp in {context}")
         max_val = frame[col].max()
-        if isinstance(max_val, (int, float)) and int(max_val) > FIT_END_CLOSE_UTC_NS:
+        if isinstance(max_val, (int, float)) and int(max_val) >= FIT_END_CLOSE_UTC_NS:
             raise PreWallViolationError(
                 f"Reflection FIT PIT violation ({context}): {col}={int(max_val)} exceeds "
                 f"FIT cutoff {FIT_END_ISO} ({FIT_END_CLOSE_UTC_NS})"
@@ -264,12 +266,49 @@ def _build_offline_prewall_dataset(
     return bars_df, signals_by_ts, quotes_df, trades_df, meta
 
 
+def _fit_scan(
+    path: Path,
+    *,
+    before_ns: int,
+    undated: dict[Path, int] | None,
+    symbols: list[str] | None = None,
+) -> pl.LazyFrame:
+    scan = pl.scan_parquet(path)
+    if symbols is not None:
+        scan = scan.filter(pl.col("symbol").is_in(symbols))
+    ts = pl.col("t_ns").cast(pl.Int64, strict=False)
+    # Count only invalid timestamps. Never materialize a later observation, and
+    # count each L1 file once even when both the cohort and replay consume it.
+    if undated is not None and path not in undated:
+        undated[path] = scan.filter(ts.is_null() | (ts <= 0)).select(pl.len()).collect().item()
+    return scan.filter(ts.is_between(0, before_ns, closed="none")).with_columns(ts)
+
+
+def _fit_l1_pair(
+    q_path: Path, t_path: Path, *, undated: dict[Path, int] | None = None
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    quotes = (
+        _fit_scan(q_path, before_ns=FIT_END_CLOSE_UTC_NS, undated=undated)
+        .select(["t_ns", "bp", "bs", "ap", "as"])
+        .head(5000)
+        .collect()
+    )
+    trades = (
+        _fit_scan(t_path, before_ns=FIT_END_CLOSE_UTC_NS, undated=undated)
+        .select(["t_ns", "p", "s"])
+        .head(2000)
+        .collect()
+    )
+    return quotes, trades
+
+
 def _load_lake_prewall_cohort(
     lake_root: Path,
     *,
     preferred_symbols: tuple[str, ...] = COHORT_PREFERRED_SYMBOLS,
     max_days: int = 12,
     max_symbols: int = 6,
+    undated: dict[Path, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Load up to `max_symbols` strictly FIT pre-wall (`<= 2026-10-01`) cohort slices."""
     bars_root = lake_root / "alpaca-sip" / "raw" / "bars-1min"
@@ -316,13 +355,7 @@ def _load_lake_prewall_cohort(
                 assert_reflection_fit_date(fname[:10])
             except ValueError:
                 continue
-            q_cand = (
-                pl.scan_parquet(q_dir / fname)
-                .select(["t_ns", "bp", "bs", "ap", "as"])
-                .head(5000)
-                .collect()
-            )
-            t_cand = pl.scan_parquet(t_dir / fname).select(["t_ns", "p", "s"]).head(2000).collect()
+            q_cand, t_cand = _fit_l1_pair(q_dir / fname, t_dir / fname, undated=undated)
             assert_reflection_fit_frame(q_cand, ts_col="t_ns", context=f"quotes:{cand}:{fname}")
             assert_reflection_fit_frame(t_cand, ts_col="t_ns", context=f"trades:{cand}:{fname}")
             if q_cand.height >= 10 and t_cand.height >= 5:
@@ -337,7 +370,14 @@ def _load_lake_prewall_cohort(
     for day_iso in chosen_days:
         assert_reflection_fit_date(day_iso)
         try:
-            day_df = load_minute_bars_day(day_iso, symbols=l1_syms, root=lake_root)
+            day_df = validate_causal_bars(
+                _fit_scan(
+                    bars_root / day_iso / "*.parquet",
+                    symbols=l1_syms,
+                    before_ns=FIT_END_CLOSE_UTC_NS - BAR_DURATION_NS,
+                    undated=undated,
+                ).collect()
+            )
         except FileNotFoundError:
             continue
         if day_df.height > 0:
@@ -379,6 +419,7 @@ def _load_lake_prewall_dataset(
     preferred_symbols: tuple[str, ...] = COHORT_PREFERRED_SYMBOLS,
     max_days: int = 12,
     max_symbols: int = 6,
+    undated: dict[Path, int] | None = None,
 ) -> tuple[pl.DataFrame, dict[int, int], pl.DataFrame, pl.DataFrame, dict[str, Any]] | None:
     """Load real multi-symbol pre-wall Parquet 1-min bars and matched real L1 quotes/trades."""
     cohort = _load_lake_prewall_cohort(
@@ -386,6 +427,7 @@ def _load_lake_prewall_dataset(
         preferred_symbols=preferred_symbols,
         max_days=max_days,
         max_symbols=max_symbols,
+        undated=undated,
     )
     if not cohort:
         return None
@@ -620,15 +662,16 @@ def _summarize_ab_arm(
         sym_oos = rets[split_i:] if len(rets) >= 2 else rets
         all_rets.extend(rets)
         oos_rets.extend(sym_oos)
-        sym_returns_pct.append(float(bt.total_return_pct))
+        if rets:
+            sym_returns_pct.append(float(bt.total_return_pct))
         evaluated_syms.append(sym)
         sym_wins = sum(1 for r in rets if r > 0.0)
         per_symbol[sym] = {
             "n_trades": len(rets),
-            "total_return_pct": round(float(bt.total_return_pct), 4),
-            "mean_bps": round(float(np.mean(rets)) * 1e4, 4) if rets else 0.0,
-            "oos_mean_bps": round(float(np.mean(sym_oos)) * 1e4, 4) if sym_oos else 0.0,
-            "win_rate": round(sym_wins / len(rets), 4) if rets else 0.0,
+            "total_return_pct": round(float(bt.total_return_pct), 4) if rets else None,
+            "mean_bps": round(float(np.mean(rets)) * 1e4, 4) if rets else None,
+            "oos_mean_bps": round(float(np.mean(sym_oos)) * 1e4, 4) if sym_oos else None,
+            "win_rate": round(sym_wins / len(rets), 4) if rets else None,
             "stops_attached": int(bt.stops_attached),
             "trailing_ratchets": int(bt.trailing_ratchets),
         }
@@ -637,15 +680,11 @@ def _summarize_ab_arm(
     losses = [r for r in all_rets if r < 0.0]
     gross_win = float(sum(wins))
     gross_loss = abs(float(sum(losses)))
-    pf = (
-        round(gross_win / gross_loss, 4)
-        if gross_loss > 1e-12
-        else (99.0 if gross_win > 0.0 else 1.0)
-    )
-    mean_bps = round(float(np.mean(all_rets)) * 1e4, 4) if all_rets else 0.0
-    oos_mean_bps = round(float(np.mean(oos_rets)) * 1e4, 4) if oos_rets else 0.0
-    win_rate = round(len(wins) / len(all_rets), 4) if all_rets else 0.0
-    mean_ret_pct = round(float(np.mean(sym_returns_pct)), 4) if sym_returns_pct else 0.0
+    pf = round(gross_win / gross_loss, 4) if gross_loss > 1e-12 else None
+    mean_bps = round(float(np.mean(all_rets)) * 1e4, 4) if all_rets else None
+    oos_mean_bps = round(float(np.mean(oos_rets)) * 1e4, 4) if oos_rets else None
+    win_rate = round(len(wins) / len(all_rets), 4) if all_rets else None
+    mean_ret_pct = round(float(np.mean(sym_returns_pct)), 4) if sym_returns_pct else None
     return {
         "arm": arm_name,
         "symbols": evaluated_syms,
@@ -706,10 +745,13 @@ def run_prewall_ab_benchmark(
         },
         cost_bps_per_side=cost_bps_1x,
     )
-    delta_mean = round(sota_res["mean_return_bps"] - baseline_res["mean_return_bps"], 4)
-    delta_oos = round(sota_res["oos_mean_bps"] - baseline_res["oos_mean_bps"], 4)
-    delta_pf = round(sota_res["profit_factor"] - baseline_res["profit_factor"], 4)
-    delta_ret = round(sota_res["total_return_pct"] - baseline_res["total_return_pct"], 4)
+
+    def delta(metric: str) -> float | None:
+        left, right = sota_res[metric], baseline_res[metric]
+        return None if left is None or right is None else round(left - right, 4)
+
+    delta_oos = delta("oos_mean_bps")
+    delta_pf = delta("profit_factor")
     return {
         "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
         "fit_pit_cutoff_iso": FIT_END_ISO,
@@ -719,13 +761,13 @@ def run_prewall_ab_benchmark(
         "cohort_size": int(sota_res["n_symbols"]),
         "baseline": baseline_res,
         "sota_closed_loop_v2": sota_res,
-        "delta_mean_bps": delta_mean,
+        "delta_mean_bps": delta("mean_return_bps"),
         "delta_oos_bps": delta_oos,
         "delta_profit_factor": delta_pf,
-        "delta_total_return_pct": delta_ret,
-        "sota_beats_baseline": bool(
-            delta_oos > 0.0 and sota_res["profit_factor"] >= baseline_res["profit_factor"]
-        ),
+        "delta_total_return_pct": delta("total_return_pct"),
+        "sota_beats_baseline": (delta_oos > 0.0 and delta_pf >= 0.0)
+        if delta_oos is not None and delta_pf is not None
+        else None,
     }
 
 
@@ -734,6 +776,7 @@ def _load_lake_multi_l1_slices(
     *,
     preferred_symbols: tuple[str, ...],
     max_slices: int = 24,
+    undated: dict[Path, int] | None = None,
 ) -> list[tuple[str, pl.DataFrame, pl.DataFrame]]:
     """Load up to `max_slices` strictly pre-wall (`<= 2026-10-15`) published-orb L1 slices."""
     slices: list[tuple[str, pl.DataFrame, pl.DataFrame]] = []
@@ -763,13 +806,7 @@ def _load_lake_multi_l1_slices(
                 assert_reflection_fit_date(fname[:10])
             except ValueError:
                 continue
-            q_cand = (
-                pl.scan_parquet(q_dir / fname)
-                .select(["t_ns", "bp", "bs", "ap", "as"])
-                .head(5000)
-                .collect()
-            )
-            t_cand = pl.scan_parquet(t_dir / fname).select(["t_ns", "p", "s"]).head(2000).collect()
+            q_cand, t_cand = _fit_l1_pair(q_dir / fname, t_dir / fname, undated=undated)
             assert_reflection_fit_frame(q_cand, ts_col="t_ns", context=f"l1_quotes:{cand}:{fname}")
             assert_reflection_fit_frame(t_cand, ts_col="t_ns", context=f"l1_trades:{cand}:{fname}")
             if q_cand.height >= 10 and t_cand.height >= 5:
@@ -846,9 +883,15 @@ def _push_xerj_lesson(xerj_url: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    with contextlib.ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, mode="w", encoding="utf-8", delete=False
+        ) as stream:
+            tmp = Path(stream.name)
+            cleanup.callback(tmp.unlink, missing_ok=True)
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        os.replace(tmp, path)
 
 
 def _split_signals_by_leg(signals_by_ts: dict[int, int]) -> dict[str, dict[int, int]]:
@@ -926,8 +969,6 @@ def _collect_tv_compounding_summary(
         else (dict(perf_tv["pine_shas"]) if isinstance(perf_tv.get("pine_shas"), dict) else {})
     )
     pine_omni_sha = comp_doc.get("pine_omni_sha256") or perf_tv.get("pine_omni_sha256")
-    if pine_omni_sha and "tier0_pure_upstream_sota_24x5.pine" not in pine_shas:
-        pine_shas["tier0_pure_upstream_sota_24x5.pine"] = str(pine_omni_sha)
     macro = (
         movers_doc.get("macro_regime")
         or comp_doc.get("macro_regime")
@@ -980,6 +1021,54 @@ def _summarize_six_gate_report(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _read_reflection_trial_count(path: Path) -> int:
+    """Validate the ledger before using provenance's tolerant cumulative count."""
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
+        return 0
+
+    totals = {"K_counted_at_freeze", "cumulative_K_after"}
+    increments = {"trials_evaluated", "n_trials_added"}
+    with stream:
+        before = os.fstat(stream.fileno())
+        if not before.st_size:
+            raise ValueError(f"Empty trial ledger {path}")
+        for line, raw in enumerate(stream, 1):
+            if not raw.strip():
+                continue
+            error = f"Invalid trial ledger {path} at line {line}"
+            try:
+                row = json.loads(raw.decode("utf-8"))
+            except ValueError as exc:
+                raise ValueError(error) from exc
+            # Appending after an unterminated record would corrupt both records.
+            if not isinstance(row, dict) or not raw.endswith(b"\n"):
+                raise ValueError(error)
+            for key in (totals | increments) & row.keys():
+                if type(row[key]) is not int or row[key] < 0:
+                    raise ValueError(error)
+            for key in ("counted_in_K", "is_trial"):
+                if key in row and not isinstance(row[key], bool):
+                    raise ValueError(error)
+            if "counted_in_K" not in row and totals.isdisjoint(row):
+                raise ValueError(error)
+            if row.get("counted_in_K") and increments.isdisjoint(row):
+                raise ValueError(error)
+
+        count = read_trial_ledger_cumulative_k(path, floor_k=0)
+        after = path.stat()
+        if (
+            not os.path.samestat(before, after)
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != after.st_size
+        ):
+            raise ValueError(f"Trial ledger changed while reading {path}")
+        return count
+
+
 def run_compounding_reflection(
     *,
     offline: bool = False,
@@ -994,15 +1083,88 @@ def run_compounding_reflection(
     write_ledger: bool | None = None,
 ) -> dict[str, Any]:
     """Run Flywheel A (prewall-lake + cross-leg empirical PBO + Clarabel) & Flywheel B."""
-    resolved_mode: Literal["lake", "offline"] = (
-        mode if mode is not None else ("offline" if offline else "lake")
-    )
-    is_offline = bool(offline or resolved_mode == "offline")
-    compounding_run_id = str(uuid.uuid4())
+    resolved_mode: Literal["lake", "offline"] = "offline" if offline else (mode or "lake")
+    is_offline = resolved_mode == "offline"
+    if not is_offline and write_ledger is False:
+        raise ValueError("Lake reflection requires trial ledger accounting")
 
     data_root = _default_data_root()
     default_manifest_dir = (data_root / "manifests").resolve()
-    target_manifest_dir = manifest_dir if manifest_dir is not None else (data_root / "manifests")
+    input_manifest_dir = manifest_dir if manifest_dir is not None else default_manifest_dir
+    # The cockpit consumes the lake summary. Offline artifacts stay isolated from paper.
+    target_manifest_dir = (
+        data_root / "reflection" / "offline"
+        if is_offline and manifest_dir is None
+        else input_manifest_dir
+    )
+    resolved_ledger_path = ledger_path or input_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME
+    effective_write_ledger = not is_offline if write_ledger is None else write_ledger
+    if is_offline:
+        shared_state = _resolve_state_root().resolve()
+        if (
+            effective_write_ledger
+            and resolved_ledger_path.resolve()
+            == (default_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME).resolve()
+        ):
+            raise ValueError("Offline reflection cannot append to the ledger in shared manifests")
+        for path in (
+            target_manifest_dir,
+            optuna_db or target_manifest_dir / "state" / "optuna.db",
+            inspect_log_dir or target_manifest_dir / "state" / "inspect-logs",
+            resolved_ledger_path if effective_write_ledger else None,
+        ):
+            if path is not None and path.resolve().is_relative_to(default_manifest_dir):
+                raise ValueError("Offline reflection cannot write to shared manifests")
+            if path is not None and path.resolve().is_relative_to(shared_state):
+                raise ValueError("Offline reflection cannot write to shared state")
+
+    # Keep this descriptor open until publication. Never unlink the inode while locked.
+    with contextlib.ExitStack() as stack:
+        if not is_offline:
+            import fcntl
+
+            path = resolved_ledger_path.resolve()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = stack.enter_context(path.with_name(path.name + ".reflection.lock").open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(f"Another lake reflection already running for {path}") from exc
+        return _run_reflection(
+            resolved_mode=resolved_mode,
+            input_manifest_dir=input_manifest_dir,
+            target_manifest_dir=target_manifest_dir,
+            publish_policy=manifest_dir is not None,
+            data_root=data_root,
+            optuna_db=optuna_db,
+            inspect_log_dir=inspect_log_dir,
+            mlflow_uri=mlflow_uri,
+            xerj_url=xerj_url,
+            lake_root=lake_root,
+            resolved_ledger_path=resolved_ledger_path,
+            effective_write_ledger=effective_write_ledger,
+        )
+
+
+def _run_reflection(
+    *,
+    resolved_mode: Literal["lake", "offline"],
+    input_manifest_dir: Path,
+    target_manifest_dir: Path,
+    publish_policy: bool,
+    data_root: Path,
+    optuna_db: Path | None,
+    inspect_log_dir: Path | None,
+    mlflow_uri: str | None,
+    xerj_url: str | None,
+    lake_root: Path | None,
+    resolved_ledger_path: Path,
+    effective_write_ledger: bool,
+) -> dict[str, Any]:
+    compounding_run_id = str(uuid.uuid4())
+    default_manifest_dir = (data_root / "manifests").resolve()
+    is_offline = resolved_mode == "offline"
+    prior_ledger_k = _read_reflection_trial_count(resolved_ledger_path)
     target_manifest_dir.mkdir(parents=True, exist_ok=True)
     # Only treat manifest_dir as isolated when it differs from canonical <data_root>/manifests
     custom_dir = target_manifest_dir.resolve() != default_manifest_dir
@@ -1018,20 +1180,14 @@ def run_compounding_reflection(
     resolved_inspect_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_lake = lake_root if lake_root is not None else (data_root / "prewall-lake")
-    resolved_ledger_path = (
-        ledger_path
-        if ledger_path is not None
-        else (target_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME)
-    )
-    effective_write_ledger = (not is_offline) if write_ledger is None else bool(write_ledger)
-
     l1_slices: list[tuple[str, pl.DataFrame, pl.DataFrame]] = []
     ab_cohort: list[dict[str, Any]] = []
+    undated: dict[Path, int] = {}
     if resolved_mode == "offline":
         bars_df, signals_by_ts, quotes_df, trades_df, data_meta = _build_offline_prewall_dataset()
         ab_cohort = _build_offline_ab_cohort()
     else:
-        loaded_lake = _load_lake_prewall_dataset(resolved_lake)
+        loaded_lake = _load_lake_prewall_dataset(resolved_lake, undated=undated)
         if loaded_lake is None:
             raise FileNotFoundError(
                 f"Pre-wall lake dataset unavailable at {resolved_lake}; "
@@ -1055,6 +1211,7 @@ def run_compounding_reflection(
             resolved_lake,
             preferred_symbols=COHORT_PREFERRED_SYMBOLS,
             max_slices=24,
+            undated=undated,
         )
         data_meta["l1_slices_loaded"] = len(l1_slices)
 
@@ -1109,7 +1266,6 @@ def run_compounding_reflection(
 
     leg_signals = _split_signals_by_leg(signals_by_ts)
     profile_names = list(STRATEGY_PROFILES.keys())
-    prior_ledger_k = read_trial_ledger_cumulative_k(resolved_ledger_path, floor_k=0)
 
     sim_cost_1x = TCA_CALIBRATED_COST_BPS_1X if not is_offline else Decimal("4.0")
     sim_cost_2x = TCA_CALIBRATED_COST_BPS_2X if not is_offline else Decimal("8.0")
@@ -1147,7 +1303,25 @@ def run_compounding_reflection(
             trial_returns_by_leg[leg].append(np.asarray(bt_leg.trade_returns, dtype=float))
 
     optuna_study_name = f"tier0_sota_trailing_robustness_v2_{resolved_mode}_{dataset_digest[:8]}"
-    prelim_trials = max(len(profile_names), prior_ledger_k + len(profile_names))
+    # Every profile has now been backtested. Count those trials before scoring any
+    # gates, including the Optuna objective. Other studies can append during backtests.
+    initial_ledger_k = prior_ledger_k
+    if effective_write_ledger:
+        ledger_res = append_trial_ledger_entry(
+            resolved_ledger_path,
+            study_id=optuna_study_name,
+            hypothesis_id="DUAL_FLYWHEEL_COMPOUNDING_REFLECTION",
+            trials_evaluated=len(profile_names),
+            prior_k=initial_ledger_k,
+            compounding_run_id=compounding_run_id,
+            objective_kind="RETURN",
+            registered_hypothesis=False,
+            prewall_cutoff_iso=DISCOVERY_WALL_ISO,
+        )
+        prior_ledger_k = ledger_res["record"]["prior_cumulative_K"]
+        if not ledger_res["appended"] or prior_ledger_k < initial_ledger_k:
+            raise RuntimeError("Invalid trial ledger append result")
+    prelim_trials = prior_ledger_k + len(profile_names)
     provenance_bundle = build_provenance_bundle(
         study_id=optuna_study_name,
         fill_model=(
@@ -1266,7 +1440,7 @@ def run_compounding_reflection(
         storage.engine.dispose()
 
     # Independent cross-leg 6-gate falsification (LONG, SHORT, COMBINED) with cumulative K
-    effective_trials = max(len(profile_names), trials_total, prior_ledger_k + len(profile_names))
+    effective_trials = max(trials_total, prelim_trials)
     provenance_bundle.manifest.n_trials_cumulative = int(effective_trials)
     best_cfg = {
         **STRATEGY_PROFILES.get(best_profile, STRATEGY_PROFILES[profile_names[0]]),
@@ -1356,7 +1530,7 @@ def run_compounding_reflection(
         log_dir=resolved_inspect_dir.as_posix(),
         display="none",
     )
-    inspect_accuracy = 0.0
+    inspect_accuracy = None
     inspect_log_file = ""
     inspect_checks: dict[str, str] = {}
     if inspect_logs:
@@ -1384,11 +1558,9 @@ def run_compounding_reflection(
         inspect_suite = verify_inspect_safety_suite()
 
     dspy_status = verify_dspy_reflection_module()
-    omniroute_reachable = (
-        False if is_offline else _http_reachable("http://127.0.0.1:20128/v1/models")
-    )
+    omniroute_reachable = None
 
-    paper_manifest_path = target_manifest_dir / "paper_farm_live_performance_manifest.json"
+    paper_manifest_path = input_manifest_dir / "paper_farm_live_performance_manifest.json"
     paper_doc: dict[str, Any] = {}
     if paper_manifest_path.is_file():
         paper_doc = json.loads(paper_manifest_path.read_text(encoding="utf-8"))
@@ -1406,18 +1578,18 @@ def run_compounding_reflection(
         )
         paper_summary: dict[str, Any] = {
             "present": True,
-            "paper_only": bool(paper_doc.get("paper_only", True)),
-            "live_execution_enabled": bool(paper_doc.get("live_execution_enabled", False)),
+            "paper_only": paper_doc.get("paper_only"),
+            "live_execution_enabled": paper_doc.get("live_execution_enabled"),
             "combined_equity_usd": combined_equity_usd,
             "accounts_count": accounts_count,
         }
     else:
-        paper_summary = {"present": False, "paper_only": True, "live_execution_enabled": False}
-    tv_half_auto_summary = _collect_tv_compounding_summary(target_manifest_dir, paper_doc)
+        paper_summary = {"present": False, "paper_only": None, "live_execution_enabled": None}
+    tv_half_auto_summary = _collect_tv_compounding_summary(input_manifest_dir, paper_doc)
     starred_doc = _read_json_optional(
-        target_manifest_dir / "starred_frontier_landscape_manifest.json"
+        input_manifest_dir / "starred_frontier_landscape_manifest.json"
     )
-    l15_doc = _read_json_optional(target_manifest_dir / "l15_supply_chain_and_formal_audit.json")
+    l15_doc = _read_json_optional(input_manifest_dir / "l15_supply_chain_and_formal_audit.json")
 
     def _sub_dict(doc: dict[str, Any], key: str) -> dict[str, Any]:
         val = doc.get(key)
@@ -1432,27 +1604,27 @@ def run_compounding_reflection(
     starred_summary_block = _sub_dict(starred_doc, "summary")
     starred_versions = _sub_dict(starred_doc, "versions")
     starred_engines = _sub_dict(starred_doc, "engines") or _sub_dict(starred_doc, "capabilities")
-    starred_all_ok = bool(
-        starred_summary_block.get("all_engines_pass")
-        or starred_doc.get("all_ok")
-        or starred_doc.get("ok")
-        or (
-            bool(starred_engines)
-            and all(
-                (v.get("status") == "VERIFIED_PASS" if isinstance(v, dict) else bool(v))
-                for v in starred_engines.values()
-            )
+    verified = sum(
+        (v.get("status") == "VERIFIED_PASS" if isinstance(v, dict) else v is True)
+        for v in starred_engines.values()
+    )
+    starred_all_ok = (
+        starred_summary_block.get(
+            "all_engines_pass",
+            starred_doc.get(
+                "all_ok",
+                starred_doc.get("ok", bool(starred_engines) and verified == len(starred_engines)),
+            ),
         )
+        is True
     )
     starred_frontier_summary: dict[str, Any] = {
         "present": bool(starred_doc),
         "schema_version": starred_doc.get("schema_version"),
         "generated_at_utc": starred_doc.get("generated_at_utc"),
         "all_engines_ok": starred_all_ok,
-        "engines_verified_pass": int(
-            starred_summary_block.get("engines_verified_pass") or len(starred_engines)
-        ),
-        "engines_total": int(starred_summary_block.get("engines_total") or len(starred_engines)),
+        "engines_verified_pass": starred_summary_block.get("engines_verified_pass", verified),
+        "engines_total": starred_summary_block.get("engines_total", len(starred_engines)),
         "graduated_packages": list(
             starred_doc.get("graduated_packages") or sorted(starred_versions)
         ),
@@ -1471,9 +1643,11 @@ def run_compounding_reflection(
 
     from tier0_sota.live.compounding_feedback import build_compounding_feedback_policy
 
-    feedback_policy = build_compounding_feedback_policy(target_manifest_dir, write_manifest=True)
+    feedback_policy = build_compounding_feedback_policy(
+        input_manifest_dir, write_manifest=publish_policy
+    )
     tca_parity_doc = _read_json_optional(
-        target_manifest_dir / "tca_parity_reconciliation_manifest.json"
+        input_manifest_dir / "tca_parity_reconciliation_manifest.json"
     )
     tca_parity_summary: dict[str, Any] = {
         "present": bool(tca_parity_doc),
@@ -1495,31 +1669,40 @@ def run_compounding_reflection(
         **dict(feedback_policy.get("live_counterfactual") or {}),
         "observational_postwall_only": True,
     }
+    for cohort in (paper_cf, live_cf):
+        for group in ("baseline", "filtered"):
+            if cohort.get(f"{group}_roundtrips") == 0:
+                for field in ("pf", "expectancy_usd", "pnl_usd"):
+                    cohort[f"{group}_{field}"] = None
+        if cohort.get("baseline_roundtrips") == 0:
+            cohort["avoided_bleed_usd"] = None
     quarantined_symbols = list(feedback_policy.get("quarantined_symbols") or ())
     stepped_down_symbols = list(feedback_policy.get("stepped_down_symbols") or ())
     promoted_winners = list(
         feedback_policy.get("promoted_symbols") or feedback_policy.get("promoted_winners") or ()
     )
 
-    sim_delta_oos = float(sim_ab_benchmark.get("delta_oos_bps") or 0.0)
-    sota_oos_bps = float(
-        (sim_ab_benchmark.get("sota_closed_loop_v2") or {}).get("oos_mean_bps") or 0.0
-    )
-    paper_avoided_bleed = float(paper_cf.get("avoided_bleed_usd") or 0.0)
-    live_avoided_bleed = float(live_cf.get("avoided_bleed_usd") or 0.0)
-    paper_baseline_pnl = float(paper_cf.get("baseline_pnl_usd") or 0.0)
+    sim_delta_oos = sim_ab_benchmark["delta_oos_bps"]
+    sota_oos_bps = sim_ab_benchmark["sota_closed_loop_v2"]["oos_mean_bps"]
+    avoided = [
+        v
+        for v in (paper_cf.get("avoided_bleed_usd"), live_cf.get("avoided_bleed_usd"))
+        if v is not None
+    ]
+    paper_baseline_pnl = paper_cf.get("baseline_pnl_usd")
 
-    compounding_verdict: Literal["IMPROVING", "PLATEAU", "REGRESSING"]
-    if sim_delta_oos < -1.0 or (
+    compounding_verdict: Literal["IMPROVING", "PLATEAU", "REGRESSING", "UNKNOWN"]
+    if sim_delta_oos is None or sota_oos_bps is None:
+        compounding_verdict = "UNKNOWN"
+    elif sim_delta_oos < -1.0 or (
         sota_oos_bps < 0.0
-        and paper_avoided_bleed <= 0.0
-        and live_avoided_bleed <= 0.0
+        and len(avoided) == 2
+        and max(avoided) <= 0.0
+        and paper_baseline_pnl is not None
         and paper_baseline_pnl < 0.0
     ):
         compounding_verdict = "REGRESSING"
-    elif sim_delta_oos > 0.5 and (
-        sota_oos_bps > 0.0 or paper_avoided_bleed > 0.0 or live_avoided_bleed > 0.0
-    ):
+    elif sim_delta_oos > 0.5 and (sota_oos_bps > 0.0 or any(v > 0.0 for v in avoided)):
         compounding_verdict = "IMPROVING"
     else:
         compounding_verdict = "PLATEAU"
@@ -1541,6 +1724,7 @@ def run_compounding_reflection(
     paper_perf_summary = _sub_dict(paper_doc, "summary")
     live_perf_summary = _sub_dict(paper_doc, "live_1share_performance")
     performance_metrics = {
+        "roundtrips": paper_perf_summary.get("roundtrips"),
         "realized_pnl_usd": paper_perf_summary.get("realized_pnl_usd"),
         "profit_factor": paper_perf_summary.get("profit_factor"),
         "expectancy_usd": paper_perf_summary.get("expectancy_usd"),
@@ -1549,6 +1733,7 @@ def run_compounding_reflection(
         "avg_loss_usd": paper_perf_summary.get("avg_loss_usd"),
     }
     live_performance_metrics = {
+        "roundtrips": live_perf_summary.get("roundtrips"),
         "realized_pnl_usd": live_perf_summary.get("realized_pnl_usd"),
         "profit_factor": live_perf_summary.get("profit_factor"),
         "expectancy_usd": live_perf_summary.get("expectancy_usd"),
@@ -1579,7 +1764,7 @@ def run_compounding_reflection(
                 "samples_count": inspect_suite.get("samples_count"),
             },
         },
-        offline=is_offline,
+        offline=True,
     )
 
     resolved_mlflow_uri = (
@@ -1631,17 +1816,17 @@ def run_compounding_reflection(
                 }
             )
             metrics_to_log: dict[str, float] = {
-                "optuna_best_value": float(best_value or 0.0),
-                "inspect_accuracy": inspect_accuracy,
+                **({"optuna_best_value": float(best_value)} if best_value is not None else {}),
+                **({"inspect_accuracy": inspect_accuracy} if inspect_accuracy is not None else {}),
                 "dspy_wiring_metric_score": float(dspy_status["metric_score"]),
                 "hft_events_replayed": float(hft_markout.get("events_replayed", 0)),
                 "n_trials_cumulative": float(effective_trials),
             }
             for leg in ("LONG", "SHORT", "COMBINED"):
                 f1_leg = cross_leg_falsification[leg]["falsification_1x"]
-                metrics_to_log[f"leg_{leg.lower()}_dsr"] = float(f1_leg.get("dsr") or 0.0)
-                metrics_to_log[f"leg_{leg.lower()}_hac_t"] = float(f1_leg.get("hac_t") or 0.0)
-                metrics_to_log[f"leg_{leg.lower()}_spa_p"] = float(f1_leg.get("spa_p") or 1.0)
+                for metric in ("dsr", "hac_t", "spa_p"):
+                    if f1_leg.get(metric) is not None:
+                        metrics_to_log[f"leg_{leg.lower()}_{metric}"] = float(f1_leg[metric])
                 if isinstance(f1_leg.get("pbo"), (int, float)):
                     metrics_to_log[f"leg_{leg.lower()}_empirical_pbo"] = float(f1_leg["pbo"])
             for s_name, w_val in (skfolio_portfolio.get("weights") or {}).items():
@@ -1680,13 +1865,13 @@ def run_compounding_reflection(
                 1.0 if l15_audit_summary.get("overall_ok") else 0.0
             )
             metrics_to_log["starred_frontier_engines_ok"] = 1.0 if starred_all_ok else 0.0
-            metrics_to_log["sim_ab_delta_oos_bps"] = float(sim_ab_benchmark["delta_oos_bps"])
-            metrics_to_log["sim_ab_sota_oos_bps"] = float(
-                sim_ab_benchmark["sota_closed_loop_v2"]["oos_mean_bps"]
-            )
-            metrics_to_log["sim_ab_baseline_oos_bps"] = float(
-                sim_ab_benchmark["baseline"]["oos_mean_bps"]
-            )
+            for name, value in (
+                ("sim_ab_delta_oos_bps", sim_delta_oos),
+                ("sim_ab_sota_oos_bps", sota_oos_bps),
+                ("sim_ab_baseline_oos_bps", sim_ab_benchmark["baseline"]["oos_mean_bps"]),
+            ):
+                if value is not None:
+                    metrics_to_log[name] = float(value)
             mlflow.log_metrics(metrics_to_log)
             provenance_bundle.manifest.mlflow_run_id = str(run.info.run_id)
             prov_mlflow = log_mlflow_run_provenance(
@@ -1764,31 +1949,15 @@ def run_compounding_reflection(
         "prior_cumulative_k": prior_ledger_k,
         "trials_added_this_run": len(profile_names),
         "cumulative_trials_total": effective_trials,
-        "ledger_appended": False,
+        "ledger_appended": effective_write_ledger,
+        "initial_cumulative_k": initial_ledger_k,
     }
-    if effective_write_ledger:
-        comb_verdict = str(cross_leg_falsification["COMBINED"].get("verdict", "DISCARD"))
-        ledger_res = append_trial_ledger_entry(
-            resolved_ledger_path,
-            study_id=optuna_study_name,
-            hypothesis_id="DUAL_FLYWHEEL_COMPOUNDING_REFLECTION",
-            trials_evaluated=len(profile_names),
-            prior_k=prior_ledger_k,
-            compounding_run_id=compounding_run_id,
-            objective_kind="RETURN",
-            registered_hypothesis=False,
-            headline_arm=best_profile,
-            mlflow_run_id=provenance_bundle.manifest.mlflow_run_id,
-            verdict={
-                "overall_verdict": comb_verdict,
-                "long_verdict": cross_leg_falsification["LONG"].get("verdict"),
-                "short_verdict": cross_leg_falsification["SHORT"].get("verdict"),
-                "combined_verdict": comb_verdict,
-            },
-            prewall_cutoff_iso=DISCOVERY_WALL_ISO,
-        )
-        ledger_accounting["ledger_appended"] = bool(ledger_res["appended"])
-
+    if not is_offline:
+        counts = {"bars": 0, "quotes": 0, "trades": 0}
+        for source, count in undated.items():
+            kind = source.parent.parent.name
+            counts[kind if kind in ("quotes", "trades") else "bars"] += count
+        data_meta["undated_rows"] = counts
     prov_dict = provenance_bundle.manifest.model_dump(mode="json")
     manifest: dict[str, Any] = {
         "schema_version": "tier0.compounding-self-reflection-manifest.v2",
@@ -1869,7 +2038,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--offline", action="store_true", help="Alias for --mode offline (skips network portals)."
     )
-    parser.add_argument("--manifest-dir", type=Path, default=None, help="Manifest output directory")
+    parser.add_argument(
+        "--manifest-dir",
+        type=Path,
+        default=None,
+        help="Read inputs and publish the summary and feedback policy in this directory",
+    )
     parser.add_argument("--optuna-db", type=Path, default=None, help="Optuna SQLite storage path")
     parser.add_argument(
         "--inspect-log-dir", type=Path, default=None, help="Inspect AI log directory"

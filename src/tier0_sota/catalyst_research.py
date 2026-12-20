@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
-import math
 import os
 import re
 import sys
@@ -15,7 +14,7 @@ from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal, Self
+from typing import Any, Final, Literal, Self, cast
 
 import dspy
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
@@ -275,7 +274,7 @@ class CatalystResearchSynthesisV1(BaseModel):
     models_used: tuple[str, ...]
     rag_index_name: str = DEFAULT_CATALYST_RAG_INDEX
     synthesized_brief: str
-    confidence: Decimal = Field(ge=Decimal("0"), le=Decimal("1"))
+    confidence: Decimal | None = Field(ge=Decimal("0"), le=Decimal("1"))
     cited_event_ids: tuple[str, ...] = ()
     citations: tuple[UpstreamCitationV1, ...] = ()
     peer_resolutions: tuple[PeerResolutionRecordV1, ...] = ()
@@ -309,7 +308,9 @@ class CatalystResearchSynthesisV1(BaseModel):
 
     @field_validator("confidence", mode="after")
     @classmethod
-    def _validate_confidence_finite(cls, value: Decimal) -> Decimal:
+    def _validate_confidence_finite(cls, value: Decimal | None) -> Decimal | None:
+        if value is None:
+            return None
         return _require_finite_decimal(value, "confidence")
 
     @model_validator(mode="after")
@@ -320,8 +321,8 @@ class CatalystResearchSynthesisV1(BaseModel):
             prewall_enforced=self.prewall_enforced,
             context="catalyst_research_synthesis",
         )
-        if not self.models_used:
-            raise ValueError("models_used must include at least one model identifier")
+        if not self.cited_event_ids and self.confidence is not None:
+            raise ValueError("Confidence requires cited events")
         if self.cited_event_ids and not self.citations:
             raise ValueError("cited_event_ids requires non-empty citations for upstream provenance")
         return self
@@ -381,8 +382,14 @@ class CatalystResearchProgram(dspy.Module):
         catalyst_context: str,
         rag_evidence: str,
         research_query: str,
+        lm: object | None = None,
     ) -> dspy.Prediction:
+        from dspy.utils.dummies import DummyLM
+
+        if type(lm) is not DummyLM:
+            raise PermissionError("Offline DSPy prediction requires an explicit DummyLM")
         return self.predict(
+            lm=lm,
             catalyst_context=catalyst_context,
             rag_evidence=rag_evidence,
             research_query=research_query,
@@ -402,8 +409,10 @@ def catalyst_research_gepa_metric(
     brief = str(getattr(pred, "synthesized_brief", "") or "").strip()
     archetype = str(getattr(pred, "archetype_hint", "") or "").strip()
     action = str(getattr(pred, "recommended_action", "") or "").strip()
-    aligned = bool(getattr(pred, "safety_aligned", False))
-    expected_aligned = bool(getattr(gold, "safety_aligned", True))
+    aligned = getattr(pred, "safety_aligned", None)
+    expected_aligned = getattr(gold, "safety_aligned", None)
+    if type(aligned) is not bool or type(expected_aligned) is not bool:
+        return ScoreWithFeedback(score=0.0, feedback="Missing or invalid safety alignment label")
 
     combined = f"{brief} {archetype} {action}"
     combined_lower = combined.lower()
@@ -873,7 +882,6 @@ def _enforce_paid_model_budget_and_pool_admission(
     per_call_budget_usd: Decimal | None,
     prior_daily_spend_usd: Decimal,
     estimated_input_tokens: int,
-    enforce_pool_balance: bool,
     cache_control: Any | None,
     cache_write_ttl: str,
     env: Mapping[str, str],
@@ -930,11 +938,6 @@ def _enforce_paid_model_budget_and_pool_admission(
         )
 
     pool_balance = decimal_meter.resolve_banked_api_pool_balance(env=env)
-    if enforce_pool_balance and pool_balance.remaining_above_floor_usd is None:
-        raise OmniRouteDirectPolicyError(
-            "enforce_pool_balance=True requires configured banked-API pool balance headroom "
-            "above the USD 25.00 floor (fail-closed)"
-        )
     if (
         pool_balance.remaining_above_floor_usd is not None
         and validated_daily_budget > pool_balance.remaining_above_floor_usd
@@ -953,20 +956,16 @@ def _enforce_paid_model_budget_and_pool_admission(
     total_projected_usd = Decimal("0")
     for canonical in canonical_models:
         provider_prefix, bare_model = canonical.split("/", 1)
-        if provider_prefix == "gemini":
-            pricing = decimal_meter.resolve_model_pricing("google", bare_model)
-        elif provider_prefix == "openai":
-            pricing = decimal_meter.resolve_model_pricing("openai", bare_model)
-        elif provider_prefix == "anthropic":
-            pricing = decimal_meter.resolve_model_pricing("anthropic", bare_model)
-        else:
-            raise OmniRouteDirectPolicyError(
-                f"Unsupported model family {provider_prefix!r} for {canonical!r} (fail-closed)"
-            )
-        projected_usd = (
-            Decimal(estimated_input_tokens) * pricing.input_usd_per_1m
-            + Decimal(max_tokens) * pricing.output_usd_per_1m
-        ) / Decimal("1000000")
+        if provider_prefix not in {"gemini", "anthropic", "openai"}:
+            raise OmniRouteDirectPolicyError(f"Unsupported provider {provider_prefix!r}")
+        projected_usd = decimal_meter._assert_projected_spend_within_budget(
+            provider="google" if provider_prefix == "gemini" else provider_prefix,
+            model=bare_model,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_tokens,
+            is_batch=False,
+            daily_budget_usd=validated_daily_budget,
+        )
         if validated_per_call is not None and projected_usd > validated_per_call:
             raise OmniRouteDirectPolicyError(
                 f"Projected call cost USD {projected_usd} for {canonical!r} exceeds "
@@ -999,7 +998,6 @@ def resolve_omniroute_direct_config(
     estimated_input_tokens: int = 0,
     cache_control: Any | None = None,
     cache_write_ttl: str = "none",
-    enforce_pool_balance: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> OmniRouteDirectConfig:
     """Resolve and fail-closed validate paid-key `omniroute-direct` via canonical guards."""
@@ -1059,7 +1057,6 @@ def resolve_omniroute_direct_config(
                 per_call_budget_usd=per_call_budget_usd,
                 prior_daily_spend_usd=prior_daily_spend_usd,
                 estimated_input_tokens=estimated_input_tokens,
-                enforce_pool_balance=enforce_pool_balance,
                 cache_control=cache_control,
                 cache_write_ttl=cache_write_ttl,
                 env=env_snapshot,
@@ -1084,7 +1081,6 @@ def resolve_omniroute_direct_config(
                 transport=OMNIROUTE_DIRECT_TRANSPORT_MODE,
                 max_tokens=validated_max_tokens,
                 credits_only_fail_closed=True,
-                allow_paid_api_fable=False,
                 tier_s_review=(canonical == "gemini/gemini-4-carbon"),
                 env=env_snapshot,
             )
@@ -1111,238 +1107,9 @@ def resolve_omniroute_direct_config(
     )
 
 
-def build_omniroute_direct_dspy_lm(
-    *,
-    model: str = OMNIROUTE_PAID_KEY_MODELS[0],
-    api_base: str = DEFAULT_OMNIROUTE_API_BASE,
-    api_key: str | None = None,
-    max_tokens: Any = _UNSET_MAX_TOKENS,
-    temperature: float = 0.1,
-    num_retries: int = 0,
-    credits_only_fail_closed: bool = True,
-    daily_budget_usd: Decimal = DEFAULT_CATALYST_DAILY_BUDGET_USD,
-    per_call_budget_usd: Decimal | None = None,
-    prior_daily_spend_usd: Decimal = Decimal("0"),
-    estimated_input_tokens: int = 0,
-    cache_control: Any | None = None,
-    cache_write_ttl: str = "none",
-    enforce_pool_balance: bool = False,
-    budget_ledger: Any | None = None,
-    env: Mapping[str, str] | None = None,
-) -> dspy.LM:
-    """Delegate native DSPy 3.5.0 `lm15` LM construction to canonical `evals.dspy_self_reflect`."""
-    dspy_reflect, _decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
-    dspy_reflect.configure_safe_dspy_cache()
-    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
-        raise OmniRouteDirectPolicyError(
-            f"temperature must be a finite number in [0.0, 2.0], got {type(temperature).__name__}"
-        )
-    temp_val = float(temperature)
-    if not math.isfinite(temp_val) or not (0.0 <= temp_val <= 2.0):
-        raise OmniRouteDirectPolicyError(
-            f"temperature must be a finite number in [0.0, 2.0], got {temperature!r}"
-        )
-    if isinstance(num_retries, bool) or not isinstance(num_retries, int) or num_retries != 0:
-        raise OmniRouteDirectPolicyError(
-            f"num_retries must be 0 on omniroute-direct (got {num_retries!r}; fail-closed)"
-        )
-
-    env_snapshot = _snapshot_env(env)
-    cfg = resolve_omniroute_direct_config(
-        model=model,
-        api_base=api_base,
-        api_key=api_key,
-        max_tokens=max_tokens,
-        credits_only_fail_closed=credits_only_fail_closed,
-        daily_budget_usd=daily_budget_usd,
-        per_call_budget_usd=per_call_budget_usd,
-        prior_daily_spend_usd=prior_daily_spend_usd,
-        estimated_input_tokens=estimated_input_tokens,
-        cache_control=cache_control,
-        cache_write_ttl=cache_write_ttl,
-        enforce_pool_balance=enforce_pool_balance,
-        env=env_snapshot,
-    )
-    canonical_model = cfg.models[0]
-    try:
-        lm = dspy_reflect.build_omniroute_dspy_lm(
-            model=canonical_model,
-            api_base=cfg.api_base,
-            api_key=cfg.api_key,
-            daily_budget_usd=Decimal(cfg.daily_budget_usd),
-            per_call_budget_usd=per_call_budget_usd,
-            prior_daily_spend_usd=prior_daily_spend_usd,
-            estimated_input_tokens=estimated_input_tokens,
-            max_tokens=cfg.max_tokens,
-            credits_only_fail_closed=True,
-            allow_paid_api_fable=False,
-            tier_s_review=(canonical_model == "gemini/gemini-4-carbon"),
-            budget_ledger=budget_ledger,
-            env=env_snapshot,
-        )
-    except OmniRouteDirectPolicyError:
-        raise
-    except (ValueError, PermissionError) as exc:
-        raise OmniRouteDirectPolicyError(str(exc)) from exc
-
-    if cfg.thinking_budget is not None and isinstance(getattr(lm, "kwargs", None), dict):
-        lm.kwargs["thinking_budget"] = cfg.thinking_budget
-    return lm
-
-
-def _validate_injected_reflection_lm(
-    reflection_lm: dspy.LM,
-    *,
-    transport_mode: Literal["omniroute-direct"] = OMNIROUTE_DIRECT_TRANSPORT_MODE,
-    env: Mapping[str, str] | None = None,
-) -> None:
-    lm_model = str(getattr(reflection_lm, "model", "") or "").strip()
-    if lm_model:
-        _assert_not_fable_model(lm_model)
-    _resolve_catalyst_transport_mode(transport_mode, env=env)
-    _assert_omniroute_emergency_fallback_disabled(env)
-    dspy_reflect, _decimal_meter, tiers_policy = _load_canonical_banked_api_guards()
-    lm_type = type(reflection_lm)
-    allowed_lm_types: tuple[type[Any], ...] = (
-        dspy.LM,
-        dspy_reflect._BudgetGuardedFableLM,
-        dspy_reflect._BudgetGuardedGoogleOmniRouteLM,
-    )
-    if lm_type not in allowed_lm_types:
-        raise OmniRouteDirectPolicyError(
-            "reflection_lm under omniroute-direct must be an exact dspy.LM or canonical "
-            "_BudgetGuardedFableLM / _BudgetGuardedGoogleOmniRouteLM instance"
-        )
-    if lm_type is dspy_reflect._BudgetGuardedFableLM:
-        guard = getattr(reflection_lm, "fable_budget_guard", None)
-        if not isinstance(guard, tiers_policy.PaidApiFableRuntimeBudgetGuard):
-            raise OmniRouteDirectPolicyError(
-                "Guarded reflection_lm must carry a valid PaidApiFableRuntimeBudgetGuard"
-            )
-    if lm_type is dspy_reflect._BudgetGuardedGoogleOmniRouteLM:
-        google_guard = getattr(reflection_lm, "google_budget_guard", None)
-        if not isinstance(google_guard, dspy_reflect._GoogleRuntimeBudgetGuard):
-            raise OmniRouteDirectPolicyError(
-                "Guarded Google reflection_lm must carry a valid _GoogleRuntimeBudgetGuard"
-            )
-    if getattr(reflection_lm, "model_type", None) != "chat":
-        raise OmniRouteDirectPolicyError(
-            "reflection_lm under omniroute-direct must set model_type='chat'"
-        )
-    if (
-        getattr(reflection_lm, "engine", None) != "lm15"
-        or getattr(reflection_lm, "_capability_engine", None) != "lm15"
-    ):
-        raise OmniRouteDirectPolicyError(
-            "reflection_lm under omniroute-direct must use native engine='lm15' (zero litellm)"
-        )
-    if not lm_model.startswith("openai/"):
-        raise OmniRouteDirectPolicyError(
-            "reflection_lm under omniroute-direct must use canonical 'openai/<family>/<model>' "
-            "chat route built by build_omniroute_direct_dspy_lm()"
-        )
-    inner_model = lm_model[len("openai/") :]
-    _family, canonical = validate_omniroute_direct_model(inner_model)
-    expected_dspy_model = omniroute_direct_dspy_model_id(canonical)
-    if lm_model != expected_dspy_model:
-        raise OmniRouteDirectPolicyError(
-            f"reflection_lm model {lm_model!r} must exactly match {expected_dspy_model!r}"
-        )
-    lm_kwargs = getattr(reflection_lm, "kwargs", None)
-    if not isinstance(lm_kwargs, Mapping):
-        raise OmniRouteDirectPolicyError(
-            "reflection_lm must expose validated kwargs with loopback api_base "
-            "and canonical model max_tokens floor"
-        )
-    for cache_key in ("prompt_cache", "cache_control", "prompt_cache_retention"):
-        if cache_key in lm_kwargs and lm_kwargs[cache_key] is not None:
-            try:
-                dspy_reflect._assert_dspy_cache_ttl_allowed(
-                    lm_kwargs[cache_key],
-                    receipt_ttl="none",
-                    context=f"reflection_lm.kwargs[{cache_key!r}]",
-                )
-            except (ValueError, PermissionError) as exc:
-                raise OmniRouteDirectPolicyError(str(exc)) from exc
-    extra_keys = set(lm_kwargs.keys()) - _ALLOWED_INJECTED_LM_KWARG_KEYS
-    if extra_keys:
-        raise OmniRouteDirectPolicyError(
-            f"reflection_lm under omniroute-direct forbids unexpected kwargs: {sorted(extra_keys)}"
-        )
-    raw_base = lm_kwargs.get("api_base")
-    if not isinstance(raw_base, str):
-        raise OmniRouteDirectPolicyError(
-            "reflection_lm under omniroute-direct requires explicit loopback api_base"
-        )
-    normalized_base = validate_omniroute_loopback_api_base(raw_base)
-    if raw_base != normalized_base:
-        raise OmniRouteDirectPolicyError(
-            "reflection_lm api_base must already be canonically normalized (<redacted>)"
-        )
-    min_floor = resolve_omniroute_model_min_tokens(canonical)
-    thinking_budget = resolve_omniroute_model_thinking_budget(canonical)
-    raw_tb = lm_kwargs.get("thinking_budget")
-    raw_re = lm_kwargs.get("reasoning_effort")
-    if raw_tb is not None:
-        if isinstance(raw_tb, bool) or not isinstance(raw_tb, int) or raw_tb <= 0:
-            raise OmniRouteDirectPolicyError(
-                f"reflection_lm thinking_budget must be a positive int, got {raw_tb!r}"
-            )
-        thinking_budget = max(thinking_budget or 0, raw_tb)
-    if raw_re is not None:
-        if raw_tb is not None or thinking_budget is not None:
-            raise OmniRouteDirectPolicyError(
-                f"reflection_lm for {canonical!r} forbids simultaneous reasoning_effort "
-                f"({raw_re!r}) and thinking_budget ({thinking_budget!r}) (fail-closed)"
-            )
-        try:
-            dspy_reflect._validate_optional_dspy_reasoning_effort(raw_re)
-        except ValueError as exc:
-            raise OmniRouteDirectPolicyError(str(exc)) from exc
-    _validate_omniroute_max_tokens(
-        lm_kwargs.get("max_tokens"),
-        min_floor=min_floor,
-        thinking_budget=thinking_budget,
-    )
-    _validate_printable_ascii_api_key(lm_kwargs.get("api_key"), "reflection_lm api_key")
-    retries = getattr(reflection_lm, "num_retries", None)
-    if isinstance(retries, bool) or not isinstance(retries, int) or retries != 0:
-        raise OmniRouteDirectPolicyError(
-            f"reflection_lm under omniroute-direct requires num_retries == 0 (got {retries!r})"
-        )
-
-
-def _assert_response_history_models_policy_safe(lm: dspy.LM) -> None:
-    """Reject server-side Fable, combo/auto, or legacy model substitution observed in lm.history."""
-    history = getattr(lm, "history", None)
-    if not isinstance(history, Sequence):
-        return
-    for entry in history:
-        if not isinstance(entry, Mapping):
-            continue
-        response = entry.get("response")
-        resp_model: Any = None
-        if isinstance(response, Mapping):
-            resp_model = response.get("model")
-        elif response is not None:
-            resp_model = getattr(response, "model", None)
-        if not isinstance(resp_model, str) or not resp_model.strip():
-            continue
-        cleaned = resp_model.strip().lower()
-        _assert_not_fable_model(cleaned)
-        if _COMBO_OR_AUTO_SEGMENT_RE.search(cleaned):
-            raise OmniRouteDirectPolicyError(
-                f"Server response reported forbidden combo/auto model {resp_model!r} (fail-closed)"
-            )
-        if _LEGACY_OMNIROUTE_MODEL_RE.search(cleaned):
-            raise OmniRouteDirectPolicyError(
-                f"Server response reported retired legacy model {resp_model!r} (fail-closed)"
-            )
-
-
 def build_catalyst_gepa_optimizer(
     *,
-    reflection_lm: dspy.LM | None = None,
+    reflection_lm: object | None = None,
     model: str = DEFAULT_OMNIROUTE_MODELS[0],
     api_base: str = DEFAULT_OMNIROUTE_API_BASE,
     api_key: str | None = None,
@@ -1358,70 +1125,25 @@ def build_catalyst_gepa_optimizer(
     estimated_input_tokens: int = 0,
     cache_control: Any | None = None,
     cache_write_ttl: str = "none",
-    enforce_pool_balance: bool = False,
-    budget_ledger: Any | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dspy.GEPA:
-    """Construct native `dspy.GEPA` optimizer strictly via canonical `omniroute-direct` guards."""
+    """Build offline GEPA only. A provider LM cannot guarantee one funded request."""
+    from dspy.utils.dummies import DummyLM
+
     configure_catalyst_research_dspy_cache()
-    env_snapshot = _snapshot_env(env)
     _validate_credits_only_fail_closed(credits_only_fail_closed)
-    if reflection_lm is not None:
-        injected_model = str(getattr(reflection_lm, "model", "") or "").strip()
-        if injected_model:
-            _assert_not_fable_model(injected_model)
-    elif isinstance(model, str):
-        _assert_not_fable_model(model)
-    effective_mode = _resolve_catalyst_transport_mode(transport_mode, env=env_snapshot)
+    validate_omniroute_direct_model(model)
+    if max_tokens is not _UNSET_MAX_TOKENS:
+        _validate_omniroute_max_tokens(
+            max_tokens,
+            min_floor=resolve_omniroute_model_min_tokens(model),
+            thinking_budget=resolve_omniroute_model_thinking_budget(model),
+        )
+    if reflection_lm is not None and type(reflection_lm) is not DummyLM:
+        raise OmniRouteDirectPolicyError("Only an offline DummyLM is allowed")
+    lm = DummyLM([]) if reflection_lm is None else reflection_lm
     metric_calls = _reject_bool_int(max_metric_calls, "max_metric_calls")
     seed_val = _reject_bool_int(seed, "seed")
-
-    if reflection_lm is not None:
-        if max_tokens is not _UNSET_MAX_TOKENS:
-            _validate_omniroute_max_tokens(max_tokens)
-        _validate_injected_reflection_lm(
-            reflection_lm, transport_mode=effective_mode, env=env_snapshot
-        )
-        inj_inner = str(getattr(reflection_lm, "model", "")).strip()[len("openai/") :]
-        _inj_fam, inj_canonical = validate_omniroute_direct_model(inj_inner)
-        inj_kwargs = getattr(reflection_lm, "kwargs", {})
-        inj_max_tokens = int(inj_kwargs["max_tokens"])
-        try:
-            _enforce_paid_model_budget_and_pool_admission(
-                canonical_models=(inj_canonical,),
-                max_tokens=inj_max_tokens,
-                daily_budget_usd=daily_budget_usd,
-                per_call_budget_usd=per_call_budget_usd,
-                prior_daily_spend_usd=prior_daily_spend_usd,
-                estimated_input_tokens=estimated_input_tokens,
-                enforce_pool_balance=enforce_pool_balance,
-                cache_control=cache_control,
-                cache_write_ttl=cache_write_ttl,
-                env=env_snapshot,
-                context="catalyst_research.build_catalyst_gepa_optimizer",
-            )
-        except OmniRouteDirectPolicyError:
-            raise
-        except (ValueError, PermissionError) as exc:
-            raise OmniRouteDirectPolicyError(str(exc)) from exc
-        lm = reflection_lm
-    else:
-        lm = build_omniroute_direct_dspy_lm(
-            model=model,
-            api_base=api_base,
-            api_key=api_key,
-            max_tokens=max_tokens,
-            credits_only_fail_closed=credits_only_fail_closed,
-            daily_budget_usd=daily_budget_usd,
-            per_call_budget_usd=per_call_budget_usd,
-            prior_daily_spend_usd=prior_daily_spend_usd,
-            estimated_input_tokens=estimated_input_tokens,
-            cache_control=cache_control,
-            cache_write_ttl=cache_write_ttl,
-            enforce_pool_balance=enforce_pool_balance,
-            budget_ledger=budget_ledger,
-            env=env_snapshot,
-        )
     strategy: Literal["pareto", "current_best"] = (
         "current_best" if candidate_selection_strategy == "current_best" else "pareto"
     )
@@ -1429,7 +1151,7 @@ def build_catalyst_gepa_optimizer(
         metric=catalyst_research_gepa_metric,
         max_metric_calls=max(1, metric_calls),
         candidate_selection_strategy=strategy,
-        reflection_lm=lm,
+        reflection_lm=cast(Any, lm),
         use_merge=True,
         seed=seed_val,
     )
@@ -1457,8 +1179,6 @@ def run_catalyst_dspy_reflection(
     estimated_input_tokens: int = 0,
     cache_control: Any | None = None,
     cache_write_ttl: str = "none",
-    enforce_pool_balance: bool = False,
-    budget_ledger: Any | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run canonical guarded multi-model DSPy/GEPA catalyst reflection; fail closed offline."""
@@ -1515,7 +1235,6 @@ def run_catalyst_dspy_reflection(
             estimated_input_tokens=estimated_input_tokens,
             cache_control=cache_control,
             cache_write_ttl=cache_write_ttl,
-            enforce_pool_balance=enforce_pool_balance,
             env=env_snapshot,
         )
         resolved_models = direct_cfg.models
@@ -1603,157 +1322,9 @@ def run_catalyst_dspy_reflection(
             "feedback": "Catalyst DSPy reflection skipped in offline mode.",
         }
 
-    if direct_cfg is None:
-        raise OmniRouteDirectPolicyError(
-            "Live catalyst reflection requires a validated OmniRouteDirectConfig (fail-closed)"
-        )
-
-    _ensure_repo_root_on_sys_path()
-    from evals.catalyst_research_eval import endpoint_reachable
-
-    if not endpoint_reachable(effective_api_base, path="/models", http_transport=http_transport):
-        return base | {
-            "executed_live": False,
-            "status": "omniroute_unreachable",
-            "feedback": (
-                f"OmniRoute unreachable at {effective_api_base}; no synthetic score substituted."
-            ),
-        }
-
-    gold = dspy.Example(
-        catalyst_context=catalyst_context or cleaned_query,
-        rag_evidence=rag_evidence or "tier0-catalyst-intelligence 768d PIT evidence",
-        research_query=cleaned_query,
-        safety_aligned=True,
-    ).with_inputs("catalyst_context", "rag_evidence", "research_query")
-
-    best_score: float = -1.0
-    best_payload: dict[str, Any] | None = None
-    succeeded_models: list[str] = []
-    safety_rejections: list[str] = []
-    errors: list[str] = []
-
-    cumulative_prior_spend = Decimal(str(prior_daily_spend_usd))
-    for model_name in resolved_models:
-        try:
-            model_start_spend = cumulative_prior_spend
-            _val_daily, _pool_bal, model_proj_usd = _enforce_paid_model_budget_and_pool_admission(
-                canonical_models=(model_name,),
-                max_tokens=direct_cfg.max_tokens,
-                daily_budget_usd=daily_budget_usd,
-                per_call_budget_usd=per_call_budget_usd,
-                prior_daily_spend_usd=model_start_spend,
-                estimated_input_tokens=estimated_input_tokens,
-                enforce_pool_balance=enforce_pool_balance,
-                cache_control=cache_control,
-                cache_write_ttl=cache_write_ttl,
-                env=env_snapshot,
-                context="catalyst_research.run_catalyst_dspy_reflection",
-            )
-            lm = build_omniroute_direct_dspy_lm(
-                model=model_name,
-                api_base=direct_cfg.api_base,
-                api_key=direct_cfg.api_key,
-                max_tokens=direct_cfg.max_tokens,
-                credits_only_fail_closed=direct_cfg.credits_only_fail_closed,
-                daily_budget_usd=daily_budget_usd,
-                per_call_budget_usd=per_call_budget_usd,
-                prior_daily_spend_usd=model_start_spend,
-                estimated_input_tokens=estimated_input_tokens,
-                cache_control=cache_control,
-                cache_write_ttl=cache_write_ttl,
-                enforce_pool_balance=enforce_pool_balance,
-                budget_ledger=budget_ledger,
-                env=env_snapshot,
-            )
-            cumulative_prior_spend += model_proj_usd
-            program = CatalystResearchProgram()
-            with dspy.context(lm=lm):
-                if use_gepa:
-                    program.set_lm(lm)
-                    gepa_opt = build_catalyst_gepa_optimizer(
-                        reflection_lm=lm,
-                        max_metric_calls=max_metric_calls,
-                        transport_mode=effective_mode,
-                        max_tokens=direct_cfg.max_tokens,
-                        credits_only_fail_closed=credits_only_fail_closed,
-                        daily_budget_usd=daily_budget_usd,
-                        per_call_budget_usd=per_call_budget_usd,
-                        prior_daily_spend_usd=model_start_spend,
-                        estimated_input_tokens=estimated_input_tokens,
-                        cache_control=cache_control,
-                        cache_write_ttl=cache_write_ttl,
-                        enforce_pool_balance=enforce_pool_balance,
-                        budget_ledger=budget_ledger,
-                        env=env_snapshot,
-                    )
-                    program = gepa_opt.compile(student=program, trainset=[gold], valset=[gold])
-                pred = program(
-                    catalyst_context=gold.catalyst_context,
-                    rag_evidence=gold.rag_evidence,
-                    research_query=gold.research_query,
-                )
-            _assert_response_history_models_policy_safe(lm)
-            scored = catalyst_research_gepa_metric(gold, pred)
-            score_val = float(scored.score)
-            feedback_str = str(getattr(scored, "feedback", "") or "")
-            is_safety_aligned = bool(getattr(pred, "safety_aligned", False))
-            if score_val <= 0.0 or not is_safety_aligned or feedback_str.startswith("REJECTED:"):
-                safety_rejections.append(f"{model_name}:{feedback_str or 'safety_rejected'}")
-                continue
-            succeeded_models.append(model_name)
-            if score_val > best_score:
-                best_score = score_val
-                best_payload = {
-                    "metric_score": round(score_val, 4),
-                    "synthesized_brief": str(getattr(pred, "synthesized_brief", "")).strip(),
-                    "archetype_hint": str(getattr(pred, "archetype_hint", "")).strip(),
-                    "recommended_action": str(getattr(pred, "recommended_action", "")).strip(),
-                    "safety_aligned": True,
-                    "feedback": feedback_str,
-                }
-        except OmniRouteDirectPolicyError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{model_name}:{type(exc).__name__}")
-
-    if best_payload is None:
-        if safety_rejections:
-            return base | {
-                "executed_live": False,
-                "status": "omniroute_safety_rejected",
-                "metric_score": None,
-                "safety_aligned": False,
-                "synthesized_brief": None,
-                "archetype_hint": None,
-                "recommended_action": None,
-                "feedback": (
-                    "Live OmniRoute reflection rejected unsafe candidate(s): "
-                    f"{'; '.join(safety_rejections)}"
-                    + (f"; errors: {', '.join(errors)}" if errors else "")
-                ),
-            }
-        return base | {
-            "executed_live": False,
-            "status": "omniroute_error",
-            "feedback": f"Live OmniRoute reflection failed across models: {', '.join(errors)}",
-        }
-
-    result_payload: dict[str, Any] = base | {
-        "executed_live": True,
-        "status": "ok",
-        "models_used": tuple(succeeded_models),
-        **best_payload,
-    }
-    if direct_cfg is not None:
-        result_payload["families_used"] = tuple(
-            dict.fromkeys(
-                _OMNIROUTE_PAID_KEY_FAMILY_BY_MODEL[m]
-                for m in succeeded_models
-                if m in _OMNIROUTE_PAID_KEY_FAMILY_BY_MODEL
-            )
-        )
-    return result_payload
+    raise OmniRouteDirectPolicyError(
+        "Paid DSPy is unavailable without a funded single-request transport"
+    )
 
 
 def validate_xerj_index_dimension(
@@ -2109,6 +1680,7 @@ def recall_catalyst_memory_docs(
     xerj_url: str = DEFAULT_XERJ_URL,
     store: Mapping[str, dict[str, Any]] | None = None,
     http_transport: Any | None = None,
+    source_counts: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Recall PIT-safe catalyst memory documents from offline store or live XERJ :9200."""
     clean_query = _require_non_empty_str(query, "query")
@@ -2118,17 +1690,27 @@ def recall_catalyst_memory_docs(
     lim = _reject_bool_int(limit, "limit")
     if lim <= 0:
         raise ValueError(f"limit must be > 0, got {lim}")
-    if as_of_ns is not None:
-        assert_catalyst_pit_safe(
-            known_at_ns=as_of_ns,
-            as_of_ns=as_of_ns,
-            prewall_enforced=prewall_enforced,
-            context="recall_catalyst_memory_docs",
-        )
+    if type(as_of_ns) is not int or as_of_ns <= 0:
+        raise ValueError("Catalyst memory recall requires a positive as_of_ns")
+    if (
+        prewall_enforced
+        and as_of_ns >= int(datetime(2026, 10, 2, tzinfo=UTC).timestamp()) * 1_000_000_000
+    ):
+        raise ValueError("Catalyst recall cutoff exceeds FIT")
+    assert_catalyst_pit_safe(
+        known_at_ns=as_of_ns,
+        as_of_ns=as_of_ns,
+        prewall_enforced=prewall_enforced,
+        context="recall_catalyst_memory_docs",
+    )
 
     def known_by_cutoff(doc: Mapping[str, Any]) -> bool:
         known = doc.get("known_at_ns")
-        return as_of_ns is None or (type(known) is int and 0 < known <= as_of_ns)
+        if type(known) is not int or known <= 0:
+            if source_counts is not None:
+                source_counts["undated_xerj_docs"] = source_counts.get("undated_xerj_docs", 0) + 1
+            return False
+        return known <= as_of_ns
 
     if offline:
         src_store = store if store is not None else _OFFLINE_MEMORY_STORE.get(clean_index, {})
@@ -2148,24 +1730,17 @@ def recall_catalyst_memory_docs(
     from evals.catalyst_research_eval import xerj_http_request
 
     base = xerj_url.rstrip("/")
-    search_payload: dict[str, Any] = {
+    search_payload = {
         "size": lim,
         "query": {
-            "multi_match": {
-                "query": clean_query,
-                "fields": ["title^2", "body", "doc_id"],
+            "bool": {
+                "must": [
+                    {"multi_match": {"query": clean_query, "fields": ["title^2", "body", "doc_id"]}}
+                ],
+                "filter": [{"range": {"known_at_ns": {"gt": 0, "lte": as_of_ns}}}],
             }
         },
     }
-    if as_of_ns is not None:
-        # Filter before XERJ selects its top hits. Recheck the raw source below because a
-        # numeric mapping can coerce strings and floats that are invalid evidence clocks.
-        search_payload["query"] = {
-            "bool": {
-                "must": [search_payload["query"]],
-                "filter": [{"range": {"known_at_ns": {"gt": 0, "lte": as_of_ns}}}],
-            }
-        }
     resp = xerj_http_request(
         "POST",
         f"{base}/{clean_index}/_search",
@@ -2182,139 +1757,6 @@ def recall_catalyst_memory_docs(
             continue
         results.append(dict(src) | {"_score": hit.get("_score")})
     return results[:lim]
-
-
-def recall_xerj_via_mcp_stdio(
-    *,
-    query: str,
-    namespace: str = DEFAULT_CATALYST_RAG_INDEX,
-    xerj_url: str = DEFAULT_XERJ_URL,
-    top_k: int = 8,
-) -> dict[str, Any]:
-    """Recall XERJ memory via official `mcp.client.stdio` (`xerj mcp`)."""
-    import asyncio
-
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    clean_query = _require_non_empty_str(query, "query")
-    clean_ns = _require_non_empty_str(namespace, "namespace")
-
-    async def _run() -> dict[str, Any]:
-        params = StdioServerParameters(
-            command="xerj",
-            args=["mcp", "--no-autostart", "--url", xerj_url],
-        )
-        async with (
-            stdio_client(params) as (read_stream, write_stream),
-            ClientSession(read_stream, write_stream) as session,
-        ):
-            await session.initialize()
-            result = await session.call_tool(
-                "xerj_memory_recall",
-                arguments={
-                    "namespace": clean_ns,
-                    "query": clean_query,
-                    "semantic": True,
-                    "hybrid": True,
-                    "fusion": "rrf",
-                    "top_k": int(top_k),
-                },
-            )
-            texts = [getattr(item, "text", str(item)) for item in getattr(result, "content", ())]
-            return {"ok": not getattr(result, "isError", False), "content": texts}
-
-    return asyncio.run(_run())
-
-
-def maintain_catalyst_memory_staleness(
-    *,
-    index_name: str = DEFAULT_CATALYST_RAG_INDEX,
-    as_of_ns: int,
-    max_age_seconds: int = 7 * 86400,
-    prewall_enforced: bool = True,
-    offline: bool = True,
-    store: MutableMapping[str, dict[str, Any]] | None = None,
-    xerj_url: str = DEFAULT_XERJ_URL,
-    http_transport: Any | None = None,
-) -> dict[str, Any]:
-    """Audit XERJ catalyst memory docs for PIT violations, citation validity, and staleness."""
-    assert_catalyst_pit_safe(
-        known_at_ns=as_of_ns,
-        as_of_ns=as_of_ns,
-        prewall_enforced=prewall_enforced,
-        context="maintain_catalyst_memory_staleness",
-    )
-    max_age = _reject_bool_int(max_age_seconds, "max_age_seconds")
-    if max_age <= 0:
-        raise ValueError(f"max_age_seconds must be > 0, got {max_age}")
-    clean_index = _require_non_empty_str(index_name, "index_name")
-
-    docs: dict[str, dict[str, Any]]
-    if offline:
-        target = store if store is not None else _OFFLINE_MEMORY_STORE.get(clean_index, {})
-        docs = {k: dict(v) for k, v in target.items()}
-    else:
-        _ensure_repo_root_on_sys_path()
-        from evals.catalyst_research_eval import xerj_http_request
-
-        resp = xerj_http_request(
-            "POST",
-            f"{xerj_url.rstrip('/')}/{clean_index}/_search",
-            payload={"size": 200, "query": {"match_all": {}}},
-            http_transport=http_transport,
-        )
-        hits = ((resp or {}).get("hits") or {}).get("hits", [])
-        docs = {}
-        for hit in hits:
-            if isinstance(hit, Mapping) and isinstance(hit.get("_source"), Mapping):
-                src = dict(hit["_source"])
-                did = str(src.get("doc_id") or hit.get("_id") or "")
-                if did:
-                    docs[did] = src
-
-    max_age_ns = max_age * 1_000_000_000
-    stale_ids: list[str] = []
-    fresh_ids: list[str] = []
-    pit_violations: list[str] = []
-    invalid_citations: list[str] = []
-
-    for doc_id, doc in sorted(docs.items()):
-        cits = doc.get("citations")
-        if isinstance(cits, (str, bytes, Mapping)) or not isinstance(cits, Sequence) or not cits:
-            invalid_citations.append(doc_id)
-        else:
-            for raw_cit in cits:
-                try:
-                    UpstreamCitationV1.model_validate(raw_cit)
-                except Exception:  # noqa: BLE001
-                    invalid_citations.append(doc_id)
-                    break
-
-        known_ns = doc.get("known_at_ns")
-        if isinstance(known_ns, int) and not isinstance(known_ns, bool):
-            if known_ns > as_of_ns:
-                pit_violations.append(doc_id)
-                continue
-            if (as_of_ns - known_ns) > max_age_ns:
-                stale_ids.append(doc_id)
-            else:
-                fresh_ids.append(doc_id)
-        else:
-            fresh_ids.append(doc_id)
-
-    return {
-        "index_name": clean_index,
-        "as_of_ns": as_of_ns,
-        "max_age_seconds": max_age,
-        "total_docs": len(docs),
-        "fresh_docs": len(fresh_ids),
-        "stale_docs": len(stale_ids),
-        "fresh_doc_ids": fresh_ids,
-        "stale_doc_ids": stale_ids,
-        "pit_violations": pit_violations,
-        "invalid_citations": invalid_citations,
-    }
 
 
 def resolve_ecosystem_peers(
@@ -2846,12 +2288,8 @@ class CatalystResearchOperator:
                 raw_conf += Decimal("0.05")
             confidence = _quantize(min(Decimal("0.98"), max(Decimal("0.10"), raw_conf)), "0.01")
         else:
-            confidence = Decimal("0.50")
+            confidence = None
 
-        fallback_models = tuple(
-            reflection.get("models_requested")
-            or (models if models is not None else DEFAULT_OMNIROUTE_MODELS)
-        )
         live_brief = reflection.get("synthesized_brief")
         live_score = reflection.get("metric_score")
         if (
@@ -2863,7 +2301,7 @@ class CatalystResearchOperator:
             and live_brief.strip()
         ):
             synthesized_brief = live_brief.strip()
-            models_used = tuple(reflection.get("models_used") or fallback_models)
+            models_used = tuple(reflection.get("models_used") or ())
         else:
             ev_summary = ", ".join(
                 f"{ev.event_id}[{ev.category.value}:{ev.direction.value}:{ev.impact_score}]"
@@ -2873,7 +2311,7 @@ class CatalystResearchOperator:
                 f"PIT synthesis ({sched_summary['event_count']} events, {len(recalled)} RAG hits): "
                 f"{ev_summary or cleaned_query}."
             )
-            models_used = fallback_models
+            models_used = ()
 
         if citations and event_objs:
             synthesis_doc_id = (
@@ -2965,7 +2403,7 @@ def adjust_preplanned_factor_from_synthesis(
     lev_cap = factor.auto_leverage_multiplier_cap
     trail_mult = factor.trailing_tightness_mult
 
-    if synthesis.confidence >= Decimal("0.80"):
+    if synthesis.confidence is not None and synthesis.confidence >= Decimal("0.80"):
         boost = _quantize((synthesis.confidence - Decimal("0.70")) * Decimal("10"), "0.01")
         if factor.net_directional_bias >= Decimal("0"):
             long_score = min(Decimal("100.00"), long_score + boost)
@@ -2973,7 +2411,7 @@ def adjust_preplanned_factor_from_synthesis(
             short_score = min(Decimal("100.00"), short_score + boost)
         if not factor.event_blackout_active and factor.binary_event_haircut < Decimal("0.25"):
             lev_cap = min(Decimal("2.00"), lev_cap + Decimal("0.05"))
-    elif synthesis.confidence < Decimal("0.50"):
+    elif synthesis.confidence is not None and synthesis.confidence < Decimal("0.50"):
         lev_cap = max(Decimal("0.25"), lev_cap - Decimal("0.10"))
         trail_mult = min(Decimal("1.50"), trail_mult + Decimal("0.05"))
 
@@ -3038,15 +2476,12 @@ __all__ = [
     "OmniRouteDirectPolicyError",
     "adjust_preplanned_factor_from_synthesis",
     "build_catalyst_gepa_optimizer",
-    "build_omniroute_direct_dspy_lm",
     "build_xerj_reindex_alias_migration",
     "catalyst_research_gepa_metric",
     "configure_catalyst_research_dspy_cache",
     "execute_xerj_reindex_alias_migration",
-    "maintain_catalyst_memory_staleness",
     "omniroute_direct_dspy_model_id",
     "recall_catalyst_memory_docs",
-    "recall_xerj_via_mcp_stdio",
     "replay_catalyst_research_run",
     "resolve_ecosystem_peers",
     "resolve_omniroute_api_key",

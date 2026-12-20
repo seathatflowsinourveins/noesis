@@ -238,25 +238,9 @@ def test_w6_p1_06_and_07_catalyst_budget_and_injected_lm_guards() -> None:
             env=env,
         )
 
-    # P1 #7: Valid injected reflection_lm STILL enforces daily_budget_usd=0 & enforce_pool_balance
-    valid_lm = cat_res.build_omniroute_direct_dspy_lm(
-        model="gemini/gemini-4-carbon",
-        daily_budget_usd=Decimal("2.50"),
-        env=env,
-    )
+    # Arbitrary injected models can make requests outside the ledger.
     with pytest.raises(cat_res.OmniRouteDirectPolicyError):
-        cat_res.build_catalyst_gepa_optimizer(
-            reflection_lm=valid_lm,
-            daily_budget_usd=Decimal("0"),
-            env=env,
-        )
-    with pytest.raises(cat_res.OmniRouteDirectPolicyError, match="enforce_pool_balance"):
-        cat_res.build_catalyst_gepa_optimizer(
-            reflection_lm=valid_lm,
-            daily_budget_usd=Decimal("2.50"),
-            enforce_pool_balance=True,
-            env=env,
-        )
+        cat_res.build_catalyst_gepa_optimizer(reflection_lm=object(), env=env)
 
 
 def test_w6_p1_08_convergence_gate_rejects_executable_banlist_call(tmp_path: Path) -> None:

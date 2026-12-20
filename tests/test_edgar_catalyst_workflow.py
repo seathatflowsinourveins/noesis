@@ -118,7 +118,7 @@ def test_edgar_catalyst_workflow_passing_dbos_testmodel_and_dedup(tmp_path: Path
     replay = run_edgar_catalyst_workflow(
         digest,
         cfg,
-        model_override=None,
+        model_override=mock_model,
         use_dbos=True,
     )
     assert replay["deduplicated"] is True
@@ -523,7 +523,7 @@ def test_edgar_catalyst_workflow_single_shot_vs_batch_cache_ttl(
     single_res = run_edgar_catalyst_workflow(
         _sample_digest(),
         single_cfg,
-        model_override="spy-model",
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
         mlflow_logger=lambda _p: ("1", "run-single"),
         use_dbos=False,
     )
@@ -535,7 +535,7 @@ def test_edgar_catalyst_workflow_single_shot_vs_batch_cache_ttl(
     batch_hit_res = run_edgar_catalyst_workflow(
         _sample_digest(),
         batch_cfg,
-        model_override="spy-model",
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
         mlflow_logger=lambda _p: ("1", "run-batch-hit"),
         use_dbos=False,
     )
@@ -554,7 +554,7 @@ def test_edgar_catalyst_workflow_single_shot_vs_batch_cache_ttl(
     batch_miss_res = run_edgar_catalyst_workflow(
         _sample_digest(),
         batch_miss_cfg,
-        model_override="spy-model",
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
         mlflow_logger=lambda _p: ("1", "run-batch-miss"),
         use_dbos=False,
     )

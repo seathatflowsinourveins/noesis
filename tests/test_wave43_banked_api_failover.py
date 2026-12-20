@@ -792,14 +792,13 @@ def test_w44b_promptfoo_omniroute_direct_env_and_auto_fable_rejection(
     monkeypatch.delenv("OMNIROUTE_MASTER_API_KEY", raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy")
     monkeypatch.setenv("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", "50.00")
-    with pytest.raises(PermissionError, match="OMNIROUTE_API_KEY or OMNIROUTE_MASTER_API_KEY"):
+    with pytest.raises(PermissionError, match="omniroute-direct"):
         pf.run_promptfoo_suite(
             daily_budget_usd=Decimal("10.00"),
             offline=False,
             dry_run=False,
             provider="anthropic",
             model="claude-opus-5-5",
-            allow_omniroute_direct=True,
             output_json_path=tmp_path / "out.json",
         )
 

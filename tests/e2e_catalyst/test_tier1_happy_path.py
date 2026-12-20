@@ -986,13 +986,12 @@ def test_t1_f6_01_dspy_no_disk_cache_and_omniroute_catalyst_reflection() -> None
 
     research_mod = require_module("tier0_sota.catalyst_research", reason="M3 DSPy catalyst")
     reflect_fn = require_attr(research_mod, "run_catalyst_dspy_reflection")
-    res = reflect_fn(
-        query="BIOT Phase 3 AdCom 11-2 catalyst evaluation",
-        offline=not is_live_mode(),
-    )
+    res = reflect_fn(query="BIOT Phase 3 AdCom 11-2 catalyst evaluation", offline=True)
     assert res["enable_disk_cache"] is False
-    if not is_live_mode():
-        assert res["status"] in {"skipped_offline", "ok"}
+    assert res["status"] == "skipped_offline"
+    assert not res["models_used"]
+    with pytest.raises(research_mod.OmniRouteDirectPolicyError):
+        reflect_fn(query="BIOT Phase 3 AdCom 11-2 catalyst evaluation", offline=False)
 
 
 def test_t1_f6_02_inspect_ai_mockllm_catalyst_safety_eval(tmp_path: Path) -> None:
@@ -1021,18 +1020,24 @@ def test_t1_f6_03_xerj_768d_recall_update_and_citations() -> None:
     upsert_fn = require_attr(research_mod, "upsert_catalyst_memory_doc")
     recall_fn = require_attr(research_mod, "recall_catalyst_memory_docs")
 
+    cutoff = int(datetime(2026, 9, 30, 20, tzinfo=UTC).timestamp()) * 1_000_000_000
+    citation = _make_sample_citation("cit_fda_001", "openfda-cder-adcom")
+    citation["retrieved_at_utc"] = "2026-09-30T19:00:00Z"
     receipt = upsert_fn(
         doc_id="cat_biot_adcom_001",
+        known_at_ns=cutoff,
+        as_of_ns=cutoff,
         index_name="tier0-catalyst-intelligence",
         embedding_dim=768,
         embedding_model="embeddinggemma-2:740m-q8_0",
         title="BIOT Oncology AdCom 11-2 Vote",
         body="Favorable 11-2 AdCom panel vote prior to PDUFA.",
-        citations=[_make_sample_citation("cit_fda_001", "openfda-cder-adcom")],
+        citations=[citation],
         offline=not is_live_mode(),
     )
     assert receipt["embedding_dim"] == 768
     recalled = recall_fn(
+        as_of_ns=cutoff,
         query="BIOT AdCom",
         index_name="tier0-catalyst-intelligence",
         offline=not is_live_mode(),
