@@ -297,14 +297,14 @@ groups:
     interval: 30s
     rules:
       - alert: Tier0LiveCoverageUnknown
-        expr: tier0_live_coverage_state{state="unknown"} == 1
+        expr: tier0_live_coverage_state{state=~"unknown|source_disagreement"} == 1
         for: 5m
         labels:
           severity: warning
           category: lossless_trailing
           lane: live
         annotations:
-          summary: "Live share protection has been unknown for five minutes"
+          summary: "Live share protection has been unknown or sources have disagreed for five minutes"
           description: "Check the Tier-1 observer timestamp and executor hold evidence before relying on coverage."
 
       - alert: Tier0LiveUnprotectedSharesDetected
