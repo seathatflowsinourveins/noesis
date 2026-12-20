@@ -1135,6 +1135,57 @@ def validate_pr_review_ecosystem_firewall(
     return errors
 
 
+def _build_live_compounding_profile(repo_root: Path) -> dict[str, Any]:
+    """Derive real W123 anti-stagnation compounding & pure-OSI dashboard inputs."""
+    comp_manifest = json.loads(
+        (repo_root / "PHILOSOPHY_COMPOUNDING_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    feedback_src = (repo_root / "src/tier0_sota/live/compounding_feedback.py").read_text(
+        encoding="utf-8"
+    )
+    reflection_doc = repo_root / "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md"
+    reflection_script = repo_root / "scripts/run_compounding_reflection.py"
+    quarantine_enabled = all(
+        tok in feedback_src for tok in ("QUARANTINED", "STEPPED_DOWN", "PROMOTED_WINNER")
+    )
+    compounding_enabled = reflection_doc.is_file() and reflection_script.is_file()
+    paper_ungated = "paper_only" in feedback_src and "live_execution_enabled" in feedback_src
+
+    git_exe = shutil.which("git")
+    if git_exe is None:
+        raise AssertionError("git executable required for dashboard hygiene scan")
+    ls_proc = subprocess.run(
+        [git_exe, "-C", str(repo_root), "ls-files", "-z", "--", "src/", "scripts/"],
+        capture_output=True,
+        check=True,
+        env=_clean_git_env(),
+    )
+    custom_exts = (".html", ".htm", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+    custom_dashboards = [
+        raw.decode("utf-8", errors="surrogateescape")
+        for raw in ls_proc.stdout.split(b"\0")
+        if raw and raw.decode("utf-8", errors="surrogateescape").lower().endswith(custom_exts)
+    ]
+
+    bind_hosts: list[str] = []
+    for svc_rel in (
+        "ops/systemd/tier0-openbb-odp.service",
+        "docker/systemd/tier0-marimo-workbench.service",
+    ):
+        svc_text = (repo_root / svc_rel).read_text(encoding="utf-8")
+        bind_hosts.extend(re.findall(r"--host\s+([^\s'\"\\]+)", svc_text))
+
+    return {
+        "deterministic_repeat_on_loss": not quarantine_enabled,
+        "compounding_reflection_enabled": compounding_enabled,
+        "quarantine_stepdown_enabled": quarantine_enabled,
+        "paper_lanes_ungated_by_live": paper_ungated,
+        "custom_html_js_dashboard_files": len(custom_dashboards),
+        "dashboard_bind_hosts": bind_hosts,
+        "manifest_schema": str(comp_manifest.get("schema_version", "")),
+    }
+
+
 def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     """Positive gate: 100% of tracked src/evals/scripts/pine files are mapped with valid ADRs."""
     upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
@@ -1281,6 +1332,7 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
             "endpoints": [],
             "bound_ports": [],
             "dependencies": sorted({Requirement(spec).name for spec in raw_deps}),
+            "compounding_profile": _build_live_compounding_profile(REPO_ROOT),
         }
         proc = subprocess.run(
             [

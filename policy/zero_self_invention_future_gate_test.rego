@@ -56,6 +56,15 @@ base_input := {
 	"endpoints": ["https://paper-api.alpaca.markets"],
 	"bound_ports": [],
 	"dependencies": ["nautilus_trader", "alpaca-py", "skfolio", "mapie", "z3-solver"],
+	"compounding_profile": {
+		"deterministic_repeat_on_loss": false,
+		"compounding_reflection_enabled": true,
+		"quarantine_stepdown_enabled": true,
+		"paper_lanes_ungated_by_live": true,
+		"custom_html_js_dashboard_files": 0,
+		"dashboard_bind_hosts": ["127.0.0.1", "127.0.0.1"],
+		"manifest_schema": "tier0.philosophy-compounding-manifest.v1",
+	},
 }
 
 test_valid_noesis_baseline_allows if {
@@ -152,5 +161,50 @@ test_normalized_banned_libs_and_pr_tools_denied if {
 
 test_invalid_symbol_stage_denied if {
 	bad := json.patch(base_input, [{"op": "replace", "path": "/risk_profile/symbols/0/stage", "value": "UNVERIFIED"}])
+	not zsi.allow with input as bad
+}
+
+test_missing_compounding_profile_denied if {
+	bad := object.remove(base_input, ["compounding_profile"])
+	not zsi.allow with input as bad
+}
+
+test_deterministic_repeat_on_loss_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/deterministic_repeat_on_loss", "value": true}])
+	not zsi.allow with input as bad
+}
+
+test_compounding_reflection_disabled_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/compounding_reflection_enabled", "value": false}])
+	not zsi.allow with input as bad
+}
+
+test_quarantine_stepdown_disabled_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/quarantine_stepdown_enabled", "value": false}])
+	not zsi.allow with input as bad
+}
+
+test_paper_lanes_gated_by_live_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/paper_lanes_ungated_by_live", "value": false}])
+	not zsi.allow with input as bad
+}
+
+test_custom_html_js_dashboard_files_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/custom_html_js_dashboard_files", "value": 1}])
+	not zsi.allow with input as bad
+}
+
+test_non_loopback_dashboard_bind_host_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/dashboard_bind_hosts", "value": ["0.0.0.0"]}])
+	not zsi.allow with input as bad
+}
+
+test_empty_dashboard_bind_hosts_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/dashboard_bind_hosts", "value": []}])
+	not zsi.allow with input as bad
+}
+
+test_invalid_compounding_manifest_schema_denied if {
+	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/manifest_schema", "value": "custom.unverified.v0"}])
 	not zsi.allow with input as bad
 }

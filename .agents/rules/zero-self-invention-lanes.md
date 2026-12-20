@@ -17,3 +17,8 @@ description: Enforce pure-upstream zero-self-invention provenance, thin OSI trad
 3. **Clean Upstream Install & Pre-PR Gate Commands:**
    - Install strictly from locked upstream manifests (`uv sync --locked --group dev`, `mise install`, zero global `pip`).
    - Verify before every PR: `opa test --fail-on-empty policy -v`, `python evals/formal_risk_z3.py`, `ast-grep scan --config sgconfig.yml`, `python scripts/sync_manifest.py --check`, `pytest tests/test_w63_zero_self_invention_provenance_gate.py`, and `gitleaks dir --redact .`.
+
+4. **Live Adaptive Compounding, Pure-OSI Dashboards/Live Ranking & Autonomous Paper/JEV Lanes (W123):**
+   - Ground reflection in `PHILOSOPHY_COMPOUNDING_MANIFEST.json` (`tier0.philosophy-compounding-manifest.v1`) and observational `compounding_feedback_policy_manifest.json` (`tier0.compounding-feedback-policy.v1`: `QUARANTINED`, `STEPPED_DOWN`, `PROMOTED_WINNER`).
+   - **Anti-stagnation rule:** never deterministically repeat losing setups or handbooks; adapt differentiated Paper Farm handbooks (`ALPACA_PA1`/`PA2`/`PA3`, `IBKR_DU_4002`) and `JEV` (`MAPIE` conformal calibration) via real post-wall evidence while keeping autonomous 24/5 `PAPER` lanes ungated by `LIVE` merit.
+   - Use strictly **pure OSI loopback (`127.0.0.1`) dashboards & live ranking** (`OpenBB ODP`, `Grafana`, `MLflow :15000`, `Optuna :8080`, `Dagster :3000`, `Marimo`, `Zensical :8010`) — **`0` custom hand-written HTML/JS/CSS dashboards** under `src/` or `scripts/`.

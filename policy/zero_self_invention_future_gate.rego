@@ -85,6 +85,11 @@ forbidden_live_ports := {4001, 7496, 8796, 8798, 9223}
 
 valid_promotion_stages := {"SIM", "PAPER", "LIVE_ELIGIBLE"}
 
+valid_compounding_schemas := {
+	"tier0.philosophy-compounding-manifest.v1",
+	"tier0.compounding-feedback-policy.v1",
+}
+
 normalize_pkg(name) := lower(regex.replace(trim_space(name), `[-_.]+`, "-"))
 
 default allow := false
@@ -112,6 +117,15 @@ required_input_valid if {
 	is_array(input.endpoints)
 	is_array(input.bound_ports)
 	is_array(input.dependencies)
+	is_object(input.compounding_profile)
+	is_boolean(input.compounding_profile.deterministic_repeat_on_loss)
+	is_boolean(input.compounding_profile.compounding_reflection_enabled)
+	is_boolean(input.compounding_profile.quarantine_stepdown_enabled)
+	is_boolean(input.compounding_profile.paper_lanes_ungated_by_live)
+	is_number(input.compounding_profile.custom_html_js_dashboard_files)
+	is_array(input.compounding_profile.dashboard_bind_hosts)
+	count(input.compounding_profile.dashboard_bind_hosts) > 0
+	is_string(input.compounding_profile.manifest_schema)
 }
 
 allow if {
@@ -279,4 +293,44 @@ deny contains msg if {
 	some dep in input.dependencies
 	normalize_pkg(dep) in firewalled_pr_review_frameworks
 	msg := sprintf("firewalled PR review framework prohibited: %s", [dep])
+}
+
+# 5. Anti-stagnation compounding & pure-OSI loopback dashboard invariants (W123).
+deny contains "deterministic repetition of losing setups/handbooks prohibited" if {
+	input.compounding_profile.deterministic_repeat_on_loss != false
+}
+
+deny contains "live compounding reflection & adaptive handbook evolution required" if {
+	input.compounding_profile.compounding_reflection_enabled != true
+}
+
+deny contains "real QUARANTINED/STEPPED_DOWN/PROMOTED_WINNER feedback policy required" if {
+	input.compounding_profile.quarantine_stepdown_enabled != true
+}
+
+deny contains "autonomous 24/5 Paper/JEV lanes must remain ungated by Live merit" if {
+	input.compounding_profile.paper_lanes_ungated_by_live != true
+}
+
+deny contains msg if {
+	input.compounding_profile.custom_html_js_dashboard_files != 0
+	msg := sprintf("custom hand-written HTML/JS/CSS dashboards prohibited; use pure OSI dashboards (found=%v)", [input.compounding_profile.custom_html_js_dashboard_files])
+}
+
+deny contains msg if {
+	some host in input.compounding_profile.dashboard_bind_hosts
+	not is_string(host)
+	msg := sprintf("dashboard/control-plane bind host must be a string: %v", [host])
+}
+
+deny contains msg if {
+	some host in input.compounding_profile.dashboard_bind_hosts
+	is_string(host)
+	trim_space(host) != "127.0.0.1"
+	msg := sprintf("dashboard/control-plane bind host must be 127.0.0.1 loopback only: %s", [host])
+}
+
+deny contains msg if {
+	not input.compounding_profile.manifest_schema in valid_compounding_schemas
+	msg := sprintf("invalid or unregistered compounding manifest schema: %v", [input.compounding_profile.manifest_schema])
 }
