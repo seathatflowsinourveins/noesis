@@ -42,6 +42,7 @@ from evals.jev_decision_engine import (
     PitIntegrityError,
     PriorShiftCalibrationError,
     ReceiptVerificationError,
+    SplitConformalInterval,
     TabularSerializationError,
     UnshiftedProbabilityError,
     WeightIntegrityError,
@@ -71,6 +72,7 @@ from evals.jev_decision_engine import (
     verify_deterministic_card_math,
     verify_mean_edge_confidence_bound,
     verify_risk_py_integrity,
+    verify_split_conformal_interval,
     verify_tdm_firewall_receipt,
     verify_tdm_weight_integrity,
     verify_weight_integrity_receipt,
@@ -792,7 +794,7 @@ def test_tdm_source_firewall_and_local_runtime_weight_binding(tmp_path: Path) ->
 @pytest.mark.parametrize(
     ("n", "alpha_str", "expected_rank", "expect_mapie"),
     [
-        (10, "0.10", 10, False),  # Below MAPIE n > 1/alpha threshold -> stdlib exact
+        (10, "0.10", 10, False),  # Below MAPIE n > 1/alpha threshold -> MAPIE exact only
         (11, "0.10", 11, True),
         (19, "0.10", 18, True),  # Exact integer (n+1)*(1-alpha) = 18.0
         (20, "0.10", 19, True),
@@ -807,44 +809,139 @@ def test_split_conformal_live_mapie_cross_check_and_fallback_parity(
     expected_rank: int,
     expect_mapie: bool,
 ) -> None:
-    if expect_mapie:
-        pytest.importorskip("mapie")
-    preds, outcomes, timestamps = _make_calibration_series(n=n, residual_scale=Decimal("10.0"))
-    ci_live = compute_split_conformal_interval(
-        point_pred_bps=Decimal("40.0"),
-        calibration_predictions_bps=preds,
-        calibration_outcomes_bps=outcomes,
-        calibration_timestamps_utc=timestamps,
-        decision_ts_utc=FIT_DECISION_TS,
-        alpha=Decimal(alpha_str),
-        use_mapie=True,
-    )
-    assert ci_live.order_statistic_rank == expected_rank
-    assert ci_live.mapie_cross_checked is expect_mapie
-    if expect_mapie:
-        assert ci_live.backend == "mapie_split_conformal"
-        assert ci_live.mapie_version is not None
+    import mapie
 
-    monkeypatch.setitem(sys.modules, "mapie.regression", None)
-    ci_fallback = compute_split_conformal_interval(
-        point_pred_bps=Decimal("40.0"),
-        calibration_predictions_bps=preds,
-        calibration_outcomes_bps=outcomes,
-        calibration_timestamps_utc=timestamps,
-        decision_ts_utc=FIT_DECISION_TS,
-        alpha=Decimal(alpha_str),
-        use_mapie=True,
+    preds, outcomes, timestamps = _make_calibration_series(n=n, residual_scale=Decimal("10.0"))
+
+    def compute(use_mapie: bool) -> SplitConformalInterval:
+        return compute_split_conformal_interval(
+            point_pred_bps=Decimal("40.0"),
+            calibration_predictions_bps=preds,
+            calibration_outcomes_bps=outcomes,
+            calibration_timestamps_utc=timestamps,
+            decision_ts_utc=FIT_DECISION_TS,
+            alpha=Decimal(alpha_str),
+            use_mapie=use_mapie,
+        )
+
+    live = compute(True)
+    assert live.order_statistic_rank == expected_rank
+    assert live.mapie_cross_checked is expect_mapie
+    assert live.backend == (
+        "mapie_split_conformal" if expect_mapie else "mapie_exact_split_conformal"
     )
-    assert ci_fallback.backend == "stdlib_exact_split_conformal"
-    assert ci_fallback.mapie_cross_checked is False
-    assert ci_fallback.conformal_quantile_bps == ci_live.conformal_quantile_bps
-    assert ci_fallback.interval_sha256 == ci_live.interval_sha256
+    assert live.mapie_version == mapie.__version__
+    assert verify_split_conformal_interval(live)
+
+    exact = compute(False)
+    monkeypatch.setitem(sys.modules, "mapie.regression", None)
+    blocked = compute(True)
+    assert blocked == exact
+    assert exact.backend == "mapie_exact_split_conformal"
+    assert exact.mapie_cross_checked is False
+    assert exact.mapie_version == mapie.__version__
+    assert exact.conformal_quantile_bps == live.conformal_quantile_bps
+    assert exact.interval_sha256 == live.interval_sha256
+    assert verify_split_conformal_interval(exact)
+    assert verify_split_conformal_interval(blocked)
+
+    legacy = exact.model_copy(
+        update={"backend": "stdlib_exact_split_conformal", "mapie_version": None}
+    )
+    assert verify_split_conformal_interval(legacy)
+    assert legacy.interval_sha256 == exact.interval_sha256
+
+    for backend, version, checked in (
+        ("stdlib_exact_split_conformal", None, False),
+        ("mapie_exact_split_conformal", mapie.__version__, False),
+        ("mapie_split_conformal", mapie.__version__, True),
+    ):
+        for bad_version in (None, mapie.__version__):
+            for bad_check in (False, True):
+                if (bad_version, bad_check) == (version, checked):
+                    continue
+                forged = live.model_copy(
+                    update={
+                        "backend": backend,
+                        "mapie_version": bad_version,
+                        "mapie_cross_checked": bad_check,
+                    }
+                )
+                with pytest.raises(ReceiptVerificationError, match="attestation"):
+                    verify_split_conformal_interval(forged)
+
+
+def _assert_mapie_quantile_contract() -> None:
+    """Pin mapie.utils._compute_regression_quantile on synthetic Decimal rank boundaries."""
+    from mapie.utils import _compute_regression_quantile
+
+    def quantile(scores: list[int], coverage: str) -> float:
+        return _compute_regression_quantile(np.array(scores), np.array([Decimal(coverage)])).item()
+
+    assert quantile([7, 2], "0.5") == 7
+    assert quantile([9, 3, 1, 3], "0.6") == 3
+    assert quantile([4, 1, 2, 3], "0.59999999999999999999") == 3
+    assert quantile([4, 1, 2, 3], "0.6") == 3
+    assert quantile([4, 1, 2, 3], "0.60000000000000000001") == 4
+    with pytest.raises(ValueError, match="exceeds 1.0"):
+        quantile([1, 2], "0.9")
+
+
+def _assert_mapie_dependency_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mapie
+    import mapie.utils
+
+    preds, outcomes, stamps = _make_calibration_series()
+
+    def compute(use_mapie: bool) -> SplitConformalInterval:
+        return compute_split_conformal_interval(
+            point_pred_bps=40,
+            calibration_predictions_bps=preds,
+            calibration_outcomes_bps=outcomes,
+            calibration_timestamps_utc=stamps,
+            decision_ts_utc=FIT_DECISION_TS,
+            use_mapie=use_mapie,
+        )
+
+    ci = compute(False)
+
+    def assert_refused() -> None:
+        for use_mapie in (True, False):
+            with pytest.raises(JevDecisionEngineError, match="MAPIE") as failure:
+                compute(use_mapie)
+            assert type(failure.value) is JevDecisionEngineError
+        with pytest.raises(ReceiptVerificationError, match="MAPIE"):
+            verify_split_conformal_interval(ci)
+
+    for module in ("mapie", "mapie.conformity_scores"):
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, module, None)
+            assert_refused()
+    with monkeypatch.context() as patch:
+        patch.delattr(mapie.utils, "_compute_regression_quantile")
+        assert_refused()
+    with monkeypatch.context() as patch:
+        patch.delattr(mapie, "__version__")
+        assert_refused()
+    for version in ("1.5.9", "1.7.0", "1.7.0rc1", "2.0.0", "1.10.0", "1.6.0rc1", "", None, 160):
+        with monkeypatch.context() as patch:
+            patch.setattr(mapie, "__version__", version)
+            assert_refused()
+    with monkeypatch.context() as patch:
+        patch.setattr(mapie, "__version__", "1.6.0.post1")
+        for use_mapie in (True, False):
+            post = compute(use_mapie)
+            assert post.mapie_version == "1.6.0.post1"
+            assert verify_split_conformal_interval(post)
 
 
 def test_split_conformal_fake_mapie_higher_quantile_and_zero_quantile_refusal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     preds, outcomes, timestamps = _make_calibration_series(n=20, residual_scale=Decimal("10.0"))
+
+    _assert_mapie_quantile_contract()
+    _assert_mapie_dependency_errors(monkeypatch)
 
     # P1-4: Fake MAPIE returning conservative method="higher" X_(k+1) cross-checks cleanly!
     fake_mod = types.ModuleType("mapie.regression")
@@ -1715,6 +1812,88 @@ def test_r3_p1_f_honest_two_point_outcomes_and_mean_edge_lcb_gate() -> None:
         )
 
 
+def _assert_v1_receipt_compatibility(
+    base: JevDecisionReceipt, hmac_key: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Signed-base 98dae7e1 synthetic fixture, originally generated with use_mapie=False.
+    ci = base.conformal_interval
+    assert (
+        base.historical_base_rate_evidence.evidence_sha256,
+        base.model_base_rate_evidence.evidence_sha256,
+        base.calibrated_probability.calibration_receipt_sha256,
+        base.calibrated_ev.ev_receipt_sha256,
+        base.mean_edge_bound.bound_sha256,
+        ci.interval_sha256,
+    ) == (
+        "a04d3e4260efd0cc0d9ac38c79a7645b856eecd10041ea42e07ffff857ee075a",
+        "6abe0722b4823dc523158e948f83c9d118833e885b215ebc8dd1795962f70db1",
+        "73ba143c2aa8e018a7cb2b4ef7c3b787bd6d11c6efdc2bfe381cb159d2d89907",
+        "68e093346ffa89f9de4324d0bee9c701cdd3131d2b101471d3915ce6624356dc",
+        "0c4bb11d3187dcfeb4ee749ef77692ad90f2ec1cc270e895cea2cbf6e920c0b4",
+        "0a2857559b1c1ef57df1e7a8423f17a0e1cbde9ab66d049cbfbafa2bc0cb0283",
+    )
+    legacy = base.model_copy(
+        update={
+            "conformal_interval": ci.model_copy(
+                update={
+                    "backend": "stdlib_exact_split_conformal",
+                    "mapie_version": None,
+                    "mapie_cross_checked": False,
+                }
+            ),
+            "receipt_sha256": "b8313d39a7d23e500ccf43a83a0cf1f664da8a7e1f51da76ed6118f2cd74172b",
+            "receipt_hmac_sha256": (
+                "dda144d44878fc2b648bfdc70283e54d94659650512d473731d04ee4b6a1631a"
+            ),
+        }
+    )
+    loaded = JevDecisionReceipt.model_validate_json(legacy.model_dump_json())
+    assert verify_decision_receipt(loaded, hmac_key=hmac_key, require_hmac=True)
+
+    # Simulate adding and renaming metadata in both the schema and the payload.
+    fields = ci.model_dump()
+    for name in ("future_metadata", "renamed_metadata"):
+        with monkeypatch.context() as patch:
+            patch.setitem(
+                SplitConformalInterval.model_fields,
+                name,
+                SplitConformalInterval.model_fields["track"],
+            )
+            extended = {**fields, name: "unsealed"}
+            assert canonical_sha256(_conformal_seal_payload(extended)) == ci.interval_sha256
+    fields["alpha"] = Decimal("0.09")
+    assert canonical_sha256(_conformal_seal_payload(fields)) != ci.interval_sha256
+    del fields["alpha"]
+    with pytest.raises(KeyError, match="alpha"):
+        _conformal_seal_payload(fields)
+
+
+def _assert_rebound_failures(receipt: JevDecisionReceipt) -> None:
+    ev = receipt.calibrated_ev
+    assert receipt.conformal_interval.alpha == Decimal("0.10")
+    for rows, reason in (
+        (_make_calibration_rows(n=5), "Insufficient calibration samples"),
+        # At 50-digit precision these near-certain losses have exactly zero residuals.
+        (_make_calibration_rows(n_wins=0, raw_p=Decimal("1e-60")), "Degenerate zero"),
+    ):
+        bound = compute_mean_edge_confidence_bound(
+            calibration_rows=rows,
+            model_base_rate_evidence=receipt.model_base_rate_evidence,
+            historical_base_rate_evidence=receipt.historical_base_rate_evidence,
+            current_point_ev_bps=ev.net_ev_bps,
+            current_win_payoff_bps=ev.win_payoff_bps,
+            current_loss_payoff_bps=ev.loss_payoff_bps,
+            current_roundtrip_cost_bps=ev.roundtrip_cost_bps,
+            decision_ts_utc=receipt.decision_ts_utc,
+            track=receipt.track,
+        )
+        forged = receipt.model_copy(update={"calibration_rows": rows, "mean_edge_bound": bound})
+        with pytest.raises(ReceiptVerificationError) as failure:
+            verify_decision_receipt(_rehash_receipt(forged))
+        assert type(failure.value.__cause__) is JevDecisionEngineError
+        assert reason in str(failure.value.__cause__)
+
+
 def test_r3_verifier_forged_receipts_p2_fixes_and_json_roundtrip(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1737,12 +1916,18 @@ def test_r3_verifier_forged_receipts_p2_fixes_and_json_roundtrip(
         calibration_rows=cal_rows,
         raw_context_metadata={"sector": "XLK", "session": "RTH"},
         hmac_key=hmac_key,
+        use_mapie=False,
     )
+    assert base.conformal_interval.backend == "mapie_exact_split_conformal"
+    assert base.conformal_interval.mapie_cross_checked is False
+    assert base.conformal_interval.mapie_version
 
     # 1. Full persistence round-trip: model_dump_json -> model_validate_json -> verify!
     loaded = JevDecisionReceipt.model_validate_json(base.model_dump_json())
     assert loaded.receipt_sha256 == base.receipt_sha256
     assert verify_decision_receipt(loaded, hmac_key=hmac_key, require_hmac=True) is True
+
+    _assert_v1_receipt_compatibility(base, hmac_key, monkeypatch)
 
     # Also JSON round-trip for local_calibrated_runtime with trusted pinned_digest_registry
     w_bytes = b"roundtrip-ollaya-weights"
@@ -1778,6 +1963,8 @@ def test_r3_verifier_forged_receipts_p2_fixes_and_json_roundtrip(
     # 2. Verifier-side loosening with validly re-hashed forged receipts!
     unsigned = _rehash_receipt(base.model_copy(update={"receipt_hmac_sha256": None}))
     assert verify_decision_receipt(unsigned) is True
+
+    _assert_rebound_failures(unsigned)
 
     # 2a. Loosened policy on forged receipt
     forged_policy = _rehash_receipt(

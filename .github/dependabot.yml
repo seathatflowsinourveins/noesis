@@ -19,6 +19,9 @@ updates:
       # 2026-12-04: pyproject.toml caps mcp at <3: default groups lock SDK 1.x for edgartools 6.4.0 [ai] (requires_dist mcp<2.0.0, https://pypi.org/pypi/edgartools/6.4.0/json) and the readonly-mcp group pins SDK 2.3.0; re-open when mcp 3 is released
       - dependency-name: "mcp"
         versions: [">=3"]
+      # 2026-12-20: pyproject.toml caps mapie at <1.7 for JEV private quantiles, re-open when revalidated on 1.7
+      - dependency-name: "mapie"
+        versions: [">=1.7"]
     groups:
       # Patches get their own group: fetch-metadata reports the highest semver change of a pull
       # request, so one minor in a shared group would make the whole pull request a minor.
