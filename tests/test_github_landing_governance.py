@@ -4916,10 +4916,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T06:19:58Z",
+        "measured_at": "2026-12-20T07:49:16Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": ("5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614"),
-        "unchanged_pair_count": 10929,
+        "unchanged_pair_count": 10913,
         "added_node_ids": [
             (
                 "tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_date"
@@ -6501,6 +6501,70 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "adwin_and_skchange_regime_changepoints"
             ),
             (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_paper_tca_quote_covera"
+                "ge_duckdb_reproduces_dec16_contract"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_ledger_"
+                "detects_exact_dec16_pre398_regression"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_ledger_"
+                "passes_healthy_post398_and_flags_lag_or_holdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_early_ignition_"
+                "shadow_presets_enforces_safety_and_track1_exclusion"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_shadow_presets_"
+                "rejects_sealed_holdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_duckdb_session_lockdown_bloc"
+                "ks_external_access_re_enable"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_normalize_tca_causal_quote_p"
+                "rovenance_exact_contract"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_1_sealed_holdout_ny_timez"
+                "one_overnight_boundary_blocked"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_2_exact_integer_nanosecon"
+                "d_no_float53_lookahead_drift"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_1_sqlite_parsed_utc_max_n"
+                "egative_lag_and_corrupt_timestamp"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_2_shadow_record_rejects_n"
+                "an_inf_impossible_fill_and_track1_cost"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_3_rejects_bool_as_numeric"
+                "_and_malformed_scanner_strings"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_reserve_track2_early_ignitio"
+                "n_slots_prevents_track1_crowdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_scanner_wired_track2_reserva"
+                "tion_preserves_smallcap_under_track1_pressure"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_staged_preset_shadow_sidecar"
+                "_store_causality_lockdown_and_join"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_verify_risk_kernel_sha256_ma"
+                "tches_immutable_kernel"
+            ),
+            (
                 "tests/test_wave48_turning_point_meta_trend_manifest.py::test_adr0026_cold_"
                 "import_and_zero_src_asserts"
             ),
@@ -6607,7 +6671,8 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "command": (
             "taskset -c 44-59 nice -n 10 python -m pytest -p no:xdist -p no:cacheprovider -"
-            "-tb=short -q --junitxml=.github/test-durations-delta.xml tests/e2e_catalyst/te"
+            "-tb=short -q --basetemp $TMPDIR/tmpyjg3al4r "
+            "--junitxml=.github/test-durations-delta.xml tests/e2e_catalyst/te"
             "st_tier1_happy_path.py::test_t1_f2_04_sec_filing_dates_are_observed_only tests"
             "/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_allows_pinned_upst"
             "reams_and_httpx2 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_"
@@ -6815,12 +6880,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "ash"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": ("c8b9c60c9454ed0819b6a955fe0a7646b7872937866c74f814eb4cb0f40b3162"),
-        "delta_pairs_sha256": ("e840cebbd7cbb017bd6a632f303bf18f726f37f3419d56f63f664b94d5514025"),
+        "junit_xml_sha256": "f38949fd5cf6fe3303c0cfccb2cb6fb2378662c6ecb8a0b9cf474167e9e6ff9e",
+        "delta_pairs_sha256": "f15e19f25742de6fb25a84320e2acff896caa53aebc048c74df69a7590be1b84",
     },
-    "pair_count": 11066,
-    "pairs_sha256": "26cd63f6508f531fb0dcc7698885e3a057ae747128bdf5f7efd97164cce6965f",
-    "provenance_sha256": "acd0600664405b9bedb74f5fb5f4174ba0260e3c10e4a98245ffaa17a284935c",
+    "pair_count": 11050,
+    "pairs_sha256": "b5d19061d2c6605f97fa78ef4a2db650b6393ef2aae205e0a8518a51454b881a",
+    "provenance_sha256": "ee2d472f2dd4ed64a1533f55b1fa1ba8d45cddaed22857b568b744dae7e61f7f",
 }
 
 
