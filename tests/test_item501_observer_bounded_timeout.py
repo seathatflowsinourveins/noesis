@@ -324,22 +324,36 @@ def test_observer_sessions_are_opt_in(monkeypatch):
 def test_required_failure_keeps_source(tmp_path, monkeypatch):
     killed = tmp_path / "terminated"
     killed.mkdir()
-    child = subprocess.run(
+    with subprocess.Popen(
         [
             sys.executable,
             "-c",
-            "import signal, time\n"
+            "import time\n"
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            "from threading import Event\n"
             "from pathlib import Path\n"
             "from datetime import UTC, datetime\n"
             "from tier0_sota.live.runner import _observer_publication\n"
             "with _observer_publication(Path.cwd(), datetime.now(UTC), time.monotonic()):\n"
-            "    signal.raise_signal(signal.SIGTERM)",
+            "    with ThreadPoolExecutor(1) as pool:\n"
+            "        started = Event()\n"
+            "        task = pool.submit(lambda: (started.set(), time.sleep(20)))\n"
+            "        started.wait()\n"
+            "        Path('ready').touch()\n"
+            "        task.result()",
         ],
         cwd=killed,
-        timeout=30,
-        check=False,
-    )
-    assert child.returncode == -signal.SIGTERM
+    ) as child:
+        try:
+            deadline = time.monotonic() + 30
+            while not (killed / "ready").exists():
+                assert child.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            child.terminate()
+            assert child.wait(timeout=1) == -signal.SIGTERM
+        finally:
+            if child.poll() is None:
+                child.kill()
     status = json.loads((killed / "paper_farm_live_auto_entry_status.json").read_text())
     interval = json.loads((killed / "observer_failed_intervals.jsonl").read_text())
     assert status["status"] == interval["status"] == "UNAVAILABLE"

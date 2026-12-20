@@ -6423,10 +6423,6 @@ def publish_matched_observer_manifests(
         )
 
 
-class _ObserverTerminated(BaseException):
-    """Bypass stage-level Exception handlers on a scheduler timeout."""
-
-
 @contextlib.contextmanager
 def _observer_publication(
     manifest_dir: Path, activated: datetime, started: float
@@ -6445,27 +6441,12 @@ def _observer_publication(
             ],
         )
 
-        def terminate(_signum: int, _frame: Any) -> None:
-            raise _ObserverTerminated
-
-        handle_term = (
-            threading.current_thread() is threading.main_thread()
-            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
-        )
-        try:
-            if handle_term:
-                signal.signal(signal.SIGTERM, terminate)
-            try:
-                yield observer
-            finally:
-                if handle_term:
-                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        except (Exception, _ObserverTerminated) as exc:
+        def publish_failure(exc: Exception | None) -> None:
             failed_at = datetime.now(UTC).isoformat()
             failure = {
                 **observer.evidence(),
                 "status": "UNAVAILABLE",
-                "error": "SIGTERM" if isinstance(exc, _ObserverTerminated) else type(exc).__name__,
+                "error": "SIGTERM" if exc is None else type(exc).__name__,
                 "failed_at_utc": failed_at,
             }
             try:
@@ -6480,19 +6461,44 @@ def _observer_publication(
                     },
                 )
             except Exception as status_error:
-                exc.add_note(f"Observer failure status write failed: {type(status_error).__name__}")
-                LOG.exception("Could not publish observer failure status")
+                if exc is not None:
+                    exc.add_note(
+                        f"Observer failure status write failed: {type(status_error).__name__}"
+                    )
+                    LOG.exception("Could not publish observer failure status")
             try:
                 with (manifest_dir / "observer_failed_intervals.jsonl").open(
                     "a", encoding="utf-8"
                 ) as log:
                     log.write(json.dumps(failure) + "\n")
             except Exception as log_error:
-                exc.add_note(f"Observer failure log append failed: {type(log_error).__name__}")
-                LOG.exception("Could not append observer failure interval")
-            if isinstance(exc, _ObserverTerminated):
-                signal.raise_signal(signal.SIGTERM)
+                if exc is not None:
+                    exc.add_note(f"Observer failure log append failed: {type(log_error).__name__}")
+                    LOG.exception("Could not append observer failure interval")
+
+        def terminate(signum: int, _frame: Any) -> None:
+            # Unwinding a ThreadPoolExecutor waits for stuck workers. Publish
+            # under the cycle lock and let the kernel terminate the process.
+            signal.signal(signum, signal.SIG_DFL)
+            try:
+                publish_failure(None)
+            finally:
+                signal.raise_signal(signum)
+
+        handle_term = (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        )
+        if handle_term:
+            signal.signal(signal.SIGTERM, terminate)
+        try:
+            yield observer
+        except Exception as exc:
+            publish_failure(exc)
             raise
+        finally:
+            if handle_term:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[str, Any]:
