@@ -521,7 +521,7 @@
     },
     "fitness_bound_accepted_ratio": "52/52",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "a14e18ee3e783f2d0b91a6ec9411d19c367a4cb512454be2640677f2c133f0a0"
+    "corpus_sha256": "ae1225e77f329c5c9198817acac0824c1e2dfb65d5834324c17b9263ca243ef6"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1380,7 +1380,6 @@
     "evals/promptfoo_live/promptfooconfig.live.neon.yaml",
     "evals/promptfoo_live/promptfooconfig.live.yaml",
     "evals/promptfoo_live/promptfooconfig.offline.yaml",
-    "evals/sota_frameworks_power_router.py",
     "evals/symbolic_risk_crosshair.py",
     "evals/t4_promptfoo/README.md",
     "evals/t4_promptfoo/grade.cjs",
@@ -1840,7 +1839,6 @@
     "tests/test_sim_modules.py",
     "tests/test_sip_23x5_readiness.py",
     "tests/test_sizing_calibration.py",
-    "tests/test_sota_frameworks_api_power_router.py",
     "tests/test_sota_tracking_and_gh_automation.py",
     "tests/test_sota_upstream_convergence_gate.py",
     "tests/test_stage400_decision11_local_intake.py",
