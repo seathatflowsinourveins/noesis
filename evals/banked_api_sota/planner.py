@@ -743,6 +743,17 @@ def validate_output_token_contract(
                 f"Workload {workload_id}: {model!r} requires embedding_dimensions=3072"
             )
         return 0
+    if workload.embedding_dimensions is not None:
+        raise CatalogValidationError(
+            f"Workload {workload_id}: embedding_dimensions is only valid for embedding models"
+        )
+    if max_output_tokens > 65536 and (
+        provider == "anthropic" or _is_gemini4_generative_model(model)
+    ):
+        raise CatalogValidationError(
+            f"Workload {workload_id}: {model!r} requires max_output_tokens <= 65536, "
+            f"got {max_output_tokens}"
+        )
     if _requires_google_thinking_floor(provider, model):
         if max_output_tokens < min_required:
             scope = (
@@ -757,15 +768,10 @@ def validate_output_token_contract(
                 f"FinishReason.MAX_TOKENS), got {max_output_tokens}"
             )
         return min_required
-    if provider == "anthropic" and (workload.is_batch or workload.is_multi_symbol_synthesis):
-        if not min_required <= max_output_tokens <= 65536:
-            raise CatalogValidationError(
-                f"Workload {workload_id}: Anthropic batch or multi-symbol synthesis "
-                f"requires {min_required} <= max_output_tokens <= 65536, got {max_output_tokens}"
-            )
-    elif max_output_tokens < min_required:
+    if max_output_tokens < min_required:
         raise CatalogValidationError(
-            f"Workload {workload_id}: generative models require max_output_tokens > 0"
+            f"Workload {workload_id}: {model!r} requires max_output_tokens >= {min_required}, "
+            f"got {max_output_tokens}"
         )
     return min_required
 
@@ -1856,7 +1862,7 @@ def build_utilization_plan(
     )
     balance_status = balance.to_dict()
     if limiting:
-        balance_status["limiting_pool_by_member"] = limiting
+        balance_status["tighter_balance_by_member"] = limiting
     effective_plan_daily_cap = resolved_daily_cap
     if require_ledger:
         if len(selected_pools) != 1:

@@ -1236,11 +1236,22 @@ def test_w35_legacy_model_precedence_and_required_scope_field(
 
     opus = _workload_by_id("w27-promptfoo-pr-eval-builder-anthropic").model_dump()
     planner.WorkloadSpec.model_validate(dict(opus, max_output_tokens=1300))
+    for template, models in (
+        (opus, ("claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5-5")),
+        (base.model_dump(), ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen")),
+    ):
+        for model in models:
+            for scope in ({}, {"is_batch": True}, {"is_multi_symbol_synthesis": True}):
+                with subtests.test(model=model, scope=scope):
+                    case = {**template, **scope, "model": model}
+                    planner.WorkloadSpec.model_validate(dict(case, max_output_tokens=65536))
+                    with pytest.raises(ValidationError, match="max_output_tokens.*65536"):
+                        planner.WorkloadSpec.model_validate(dict(case, max_output_tokens=65537))
     for scope in ("is_batch", "is_multi_symbol_synthesis"):
-        for tokens in (1300, 4095, 4096, 65536, 65537):
+        for tokens in (1300, 4095, 4096):
             with subtests.test(scope=scope, tokens=tokens):
                 case = {**opus, scope: True, "max_output_tokens": tokens}
-                if tokens in (4096, 65536):
+                if tokens == 4096:
                     planner.WorkloadSpec.model_validate(case)
                 else:
                     with pytest.raises(ValidationError, match="max_output_tokens"):
@@ -1363,6 +1374,18 @@ def test_w35_embedding_stays_zero_and_guardrail_tampering_fails_closed(
 ) -> None:
     _, env_g04, clock = _open_pool(tmp_path / "g04", label="WSL-G04")
     rag = _workload_by_id("w27-semantic-memory-trading-rag-google")
+    for workload_id in (
+        "w27-promptfoo-trading-regression-google",
+        "w27-promptfoo-pr-eval-builder-anthropic",
+        "w27-promptfoo-adversarial-eval-openai",
+    ):
+        generative = _workload_by_id(workload_id).model_dump()
+        for dims in (768, 3072, True):
+            with (
+                subtests.test(workload=workload_id, dimensions=dims),
+                pytest.raises(ValidationError, match="embedding_dimensions"),
+            ):
+                planner.WorkloadSpec.model_validate(dict(generative, embedding_dimensions=dims))
     missing = rag.model_dump(exclude={"embedding_dimensions"})
     for case in (missing, dict(missing, embedding_dimensions=768)):
         with (
@@ -1673,7 +1696,8 @@ def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(
                         planner.build_utilization_plan(catalog=linked_cat, env=env)
                 else:
                     plan = planner.build_utilization_plan(catalog=linked_cat, env=env)
-                    limits = plan.pool_balance_status["limiting_pool_by_member"]
+                    limits = plan.pool_balance_status["tighter_balance_by_member"]
+                    assert "limiting_pool_by_member" not in plan.pool_balance_status
                     assert limits == {"WSL-G02": limiting}
 
     wl_direct = wl_a.model_copy(
