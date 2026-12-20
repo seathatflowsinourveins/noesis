@@ -275,19 +275,7 @@ def test_gap_omni_1_fable_max_maps_to_live_xhigh_wire_slug_across_policy_dspy_an
     assert plan.secondary.default_effort == "max"
     assert plan.secondary.min_output_tokens == 16_384
 
-    # DSPy and Inspect AI both emit live `:20128` `-xhigh` wire model while preserving effort="max".
-    dspy_lm = dsr.build_tier_s_review_dspy_lm(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        fable_effort="max",
-        daily_budget_usd=Decimal("2.50"),
-        per_call_budget_usd=Decimal("1.00"),
-        env=_OMNI_ENV,
-    )
-    assert dspy_lm.model == "openai/anthropic/claude-fable-5-2-xhigh"
-    assert dspy_lm.kwargs["reasoning_effort"] == "max"
-
+    assert not hasattr(dsr, "build_tier_s_review_dspy_lm")
     inspect_cfg = inspect_eval.build_tier_s_review_inspect_solver(
         "google",
         reviewer_slot="secondary",
@@ -300,19 +288,10 @@ def test_gap_omni_1_fable_max_maps_to_live_xhigh_wire_slug_across_policy_dspy_an
     assert inspect_cfg["model"] == "openai-api/omniroute/anthropic/claude-fable-5-2-xhigh"
     assert inspect_eval.resolve_inspect_eval_kwargs(inspect_cfg)["effort"] == "max"
 
-    # Direct DSPy model validator also normalizes `-max` -> `-xhigh` on `:20128` when opted in.
-    provider, canonical, wire, tokens = dsr.validate_frontier_model_and_tokens(
-        "anthropic/claude-fable-5-2-max",
-        transport_mode="omniroute-direct",
-        max_tokens=16_384,
-        allow_paid_api_fable=True,
-        daily_budget_usd=Decimal("2.50"),
-        per_call_budget_usd=Decimal("1.00"),
-    )
-    assert provider == "anthropic"
-    assert canonical == "claude-fable-5-2-xhigh"
-    assert wire == "anthropic/claude-fable-5-2-xhigh"
-    assert tokens == 16_384
+    with pytest.raises(PermissionError):
+        dsr.validate_frontier_model_and_tokens(
+            "anthropic/claude-fable-5-2-max", transport_mode="omniroute-direct"
+        )
 
 
 # ---------------------------------------------------------------------------

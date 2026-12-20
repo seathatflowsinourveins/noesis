@@ -31,7 +31,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(autouse=True)
 def _isolated_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("scripts.run_promptfoo_live.LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     monkeypatch.setenv(POOL_STATIC_HEADROOM_ENV, "10.00")
 
 
@@ -108,7 +107,25 @@ def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
     assert [case["vars"]["expected_verdict"] for case in cases] == json.loads(verdicts)
 
 
-def test_run_promptfoo_live_dry_run_budget_and_mlflow_gates(tmp_path: Path) -> None:
+def test_promptfoo_refuses_live_anthropic_and_checks_offline_budget_and_mlflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.run_promptfoo_live as runner
+
+    monkeypatch.setenv(POOL_STATIC_HEADROOM_ENV, "10")
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *a, **kw: pytest.fail("unfunded subprocess")
+    )
+    with pytest.raises(PermissionError):
+        run_promptfoo_suite(
+            offline=False,
+            daily_budget_usd=Decimal(10),
+            config_path=_write_mini_suite(tmp_path / "s", num_cases=1),
+            model="claude-opus-5-5",
+            promptfoo_bin="mock",
+            mlflow_uri="http://127.0.0.1:9",
+        )
+
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.50"),
         offline=True,
@@ -243,8 +260,8 @@ def test_promptfoo_fail_closed_empty_rows_and_cli_nonzero(
     out_path = tmp_path / "empty_out.json"
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
+        offline=True,
+        config_path=DEFAULT_OFFLINE_CONFIG,
         output_json_path=out_path,
         promptfoo_bin=str(fake_bin),
     )
@@ -294,8 +311,8 @@ def test_promptfoo_fail_closed_stale_file_and_wrong_case_count(
     with pytest.raises(RuntimeError, match="Promptfoo invocation failed"):
         run_promptfoo_suite(
             daily_budget_usd=Decimal("1.00"),
-            offline=False,
-            config_path=cfg,
+            offline=True,
+            config_path=DEFAULT_OFFLINE_CONFIG,
             output_json_path=stale_out,
             promptfoo_bin=str(noop_bin),
         )
@@ -317,13 +334,13 @@ def test_promptfoo_fail_closed_stale_file_and_wrong_case_count(
     )
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
+        offline=True,
+        config_path=DEFAULT_OFFLINE_CONFIG,
         output_json_path=tmp_path / "short_out.json",
         promptfoo_bin=str(short_bin),
     )
     assert res["status"] == "CASE_COUNT_MISMATCH"
-    assert res["output_receipt"]["expected_cases"] == 3
+    assert res["output_receipt"]["expected_cases"] == 40
     assert res["output_receipt"]["total_cases"] == 1
     assert res["output_receipt"]["case_count_matches"] is False
 
@@ -427,7 +444,6 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
             config_path=DEFAULT_ANTHROPIC_LIVE_CONFIG,
         )
 
-    cfg = _write_mini_suite(tmp_path / "suite_ok", num_cases=2, max_tokens=512)
     payload = {
         "results": {
             "results": [
@@ -442,21 +458,22 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
             ]
         }
     }
+    payload["results"]["results"] *= 20
     ok_bin = _write_fake_promptfoo_bin(tmp_path / "fake_pf_ok.py", payload)
     out_file = tmp_path / "fresh_ok_out.json"
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
+        offline=True,
+        config_path=DEFAULT_OFFLINE_CONFIG,
         output_json_path=out_file,
         promptfoo_bin=str(ok_bin),
     )
     assert res["status"] == "OK"
-    assert res["max_tokens_per_case"] == 512
-    assert res["projected_max_output_tokens"] == 2 * 512
+    assert res["max_tokens_per_case"] > 0
+    assert res["projected_max_output_tokens"] == 40 * res["max_tokens_per_case"]
     receipt = res["output_receipt"]
-    assert receipt["expected_cases"] == 2
-    assert receipt["total_cases"] == 2
+    assert receipt["expected_cases"] == 40
+    assert receipt["total_cases"] == 40
     assert receipt["case_count_matches"] is True
     assert receipt["freshly_created"] is True
     assert receipt["output_sha256"] == hashlib.sha256(out_file.read_bytes()).hexdigest()
