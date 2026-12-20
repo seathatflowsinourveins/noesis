@@ -891,7 +891,6 @@
         "default_systemd_google_model": "gemini-4-neon",
         "transport_env": "BANKED_API_TRANSPORT",
         "default_transport_mode": "direct",
-        "github_actions_environment": "sota-evals",
         "runbook": "docs/API_BANK_RUNBOOK.md"
       },
       "lane_3_zero_llm_trading_hot_path": {
@@ -900,21 +899,18 @@
         "immutable_risk_kernel": "src/tier0_sota/risk.py",
         "live_execution_enabled_default": false
       }
-    },
-    "github_actions_workflow": ".github/workflows/multi-model-sota.yml"
+    }
   },
   "sota_model_and_framework_policy": {
     "enforcement_principle": "Always route to canonical SOTA frontier models with upstream SOTA frameworks (zero legacy downgrades, zero bypass flags, zero custom hooks).",
     "tracking_manifest_script": "scripts/build_sota_tracking_manifest.py",
     "tracking_manifest_schema": "tier0.sota-multi-runtime-tracking.v1",
     "github_automation_workflows": [
-      ".github/workflows/multi-model-sota.yml",
       ".github/workflows/compounding-sota-audit.yml"
     ],
     "runtime_defaults": {
       "claude_code": {
         "model": "claude-opus-5-5",
-        "ci_banked_fallback": "opus",
         "effort": "xhigh",
         "framework": "claude-code@2.1.347"
       },

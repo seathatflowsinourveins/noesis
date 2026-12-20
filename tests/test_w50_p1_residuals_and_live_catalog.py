@@ -2,9 +2,9 @@
 
 Covers all 6 Wave-49-hunted residuals strictly offline, deterministically, and under both normal
 and `python -O` execution:
-- GAP-REPO-1: `judge_rubrics.py` explicit frontier default and fail-closed `:20128` allowlist.
+- GAP-REPO-1: `judge_rubrics.py` offline grading and bounded scores.
 - GAP-REPO-2: `orca_account_failover.py` zero `auto/*`/`combo/*` stock defaults/allowlist.
-- GAP-OMNI-1: live `:20128` wire ID alignment (`gemini/gemini-4-neon`, `claude-fable-5-2-xhigh`,
+- GAP-OMNI-1: live `:20128` wire ID alignment (`gemini/gemini-4-neon`,
   and separation of Antigravity IDE effort aliases from OmniRoute wire slugs).
 - GAP-TV-1 & GAP-TV-3: executable `tv_console.sh` (`100755`), Mac tunnel ports + env overrides,
   clean `shellcheck`, and fail-closed broker/CDP port rejection.
@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import inspect
 import io
 import json
 import os
@@ -26,15 +25,10 @@ import shutil
 import stat
 import subprocess
 import sys
-from decimal import Decimal
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
 from typing import Any
 
 import pytest
 from evals import dspy_self_reflect as dsr
-from evals import tier0_inspect_eval as inspect_eval
-from evals import tiers_review_policy as trp
 from scripts import orca_account_failover as failover
 from scripts import sync_manifest
 from tests.e2e_catalyst.fixtures import judge_rubrics
@@ -45,13 +39,6 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 PURE_UPSTREAM_PINE = REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
 TV_CONSOLE_SH = REPO_ROOT / "scripts" / "tv_console.sh"
-
-_OMNI_ENV: dict[str, str] = {
-    "BANKED_API_TRANSPORT": "omniroute-direct",
-    "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128/v1",
-    "OMNIROUTE_MASTER_API_KEY": "test-synthetic-local-token",
-    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
-}
 
 
 class _FakeHttpResponse:
@@ -84,98 +71,14 @@ def _extract_pure_upstream_display_alerts(
 
 
 # ---------------------------------------------------------------------------
-# GAP-REPO-1: judge_rubrics.py explicit frontier default & fail-closed guard
+# GAP-REPO-1: judge_rubrics.py offline grading and bounded scores
 # ---------------------------------------------------------------------------
 
 
 def test_gap_repo_1_judge_rubrics_defaults_to_frontier_carbon_and_rejects_auto_combo() -> None:
-    sig = inspect.signature(judge_rubrics.probe_omniroute_llm_judge)
-    assert judge_rubrics.DEFAULT_OMNIROUTE_JUDGE_MODEL == "gemini/gemini-4-carbon"
-    assert sig.parameters["model"].default == "gemini/gemini-4-carbon"
-    assert sig.parameters["max_tokens"].default == 8192
-
-    offline = judge_rubrics.probe_omniroute_llm_judge({"weighted_score": 95.0}, live_enabled=False)
-    assert offline.status == "skipped_offline"
-    assert offline.llm_score is None
-    assert offline.model is None
-
-    for banned in (
-        "auto/best-reasoning",
-        "AUTO/best-coding",
-        "combo/default",
-        "openai/auto/best-reasoning",
-        "combo:gemini/gemini-4-carbon",
-        "auto",
-        "combo",
-        "google/gemini-4-neon",
-        "anthropic/claude-fable-5-2-max",
-        "anthropic/claude-fable-5-2",
-        "openai/gpt-6.2-astra",
-        "gemini/gemini-4-neon-xhigh",
-        "",
-        "   ",
-    ):
-        with pytest.raises(ValueError):
-            judge_rubrics.probe_omniroute_llm_judge(
-                {"weighted_score": 95.0},
-                live_enabled=False,
-                model=banned,
-            )
-
-    for bad_tokens in (0, -1, True, False):
-        with pytest.raises(ValueError, match="max_tokens"):
-            judge_rubrics.probe_omniroute_llm_judge(
-                {"weighted_score": 95.0},
-                live_enabled=False,
-                max_tokens=bad_tokens,  # type: ignore[arg-type]
-            )
-
-    captured_payloads: list[dict[str, Any]] = []
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length).decode("utf-8")
-            captured_payloads.append(json.loads(body))
-            resp = json.dumps(
-                {
-                    "model": "gemini/gemini-4-carbon",
-                    "choices": [
-                        {"message": {"content": json.dumps({"score": 94.5, "rationale": "ok"})}}
-                    ],
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(resp)))
-            self.end_headers()
-            self.wfile.write(resp)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return None
-
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        res = judge_rubrics.probe_omniroute_llm_judge(
-            {"weighted_score": 95.0},
-            live_enabled=True,
-            host="127.0.0.1",
-            port=server.server_port,
-            timeout_s=5.0,
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
-
-    assert res.status == "scored_live"
-    assert res.model == "gemini/gemini-4-carbon"
-    assert res.llm_score == 94.5
-    assert len(captured_payloads) == 1
-    assert captured_payloads[0]["model"] == "gemini/gemini-4-carbon"
-    assert captured_payloads[0]["max_tokens"] == 8192
+    assert not hasattr(judge_rubrics, "probe_omniroute_llm_judge")
+    with pytest.raises(ValueError, match="0–100"):
+        judge_rubrics.JudgeRubricReport({}, 110.0, 10, True, "pass", ())
 
 
 # ---------------------------------------------------------------------------
@@ -252,42 +155,8 @@ def test_gap_omni_1_opencode_and_sync_manifest_use_live_gemini_prefix_for_20128(
     assert sync_models == omni_models
 
 
-def test_gap_omni_1_fable_max_maps_to_live_xhigh_wire_slug_across_policy_dspy_and_inspect() -> None:
-    assert "anthropic/claude-fable-5-2-max" not in trp.OMNIROUTE_LIVE_FABLE_WIRE_MODELS
-    assert "anthropic/claude-fable-5-2-xhigh" in trp.OMNIROUTE_LIVE_FABLE_WIRE_MODELS
-    assert (
-        trp.normalize_paid_api_fable_model("anthropic/claude-fable-5-2-max")
-        == "claude-fable-5-2-xhigh"
-    )
-    assert trp.resolve_paid_api_fable_min_output_tokens("anthropic/claude-fable-5-2-max") == 16_384
-    assert trp.resolve_provider_family("anthropic/claude-fable-5-2-max") == "anthropic"
-
-    plan = trp.resolve_tier_s_review_plan(
-        "google",
-        channel="paid_api_omniroute",
-        allow_paid_api_fable=True,
-        fable_effort="max",
-        daily_budget_usd=Decimal("2.50"),
-        per_call_budget_usd=Decimal("1.00"),
-    )
-    assert plan.secondary is not None
-    assert plan.secondary.wire_model == "anthropic/claude-fable-5-2-xhigh"
-    assert plan.secondary.default_effort == "max"
-    assert plan.secondary.min_output_tokens == 16_384
-
+def test_gap_omni_1_fable_max_is_refused_without_a_paid_builder() -> None:
     assert not hasattr(dsr, "build_tier_s_review_dspy_lm")
-    inspect_cfg = inspect_eval.build_tier_s_review_inspect_solver(
-        "google",
-        reviewer_slot="secondary",
-        allow_paid_api_fable=True,
-        fable_effort="max",
-        daily_budget_usd=Decimal("2.50"),
-        per_call_budget_usd=Decimal("1.00"),
-        env=_OMNI_ENV,
-    )
-    assert inspect_cfg["model"] == "openai-api/omniroute/anthropic/claude-fable-5-2-xhigh"
-    assert inspect_eval.resolve_inspect_eval_kwargs(inspect_cfg)["effort"] == "max"
-
     with pytest.raises(PermissionError):
         dsr.validate_frontier_model_and_tokens(
             "anthropic/claude-fable-5-2-max", transport_mode="omniroute-direct"

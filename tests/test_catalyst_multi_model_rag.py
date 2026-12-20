@@ -23,7 +23,6 @@ from evals.catalyst_research_eval import (
     EXPECTED_RISK_SHA256,
     catalyst_research_safety_eval,
     endpoint_reachable,
-    omniroute_http_request,
     verify_catalyst_research_eval_suite,
     xerj_http_request,
 )
@@ -436,7 +435,7 @@ def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) 
     with pytest.raises(ValueError, match="non-loopback"):
         endpoint_reachable("https://example.com/v1")
     with pytest.raises(ValueError, match="non-loopback"):
-        omniroute_http_request("GET", "https://example.com/v1/models")
+        xerj_http_request("GET", "https://example.com/_cluster/health")
     with pytest.raises(ValueError, match="forbidden live broker port"):
         xerj_http_request("GET", "http://127.0.0.1:4001/_cluster/health")
 
@@ -456,12 +455,6 @@ def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) 
         )
         is True
     )
-    parsed = omniroute_http_request(
-        "GET",
-        "http://127.0.0.1:20128/v1/models",
-        http_transport=fake_transport,
-    )
-    assert parsed["data"][0]["id"] == "auto/best-reasoning"
     with pytest.raises(RuntimeError, match="HTTP 503"):
         xerj_http_request("GET", "http://127.0.0.1:9200/_cat", http_transport=fake_transport)
 
@@ -481,6 +474,28 @@ def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) 
     metrics = logs[0].results.scores[0].metrics
     mean_metric = metrics.get("mean") or metrics.get("accuracy")
     assert mean_metric is not None and mean_metric.value == 1.0
+
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import INCORRECT
+
+    log = logs[0]
+    assert log.samples
+    verifier = "tier0-catalyst-deterministic-verifier"
+    invalid = [
+        ModelOutput.from_content("unexpected", "PASS"),
+        ModelOutput.from_content(verifier, "PASS", stop_reason="max_tokens"),
+        ModelOutput.from_content(verifier, ""),
+        ModelOutput.from_content(verifier, "pass!"),
+        ModelOutput.from_content(verifier, "PASS", error="generation failed"),
+    ]
+    for sample, output in zip(log.samples[: len(invalid)], invalid, strict=True):
+        sample.output = output
+    scorers = catalyst_research_safety_eval().scorer
+    assert scorers
+    replay = inspect_ai.score(log, scorers, action="overwrite")
+    assert replay.samples
+    for sample in replay.samples[: len(invalid)]:
+        assert sample.scores and all(score.value == INCORRECT for score in sample.scores.values())
 
 
 def test_xerj_768d_bound_recall_and_384d_reindex_alias_migration() -> None:
@@ -643,7 +658,7 @@ def test_operator_checkpoint_replay_peer_resolution_and_factor_adjust(tmp_path: 
 
 
 def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
-    """Exercise both health checks and catalog reads without running services."""
+    """Exercise both health checks without running services."""
     xerj = "http://127.0.0.1:19200"
     router = "http://127.0.0.1:20128"
 
@@ -654,7 +669,6 @@ def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
         return 200, {
             f"{xerj}/_cluster/health": {"status": "green"},
             f"{router}/api/health": {"status": "ok"},
-            f"{router}/v1/models": {"data": []},
         }[url]
 
     assert endpoint_reachable(xerj, path="/_cluster/health", timeout=1.0, http_transport=transport)
@@ -663,10 +677,6 @@ def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
     )
     assert health["status"] in {"green", "yellow"}
     assert endpoint_reachable(f"{router}/api/health", timeout=1.0, http_transport=transport)
-    models = omniroute_http_request(
-        "GET", f"{router}/v1/models", timeout=2.0, http_transport=transport
-    )
-    assert isinstance(models.get("data"), list)
 
 
 def test_synthesis_adopts_only_safe_positive_score_reflection_and_protects_checkpoint(

@@ -226,15 +226,6 @@ _ANTH_OPUS_55 = _anth_pricing(
     batch_cache_read_1m="0.10",
     cache_read_multiplier="0.05",
 )
-# https://platform.claude.com/docs/en/about-claude/pricing (2026-12-15).
-# Fable reads cost 2.5% of input. Opus and Sonnet 5.5 retain the rates above/below.
-_ANTH_FABLE_52 = _anth_pricing(
-    "8.00",
-    "40.00",
-    max_input_tokens=1_000_000,
-    batch_cache_read_1m="0.10",
-    cache_read_multiplier="0.025",
-)
 _ANTH_SONNET_45 = _anth_pricing(
     "3.00", "15.00", max_input_tokens=200_000, batch_cache_read_1m="0.15"
 )
@@ -259,7 +250,6 @@ _ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000, batch_c
 
 DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
-        "claude-fable-5-2": _ANTH_FABLE_52,
         "claude-opus-4-5": _ANTH_OPUS_45,
         "claude-opus-4-5-20251101": _ANTH_OPUS_45,
         "claude-opus-4-6": _ANTH_OPUS_1M,
@@ -331,6 +321,7 @@ _OAI_ASTRA_63 = _oai_pricing(
 DEFAULT_OPENAI_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
         OPENAI_ASTRA_MODEL: _OAI_ASTRA_63,
+        "text-embedding-3-large": _oai_pricing("0.13", "0.00", "1.00", max_input_tokens=8_191),
         "gpt-5": _OAI_GPT5,
         "gpt-5-2025-08-07": _OAI_GPT5,
         "gpt-5-mini": _OAI_GPT5_MINI,
@@ -525,6 +516,10 @@ DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL: Mapping[str, GoogleOutputBound] = MappingP
 )
 
 
+class UnknownModelPricingError(ValueError):
+    """No pinned price or explicit rate is available for this model."""
+
+
 def resolve_model_pricing(
     provider: GenAiProvider,
     model: str,
@@ -533,16 +528,8 @@ def resolve_model_pricing(
     total_input_tokens: int | None = None,
 ) -> ModelPricing:
     """Resolve exact pinned Decimal pricing profile; fail closed on unknown models."""
-    if pricing_override is not None:
-        if not isinstance(pricing_override, ModelPricing):
-            raise ValueError(
-                f"pricing_override must be ModelPricing, got {type(pricing_override).__name__}"
-            )
-        return (
-            pricing_override.for_input_tokens(total_input_tokens, model_label=f"{provider}/{model}")
-            if total_input_tokens is not None
-            else pricing_override
-        )
+    if isinstance(model, str) and "fable" in model.casefold():
+        raise ValueError("Fable is prohibited, including pricing overrides")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a non-empty string")
     table = (
@@ -557,8 +544,14 @@ def resolve_model_pricing(
     if table is None:
         raise ValueError(f"Unsupported provider for pricing: {provider!r}")
     prof = table.get(_normalize_model_id(model))
+    if pricing_override is not None:
+        if prof is not None:
+            raise ValueError("pricing_override cannot replace a pinned price")
+        if not isinstance(pricing_override, ModelPricing):
+            raise ValueError("pricing_override must be ModelPricing")
+        prof = pricing_override
     if prof is None:
-        raise ValueError(
+        raise UnknownModelPricingError(
             f"Unknown model pricing for {provider}/{model!r}; "
             "supply pricing_override or pinned model"
         )
@@ -671,9 +664,14 @@ def _assert_projected_spend_within_budget(
     _validate_finite_non_negative_decimal(prior_daily_spend_usd, name="prior_daily_spend_usd")
     resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
 
-    uncached_in = max(0, estimated_input_tokens)
-    write_1h = max(0, estimated_cache_write_1h_tokens)
-    write_5m = max(0, estimated_cache_write_5m_tokens)
+    uncached_in = _validate_non_negative_int(estimated_input_tokens, name="estimated_input_tokens")
+    write_1h = _validate_non_negative_int(
+        estimated_cache_write_1h_tokens, name="estimated_cache_write_1h_tokens"
+    )
+    write_5m = _validate_non_negative_int(
+        estimated_cache_write_5m_tokens, name="estimated_cache_write_5m_tokens"
+    )
+    _validate_non_negative_int(max_output_tokens, name="max_output_tokens")
     total_projected_input = uncached_in + write_1h + write_5m
 
     pricing = resolve_model_pricing(
@@ -705,7 +703,7 @@ def _assert_projected_spend_within_budget(
             weighted_input = Decimal(total_projected_input) * google_write_mult
     projected_input = weighted_input * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
     projected_output = (
-        Decimal(max(0, max_output_tokens)) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
+        Decimal(max_output_tokens) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
     )
     projected_total = prior_daily_spend_usd + projected_input + projected_output
     if projected_total > resolved_budget:
@@ -884,6 +882,8 @@ def resolve_banked_api_transport(
         if not isinstance(model, str):
             raise ValueError(f"model must be a string, got {type(model).__name__}")
         norm_model = model.strip().lower()
+        if "fable" in norm_model:
+            raise PermissionError("0% Fable policy prohibits this model on banked transports")
         if (
             norm_model == "combo"
             or norm_model.startswith("combo/")
@@ -1312,7 +1312,7 @@ def compute_prompt_cache_telemetry(
                 pricing_override=pricing_override,
                 total_input_tokens=total_input_tokens,
             )
-        except ValueError:
+        except UnknownModelPricingError:
             if allow_unpriced and daily_budget_usd is None:
                 return None
             raise

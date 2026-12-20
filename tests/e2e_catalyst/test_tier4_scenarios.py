@@ -54,7 +54,6 @@ from tests.e2e_catalyst.conftest import (
 from tests.e2e_catalyst.fixtures.judge_rubrics import (
     REQUIRED_CATALYST_CATEGORIES,
     evaluate_r2_sota_rubric,
-    probe_omniroute_llm_judge,
 )
 from tests.e2e_catalyst.fixtures.pit_catalyst_universe import (
     PITCatalystUniverseBundle,
@@ -1007,14 +1006,3 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
         dom_length=len(chrome_res.dom_html),
     )
     assert report.overall_passed is True, f"R2 Agent-as-Judge failed: {report.findings}"
-
-    llm_receipt = probe_omniroute_llm_judge(
-        {"weighted_score": report.weighted_score, "findings": report.findings},
-        live_enabled=is_live_mode(),
-    )
-    if not is_live_mode():
-        assert llm_receipt.status == "skipped_offline"
-        assert llm_receipt.llm_score is None
-    elif is_live_strict_mode():
-        assert llm_receipt.status == "scored_live"
-        assert llm_receipt.llm_score is not None and llm_receipt.llm_score >= 70.0

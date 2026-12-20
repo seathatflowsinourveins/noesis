@@ -42,7 +42,6 @@ from tests.e2e_catalyst.conftest import (
 from tests.e2e_catalyst.fixtures.judge_rubrics import (
     REQUIRED_CATALYST_CATEGORIES,
     evaluate_r2_sota_rubric,
-    probe_omniroute_llm_judge,
 )
 from tests.e2e_catalyst.fixtures.pit_catalyst_universe import (
     PITCatalystUniverseBundle,
@@ -951,27 +950,16 @@ def test_t2_f6_02_dspy_disk_cache_remains_disabled() -> None:
 def test_t2_f6_03_unreachable_omniroute_returns_none_never_fabricates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T2-F6-03: Unreachable loopback OmniRoute returns None scores and never fabricates."""
+    """Refuse DSPy before any HTTP request, including when given an unreachable URL."""
+    monkeypatch.setattr(
+        "http.client.HTTPConnection.request", lambda *a, **kw: pytest.fail("network")
+    )
     with pytest.raises(PermissionError):
         run_live_dspy_reflection(
             {"optuna": {}, "paper_farm": {}, "inspect": {}},
             api_base="http://127.0.0.1:59999/v1",
             offline=False,
         )
-
-    def unavailable(*args: Any, **kwargs: Any) -> None:
-        raise ConnectionRefusedError
-
-    monkeypatch.setattr("http.client.HTTPConnection.request", unavailable)
-    judge_res = probe_omniroute_llm_judge(
-        {"weighted_score": 85.0},
-        live_enabled=True,
-        host="127.0.0.1",
-        port=59999,
-        timeout_s=1.0,
-    )
-    assert judge_res.status == "omniroute_unreachable"
-    assert judge_res.llm_score is None
 
 
 def test_t2_f6_04_xerj_384d_vs_768d_refuses_inplace_overwrite_without_reindex() -> None:

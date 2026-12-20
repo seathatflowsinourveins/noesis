@@ -235,6 +235,10 @@ def test_w44a_default_forbids_system_and_externalized_standing_exclusions(
 
 def test_w44a_decoupled_fable_50pct_cap_leaves_opus_unthrottled() -> None:
     """fableWeekly=100% never triggers Opus failover, while reporting Fable cap independently."""
+    for threshold in (50.01, 99, 100):
+        with pytest.raises(ValueError, match="fable_threshold_pct"):
+            mod._validate_fable_threshold_pct(threshold)
+
     payload = _base_claude_payload(
         active_weekly=78.0, active_fable=100.0, alt_weekly=20.0, alt_fable=15.0
     )
