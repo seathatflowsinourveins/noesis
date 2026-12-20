@@ -533,7 +533,7 @@ def test_orca_serve_dropins_enforce_limits_clean_path_and_loopback() -> None:
     assert "0.0.0.0" not in loopback_text  # noqa: S104
 
 
-def test_wsl_bootstrap_and_sitecustomize_align_to_12_threads_multi_mode() -> None:
+def test_wsl_bootstrap_and_sitecustomize_align_to_12_threads_multi_mode(tmp_path: Path) -> None:
     """01_wsl_bootstrap.sh and bootstrap_env.{sh,ps1} align primary multi pools to 12 threads."""
     wsl_sh = WSL_BOOTSTRAP_SH.read_text(encoding="utf-8")
     for token in (
@@ -560,6 +560,46 @@ def test_wsl_bootstrap_and_sitecustomize_align_to_12_threads_multi_mode() -> Non
     ):
         assert token in wsl_sh, f"Missing {token!r} in 01_wsl_bootstrap.sh"
     assert "/mnt/z" not in wsl_sh
+
+    bash = shutil.which("bash")
+    if bash and os.name != "nt":
+        header = "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+        safe = "LISTEN 0 128 [fe80::1%eth0]:4002 [::]:*\n"
+        veth = "LISTEN 0 128 fe80::1%veth0@if2:8080 [::]:*\n"
+        # Override ss inside bash, including when the host has a real ss binary.
+        for output, rc, expected in (
+            (header.removesuffix(" Process\n"), 0, 0),
+            (header, 0, 0),
+            (header + safe, 0, 0),
+            (header + veth, 0, 0),
+            (header + veth.replace("8080", "4001"), 0, 2),
+            (header + "LISTEN 0 128 [::]:8080 [::]:*", 0, 0),
+            (header + "LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*", 0, 0),
+            (header + safe, 1, 2),
+            ("", 0, 2),
+            (header.replace("Peer", "Foreign"), 0, 2),
+            (safe, 0, 2),
+            (header + safe + "garbage", 0, 2),
+            (header + safe.replace("4002", "oops"), 0, 2),
+            (header + "LISTEN 0 128 999.0.0.1:443 0.0.0.0:*", 0, 2),
+            (header + safe.replace("4002", "4001"), 0, 2),
+            (header + "LISTEN 0 128 [fe80::1]%eth0:8798 [::]:*", 0, 2),
+            (header + "LISTEN 0 128 127.0.0.1:7496 0.0.0.0:*", 0, 2),
+        ):
+            result = subprocess.run(  # noqa: S603
+                [bash, "-c", 'ss() { printf "%s" "$TABLE"; return "$RC"; }\n' + wsl_sh],
+                env={
+                    "HOME": str(tmp_path),
+                    "PATH": os.defpath,
+                    "DRY_RUN": "1",
+                    "TABLE": output,
+                    "RC": str(rc),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == expected, (output, result.stderr)
 
     for script_path in (BOOTSTRAP_ENV_SH, BOOTSTRAP_ENV_PS1):
         txt = script_path.read_text(encoding="utf-8")
@@ -1076,7 +1116,9 @@ def test_worker_slot_admission_4_default_6_burst_and_safety_floors() -> None:
         assert dec.violations, f"Missing violation message for {override}"
 
 
-def test_ext4_tmpdir_loopback_mac_broker_ports_and_wslconfig_80gb_hold(tmp_path: Path) -> None:
+def test_ext4_tmpdir_loopback_mac_broker_ports_and_wslconfig_80gb_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Validators enforce ext4 TMPDIR, 127.0.0.1 loopback, MAC_BROKER_PORTS=0, and 80GB hold."""
     mod = _load_checker_module()
 
@@ -1136,6 +1178,35 @@ def test_ext4_tmpdir_loopback_mac_broker_ports_and_wslconfig_80gb_hold(tmp_path:
     ):
         errs = mod.validate_loopback_and_mac_broker_ports([bad_bind], platform_name=plat)
         assert errs, f"Must reject bind={bad_bind} on {plat}"
+
+    header = (
+        "Active Internet connections (including servers)\n"
+        "Proto Recv-Q Send-Q Local Address Foreign Address (state) rhiwat\n"
+    )
+    safe = "tcp6 0 0 fe80::1%en0.443 *.* LISTEN 128\n"
+    with monkeypatch.context() as patch:
+        patch.setattr(mod.platform, "system", lambda: "Darwin")
+        patch.setattr(mod.shutil, "which", lambda _: "/fake/netstat")
+        proc = subprocess.CompletedProcess(["netstat"], 0, stdout=header + safe)
+        patch.setattr(mod.subprocess, "run", lambda *a, **kw: proc)
+        for output in (header, header + safe, header + "tcp6 0 0 ::1.443 ::1.4001 ESTABLISHED"):
+            proc.stdout = output
+            assert mod._probe_local_mac_broker_ports() == []
+        for output in (
+            "",
+            "wrong header",
+            safe,
+            header + safe + "bad",
+            header + safe.replace("443", "x"),
+        ):
+            proc.stdout = output
+            assert mod._probe_local_mac_broker_ports(), output
+        for listener in ("tcp4 0 0 *.4001 *.* LISTEN 128", safe.replace("443", "7497")):
+            proc.stdout = header + listener
+            assert "listener" in mod._probe_local_mac_broker_ports()[0]
+        proc.stdout = header + safe
+        proc.returncode = 1
+        assert mod._probe_local_mac_broker_ports()
 
     valid_wslconfig = (
         "[wsl2]\n"

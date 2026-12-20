@@ -187,7 +187,7 @@ rejected_overlaps = ["third-party-agent-wrappers", "custom-mcp-launchers", "self
 [layers.L10]
 name = "Institutional UI & Visual Analytics"
 winners = ["finos-workspace", "finos-workspace-plugins", "OpenBB", "lightweight-charts", "ag-grid-community"]
-watches = ["perspective", "rerun", "mosaic", "FDC3", "evidence"]
+watches = ["rerun", "mosaic", "FDC3", "evidence"] # perspective-python==5.12.0 is pinned in l10-dashboards. No default install or code use.
 rejected_overlaps = ["streamlit", "dash", "gradio", "nicegui", "custom-react-blotter", "tradingview/charting_library", "louisnw01/lightweight-charts-python"]
 
 [layers.L11]
