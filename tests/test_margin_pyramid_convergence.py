@@ -635,6 +635,7 @@ def test_live_and_paper_broker_margin_wiring_with_alpaca_sim(tmp_path: pathlib.P
                 "auto_reentry": True,
                 "reentry_cooldown_secs": 60,
                 "strategy_id": "tier0-tv-v6-live-t2",
+                "data_source": "alpaca_sip",
                 "venue_profile": LIVE_TIERED_VENUE_ID,
                 "qty": 1,
                 "semi_auto_confirmed": False,

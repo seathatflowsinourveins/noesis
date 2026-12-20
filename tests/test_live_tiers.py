@@ -15896,6 +15896,7 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
                     "auto_reentry": True,
                     "reentry_cooldown_secs": 60,
                     "strategy_id": "tier0-tv-v6-live-t2",
+                    "data_source": "alpaca_sip",
                     "venue_profile": venue_profile,
                     "qty": 1,
                     "semi_auto_confirmed": semi_auto_confirmed,
