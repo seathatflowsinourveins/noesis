@@ -2000,9 +2000,20 @@ def _collect_live_executor_hold_state(
     }
 
 
+def _live_observation_fresh(doc: Mapping[str, Any]) -> bool:
+    """Match OpenBB live evidence limits at collection and again at export."""
+    observed = _parse_receipt_iso_utc(doc.get("generated_at_utc"))
+    return observed is not None and -5 <= datetime.now(UTC).timestamp() - observed <= 60
+
+
 def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
     """Summarize the observer snapshot. Missing observations stay unknown."""
     doc = _read_json_safe(manifest_dir / "live_account_tier1_telemetry_manifest.json")
+    executor_hold = _collect_live_executor_hold_state(manifest_dir, doc)
+    present = bool(doc)
+    generated_at = doc.get("generated_at_utc")
+    if not _live_observation_fresh(doc):
+        doc = {}
     audit = doc.get("lossless_coverage_audit")
     totals = (audit if isinstance(audit, dict) else {}) | doc
 
@@ -2055,7 +2066,6 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
     elif totals.get("all_live_shares_protected") is False:
         all_protected = False
 
-    generated_at = doc.get("generated_at_utc")
     session = doc.get("active_session")
     if isinstance(generated_at, str):
         try:
@@ -2106,10 +2116,8 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
                 }
             )
 
-    executor_hold = _collect_live_executor_hold_state(manifest_dir, doc)
-
     return {
-        "present": bool(doc),
+        "present": present,
         "read_only": doc.get("read_only"),
         "live_execution_enabled": doc.get("live_execution_enabled"),
         "generated_at_utc": generated_at,
@@ -2409,7 +2417,7 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
     """
     source = manifest.get("live_tier1_telemetry")
     telemetry = source if isinstance(source, dict) else {}
-    obs_present = telemetry.get("present") is True
+    obs_present = telemetry.get("present") is True and _live_observation_fresh(telemetry)
     raw_exec = telemetry.get("executor_hold")
     exec_hold = raw_exec if isinstance(raw_exec, dict) else {}
 
@@ -2437,7 +2445,7 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
 
     nan = float("nan")
     values: dict[str, float] = {
-        "telemetry_present": float(obs_present),
+        "telemetry_present": float(telemetry.get("present") is True),
         "unprotected_shares_count": (
             float(obs_unprotected) if obs_unprotected is not None else nan
         ),
@@ -4621,7 +4629,11 @@ def _emit_persymbol_prometheus_gauges(
     reg: CollectorRegistry,
 ) -> None:
     live_src = manifest.get("live_tier1_telemetry")
-    live_positions = live_src.get("open_positions") if isinstance(live_src, dict) else []
+    live_positions = (
+        live_src.get("open_positions")
+        if isinstance(live_src, dict) and _live_observation_fresh(live_src)
+        else []
+    )
     ps_src = manifest.get("persymbol_telemetry")
     ps = ps_src if isinstance(ps_src, dict) else {}
 
@@ -6426,7 +6438,11 @@ _RULE612_OTEL_SNAPSHOTS: WeakKeyDictionary[Any, dict[tuple[str, str], float]] = 
 
 def _emit_persymbol_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
     live_src = manifest.get("live_tier1_telemetry")
-    live_positions = live_src.get("open_positions") if isinstance(live_src, dict) else []
+    live_positions = (
+        live_src.get("open_positions")
+        if isinstance(live_src, dict) and _live_observation_fresh(live_src)
+        else []
+    )
     ps_src = manifest.get("persymbol_telemetry")
     ps = ps_src if isinstance(ps_src, dict) else {}
 

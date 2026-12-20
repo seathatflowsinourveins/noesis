@@ -8005,6 +8005,41 @@ def test_run_cycle_runs_ibkr_health_concurrently_without_stalling_scanner(
     assert res["paper_only"] is True
     assert res["live_execution_enabled"] is False
 
+    from tier0_sota.openbb_backend import main as dashboard
+
+    monkeypatch.setattr(dashboard, "MANIFEST_DIR", tmp_path)
+    monkeypatch.setattr(dashboard, "LIVE_MANIFEST_DIR", tmp_path / "none")
+    status = tmp_path / "paper_farm_live_auto_entry_status.json"
+    current = dashboard.rpm_and_multifeed_conviction()[0]
+    status.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-01-01T00:00:00Z",
+                "scan_rows": 731,
+                "macro_regime": {"regime_label": "OLD_REGIME"},
+            }
+        )
+    )
+    old = dashboard.rpm_and_multifeed_conviction()[0]
+
+    def fail_refresh(**_kwargs: Any) -> None:
+        raise ValueError("hash verification failed")
+
+    monkeypatch.setattr(runner, "refresh_tickets_from_paths", fail_refresh)
+    before = datetime.now(UTC)
+    with pytest.raises(ValueError, match="hash verification"):
+        runner.run_cycle(tmp_path, top_k=5, pins=("SPY",))
+    failed = json.loads(status.read_text())
+    row = dashboard.rpm_and_multifeed_conviction()[0]
+    assert (old["scan_rows"], row["scan_rows"], failed.get("status")) == (None, None, "UNAVAILABLE")
+    assert old["observer_status"] == "STALE" and old["observer_age_secs"] > 180
+    assert current["observer_status"] == "OK" and current["scan_rows"] == 0
+    assert row["observer_status"] == "UNAVAILABLE"
+    assert row["conviction_regime"] == old["conviction_regime"] == "UNKNOWN"
+    assert datetime.fromisoformat(failed["failed_at_utc"]) >= before
+    assert failed["generated_at_utc"] == failed["failed_at_utc"]
+    assert failed["error"] == "ValueError"
+
     # PermissionError from ibkr_health MUST still propagate fail-closed!
     def _live_refusal(_adapter: Any) -> bool:
         raise PermissionError("Refused non-DU IBKR account")
@@ -8693,7 +8728,7 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
         json.dumps(
             {
                 "schema_version": "tier0.live-account-tier1-telemetry.v1",
-                "generated_at_utc": "2026-11-29T07:12:17+00:00",
+                "generated_at_utc": datetime.now(UTC).isoformat(),
                 "active_session": "OVERNIGHT",
                 "read_only": True,
                 "live_execution_enabled": False,
@@ -8726,7 +8761,9 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
     t1 = m_gap["live_tier1_telemetry"]
     assert t1["present"] is True
     assert t1["observer_reported_session"] == "OVERNIGHT"
-    assert t1["active_session"] == "CLOSED"
+    assert t1["active_session"] == engine.classify_us_equity_session_et(
+        int(datetime.fromisoformat(t1["generated_at_utc"]).timestamp() * 1e9)
+    )
     assert t1["open_positions_count"] == 2
     assert t1["unprotected_shares_count"] == 1.0
     assert t1["extended_hours_protected_ratio"] == 0.0
@@ -8752,13 +8789,29 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
     assert 'tier0_live_position_unprotected_shares{side="LONG",symbol="NVDA"} 0.0' in prom_txt
 
     # An incomplete row set cannot establish a flat account or complete coverage.
-    tier1_path.write_text('{"live_open_positions_count": 1, "open_positions": []}')
+    tier1_path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "live_open_positions_count": 1,
+                "open_positions": [],
+            }
+        )
+    )
     partial = aggregate_paper_farm_performance(tmp_path)["live_tier1_telemetry"]
     assert partial["open_positions_count"] == 1
     assert partial["all_shares_protected"] is None
     assert partial["unprotected_shares_count"] is None
 
-    tier1_path.write_text('{"live_open_positions_count": 0, "open_positions": []}')
+    tier1_path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "live_open_positions_count": 0,
+                "open_positions": [],
+            }
+        )
+    )
     flat = aggregate_paper_farm_performance(tmp_path)["live_tier1_telemetry"]
     assert flat["unprotected_shares_count"] == 0
     assert flat["all_shares_protected"] is True

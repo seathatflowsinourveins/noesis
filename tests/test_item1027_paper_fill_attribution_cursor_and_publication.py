@@ -968,6 +968,55 @@ def test_matched_publication_shared_generation_refusal_and_pass(tmp_path: Path) 
     assert guard_fail.returncode == 1
     assert "publication_generation_mismatch" in guard_fail.stdout
 
+    # Exercise only the PowerShell manifest gate, never its workstation entry point.
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None
+    ps = (ROOT / "scripts/preflight_resume.ps1").read_text()
+    gate = ps[
+        ps.index("if (Test-Path -LiteralPath $PerfManifestPath)") : ps.index(
+            'Record-Gate -Name "paper_farm_preflight"'
+        )
+    ]
+
+    def ps_ok() -> bool:
+        result = subprocess.run(
+            [
+                pwsh,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Set-StrictMode -Version Latest; $ErrorActionPreference='Stop'; "
+                "$ManifestDir=$PWD.Path; "
+                "$PerfManifestPath=Join-Path $ManifestDir "
+                "'paper_farm_live_performance_manifest.json'; "
+                + gate
+                + "\nWrite-Output $PerfManifestOk",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=20,
+        )
+        assert result.stdout.strip() in {"True", "False"}
+        return result.stdout.strip() == "True"
+
+    results = []
+    for value in (gen_id, None, "", "absent", "missing-lane", "mismatch"):
+        for path in [perf_path, *tmp_path.glob("*_live_automation_status.json")]:
+            doc = json.loads(path.read_text())
+            for record in [doc, *doc.get("per_lane", {}).values()]:
+                if value == "absent" or (value == "missing-lane" and path == pa2_path):
+                    record.pop("publication_generation_id", None)
+                elif value == "mismatch" and path == pa2_path:
+                    record["publication_generation_id"] = "different"
+                else:
+                    record["publication_generation_id"] = value
+            path.write_text(json.dumps(doc))
+        result = subprocess.run([bash, "-c", guard_cmd], capture_output=True, text=True)
+        results.append((result.returncode, ps_ok()))
+    assert results == [(0, True)] + [(1, False)] * 5
+
 
 def test_observer_deferred_publication_avoids_not_checked_during_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1172,6 +1221,46 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
 def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # Unreadable inventory, exhausted pagination and a colliding dry-run receipt.
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    probe = _SyntheticBroker({}, [], positions=[{"symbol": "BAD", "qty": "bogus"}])
+    empty = _lane(evidence, probe)
+    _seed_decisions(empty.duckdb_path, [("noesis-d", "NVDA", "LONG", "PAPER_MODE1_EARLY_MOMENTUM")])
+
+    def backfill(**kwargs: Any) -> dict[str, Any]:
+        return runner.backfill_lane_fills_since_anchor(
+            empty,
+            _SyntheticQuotes(102.0),
+            manifest_dir=evidence,
+            audit_ref="RD-A",
+            anchor_utc=ANCHOR_UTC,
+            **kwargs,
+        )
+
+    agreement = backfill()["reconciliation"]["net_share_agreement_apart_from_residuals"]
+    probe.positions.clear()
+    probe.fills = [{"id": "unseen", "transaction_time": T0.isoformat()}]
+    cut = backfill(max_pages=0)
+    assert cut["truncated"] is True
+    probe.fills.clear()
+    served = evidence / "live_whole_market_movers_manifest.json"
+    served.write_text('{"entries":[]}')
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="receipt"):
+            backfill(receipt_path=served, dry_run=dry_run)
+    assert served.read_text() == '{"entries":[]}'
+    fixed = evidence / "alpaca_pa1_backfill_receipt.json"
+    fixed.unlink()
+    fixed.symlink_to(served)
+    with pytest.raises(ValueError, match="receipt"):
+        backfill()
+    assert fixed.is_symlink() and served.read_text() == '{"entries":[]}'
+    assert agreement["agrees"] is None
+    assert agreement["reason"] == "live_positions_unreadable"
+    assert agreement["broker_net_qty_by_symbol"] is None
+    assert cut["reconciliation"]["all_executions_accounted"] is False
+
     parent_cid = "noesis-bf-entry-1"
     adopted_cid = "adopted-ALPACA_PA1-EXT-99990001"
     pyr_cid = f"noesis-pyr-{PARENT_UUID}-11223344"
@@ -1303,7 +1392,7 @@ def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture
         ),
     )
 
-    receipt_path = tmp_path / "backfill_receipt.json"
+    receipt_path = tmp_path / "alpaca_pa1_backfill_receipt.json"
     # 1) Default call MUST be dry_run=True and mutate nothing.
     with caplog.at_level("WARNING"):
         dry = runner.backfill_lane_fills_since_anchor(

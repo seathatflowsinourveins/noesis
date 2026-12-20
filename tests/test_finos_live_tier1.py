@@ -1588,6 +1588,7 @@ def test_rpm_and_multifeed_conviction_widget_and_endpoint(
     (manifest_dir / "paper_farm_live_auto_entry_status.json").write_text(
         json.dumps(
             {
+                "generated_at_utc": _fresh_ts(),
                 "session": "PRE_MARKET",
                 "scan_rows": 15,
                 "unusual_vol_count": 15,
@@ -1630,6 +1631,8 @@ def test_rpm_and_multifeed_conviction_widget_and_endpoint(
     assert rows["ALPACA_PA2"]["entry_hold"] is False
     assert "PA2" in rows["ALPACA_PA2"]["handbook_variant"]
     assert "PA3" in rows["ALPACA_PA3"]["handbook_variant"]
+    assert rows["ALPACA_PA1"]["observer_status"] == "OK"
+    assert rows["ALPACA_PA1"]["observer_age_secs"] <= 180
     assert rows["ALPACA_PA1"]["conviction_regime"] == "BULL / RISK_ON_EXPANSION"
     assert rows["ALPACA_PA1"]["multi_feed_delta_status"] == "CONVERGED"
     assert rows["ALPACA_LIVE1"]["rest_polls"] == 209

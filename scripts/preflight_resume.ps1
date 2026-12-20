@@ -1013,7 +1013,21 @@ if (Test-Path -LiteralPath $PaperScript) {
 if (Test-Path -LiteralPath $PerfManifestPath) {
     try {
         $perfDoc = Get-Content -LiteralPath $PerfManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $PerfManifestOk = ($perfDoc.paper_only -eq $true -and $perfDoc.live_execution_enabled -eq $false)
+        $generation = $perfDoc.publication_generation_id
+        $PerfManifestOk = ($perfDoc.paper_only -eq $true -and $perfDoc.live_execution_enabled -eq $false -and
+            $generation -is [string] -and -not [string]::IsNullOrWhiteSpace($generation))
+        foreach ($alias in 'ALPACA_PA1', 'ALPACA_PA2', 'ALPACA_PA3') {
+            $lanePath = Join-Path $ManifestDir ($alias.ToLowerInvariant() + '_live_automation_status.json')
+            $lane = Get-Content -LiteralPath $lanePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+            $proofGeneration = $perfDoc.per_lane.$alias.publication_generation_id
+            if ($lane.account_alias -cne $alias -or
+                $lane.publication_generation_id -isnot [string] -or
+                $lane.publication_generation_id -cne $generation -or
+                $proofGeneration -isnot [string] -or $proofGeneration -cne $generation) {
+                $PerfManifestOk = $false
+                break
+            }
+        }
     } catch {
         $PerfManifestOk = $false
     }

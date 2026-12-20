@@ -83,12 +83,36 @@ def test_control_a_refused_stop_attach_hold_never_exports_zero_unprotected(
     2. Contemporaneous broker-flat observer (``obs_ts >= hold_ts``) disagrees with the open hold:
        exporter must report unknown (``NaN``) + ``source_disagreement`` state, never ``0.0``.
     """
+    from tier0_sota.live.performance import _live_coverage_metrics
+
+    for timestamp in ("2026-01-01T00:00:00Z", None, "invalid", "2099-01-01T00:00:00Z"):
+        gauges, state, _ = _live_coverage_metrics(
+            {
+                "live_tier1_telemetry": {
+                    "present": True,
+                    "generated_at_utc": timestamp,
+                    "unprotected_shares_count": 0,
+                    "all_shares_protected": True,
+                    "open_positions_count": 0,
+                }
+            }
+        )
+        assert state == "unknown"
+        assert math.isnan(gauges["unprotected_shares_count"])
+        assert math.isnan(gauges["all_shares_protected"])
+
     root = tmp_path / "case_a"
     shared_dir = root / "manifests"
     shared_dir.mkdir(parents=True, exist_ok=True)
-    # Seed a stale pre-hold flat observer snapshot (60s before the hold).
+    # A stale flat observer alone cannot establish coverage, even before any executor exists.
     stale_obs_ts = datetime.now(UTC) - timedelta(seconds=60)
     _write_flat_observer(shared_dir, generated_at_utc=stale_obs_ts)
+
+    stale = aggregate_paper_farm_performance(shared_dir)
+    assert stale["live_tier1_telemetry"]["all_shares_protected"] is None
+    assert stale["live_tier1_telemetry"]["open_positions_count"] is None
+    _, prom = export_prometheus_metrics(stale)
+    _assert_one_hot_state(_prom_samples(prom), "unknown")
 
     live_sim = tiers._live_sim(session="RTH")
     live_sim.open_position("NVDA", 10, "100.00")
@@ -345,7 +369,7 @@ def test_observer_embedded_entry_hold_disagreement_and_paper_doc_rejection(tmp_p
     live_dir = tmp_path / "live" / "manifests"
     shared_dir.mkdir(parents=True)
     live_dir.mkdir(parents=True)
-    now = datetime(2026, 12, 16, 14, 26, 40, tzinfo=UTC)
+    now = datetime.now(UTC)
     # Paper-only coverage file placed in live_dir must be ignored (reject path).
     (live_dir / "lossless_coverage_manifest.json").write_text(
         json.dumps(
