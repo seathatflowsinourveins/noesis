@@ -45,6 +45,7 @@ from fastapi.responses import JSONResponse, Response
 
 from tier0_sota.openbb_backend import display_store, movers
 from tier0_sota.openbb_backend.observations import number
+from tier0_sota.tv.tickets import PACK_FUTURE_SKEW_SECONDS, PACK_MAX_AGE_SECONDS, read_ticket_pack
 
 _HTTP_PROBE_ERRORS: tuple[type[BaseException], ...] = (
     urllib.error.URLError,
@@ -1668,10 +1669,13 @@ def official_portal_directory() -> list[dict[str, Any]]:
 
 @app.get("/tier0/tv-half-auto-tickets")
 def tv_staged_presets() -> list[dict[str, Any]]:
+    state, docs = read_ticket_pack(TV_PACK_DIR)
+    if not state["available"]:
+        return [{**state, "status": "UNAVAILABLE", "symbol": None}]
     combined: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    for fname in ("staged_tv_presets.json", "staged_scan_presets.json"):
-        doc = _load_json(TV_PACK_DIR / fname, {})
+    for fname in ("staged_tv_presets", "staged_scan_presets"):
+        doc = docs.get(fname, {})
         for row in doc.get("presets") or []:
             if not isinstance(row, dict):
                 continue
@@ -1708,7 +1712,7 @@ def tv_staged_presets() -> list[dict[str, Any]]:
             )
     combined.sort(key=lambda item: item.get("staged_at_utc", ""), reverse=True)
     if not combined:
-        tvc = _load_json(TV_PACK_DIR / "tv_compounding_manifest.json", {})
+        tvc = docs["tv_compounding_manifest"]
         combined.append(
             {
                 "alert_id": "MARKET_CLOSED_STANDBY",
@@ -1730,7 +1734,7 @@ def tv_staged_presets() -> list[dict[str, Any]]:
                 "staged_at_utc": str(tvc.get("generated_at_utc") or ""),
             }
         )
-    return combined
+    return [row | state for row in combined]
 
 
 def _resolve_feed_telemetry(
@@ -1947,7 +1951,9 @@ def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
 def _fresh(doc: dict[str, Any], now: datetime, paper: bool) -> bool:
     age = _parse_utc_age_secs(doc.get("generated_at_utc"), now)
     return age is not None and (
-        -_PAPER_FUTURE_SKEW_SECS <= age <= 180 if paper else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
+        -_PAPER_FUTURE_SKEW_SECS <= age <= PACK_MAX_AGE_SECONDS
+        if paper
+        else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
     )
 
 
@@ -3430,9 +3436,9 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
         if ticket_failed
         else ("scan_rows", "unusual_vol_count", "darkpool_hits_count")
     )
-    if observer_age is None or observer_age < -_PAPER_FUTURE_SKEW_SECS:
+    if observer_age is None or observer_age < -PACK_FUTURE_SKEW_SECONDS:
         observer_status = "UNKNOWN"
-    elif observer_age > 3 * 45:  # docker/systemd/tier0-paper-farm-observe.timer
+    elif observer_age > PACK_MAX_AGE_SECONDS:
         observer_status = "STALE"
     elif auto_doc.get("status") == "UNAVAILABLE":
         observer_status = "UNAVAILABLE"
@@ -3782,9 +3788,12 @@ def first_hint_unusual_volume(before: int | None = None) -> list[dict[str, Any]]
 @app.get("/tier0/tv-ecosystem-convergence")
 def tv_ecosystem_convergence() -> list[dict[str, Any]]:
     """Declarative TradingView zero-CDP SOTA ecosystem convergence matrix."""
-    conv_doc = _load_json(TV_PACK_DIR / "tv_upstream_sota_convergence_manifest.json", {})
-    bp_doc = _load_json(TV_PACK_DIR / "tv_alert_and_screener_blueprints.json", {})
-    staged_doc = _load_json(TV_PACK_DIR / "staged_tv_presets.json", {})
+    state, docs = read_ticket_pack(TV_PACK_DIR)
+    if not state["available"]:
+        return [{**state, "component": "TV_PACK", "status": "UNAVAILABLE", "count": None}]
+    conv_doc = docs["tv_upstream_sota_convergence_manifest"]
+    bp_doc = docs["tv_alert_and_screener_blueprints"]
+    staged_doc = docs.get("staged_tv_presets", {})
     mtf_doc = _load_json(MANIFEST_DIR / "multi_interval_sota_decision_manifest.json", {})
     paper_exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
     live_exe = _load_json(LIVE_MANIFEST_DIR / "paper_farm_execution_status.json", {})
@@ -3944,7 +3953,7 @@ def tv_ecosystem_convergence() -> list[dict[str, Any]]:
             **gain_protect_summary,
         },
     ]
-    return [_sanitize_tier1_obj(r) for r in rows]
+    return [_sanitize_tier1_obj(r) | state for r in rows]
 
 
 _LOOPBACK_ALERT_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})

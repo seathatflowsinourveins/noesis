@@ -1844,6 +1844,11 @@ def test_tv_ecosystem_convergence_widget(tmp_path: Path, monkeypatch: pytest.Mon
         encoding="utf-8",
     )
 
+    from tests.tv_pack_fixtures import complete_pack
+
+    assert main.tv_staged_presets()[0]["status"] == "UNAVAILABLE"
+    assert main.tv_ecosystem_convergence()[0]["status"] == "UNAVAILABLE"
+    complete_pack(tv_pack)
     conv_resp = client.get("/tier0/tv-ecosystem-convergence")
     assert conv_resp.status_code == 200
     conv_rows = {r["component"]: r for r in conv_resp.json()}

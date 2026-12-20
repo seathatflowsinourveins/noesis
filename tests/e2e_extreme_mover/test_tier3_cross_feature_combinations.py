@@ -35,7 +35,7 @@ from nautilus_trader import model as nm
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.e2e_extreme_mover import _helpers
 from tests.e2e_extreme_mover.conftest import FakeMarketDataTransport, FakeStockDataStream
-from tests.tv_pack_fixtures import refresh_with_payload
+from tests.tv_pack_fixtures import refresh_with_payload, scan_json
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -912,7 +912,7 @@ def test_t3_06_f3_f5_early_second_candidates_rank_into_tv_watchlist_and_mcp(
             },
         ],
     }
-    movers_path.write_text(json.dumps(movers_payload, indent=2), encoding="utf-8")
+    movers_path.write_text(scan_json(movers_payload, indent=2), encoding="utf-8")
 
     doc, sync_payload = refresh_with_payload(
         movers_path=movers_path,
@@ -1133,7 +1133,7 @@ def test_t3_08_f5_f6_watchlist_lossless_artifacts_comply_with_schema_risk_sha_an
     movers_path = tmp_path / "movers.json"
     out_dir = tmp_path / "tv_sota_pack"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-10-15T15:00:02Z",

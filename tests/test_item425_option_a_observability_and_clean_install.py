@@ -3558,39 +3558,40 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
         "truthy_not_true.pine": _entry("2026-12-09T14:35:00Z", flag="yes"),
         "no_flag.pine": _entry("2026-12-09T14:35:00Z", flag=None),
     }
-    # Use the same canonical filename for the negative cases to isolate the clock check.
-    validations = {f"{key}/{script}": val for key, val in validations.items()}
-    (out_dir / "tv_mcp_sync_receipt.json").write_text(
-        json.dumps(
-            {
-                "authenticated": True,
-                "display_only": False,
-                "order_eligible": True,
-                "pine_cloud_validations": validations,
-            }
-        ),
-        encoding="utf-8",
-    )
 
-    refreshed = refresh_tv_mcp_sync_receipt(
-        out_dir=out_dir,
-        manifest_dir=manifest_dir,
-        doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
-        order_presets={"symbol_order_cards": []},
-        watchlist_payload={
-            "watchlists": {
-                "active": {"symbols": ["NASDAQ:NVDA"], "symbol_count": 1},
-                "alert_bound": {"symbol_count": 0},
-            }
-        },
-        pine_shas=hashes,
-        now_utc=now,
-    )
+    def refresh(entries: dict[str, Any]) -> dict[str, Any]:
+        (out_dir / "tv_mcp_sync_receipt.json").write_text(
+            json.dumps(
+                {
+                    "official_tv_mcp": {"authenticated": True, "status": "OK"},
+                    "display_only": False,
+                    "order_eligible": True,
+                    "pine_cloud_validations": entries,
+                }
+            ),
+            encoding="utf-8",
+        )
 
-    flags = {
-        str(Path(name).parent): entry.get("runtime_verified_today")
-        for name, entry in refreshed["pine_cloud_validations"].items()
-    }
+        return refresh_tv_mcp_sync_receipt(
+            out_dir=out_dir,
+            manifest_dir=manifest_dir,
+            doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+            order_presets={"symbol_order_cards": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"symbols": ["NASDAQ:NVDA"], "symbol_count": 1},
+                    "alert_bound": {"symbol_count": 0},
+                }
+            },
+            pine_shas=hashes,
+            now_utc=now,
+        )
+
+    flags = {}
+    for case, entry in validations.items():
+        result = refresh({script: entry})["pine_cloud_validations"][script]
+        assert result.get("verified_at_utc") == entry.get("verified_at_utc")
+        flags[case] = result.get("runtime_verified_today")
     assert flags == {
         "same_day.pine": True,
         "same_day_offset.pine": True,
@@ -3606,26 +3607,21 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
         "truthy_not_true.pine": False,
         "no_flag.pine": None,
     }
-    assert (
-        "runtime_verified_today"
-        not in refreshed["pine_cloud_validations"][f"no_flag.pine/{script}"]
-    )
-    # The cloud's own timestamp is kept as it was.
-    assert (
-        refreshed["pine_cloud_validations"][f"two_days_old.pine/{script}"]["verified_at_utc"]
-        == "2026-12-07T20:00:00+00:00"
-    )
+    refreshed = refresh({script: validations["two_days_old.pine"]})
     assert refreshed["display_only"] is True
     assert refreshed["order_eligible"] is False
     assert refreshed["live_execution_enabled"] is False
     on_disk = json.loads((out_dir / "tv_mcp_sync_receipt.json").read_text(encoding="utf-8"))
     assert on_disk["display_only"] is True and on_disk["order_eligible"] is False
-    assert (
-        on_disk["pine_cloud_validations"][f"two_days_old.pine/{script}"]["runtime_verified_today"]
-        is False
-    )
+    assert on_disk["pine_cloud_validations"][script]["runtime_verified_today"] is False
 
     # The next day's refresh withdraws what was true the day before.
+    assert (
+        refresh({script: validations["same_day.pine"]})["pine_cloud_validations"][script][
+            "runtime_verified_today"
+        ]
+        is True
+    )
     next_day = refresh_tv_mcp_sync_receipt(
         out_dir=out_dir,
         manifest_dir=manifest_dir,

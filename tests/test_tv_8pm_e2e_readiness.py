@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
-from tests.tv_pack_fixtures import refresh_with_payload
+from tests.tv_pack_fixtures import refresh_with_payload, scan_json
 
 from tier0_sota.live.execution import RapidReentryCooldown, resolve_reverse_candidate_for_session
 from tier0_sota.tv import bridge
@@ -298,7 +298,7 @@ def test_console_replays_into_isolated_data_root(
     manifests = pack.parent
     movers = {"entries": [], "generated_at_utc": _FIRST_CLOSE.astimezone(UTC).isoformat()}
     movers_path = manifests / "live_whole_market_movers_manifest.json"
-    movers_path.write_text(json.dumps(movers))
+    movers_path.write_text(scan_json(movers))
     bundle_path = manifests / "live_lane_order_preset_bundle.json"
     bundle_path.write_text(json.dumps({"presets": []}))
     refresh_tickets_from_paths(
@@ -318,6 +318,8 @@ def test_console_replays_into_isolated_data_root(
     assert refreshed_audit["by_status"] == {"ACTIVE_STAGED": 1}
 
     # Exercise the operator E2E without the authenticated scan or recursion into pytest.
+    movers["generated_at_utc"] = datetime.now(UTC).isoformat()
+    movers_path.write_text(scan_json(movers))
     incomplete = subprocess.run(
         [bash, str(_CONSOLE), "e2e", "--skip-live-scan", "--skip-tests"],
         env=env,
@@ -386,7 +388,7 @@ def test_preset_setup_filters_illiquid_spreads_sub10_and_non_overnight(
         },
     ]
     (tmp_path / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now.isoformat(),
@@ -638,7 +640,7 @@ def test_tickets_and_tv_sota_pack_surface_oversold_avwap_parabolic_triggers_and_
     bar_iso = "2026-10-15T14:30:00+00:00"
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now_utc.isoformat(),
@@ -780,7 +782,7 @@ def test_tickets_expose_multifeed_signals_summary_with_semi_auto_false(tmp_path:
     }
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now_utc.isoformat(),
@@ -875,7 +877,7 @@ def test_tickets_and_watchlist_sync_propagate_mtf_and_historical_bridge_safely(
     }
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now_utc.isoformat(),
@@ -959,7 +961,7 @@ def test_overnight_alert_blueprints_and_convergence_preserve_safety_guards(tmp_p
     now_utc = datetime(2026, 11, 30, 1, 30, 0, tzinfo=UTC)
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": now_utc.isoformat(),

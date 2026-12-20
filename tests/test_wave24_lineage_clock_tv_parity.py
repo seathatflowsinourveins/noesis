@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
+from tests.tv_pack_fixtures import scan_json
 
 from tier0_sota.live import execution, merit, paper_farm
 from tier0_sota.live.scanner import ExtremeMoverScanner
@@ -452,7 +453,7 @@ def test_every_paper_disarm_holds_advice_and_blocks_staging(
         "macro_regime": {"regime": 1},
     }
     path = tmp_path / "movers.json"
-    path.write_text(json.dumps(movers))
+    path.write_text(scan_json(movers))
     doc = tickets.refresh_tickets_from_paths(
         movers_path=path, out_dir=tmp_path / "out", now_utc=_NOW, venue="ALPACA"
     )
@@ -749,7 +750,7 @@ def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_univers
     if bundle_file.exists():
         bundle_file.unlink()
     (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": _PRESET_NOW.isoformat(),
@@ -764,13 +765,13 @@ def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_univers
     path = manifest_dir / "live_whole_market_movers_manifest.json"
     valid = dict(json.loads(path.read_bytes()), status="AVAILABLE", ranked_count=0)
     path.write_text(json.dumps(valid))
-    original = tickets.refresh_tickets_from_paths
+    original = tickets._publish_tickets
 
-    def replace_before_refresh(**kwargs: Any) -> dict[str, Any]:
+    def replace_before_refresh(inputs: tuple[bytes, bytes | None], **kwargs: Any) -> dict[str, Any]:
         path.write_text(json.dumps(dict(valid, generated_at_utc="2026-01-01T00:00:00Z")))
-        return original(**kwargs)
+        return original(inputs, **kwargs)
 
-    monkeypatch.setattr(tickets, "refresh_tickets_from_paths", replace_before_refresh)
+    monkeypatch.setattr(tickets, "_publish_tickets", replace_before_refresh)
     good = tickets.run_preset_setup_automation(
         manifest_dir=manifest_dir,
         out_dir=out_dir,
@@ -825,7 +826,7 @@ def test_preset_setup_cli_blocks_held_low_evidence_rows_and_admits_control(
     }
     entries = [row]
     (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(
+        scan_json(
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": _PRESET_NOW.isoformat(),

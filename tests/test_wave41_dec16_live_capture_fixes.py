@@ -11,8 +11,28 @@ import pytest
 from tier0_sota.tv.dec16_live_capture_adapter import Track2EarlyIgnitionPolicy
 
 
-def test_track2_policy_rejects_invalid_bounds_under_python_O() -> None:
+def test_track2_policy_rejects_invalid_bounds_under_python_O(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Invalid price/move bounds raise ValueError even under `python -O`."""
+    from tier0_sota.tv import dec16_live_capture_adapter as adapter
+
+    policy = Track2EarlyIgnitionPolicy()
+    row = dict(last_price=2, daily_change_pct=5, tod_rvol=3, dollar_vol=3000000, spread_bps=1)
+    assert adapter._is_track2_early_candidate(row, policy)
+    for key in row:
+        for bad in (True, False, "bad", "NaN", "1x"):
+            assert not adapter._is_track2_early_candidate({**row, key: bad}, policy)
+
+    # Decimal(str(True)) would mask the loss of the explicit bool guard.
+    class ForbiddenConversion(Decimal):
+        def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("bool reached Decimal")
+
+    with monkeypatch.context() as local:
+        local.setattr(adapter, "Decimal", ForbiddenConversion)
+        assert adapter._finite_decimal(True) is None
+
     with pytest.raises(ValueError, match="min_price_usd"):
         Track2EarlyIgnitionPolicy(min_price_usd=Decimal("10.00"))
     with pytest.raises(ValueError, match="min_abs_move_pct"):
