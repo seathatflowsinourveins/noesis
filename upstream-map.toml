@@ -1256,15 +1256,6 @@ adr = "ADR-0018"
 feature = "Deterministic zero-network echo provider for CI --network none Promptfoo regression"
 why = "Thin 55-LOC Promptfoo offline custom provider executed in sota-eval-builder-and-lane-convergence.yml."
 
-[files."evals/sota_frameworks_power_router.py"]
-how = "integrate"
-upstream = "omniroute"
-adr = "ADR-0055"
-secondary_upstreams = ["pydantic", "decimal"]
-disposition = "frozen_self_invention_debt"
-feature = "Legacy 5,296-LOC standalone multi-provider banked-API power router & duplicate pricing table (frozen in debt register)"
-why = "Monolithic 5,296-LOC self-invented LLM routing control plane importing zero upstream LLM SDKs or evals.* modules; duplicates OmniRoute v3.8.55, Bifrost v2.7.0, evals/decimal_meter.py, and evals/banked_api_pool_ledger.py."
-
 [files."evals/t4_promptfoo/grade.cjs"]
 how = "integrate"
 upstream = "promptfoo"
@@ -1747,12 +1738,12 @@ feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 
 why = "Operator CLI wrapping tier0_sota.tv.tickets and admitted TradingView/pinescript-mcp display contracts (zero CDP, semi_auto_confirmed=false)."
 
 [self_invention_debt_register]
-ratchet_cap = 9
+ratchet_cap = 8
 policy = "ratchet_only_delete_to_add"
 primary_upstream_replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "inspect-ai", "promptfoo"]
 e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
 e2_held_pilot_target = "laude-institute/rev-engine@028dbfa442ae58b55d9299c8030c7dab30428b2e (Apache-2.0; held at E2 pilot pending BLOCKER-REV-1 MAX_OUTPUT_TOKENS cap & BLOCKER-REV-2 REVIEW.md discovery)"
-note = "Ratchet-only freeze of 9 legacy custom runners scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
+note = "Ratchet-only freeze of 8 remaining legacy custom runners (ratcheted down from 9 after W113 Delete-to-Add retirement of evals/sota_frameworks_power_router.py) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
 
 [[self_invention_debt_register.runners]]
 path = "evals/banked_api_failover.py"
@@ -1790,13 +1781,6 @@ replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo", "l
 retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, delete duplicated pricing/budget guard in favor of evals/decimal_meter.py, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
 
 [[self_invention_debt_register.runners]]
-path = "evals/sota_frameworks_power_router.py"
-adr = "ADR-0055"
-status = "frozen_delete_to_add"
-replacement_targets = ["cheaper-inference/OmniRoute", "maximhq/bifrost", "pydantic"]
-retirement_plan = "Freeze at 5,296 LOC in [self_invention_debt_register] (zero new functions); migrate tests/test_sota_frameworks_api_power_router.py and test_w50_* onto canonical evals/decimal_meter.py + evals/banked_api_pool_ledger.py + OmniRoute native health/routing contract, then delete module."
-
-[[self_invention_debt_register.runners]]
 path = "evals/tiers_review_policy.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
@@ -1816,6 +1800,16 @@ adr = "ADR-0048"
 status = "frozen_delete_to_add"
 replacement_targets = ["promptfoo", "inspect-ai", "mlflow"]
 retirement_plan = "Freeze at 2,235 LOC in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.297 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
+
+[[self_invention_debt_register.retired_runners]]
+path = "evals/sota_frameworks_power_router.py"
+adr = "ADR-0055"
+status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
+retired_date = "2026-12-19"
+retired_loc = 5296
+replacement_targets = ["cheaper-inference/OmniRoute", "maximhq/bifrost", "pydantic"]
+retirement_note = "W113 first Delete-to-Add monolith retirement: deleted 5,296-LOC standalone power router (0 runtime callers) + 1,799-LOC self-only test suite; ratcheted ratchet_cap 9 -> 8."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
