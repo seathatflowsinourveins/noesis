@@ -220,20 +220,15 @@ function tv-sync-pine {
     param(
         [string]$OutDir = $script:Tier0PackDir
     )
-    $pineDir = Join-Path $script:Tier0RepoRoot 'pine\pure_upstream'
-    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-    $files = Get-ChildItem -LiteralPath $pineDir -Filter '*.pine' | Sort-Object Name
-    foreach ($f in $files) {
-        $dest = Join-Path $OutDir $f.Name
-        Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
-        $sha = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
-        Write-Host "[PINE-SYNC] $($f.Name) sha256=$sha" -ForegroundColor Green
-    }
+    $pineDir = Join-Path $script:Tier0RepoRoot 'pine'
+    Invoke-Tier0Python -Arguments @('-B', '-m', 'tier0_sota.tv.tickets', '--sync-pine', $pineDir, '--out-dir', $OutDir)
+    if ($LASTEXITCODE -ne 0) { throw "Pine sync failed for $OutDir (exit $LASTEXITCODE)" }
 }
 
 function tv-copy-pure-upstream {
     $path = Join-Path $script:Tier0RepoRoot 'pine\pure_upstream\tier0_pure_upstream_sota_24x5.pine'
-    Get-Content -Raw -LiteralPath $path -Encoding UTF8 | Set-Clipboard
+    try { Get-Content -Raw -LiteralPath $path -Encoding UTF8 -ErrorAction Stop | Set-Clipboard -ErrorAction Stop }
+    catch { throw "Copy failed. Open $path manually. $_" }
     Write-Host "[OK] Copied $path to clipboard -> paste in TradingView Pine Editor (Pane 0 <150L companion)." -ForegroundColor Green
 }
 
@@ -256,7 +251,8 @@ function tv-copy-watchlist {
         }
         $clipPath = $winPath.Trim()
     }
-    $clipPath | Set-Clipboard
+    try { $clipPath | Set-Clipboard -ErrorAction Stop }
+    catch { throw "Copy failed. Open $clipPath manually. $_" }
     Write-Host "[OK] Verified display receipts via verify_display_bytes() and copied watchlist path: $clipPath" -ForegroundColor Green
     Write-Host "[TV] TradingView -> Watchlist menu (...) -> Import list... -> Ctrl+V -> Open" -ForegroundColor Yellow
 }
@@ -353,7 +349,8 @@ print(json.dumps(payload))
     if ($LiveIntake) { $bridgeArgs += '--live-intake' }
     $res = Invoke-Tier0Python -Arguments $bridgeArgs -StdinText $raw
     if ($LASTEXITCODE -ne 0) { throw 'tv.bridge validation failed' }
-    ($res -join "`n") | Set-Clipboard
+    try { ($res -join "`n") | Set-Clipboard -ErrorAction Stop }
+    catch { throw "Copy failed. Open $StagedPath manually. $_" }
     $res
     Write-Host "[OK] Staged & copied to clipboard (qty=1, semi_auto_confirmed=false)." -ForegroundColor Green
 }

@@ -45,6 +45,7 @@ from fastapi.responses import JSONResponse, Response
 
 from tier0_sota.openbb_backend import display_store, movers
 from tier0_sota.openbb_backend.observations import number
+from tier0_sota.tv.tickets import PACK_FUTURE_SKEW_SECONDS, PACK_MAX_AGE_SECONDS, read_ticket_pack
 
 _HTTP_PROBE_ERRORS: tuple[type[BaseException], ...] = (
     urllib.error.URLError,
@@ -1668,10 +1669,23 @@ def official_portal_directory() -> list[dict[str, Any]]:
 
 @app.get("/tier0/tv-half-auto-tickets")
 def tv_staged_presets() -> list[dict[str, Any]]:
+    state, docs = read_ticket_pack(TV_PACK_DIR)
+    if not state["available"]:
+        return [{**state, "status": "UNAVAILABLE", "symbol": None}]
+    return _staged_preset_rows(docs, state)
+
+
+_STAGED_SOURCES = ("staged_tv_presets", "staged_scan_presets")
+
+
+def _staged_preset_rows(
+    docs: dict[str, dict[str, Any]], state: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Preserve manual preset precedence and each preset's own staging timestamp."""
     combined: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    for fname in ("staged_tv_presets.json", "staged_scan_presets.json"):
-        doc = _load_json(TV_PACK_DIR / fname, {})
+    for fname in _STAGED_SOURCES:
+        doc = docs.get(fname, {})
         for row in doc.get("presets") or []:
             if not isinstance(row, dict):
                 continue
@@ -1708,7 +1722,7 @@ def tv_staged_presets() -> list[dict[str, Any]]:
             )
     combined.sort(key=lambda item: item.get("staged_at_utc", ""), reverse=True)
     if not combined:
-        tvc = _load_json(TV_PACK_DIR / "tv_compounding_manifest.json", {})
+        tvc = docs.get("tv_compounding_manifest", {"active_session": "UNKNOWN"})
         combined.append(
             {
                 "alert_id": "MARKET_CLOSED_STANDBY",
@@ -1730,7 +1744,7 @@ def tv_staged_presets() -> list[dict[str, Any]]:
                 "staged_at_utc": str(tvc.get("generated_at_utc") or ""),
             }
         )
-    return combined
+    return [row | state for row in combined]
 
 
 def _resolve_feed_telemetry(
@@ -1947,7 +1961,9 @@ def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
 def _fresh(doc: dict[str, Any], now: datetime, paper: bool) -> bool:
     age = _parse_utc_age_secs(doc.get("generated_at_utc"), now)
     return age is not None and (
-        -_PAPER_FUTURE_SKEW_SECS <= age <= 180 if paper else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
+        -_PAPER_FUTURE_SKEW_SECS <= age <= PACK_MAX_AGE_SECONDS
+        if paper
+        else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
     )
 
 
@@ -3424,15 +3440,20 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
     auto_doc = auto if isinstance(auto, dict) else {}
     now = datetime.now(UTC)
     observer_age = _parse_utc_age_secs(auto_doc.get("generated_at_utc"), now)
-    if observer_age is None or observer_age < -_PAPER_FUTURE_SKEW_SECS:
+    ticket_failed = _as_dict(auto_doc.get("ticket_refresh")).get("ok") is False
+    counts = (
+        ("scan_rows",)
+        if ticket_failed
+        else ("scan_rows", "unusual_vol_count", "darkpool_hits_count")
+    )
+    if observer_age is None or observer_age < -PACK_FUTURE_SKEW_SECONDS:
         observer_status = "UNKNOWN"
-    elif not _fresh(auto_doc, now, paper=True):
+    elif observer_age > PACK_MAX_AGE_SECONDS:
         observer_status = "STALE"
     elif auto_doc.get("status") == "UNAVAILABLE":
         observer_status = "UNAVAILABLE"
     elif auto_doc.get("status") != "OK" or any(
-        type(auto_doc.get(key)) is not int or auto_doc[key] < 0
-        for key in ("scan_rows", "unusual_vol_count", "darkpool_hits_count")
+        type(auto_doc.get(key)) is not int or auto_doc[key] < 0 for key in counts
     ):
         observer_status = "UNKNOWN"
     else:
@@ -3585,9 +3606,10 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
             ),
             "observer_age_secs": observer_age,
             "observer_status": observer_status,
+            "ticket_refresh": auto_doc.get("ticket_refresh"),
             "scan_rows": auto_doc.get("scan_rows"),
-            "unusual_vol_count": auto_doc.get("unusual_vol_count"),
-            "darkpool_hits_count": auto_doc.get("darkpool_hits_count"),
+            "unusual_vol_count": None if ticket_failed else auto_doc.get("unusual_vol_count"),
+            "darkpool_hits_count": None if ticket_failed else auto_doc.get("darkpool_hits_count"),
             **_extract_gain_protect_fields(exe_src, rpm_info, account=acct),
             "paper_only": is_paper,
             "live_execution_enabled": bool(exe_src.get("live_execution_enabled", False)),
@@ -3776,9 +3798,12 @@ def first_hint_unusual_volume(before: int | None = None) -> list[dict[str, Any]]
 @app.get("/tier0/tv-ecosystem-convergence")
 def tv_ecosystem_convergence() -> list[dict[str, Any]]:
     """Declarative TradingView zero-CDP SOTA ecosystem convergence matrix."""
-    conv_doc = _load_json(TV_PACK_DIR / "tv_upstream_sota_convergence_manifest.json", {})
-    bp_doc = _load_json(TV_PACK_DIR / "tv_alert_and_screener_blueprints.json", {})
-    staged_doc = _load_json(TV_PACK_DIR / "staged_tv_presets.json", {})
+    state, docs = read_ticket_pack(TV_PACK_DIR)
+    if not state["available"]:
+        return [{**state, "component": "TV_PACK", "status": "UNAVAILABLE", "count": None}]
+    conv_doc = docs["tv_upstream_sota_convergence_manifest"]
+    bp_doc = docs["tv_alert_and_screener_blueprints"]
+    staged_doc = docs.get("staged_tv_presets", {})
     mtf_doc = _load_json(MANIFEST_DIR / "multi_interval_sota_decision_manifest.json", {})
     paper_exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
     live_exe = _load_json(LIVE_MANIFEST_DIR / "paper_farm_execution_status.json", {})
@@ -3938,7 +3963,7 @@ def tv_ecosystem_convergence() -> list[dict[str, Any]]:
             **gain_protect_summary,
         },
     ]
-    return [_sanitize_tier1_obj(r) for r in rows]
+    return [_sanitize_tier1_obj(r) | state for r in rows]
 
 
 _LOOPBACK_ALERT_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -8602,7 +8627,10 @@ def _assert_629b_paper_only_account(target_account: str) -> str:
 @app.get("/tier0/629b-paper-order/staged")
 def finos_629b_staged_presets() -> list[dict[str, Any]]:
     """Read-only GET listing staged paper presets plus active 629B preview/submit state."""
-    base_rows = tv_staged_presets()
+    # Preview and submit look up these records independently of the script pack.
+    staged = {key: _load_json(TV_PACK_DIR / f"{key}.json", {}) for key in _STAGED_SOURCES}
+    state, docs = read_ticket_pack(TV_PACK_DIR)
+    base_rows = _staged_preset_rows(docs | staged, state)
     now = datetime.now(UTC)
     enriched: list[dict[str, Any]] = []
     with _FINOS_629B_LOCK:

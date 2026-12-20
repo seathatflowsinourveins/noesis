@@ -662,9 +662,8 @@ why = "Enforces strict zero-self-invention admission verification against upstre
 how = "integrate"
 upstream = "pydantic"
 adr = "ADR-0055"
-secondary_upstreams = ["polars", "duckdb"]
-feature = "Wave 41D disjoint Dec 16 live capture adapter: Track-2 (< $10) early-ignition slot reservation and non-executable shadow presets, normalized paper TCA causal quote provenance audit, locked-down DuckDB + atomic Polars Parquet 10-field W39D NBBO/shadow sidecar with backward-compatible 30-col LEFT JOIN, and fail-closed read-only WSL 24x5 SQLite alert-ledger durability/pre-#398 regression guard (paper_only=True, order_eligible=False)"
-why = "Closes the three Dec 16 live capture gaps using strictly pinned Pydantic v2, Polars, DuckDB, and stdlib sqlite3/decimal without colliding with open PRs or mutating immutable risk.py"
+feature = "Opt-in Track 2 small-cap shadow ticket eligibility and timestamp guards"
+why = "Pydantic validates the frozen policy. Decimal compares raw values, and zoneinfo checks the provenance wall in both UTC and New York."
 
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
