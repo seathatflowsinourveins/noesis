@@ -3454,6 +3454,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     p.add_argument("--staged-path", type=Path, default=DEFAULT_PACK_STAGED_PATH)
     p.add_argument("--watchlist-path", type=Path, default=DEFAULT_MOVERS_PATH)
+    p.add_argument("--manifest-dir", type=Path, default=None)
     p.add_argument("--venue", default="IBKR")
     p.add_argument("--venue-profile", default=None)
     p.add_argument("--side", default="BUY", choices=("BUY", "SELL", "buy", "sell"))
