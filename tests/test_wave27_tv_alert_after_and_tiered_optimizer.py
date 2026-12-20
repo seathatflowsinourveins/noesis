@@ -1,4 +1,4 @@
-"""Publisher receipts, manifest safety and shared objective checks."""
+"""Publisher receipts, manifest safety and risk checks."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from pathlib import Path
 from tier0_sota import risk as _risk
 from tier0_sota.live import alert_after_manifest as publisher
 from tier0_sota.provenance import EXPECTED_RISK_SHA256
-from tier0_sota.tv import post_alert_grader as pag
 from tier0_sota.tv.publisher import build_subminute_alert_receipt
 
 
@@ -56,11 +55,3 @@ def test_governance_safety_rule612_cap_and_risk_sha_immutability() -> None:
     assert (entry - stop) / entry <= _risk.MAX_STOP_LOSS_PCT
     assert stop >= Decimal("0.8330")
     assert hashlib.sha256(Path(_risk.__file__).read_bytes()).hexdigest() == EXPECTED_RISK_SHA256
-
-
-def test_w48c_hardening_canonical_post_alert_grader_and_fail_closed_gates() -> None:
-    assert pag.MIN_MATURE_ALERTS_PER_TRACK == 30
-    assert pag.MIN_NYSE_SESSIONS_PER_TRACK == 20
-    assert pag.MIN_COVERAGE_RATIO_PER_TRACK == 0.60
-    assert pag.MAX_CPCV_PBO_EXCLUSIVE == 0.50
-    assert pag.compute_monotonic_optuna_objective_bps(10.0, 0.6944) < 0.0

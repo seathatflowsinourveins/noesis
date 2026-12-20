@@ -1,4 +1,4 @@
-"""Wave 6 Sentinel regressions for the retained catalyst, console and turning-point paths."""
+"""Wave 6 Sentinel regressions for the retained catalyst and console paths."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from scripts import sota_upstream_convergence_gate as gate
 
 from tier0_sota import catalyst_feeds as feeds
 from tier0_sota import catalyst_research as cat_res
-from tier0_sota.tv import turning_point_meta_trend_manifest as tpm
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -274,62 +273,6 @@ def test_w6_p1_08_convergence_gate_rejects_executable_banlist_call(tmp_path: Pat
     assert len(gate_path.read_text(encoding="utf-8").splitlines()) < 1150
     findings, _meta = gate._check_banned_legacy_model_ids(REPO_ROOT)
     assert findings == []
-
-
-def test_w6_p1_10_and_11_turning_point_clock_and_cross_symbol_isolation() -> None:
-    """P1 #10 & #11: Reject future observations > generated_at_utc and foreign symbol frames."""
-    as_of_dt = datetime(2026, 10, 1, 15, 30, 0, tzinfo=UTC)
-    as_of_ns = feeds._dt_to_ns(as_of_dt)
-    trades_nvda = pl.DataFrame(
-        {
-            "symbol": ["NVDA", "NVDA"],
-            "ts_ns": [as_of_ns - 2_000_000_000, as_of_ns - 1_000_000_000],
-            "price": [100.10, 100.20],
-            "size": [200.0, 300.0],
-        }
-    )
-    quotes_nvda = pl.DataFrame(
-        {
-            "symbol": ["NVDA", "NVDA"],
-            "ts_ns": [as_of_ns - 3_000_000_000, as_of_ns - 1_500_000_000],
-            "bid": [100.05, 100.15],
-            "bid_size": [500.0, 600.0],
-            "ask": [100.10, 100.20],
-            "ask_size": [400.0, 300.0],
-        }
-    )
-
-    # P1 #10: generated_at_utc 13:45 UTC MUST reject 15:30 UTC observation
-    with pytest.raises(ValueError, match="Causal clock violation"):
-        tpm.build_turning_point_meta_trend_manifest(
-            [
-                tpm.TurningPointSymbolInput(
-                    symbol="NVDA",
-                    trades=trades_nvda,
-                    quotes=quotes_nvda,
-                    as_of_ns=as_of_ns,
-                    baseline_5s_volume=100.0,
-                    daily_change_pct=3.5,
-                )
-            ],
-            generated_at_utc=datetime(2026, 10, 1, 13, 45, 0, tzinfo=UTC),
-        )
-
-    # P1 #11: NVDA trades/quotes MUST NOT build an AMD advisory
-    with pytest.raises(ValueError, match="Cross-symbol contamination"):
-        tpm.build_turning_point_meta_trend_manifest(
-            [
-                tpm.TurningPointSymbolInput(
-                    symbol="AMD",
-                    trades=trades_nvda,
-                    quotes=quotes_nvda,
-                    as_of_ns=as_of_ns,
-                    baseline_5s_volume=100.0,
-                    daily_change_pct=3.5,
-                )
-            ],
-            generated_at_utc=as_of_dt,
-        )
 
 
 def test_w6_p1_12_tv_console_rejects_all_banned_broker_and_cdp_ports() -> None:
