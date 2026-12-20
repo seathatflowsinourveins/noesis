@@ -1221,6 +1221,21 @@ class DuckLakeSnapshotLedger:
         finally:
             con.close()
 
+    _ALERT_RANK_COLUMNS = (
+        "snapshot_batch_id, generated_at_utc, mode, symbol, watched_alert_identity, "
+        "watched_seq, scan_id, feed, pool, stage, case_id, side, grand_rank_score, "
+        "open_alert_mtm_bps, row_json"
+    )
+
+    @staticmethod
+    def _project_alert_rank_row(row: Mapping[str, Any]) -> dict[str, Any]:
+        """Use today's manifest fields on both sides of the history boundary."""
+        from tier0_sota.live.after_alert_manifest import AfterAlertLiveRankRowV1
+
+        return {
+            key: value for key, value in row.items() if key in AfterAlertLiveRankRowV1.model_fields
+        }
+
     def _ensure_alert_live_rank_table(self, con: duckdb.DuckDBPyConnection, table_name: str) -> str:
         ident = _validate_sql_identifier(table_name)
         if self.backend == "ducklake":
@@ -1276,11 +1291,7 @@ class DuckLakeSnapshotLedger:
         table_name: str = "after_alert_live_rank_snapshots",
     ) -> dict[str, Any]:
         """Atomically commit alert/outcome/live-rank rows as one ACID DuckLake 1.1 snapshot."""
-        from tier0_sota.live.after_alert_manifest import AfterAlertLiveRankRowV1
-
-        # Keep the JSON column on the same schema as the current manifest, including on replay.
-        fields = AfterAlertLiveRankRowV1.model_fields
-        rows = [{key: value for key, value in row.items() if key in fields} for row in rows]
+        rows = [self._project_alert_rank_row(row) for row in rows]
         # Always serialize backend detection through commit on this local catalog directory.
         with self._serialize_fallback_commit():
             return self._record_alert_live_rank_snapshot_unlocked(
@@ -1322,8 +1333,8 @@ class DuckLakeSnapshotLedger:
                     )
                     for row in rows:
                         con.execute(
-                            f"INSERT INTO {qualified} VALUES "  # noqa: S608
-                            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            f"INSERT INTO {qualified} ({self._ALERT_RANK_COLUMNS}) "  # noqa: S608
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             [
                                 snapshot_batch_id,
                                 generated_at_utc,
@@ -1374,8 +1385,9 @@ class DuckLakeSnapshotLedger:
                     )
                     for row in rows:
                         con.execute(
-                            f"INSERT INTO {qualified} VALUES "  # noqa: S608
-                            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            f"INSERT INTO {qualified} "  # noqa: S608
+                            f"(snapshot_version, {self._ALERT_RANK_COLUMNS}) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             [
                                 version,
                                 snapshot_batch_id,
@@ -1435,11 +1447,7 @@ class DuckLakeSnapshotLedger:
         con = self._open_connection()
         try:
             qualified = self._ensure_alert_live_rank_table(con, table_name)
-            cols_sql = (
-                "snapshot_batch_id, generated_at_utc, mode, symbol, watched_alert_identity, "
-                "watched_seq, scan_id, feed, pool, stage, case_id, side, grand_rank_score, "
-                "open_alert_mtm_bps, row_json"
-            )
+            cols_sql = self._ALERT_RANK_COLUMNS
             if self.backend == "ducklake":
                 cursor = con.execute(
                     f"SELECT {cols_sql} FROM {qualified} AT (VERSION => {ver_int}) "  # noqa: S608
@@ -1452,7 +1460,11 @@ class DuckLakeSnapshotLedger:
                     [ver_int],
                 )
             cols = [str(d[0]) for d in (cursor.description or ())]
-            return [dict(zip(cols, r, strict=True)) for r in cursor.fetchall()]
+            rows = [dict(zip(cols, r, strict=True)) for r in cursor.fetchall()]
+            for row in rows:
+                current = self._project_alert_rank_row(json.loads(row["row_json"]))
+                row["row_json"] = json.dumps(current, sort_keys=True)
+            return rows
         finally:
             con.close()
 

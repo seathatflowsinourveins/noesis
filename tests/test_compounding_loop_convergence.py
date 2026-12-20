@@ -382,6 +382,17 @@ def test_prewall_ab_benchmark_determinism_and_compounding_reflection_scoreboard(
         "REGRESSING",
         {"paper": "UNKNOWN", "live": "BLEEDING"},
     )
+    partial = {"baseline_pnl_usd": None, "avoided_bleed_usd": 10}
+    for delta in (0, 1):
+        assert reflection._compounding_verdict(delta, -2, loss, partial) == (
+            "REGRESSING",
+            {"paper": "BLEEDING", "live": "UNKNOWN"},
+        )
+        assert reflection._compounding_verdict(delta, -2, partial, loss) == (
+            "REGRESSING",
+            {"paper": "UNKNOWN", "live": "BLEEDING"},
+        )
+    assert reflection._compounding_verdict(1, -2, unknown, partial)[0] == "PLATEAU"
     assert "ANDD" in sb["quarantined_symbols"]
     assert "ANT" in sb["quarantined_symbols"]
     assert sb["paper_counterfactual"]["observational_postwall_only"] is True

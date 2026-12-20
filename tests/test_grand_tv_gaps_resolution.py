@@ -366,6 +366,12 @@ def test_gap_tv_09_alert_after_performance_manifest_and_parquet_export(tmp_path:
     assert receipt["order_eligible"] is False
     loaded = json.loads((out_dir / "alert_after_performance_manifest.json").read_text("utf-8"))
     assert loaded == manifest
+    import polars as pl
+
+    assert (
+        pl.read_parquet_metadata(receipt["parquet_path"])["grade_note"]
+        == "bar-close grade, not yet checked"
+    )
     with duckdb.connect(":memory:") as con:
         pq_count = con.execute(
             "SELECT count(*) FROM read_parquet(?)",

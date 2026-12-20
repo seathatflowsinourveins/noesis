@@ -312,7 +312,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
     },
     "tier0_finos_live_after_alert_rank": {
         "name": "After-Alert Performance & Live Symbol Ranking (aggrid-livegrid)",
-        "description": "Live keyed leaderboard over Valkey pub/sub (tier0:live:after_alert_rank) joining shared-gate live rank, open-alert MTM bps, and DuckLake 1.1 mature scorecard.",  # noqa: E501
+        "description": "Live keyed leaderboard over Valkey pub/sub (tier0:live:after_alert_rank) joining shared-gate live rank, open-alert MTM bps, and DuckLake 1.1 observations (bar-close grade, not yet checked).",  # noqa: E501
         "category": "Tier-0 Live Execution",
         "type": "aggrid-livegrid",
         "endpoint": "tier0/finos-live-after-alert-rank",
@@ -1729,18 +1729,18 @@ def _staged_preset_rows(
                 "symbol": "STANDBY",
                 "side": "FLAT",
                 "session": str(tvc.get("active_session") or "CLOSED"),
-                "venue_profile": str(tvc.get("venue_profile") or "ALPACA_PAPER_1000"),
+                "venue_profile": tvc.get("venue_profile"),
                 "calibrated_category": "MARKET_CLOSED_STANDBY",
                 "script_kind": "standby",
-                "trigger_price": 0.0,
-                "stop_price": 0.0,
-                "min_trailing_pct": 0.0,
+                "trigger_price": None,
+                "stop_price": None,
+                "min_trailing_pct": None,
                 "order_type": "NONE",
-                "limit_collar_bps": 0.0,
+                "limit_collar_bps": None,
                 "trailing_schedule": "STANDBY",
-                "qty": 0,
+                "qty": None,
                 "semi_auto_confirmed": False,
-                "data_source": f"session={tvc.get('active_session', 'CLOSED')} (0 active staged alerts)",  # noqa: E501
+                "data_source": f"session={tvc.get('active_session', 'CLOSED')}",
                 "staged_at_utc": str(tvc.get("generated_at_utc") or ""),
             }
         )
@@ -8649,7 +8649,9 @@ def finos_629b_staged_presets() -> list[dict[str, Any]]:
     # Preview and submit look up these records independently of the script pack.
     state, docs = read_ticket_pack(TV_PACK_DIR)
     if not state["available"]:
-        docs = {key: _load_json(TV_PACK_DIR / f"{key}.json", {}) for key in _STAGED_SOURCES}
+        manual = TV_PACK_DIR / "staged_tv_presets.json"
+        if not manual.is_symlink() and not TV_PACK_DIR.is_symlink():
+            docs = {"staged_tv_presets": _as_dict(_load_json(manual, {}))}
     base_rows = _staged_preset_rows(docs, state)
     now = datetime.now(UTC)
     enriched: list[dict[str, Any]] = []

@@ -1677,7 +1677,7 @@ def _build_tv_sync_status(
     official = upstreams.get("tradingview_official_mcp") if isinstance(upstreams, dict) else None
     official = official if isinstance(official, dict) else {}
     validations = official.get("cloud_pine_compiles")
-    return {
+    status = {
         **state,
         "official_tv_mcp_authenticated": official.get("authenticated"),
         "official_tv_mcp_status": official.get("status"),
@@ -1693,6 +1693,9 @@ def _build_tv_sync_status(
         "paper_only": True,
         "live_execution_enabled": False,
     }
+    if state["available"] and any(v is None for k, v in status.items() if k.endswith("_count")):
+        status["reason"] = "MISSING_TV_FIGURES"
+    return status
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
@@ -1749,7 +1752,7 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
     )
     tv_sync_status = _build_tv_sync_status(loaded, state)
 
-    return {
+    snapshot = {
         "ok": (not refused) and any(loaded[k] is not None for k in loaded),
         "read_only": True,
         "broker_calls": 0,
@@ -1792,6 +1795,12 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         "missing": missing,
         "refused": refused,
     }
+    if state["available"] and (
+        snapshot["staged_presets_count"] is None
+        or None in snapshot["tv_blueprints_summary"].values()
+    ):
+        tv_sync_status["reason"] = "MISSING_TV_FIGURES"
+    return snapshot
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)

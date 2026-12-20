@@ -1000,20 +1000,15 @@ def _compounding_verdict(
     paper_cf: Mapping[str, Any],
     live_cf: Mapping[str, Any],
 ) -> tuple[str, dict[str, str]]:
-    avoided = [
-        v
-        for v in (paper_cf.get("avoided_bleed_usd"), live_cf.get("avoided_bleed_usd"))
-        if v is not None
-    ]
+    avoided = []
     counterfactual_status = {}
     for name, arm in (("paper", paper_cf), ("live", live_cf)):
         pnl, saved = arm.get("baseline_pnl_usd"), arm.get("avoided_bleed_usd")
         if pnl is None or saved is None:
             counterfactual_status[name] = "UNKNOWN"
-        elif pnl < 0 and saved <= 0:
-            counterfactual_status[name] = "BLEEDING"
         else:
-            counterfactual_status[name] = "NOT_BLEEDING"
+            avoided.append(saved)
+            counterfactual_status[name] = "BLEEDING" if pnl < 0 and saved <= 0 else "NOT_BLEEDING"
 
     compounding_verdict: Literal["IMPROVING", "PLATEAU", "REGRESSING", "UNKNOWN"]
     if sim_delta_oos is None or sota_oos_bps is None:

@@ -2058,7 +2058,7 @@ def write_after_alert_performance_live_rank_manifest(
     os.close(fd)
     tmp_pq_path = Path(tmp_pq)
     try:
-        df.write_parquet(tmp_pq_path)
+        df.write_parquet(tmp_pq_path, metadata={"grade_note": manifest.grade_note})
         with tmp_pq_path.open("rb") as fh:
             pq_bytes = fh.read()
             os.fsync(fh.fileno())

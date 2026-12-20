@@ -975,7 +975,7 @@ def write_alert_after_performance_artifacts(
     with tempfile.TemporaryDirectory(dir=out_path) as staging:
         tmp_json, tmp_pq = Path(staging) / json_filename, Path(staging) / parquet_filename
         tmp_json.write_bytes(json_bytes)
-        frame.write_parquet(tmp_pq)
+        frame.write_parquet(tmp_pq, metadata={"grade_note": validated.cohort_summary.grade_note})
         parquet_bytes = tmp_pq.read_bytes()
         tmp_pq.replace(parquet_path)
         tmp_json.replace(json_path)

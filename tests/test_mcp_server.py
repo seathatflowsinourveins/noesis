@@ -183,7 +183,13 @@ def test_risk_stop_parity_pit_and_l1_markout(tmp_path: Path) -> None:
     assert l1_res["ok"] is True and l1_res["passive_order_submitted"] is True
 
 
-def test_manifests_ranking(tmp_path: Path) -> None:
+def test_manifests_ranking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.tv_pack_fixtures import complete_pack
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    pack = tmp_path / "manifests" / "tv_sota_pack"
+    pack.mkdir(parents=True)
+    complete_pack(pack)
     wl = tmp_path / "live_watchlist_manifest.json"
     wl.write_text(
         json.dumps({"schema_version": "tier0.watchlist-manifest.v1", "entries": []}),
@@ -217,7 +223,9 @@ def test_manifests_ranking(tmp_path: Path) -> None:
     assert "grand_market_ranking" in rk and rk["grand_market_ranking"]["present"] is False
     assert "decisive_summary" in rk
     assert "approaching_reversals" in rk
-    assert "tv_sync_status" in rk
+    assert rk["tv_sync_status"]["available"] is True
+    assert rk["tv_sync_status"]["pine_cloud_validations_count"] is None
+    assert rk["tv_sync_status"]["reason"] == "MISSING_TV_FIGURES"
 
 
 def test_mcp_server_smoke_cli(
@@ -766,6 +774,20 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     assert ok_res["tv_sync_status"]["grand_rank_alerts_count"] == 2
     assert ok_res["staged_presets_count"] == 1
     assert ok_res["refused"] == {}
+    assert ok_res["tv_sync_status"]["reason"] is None
+    bp_path = tv_pack / "tv_alert_and_screener_blueprints.json"
+    bp = json.loads(bp_path.read_text())
+    bp["grand_rank_alerts_count"] = 0
+    bp["order_presets"] = []
+    bp_path.write_text(json.dumps(bp))
+    zero = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot()
+    assert zero["tv_sync_status"]["reason"] is None
+    assert zero["tv_blueprints_summary"]["order_presets_count"] == 0
+    del bp["order_presets"]
+    bp_path.write_text(json.dumps(bp))
+    partial = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot()
+    assert partial["tv_blueprints_summary"]["order_presets_count"] is None
+    assert partial["tv_sync_status"]["reason"] == "MISSING_TV_FIGURES"
 
     # Symlink escape outside TIER0_DATA_ROOT/manifests must be refused.
     outside = tmp_path / "outside.json"
