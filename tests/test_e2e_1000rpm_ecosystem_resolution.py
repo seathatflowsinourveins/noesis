@@ -1545,32 +1545,8 @@ def test_tier1_f5_tv_alert_v1_validates_rth_extended_and_overnight_boats() -> No
     assert ovn_ok["limit_collar_bps"] == 50 and ovn_ok["qty"] == 1
 
 
-def test_tier1_f5_mcp_stage_semi_auto_preset_forces_qty1_and_unconfirmed(tmp_path: Path) -> None:
-    staged_file = tmp_path / "staged.json"
-    res = mcp_mod.stage_semi_auto_order_preset(
-        symbol="SOXL",
-        side="BUY",
-        session="OVERNIGHT",
-        qty=1,
-        payload={"limit_collar_bps": 50},
-        staged_path=str(staged_file),
-        venue="ALPACA",
-        venue_profile="ALPACA_PAPER_1000",
-    )
-    assert res["ok"] is True
-    assert res["qty"] == 1
-    assert res["semi_auto_confirmed"] is False
-    assert res["paper_only"] is True
-    assert res["live_execution_enabled"] is False
-    assert res["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
-    assert res["broker_entry_order"]["time_in_force"] == "DAY"
-    assert res["broker_entry_order"]["extended_hours"] is True
-    assert staged_file.is_file()
-    assert staged_file.with_name("tv_half_auto_audit.duckdb").is_file()
-
-
 def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path: Path) -> None:
-    """Persist & reload minimal and v1 presets across 4 sessions and verify real sim requests."""
+    """Persist & reload v1 presets across 4 sessions and verify real sim requests."""
     from decimal import ROUND_CEILING, ROUND_FLOOR
 
     from tests.alpaca_sim import FaultInjectingAlpacaSim
@@ -1585,29 +1561,9 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
         prof = engine.SESSION_PROTECTION_24X5[sess]
         collar_bps = float(prof.limit_collar_pct * Decimal("10000"))
 
-        minimal_staged = tmp_path / f"minimal_{sess.lower()}" / "staged_tv_presets.json"
-        v1_staged = tmp_path / f"v1_{sess.lower()}" / "staged_tv_presets.json"
-
-        sim_min = FaultInjectingAlpacaSim(paper=True)
-        sim_v1 = FaultInjectingAlpacaSim(paper=True)
-
-        min_payload: dict[str, Any] = {
-            "symbol": "SOXL",
-            "side": "BUY",
-            "session": sess,
-            "trigger_price": 40.03,
-            "natr_pct": 0.015,
-            "ts_utc_ms": int(post_cutover_ts.timestamp() * 1000),
-        }
-        if is_ext:
-            min_payload["limit_collar_bps"] = collar_bps
-        min_res = mcp_mod.stage_semi_auto_order_preset(
-            payload=min_payload,
-            staged_path=str(minimal_staged),
-            venue="ALPACA",
-            venue_profile="ALPACA_PAPER_1000",
-        )
-        v1_res = mcp_mod.stage_semi_auto_order_preset(
+        disk_path = tmp_path / f"v1_{sess.lower()}" / "staged_tv_presets.json"
+        sim = FaultInjectingAlpacaSim(paper=True)
+        bridge.stage_tv_alert_preset(
             payload=_sample_tv_alert(
                 symbol="SOXL",
                 side="BUY",
@@ -1618,100 +1574,87 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
                 limit_collar_bps=int(collar_bps),
                 ts_utc=post_cutover_ts,
             ),
-            staged_path=str(v1_staged),
-            watchlist_path=str(wl),
+            staged_path=disk_path,
+            watchlist_path=wl,
             venue="ALPACA",
-            venue_profile="ALPACA_PAPER_1000",
             live_intake=False,
         )
-        assert min_res["ok"] is True and v1_res["ok"] is True
-        # Zero dispatch from staging
-        assert sim_min.calls("submit_order") == []
-        assert sim_v1.calls("submit_order") == []
-
-        for label, disk_path, sim in (
-            ("minimal", minimal_staged, sim_min),
-            ("v1", v1_staged, sim_v1),
-        ):
-            reloaded = json.loads(disk_path.read_text(encoding="utf-8"))["presets"][0]
-            assert reloaded["qty"] == 1
-            assert reloaded["semi_auto_confirmed"] is False
-            assert reloaded["session"] == sess
-            assert reloaded["order_type"] == prof.order_mode
-            assert reloaded["limit_collar_bps"] == pytest.approx(collar_bps)
-            audit_rec = bridge.load_tv_staged_preset_audit_record(
-                disk_path.with_name("tv_half_auto_audit.duckdb"), reloaded["alert_id"]
-            )
-            assert audit_rec is not None
-            assert audit_rec["qty"] == 1 and audit_rec["semi_auto_confirmed"] is False
-            assert audit_rec["broker_entry_order"] is not None
-
-            if sess == "OVERNIGHT":
-                sim.set_asset("SOXL", attributes=("overnight_tradable",))
-            sim.set_session(sess)
-            lane = pf.AlpacaPaperLane(
-                "ALPACA_PA1", tmp_path / f"lane_{label}_{sess}", sim, pf.CrossLaneSymbolLock()
-            )
-            ref_d = Decimal(str(reloaded["trigger_price"]))
-            entry = lane.submit_guarded_entry(
-                symbol=reloaded["symbol"],
-                side="LONG",
-                ref_price=ref_d,
-                session=sess,
-                max_qty=reloaded["qty"],
-                overnight_tradable=(sess == "OVERNIGHT"),
+        assert sim.calls("submit_order") == []
+        reloaded = json.loads(disk_path.read_text(encoding="utf-8"))["presets"][0]
+        assert reloaded["qty"] == 1
+        assert reloaded["semi_auto_confirmed"] is False
+        assert reloaded["session"] == sess
+        assert reloaded["order_type"] == prof.order_mode
+        assert reloaded["limit_collar_bps"] == pytest.approx(collar_bps)
+        audit_rec = bridge.load_tv_staged_preset_audit_record(
+            disk_path.with_name("tv_half_auto_audit.duckdb"), reloaded["alert_id"]
+        )
+        assert audit_rec is not None
+        assert audit_rec["qty"] == 1 and audit_rec["semi_auto_confirmed"] is False
+        assert audit_rec["broker_entry_order"] is not None
+        if sess == "OVERNIGHT":
+            sim.set_asset("SOXL", attributes=("overnight_tradable",))
+        sim.set_session(sess)
+        lane = pf.AlpacaPaperLane(
+            "ALPACA_PA1", tmp_path / f"lane_v1_{sess}", sim, pf.CrossLaneSymbolLock()
+        )
+        ref_d = Decimal(str(reloaded["trigger_price"]))
+        entry = lane.submit_guarded_entry(
+            symbol=reloaded["symbol"],
+            side="LONG",
+            ref_price=ref_d,
+            session=sess,
+            max_qty=reloaded["qty"],
+            overnight_tradable=(sess == "OVERNIGHT"),
+            natr_pct=Decimal("0.015"),
+            client_order_id=f"noesis-v1-{sess.lower()}-entry",
+        )
+        assert entry is not None
+        entry_calls = sim.calls("submit_order")
+        assert len(entry_calls) == 1
+        req_payload = entry_calls[0].payload
+        assert req_payload["type"] == "limit"
+        assert Decimal(str(req_payload["qty"])) == Decimal("1")
+        assert "trail_price" not in req_payload and "trail_percent" not in req_payload
+        if is_ext:
+            assert req_payload["time_in_force"] == "day"
+            assert req_payload["extended_hours"] is True
+            assert req_payload.get("order_class") in (None, "simple")
+            assert "stop_loss" not in req_payload and "stop_price" not in req_payload
+            assert entry["protective_stop_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
+            stop_d = Decimal(str(entry["stop_price"]))
+            # Independent Decimal expectation: the collar floor rounded down to the cent, as
+            # on main (at most one tick below the floor).
+            raw_floor = stop_d * (Decimal("1") - prof.limit_collar_pct)
+            independent_exit_lim = raw_floor.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+            assert Decimal(str(entry["stop_limit_price"])) == independent_exit_lim
+            assert raw_floor - Decimal("0.01") < independent_exit_lim <= raw_floor
+            assert Decimal(str(entry["stop_limit_price"])) < stop_d
+            # Fill the entry on the simulator and trigger supervised stop breach.
+            sim.set_price(reloaded["symbol"], Decimal(str(entry["limit_price"])))
+            exit_res = lane.trigger_supervised_stop(
+                entry["broker_order_id"],
+                trigger_px=stop_d,
                 natr_pct=Decimal("0.015"),
-                client_order_id=f"noesis-{label}-{sess.lower()}-entry",
             )
-            assert entry is not None
-            entry_calls = sim.calls("submit_order")
-            assert len(entry_calls) == 1
-            req_payload = entry_calls[0].payload
-            assert req_payload["type"] == "limit"
-            assert Decimal(str(req_payload["qty"])) == Decimal("1")
-            assert "trail_price" not in req_payload and "trail_percent" not in req_payload
-
-            if is_ext:
-                assert req_payload["time_in_force"] == "day"
-                assert req_payload["extended_hours"] is True
-                assert req_payload.get("order_class") in (None, "simple")
-                assert "stop_loss" not in req_payload and "stop_price" not in req_payload
-                assert entry["protective_stop_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
-                stop_d = Decimal(str(entry["stop_price"]))
-                # Independent Decimal expectation: the collar floor rounded down to the cent, as
-                # on main (at most one tick below the floor).
-                raw_floor = stop_d * (Decimal("1") - prof.limit_collar_pct)
-                independent_exit_lim = raw_floor.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
-                assert Decimal(str(entry["stop_limit_price"])) == independent_exit_lim
-                assert raw_floor - Decimal("0.01") < independent_exit_lim <= raw_floor
-                assert Decimal(str(entry["stop_limit_price"])) < stop_d
-
-                # Fill the entry on the simulator and trigger supervised stop breach.
-                sim.set_price(reloaded["symbol"], Decimal(str(entry["limit_price"])))
-                exit_res = lane.trigger_supervised_stop(
-                    entry["broker_order_id"],
-                    trigger_px=stop_d,
-                    natr_pct=Decimal("0.015"),
-                )
-                assert exit_res is not None
-                exit_calls = sim.calls("submit_order")
-                assert len(exit_calls) == 2
-                exit_payload = exit_calls[1].payload
-                assert exit_payload["type"] == "limit"
-                assert exit_payload["side"] == "sell"
-                assert exit_payload["time_in_force"] == "day"
-                assert exit_payload["extended_hours"] is True
-                assert Decimal(str(exit_payload["limit_price"])) == independent_exit_lim
-                assert "stop_price" not in exit_payload
-                assert "trail_price" not in exit_payload and "trail_percent" not in exit_payload
-            else:
-                assert req_payload["time_in_force"] == "gtc"
-                assert req_payload["extended_hours"] is False
-                assert req_payload["order_class"] == "oto"
-                assert "stop_loss" in req_payload
-                assert entry["protective_stop_mode"] == "NATIVE_OTO_STOP"
-                assert entry["stop_limit_price"] is None
-
+            assert exit_res is not None
+            exit_calls = sim.calls("submit_order")
+            assert len(exit_calls) == 2
+            exit_payload = exit_calls[1].payload
+            assert exit_payload["type"] == "limit"
+            assert exit_payload["side"] == "sell"
+            assert exit_payload["time_in_force"] == "day"
+            assert exit_payload["extended_hours"] is True
+            assert Decimal(str(exit_payload["limit_price"])) == independent_exit_lim
+            assert "stop_price" not in exit_payload
+            assert "trail_price" not in exit_payload and "trail_percent" not in exit_payload
+        else:
+            assert req_payload["time_in_force"] == "gtc"
+            assert req_payload["extended_hours"] is False
+            assert req_payload["order_class"] == "oto"
+            assert "stop_loss" in req_payload
+            assert entry["protective_stop_mode"] == "NATIVE_OTO_STOP"
+            assert entry["stop_limit_price"] is None
     # A SHORT exit buys at the collar ceiling rounded up to the cent (PRE_MARKET, simulator).
     sim_short = FaultInjectingAlpacaSim(paper=True)
     sim_short.set_session("PRE_MARKET")
@@ -1909,12 +1852,12 @@ def test_tier1_f5_bridge_fetch_live_quote_stage_inputs_selects_boats_overnight_v
     assert rth_res["payload"]["data_source"] == "alpaca_sip"
 
 
-def test_tier1_f6_mcp_smoke_cli_returns_12_tools_and_fail_closed() -> None:
+def test_tier1_f6_mcp_smoke_cli_returns_11_tools_and_fail_closed() -> None:
     proc = _run_python(["scripts/nautilus_mcp_server.py", "--smoke"])
     assert proc.returncode == 0, proc.stderr
     smoke = json.loads(proc.stdout)
     assert smoke["ok"] is True
-    assert smoke["tools_count"] == 12
+    assert smoke["tools_count"] == 11
     assert smoke["live_execution_enabled"] is False
     assert smoke["environment"] == "SANDBOX"
     assert mcp_mod.get_engine_backbone_status()["broker_ports_open"] == 0
@@ -3465,15 +3408,10 @@ def test_tier3_f5_f7_tv_stage_to_duckdb_refuses_live_intake_and_keeps_qty1_uncon
             venue="ALPACA",
             live_intake=True,
         )
-    res = mcp_mod.stage_semi_auto_order_preset(
-        payload=_sample_tv_alert(),
-        staged_path=str(staged),
-        watchlist_path=str(wl),
-        venue="ALPACA",
-        venue_profile="ALPACA_PAPER_1000",
-        live_intake=False,
+    res = bridge.stage_tv_alert_preset(
+        _sample_tv_alert(), staged_path=staged, watchlist_path=wl, venue="ALPACA"
     )
-    assert res["ok"] is True and res["qty"] == 1 and res["semi_auto_confirmed"] is False
+    assert res["qty"] == 1 and res["semi_auto_confirmed"] is False
     with duckdb.connect(
         str(tmp_path / "tv_sota_pack" / "tv_half_auto_audit.duckdb"), read_only=True
     ) as con:
@@ -3484,77 +3422,21 @@ def test_tier3_f5_f7_tv_stage_to_duckdb_refuses_live_intake_and_keeps_qty1_uncon
 def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_policy(
     tmp_path: Path,
 ) -> None:
-    """Adversarial E2E parity across minimal/v1 staging, post-Dec 6 source policy & RTH trailing."""
+    """Check post-Dec 6 source policy and RTH trailing."""
     from tests.alpaca_sim import FaultInjectingAlpacaSim
 
     wl = _write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]})
     staged_dir = tmp_path / "tv_sota_pack"
 
-    # 1. Fail-closed rejections across minimal and v1 inputs
-    for bad_min in (
-        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET"},
-        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET", "limit_collar_bps": None},
-        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET", "limit_collar_bps": 0},
-        {"symbol": "SOXL", "side": "BUY", "session": "AFTER_HOURS", "limit_collar_bps": 0},
-        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "limit_collar_bps": 0},
-        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "order_type": "STOP_LIMIT"},
-        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "type": "market"},
-        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "order_class": "SIMPLE"},
-        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "time_in_force": "day"},
-        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "trail_price": 0.50},
-        {
-            "symbol": "SOXL",
-            "side": "BUY",
-            "session": "OVERNIGHT",
-            "limit_collar_bps": 50,
-            "time_in_force": "gtc",
-        },
-        {
-            "symbol": "SOXL",
-            "side": "BUY",
-            "session": "OVERNIGHT",
-            "limit_collar_bps": 50,
-            "extended_hours": False,
-            "time_in_force": "ioc",
-        },
-        {
-            "symbol": "SOXL",
-            "side": "BUY",
-            "session": "OVERNIGHT",
-            "limit_collar_bps": 50,
-            "qty": 0.5,
-        },
-        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "limit_collar_bps": 50, "qty": 2},
-        {"symbol": "SOXL", "side": "SELL", "session": "OVERNIGHT", "limit_collar_bps": 50},
-        {
-            "symbol": "PENNY",
-            "side": "BUY",
-            "session": "RTH",
-            "trigger_price": 0.5432,
-            "natr_pct": 0.015,
-        },
-    ):
-        rej = mcp_mod.stage_semi_auto_order_preset(
-            payload=bad_min,
-            staged_path=str(staged_dir / "should_not_exist.json"),
-            venue="ALPACA",
-            venue_profile="ALPACA_PAPER_1000",
-        )
-        assert rej["ok"] is False and rej["semi_auto_confirmed"] is False
-    assert not (staged_dir / "should_not_exist.json").exists()
-
-    # 2. Post-Dec 6 21:05 ET OVERNIGHT v1 stages to JSON + DuckDB with SIP/BOATS source policy
+    # Verify post-cutover SIP/BOATS policy in JSON and DuckDB.
     post_dec6 = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # Dec 6 21:05 ET
     staged_v1 = staged_dir / "staged_tv_presets.json"
-    ok_ovn = mcp_mod.stage_semi_auto_order_preset(
-        payload=_sample_tv_alert(session="OVERNIGHT", ts_utc=post_dec6),
-        staged_path=str(staged_v1),
-        watchlist_path=str(wl),
+    ok_ovn = bridge.stage_tv_alert_preset(
+        _sample_tv_alert(session="OVERNIGHT", ts_utc=post_dec6),
+        staged_path=staged_v1,
+        watchlist_path=wl,
         venue="ALPACA",
-        venue_profile="ALPACA_PAPER_1000",
-        live_intake=False,
     )
-    assert ok_ovn["ok"] is True
     assert ok_ovn["execution_mechanism"] == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT"
     assert ok_ovn["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
     assert ok_ovn["broker_entry_order"]["extended_hours"] is True
@@ -3674,7 +3556,7 @@ def test_tier3_f4_f7_persymbol_segregates_postwall_observational_and_verifies_ri
 
 def test_tier3_f6_f8_mcp_smoke_plus_6x6_mcp_config_parity() -> None:
     smoke = mcp_mod.run_smoke_check()
-    assert smoke["ok"] is True and smoke["tools_count"] == 12
+    assert smoke["ok"] is True and smoke["tools_count"] == 11
     report = convergence_mod.run_convergence_audit(
         repo_root=REPO_ROOT, offline=True, output_path=None
     )
@@ -4061,34 +3943,25 @@ def test_r3_f4_failed_duckdb_commit_does_not_publish_active_json_and_retry_recon
     # Write invalid garbage bytes to DuckDB path so open_bounded_duckdb fails cleanly.
     db_p.write_bytes(b"NOT_A_VALID_DUCKDB_DATABASE_FILE_CONTENT")
 
-    res = mcp_mod.stage_semi_auto_order_preset(
-        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH"},
-        venue="ALPACA",
-        venue_profile="ALPACA_PAPER_1000",
-        staged_path=str(staged_p),
-    )
-    assert res["ok"] is False
+    wl = _write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]})
+    payload = _sample_tv_alert()
+    with pytest.raises(duckdb.Error):
+        bridge.stage_tv_alert_preset(
+            payload, staged_path=staged_p, watchlist_path=wl, venue="ALPACA"
+        )
     assert not staged_p.exists()
 
     # Now start clean, commit once, remove JSON to simulate post-DuckDB crash, then retry.
     db_p.unlink()
-    first = mcp_mod.stage_semi_auto_order_preset(
-        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH", "ts_utc_ms": 1763481600000},
-        venue="ALPACA",
-        venue_profile="ALPACA_PAPER_1000",
-        staged_path=str(staged_p),
+    first = bridge.stage_tv_alert_preset(
+        payload, staged_path=staged_p, watchlist_path=wl, venue="ALPACA"
     )
-    assert first["ok"] is True
     aid = first["alert_id"]
     staged_p.unlink()
 
-    retry = mcp_mod.stage_semi_auto_order_preset(
-        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH", "ts_utc_ms": 1763481600000},
-        venue="ALPACA",
-        venue_profile="ALPACA_PAPER_1000",
-        staged_path=str(staged_p),
+    retry = bridge.stage_tv_alert_preset(
+        payload, staged_path=staged_p, watchlist_path=wl, venue="ALPACA"
     )
-    assert retry["ok"] is True
     assert retry["alert_id"] == aid
     doc = json.loads(staged_p.read_text(encoding="utf-8"))
     assert len(doc["presets"]) == 1
@@ -4327,8 +4200,7 @@ def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fall
     assert res_sip["quote"]["boats_vs_sip_delta_bps"] is None
 
     # P1-2: Persisted quote-backed v1 tickets (both SIP primary and BOATS fallback) replay cleanly
-    # through both validate_tv_alert_payload and public MCP stage_semi_auto_order_preset, while
-    # tampered policies still fail closed.
+    # through validate_tv_alert_payload. Tampered policies still fail closed.
     for staged_file, expected_obs_src, expected_obs_ts in (
         (staged_sip, "alpaca_sip", int(sip_ts.timestamp() * 1000)),
         (staged_fb, "alpaca_boats", int(boats_ts.timestamp() * 1000)),
@@ -4339,19 +4211,6 @@ def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fall
         assert (
             replayed_val["market_data_source_policy"]["observed_data_ts_utc_ms"] == expected_obs_ts
         )
-
-        replay_out = tmp_path / f"replay_{expected_obs_src}.json"
-        mcp_replay = mcp_mod.stage_semi_auto_order_preset(
-            payload=row0,
-            venue="ALPACA",
-            venue_profile="ALPACA_PAPER_1000",
-            staged_path=str(replay_out),
-            watchlist_path=str(wl),
-        )
-        assert mcp_replay["ok"] is True
-        assert mcp_replay["alert_id"] == row0["alert_id"]
-        assert mcp_replay["market_data_source_policy"]["observed_data_source"] == expected_obs_src
-        assert mcp_replay["market_data_source_policy"]["observed_data_ts_utc_ms"] == expected_obs_ts
 
         # Tampering scheduled policy or forging observed feed mismatch still fails closed.
         tampered_sched = dict(row0)
@@ -4410,14 +4269,6 @@ def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fall
     replay_ibkr = bridge.validate_tv_alert_payload(row_ibkr, venue="IBKR")
     assert replay_ibkr["alert_id"] == row_ibkr["alert_id"]
     assert replay_ibkr["market_data_source_policy"] == row_ibkr["market_data_source_policy"]
-    mcp_ibkr = mcp_mod.stage_semi_auto_order_preset(
-        payload=row_ibkr,
-        venue="IBKR",
-        venue_profile="IBKR_PAPER_4002",
-        staged_path=str(tmp_path / "replay_ibkr.json"),
-        watchlist_path=str(wl),
-    )
-    assert mcp_ibkr["ok"] is True and mcp_ibkr["alert_id"] == row_ibkr["alert_id"]
 
 
 _R4_NO_FCNTL_CHILD_PREAMBLE = """

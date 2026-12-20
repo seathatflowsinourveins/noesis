@@ -225,7 +225,7 @@ def test_wave16_canonical_review_md_contract() -> None:
 
 
 def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> None:
-    """All 7 project MCP surfaces close the real registry stager with 0 hooks and no no-op gates."""
+    """All project MCP surfaces keep denying the stager from older releases."""
     root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text(encoding="utf-8"))
     gemini_cfg = json.loads((REPO_ROOT / ".gemini" / "settings.json").read_text(encoding="utf-8"))
@@ -251,7 +251,7 @@ def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> Non
     # Registry-derived nautilus-engine read-only vs non-read-only tools (zero tool invocations).
     read_only_tools, non_readonly_tools = sync_mod._discover_nautilus_registry_tools(REPO_ROOT)
     assert len(read_only_tools) == 11
-    assert non_readonly_tools == ("stage_semi_auto_order_preset",)
+    assert not non_readonly_tools
 
     # All 6 root configs plus all 4 bound lane profiles launch nautilus-engine with --read-only.
     lane_entries = [

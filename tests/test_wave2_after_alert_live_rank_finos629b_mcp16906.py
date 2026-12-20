@@ -905,6 +905,22 @@ def test_opt_in_local_bridge_audit_reads_content_free_receipts_without_leaks(
     assert rc["intake_actionable_emitted_total"] == 1
     assert rc["intake_receipts_by_disposition"]["ENTRY"] == 1
 
+    # Retiring intake leaves publisher receipts readable with no intake health claim.
+    intake_db.unlink()
+    publication = audit_status.project_tv_bridge_audit_status(
+        audit_status.opt_in_local_bridge_audit_source(),
+        release,
+        production_roots=roots,
+        now_utc=now,
+    )
+    jsonschema.validate(publication, json.loads(BRIDGE_SCHEMA_PATH.read_text(encoding="utf-8")))
+    assert publication["ok"] is True
+    assert publication["receipt_status"] == "PARTIAL"
+    assert publication["receipt_status_reason"] == "PUBLICATION_ONLY"
+    assert publication["receipt_counts"]["publication_alerts_total"] == 3
+    assert publication["receipt_counts"]["intake_table_present"] is False
+    assert not intake_db.exists()
+
     # Zero leakage of planted secrets, symbols, alert IDs, or file paths!
     wire = json.dumps(opt_res)
     for forbidden in ("SECRET_ALERT_999", "SECRET_TICKER_XYZ", "evt_secret_777", str(prod_root)):

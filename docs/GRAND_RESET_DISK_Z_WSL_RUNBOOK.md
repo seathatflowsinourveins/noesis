@@ -78,7 +78,7 @@ Requires `[VERDICT: PASS]` across all `12/12` gates:
 2. `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`)
 3. `ARCHITECTURE_MANIFEST.json` (`L0..L10`, `11/11` layers)
 4. Living MADR 4.0 ADRs ([`CATALOG.md`](adr/CATALOG.md), `ADR-0001+`) + `zensical build --clean --strict`
-5. `6/6` stdio MCP parity + `scripts/nautilus_mcp_server.py --smoke` (`12/12`)
+5. `6/6` stdio MCP parity + `scripts/nautilus_mcp_server.py --smoke` (`11/11`)
 6. `15/15` hosted portals HTTP `200`
 7. TradingView Pine v6 balance + `schema_v1.json`
 8. Paper Farm preflight + `paper_farm_live_performance_manifest.json`

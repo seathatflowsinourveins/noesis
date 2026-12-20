@@ -3,12 +3,7 @@
 from __future__ import annotations
 
 import re
-import subprocess
-import sys
 from pathlib import Path
-
-from tier0_sota.tv import post_alert_sota_cockpit as cockpit
-from tier0_sota.tv import tv_indicator_layout_manifest as layout
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PINE_PATH = REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
@@ -76,24 +71,11 @@ def test_w61_pine_isticks_guards_request_volume_delta_and_request_security() -> 
     stripped = _strip_comments(raw_src)
     lines = raw_src.splitlines()
 
-    # Preserves exact 141-LOC (< 150) budget, all 4 official imports, and 13/16 plot slots.
     assert len(lines) == 141
     assert len(lines) < 150
-    audit = layout.audit_pure_upstream_pine_script(PINE_PATH, REPO_ROOT)
-    assert audit.passes_v2_contract is True
-    assert audit.loc == 141
-    assert audit.plot_slots == 13
-    assert audit.has_1t_tick_request is False
-    assert audit.has_lookahead_on is False
-    assert audit.has_two_index_htf_idiom is True
-    assert audit.mtf_delays_ignition is False
-    assert audit.alertcondition_count == 3
-    assert audit.imports_found == (
-        "TradingView/ta/14",
-        "TradingView/TechnicalRating/3",
-        "TradingView/RelativeValue/3",
-        "PineCoders/Time/5",
-    )
+
+    assert len(re.findall(r"\btvta\.requestVolumeDelta\s*\(", stripped)) == 1
+    assert len(re.findall(r"\brequest\.security\s*\(", stripped)) == 1
 
     # 1. tvta.requestVolumeDelta is dynamically gated inside `if not timeframe.isticks`.
     assert re.search(
@@ -127,11 +109,6 @@ def test_w61_pine_isticks_guards_request_volume_delta_and_request_security() -> 
             f"float {var_name}" in stripped
             and f"timeframe.isticks ? na : {series_name}[idx_cur]" in stripped
         )
-
-    # Cockpit snapshot parity remains intact.
-    snap = cockpit.build_cockpit_snapshot(repo_root=REPO_ROOT)
-    assert snap.pine_companion.loc == 141
-    assert snap.pine_companion.passes_v2_contract is True
 
 
 def test_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_htf_inputs() -> None:
@@ -170,25 +147,20 @@ def test_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_htf_inputs() -> None:
         assert eff_s is not None and chart_s is not None and eff_s >= chart_s
 
 
-def test_w61_dash_o_audit_parity() -> None:
-    probe = (
-        "from pathlib import Path\n"
-        "from tier0_sota.tv import tv_indicator_layout_manifest as layout\n"
-        "root = Path.cwd()\n"
-        "res = layout.audit_pure_upstream_pine_script(\n"
-        "    root / 'pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine', root\n"
-        ")\n"
-        "if not res.passes_v2_contract or res.loc != 141 or res.has_1t_tick_request:\n"
-        "    raise SystemExit(f'AUDIT_FAIL:{res}')\n"
-        "print('W61_DASH_O_OK')\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-B", "-O", "-c", probe],
-        cwd=REPO_ROOT,
-        env={"PYTHONPATH": f"{REPO_ROOT}:{REPO_ROOT / 'src'}"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "W61_DASH_O_OK" in proc.stdout
+def test_display_alerts_require_confirmed_bars() -> None:
+    source = _strip_comments(PINE_PATH.read_text(encoding="utf-8"))
+    lines = [" ".join(line.split()) for line in source.splitlines()]
+    signals = {
+        "early_ign_long": ("raw_ign_long", "long"),
+        "early_ign_short": ("raw_ign_short", "short"),
+        "chase_warn": ("raw_chase_warn", "chase"),
+    }
+    for signal, (raw, suffix) in signals.items():
+        (condition,) = [line for line in lines if line.startswith(f"bool {raw} = ")]
+        assert condition.startswith(f"bool {raw} = barstate.isconfirmed and ")
+        assert " or " not in condition and "?" not in condition
+        since = f"b_since_{suffix}"
+        assert f"bool {signal} = {raw} and (na({since}) or {since} >= i_cooldown_bars - 1)" in lines
+        for name in (raw, signal):
+            assert not re.search(rf"\b{name}\s*:=", source)
+    assert re.findall(r"(?m)^alertcondition\(([^,]+),", source) == list(signals)

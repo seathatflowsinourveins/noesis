@@ -1800,7 +1800,7 @@ def test_tv_ecosystem_convergence_widget(tmp_path: Path, monkeypatch: pytest.Mon
                 },
                 "mcp_parity": {
                     "local_mcp_parity": {
-                        "nautilus_engine": {"tools_count": 12},
+                        "nautilus_engine": {"tools_count": 11},
                         "pinescript_mcp": {"valid_functions": 48},
                     }
                 },
@@ -1847,7 +1847,7 @@ def test_tv_ecosystem_convergence_widget(tmp_path: Path, monkeypatch: pytest.Mon
     conv_resp = client.get("/tier0/tv-ecosystem-convergence")
     assert conv_resp.status_code == 200
     conv_rows = {r["component"]: r for r in conv_resp.json()}
-    assert conv_rows["NAUTILUS_ENGINE_MCP"]["count"] == 12
+    assert conv_rows["NAUTILUS_ENGINE_MCP"]["count"] == 11
     assert conv_rows["OPENBB_COCKPIT"]["count"] == 32
     assert conv_rows["TV_ALERT_AND_SCREENER_BLUEPRINTS"]["count"] == 2
     assert conv_rows["STAGED_TV_PRESETS"]["count"] == 1

@@ -3595,7 +3595,7 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert refl["tv_half_auto"]["standby_presets_count"] == 4
     assert refl["tv_half_auto"]["semi_auto_confirmed"] is False
 
-    # FastMCP keeps exact 12 tools and exposes sibling TV sync + admits TV schemas.
+    # FastMCP keeps exact 11 tools and exposes sibling TV sync + admits TV schemas.
     wl_mov = mcp_srv.get_live_watchlist_manifest(
         str(manifests_dir / "live_whole_market_movers_manifest.json")
     )
@@ -3613,27 +3613,6 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert pf_res["ok"] is True
     assert pf_res["tv_compounding"]["darkpool_hits_count"] == 2
     assert pf_res["execution_status_snapshot"]["status"] == "SUPERVISING"
-
-    staged = mcp_srv.stage_semi_auto_order_preset(
-        payload={
-            "symbol": "NVDA",
-            "side": "BUY",
-            "session": "OVERNIGHT",
-            "limit_collar_bps": 50,
-            "darkpool_trf_ratio": 0.44,
-            "vol_buildup_ratio": 2.3,
-            "unusual_volume_buildup": True,
-            "script_kind": "strategy",
-            "order_preset_id": "OVERNIGHT_24X5_IBKR",
-        },
-        staged_path=str(tmp_path / "mcp_staged.json"),
-    )
-    assert staged["ok"] is True
-    assert staged["semi_auto_confirmed"] is False
-    assert staged["qty"] == 1
-    assert staged["darkpool_trf_ratio"] == 0.44
-    assert staged["script_kind"] == "strategy"
-    assert staged["order_preset_id"] == "OVERNIGHT_24X5_IBKR"
 
 
 def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
@@ -3959,7 +3938,7 @@ def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
         "tier0.venue_order_handle.exit_reserve_rpm",
     } <= set(tel["otel_metric_names"])
 
-    # 6. FastMCP server: exact 12 tools + ALPACA_PAPER_1000 + coordination + fail-closed LIVE.
+    # 6. FastMCP server: exact 11 tools + ALPACA_PAPER_1000 + coordination + fail-closed LIVE.
     vp_info = mcp_srv.inspect_venue_profile("ALPACA_PAPER_1000", session="PRE_MARKET")
     assert vp_info["allowed"] is True and vp_info["max_rpm"] == 1000
     assert vp_info["order_handle_spec"]["limit_collar_bps"] == 35.0
@@ -3977,30 +3956,8 @@ def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
     assert pf_mcp["ok"] is True
     assert pf_mcp["tv_engine_coordination"]["ready_for_operator_confirm_count"] == 1
 
-    st_ok = mcp_srv.stage_semi_auto_order_preset(
-        symbol="NVDA",
-        side="BUY",
-        session="RTH",
-        venue="ALPACA",
-        venue_profile="ALPACA_PAPER_1000",
-        staged_path=str(tmp_path / "mcp_1000.json"),
-    )
-    assert st_ok["ok"] is True and st_ok["semi_auto_confirmed"] is False
-    assert st_ok["venue_profile"] == "ALPACA_PAPER_1000"
-    assert st_ok["order_handle_spec"]["max_rpm"] == 1000
-
-    st_live = mcp_srv.stage_semi_auto_order_preset(
-        symbol="NVDA",
-        side="BUY",
-        session="RTH",
-        venue="ALPACA",
-        venue_profile="ALPACA_LIVE_PRO_LINE_1000",
-        staged_path=str(tmp_path / "mcp_live_fail.json"),
-    )
-    assert st_live["ok"] is False and st_live["semi_auto_confirmed"] is False
-
     smoke = mcp_srv.run_smoke_check()
-    assert smoke["ok"] is True and smoke["tools_count"] == 12
+    assert smoke["ok"] is True and smoke["tools_count"] == 11
 
 
 def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(

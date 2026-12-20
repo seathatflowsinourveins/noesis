@@ -3774,7 +3774,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     )
     assert omni["sha256_matches_cloud"] is False
     assert receipt["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 48
-    assert receipt["local_mcp_parity"]["nautilus_engine"]["tools_count"] == 12
+    assert receipt["local_mcp_parity"]["nautilus_engine"]["tools_count"] == 11
     assert receipt["live_pack_counts"]["session_early_ignition_count"] >= 3
     assert receipt["live_pack_counts"]["staged_scan_count"] >= 3
     assert receipt["paper_only"] is True
@@ -7089,7 +7089,7 @@ def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_ex
 
 
 def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_parity() -> None:
-    """Wave 1B Delete-to-Add: dead v1 watchlist IDs retired, OAuth optional, 12/11 MCP parity."""
+    """Wave 1B Delete-to-Add: dead v1 watchlist IDs retired, OAuth optional, 11/11 MCP parity."""
     import asyncio
     import copy
 
@@ -7147,14 +7147,12 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         == {}
     )
 
-    # Preserve exact 12-tool stdio / 11-tool --read-only FastMCP parity.
     all_tools = asyncio.run(mcp_srv.mcp.list_tools())
-    assert len(all_tools) == 12
-    ro_names = [t.name for t in all_tools if t.name != mcp_srv.STAGER_TOOL_NAME]
-    assert len(ro_names) == 11
+    assert len(all_tools) == 11
+    assert "stage_semi_auto_order_preset" not in {tool.name for tool in all_tools}
     smoke = mcp_srv.run_smoke_check()
     assert smoke["ok"] is True
-    assert smoke["tools_count"] == 12
+    assert smoke["tools_count"] == 11
     assert smoke["live_execution_enabled"] is False
     _ = copy.deepcopy(smoke)
 
@@ -7518,7 +7516,7 @@ def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     assert unmeasured["pinescript_mcp"]["package"] is None
     assert unmeasured["pinescript_mcp"]["valid_functions"] == 0
     assert unmeasured["pinescript_mcp"]["total_functions"] == 0
-    assert unmeasured["nautilus_engine"]["tools_count"] == 12
+    assert unmeasured["nautilus_engine"]["tools_count"] == 11
     assert unmeasured["nautilus_engine"]["tools_verified"] == 0
     assert unmeasured["nautilus_engine"]["environment"] == "UNVERIFIED"
     assert unmeasured["nautilus_engine"]["live_execution_enabled"] is None
@@ -7584,7 +7582,7 @@ def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     # 3. Real unmodified scripts/nautilus_mcp_server.py::run_smoke_check() payload promotes cleanly.
     live_smoke = nautilus_mcp_server.run_smoke_check()
     assert live_smoke["ok"] is True
-    assert live_smoke["tools_count"] == 12
+    assert live_smoke["tools_count"] == 11
     verified = tv_tickets._detect_local_mcp_parity(
         {
             "package": "pinescript-mcp==0.7.7",
@@ -7599,7 +7597,7 @@ def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     assert verified["pinescript_mcp"]["package"] == "pinescript-mcp==0.7.7"
     assert verified["pinescript_mcp"]["valid_functions"] == 48
     assert verified["nautilus_engine"]["status"] == "VERIFIED_PASS"
-    assert verified["nautilus_engine"]["tools_verified"] == 12
+    assert verified["nautilus_engine"]["tools_verified"] == 11
     assert verified["nautilus_engine"]["environment"] == "SANDBOX"
     assert verified["nautilus_engine"]["live_execution_enabled"] is False
     if verified["edgartools"]["version"] != "not_installed":

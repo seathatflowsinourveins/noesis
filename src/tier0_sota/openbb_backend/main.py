@@ -706,7 +706,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
     "tier0_tv_ecosystem_convergence": {
         "name": "TradingView SOTA Ecosystem Convergence & MCP Firewall",
         "description": (
-            "Zero-CDP TradingView ecosystem convergence matrix (nautilus-engine 12-tool MCP, "
+            "Zero-CDP TradingView ecosystem convergence matrix (nautilus-engine 11-tool MCP, "
             "pinescript-mcp==0.7.7, official TV OAuth MCP, decisive false-alarm disarmer & firewall)."  # noqa: E501
         ),
         "category": "Tier-0 Pipeline & Portals",
@@ -3849,9 +3849,9 @@ def tv_ecosystem_convergence() -> list[dict[str, Any]]:
             "component": "NAUTILUS_ENGINE_MCP",
             "status": "CONVERGED",
             "count": _safe_int(
-                naut_info.get("tools_count") or w11_map.get("nautilus_engine_mcp_tools_count"), 12
+                naut_info.get("tools_count") or w11_map.get("nautilus_engine_mcp_tools_count"), 11
             ),
-            "pin_or_endpoint": "scripts/nautilus_mcp_server.py (12/12 tools, 6/6 stdio MCP parity)",
+            "pin_or_endpoint": "scripts/nautilus_mcp_server.py (11/11 tools, 6/6 stdio MCP parity)",
             "firewall_verified": True,
             "paper_only": True,
             "live_execution_enabled": False,
