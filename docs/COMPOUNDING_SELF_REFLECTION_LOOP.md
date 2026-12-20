@@ -60,6 +60,56 @@ Because live broker throughput is strictly bounded at **`1,000 RPM`** (`900` act
    - Per-symbol E2E calibration & parity ledger: `Z:\sota-data\manifests\persymbol_e2e_2020_2026_manifest.json` (`tier0.persymbol-e2e-2020-2026-manifest.v1`, `just persymbol-e2e-manifest`).
    - Sim-vs-Paper TCA calibration & parity receipts: `Z:\sota-data\manifests\tca_calibration_manifest.json` and `Z:\sota-data\manifests\tca_parity_reconciliation_manifest.json` (emitted by `sim_vs_paper_parity_reconciliation` and [`tca_parity.py`](../src/tier0_sota/live/tca_parity.py), paired with [ADR-0035](adr/ADR-0035.md) and [ADR-0036](adr/ADR-0036.md)).
 
+## How a losing preset changes the handbook
+
+The 24/5 Paper Farm runs autonomously across the three Alpaca lanes and the
+IBKR paper adapter when available. No operator approval or live promotion
+gate is required for each paper entry. Use upstream OSI-licensed libraries
+for strategy research and execution primitives, including NautilusTrader,
+hftbacktest and Polars. Local code assigns a lane, enforces coverage and
+records the outcome. Broker availability, fresh quotes, position conflicts
+and the exit reserve still matter.
+
+1. **Attribute the loss.** Compare closed FIFO round trips and 60-second
+   entry markouts by symbol, side, lane and session. If a long preset keeps
+   losing while its short counterpart works, retain both records.
+   [Compounding feedback](../src/tier0_sota/live/compounding_feedback.py)
+   can isolate bleed to a lane or direction, step down sizing, quarantine
+   a symbol or move it to probation after decay. PAPER records the strict
+   verdict and `would_block` while continuing to collect observations.
+   LIVE enforces the applicable restrictions on new risk. Exits stay available.
+2. **Check the cost of getting flat.** Compare realized execution costs with
+   replay. Recalibrate the `BE+fee` lock separately for `PRE`, `RTH`,
+   `AFTER` and `OVN` using TCA parity recommendations bounded to 10–35 bps.
+   Keep post-wall observations out of fitting and preserve the initial stop.
+3. **Propose and challenge a replacement.** Handbook evolution can be
+   non-deterministic. Use Optuna to search alternative presets, skfolio
+   for purged validation and allocation, and MAPIE for uncertainty bounds.
+   Have DSPy and GEPA propose revisions from failed examples and Inspect AI
+   score them against the same cases. Record the inputs, seed, candidate,
+   baseline, costs and rejected trials. Fit only on the permitted training
+   split, respect the sealed holdout and the `2026-10-15` wall, and compare
+   both directions under the six gates. Keep a failed candidate out of the
+   executable handbook. A reflection run cannot change a resting order.
+
+The [per-symbol protection rules](EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md#per-symbol-protection-and-re-entry)
+remain fixed during this search. Live Tier 1 keeps `unprotected_shares_count == 0`,
+flatten-first climax auto-reverse and rapid re-entry on owner lineage. The
+high-liquidity `TIER_1`/`TIER_2` fast-sell just below entry is the PAPER
+`EARLY_BELOW_ENTRY_V1` experiment. Live protection uses the non-noise cut.
+
+### JEV Trader convergence roadmap
+
+Treat [`evals/jev_decision_engine.py`](../evals/jev_decision_engine.py) as
+frozen implementation debt. Keep the existing blind cases, abstentions,
+point-in-time cutoffs and refusal checks as the comparison set. Move
+uncertainty calibration to MAPIE, case scoring to Inspect AI and offline
+prompt revision to DSPy with GEPA. Retire each local implementation only
+after comparing its replacement on that set, including failure cases.
+Keep a thin wrapper for input validation, provenance and decision cards.
+The [designated JEV shadow lane](adr/ADR-0056.md) remains advisory with
+`order_eligible=False`. No model receives broker authority.
+
 ## Multi-Hour Non-Stop Compounding Cycle (`run_nonstop_compounding_loop.py`)
 
 Each single-tick cycle executed by [`scripts/run_nonstop_compounding_loop.py`](../scripts/run_nonstop_compounding_loop.py) under external `systemd` (`tier0-compounding-loop.timer`) and Dagster (`nonstop_compounding_loop_job`) orchestration runs four fail-closed stages inside an exclusive PID lock (`paper_only=True`, `LIVE_EXECUTION_ENABLED != true`, zero live broker ports `4001/7496/8798/8796`, immutable `risk.py` SHA-256 verified before execution):
