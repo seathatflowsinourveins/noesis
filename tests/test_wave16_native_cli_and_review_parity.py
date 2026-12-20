@@ -190,6 +190,7 @@ def test_wave16_canonical_review_md_contract() -> None:
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
     ).hexdigest()
     _assert_review_md_sections(text, risk_sha)
+    assert "`stage_semi_auto_order_preset` is absent in every mode" in text
 
     # Negative controls: HTML-commented, fenced-only, and wrong-section text MUST be rejected.
     with pytest.raises(AssertionError):

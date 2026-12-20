@@ -486,7 +486,9 @@ def test_single_instruction_source_no_forbidden_copies() -> None:
     assert not present, f"Forbidden secondary instruction/hook/MCP artifacts found: {present}"
 
 
-def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides() -> None:
+def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides(
+    tmp_path: pathlib.Path,
+) -> None:
     """ADR-0033 Step 1: Codex sandbox, disabled MCP write tools, hooks default, clean roles."""
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text(encoding="utf-8"))
     assert codex_cfg.get("sandbox_mode") == "workspace-write"
@@ -494,6 +496,17 @@ def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides() ->
     features = codex_cfg.get("features", {})
     assert isinstance(features, dict)
     assert "hooks" not in features, ".codex/config.toml must leave features.hooks unset"
+
+    from scripts.sync_manifest import _discover_nautilus_registry_tools
+
+    # A stale client deny must not hide a new write tool from the registry gate.
+    server = tmp_path / "scripts" / NAUTILUS_MCP_SERVER.name
+    server.parent.mkdir()
+    server.write_text(
+        NAUTILUS_MCP_SERVER.read_text() + "\n@mcp.tool()\ndef unexpected_write(): pass\n"
+    )
+    with pytest.raises(ValueError, match="Unexpected non-read-only.*unexpected_write"):
+        _discover_nautilus_registry_tools(tmp_path)
 
     _nautilus_ro, nautilus_other = _nautilus_mcp_tools()
     expected_disabled = {

@@ -460,6 +460,27 @@ def test_command_reports_only_complete_receipted_result(
         assert receipts[0].source_age_secs == 200
     preview = p.AlertManifest.model_validate_json((out / p.ALERT_FILE).read_bytes())
     assert preview.alerts == [] and preview.evidence_class == "SCHEMA_VALID_PREVIEW"
+    if case == "current":
+        alert = (out / p.ALERT_FILE).read_bytes()
+        receipt = (out / (p.ALERT_FILE + ".receipt.json")).read_bytes()
+        checked, _ = p.verify_alert_bytes(
+            alert,
+            receipt,
+            expected_companion_published_at_utc=preview.publication.companion_meta_trend_published_at_utc,
+            expected_publisher_code_digest=digest,
+        )
+        assert checked == preview
+        with pytest.raises(ValueError, match="receipt mismatch"):
+            p.verify_alert_bytes(alert + b" ", receipt)
+        unsafe = json.loads(alert)
+        unsafe["safety"]["qty"] = True
+        with pytest.raises(ValueError, match="safety invariants"):
+            p.verify_alert_bytes(json.dumps(unsafe).encode(), receipt)
+        with pytest.raises(ValueError, match="publisher_code_digest"):
+            p.verify_alert_bytes(alert, receipt, expected_publisher_code_digest="0" * 64)
+        with pytest.raises(ValueError, match="companion published_at_utc"):
+            p.verify_alert_bytes(alert, receipt, expected_companion_published_at_utc="wrong-tick")
+
     payload = p.DisplayPayload.model_validate_json((out / p.PAYLOAD_FILE).read_bytes())
     assert bool(payload.sections[2].members) == (reason is None)
     assert bool(payload.sections[3].members) == (reason is None)
@@ -508,6 +529,17 @@ def test_attributable_slot_controls_on_actual_gate(
     assert row.meta_trend.status == "UNAVAILABLE"
     assert row.timeframes.minute.vote is None
     assert row.timeframes.daily.vote is None
+    forming = dict(
+        vote=None,
+        source_vote=None,
+        bar_state="FORMING",
+        bar_close_utc=None,
+        source=None,
+        unavailable_reason="SOURCE_BAR_FORMING",
+    )
+    assert p.Intraday.model_validate(forming).vote is None
+    with pytest.raises(ValueError, match="invalid unattested vote"):
+        p.Intraday.model_validate(forming | {"unavailable_reason": "SOURCE_VOTE_MISSING"})
     assert not evaluation.authorized_entries
 
 
@@ -1939,7 +1971,10 @@ def test_publisher_has_no_decision11_intake(capsys):
 
 
 def test_wave1b_systemd_units_and_just_tv_publish_contract():
+    import re
+    import shlex
     from pathlib import Path
+    from unittest.mock import patch
 
     repo_root = Path(__file__).resolve().parents[1]
     service = (repo_root / "docker" / "systemd" / "tier0-tv-publisher.service").read_text(
@@ -1962,6 +1997,24 @@ def test_wave1b_systemd_units_and_just_tv_publish_contract():
     assert "Unit=tier0-tv-publisher.service" in timer
     assert "\ntv-publish *args:\n" in justfile
     assert "tier0_sota.tv.publisher" in justfile
+
+    # Feed the actual argument arrays, including all optional appends, through argparse.
+    # Stop at the publication boundary without accessing any configured paths.
+    recipe = justfile.split("\ntv-publish *args:\n", 1)[1].split("\n\n", 1)[0]
+    unit = next(line for line in service.splitlines() if line.startswith("ExecStart="))
+    for caller, name in ((recipe, "pub_args"), (unit.replace("$$", "$"), "args")):
+        invocation = caller.split("-m tier0_sota.tv.publisher", 1)[1].strip().removesuffix("'")
+        assert shlex.split(invocation) in ([f"${{{name}[@]}}"], [f"${{{name}[@]}}", "$@"])
+        groups = re.findall(rf"\b{name}\+?=\(([^)]*)\)", caller)
+        assert groups
+        for chunks in (groups[:1], groups):
+            argv = [arg for chunk in chunks for arg in shlex.split(chunk)]
+            with patch.object(
+                p, "publish_generation", return_value=("digest", "stamp", "ok")
+            ) as publish:
+                assert p.main(argv) == 0
+                publish.assert_called_once()
+    assert "TIER0_DATA_ENTITLEMENT_REF" not in recipe + unit
 
 
 def test_wave1b_windows_host_clock_fallback_and_ps1_wsl2_reader_routing(monkeypatch):

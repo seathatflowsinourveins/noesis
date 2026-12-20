@@ -642,6 +642,9 @@ feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup auto
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
 # Item 1435, 2026-12-20 UTC. Removed TV SIP capture, turning-point manifests,
 # subsecond ignition and the remaining grader. The desk found no consumers.
+# 2026-12-20. Removed post_alert_sota_cockpit.py and its Marimo notebook. Neither desk uses them.
+# 2026-12-20. Removed tv_indicator_layout_manifest.py. Pine checks read the committed script.
+# 2026-12-20. Removed cv_e2e_verifier.py. Neither desk uses the screenshot verifier.
 [files."src/tier0_sota/tv/dec16_live_capture_adapter.py"]
 how = "integrate"
 upstream = "pydantic"

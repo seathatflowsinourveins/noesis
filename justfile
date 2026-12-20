@@ -309,9 +309,6 @@ tv-publish *args:
     if [[ -n "${TIER0_TV_CALIBRATION_PIN:-}" && -n "${TIER0_TV_CALIBRATION_SHA256:-}" ]]; then
       pub_args+=(--calibration-pin "$TIER0_TV_CALIBRATION_PIN" --calibration-sha256 "$TIER0_TV_CALIBRATION_SHA256")
     fi
-    if [[ -n "${TIER0_DATA_ENTITLEMENT_REF:-}" ]]; then
-      pub_args+=(--entitlement-ref "$TIER0_DATA_ENTITLEMENT_REF")
-    fi
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" {{uv_run}} python -B -m tier0_sota.tv.publisher "${pub_args[@]}" "$@"
 
 # Run one-shot live SIP scan + preset bundle + tv_sota_pack watchlists & order cards (paper-only, zero 60s gap)

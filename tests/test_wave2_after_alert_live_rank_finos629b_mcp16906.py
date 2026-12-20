@@ -829,46 +829,6 @@ def test_opt_in_local_bridge_audit_reads_content_free_receipts_without_leaks(
         json.dumps(pub_receipt), encoding="utf-8"
     )
 
-    # 3. Write Decision-11 tv_decision11_intake.duckdb with tv_intake_receipts
-    intake_db = pack_dir / "tv_decision11_intake.duckdb"
-    icon = duckdb.connect(str(intake_db))
-    try:
-        icon.execute(
-            "CREATE TABLE tv_intake_receipts ("
-            "event_id VARCHAR PRIMARY KEY, payload_sha256 VARCHAR NOT NULL, "
-            "event_disposition VARCHAR NOT NULL, source_kind VARCHAR NOT NULL, "
-            "transfer_mode VARCHAR NOT NULL, scan_id VARCHAR NOT NULL, "
-            "symbol VARCHAR NOT NULL, side VARCHAR NOT NULL, "
-            "alert_type VARCHAR NOT NULL, bar_timeframe VARCHAR NOT NULL, "
-            "bar_close_utc_ms BIGINT NOT NULL, paper_route VARCHAR NOT NULL, "
-            "lane_profile VARCHAR NOT NULL, calibration_status_by_side VARCHAR NOT NULL, "
-            "actionable_preset_emitted BOOLEAN NOT NULL, received_at_utc VARCHAR NOT NULL)"
-        )
-        icon.execute(
-            "INSERT INTO tv_intake_receipts VALUES "
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                "evt_secret_777",
-                "b" * 64,
-                "ENTRY",
-                "tv_webhook",
-                "local",
-                "scan_secret",
-                "SECRET_TICKER_XYZ",
-                "LONG",
-                "IGNITION",
-                "1m",
-                1796742060000,
-                "ALPACA_PA1",
-                "PAPER_OBSERVATIONAL_UNGATED",
-                "{}",
-                True,
-                "2026-12-08T15:02:00Z",
-            ],
-        )
-    finally:
-        icon.close()
-
     release = audit_status.ReleaseIdentity("c" * 64, None)
     now = datetime(2026, 12, 8, 15, 5, 0, tzinfo=UTC)
     roots = lambda: (prod_root, prod_root, prod_root)  # noqa: E731
@@ -883,47 +843,73 @@ def test_opt_in_local_bridge_audit_reads_content_free_receipts_without_leaks(
     assert default_res["ok"] is False
     assert default_res["unavailable_reason"] == "UNAVAILABLE_UNAUTHORIZED"
 
-    # Explicit opt-in reads store + both receipt sources content-free
-    opt_res = audit_status.project_tv_bridge_audit_status(
-        audit_status.opt_in_local_bridge_audit_source(),
-        release,
-        production_roots=roots,
-        now_utc=now,
-    )
-    jsonschema.validate(opt_res, json.loads(BRIDGE_SCHEMA_PATH.read_text(encoding="utf-8")))
+    def project() -> dict[str, Any]:
+        result = audit_status.project_tv_bridge_audit_status(
+            audit_status.opt_in_local_bridge_audit_source(),
+            release,
+            production_roots=roots,
+            now_utc=now,
+        )
+        jsonschema.validate(result, json.loads(BRIDGE_SCHEMA_PATH.read_text(encoding="utf-8")))
+        return result
+
+    opt_res = project()
     assert opt_res["ok"] is True
     assert opt_res["source_class"] == "LOCAL_BRIDGE_AUDIT"
     assert opt_res["rows_total"] == 1
-    assert opt_res["receipt_status"] == "AVAILABLE"
-    assert opt_res["receipt_status_reason"] is None
+    assert opt_res["receipt_status"] == "PARTIAL"
+    assert opt_res["receipt_status_reason"] == "PUBLICATION_ONLY"
     rc = opt_res["receipt_counts"]
     assert rc["publication_receipts_present"] == 1
     assert rc["publication_alerts_total"] == 3
     assert rc["publication_suppressed_total"] == 1
-    assert rc["intake_table_present"] is True
-    assert rc["intake_receipts_total"] == 1
-    assert rc["intake_actionable_emitted_total"] == 1
-    assert rc["intake_receipts_by_disposition"]["ENTRY"] == 1
-
-    # Retiring intake leaves publisher receipts readable with no intake health claim.
-    intake_db.unlink()
-    publication = audit_status.project_tv_bridge_audit_status(
-        audit_status.opt_in_local_bridge_audit_source(),
-        release,
-        production_roots=roots,
-        now_utc=now,
+    assert rc["intake_table_present"] is False
+    assert rc["intake_receipts_total"] == rc["intake_actionable_emitted_total"] == 0
+    assert rc["intake_received_at_utc_max"] is None
+    assert rc["intake_receipts_by_disposition"] == dict.fromkeys(
+        ("ENTRY", "DIAGNOSTIC", "unset", "other"), 0
     )
-    jsonschema.validate(publication, json.loads(BRIDGE_SCHEMA_PATH.read_text(encoding="utf-8")))
-    assert publication["ok"] is True
-    assert publication["receipt_status"] == "PARTIAL"
-    assert publication["receipt_status_reason"] == "PUBLICATION_ONLY"
-    assert publication["receipt_counts"]["publication_alerts_total"] == 3
-    assert publication["receipt_counts"]["intake_table_present"] is False
+
+    # Neither the old standalone file nor a table left in the audit database is evidence.
+    intake_db = pack_dir / "tv_decision11_intake.duckdb"
     assert not intake_db.exists()
+    for db in (intake_db, audit_db):
+        with duckdb.connect(str(db)) as conn:
+            conn.execute(
+                "CREATE TABLE tv_intake_receipts (event_disposition VARCHAR, "
+                "actionable_preset_emitted BOOLEAN, received_at_utc VARCHAR)"
+            )
+        assert project() == opt_res
+        with duckdb.connect(str(db)) as conn:
+            conn.execute(
+                "INSERT INTO tv_intake_receipts VALUES ('ENTRY', TRUE, '2026-07-15T14:00:00Z')"
+            )
+        assert project() == opt_res
+        if db == intake_db:
+            intake_db.write_bytes(b"damaged intake")
+            assert project() == opt_res
+
+    receipt = pack_dir / "live_tv_alert_manifest.json.receipt.json"
+    other = pack_dir / "live_meta_trend_manifest.json.receipt.json"
+    other.write_bytes(b"{")
+    mixed = project()
+    assert mixed["receipt_status"] == "PARTIAL"
+    assert mixed["receipt_status_reason"] == "RECEIPT_INVALID"
+    assert mixed["receipt_counts"]["publication_receipts_present"] == 1
+    receipt.unlink()
+    broken = project()
+    assert broken["receipt_status"] == "UNAVAILABLE"
+    assert broken["receipt_status_reason"] == "RECEIPT_INVALID"
+    assert broken["receipt_counts"]["publication_receipts_invalid"] == 1
+    other.unlink()
+    missing = project()
+    assert missing["receipt_status"] == "UNAVAILABLE"
+    assert missing["receipt_status_reason"] == "NO_RECEIPT_SOURCE"
+    assert "receipt_counts" not in missing
 
     # Zero leakage of planted secrets, symbols, alert IDs, or file paths!
     wire = json.dumps(opt_res)
-    for forbidden in ("SECRET_ALERT_999", "SECRET_TICKER_XYZ", "evt_secret_777", str(prod_root)):
+    for forbidden in ("SECRET_ALERT_999", str(prod_root)):
         assert forbidden not in wire
 
 
@@ -2345,25 +2331,11 @@ def test_codex_r7_all_p1_and_p2_regressions(
     (aud_pack / "tier0_sota_tv_watchlists_live.txt.receipt.json").write_text(
         json.dumps({"schema_version": "tier0.tv-publication-receipt.v1"}), encoding="utf-8"
     )
-    intake_db = aud_pack / "tv_decision11_intake.duckdb"
-    icon = duckdb.connect(str(intake_db))
-    try:
-        icon.execute(
-            "CREATE TABLE tv_intake_receipts ("
-            "event_disposition VARCHAR, actionable_preset_emitted BOOLEAN, received_at_utc VARCHAR)"
-        )
-        icon.execute(
-            "INSERT INTO tv_intake_receipts VALUES ('ENTRY', TRUE, '2026-12-09T15:00:00.000000Z')"
-        )
-    finally:
-        icon.close()
     obs_ts = datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC)
     st_bad, reason_bad, cnt_bad = audit_status._read_content_free_receipts(
         root=aud_root,
         store_dir=aud_pack,
         observed=obs_ts,
-        inline_intake_present=False,
-        inline_intake_rows=None,
     )
     assert st_bad == "UNAVAILABLE"
     assert reason_bad == "RECEIPT_INVALID"
@@ -2379,23 +2351,13 @@ def test_codex_r7_all_p1_and_p2_regressions(
         ),
         encoding="utf-8",
     )
-    icon = duckdb.connect(str(intake_db))
-    try:
-        icon.execute("DELETE FROM tv_intake_receipts")
-        icon.execute(
-            "INSERT INTO tv_intake_receipts VALUES ('ENTRY', TRUE, '2026-12-08T14:59:30.000000Z')"
-        )
-    finally:
-        icon.close()
     st_ok, reason_ok, cnt_ok = audit_status._read_content_free_receipts(
         root=aud_root,
         store_dir=aud_pack,
         observed=obs_ts,
-        inline_intake_present=False,
-        inline_intake_rows=None,
     )
-    assert st_ok == "AVAILABLE"
-    assert reason_ok is None
+    assert st_ok == "PARTIAL"
+    assert reason_ok == "PUBLICATION_ONLY"
     assert cnt_ok is not None and cnt_ok["publication_receipts_present"] == 1
 
     # --- R7 P2-6: Empty DuckLake commits monotonically advance snapshot_version ---

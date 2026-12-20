@@ -2143,6 +2143,15 @@ def test_wave11_adr0038_and_sota_tv_ecosystem_convergence_metadata() -> None:
     from scripts.sync_manifest import validate_adr_frontmatter_and_sections
 
     adrs = validate_adr_frontmatter_and_sections(REPO_ROOT)
+    notes = (REPO_ROOT / "upstream-map.toml").read_text().splitlines()
+    for retired in (
+        "post_alert_sota_cockpit.py",
+        "tv_indicator_layout_manifest.py",
+        "cv_e2e_verifier.py",
+    ):
+        assert any(
+            line.startswith("#") and "2026-12-20" in line and retired in line for line in notes
+        )
     assert "ADR-0038" in adrs
     fm, _body = adrs["ADR-0038"]
     assert fm.status == "accepted"

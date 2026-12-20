@@ -14,6 +14,14 @@ def test_retired_tv_surfaces_are_absent() -> None:
         assert find_spec(f"tier0_sota.tv.{module}") is None
     assert not (REPO_ROOT / "docker/marimo/post_alert_sota_cockpit.py").exists()
 
+    layer = (REPO_ROOT / "docs/ARCHITECTURE_LAYER_MANIFEST.md").read_text()
+    assert "The cockpit checks the publisher manifest" not in layer
+    for adr in ("0027", "0044"):
+        history = (REPO_ROOT / f"docs/adr/ADR-{adr}.md").read_text()
+        amendment = history.split("**Amendment, 2026-12-20.**", 1)
+        assert len(amendment) == 2
+        assert "11 tools" in amendment[1].split("\n\n", 1)[0]
+
 
 def test_v2_pine_companion_loc_slots_imports_causality_and_alerts() -> None:
     raw_src = V2_PINE_PATH.read_text(encoding="utf-8")

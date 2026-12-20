@@ -1803,6 +1803,27 @@ def test_tier1_f5_bridge_prune_stale_cli_archives_legacy_and_cross_session(
     assert report["kept_count"] == 0
     assert sum(report["pruned_counts"].values()) == 1
 
+    # Age alone expires an otherwise valid same-session row.
+    row = _sample_tv_alert(
+        session="RTH", order_type="STOP_MARKET", limit_collar_bps=0, ts_utc=old_ts
+    )
+    row.update(alert_id="a" * 16, staged_at_utc=old_ts.isoformat())
+    _write_json(staged, {"presets": [row]})
+    expired = bridge.prune_and_archive_staged_presets(
+        staged_path=staged,
+        now_utc=old_ts + timedelta(minutes=2),
+        active_session="RTH",
+        max_age_ms=60_000,
+    )
+    assert expired["kept_count"] == 0
+    assert expired["pruned_counts"]["EXPIRED_SESSION"] == 1
+    legacy = bridge.load_tv_staged_preset_audit_record(
+        pack / "tv_half_auto_audit.duckdb", row["alert_id"]
+    )
+    assert legacy is not None and legacy["status"] == "EXPIRED_SESSION"
+    assert legacy["input_form"] == legacy["execution_mechanism"] == "unknown"
+    assert legacy["contract"] is None and legacy["broker_entry_order"] is None
+
 
 def test_tier1_f5_bridge_fetch_live_quote_stage_inputs_selects_boats_overnight_vs_sip_rth(
     tmp_path: Path,
@@ -2470,6 +2491,9 @@ def test_tier2_f5_tv_alert_rejects_qty_not_one_bool_confirmed_extra_and_short_co
         {"qty": True},
         {"semi_auto_confirmed": True},
         {"unexpected_extra_field": "x"},
+        {"symbol": "BAD/SYM"},
+        {"trigger_price": True},
+        {"broker_entry_order": {}},
         {"reentry_cooldown_secs": 59},
     )
     for bad in bad_overrides:
@@ -2480,7 +2504,10 @@ def test_tier2_f5_tv_alert_rejects_qty_not_one_bool_confirmed_extra_and_short_co
 
 
 def test_tier2_f5_refuse_live_endpoints_blocks_forbidden_ports_and_live_alpaca_urls() -> None:
+    bridge.refuse_live_endpoints({"note": "", "trigger_price": 4001.0})
     for port in FORBIDDEN_LIVE_PORTS:
+        with pytest.raises(ValueError):
+            bridge.refuse_live_endpoints({"nested": [{"port": float(port)}]})
         with pytest.raises(ValueError):
             bridge.refuse_live_endpoints({"endpoint": f"http://127.0.0.1:{port}"})
     with pytest.raises(ValueError):
@@ -3427,6 +3454,81 @@ def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_polic
 
     wl = _write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]})
     staged_dir = tmp_path / "tv_sota_pack"
+
+    # Exercise the surviving session validator directly, including broker wire overrides.
+    contract: dict[str, Any] = dict(
+        qty=1,
+        side="BUY",
+        session="RTH",
+        venue="ALPACA",
+        natr_pct="0.012",
+        ref_price=Decimal("100"),
+        validate_local_stop_price=True,
+    )
+    wire = dict(
+        manual_confirmation=True,
+        extended_hours=False,
+        outside_rth=False,
+        tif="GTC",
+        order_class="OTO",
+        type="LIMIT",
+        limit_price="100.05",
+        stop_price="98",
+    )
+    accepted = bridge.validate_session_preset_contract(**contract, wire_fields=wire)
+    assert accepted["validated_stop_price"] == Decimal("98.00")
+    assert accepted["limit_collar_bps"] == 0
+    for key, value in (
+        ("qty", True),
+        ("semi_auto_confirmed", True),
+        ("live_execution_enabled", True),
+        ("paper_only", False),
+        ("natr_pct", 0),
+        ("trailing_schedule", "invalid"),
+        ("order_type", "STOP_LIMIT"),
+        ("limit_collar_bps", 1),
+        ("limit_collar_bps", 101),
+        ("session", "PRE_MARKET"),
+    ):
+        invalid = contract.copy()
+        invalid[key] = value
+        with pytest.raises(ValueError):
+            bridge.validate_session_preset_contract(**invalid)
+    for key, value in (
+        ("manual_confirmation", False),
+        ("extended_hours", True),
+        ("outside_rth", True),
+        ("tif", "DAY"),
+        ("order_class", "SIMPLE"),
+        ("type", "MARKET"),
+        ("stop_loss", {}),
+        ("take_profit", {}),
+        ("notional", 100),
+        ("trail_price", 1),
+        ("trail_percent", 1),
+        ("limit_price", "100.50"),
+        ("limit_price", 0),
+        ("stop_price", 0),
+        ("stop_price", "100"),
+        ("stop_price", "97.99"),
+    ):
+        with pytest.raises(ValueError):
+            bridge.validate_session_preset_contract(**contract, wire_fields={key: value})
+    sell = contract.copy()
+    sell["side"] = "SELL"
+    for field in ("shortable", "easy_to_borrow"):
+        with pytest.raises(ValueError, match="non-ETB"):
+            bridge.validate_session_preset_contract(**sell, wire_fields={field: False})
+
+    with pytest.raises(ValueError, match="RTH OTO SELL stop"):
+        bridge.validate_rth_oto_stop_feasibility(
+            venue="ALPACA",
+            session="RTH",
+            route_side="SHORT",
+            ref_price=Decimal("0.54"),
+            entry_limit_price=Decimal("0.54"),
+            stop_price=Decimal("0.5499"),
+        )
 
     # Verify post-cutover SIP/BOATS policy in JSON and DuckDB.
     post_dec6 = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # Dec 6 21:05 ET

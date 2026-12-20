@@ -903,7 +903,28 @@ def test_native_rth_trailing_stop_helper_blocks_alpaca_zero_trail_price_gap() ->
     from alpaca.trading.requests import TrailingStopOrderRequest
 
     from tier0_sota.live.paper_farm import build_alpaca_rth_trailing_stop_request
-    from tier0_sota.tv.bridge import build_validated_alpaca_rth_trailing_stop_request
+    from tier0_sota.tv.bridge import (
+        build_validated_alpaca_rth_trailing_stop_request,
+        validate_native_trailing_stop_params,
+    )
+
+    # Both prices are inside the raw cap. Rounding to cents crosses opposite bounds.
+    for price, ref in (("0.001", "100.00"), ("1.999", "99.96")):
+        with pytest.raises(ValueError, match="Quantized trail_price"):
+            validate_native_trailing_stop_params(trail_price=price, ref_price=ref)
+    assert validate_native_trailing_stop_params(trail_price="2", ref_price="100") == (
+        Decimal("2.00"),
+        None,
+    )
+
+    for invalid in (False, float("inf"), "2.01"):
+        with pytest.raises(ValueError, match="trail_price"):
+            validate_native_trailing_stop_params(trail_price=invalid, ref_price="100")
+    minimum = build_validated_alpaca_rth_trailing_stop_request(
+        symbol="SOXL", qty=1, side="LONG", trail_percent="0.01", client_order_id="cid-min"
+    )
+    assert minimum.trail_percent == pytest.approx(0.01)
+    assert minimum.trail_price is None
 
     # Confirm pinned alpaca-py SDK gap: raw TrailingStopOrderRequest allows trail_price=0.
     raw_sdk_zero = TrailingStopOrderRequest(
