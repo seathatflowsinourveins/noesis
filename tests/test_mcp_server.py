@@ -3145,7 +3145,7 @@ def test_personal_tradingview_endpoint_left_every_shared_profile_and_launcher() 
             encoding="utf-8"
         )
     )["mcpServers"]
-    assert sorted(research) == ["alpaca-paper", "mlflow", "optuna", "tradingview"]
+    assert sorted(research) == ["alpaca-paper", "mlflow", "optuna", "pinescript-mcp"]
     # alpaca-mcp-server 2.4.1 exposes every toolset when ALPACA_TOOLSETS is unset (72 tools, ten
     # of them write orders or positions). The opt-in entry selects market-data toolsets only, so
     # the server never builds its trading-API client and registers no order-writing tool.
