@@ -2324,6 +2324,7 @@ def _validate_edgar_workflow_receipt_for_schedule(
         "filing_id": orig_filing_id.strip(),
         "original_receipt_id": orig_id,
         "original_status": wf_receipt["status"],
+        "original_usage_status": original["telemetry"].get("usage_status"),
         "original_updated_at_utc": str(wf_receipt["original_updated_at_utc"]),
         "original_run_id": wf_receipt.get("original_run_id"),
     }
@@ -2392,6 +2393,7 @@ def _finalize_systemd_edgar_receipt(
                     "original_run_id": validated_meta["original_run_id"],
                     "original_receipt_id": validated_meta["original_receipt_id"],
                     "original_status": validated_meta["original_status"],
+                    "original_usage_status": validated_meta["original_usage_status"],
                     "original_updated_at_utc": validated_meta["original_updated_at_utc"],
                     "model": model,
                     "pool_ledger_at_start": pool_ledger,
@@ -2548,6 +2550,7 @@ def pydantic_dbos_edgar_catalyst_op(
             "original_run_id": validated_meta["original_run_id"],
             "original_receipt_id": validated_meta["original_receipt_id"],
             "original_status": validated_meta["original_status"],
+            "original_usage_status": validated_meta["original_usage_status"],
             "original_updated_at_utc": validated_meta["original_updated_at_utc"],
             "deduplicated": True,
             "request_count": 0,

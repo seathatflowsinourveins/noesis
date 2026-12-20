@@ -256,9 +256,9 @@ def _parse_in_memory(body: dict[str, Any], tier: str, guard: wf.SingleRequestGua
     [
         ("match", MODEL, "standard", MODEL, MODEL, False, []),
         ("mismatch", "other", "standard", "other", "other", False, ["served_model_mismatch"]),
-        ("absent", None, "standard", "UNKNOWN", MODEL, True, []),
-        ("null", None, "standard", "UNKNOWN", MODEL, True, []),
-        ("empty", "", "standard", "UNKNOWN", MODEL, True, []),
+        ("absent", None, "standard", "UNKNOWN", MODEL, True, ["served_model_mismatch"]),
+        ("null", None, "standard", "UNKNOWN", MODEL, True, ["served_model_mismatch"]),
+        ("empty", "", "standard", "UNKNOWN", MODEL, True, ["served_model_mismatch"]),
         ("spaces", "  ", "standard", "UNKNOWN", "  ", False, ["served_model_mismatch"]),
         ("priority", MODEL, "priority", MODEL, MODEL, False, ["service_tier_not_standard"]),
         ("flex", MODEL, "flex", MODEL, MODEL, False, ["service_tier_not_standard"]),
@@ -291,7 +291,7 @@ def test_model_evidence_preserves_the_assessment(
         del body["usageMetadata"]
     guard = wf.SingleRequestGuard(max_request_bytes=10_000, sent=1)
     result = _parse_in_memory(body, tier, guard)
-    amount, source, stops, usage, facts = wf._assess_google_response(
+    amount, source, stops, usage, facts, _telemetry = wf._assess_google_response(
         result, config=evidence_context.config, guard=guard, reserved_usd=Decimal("0.0037573")
     )
     receipt = wf._run_emit_step_impl(
@@ -831,6 +831,14 @@ def test_unknown_usage_settles_at_the_worst_case_not_at_zero(
     assert receipt["pool_ledger"]["usage_source"] == "reserved_worst_case"
     assert len(wire.requests) == 1
     _assert_stopped_at_worst_case(pool, tmp_path)
+    replay = _run(pool, tmp_path)
+    assert replay["original_receipt"] == receipt
+    assert replay["original_usage_status"] == "UNMEASURED"
+    assert replay["dedup_cost_usd"] == "0" and len(wire.requests) == 1
+    for key in ("reserved_worst_case_usd", "settled_usd"):
+        altered = {**receipt, "pool_ledger": {**receipt["pool_ledger"], key: "9.99"}}
+        with pytest.raises(RuntimeError):
+            wf.validate_original_edgar_settlement(altered)
 
 
 def test_a_usage_extraction_warning_is_an_error_and_settles_at_the_worst_case(
@@ -1015,7 +1023,54 @@ def test_a_completed_filing_is_replayed_without_a_request_a_key_or_a_ledger(
 # --- The meter receipt ---------------------------------------------------------------------------
 
 
-def test_google_observation_is_not_published_to_the_meter_receipt(
+def test_over_budget_settlement_is_metered_final_and_never_retried(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    wire.body = _ok_body(
+        usageMetadata={
+            "promptTokenCount": 10000,
+            "candidatesTokenCount": 10000,
+            "totalTokenCount": 20000,
+        }
+    )
+    config: dict[str, Any] = {
+        "daily_budget_usd": Decimal("0.02"),
+        "genai_meter_receipt_dir": tmp_path / "meter",
+    }
+    receipt = _run(pool, tmp_path, **config)
+    assert receipt["status"] == "STOPPED_SETTLE_ABOVE_RESERVE"
+    assert "daily_budget_exceeded" in receipt["stop_flags"]
+    assert receipt["genai_meter_receipt"]["written"]
+    assert Decimal(_settle(pool)["amount_usd"]) > Decimal("0.02")
+    assert _run(pool, tmp_path, **config)["original_receipt"] == receipt
+    assert len(wire.requests) == 1
+
+
+def test_paid_edgar_refuses_proxy_before_reserving(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BANKED_API_TRANSPORT", "omniroute-direct")
+    monkeypatch.setenv("OMNIROUTE_EMERGENCY_FALLBACK", "false")
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:20128")
+    with pytest.raises(PermissionError, match="omniroute-direct"):
+        _run(funded_google_pool, tmp_path)
+    assert funded_google_pool.kinds() == ["opening"]
+    assert not wire.requests
+
+
+def test_missing_wire_model_stops_without_credit_and_keeps_receipt(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    del wire.body["modelVersion"]
+    receipt = _run(funded_google_pool, tmp_path)
+    assert receipt["status"] == "STOPPED_SERVED_MODEL_MISMATCH"
+    assert receipt["google_response"]["served_model"] == "UNKNOWN"
+    assert receipt["genai_meter_receipt"]["written"]
+    _assert_stopped_at_worst_case(funded_google_pool, tmp_path)
+
+
+def test_google_edgar_requires_and_publishes_item_500_receipt(
     funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The historical exclusion is reversed. Refuse missing or unusable destinations."""
@@ -1044,10 +1099,11 @@ def test_edgar_timer_two_run_ids_one_funded_submission(
     funded_google_pool: Any,
     wire: Wire,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from contextlib import redirect_stdout
     from dataclasses import replace
     from datetime import UTC, datetime
+    from io import StringIO
 
     from tests.test_item827_google_meter_and_jobs import (
         _EDGAR_SERVICE,
@@ -1086,15 +1142,19 @@ def test_edgar_timer_two_run_ids_one_funded_submission(
     monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_run)
     code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
     path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
-    capsys.readouterr()
-    exec(code, {})  # noqa: S102
-    first_stdout = json.loads(capsys.readouterr().out)
+
+    # DBOS keeps its stderr handler between initializations. Capture only the CLI stdout.
+    def run_timer() -> dict[str, Any]:
+        with redirect_stdout(StringIO()) as output:
+            exec(code, {})  # noqa: S102
+        return json.loads(output.getvalue())
+
+    first_stdout = run_timer()
     assert first_stdout["status"] == "OK" and first_stdout["deduplicated"] is False
     first = json.loads(path.read_text())["workflow_receipt"]
     assert first["status"] == "OK" and first["deduplicated"] is False
     ledger = pool.ledger.path.read_bytes()
-    exec(code, {})  # noqa: S102
-    replay_stdout = json.loads(capsys.readouterr().out)
+    replay_stdout = run_timer()
     replay_raw = path.read_text()
     replay = json.loads(replay_raw)
     assert replay_stdout["status"] == "REUSED" and replay_stdout["deduplicated"] is True

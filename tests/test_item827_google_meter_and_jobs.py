@@ -377,14 +377,16 @@ def _fake_result(
 
 
 def _assess(result: Any, tmp_path: Path, *, sent: int = 1) -> tuple[Any, ...]:
-    guard = wf.SingleRequestGuard(max_request_bytes=10_000, sent=sent)
+    guard = wf.SingleRequestGuard(
+        max_request_bytes=10_000, sent=sent, raw_model_version=result.response.model_name
+    )
     return wf._assess_google_response(
         result, config=_google_config(tmp_path), guard=guard, reserved_usd=Decimal("0.0037525")
     )
 
 
 def test_a_clean_google_response_settles_at_what_the_provider_reported(tmp_path: Path) -> None:
-    amount, source, flags, usage, facts = _assess(_fake_result(), tmp_path)
+    amount, source, flags, usage, facts, _telemetry = _assess(_fake_result(), tmp_path)
     assert amount == (Decimal(900) * Decimal("0.30") + Decimal(150) * Decimal("2.50")) / MILLION
     assert source == "provider_usage"
     assert flags == []
@@ -416,7 +418,7 @@ def test_a_clean_google_response_settles_at_what_the_provider_reported(tmp_path:
 def test_a_flagged_google_response_settles_at_the_worst_case(
     tmp_path: Path, result_kwargs: dict[str, Any], sent: int, flag: str
 ) -> None:
-    amount, source, flags, _usage, _facts = _assess(
+    amount, source, flags, _usage, _facts, _telemetry = _assess(
         _fake_result(**result_kwargs), tmp_path, sent=sent
     )
     assert flags == [flag]
@@ -428,7 +430,7 @@ def test_a_flagged_google_response_settles_at_the_worst_case(
 def test_unknown_usage_of_a_google_response_settles_at_the_worst_case(
     tmp_path: Path, tokens: dict[str, Any]
 ) -> None:
-    amount, source, flags, usage, facts = _assess(_fake_result(**tokens), tmp_path)
+    amount, source, flags, usage, facts, _telemetry = _assess(_fake_result(**tokens), tmp_path)
     assert (amount, source) == (Decimal("0.0037525"), "reserved_worst_case")
     # Unknown usage is recorded; unlike a flag, it does not by itself stop the job.
     assert flags == []

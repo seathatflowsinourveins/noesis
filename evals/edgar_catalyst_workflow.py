@@ -538,17 +538,36 @@ def _edgar_request_window_seconds(config: WorkflowRunConfig) -> float:
 
 
 def validate_original_edgar_settlement(original: Mapping[str, Any]) -> None:
-    """Only a measured, single-call original can substantiate funded reuse."""
+    """Reconcile the original charge with measured usage or its full reservation."""
     run_id = original.get("run_id")
-    if (
-        not isinstance(run_id, str)
-        or not run_id.strip()
-        or original.get("offline", False) is not False
-    ):
-        raise RuntimeError("Missing funded EDGAR run identity")
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise RuntimeError("Missing funded EDGAR run_id")
+    if original.get("offline", False) is not False:
+        raise RuntimeError("Offline EDGAR cannot substantiate funded reuse")
     telemetry = original.get("telemetry")
     ledger = original.get("pool_ledger")
-    cost = telemetry.get("estimated_total_cost_usd") if isinstance(telemetry, Mapping) else None
+    if not isinstance(telemetry, Mapping) or not isinstance(ledger, Mapping):
+        raise RuntimeError("Missing original EDGAR cost or settlement")
+    cost = telemetry.get("estimated_total_cost_usd")
+    google = original.get("google_response")
+    if ledger.get("usage_source") == USAGE_SOURCE_WORST_CASE:
+        if (
+            cost is not None
+            or telemetry.get("provider") != "google"
+            or telemetry.get("usage_status") != "UNMEASURED"
+            or telemetry.get("usage_measured") is not False
+            or not isinstance(google, Mapping)
+            or google.get("usage_known") is not False
+            or ledger.get("reserved_worst_case_usd") != original.get("projected_worst_case_usd")
+        ):
+            raise RuntimeError("Unverified unmeasured EDGAR settlement")
+        cost = ledger.get("reserved_worst_case_usd")
+    elif (
+        telemetry.get("usage_measured") is False
+        or telemetry.get("usage_status") == "UNMEASURED"
+        or (isinstance(google, Mapping) and google.get("usage_known") is False)
+    ):
+        raise RuntimeError("Unmeasured EDGAR usage requires a full reservation settlement")
     if (
         not isinstance(cost, str)
         or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?", cost)
@@ -556,8 +575,7 @@ def validate_original_edgar_settlement(original: Mapping[str, Any]) -> None:
     ):
         raise RuntimeError("Missing or invalid original EDGAR cost")
     if (
-        not isinstance(ledger, Mapping)
-        or ledger.get("settled_usd") != cost
+        ledger.get("settled_usd") != cost
         or type(original.get("request_count")) is not int
         or original["request_count"] != 1
     ):
@@ -794,6 +812,12 @@ def _authenticate_existing_record(
         "request_count": 0,
         "dedup_cost_usd": "0",
         "original_receipt": dict(original),
+        **(
+            {"original_usage_status": "UNMEASURED"}
+            if isinstance(original.get("telemetry"), Mapping)
+            and original["telemetry"].get("usage_status") == "UNMEASURED"
+            else {}
+        ),
     }
 
 
@@ -1231,11 +1255,11 @@ def _funded_run_gate(
     immediately before dispatch. Other providers have no funded pool.
     Returns the config with `prior_daily_spend_usd` taken from the ledger.
     """
-    resolve_banked_api_transport(
-        mode=config.transport,
-        model=config.model,
-        base_url=config.omniroute_base_url,
-    )
+    if (
+        preflight["transport"]["mode"] == "omniroute-direct"
+        or os.environ.get("BANKED_API_TRANSPORT", "").strip().lower() == "omniroute-direct"
+    ):
+        raise PermissionError("Funded Google EDGAR refuses omniroute-direct dispatch")
     if config.provider != "google":
         raise PermissionError("Only Google credits have a funded pool")
     config = replace(
@@ -1462,16 +1486,6 @@ def _build_live_google_model(
     `GOOGLE_GEMINI_BASE_URL`. `HttpRetryOptions(attempts=1)` is one attempt by the SDK.
     """
     key = resolve_google_api_key(explicit_key=api_key)
-    transport = resolve_banked_api_transport(
-        mode=config.transport,
-        model=config.model,
-        base_url=config.omniroute_base_url,
-    )
-    resolved_base_url = (
-        transport.base_url
-        if transport.mode == "omniroute-direct" and transport.base_url is not None
-        else DEFAULT_GOOGLE_API_BASE
-    )
     guard = SingleRequestGuard(max_request_bytes=max_request_bytes)
     http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
     http_client.event_hooks = {"request": [guard], "response": [guard.validate_response]}
@@ -1479,7 +1493,7 @@ def _build_live_google_model(
     provider = importlib.import_module("pydantic_ai.providers.google").GoogleProvider(
         api_key=key,
         http_client=http_client,
-        base_url=resolved_base_url,
+        base_url=DEFAULT_GOOGLE_API_BASE,
         retry_options=retry_options,
     )
     model = importlib.import_module("pydantic_ai.models.google").GoogleModel(
@@ -1963,15 +1977,13 @@ def _assess_google_response(
     guard: SingleRequestGuard,
     reserved_usd: Decimal,
     as_of: datetime | None = None,
-) -> tuple[Decimal, UsageSource, list[str], dict[str, Any] | None, dict[str, Any]]:
+) -> tuple[
+    Decimal, UsageSource, list[str], dict[str, Any] | None, dict[str, Any], PromptCacheTelemetry
+]:
     """Decide what a funded Gemini call settles at, and what stops the job after it.
 
-    Returns the settle amount, its usage source, the stop flags, the usage map and the response
-    facts. A stop flag means the reserve is settled at its worst case and the receipt's status is
-    not OK: more or fewer than one request went out, the response names another model, or it
-    reports a service tier other than standard. Unknown usage also settles at the worst case and
-    is recorded in the facts; like an unmeasured call on the other providers, it does not by
-    itself fail the run.
+    A request-count, served-model or tier mismatch stops the run. Unmeasured usage
+    alone settles at the full reservation and allows a valid brief to be reused.
     """
     facts = extract_google_response_facts(
         result, requested_model=config.model, raw_model_version=guard.raw_model_version
@@ -1980,8 +1992,7 @@ def _assess_google_response(
     flags: list[str] = []
     if guard.sent != 1 or getattr(usage_obj, "requests", None) != 1:
         flags.append("request_count_not_one")
-    sdk_name = facts["sdk_model_name"]
-    if sdk_name is None or _normalize_model_id(sdk_name) != _normalize_model_id(config.model):
+    if _normalize_model_id(facts["served_model"]) != _normalize_model_id(config.model):
         flags.append("served_model_mismatch")
     if facts["service_tier"] is not None and facts["service_tier"] != "standard":
         flags.append("service_tier_not_standard")
@@ -1992,13 +2003,15 @@ def _assess_google_response(
         model=config.model,
         is_batch=False,
         cache_ttl=GOOGLE_IMPLICIT_CACHE,
+        is_warmup=config.is_single_shot_cold_cache,
+        prior_daily_spend_usd=config.prior_daily_spend_usd,
         as_of=as_of,
     )
     cost = telemetry.estimated_total_cost_usd
     facts["usage_known"] = bool(telemetry.usage_measured and cost is not None)
     if flags or cost is None or not telemetry.usage_measured:
-        return reserved_usd, USAGE_SOURCE_WORST_CASE, flags, usage_dict, facts
-    return cost, USAGE_SOURCE_PROVIDER, flags, usage_dict, facts
+        return reserved_usd, USAGE_SOURCE_WORST_CASE, flags, usage_dict, facts, telemetry
+    return cost, USAGE_SOURCE_PROVIDER, flags, usage_dict, facts, telemetry
 
 
 def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
@@ -2091,6 +2104,16 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     settlement = None
     result = None
     settle_now: datetime | None = None
+    # A failed response still consumes its reservation. Prepare an unmeasured observation
+    # before dispatch so even usage extraction errors leave a receipt.
+    telemetry = compute_prompt_cache_telemetry(
+        None,
+        provider="google",
+        model=ctx.config.model,
+        cache_ttl=GOOGLE_IMPLICIT_CACHE,
+        is_warmup=ctx.config.is_single_shot_cold_cache,
+    )
+    provider_facts = extract_provider_run_facts(None)
     try:
         try:
             with warnings.catch_warnings():
@@ -2106,12 +2129,15 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
                 brief = CatalystTriageBrief.model_validate(brief)
             # Capture ONE settlement instant for assessment, ledger settlement, and telemetry.
             settle_now = clock()
-            settle_usd, settle_source, stop_flags, usage_dict, facts = _assess_google_response(
-                result,
-                config=ctx.config,
-                guard=guard,
-                reserved_usd=reservation.amount_usd,
-                as_of=settle_now,
+            provider_facts = extract_provider_run_facts(result)
+            settle_usd, settle_source, stop_flags, usage_dict, facts, telemetry = (
+                _assess_google_response(
+                    result,
+                    config=ctx.config,
+                    guard=guard,
+                    reserved_usd=reservation.amount_usd,
+                    as_of=settle_now,
+                )
             )
             brief_flag, brief_validation_error = _validate_fresh_brief_binding(
                 brief.model_dump(mode="json"),
@@ -2135,33 +2161,33 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     finally:
         if settle_now is None:
             settle_now = clock()
+        provider_time = provider_facts["provider_event_at_utc"]
+        ahead = provider_time is not None and datetime.fromisoformat(provider_time) > settle_now
         settlement = ledger.settle(
             reservation, amount_usd=settle_usd, usage_source=settle_source, now=settle_now
         )
-        # The model step can fail or DBOS can stop before emit. Publish exactly
-        # once per reservation, including unmeasured usage on transport errors.
         meter_receipt = publish_genai_meter_observation(
-            compute_prompt_cache_telemetry(
-                usage_dict,
-                provider="google",
-                model=ctx.config.model,
-                cache_ttl=GOOGLE_IMPLICIT_CACHE,
-                is_warmup=ctx.config.is_single_shot_cold_cache,
-                daily_budget_usd=ctx.config.daily_budget_usd,
-                prior_daily_spend_usd=ctx.config.prior_daily_spend_usd,
-                as_of=settle_now,
-            ),
+            telemetry,
             workload="sec_catalyst",
             observation_id=f"edgar-catalyst-{reservation.entry_id}",
             receipt_dir=ctx.config.genai_meter_receipt_dir,
-            provider_event_at_utc=extract_provider_run_facts(result)["provider_event_at_utc"],
+            provider_event_at_utc=None if ahead else provider_time,
+            now_utc=settle_now,
         )
+        meter_receipt["provider_time_used"] = provider_time is not None and not ahead
+        if ahead:
+            meter_receipt["provider_time_rejected_reason"] = "after_settlement"
     if settlement.above_reserve:
         stop_flags.append("settle_above_reserve")
+    if (
+        ctx.config.daily_budget_usd is not None
+        and ctx.config.prior_daily_spend_usd + settle_usd > ctx.config.daily_budget_usd
+    ):
+        stop_flags.append("daily_budget_exceeded")
     submit_payload: dict[str, Any] = {
         "brief": brief.model_dump(mode="json"),
         "usage": usage_dict,
-        **extract_provider_run_facts(result),
+        **provider_facts,
         "google_response": facts,
         "stop_flags": stop_flags,
         "genai_meter_receipt": meter_receipt,
@@ -2202,7 +2228,6 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         is_batch=False,
         cache_ttl=resolved_cache_ttl,
         is_warmup=ctx.config.is_single_shot_cold_cache,
-        daily_budget_usd=ctx.config.daily_budget_usd,
         prior_daily_spend_usd=ctx.config.prior_daily_spend_usd,
         as_of=emit_now,
     )

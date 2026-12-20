@@ -1093,6 +1093,38 @@ def test_f2_dagster_and_systemd_reject_direct_mock_bypasses(
     assert funded_google_pool.kinds() == ["opening"]
 
 
+def test_f2_legacy_funded_replay_refuses_missing_run_id(
+    tmp_path: Path,
+) -> None:
+    digest = _digest("acc-legacy-001")
+    cfg = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("0.50"),
+        provider="google",
+        model="gemini-4-neon",
+        max_output_tokens=5120,
+        state_dir=tmp_path / "suffixed",
+    )
+    v2_idem = wf.compute_filing_idempotency_digest(digest, provider="google", model="gemini-4-neon")
+    legacy_filing_id = "acc-legacy-001-run-abcdef012345"
+    legacy_key = wf._legacy_invocation_digest(replace(digest, filing_id=legacy_filing_id), cfg)
+    assert legacy_key != v2_idem
+    legacy_receipt = _valid_receipt(
+        filing_id=legacy_filing_id,
+        idem_digest=legacy_key,
+        run_id=None,
+    )
+    _seed_sqlite_row(
+        tmp_path / "suffixed" / "idempotency_register.sqlite",
+        key=legacy_key,
+        db_status="COMPLETED",
+        receipt_json=json.dumps(legacy_receipt),
+        updated_at_utc=NOW.isoformat().replace("+00:00", "Z"),
+    )
+
+    with pytest.raises(RuntimeError, match="run_id"):
+        wf.run_edgar_catalyst_workflow(digest, cfg, use_dbos=False, clock=lambda: NOW)
+
+
 def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
     tmp_path: Path,
 ) -> None:
@@ -1621,8 +1653,10 @@ def test_f4_edgar_and_promptfoo_thread_clock_into_gemini4_reserve_and_settle(
             details={"thoughts_tokens": 10},
         ),
     )
-    guard = wf.SingleRequestGuard(max_request_bytes=in_bytes, sent=1)
-    settle_post, source_post, flags_post, _u, _f = wf._assess_google_response(
+    guard = wf.SingleRequestGuard(
+        max_request_bytes=in_bytes, sent=1, raw_model_version="gemini-4-neon"
+    )
+    settle_post, source_post, flags_post, _u, _f, _telemetry = wf._assess_google_response(
         fake_result,
         config=cfg,
         guard=guard,
@@ -1676,7 +1710,7 @@ def _install_offline_funded_google_edgar(
                     model_name="gemini-4-neon",
                     provider_details={"finish_reason": "STOP", "service_tier": "standard"},
                     provider_response_id="resp-f4-neon",
-                    timestamp=datetime.now(UTC),
+                    timestamp=POST_2027_01_12_PLUS_1S,
                 ),
             )
 
@@ -1800,6 +1834,12 @@ def test_f4_edgar_boundary_straddle_refuses_tight_cap_before_invocation(
     )
     assert ctrl_calls == [1]
     assert ctrl_res["status"] == "OK"
+    meter = ctrl_res["genai_meter_receipt"]
+    assert meter["written"] and meter["provider_time_used"] is False
+    assert meter["provider_time_rejected_reason"] == "after_settlement"
+    saved = json.loads((tmp_path / "manifests" / meter["filename"]).read_text())
+    assert saved["provider_event_at_utc"] is None
+    assert datetime.fromisoformat(saved["source_generated_at_utc"]) == PRE_WINDOW_2027_01_11
     assert ctrl_res["pool_ledger"]["settle_above_reserve"] is False
     assert Decimal(ctrl_res["pool_ledger"]["settled_usd"]) == pre_only_cap
     assert Decimal(ctrl_res["telemetry"]["estimated_total_cost_usd"]) == pre_only_cap
