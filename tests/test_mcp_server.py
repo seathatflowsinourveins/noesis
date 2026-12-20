@@ -472,7 +472,7 @@ def test_mcp_watchlist_tv_sync(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    # Verify get_live_watchlist_manifest exposes sibling staged_tv_presets & tv_order_presets.
+    # Order cards are outside the checked document set.
     (staged_p.parent / "tv_order_presets.json").write_text(
         json.dumps(
             {
@@ -505,9 +505,17 @@ def test_mcp_watchlist_tv_sync(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
+    from tests.tv_pack_fixtures import complete_pack
+
+    assert mcp_srv.get_live_watchlist_manifest(str(staged_p))["ok"] is False
+    missing = mcp_srv.get_live_watchlist_manifest(str(movers_p))["tv_sync"]
+    assert missing["staged_tv_presets_count"] is None and missing["ticket_pack"]["reason"]
+    (staged_p.parent / "live_half_auto_tickets.json").write_text("{}")
+    complete_pack(staged_p.parent)
     wl_res = mcp_srv.get_live_watchlist_manifest(str(movers_p))
     assert wl_res["ok"] is True
     tv_sync = wl_res["tv_sync"]
+    assert tv_sync["tickets_count"] is None and tv_sync["ticket_pack"]["reason"]
     assert tv_sync["staged_tv_presets_count"] == 1
     assert tv_sync["staged_tv_presets"][0]["symbol"] == "DRAM"
     assert tv_sync["staged_tv_presets"][0]["sessions_covered"] == [
@@ -516,16 +524,15 @@ def test_mcp_watchlist_tv_sync(tmp_path: Path) -> None:
         "PRE_MARKET",
         "RTH",
     ]
-    assert tv_sync["tv_order_presets_count"] == 1
-    assert tv_sync["tv_order_presets_venue_profile"] == "ALPACA_PAPER_1000"
+    assert "tv_order_presets_count" not in tv_sync
     assert "watchlist_sync_payload_counts" not in tv_sync
     assert [row["symbol"] for row in tv_sync["early_mover_rankings"]] == ["DRAM"]
 
-    # Direct read of tv_order_presets.json and staged_tv_presets.json also admitted fail-closed.
+    # Only members returned by the shared reader are available.
     assert mcp_srv.get_live_watchlist_manifest(str(staged_p))["ok"] is True
     assert (
         mcp_srv.get_live_watchlist_manifest(str(staged_p.parent / "tv_order_presets.json"))["ok"]
-        is True
+        is False
     )
 
 
@@ -678,6 +685,7 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
                     "tradingview_official_mcp": {
                         "authenticated": True,
                         "status": "AUTHENTICATED_VERIFIED_LIVE",
+                        "cloud_pine_compiles": {"one": {"sha256_matches_cloud": True}},
                     }
                 },
             }
@@ -723,6 +731,11 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
         encoding="utf-8",
     )
 
+    from tests.tv_pack_fixtures import complete_pack
+
+    unchecked = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot()
+    assert unchecked["staged_presets_count"] is None
+    complete_pack(tv_pack)
     ok_res = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
     assert ok_res["ok"] is True
     assert ok_res["read_only"] is True
@@ -748,7 +761,7 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     assert ok_res["approaching_reversals"][0]["symbol"] == "TSLA"
     assert ok_res["approaching_reversals"][0]["reconcile_level_px"] == pytest.approx(252.4)
     assert ok_res["tv_sync_status"]["official_tv_mcp_authenticated"] is True
-    assert ok_res["tv_sync_status"]["auth_status_consistent"] is True
+    assert ok_res["tv_sync_status"]["available"] is True
     assert ok_res["tv_sync_status"]["pine_cloud_sha256_matches_count"] == 1
     assert ok_res["tv_sync_status"]["grand_rank_alerts_count"] == 2
     assert ok_res["staged_presets_count"] == 1
@@ -761,7 +774,7 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     (tv_pack / "tv_upstream_sota_convergence_manifest.json").symlink_to(outside)
     escaped = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot()
     assert escaped["ok"] is False
-    assert "tv_convergence" in escaped["refused"]
+    assert "tv_pack" in escaped["refused"]
 
 
 def test_mcp_wave3_dual_lists_mega_trend_and_1000rpm_gain_protect(
@@ -1033,6 +1046,8 @@ def test_watchlist_rankings_ignore_retired_pack_payload(
         (pack / "live_half_auto_tickets.json").write_text(
             json.dumps({"tickets": [{"symbol": "FTKT"}]})
         )
+    else:
+        (pack / "live_half_auto_tickets.json").write_text("{}")
     if schema:
         (pack / "tv_watchlist_sync_payload.json").write_text(
             json.dumps(
@@ -1043,6 +1058,9 @@ def test_watchlist_rankings_ignore_retired_pack_payload(
                 }
             )
         )
+    from tests.tv_pack_fixtures import complete_pack
+
+    complete_pack(pack)
     result = mcp_srv.get_live_watchlist_manifest(str(movers))
     assert result["ok"]
     assert "watchlist_sync_payload_counts" not in result["tv_sync"]

@@ -47,7 +47,6 @@ from tier0_sota.live.sip_outcome_grader import (
     SipForwardOutcome,
     SipHoldoutViolationError,
     assert_sip_timestamp_allowed,
-    compute_decimal_profit_factor,
     compute_et_rth_close_utc,
     compute_exact_decimal_return_bps,
     grade_sip_forward_outcomes,
@@ -201,7 +200,6 @@ class HorizonSummaryRow(BaseModel):
 
     n_graded: int = Field(ge=0)
     mean_bps: str | None = None
-    profit_factor: str | None = None
 
 
 class FalsePositiveAuditSummary(BaseModel):
@@ -224,9 +222,10 @@ class AlertAfterCohortSummary(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     alerts_total: int = Field(ge=0)
+    grade_note: Literal["bar-close grade, not yet checked"] = "bar-close grade, not yet checked"
     graded_count: int = Field(ge=0)
     right_censored_count: int = Field(ge=0)
-    by_horizon_decimal_pf: dict[Literal["1m", "5m", "15m", "60m"], HorizonSummaryRow]
+    by_horizon: dict[Literal["1m", "5m", "15m", "60m"], HorizonSummaryRow]
     false_positive_audit: FalsePositiveAuditSummary
 
 
@@ -784,13 +783,11 @@ def build_alert_after_performance_manifest(
     def _horizon_summary(key: Literal["1m", "5m", "15m", "60m"]) -> HorizonSummaryRow:
         vals = horizon_vals[key]
         if not vals:
-            return HorizonSummaryRow(n_graded=0, mean_bps=None, profit_factor=None)
+            return HorizonSummaryRow(n_graded=0)
         mean_val = sum(vals, ZERO_DECIMAL) / Decimal(len(vals))
-        pf_val = compute_decimal_profit_factor(vals)
         return HorizonSummaryRow(
             n_graded=len(vals),
             mean_bps=_dec_str(mean_val),
-            profit_factor=_dec_str(pf_val, places=4),
         )
 
     fp_ratio: float | None = (
@@ -809,7 +806,7 @@ def build_alert_after_performance_manifest(
             alerts_total=len(events),
             graded_count=graded_count,
             right_censored_count=right_censored_count,
-            by_horizon_decimal_pf={
+            by_horizon={
                 "1m": _horizon_summary("1m"),
                 "5m": _horizon_summary("5m"),
                 "15m": _horizon_summary("15m"),

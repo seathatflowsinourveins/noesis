@@ -329,6 +329,7 @@ def test_gap_tv_09_alert_after_performance_manifest_and_parquet_export(tmp_path:
     assert manifest["holdout_outcome_reads"] == 0
 
     summary = manifest["cohort_summary"]
+    assert "profit_factor" not in json.dumps(summary)
     assert summary["alerts_total"] == 3
     assert summary["graded_count"] == 2  # CASE_UNCONF blocked by DetPreGate
     fp = summary["false_positive_audit"]

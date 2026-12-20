@@ -912,99 +912,121 @@ def _read_json_optional(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _collect_tv_compounding_summary(
-    target_manifest_dir: Path, paper_doc: dict[str, Any]
-) -> dict[str, Any]:
-    """Merge Paper Farm TV telemetry, tv_compounding_manifest.json & movers scanner stats."""
-    perf_tv = (
-        dict(paper_doc["tv_half_auto"]) if isinstance(paper_doc.get("tv_half_auto"), dict) else {}
-    )
-    pack_dir = target_manifest_dir / "tv_sota_pack"
-    comp_doc = _read_json_optional(pack_dir / "tv_compounding_manifest.json")
-    tickets_doc = _read_json_optional(pack_dir / "live_half_auto_tickets.json")
-    movers_doc = _read_json_optional(target_manifest_dir / "live_whole_market_movers_manifest.json")
+def _summarize_starred_frontier(starred_doc: dict[str, Any]) -> dict[str, Any]:
+    def _sub_dict(doc: dict[str, Any], key: str) -> dict[str, Any]:
+        val = doc.get(key)
+        return val if isinstance(val, dict) else {}
 
-    m_entries = [e for e in (movers_doc.get("entries") or ()) if isinstance(e, dict)]
-    t_list = [t for t in (tickets_doc.get("tickets") or ()) if isinstance(t, dict)]
-    s_list = [s for s in (tickets_doc.get("standby_presets") or ()) if isinstance(s, dict)]
-
-    tickets_count = int(
-        comp_doc.get("tickets_count") or perf_tv.get("tickets_count") or len(t_list)
+    starred_summary_block = _sub_dict(starred_doc, "summary")
+    starred_versions = _sub_dict(starred_doc, "versions")
+    starred_engines = _sub_dict(starred_doc, "engines") or _sub_dict(starred_doc, "capabilities")
+    verified = sum(
+        (v.get("status") == "VERIFIED_PASS" if isinstance(v, dict) else v is True)
+        for v in starred_engines.values()
     )
-    ready_count = int(
-        comp_doc.get("ready_tickets_count")
-        or perf_tv.get("ready_tickets_count")
-        or sum(1 for t in t_list if str(t.get("action_gate") or "").startswith("READY_HALF_AUTO"))
-    )
-    standby_count = int(
-        comp_doc.get("standby_presets_count") or perf_tv.get("standby_presets_count") or len(s_list)
-    )
-    staged_total = int(perf_tv.get("staged_presets_total") or comp_doc.get("staged_count") or 0)
-    audit_rows = int(comp_doc.get("duckdb_audit_rows") or perf_tv.get("duckdb_audit_rows") or 0)
-    uv_count = max(
-        int(comp_doc.get("unusual_vol_count") or 0)
-        + int(comp_doc.get("standby_unusual_vol_count") or 0),
-        int(perf_tv.get("unusual_vol_count") or 0),
-        sum(1 for e in m_entries if e.get("unusual_volume_buildup") is True),
-    )
-    dp_hits = max(
-        int(comp_doc.get("darkpool_hits_count") or 0)
-        + int(comp_doc.get("standby_darkpool_hits_count") or 0),
-        int(perf_tv.get("darkpool_hits_count") or 0),
-        sum(
-            1
-            for e in m_entries
-            if isinstance(e.get("darkpool_trf_ratio"), (int, float))
-            and float(e["darkpool_trf_ratio"]) >= 0.35
-        ),
-    )
-    dp_covered = max(
-        int(comp_doc.get("darkpool_trf_covered_count") or 0),
-        int(perf_tv.get("darkpool_trf_covered_count") or 0),
-        sum(1 for e in m_entries if isinstance(e.get("darkpool_trf_ratio"), (int, float))),
-    )
-    pine_shas = (
-        dict(comp_doc["pine_shas"])
-        if isinstance(comp_doc.get("pine_shas"), dict)
-        else (dict(perf_tv["pine_shas"]) if isinstance(perf_tv.get("pine_shas"), dict) else {})
-    )
-    pine_omni_sha = comp_doc.get("pine_omni_sha256") or perf_tv.get("pine_omni_sha256")
-    macro = (
-        movers_doc.get("macro_regime")
-        or comp_doc.get("macro_regime")
-        or tickets_doc.get("macro_regime")
-        or {}
+    starred_all_ok = (
+        starred_summary_block.get(
+            "all_engines_pass",
+            starred_doc.get(
+                "all_ok",
+                starred_doc.get("ok", bool(starred_engines) and verified == len(starred_engines)),
+            ),
+        )
+        is True
     )
     return {
+        "present": bool(starred_doc),
+        "schema_version": starred_doc.get("schema_version"),
+        "generated_at_utc": starred_doc.get("generated_at_utc"),
+        "all_engines_ok": starred_all_ok,
+        "engines_verified_pass": starred_summary_block.get("engines_verified_pass", verified),
+        "engines_total": starred_summary_block.get("engines_total", len(starred_engines)),
+        "graduated_packages": list(
+            starred_doc.get("graduated_packages") or sorted(starred_versions)
+        ),
+    }
+
+
+def _collect_tv_compounding_summary(
+    target_manifest_dir: Path, paper_doc: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Use only the checked generation, even when paper has an older snapshot."""
+    from tier0_sota.tv.tickets import read_ticket_pack
+
+    state, docs = read_ticket_pack(target_manifest_dir / "tv_sota_pack")
+    comp = docs.get("tv_compounding_manifest", {})
+    movers = _read_json_optional(target_manifest_dir / "live_whole_market_movers_manifest.json")
+    entries = movers.get("entries")
+    macro = movers.get("macro_regime") or comp.get("macro_regime")
+    shas = comp.get("pine_shas")
+    counts = {
+        key: comp[key] if type(comp.get(key)) is int else None
+        for key in (
+            "tickets_count",
+            "ready_tickets_count",
+            "standby_presets_count",
+            "staged_presets_total",
+            "duckdb_audit_rows",
+            "darkpool_trf_covered_count",
+        )
+    }
+    for key in ("unusual_vol_count", "darkpool_hits_count"):
+        active, standby = comp.get(key), comp.get(f"standby_{key}")
+        counts[key] = active + standby if type(active) is int and type(standby) is int else None
+    counts["pine_scripts_hashed"] = len(shas) if isinstance(shas, dict) else None
+    return {
+        **state,
+        **counts,
+        "reason": state["reason"] or ("MISSING_TV_FIGURES" if None in counts.values() else None),
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
         "qty": 1,
-        "active_session": str(
-            comp_doc.get("active_session")
-            or perf_tv.get("active_session")
-            or tickets_doc.get("active_session")
-            or "CLOSED"
-        ),
-        "tickets_count": tickets_count,
-        "ready_tickets_count": ready_count,
-        "standby_presets_count": standby_count,
-        "staged_presets_total": staged_total,
-        "duckdb_audit_rows": audit_rows,
-        "unusual_vol_count": uv_count,
-        "darkpool_hits_count": dp_hits,
-        "darkpool_trf_covered_count": dp_covered,
-        "scanner_ranked_count": len(m_entries) or int(perf_tv.get("scanner_ranked_count") or 0),
+        "active_session": comp.get("active_session"),
+        "scanner_ranked_count": len(entries) if isinstance(entries, list) else None,
         "scanner_extreme_eligible_count": sum(
-            1 for e in m_entries if e.get("extreme_mover_eligible") is True
+            isinstance(e, dict) and e.get("extreme_mover_eligible") is True for e in entries
         )
-        or int(perf_tv.get("scanner_extreme_eligible_count") or 0),
-        "macro_regime": int(macro.get("regime", 0)) if isinstance(macro, dict) else 0,
-        "macro_regime_label": (
-            str(macro.get("regime_label") or "NEUTRAL") if isinstance(macro, dict) else "NEUTRAL"
-        ),
-        "pine_omni_sha256": pine_omni_sha,
-        "pine_shas": pine_shas,
+        if isinstance(entries, list)
+        else None,
+        "macro_regime": macro.get("regime") if isinstance(macro, dict) else None,
+        "macro_regime_label": macro.get("regime_label") if isinstance(macro, dict) else None,
+        "pine_shas": shas if isinstance(shas, dict) else {},
     }
+
+
+def _compounding_verdict(
+    sim_delta_oos: float | None,
+    sota_oos_bps: float | None,
+    paper_cf: Mapping[str, Any],
+    live_cf: Mapping[str, Any],
+) -> tuple[str, dict[str, str]]:
+    avoided = [
+        v
+        for v in (paper_cf.get("avoided_bleed_usd"), live_cf.get("avoided_bleed_usd"))
+        if v is not None
+    ]
+    counterfactual_status = {}
+    for name, arm in (("paper", paper_cf), ("live", live_cf)):
+        pnl, saved = arm.get("baseline_pnl_usd"), arm.get("avoided_bleed_usd")
+        if pnl is None or saved is None:
+            counterfactual_status[name] = "UNKNOWN"
+        elif pnl < 0 and saved <= 0:
+            counterfactual_status[name] = "BLEEDING"
+        else:
+            counterfactual_status[name] = "NOT_BLEEDING"
+
+    compounding_verdict: Literal["IMPROVING", "PLATEAU", "REGRESSING", "UNKNOWN"]
+    if sim_delta_oos is None or sota_oos_bps is None:
+        compounding_verdict = "UNKNOWN"
+    elif sim_delta_oos < -1.0 or (
+        sota_oos_bps < 0.0 and "BLEEDING" in counterfactual_status.values() and max(avoided) <= 0.0
+    ):
+        compounding_verdict = "REGRESSING"
+    elif sim_delta_oos > 0.5 and (sota_oos_bps > 0.0 or any(v > 0.0 for v in avoided)):
+        compounding_verdict = "IMPROVING"
+    else:
+        compounding_verdict = "PLATEAU"
+    return compounding_verdict, counterfactual_status
 
 
 def _summarize_six_gate_report(report: dict[str, Any]) -> dict[str, Any]:
@@ -1601,34 +1623,8 @@ def _run_reflection(
         if is_offline
         else _http_reachable("http://127.0.0.1:19093/-/healthy")
     )
-    starred_summary_block = _sub_dict(starred_doc, "summary")
-    starred_versions = _sub_dict(starred_doc, "versions")
-    starred_engines = _sub_dict(starred_doc, "engines") or _sub_dict(starred_doc, "capabilities")
-    verified = sum(
-        (v.get("status") == "VERIFIED_PASS" if isinstance(v, dict) else v is True)
-        for v in starred_engines.values()
-    )
-    starred_all_ok = (
-        starred_summary_block.get(
-            "all_engines_pass",
-            starred_doc.get(
-                "all_ok",
-                starred_doc.get("ok", bool(starred_engines) and verified == len(starred_engines)),
-            ),
-        )
-        is True
-    )
-    starred_frontier_summary: dict[str, Any] = {
-        "present": bool(starred_doc),
-        "schema_version": starred_doc.get("schema_version"),
-        "generated_at_utc": starred_doc.get("generated_at_utc"),
-        "all_engines_ok": starred_all_ok,
-        "engines_verified_pass": starred_summary_block.get("engines_verified_pass", verified),
-        "engines_total": starred_summary_block.get("engines_total", len(starred_engines)),
-        "graduated_packages": list(
-            starred_doc.get("graduated_packages") or sorted(starred_versions)
-        ),
-    }
+    starred_frontier_summary = _summarize_starred_frontier(starred_doc)
+    starred_all_ok = starred_frontier_summary["all_engines_ok"]
     l15_ch = _sub_dict(l15_doc, "crosshair")
     l15_z3 = _sub_dict(l15_doc, "z3_formal_proofs")
     l15_audit_summary: dict[str, Any] = {
@@ -1684,28 +1680,9 @@ def _run_reflection(
 
     sim_delta_oos = sim_ab_benchmark["delta_oos_bps"]
     sota_oos_bps = sim_ab_benchmark["sota_closed_loop_v2"]["oos_mean_bps"]
-    avoided = [
-        v
-        for v in (paper_cf.get("avoided_bleed_usd"), live_cf.get("avoided_bleed_usd"))
-        if v is not None
-    ]
-    paper_baseline_pnl = paper_cf.get("baseline_pnl_usd")
-
-    compounding_verdict: Literal["IMPROVING", "PLATEAU", "REGRESSING", "UNKNOWN"]
-    if sim_delta_oos is None or sota_oos_bps is None:
-        compounding_verdict = "UNKNOWN"
-    elif sim_delta_oos < -1.0 or (
-        sota_oos_bps < 0.0
-        and len(avoided) == 2
-        and max(avoided) <= 0.0
-        and paper_baseline_pnl is not None
-        and paper_baseline_pnl < 0.0
-    ):
-        compounding_verdict = "REGRESSING"
-    elif sim_delta_oos > 0.5 and (sota_oos_bps > 0.0 or any(v > 0.0 for v in avoided)):
-        compounding_verdict = "IMPROVING"
-    else:
-        compounding_verdict = "PLATEAU"
+    compounding_verdict, counterfactual_status = _compounding_verdict(
+        sim_delta_oos, sota_oos_bps, paper_cf, live_cf
+    )
 
     compounding_improvement_scoreboard: dict[str, Any] = {
         "schema_version": "tier0.compounding-improvement-scoreboard.v1",
@@ -1718,6 +1695,7 @@ def _run_reflection(
         "quarantined_symbols": quarantined_symbols,
         "stepped_down_symbols": stepped_down_symbols,
         "promoted_winners": promoted_winners,
+        "counterfactual_status": counterfactual_status,
         "compounding_verdict": compounding_verdict,
     }
 
@@ -1807,12 +1785,8 @@ def _run_reflection(
                     "pooled_schedules": ",".join(sorted(POOLED_TRAILING_SCHEDULES.keys())),
                     "inspect_samples": int(inspect_suite["samples_count"]),
                     "skfolio_solver": str(skfolio_portfolio.get("solver", "clarabel")),
-                    "tv_active_session": str(
-                        tv_half_auto_summary.get("active_session") or "CLOSED"
-                    ),
-                    "tv_pine_omni_sha256": str(
-                        tv_half_auto_summary.get("pine_omni_sha256") or "none"
-                    )[:16],
+                    "tv_active_session": tv_half_auto_summary["active_session"] or "UNKNOWN",
+                    "tv_pack_reason": tv_half_auto_summary["reason"] or "",
                 }
             )
             metrics_to_log: dict[str, float] = {
@@ -1833,33 +1807,20 @@ def _run_reflection(
                 metrics_to_log[f"sleeve_weight_{s_name}"] = float(w_val)
             if isinstance(skfolio_portfolio.get("oos_mean_bps"), (int, float)):
                 metrics_to_log["skfolio_oos_mean_bps"] = float(skfolio_portfolio["oos_mean_bps"])
-            metrics_to_log["tv_half_auto_tickets_count"] = float(
-                tv_half_auto_summary.get("tickets_count") or 0
-            )
-            metrics_to_log["tv_half_auto_ready_tickets_count"] = float(
-                tv_half_auto_summary.get("ready_tickets_count") or 0
-            )
-            metrics_to_log["tv_half_auto_standby_presets_count"] = float(
-                tv_half_auto_summary.get("standby_presets_count") or 0
-            )
-            metrics_to_log["tv_half_auto_staged_presets_total"] = float(
-                tv_half_auto_summary.get("staged_presets_total") or 0
-            )
-            metrics_to_log["tv_half_auto_duckdb_audit_rows"] = float(
-                tv_half_auto_summary.get("duckdb_audit_rows") or 0
-            )
-            metrics_to_log["tv_half_auto_unusual_vol_count"] = float(
-                tv_half_auto_summary.get("unusual_vol_count") or 0
-            )
-            metrics_to_log["tv_half_auto_darkpool_hits_count"] = float(
-                tv_half_auto_summary.get("darkpool_hits_count") or 0
-            )
-            metrics_to_log["tv_half_auto_darkpool_trf_covered_count"] = float(
-                tv_half_auto_summary.get("darkpool_trf_covered_count") or 0
-            )
-            metrics_to_log["scanner_ranked_count"] = float(
-                tv_half_auto_summary.get("scanner_ranked_count") or 0
-            )
+            for key in (
+                "tickets_count",
+                "ready_tickets_count",
+                "standby_presets_count",
+                "staged_presets_total",
+                "duckdb_audit_rows",
+                "unusual_vol_count",
+                "darkpool_hits_count",
+                "darkpool_trf_covered_count",
+                "scanner_ranked_count",
+            ):
+                if (count := tv_half_auto_summary[key]) is not None:
+                    metric = key if key == "scanner_ranked_count" else f"tv_half_auto_{key}"
+                    metrics_to_log[metric] = float(count)
             metrics_to_log["alertmanager_9093_healthy"] = 1.0 if alertmanager_9093_healthy else 0.0
             metrics_to_log["l15_formal_audit_ok"] = (
                 1.0 if l15_audit_summary.get("overall_ok") else 0.0
@@ -1923,6 +1884,7 @@ def _run_reflection(
         "dspy_metric_score": live_dspy_reflection["metric_score"],
         "risk_sha256_match": risk_digest == EXPECTED_RISK_SHA256,
         "tv_half_auto": {
+            "reason": tv_half_auto_summary["reason"],
             "active_session": tv_half_auto_summary.get("active_session"),
             "tickets_count": tv_half_auto_summary.get("tickets_count"),
             "ready_tickets_count": tv_half_auto_summary.get("ready_tickets_count"),

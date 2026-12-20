@@ -311,7 +311,9 @@ def test_model_evidence_preserves_the_assessment(
     assert source == ("reserved_worst_case" if held else "provider_usage")
     assert receipt["stop_flags"] == flags
     assert receipt["status"] == ("STOPPED_" + flags[0].upper() if flags else "OK")
-    assert receipt["google_response"]["usage_known"] is (case != "no_usage")
+    assert receipt["google_response"]["usage_known"] is (
+        case != "no_usage" and "served_model_mismatch" not in flags
+    )
     assert receipt["google_response"]["service_tier"] == tier
     assert receipt["request_count"] == 1
     assert result.response.model_name == sdk_name
@@ -700,6 +702,11 @@ def test_another_served_model_settles_at_the_worst_case_and_stops_the_job(
     wire.body = _ok_body(modelVersion="gemini-3.8-flash")
     receipt = _run(pool, tmp_path)
     assert receipt["status"] == "STOPPED_SERVED_MODEL_MISMATCH"
+    meter = funded_google_pool.data_root / "manifests" / "genai_otel_meter_receipt.v1.json"
+    usage = json.loads(meter.read_text())["observations"][0]["token_telemetry"]
+    assert receipt["telemetry"]["usage_status"] == "UNMEASURED"
+    assert usage["usage_status"] == "UNMEASURED"
+    assert usage["estimated_total_cost_usd"] is None
     assert receipt["stop_flags"] == ["served_model_mismatch"]
     assert receipt["google_response"]["served_model"] == "gemini-3.8-flash"
     assert len(wire.requests) == 1
@@ -1065,6 +1072,11 @@ def test_missing_wire_model_stops_without_credit_and_keeps_receipt(
     del wire.body["modelVersion"]
     receipt = _run(funded_google_pool, tmp_path)
     assert receipt["status"] == "STOPPED_SERVED_MODEL_MISMATCH"
+    meter = funded_google_pool.data_root / "manifests" / "genai_otel_meter_receipt.v1.json"
+    usage = json.loads(meter.read_text())["observations"][0]["token_telemetry"]
+    assert receipt["telemetry"]["usage_status"] == "UNMEASURED"
+    assert usage["usage_status"] == "UNMEASURED"
+    assert usage["estimated_total_cost_usd"] is None
     assert receipt["google_response"]["served_model"] == "UNKNOWN"
     assert receipt["genai_meter_receipt"]["written"]
     _assert_stopped_at_worst_case(funded_google_pool, tmp_path)

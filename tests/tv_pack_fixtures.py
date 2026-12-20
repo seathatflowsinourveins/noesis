@@ -45,7 +45,7 @@ def scan_json(doc: dict[str, Any], **kwargs: Any) -> str:
     return json.dumps(available_scan(doc), **kwargs)
 
 
-def complete_pack(pack: Path) -> None:
+def complete_pack(pack: Path, now: datetime | None = None) -> None:
     """Seed current local evidence for dashboards with synthetic ticket data."""
     if not tickets.sync_pine_scripts_to_pack(pack):
         raise AssertionError("Could not seed the committed Pine script in the test pack")
@@ -59,7 +59,11 @@ def complete_pack(pack: Path) -> None:
     ):
         path = pack / f"{key}.json"
         if not path.exists():
-            path.write_text("{}")
+            empty = {
+                "live_half_auto_tickets": {"tickets": [], "standby_presets": []},
+                "staged_scan_presets": {"presets": []},
+            }
+            path.write_text(json.dumps(empty.get(key, {})))
     (pack / "tv_mcp_sync_receipt.json").write_text(
         json.dumps(
             {
@@ -68,7 +72,7 @@ def complete_pack(pack: Path) -> None:
                 "pack_id": "fixture",
                 "coordination_written": (pack / "tv_engine_coordination_manifest.json").exists(),
                 "pine_destination_parity_ok": True,
-                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "generated_at_utc": (now or datetime.now(UTC)).isoformat(),
             }
         )
     )

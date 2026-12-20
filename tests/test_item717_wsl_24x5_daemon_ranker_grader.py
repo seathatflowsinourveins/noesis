@@ -1067,6 +1067,12 @@ def test_wsl_24x5_daemon_provenance_freshness_and_short_side_derivation(
     assert isinstance(d1["source_freshness_sec"], float)
     assert d1["source_freshness_sec"] >= 0.0
     assert abs(d1["source_freshness_sec"] - expected_freshness) < 1e-6
+    for summary in (
+        d1["sip_forward_summary"],
+        d1["alert_ledger_summary"]["committed_cumulative_summary"],
+    ):
+        assert "profit_factor" not in json.dumps(summary)
+        assert "rule612_survival" not in summary and "mean_net_expectancy_bps" not in summary
     assert d1["sip_forward_summary"]["n_horizon_shortfall"] == 0
 
     # P2-4: Both SHORT (PARABOLIC_PEAK_REVERSAL) and LONG candidates flow end-to-end

@@ -3566,11 +3566,46 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
                 "darkpool_hits_count": 2,
                 "darkpool_trf_covered_count": 5,
                 "pine_omni_sha256": "b" * 64,
+                "standby_darkpool_hits_count": 0,
+                "standby_unusual_vol_count": 0,
+                "staged_presets_total": 3,
                 "pine_shas": {"tier0_pure_upstream_sota_24x5.pine": "b" * 64},
             }
         ),
         encoding="utf-8",
     )
+
+    from tier0_sota.openbb_backend import build_native_dashboard_manifest as dashboard
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard, "MANIFEST_DIR", manifests_dir)
+        patch.setattr(dashboard, "TEARSHEETS_DIR", tmp_path / "absent")
+        patch.setattr(dashboard, "_http_probe", lambda *a, **kw: (503, "DOWN", b""))
+        for name in ("_probe_grafana", "_probe_mlflow", "_probe_optuna"):
+            patch.setattr(dashboard, name, lambda: (503, "DOWN", 0, 0))
+        patch.setattr(dashboard, "_probe_dagster", lambda: (503, "DOWN", 0))
+        surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
+        assert surface["counts_summary"] is None and surface["reason"]
+
+        from tier0_sota.openbb_backend import main as page
+
+        patch.setattr(page, "TV_PACK_DIR", pack_dir)
+        patch.setattr(page, "_raw_telemetry", lambda: ({}, {}))
+        stale = {"symbol": "NVDA", "tv_staged_tickets_count": 8, "tv_staged_presets_count": 9}
+        patch.setattr(
+            page,
+            "_query_unified_summary_parquet",
+            lambda *_: {"columnDefs": [], "rowData": [stale]},
+        )
+        row = page.persymbol_unified_scorecard()["rowData"][0]
+        assert row["tv_staged"] is None and row["tv_reason"]
+        assert "tv_staged_tickets_count" not in row and "tv_staged_presets_count" not in row
+
+    snapshot = paper_farm_performance_snapshot()
+    assert isinstance(snapshot, dict)
+    missing = snapshot["tv_half_auto"]
+    assert missing["tickets_count"] is None and missing["reason"]
+    complete_pack(pack_dir)
 
     # Exact 14 Dagster assets preserved + TV compounding telemetry surfaced.
     asset_names = sorted(
@@ -3626,6 +3661,14 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert pf_res["ok"] is True
     assert pf_res["tv_compounding"]["darkpool_hits_count"] == 2
     assert pf_res["execution_status_snapshot"]["status"] == "SUPERVISING"
+
+    (pack_dir / "tv_mcp_sync_receipt.json").write_text('{"error":"REFRESH_FAILED"}')
+    assert mcp_srv.get_live_watchlist_manifest(str(comp_path))["ok"] is False
+    pf = mcp_srv.get_live_performance_manifest(str(perf_path))
+    assert pf["tv_compounding"] is None and pf["tv_half_auto"] is None
+    assert pf["ticket_pack"]["reason"] == "REFRESH_FAILED"
+    tv = rcr._collect_tv_compounding_summary(manifests_dir, perf_doc)
+    assert tv["tickets_count"] is None and tv["reason"] == "REFRESH_FAILED"
 
 
 def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(

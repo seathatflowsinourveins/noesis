@@ -372,6 +372,16 @@ def test_prewall_ab_benchmark_determinism_and_compounding_reflection_scoreboard(
     assert sb["prewall_sim_isolated"] is True
     assert sb["observational_postwall_only"] is True
     assert sb["compounding_verdict"] in {"IMPROVING", "PLATEAU", "REGRESSING"}
+    loss = {"baseline_pnl_usd": -5, "avoided_bleed_usd": 0}
+    unknown = {"baseline_pnl_usd": None, "avoided_bleed_usd": None}
+    assert reflection._compounding_verdict(0, -2, loss, unknown) == (
+        "REGRESSING",
+        {"paper": "BLEEDING", "live": "UNKNOWN"},
+    )
+    assert reflection._compounding_verdict(0, -2, unknown, loss) == (
+        "REGRESSING",
+        {"paper": "UNKNOWN", "live": "BLEEDING"},
+    )
     assert "ANDD" in sb["quarantined_symbols"]
     assert "ANT" in sb["quarantined_symbols"]
     assert sb["paper_counterfactual"]["observational_postwall_only"] is True
