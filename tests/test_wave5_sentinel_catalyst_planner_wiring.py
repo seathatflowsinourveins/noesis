@@ -129,6 +129,20 @@ def test_p1_14_planner_enforces_pool_ledger_daily_cap_env(tmp_path: Path) -> Non
     assert decision.admitted is True
     assert decision.daily_budget_cap_usd == Decimal("5.00")
 
+    ledger = PoolLedger.from_env(env=env_ok)
+    ledger.adjust(amount_usd=Decimal("5"), reason="manual spend", now=clock)
+    ledger.adjust(amount_usd=Decimal("-5"), reason="credit", now=clock)
+    with pytest.raises(DailyBudgetExceededError):
+        planner.admit_workload(workload, daily_budget_usd=Decimal("20"), env=env_ok, now=clock)
+    with pytest.raises(DailyBudgetExceededError):
+        planner.build_utilization_plan(
+            workload_ids=(workload.workload_id,),
+            daily_budget_usd=Decimal("20"),
+            env=env_ok,
+            now=clock,
+            require_ledger=True,
+        )
+
 
 # --- P1 #15: Catalyst OAuth / fallback / placeholder-key guard across all transports -----------
 
