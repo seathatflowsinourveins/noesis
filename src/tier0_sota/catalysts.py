@@ -1308,7 +1308,7 @@ def read_finos_catalyst_schedule(raw: Any) -> dict[str, Any]:
                 fit_end < f"{year}-{month}-{day}" <= wall
                 # Require a consistent separator. Underscores may delimit an ID segment.
                 for year, _, month, day in re.findall(
-                    r"(?<![^\W_])(\d{4})([-_/])(\d{2})\2(\d{2})(?![^\W_])", value
+                    r"(?<![^\W_])(\d{4})([-_/])(\d{2})\2(\d{2})(?=$|[\W_]|T\d{2})", value
                 )
             )
         if isinstance(value, list):

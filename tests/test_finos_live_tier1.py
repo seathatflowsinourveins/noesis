@@ -2064,13 +2064,37 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
         assert full_resp.headers["X-Catalyst-Status"] == full_resp.json()["summary"]["status"]
         assert full_resp.headers["X-Catalyst-Reason"] == full_resp.json()["summary"]["reason"]
 
+    from tier0_sota.catalyst_research import CatalystResearchSynthesisV1
     from tier0_sota.live import performance
 
     sealed = 1790899200000000000
+    with subtests.test("ISO timestamp in research synthesis"):
+        doc = json.loads(original)
+        synthesis = CatalystResearchSynthesisV1(
+            as_of_ns=doc["as_of_ns"],
+            query="BIOT",
+            models_used=("offline",),
+            synthesized_brief="Filed 2026-10-05T14:00:00+00:00",
+            confidence=None,
+        )
+        doc["research_insights"] = [synthesis.model_dump(mode="json")]
+        path.write_text(json.dumps(doc))
+        assert main.get_catalyst_schedule_full()["summary"]["status"] == "unavailable"
+    with subtests.test("ISO timestamp in matching event IDs"):
+        path.write_text(original.replace("EVT_FDA_BIOT", "EVT_BIOT_2026-10-05T14:00:00Z"))
+        assert main.get_catalyst_schedule_full()["summary"]["status"] == "unavailable"
+    with subtests.test("letter suffix"):
+        path.write_text(original.replace("BIOT AdCom 11-2", "BIOT 2026-10-05B"))
+        assert main.get_catalyst_schedule_full()["openbb_rows"][0]["title"] == "BIOT 2026-10-05B"
     with subtests.test("sealed date in matching event IDs"):
         path.write_text(original.replace("EVT_FDA_BIOT", "EVT_SEC_TEST_8-K_2026-10-10"))
         assert main.get_catalyst_schedule_full()["summary"]["status"] == "unavailable"
     for table, key, value in [
+        ("research_insights", "observed_at_utc", "2026-10-05T14:00:00+00:00"),
+        ("research_insights", "synthesized_brief", "Filed 2026-10-05T14:00:00Z"),
+        ("openbb_rows", "title", "Filed 2026-10-05T14:00:00Z"),
+        ("lwc_markers", "text", "BIOT: 2026-10-05T14:00:00Z"),
+        ("openbb_rows", "title", "Filed 2026-10-05T14"),
         ("openbb_rows", "title", "Oct filing (2026-10-02)"),
         ("openbb_rows", "title", "ACME NDA 2026/10/05 approval"),
         ("openbb_rows", "title", "ACME NDA 2026_10_05 approval"),

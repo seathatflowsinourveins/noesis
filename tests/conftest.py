@@ -6,6 +6,7 @@ import atexit
 import ipaddress
 import os
 import re
+import shutil
 import socket
 import tempfile
 from collections.abc import Iterator, Mapping
@@ -26,6 +27,23 @@ if "MISE_DATA_DIR" not in os.environ:
     _mise_dir = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "mise"
     if _mise_dir.is_dir():
         os.environ["MISE_DATA_DIR"] = str(_mise_dir)
+if "MISE_DATA_DIR" in os.environ or shutil.which("mise"):
+    # Shims walk up from the checkout even when HOME is isolated (including in xdist).
+    _checkout = Path(__file__).resolve().parents[1]
+    _mise_home = Path.home()
+    if os.name == "posix" and not _checkout.is_relative_to(_mise_home):
+        import pwd
+
+        _mise_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    _trusted = [_checkout / "mise.toml"]
+    if _checkout.is_relative_to(_mise_home):
+        _config = _mise_home / ".config/mise"
+        _trusted.extend([_config / "config.toml", *_config.glob("conf.d/*.toml")])
+    os.environ.update(
+        MISE_OFFLINE="1",
+        MISE_AUTO_INSTALL="0",
+        MISE_TRUSTED_CONFIG_PATHS=os.pathsep.join(str(p) for p in _trusted if p.is_file()),
+    )
 NO_MLFLOW_SERVER_URI = "http://127.0.0.1:9"
 os.environ.update(
     HOME=str(_home),
