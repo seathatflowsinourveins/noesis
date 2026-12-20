@@ -171,7 +171,7 @@ def _named(server: str, names: frozenset[str]) -> set[str]:
 def test_reviewer_roles_are_read_only_by_tool_allowlist() -> None:
     nautilus_read_only, nautilus_other = _nautilus_mcp_tools()
     assert nautilus_read_only, "nautilus_mcp_server.py: no tool is annotated read-only and local"
-    assert "stage_semi_auto_order_preset" in nautilus_other
+    assert not nautilus_other
     for server, count in MCP_SERVER_TOOL_COUNTS.items():
         classes = (READ_ONLY_MCP_TOOLS, WRITE_MCP_TOOLS, OFF_NODE_READ_MCP_TOOLS)
         names = [name for table in classes for name in table[server]]
@@ -182,7 +182,7 @@ def test_reviewer_roles_are_read_only_by_tool_allowlist() -> None:
     for server, names in READ_ONLY_MCP_TOOLS.items():
         allowed |= _named(server, names)
     required_disallowed = set(WRITE_CAPABLE_BUILTIN_TOOLS)
-    required_disallowed |= _named("nautilus-engine", nautilus_other)
+    required_disallowed.add("mcp__nautilus-engine__stage_semi_auto_order_preset")
     for server, names in WRITE_MCP_TOOLS.items():
         required_disallowed |= _named(server, names)
     assert not allowed & required_disallowed
@@ -486,7 +486,9 @@ def test_single_instruction_source_no_forbidden_copies() -> None:
     assert not present, f"Forbidden secondary instruction/hook/MCP artifacts found: {present}"
 
 
-def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides() -> None:
+def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides(
+    tmp_path: pathlib.Path,
+) -> None:
     """ADR-0033 Step 1: Codex sandbox, disabled MCP write tools, hooks default, clean roles."""
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text(encoding="utf-8"))
     assert codex_cfg.get("sandbox_mode") == "workspace-write"
@@ -495,11 +497,22 @@ def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides() ->
     assert isinstance(features, dict)
     assert "hooks" not in features, ".codex/config.toml must leave features.hooks unset"
 
+    from scripts.sync_manifest import _discover_nautilus_registry_tools
+
+    # A stale client deny must not hide a new write tool from the registry gate.
+    server = tmp_path / "scripts" / NAUTILUS_MCP_SERVER.name
+    server.parent.mkdir()
+    server.write_text(
+        NAUTILUS_MCP_SERVER.read_text() + "\n@mcp.tool()\ndef unexpected_write(): pass\n"
+    )
+    with pytest.raises(ValueError, match="Unexpected non-read-only.*unexpected_write"):
+        _discover_nautilus_registry_tools(tmp_path)
+
     _nautilus_ro, nautilus_other = _nautilus_mcp_tools()
     expected_disabled = {
         "codebase-memory": WRITE_MCP_TOOLS["codebase-memory"],
         "xerj": WRITE_MCP_TOOLS["xerj"] | OFF_NODE_READ_MCP_TOOLS["xerj"],
-        "nautilus-engine": nautilus_other,
+        "nautilus-engine": nautilus_other | {"stage_semi_auto_order_preset"},
     }
     assert sum(len(tools) for tools in expected_disabled.values()) == 16
     mcp_servers = codex_cfg.get("mcp_servers", {})

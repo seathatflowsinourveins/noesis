@@ -23,7 +23,7 @@ from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
 from alpaca.trading.requests import MarketOrderRequest
 from tests import test_live_tiers as tiers
-from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.alpaca_sim import FaultInjectingAlpacaSim, _api_error
 from tests.test_item960_coverage_admission import _flat
 
 from tier0_sota.live import execution, merit, performance, runner
@@ -395,7 +395,9 @@ def test_a4_ghost_404_row_does_not_survive_second_restore_and_is_not_silent(
     assert pa1.counters.get("ledger_ghost_rows_quarantined", 0) == 1
 
 
-def test_b1_orphaned_stop_leg_released_after_settle_and_lifecycle_ended(tmp_path: Path) -> None:
+def test_b1_orphaned_stop_leg_released_after_settle_and_lifecycle_ended(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """b1: Filled entry, position gone, working child stop after 10 s cancels child & closes."""
     farm, sims, pa1, _parent, child = _setup_filled_oto_with_working_child_and_gone_position(
         tmp_path, advance_secs=15.0
@@ -443,6 +445,79 @@ def test_b1_orphaned_stop_leg_released_after_settle_and_lifecycle_ended(tmp_path
     assert rows[0][3] is not None
     assert rows[0][4] == "ORPHAN_STOP_LEG_RELEASED"
 
+    # Standalone cancels can disappear from the open book before confirmation.
+    stop = SimpleNamespace(
+        id="stop-x", client_order_id="stop-x", symbol="NVDA", status="new", type="stop"
+    )
+    for answer in ("404", "pending_cancel"):
+        caplog.clear()
+        with (
+            mock.patch.object(pa1, "broker_cancel") as cancel,
+            mock.patch.object(sim, "get_order_by_id") as get,
+        ):
+            if answer == "404":
+                get.side_effect = _api_error(404, "gone")
+            else:
+                get.return_value = SimpleNamespace(id=stop.id, status=answer)
+
+            def reconcile(seconds: int, positions: list[Any], orders: list[Any]) -> list[str]:
+                return execution.ensure_native_protective_stops(
+                    farm,
+                    {},
+                    session="RTH",
+                    now_utc=now_after + timedelta(seconds=seconds),
+                    snapshots={pa1.account: (positions, orders)},
+                )
+
+            reconcile(0, [], [stop])
+            reconcile(59, [], [])
+            assert stop.id in pa1.pending_orphan_cancels
+            reconcile(60, [], [])
+            reconcile(61, [], [])
+            assert stop.id not in pa1.pending_orphan_cancels
+            assert get.call_count == 2
+            assert sum(r.levelname == "ERROR" and stop.id in r.message for r in caplog.records) == 1
+            reconcile(62, [SimpleNamespace(symbol="NVDA", qty="1")], [stop])
+            reconcile(63, [SimpleNamespace(symbol="NVDA", qty="NaN")], [stop])
+            # A missing positions response cannot establish that the stop is orphaned.
+            with (
+                mock.patch.object(sim, "get_all_positions", return_value=None),
+                mock.patch.object(sim, "get_orders", return_value=[stop]),
+            ):
+                execution.ensure_native_protective_stops(
+                    farm, {}, session="RTH", now_utc=now_after + timedelta(seconds=63)
+                )
+            cancel.assert_called_once_with(stop.id)
+            with mock.patch.object(stop, "symbol", None), mock.patch.object(stop, "id", answer):
+                assert reconcile(63, [], [stop, stop]) == [
+                    f"{pa1.account}:{answer}:STOP_SYMBOL_UNKNOWN"
+                ]
+                assert reconcile(63, [SimpleNamespace(symbol="NVDA", qty="1")], [stop]) == []
+                assert (
+                    sum(
+                        "missing symbol" in r.message and answer in r.message
+                        for r in caplog.records
+                    )
+                    == 1
+                )
+            cancel.assert_called_once_with(stop.id)
+            get.side_effect = None
+            get.return_value = SimpleNamespace(id=stop.id, status="canceled")
+            reconcile(64, [], [stop])
+            assert cancel.call_count == 2
+            assert not pa1.pending_orphan_cancels
+
+    caplog.clear()
+    with (
+        mock.patch.object(pa1, "broker_cancel"),
+        mock.patch.object(execution, "_consume_read_slot", return_value=False),
+        mock.patch.object(execution, "_MAX_PENDING_ORPHAN_CANCELS", 2),
+    ):
+        for oid in ("first", "second", "third"):
+            assert not execution._paper_orphan_cancel_confirmed(pa1, oid, now_after.timestamp())
+    assert list(pa1.pending_orphan_cancels) == ["second", "third"]
+    assert sum(r.levelname == "ERROR" and "first" in r.message for r in caplog.records) == 1
+
 
 def test_b2_orphan_stop_leg_never_supervised_or_ratcheted_with_broker_replace(
     tmp_path: Path,
@@ -454,10 +529,22 @@ def test_b2_orphan_stop_leg_never_supervised_or_ratcheted_with_broker_replace(
     sim = sims["ALPACA_PA1"]
     now_after = sim.now
     positions = runner.refresh_accounts(farm, now_after, "RTH", publish=False)
-    sim.defer_cancels(child.id)
+    sim.defer_cancels(child.id, show_pending_cancel=True)
     waiting = execution.restore_guards(farm, positions, now_utc=now_after)
     assert waiting["NVDA"].position_flat_observed
     assert _open_rows(pa1) and not pa1.counters.get("orphan_stop_leg_releases")
+    # The guard can disappear while the OTO cancel is still pending. No
+    # standalone symbol exists to drive the confirmation helper on these passes.
+    assert pa1.pending_orphan_cancels[str(child.id)] is None
+    for seconds in (59, 60):
+        execution.ensure_native_protective_stops(
+            farm,
+            {},
+            session="RTH",
+            now_utc=now_after + timedelta(seconds=seconds),
+            snapshots={pa1.account: ([], [])},
+        )
+        assert (str(child.id) in pa1.pending_orphan_cancels) == (seconds < 60)
     sim.complete_cancel(child.id)
 
     replace_calls: list[Any] = []
@@ -506,6 +593,17 @@ def test_b2_in_memory_guard_observed_flat_never_ratchets_before_rebuild(tmp_path
         s.advance(15.0)
     actions = execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
     assert f"{pa1.account}:NVDA:FLAT" in actions
+
+    # A pending ID can outlive its deadline metadata. Rebuild the deadline once,
+    # without issuing another cancel or extending it on every confirmation.
+    pa1.pending_orphan_cancels["orphan-manual"] = "NVDA"
+    with mock.patch.object(pa1, "broker_cancel") as cancel:
+        for seconds in (0, 59, 60):
+            assert not execution._paper_orphan_cancel_confirmed(
+                pa1, "orphan-manual", sim.now.timestamp() + seconds, standalone_symbol="NVDA"
+            )
+            assert ("orphan-manual" in pa1.pending_orphan_cancels) == (seconds < 60)
+        cancel.assert_not_called()
 
     replace_calls: list[Any] = []
     orig_replace = pa1.broker_replace
@@ -991,3 +1089,24 @@ def test_live_path_unchanged_for_case1_and_case2(tmp_path: Path) -> None:
     assert "NVDA" in guards2
     assert sim2.get_order_by_id(child.id).status.value == "new"
     assert len(_open_rows(lane2)) == 1
+    # A standalone funded orphan still uses the funded exit slot and direct cancel.
+    stop = SimpleNamespace(id="stop-live", client_order_id="stop-live", symbol="AMD", status="new")
+    with mock.patch.object(lane2, "broker_cancel") as cancel:
+        actions = execution.ensure_native_protective_stops(
+            farm2, {}, session="RTH", now_utc=sim2.now, snapshots={lane2.account: ([], [stop])}
+        )
+        cancel.assert_called_once_with(stop.id)
+    assert actions == [f"{lane2.account}:AMD:STOP_ORPHAN_RELEASED"]
+    assert not lane2.pending_orphan_cancels
+    # The paper sweep and symbol diagnostics never run for a funded lane.
+    lane2.pending_orphan_cancels.update({"no-deadline": None, "expired": None})
+    lane2.__dict__["_orphan_cancel_deadlines"] = {"expired": 0.0}
+    stop.symbol = None
+    with mock.patch.object(lane2, "broker_cancel") as cancel:
+        actions = execution.ensure_native_protective_stops(
+            farm2, {}, session="RTH", now_utc=sim2.now, snapshots={lane2.account: ([], [stop])}
+        )
+        cancel.assert_called_once_with(stop.id)
+    assert actions == [f"{lane2.account}::STOP_ORPHAN_RELEASED"]
+    assert lane2.pending_orphan_cancels == {"no-deadline": None, "expired": None}
+    assert lane2.__dict__["_orphan_cancel_deadlines"] == {"expired": 0.0}

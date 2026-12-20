@@ -2720,28 +2720,20 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     for port in ("4001", "7496", "8798", "8796", "9223"):
         assert port in prod_body, port
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in prod_body
-    pre_merge_risk = 'git -C "$repo" show "$after:src/tier0_sota/risk.py"'
+    pre_merge_risk = 'git -C "$inspect" show "$after:src/tier0_sota/risk.py"'
     assert pre_merge_risk in prod_body
-    assert prod_body.index(pre_merge_risk) < prod_body.index("merge --ff-only origin/main")
+    assert prod_body.index(pre_merge_risk) < prod_body.index('merge --ff-only "$after"')
     assert prod_body.index(pre_merge_risk) < prod_body.index("PROD_SYNC_DRY_RUN_OK=1")
-    assert "merge --ff-only origin/main" in prod_body
+    assert 'merge --ff-only "$after"' in prod_body
     assert "--force-recreate tearsheets" in prod_body
     assert "--profile alerting up -d --wait --wait-timeout" in prod_body
     assert "MISE_IGNORED_CONFIG_PATHS" in prod_body
     assert 'mise -C "$repo" install --locked' in prod_body
     assert 'docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow' in prod_body
-    assert "compose\\.ibkr-paper\\.yml" in prod_body
-    assert "Dockerfile\\.ibkr-paper" in prod_body
-    assert (
-        'docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper'
-        in prod_body
-    )
-    assert (
-        'TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" '
-        'docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" '
-        "up -d --wait --wait-timeout 60" in prod_body
-    )
-    assert "IBKR_PAPER_ENV_FILE" in prod_body
+    assert "docker/compose.ibkr-paper.yml" in prod_body
+    assert "docker/Dockerfile.ibkr-paper" in prod_body
+    for forbidden in ("-p ibkr-paper", "IBKR_PAPER_ENV_FILE", "TWS_", "docker inspect"):
+        assert forbidden not in prod_body
     ibkr_up_body = _extract_just_os_recipe(just_text, "ibkr-up", "unix")
     assert (
         'TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" '
@@ -2764,8 +2756,7 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
         "context": ".",
         "dockerfile": "Dockerfile.ibkr-paper",
     }
-    assert "tier0-live-tier1-telemetry.service" in prod_body
-    assert "tier0-live-tier1-telemetry.timer" in prod_body
+    assert "docker/systemd/*" in prod_body
     assert (REPO_ROOT / ".dockerignore").is_file()
     bake_hcl = (REPO_ROOT / "docker" / "docker-bake.hcl").read_text(encoding="utf-8")
     assert 'variable "TAG"' in bake_hcl
@@ -2784,15 +2775,21 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     research_df = (REPO_ROOT / "docker" / "Dockerfile.research").read_text(encoding="utf-8")
     assert "--no-install-project" in research_df
     assert "--mount=type=cache,target=/root/.cache/uv" in research_df
-    assert 'pgrep -f "${venv_dir}/bin/[p]ython"' in prod_body
-    assert "uv sync --frozen" in prod_body
+    assert "pgrep" not in prod_body and "uv sync" not in prod_body
     assert "--force-recreate dagster-code-server dagster-daemon dagster-webserver" in prod_body
-    assert "tier0-paper-farm-execution.service" in prod_body
+    assert "docker/systemd/*.service" in prod_body and "ops/systemd/*.service" in prod_body
     assert "tier0-openbb-backend.service" in prod_body
-    assert "tier0-duckdb-ui.service" in prod_body
+    assert "engine_units=" not in prod_body
+    assert prod_body.index("remote get-url origin") < prod_body.index("ls-remote")
+    assert prod_body.index(pre_merge_risk) < prod_body.index('git -C "$repo" fetch')
     assert "prod_sync_last_applied_sha" in prod_body
-    assert "system_owned_units=(" in prod_body
-    assert "systemctl enable --now" in prod_body
+    for forbidden in (
+        "systemctl enable",
+        "systemctl daemon-reload",
+        "install -m",
+        "systemctl stop",
+    ):
+        assert forbidden not in prod_body
     assert "--timestamp=us+utc -p ActiveEnterTimestamp" in prod_body
     assert "http://127.0.0.1:16900/" in prod_body
     assert "TIER0_TAILSCALE_HOST" in prod_body
@@ -2801,8 +2798,6 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert ".ts.net" not in prod_body
     assert "dry-run" in prod_body
     assert 'bash "$repo/scripts/preflight_resume.sh"' in prod_body
-    assert "tier0-workstation-sota-guard.service" in prod_body
-    assert "systemctl daemon-reload" in prod_body
     assert 'systemd_dir="/etc/systemd/system"' in prod_body
     assert (
         'canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || '
@@ -2820,7 +2815,7 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
 
 
 def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) -> None:
-    """Offline E2E proof for prod-sync lockfiles, busy-venv guard, daemons & EADDRINUSE retry."""
+    """Offline E2E proof for prod-sync lockfiles, release handoff, displays & EADDRINUSE retry."""
     if os.name == "nt":
         return
     bash_exe = shutil.which("bash")
@@ -2832,6 +2827,9 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
 
     def render_script(repo_dir: Path, mode: str) -> Path:
         rendered = prod_template.replace("{{repo}}", str(repo_dir)).replace("{{mode}}", mode)
+        rendered = rendered.replace(
+            'systemd_dir="/etc/systemd/system"', f'systemd_dir="{tmp_path}/units"'
+        )
         script_path = tmp_path / f"prod_sync_{mode}.sh"
         script_path.write_text(rendered + "\n", encoding="utf-8")
         return script_path
@@ -2868,7 +2866,12 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     (seed / "docker" / "compose.sota.yml").write_text("services: {}\n", encoding="utf-8")
     (seed / "docker" / "Caddyfile").write_text("# v1\n", encoding="utf-8")
     preflight_stub = seed / "scripts" / "preflight_resume.sh"
-    preflight_stub.write_text("#!/usr/bin/env bash\necho PREFLIGHT_STUB_OK\n", encoding="utf-8")
+    preflight_stub.write_text(
+        '#!/usr/bin/env bash\nif [[ -f "$HOME/guard-failure" ]]; then\n'
+        '  echo "[FAIL] paper_farm_preflight: missing publication_generation_id"\n'
+        '  echo "[VERDICT: FAIL]"\n  exit 1\nfi\necho PREFLIGHT_STUB_OK\n',
+        encoding="utf-8",
+    )
     preflight_stub.chmod(preflight_stub.stat().st_mode | stat.S_IXUSR)
     git(seed, "add", ".")
     git(seed, "commit", "-m", "init")
@@ -2887,19 +2890,10 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log_file = tmp_path / "calls.log"
-    ibkr_env_log = tmp_path / "ibkr_docker_env.jsonl"
     fail_count_file = tmp_path / "docker_up_fail_remaining"
     pgrep_rc_file = tmp_path / "pgrep_rc"
-    reload_fail_file = tmp_path / "daemon_reload_fail_remaining"
-    need_reload_file = tmp_path / "need_daemon_reload"
-    show_rc_file = tmp_path / "systemctl_show_rc"
     restart_fail_file = tmp_path / "systemctl_restart_fail"
-    active_enter_file = tmp_path / "systemctl_active_enter"
-    reload_fail_file.write_text("0\n", encoding="utf-8")
-    need_reload_file.write_text("no\n", encoding="utf-8")
-    show_rc_file.write_text("0\n", encoding="utf-8")
     restart_fail_file.write_text("0\n", encoding="utf-8")
-    active_enter_file.write_text("no\n", encoding="utf-8")
 
     def write_shim(name: str, body: str) -> None:
         path = bin_dir / name
@@ -2932,29 +2926,12 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     write_shim(
         "systemctl",
         f'if [[ "${{1:-}}" == "is-active" ]]; then exit 0; fi\n'
-        f'if [[ "${{1:-}}" == "show" ]]; then\n'
-        f'  if [[ "$*" == *"ActiveEnterTimestamp"* ]]; then\n'
-        f'    cat "{active_enter_file}"\n'
-        f"    exit 0\n"
-        f"  fi\n"
-        f'  cat "{need_reload_file}"\n'
-        f'  src="$(cat "{show_rc_file}")"\n'
-        f'  exit "$src"\n'
-        f"fi\n"
         f'printf "systemctl %s\\n" "$*" >> "{log_file}"\n'
         f'if [[ "${{1:-}}" == "restart" ]]; then\n'
         f'  if [[ "$(cat "{restart_fail_file}")" -gt 0 ]]; then\n'
         f'    echo "simulated restart failure" >&2\n'
         f"    exit 1\n"
         f"  fi\n"
-        f"fi\n"
-        f'if [[ "${{1:-}}" == "daemon-reload" ]]; then\n'
-        f'  rem="$(cat "{reload_fail_file}")"\n'
-        f'  if [[ "$rem" -gt 0 ]]; then\n'
-        f'    echo $((rem - 1)) > "{reload_fail_file}"\n'
-        f"    exit 1\n"
-        f"  fi\n"
-        f'  echo "no" > "{need_reload_file}"\n'
         f"fi\n",
     )
     write_shim("curl", f'printf "curl %s\\n" "$*" >> "{log_file}"')
@@ -2963,16 +2940,6 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f'printf "docker HOST=%s SHORT=%s IP=%s %s\\n" '
         f'"${{TIER0_TAILSCALE_HOST:-}}" "${{TIER0_TAILSCALE_SHORT:-}}" "${{TIER0_TAILSCALE_IP:-}}" '
         f'"$*" >> "{log_file}"\n'
-        f'if [[ "$*" == *"ibkr-paper"* ]]; then\n'
-        f"  {sys.executable} -c 'import json, os, sys; "
-        f'open(sys.argv[1], "a", encoding="utf-8").write(json.dumps({{'
-        f'"argv": sys.argv[2:], '
-        f'"TIER0_DATA_ROOT": os.environ.get("TIER0_DATA_ROOT"), '
-        f'"TWS_USERID": os.environ.get("TWS_USERID"), '
-        f'"TWS_PASSWORD": os.environ.get("TWS_PASSWORD"), '
-        f'"env_keys": sorted(os.environ.keys())'
-        f'}}) + "\\n")\' "{ibkr_env_log}" "$@"\n'
-        f"fi\n"
         f'if [[ "$*" == *" up "* ]]; then\n'
         f'  rem="$(cat "{fail_count_file}")"\n'
         f'  if [[ "$rem" -gt 0 ]]; then\n'
@@ -2990,8 +2957,31 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         mountinfo.write_text("22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n", encoding="utf-8")
         mount_env["TIER0_MOUNTINFO_PATH"] = str(mountinfo)
 
+    # Rewrite only the test-copy script's canonical path/origin to target tmp_path
+    # (production justfile has zero env-var bypass for /etc/systemd/system).
+    def render_systemd_fixture_script() -> Path:
+        raw = render_script(prod_repo, "apply").read_text(encoding="utf-8")
+        canon_line = (
+            'canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || '
+            'python3 -c \'import os,sys; print(os.path.realpath(sys.argv[1]))\' "${HOME}/noesis")"'
+        )
+        assert canon_line in raw
+        assert '[[ "$repo_real" != "/mnt/z/noesis"' not in raw
+        origin_rx = (
+            r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
+        )
+        assert origin_rx in raw
+        patched = raw.replace(
+            canon_line,
+            f'canonical_native_repo="{prod_repo.resolve()}"',
+            1,
+        ).replace(origin_rx, f"^{re.escape(str(origin))}$", 1)
+        script_path = tmp_path / "prod_sync_systemd_fixture.sh"
+        script_path.write_text(patched, encoding="utf-8")
+        return script_path
+
     def run_sync(
-        mode: str, *, pgrep_rc: int, docker_up_fails: int
+        mode: str, *, pgrep_rc: int, docker_up_fails: int, trusted: bool = True
     ) -> subprocess.CompletedProcess[str]:
         log_file.write_text("", encoding="utf-8")
         pgrep_rc_file.write_text(f"{pgrep_rc}\n", encoding="utf-8")
@@ -3002,7 +2992,11 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
         }
-        script = render_script(prod_repo, mode)
+        script = (
+            render_systemd_fixture_script()
+            if mode == "apply" and trusted
+            else render_script(prod_repo, mode)
+        )
         return subprocess.run([bash_exe, str(script)], env=env, capture_output=True, text=True)
 
     # Scenario A: full multi-layer update with busy venv + transient EADDRINUSE retry on attempt 1.
@@ -3023,7 +3017,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     res_a = run_sync("apply", pgrep_rc=0, docker_up_fails=1)
     assert res_a.returncode == 0, res_a.stdout + res_a.stderr
     assert "PROD_SYNC_OK=1" in res_a.stdout
-    assert "skipping uv sync --frozen: active Python processes" in res_a.stdout
+    assert "shared .venv installed lock unknown" in res_a.stdout
     assert "[RETRY] docker compose up attempt 1/5 failed" in res_a.stderr
     calls_a = log_file.read_text(encoding="utf-8").splitlines()
     assert any(
@@ -3043,22 +3037,25 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert not any(" rm -sf " in c for c in calls_a), calls_a
     assert any("--force-recreate tearsheets" in c for c in calls_a), calls_a
     assert not any("dagster-code-server" in c for c in calls_a), calls_a
-    assert "systemctl restart tier0-paper-farm-execution.service" in calls_a
+    assert "systemctl restart tier0-paper-farm-execution.service" not in calls_a
     assert "systemctl restart tier0-openbb-backend.service" in calls_a
     assert any("http://127.0.0.1:16900/" in c for c in calls_a), calls_a
-    assert "uv sync --frozen was deferred" in res_a.stdout
+    assert "Release Ops" in res_a.stdout
     sha_a = subprocess.run(
         [git_exe, "rev-parse", "HEAD"], cwd=seed, capture_output=True, text=True, check=True
     ).stdout.strip()
     marker_file = fake_home / "tier0-sota-state" / "prod_sync_last_applied_sha"
     assert marker_file.is_file()
-    assert marker_file.read_text(encoding="utf-8").strip() != sha_a
+    assert marker_file.read_text(encoding="utf-8").strip() == sha_a
 
-    # Scenario A2: idle retry replays deferred uv sync --frozen and advances last-applied SHA.
+    # A2. No replay when the supervisor exits. The handoff survives the marker.
     res_a2 = run_sync("apply", pgrep_rc=1, docker_up_fails=0)
     assert res_a2.returncode == 0, res_a2.stdout + res_a2.stderr
     calls_a2 = log_file.read_text(encoding="utf-8").splitlines()
-    assert any(f"uv VENV={fake_home}/noesis/.venv sync --frozen" in c for c in calls_a2), calls_a2
+    assert calls_a2 == []
+    assert [s for s in res_a.stdout.splitlines() if "Release Ops" in s] == [
+        s for s in res_a2.stdout.splitlines() if "Release Ops" in s
+    ]
     assert marker_file.read_text(encoding="utf-8").strip() == sha_a
 
     # Scenario B: src/tier0_sota/* only -> refreshes Dagster + host daemons without image rebuild.
@@ -3067,18 +3064,43 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "commit", "-m", "src only")
     git(seed, "push", "origin", "main")
 
+    # The display update succeeds while the older release fails the current guard.
+    guard_failure = fake_home / "guard-failure"
+    guard_failure.touch()
     res_b = run_sync("apply", pgrep_rc=0, docker_up_fails=0)
-    assert res_b.returncode == 0, res_b.stdout + res_b.stderr
+    assert res_b.returncode == 1, res_b.stdout + res_b.stderr
+    assert "PROD_SYNC_OK=1" not in res_b.stdout
+    sha_b = subprocess.run(
+        [git_exe, "rev-parse", "HEAD"], cwd=seed, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert marker_file.read_text().strip() == sha_b
     calls_b = log_file.read_text(encoding="utf-8").splitlines()
     assert not any("build mlflow" in c for c in calls_b), calls_b
     assert any(
         "--force-recreate dagster-code-server dagster-daemon dagster-webserver" in c
         for c in calls_b
     ), calls_b
-    assert "systemctl restart tier0-paper-farm-execution.service" in calls_b
+    assert "systemctl restart tier0-paper-farm-execution.service" not in calls_b
     assert "systemctl restart tier0-openbb-backend.service" in calls_b
+    marker_time = marker_file.stat().st_mtime_ns
+    retry_b = run_sync("apply", pgrep_rc=0, docker_up_fails=0)
+    for failed in (res_b, retry_b):
+        assert failed.returncode == 1
+        assert "PROD_SYNC_OK=1" not in failed.stdout
+        assert "guard failed" in failed.stderr
+        assert "missing publication_generation_id" in failed.stderr.splitlines()[-1]
+    assert not log_file.read_text()
+    assert "updated, guard failed" in res_b.stderr
+    assert "updated" not in retry_b.stderr
+    guard_failure.unlink()
+    recovered_b = run_sync("apply", pgrep_rc=0, docker_up_fails=0)
+    assert recovered_b.returncode == 0, recovered_b.stderr
+    assert "PREFLIGHT_STUB_OK" in recovered_b.stdout and "PROD_SYNC_OK=1" in recovered_b.stdout
+    assert "guard failed" not in recovered_b.stderr
+    assert not log_file.read_text()
+    assert marker_file.stat().st_mtime_ns == marker_time
 
-    # Scenario C: uv.lock with idle venv -> runs uv sync --frozen.
+    # Scenario C: uv.lock with idle venv still leaves the shared environment alone.
     (seed / "uv.lock").write_text("version = 1\n# idle\n", encoding="utf-8")
     git(seed, "add", ".")
     git(seed, "commit", "-m", "uv lock idle")
@@ -3087,7 +3109,8 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     res_c = run_sync("apply", pgrep_rc=1, docker_up_fails=0)
     assert res_c.returncode == 0, res_c.stdout + res_c.stderr
     calls_c = log_file.read_text(encoding="utf-8").splitlines()
-    assert any(f"uv VENV={fake_home}/noesis/.venv sync --frozen" in c for c in calls_c), calls_c
+    assert not any(c.startswith("uv ") for c in calls_c)
+    assert "Release Ops" in res_c.stdout
 
     # Scenario D: persistent Compose failure exhausts 5 attempts and fails closed.
     (seed / "docker" / "compose.sota.yml").write_text("services: {} # fail\n", encoding="utf-8")
@@ -3095,15 +3118,15 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "commit", "-m", "compose fail")
     git(seed, "push", "origin", "main")
 
+    before_d = marker_file.read_bytes()
     res_d = run_sync("apply", pgrep_rc=0, docker_up_fails=5)
     assert res_d.returncode != 0
     assert "[RETRY] docker compose up attempt 4/5 failed" in res_d.stderr
+    assert "update failed" in res_d.stderr and "docker compose up" in res_d.stderr
+    assert "guard failed" not in res_d.stderr and "PREFLIGHT_STUB_OK" not in res_d.stdout
+    assert marker_file.read_bytes() == before_d
 
-    # Scenario E: canonical checkout/origin guard, verified-commit systemd unit install,
-    # fail-closed daemon-reload retry via NeedDaemonReload=yes, missing-destination recovery,
-    # and drvfs non-executable (0644) preflight_resume.sh resilience.
-    systemd_out_dir = tmp_path / "systemd-units"
-    systemd_out_dir.mkdir()
+    # E. Canonical checkout/origin guard and a non-executable preflight script.
     (seed / "docker" / "systemd").mkdir(parents=True, exist_ok=True)
     guard_body = (
         "[Unit]\nDescription=Guard Test\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
@@ -3119,116 +3142,26 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     prod_preflight = prod_repo / "scripts" / "preflight_resume.sh"
     prod_preflight.chmod(0o644)
 
-    # E1: Unmodified script refuses writing to real /etc/systemd/system from a non-canonical
-    # checkout/origin (sudo shim also refuses /etc/* as defense-in-depth).
-    res_e_noncanon = run_sync("apply", pgrep_rc=1, docker_up_fails=0)
+    # E1. Reject a non-canonical checkout or origin before advancing it.
+    res_e_noncanon = run_sync("apply", pgrep_rc=1, docker_up_fails=0, trusted=False)
     assert res_e_noncanon.returncode != 0
-    assert "refusing to sync /etc/systemd/system from non-canonical checkout" in (
-        res_e_noncanon.stderr
-    )
+    assert "refusing to apply from non-canonical checkout" in (res_e_noncanon.stderr)
     assert "REFUSED_REAL_ETC" not in res_e_noncanon.stderr
     assert "PROD_SYNC_OK=1" not in res_e_noncanon.stdout
 
-    # Rewrite only the test-copy script's canonical path/origin/unit-dir to target tmp_path
-    # (production justfile has zero env-var bypass for /etc/systemd/system).
-    def render_systemd_fixture_script() -> Path:
-        raw = render_script(prod_repo, "apply").read_text(encoding="utf-8")
-        assert 'systemd_dir="/etc/systemd/system"' in raw
-        canon_line = (
-            'canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || '
-            'python3 -c \'import os,sys; print(os.path.realpath(sys.argv[1]))\' "${HOME}/noesis")"'
-        )
-        assert canon_line in raw
-        assert '[[ "$repo_real" != "/mnt/z/noesis"' not in raw
-        origin_rx = (
-            r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
-        )
-        assert origin_rx in raw
-        patched = (
-            raw.replace('systemd_dir="/etc/systemd/system"', f'systemd_dir="{systemd_out_dir}"', 1)
-            .replace(
-                canon_line,
-                f'canonical_native_repo="{prod_repo.resolve()}"',
-                1,
-            )
-            .replace(origin_rx, f"^{re.escape(str(origin))}$", 1)
-        )
-        script_path = tmp_path / "prod_sync_systemd_fixture.sh"
-        script_path.write_text(patched, encoding="utf-8")
-        return script_path
-
-    # E2: First daemon-reload fails after installing the unit; retry at the same commit
-    # (before == after, matching on-disk unit) still reloads via NeedDaemonReload=yes.
-    log_file.write_text("", encoding="utf-8")
-    pgrep_rc_file.write_text("1\n", encoding="utf-8")
-    fail_count_file.write_text("0\n", encoding="utf-8")
-    reload_fail_file.write_text("1\n", encoding="utf-8")
-    need_reload_file.write_text("yes\n", encoding="utf-8")
-    show_rc_file.write_text("0\n", encoding="utf-8")
     env_e = {
         **mount_env,
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
-        "IBKR_PAPER_ENV_FILE": str(tmp_path / "absent-ib-gateway-paper.env"),
     }
     fixture_script = render_systemd_fixture_script()
-    res_e1 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
+    res_e = subprocess.run(
+        [bash_exe, str(fixture_script)], env=env_e, capture_output=True, text=True
     )
-    assert res_e1.returncode != 0
-    assert "PROD_SYNC_OK=1" not in res_e1.stdout
-    assert "systemctl daemon-reload failed" in res_e1.stderr
-    installed_guard = systemd_out_dir / "tier0-workstation-sota-guard.service"
-    assert installed_guard.is_file()
-    assert installed_guard.read_text(encoding="utf-8") == guard_body
-    assert stat.S_IMODE(installed_guard.stat().st_mode) == 0o644
-
-    log_file.write_text("", encoding="utf-8")
-    res_e2 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
-    )
-    assert res_e2.returncode == 0, res_e2.stdout + res_e2.stderr
-    assert "PREFLIGHT_STUB_OK" in res_e2.stdout
-    assert "PROD_SYNC_OK=1" in res_e2.stdout
-    calls_e2 = log_file.read_text(encoding="utf-8").splitlines()
-    assert "systemctl daemon-reload" in calls_e2, calls_e2
-
-    # E3: Missing unit destination is reconciled even when git HEAD is already up to date.
-    installed_guard.unlink()
-    log_file.write_text("", encoding="utf-8")
-    need_reload_file.write_text("no\n", encoding="utf-8")
-    show_rc_file.write_text("0\n", encoding="utf-8")
-    res_e3 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
-    )
-    assert res_e3.returncode == 0, res_e3.stdout + res_e3.stderr
-    assert installed_guard.is_file()
-    assert installed_guard.read_text(encoding="utf-8") == guard_body
-    assert "systemctl daemon-reload" in log_file.read_text(encoding="utf-8").splitlines()
-
-    # E4: Failing `systemctl show` (even if printing "no") fails safe and triggers daemon-reload.
-    log_file.write_text("", encoding="utf-8")
-    need_reload_file.write_text("no\n", encoding="utf-8")
-    show_rc_file.write_text("1\n", encoding="utf-8")
-    res_e4 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
-    )
-    assert res_e4.returncode == 0, res_e4.stdout + res_e4.stderr
-    assert "PROD_SYNC_OK=1" in res_e4.stdout
-    assert "systemctl daemon-reload" in log_file.read_text(encoding="utf-8").splitlines()
+    assert res_e.returncode == 0, res_e.stdout + res_e.stderr
+    assert "PREFLIGHT_STUB_OK" in res_e.stdout
+    assert "tier0-workstation-sota-guard.service unit file changed" in res_e.stdout
 
     # E5: Real `systemctl restart` failure fails closed (stderr preserved, no PROD_SYNC_OK=1).
     (seed / "src" / "tier0_sota" / "demo.py").write_text("V = 4\n", encoding="utf-8")
@@ -3237,7 +3170,6 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "push", "origin", "main")
 
     log_file.write_text("", encoding="utf-8")
-    show_rc_file.write_text("0\n", encoding="utf-8")
     restart_fail_file.write_text("1\n", encoding="utf-8")
     res_e5 = subprocess.run(
         [bash_exe, str(fixture_script)],
@@ -3248,13 +3180,11 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert res_e5.returncode != 0
     assert "PROD_SYNC_OK=1" not in res_e5.stdout
     assert "simulated restart failure" in res_e5.stderr
-    assert "prod-sync FAIL: systemctl restart tier0-paper-farm-execution.service failed" in (
+    assert "prod-sync FAIL: systemctl restart tier0-openbb-backend.service failed" in (
         res_e5.stderr
     )
 
-    # E6: Config-diff recreates, explicit system-unit allowlist (installs convergence/timers,
-    # excludes marimo & future live supervisor), unit install + daemon-reload BEFORE restarts,
-    # persistent service restart on unit change (duckdb-ui & paper-farm), and timer enable --now.
+    # E6. Display refreshes still run. Unit and timer deployment needs a global reload.
     (seed / "docker" / "prometheus_rules.yml").write_text("groups: []\n", encoding="utf-8")
     (seed / "docker" / "alertmanager.yml").write_text("route: {}\n", encoding="utf-8")
     (seed / "docker" / "otel-collector-config.yaml").write_text("receivers: {}\n", encoding="utf-8")
@@ -3293,9 +3223,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "push", "origin", "main")
 
     log_file.write_text("", encoding="utf-8")
-    show_rc_file.write_text("0\n", encoding="utf-8")
     restart_fail_file.write_text("0\n", encoding="utf-8")
-    need_reload_file.write_text("no\n", encoding="utf-8")
     res_e6 = subprocess.run(
         [bash_exe, str(fixture_script)],
         env=env_e,
@@ -3314,27 +3242,12 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         "--force-recreate dagster-code-server dagster-daemon dagster-webserver",
     ):
         assert any(expected_recreate in c for c in calls_e6), (expected_recreate, calls_e6)
-    installed_timer = systemd_out_dir / "tier0-early-mover-compound.timer"
-    assert installed_timer.is_file() and installed_timer.read_text(encoding="utf-8") == timer_body
-    installed_conv = systemd_out_dir / "tier0-multi-runtime-convergence.timer"
-    assert (
-        installed_conv.is_file() and installed_conv.read_text(encoding="utf-8") == conv_timer_body
-    )
-    installed_duckdb = systemd_out_dir / "tier0-duckdb-ui.service"
-    assert (
-        installed_duckdb.is_file() and installed_duckdb.read_text(encoding="utf-8") == duckdb_body
-    )
-    assert not (systemd_out_dir / "tier0-marimo-workbench.service").exists()
-    assert not (systemd_out_dir / "tier0-live-supervisor.service").exists()
-    # Ordering proof: daemon-reload strictly precedes service restarts, and timers enable.
-    reload_idx = calls_e6.index("systemctl daemon-reload")
-    paper_restart_idx = calls_e6.index("systemctl restart tier0-paper-farm-execution.service")
-    duckdb_restart_idx = calls_e6.index("systemctl restart tier0-duckdb-ui.service")
-    assert reload_idx < paper_restart_idx
-    assert reload_idx < duckdb_restart_idx
-    assert "systemctl enable --now tier0-early-mover-compound.timer" in calls_e6
-    assert "systemctl enable --now tier0-multi-runtime-convergence.timer" in calls_e6
-    assert "Sandbox/XERJ Dockerfiles or non-system/removed systemd units changed" in res_e6.stdout
+    assert not (tmp_path / "units").exists()
+    for unit in (seed / "docker/systemd").iterdir():
+        assert any(
+            unit.name in line and "Release Ops" in line for line in res_e6.stdout.splitlines()
+        )
+    assert not any("enable" in c or "daemon-reload" in c or "paper-farm" in c for c in calls_e6)
 
     # E7: First-run (NO pre-existing marker) failed recreate after HEAD fast-forward seeds
     # marker with `before`, so retrying when before == after still replays `--force-recreate`.
@@ -3396,57 +3309,12 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         capture_output=True,
         text=True,
     )
+    assert "repeating display work" in res_e7_retry.stdout
     assert res_e7_retry.returncode == 0, res_e7_retry.stdout + res_e7_retry.stderr
     assert "PROD_SYNC_OK=1" in res_e7_retry.stdout
     calls_e7_retry = log_file.read_text(encoding="utf-8").splitlines()
     assert any("--force-recreate prometheus" in c for c in calls_e7_retry), calls_e7_retry
     assert last_applied_file.read_text(encoding="utf-8").strip() == sha_e7
-
-    # E8: Subsecond unit mtime (+781 ms after whole-second ActiveEnterTimestamp) triggers
-    # restart even when before == after; activation 1s later does NOT redundantly restart.
-    os.utime(installed_duckdb, ns=(1700000000_781_000_000, 1700000000_781_000_000))
-    os.utime(
-        systemd_out_dir / "tier0-paper-farm-execution.service",
-        ns=(1699999999_000_000_000, 1699999999_000_000_000),
-    )
-    log_file.write_text("", encoding="utf-8")
-    active_enter_file.write_text("2023-11-14 22:13:20 UTC\n", encoding="utf-8")
-    res_e8 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
-    )
-    assert res_e8.returncode == 0, res_e8.stdout + res_e8.stderr
-    calls_e8 = log_file.read_text(encoding="utf-8").splitlines()
-    assert "systemctl restart tier0-duckdb-ui.service" in calls_e8, calls_e8
-    assert "systemctl restart tier0-paper-farm-execution.service" not in calls_e8, calls_e8
-
-    log_file.write_text("", encoding="utf-8")
-    active_enter_file.write_text("2023-11-14 22:13:20.900000 UTC\n", encoding="utf-8")
-    res_e8_same_sec_after = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
-    )
-    assert res_e8_same_sec_after.returncode == 0, (
-        res_e8_same_sec_after.stdout + res_e8_same_sec_after.stderr
-    )
-    calls_e8_same_sec = log_file.read_text(encoding="utf-8").splitlines()
-    assert "systemctl restart tier0-duckdb-ui.service" not in calls_e8_same_sec, calls_e8_same_sec
-
-    log_file.write_text("", encoding="utf-8")
-    active_enter_file.write_text("2023-11-14 22:13:21 UTC\n", encoding="utf-8")
-    res_e8_settled = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
-    )
-    assert res_e8_settled.returncode == 0, res_e8_settled.stdout + res_e8_settled.stderr
-    calls_e8_settled = log_file.read_text(encoding="utf-8").splitlines()
-    assert "systemctl restart tier0-duckdb-ui.service" not in calls_e8_settled, calls_e8_settled
 
     # Scenario F: docker/Caddyfile change triggers `compose_up_wait --force-recreate tearsheets`;
     # when attempt 1 fails, `docker compose ... rm -sf tearsheets` runs before attempt 2 succeeds.
@@ -3457,8 +3325,6 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
 
     log_file.write_text("", encoding="utf-8")
     fail_count_file.write_text("1\n", encoding="utf-8")
-    need_reload_file.write_text("no\n", encoding="utf-8")
-    show_rc_file.write_text("0\n", encoding="utf-8")
     restart_fail_file.write_text("0\n", encoding="utf-8")
     res_f = subprocess.run(
         [bash_exe, str(fixture_script)],
@@ -3483,248 +3349,10 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert tearsheets_up_indices[0] < tearsheets_rm_indices[0] < tearsheets_up_indices[1], calls_f
     assert "HOST=demo.example.ts.net SHORT=demo IP=100.64.0.9" in calls_f[tearsheets_rm_indices[0]]
 
-    # Scenario G1: docker/Dockerfile.ibkr-paper-only change builds ibkr-paper BEFORE up -d
-    # and does NOT emit the manual Sandbox/XERJ notice.
-    (seed / "docker" / "Dockerfile.ibkr-paper").write_text("FROM scratch\n# v1\n", encoding="utf-8")
-    git(seed, "add", ".")
-    git(seed, "commit", "-m", "ibkr-paper dockerfile only")
-    git(seed, "push", "origin", "main")
 
-    log_file.write_text("", encoding="utf-8")
-    fail_count_file.write_text("0\n", encoding="utf-8")
-    res_g1 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
-    )
-    assert res_g1.returncode == 0, res_g1.stdout + res_g1.stderr
-    assert "PROD_SYNC_OK=1" in res_g1.stdout
-    assert (
-        "Sandbox/XERJ Dockerfiles or non-system/removed systemd units changed" not in res_g1.stdout
-    )
-    calls_g1 = log_file.read_text(encoding="utf-8").splitlines()
-    ibkr_build_indices = [
-        idx
-        for idx, c in enumerate(calls_g1)
-        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml build ibkr-paper"
-        in c
-    ]
-    ibkr_up_indices = [
-        idx
-        for idx, c in enumerate(calls_g1)
-        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml "
-        "up -d --wait --wait-timeout 60" in c
-    ]
-    assert len(ibkr_build_indices) == 1, calls_g1
-    assert len(ibkr_up_indices) == 1, calls_g1
-    assert ibkr_build_indices[0] < ibkr_up_indices[0], calls_g1
-
-    # Scenario G2: docker/compose.ibkr-paper.yml-only change with absent IBKR_PAPER_ENV_FILE
-    # runs up -d WITHOUT rebuilding image and passes empty TWS_USERID="" / TWS_PASSWORD="".
-    (seed / "docker" / "compose.ibkr-paper.yml").write_text("services: {}\n", encoding="utf-8")
-    git(seed, "add", ".")
-    git(seed, "commit", "-m", "ibkr-paper compose only")
-    git(seed, "push", "origin", "main")
-
-    log_file.write_text("", encoding="utf-8")
-    ibkr_env_log.write_text("", encoding="utf-8")
-    fail_count_file.write_text("0\n", encoding="utf-8")
-    res_g2 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env=env_e,
-        capture_output=True,
-        text=True,
-    )
-    assert res_g2.returncode == 0, res_g2.stdout + res_g2.stderr
-    assert "PROD_SYNC_OK=1" in res_g2.stdout
-    calls_g2 = log_file.read_text(encoding="utf-8").splitlines()
-    assert not any("build ibkr-paper" in c for c in calls_g2), calls_g2
-    g2_ibkr_ups = [
-        c
-        for c in calls_g2
-        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml "
-        "up -d --wait --wait-timeout 60" in c
-    ]
-    assert len(g2_ibkr_ups) == 1, calls_g2
-    for bad_up_flag in ("--pull", "--no-build", "--build"):
-        assert bad_up_flag not in g2_ibkr_ups[0], (bad_up_flag, g2_ibkr_ups[0])
-    g2_env_records = [
-        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
-    ]
-    assert len(g2_env_records) == 1, g2_env_records
-    assert g2_env_records[0]["TWS_USERID"] == ""
-    assert g2_env_records[0]["TWS_PASSWORD"] == ""
-
-    # Scenario G3: Benign extra key in IBKR_PAPER_ENV_FILE fails closed BEFORE calling docker
-    # compose and never leaks secret values to stderr or stdout.
-    (seed / "docker" / "compose.ibkr-paper.yml").write_text(
-        "services: {} # cred-gate\n", encoding="utf-8"
-    )
-    git(seed, "add", ".")
-    git(seed, "commit", "-m", "ibkr-paper compose cred gate")
-    git(seed, "push", "origin", "main")
-
-    bad_ibkr_env = tmp_path / "prod-sync-bad-ibkr.env"
-    bad_ibkr_env.write_text(
-        "TWS_USERID=u\nTWS_PASSWORD=prod_secret_p_600\nHARMLESS_EXTRA_KEY=1\n",
-        encoding="utf-8",
-    )
-    log_file.write_text("", encoding="utf-8")
-    ibkr_env_log.write_text("", encoding="utf-8")
-    res_g3 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env={**env_e, "IBKR_PAPER_ENV_FILE": str(bad_ibkr_env)},
-        capture_output=True,
-        text=True,
-    )
-    assert res_g3.returncode != 0
-    assert "PROD_SYNC_OK=1" not in res_g3.stdout
-    assert "only TWS_USERID and TWS_PASSWORD are permitted" in res_g3.stderr
-    assert "HARMLESS_EXTRA_KEY" in res_g3.stderr
-    assert "prod_secret_p_600" not in res_g3.stderr
-    assert "prod_secret_p_600" not in res_g3.stdout
-    assert not any("ibkr-paper" in c for c in log_file.read_text(encoding="utf-8").splitlines())
-    assert ibkr_env_log.read_text(encoding="utf-8") == ""
-
-    # Scenario G4: Fixing IBKR_PAPER_ENV_FILE to a valid 2-key literal '$' file replays the
-    # deferred compose.ibkr-paper.yml diff and passes exact literal values with zero extra keys.
-    good_ibkr_env = tmp_path / "prod-sync-good-ibkr.env"
-    good_ibkr_env.write_text(
-        "# valid 2-key creds\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
-        encoding="utf-8",
-    )
-    log_file.write_text("", encoding="utf-8")
-    ibkr_env_log.write_text("", encoding="utf-8")
-    res_g4 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        env={
-            **env_e,
-            "IBKR_PAPER_ENV_FILE": str(good_ibkr_env),
-            "User600": "LEAKED_USER",
-            "ss": "LEAKED_SS",
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert res_g4.returncode == 0, res_g4.stdout + res_g4.stderr
-    assert "PROD_SYNC_OK=1" in res_g4.stdout
-    g4_env_records = [
-        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
-    ]
-    assert len(g4_env_records) == 1, g4_env_records
-    assert g4_env_records[0].get("TWS_USERID") == "syn$User600"
-    assert g4_env_records[0].get("TWS_PASSWORD") == "p$ss$600!"
-    for unexpected_key in (
-        "HARMLESS_EXTRA_KEY",
-        "ibkr_tws_userid",
-        "ibkr_tws_password",
-        "raw_line",
-        "k",
-        "v",
-    ):
-        assert unexpected_key not in g4_env_records[0]["env_keys"]
-
-    # Scenario G5: Relative TIER0_DATA_ROOT (without IBKR_PAPER_ENV_FILE) is normalized once via
-    # realpath -m so validation, default credential lookup, build, and docker compose up all use
-    # the exact canonical absolute host path (strictly NOT resolved under <checkout>/docker/).
-    (seed / "docker" / "Dockerfile.ibkr-paper").write_text(
-        "FROM scratch\n# rel-data-root\n", encoding="utf-8"
-    )
-    (seed / "docker" / "compose.ibkr-paper.yml").write_text(
-        "services: {} # rel-data-root\n", encoding="utf-8"
-    )
-    git(seed, "add", ".")
-    git(seed, "commit", "-m", "ibkr-paper relative TIER0_DATA_ROOT")
-    git(seed, "push", "origin", "main")
-
-    rel_prod_data = tmp_path / "rel-prod-data"
-    rel_prod_data.mkdir(parents=True, exist_ok=True)
-    expected_abs_prod_root = rel_prod_data.resolve()
-    (rel_prod_data / "ib-gateway-paper.env").write_text(
-        "# rel prod 2-key creds\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
-        encoding="utf-8",
-    )
-    log_file.write_text("", encoding="utf-8")
-    ibkr_env_log.write_text("", encoding="utf-8")
-    env_g5 = {k: v for k, v in env_e.items() if k != "IBKR_PAPER_ENV_FILE"}
-    env_g5.update(
-        {
-            "TIER0_DATA_ROOT": "./rel-prod-data",
-            "User600": "LEAKED_USER",
-            "ss": "LEAKED_SS",
-        }
-    )
-    res_g5 = subprocess.run(
-        [bash_exe, str(fixture_script)],
-        cwd=tmp_path,
-        env=env_g5,
-        capture_output=True,
-        text=True,
-    )
-    assert res_g5.returncode == 0, res_g5.stdout + res_g5.stderr
-    assert "PROD_SYNC_OK=1" in res_g5.stdout
-    g5_env_records = [
-        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
-    ]
-    assert len(g5_env_records) == 2, g5_env_records
-    assert g5_env_records[0]["argv"][-2:] == ["build", "ibkr-paper"]
-    assert "up" in g5_env_records[1]["argv"]
-    for rec in g5_env_records:
-        rec_root = rec.get("TIER0_DATA_ROOT")
-        assert isinstance(rec_root, str)
-        assert Path(rec_root).is_absolute(), rec_root
-        assert rec_root == str(expected_abs_prod_root)
-    assert g5_env_records[1].get("TWS_USERID") == "syn$User600"
-    assert g5_env_records[1].get("TWS_PASSWORD") == "p$ss$600!"
-    captured_prod_data_root = str(g5_env_records[1]["TIER0_DATA_ROOT"])
-    for unexpected_key in (
-        "HARMLESS_EXTRA_KEY",
-        "ibkr_tws_userid",
-        "ibkr_tws_password",
-        "raw_line",
-        "k",
-        "v",
-    ):
-        assert unexpected_key not in g5_env_records[1]["env_keys"]
-
-    real_docker = shutil.which("docker")
-    if real_docker is not None:
-        compose_ver = subprocess.run(
-            [real_docker, "compose", "version"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if compose_ver.returncode == 0:
-            compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
-            cfg_proc = subprocess.run(
-                [real_docker, "compose", "-f", str(compose_path), "config", "--format", "json"],
-                cwd=REPO_ROOT,
-                env={
-                    "PATH": os.environ["PATH"],
-                    "HOME": str(fake_home),
-                    "TIER0_DATA_ROOT": captured_prod_data_root,
-                    "TWS_USERID": str(g5_env_records[1]["TWS_USERID"]),
-                    "TWS_PASSWORD": str(g5_env_records[1]["TWS_PASSWORD"]),
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert cfg_proc.returncode == 0, cfg_proc.stderr or cfg_proc.stdout
-            cfg_doc = json.loads(cfg_proc.stdout)
-            ibkr_vols = cfg_doc["services"]["ibkr-paper"]["volumes"]
-            settings_vols = [
-                v for v in ibkr_vols if v.get("target") == "/var/lib/ibgateway-settings"
-            ]
-            assert len(settings_vols) == 1, ibkr_vols
-            vol_source = str(settings_vols[0]["source"])
-            assert vol_source == str(expected_abs_prod_root / "ib-gateway-paper")
-            assert not Path(vol_source).is_relative_to(REPO_ROOT / "docker")
-
-
-def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> None:
+def test_prod_sync_canonical_ext4_origin_and_mount_controls(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     """Offline whole-recipe prod-sync apply controls with unmodified canonical-path,
     trusted-origin regex, and ext4 mountinfo guards (Item 569 / PR #271)."""
     if os.name == "nt":
@@ -3789,7 +3417,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
     sha_b = git(seed, "rev-parse", "HEAD")
     assert sha_b != sha_a
 
-    # Shims: redirect ONLY `git -C <repo> fetch --quiet origin main` to the local bare repo
+    # Redirect ls-remote and fetch to the local bare repo
     # so `git remote get-url origin` returns the exact configured URL against the unmodified
     # prod-sync trusted-origin regex; block any /etc/* write in sudo as defense-in-depth.
     bin_dir = tmp_path / "bin"
@@ -3803,13 +3431,19 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
 
     write_shim("ss", "exit 0")
     write_shim("sleep", "exit 0")
-    write_shim("pgrep", "exit 1")
+    write_shim("pgrep", '[[ "$CASE" != idle ]]')
     write_shim("curl", f'printf "curl %s\\n" "$*" >> "{log_file}"')
     write_shim("mise", f'printf "mise %s\\n" "$*" >> "{log_file}"')
     write_shim("uv", f'printf "uv %s\\n" "$*" >> "{log_file}"')
     write_shim("docker", f'printf "docker %s\\n" "$*" >> "{log_file}"')
     write_shim(
         "git",
+        'if [[ "$3" == ls-remote || "$3" == fetch ]]; then echo "$3" >> "$HOME/remote"; fi\n'
+        'if [[ "$3" == "ls-remote" ]]; then '
+        f'exec "{real_git}" ls-remote "{origin_bare}" refs/heads/main; fi\n'
+        'if [[ "$CASE" == stale ]]; then\n'
+        '  set -- "${@//e9ae2fb12100eb262b86f3cbcdf9d0438715ace0/$PARENT}"\n'
+        "fi\n"
         f'if [[ "${{1:-}}" == "-C" && "${{3:-}}" == "fetch" && "${{4:-}}" == "--quiet" '
         f'&& "${{5:-}}" == "origin" && "${{6:-}}" == "main" ]]; then\n'
         f'  exec "{real_git}" -C "$2" fetch --quiet "{origin_bare}" '
@@ -3830,8 +3464,14 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
     )
     write_shim(
         "systemctl",
+        'if [[ "$CASE" == inactive && "$*" == *openbb-backend* ]]; then exit 3; fi\n'
+        'if [[ "$CASE" == bus && "$1" == show ]]; then exit 1; fi\n'
+        'if [[ "$CASE" == bad-time && "$1" == show ]]; then echo invalid; exit 0; fi\n'
+        'if [[ "$CASE" == idle && "$*" == *tier0-live-supervisor.service* ]]; then exit 3; fi\n'
         f'if [[ "${{1:-}}" == "is-active" ]]; then exit 0; fi\n'
-        f'if [[ "${{1:-}}" == "show" ]]; then echo "no"; exit 0; fi\n'
+        f'if [[ "$CASE" == newer && "$*" == *ActiveEnterTimestamp* ]]; then '
+        'echo "2020-01-01 UTC"; exit 0; fi\n'
+        'if [[ "$1" == show ]]; then echo "2100-01-01 UTC"; exit 0; fi\n'
         f'printf "systemctl %s\\n" "$*" >> "{log_file}"',
     )
 
@@ -3849,12 +3489,14 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
         repo_dir: Path,
         systemd_out_dir: Path,
         mountinfo_path: Path,
+        mode: str = "apply",
+        parent: str = "",
     ) -> subprocess.CompletedProcess[str]:
         # Only redirect systemd_dir to an isolated disposable directory; canonical path check,
         # trusted origin regex, and ext4 mountinfo checks remain 100% unmodified from justfile.
         rendered = (
             prod_template.replace("{{repo}}", str(repo_dir))
-            .replace("{{mode}}", "apply")
+            .replace("{{mode}}", mode)
             .replace('systemd_dir="/etc/systemd/system"', f'systemd_dir="{systemd_out_dir}"', 1)
         )
         script_path = tmp_path / f"prod_sync_{label}.sh"
@@ -3862,6 +3504,8 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
         log_file.write_text("", encoding="utf-8")
         env = {
             "HOME": str(home_dir),
+            "CASE": label,
+            "PARENT": parent,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_MOUNTINFO_PATH": str(mountinfo_path),
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -3911,7 +3555,14 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
         encoding="utf-8",
     )
 
-    # 1. Positive (HTTPS): canonical ext4 checkout + trusted origin -> rc=0 & isolated install.
+    def snapshot(root: Path) -> dict[Path, tuple[bytes, int]]:
+        return {
+            f.relative_to(root): (f.read_bytes(), f.stat().st_mtime_ns)
+            for f in root.rglob("*")
+            if f.is_file()
+        }
+
+    # 1. Positive (HTTPS): canonical ext4 checkout + trusted origin -> rc=0 & manual handoff.
     res_pos = run_isolated_prod_sync(
         label="pos_https",
         home_dir=pos_home,
@@ -3923,16 +3574,12 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
     assert "PROD_SYNC_OK=1" in res_pos.stdout
     assert "PREFLIGHT_STUB_OK" in res_pos.stdout
     assert "REFUSED_REAL_ETC" not in res_pos.stderr
-    installed_guard = pos_units / "tier0-workstation-sota-guard.service"
-    installed_timer = pos_units / "tier0-early-mover-compound.timer"
-    assert installed_guard.is_file() and installed_guard.read_text(encoding="utf-8") == guard_v1
-    assert stat.S_IMODE(installed_guard.stat().st_mode) == 0o644
-    assert installed_timer.is_file() and installed_timer.read_text(encoding="utf-8") == timer_v1
-    assert not (pos_units / "tier0-marimo-workbench.service").exists()
-    pos_calls = log_file.read_text(encoding="utf-8").splitlines()
-    assert "systemctl daemon-reload" in pos_calls, pos_calls
-    assert "systemctl enable --now tier0-early-mover-compound.timer" in pos_calls, pos_calls
-    assert not any("ibkr-paper" in c for c in pos_calls), pos_calls
+    assert not list(pos_units.iterdir())
+    assert not log_file.read_text()
+    for unit in (seed / "docker/systemd").iterdir():
+        assert any(
+            unit.name in line and "Release Ops" in line for line in res_pos.stdout.splitlines()
+        )
     assert (pos_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
         encoding="utf-8"
     ).strip() == sha_b
@@ -3956,7 +3603,8 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
     )
     assert res_pos_ssh.returncode == 0, res_pos_ssh.stdout + res_pos_ssh.stderr
     assert "PROD_SYNC_OK=1" in res_pos_ssh.stdout
-    assert installed_guard.read_text(encoding="utf-8") == guard_v2
+    assert not list(pos_units.iterdir())
+    assert "tier0-workstation-sota-guard.service unit file changed" in res_pos_ssh.stdout
     assert (pos_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
         encoding="utf-8"
     ).strip() == sha_c
@@ -3970,14 +3618,13 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
         mountinfo_path=mountinfo,
     )
     assert res_wrong.returncode == 1, res_wrong.stdout + res_wrong.stderr
-    assert "refusing to sync /etc/systemd/system from non-canonical checkout" in res_wrong.stderr
+    assert "refusing to apply from non-canonical checkout" in res_wrong.stderr
     assert "PROD_SYNC_OK=1" not in res_wrong.stdout
     assert "REFUSED_REAL_ETC" not in res_wrong.stderr
     assert list(wrong_units.iterdir()) == []
     assert log_file.read_text(encoding="utf-8").strip() == ""
-    assert (wrong_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
-        encoding="utf-8"
-    ).strip() == sha_a
+    assert git(wrong_repo, "rev-parse", "HEAD") == sha_a
+    assert not (wrong_home / "tier0-sota-state").exists()
 
     # 3. Adverse: canonical checkout + untrusted/fork & spoofed origins -> rc=1 fail-closed.
     for label, h_dir, r_dir, u_dir in (
@@ -3992,16 +3639,24 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
             mountinfo_path=mountinfo,
         )
         assert res_bad_origin.returncode == 1, res_bad_origin.stdout + res_bad_origin.stderr
-        assert "refusing to sync /etc/systemd/system from non-canonical checkout" in (
-            res_bad_origin.stderr
-        )
+        assert "refusing to apply from non-canonical checkout" in (res_bad_origin.stderr)
         assert "PROD_SYNC_OK=1" not in res_bad_origin.stdout
         assert "REFUSED_REAL_ETC" not in res_bad_origin.stderr
         assert list(u_dir.iterdir()) == []
         assert log_file.read_text(encoding="utf-8").strip() == ""
-        assert (h_dir / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
-            encoding="utf-8"
-        ).strip() == sha_a
+        assert git(r_dir, "rev-parse", "HEAD") == sha_a
+        assert not (h_dir / "tier0-sota-state").exists()
+
+    # Even a missing systemd tree cannot exempt an untrusted URL. Check Git bytes too.
+    for home, repo_dir in (
+        (wrong_home, wrong_repo),
+        (fork_home, fork_repo),
+        (spoof_home, spoof_repo),
+    ):
+        with subtests.test(refusal=home.name):
+            assert not (home / "remote").exists()
+            assert git(repo_dir, "rev-parse", "origin/main") == sha_a
+            assert not (repo_dir / ".git/FETCH_HEAD").exists()
 
     # 4. Adverse: canonical checkout + trusted origin on 9p filesystem -> rc=1 fail-closed early.
     res_9p = run_isolated_prod_sync(
@@ -4019,6 +3674,257 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
     assert list(ninep_units.iterdir()) == []
     assert log_file.read_text(encoding="utf-8").strip() == ""
     assert not (ninep_home / "tier0-sota-state" / "prod_sync_last_applied_sha").exists()
+
+    # Each case starts with its own checkout and empty state. The Git shim maps the
+    # incident's old marker to the synthetic parent without using production data.
+    paper = "tier0-paper-farm-execution.service"
+    live = "tier0-live-supervisor.service"
+    incident = "e9ae2fb12100eb262b86f3cbcdf9d0438715ace0"
+    paper_path = f"docker/systemd/{paper}"
+    unit_text = "[Service]\nExecStart=%h/noesis/bin/demo\n"
+    duck = "tier0-duckdb-ui.service"
+    for name in (duck, live):
+        (seed / "docker/systemd" / name).write_text(unit_text)
+    (seed / paper_path).write_text(unit_text)
+    (seed / "uv.lock").write_text("# initial lock\n")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "initial paper unit")
+    git(seed, "push", "origin", "main")
+
+    def run_case(case: str, home: Path, old: str) -> tuple[list[str], str, str]:
+        result = run_isolated_prod_sync(
+            label=case,
+            home_dir=home,
+            repo_dir=home / "noesis",
+            systemd_out_dir=home / "units",
+            mountinfo_path=mountinfo,
+            mode="dry-run" if case == "dry" else "apply",
+            parent=old,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        notices = [line for line in result.stdout.splitlines() if "Release Ops" in line]
+        return notices, log_file.read_text(), result.stdout
+
+    for case, path, action in (
+        ("src", "src/tier0_sota/demo.py", "--force-recreate dagster-code-server"),
+        ("paper", paper_path, ""),
+        ("funded", f"docker/systemd/{live}", ""),
+        ("busy", "uv.lock", "build mlflow"),
+        ("idle", "uv.lock", "build mlflow"),
+        ("docker", "docker/Caddyfile", "--force-recreate tearsheets"),
+        ("ibkr-compose", "docker/compose.ibkr-paper.yml", ""),
+        ("ibkr-image", "docker/Dockerfile.ibkr-paper", ""),
+        ("compose", "docker/compose.sota.yml", "--profile alerting up"),
+        ("dry", "docs/index.md", "--force-recreate zensical"),
+        ("stale", "uv.lock", "build mlflow"),
+        ("newer", "", ""),
+        ("drift", "", ""),
+        ("duck", "", ""),
+        ("bus", "", ""),
+        ("bad-time", "", ""),
+        ("inactive", "src/tier0_sota/demo.py", "--force-recreate dagster-code-server"),
+        ("receipt-dir", "", ""),
+        ("ops", "ops/systemd/custom.service", ""),
+        ("script", "scripts/run_wsl_24x5_daemon.py", ""),
+    ):
+        with subtests.test(case=case):
+            home = tmp_path / case
+            checkout = home / "noesis"
+            units = home / "units"
+            units.mkdir(parents=True)
+            git(home, "clone", "-b", "main", str(origin_bare), str(checkout))
+            git(checkout, "remote", "set-url", "origin", trusted_https)
+            old = git(seed, "rev-parse", "HEAD")
+            installed = units / paper
+            for name in (
+                "tier0-workstation-sota-guard.service",
+                "tier0-early-mover-compound.timer",
+            ):
+                shutil.copyfile(seed / "docker" / "systemd" / name, units / name)
+            installed.write_text(
+                "local edit\n" if case == "drift" else (seed / paper_path).read_text()
+            )
+            if case == "duck":
+                (units / duck).write_text("local change")
+            original = snapshot(units)
+            if path:
+                (seed / path).parent.mkdir(parents=True, exist_ok=True)
+                if case == "ops":
+                    for name in (
+                        "tier0-wsl-24x5-daemon",
+                        "tier0-live-tier1-telemetry",
+                        "tier0-workstation-sota-guard",
+                    ):
+                        base = "ops" if "24x5" in name else "docker"
+                        for ext in ("service", "timer"):
+                            rel = f"{base}/systemd/{name}.{ext}"
+                            shutil.copyfile(REPO_ROOT / rel, seed / rel)
+                    (seed / path).write_text("[Service]\nWorkingDirectory=%h/noesis/lab\n")
+                    (seed / "ops/systemd/demo.service").write_text(
+                        "[Service]\nEnvironment=ROOT=$HOME/noesis\n"
+                    )
+                    (seed / "ops/systemd/unrelated.service").write_text(
+                        "# /noesis\nExecStart=/bin/true\n"
+                    )
+                else:
+                    (seed / path).write_text(
+                        (unit_text if path.endswith(".service") else "") + f"# {case}\n"
+                    )
+                git(seed, "add", ".")
+                git(seed, "commit", "-m", case)
+                git(seed, "push", "origin", "main")
+            current = git(seed, "rev-parse", "HEAD")
+            state = home / "tier0-sota-state"
+            marker = state / "prod_sync_last_applied_sha"
+            receipt = state / "prod_sync_installed_uv_lock_sha256"
+            if case in {"busy", "idle"}:
+                state.mkdir()
+                receipt.write_text(hashlib.sha256((checkout / "uv.lock").read_bytes()).hexdigest())
+            if case in {"dry", "stale"}:
+                git(checkout, "fetch", str(origin_bare), "main:refs/remotes/origin/main")
+                if case == "stale":
+                    git(checkout, "merge", "--ff-only", current)
+                    marker.parent.mkdir()
+                    marker.write_text(incident + "\n")
+            if not path:
+                marker.parent.mkdir()
+                marker.write_text(current + "\n")
+
+            if case == "receipt-dir":
+                receipt.mkdir()
+            initial_git = snapshot(checkout / ".git")
+            notices, calls, plan = run_case(case, home, old)
+            if case == "dry":
+                assert snapshot(checkout / ".git") == initial_git
+                assert not state.exists() and not calls
+                assert action in plan and "cached origin/main" in plan
+                continue
+            assert snapshot(units) == original
+            assert "ibkr-paper" not in calls and "uv " not in calls
+            assert all(
+                line == "systemctl restart tier0-openbb-backend.service"
+                for line in calls.splitlines()
+                if line.startswith("systemctl ")
+            ), calls
+            if action:
+                assert action in calls
+            else:
+                assert not calls
+            if case in {"src", "busy", "idle", "stale"}:
+                assert "systemctl restart tier0-openbb-backend.service" in calls
+                for name in (paper, live):
+                    assert sum(name in line and "restart gate" in line for line in notices) == 1
+            if case in {"busy", "idle", "stale"}:
+                expected = "unknown" if case == "stale" else "differs"
+                assert any(
+                    "uv.lock changed" in line and ".venv" in line and expected in line
+                    for line in notices
+                )
+            if case in {"drift", "newer", "paper", "funded"}:
+                name = live if case == "funded" else paper
+                reason = {
+                    "drift": "installed file differs",
+                    "newer": "newer than last start",
+                }.get(case, "unit file changed")
+                assert any(
+                    name in line and reason in line and "restart gate" in line for line in notices
+                )
+            if case in {"bus", "bad-time"}:
+                assert any(paper in line and "unknown" in line for line in notices)
+            if case == "duck":
+                assert any(duck in line and "installed file differs" in line for line in notices)
+            if case == "inactive":
+                assert "not restarted" in plan
+                assert "systemctl restart" not in calls and "curl" not in calls
+            if case == "receipt-dir":
+                assert "installed lock unknown" in plan
+            if case in {"ops", "script"}:
+                heading = "load their code from the checkout"
+                assert plan.count(heading) == 2
+                first, second = plan.split(heading)[1:]
+                assert "Fast-forward" in first
+                for section in (first.split("Fast-forward")[0], second):
+                    assert "custom.service" in section and "demo.service" in section
+                    assert "unrelated.service" not in section
+                    for name in (
+                        "tier0-wsl-24x5-daemon",
+                        "tier0-live-tier1-telemetry",
+                        "tier0-workstation-sota-guard",
+                    ):
+                        assert any(
+                            "[ACCOUNT]" in ln and f"{name}.service" in ln and f"{name}.timer" in ln
+                            for ln in section.splitlines()
+                        )
+                if case == "ops":
+                    assert any(path in line for line in notices)
+            if case == "stale":
+                assert "repeating display work" in plan
+            if case.startswith("ibkr"):
+                assert any(path in line and "restart gate" in line for line in notices)
+                assert "Before fast-forward" in plan and "Update summary" not in plan
+            assert marker.read_text().strip() == current
+            settled = snapshot(state), snapshot(checkout / ".git")
+            repeated, calls, _ = run_case(case, home, old)
+            assert not calls
+            assert repeated == notices
+            assert (snapshot(state), snapshot(checkout / ".git")) == settled
+            assert snapshot(units) == original
+            if case in {"busy", "idle"}:
+                # Release Ops attests the installed lock and acknowledges the reviewed commit.
+                receipt.write_text(hashlib.sha256((checkout / "uv.lock").read_bytes()).hexdigest())
+                (state / "prod_sync_release_base_sha").write_text(current + "\n")
+                acknowledged, calls, _ = run_case(case, home, old)
+                assert not calls
+                assert not any("uv.lock" in line or paper in line for line in acknowledged)
+
+    # Refusal must preserve every file, including remote-tracking refs and FETCH_HEAD.
+    for case in ("marker-dir", "release-dir", "diverged", "no-units", "risk"):
+        with subtests.test(reject=case):
+            home = tmp_path / case
+            checkout = home / "noesis"
+            units = home / "units"
+            units.mkdir(parents=True)
+            git(home, "clone", "-b", "main", str(origin_bare), str(checkout))
+            git(checkout, "remote", "set-url", "origin", trusted_https)
+            if case in {"marker-dir", "release-dir"}:
+                filename = (
+                    "prod_sync_last_applied_sha"
+                    if case == "marker-dir"
+                    else "prod_sync_release_base_sha"
+                )
+                (home / "tier0-sota-state" / filename).mkdir(parents=True)
+            if case == "risk":
+                (seed / "src/tier0_sota/risk.py").write_text("# mismatched digest\n")
+            if case == "diverged":
+                git(checkout, "config", "user.name", "Test")
+                git(checkout, "config", "user.email", "test@example.com")
+                git(checkout, "commit", "--allow-empty", "-m", "local divergence")
+            if case == "no-units":
+                git(checkout, "remote", "set-url", "origin", "https://github.com/untrusted/noesis")
+                git(seed, "rm", "-r", "docker/systemd", "ops/systemd")
+            (seed / "docs/index.md").write_text(case)
+            git(seed, "add", ".")
+            git(seed, "commit", "-m", case)
+            git(seed, "push", "origin", "main")
+            previous = snapshot(checkout)
+            refused = run_isolated_prod_sync(
+                label=case,
+                home_dir=home,
+                repo_dir=checkout,
+                systemd_out_dir=units,
+                mountinfo_path=mountinfo,
+            )
+            assert refused.returncode != 0, refused.stdout
+            if case.endswith("-dir"):
+                assert "invalid or unrelated marker" in refused.stderr
+            if case == "no-units":
+                assert not (home / "remote").exists()
+                assert "non-canonical checkout" in refused.stderr
+            if case == "diverged":
+                assert "not an ancestor" in refused.stderr
+            if case == "risk":
+                assert "incoming origin/main risk.py" in refused.stderr
+            assert snapshot(checkout) == previous and not log_file.read_text()
 
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:
@@ -4919,18 +4825,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T08:57:44Z",
+        "measured_at": "2026-12-20T10:32:31Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
-        "unchanged_pair_count": 10721,
+        "unchanged_pair_count": 10539,
         "added_node_ids": [
             (
                 "tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_date"
                 "s_are_observed_only"
             ),
             (
-                "tests/test_architecture_manifest.py::test_retired_pine_digest_cannot_supply_the_"
-                "new_script"
+                "tests/test_architecture_manifest.py::test_retired_pine_digest_cannot_suppl"
+                "y_the_new_script"
             ),
             (
                 "tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_allows_pi"
@@ -5012,42 +4918,42 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_f"
                 "orbidden_patterns[bad_yfinance_import.py]"
             ),
-            "tests/test_ast_grep_evals_upstream_guard.py::test_live_evals_pass_ast_grep_scan",
+            ("tests/test_ast_grep_evals_upstream_guard.py::test_live_evals_pass_ast_grep_scan"),
             (
-                "tests/test_backtest_node_and_h110.py::test_lake_reflection_lock_refuses_second_r"
-                "un_and_releases_on_failure"
+                "tests/test_backtest_node_and_h110.py::test_lake_reflection_lock_refuses_se"
+                "cond_run_and_releases_on_failure"
             ),
             (
-                "tests/test_backtest_node_and_h110.py::test_offline_reflection_atomic_summary_ign"
-                "ores_precreated_tmp_symlink"
+                "tests/test_backtest_node_and_h110.py::test_offline_reflection_atomic_summa"
+                "ry_ignores_precreated_tmp_symlink"
             ),
             (
-                "tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_shared_sta"
-                "te[inspect_log_dir]"
+                "tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_shar"
+                "ed_state[inspect_log_dir]"
             ),
             (
-                "tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_shared_sta"
-                "te[manifest_dir]"
+                "tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_shar"
+                "ed_state[manifest_dir]"
             ),
             (
-                "tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_shared_sta"
-                "te[optuna_db]"
+                "tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_shar"
+                "ed_state[optuna_db]"
             ),
             (
-                "tests/test_backtest_node_and_h110.py::test_reflection_blank_ledger_lines_and_siz"
-                "e_change"
+                "tests/test_backtest_node_and_h110.py::test_reflection_blank_ledger_lines_a"
+                "nd_size_change"
             ),
             (
-                "tests/test_catalyst_multi_model_rag.py::test_live_xerj_upsert_384d_refusal_http_"
-                "404_vs_500_and_bound_recall"
+                "tests/test_catalyst_multi_model_rag.py::test_live_xerj_upsert_384d_refusal"
+                "_http_404_vs_500_and_bound_recall"
             ),
             (
-                "tests/test_catalyst_multi_model_rag.py::test_synthesis_adopts_only_safe_positive"
-                "_score_reflection_and_protects_checkpoint"
+                "tests/test_catalyst_multi_model_rag.py::test_synthesis_adopts_only_safe_po"
+                "sitive_score_reflection_and_protects_checkpoint"
             ),
             (
-                "tests/test_catalyst_multi_model_rag.py::test_xerj_768d_bound_recall_and_384d_rei"
-                "ndex_alias_migration"
+                "tests/test_catalyst_multi_model_rag.py::test_xerj_768d_bound_recall_and_38"
+                "4d_reindex_alias_migration"
             ),
             (
                 "tests/test_catalyst_schedule.py::test_discovery_extensions_and_unreadable_"
@@ -5057,7 +4963,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-observ"
                 "ation_date]"
             ),
-            "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-vintage_date]",
+            ("tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-vintage_date]"),
             "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[bars-date]",
             (
                 "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[fda_catalysts"
@@ -5079,7 +4985,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-kn"
                 "own_at_ns]"
             ),
-            "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[sec_symbols-cik]",
+            ("tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[sec_symbols-cik]"),
             "tests/test_catalyst_schedule.py::test_feed_caller_errors",
             "tests/test_catalyst_schedule.py::test_feed_count_contract[bad0]",
             "tests/test_catalyst_schedule.py::test_feed_count_contract[bad1]",
@@ -5101,6 +5007,23 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "rom_default_grants"
             ),
             (
+                "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f6_mcp_smoke_cl"
+                "i_returns_11_tools_and_fail_closed"
+            ),
+            "tests/test_formal_and_evals.py::test_catalyst_structured_output",
+            (
+                "tests/test_formal_and_evals.py::test_deterministic_inspect_scores_require_litera"
+                "l_bound_pass[catalyst]"
+            ),
+            (
+                "tests/test_formal_and_evals.py::test_deterministic_inspect_scores_require_litera"
+                "l_bound_pass[memory]"
+            ),
+            (
+                "tests/test_formal_and_evals.py::test_deterministic_inspect_scores_require_litera"
+                "l_bound_pass[replay]"
+            ),
+            (
                 "tests/test_hypothesis_stateful_invariants.py::TestBankedApiPoolLedgerState"
                 "Machine::runTest"
             ),
@@ -5113,51 +5036,69 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "Machine::runTest"
             ),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
-                "odel_counts_one_request_and_skips_provider_receipt"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar"
+                "_testmodel_counts_one_request_and_skips_provider_receipt"
             ),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_promptfoo_m"
-                "ixed_usage_round_trips_and_goes_stale"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_promp"
+                "tfoo_mixed_usage_round_trips_and_goes_stale"
             ),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_promptfoo_m"
-                "lflow_failure_reaches_journal_with_suite_counts"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_promp"
+                "tfoo_mlflow_failure_reaches_journal_with_suite_counts"
             ),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_promptfoo_p"
-                "reflight_refuses_unfunded_runs_and_offline_never_publishes"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_promp"
+                "tfoo_preflight_refuses_unfunded_runs_and_offline_never_publishes"
             ),
             (
-                "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_refuses_before_t"
-                "he_google_provider_or_ledger"
+                "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_refuses_be"
+                "fore_the_google_provider_or_ledger"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_google_promptfoo_refuses_proxy"
-                "_even_with_fallback_disabled"
+                "tests/test_item827_promptfoo_google_pool.py::test_google_promptfoo_refuses"
+                "_proxy_even_with_fallback_disabled"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_thinking_tokens_are_counted_as"
-                "_output"
+                "tests/test_item827_promptfoo_google_pool.py::test_thinking_tokens_are_coun"
+                "ted_as_output"
             ),
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[None]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage1]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage2]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage3]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage4]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage5]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]",
-            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]",
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[None]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage1]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage2]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage3]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage4]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage5]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]"),
+            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"),
+            "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
+            "tests/test_mcp_server.py::test_manifests_ranking",
+            "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
             (
-                "tests/test_prompt_cache_bank.py::test_dspy_gepa_bounded_sources_and_operational_"
-                "timestamps"
+                "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_sid"
+                "e[default]"
             ),
-            "tests/test_prompt_cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused",
             (
-                "tests/test_promptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_o"
-                "ffline_budget_and_mlflow"
+                "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_sid"
+                "e[read-only]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_entry_registers_exactly_two_tools_"
+                "and_keeps_eleven_stdio"
+            ),
+            (
+                "tests/test_prompt_cache_bank.py::test_dspy_gepa_bounded_sources_and_operat"
+                "ional_timestamps"
+            ),
+            (
+                "tests/test_prompt_cache_bank.py::test_paid_dspy_builder_absent_and_fable_p"
+                "lan_refused"
+            ),
+            (
+                "tests/test_promptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_ch"
+                "ecks_offline_budget_and_mlflow"
             ),
             "tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero_auto_slugs",
             (
@@ -5172,7 +5113,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_promptfoo_live.py::test_w45c_edgar_neon_5120_thinking_budget_and_prom"
                 "ptfoo_live_configs_hardened"
             ),
-            "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends",
+            (
+                "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_st"
+                "udy_appends"
+            ),
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rul"
                 "e612_math_to_immutable_risk_kernel"
@@ -5230,65 +5174,66 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_tv_publisher_contracts.py::test_nested_nullability_drift_is_rej"
                 "ected_by_shape_parity"
             ),
+            ("tests/test_tv_publisher_integration.py::test_publisher_has_no_decision11_intake"),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan"
-                "_enforces_key_and_endpoint_isolation"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_googl"
+                "e_plan_enforces_key_and_endpoint_isolation"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_"
-                "plan_validates_three_families[anthropic/claude-haiku-5-5-anthropic-anthropic/cla"
-                "ude-haiku-5-5-openai/anthropic/claude-haiku-5-5]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_of"
+                "fline_plan_validates_three_families[anthropic/claude-haiku-5-5-anthropic-a"
+                "nthropic/claude-haiku-5-5-openai/anthropic/claude-haiku-5-5]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_"
-                "plan_validates_three_families[anthropic/claude-opus-5-5-anthropic-anthropic/clau"
-                "de-opus-5-5-openai/anthropic/claude-opus-5-5]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_of"
+                "fline_plan_validates_three_families[anthropic/claude-opus-5-5-anthropic-an"
+                "thropic/claude-opus-5-5-openai/anthropic/claude-opus-5-5]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_"
-                "plan_validates_three_families[anthropic/claude-sonnet-5-5-anthropic-anthropic/cl"
-                "aude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_of"
+                "fline_plan_validates_three_families[anthropic/claude-sonnet-5-5-anthropic-"
+                "anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_"
-                "plan_validates_three_families[gemini/gemini-4-carbon-google-gemini/gemini-4-carb"
-                "on-openai/gemini/gemini-4-carbon]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_of"
+                "fline_plan_validates_three_families[gemini/gemini-4-carbon-google-gemini/g"
+                "emini-4-carbon-openai/gemini/gemini-4-carbon]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_"
-                "plan_validates_three_families[gemini/gemini-4-hydrogen-google-gemini/gemini-4-hy"
-                "drogen-openai/gemini/gemini-4-hydrogen]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_of"
+                "fline_plan_validates_three_families[gemini/gemini-4-hydrogen-google-gemini"
+                "/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_"
-                "plan_validates_three_families[gemini/gemini-4-neon-google-gemini/gemini-4-neon-o"
-                "penai/gemini/gemini-4-neon]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_of"
+                "fline_plan_validates_three_families[gemini/gemini-4-neon-google-gemini/gem"
+                "ini-4-neon-openai/gemini/gemini-4-neon]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_"
-                "plan_validates_three_families[google/gemini-4-hydrogen-google-gemini/gemini-4-hy"
-                "drogen-openai/gemini/gemini-4-hydrogen]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_of"
+                "fline_plan_validates_three_families[google/gemini-4-hydrogen-google-gemini"
+                "/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_"
-                "plan_validates_three_families[openai/gpt-6.3-astra-openai-openai/gpt-6.3-astra-o"
-                "penai/openai/gpt-6.3-astra]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_of"
+                "fline_plan_validates_three_families[openai/gpt-6.3-astra-openai-openai/gpt"
+                "-6.3-astra-openai/openai/gpt-6.3-astra]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_live_endpo"
-                "ints_without_probing_any_port"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_live"
+                "_endpoints_without_probing_any_port"
             ),
             (
-                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_catalyst_refuses"
-                "_live_reflection_and_reports_offline_evidence_for_three_families"
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_catalyst_r"
+                "efuses_live_reflection_and_reports_offline_evidence_for_three_families"
             ),
             (
-                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_legacy_transport"
-                "_refused_and_offline_iterable_models_keep_api_base"
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_legacy_tra"
+                "nsport_refused_and_offline_iterable_models_keep_api_base"
             ),
             (
-                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_cat"
-                "alog_validates_plans_without_paid_lm_builders"
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_fami"
+                "ly_catalog_validates_plans_without_paid_lm_builders"
             ),
             (
                 "tests/test_w42_tiers_review_policy.py::test_dspy_cache_ttl_rejects_opaque_nested"
@@ -5300,10 +5245,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "fused_without_a_paid_builder"
             ),
             (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_google_dspy_has_no"
-                "_live_builder_or_budget_callback"
+                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_google_dspy_"
+                "has_no_live_builder_or_budget_callback"
             ),
-            "tests/test_w61_pine_isticks_guard.py::test_w61_dash_o_audit_parity",
+            ("tests/test_w61_pine_isticks_guard.py::test_display_alerts_require_confirmed_bars"),
             (
                 "tests/test_w61_pine_isticks_guard.py::test_w61_pine_isticks_guards_request"
                 "_volume_delta_and_request_security"
@@ -5496,16 +5441,28 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "t_threshold_parity_short_and_shifted"
             ),
             (
-                "tests/test_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuses_miss"
-                "ing_run_id"
+                "tests/test_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuse"
+                "s_missing_run_id"
             ),
             (
-                "tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_run_prices_boundary"
-                "_without_dispatch"
+                "tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_run_prices_bo"
+                "undary_without_dispatch"
             ),
             (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_edgar_daily_limit_and_pro"
-                "mptfoo_http_guard_prevent_dispatch"
+                "tests/test_wave24_frontier_metering_edgar_rag.py::test_edgar_daily_limit_a"
+                "nd_promptfoo_http_guard_prevent_dispatch"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::test_pinned_pricing_cannot_be_"
+                "overridden"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::test_projected_spend_rejects_i"
+                "nvalid_token_counts"
+            ),
+            (
+                "tests/test_wave27_banked_api_sota_workloads.py::test_fable_is_prohibited_regardl"
+                "ess_of_utilization"
             ),
             (
                 "tests/test_wave27_banked_api_sota_workloads.py::test_launch_template_must_bind_i"
@@ -5544,16 +5501,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "n_pr_review_requires_8192_floor"
             ),
             (
-                "tests/test_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_real_pillow_png_"
-                "luma_and_blank_frame_rejection"
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces"
+                "_are_absent"
             ),
             (
                 "tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_a"
                 "nd_risk_kernel_digest"
-            ),
-            (
-                "tests/test_wave3_subsecond_and_post_alert_grader.py::test_verified_ta14_tu"
-                "rning_point_exports"
             ),
             (
                 "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_schedule_a"
@@ -5634,327 +5587,401 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "olume_polymarket_snapshot_ignored"
             ),
             (
-                "tests/test_catalyst_multi_model_rag.py::test_live_reflection_and_synthesis_rejec"
-                "t_unsafe_or_zero_score_completions"
+                "tests/test_catalyst_multi_model_rag.py::test_live_reflection_and_synthesis"
+                "_reject_unsafe_or_zero_score_completions"
             ),
             (
-                "tests/test_catalyst_multi_model_rag.py::test_live_xerj_upsert_384d_refusal_http_"
-                "404_vs_500_recall_and_staleness"
+                "tests/test_catalyst_multi_model_rag.py::test_live_xerj_upsert_384d_refusal"
+                "_http_404_vs_500_recall_and_staleness"
             ),
             (
-                "tests/test_catalyst_multi_model_rag.py::test_xerj_768d_crud_staleness_and_384d_r"
-                "eindex_alias_migration"
+                "tests/test_catalyst_multi_model_rag.py::test_xerj_768d_crud_staleness_and_"
+                "384d_reindex_alias_migration"
             ),
-            "tests/test_catalyst_schedule.py::test_discovery_extensions_and_macro_regime_adapter",
+            ("tests/test_catalyst_schedule.py::test_discovery_extensions_and_macro_regime_adapter"),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_workf"
-                "low_with_the_model_sdk_counts_one_request_and_writes_the_receipt"
+                "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f5_mcp_stage_se"
+                "mi_auto_preset_forces_qty1_and_unconfirmed"
             ),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_promptfoo_c"
-                "ase_without_usage_is_published_unmeasured_and_bad_usage_is_reported"
+                "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f6_mcp_smoke_cl"
+                "i_returns_12_tools_and_fail_closed"
             ),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_promptfoo_m"
-                "eter_failure_keeps_quality_and_uses_the_gate_cache_ttl"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar"
+                "_workflow_with_the_model_sdk_counts_one_request_and_writes_the_receipt"
             ),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_promptfoo_m"
-                "lflow_failure_after_the_suite_keeps_the_meter_receipt_and_is_not_ok"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_promp"
+                "tfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_reported"
             ),
             (
-                "tests/test_item425_option_a_observability_and_clean_install.py::test_promptfoo_s"
-                "uite_receipt_carries_run_facts_and_refreshes_the_meter_receipt"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_promp"
+                "tfoo_meter_failure_keeps_quality_and_uses_the_gate_cache_ttl"
             ),
             (
-                "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_fails_and_keeps_"
-                "its_receipt_when_the_suite_stops_on_a_429"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_promp"
+                "tfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is_not_ok"
             ),
             (
-                "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_runs_the_tracked"
-                "_google_suite_through_the_ledger"
+                "tests/test_item425_option_a_observability_and_clean_install.py::test_promp"
+                "tfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_receipt"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_a_case_that_times_out_settles_"
-                "at_the_worst_case_and_stops"
+                "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_fails_and_"
+                "keeps_its_receipt_when_the_suite_stops_on_a_429"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_a_ledger_refusal_between_cases"
-                "_stops_before_the_next_process"
+                "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_runs_the_t"
+                "racked_google_suite_through_the_ledger"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_a_rendered_prompt_above_its_pr"
-                "iced_bound_stops_the_suite"
+                "tests/test_item827_promptfoo_google_pool.py::test_a_case_that_times_out_se"
+                "ttles_at_the_worst_case_and_stops"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_a_settle_above_the_reserve_is_"
-                "written_as_spent_and_stops_the_suite"
+                "tests/test_item827_promptfoo_google_pool.py::test_a_ledger_refusal_between"
+                "_cases_stops_before_the_next_process"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_a_stale_output_file_is_never_r"
-                "ead_as_this_run"
+                "tests/test_item827_promptfoo_google_pool.py::test_a_rendered_prompt_above_"
+                "its_priced_bound_stops_the_suite"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour0-STOPPED_PROMPTFOO_EXIT]"
+                "tests/test_item827_promptfoo_google_pool.py::test_a_settle_above_the_reser"
+                "ve_is_written_as_spent_and_stops_the_suite"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour1-STOPPED_OUTPUT_MISSING]"
+                "tests/test_item827_promptfoo_google_pool.py::test_a_stale_output_file_is_n"
+                "ever_read_as_this_run"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour10-STOPPED_SERVICE_TIER_NOT_STANDARD]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour0-STOPPED_PROMPTFOO_EXIT]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour11-STOPPED_SERVICE_TIER_NOT_STANDARD]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour1-STOPPED_OUTPUT_MISSING]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour2-STOPPED_OUTPUT_MALFORMED]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour10-STOPPED_SERVICE_TIER_NOT_"
+                "STANDARD]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour3-STOPPED_ROW_COUNT]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour11-STOPPED_SERVICE_TIER_NOT_"
+                "STANDARD]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour4-STOPPED_ROW_COUNT]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour2-STOPPED_OUTPUT_MALFORMED]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour5-STOPPED_ROW_NOT_THIS_CASE]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour3-STOPPED_ROW_COUNT]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour6-STOPPED_ROW_PROVIDER]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour4-STOPPED_ROW_COUNT]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour7-STOPPED_CACHED_RESPONSE]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour5-STOPPED_ROW_NOT_THIS_CASE]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour8-STOPPED_SERVED_MODEL_MISMATCH]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour6-STOPPED_ROW_PROVIDER]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_row_sto"
-                "ps_the_suite_at_the_worst_case[behaviour9-STOPPED_SERVED_MODEL_MISMATCH]"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour7-STOPPED_CACHED_RESPONSE]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_cli_defaults_to_google_and_exi"
-                "ts_zero_on_a_clean_run"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour8-STOPPED_SERVED_MODEL_MISMA"
+                "TCH]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_cli_exits_non_zero_when_the_su"
-                "ite_stops"
+                "tests/test_item827_promptfoo_google_pool.py::test_anything_but_one_clean_r"
+                "ow_stops_the_suite_at_the_worst_case[behaviour9-STOPPED_SERVED_MODEL_MISMA"
+                "TCH]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_daily_budget_counts_only_this_"
-                "job_and_only_today"
+                "tests/test_item827_promptfoo_google_pool.py::test_cli_defaults_to_google_a"
+                "nd_exits_zero_on_a_clean_run"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_each_case_is_reserved_before_i"
-                "ts_process_starts"
+                "tests/test_item827_promptfoo_google_pool.py::test_cli_exits_non_zero_when_"
+                "the_suite_stops"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_every_settle_is_written_before"
-                "_telemetry_can_fail"
+                "tests/test_item827_promptfoo_google_pool.py::test_daily_budget_counts_only"
+                "_this_job_and_only_today"
             ),
-            "tests/test_item827_promptfoo_google_pool.py::test_exactly_one_result_row_is_required",
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_exit_100_is_still_parsed_and_s"
-                "ettled"
+                "tests/test_item827_promptfoo_google_pool.py::test_each_case_is_reserved_be"
+                "fore_its_process_starts"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_fixture_suite_runs_one_gated_p"
-                "rocess_per_case"
+                "tests/test_item827_promptfoo_google_pool.py::test_every_settle_is_written_"
+                "before_telemetry_can_fail"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_google_observations_are_not_pu"
-                "blished_to_the_meter_receipt"
+                "tests/test_item827_promptfoo_google_pool.py::test_exactly_one_result_row_i"
+                "s_required"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_no_invocation_when_the_monthly"
-                "_cap_is_reached"
+                "tests/test_item827_promptfoo_google_pool.py::test_exit_100_is_still_parsed"
+                "_and_settled"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_promptfoo_suite_honors_200_mon"
-                "thly_cap_soft_alert_and_transport_guard"
+                "tests/test_item827_promptfoo_google_pool.py::test_fixture_suite_runs_one_g"
+                "ated_process_per_case"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_provider_error_label_is_read_f"
-                "rom_the_http_status"
+                "tests/test_item827_promptfoo_google_pool.py::test_google_observations_are_"
+                "not_published_to_the_meter_receipt"
             ),
-            "tests/test_item827_promptfoo_google_pool.py::test_row_vars_are_matched_by_json_value",
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_a_ledger_it_cannot"
-                "_vouch_for"
+                "tests/test_item827_promptfoo_google_pool.py::test_no_invocation_when_the_m"
+                "onthly_cap_is_reached"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_prompt"
-                "foo_version[0.126.0]"
+                "tests/test_item827_promptfoo_google_pool.py::test_promptfoo_suite_honors_2"
+                "00_monthly_cap_soft_alert_and_transport_guard"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_prompt"
-                "foo_version[0.127.0-beta]"
+                "tests/test_item827_promptfoo_google_pool.py::test_provider_error_label_is_"
+                "read_from_the_http_status"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_prompt"
-                "foo_version[0.127.1]"
+                "tests/test_item827_promptfoo_google_pool.py::test_row_vars_are_matched_by_"
+                "json_value"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_prompt"
-                "foo_version[0.128.0]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_a_ledger_it_"
+                "cannot_vouch_for"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_prompt"
-                "foo_version[1.0.0]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_"
+                "promptfoo_version[0.126.0]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidden_key"
-                "_variable[-GOOGLE_API_KEY]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_"
+                "promptfoo_version[0.127.0-beta]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidden_key"
-                "_variable[-GOOGLE_GENAI_USE_VERTEXAI]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_"
+                "promptfoo_version[0.127.1]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidden_key"
-                "_variable[-PALM_API_KEY]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_"
+                "promptfoo_version[0.128.0]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidden_key"
-                "_variable[-VERTEX_API_KEY]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_an_unpinned_"
+                "promptfoo_version[1.0.0]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidden_key"
-                "_variable[another-key-GOOGLE_API_KEY]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidd"
+                "en_key_variable[-GOOGLE_API_KEY]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidden_key"
-                "_variable[another-key-GOOGLE_GENAI_USE_VERTEXAI]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidd"
+                "en_key_variable[-GOOGLE_GENAI_USE_VERTEXAI]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidden_key"
-                "_variable[another-key-PALM_API_KEY]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidd"
+                "en_key_variable[-PALM_API_KEY]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidden_key"
-                "_variable[another-key-VERTEX_API_KEY]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidd"
+                "en_key_variable[-VERTEX_API_KEY]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_when_the_promptfoo"
-                "_version_cannot_be_read"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidd"
+                "en_key_variable[another-key-GOOGLE_API_KEY]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_when_today_plus_th"
-                "e_whole_suite_passes_the_daily_budget"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidd"
+                "en_key_variable[another-key-GOOGLE_GENAI_USE_VERTEXAI]"
             ),
-            "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_a_ledger",
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_a_pool_lab"
-                "el[None]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidd"
+                "en_key_variable[another-key-PALM_API_KEY]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_a_pool_lab"
-                "el[unlabeled]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_each_forbidd"
+                "en_key_variable[another-key-VERTEX_API_KEY]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_the_gemini"
-                "_key[   ]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_when_the_pro"
+                "mptfoo_version_cannot_be_read"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_the_gemini"
-                "_key[None]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_when_today_p"
+                "lus_the_whole_suite_passes_the_daily_budget"
             ),
+            ("tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_a_ledger"),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_the_gemini"
-                "_key[]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_a_po"
+                "ol_label[None]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_settle_is_written_when_the_cas"
-                "e_runner_raises"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_a_po"
+                "ol_label[unlabeled]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_suite_stops_after_the_first_pr"
-                "ovider_error_case[http_402-STOPPED_PROVIDER_HTTP_402]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_the_"
+                "gemini_key[   ]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_suite_stops_after_the_first_pr"
-                "ovider_error_case[http_429-STOPPED_PROVIDER_HTTP_429]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_the_"
+                "gemini_key[None]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_suite_stops_after_the_first_pr"
-                "ovider_error_case[http_500-STOPPED_PROVIDER_ERROR]"
+                "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_without_the_"
+                "gemini_key[]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_the_suite_runs_when_it_fits_th"
-                "e_cap_exactly"
+                "tests/test_item827_promptfoo_google_pool.py::test_settle_is_written_when_t"
+                "he_case_runner_raises"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_thinking_tokens_are_billed_as_"
-                "output"
+                "tests/test_item827_promptfoo_google_pool.py::test_suite_stops_after_the_fi"
+                "rst_provider_error_case[http_402-STOPPED_PROVIDER_HTTP_402]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[None]"
+                "tests/test_item827_promptfoo_google_pool.py::test_suite_stops_after_the_fi"
+                "rst_provider_error_case[http_429-STOPPED_PROVIDER_HTTP_429]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage1]"
+                "tests/test_item827_promptfoo_google_pool.py::test_suite_stops_after_the_fi"
+                "rst_provider_error_case[http_500-STOPPED_PROVIDER_ERROR]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage2]"
+                "tests/test_item827_promptfoo_google_pool.py::test_the_suite_runs_when_it_f"
+                "its_the_cap_exactly"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage3]"
+                "tests/test_item827_promptfoo_google_pool.py::test_thinking_tokens_are_bill"
+                "ed_as_output"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage4]"
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[None]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage5]"
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage1]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage6]"
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage2]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage7]"
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage3]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage8]"
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage4]"
             ),
             (
-                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at_the_w"
-                "orst_case_not_at_zero[usage9]"
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage5]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage6]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage7]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage8]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_settles_at"
+                "_the_worst_case_not_at_zero[usage9]"
+            ),
+            "tests/test_mcp_server.py::test_fastmcp_registry_all_10_tools_and_dispatch",
+            "tests/test_mcp_server.py::test_manifests_ranking_and_semi_auto_staging",
+            (
+                "tests/test_mcp_server.py::test_mcp_stage_preset_24x5_session_parity_and_wa"
+                "tchlist_tv_sync"
+            ),
+            (
+                "tests/test_mcp_server.py::test_mcp_stage_preset_4session_minimal_and_v1_pa"
+                "rity_and_broker_transparency"
+            ),
+            ("tests/test_mcp_server.py::test_mcp_stage_preset_fail_closed_adversarial_matrix"),
+            (
+                "tests/test_mcp_server.py::test_r2_p1_3_minimal_v1_atomic_merge_duckdb_read"
+                "back_and_concurrency"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r2_p1_4_p1_5_p1_7_p1_8_p1_9_p1_10_comprehen"
+                "sive_contract_hardening"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r2_p1_6_mcp_protocol_boundary_rejects_coerc"
+                "ed_outer_qty"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r3_f1_rth_oto_entry_limit_vs_stop_risk_cap_"
+                "both_forms_and_sides"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r3_f2_explicit_stop_synchronizes_active_ses"
+                "sion_stop_and_collar"
+            ),
+            ("tests/test_mcp_server.py::test_r3_f3_rth_entry_limit_collar_matches_5bps_ssot"),
+            (
+                "tests/test_mcp_server.py::test_r3_f6_persisted_v1_rows_carry_broker_metada"
+                "ta_and_validate"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r3_f7_minimal_sell_enforces_watchlist_borro"
+                "w_gate_all_sessions"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r3_f9_f10_minimal_ts_utc_ms_age_pruning_and"
+                "_unknown_duckdb_data_source"
+            ),
+            (
+                "tests/test_mcp_server.py::test_r5_p1_4_minimal_rth_staging_uses_shared_sto"
+                "p_contract_through_live_intake"
+            ),
+            ("tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side"),
+            (
+                "tests/test_mcp_server.py::test_readonly_entry_registers_exactly_two_tools_"
+                "and_keeps_twelve_stdio"
             ),
             (
                 "tests/test_multi_runtime_convergence.py::test_multi_model_ci_workflow_defaults_a"
                 "way_from_loopback_omniroute"
             ),
             (
-                "tests/test_prompt_cache_bank.py::test_build_direct_dspy_lm_omits_temperature_for"
-                "_claude_5_models"
+                "tests/test_prompt_cache_bank.py::test_build_direct_dspy_lm_omits_temperatu"
+                "re_for_claude_5_models"
             ),
             (
-                "tests/test_prompt_cache_bank.py::test_dspy_gepa_gap3_v1_base_operational_timesta"
-                "mps_port_and_spend_cap"
+                "tests/test_prompt_cache_bank.py::test_dspy_gepa_gap3_v1_base_operational_t"
+                "imestamps_port_and_spend_cap"
             ),
             (
-                "tests/test_promptfoo_cold_cache.py::test_concurrent_live_run_refused_and_lock_re"
-                "leased"
+                "tests/test_promptfoo_cold_cache.py::test_concurrent_live_run_refused_and_l"
+                "ock_released"
             ),
-            "tests/test_promptfoo_cold_cache.py::test_priced_snapshot_is_dispatched_once",
-            "tests/test_promptfoo_live.py::test_run_promptfoo_live_dry_run_budget_and_mlflow_gates",
+            ("tests/test_promptfoo_cold_cache.py::test_priced_snapshot_is_dispatched_once"),
+            (
+                "tests/test_promptfoo_live.py::test_run_promptfoo_live_dry_run_budget_and_m"
+                "lflow_gates"
+            ),
             (
                 "tests/test_sip_alert_outcome_capture.py::test_immutable_safety_locks_and_r"
                 "isk_kernel_sha256"
@@ -6457,6 +6484,635 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "rd_blocked[us.anthropic.claude-sonnet-4-20250514-v1:0]"
             ),
             (
+                "tests/test_stage400_decision11_local_intake.py::test_conflicting_payload_r"
+                "etry_fails_closed_leaving_first_receipt_untouched"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_entry_four_of_five_un"
+                "animity_emits_zero_presets_while_five_of_five_qualified_succeeds"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_entry_with_abstaining"
+                "_calibration_fails_closed_zero_presets"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[0000000000000000000000000000000000000000000000000000"
+                "000000000000]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[123456]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                "AAAAAAAAAAAA]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[None]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forged_or_mismatched_"
+                "event_id_fails_closed[not-a-sha256]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[attested_false-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[bar_complete_false-<lambda>"
+                "]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[forming_bar-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[future_bar_close-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[h04_floored_quote-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[h04_relabeled-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[h04_self_asserted-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[h04_unattested_src-<lambda>"
+                "]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[off_grid_close-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[placeholder_true-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[tv_finality_source-<lambda>"
+                "]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[unattested_no_finality-<lam"
+                "bda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[wrong_scan_id-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_forming_unattested_re"
+                "labeled_h04_offgrid_or_future_bar_fails_closed[wrong_symbol-<lambda>]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_licensed_local_sip_bo"
+                "ats_ibkr_and_daily_positive_diagnostics"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>0]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>10]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>11]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>12]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>1]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>2]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>3]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>4]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>5]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>6]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>7]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>8]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_live_broker_port_host"
+                "_or_unauthorized_route_fails_closed[<lambda>9]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_master_synthetic_pape"
+                "r_diagnostic_two_ids_one_bar_one_retry_zero_presets"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[   ]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[1]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[AUTO]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[None]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[SIGNAL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[diagnostic]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_missing_or_unknown_ev"
+                "ent_disposition_fails_closed_no_default_entry[entry]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_1_licensed_local_r"
+                "ejects_synthetic_bars_generator_seed_unjoined_source_and_missing_ref"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_2_disarmed_ineligi"
+                "ble_missing_or_mismatched_governing_row_fails_closed"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_3_receipt_time_fre"
+                "shness_boundaries_and_unclosed_bar_at_receipt_fail_closed"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_4_and_p1_5_exact_p"
+                "ublisher_preview_event_id_join_and_non_mega_trigger_dispatch"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_4_pinned_buy_event"
+                "_id_vectors_and_long_short_rejection"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_p1_6_contradictory_ta"
+                "rget_bar_and_mtf_slot_copy_fails_closed"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_1000-ALPACA_PA1-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_1000-ALPACA_PA2-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_1000-ALPACA_PA3-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_1000-IBKR_DU_4002-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_200-ALPACA_PA1-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_200-ALPACA_PA2-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_200-ALPACA_PA3-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[ALPACA_PAPER_200-IBKR_DU_4002-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[IBKR_PAPER_4002-ALPACA_PA1-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[IBKR_PAPER_4002-ALPACA_PA2-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[IBKR_PAPER_4002-ALPACA_PA3-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_paper_venue_and_lane_"
+                "3x4_policy_matrix[IBKR_PAPER_4002-IBKR_DU_4002-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[APPROACHING_REVERSA"
+                "L_EARLY_WARN-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[APPROACHING_REVERSA"
+                "L_EARLY_WARN-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[DECISIVE_REVERSAL_R"
+                "ECONCILE_AUTO_REVERSE-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[DECISIVE_REVERSAL_R"
+                "ECONCILE_AUTO_REVERSE-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[EARLY_EXTREME_VOL_B"
+                "REAKPOINT-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[EARLY_EXTREME_VOL_B"
+                "REAKPOINT-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[MEGA_TREND_MTF_UNAN"
+                "IMOUS-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_eight_publisher_pr"
+                "eview_joins_reach_first_receipt_on_both_receiver_paths[MEGA_TREND_MTF_UNAN"
+                "IMOUS-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_1_retained_prod"
+                "ucer_evidence_positive_controls"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_2_and_p1_5_posi"
+                "tive_controls"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_2_publisher_wit"
+                "hholds_preview_on_the_same_retained_rows"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_3_retained_cloc"
+                "k_custody_controls"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_p1_4_publisher_wit"
+                "hholds_preview_when_retained_trigger_absent"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_agreement_b_vs_held"
+                "_a_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_agreement_b_vs_held"
+                "_a_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_delayed_sip_bars_al"
+                "paca_sip_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_delayed_sip_bars_al"
+                "paca_sip_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_delayed_sip_incomin"
+                "g_alpaca_sip_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_held_rights_ref_abs"
+                "ent_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_held_rights_ref_abs"
+                "ent_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_1_held_rights_ref_con"
+                "flict]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_2_volume_retained_tar"
+                "get_forming_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_2_volume_retained_tar"
+                "get_forming_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_2_volume_retained_tar"
+                "get_unavailable_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_3_cached_gate_clock_a"
+                "_incoming_b_no_retained]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_3_cached_gate_clock_a"
+                "_retained_b_incoming_b]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_mega_retained_buy_i"
+                "ncoming_sell]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_mega_retained_sell_"
+                "incoming_buy]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_no_retained_candida"
+                "te_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_retained_missing_ap"
+                "proaching_reversal_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_retained_missing_de"
+                "cisive_reversal_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_retained_missing_vo"
+                "lume_breakpoint_cached_gate]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_retained_missing_vo"
+                "lume_breakpoint_docs]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_volume_retained_buy"
+                "_incoming_sell]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_4_volume_retained_sel"
+                "l_incoming_buy]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_5_daily_one_minute_co"
+                "py_fin_ref_differ]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_5_mega_fin_refs_agree"
+                "_but_contradict_outer]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r3_sentinel_498_round"
+                "2_counterexamples_fail_closed_at_durable_boundary[p1_5_mega_target_vs_copy"
+                "_fin_ref_differ]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_1_cached_gate_b"
+                "ound_to_exact_producer_observation"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_1_held_movers_m"
+                "anifest_alone_is_re_evaluated_not_trusted"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_raw_mover_wit"
+                "hout_side_is_not_required_to_copy_ranked_fields"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[APPROACHING_REVE"
+                "RSAL_EARLY_WARN-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[APPROACHING_REVE"
+                "RSAL_EARLY_WARN-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[DECISIVE_REVERSA"
+                "L_RECONCILE_AUTO_REVERSE-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[DECISIVE_REVERSA"
+                "L_RECONCILE_AUTO_REVERSE-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[EARLY_EXTREME_VO"
+                "L_BREAKPOINT-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[EARLY_EXTREME_VO"
+                "L_BREAKPOINT-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[MEGA_TREND_MTF_U"
+                "NANIMOUS-BUY]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "previews_reach_identical_receipts_on_docs_and_bound_cache[MEGA_TREND_MTF_U"
+                "NANIMOUS-SELL]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "ranked_contradictions_still_refuse[ranked_opposite_side]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "ranked_contradictions_still_refuse[ranked_trigger_missing]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "ranked_contradictions_still_refuse[raw_opposite_side]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_2_real_scanner_"
+                "ranked_contradictions_still_refuse[raw_other_scan]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_3_contradiction"
+                "_inside_an_inventory_slot_refuses"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_3_single_and_du"
+                "plicated_target_explicit_reference_contradiction[False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r4_p1_3_single_and_du"
+                "plicated_target_explicit_reference_contradiction[True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_1_cached_gate_b"
+                "inds_current_scan_ranked_trigger"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_contradictory"
+                "_receiver_supplied_candidate_slot_refuses"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[consistent-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[consistent-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[different_retained_minute-F"
+                "alse]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[different_retained_minute-T"
+                "rue]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[different_retained_primary-"
+                "False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[different_retained_primary-"
+                "True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[timeframe_scoped_outer_targ"
+                "et_bar_nested-False]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_r5_p1_2_receiver_held"
+                "_target_references_validated_before_projection[timeframe_scoped_outer_targ"
+                "et_bar_nested-True]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_short_sell_qualified_"
+                "entry_positive_and_wrong_side_calibration_abstain"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_strict_schema_symbol_"
+                "identity_scan_binding_and_isolated_root_checks"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq1]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq2]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq3]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq4]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[LICENSED_LOCAL-acq5]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[ORIGINAL_SYNTHETIC-acq6]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[ORIGINAL_SYNTHETIC-acq7]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[ORIGINAL_SYNTHETIC-acq8]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_unentitled_tradingvie"
+                "w_scrape_or_options_only_source_fails_closed[TRADINGVIEW_SCRAPE-acq0]"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_wave1b_bridge_cli_dup"
+                "licate_recovery_refuses_expired_envelope"
+            ),
+            (
+                "tests/test_stage400_decision11_local_intake.py::test_wave1b_bridge_cli_ing"
+                "est_decision11_diagnostic_entry_and_fail_closed"
+            ),
+            (
                 "tests/test_tv_publisher_contracts.py::test_governed_field_names_types_and_"
                 "nullability[live_meta_trend_manifest.v1.schema.json-MetaManifest]"
             ),
@@ -6471,6 +7127,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_tv_publisher_contracts.py::test_governed_field_names_types_and_"
                 "nullability[tv_watchlist_sync_payload.v2.schema.json-DisplayPayload]"
+            ),
+            (
+                "tests/test_tv_publisher_integration.py::test_wave1b_duplicate_recovery_ref"
+                "uses_expired_and_recovers_interrupted_commit_window"
+            ),
+            (
+                "tests/test_tv_publisher_integration.py::test_wave1b_publisher_decision11_p"
+                "ost_hook_stages_and_is_idempotent"
             ),
             (
                 "tests/test_upstream_vs_custom_ab.py::test_ab_engine_uses_pinned_upstreams_"
@@ -6661,98 +7325,99 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_upstream_vs_custom_ab.py::test_verdict_keep_custom_tracks_isola"
                 "ted_canonical_decimals_and_context_independence"
             ),
-            "tests/test_upstream_vs_custom_ab.py::test_verdict_prune_when_ci_low_non_positive",
+            ("tests/test_upstream_vs_custom_ab.py::test_verdict_prune_when_ci_low_non_positive"),
             (
                 "tests/test_upstream_vs_custom_ab.py::test_verdict_prune_when_custom_increa"
                 "ses_chase_trap_rate_despite_positive_ci"
             ),
-            "tests/test_upstream_vs_custom_ab.py::test_wilson_ci_95_exact_bounds_and_edge_cases",
+            ("tests/test_upstream_vs_custom_ab.py::test_wilson_ci_95_exact_bounds_and_edge_cases"),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_unbl"
-                "ocked_and_enforces_key_and_endpoint_isolation"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_googl"
+                "e_unblocked_and_enforces_key_and_endpoint_isolation"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_endpoint_reachable"
-                "_supports_loopback_omniroute_and_never_probes_broker_ports"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_endpoint_rea"
+                "chable_supports_loopback_omniroute_and_never_probes_broker_ports"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_direct_a"
-                "dmits_all_3_live_paid_families_zero_litellm[anthropic/claude-haiku-5-5-anthropic"
-                "-anthropic/claude-haiku-5-5-openai/anthropic/claude-haiku-5-5]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-haiku-5"
+                "-5-anthropic-anthropic/claude-haiku-5-5-openai/anthropic/claude-haiku-5-5]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_direct_a"
-                "dmits_all_3_live_paid_families_zero_litellm[anthropic/claude-opus-5-5-anthropic-"
-                "anthropic/claude-opus-5-5-openai/anthropic/claude-opus-5-5]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-opus-5-"
+                "5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/claude-opus-5-5]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_direct_a"
-                "dmits_all_3_live_paid_families_zero_litellm[anthropic/claude-sonnet-5-5-anthropi"
-                "c-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-sonnet-"
+                "5-5-anthropic-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5"
+                "-5]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_direct_a"
-                "dmits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-carbon-google-gemini"
-                "/gemini-4-carbon-openai/gemini/gemini-4-carbon]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-carbon-g"
+                "oogle-gemini/gemini-4-carbon-openai/gemini/gemini-4-carbon]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_direct_a"
-                "dmits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-hydrogen-google-gemi"
-                "ni/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-hydrogen"
+                "-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_direct_a"
-                "dmits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-neon-google-gemini/g"
-                "emini-4-neon-openai/gemini/gemini-4-neon]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-neon-goo"
+                "gle-gemini/gemini-4-neon-openai/gemini/gemini-4-neon]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_direct_a"
-                "dmits_all_3_live_paid_families_zero_litellm[google/gemini-4-hydrogen-google-gemi"
-                "ni/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[google/gemini-4-hydrogen"
+                "-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_direct_a"
-                "dmits_all_3_live_paid_families_zero_litellm[openai/gpt-6.3-astra-openai-openai/g"
-                "pt-6.3-astra-openai/openai/gpt-6.3-astra]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[openai/gpt-6.3-astra-ope"
+                "nai-openai/gpt-6.3-astra-openai/openai/gpt-6.3-astra]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_callback"
-                "_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-anthropic/clau"
-                "de-haiku-5-5-3765-2182-expected_usd6]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-haiku-5-5-3765-2182-expected_usd6]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_callback"
-                "_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-anthropic/clau"
-                "de-opus-5-5-1000-500-expected_usd4]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-opus-5-5-1000-500-expected_usd4]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_callback"
-                "_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-anthropic/clau"
-                "de-sonnet-5-5-1000-500-expected_usd5]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-sonnet-5-5-1000-500-expected_usd5]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_callback"
-                "_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemini/gemini-4-c"
-                "arbon-1000-500-expected_usd2]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-carbon-1000-500-expected_usd2]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_callback"
-                "_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemini/gemini-4-h"
-                "ydrogen-3092-4011-expected_usd0]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-hydrogen-3092-4011-expected_usd0]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_callback"
-                "_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemini/gemini-4-n"
-                "eon-1000-500-expected_usd1]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-neon-1000-500-expected_usd1]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_callback"
-                "_meters_all_7_allowlisted_frontier_models_exact_decimal[openai-openai/gpt-6.3-as"
-                "tra-1000-500-expected_usd3]"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[openai-opena"
+                "i/gpt-6.3-astra-1000-500-expected_usd3]"
             ),
             (
-                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_callback"
-                "_meters_astra_explicit_zero_cache_writes_exact_decimal"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_astra_explicit_zero_cache_writes_exact_decimal"
             ),
             (
                 "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_direct_googl"
@@ -6860,16 +7525,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "4096_nonloopback_fallback_and_card_fallback"
             ),
             (
-                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_legacy_backwards"
-                "_compatibility_preserves_api_base_and_iterable_models"
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_legacy_bac"
+                "kwards_compatibility_preserves_api_base_and_iterable_models"
             ),
             (
-                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_reflection_and_o"
-                "perator_three_family_omniroute_direct_mocked_live"
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_reflection"
+                "_and_operator_three_family_omniroute_direct_mocked_live"
             ),
             (
-                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_pai"
-                "d_key_catalog_config_and_lm15_builders"
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_fami"
+                "ly_paid_key_catalog_config_and_lm15_builders"
             ),
             (
                 "tests/test_w42_tiers_review_policy.py::test_astra_p1_1_low_precision_decimal_con"
@@ -6880,8 +7545,8 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "ot_for_generators_and_stateful_iterables"
             ),
             (
-                "tests/test_w42_tiers_review_policy.py::test_astra_p1_3_meter_entry_does_not_supp"
-                "ress_key_after_compute_exception"
+                "tests/test_w42_tiers_review_policy.py::test_astra_p1_3_meter_entry_does_no"
+                "t_suppress_key_after_compute_exception"
             ),
             (
                 "tests/test_w42_tiers_review_policy.py::test_consumer_cap_rejects_non_decimal_flo"
@@ -6930,16 +7595,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_to_opus_decoupled[usage_pct7-projected_pct7-False-consumer_fable_cap_reached]"
             ),
             (
-                "tests/test_w42_tiers_review_policy.py::test_dspy_and_inspect_paid_api_fable_opt_"
-                "in_and_runtime_per_call_metering"
+                "tests/test_w42_tiers_review_policy.py::test_dspy_and_inspect_paid_api_fabl"
+                "e_opt_in_and_runtime_per_call_metering"
             ),
             (
                 "tests/test_w42_tiers_review_policy.py::test_gemini_4_carbon_8192_output_floor_ac"
                 "ross_policy_dspy_and_inspect"
             ),
             (
-                "tests/test_w42_tiers_review_policy.py::test_tier_s_dspy_and_inspect_opposite_fam"
-                "ily_builders"
+                "tests/test_w42_tiers_review_policy.py::test_tier_s_dspy_and_inspect_opposi"
+                "te_family_builders"
             ),
             (
                 "tests/test_w42_tiers_review_policy.py::test_w42_tiers_review_policy_all_guards_h"
@@ -6958,16 +7623,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "mples_dspy_inspect_ledger_cache_ttl"
             ),
             (
-                "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_paid_fable_cumulative_ru"
-                "ntime_budget_guard_inspect_and_dspy"
+                "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_paid_fable_cumulat"
+                "ive_runtime_budget_guard_inspect_and_dspy"
             ),
             (
                 "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_residual_3_counterexampl"
                 "es_extrabody_smuggling_and_whole_object_estimator"
             ),
             (
-                "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_tier_s_effort_forwarded_"
-                "to_inspect_and_dspy_execution_kwargs"
+                "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_tier_s_effort_forw"
+                "arded_to_inspect_and_dspy_execution_kwargs"
             ),
             (
                 "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_maps_"
@@ -6978,8 +7643,8 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "ter_separates_ide_effort_aliases_from_omniroute_wire_slugs"
             ),
             (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_google_omnirou"
-                "te_dspy_pre_call_worst_case_guard_blocks_burst_overshoot"
+                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_google_o"
+                "mniroute_dspy_pre_call_worst_case_guard_blocks_burst_overshoot"
             ),
             (
                 "tests/test_wave16_native_cli_and_review_parity.py::test_wave16_three_family_ci_w"
@@ -6990,12 +7655,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "e_controls_and_isolated_trust"
             ),
             (
-                "tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_boundary_straddle_and_s"
-                "ingle_settlement_clock"
+                "tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_boundary_straddle"
+                "_and_single_settlement_clock"
             ),
             (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_both_jobs_refuse_at_the_s"
-                "hared_limit_before_any_invocation"
+                "tests/test_wave24_frontier_metering_edgar_rag.py::test_both_jobs_refuse_at"
+                "_the_shared_limit_before_any_invocation"
             ),
             (
                 "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_a"
@@ -7004,6 +7669,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_"
                 "preserves_provider_and_model[anthropic-claude-fable-5-2-5m-anthropic]"
+            ),
+            (
+                "tests/test_wave27_banked_api_sota_workloads.py::test_fable_weekly_50_percent_cap"
+                "_enforced_fail_closed"
             ),
             (
                 "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_determinist"
@@ -7265,6 +7934,62 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "or_strictly_separate_from_missing_horizon"
             ),
             (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_active_positions_track_"
+                "consistency_and_fail_closed_missing_floors"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_empty_missing_and_corru"
+                "pt_manifests_fail_closed_gracefully"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_full_cockpit_snapshot_t"
+                "racks_safety_optuna_and_tv_blueprint"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_promotion_gate_nyse_cal"
+                "endar_zero_preservation_and_fallbacks"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_rule612_subpenny_and_pe"
+                "nny_delegation_plus_redaction_and_risk_tamper"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_side_normalization_buy_"
+                "sell_short_stop_and_fail_closed_unknown"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_tab5_midpoint_shadow_fa"
+                "il_closed_unavailable_and_w39e_scoreboard"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_tab5_midpoint_shadow_js"
+                "on_duckdb_and_corrupt_fail_closed"
+            ),
+            (
+                "tests/test_wave36_post_alert_sota_cockpit.py::test_zero_asserts_ast_hygien"
+                "e_and_marimo_notebook_contract"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_actual_admitted_vs_"
+                "gated_target_admission_separation"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_auditor_catches_pin"
+                "e_regressions_fail_closed"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_pinescript_mcp_077_"
+                "static_parse_on_v2_pine"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_risk_kernel_tamper_"
+                "blocks_manifest_and_zero_asserts_in_src"
+            ),
+            (
+                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_track1_and_track2_l"
+                "ayouts_zero_custom_indicators_and_screener_parity"
+            ),
+            (
                 "tests/test_wave39_midpoint_passive_shadow.py::test_adr0026_cold_import_sta"
                 "ys_free_of_hftbacktest_and_pandera"
             ),
@@ -7313,6 +8038,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "d_subpenny_midpoint_quantization_and_stops"
             ),
             (
+                "tests/test_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_pass_fail_blocke"
+                "d_and_zero_cdp"
+            ),
+            (
+                "tests/test_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_zero_banned_impo"
+                "rts_and_risk_kernel_immutable"
+            ),
+            (
                 "tests/test_wave3_subsecond_and_post_alert_grader.py::test_append_only_duck"
                 "db_ledger_and_compounding_tuner_promotion_lock"
             ),
@@ -7353,68 +8086,68 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "adwin_and_skchange_regime_changepoints"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_paper_tca_quote_covera"
-                "ge_duckdb_reproduces_dec16_contract"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_paper_tca_quote_"
+                "coverage_duckdb_reproduces_dec16_contract"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_ledger_"
-                "detects_exact_dec16_pre398_regression"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_l"
+                "edger_detects_exact_dec16_pre398_regression"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_ledger_"
-                "passes_healthy_post398_and_flags_lag_or_holdout"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_l"
+                "edger_passes_healthy_post398_and_flags_lag_or_holdout"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_early_ignition_"
-                "shadow_presets_enforces_safety_and_track1_exclusion"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_early_ign"
+                "ition_shadow_presets_enforces_safety_and_track1_exclusion"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_shadow_presets_"
-                "rejects_sealed_holdout"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_shadow_pr"
+                "esets_rejects_sealed_holdout"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_duckdb_session_lockdown_bloc"
-                "ks_external_access_re_enable"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_duckdb_session_lockdow"
+                "n_blocks_external_access_re_enable"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_normalize_tca_causal_quote_p"
-                "rovenance_exact_contract"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_normalize_tca_causal_q"
+                "uote_provenance_exact_contract"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_1_sealed_holdout_ny_timez"
-                "one_overnight_boundary_blocked"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_1_sealed_holdout_ny"
+                "_timezone_overnight_boundary_blocked"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_2_exact_integer_nanosecon"
-                "d_no_float53_lookahead_drift"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_2_exact_integer_nan"
+                "osecond_no_float53_lookahead_drift"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_1_sqlite_parsed_utc_max_n"
-                "egative_lag_and_corrupt_timestamp"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_1_sqlite_parsed_utc"
+                "_max_negative_lag_and_corrupt_timestamp"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_2_shadow_record_rejects_n"
-                "an_inf_impossible_fill_and_track1_cost"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_2_shadow_record_rej"
+                "ects_nan_inf_impossible_fill_and_track1_cost"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_3_rejects_bool_as_numeric"
-                "_and_malformed_scanner_strings"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_3_rejects_bool_as_n"
+                "umeric_and_malformed_scanner_strings"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_reserve_track2_early_ignitio"
-                "n_slots_prevents_track1_crowdout"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_reserve_track2_early_i"
+                "gnition_slots_prevents_track1_crowdout"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_scanner_wired_track2_reserva"
-                "tion_preserves_smallcap_under_track1_pressure"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_scanner_wired_track2_r"
+                "eservation_preserves_smallcap_under_track1_pressure"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_staged_preset_shadow_sidecar"
-                "_store_causality_lockdown_and_join"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_staged_preset_shadow_s"
+                "idecar_store_causality_lockdown_and_join"
             ),
             (
-                "tests/test_wave41_dec16_live_capture_fixes.py::test_verify_risk_kernel_sha256_ma"
-                "tches_immutable_kernel"
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_verify_risk_kernel_sha"
+                "256_matches_immutable_kernel"
             ),
             (
                 "tests/test_wave43_banked_api_failover.py::test_3tier_429_529_402_failover_releas"
@@ -7730,226 +8463,241 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "_schedule.py::test_feed_seal_before_count[cols3-1]' 'tests/test_catalyst_schedul"
             "e.py::test_feed_seal_before_count[cols4-1]' tests/test_catalyst_schedule.py::tes"
             "t_schedule_seal_before_collect tests/test_dual_machine_remote.py::test_remote_pr"
-            "ofiles_exclude_openclaw_from_default_grants tests/test_hypothesis_stateful_invar"
-            "iants.py::TestBankedApiPoolLedgerStateMachine::runTest tests/test_hypothesis_sta"
-            "teful_invariants.py::TestDetPreGateAndTvAlertStateMachine::runTest tests/test_hy"
-            "pothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachine::runTest te"
-            "sts/test_item425_option_a_observability_and_clean_install.py::test_edgar_testmod"
-            "el_counts_one_request_and_skips_provider_receipt tests/test_item425_option_a_obs"
-            "ervability_and_clean_install.py::test_promptfoo_mixed_usage_round_trips_and_goes"
-            "_stale tests/test_item425_option_a_observability_and_clean_install.py::test_prom"
-            "ptfoo_mlflow_failure_reaches_journal_with_suite_counts tests/test_item425_option"
-            "_a_observability_and_clean_install.py::test_promptfoo_preflight_refuses_unfunded"
-            "_runs_and_offline_never_publishes tests/test_item827_google_meter_and_jobs.py::t"
-            "est_promptfoo_job_refuses_before_the_google_provider_or_ledger tests/test_item82"
-            "7_promptfoo_google_pool.py::test_google_promptfoo_refuses_proxy_even_with_fallba"
-            "ck_disabled tests/test_item827_promptfoo_google_pool.py::test_thinking_tokens_ar"
-            "e_counted_as_output 'tests/test_item827_promptfoo_google_pool.py::test_unknown_u"
-            "sage_is_not_zero[None]' 'tests/test_item827_promptfoo_google_pool.py::test_unkno"
-            "wn_usage_is_not_zero[usage1]' 'tests/test_item827_promptfoo_google_pool.py::test"
-            "_unknown_usage_is_not_zero[usage2]' 'tests/test_item827_promptfoo_google_pool.py"
-            "::test_unknown_usage_is_not_zero[usage3]' 'tests/test_item827_promptfoo_google_p"
-            "ool.py::test_unknown_usage_is_not_zero[usage4]' 'tests/test_item827_promptfoo_go"
-            "ogle_pool.py::test_unknown_usage_is_not_zero[usage5]' 'tests/test_item827_prompt"
-            "foo_google_pool.py::test_unknown_usage_is_not_zero[usage6]' 'tests/test_item827_"
-            "promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]' 'tests/test_it"
-            "em827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]' 'tests/t"
-            "est_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]' te"
-            "sts/test_prompt_cache_bank.py::test_dspy_gepa_bounded_sources_and_operational_ti"
-            "mestamps tests/test_prompt_cache_bank.py::test_paid_dspy_builder_absent_and_fabl"
-            "e_plan_refused tests/test_promptfoo_live.py::test_promptfoo_refuses_live_anthrop"
-            "ic_and_checks_offline_budget_and_mlflow tests/test_promptfoo_live.py::test_w44b_"
-            "catalyst_research_eval_zero_auto_slugs tests/test_promptfoo_live.py::test_w44b_n"
-            "eon_budget3072_and_anthropic_4096_and_flash38_retired tests/test_promptfoo_live."
-            "py::test_w44b_promptfoo_omniroute_direct_env_and_auto_fable_rejection tests/test"
-            "_promptfoo_live.py::test_w45c_edgar_neon_5120_thinking_budget_and_promptfoo_live"
-            "_configs_hardened tests/test_provenance_and_ducklake.py::test_lake_rescores_afte"
-            "r_another_study_appends tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_"
-            "pine_delegates_rule612_math_to_immutable_risk_kernel tests/test_tv_pine_v6_and_b"
-            "ridge.py::test_pure_upstream_pine_v6_companion_contract_loc_plots_and_alerts 'te"
-            "sts/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fail_clos"
-            "ed_under_jsonschema[live_meta_trend_manifest.v1.schema.json-meta-rows-not-an-arr"
-            "ay]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_f"
-            "ail_closed_under_jsonschema[tv_alert_publication.v1.schema.json-alert-alerts-not"
-            "-an-array]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validat"
-            "e_and_fail_closed_under_jsonschema[tv_publication_receipt.v1.schema.json-receipt"
-            "-byte_length-not-an-integer]' 'tests/test_tv_publisher_contracts.py::test_fixtur"
-            "e_payloads_validate_and_fail_closed_under_jsonschema[tv_watchlist_sync_payload.v"
-            "2.schema.json-display-sections-not-an-array]' 'tests/test_tv_publisher_contracts"
-            ".py::test_governed_schemas_are_valid_draft_2020_12_with_model_parity[live_meta_t"
-            "rend_manifest.v1.schema.json-MetaManifest]' 'tests/test_tv_publisher_contracts.p"
-            "y::test_governed_schemas_are_valid_draft_2020_12_with_model_parity[tv_alert_publ"
-            "ication.v1.schema.json-AlertManifest]' 'tests/test_tv_publisher_contracts.py::te"
-            "st_governed_schemas_are_valid_draft_2020_12_with_model_parity[tv_publication_rec"
-            "eipt.v1.schema.json-PublicationReceipt]' 'tests/test_tv_publisher_contracts.py::"
-            "test_governed_schemas_are_valid_draft_2020_12_with_model_parity[tv_subminute_ale"
-            "rt_receipt.v1.schema.json-SubMinuteAlertReceipt]' 'tests/test_tv_publisher_contr"
-            "acts.py::test_governed_schemas_are_valid_draft_2020_12_with_model_parity[tv_watc"
-            "hlist_sync_payload.v2.schema.json-DisplayPayload]' tests/test_tv_publisher_contr"
-            "acts.py::test_nested_nullability_drift_is_rejected_by_shape_parity tests/test_w3"
-            "8_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan_enforces_key"
-            "_and_endpoint_isolation 'tests/test_w38_omniroute_13key_framework_wiring.py::tes"
-            "t_dspy_omniroute_offline_plan_validates_three_families[anthropic/claude-haiku-5-"
-            "5-anthropic-anthropic/claude-haiku-5-5-openai/anthropic/claude-haiku-5-5]' 'test"
-            "s/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan"
-            "_validates_three_families[anthropic/claude-opus-5-5-anthropic-anthropic/claude-o"
-            "pus-5-5-openai/anthropic/claude-opus-5-5]' 'tests/test_w38_omniroute_13key_frame"
-            "work_wiring.py::test_dspy_omniroute_offline_plan_validates_three_families[anthro"
-            "pic/claude-sonnet-5-5-anthropic-anthropic/claude-sonnet-5-5-openai/anthropic/cla"
-            "ude-sonnet-5-5]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_"
-            "omniroute_offline_plan_validates_three_families[gemini/gemini-4-carbon-google-ge"
-            "mini/gemini-4-carbon-openai/gemini/gemini-4-carbon]' 'tests/test_w38_omniroute_1"
-            "3key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_famil"
-            "ies[gemini/gemini-4-hydrogen-google-gemini/gemini-4-hydrogen-openai/gemini/gemin"
-            "i-4-hydrogen]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_om"
-            "niroute_offline_plan_validates_three_families[gemini/gemini-4-neon-google-gemini"
-            "/gemini-4-neon-openai/gemini/gemini-4-neon]' 'tests/test_w38_omniroute_13key_fra"
-            "mework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_families[goog"
-            "le/gemini-4-hydrogen-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydr"
-            "ogen]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_"
-            "offline_plan_validates_three_families[openai/gpt-6.3-astra-openai-openai/gpt-6.3"
-            "-astra-openai/openai/gpt-6.3-astra]' tests/test_w38_omniroute_13key_framework_wi"
-            "ring.py::test_dspy_refuses_live_endpoints_without_probing_any_port tests/test_w4"
-            "0_post429_catalyst_omniroute_and_neon8192.py::test_catalyst_refuses_live_reflect"
-            "ion_and_reports_offline_evidence_for_three_families tests/test_w40_post429_catal"
-            "yst_omniroute_and_neon8192.py::test_legacy_transport_refused_and_offline_iterabl"
-            "e_models_keep_api_base tests/test_w40_post429_catalyst_omniroute_and_neon8192.py"
-            "::test_three_family_catalog_validates_plans_without_paid_lm_builders tests/test_"
-            "w42_tiers_review_policy.py::test_dspy_cache_ttl_rejects_opaque_nested_and_cyclic"
-            "_settings tests/test_w42_tiers_review_policy.py::test_dspy_review_limits_and_eff"
-            "ort tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_i"
-            "s_refused_without_a_paid_builder tests/test_w58_cache_floor_promptfoo_and_dspy_g"
-            "uards.py::test_google_dspy_has_no_live_builder_or_budget_callback tests/test_w61"
-            "_pine_isticks_guard.py::test_w61_dash_o_audit_parity tests/test_w61_pine_isticks"
-            "_guard.py::test_w61_pine_isticks_guards_request_volume_delta_and_request_securit"
-            "y tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m_1d"
-            "_and_tick_htf_inputs tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_constitutional_agents_md_and_review_md_codify_provenance_law tests/test_w63"
-            "_zero_self_invention_provenance_gate.py::test_w63_live_repo_zero_self_invention_"
-            "provenance_gate_passes tests/test_w63_zero_self_invention_provenance_gate.py::te"
-            "st_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate 'te"
-            "sts/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalle"
-            "d_pr_review_frameworks_blocked_in_deps[Agent-Field/pr-af-pr-af]' 'tests/test_w63"
-            "_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_"
-            "frameworks_blocked_in_deps[LegoX/LegoReview-legoreview]' 'tests/test_w63_zero_se"
-            "lf_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_framewor"
-            "ks_blocked_in_deps[The-PR-Agent/pr-agent-pr-agent]' 'tests/test_w63_zero_self_in"
+            "ofiles_exclude_openclaw_from_default_grants tests/test_e2e_1000rpm_ecosystem_res"
+            "olution.py::test_tier1_f6_mcp_smoke_cli_returns_11_tools_and_fail_closed tests/t"
+            "est_formal_and_evals.py::test_catalyst_structured_output 'tests/test_formal_and_"
+            "evals.py::test_deterministic_inspect_scores_require_literal_bound_pass[catalyst]"
+            "' 'tests/test_formal_and_evals.py::test_deterministic_inspect_scores_require_lit"
+            "eral_bound_pass[memory]' 'tests/test_formal_and_evals.py::test_deterministic_ins"
+            "pect_scores_require_literal_bound_pass[replay]' tests/test_hypothesis_stateful_i"
+            "nvariants.py::TestBankedApiPoolLedgerStateMachine::runTest tests/test_hypothesis"
+            "_stateful_invariants.py::TestDetPreGateAndTvAlertStateMachine::runTest tests/tes"
+            "t_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachine::runTes"
+            "t tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_tes"
+            "tmodel_counts_one_request_and_skips_provider_receipt tests/test_item425_option_a"
+            "_observability_and_clean_install.py::test_promptfoo_mixed_usage_round_trips_and_"
+            "goes_stale tests/test_item425_option_a_observability_and_clean_install.py::test_"
+            "promptfoo_mlflow_failure_reaches_journal_with_suite_counts tests/test_item425_op"
+            "tion_a_observability_and_clean_install.py::test_promptfoo_preflight_refuses_unfu"
+            "nded_runs_and_offline_never_publishes tests/test_item827_google_meter_and_jobs.p"
+            "y::test_promptfoo_job_refuses_before_the_google_provider_or_ledger tests/test_it"
+            "em827_promptfoo_google_pool.py::test_google_promptfoo_refuses_proxy_even_with_fa"
+            "llback_disabled tests/test_item827_promptfoo_google_pool.py::test_thinking_token"
+            "s_are_counted_as_output 'tests/test_item827_promptfoo_google_pool.py::test_unkno"
+            "wn_usage_is_not_zero[None]' 'tests/test_item827_promptfoo_google_pool.py::test_u"
+            "nknown_usage_is_not_zero[usage1]' 'tests/test_item827_promptfoo_google_pool.py::"
+            "test_unknown_usage_is_not_zero[usage2]' 'tests/test_item827_promptfoo_google_poo"
+            "l.py::test_unknown_usage_is_not_zero[usage3]' 'tests/test_item827_promptfoo_goog"
+            "le_pool.py::test_unknown_usage_is_not_zero[usage4]' 'tests/test_item827_promptfo"
+            "o_google_pool.py::test_unknown_usage_is_not_zero[usage5]' 'tests/test_item827_pr"
+            "omptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]' 'tests/test_item"
+            "827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]' 'tests/tes"
+            "t_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]' 'tes"
+            "ts/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"
+            "' tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch test"
+            "s/test_mcp_server.py::test_manifests_ranking tests/test_mcp_server.py::test_mcp_"
+            "watchlist_tv_sync 'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stag"
+            "er_server_side[default]' 'tests/test_mcp_server.py::test_read_only_stdio_omits_t"
+            "he_stager_server_side[read-only]' tests/test_mcp_server.py::test_readonly_entry_"
+            "registers_exactly_two_tools_and_keeps_eleven_stdio tests/test_prompt_cache_bank."
+            "py::test_dspy_gepa_bounded_sources_and_operational_timestamps tests/test_prompt_"
+            "cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused tests/test_p"
+            "romptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_offline_budge"
+            "t_and_mlflow tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero"
+            "_auto_slugs tests/test_promptfoo_live.py::test_w44b_neon_budget3072_and_anthropi"
+            "c_4096_and_flash38_retired tests/test_promptfoo_live.py::test_w44b_promptfoo_omn"
+            "iroute_direct_env_and_auto_fable_rejection tests/test_promptfoo_live.py::test_w4"
+            "5c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardened tests/tes"
+            "t_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends tes"
+            "ts/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_math"
+            "_to_immutable_risk_kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstrea"
+            "m_pine_v6_companion_contract_loc_plots_and_alerts 'tests/test_tv_publisher_contr"
+            "acts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[live_me"
+            "ta_trend_manifest.v1.schema.json-meta-rows-not-an-array]' 'tests/test_tv_publish"
+            "er_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema"
+            "[tv_alert_publication.v1.schema.json-alert-alerts-not-an-array]' 'tests/test_tv_"
+            "publisher_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jso"
+            "nschema[tv_publication_receipt.v1.schema.json-receipt-byte_length-not-an-integer"
+            "]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fai"
+            "l_closed_under_jsonschema[tv_watchlist_sync_payload.v2.schema.json-display-secti"
+            "ons-not-an-array]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_"
+            "are_valid_draft_2020_12_with_model_parity[live_meta_trend_manifest.v1.schema.jso"
+            "n-MetaManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_ar"
+            "e_valid_draft_2020_12_with_model_parity[tv_alert_publication.v1.schema.json-Aler"
+            "tManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_val"
+            "id_draft_2020_12_with_model_parity[tv_publication_receipt.v1.schema.json-Publica"
+            "tionReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_v"
+            "alid_draft_2020_12_with_model_parity[tv_subminute_alert_receipt.v1.schema.json-S"
+            "ubMinuteAlertReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_sche"
+            "mas_are_valid_draft_2020_12_with_model_parity[tv_watchlist_sync_payload.v2.schem"
+            "a.json-DisplayPayload]' tests/test_tv_publisher_contracts.py::test_nested_nullab"
+            "ility_drift_is_rejected_by_shape_parity tests/test_tv_publisher_integration.py::"
+            "test_publisher_has_no_decision11_intake tests/test_w38_omniroute_13key_framework"
+            "_wiring.py::test_dspy_direct_google_plan_enforces_key_and_endpoint_isolation 'te"
+            "sts/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_pl"
+            "an_validates_three_families[anthropic/claude-haiku-5-5-anthropic-anthropic/claud"
+            "e-haiku-5-5-openai/anthropic/claude-haiku-5-5]' 'tests/test_w38_omniroute_13key_"
+            "framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_families[a"
+            "nthropic/claude-opus-5-5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/cl"
+            "aude-opus-5-5]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_o"
+            "mniroute_offline_plan_validates_three_families[anthropic/claude-sonnet-5-5-anthr"
+            "opic-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]' 'tests/tes"
+            "t_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_vali"
+            "dates_three_families[gemini/gemini-4-carbon-google-gemini/gemini-4-carbon-openai"
+            "/gemini/gemini-4-carbon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::t"
+            "est_dspy_omniroute_offline_plan_validates_three_families[gemini/gemini-4-hydroge"
+            "n-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_"
+            "w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_valida"
+            "tes_three_families[gemini/gemini-4-neon-google-gemini/gemini-4-neon-openai/gemin"
+            "i/gemini-4-neon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy"
+            "_omniroute_offline_plan_validates_three_families[google/gemini-4-hydrogen-google"
+            "-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_w38_omni"
+            "route_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_thre"
+            "e_families[openai/gpt-6.3-astra-openai-openai/gpt-6.3-astra-openai/openai/gpt-6."
+            "3-astra]' tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_"
+            "live_endpoints_without_probing_any_port tests/test_w40_post429_catalyst_omnirout"
+            "e_and_neon8192.py::test_catalyst_refuses_live_reflection_and_reports_offline_evi"
+            "dence_for_three_families tests/test_w40_post429_catalyst_omniroute_and_neon8192."
+            "py::test_legacy_transport_refused_and_offline_iterable_models_keep_api_base test"
+            "s/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_catalog"
+            "_validates_plans_without_paid_lm_builders tests/test_w42_tiers_review_policy.py:"
+            ":test_dspy_cache_ttl_rejects_opaque_nested_and_cyclic_settings tests/test_w42_ti"
+            "ers_review_policy.py::test_dspy_review_limits_and_effort tests/test_w50_p1_resid"
+            "uals_and_live_catalog.py::test_gap_omni_1_fable_max_is_refused_without_a_paid_bu"
+            "ilder tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_google_dspy_"
+            "has_no_live_builder_or_budget_callback tests/test_w61_pine_isticks_guard.py::tes"
+            "t_display_alerts_require_confirmed_bars tests/test_w61_pine_isticks_guard.py::te"
+            "st_w61_pine_isticks_guards_request_volume_delta_and_request_security tests/test_"
+            "w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_htf"
+            "_inputs tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_constitu"
+            "tional_agents_md_and_review_md_codify_provenance_law tests/test_w63_zero_self_in"
+            "vention_provenance_gate.py::test_w63_live_repo_zero_self_invention_provenance_ga"
+            "te_passes tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negati"
+            "ve_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate 'tests/test_w63_"
+            "zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_f"
+            "rameworks_blocked_in_deps[Agent-Field/pr-af-pr-af]' 'tests/test_w63_zero_self_in"
             "vention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_bl"
-            "ocked_in_deps[block/review-block-review]' 'tests/test_w63_zero_self_invention_pr"
-            "ovenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_d"
-            "eps[kodustech/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_provenance"
-            "_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[mira"
-            "codeai/mira-mira-reviewer]' 'tests/test_w63_zero_self_invention_provenance_gate."
-            "py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[seoes/prov"
-            "al-proval]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_neg"
-            "ative_firewalled_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agents-"
-            "klaussy-agents]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w6"
-            "3_negative_firewalled_pr_review_frameworks_blocked_in_deps[the-open-engine/zeros"
-            "hot-zeroshot]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_n"
-            "egative_invalid_how_own_logic_and_missing_adr_fail_gate 'tests/test_w63_zero_sel"
-            "f_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_"
-            "gate[evals/unmapped_custom_eval.py]' 'tests/test_w63_zero_self_invention_provena"
-            "nce_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped"
-            "_grader.cjs]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_n"
-            "egative_unmapped_synthetic_file_fails_gate[evals/unmapped_harness.mjs]' 'tests/t"
-            "est_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_synth"
-            "etic_file_fails_gate[pine/pure_upstream/unmapped_indicator.pine]' 'tests/test_w6"
-            "3_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_f"
-            "ile_fails_gate[scripts/unmapped_custom_runner.py]' 'tests/test_w63_zero_self_inv"
-            "ention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate["
-            "scripts/unmapped_helper.sh]' 'tests/test_w63_zero_self_invention_provenance_gate"
-            ".py::test_w63_negative_unmapped_synthetic_file_fails_gate[src/tier0_sota/unmappe"
-            "d_helper.py]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_"
-            "p1_5_executable_init_py_rhs_and_annotation_cannot_bypass_provenance tests/test_w"
-            "63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_6_non_ascii_and_quoted_"
-            "tracked_paths_discovered_via_nul_delimited_git tests/test_w63_zero_self_inventio"
-            "n_provenance_gate.py::test_w7_r6_p1_7_pr_review_firewall_blocks_build_system_req"
-            "uires_and_workflow_run_steps tests/test_w63_zero_self_invention_provenance_gate."
-            "py::test_w7_r6_p2_5_base_debt_register_retrieval_failure_fails_closed tests/test"
-            "_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_d_boilerplate_init_bl"
-            "ocks_arbitrary_subscripts_and_shadowed_typing tests/test_w63_zero_self_invention"
-            "_provenance_gate.py::test_w7_r7_p1_e_workflow_run_firewall_does_not_truncate_at_"
-            "quoted_hash tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p2"
-            "_c_git_ls_files_raw_bytes_preserves_cr_vs_lf_paths tests/test_w63_zero_self_inve"
-            "ntion_provenance_gate.py::test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix_does_not_"
-            "hide_pr_agent tests/test_w89_upstream_discovery_and_promotion_sota.py::TestLiveP"
-            "romotionStateMachine::runTest tests/test_w89_upstream_discovery_and_promotion_so"
-            "ta.py::test_compute_causal_market_regime_prefix_non_lookahead 'tests/test_w89_up"
-            "stream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_re"
-            "jects_bad_inputs[empty]' 'tests/test_w89_upstream_discovery_and_promotion_sota.p"
-            "y::test_detect_skchange_regime_anomalies_rejects_bad_inputs[nan_value]' 'tests/t"
-            "est_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_an"
-            "omalies_rejects_bad_inputs[neg_inf]' 'tests/test_w89_upstream_discovery_and_prom"
-            "otion_sota.py::test_detect_skchange_regime_anomalies_rejects_bad_inputs[pos_inf]"
-            "' tests/test_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_"
-            "regime_anomalies_stationary_and_shift tests/test_w89_upstream_discovery_and_prom"
-            "otion_sota.py::test_discovery_bar_schema_and_causal_validation_pass 'tests/test_"
-            "w89_upstream_discovery_and_promotion_sota.py::test_discovery_validate_causal_bar"
-            "s_rejects_invalid_frames[inverted_high_low]' 'tests/test_w89_upstream_discovery_"
-            "and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_invalid_frame"
-            "s[nan_close]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_dis"
-            "covery_validate_causal_bars_rejects_invalid_frames[negative_volume]' 'tests/test"
-            "_w89_upstream_discovery_and_promotion_sota.py::test_discovery_validate_causal_ba"
-            "rs_rejects_invalid_frames[non_positive_open]' 'tests/test_w89_upstream_discovery"
-            "_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_invalid_fram"
-            "es[post_wall_timestamp]' tests/test_w89_upstream_discovery_and_promotion_sota.py"
-            "::test_live_promotion_paper_to_promoted_to_demoted_liveness tests/test_w89_upstr"
-            "eam_discovery_and_promotion_sota.py::test_river_adwin_detects_step_shift_and_ign"
-            "ores_stationary tests/test_w89_upstream_discovery_and_promotion_sota.py::test_ru"
-            "ptures_pelt_threshold_parity_short_and_shifted tests/test_wave24_b29a_regression"
-            "s.py::test_f2_legacy_funded_replay_refuses_missing_run_id tests/test_wave24_b29a"
-            "_regressions.py::test_f4_promptfoo_dry_run_prices_boundary_without_dispatch test"
-            "s/test_wave24_frontier_metering_edgar_rag.py::test_edgar_daily_limit_and_promptf"
-            "oo_http_guard_prevent_dispatch tests/test_wave27_banked_api_sota_workloads.py::t"
-            "est_launch_template_must_bind_its_target_and_required_arguments tests/test_wave2"
-            "7_banked_api_sota_workloads.py::test_w115_p2_shared_credit_ceiling_fails_closed_"
-            "in_both_orders 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_co"
-            "ntract_jsonschema_rejects_governance_drift[allow_admin_bypass]' 'tests/test_wave"
+            "ocked_in_deps[LegoX/LegoReview-legoreview]' 'tests/test_w63_zero_self_invention_"
+            "provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in"
+            "_deps[The-PR-Agent/pr-agent-pr-agent]' 'tests/test_w63_zero_self_invention_prove"
+            "nance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps"
+            "[block/review-block-review]' 'tests/test_w63_zero_self_invention_provenance_gate"
+            ".py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[kodustech"
+            "/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_provenance_gate.py::tes"
+            "t_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[miracodeai/mira-m"
+            "ira-reviewer]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_"
+            "negative_firewalled_pr_review_frameworks_blocked_in_deps[seoes/proval-proval]' '"
+            "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewal"
+            "led_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agents-klaussy-agent"
+            "s]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_fi"
+            "rewalled_pr_review_frameworks_blocked_in_deps[the-open-engine/zeroshot-zeroshot]"
+            "' tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_inval"
+            "id_how_own_logic_and_missing_adr_fail_gate 'tests/test_w63_zero_self_invention_p"
+            "rovenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/un"
+            "mapped_custom_eval.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::"
+            "test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]'"
+            " 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmap"
+            "ped_synthetic_file_fails_gate[evals/unmapped_harness.mjs]' 'tests/test_w63_zero_"
+            "self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fai"
+            "ls_gate[pine/pure_upstream/unmapped_indicator.pine]' 'tests/test_w63_zero_self_i"
+            "nvention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gat"
+            "e[scripts/unmapped_custom_runner.py]' 'tests/test_w63_zero_self_invention_proven"
+            "ance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[scripts/unmap"
+            "ped_helper.sh]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63"
+            "_negative_unmapped_synthetic_file_fails_gate[src/tier0_sota/unmapped_helper.py]'"
+            " tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_5_executab"
+            "le_init_py_rhs_and_annotation_cannot_bypass_provenance tests/test_w63_zero_self_"
+            "invention_provenance_gate.py::test_w7_r6_p1_6_non_ascii_and_quoted_tracked_paths"
+            "_discovered_via_nul_delimited_git tests/test_w63_zero_self_invention_provenance_"
+            "gate.py::test_w7_r6_p1_7_pr_review_firewall_blocks_build_system_requires_and_wor"
+            "kflow_run_steps tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r"
+            "6_p2_5_base_debt_register_retrieval_failure_fails_closed tests/test_w63_zero_sel"
+            "f_invention_provenance_gate.py::test_w7_r7_p1_d_boilerplate_init_blocks_arbitrar"
+            "y_subscripts_and_shadowed_typing tests/test_w63_zero_self_invention_provenance_g"
+            "ate.py::test_w7_r7_p1_e_workflow_run_firewall_does_not_truncate_at_quoted_hash t"
+            "ests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p2_c_git_ls_fil"
+            "es_raw_bytes_preserves_cr_vs_lf_paths tests/test_w63_zero_self_invention_provena"
+            "nce_gate.py::test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent"
+            " tests/test_w89_upstream_discovery_and_promotion_sota.py::TestLivePromotionState"
+            "Machine::runTest tests/test_w89_upstream_discovery_and_promotion_sota.py::test_c"
+            "ompute_causal_market_regime_prefix_non_lookahead 'tests/test_w89_upstream_discov"
+            "ery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_rejects_bad_inp"
+            "uts[empty]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_detec"
+            "t_skchange_regime_anomalies_rejects_bad_inputs[nan_value]' 'tests/test_w89_upstr"
+            "eam_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_rejec"
+            "ts_bad_inputs[neg_inf]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py"
+            "::test_detect_skchange_regime_anomalies_rejects_bad_inputs[pos_inf]' tests/test_"
+            "w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomal"
+            "ies_stationary_and_shift tests/test_w89_upstream_discovery_and_promotion_sota.py"
+            "::test_discovery_bar_schema_and_causal_validation_pass 'tests/test_w89_upstream_"
+            "discovery_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_inv"
+            "alid_frames[inverted_high_low]' 'tests/test_w89_upstream_discovery_and_promotion"
+            "_sota.py::test_discovery_validate_causal_bars_rejects_invalid_frames[nan_close]'"
+            " 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_valida"
+            "te_causal_bars_rejects_invalid_frames[negative_volume]' 'tests/test_w89_upstream"
+            "_discovery_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_in"
+            "valid_frames[non_positive_open]' 'tests/test_w89_upstream_discovery_and_promotio"
+            "n_sota.py::test_discovery_validate_causal_bars_rejects_invalid_frames[post_wall_"
+            "timestamp]' tests/test_w89_upstream_discovery_and_promotion_sota.py::test_live_p"
+            "romotion_paper_to_promoted_to_demoted_liveness tests/test_w89_upstream_discovery"
+            "_and_promotion_sota.py::test_river_adwin_detects_step_shift_and_ignores_stationa"
+            "ry tests/test_w89_upstream_discovery_and_promotion_sota.py::test_ruptures_pelt_t"
+            "hreshold_parity_short_and_shifted tests/test_wave24_b29a_regressions.py::test_f2"
+            "_legacy_funded_replay_refuses_missing_run_id tests/test_wave24_b29a_regressions."
+            "py::test_f4_promptfoo_dry_run_prices_boundary_without_dispatch tests/test_wave24"
+            "_frontier_metering_edgar_rag.py::test_edgar_daily_limit_and_promptfoo_http_guard"
+            "_prevent_dispatch tests/test_wave24_frontier_metering_edgar_rag.py::test_pinned_"
+            "pricing_cannot_be_overridden tests/test_wave24_frontier_metering_edgar_rag.py::t"
+            "est_projected_spend_rejects_invalid_token_counts tests/test_wave27_banked_api_so"
+            "ta_workloads.py::test_fable_is_prohibited_regardless_of_utilization tests/test_w"
+            "ave27_banked_api_sota_workloads.py::test_launch_template_must_bind_its_target_an"
+            "d_required_arguments tests/test_wave27_banked_api_sota_workloads.py::test_w115_p"
+            "2_shared_credit_ceiling_fails_closed_in_both_orders 'tests/test_wave27_lane_upst"
+            "ream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance_drift["
+            "allow_admin_bypass]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstr"
+            "eam_contract_jsonschema_rejects_governance_drift[bad_risk_sha]' 'tests/test_wave"
             "27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_gover"
-            "nance_drift[bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane"
-            "_upstream_contract_jsonschema_rejects_governance_drift[missing_trading_lane]' 't"
-            "ests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema"
-            "_rejects_governance_drift[non_https_upstream_url]' 'tests/test_wave27_lane_upstr"
-            "eam_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance_drift[n"
-            "onzero_p0_cap]' tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_co"
-            "ntract_passes_draft_2020_12_jsonschema tests/test_wave37_unified_diff_eval_corpu"
-            "s.py::test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor tests/tes"
-            "t_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_real_pillow_png_luma_and_blank_"
-            "frame_rejection tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_6"
-            "12_stops_and_risk_kernel_digest tests/test_wave3_subsecond_and_post_alert_grader"
-            ".py::test_verified_ta14_turning_point_exports tests/test_wave6_sentinel_r1_12_p1"
-            "_closure.py::test_w6_r2_p1_01_schedule_and_space_iso_preserve_exact_ns tests/tes"
-            "t_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acce"
-            "ptance_and_schedule_before_collect tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w6_r2_p1_04_shared_accession_dilution_veto_is_order_invariant tests/test_"
-            "wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_convergence_gate_blocks_ann"
-            "assign_annotation_bypass tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_"
-            "r3_iso_comma_fractional_ns_and_lowercase_t_reject_lookahead tests/test_wave6_sen"
-            "tinel_r1_12_p1_closure.py::test_w6_r3_pushdown_blocks_lowercase_t_and_unparseabl"
-            "e_nonempty_before_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6"
-            "_r4_p1_04_and_p2_01_malformed_double_colon_and_whitespace_never_collect tests/te"
-            "st_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_par"
-            "ses_exact_ns_python_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
-            "st_w7_r10_p2_01_load_sec_catalyst_schedule_preserves_exact_ns_acceptance tests/t"
-            "est_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_traili"
-            "ng_zero_s3_still_blocks tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r"
-            "5_p1_03_minute_precision_iso_parses_in_python_and_blocks_s3 tests/test_wave6_sen"
-            "tinel_r1_12_p1_closure.py::test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_py"
-            "thon_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_"
-            "and_06_polars_rejects_leap_second_and_ns_overflow_years tests/test_wave6_sentine"
-            "l_r1_12_p1_closure.py::test_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fai"
-            "l_closed_python_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w"
-            "7_r6_p2_01_polars_clamps_typed_datetime_and_pre_epoch_utc_window tests/test_wave"
-            "6_sentinel_r1_12_p1_closure.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_pa"
-            "rquet_does_not_crash"
+            "nance_drift[missing_trading_lane]' 'tests/test_wave27_lane_upstream_wiring.py::t"
+            "est_lane_upstream_contract_jsonschema_rejects_governance_drift[non_https_upstrea"
+            "m_url]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_"
+            "jsonschema_rejects_governance_drift[nonzero_p0_cap]' tests/test_wave27_lane_upst"
+            "ream_wiring.py::test_lane_upstream_contract_passes_draft_2020_12_jsonschema test"
+            "s/test_wave37_unified_diff_eval_corpus.py::test_w4_sentinel_standalone_carbon_pr"
+            "_review_requires_8192_floor tests/test_wave38_tv_ta14_and_layout_manifest.py::te"
+            "st_retired_tv_surfaces_are_absent tests/test_wave3_subsecond_and_post_alert_grad"
+            "er.py::test_rule_612_stops_and_risk_kernel_digest tests/test_wave6_sentinel_r1_1"
+            "2_p1_closure.py::test_w6_r2_p1_01_schedule_and_space_iso_preserve_exact_ns tests"
+            "/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_"
+            "acceptance_and_schedule_before_collect tests/test_wave6_sentinel_r1_12_p1_closur"
+            "e.py::test_w6_r2_p1_04_shared_accession_dilution_veto_is_order_invariant tests/t"
+            "est_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_convergence_gate_blocks"
+            "_annassign_annotation_bypass tests/test_wave6_sentinel_r1_12_p1_closure.py::test"
+            "_w6_r3_iso_comma_fractional_ns_and_lowercase_t_reject_lookahead tests/test_wave6"
+            "_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_blocks_lowercase_t_and_unpars"
+            "eable_nonempty_before_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::tes"
+            "t_w6_r4_p1_04_and_p2_01_malformed_double_colon_and_whitespace_never_collect test"
+            "s/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset"
+            "_parses_exact_ns_python_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py"
+            "::test_w7_r10_p2_01_load_sec_catalyst_schedule_preserves_exact_ns_acceptance tes"
+            "ts/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_tr"
+            "ailing_zero_s3_still_blocks tests/test_wave6_sentinel_r1_12_p1_closure.py::test_"
+            "w7_r5_p1_03_minute_precision_iso_parses_in_python_and_blocks_s3 tests/test_wave6"
+            "_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_04_non_ascii_unicode_digits_rejecte"
+            "d_python_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1"
+            "_05_and_06_polars_rejects_leap_second_and_ns_overflow_years tests/test_wave6_sen"
+            "tinel_r1_12_p1_closure.py::test_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback"
+            "_fail_closed_python_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
+            "st_w7_r6_p2_01_polars_clamps_typed_datetime_and_pre_epoch_utc_window tests/test_"
+            "wave6_sentinel_r1_12_p1_closure.py::test_w7_r8_p2_01_uint64_oversized_known_at_n"
+            "s_parquet_does_not_crash"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "a910cd623f2cb9392edf3a0fc799f1d8a37c541756a395443d8c6278d3320009",
-        "delta_pairs_sha256": "e673762d2b2aac0dfad1458ccd29e6dd85b471a2d4640604a3bc1cb5bfb0edd8",
+        "junit_xml_sha256": "6fbf3933bea4a7f26fd8475de7add95f52cb69aa069f8bfc6c1670ae1792b042",
+        "delta_pairs_sha256": ("624e78fc6569c444cf22569e961dcde71b23d2c6c055d293912f3b8daa488727"),
     },
-    "pair_count": 10915,
-    "pairs_sha256": "798d231a37e22c97d4c688b6886e5cddaa59c7aa834453362ffd692ed4839560",
-    "provenance_sha256": "8e0e2014eb25241a939d9e29c9d42b66324be29a8a51640a74281024d61e69ee",
+    "pair_count": 10747,
+    "pairs_sha256": "3d15f7776528f05385256a9c0f4465a4e7090d92446a2098953ac00ed27cbfa5",
+    "provenance_sha256": "509b3088c970d3fcc8150f4d40bcfd29e5cdc03f3c76ddf143e05fefd628d12e",
 }
 
 
