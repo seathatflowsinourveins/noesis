@@ -6436,20 +6436,28 @@ def _observer_publication(
                 "error": type(exc).__name__,
                 "failed_at_utc": failed_at,
             }
-            _atomic_write_json(
-                manifest_dir / "paper_farm_live_auto_entry_status.json",
-                {
-                    **failure,
-                    "generated_at_utc": failed_at,
-                    "scan_rows": None,
-                    "paper_only": True,
-                    "live_execution_enabled": False,
-                },
-            )
-            with (manifest_dir / "observer_failed_intervals.jsonl").open(
-                "a", encoding="utf-8"
-            ) as log:
-                log.write(json.dumps(failure) + "\n")
+            try:
+                _atomic_write_json(
+                    manifest_dir / "paper_farm_live_auto_entry_status.json",
+                    {
+                        **failure,
+                        "generated_at_utc": failed_at,
+                        "scan_rows": None,
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                    },
+                )
+            except Exception as status_error:
+                exc.add_note(f"Observer failure status write failed: {type(status_error).__name__}")
+                LOG.exception("Could not publish observer failure status")
+            try:
+                with (manifest_dir / "observer_failed_intervals.jsonl").open(
+                    "a", encoding="utf-8"
+                ) as log:
+                    log.write(json.dumps(failure) + "\n")
+            except Exception as log_error:
+                exc.add_note(f"Observer failure log append failed: {type(log_error).__name__}")
+                LOG.exception("Could not append observer failure interval")
             raise
 
 

@@ -2557,6 +2557,8 @@ def _check_paper_lane(
     ibkr: dict[str, Any],
     session: str,
 ) -> None:
+    if auto.get("status") == "UNAVAILABLE":
+        raise _InvalidEvidence("OBSERVER_UNAVAILABLE")
     for doc, field in ((auto, "accounts"), (perf, "per_lane")):
         if (
             not _fresh(doc, now, True)
@@ -3422,13 +3424,16 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
     auto_doc = auto if isinstance(auto, dict) else {}
     now = datetime.now(UTC)
     observer_age = _parse_utc_age_secs(auto_doc.get("generated_at_utc"), now)
-    if observer_age is None:
+    if observer_age is None or observer_age < -_PAPER_FUTURE_SKEW_SECS:
         observer_status = "UNKNOWN"
     elif not _fresh(auto_doc, now, paper=True):
         observer_status = "STALE"
-    elif auto_doc.get("status", "OK") != "OK":
+    elif auto_doc.get("status") == "UNAVAILABLE":
         observer_status = "UNAVAILABLE"
-    elif type(auto_doc.get("scan_rows")) is not int or auto_doc["scan_rows"] < 0:
+    elif auto_doc.get("status") != "OK" or any(
+        type(auto_doc.get(key)) is not int or auto_doc[key] < 0
+        for key in ("scan_rows", "unusual_vol_count", "darkpool_hits_count")
+    ):
         observer_status = "UNKNOWN"
     else:
         observer_status = "OK"

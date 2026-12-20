@@ -350,6 +350,27 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         }
     print(json.dumps(failure))
 
+    def no_space(*args, **kwargs):
+        raise OSError("status disk full")
+
+    monkeypatch.setattr(runner, "_atomic_write_json", no_space)
+    log = tmp_path / "observer_failed_intervals.jsonl"
+    for writable in (True, False):
+        if not writable:
+            log.unlink()
+            log.mkdir()
+        original = PermissionError("refused synthetic account")
+        with (
+            pytest.raises(PermissionError) as caught,
+            runner._observer_publication(tmp_path, datetime.now(UTC), time.monotonic()),
+        ):
+            raise original
+        assert caught.value is original
+        if writable:
+            assert json.loads(log.read_text().splitlines()[-1])["error"] == "PermissionError"
+        else:
+            assert any("log append failed" in note for note in original.__notes__)
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

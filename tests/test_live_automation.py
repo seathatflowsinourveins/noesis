@@ -8039,6 +8039,8 @@ def test_run_cycle_runs_ibkr_health_concurrently_without_stalling_scanner(
     assert datetime.fromisoformat(failed["failed_at_utc"]) >= before
     assert failed["generated_at_utc"] == failed["failed_at_utc"]
     assert failed["error"] == "ValueError"
+    with pytest.raises(dashboard._InvalidEvidence, match="OBSERVER_UNAVAILABLE"):
+        dashboard._check_paper_lane("ALPACA_PA1", datetime.now(UTC), {}, failed, {}, {}, "RTH")
 
     # PermissionError from ibkr_health MUST still propagate fail-closed!
     def _live_refusal(_adapter: Any) -> bool:
