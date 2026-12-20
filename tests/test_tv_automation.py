@@ -16,7 +16,7 @@ from typing import Any
 import jsonschema
 import pytest
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
-from tests.tv_pack_fixtures import refresh_with_payload, scan_json
+from tests.tv_pack_fixtures import complete_pack, refresh_with_payload, scan_json
 
 from tier0_sota.tv import (
     MULTI_SITUATION_SETUP_PLAYBOOK,
@@ -797,7 +797,10 @@ def _check_publication_interrupts(tmp_path: Path, subtests: pytest.Subtests) -> 
         root = tmp_path / "audit"
         db = root / "manifests" / "tv_sota_pack" / "tv_half_auto_audit.duckdb"
         bridge.persist_tv_presets_duckdb(db, [new])
-        assert "AMD" not in load_per_symbol_tv_staged(root)
+        complete_pack(db.parent)
+        state, counts = load_per_symbol_tv_staged(root)
+        assert state["available"]
+        assert "AMD" not in counts
 
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for step in range(1, 6):
@@ -862,7 +865,9 @@ def _check_publication_interrupts(tmp_path: Path, subtests: pytest.Subtests) -> 
                         )["reused"]
                 # Even an audit snapshot rebuilt from the committed store cannot add a ticket.
                 assert bridge.sync_tv_audit_duckdb_snapshot(db)
-                counts = load_per_symbol_tv_staged(root)
+                complete_pack(pack)
+                state, counts = load_per_symbol_tv_staged(root)
+                assert state["available"]
                 assert counts["NVDA"]["staged_presets_count"] == 1 and "AMD" not in counts
 
 
