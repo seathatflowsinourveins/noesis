@@ -104,7 +104,7 @@ just license-audit                             # trivy fs --license-full + trivy
 just preflight                                 # 13/13 workstation & 15/15 baseline (+3 extended = 18) portal preflight
 just reflect                                   # Dual-Flywheel Optuna/Inspect/DSPy/MLflow compounding reflection loop
 just convergence-audit                         # tracked multi-runtime parity & OmniRoute combo audit (replaces off-repo Bash loop)
-just prod-sync                                 # safe main ff-only sync + systemd/Compose reconcile (`docker compose ... rm -sf` on failed `--force-recreate` targets between WSL2 mirrored-mode retries)
+just prod-sync                                 # fast-forward main and refresh changed display services after release approval
 just pr-governance-audit                       # live GitHub protect-main ruleset & repo merge-settings parity check
 just pr-ship "<title>" ["<body>"]              # fail-closed gh CLI PR create/reuse + auto-merge + CI watch (links Orca worktree if active)
 just stack-sync                                # git-spice 0.33.0 repo sync (refuses prod ~/noesis)
@@ -138,6 +138,19 @@ pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1
 ```
 
 Both WSL audits reject coverage receipts more than 120 seconds old or more than 60 seconds ahead of the audit clock. Set `TIER0_RECEIPT_MAX_AGE_SECS` in whole seconds to override the age limit.
+
+### Production checkout and display refresh
+
+Use `just prod-sync "$HOME/noesis" dry-run` for a read-only plan. It prints the date and age of the cached `origin/main` commit. That ref may lag GitHub. Apply checks the remote, fetches only when needed, checks ancestry and the incoming risk digest, then fast-forwards to the verified commit and checks the local digest. The clean-main, native-storage, canonical checkout and origin, and forbidden-port guards still apply.
+
+Apply uses `prod_sync_last_applied_sha` under `TIER0_STATE_ROOT` (default `~/tier0-sota-state`) for the display diff, even when HEAD already advanced. Changes can trigger locked mise installation, a research image build, Compose refreshes for the display stack, Dagster and documentation, and an active OpenBB backend restart and probe. Preflight runs without `--reconcile`. Failure keeps the prior marker for retry. Success advances it even with open Release Ops decisions. A repeat prints those decisions and skips the work.
+
+**Release Ops owns the following records in the same state directory.**
+
+- `prod_sync_release_base_sha` starts at the previous display marker or the original checkout SHA on first change. It preserves notices across display updates. Only advance it to a full reviewed commit SHA after resolving **all** pending items through that commit. Check local unit differences and activation times separately, since a Git acknowledgement cannot clear them.
+- `prod_sync_installed_uv_lock_sha256` contains the bare lowercase SHA-256 of the lock actually installed in the shared `~/noesis/.venv`. Record it only after verifying that installation. Missing or invalid evidence means unknown. The recipe never infers the installed lock from HEAD or supervisor activity.
+
+Under the restart gate, Release Ops reviews the engine release and shared environment, handles unit installation, manager reload, timer activation and necessary restarts, and handles any IBKR Paper rebuild or recreation and attended login via `just ibkr-up`. A systemd manager reload rereads every unit, including paper and funded definitions, so this applies even to a DuckDB UI unit edit. Sandbox and XERJ image changes also require manual review. A successful display marker grants no restart or trading authority.
 
 ### Hosted Pytest 10-Shard `.test_durations` Regeneration Procedure
 
