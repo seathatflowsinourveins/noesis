@@ -403,8 +403,7 @@ for n in (1, 2, 3):
     perf_gen = doc.get("publication_generation_id")
     lane_gen = lane.get("publication_generation_id")
     proof_gen = proof.get("publication_generation_id")
-    gen_present = any(g is not None for g in (perf_gen, lane_gen, proof_gen))
-    gen_mismatch = gen_present and not (
+    gen_mismatch = not (
         isinstance(perf_gen, str) and perf_gen.strip()
         and isinstance(lane_gen, str) and lane_gen == perf_gen
         and isinstance(proof_gen, str) and proof_gen == perf_gen
