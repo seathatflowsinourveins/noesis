@@ -1298,7 +1298,7 @@ REGISTERED_AGENTS = frozenset({
     "codex", "command-code", "continue", "copilot", "crush", "cursor",
     "devin", "droid", "dsh", "freebuff", "goose", "grok", "hermes",
     "jcode", "kilo", "kimi", "kiro", "mimo-code", "mistral-vibe",
-    "muse", "omp", "openclaw", "openclaude", "opencode", "opencode2",
+    "muse", "omp", "openclaude", "opencode", "opencode2",
     "pi", "prime-agent", "qoder", "qoder-cn", "qwen-code", "rovo",
     "trae", "zcode",
 })
@@ -1349,6 +1349,8 @@ def parse_overrides_map(raw_overrides: object) -> tuple[dict[str, str], int]:
         return {}, 1
     parsed: dict[str, str] = {}
     bad = 0
+    if "openclaw" in raw_overrides:
+        print("Excluded OpenClaw override in Orca profile", file=sys.stderr)
     for k, v in raw_overrides.items():
         if (
             not isinstance(k, str)
