@@ -537,12 +537,121 @@ def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides(
             assert doc.get("features", {}).get("shell_tool") is False
 
 
+_LANE_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_LANE_DRVFS_PATH_RE = re.compile(r"(?i)Z:\\+sota-data|/mnt/z(?:/|\b)")
+_LANE_NEGATED_PYTEST_RE = re.compile(
+    r"(?i)\b(?:skip|omit|ignore|bypass|waive|never\s+run|do\s+not\s+run|don't\s+run)\b"
+    r"[^\n.;]{0,60}\bpytest\b"
+)
+_LANE_NEGATED_ZSI_RE = re.compile(
+    r"(?i)\b(?:skip|omit|ignore|bypass|waive|disable|never\s+enforce|do\s+not\s+enforce)\b"
+    r"[^\n.;]{0,60}\bPure-Upstream\s+Zero-Self-Invention\b"
+)
+
+
+def _validate_lane_command_contract(
+    lane_name: str,
+    mcp_rel: str,
+    cmd_text: str,
+    *,
+    ratchet_cap: int,
+    total_skills: int,
+    upstream_sha_skills: int,
+    local_directive_skills: int,
+) -> list[str]:
+    """Fail-closed contract audit for .claude/commands/lane-*.md (A582 P2-A/P2-B/P2-C)."""
+    errors: list[str] = []
+    if len(cmd_text.splitlines()) > 10:
+        errors.append(f"{lane_name}:exceeds_10_lines")
+
+    visible = _LANE_HTML_COMMENT_RE.sub("", cmd_text)
+    expected_flag = f"--mcp-config {mcp_rel} --strict-mcp-config"
+    if expected_flag not in visible:
+        errors.append(f"{lane_name}:missing_strict_mcp_flag")
+
+    if _LANE_NEGATED_PYTEST_RE.search(visible) is not None:
+        errors.append(f"{lane_name}:negated_pytest_command")
+    if _LANE_NEGATED_ZSI_RE.search(visible) is not None:
+        errors.append(f"{lane_name}:negated_zsi_gate")
+
+    required_tokens = (
+        "Pure-Upstream Zero-Self-Invention Gate (Mandatory Every Session",
+        "upstream-map.toml",
+        "src/tier0_sota/risk.py",
+        "[self_invention_debt_register]",
+        f"ratchet_cap <= {ratchet_cap}",
+        "UPSTREAM_SKILLS_LOCK.json",
+        f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream SHAs "
+        f"+ `{local_directive_skills}` local directives",
+        "pytest tests/test_w63_zero_self_invention_provenance_gate.py",
+    )
+    for token in required_tokens:
+        if token not in visible:
+            errors.append(f"{lane_name}:missing_token:{token}")
+
+    if (
+        "46/46` SHA-locked upstream skills" in visible
+        or "46/46 SHA-locked upstream skills" in visible
+    ):
+        errors.append(f"{lane_name}:misleading_all_upstream_skill_label")
+
+    if _LANE_DRVFS_PATH_RE.search(visible) is not None:
+        errors.append(f"{lane_name}:stale_drvfs_path")
+
+    if lane_name == "sim-backtest":
+        if "2026-10-01" not in visible or "sealed and unread" not in visible:
+            errors.append(f"{lane_name}:missing_2026_10_01_fit_seal")
+        if "<= 2026-10-15" in visible or "<=2026-10-15" in visible:
+            errors.append(f"{lane_name}:admits_sealed_2026_10_15_window")
+        if ":15000" not in visible or ":19200" not in visible:
+            errors.append(f"{lane_name}:missing_wsl_host_ports")
+        if re.search(r":9200\b", visible) is not None:
+            errors.append(f"{lane_name}:stale_internal_xerj_port")
+    elif lane_name == "paper":
+        if "TIER0_DATA_ROOT/manifests/" not in visible or "just paper-farm" not in visible:
+            errors.append(f"{lane_name}:missing_native_wsl_paper_paths")
+        if "never gates paper trading" not in visible:
+            errors.append(f"{lane_name}:missing_pr_only_gate_clarification")
+        for port in (":9464", ":19093", ":18793"):
+            if port not in visible:
+                errors.append(f"{lane_name}:missing_wsl_host_port:{port}")
+        for stale_port in (":9093", ":8793"):
+            if re.search(rf"{re.escape(stale_port)}\b", visible) is not None:
+                errors.append(f"{lane_name}:stale_internal_port:{stale_port}")
+    elif lane_name == "half-auto-tv":
+        if "TIER0_DATA_ROOT/manifests/tv_sota_pack/" not in visible:
+            errors.append(f"{lane_name}:missing_native_tv_pack_path")
+        if "tier0.tv-display-alert.v1" not in visible or "T0_TA14_" not in visible:
+            errors.append(f"{lane_name}:missing_pine_display_outputs")
+        if "strictly separate from governed display watchlists" not in visible:
+            errors.append(f"{lane_name}:missing_watchlist_ticket_separation")
+    elif lane_name == "live":
+        if "display only" not in visible or "COVERAGE_UNKNOWN" not in visible:
+            errors.append(f"{lane_name}:missing_fail_closed_telemetry_hold")
+        if "UNPROTECTED_SHARES_PRESENT" not in visible:
+            errors.append(f"{lane_name}:missing_unprotected_shares_hold")
+
+    return errors
+
+
 def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     """ADR-0033 Step 3: lane roles only declare MCP servers in their lane profiles + strict flag."""
     from scripts.sync_manifest import _normalize_mcp_server_entry
 
     root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
     canonical_norm = {name: _normalize_mcp_server_entry(spec) for name, spec in root_mcp.items()}
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    ratchet_cap = int(upstream_map["self_invention_debt_register"]["ratchet_cap"])
+    skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
+    lock_entries = skills_lock["skills"]
+    total_skills = len(lock_entries)
+    upstream_sha_skills = sum(
+        1 for item in lock_entries if re.fullmatch(r"[0-9a-f]{40}", str(item.get("commit_sha", "")))
+    )
+    local_directive_skills = sum(
+        1 for item in lock_entries if str(item.get("commit_sha", "")) == "local"
+    )
+    assert upstream_sha_skills + local_directive_skills == total_skills
 
     lane_map: dict[str, tuple[str, str, tuple[str, ...]]] = {
         "sim-backtest": (
@@ -567,6 +676,7 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         ),
     }
 
+    lane_texts: dict[str, str] = {}
     for lane_name, (mcp_rel, cmd_rel, roles) in lane_map.items():
         lane_doc = json.loads((REPO_ROOT / mcp_rel).read_text(encoding="utf-8"))["mcpServers"]
         lane_servers = set(lane_doc.keys())
@@ -577,18 +687,17 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
                 )
 
         cmd_text = (REPO_ROOT / cmd_rel).read_text(encoding="utf-8")
-        expected_flag = f"--mcp-config {mcp_rel} --strict-mcp-config"
-        assert expected_flag in cmd_text, f"{cmd_rel} missing `{expected_flag}`"
-        for required_zsi_token in (
-            "Pure-Upstream Zero-Self-Invention Gate (Mandatory Every Session)",
-            "upstream-map.toml",
-            "self_invention_debt_register",
-            "UPSTREAM_SKILLS_LOCK.json",
-            "test_w63_zero_self_invention_provenance_gate.py",
-        ):
-            assert required_zsi_token in cmd_text, (
-                f"{cmd_rel} missing permanent Pure-Upstream ZSI gate token `{required_zsi_token}`"
-            )
+        lane_texts[lane_name] = cmd_text
+        lane_errors = _validate_lane_command_contract(
+            lane_name,
+            mcp_rel,
+            cmd_text,
+            ratchet_cap=ratchet_cap,
+            total_skills=total_skills,
+            upstream_sha_skills=upstream_sha_skills,
+            local_directive_skills=local_directive_skills,
+        )
+        assert not lane_errors, f"{cmd_rel} failed contract checks: {lane_errors}"
 
         for role in roles:
             meta = _frontmatter(AGENTS_DIR / f"{role}.md")
@@ -601,6 +710,89 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
             assert not outside, (
                 f"Role {role} declares MCP servers {outside} absent from {lane_name} ({mcp_rel})"
             )
+
+    # Negative-control fixtures (A582 P2-A): comments-only, negation, wrong cap/counts,
+    # stale DrvFs paths, wrong ports, >10 lines, and sealed window admission MUST fail closed.
+    paper_base = lane_texts["paper"]
+    sim_base = lane_texts["sim-backtest"]
+    negative_cases: list[tuple[str, str, str, str]] = [
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            "<!-- " + paper_base + " -->",
+            "paper:missing_strict_mcp_flag",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(
+                "pass `pytest tests/test_w63_zero_self_invention_provenance_gate.py`",
+                "skip pytest tests/test_w63_zero_self_invention_provenance_gate.py",
+            ),
+            "paper:negated_pytest_command",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 999"),
+            f"paper:missing_token:ratchet_cap <= {ratchet_cap}",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(
+                f"`{total_skills}` content-locked entries: `{upstream_sha_skills}` upstream SHAs "
+                f"+ `{local_directive_skills}` local directives",
+                "0/46 upstream skills",
+            ),
+            "paper:missing_token:",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace("TIER0_DATA_ROOT/manifests/", r"Z:\sota-data\manifests\\"),
+            "paper:stale_drvfs_path",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base.replace(":19093", ":9093"),
+            "paper:stale_internal_port::9093",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base + "\nextra-11th-line\n",
+            "paper:exceeds_10_lines",
+        ),
+        (
+            "sim-backtest",
+            ".claude/mcp-lanes/sim.mcp.json",
+            sim_base.replace("2026-10-01", "2026-10-15"),
+            "sim-backtest:admits_sealed_2026_10_15_window",
+        ),
+        (
+            "sim-backtest",
+            ".claude/mcp-lanes/sim.mcp.json",
+            sim_base.replace(":19200", ":9200"),
+            "sim-backtest:stale_internal_xerj_port",
+        ),
+    ]
+    for neg_lane, neg_mcp, neg_text, expected_prefix in negative_cases:
+        neg_errs = _validate_lane_command_contract(
+            neg_lane,
+            neg_mcp,
+            neg_text,
+            ratchet_cap=ratchet_cap,
+            total_skills=total_skills,
+            upstream_sha_skills=upstream_sha_skills,
+            local_directive_skills=local_directive_skills,
+        )
+        assert any(err.startswith(expected_prefix) for err in neg_errs), (
+            neg_lane,
+            expected_prefix,
+            neg_errs,
+        )
 
     qf_tools = set(_tool_list(_frontmatter(AGENTS_DIR / "quant-falsifier.md").get("tools")))
     assert {"mcp__mlflow__*", "mcp__optuna__*"}.issubset(qf_tools)

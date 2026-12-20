@@ -1811,6 +1811,109 @@ def _audit_adr_pin_table_lines(
     return checked_specs, checked_versions, verified_pairs, mismatches
 
 
+_ADR0005_OSI_MATRIX_HEADER = (
+    "| OSI Upstream Candidate | Repo & License | Verified Version & Pin Status "
+    "| Role in `noesis` | Primary-Source Falsification vs. `src/tier0_sota/risk.py` |"
+)
+_ADR0005_PKG_EQ_RE = re.compile(r"`?([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9][0-9A-Za-z.\-]+)`?")
+_ADR0005_UNVERIFIED_LATEST_RE = re.compile(r"(?i)\bPyPI\s+latest\b|\blatest\s+[0-9]+\.[0-9]+")
+
+
+def _split_markdown_table_row(row_line: str) -> list[str]:
+    """Split a Markdown table row on unescaped `|` outside backtick spans."""
+    inner = row_line.strip().strip("|")
+    cells: list[str] = []
+    buf: list[str] = []
+    in_code = False
+    for ch in inner:
+        if ch == "`":
+            in_code = not in_code
+            buf.append(ch)
+        elif ch == "|" and not in_code:
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def _audit_adr0005_osi_risk_matrix(
+    lines: list[str],
+    lock_vers: dict[str, set[str]],
+    upstream_map_files_count: int,
+    quantlib_manifest_ver: str,
+) -> list[str]:
+    """Validate ADR-0005 OSI risk matrix pins against uv.lock, upstream-map, and SOTA manifest."""
+    errors: list[str] = []
+    full_text = "\n".join(lines)
+    if f"`1/{upstream_map_files_count}` total `upstream-map.toml` entries" not in full_text:
+        errors.append(
+            f"ADR-0005.md: expected `1/{upstream_map_files_count}` total "
+            "`upstream-map.toml` entries"
+        )
+
+    header_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == _ADR0005_OSI_MATRIX_HEADER:
+            header_idx = idx
+            break
+    if header_idx is None:
+        return [*errors, "ADR-0005.md: missing OSI Risk Convergence Matrix header"]
+
+    rows: list[tuple[int, list[str]]] = []
+    for lineno, line in enumerate(lines[header_idx + 2 :], start=header_idx + 3):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            break
+        rows.append((lineno, _split_markdown_table_row(stripped)))
+    if len(rows) < 6:
+        errors.append(f"ADR-0005.md: expected >= 6 OSI matrix rows, found {len(rows)}")
+
+    for lineno, cells in rows:
+        if len(cells) != 5:
+            errors.append(f"ADR-0005.md:{lineno} malformed OSI matrix row")
+            continue
+        candidate_cell, _repo_cell, pin_cell = cells[0], cells[1], cells[2]
+        if _ADR0005_UNVERIFIED_LATEST_RE.search(pin_cell) is not None:
+            errors.append(f"ADR-0005.md:{lineno} unverified latest claim in {pin_cell!r}")
+
+        is_absent = "absent from `uv.lock`" in pin_cell.lower()
+        pkg_pins = _ADR0005_PKG_EQ_RE.findall(pin_cell)
+        if is_absent:
+            if pkg_pins:
+                errors.append(
+                    f"ADR-0005.md:{lineno} uninstalled candidate asserts exact pin {pkg_pins}"
+                )
+            if "QuantLib" in candidate_cell and f"`{quantlib_manifest_ver}`" not in pin_cell:
+                errors.append(
+                    f"ADR-0005.md:{lineno} QuantLib pin mismatch vs "
+                    f"manifest={quantlib_manifest_ver}"
+                )
+        else:
+            if not pkg_pins:
+                errors.append(f"ADR-0005.md:{lineno} missing `pkg==ver` pin in {pin_cell!r}")
+            for raw_pkg, ver in pkg_pins:
+                norm_pkg = _normalize_lock_pkg_name(raw_pkg)
+                if norm_pkg not in lock_vers or ver not in lock_vers[norm_pkg]:
+                    errors.append(
+                        f"ADR-0005.md:{lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+    return errors
+
+
+def _load_quantlib_manifest_version() -> str:
+    sota_doc = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    complements = sota_doc["us_equities_options_sota_convergence_audit"][
+        "paid_additive_us_options_sidecar"
+    ]["earned_trigger_local_options_pricing_complements"]
+    entry = next(item for item in complements if item.get("repo") == "lballabio/QuantLib")
+    return str(entry["version_reference"])
+
+
 def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
     """ADR pin-table pyproject.toml specs & locked versions must match pyproject/uv.lock."""
     declared_specs, lock_vers = _load_pyproject_and_lock_pins()
@@ -1827,6 +1930,19 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
         checked_specs += specs_n
         checked_versions += vers_n
         mismatches.extend(row_mismatches)
+
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    adr0005_lines = (
+        (REPO_ROOT / "docs" / "adr" / "ADR-0005.md").read_text(encoding="utf-8").splitlines()
+    )
+    mismatches.extend(
+        _audit_adr0005_osi_risk_matrix(
+            adr0005_lines,
+            lock_vers,
+            len(upstream_map["files"]),
+            _load_quantlib_manifest_version(),
+        )
+    )
 
     assert checked_specs >= 15, f"Expected >= 15 ADR pyproject specs, checked {checked_specs}"
     assert checked_versions >= 15, f"Expected >= 15 ADR locked versions, checked {checked_versions}"
@@ -2009,6 +2125,46 @@ def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> Non
         ],
     )
     assert any("mcp adr=9.9.9" in m for m in bad_mcp), bad_mcp
+
+    # 5. ADR-0005 OSI risk matrix negative controls (A582 P2-E): bogus/unverified pins MUST fail.
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    ql_ver = _load_quantlib_manifest_version()
+    adr0005_text = (REPO_ROOT / "docs" / "adr" / "ADR-0005.md").read_text(encoding="utf-8")
+    assert (
+        _audit_adr0005_osi_risk_matrix(
+            adr0005_text.splitlines(), lock_vers, len(upstream_map["files"]), ql_ver
+        )
+        == []
+    )
+    for bad_text, expected_substr in (
+        (
+            adr0005_text.replace(
+                "Absent from `uv.lock` and `pyproject.toml` "
+                "(external rejected reference only; unverified offline)",
+                "`aiolimiter==99.99.99` (absent from `uv.lock`)",
+            ),
+            "uninstalled candidate asserts exact pin",
+        ),
+        (
+            adr0005_text.replace("`pyrate-limiter==4.5.1`", "`pyrate-limiter==99.99.99`"),
+            "pyrate-limiter adr=99.99.99",
+        ),
+        (
+            adr0005_text.replace(
+                f"`{ql_ver}` watch-gated in `SOTA_STARRED_AND_BEYOND_MANIFEST.json:2080-2085`",
+                "PyPI latest 99.99.99",
+            ),
+            "unverified latest claim",
+        ),
+        (
+            adr0005_text.replace("`nautilus-trader==2.0.0rc10`", "`nautilus-trader==9.9.9`"),
+            "nautilus-trader adr=9.9.9",
+        ),
+    ):
+        matrix_errs = _audit_adr0005_osi_risk_matrix(
+            bad_text.splitlines(), lock_vers, len(upstream_map["files"]), ql_ver
+        )
+        assert any(expected_substr in err for err in matrix_errs), (expected_substr, matrix_errs)
 
 
 def test_adr_pin_tables_do_not_truncate_on_leading_indentation(

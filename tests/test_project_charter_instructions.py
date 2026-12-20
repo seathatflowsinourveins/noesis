@@ -335,6 +335,77 @@ def _validate_charter_pair(agents_text: str, charter_text: str) -> list[str]:
     return errors
 
 
+_FIT_CUTOFF_ISO = "2026-10-01"
+_POST_FIT_UPPER_BOUND_RE = re.compile(
+    r"(?i)(?:<=|≤|up\s+to|until|ending(?:\s+on)?|cutoff|ceiling)\s*[:=`\"'( ]*"
+    r"(2026-(?:10-(?:0[2-9]|[12]\d|3[01])|1[12]-\d{2})|202[7-9]-\d{2}-\d{2})"
+)
+_SEALED_WINDOW_DATE_RE = re.compile(r"\b(2026-10-(?:0[2-9]|1[0-5]))\b")
+_SEALED_UNREAD_CONTEXT_RE = re.compile(r"(?i)\b(?:sealed|unread|holdout)\b")
+_INSTRUCTION_FIT_CUTOFF_REQUIRED_PATHS: tuple[str, ...] = (
+    "AGENTS.md",
+    ".agents/rules/project-charter.md",
+    ".claude/commands/lane-sim.md",
+    ".claude/agents/pit-data-engineer.md",
+    ".codex/agents/pit-data-engineer.toml",
+    ".omp/agents/pit-data-engineer.md",
+    "opencode.json",
+    ".claude/skills/tier0-quant-falsification/SKILL.md",
+    "README.md",
+    "docs/AGENT_HARNESS_RUNBOOK.md",
+    "evals/lane_upstream_wiring/lane_upstream_contract.json",
+    "evals/lane_upstream_wiring/README.md",
+)
+
+
+def _validate_instruction_fit_cutoff_text(rel_path: str, text: str) -> list[str]:
+    """Fail closed when an active instruction names any day > 2026-10-01 as allowed data end."""
+    errors: list[str] = []
+    for match in _POST_FIT_UPPER_BOUND_RE.finditer(text):
+        bad_date = match.group(1)
+        errors.append(f"{rel_path}:post_fit_upper_bound:{bad_date}")
+
+    for match in _SEALED_WINDOW_DATE_RE.finditer(text):
+        found_date = match.group(1)
+        start = max(0, match.start() - 100)
+        end = min(len(text), match.end() + 100)
+        window = text[start:end]
+        if _SEALED_UNREAD_CONTEXT_RE.search(window) is None:
+            errors.append(f"{rel_path}:unsealed_holdout_date:{found_date}")
+
+    if rel_path in _INSTRUCTION_FIT_CUTOFF_REQUIRED_PATHS and _FIT_CUTOFF_ISO not in text:
+        errors.append(f"{rel_path}:missing_fit_cutoff_{_FIT_CUTOFF_ISO}")
+
+    return errors
+
+
+def _audit_instruction_fit_cutoff_files(repo_root: pathlib.Path) -> list[str]:
+    """Scan active instruction files and all generated runtime agent copies for cutoff drift."""
+    targets: list[pathlib.Path] = [
+        repo_root / "AGENTS.md",
+        repo_root / ".agents" / "rules" / "project-charter.md",
+        repo_root / ".claude" / "skills" / "tier0-quant-falsification" / "SKILL.md",
+        repo_root / "README.md",
+        repo_root / "docs" / "AGENT_HARNESS_RUNBOOK.md",
+        repo_root / "evals" / "lane_upstream_wiring" / "lane_upstream_contract.json",
+        repo_root / "evals" / "lane_upstream_wiring" / "README.md",
+        repo_root / "opencode.json",
+        *sorted((repo_root / ".claude" / "commands").glob("lane-*.md")),
+        *sorted((repo_root / ".claude" / "agents").glob("*.md")),
+        *sorted((repo_root / ".codex" / "agents").glob("*.toml")),
+        *sorted((repo_root / ".omp" / "agents").glob("*.md")),
+    ]
+    errors: list[str] = []
+    seen: set[pathlib.Path] = set()
+    for path in targets:
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        rel = path.relative_to(repo_root).as_posix()
+        errors.extend(_validate_instruction_fit_cutoff_text(rel, path.read_text(encoding="utf-8")))
+    return errors
+
+
 def test_project_charter_instructions_pass_and_preserve_manifests() -> None:
     """Passing path: AGENTS.md, project-charter.md, ADR-0033, and manifests satisfy invariants."""
     assert AGENTS_MD_PATH.is_file()
@@ -345,6 +416,51 @@ def test_project_charter_instructions_pass_and_preserve_manifests() -> None:
     agents_text = AGENTS_MD_PATH.read_text(encoding="utf-8")
     charter_text = PROJECT_CHARTER_PATH.read_text(encoding="utf-8")
     assert _validate_charter_pair(agents_text, charter_text) == []
+
+    # Fail-closed 2026-10-01 fit-data-end regression check across active instructions AND all
+    # generated agent copies (.claude/, .codex/, .omp/, opencode.json) + negative/positive controls.
+    fit_cutoff_errors = _audit_instruction_fit_cutoff_files(REPO_ROOT)
+    assert not fit_cutoff_errors, f"Instruction fit-cutoff drift detected: {fit_cutoff_errors}"
+    assert (
+        _validate_instruction_fit_cutoff_text(
+            "AGENTS.md",
+            "Sim==Paper==Live; fit<=2026-10-01 (2026-10-02..2026-10-15 sealed/unread);",
+        )
+        == []
+    )
+    for bad_rel, bad_text, expected_prefix in (
+        (
+            "AGENTS.md",
+            "Sim==Paper==Live <= 2026-10-15;",
+            "AGENTS.md:post_fit_upper_bound:2026-10-15",
+        ),
+        (
+            ".codex/agents/pit-data-engineer.toml",
+            'description = "Causal PIT (<= 2026-10-02) specialist"',
+            ".codex/agents/pit-data-engineer.toml:post_fit_upper_bound:2026-10-02",
+        ),
+        (
+            ".omp/agents/pit-data-engineer.md",
+            "Backtests may use data up to 2026-10-08.",
+            ".omp/agents/pit-data-engineer.md:post_fit_upper_bound:2026-10-08",
+        ),
+        (
+            "evals/lane_upstream_wiring/lane_upstream_contract.json",
+            '"Enforce strict PIT causality (<= 2026-10-15 prewall ceiling, t_ns+60s)."',
+            "evals/lane_upstream_wiring/lane_upstream_contract.json:post_fit_upper_bound:2026-10-15",
+        ),
+        (
+            ".claude/agents/pit-data-engineer.md",
+            "Allowed discovery data ends on 2026-10-12.",
+            ".claude/agents/pit-data-engineer.md:unsealed_holdout_date:2026-10-12",
+        ),
+    ):
+        neg_errors = _validate_instruction_fit_cutoff_text(bad_rel, bad_text)
+        assert any(err.startswith(expected_prefix) for err in neg_errors), (
+            bad_rel,
+            expected_prefix,
+            neg_errors,
+        )
 
     # ADR-0033 and LLM_HARNESS_MANIFEST.json must agree on AGY-only non-authoritative companion.
     adr33_text = ADR_0033_PATH.read_text(encoding="utf-8")

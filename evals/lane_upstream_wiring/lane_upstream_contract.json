@@ -1012,7 +1012,7 @@
         }
       ],
       "required_native_review_rubric": [
-        "Enforce strict PIT causality (<= 2026-10-15 prewall ceiling, t_ns+60s, sqlglot PIT guard, zero lookahead).",
+        "Enforce strict PIT causality (fit, tuning, and discovery <= 2026-10-01 inclusive; 2026-10-02 through 2026-10-15 sealed and unread including discovery and enumeration; t_ns+60s, sqlglot PIT guard, zero lookahead).",
         "Verify all 6 falsification gates (hftbacktest L1, 1x/2x cost parity, skfolio 8/3 CPCV, DSR/PBO, SPA, HAC vs Bonferroni).",
         "Confirm zero banned legacy market feeds or backtesters.",
         "Verify cumulative trial accounting K in prewall_trial_ledger.jsonl without silent parameter cherry-picking."
