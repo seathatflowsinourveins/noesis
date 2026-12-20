@@ -20,7 +20,7 @@ import json
 import stat
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -127,8 +127,11 @@ class Wire:
     headers: dict[str, str] = field(default_factory=lambda: {"x-gemini-service-tier": "standard"})
     requests: list[Any] = field(default_factory=list)
     client_kwargs: list[dict[str, Any]] = field(default_factory=list)
+    before_response: Callable[[], None] | None = None
 
     def answer(self, request: Any) -> Any:
+        if self.before_response is not None:
+            self.before_response()
         self.requests.append(request)
         return httpx2.Response(self.status, json=self.body, headers=self.headers)
 
@@ -348,6 +351,13 @@ def test_fixture_run_sends_one_request_reserved_before_and_settled_after(
     funded_google_pool: Any, wire: Wire, tmp_path: Path
 ) -> None:
     pool = funded_google_pool
+    expected = _worst_case(tmp_path)
+
+    def check_reserve() -> None:
+        assert pool.kinds() == ["opening", "reserve"]
+        assert Decimal(pool.lines()[-1]["amount_usd"]) == expected
+
+    wire.before_response = check_reserve
     exporter = InMemorySpanExporter()
     receipt = wf.run_edgar_catalyst_workflow(
         _digest(),
@@ -478,10 +488,34 @@ def test_the_key_is_passed_explicitly_not_taken_from_the_sdk_environment_lookup(
     ],
 )
 def test_an_error_status_is_one_request_settled_at_the_worst_case(
-    funded_google_pool: Any, wire: Wire, tmp_path: Path, status: int, reason: str
+    funded_google_pool: Any,
+    wire: Wire,
+    tmp_path: Path,
+    status: int,
+    reason: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A 402 or a 429 (or any status the SDK would retry) stops the job after one request."""
     pool = funded_google_pool
+    # This funded Google model has flat rates. Give it two test tiers so a
+    # reservation based on the short rate or the response usage cannot pass.
+    rates = dict(dm.DEFAULT_GOOGLE_PRICING_BY_MODEL)
+    rates[MODEL] = replace(
+        rates[MODEL],
+        long_context_threshold_tokens=1000,
+        long_context_input_usd_per_1m=Decimal("1"),
+        long_context_output_usd_per_1m=Decimal("3"),
+    )
+    monkeypatch.setattr(dm, "DEFAULT_GOOGLE_PRICING_BY_MODEL", rates)
+    bound = int(wf._preflight_validate(_digest(), _config(tmp_path))["google_request_bound_bytes"])
+    assert bound > 1000
+    expected = Decimal(bound + 3 * 1024) / MILLION
+
+    def check_long_reserve() -> None:
+        assert pool.kinds() == ["opening", "reserve"]
+        assert Decimal(pool.lines()[-1]["amount_usd"]) == expected
+
+    wire.before_response = check_long_reserve
     wire.status, wire.body = status, _error_body(status)
     with pytest.raises(wf.PaidCallStoppedError) as raised:
         _run(pool, tmp_path)

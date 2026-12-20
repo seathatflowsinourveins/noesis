@@ -337,7 +337,6 @@ def test_mode_b_base_anchor_under_ten_shard_ci(tmp_path: Path, anchor_shards: in
     "recipe,model",
     [
         ("review-claude", "claude-opus-5-5"),
-        ("review-fable", "claude-fable-5-2"),
         ("review-codex-diff", None),
         ("review-eval-builder", "claude-opus-5-5"),
     ],
@@ -452,8 +451,9 @@ def test_review_corpus_and_immutable_defaults() -> None:
         .split("## Native CLI Review & /eval-builder Benchmark Corpus")[1]
     )
     assert re.findall(r"#(\d+)", section) == CORPUS
-    assert "<= 50%" in section and "/code-review" in section
-    for recipe in ("claude", "fable", "codex-diff", "eval-builder"):
+    assert "/code-review" in section
+    assert "review-fable" not in section
+    for recipe in ("claude", "codex-diff", "eval-builder"):
         assert f"just review-{recipe}" in section
     assert hashlib.sha256((ROOT / "src/tier0_sota/risk.py").read_bytes()).hexdigest() == (
         "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"

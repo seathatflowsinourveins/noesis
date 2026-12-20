@@ -283,15 +283,15 @@ groups:
           description: "telemetry-exporter:9464 scrape is up but otelcol_process_memory_rss is absent; inspect collector internal telemetry scrape (:8888 -> metrics/self)."
 
       - alert: Tier0OtelCollectorHighMemoryRss
-        expr: max(otelcol_process_memory_rss{job="tier0_sota_telemetry"}) > 402653184
+        expr: max(otelcol_process_memory_rss{job="tier0_sota_telemetry"}) > 786432000
         for: 3m
         labels:
           severity: warning
           category: risk_ops
           lane: workstation
         annotations:
-          summary: "Tier-0 OTel collector RSS exceeded 384 MiB ({{ $value | humanize1024 }}B vs 512 MiB limit)"
-          description: "telemetry-exporter RSS approached the 512 MiB container cgroup limit for 3m; inspect filelog volume or OTLP burst rate."
+          summary: "Tier-0 OTel collector RSS exceeded 750 MiB ({{ $value | humanize1024 }}B vs 1000 MiB limit)"
+          description: "telemetry-exporter RSS exceeded 75% of the 1000 MiB container limit for 3m. Inspect filelog volume or OTLP burst rate."
 
   - name: tier0_sota_live_tier1_alerts
     interval: 30s

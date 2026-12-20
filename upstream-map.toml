@@ -996,15 +996,6 @@ secondary_upstreams = ["decimal"]
 feature = "Thin 258-LOC Pydantic v2 advisory-only DecisionCard, SaltedCommitment, and CatalystTriageBrief schema (Wave 13 Delete-to-Add)"
 why = "Canonical thin Pydantic v2 (pydantic==2.14.4) advisory contract that replaced retired 3,405-LOC jev_decision_cards.py; strictly off-hot-path."
 
-[files."evals/banked_api_failover.py"]
-how = "integrate"
-upstream = "omniroute"
-adr = "ADR-0057"
-secondary_upstreams = ["orca", "decimal"]
-disposition = "frozen_self_invention_debt"
-feature = "Legacy 3-tier multi-account/multi-key banked-API failover state machine (frozen in debt register)"
-why = "Bespoke 1,139-LOC Python failover state machine coupled directly to deprecated evals/pr_review_eval_v2/meter_and_grade.py and evals/tiers_review_policy.py; duplicates OmniRoute/Bifrost provider failover and Orca native account selection."
-
 [files."evals/banked_api_pool_ledger.py"]
 how = "integrate"
 upstream = "decimal"
@@ -1140,8 +1131,8 @@ upstream = "inspect-ai"
 adr = "ADR-0057"
 secondary_upstreams = ["promptfoo", "decimal"]
 disposition = "frozen_self_invention_debt"
-feature = "Legacy unified-diff PR review runner, regex grader, and duplicated FRONTIER_PRICING/WorstCaseDecimalBudgetGuard (frozen in debt register)"
-why = "Self-invented PR-review eval harness & mechanism-coupled regex grader that also duplicates FRONTIER_PRICING and WorstCaseDecimalBudgetGuard alongside canonical evals/decimal_meter.py."
+feature = "Legacy unified-diff PR review runner and regex grader (frozen in debt register)"
+why = "Self-invented PR-review eval harness & mechanism-coupled regex grader using canonical evals/decimal_meter.py pricing."
 
 [files."evals/prompt_cache_bank.py"]
 how = "integrate"
@@ -1228,8 +1219,8 @@ upstream = "omniroute"
 adr = "ADR-0057"
 secondary_upstreams = ["decimal"]
 disposition = "frozen_self_invention_debt"
-feature = "Legacy Tier-S opposite-family reviewer policy engine & duplicate Fable daily ledger (frozen in debt register)"
-why = "Bespoke 1,433-LOC opposite-family review seat selector and custom in-memory PaidApiFableDailyLedger duplicating laude-institute/rev-engine native multi-seat/disjoint-verifier routing and evals/banked_api_pool_ledger.py."
+feature = "Legacy Tier-S opposite-family reviewer policy engine (frozen in debt register)"
+why = "The legacy opposite-family review selector still overlaps native review routing."
 
 [files."scripts/archive_worktree_env.sh"]
 how = "integrate"
@@ -1654,19 +1645,12 @@ feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 
 why = "Operator CLI wrapping tier0_sota.tv.tickets and admitted TradingView/pinescript-mcp display contracts (zero CDP, semi_auto_confirmed=false)."
 
 [self_invention_debt_register]
-ratchet_cap = 8
+ratchet_cap = 7
 policy = "ratchet_only_delete_to_add"
 primary_upstream_replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "inspect-ai", "promptfoo"]
 e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
 e2_held_pilot_target = "laude-institute/rev-engine@028dbfa442ae58b55d9299c8030c7dab30428b2e (Apache-2.0; held at E2 pilot pending BLOCKER-REV-1 MAX_OUTPUT_TOKENS cap & BLOCKER-REV-2 REVIEW.md discovery)"
-note = "Ratchet-only freeze of 8 remaining legacy custom runners (ratcheted down from 9 after W113 Delete-to-Add retirement of evals/sota_frameworks_power_router.py) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
-
-[[self_invention_debt_register.runners]]
-path = "evals/banked_api_failover.py"
-adr = "ADR-0057"
-status = "frozen_delete_to_add"
-replacement_targets = ["cheaper-inference/OmniRoute", "stablyai/orca", "jdx/fnox"]
-retirement_plan = "Freeze in [self_invention_debt_register]; sever import dependency on meter_and_grade.py and tiers_review_policy.py, delegate failover to OmniRoute + fnox profiles + Orca native pools, and retire module."
+note = "Ratchet-only freeze of 7 remaining legacy custom runners scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
 
 [[self_invention_debt_register.runners]]
 path = "evals/banked_api_sota/planner.py"
@@ -1694,14 +1678,14 @@ path = "evals/pr_review_eval_v2/meter_and_grade.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
 replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo", "laude-institute/rev-engine"]
-retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, delete duplicated pricing/budget guard in favor of evals/decimal_meter.py, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
+retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
 
 [[self_invention_debt_register.runners]]
 path = "evals/tiers_review_policy.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
 replacement_targets = ["laude-institute/rev-engine", "alibaba/open-code-review"]
-retirement_plan = "Freeze in [self_invention_debt_register]; replace custom opposite-family seat planning with declarative rev-engine config and consolidate Fable daily caps into canonical evals/banked_api_pool_ledger.py, then delete."
+retirement_plan = "Freeze in [self_invention_debt_register]; replace custom opposite-family seat planning with declarative rev-engine config, then delete."
 
 [[self_invention_debt_register.runners]]
 path = "scripts/orca_account_failover.py"
@@ -1726,6 +1710,16 @@ retired_date = "2026-12-19"
 retired_loc = 5296
 replacement_targets = ["cheaper-inference/OmniRoute", "maximhq/bifrost", "pydantic"]
 retirement_note = "W113 first Delete-to-Add monolith retirement: deleted 5,296-LOC standalone power router (0 runtime callers) + 1,799-LOC self-only test suite; ratcheted ratchet_cap 9 -> 8."
+
+[[self_invention_debt_register.retired_runners]]
+path = "evals/banked_api_failover.py"
+adr = "ADR-0057"
+status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
+retired_date = "2026-12-20"
+retired_loc = 1139
+replacement_targets = ["cheaper-inference/OmniRoute", "stablyai/orca", "jdx/fnox"]
+retirement_note = "Removed the unfunded three-tier executor after Promptfoo dropped the final import. Paid jobs must reserve against the shared pool ledger."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"

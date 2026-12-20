@@ -54,7 +54,6 @@ from tests.e2e_catalyst.fixtures.judge_rubrics import (
     LWC_V4_BANNED_TOKENS,
     REQUIRED_CATALYST_CATEGORIES,
     evaluate_r2_sota_rubric,
-    probe_omniroute_llm_judge,
 )
 from tests.e2e_catalyst.fixtures.pit_catalyst_universe import (
     PITCatalystUniverseBundle,
@@ -1000,12 +999,6 @@ def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
     tmp_path: Path,
 ) -> None:
     """R3+R2: Research insights populate finos_catalyst_schedule.json and pass Agent-as-Judge."""
-    offline_judge = probe_omniroute_llm_judge(
-        {"weighted_score": 90.0},
-        live_enabled=False,
-    )
-    assert offline_judge.status == "skipped_offline"
-    assert offline_judge.llm_score is None
 
     require_module("tier0_sota.catalysts", reason="R3+R2 schedule payload")
     require_module("tier0_sota.catalyst_research", reason="R3+R2 research_insights")

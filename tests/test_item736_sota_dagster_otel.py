@@ -547,8 +547,18 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     # Verify OTel collector memory/filelog/queue bounds and Prometheus OTel/gen_ai rules.
     mem_lim = otel_cfg["processors"]["memory_limiter"]
     assert mem_lim["check_interval"] == "1s"
-    assert 0 < mem_lim["limit_mib"] <= 256
-    assert 0 < mem_lim["spike_limit_mib"] <= 64
+    collector = svcs["telemetry-exporter"]
+    assert collector["mem_limit"].endswith("m")
+    container_mib = int(collector["mem_limit"][:-1])
+    hard = mem_lim["limit_mib"]
+    spike = mem_lim["spike_limit_mib"]
+    assert container_mib <= 1024
+    assert hard * 5 == container_mib * 4
+    assert spike * 5 == hard
+    assert hard - spike > 563  # Headroom above the previous peak RSS in MiB.
+    assert [v for v in collector["environment"] if v.startswith("GOMEMLIMIT=")] == [
+        f"GOMEMLIMIT={hard - spike}MiB"
+    ]
 
     filelog = otel_cfg["receivers"]["filelog"]
     assert filelog["retry_on_failure"]["enabled"] is True
@@ -597,6 +607,9 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
         "Tier0OtelCollectorHighMemoryRss",
     }.issubset(rules_by_alert.keys())
     assert 'exported_job=""' in str(rules_by_alert["Tier0OtelCollectorTargetDown"]["expr"])
+    rss = rules_by_alert["Tier0OtelCollectorHighMemoryRss"]
+    assert rss["expr"].endswith(f" > {container_mib * 1024**2 * 3 // 4}")
+    assert f"{container_mib} MiB" in rss["annotations"]["summary"]
     refusal_expr = str(rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"])
     assert "absent(" not in refusal_expr
     assert "otelcol_processor_memory_limiter_refused_log_records_total" in refusal_expr

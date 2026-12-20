@@ -41,7 +41,6 @@ NOW = datetime(2026, 12, 15, 23, 59, tzinfo=UTC)
         ("openai", "gpt-6.3-astra", "8", "40", "0.40"),
         ("google", "gemini-4-carbon", "4", "20", "0.20"),
         ("google", "gemini-4-hydrogen", "1.50", "7.50", "0.075"),
-        ("anthropic", "claude-fable-5-2", "8", "40", "0.20"),
         ("anthropic", "claude-opus-5-5", "4", "20", "0.20"),
         ("anthropic", "claude-sonnet-5-5", "2", "10", "0.10"),
         ("google", "gemini-embedding-2", "0.20", "0", None),
@@ -66,6 +65,22 @@ def test_frontier_text_rates_and_admission(
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "google"])
 def test_unknown_model_cannot_spend(provider: dm.GenAiProvider) -> None:
+    for name in ("claude-fable-5-2", "anthropic/claude-fable-5-2-xhigh"):
+        with pytest.raises(ValueError):
+            dm.resolve_model_pricing(provider, name)
+        with pytest.raises(ValueError):
+            dm.resolve_model_pricing(
+                provider,
+                name,
+                pricing_override=dm.resolve_model_pricing("google", "gemini-4-carbon"),
+            )
+        with pytest.raises(PermissionError):
+            dm.resolve_banked_api_transport(model=name, env={})
+        with pytest.raises(ValueError, match="Fable is prohibited"):
+            dm.compute_prompt_cache_telemetry(
+                None, provider=provider, model=name, allow_unpriced=True
+            )
+
     with pytest.raises(ValueError, match="Unknown model pricing"):
         dm._assert_projected_spend_within_budget(
             provider=provider,
@@ -75,6 +90,49 @@ def test_unknown_model_cannot_spend(provider: dm.GenAiProvider) -> None:
             daily_budget_usd=Decimal("1"),
             is_batch=False,
         )
+
+
+def test_pinned_pricing_cannot_be_overridden() -> None:
+    zero = dm.ModelPricing(Decimal("0"), Decimal("0"), Decimal("0"))
+    model = "google/gemini-4-carbon"
+    with pytest.raises(ValueError, match="pinned"):
+        dm.resolve_model_pricing("google", model, pricing_override=zero)
+    with pytest.raises(ValueError, match="pinned"):
+        dm.compute_prompt_cache_telemetry(
+            None, provider="google", model=model, pricing_override=zero, allow_unpriced=True
+        )
+    with pytest.raises(ValueError, match="pinned"):
+        dm._assert_projected_spend_within_budget(
+            provider="google",
+            model=model,
+            pricing_override=zero,
+            estimated_input_tokens=1,
+            max_output_tokens=1,
+            is_batch=False,
+            daily_budget_usd=Decimal(1),
+        )
+    assert dm.resolve_model_pricing("google", "future-unpriced", pricing_override=zero) == zero
+
+
+def test_projected_spend_rejects_invalid_token_counts() -> None:
+    counts: dict[str, Any] = dict(
+        estimated_input_tokens=1,
+        max_output_tokens=1,
+        estimated_cache_write_1h_tokens=0,
+        estimated_cache_write_5m_tokens=0,
+    )
+    for field in counts:
+        for invalid in (-1, True, False):
+            values = counts.copy()
+            values[field] = invalid
+            with pytest.raises(ValueError, match=field):
+                dm._assert_projected_spend_within_budget(
+                    provider="anthropic",
+                    model="claude-opus-5-5",
+                    is_batch=False,
+                    daily_budget_usd=Decimal(1),
+                    **values,
+                )
 
 
 def test_astra_long_context_and_write_costs() -> None:
@@ -657,7 +715,6 @@ def test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline(
         ("google", "gemini-4-hydrogen", "implicit", "gcp.gemini"),
         ("google", "gemini-embedding-2", "implicit", "gcp.gemini"),
         ("openai", "gpt-6.3-astra", "in_memory", "openai"),
-        ("anthropic", "claude-fable-5-2", "5m", "anthropic"),
     ],
 )
 def test_meter_receipt_round_trip_preserves_provider_and_model(

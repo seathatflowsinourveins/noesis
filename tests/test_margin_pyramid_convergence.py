@@ -1236,10 +1236,78 @@ def test_eod_1550_regt_trim_supervision_e2e_and_flatten(tmp_path: pathlib.Path) 
     assert cov_inflight["natively_protected_shares"] == 1500
     assert cov_inflight["synthetically_supervised_shares"] == 0
     assert cov_inflight["entry_hold_positions"] == []
+
+    def trim_order(
+        status: str, qty: int, *, cid: str = "exit-regt-trim-x", oid: str = "x1"
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            symbol="NVDA",
+            side="sell",
+            status=status,
+            type="market",
+            client_order_id=cid,
+            qty=str(qty),
+            filled_qty="0",
+            id=oid,
+            time_in_force="day",
+        )
+
+    # 658d1c61 allowed a reverse with a fresh guard even when the trim held entries.
+    for status in ("pending_new", "held", "pending_replace", "new", "accepted", "partially_filled"):
+        for qty in (2, 3):
+            trim = trim_order(status, qty)
+            for env in ("LIVE", "PAPER"):
+                with mock.patch.object(type(lane), "environment", new=env):
+                    (row,), gaps = execution._coverage_rows(
+                        farm,
+                        guards,
+                        {lane.account: {"NVDA": SimpleNamespace(symbol="NVDA", qty="3")}},
+                        {lane.account: [trim]},
+                        session="RTH",
+                        now_utc=sim.now,
+                    )
+                confirmed = status in {"new", "accepted", "partially_filled"}
+                assert gaps == (
+                    [] if env == "PAPER" and confirmed and qty == 3 else ["ALPACA_PA1:NVDA"]
+                )
+                assert row["unprotected_shares_count"] == 3
+                assert row["entry_unprotected_shares_count"] == (0 if env == "PAPER" else 3)
+    # A second unconfirmed exit cannot erase a confirmed market trim, nor
+    # can its quantity complete an undersized one.
+    with mock.patch.object(guard, "last_trade_ts", None):
+        for status in ("held", "pending_new", "pending_replace"):
+            for cid in ("exit-regt-trim-next", "exit-trail-1"):
+                pending = trim_order(status, 1, cid=cid, oid="x2")
+                for qty in (2, 3):
+                    confirmed_trim = trim_order("new", qty)
+                    (row,), gaps = execution._coverage_rows(
+                        farm,
+                        guards,
+                        {lane.account: {"NVDA": SimpleNamespace(symbol="NVDA", qty="3")}},
+                        {lane.account: [confirmed_trim, pending]},
+                        session="RTH",
+                        now_utc=sim.now,
+                    )
+                    assert gaps == ([] if qty == 3 else ["ALPACA_PA1:NVDA"])
+                    assert row["unprotected_shares_count"] == 3
+                    assert (row["entry_unprotected_shares_count"] == 0) == (qty == 3)
     # Calling again while exit-regt-trim- is working must NEVER emit a duplicate trim!
     assert execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now) == [
         "ALPACA_PA1:NVDA:REGT_TRIM_IN_FLIGHT"
     ]
+    (submitted_trim,) = [
+        o
+        for o in sim.inspect_orders("open", "NVDA")
+        if o.client_order_id.startswith("exit-regt-trim-")
+    ]
+    submissions = len(sim.calls("submit_order"))
+    with mock.patch.object(sim._require_order(submitted_trim.id), "status", "held"):
+        assert execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now) == [
+            "ALPACA_PA1:NVDA:REGT_TRIM_IN_FLIGHT"
+        ]
+        assert len(sim.calls("submit_order")) == submissions
+        exits = sim.inspect_orders("open", "NVDA")
+        assert sum(Decimal(str(o.qty)) for o in exits if o.side and o.side.value == "sell") == 3000
 
     # Settle the trim fill: position drops to 1500 shares ($199,995 <= $200,000 cap).
     sim.auto_fill = True
