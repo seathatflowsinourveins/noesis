@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tier-0 SOTA TradingView Operator Console — macOS/WSL2/Linux parity (display-only, semi_auto_confirmed=false).
 # ToU-compliant helpers for Pine v6 sync/clipboard, Order Preset cards, Half-Auto extreme-mover
-# tickets, 6-section watchlist generation, alert staging, and E2E verification (zero CDP, zero live ports).
+# tickets, 6-section watchlist generation, display-only alert intake, and E2E verification (zero CDP, zero live ports).
 
 set -euo pipefail
 
@@ -370,6 +370,10 @@ tv_copy_high_liq_watchlist() {
 }
 
 tv_ingest() {
+  if [[ "${2:-}" == "--live-intake" ]]; then
+    printf '[ERR] --live-intake was removed. Alerts are display-only.\n' >&2
+    return 2
+  fi
   if [[ $# -lt 1 || $# -gt 2 ]]; then
     printf 'Usage: tv_ingest <file.json|-> [IBKR|ALPACA]\n' >&2
     return 2
@@ -553,8 +557,15 @@ _tier0_scan_or_show() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --live-quote)
-        [[ "$mode" == "stage" ]] || return 2
+        if [[ "$mode" != "stage" ]]; then
+          printf '[ERR] tv_show uses typed prices and cannot accept --live-quote. Use tv_quote for a quote.\n' >&2
+          return 2
+        fi
         shift
+        ;;
+      --live-intake)
+        printf '[ERR] --live-intake was removed. Alerts are display-only.\n' >&2
+        return 2
         ;;
       --venue-profile)
         if [[ $# -lt 2 ]]; then

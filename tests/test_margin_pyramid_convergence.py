@@ -619,7 +619,6 @@ def test_live_and_paper_broker_margin_wiring_with_alpaca_sim(tmp_path: pathlib.P
         "presets": [
             {
                 "schema_version": "tier0.tv-alert.v1",
-                "alert_id": "aa00000000000099",
                 "ts_utc_ms": int(datetime.now(UTC).timestamp() * 1000),
                 "bar_confirmed": True,
                 "symbol": "SOXL",
@@ -642,9 +641,10 @@ def test_live_and_paper_broker_margin_wiring_with_alpaca_sim(tmp_path: pathlib.P
             }
         ],
     }
-    from tier0_sota.tv.bridge import PresetOrigin, staged_contract
+    from tier0_sota.tv.bridge import PresetOrigin, staged_contract, validate_tv_alert_payload
 
-    row = staged_doc["presets"][0]
+    row = validate_tv_alert_payload(staged_doc["presets"][0], venue="ALPACA")
+    staged_doc["presets"] = [row]
     staged_doc["preset_contracts_by_alert_id"] = {
         row["alert_id"]: staged_contract(row, origin=PresetOrigin.SCAN)
     }
@@ -676,7 +676,7 @@ def test_live_and_paper_broker_margin_wiring_with_alpaca_sim(tmp_path: pathlib.P
     with mock.patch.object(execution.runner, "verify_live_environment", lambda: False):
         dry_preview = execution.submit_confirmed_tv_preset_live(
             shared_dir,
-            alert_id="aa00000000000099",
+            alert_id=row["alert_id"],
             live_manifest_dir=live_dir,
             qty=100,
             dry_run=True,
@@ -698,7 +698,7 @@ def test_live_and_paper_broker_margin_wiring_with_alpaca_sim(tmp_path: pathlib.P
         with pytest.raises(ValueError, match="Broker margin affordability refused SOXL"):
             execution.submit_confirmed_tv_preset_live(
                 shared_dir,
-                alert_id="aa00000000000099",
+                alert_id=row["alert_id"],
                 live_manifest_dir=live_dir,
                 qty=8000,
                 dry_run=False,

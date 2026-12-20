@@ -413,6 +413,8 @@ def test_bridge_stage_and_ingest_atomic_round_trip(
     staged.unlink(missing_ok=True)
     _check_display_consoles(tmp_path, matrix)
     _check_staged_rewrites(tmp_path, monkeypatch, subtests, capsys)
+    if os.name == "posix":
+        _check_publication_interrupts(tmp_path, subtests)
 
 
 def _check_display_consoles(tmp_path: Path, matrix: list[dict[str, Any]]) -> None:
@@ -522,6 +524,44 @@ def _check_staged_rewrites(
         "observed_data_source": "alpaca_sip",
         "observed_data_ts_utc_ms": scan["ts_utc_ms"],
     }
+    from types import SimpleNamespace
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return now.astimezone(tz)
+
+    tick = SimpleNamespace(
+        bid_price=139.95, ask_price=140.0, timestamp=Clock.fromisoformat(now.isoformat())
+    )
+    client = SimpleNamespace(get_stock_latest_quote=lambda req: {"NVDA": tick})
+    valid = scan_json(
+        {"entries": [{"symbol": "NVDA", "side": "BUY"}], "generated_at_utc": now.isoformat()}
+    )
+    with monkeypatch.context() as m:
+        m.setattr(bridge, "datetime", Clock)
+        m.setattr(bridge, "_build_alpaca_paper_data_client", lambda: client)
+        for damaged in ("{broken", "[1,2]", '{"entries":[],' + valid[1:], '{"entries":null}'):
+            wl.write_text(damaged)
+            for option in ("--stage-symbol", "--resolve-symbol"):
+                with subtests.test(damaged=damaged[:24], option=option):
+                    with pytest.raises(SystemExit) as exc:
+                        bridge.main(
+                            [
+                                option,
+                                "NVDA",
+                                "--watchlist-path",
+                                str(wl),
+                                "--staged-path",
+                                str(staged),
+                            ]
+                        )
+                    assert exc.value.code == 1 and not staged.exists()
+                    refusal = json.loads(capsys.readouterr().out)
+                    assert not refusal["ok"] and refusal["quote"]["ask"] == 140
+                    assert "Nothing was staged" in refusal["message"]
+        wl.unlink()
+
     monkeypatch.setattr(bridge, "fetch_live_quote_stage_inputs", lambda *a, **kw: quote)
     for option in ("--stage-symbol", "--resolve-symbol"):
         with subtests.test(missing_scan=option):
@@ -594,9 +634,53 @@ def _check_staged_rewrites(
             )["ok"]
         staged.write_text(json.dumps(raw_doc))
 
+    with subtests.test("unrounded JSON number"):
+        edited = json.dumps(raw_doc).replace(
+            '"trigger_price": 140.0', '"trigger_price": 140.00000000000000001', 1
+        )
+        staged.write_text(edited)
+        with pytest.raises(PermissionError):
+            _load_staged_tv_preset(tmp_path, row["alert_id"], for_confirmation=True)
+    with subtests.test("retained ID absent from audit store"):
+        dest = tmp_path / "absent" / "staged_tv_presets.json"
+        with pytest.raises(ValueError, match="audit"):
+            bridge.persist_tv_presets_duckdb(
+                dest.with_suffix(".duckdb"), [], publication=(dest, raw_doc)
+            )
+        assert not dest.exists()
+
+    for edit in (
+        {"trigger_price": "140.00000000000000001"},
+        {"stop_price": "138.25000000000000001"},
+        {"ts_utc_ms": row["ts_utc_ms"] + 60_000},
+        {"qty": 0},
+        {"min_trailing_pct": 0.19},
+        {"stop_distance_pct": 0.014},
+        {"semi_auto_confirmed": True},
+        {"staged_at_utc": "2099-01-01T00:00:00+00:00"},
+    ):
+        with subtests.test(edit=edit):
+            staged.write_text(json.dumps({**raw_doc, "presets": [{**row, **edit}]}))
+            with pytest.raises(PermissionError):
+                _load_staged_tv_preset(tmp_path, row["alert_id"], for_confirmation=True)
+            for key in (row["symbol"], row["alert_id"]):
+                assert not bridge.resolve_or_stage_symbol_alert(
+                    key, staged_path=staged, watchlist_path=wl, venue="IBKR", now_utc=now
+                )["ok"]
+            pruned = prune_and_archive_staged_presets(staged_path=staged, now_utc=now)
+            assert pruned["kept_count"] == 0 and pruned["refused_count"] == 1
+    staged.write_text(json.dumps(raw_doc))
+    with subtests.test("separate publication directory"):
+        path = tmp_path / "new" / "pack" / "staged_scan_presets.json"
+        bridge.persist_tv_presets_duckdb(db, [row], publication=(path, raw_doc))
+        assert json.loads(path.read_text()) == raw_doc
+
     with subtests.test("stale symbols and IDs"):
         doc = json.loads(staged.read_text())
         doc["presets"][0]["staged_at_utc"] = (now - timedelta(days=7)).isoformat()
+        doc["preset_contracts_by_alert_id"][row["alert_id"]] = bridge.staged_contract(
+            doc["presets"][0], origin=PresetOrigin.MANUAL_SCAN
+        )
         staged.write_text(json.dumps(doc))
         for key in ("NVDA", doc["presets"][0]["alert_id"]):
             refused = bridge.resolve_or_stage_symbol_alert(
@@ -627,24 +711,141 @@ def _check_staged_rewrites(
             record = bridge.load_tv_staged_preset_audit_record(db, first["alert_id"])
             assert record and record["status"] != "ACTIVE_STAGED"
 
-    with subtests.test("failed publication rolls back audit"), monkeypatch.context() as m:
-        before = staged.read_bytes()
-        parquet = db.with_name("tv_staged_presets.parquet")
-        snapshot = parquet.read_bytes()
-        new = {**scan, "symbol": "MSFT"}
-        aid = validate_tv_alert_payload(new)["alert_id"]
-        replace = os.replace
+    for fail_at in (1, 2):
+        with subtests.test(full_disk=fail_at), monkeypatch.context() as m:
+            before = staged.read_bytes()
+            parquet = db.with_name("tv_staged_presets.parquet")
+            snapshot = parquet.read_bytes()
+            new = {**scan, "symbol": "MSFT"}
+            aid = validate_tv_alert_payload(new)["alert_id"]
+            from unittest.mock import Mock
 
-        def interrupt(src: Path, dst: Path) -> None:
-            if Path(dst) == staged:
-                raise OSError("failed to publish")
-            replace(src, dst)
+            m.setattr(
+                os, "fsync", Mock(side_effect=[None] * (fail_at - 1) + [OSError("disk full")])
+            )
+            with pytest.raises(OSError, match="disk full"):
+                stage(new)
+            assert staged.read_bytes() == before and snapshot == parquet.read_bytes()
+            assert bridge.load_tv_staged_preset_audit_record(db, aid) is None
 
-        m.setattr(os, "replace", interrupt)
-        with pytest.raises(OSError, match="failed to publish"):
-            stage(new)
-        assert staged.read_bytes() == before and snapshot == parquet.read_bytes()
-        assert bridge.load_tv_staged_preset_audit_record(db, aid) is None
+
+def _interrupt_publication(staged: Path, step: int, sig: int) -> None:
+    """Child process. Signal only after a real flush, commit or rename returns."""
+    from contextlib import contextmanager
+    from unittest.mock import Mock, patch
+
+    from tier0_sota.live import paper_farm
+
+    def after(fn: Any, label: str) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            nonlocal step
+            result = fn(*args, **kwargs)
+            if label != "commit" or args[0] == "COMMIT":
+                print(label, flush=True)
+                step -= 1
+                if step == 0:
+                    os.kill(os.getpid(), sig)
+            return result
+
+        return call
+
+    connect = paper_farm.open_bounded_duckdb
+
+    @contextmanager
+    def observed(path: Path) -> Any:
+        with connect(path) as conn:
+            yield Mock(wraps=conn, execute=after(conn.execute, "commit"))
+
+    with (
+        patch.object(paper_farm, "open_bounded_duckdb", observed),
+        patch.object(os, "fsync", after(os.fsync, "fsync")),
+        patch.object(os, "replace", after(os.replace, "rename")),
+    ):
+        stage_tv_alert_preset(
+            _valid_alert(symbol="AMD", data_source="alpaca_sip"),
+            origin=PresetOrigin.SCAN,
+            staged_path=staged,
+            watchlist_path=staged.parent / "missing",
+        )
+
+
+def _check_publication_interrupts(tmp_path: Path, subtests: pytest.Subtests) -> None:
+    import signal
+    import sys
+    from unittest.mock import patch
+
+    from scripts.build_persymbol_e2e_manifest import load_per_symbol_tv_staged
+
+    from tier0_sota.live.execution import _load_staged_tv_preset
+    from tier0_sota.tv import bridge
+
+    sequence = ["fsync", "fsync", "commit", "rename", "rename"]
+    new = validate_tv_alert_payload(_valid_alert(symbol="AMD", data_source="alpaca_sip"))
+    aid = new["alert_id"]
+    now = datetime(2026, 2, 11, 13, tzinfo=UTC)
+    with subtests.test("audit-only snapshot"):
+        root = tmp_path / "audit"
+        db = root / "manifests" / "tv_sota_pack" / "tv_half_auto_audit.duckdb"
+        bridge.persist_tv_presets_duckdb(db, [new])
+        assert "AMD" not in load_per_symbol_tv_staged(root)
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for step in range(1, 6):
+            with subtests.test(sig=sig, step=step):
+                root = tmp_path / f"kill-{sig}-{step}"
+                manifests = root / "manifests"
+                pack = manifests / "tv_sota_pack"
+                staged = pack / "staged_tv_presets.json"
+                db = pack / "tv_half_auto_audit.duckdb"
+                prior = stage_tv_alert_preset(
+                    _valid_alert(data_source="alpaca_sip"),
+                    origin=PresetOrigin.SCAN,
+                    staged_path=staged,
+                    watchlist_path=root / "missing",
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys; from pathlib import Path; "
+                        "from tests.test_tv_automation import _interrupt_publication; "
+                        "_interrupt_publication(Path(sys.argv[1]), *map(int, sys.argv[2:]))",
+                        str(staged),
+                        str(step),
+                        str(sig),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    check=False,
+                )
+                assert proc.returncode == -sig, proc.stderr
+                ids = {p["alert_id"] for p in json.loads(staged.read_text())["presets"]}
+                assert prior["alert_id"] in ids
+                audited = bridge.load_tv_staged_preset_audit_record(db, aid)
+                assert aid not in ids or audited is not None
+                assert proc.stdout.splitlines() == sequence[:step]
+                assert (audited is not None) == (step >= 3)
+                assert (aid in ids) == (step == 5)
+                if aid in ids:
+                    assert (
+                        _load_staged_tv_preset(manifests, aid, for_confirmation=True)[0]["symbol"]
+                        == "AMD"
+                    )
+                    continue
+                with pytest.raises(ValueError, match="not found"):
+                    _load_staged_tv_preset(manifests, aid, for_confirmation=True)
+                with patch.object(
+                    bridge, "stage_symbol_from_live_quote", return_value={"reused": False}
+                ):
+                    for key in (aid, "AMD"):
+                        assert not bridge.resolve_or_stage_symbol_alert(
+                            key, staged_path=staged, venue="IBKR", now_utc=now
+                        )["reused"]
+                # Even an audit snapshot rebuilt from the committed store cannot add a ticket.
+                assert bridge.sync_tv_audit_duckdb_snapshot(db)
+                counts = load_per_symbol_tv_staged(root)
+                assert counts["NVDA"]["staged_presets_count"] == 1 and "AMD" not in counts
 
 
 def test_bridge_live_intake_xnys_and_borrow_gate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2192,7 +2393,7 @@ def test_pine_v6_strategy_darkpool_regime_and_emitted_json_roundtrip() -> None:
                 assert "pair_symbol" not in staged
 
 
-def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
+def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions(subtests: pytest.Subtests) -> None:
     ps1_src = (REPO_ROOT / "scripts" / "tv_console.ps1").read_text(encoding="utf-8")
     for fn in (
         "function Resolve-Tier0PythonMode",
@@ -2231,9 +2432,14 @@ def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
     sh_path = REPO_ROOT / "scripts" / "tv_console.sh"
     sh_src = sh_path.read_text(encoding="utf-8")
     for src in (sh_src, ps1_src):
-        assert "--live-intake" not in src and "LiveIntake" not in src
+        assert "LiveIntake" not in src
         assert "--ingest-stdin" in src and "--ingest-file" in src
-    assert "--stage-symbol" not in ps1_src
+    assert "--stage-symbol" not in ps1_src and "--live-intake" not in ps1_src
+    with subtests.test("display only"):
+        assert "alert staging" not in sh_src.splitlines()[3]
+    with subtests.test("staged heading"):
+        md = render_tickets_markdown({"manual_staged_presets": [{"symbol": "NVDA"}]})
+        assert "## Staged Scan and Manual Presets" in md and "`unknown` | `false`" in md
     assert "9223" not in sh_src
     assert "semi_auto_confirmed=false" in sh_src
     assert "http://localhost:11420/" in sh_src
@@ -2261,6 +2467,25 @@ def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
     if os.name != "nt":
         bash_bin = shutil.which("bash")
         assert bash_bin is not None
+        for command, reason in (
+            ("tv_show NVDA BUY 140 138.25 --live-quote", "--live-quote"),
+            ("tv_stage NVDA BUY --live-intake", "--live-intake was removed"),
+            ("tv_ingest alert.json --live-intake", "--live-intake was removed"),
+        ):
+            with subtests.test(command=command):
+                proc = subprocess.run(
+                    [
+                        bash_bin,
+                        "-c",
+                        'source "$1"; _tier0_python(){ echo false; }; ' + command,
+                        "test",
+                        str(sh_path),
+                    ],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                assert proc.returncode == 2 and reason in proc.stderr
         subprocess.run([bash_bin, "-n", str(sh_path)], check=True, capture_output=True, text=True)
         sc_bin = shutil.which("shellcheck")
         if sc_bin is not None:
@@ -4422,7 +4647,7 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
         encoding="utf-8",
     )
 
-    from tier0_sota.tv.bridge import staged_contract
+    from tier0_sota.tv.bridge import persist_staged_preset_record
 
     retained = validate_tv_alert_payload(
         _valid_alert(
@@ -4438,8 +4663,10 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
         venue="ALPACA",
     )
     retained["staged_at_utc"] = "2026-11-27T10:46:15+00:00"
-    retained_contract = staged_contract(retained, origin=PresetOrigin.MANUAL_SCAN)
     staged_path = pack_dir / "staged_tv_presets.json"
+    retained_contract = persist_staged_preset_record(
+        staged_path, retained, origin=PresetOrigin.MANUAL_SCAN
+    )
     staged_path.write_text(
         json.dumps(
             {

@@ -37,10 +37,8 @@ def _confirmed(
         sims = tiers._paper_sims()
         sims["ALPACA_PA1"] = sim
         farm = pf.PaperFarmCoordinator(root, alpaca_clients=sims)
-    alert = "aa00000000000011"
     payload = dict(
         schema_version="tier0.tv-alert.v1",
-        alert_id=alert,
         ts_utc_ms=int(sim.now.timestamp() * 1000),
         bar_confirmed=True,
         symbol="NVDA",
@@ -65,6 +63,8 @@ def _confirmed(
         payload["data_source"] = "alpaca_sip"
     if live:
         payload["venue_profile"] = ex.engine.LIVE_TIERED_VENUE_ID
+    payload = bridge.validate_tv_alert_payload(payload, venue="ALPACA")
+    alert = payload["alert_id"]
     get = sim.get_order_by_id
     submit = sim.submit_order
 

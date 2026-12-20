@@ -755,7 +755,14 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def read_staged_document(path: Path) -> dict[str, Any]:
-    doc = json.loads(_read_regular_bytes_nofollow(path), object_pairs_hook=_unique_keys)
+    def exact_number(text: str) -> float | str:
+        # A hand edit below float precision must still change the stored row.
+        value = float(text)
+        return value if Decimal(str(value)) == Decimal(text) else text
+
+    doc = json.loads(
+        _read_regular_bytes_nofollow(path), object_pairs_hook=_unique_keys, parse_float=exact_number
+    )
     if not isinstance(doc, dict) or not isinstance(doc.get("presets"), list):
         raise ValueError("Invalid staged document")
     return doc
@@ -769,15 +776,20 @@ def _require_native(path: Path) -> None:
         raise ValueError(f"Refused staging filesystem: {check['reason']}")
 
 
-def _atomic_write_json(path: Path, payload: Any) -> Path:
+@contextmanager
+def _prepared_json(path: Path, payload: Any) -> Generator[Path]:
+    """Prepare a durable, same-filesystem replacement without publishing it."""
     if path.is_dir():
         raise ValueError("Expected a file destination")
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent, prefix=f"{path.name}.tmp.") as td:
         tmp = Path(td) / path.name
-        tmp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    return path
+        with tmp.open("w", encoding="utf-8") as out:
+            json.dump(payload, out, indent=2, allow_nan=False)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        yield tmp
 
 
 def _resolve_tv_audit_duckdb_path(staged_path: Path) -> Path:
@@ -936,8 +948,12 @@ def extract_active_preset_contract(
         "venue_profile": _opt_db_str(preset.get("venue_profile")),
         "session": sess,
         "order_type": _opt_db_str(preset.get("order_type")),
-        "trigger_price": _opt_db_float(preset.get("trigger_price")),
-        "stop_price": _opt_db_float(preset.get("stop_price")),
+        "trigger_price": preset.get("trigger_price"),
+        "stop_price": preset.get("stop_price"),
+        "stop_distance_pct": preset.get("stop_distance_pct"),
+        "ts_utc_ms": preset.get("ts_utc_ms"),
+        "min_trailing_pct": preset.get("min_trailing_pct"),
+        "staged_at_utc": preset.get("staged_at_utc"),
         "limit_collar_bps": _opt_db_float(preset.get("limit_collar_bps")),
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
@@ -953,23 +969,6 @@ def _ensure_presets_table(conn: Any) -> None:
     conn.execute(_DUCKDB_BASE_SCHEMA_SQL)
     for alter_sql in _DUCKDB_ALTER_STMTS:
         conn.execute(alter_sql)
-
-
-@contextmanager
-def _restore_on_error(path: Path) -> Generator[None]:
-    """Keep the previous inode until the DuckDB transaction commits."""
-    with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as td:
-        previous = Path(td) / "previous"
-        if path.exists():
-            previous.hardlink_to(path)
-        try:
-            yield
-        except BaseException:
-            if not previous.exists():
-                path.unlink(missing_ok=True)
-            elif not path.exists() or not previous.samefile(path):
-                os.replace(previous, path)
-            raise
 
 
 def persist_tv_presets_duckdb(
@@ -988,8 +987,9 @@ def persist_tv_presets_duckdb(
     _require_native(duckdb_path)
     if publication:
         _require_native(publication[0])
-        if not presets and not duckdb_path.exists():
-            _atomic_write_json(*publication)
+        if not presets and not publication[1].get("presets") and not duckdb_path.exists():
+            with _prepared_json(*publication) as tmp:
+                os.replace(tmp, publication[0])
             return
     document = publication[1] if publication else {}
     contracts = document.get("preset_contracts_by_alert_id", {})
@@ -1080,36 +1080,48 @@ def persist_tv_presets_duckdb(
 
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     parquet_path = duckdb_path.with_name("tv_staged_presets.parquet")
-    with open_bounded_duckdb(duckdb_path) as conn:
+    with open_bounded_duckdb(duckdb_path) as conn, ExitStack() as files:
         _ensure_presets_table(conn)
         conn.execute(_DUCKDB_CONTRACTS_SCHEMA_SQL)
         conn.execute("BEGIN TRANSACTION")
         try:
-            with ExitStack() as rollback:
-                for refused in document.get("refused_records", ()):
-                    conn.execute(
-                        "UPDATE tv_staged_presets SET status='REFUSED' WHERE alert_id=?",
-                        [refused["alert_id"]],
-                    )
-                if rows:
-                    conn.executemany(_DUCKDB_INSERT_SQL, rows)
-                if contract_rows:
-                    conn.executemany(_DUCKDB_CONTRACTS_INSERT_SQL, contract_rows)
-                with TemporaryDirectory(
-                    dir=duckdb_path.parent, prefix="tv_staged_presets.tmp."
-                ) as td:
-                    tmp_pq = Path(td) / "tv_staged_presets.parquet"
-                    conn.table("tv_staged_presets").write_parquet(str(tmp_pq))
-                    rollback.enter_context(_restore_on_error(parquet_path))
-                    os.replace(tmp_pq, parquet_path)
-                if publication:
-                    rollback.enter_context(_restore_on_error(publication[0]))
-                    _atomic_write_json(*publication)
-                conn.execute("COMMIT")
+            for refused in document.get("refused_records", ()):
+                conn.execute(
+                    "UPDATE tv_staged_presets SET status='REFUSED' WHERE alert_id=?",
+                    [refused["alert_id"]],
+                )
+            if rows:
+                conn.executemany(_DUCKDB_INSERT_SQL, rows)
+            if contract_rows:
+                conn.executemany(_DUCKDB_CONTRACTS_INSERT_SQL, contract_rows)
+            retained = {item["alert_id"] for item in document.get("presets", ())} - {
+                row[0] for row in rows
+            }
+            if retained:
+                found = conn.execute(
+                    "SELECT alert_id FROM tv_staged_presets WHERE alert_id IN (SELECT unnest(?))",
+                    [list(retained)],
+                ).fetchall()
+                if retained != {row[0] for row in found}:
+                    raise ValueError("Cannot publish retained presets without audit rows")
+            td = files.enter_context(
+                TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.")
+            )
+            tmp_pq = Path(td) / parquet_path.name
+            conn.table("tv_staged_presets").write_parquet(str(tmp_pq))
+            with tmp_pq.open("rb") as snapshot:
+                os.fsync(snapshot.fileno())
+            tmp_json = files.enter_context(_prepared_json(*publication)) if publication else None
+            conn.execute("COMMIT")
         except BaseException:
             with suppress(Exception):
                 conn.execute("ROLLBACK")
             raise
+        # Only the final JSON rename makes a preset actionable. An interrupted
+        # publication can leave audit history ahead of the order desk.
+        os.replace(tmp_pq, parquet_path)
+        if publication and tmp_json is not None:
+            os.replace(tmp_json, publication[0])
 
 
 def persist_tv_preset_duckdb(
@@ -2907,7 +2919,14 @@ def fetch_live_quote_stage_inputs(
     if session == "OVERNIGHT":
         _check_bar_start(bar_ms, session)
 
-    wl_data = _load_watchlist_manifest(watchlist_path)
+    # Watchlist metadata is optional for quoting. Staging independently requires
+    # a current validated scan, including when the input is missing or damaged.
+    try:
+        wl_data = _load_watchlist_manifest(watchlist_path)
+    except (OSError, ValueError):
+        wl_data = None
+    if not isinstance(wl_data, Mapping) or not isinstance(wl_data.get("entries"), list):
+        wl_data = None
     wl_entry = _lookup_watchlist_entry(wl_data, sym) or {}
     natr_raw = wl_entry.get("natr_pct")
     try:
@@ -3078,7 +3097,10 @@ def _current_scan(path: Path, now: datetime) -> dict[str, Any]:
     _, inputs = _validated_scan(
         path, path.with_name("live_lane_order_preset_bundle.json"), now_utc=now
     )
-    return json.loads(inputs[0], object_pairs_hook=_unique_keys) if inputs else {}
+    try:
+        return json.loads(inputs[0], object_pairs_hook=_unique_keys) if inputs else {}
+    except ValueError:
+        return {}
 
 
 def stage_symbol_from_live_quote(

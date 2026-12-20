@@ -27914,7 +27914,7 @@ def run_execution(
 def _verify_staged_tv_confirmation(
     item: dict[str, Any], doc: dict[str, Any], expected_preset_sha256: str | None
 ) -> None:
-    from tier0_sota.tv.bridge import require_staged_origin
+    from tier0_sota.tv.bridge import _check_staged_row
 
     if expected_preset_sha256 is not None:
         actual_preset_sha = hashlib.sha256(
@@ -27926,7 +27926,7 @@ def _verify_staged_tv_confirmation(
             )
 
     try:
-        require_staged_origin(item, doc)
+        _check_staged_row(item, doc)
     except (ValueError, TypeError, ArithmeticError) as exc:
         raise PermissionError(
             "TradingView presets are display only without a valid scan origin"

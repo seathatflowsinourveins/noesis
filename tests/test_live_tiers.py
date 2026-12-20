@@ -15866,14 +15866,13 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
     (shared_dir / _TCA_MANIFEST).write_text(json.dumps(_MEASURED_TCA_RECEIPT), encoding="utf-8")
 
     def _write_staged(
-        alert_id: str,
         *,
         symbol: str = "NVDA",
         side: str = "BUY",
         session: str = "RTH",
         semi_auto_confirmed: bool = False,
         venue_profile: str = LIVE_TIERED_VENUE_ID,
-    ) -> None:
+    ) -> str:
         is_rth = session == "RTH"
         stop_px = 98.5 if side == "BUY" else 101.5
         collar_bps = 0.0 if is_rth else (50.0 if session == "OVERNIGHT" else 35.0)
@@ -15882,7 +15881,6 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
             "presets": [
                 {
                     "schema_version": "tier0.tv-alert.v1",
-                    "alert_id": alert_id,
                     "ts_utc_ms": int(datetime.now(UTC).timestamp() * 1000),
                     "bar_confirmed": True,
                     "symbol": symbol,
@@ -15901,16 +15899,21 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
                     "data_source": "alpaca_sip",
                     "venue_profile": venue_profile,
                     "qty": 1,
-                    "semi_auto_confirmed": semi_auto_confirmed,
+                    "semi_auto_confirmed": False,
                 }
             ],
         }
-        from tier0_sota.tv.bridge import staged_contract
+        from tier0_sota.tv.bridge import staged_contract, validate_tv_alert_payload
 
+        row = validate_tv_alert_payload(doc["presets"][0], venue=venue_profile.split("_")[0])
+        doc["presets"] = [row]
         doc["preset_contracts_by_alert_id"] = {
-            alert_id: staged_contract(doc["presets"][0], origin=PresetOrigin.SCAN)
+            row["alert_id"]: staged_contract(row, origin=PresetOrigin.SCAN)
         }
+        row["semi_auto_confirmed"] = semi_auto_confirmed
         (shared_dir / "staged_tv_presets.json").write_text(json.dumps(doc), encoding="utf-8")
+
+        return row["alert_id"]
 
     def _quotes_at(moment: datetime) -> Any:
         class _Quotes:
@@ -15925,14 +15928,14 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
         return _Quotes()
 
     # 1. Dry-run submits zero broker orders and returns OPERATOR_CONFIRMED preview.
-    _write_staged("aa00000000000001", session="RTH")
+    dry_id = _write_staged(session="RTH")
     dry_sim = _live_sim(session="RTH")
     dry_sim.set_price("NVDA", "100.00")
     dry_farm, _ = _live_farm(live_dir, dry_sim)
     with mock.patch.object(execution.runner, "verify_live_environment", lambda: False):
         dry_res = execution.submit_confirmed_tv_preset_live(
             shared_dir,
-            alert_id="aa00000000000001",
+            alert_id=dry_id,
             live_manifest_dir=live_dir,
             qty=2,
             dry_run=True,
@@ -15956,7 +15959,7 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
     ):
         execution.submit_confirmed_tv_preset_live(
             shared_dir,
-            alert_id="aa00000000000001",
+            alert_id=dry_id,
             live_manifest_dir=live_dir,
             qty=2,
             dry_run=True,
@@ -15969,13 +15972,13 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
 
     # 2. All 4 sessions ride their exact lossless preset mode and collar on the live venue.
     session_cases = [
-        ("RTH", "STOP_MARKET", False, 0.0, "NVDA", "aa00000000000011"),
-        ("PRE_MARKET", "STOP_LIMIT", True, 35.0, "AMD", "aa00000000000012"),
-        ("AFTER_HOURS", "STOP_LIMIT", True, 35.0, "PLTR", "aa00000000000013"),
-        ("OVERNIGHT", "STOP_LIMIT", True, 50.0, "SOXL", "aa00000000000014"),
+        ("RTH", "STOP_MARKET", False, 0.0, "NVDA"),
+        ("PRE_MARKET", "STOP_LIMIT", True, 35.0, "AMD"),
+        ("AFTER_HOURS", "STOP_LIMIT", True, 35.0, "PLTR"),
+        ("OVERNIGHT", "STOP_LIMIT", True, 50.0, "SOXL"),
     ]
-    for sess, exp_mode, exp_outside, exp_collar, sym, alert_id in session_cases:
-        _write_staged(alert_id, symbol=sym, side="BUY", session=sess)
+    for sess, exp_mode, exp_outside, exp_collar, sym in session_cases:
+        alert_id = _write_staged(symbol=sym, side="BUY", session=sess)
         shared_before = _dir_bytes(shared_dir)
         sess_dir = tmp_path / f"live-{sess.lower()}"
         sess_sim = _live_sim(session=sess)
@@ -16006,29 +16009,31 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
     # 3. Fail-closed checks: semi_auto_confirmed=True, unwired venue, OVERNIGHT SELL, invalid qty.
     ov_sim = _live_sim(session="OVERNIGHT")
     with mock.patch.object(execution.runner, "verify_live_environment", lambda: False):
-        _write_staged("aa00000000000021", semi_auto_confirmed=True)
-        with pytest.raises(PermissionError, match="semi_auto_confirmed=False"):
+        alert_id = _write_staged(semi_auto_confirmed=True)
+        with pytest.raises(PermissionError, match="TradingView presets"):
             execution.submit_confirmed_tv_preset_live(
                 shared_dir,
-                alert_id="aa00000000000021",
+                alert_id=alert_id,
                 live_manifest_dir=live_dir,
                 now_utc=dry_sim.now,
                 farm=dry_farm,
             )
-        _write_staged("aa00000000000022", venue_profile="IBKR_LIVE_3000")
+        alert_id = _write_staged(venue_profile="IBKR_LIVE_3000")
         with pytest.raises(PermissionError, match="Refused live profile"):
             execution.submit_confirmed_tv_preset_live(
                 shared_dir,
-                alert_id="aa00000000000022",
+                alert_id=alert_id,
                 live_manifest_dir=live_dir,
                 now_utc=dry_sim.now,
                 farm=dry_farm,
             )
-        _write_staged("aa00000000000023", side="SELL", session="OVERNIGHT")
+        with pytest.raises(ValueError, match="ALPACA overnight SHORT unsupported"):
+            _write_staged(side="SELL", session="OVERNIGHT")
+        alert_id = _write_staged(side="SELL", session="RTH")
         with pytest.raises(ValueError, match="ALPACA OVERNIGHT SELL unsupported"):
             execution.submit_confirmed_tv_preset_live(
                 shared_dir,
-                alert_id="aa00000000000023",
+                alert_id=alert_id,
                 live_manifest_dir=live_dir,
                 now_utc=ov_sim.now,
                 farm=dry_farm,
@@ -16036,7 +16041,7 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
         with pytest.raises(ValueError, match="positive integer"):
             execution.submit_confirmed_tv_preset_live(
                 shared_dir,
-                alert_id="aa00000000000001",
+                alert_id=dry_id,
                 live_manifest_dir=live_dir,
                 qty=0,
                 now_utc=dry_sim.now,

@@ -3210,10 +3210,10 @@ def render_tickets_markdown(doc: Mapping[str, Any]) -> str:
                 f"| `{p.get('order_type', '—')}` | `{float(p.get('trigger_price', 0.0)):.2f}` "
                 f"| `{float(p.get('stop_price', 0.0)):.2f}` | `{collar_f:.0f}bp` "
                 f"| `{p.get('trailing_schedule', '—')}` | `{kind_lbl}` / `{preset_lbl}` "
-                f"| `{p.get('data_source', 'tradingview_pine_v6')}` | `false` |"
+                f"| `{p.get('data_source') or 'unknown'}` | `false` |"
             )
         manual_sec = (
-            "\n## Pine / Manual Staged Alerts (`staged_tv_presets.json`, `qty=1`, "
+            "\n## Staged Scan and Manual Presets (`staged_tv_presets.json`, `qty=1`, "
             "`semi_auto_confirmed=false`)\n\n"
             f"{m_hdr}" + "\n".join(m_rows) + "\n"
         )

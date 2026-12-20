@@ -1743,21 +1743,6 @@ def load_per_symbol_tv_staged(data_root: Path) -> dict[str, dict[str, Any]]:
             pid = str(preset.get("alert_id") or f"{sym}:{idx}")
             sl["_preset_ids"].add(pid)
 
-    staged_pq = pack_dir / "tv_staged_presets.parquet"
-    if staged_pq.is_file():
-        try:
-            pq_df = pl.read_parquet(staged_pq)
-            if "symbol" in pq_df.columns:
-                for idx, row in enumerate(pq_df.iter_rows(named=True)):
-                    sym = str(row.get("symbol") or "").strip().upper()
-                    if not sym or is_crypto_symbol(sym):
-                        continue
-                    sl = _slot(sym)
-                    pid = str(row.get("alert_id") or f"pq:{sym}:{idx}")
-                    sl["_preset_ids"].add(pid)
-        except Exception as exc:  # noqa: BLE001
-            sys.stderr.write(f"[WARN] skipping unreadable {staged_pq.name}: {exc}\n")
-
     for idx, mover in enumerate(movers_doc.get("entries") or [], start=1):
         if not isinstance(mover, Mapping):
             continue

@@ -2712,6 +2712,7 @@ def _stage_sample_tv_preset(
     limit_collar_bps: float,
     rvol: float | None = None,
     venue: str = "ALPACA",
+    venue_profile: str | None = None,
     shortable: bool | None = None,
     easy_to_borrow: bool | None = None,
 ) -> dict[str, object]:
@@ -2739,6 +2740,8 @@ def _stage_sample_tv_preset(
         "semi_auto_confirmed": False,
         "data_source": "alpaca_boats" if session == "OVERNIGHT" else "alpaca_sip",
     }
+    if venue_profile is not None:
+        payload["venue_profile"] = venue_profile
     if rvol is not None:
         payload["rvol"] = rvol
     if shortable is not None:
@@ -4302,42 +4305,28 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
     #     + fail-closed refusal of LIVE and non-ALPACA (IBKR) venue_profile in TV handoff.
     tv_dir = tmp_path / "tv_1000"
     rth_now = datetime(2026, 10, 15, 15, 0, tzinfo=UTC)  # 11:00 ET RTH
-    staged_ok = _stage_sample_tv_preset(
-        tv_dir,
-        symbol="NVDA",
-        side="BUY",
-        session="RTH",
-        trigger_price=125.00,
-        stop_price=122.60,
-        natr_pct=0.035,
-        trailing_schedule="wide_natr_adaptive",
-        order_type="STOP_MARKET",
-        limit_collar_bps=0.0,
-        rvol=4.2,
-    )
-    staged_path = tv_dir / "tv_sota_pack" / "staged_tv_presets.json"
-    staged_doc = json.loads(staged_path.read_text(encoding="utf-8"))
-    staged_doc["presets"][0]["venue_profile"] = "ALPACA_PAPER_1000"
-    staged_doc["presets"].append(
-        dict(
-            staged_doc["presets"][0],
-            alert_id="1111222233334444",
-            venue_profile="ALPACA_LIVE_PRO_LINE_1000",
-        )
-    )
-    staged_doc["presets"].append(
-        dict(
-            staged_doc["presets"][0],
-            alert_id="5555666677778888",
-            venue_profile="IBKR_PAPER_4002",
-        )
-    )
-    from tier0_sota.tv.bridge import staged_contract
 
-    staged_doc["preset_contracts_by_alert_id"] = {
-        p["alert_id"]: staged_contract(p, origin=PresetOrigin.SCAN) for p in staged_doc["presets"]
-    }
-    staged_path.write_text(json.dumps(staged_doc), encoding="utf-8")
+    def stage_profile(symbol: str, profile: str) -> str:
+        row = _stage_sample_tv_preset(
+            tv_dir,
+            symbol=symbol,
+            venue=profile.split("_")[0],
+            venue_profile=profile,
+            side="BUY",
+            session="RTH",
+            trigger_price=125.00,
+            stop_price=122.60,
+            natr_pct=0.035,
+            trailing_schedule="wide_natr_adaptive",
+            order_type="STOP_MARKET",
+            limit_collar_bps=0.0,
+            rvol=4.2,
+        )
+        return str(row["alert_id"])
+
+    paper_id = stage_profile("NVDA", "ALPACA_PAPER_1000")
+    live_id = stage_profile("AMD", "ALPACA_LIVE_PRO_LINE_1000")
+    ibkr_id = stage_profile("PLTR", "IBKR_PAPER_4002")
 
     tv_brokers = {acct: _TvConfirmBroker() for acct in ALPACA_LANE_PROFILES}
     monkeypatch.delenv("TIER0_ALPACA_RPM", raising=False)
@@ -4369,7 +4358,7 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
         [
             "runner",
             "--confirm-tv-alert",
-            str(staged_ok["alert_id"]),
+            paper_id,
             "--manifest-dir",
             str(tv_dir),
             "--alpaca-rpm",
@@ -4391,11 +4380,19 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
 
     with pytest.raises(PermissionError, match="live_execution_enabled=False"):
         execution.submit_confirmed_tv_preset_paper(
-            tv_dir, alert_id="1111222233334444", qty=1, dry_run=True, now_utc=rth_now
+            tv_dir,
+            alert_id=live_id,
+            qty=1,
+            dry_run=True,
+            now_utc=rth_now,
         )
     with pytest.raises(ValueError, match="ALPACA paper venue profile"):
         execution.submit_confirmed_tv_preset_paper(
-            tv_dir, alert_id="5555666677778888", qty=1, dry_run=True, now_utc=rth_now
+            tv_dir,
+            alert_id=ibkr_id,
+            qty=1,
+            dry_run=True,
+            now_utc=rth_now,
         )
     assert all(len(b.orders) == 0 for b in tv_brokers.values())
 
