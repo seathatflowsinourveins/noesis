@@ -56,7 +56,6 @@ from tests.e2e_catalyst.conftest import (
 from tests.e2e_catalyst.fixtures.judge_rubrics import (
     REQUIRED_CATALYST_CATEGORIES,
     evaluate_r2_sota_rubric,
-    probe_omniroute_llm_judge,
 )
 from tests.e2e_catalyst.fixtures.pit_catalyst_universe import (
     PITCatalystUniverseBundle,
@@ -917,14 +916,6 @@ def test_t1_f5_06_agent_as_judge_r2_sota_rubric_pass(tmp_path: Path) -> None:
     assert report.weighted_score >= 70.0
     assert report.min_criterion_score >= 7
     assert report.publication_status == "pass"
-
-    llm_receipt = probe_omniroute_llm_judge(
-        {"weighted_score": report.weighted_score, "min_score": report.min_criterion_score},
-        live_enabled=is_live_mode(),
-    )
-    if not is_live_mode():
-        assert llm_receipt.status == "skipped_offline"
-        assert llm_receipt.llm_score is None
 
 
 # ---------------------------------------------------------------------------

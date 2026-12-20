@@ -68,7 +68,7 @@ def test_llm_harness_manifest_allows_google_and_enforces_three_lane_split() -> N
     assert lane2["default_systemd_google_model"] == "gemini-4-neon"
     assert lane2["transport_env"] == "BANKED_API_TRANSPORT"
     assert lane2["default_transport_mode"] == "direct"
-    assert lane2["github_actions_environment"] == "sota-evals"
+    assert "github_actions_environment" not in lane2
     assert lane2["runbook"] == "docs/API_BANK_RUNBOOK.md"
 
     lane3 = split["lane_3_zero_llm_trading_hot_path"]
@@ -126,7 +126,7 @@ def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
         "funded init",
         "funded reserve",
         "funded reconcile",
-        "gh secret set --env sota-evals",
+        "Reviews run through Orca",
         "zero_global_api_key_override",
         "banked_api_keys_admitted: true",
         "interactive_oauth_admitted: false",
