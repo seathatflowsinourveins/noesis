@@ -1002,7 +1002,16 @@ def test_matched_publication_shared_generation_refusal_and_pass(tmp_path: Path) 
         return result.stdout.strip() == "True"
 
     results = []
-    for value in (gen_id, None, "", "absent", "missing-lane", "mismatch"):
+    for value in (
+        gen_id,
+        "2026-12-20T02:00:00Z",
+        "x" * 513,
+        None,
+        "",
+        "absent",
+        "missing-lane",
+        "mismatch",
+    ):
         for path in [perf_path, *tmp_path.glob("*_live_automation_status.json")]:
             doc = json.loads(path.read_text())
             for record in [doc, *doc.get("per_lane", {}).values()]:
@@ -1015,7 +1024,49 @@ def test_matched_publication_shared_generation_refusal_and_pass(tmp_path: Path) 
             path.write_text(json.dumps(doc))
         result = subprocess.run([bash, "-c", guard_cmd], capture_output=True, text=True)
         results.append((result.returncode, ps_ok()))
-    assert results == [(0, True)] + [(1, False)] * 5
+    assert results == [(0, True)] * 2 + [(1, False)] * 6
+
+    # Compare the same synthetic OPEN publication in both native gates.
+    for path in tmp_path.glob("*_live_automation_status.json"):
+        lane = json.loads(path.read_text())
+        lane["publication_generation_id"] = gen_id
+        path.write_text(json.dumps(lane))
+    lane = json.loads(pa2_path.read_text())
+    bad_keys = dict(perf_doc["per_lane"])
+    bad_keys["alpaca_pa2"] = bad_keys.pop(PA2)
+    bad_proof = dict(perf_doc["per_lane"])
+    bad_proof[PA2] = bad_proof[PA2] | {"inventory_parity_ok": False}
+    accepted = []
+    for name, performance_doc, status in (
+        ("array", [perf_doc], lane),
+        ("lane-array", perf_doc, [lane]),
+        ("case", perf_doc | {"per_lane": bad_keys}, lane),
+        ("flags", perf_doc | {"paper_only": 1, "live_execution_enabled": 0}, lane),
+        ("stale", perf_doc | {"generated_at_utc": "2026-01-01T00:00:00Z"}, lane),
+        ("reconcile", perf_doc, lane | {"reconcile_status": "FAILING"}),
+        ("faults", perf_doc, lane | {"reconcile_faults": 5}),
+        ("parity", perf_doc | {"per_lane": bad_proof}, lane),
+        ("failed-interval", perf_doc, lane),
+    ):
+        perf_path.write_text(json.dumps(performance_doc))
+        pa2_path.write_text(json.dumps(status))
+        if name == "failed-interval":
+            (tmp_path / "observer_failed_intervals.jsonl").write_text(
+                json.dumps({"failed_at_utc": checked_at}) + "\n"
+            )
+        assert subprocess.run([bash, "-c", guard_cmd], capture_output=True).returncode == 1
+        if ps_ok():
+            accepted.append(name)
+    assert not accepted
+
+    log = tmp_path / "observer_failed_intervals.jsonl"
+    log.write_text(json.dumps({"failed_at_utc": "2026-01-01T00:00:00Z"}) + "\n")
+    assert subprocess.run([bash, "-c", guard_cmd], capture_output=True).returncode == 0
+    assert ps_ok()
+    with log.open("a") as stream:
+        stream.write("{")
+    assert subprocess.run([bash, "-c", guard_cmd], capture_output=True).returncode == 1
+    assert not ps_ok()
 
 
 def test_observer_deferred_publication_avoids_not_checked_during_scan(
