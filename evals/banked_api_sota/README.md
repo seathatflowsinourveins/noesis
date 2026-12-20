@@ -3,7 +3,7 @@
 Declarative catalog (`workloads.json`) and fail-closed admission planner (`planner.py`) for
 productive off-hot-path utilization of banked multi-provider API credits (`WSL-A01..A04`,
 `WSL-G01..G05` including `$1,393.36` across `G01..G04`, and `WSL-O01..O02`) without mixing
-interactive OAuth seats or exceeding the Fable `<= 50%` weekly cap.
+interactive OAuth seats. Fable is prohibited on every paid route.
 
 ## Upstream Workload Categories
 
@@ -47,8 +47,8 @@ interactive OAuth seats or exceeding the Fable `<= 50%` weekly cap.
   Delegates all pricing, budget caps (`$20.00/day` runaway cap), `$25.00` pool floor checks,
   and monthly `PoolLedger` validation directly to `evals.decimal_meter` and
   `evals.banked_api_pool_ledger`.
-- **Fable `<= 50%` Weekly Cap & Paper-Only Safety Lock:**
-  Enforces `fable_weekly_utilization_pct <= 50` whenever `claude-fable-5-2` is requested,
+- **Paid-Route Fable Ban & Paper-Only Safety Lock:**
+  Policy refuses Fable on every paid route regardless of utilization,
   locks `paper_only=True` / `live_execution_enabled=False` / `order_eligible=False`, and
   verifies immutable `src/tier0_sota/risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`).
 

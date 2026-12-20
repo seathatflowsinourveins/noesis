@@ -1680,13 +1680,15 @@ def load_per_symbol_active_paper_positions(data_root: Path) -> dict[str, dict[st
     return out
 
 
-def load_per_symbol_tv_staged(data_root: Path) -> dict[str, dict[str, Any]]:
+def load_per_symbol_tv_staged(data_root: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Read TradingView half-auto staged tickets, presets & scanner mover rank per symbol."""
     manifests = data_root / "manifests"
-    pack_dir = manifests / "tv_sota_pack"
-    tickets_doc = _load_json_safe(pack_dir / "live_half_auto_tickets.json")
-    staged_tv_doc = _load_json_safe(pack_dir / "staged_tv_presets.json")
-    staged_scan_doc = _load_json_safe(pack_dir / "staged_scan_presets.json")
+    from tier0_sota.tv.tickets import read_ticket_pack
+
+    state, docs = read_ticket_pack(manifests / "tv_sota_pack")
+    tickets_doc = docs.get("live_half_auto_tickets", {})
+    staged_tv_doc = docs.get("staged_tv_presets", {})
+    staged_scan_doc = docs.get("staged_scan_presets", {})
     movers_doc = _load_json_safe(manifests / "live_whole_market_movers_manifest.json")
 
     by_sym: dict[str, dict[str, Any]] = {}
@@ -1770,12 +1772,25 @@ def load_per_symbol_tv_staged(data_root: Path) -> dict[str, dict[str, Any]]:
             str(mover.get("setup_archetype")) if mover.get("setup_archetype") else None
         )
 
+    missing = set()
+    if not isinstance(tickets_doc.get("tickets"), list):
+        missing.update(("staged_tickets_count", "ready_half_auto_count"))
+    if not isinstance(tickets_doc.get("standby_presets"), list):
+        missing.add("standby_presets_count")
+    if not isinstance(staged_scan_doc.get("presets"), list) or (
+        "staged_tv_presets" in docs and not isinstance(staged_tv_doc.get("presets"), list)
+    ):
+        missing.add("staged_presets_count")
+    if missing and not state["reason"]:
+        state = {**state, "reason": "MISSING_TV_FIGURES"}
     out: dict[str, dict[str, Any]] = {}
     for sym, sl in sorted(by_sym.items()):
         preset_ids = sl.pop("_preset_ids")
         sl["staged_presets_count"] = len(preset_ids)
+        for key in missing:
+            sl[key] = None
         out[sym] = sl
-    return out
+    return state, out
 
 
 def discover_upstream_deep_links(
@@ -2773,7 +2788,7 @@ def build_persymbol_e2e_manifest(
     per_symbol_tca_parity = load_per_symbol_tca_parity(root, postwall_tca)
     per_symbol_live_tier1 = load_per_symbol_live_tier1(root)
     per_symbol_active_paper = load_per_symbol_active_paper_positions(root)
-    per_symbol_tv_staged = load_per_symbol_tv_staged(root)
+    ticket_pack, per_symbol_tv_staged = load_per_symbol_tv_staged(root)
 
     sim_cov = _load_json_safe(manifests_dir / "sim_backtest_coverage_manifest.json")
     h109 = _load_first_json(
@@ -3099,7 +3114,8 @@ def build_persymbol_e2e_manifest(
         "postwall_paper_tca_symbols": len(postwall_tca),
         "tca_parity_symbols": len(per_symbol_tca_parity),
         "live_tier1_symbols": len(per_symbol_live_tier1),
-        "tv_staged_symbols": len(per_symbol_tv_staged),
+        "ticket_pack": ticket_pack,
+        "tv_staged_symbols": len(per_symbol_tv_staged) if ticket_pack["reason"] is None else None,
         "postwall_recent_regime_summary": postwall_recent_regime,
         "upstream_deep_links": deep_links,
         "elapsed_secs": round(time.monotonic() - t0, 2),
@@ -3146,6 +3162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "postwall_paper_tca_symbols": doc["postwall_paper_tca_symbols"],
                 "tca_parity_symbols": doc["tca_parity_symbols"],
                 "live_tier1_symbols": doc["live_tier1_symbols"],
+                "ticket_pack": doc["ticket_pack"],
                 "tv_staged_symbols": doc["tv_staged_symbols"],
                 "parquet_rows_path": doc["parquet_rows_path"],
                 "unified_summary_parquet_path": doc["unified_summary_parquet_path"],

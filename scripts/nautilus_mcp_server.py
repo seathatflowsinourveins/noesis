@@ -112,6 +112,7 @@ from tier0_sota.tv.bridge import (  # noqa: E402
 from tier0_sota.tv.tickets import (  # noqa: E402
     _extract_m4_early_mover_fields,
     _sort_by_m4_priority,
+    read_ticket_pack,
 )
 
 
@@ -338,7 +339,6 @@ _ADMITTED_WATCHLIST_SCHEMAS = frozenset(
         "tier0.live-lane-preset-bundle.v1",
         "tier0.tv-compounding-manifest.v1",
         "tier0.tv-engine-coordination.v1",
-        "tier0.tv-order-presets.v1",
         "tier0.staged-tv-presets.v1",
     }
 )
@@ -352,7 +352,6 @@ _ALLOWED_WATCHLIST_FILENAMES = frozenset(
         "live_lane_order_preset_bundle.json",
         "tv_compounding_manifest.json",
         "tv_engine_coordination_manifest.json",
-        "tv_order_presets.json",
         "staged_tv_presets.json",
     }
 )
@@ -380,11 +379,6 @@ _ALLOWED_TV_ECOSYSTEM_FILENAMES = frozenset(
         "multi_interval_sota_decision_manifest.json",
         "grand_market_ranking_manifest.json",
         "1000rpm_lossless_workflow_manifest.json",
-        "tv_upstream_sota_convergence_manifest.json",
-        "tv_alert_and_screener_blueprints.json",
-        "tv_mcp_sync_receipt.json",
-        "tv_grand_rank_alerts.json",
-        "staged_tv_presets.json",
     }
 )
 
@@ -592,6 +586,10 @@ def _summarize_compounding_doc(comp_doc: Mapping[str, Any] | None) -> dict[str, 
     }
 
 
+def _list_count(value: Any) -> int | None:
+    return len(value) if isinstance(value, list) else None
+
+
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
 def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, Any]:
     """Read live watchlist, movers, preset bundle, or TV compounding manifest fail-closed."""
@@ -613,7 +611,15 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
     except PermissionError as exc:
         return {"ok": False, "error": str(exc)}
     try:
-        data = read_json_retry(target)
+        if target.parent.name == "tv_sota_pack" or target.name.startswith(
+            ("tv_", "staged_", "live_half_auto_")
+        ):
+            state, docs = read_ticket_pack(target.parent)
+            if target.stem not in docs:
+                return {"ok": False, "error": state["reason"] or "PACK_MEMBER_MISSING"}
+            data = docs[target.stem]
+        else:
+            data = read_json_retry(target)
     except LivePackageUnavailableError as exc:
         return {"ok": False, "error": str(exc)}
     except FileNotFoundError:
@@ -632,26 +638,18 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
         if bundle is not None:
             tv_sync["preset_bundle_count"] = len(bundle.get("top_potential_symbols") or ())
             tv_sync["tca_calibration_ok"] = bool(bundle.get("tca_calibration_ok", True))
-        comp = _read_optional_json_dict(
-            target.parent / "tv_sota_pack" / "tv_compounding_manifest.json"
+        state, docs = read_ticket_pack(target.parent / "tv_sota_pack")
+        tickets = docs.get("live_half_auto_tickets", {})
+        staged_doc = docs.get("staged_tv_presets", {})
+        tv_sync.update(
+            ticket_pack=state,
+            tv_compounding=docs.get("tv_compounding_manifest"),
+            tv_engine_coordination=docs.get("tv_engine_coordination_manifest"),
+            tickets_count=_list_count(tickets.get("tickets")),
+            standby_presets_count=_list_count(tickets.get("standby_presets")),
+            staged_tv_presets_count=None,
         )
-        if comp is not None:
-            tv_sync["tv_compounding"] = comp
-        tickets = _read_optional_json_dict(
-            target.parent / "tv_sota_pack" / "live_half_auto_tickets.json"
-        )
-        if tickets is not None:
-            tv_sync["tickets_count"] = len(tickets.get("tickets") or ())
-            tv_sync["standby_presets_count"] = len(tickets.get("standby_presets") or ())
-        coord = _read_optional_json_dict(
-            target.parent / "tv_sota_pack" / "tv_engine_coordination_manifest.json"
-        )
-        if coord is not None:
-            tv_sync["tv_engine_coordination"] = coord
-        staged_doc = _read_optional_json_dict(
-            target.parent / "tv_sota_pack" / "staged_tv_presets.json"
-        )
-        if staged_doc is not None:
+        if isinstance(staged_doc.get("presets"), list):
             staged_rows = [
                 row
                 for row in (staged_doc.get("presets") or ())
@@ -676,15 +674,12 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
                 }
                 for row in staged_rows
             ]
-        order_presets_doc = _read_optional_json_dict(
-            target.parent / "tv_sota_pack" / "tv_order_presets.json"
-        )
-        if order_presets_doc is not None:
-            cards = order_presets_doc.get("symbol_order_cards") or ()
-            tv_sync["tv_order_presets_count"] = len(cards)
-            tv_sync["tv_order_presets_venue_profile"] = order_presets_doc.get("venue_profile")
-            tv_sync["tv_order_presets_sessions"] = sorted(SESSION_PROTECTION_24X5.keys())
         early_summary = _summarize_movers_by_side(data)
+        if state["available"] and any(
+            tv_sync[key] is None
+            for key in ("tickets_count", "standby_presets_count", "staged_tv_presets_count")
+        ):
+            tv_sync["ticket_pack"] = {**state, "reason": "MISSING_TV_FIGURES"}
         tv_sync["early_movers_by_side"] = early_summary
         tv_sync["lossless_trailing_profile"] = "4_TIER_LOSSLESS_PROGRESSIVE"
         rankings_src: list[Mapping[str, Any]] = []
@@ -756,14 +751,10 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
     if not isinstance(schema, str) or not schema.startswith("tier0."):
         return {"ok": False, "error": f"Unexpected schema_version: {schema!r}"}
     res: dict[str, Any] = {"ok": True, **data}
-    comp = _read_optional_json_dict(target.parent / "tv_sota_pack" / "tv_compounding_manifest.json")
-    if comp is not None:
-        res["tv_compounding"] = comp
-    coord = _read_optional_json_dict(
-        target.parent / "tv_sota_pack" / "tv_engine_coordination_manifest.json"
-    )
-    if coord is not None:
-        res["tv_engine_coordination"] = coord
+    state, docs = read_ticket_pack(target.parent / "tv_sota_pack")
+    res["ticket_pack"] = state
+    res["tv_half_auto"] = res["tv_compounding"] = docs.get("tv_compounding_manifest")
+    res["tv_engine_coordination"] = docs.get("tv_engine_coordination_manifest")
     exe = _read_optional_json_dict(target.parent / "paper_farm_execution_status.json")
     if exe is not None:
         res["execution_status_snapshot"] = exe
@@ -1270,25 +1261,20 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
     }
 
 
-def _load_confined_tv_ecosystem_docs() -> tuple[dict[str, dict[str, Any] | None], dict[str, str]]:
+def _load_confined_tv_ecosystem_docs() -> tuple[
+    dict[str, dict[str, Any] | None], dict[str, str], dict[str, Any]
+]:
     """Read confined Disk-Z TV ecosystem & Grand Market Ranking manifests (zero network calls)."""
     data_root = _resolve_data_root()
     manifests_root = data_root / "manifests"
     tv_pack_root = manifests_root / "tv_sota_pack"
-    allowed_roots = (
-        manifests_root.resolve(strict=False),
-        tv_pack_root.resolve(strict=False),
-    )
+    state, pack = read_ticket_pack(tv_pack_root)
+    allowed_roots = (manifests_root.resolve(strict=False),)
     specs = (
         ("movers", manifests_root / "live_whole_market_movers_manifest.json"),
         ("mtf_decisions", manifests_root / "multi_interval_sota_decision_manifest.json"),
         ("grand_market_ranking", manifests_root / "grand_market_ranking_manifest.json"),
         ("workflow_manifest", manifests_root / "1000rpm_lossless_workflow_manifest.json"),
-        ("tv_convergence", tv_pack_root / "tv_upstream_sota_convergence_manifest.json"),
-        ("tv_blueprints", tv_pack_root / "tv_alert_and_screener_blueprints.json"),
-        ("tv_mcp_sync_receipt", tv_pack_root / "tv_mcp_sync_receipt.json"),
-        ("tv_grand_rank_alerts", tv_pack_root / "tv_grand_rank_alerts.json"),
-        ("staged_presets", tv_pack_root / "staged_tv_presets.json"),
     )
     loaded: dict[str, dict[str, Any] | None] = {}
     refused: dict[str, str] = {}
@@ -1303,7 +1289,14 @@ def _load_confined_tv_ecosystem_docs() -> tuple[dict[str, dict[str, Any] | None]
         except (PermissionError, LivePackageUnavailableError) as exc:
             loaded[label] = None
             refused[label] = str(exc)
-    return loaded, refused
+    loaded.update(
+        tv_convergence=pack.get("tv_upstream_sota_convergence_manifest"),
+        tv_blueprints=pack.get("tv_alert_and_screener_blueprints"),
+        staged_presets=pack.get("staged_tv_presets"),
+    )
+    if not state["available"] and state["reason"] != "PACK_MISSING":
+        refused["tv_pack"] = state["reason"]
+    return loaded, refused, state
 
 
 def _build_lossless_1000rpm_gain_protect(
@@ -1677,76 +1670,39 @@ def _build_decisive_summary(
 
 
 def _build_tv_sync_status(
-    *,
-    receipt_doc: Mapping[str, Any] | None,
-    conv_doc: Mapping[str, Any] | None,
-    alerts_doc: Mapping[str, Any] | None,
+    loaded: Mapping[str, dict[str, Any] | None], state: Mapping[str, Any]
 ) -> dict[str, Any]:
-    receipt = dict(receipt_doc) if isinstance(receipt_doc, Mapping) else {}
-    conv = dict(conv_doc) if isinstance(conv_doc, Mapping) else {}
-    raw_rec_off = receipt.get("official_tv_mcp")
-    rec_off: Mapping[str, Any] = raw_rec_off if isinstance(raw_rec_off, Mapping) else {}
-    raw_conv_up = conv.get("official_tradingview_upstreams")
-    conv_up: Mapping[str, Any] = raw_conv_up if isinstance(raw_conv_up, Mapping) else {}
-    raw_conv_off = conv_up.get("tradingview_official_mcp")
-    conv_off: Mapping[str, Any] = raw_conv_off if isinstance(raw_conv_off, Mapping) else {}
-
-    rec_auth = rec_off.get("authenticated")
-    conv_auth = conv_off.get("authenticated")
-    eff_auth = (
-        bool(rec_auth)
-        if isinstance(rec_auth, bool)
-        else (bool(conv_auth) if isinstance(conv_auth, bool) else False)
-    )
-    eff_status = str(
-        rec_off.get("status")
-        or conv_off.get("status")
-        or ("VERIFIED_OAUTH_CONNECTED" if eff_auth else "AWAITING_OAUTH_CLOUD_RECEIPT")
-    )
-    raw_vals = receipt.get("pine_cloud_validations") or conv_off.get("cloud_pine_compiles") or {}
-    vals_map: Mapping[str, Any] = raw_vals if isinstance(raw_vals, Mapping) else {}
-    sha_matches = 0
-    sha_mismatches: list[str] = []
-    for k, v in vals_map.items():
-        if not isinstance(v, Mapping):
-            continue
-        if v.get("sha256_matches_cloud") is True:
-            sha_matches += 1
-        elif v.get("sha256_matches_cloud") is False:
-            sha_mismatches.append(Path(str(k)).name)
-
-    raw_pine_ref = receipt.get("pinescript_reference_mcp")
-    pine_ref: Mapping[str, Any] = raw_pine_ref if isinstance(raw_pine_ref, Mapping) else {}
-    auth_consistent = (
-        True
-        if not (isinstance(rec_auth, bool) and isinstance(conv_auth, bool))
-        else rec_auth == conv_auth
-    )
-    return {
-        "receipt_present": bool(receipt),
-        "convergence_present": bool(conv),
-        "official_tv_mcp_authenticated": eff_auth,
-        "official_tv_mcp_status": eff_status,
-        "convergence_reported_authenticated": conv_auth if isinstance(conv_auth, bool) else None,
-        "convergence_reported_status": conv_off.get("status"),
-        "auth_status_consistent": auth_consistent,
-        "pine_cloud_validations_count": len(vals_map),
-        "pine_cloud_sha256_matches_count": sha_matches,
-        "pine_cloud_sha256_mismatches": sha_mismatches,
-        "pinescript_mcp_status": pine_ref.get("status"),
-        "grand_rank_alerts_present": isinstance(alerts_doc, Mapping) and bool(alerts_doc),
-        "grand_rank_alerts_count": int((alerts_doc or {}).get("alerts_count") or 0),
+    conv = loaded["tv_convergence"] or {}
+    upstreams = conv.get("official_tradingview_upstreams")
+    official = upstreams.get("tradingview_official_mcp") if isinstance(upstreams, dict) else None
+    official = official if isinstance(official, dict) else {}
+    validations = official.get("cloud_pine_compiles")
+    status = {
+        **state,
+        "official_tv_mcp_authenticated": official.get("authenticated"),
+        "official_tv_mcp_status": official.get("status"),
+        "pine_cloud_validations_count": len(validations) if isinstance(validations, dict) else None,
+        "pine_cloud_sha256_matches_count": sum(
+            isinstance(row, dict) and row.get("sha256_matches_cloud") is True
+            for row in validations.values()
+        )
+        if isinstance(validations, dict)
+        else None,
+        "grand_rank_alerts_count": (loaded["tv_blueprints"] or {}).get("grand_rank_alerts_count"),
         "zero_cdp": True,
         "paper_only": True,
         "live_execution_enabled": False,
     }
+    if state["available"] and any(v is None for k, v in status.items() if k.endswith("_count")):
+        status["reason"] = "MISSING_TV_FIGURES"
+    return status
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
 def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
     """Read-only snapshot of Grand Ranking, First-Hint UV, MTF sync, TV blueprints & sync status."""
     bounded_limit = max(1, min(int(limit), 50))
-    loaded, refused = _load_confined_tv_ecosystem_docs()
+    loaded, refused, state = _load_confined_tv_ecosystem_docs()
 
     missing = [label for label, doc in loaded.items() if doc is None]
     movers_doc = loaded["movers"] or {}
@@ -1777,7 +1733,6 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
     conv_doc = loaded["tv_convergence"]
     bp_doc = loaded["tv_blueprints"] or {}
     staged_doc = loaded["staged_presets"] or {}
-    staged_list = [r for r in (staged_doc.get("presets") or ()) if isinstance(r, Mapping)]
 
     grand_ranking, approaching_revs = _build_grand_ranking_and_reversals(
         loaded["grand_market_ranking"],
@@ -1785,7 +1740,7 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         workflow_doc=loaded["workflow_manifest"],
         limit=bounded_limit,
     )
-    decisive_summary, disarmed_false_alarms_count = _build_decisive_summary(
+    decisive_summary, _ = _build_decisive_summary(
         movers_doc=movers_doc,
         mtf_sync=mtf_sync,
         mtf_doc=mtf_doc,
@@ -1795,13 +1750,9 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         grand_ranking=grand_ranking,
         limit=bounded_limit,
     )
-    tv_sync_status = _build_tv_sync_status(
-        receipt_doc=loaded["tv_mcp_sync_receipt"],
-        conv_doc=conv_doc,
-        alerts_doc=loaded["tv_grand_rank_alerts"],
-    )
+    tv_sync_status = _build_tv_sync_status(loaded, state)
 
-    return {
+    snapshot = {
         "ok": (not refused) and any(loaded[k] is not None for k in loaded),
         "read_only": True,
         "broker_calls": 0,
@@ -1825,29 +1776,31 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         "tv_convergence": dict(conv_doc) if isinstance(conv_doc, Mapping) else None,
         "tv_blueprints_summary": {
             "present": loaded["tv_blueprints"] is not None,
-            "alert_templates_count": len(
-                bp_doc.get("tv_alert_v1_templates") or bp_doc.get("alert_templates") or ()
+            "alert_templates_count": _list_count(
+                bp_doc.get("tv_alert_v1_templates", bp_doc.get("alert_templates"))
             ),
-            "grand_rank_alerts_count": int(
-                bp_doc.get("grand_rank_alerts_count")
-                or (loaded["tv_grand_rank_alerts"] or {}).get("alerts_count")
-                or 0
+            "grand_rank_alerts_count": bp_doc.get("grand_rank_alerts_count"),
+            "screener_filters_count": _list_count(
+                bp_doc.get("pine_screener_plot_flags", bp_doc.get("screener_filters"))
             ),
-            "screener_filters_count": len(
-                bp_doc.get("pine_screener_plot_flags") or bp_doc.get("screener_filters") or ()
+            "mtf_layouts_count": _list_count(
+                bp_doc.get("tradingview_layouts", bp_doc.get("mtf_layouts"))
             ),
-            "mtf_layouts_count": len(
-                bp_doc.get("tradingview_layouts") or bp_doc.get("mtf_layouts") or ()
+            "order_presets_count": _list_count(
+                bp_doc.get("native_tv_order_panel_presets", bp_doc.get("order_presets"))
             ),
-            "order_presets_count": len(
-                bp_doc.get("native_tv_order_panel_presets") or bp_doc.get("order_presets") or ()
-            ),
-            "disarmed_false_alarms_count": disarmed_false_alarms_count,
+            "disarmed_false_alarms_count": bp_doc.get("disarmed_false_alarms_count"),
         },
-        "staged_presets_count": len(staged_list),
+        "staged_presets_count": _list_count(staged_doc.get("presets")),
         "missing": missing,
         "refused": refused,
     }
+    if state["available"] and (
+        snapshot["staged_presets_count"] is None
+        or None in snapshot["tv_blueprints_summary"].values()
+    ):
+        tv_sync_status["reason"] = "MISSING_TV_FIGURES"
+    return snapshot
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
@@ -1899,7 +1852,7 @@ def rank_symbols_advisory(
         .to_dicts()
     )
 
-    loaded, refused = _load_confined_tv_ecosystem_docs()
+    loaded, refused, state = _load_confined_tv_ecosystem_docs()
     movers_doc = loaded["movers"] or {}
     mtf_doc = loaded["mtf_decisions"] or {}
     raw_sync = mtf_doc.get("market_indicator_mtf_sync")
@@ -1929,11 +1882,7 @@ def rank_symbols_advisory(
         grand_ranking=grand_ranking,
         limit=bounded_k,
     )
-    tv_sync_status = _build_tv_sync_status(
-        receipt_doc=loaded["tv_mcp_sync_receipt"],
-        conv_doc=loaded["tv_convergence"],
-        alerts_doc=loaded["tv_grand_rank_alerts"],
-    )
+    tv_sync_status = _build_tv_sync_status(loaded, state)
     grand_by_sym = {
         str(item.get("symbol") or "").strip().upper(): item
         for item in grand_ranking.get("top_candidates") or ()

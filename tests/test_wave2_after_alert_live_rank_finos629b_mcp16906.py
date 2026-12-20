@@ -283,7 +283,93 @@ def _make_watched_sqlite(db_path: Path, scan_id: str) -> None:
         con.close()
 
 
-def test_ducklake11_acid_time_travel_and_unified_after_alert_manifest(tmp_path: Path) -> None:
+def _assert_no_grade_claims(payload: Any) -> None:
+    wire = json.dumps(payload, default=str)
+    for claim in (
+        "compounding_verdict",
+        "net_expectancy_bps",
+        "profit_factor",
+        "rule612_survival",
+        "PROMOTE",
+        "QUARANTINE",
+    ):
+        assert claim not in wire
+
+
+def _check_daemon_history(root: Path, fallback: bool, subtests: pytest.Subtests) -> None:
+    ledger = DuckLakeSnapshotLedger(root, force_fallback=fallback)
+    table = "after_alert_live_rank_snapshots"
+    qualified = table if fallback else f"tier0_dl.{table}"
+    stamp = "2026-12-08T21:05:00+00:00"
+    label = "QUARANTINE" if fallback else "PROMOTE"
+    old_json = json.dumps(
+        dict(
+            symbol="NVDA",
+            compounding_verdict=label,
+            profit_factor="2.5",
+            net_expectancy_bps="42.5",
+            rule612_survival="0.85",
+            mature_alert_count=5,
+        )
+    )
+    with ledger._open_connection() as con:
+        assert ledger.backend == ("duckdb_fallback" if fallback else "ducklake")
+        # The advisory daemon's 61270442 DDL, including the fallback-only version prefix.
+        version_column = "snapshot_version BIGINT, " if fallback else ""
+        con.execute(
+            f"CREATE TABLE IF NOT EXISTS {qualified} ({version_column}"
+            "snapshot_batch_id VARCHAR, generated_at_utc VARCHAR, mode VARCHAR, "
+            "symbol VARCHAR, watched_alert_identity VARCHAR, watched_seq BIGINT, "
+            "scan_id VARCHAR, feed VARCHAR, pool VARCHAR, stage VARCHAR, case_id VARCHAR, "
+            "side VARCHAR, grand_rank_score DOUBLE, open_alert_mtm_bps VARCHAR, "
+            "net_expectancy_bps VARCHAR, compounding_verdict VARCHAR, row_json VARCHAR)"
+        )
+        if fallback:
+            ledger._ensure_fallback_version_table(con)
+            con.execute("INSERT INTO snapshot_ledger_versions VALUES (1, ?, 'old')", [stamp])
+        prefix = "1, " if fallback else ""
+        con.execute(
+            f"INSERT INTO {qualified} VALUES ({prefix}'old', ?, 'prospective_paper', 'NVDA', "  # noqa: S608
+            "NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'LONG', NULL, NULL, '42.5', ?, ?)",
+            [stamp, label, old_json],
+        )
+        version = 1
+        if not fallback:
+            snapshot = con.execute(
+                "SELECT * FROM ducklake_last_committed_snapshot('tier0_dl')"
+            ).fetchone()
+            assert snapshot
+            version = snapshot[0]
+
+    with subtests.test(backend=ledger.backend, operation="read"):
+        old = ledger.query_alert_live_rank_at_version(version)
+        assert len(old) == 1 and json.loads(old[0]["row_json"])["mature_alert_count"] == 5
+        _assert_no_grade_claims(old)
+    with subtests.test(backend=ledger.backend, operation="append"):
+        receipt = ledger.record_alert_live_rank_snapshot(
+            snapshot_batch_id="new",
+            generated_at_utc=stamp,
+            mode="prospective_paper",
+            rows=[{"symbol": "AMD", "mature_alert_count": 2}],
+        )
+        both = ledger.query_alert_live_rank_at_version(receipt["snapshot_version"])
+        assert sorted(json.loads(row["row_json"])["mature_alert_count"] for row in both) == [2, 5]
+        _assert_no_grade_claims(both)
+        assert len(ledger.query_alert_live_rank_at_version(version)) == 1
+        with ledger._open_connection() as con:
+            stored = con.execute(
+                f"SELECT net_expectancy_bps, compounding_verdict, row_json FROM {qualified} "  # noqa: S608
+                "ORDER BY snapshot_batch_id"
+            ).fetchall()
+            assert stored[0][:2] == (None, None)
+            assert stored[1] == ("42.5", label, old_json)
+
+
+def test_ducklake11_acid_time_travel_and_unified_after_alert_manifest(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
+    for fallback in (False, True):
+        _check_daemon_history(tmp_path / f"old-{fallback}", fallback, subtests)
     code_digest, reason = verify_release_code_digest()
     assert reason is None and code_digest is not None
     now = datetime(2026, 12, 8, 21, 5, 0, tzinfo=UTC)
@@ -402,14 +488,14 @@ def test_ducklake11_acid_time_travel_and_unified_after_alert_manifest(tmp_path: 
     assert nvda.mtf_alignment_ratio == "5/5" and nvda.mtf_five_of_five is True
     assert nvda.open_alert_mtm_bps == Decimal("200")
     assert nvda.mature_alert_count == 5
-    assert nvda.compounding_verdict == "PROMOTE"
+    _assert_no_grade_claims(m1.model_dump(mode="json"))
+    assert m1.grade_note == "bar-close grade, not yet checked"
     assert nvda.vpin == pytest.approx(0.42)
     assert nvda.calibration_pin == "a" * 64
 
     dis = by_sym["DISARMED_SYM"]
     assert dis.shared_gate_disarmed is True
     assert dis.shared_gate_eligible is False
-    assert dis.compounding_verdict == "QUARANTINE"
 
     # Commit v1 then v2 in real DuckLake 1.1 ledger and verify ACID AT (VERSION => n)
     dl_dir = tmp_path / "ducklake_ledger"
@@ -418,6 +504,9 @@ def test_ducklake11_acid_time_travel_and_unified_after_alert_manifest(tmp_path: 
     )
     assert json_path.is_file() and pq_path.is_file()
     assert pl.read_parquet(pq_path).height == 2
+    assert pl.read_parquet_metadata(pq_path)["grade_note"] == "bar-close grade, not yet checked"
+    _assert_no_grade_claims(pl.read_parquet(pq_path).to_dicts())
+    _assert_no_grade_claims(json.loads(json_path.read_text()))
     assert stamped1.ducklake_snapshot_version == rec1["snapshot_version"]
     assert stamped1.ducklake_backend in ("ducklake", "duckdb_fallback")
     if stamped1.ducklake_backend == "ducklake":
@@ -438,12 +527,35 @@ def test_ducklake11_acid_time_travel_and_unified_after_alert_manifest(tmp_path: 
     assert rec2["snapshot_version"] > rec1["snapshot_version"]
 
     ledger = DuckLakeSnapshotLedger(dl_dir)
+    with ledger._open_connection() as con:
+        columns = con.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'after_alert_live_rank_snapshots'"
+        ).fetchall()
+        assert ("row_json",) in columns
+        _assert_no_grade_claims(columns)
     v1_rows = ledger.query_alert_live_rank_at_version(rec1["snapshot_version"])
     v2_rows = ledger.query_alert_live_rank_at_version(rec2["snapshot_version"])
     assert len(v1_rows) == 2
     assert len(v2_rows) == 4
+    _assert_no_grade_claims(v2_rows)
     v1_nvda = next(r for r in v1_rows if r["symbol"] == "NVDA")
     assert Decimal(str(v1_nvda["open_alert_mtm_bps"])) == Decimal("200")
+    replay = ledger.record_alert_live_rank_snapshot(
+        snapshot_batch_id="legacy",
+        generated_at_utc=now.isoformat(),
+        mode="prospective_paper",
+        rows=[
+            {
+                "symbol": "NVDA",
+                "compounding_verdict": "QUARANTINE",
+                "profit_factor": "2",
+                "rule612_survival": "1",
+                "net_expectancy_bps": "42",
+            }
+        ],
+    )
+    _assert_no_grade_claims(ledger.query_alert_live_rank_at_version(replay["snapshot_version"]))
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +600,7 @@ def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
 
     # Verify declarative widget specs: NEVER POST + runButton: true!
     w_rank = main.WIDGETS["tier0_finos_live_after_alert_rank"]
+    assert "bar-close grade, not yet checked" in w_rank["description"]
     assert w_rank["type"] == "aggrid-livegrid"
     assert w_rank["data"]["streamEndpoint"] == "/ws/finos_live_after_alert_rank"
 
@@ -996,7 +1109,7 @@ def test_shared_ranking_gate_enforced_across_openbb_radar_and_paper_farm(
     ob_rows = {r["symbol"]: r for r in openbb_main._build_live_after_alert_rank_rows()}
     assert ob_rows["BANNED_SYM"]["shared_gate_disarmed"] is True
     assert ob_rows["BANNED_SYM"]["shared_gate_eligible"] is False
-    assert ob_rows["BANNED_SYM"]["compounding_verdict"] == "QUARANTINE"
+    _assert_no_grade_claims(ob_rows["BANNED_SYM"])
 
     # 2. terminal/radar.py
     manifest = TerminalManifestV1(
@@ -1180,7 +1293,7 @@ def test_codex_r1_manifest_temporal_maturity_sell_side_and_629b_single_use_and_a
         now_utc=datetime(2026, 9, 15, 21, 0, 0, tzinfo=UTC),
     )
     assert m_pre.summary.mature_alert_total == 0
-    assert m_pre.summary.compounding_verdict == "INSUFFICIENT_DATA"
+    _assert_no_grade_claims(m_pre.summary.model_dump())
 
     # P2-3: watched.sqlite3 SELL alert preserves SHORT MTM even when rank side is LONG!
     w_db = tmp_path / "watched.sqlite3"
@@ -1432,7 +1545,7 @@ def test_codex_r2_regression_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         now_utc=alert_ts + timedelta(minutes=2),
     )
     assert m_causal.summary.mature_alert_total == 0
-    assert m_causal.summary.compounding_verdict == "INSUFFICIENT_DATA"
+    _assert_no_grade_claims(m_causal.summary.model_dump())
 
     # R2 P1-2: Spoofed paper_disarm_bypass_reasons in raw movers JSON is stripped!
     movers_spoof: dict[str, Any] = {
@@ -1673,7 +1786,7 @@ def test_codex_r4_final_micro_p1_regressions(tmp_path: Path) -> None:
     )
     assert m.summary.mature_alert_total == 0
     assert m.summary.open_alert_count == 0
-    assert m.summary.compounding_verdict == "INSUFFICIENT_DATA"
+    _assert_no_grade_claims(m.summary.model_dump())
 
     # R4 P1-2: fast_snapshot_top_movers-only candidate blocked when governed scan fails clock!
     movers_unverified: dict[str, Any] = {
@@ -2251,7 +2364,7 @@ def test_codex_r7_all_p1_and_p2_regressions(
     live_rows = openbb_main._build_live_after_alert_rank_rows()
     amd_live = next(r for r in live_rows if r["symbol"] == "AMD")
     assert amd_live["grand_rank"] == 1
-    assert amd_live["compounding_verdict"] != "PROMOTE"
+    _assert_no_grade_claims(amd_live)
 
     # --- R7 P2-4: 629B staged GET omits preview_token + evicts expired/consumed records ---
     preset_file = mdir / "tv_sota_pack" / "staged_tv_presets.json"
@@ -6910,8 +7023,10 @@ def test_pr411_codex_review_closing_leg_ratchet_stop_and_mature_wiring(
     assert rows_live[0]["symbol"] == "NVDA"
     assert rows_live[0]["mature_alert_count"] == 1
     assert rows_live[0]["mfe_bps"] is not None
-    assert rows_live[0]["net_expectancy_bps"] is not None
-    assert float(rows_live[0]["rule612_survival"]) == 1.0
+    _assert_no_grade_claims(rows_live)
+    columns = openbb_main._FINOS_AFTER_ALERT_RANK_COLS
+    _assert_no_grade_claims(columns)
+    assert "bar-close grade, not yet checked" in str(columns)
 
     # Verify daemon writer path produces DuckLake snapshot + cached manifest reused by OpenBB!
     aa_built = build_after_alert_performance_live_rank_manifest(
@@ -6927,9 +7042,19 @@ def test_pr411_codex_review_closing_leg_ratchet_stop_and_mature_wiring(
     )
     assert json_p.name == AFTER_ALERT_MANIFEST_FILENAME
     assert written_m.ducklake_snapshot_version is not None
+    legacy = json.loads(json_p.read_text())
+    legacy.pop("grade_note", None)
+    legacy["rows"][0].update(
+        compounding_verdict="PROMOTE",
+        net_expectancy_bps="99",
+        profit_factor="5",
+        rule612_survival="1",
+    )
+    json_p.write_text(json.dumps(legacy))
     rows_cached = openbb_main._build_live_after_alert_rank_rows(
         source="pr411_cached_test", channel="tier0:test"
     )
     assert len(rows_cached) == 1
+    _assert_no_grade_claims(rows_cached)
     assert rows_cached[0]["mature_alert_count"] == 1
     assert rows_cached[0]["ducklake_snapshot_version"] == written_m.ducklake_snapshot_version

@@ -332,6 +332,9 @@ def _seed_full_disk_z_fixture(root: Path, now: datetime) -> None:
             ],
         },
     )
+    from tests.tv_pack_fixtures import complete_pack
+
+    complete_pack(m_dir / "tv_sota_pack", now)
     _write_json(
         m_dir / "live_whole_market_movers_manifest.json",
         {"schema_version": "tier0.whole-market-movers.v2", "generated_at_utc": now_iso},
@@ -401,6 +404,12 @@ def test_workflow_manifest_happy_path_and_wave7_fields(tmp_path: Path) -> None:
     assert validated.decision_quality_scarcity.live_rpm_headroom_per_active_slot == 845.0
     assert validated.decision_quality_scarcity.mtf_manifest_present is False
     assert validated.decision_quality_scarcity.mtf_intervals == ["1m", "5m", "15m", "1h", "1D"]
+    receipt = tmp_path / "manifests" / "tv_sota_pack" / "tv_mcp_sync_receipt.json"
+    _write_json(receipt, {"error": "REFRESH_FAILED"})
+    failed = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+    tv = failed["tiers"]["tier2_tv_half_auto"]
+    assert tv["tickets_count"] is None and tv["reason"] == "REFRESH_FAILED"
+    assert failed["feeds"]["delta_bps"] is None
 
 
 def test_fresh_execution_status_reports_persistent_reconcile_failure(tmp_path: Path) -> None:
@@ -744,7 +753,9 @@ def test_workflow_manifest_preserves_explicit_zero_and_flags_future_clock_skew(
     jitter_doc = build_1000rpm_lossless_workflow_manifest(
         data_root=tmp_path / "jitter", now_utc=now
     )
-    assert jitter_doc["manifest_health"] == "OK"
+    # The pack has a stricter five-second clock bound than the independent scanner.
+    assert jitter_doc["manifest_health"] == "DEGRADED"
+    assert jitter_doc["tiers"]["tier2_tv_half_auto"]["reason"] == "INVALID_PACK_CLOCK"
     assert jitter_doc["manifests"]["live_lossless_coverage"]["fresh"] is True
 
     _seed_full_disk_z_fixture(tmp_path / "future", now + timedelta(hours=1))
@@ -755,8 +766,15 @@ def test_workflow_manifest_preserves_explicit_zero_and_flags_future_clock_skew(
     assert future_doc["manifests"]["live_lossless_coverage"]["fresh"] is False
     assert future_doc["manifests"]["live_lossless_coverage"]["age_secs"] == -3600.0
     assert "future_clock_skew:live_lossless_coverage" in future_doc["degraded_reasons"]
-    assert future_doc["feeds"]["delta_status"] == "STALE"
+    assert future_doc["feeds"]["delta_bps"] is None
+    assert future_doc["tiers"]["tier2_tv_half_auto"]["reason"] == "INVALID_PACK_CLOCK"
     assert future_doc["feeds"]["boats"]["active_in_session"] is False
+
+    from tests.tv_pack_fixtures import complete_pack
+
+    complete_pack(tmp_path / "future" / "manifests" / "tv_sota_pack", now)
+    checked = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path / "future", now_utc=now)
+    assert checked["feeds"]["delta_status"] == "STALE"
 
 
 def test_workflow_manifest_clamps_negative_account_rpm_and_surfaces_wave8_micro_live(

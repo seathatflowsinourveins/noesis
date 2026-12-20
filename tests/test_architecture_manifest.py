@@ -762,6 +762,25 @@ def test_retired_pine_digest_cannot_supply_the_new_script(tmp_path: pathlib.Path
         tmp_path, {"tv_half_auto": {"pine_omni_sha256": "ab" * 32}}
     )
     assert "tier0_pure_upstream_sota_24x5.pine" not in summary["pine_shas"]
+    from tests.tv_pack_fixtures import complete_pack
+
+    from tier0_sota.definitions import _summarize_tv_half_auto
+
+    pack = tmp_path / "tv_sota_pack"
+    pack.mkdir(exist_ok=True)
+    (pack / "tv_compounding_manifest.json").write_text(
+        json.dumps(
+            {
+                "pine_omni_sha256": "ab" * 32,
+                "pine_shas": {},
+                "tickets_count": 0,
+            }
+        )
+    )
+    complete_pack(pack)
+    tv = _summarize_tv_half_auto(tmp_path, {"tv_half_auto": {"tickets_count": 7}})
+    assert tv["pine_scripts_hashed"] == 0
+    assert tv["tickets_count"] == 0
 
 
 def test_compounding_reflection_paper_farm_nested_schema(
@@ -902,6 +921,7 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
                 "active_session": "OVERNIGHT",
                 "tickets_count": 9,
                 "ready_tickets_count": 4,
+                "staged_presets_total": 7,
                 "standby_presets_count": 2,
                 "duckdb_audit_rows": 13,
                 "unusual_vol_count": 5,
@@ -928,6 +948,9 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
         json.dumps({"entries": [{"symbol": s} for s in ("SMCI", "ASTS", "ROKU", "MU", "PLTR")]}),
         encoding="utf-8",
     )
+    from tests.tv_pack_fixtures import complete_pack
+
+    complete_pack(pack_dir)
     expected_metrics = {
         "tv_half_auto_tickets_count": 9.0,
         "tv_half_auto_ready_tickets_count": 4.0,
@@ -977,7 +1000,7 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
     logged = {name: run.data.metrics.get(name) for name in expected_metrics}
     assert logged == expected_metrics
     assert run.data.params["tv_active_session"] == "OVERNIGHT"
-    assert run.data.params["tv_pine_omni_sha256"] == pine_omni_sha256[:16]
+    assert "tv_pine_omni_sha256" not in run.data.params
     assert run.data.params["data_source"] == "offline_deterministic_fixture"
     for leg in ("long", "short", "combined"):
         assert {f"leg_{leg}_dsr", f"leg_{leg}_hac_t", f"leg_{leg}_spa_p"} <= set(run.data.metrics)

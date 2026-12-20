@@ -112,6 +112,12 @@ def _seed_paper_manifests(
         ),
         encoding="utf-8",
     )
+    from tests.tv_pack_fixtures import complete_pack
+
+    complete_pack(pack_dir)
+    (manifest_dir / "paper_farm_live_auto_entry_status.json").write_text(
+        '{"ticket_refresh":{"ok":true,"pack_id":"fixture"}}'
+    )
     (manifest_dir / "paper_farm_live_performance_manifest.json").write_text(
         json.dumps(
             {
@@ -273,9 +279,42 @@ def test_lockfile_exclusivity_and_stale_pid_recovery(tmp_path: Path) -> None:
     assert not lock_path.exists()
 
 
-def test_dry_run_once_emits_atomic_heartbeat_and_increments_iteration(tmp_path: Path) -> None:
+def test_dry_run_once_emits_atomic_heartbeat_and_increments_iteration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
+    from tier0_sota.tv.tickets import _pack_lock
+
     mod = _load_loop_module()
+    monkeypatch.setattr(mod, "_check_systemd_timer_active", lambda _: "fixture")
     _seed_paper_manifests(tmp_path)
+    pack = tmp_path / "tv_sota_pack"
+    receipt = pack / "tv_mcp_sync_receipt.json"
+    original = receipt.read_text()
+
+    def check_failed_pack(reason: str) -> None:
+        stage = mod._run_stage_3_paper_tv_heartbeat(manifest_dir=tmp_path, now=datetime.now(UTC))
+        assert stage["status"] != "ok"
+        assert stage["ticket_pack"]["reason"] == reason
+        assert stage["tv_mcp_sync_receipt_present"] is None
+        assert stage["paper_only_verified"] is None
+        assert stage["live_execution_disabled_verified"] is None
+        assert stage["alpaca_venue_profile"] is None
+        assert stage["combined_paper_max_rpm"] is None
+        assert stage["combined_exit_reserve_rpm"] is None
+        assert stage["alpaca_paper_1000_6000rpm_verified"] is None
+        coord = stage["manifests"]["tv_engine_coordination"]
+        assert coord["present"] is False and coord["ready_for_operator_confirm_count"] is None
+
+    with subtests.test(pack="locked"), _pack_lock(pack) as acquired:
+        assert acquired
+        check_failed_pack("PACK_LOCKED")
+    with subtests.test(pack="mismatch"):
+        receipt.write_text(json.dumps({**json.loads(original), "pack_id": "elsewhere"}))
+        check_failed_pack("PACK_GENERATION_MISMATCH")
+    with subtests.test(pack="failed"):
+        receipt.write_text('{"error":"REFRESH_FAILED"}')
+        check_failed_pack("REFRESH_FAILED")
+    receipt.write_text(original)
 
     rc1 = mod.main(
         [
@@ -313,6 +352,8 @@ def test_dry_run_once_emits_atomic_heartbeat_and_increments_iteration(tmp_path: 
     assert s1["historical_calibration"]["nvda_premarket_present"] is True
     s3 = doc1["stages"]["stage_3_live_paper_tv_heartbeat"]
     assert s3["manifests"]["paper_farm_execution"]["status"] == "SUPERVISING"
+    assert s3["status"] == "ok" and s3["ticket_pack"]["available"] is True
+    assert s3["manifests"]["tv_engine_coordination"]["ready_for_operator_confirm_count"] == 2
     assert s3["manifests"]["live_lane_order_preset_bundle"]["preset_count"] == 2
     assert s3["manifests"]["live_whole_market_movers"]["category_counts"] == {
         "EXTREME_MOVER_CONTINUATION": 1,
@@ -335,8 +376,11 @@ def test_dry_run_once_emits_atomic_heartbeat_and_increments_iteration(tmp_path: 
     assert doc2["compounding_totals"]["cycles_completed"] == 2
 
 
-def test_heartbeat_fails_closed_if_manifest_enables_live_execution(tmp_path: Path) -> None:
+def test_heartbeat_fails_closed_if_manifest_enables_live_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_loop_module()
+    monkeypatch.setattr(mod, "_check_systemd_timer_active", lambda _: "fixture")
     _seed_paper_manifests(tmp_path, live_execution_enabled=True, paper_only=False)
 
     rc = mod.main(
@@ -417,6 +461,9 @@ def test_dagster_nonstop_compounding_loop_job_and_manifest_summary(
     assert NONSTOP_COMPOUNDING_TIMER_SPEC["paper_only"] is True
     assert NONSTOP_COMPOUNDING_TIMER_SPEC["live_execution_enabled"] is False
 
+    monkeypatch.setattr(
+        "scripts.run_nonstop_compounding_loop._check_systemd_timer_active", lambda _: "fixture"
+    )
     manifests_dir = tmp_path / "reflection" / "offline"
     _seed_paper_manifests(manifests_dir)
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
@@ -924,6 +971,7 @@ def test_playback_refresh_runs_on_its_own_budget_and_partial_progress_is_not_a_f
     assert 0 < mod._playback_time_budget_secs(1) < 1
 
     _seed_paper_manifests(tmp_path)
+    monkeypatch.setattr(mod, "_check_systemd_timer_active", lambda _: "fixture")
     monkeypatch.setattr(mod, "_run_stage_4_parity_and_workflow_refresh", lambda **_kw: s4)
     mod.run_compounding_iteration(manifest_dir=tmp_path, dry_run=True, live_ports=(), env={})
     heartbeat = json.loads((tmp_path / mod.STATUS_FILENAME).read_text(encoding="utf-8"))

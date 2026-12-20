@@ -372,6 +372,27 @@ def test_prewall_ab_benchmark_determinism_and_compounding_reflection_scoreboard(
     assert sb["prewall_sim_isolated"] is True
     assert sb["observational_postwall_only"] is True
     assert sb["compounding_verdict"] in {"IMPROVING", "PLATEAU", "REGRESSING"}
+    loss = {"baseline_pnl_usd": -5, "avoided_bleed_usd": 0}
+    unknown = {"baseline_pnl_usd": None, "avoided_bleed_usd": None}
+    assert reflection._compounding_verdict(0, -2, loss, unknown) == (
+        "REGRESSING",
+        {"paper": "BLEEDING", "live": "UNKNOWN"},
+    )
+    assert reflection._compounding_verdict(0, -2, unknown, loss) == (
+        "REGRESSING",
+        {"paper": "UNKNOWN", "live": "BLEEDING"},
+    )
+    partial = {"baseline_pnl_usd": None, "avoided_bleed_usd": 10}
+    for delta in (0, 1):
+        assert reflection._compounding_verdict(delta, -2, loss, partial) == (
+            "REGRESSING",
+            {"paper": "BLEEDING", "live": "UNKNOWN"},
+        )
+        assert reflection._compounding_verdict(delta, -2, partial, loss) == (
+            "REGRESSING",
+            {"paper": "UNKNOWN", "live": "BLEEDING"},
+        )
+    assert reflection._compounding_verdict(1, -2, unknown, partial)[0] == "PLATEAU"
     assert "ANDD" in sb["quarantined_symbols"]
     assert "ANT" in sb["quarantined_symbols"]
     assert sb["paper_counterfactual"]["observational_postwall_only"] is True

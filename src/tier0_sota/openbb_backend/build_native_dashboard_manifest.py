@@ -20,7 +20,6 @@ MANIFEST_DIR = Path(
     or (Path(os.environ.get("TIER0_DATA_ROOT", str(Path.cwd() / "data"))) / "manifests")
 )
 TEARSHEETS_DIR = MANIFEST_DIR / "tearsheets"
-TV_RECEIPT_PATH = MANIFEST_DIR / "tv_sota_pack" / "tv_mcp_sync_receipt.json"
 OUT_PATH = MANIFEST_DIR / "native_dashboard_manifest.json"
 OPENBB_PORT = int(os.environ.get("OPENBB_PORT", "6900"))
 OPENBB_BASE = os.environ.get("TIER0_OPENBB_BASE_URL", f"http://127.0.0.1:{OPENBB_PORT}")
@@ -170,15 +169,11 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
     )
     mar_token_protected = mar_code in (302, 303)
 
-    tv_doc: dict[str, Any] = {}
-    if TV_RECEIPT_PATH.is_file():
-        try:
-            tv_doc = json.loads(TV_RECEIPT_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            tv_doc = {}
-    tv_off = _as_dict(tv_doc.get("official_tv_mcp"))
-    tv_wl = _as_dict(tv_doc.get("cloud_watchlist"))
-    tv_pine = _as_dict(tv_doc.get("pine_cloud_validations"))
+    from tier0_sota.tv.tickets import read_ticket_pack
+
+    state, docs = read_ticket_pack(MANIFEST_DIR / "tv_sota_pack")
+    cloud = _as_dict(docs.get("tv_compounding_manifest", {}).get("tv_cloud_mcp_sync_summary"))
+    count = cloud.get("cloud_watchlist_symbol_count") if cloud.get("present") is True else None
 
     apps_path = Path(__file__).parent / "apps.json"
     obb_tabs = 6
@@ -311,10 +306,11 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "name": "TradingView Official MCP + Pine v6 Cockpit",
             "port": 443,
             "url": "https://mcp.tradingview.com/mcp",
-            "http_status": 200 if tv_off.get("authenticated") else 0,
-            "status": str(tv_off.get("status") or "UNKNOWN"),
+            "http_status": None,
+            "status": cloud.get("official_tv_mcp_status") or "UNKNOWN",
+            "reason": state["reason"] or ("MISSING_WATCHLIST_COUNT" if count is None else None),
             "primary_role": "Display-only Pine v6 cockpit, Supercharts Bar Replay & semi-auto alerts",  # noqa: E501
-            "counts_summary": f"pine_v6={len(tv_pine)}/4 | watchlist_id={tv_wl.get('watchlist_id', '357054653')} ({tv_wl.get('symbol_count', 0)} syms)",  # noqa: E501
+            "counts_summary": f"watchlist symbols={count}" if count is not None else None,
             "upstream_engine": "TradingView Official Streamable HTTP OAuth 2.1 MCP + pinescript-mcp 0.7.7",  # noqa: E501
             "zero_custom_html_js": True,
         },
