@@ -193,16 +193,12 @@ def funded_google_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 @pytest.fixture
-def fake_promptfoo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+def fake_promptfoo(tmp_path: Path) -> Any:
     """A fake promptfoo binary serving a three-case funded Google suite, all rows passing.
 
     It answers `--version`, honours `--filter-range`, logs each invocation with its argv,
     environment and working directory, and writes one result row per selected case.
     """
-    from scripts import run_promptfoo_live
     from tests import item827_support as support
 
-    fake = support.install_fake_promptfoo(tmp_path)
-    # Only the synthetic binary supports these positive contract tests.
-    monkeypatch.setattr(run_promptfoo_live, "_require_google_http_status", lambda: None)
-    return fake
+    return support.install_fake_promptfoo(tmp_path)

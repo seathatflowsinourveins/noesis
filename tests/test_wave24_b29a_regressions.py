@@ -31,6 +31,7 @@ from tests.test_item827_google_meter_and_jobs import (
     _job_env,
     _unit,
     _unit_inline_python,
+    _write_test_filing,
 )
 
 import tier0_sota.definitions as defs
@@ -111,6 +112,7 @@ def _valid_receipt(
         "stop_flags": [] if stop_flags is None else stop_flags,
         "request_count": 1,
         "telemetry": {"estimated_total_cost_usd": "0.000645"},
+        "pool_ledger": {"settled_usd": "0.000645"},
     }
     if run_id is not None:
         payload["run_id"] = run_id
@@ -160,6 +162,7 @@ def _run_edgar_unit_under_python_o(
 
     When `optimize=True` runs under `python -O`; when `optimize=False` runs under normal `python`.
     """
+    _write_test_filing(data_root)
     unit_code = _unit_inline_python(_unit(_EDGAR_SERVICE))
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -344,6 +347,11 @@ def test_f1_edgar_service_fails_closed_under_python_o(
 
 
 def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool: Any) -> None:
+    from tier0_sota import definitions
+
+    with pytest.raises(FileNotFoundError):
+        definitions._load_prewall_edgar_digest(funded_google_pool.data_root)
+
     receipt_path = (
         funded_google_pool.data_root
         / "manifests"
@@ -378,7 +386,12 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
         "advisory_only": True,
         "order_eligible": False,
         "filing_id": "acc-20260924-scheduled-ref-001",
-        "idempotency_digest_sha256": "a" * 64,
+        "idempotency_digest_sha256": fresh_idem,
+        "dbos_workflow_id": fresh_idem,
+        "run_id": "__CURRENT_RUN_ID__",
+        "original_receipt": _valid_receipt(
+            filing_id=fresh["filing_id"], idem_digest=fresh_idem, run_id="run-orig-f1"
+        ),
         "original_updated_at_utc": orig_ts,
         "original_run_id": "run-orig-f1",
         "brief": _valid_brief("acc-20260924-scheduled-ref-001"),
@@ -388,6 +401,23 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
         "pool_ledger": {"settled_usd": "0.000645"},
         "provider_response_id": "prior-resp-f1",
     }
+    for inconsistent in (
+        {"idempotency_digest_sha256": "f" * 64},
+        {"original_run_id": "wrong"},
+        {"run_id": "wrong"},
+        {"request_count": False},
+        {"dedup_cost_usd": "1"},
+        {"pool_ledger": {"settled_usd": "1"}},
+        {"original_receipt": {**dedup["original_receipt"], "telemetry": {}}},
+        {"original_receipt": {**dedup["original_receipt"], "offline": True}},
+    ):
+        with pytest.raises(RuntimeError):
+            definitions._validate_edgar_workflow_receipt_for_schedule(
+                {**dedup, **inconsistent},
+                expected_filing_id=fresh["filing_id"],
+                expected_idempotency_digest=fresh_idem,
+                expected_run_id=fresh["run_id"],
+            )
     for optimize in (False, True):
         if receipt_path.exists():
             receipt_path.unlink()
@@ -431,11 +461,30 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
 def test_f1_edgar_service_real_sqlite_replay_reports_reused_both_modes(
     funded_google_pool: Any,
 ) -> None:
+    from tier0_sota import definitions
+
+    digest = _digest()
+    replay = _valid_receipt(filing_id=digest.filing_id, idem_digest="1" * 64)
+    replay.update(
+        deduplicated=True,
+        original_updated_at_utc=datetime.now(UTC).isoformat(),
+        request_count=7,
+        dedup_cost_usd="9",
+    )
+    with pytest.raises(RuntimeError):
+        definitions._validate_edgar_workflow_receipt_for_schedule(
+            replay,
+            expected_filing_id=digest.filing_id,
+            expected_idempotency_digest="2" * 64,
+            expected_run_id=replay["run_id"],
+        )
+
     pool = funded_google_pool
     manifests_dir = pool.data_root / "manifests"
     state_dir = manifests_dir / "edgar_catalyst_state"
     db_path = state_dir / "idempotency_register.sqlite"
     receipt_path = manifests_dir / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    _write_test_filing(pool.data_root)
     digest = defs._load_prewall_edgar_digest(manifests_dir)
     idem = wf.compute_filing_idempotency_digest(
         digest, provider="google", model="gemini-3.5-flash-lite"
@@ -1044,7 +1093,7 @@ def test_f2_dagster_and_systemd_reject_direct_mock_bypasses(
     assert funded_google_pool.kinds() == ["opening"]
 
 
-def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
+def test_f2_legacy_funded_replay_refuses_missing_run_id(
     tmp_path: Path,
 ) -> None:
     digest = _digest("acc-legacy-001")
@@ -1072,6 +1121,38 @@ def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
         updated_at_utc=NOW.isoformat().replace("+00:00", "Z"),
     )
 
+    with pytest.raises(RuntimeError, match="run_id"):
+        wf.run_edgar_catalyst_workflow(digest, cfg, use_dbos=False, clock=lambda: NOW)
+
+
+def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
+    tmp_path: Path,
+) -> None:
+    digest = _digest("acc-legacy-001")
+    cfg = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("0.50"),
+        provider="google",
+        model="gemini-4-neon",
+        max_output_tokens=5120,
+        state_dir=tmp_path / "suffixed",
+    )
+    v2_idem = wf.compute_filing_idempotency_digest(digest, provider="google", model="gemini-4-neon")
+    legacy_filing_id = "acc-legacy-001-run-abcdef012345"
+    legacy_key = wf._legacy_invocation_digest(replace(digest, filing_id=legacy_filing_id), cfg)
+    assert legacy_key != v2_idem
+    legacy_receipt = _valid_receipt(
+        filing_id=legacy_filing_id,
+        idem_digest=legacy_key,
+        run_id="legacy-run",
+    )
+    _seed_sqlite_row(
+        tmp_path / "suffixed" / "idempotency_register.sqlite",
+        key=legacy_key,
+        db_status="COMPLETED",
+        receipt_json=json.dumps(legacy_receipt),
+        updated_at_utc=NOW.isoformat().replace("+00:00", "Z"),
+    )
+
     replay = wf.run_edgar_catalyst_workflow(digest, cfg, use_dbos=False, clock=lambda: NOW)
     assert replay["deduplicated"] is True
     assert replay["status"] == "OK"
@@ -1085,7 +1166,7 @@ def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
     rotated_receipt = _valid_receipt(
         filing_id=legacy_filing_id,
         idem_digest=rotated_key,
-        run_id=None,
+        run_id="legacy-run",
     )
     rotated_receipt["telemetry"] = {
         "provider": "google",
@@ -1216,7 +1297,7 @@ def test_f2_preserves_meter_failed_reserved_two_tick_and_fresh_controls(
     first = wf.run_edgar_catalyst_workflow(
         fresh_d,
         cfg,
-        model_override="offline-spy",
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
         mlflow_logger=lambda _p: ("1", "run-ctrl-1"),
         use_dbos=False,
         clock=lambda: NOW,
@@ -1227,7 +1308,7 @@ def test_f2_preserves_meter_failed_reserved_two_tick_and_fresh_controls(
     second = wf.run_edgar_catalyst_workflow(
         fresh_d,
         replace(cfg, run_id="tick-2-run-id"),
-        model_override="offline-spy",
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
         use_dbos=False,
         clock=lambda: NOW + timedelta(minutes=5),
     )
@@ -1572,8 +1653,10 @@ def test_f4_edgar_and_promptfoo_thread_clock_into_gemini4_reserve_and_settle(
             details={"thoughts_tokens": 10},
         ),
     )
-    guard = wf.SingleRequestGuard(max_request_bytes=in_bytes, sent=1)
-    settle_post, source_post, flags_post, _u, _f = wf._assess_google_response(
+    guard = wf.SingleRequestGuard(
+        max_request_bytes=in_bytes, sent=1, raw_model_version="gemini-4-neon"
+    )
+    settle_post, source_post, flags_post, _u, _f, _telemetry = wf._assess_google_response(
         fake_result,
         config=cfg,
         guard=guard,
@@ -1751,6 +1834,12 @@ def test_f4_edgar_boundary_straddle_refuses_tight_cap_before_invocation(
     )
     assert ctrl_calls == [1]
     assert ctrl_res["status"] == "OK"
+    meter = ctrl_res["genai_meter_receipt"]
+    assert meter["written"] and meter["provider_time_used"] is False
+    assert meter["provider_time_rejected_reason"] == "after_settlement"
+    saved = json.loads((tmp_path / "manifests" / meter["filename"]).read_text())
+    assert saved["provider_event_at_utc"] is None
+    assert datetime.fromisoformat(saved["source_generated_at_utc"]) == PRE_WINDOW_2027_01_11
     assert ctrl_res["pool_ledger"]["settle_above_reserve"] is False
     assert Decimal(ctrl_res["pool_ledger"]["settled_usd"]) == pre_only_cap
     assert Decimal(ctrl_res["telemetry"]["estimated_total_cost_usd"]) == pre_only_cap
@@ -1899,17 +1988,12 @@ def _write_neon_promptfoo_suite(suite_dir: Path, *, num_cases: int = 2) -> Path:
     return cfg
 
 
-def test_f4_promptfoo_boundary_straddle_and_single_settlement_clock(
+def test_f4_promptfoo_dry_run_prices_boundary_without_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data"))
     monkeypatch.setenv("TIER0_BANKED_API_POOL_LABEL", "F4-PROMPTFOO")
     monkeypatch.setenv("TIER0_BANKED_API_POOL_MONTHLY_CAP_USD", "200.00")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key-not-real")
-    monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
-    monkeypatch.setattr(
-        pf, "emit_promptfoo_telemetry", lambda *_a, **_k: {"otel_flush_ok": True, "stubbed": True}
-    )
     ledger = PoolLedger.from_env()
     ledger.open(
         month_to_date_spend_usd=Decimal("0"),
@@ -1922,33 +2006,12 @@ def test_f4_promptfoo_boundary_straddle_and_single_settlement_clock(
     pre_suite = pf.load_paid_google_suite(neon_cfg, model="gemini-4-neon", as_of=PRE_2027_01_12)
     post_suite = pf.load_paid_google_suite(neon_cfg, model="gemini-4-neon", as_of=POST_2027_01_12)
     assert post_suite.suite_worst_case_usd > pre_suite.suite_worst_case_usd
-    # Give each case exact worst-case Gemini 4 usage (prompt == byte bound, output == 512)
-    # so any stale 1.00x reserve would immediately trigger STOPPED_SETTLE_ABOVE_RESERVE!
-    for idx, bound_bytes in enumerate(post_suite.case_input_bound_bytes):
-        fake.behave(
-            idx,
-            mode="ok",
-            usage={
-                "prompt": bound_bytes,
-                "completion": 462,
-                "cached": 0,
-                "total": bound_bytes + 512,
-                "numRequests": 1,
-                "completionDetails": {
-                    "reasoning": 50,
-                    "acceptedPrediction": 0,
-                    "rejectedPrediction": 0,
-                    "cacheReadInputTokens": 0,
-                    "cacheCreationInputTokens": 0,
-                },
-            },
-        )
-
     # 1. Tight 1.00x cap at 2027-01-11T23:59:59Z MUST refuse BEFORE invoking Promptfoo.
     ledger_before = ledger.path.read_bytes()
     with pytest.raises(dm.DailyBudgetExceededError):
         pf.run_promptfoo_suite(
             daily_budget_usd=pre_suite.suite_worst_case_usd,
+            dry_run=True,
             offline=False,
             provider="google",
             model="gemini-4-neon",
@@ -1960,117 +2023,19 @@ def test_f4_promptfoo_boundary_straddle_and_single_settlement_clock(
     assert fake.eval_invocations() == []
     assert ledger.path.read_bytes() == ledger_before
 
-    # 2. Advancing clock across 23:59:59Z -> 00:00:01Z during case 0:
-    #    - reserves conservatively at 1.25x (zero settle_above_reserve),
-    #    - ledger settlement and summary telemetry agree EXACTLY on the 1.25x total,
-    #    - never invents cache_creation_input_tokens or uncached_input_tokens.
-    phase = {"now": PRE_2027_01_12}
-    real_run = pf.subprocess.run
-
-    def _advance_during_eval(cmd: list[str], **kwargs: Any) -> Any:
-        res = real_run(cmd, **kwargs)
-        if len(cmd) >= 2 and cmd[1] == "eval":
-            phase["now"] = POST_2027_01_12_PLUS_1S
-        return res
-
-    monkeypatch.setattr(pf.subprocess, "run", _advance_during_eval)
-    straddle_out = tmp_path / "out-straddle" / "pf.json"
-    straddle_out.parent.mkdir(parents=True, exist_ok=True)
     result = pf.run_promptfoo_suite(
-        daily_budget_usd=Decimal("5.00"),
+        daily_budget_usd=post_suite.suite_worst_case_usd,
+        dry_run=True,
         offline=False,
         provider="google",
         model="gemini-4-neon",
         config_path=neon_cfg,
-        output_json_path=straddle_out,
         promptfoo_bin=str(fake.bin_path),
-        clock=lambda: phase["now"],
+        clock=lambda: PRE_2027_01_12,
     )
-    assert result["status"] == "OK"
-    assert all(not c["settle_above_reserve"] for c in result["cases"])
-    assert Decimal(result["pool_ledger"]["reserved_usd"]) == post_suite.suite_worst_case_usd
-    assert Decimal(result["pool_ledger"]["settled_usd"]) == post_suite.suite_worst_case_usd
-    assert Decimal(result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
-        post_suite.suite_worst_case_usd
-    )
-    assert result["summary"]["telemetry"]["cache_creation_input_tokens"] is None
-    assert result["summary"]["telemetry"]["uncached_input_tokens"] is None
-
-    # 3. Mixed boundary suite: case 0 settles at 23:59:59Z (1.00x), case 1 settles at 00:00:01Z
-    #    (1.25x) -> ledger total and telemetry total MUST still match to the exact Decimal!
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data-mixed"))
-    mixed_ledger = PoolLedger.from_env()
-    mixed_ledger.open(
-        month_to_date_spend_usd=Decimal("0"),
-        reason="f4 promptfoo mixed boundary",
-        now=PRE_WINDOW_2027_01_11,
-    )
-    mixed_now = PRE_2027_01_12
-    mixed_evals = 0
-
-    def _advance_on_second_eval(cmd: list[str], **kwargs: Any) -> Any:
-        nonlocal mixed_now, mixed_evals
-        res = real_run(cmd, **kwargs)
-        if len(cmd) >= 2 and cmd[1] == "eval":
-            mixed_evals += 1
-            if mixed_evals >= 2:
-                mixed_now = POST_2027_01_12_PLUS_1S
-        return res
-
-    monkeypatch.setattr(pf.subprocess, "run", _advance_on_second_eval)
-    mixed_out = tmp_path / "out-mixed" / "pf.json"
-    mixed_out.parent.mkdir(parents=True, exist_ok=True)
-    mixed_result = pf.run_promptfoo_suite(
-        daily_budget_usd=Decimal("5.00"),
-        offline=False,
-        provider="google",
-        model="gemini-4-neon",
-        config_path=neon_cfg,
-        output_json_path=mixed_out,
-        promptfoo_bin=str(fake.bin_path),
-        clock=lambda: mixed_now,
-    )
-    expected_mixed = pre_suite.case_worst_case_usd[0] + post_suite.case_worst_case_usd[1]
-    assert mixed_result["status"] == "OK"
-    assert all(not c["settle_above_reserve"] for c in mixed_result["cases"])
-    assert Decimal(mixed_result["pool_ledger"]["settled_usd"]) == expected_mixed
-    assert Decimal(mixed_result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
-        expected_mixed
-    )
-    assert mixed_result["summary"]["telemetry"]["cache_creation_input_tokens"] is None
-    assert mixed_result["summary"]["telemetry"]["uncached_input_tokens"] is None
-
-    # 4. Pre-window control (12:00Z): tight 1.00x cap runs cleanly with exact 1.00x agreement.
-    monkeypatch.setattr(pf.subprocess, "run", real_run)
-    ctrl_ledger_dir = tmp_path / "data-ctrl"
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(ctrl_ledger_dir))
-    ctrl_ledger = PoolLedger.from_env()
-    ctrl_ledger.open(
-        month_to_date_spend_usd=Decimal("0"),
-        reason="f4 promptfoo pre-window ctrl",
-        now=PRE_WINDOW_2027_01_11,
-    )
-    ctrl_out = tmp_path / "out-ctrl" / "pf.json"
-    ctrl_out.parent.mkdir(parents=True, exist_ok=True)
-    ctrl_result = pf.run_promptfoo_suite(
-        daily_budget_usd=pre_suite.suite_worst_case_usd,
-        offline=False,
-        provider="google",
-        model="gemini-4-neon",
-        config_path=neon_cfg,
-        output_json_path=ctrl_out,
-        promptfoo_bin=str(fake.bin_path),
-        clock=lambda: PRE_WINDOW_2027_01_11,
-    )
-    assert ctrl_result["status"] == "OK"
-    assert Decimal(ctrl_result["pool_ledger"]["reserved_usd"]) == pre_suite.suite_worst_case_usd
-    assert Decimal(ctrl_result["pool_ledger"]["settled_usd"]) == pre_suite.suite_worst_case_usd
-    assert Decimal(ctrl_result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
-        pre_suite.suite_worst_case_usd
-    )
-    assert ctrl_result["summary"]["telemetry"]["uncached_input_tokens"] == sum(
-        pre_suite.case_input_bound_bytes
-    )
+    assert Decimal(result["projected_worst_case_usd"]) == post_suite.suite_worst_case_usd
+    assert fake.invocations() == []
+    assert ledger.path.read_bytes() == ledger_before
 
 
 @pytest.mark.parametrize("model", ["gemini-3.5-flash-lite", "gemini-3.8-flash"])

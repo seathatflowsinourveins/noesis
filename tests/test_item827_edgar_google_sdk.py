@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
-import os
 import stat
 import warnings
 from collections.abc import Callable
@@ -257,9 +256,9 @@ def _parse_in_memory(body: dict[str, Any], tier: str, guard: wf.SingleRequestGua
     [
         ("match", MODEL, "standard", MODEL, MODEL, False, []),
         ("mismatch", "other", "standard", "other", "other", False, ["served_model_mismatch"]),
-        ("absent", None, "standard", "UNKNOWN", MODEL, True, []),
-        ("null", None, "standard", "UNKNOWN", MODEL, True, []),
-        ("empty", "", "standard", "UNKNOWN", MODEL, True, []),
+        ("absent", None, "standard", "UNKNOWN", MODEL, True, ["served_model_mismatch"]),
+        ("null", None, "standard", "UNKNOWN", MODEL, True, ["served_model_mismatch"]),
+        ("empty", "", "standard", "UNKNOWN", MODEL, True, ["served_model_mismatch"]),
         ("spaces", "  ", "standard", "UNKNOWN", "  ", False, ["served_model_mismatch"]),
         ("priority", MODEL, "priority", MODEL, MODEL, False, ["service_tier_not_standard"]),
         ("flex", MODEL, "flex", MODEL, MODEL, False, ["service_tier_not_standard"]),
@@ -292,7 +291,7 @@ def test_model_evidence_preserves_the_assessment(
         del body["usageMetadata"]
     guard = wf.SingleRequestGuard(max_request_bytes=10_000, sent=1)
     result = _parse_in_memory(body, tier, guard)
-    amount, source, stops, usage, facts = wf._assess_google_response(
+    amount, source, stops, usage, facts, _telemetry = wf._assess_google_response(
         result, config=evidence_context.config, guard=guard, reserved_usd=Decimal("0.0037573")
     )
     receipt = wf._run_emit_step_impl(
@@ -485,6 +484,10 @@ def test_an_error_status_is_one_request_settled_at_the_worst_case(
     with pytest.raises(wf.PaidCallStoppedError) as raised:
         _run(pool, tmp_path)
     assert len(wire.requests) == 1
+    meter = pool.data_root / "manifests" / "genai_otel_meter_receipt.v1.json"
+    observations = json.loads(meter.read_text())["observations"]
+    assert len(observations) == 1
+    assert observations[0]["provider"] == "google"
     assert raised.value.http_status == status
     # Told apart by the HTTP status code: the body's status string is the same for both.
     assert raised.value.stop_reason == reason
@@ -828,6 +831,14 @@ def test_unknown_usage_settles_at_the_worst_case_not_at_zero(
     assert receipt["pool_ledger"]["usage_source"] == "reserved_worst_case"
     assert len(wire.requests) == 1
     _assert_stopped_at_worst_case(pool, tmp_path)
+    replay = _run(pool, tmp_path)
+    assert replay["original_receipt"] == receipt
+    assert replay["original_usage_status"] == "UNMEASURED"
+    assert replay["dedup_cost_usd"] == "0" and len(wire.requests) == 1
+    for key in ("reserved_worst_case_usd", "settled_usd"):
+        altered = {**receipt, "pool_ledger": {**receipt["pool_ledger"], key: "9.99"}}
+        with pytest.raises(RuntimeError):
+            wf.validate_original_edgar_settlement(altered)
 
 
 def test_a_usage_extraction_warning_is_an_error_and_settles_at_the_worst_case(
@@ -910,6 +921,31 @@ def test_a_telemetry_failure_after_the_call_keeps_the_settle_and_is_not_ok(
 def test_no_request_is_sent_when_the_monthly_cap_is_reached(
     funded_google_pool: Any, wire: Wire, tmp_path: Path
 ) -> None:
+    for provider, model in (
+        ("anthropic", "claude-opus-5-5"),
+        ("openai", "gpt-6.3-astra"),
+        ("anthropic", "claude-fable-5-2"),
+        ("google", MODEL),
+    ):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(pydantic_ai, "Agent", lambda **kw: pytest.fail("unguarded agent"))
+            patch.setattr(
+                wf, "_build_live_pydantic_ai_model", lambda *a, **kw: object(), raising=False
+            )
+            patch.setattr(wf.PoolLedger, "from_env", lambda **kw: pytest.fail("unexpected ledger"))
+            with pytest.raises((PermissionError, ValueError)):
+                wf.run_edgar_catalyst_workflow(
+                    _digest(),
+                    _config(
+                        tmp_path,
+                        provider=provider,
+                        model=model,
+                        pool_remaining_above_floor_usd=Decimal("10"),
+                    ),
+                    use_dbos=False,
+                    model_override="google-gla:gemini-4-hydrogen" if provider == "google" else None,
+                )
+
     pool = funded_google_pool
     target = Decimal("25.00") - _worst_case(tmp_path) + Decimal("0.0000001")
     pool.ledger.adjust(amount_usd=target - Decimal("4.84"), reason="test: near cap", now=pool.now)
@@ -987,33 +1023,87 @@ def test_a_completed_filing_is_replayed_without_a_request_a_key_or_a_ledger(
 # --- The meter receipt ---------------------------------------------------------------------------
 
 
-def test_google_observation_is_not_published_to_the_meter_receipt(
+def test_over_budget_settlement_is_metered_final_and_never_retried(
     funded_google_pool: Any, wire: Wire, tmp_path: Path
 ) -> None:
     pool = funded_google_pool
+    wire.body = _ok_body(
+        usageMetadata={
+            "promptTokenCount": 10000,
+            "candidatesTokenCount": 10000,
+            "totalTokenCount": 20000,
+        }
+    )
+    config: dict[str, Any] = {
+        "daily_budget_usd": Decimal("0.02"),
+        "genai_meter_receipt_dir": tmp_path / "meter",
+    }
+    receipt = _run(pool, tmp_path, **config)
+    assert receipt["status"] == "STOPPED_SETTLE_ABOVE_RESERVE"
+    assert "daily_budget_exceeded" in receipt["stop_flags"]
+    assert receipt["genai_meter_receipt"]["written"]
+    assert Decimal(_settle(pool)["amount_usd"]) > Decimal("0.02")
+    assert _run(pool, tmp_path, **config)["original_receipt"] == receipt
+    assert len(wire.requests) == 1
+
+
+def test_paid_edgar_refuses_proxy_before_reserving(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BANKED_API_TRANSPORT", "omniroute-direct")
+    monkeypatch.setenv("OMNIROUTE_EMERGENCY_FALLBACK", "false")
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:20128")
+    with pytest.raises(PermissionError, match="omniroute-direct"):
+        _run(funded_google_pool, tmp_path)
+    assert funded_google_pool.kinds() == ["opening"]
+    assert not wire.requests
+
+
+def test_missing_wire_model_stops_without_credit_and_keeps_receipt(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    del wire.body["modelVersion"]
+    receipt = _run(funded_google_pool, tmp_path)
+    assert receipt["status"] == "STOPPED_SERVED_MODEL_MISMATCH"
+    assert receipt["google_response"]["served_model"] == "UNKNOWN"
+    assert receipt["genai_meter_receipt"]["written"]
+    _assert_stopped_at_worst_case(funded_google_pool, tmp_path)
+
+
+def test_google_edgar_requires_and_publishes_item_500_receipt(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The historical exclusion is reversed. Refuse missing or unusable destinations."""
+    pool = funded_google_pool
+    with monkeypatch.context() as patch:
+        patch.delenv("TIER0_DATA_ROOT", raising=False)
+        patch.delenv("TIER0_GENAI_METER_RECEIPT_DIR", raising=False)
+        with pytest.raises(PermissionError, match="Item 500"):
+            _run(pool, tmp_path)
+    broken = tmp_path / "broken"
+    (broken / "genai_otel_meter_receipt.v1.json").mkdir(parents=True)
+    with pytest.raises(ValueError, match="Item 500"):
+        _run(pool, tmp_path, genai_meter_receipt_dir=broken)
+    assert not wire.requests
+
     receipt_dir = tmp_path / "meter-receipts"
     receipt = _run(pool, tmp_path, genai_meter_receipt_dir=receipt_dir)
     assert receipt["status"] == "OK"
-    assert receipt["genai_meter_receipt"] == {
-        "written": False,
-        "status": "skipped",
-        "skipped_reason": "google_provider_not_accepted_by_live_meter_receipt",
-        "observation_count": 0,
-        "error": None,
-    }
-    assert not receipt_dir.exists()
-    assert list(tmp_path.rglob("genai_otel_meter_receipt*")) == []
-    assert list(Path(os.environ["TIER0_DATA_ROOT"]).rglob("genai_otel_meter_receipt*")) == []
+    assert receipt["genai_meter_receipt"]["written"]
+    assert receipt["genai_meter_receipt"]["observation_count"] == 1
+    data = json.loads((receipt_dir / receipt["genai_meter_receipt"]["filename"]).read_text())
+    assert data["observations"][0]["provider"] == "google"
 
 
 def test_edgar_timer_two_run_ids_one_funded_submission(
     funded_google_pool: Any,
     wire: Wire,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from contextlib import redirect_stdout
     from dataclasses import replace
     from datetime import UTC, datetime
+    from io import StringIO
 
     from tests.test_item827_google_meter_and_jobs import (
         _EDGAR_SERVICE,
@@ -1052,15 +1142,19 @@ def test_edgar_timer_two_run_ids_one_funded_submission(
     monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_run)
     code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
     path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
-    capsys.readouterr()
-    exec(code, {})  # noqa: S102
-    first_stdout = json.loads(capsys.readouterr().out)
+
+    # DBOS keeps its stderr handler between initializations. Capture only the CLI stdout.
+    def run_timer() -> dict[str, Any]:
+        with redirect_stdout(StringIO()) as output:
+            exec(code, {})  # noqa: S102
+        return json.loads(output.getvalue())
+
+    first_stdout = run_timer()
     assert first_stdout["status"] == "OK" and first_stdout["deduplicated"] is False
     first = json.loads(path.read_text())["workflow_receipt"]
     assert first["status"] == "OK" and first["deduplicated"] is False
     ledger = pool.ledger.path.read_bytes()
-    exec(code, {})  # noqa: S102
-    replay_stdout = json.loads(capsys.readouterr().out)
+    replay_stdout = run_timer()
     replay_raw = path.read_text()
     replay = json.loads(replay_raw)
     assert replay_stdout["status"] == "REUSED" and replay_stdout["deduplicated"] is True
@@ -1295,8 +1389,11 @@ def test_item1242_mismatched_brief_accession_never_publishes_ok_sdk_workflow_sys
         assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 1
 
     # 3. Dagster op path (fresh isolated data_root for a fresh Dagster call + Tick 2 replay).
+    from tests.test_item827_google_meter_and_jobs import _write_test_filing
+
     dag_root = tmp_path / "dagster-mismatched-root"
     (dag_root / "manifests").mkdir(parents=True, exist_ok=True)
+    _write_test_filing(dag_root)
     dag_ledger = dag_root / "manifests" / pool.ledger.path.name
     dag_ledger.write_bytes(ledger_after_sys_tick1)
     dag_ledger.chmod(0o600)

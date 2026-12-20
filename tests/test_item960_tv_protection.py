@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +16,7 @@ from tests.alpaca_sim import FaultInjectingAlpacaSim as Sim
 
 from tier0_sota.live import execution as ex
 from tier0_sota.live import paper_farm as pf
+from tier0_sota.tv import bridge
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 
@@ -57,6 +59,10 @@ def _confirmed(
         qty=1,
         semi_auto_confirmed=False,
     )
+    if case in {"pine", "publisher"}:
+        payload["data_source"] = "tradingview_pine_v6"
+    elif case != "no_source":
+        payload["data_source"] = "alpaca_sip"
     if live:
         payload["venue_profile"] = ex.engine.LIVE_TIERED_VENUE_ID
     get = sim.get_order_by_id
@@ -114,10 +120,20 @@ def _confirmed(
 
     kwargs: dict[str, Any] = dict(alert_id=alert, qty=3, now_utc=sim.now, dry_run=preview)
     quotes = tiers._FreshQuotes(sim.now)
+    staged = root / "shared" if live else root
+    staged.mkdir(parents=True, exist_ok=True)
+    # Only the staging writer decides the contract form. Payload fields cannot override it.
+    if case == "pine":
+        with pytest.raises(ValueError, match="input_form"):
+            bridge.TvAlertV1.model_validate({**payload, "input_form": "tv_decision11_intake"})
+    contract = bridge.extract_active_preset_contract(
+        payload, input_form="tv_decision11_intake" if case == "publisher" else "tv_alert_v1"
+    )
+    (staged / "staged_tv_presets.json").write_text(
+        json.dumps({"presets": [payload], "preset_contracts_by_alert_id": {alert: contract}})
+    )
+    assert ex._load_staged_tv_preset(staged, alert)[0] == payload  # display stays available
     with (
-        mock.patch.object(
-            ex, "_load_staged_tv_preset", return_value=(payload, root / "synthetic.json")
-        ),
         mock.patch.object(ex.runner, "verify_live_environment", return_value=False),
         mock.patch.object(ex, "cost_calibration_allows_entry", return_value=True),
         mock.patch.object(ex, "verify_paper_environment", return_value=None),
@@ -152,6 +168,11 @@ def _confirmed(
 
 @pytest.mark.parametrize("live", [True, False])
 def test_confirmed_fill_missing_child(tmp_path: Path, live: bool) -> None:
+    with pytest.raises(PermissionError, match="TradingView"):
+        _confirmed(tmp_path / "legacy", "pine", live=live)
+    with pytest.raises(PermissionError, match="TradingView"):
+        _confirmed(tmp_path / "unknown", "no_source", live=live, preview=True)
+    _confirmed(tmp_path / "scan", "publisher", live=live, preview=True)
     receipt, sim, farm = _confirmed(tmp_path, "missing", live=live)
     assert receipt["protection_status"] == "PROTECTION_PENDING"
     assert receipt["eligible_qty"] == 0 and receipt["unresolved_qty"] == 3

@@ -175,7 +175,7 @@ def _make_fake_broker(
                 legs=legs,
                 replaced_by=None,
                 submitted_at=now_fill,
-                filled_at=now_fill - timedelta(seconds=30),
+                filled_at=now_fill,
             )
             if getattr(req, "stop_price", None) is not None:
                 ord_obj.status = SimpleNamespace(value="new")
@@ -809,13 +809,14 @@ def test_submit_confirmed_tv_preset_and_mcp_surfacing(
         "reentry_cooldown_secs": 60,
         "strategy_id": "SignalExecutionStrategy",
         "semi_auto_confirmed": False,
-        "data_source": "tradingview_pine_v6",
+        "data_source": "alpaca_sip",
     }
     staged = stage_tv_alert_preset(
         alert_preset,
         staged_path=staged_path,
         watchlist_path=tmp_path / "missing_wl.json",
         venue="ALPACA",
+        expected_source="alpaca_sip",
         live_intake=False,
     )
     alert_id = str(staged["alert_id"])
