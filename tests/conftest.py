@@ -13,15 +13,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 # Collection imports discovery before fixtures run. Give each process (including
 # every xdist worker) private roots for defaults captured at import time.
 _collection_dir = tempfile.TemporaryDirectory(prefix="noesis-collection-")
 atexit.register(_collection_dir.cleanup)
 _root = Path(_collection_dir.name)
+_home = _root / "home"
+_home.mkdir(mode=0o700)
+(_home / "run").mkdir(mode=0o700)
 NO_MLFLOW_SERVER_URI = "http://127.0.0.1:9"
 os.environ.update(
+    HOME=str(_home),
+    XDG_CONFIG_HOME=str(_home / ".config"),
+    XDG_DATA_HOME=str(_home / ".local" / "share"),
+    XDG_STATE_HOME=str(_home / ".local" / "state"),
+    XDG_CACHE_HOME=str(_home / ".cache"),
+    XDG_RUNTIME_DIR=str(_home / "run"),
+    XDG_CONFIG_DIRS=str(_home / ".config"),
+    XDG_DATA_DIRS=str(_home / ".local" / "share"),
     TIER0_DATA_ROOT=str(_root / "data"),
     SOTA_DATA_ROOT=str(_root / "data"),
     TIER0_MARKET_DATA_ROOT=str(_root / "data" / "prewall-lake"),
@@ -36,11 +45,17 @@ for _name in (
     "TIER0_LIVE_MANIFEST_DIR",
     "TIER0_OPTUNA_STORAGE",
     "TIER0_OPTUNA_STORAGE_URL",
+    "TIER0_CALIBRATION_PIN_PATH",
+    "TIER0_MOUNTINFO_PATH",
+    "RUNTIME_DIRECTORY",
+    "CACHE_DIRECTORY",
     "DUCKDB_TEMP_DIRECTORY",
 ):
     os.environ.pop(_name, None)
 os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
 os.environ.setdefault("DO_NOT_TRACK", "true")
+
+import pytest  # noqa: E402
 
 # A live Alpaca key id: "AK" followed by 16 or more upper-case alphanumerics.
 _LIVE_KEY_PATTERN = re.compile(r"AK[A-Z0-9]{16,}")

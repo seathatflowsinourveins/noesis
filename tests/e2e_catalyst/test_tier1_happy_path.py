@@ -733,7 +733,7 @@ def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) ->
     prev_ts = -1
     for marker in markers:
         ts = marker["time"]
-        assert isinstance(ts, int) and 0 < ts < 10_000_000_000 and ts > prev_ts
+        assert isinstance(ts, int) and 0 < ts < 10_000_000_000 and ts >= prev_ts
         prev_ts = ts
 
     plugin_manifest, plugin_js_source, _plugin_dir = load_finos_catalyst_plugin_evidence(
@@ -743,7 +743,7 @@ def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) ->
     openbb_widgets = normalize_openbb_widget_specs(widget_spec_fn())
     ast_violations = count_zero_self_invention_violations(REPO_ROOT)
     _, base_prom = performance.export_prometheus_metrics({"per_lane": {}, "summary": {}})
-    cat_prom = export_cat_metrics()
+    cat_prom = export_cat_metrics(feed_staleness_seconds={"sec_edgar": 120.0})
     emitted_metrics = tuple(
         sorted(
             set(parse_prometheus_metric_names(base_prom))
@@ -888,7 +888,7 @@ def test_t1_f5_06_agent_as_judge_r2_sota_rubric_pass(tmp_path: Path) -> None:
     openbb_widgets = normalize_openbb_widget_specs(widget_spec_fn())
     ast_violations = count_zero_self_invention_violations(REPO_ROOT)
     _, base_prom = performance.export_prometheus_metrics({"per_lane": {}, "summary": {}})
-    cat_prom = export_cat_metrics()
+    cat_prom = export_cat_metrics(feed_staleness_seconds={"sec_edgar": 120.0})
     emitted_metrics = tuple(
         sorted(
             set(parse_prometheus_metric_names(base_prom))

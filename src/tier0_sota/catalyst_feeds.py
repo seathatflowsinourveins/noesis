@@ -1286,7 +1286,7 @@ def _sec_events(
         return []
     as_of_dt = _ns_to_utc_dt(as_of_ns)
     min_known_ns = (
-        as_of_ns - max(1, int(lookback_days)) * 86_400_000_000_000
+        (as_of_ns // 86_400_000_000_000 - max(1, int(lookback_days)) + 1) * 86_400_000_000_000
         if lookback_days is not None
         else None
     )

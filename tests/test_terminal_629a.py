@@ -1187,6 +1187,8 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(
     assert res_internal["ok"] is True
     assert res_internal["feed_status"] == "CURRENT"
 
+    # Keep the isolated HOME outside the temp root allowed by this MCP instance.
+    monkeypatch.setattr(mcp_mod, "gettempdir", lambda: str(tmp_path))
     # 3. Runner-depth-independent manifest-directory confinement rejects traversals & escapes
     sibling_escape_dir = f"{tmp_path}/../sibling_escape"
     depth_independent_escape = os.path.join(

@@ -706,6 +706,25 @@ def test_feed_filing_clocks_and_items(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_feed_plan_and_bar_instants(
     tmp_path: Path, subtests: pytest.Subtests, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import os
+
+    from tier0_sota.openbb_backend.display_store import DISPLAY_ROOT
+
+    home = Path.home()
+    assert home.is_dir() and home.parent.name.startswith("noesis-collection-")
+    assert DISPLAY_ROOT.is_relative_to(home)
+    for key in ("CONFIG", "CACHE", "DATA", "STATE"):
+        assert Path(os.environ[f"XDG_{key}_HOME"]).is_relative_to(home)
+    assert Path(os.environ["XDG_RUNTIME_DIR"]).is_relative_to(home)
+    assert (
+        not {
+            "TIER0_CALIBRATION_PIN_PATH",
+            "TIER0_MOUNTINFO_PATH",
+            "RUNTIME_DIRECTORY",
+            "CACHE_DIRECTORY",
+        }
+        & os.environ.keys()
+    )
     # Both optional SEC tables must resolve inside this test's empty public-tables.
     monkeypatch.setattr(feeds, "DEFAULT_MARKET_DATA_ROOT", tmp_path)
     known = _iso_ns("2026-09-01T12:00:00Z")
@@ -1040,7 +1059,9 @@ def test_feed_caller_errors(
             metrics = {
                 m.name for r in data.resource_metrics for s in r.scope_metrics for m in s.metrics
             }
-            assert {"tier0.catalyst.events_total", "tier0.host.tmp.used_pct"} <= metrics
+            assert "tier0.host.tmp.used_pct" in metrics
+            assert ("tier0.catalyst.events_total" in metrics) == bool(seen[-1].events)
+            assert "tier0.catalyst.feed_staleness_seconds" not in metrics
             return metrics
         finally:
             provider.shutdown()
@@ -1084,7 +1105,9 @@ def test_feed_caller_errors(
             metrics = publish(mdir)
             if label == "healthy":
                 expected = metrics
-            assert metrics == expected
+            assert metrics <= expected
+            if not seen[-1].events:
+                assert "tier0.catalyst.incentive_leverage_cap" not in metrics
             if label in ("source", "incentive", "licence"):
                 assert [e.event_id for e in seen[-1].events if e.symbol] == ["F2"]
             assert seen[-1].metadata[f"{source}_unreadable_count"] == bad
@@ -1615,6 +1638,23 @@ def test_discovery_extensions_and_unreadable_filing_counts(tmp_path: Path) -> No
     assert "2026-06-19" not in macro_cal["xnys_quad_opex_dates"]
 
     filings = tmp_path / "broken.parquet"
+    edge = _iso_ns("2026-09-25T00:00:00Z")
+    pl.DataFrame(
+        {
+            "cik": [9100001] * 2,
+            "form": ["10-K"] * 2,
+            "filed": ["2026-09-24", "2026-09-25"],
+            "accepted": [edge - 1, edge],
+        }
+    ).write_parquet(filings)
+    for cutoff in (provenance.PREWALL_FIT_MAX_UTC_NS, _iso_ns("2026-10-01T12:00:00Z")):
+        events = feeds.load_sec_catalyst_schedule(
+            sec_filings_path=filings,
+            sec_symbols_path=paths["sec_symbols"],
+            as_of_ns=cutoff,
+            lookback_days=7,
+        )
+        assert [event.known_at_ns for event in events] == [edge]
     pl.DataFrame(
         {
             "cik": [9100001] * 4,
@@ -1711,7 +1751,7 @@ def test_dagster_catalyst_schedule_asset_and_provenance_export(
     assert set(finos_doc["category_counts"]) == {c.value for c in cat.CatalystCategory}
     marker_times = [m["time"] for m in finos_doc["lwc_markers"]]
     assert marker_times == sorted(marker_times)
-    assert len(marker_times) == len(set(marker_times))
+    assert len(marker_times) == len(finos_doc["openbb_rows"])
     assert all(isinstance(t, int) and 0 < t <= 10_000_000_000 for t in marker_times)
 
     # The actual published file must exclude sealed and unreadable evidence (B07).

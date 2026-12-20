@@ -381,11 +381,10 @@ def build_linked_radar_rows(
     )
     from tier0_sota.catalysts import read_finos_catalyst_schedule
 
-    cat_doc = (
-        None
-        if catalyst_events
-        else read_finos_catalyst_schedule(_load_json(mdir / "finos_catalyst_schedule.json"))
-    )
+    cat_doc = None
+    if not catalyst_events:
+        path = mdir / "finos_catalyst_schedule.json"
+        cat_doc = read_finos_catalyst_schedule((_load_json(path) or {}) if path.exists() else None)
     cat_by_sym = _extract_catalyst_map(
         cat_doc=cat_doc if isinstance(cat_doc, Mapping) else None,
         explicit_events=catalyst_events,

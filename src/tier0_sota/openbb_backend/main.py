@@ -8938,27 +8938,37 @@ def _load_finos_catalyst_schedule() -> dict[str, Any]:
     from tier0_sota.catalysts import read_finos_catalyst_schedule
 
     path = MANIFEST_DIR / "finos_catalyst_schedule.json"
-    raw = _load_json(path, {}, allowed_root=MANIFEST_DIR) if path.exists() else None
+    raw = (_load_json(path, {}, allowed_root=MANIFEST_DIR) or {}) if path.exists() else None
     return read_finos_catalyst_schedule(raw)
 
 
-def _catalyst_page(response: Response) -> dict[str, Any]:
+def _catalyst_page(response: Response) -> tuple[dict[str, Any], Response]:
     """Keep the native table response a list even when the export is unavailable."""
     payload = _load_finos_catalyst_schedule()
     response.headers["X-Catalyst-Status"] = payload["summary"]["status"]
     response.headers["X-Catalyst-Reason"] = payload["summary"]["reason"]
-    return payload
+    return payload, response
 
 
-_CatalystPage = Annotated[dict[str, Any] | None, Depends(_catalyst_page)]
+_CatalystPage = Annotated[tuple[dict[str, Any], Response] | None, Depends(_catalyst_page)]
+
+
+def _catalyst_table(
+    page: _CatalystPage, rows: list[dict[str, Any]], reason: str
+) -> list[dict[str, Any]]:
+    if page and not rows and page[0]["openbb_rows"]:
+        response = page[1]
+        response.headers["X-Catalyst-Status"] = "empty"
+        response.headers["X-Catalyst-Reason"] = reason
+    return rows
 
 
 @app.get("/tier0/catalyst-schedule")
 def get_catalyst_schedule(
-    category: str = "ALL", payload: _CatalystPage = None
+    category: str = "ALL", page: _CatalystPage = None
 ) -> list[dict[str, Any]]:
     """Declarative AgGrid rows from finos_catalyst_schedule.json (ADR-0043)."""
-    payload = payload or _load_finos_catalyst_schedule()
+    payload = page[0] if page else _load_finos_catalyst_schedule()
     cit_map = {
         str(c.get("citation_id") or ""): c
         for c in payload["upstream_citations"]
@@ -8987,13 +8997,13 @@ def get_catalyst_schedule(
                 }
             )
         )
-    return rows
+    return _catalyst_table(page, rows, "No events in the selected category")
 
 
 @app.get("/tier0/catalyst-incentive-factors")
-def get_catalyst_incentive_factors(payload: _CatalystPage = None) -> list[dict[str, Any]]:
+def get_catalyst_incentive_factors(page: _CatalystPage = None) -> list[dict[str, Any]]:
     """Pre-planned L/S auto-leverage and lossless trailing incentive factors (ADR-0043)."""
-    payload = payload or _load_finos_catalyst_schedule()
+    payload = page[0] if page else _load_finos_catalyst_schedule()
     rows: list[dict[str, Any]] = []
     for fac in payload["incentive_factors"]:
         if not isinstance(fac, dict):
@@ -9017,13 +9027,13 @@ def get_catalyst_incentive_factors(payload: _CatalystPage = None) -> list[dict[s
                 }
             )
         )
-    return rows
+    return _catalyst_table(page, rows, "No incentive factors for these events")
 
 
 @app.get("/tier0/catalyst-research-insights")
-def get_catalyst_research_insights(payload: _CatalystPage = None) -> list[dict[str, Any]]:
+def get_catalyst_research_insights(page: _CatalystPage = None) -> list[dict[str, Any]]:
     """Off-hot-path multi-model research insights & OSI upstream citations (ADR-0043)."""
-    payload = payload or _load_finos_catalyst_schedule()
+    payload = page[0] if page else _load_finos_catalyst_schedule()
     cit_map = {
         str(c.get("citation_id") or ""): c
         for c in payload["upstream_citations"]
@@ -9056,13 +9066,13 @@ def get_catalyst_research_insights(payload: _CatalystPage = None) -> list[dict[s
                 }
             )
         )
-    return rows
+    return _catalyst_table(page, rows, "No research insights supplied")
 
 
 @app.get("/tier0/catalyst-schedule/full")
-def get_catalyst_schedule_full() -> dict[str, Any]:
+def get_catalyst_schedule_full(page: _CatalystPage = None) -> dict[str, Any]:
     """Full declarative tier0.finos-catalyst-schedule.v1 payload."""
-    return _sanitize_tier1_obj(_load_finos_catalyst_schedule())
+    return _sanitize_tier1_obj(page[0] if page else _load_finos_catalyst_schedule())
 
 
 # Desk 977/e34122 and e34123. Project measurements explicitly, before ordering or slicing.

@@ -535,6 +535,8 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(
                 "upstream_citations": [],
                 "openbb_rows": [
                     {
+                        "event_id": "EVT_NVDA",
+                        "direction": "LONG",
                         "scheduled_date_utc": "2025-10-15T13:30:00Z",
                         "symbol": "NVDA",
                         "category": "EARNINGS_PEAD",
@@ -587,6 +589,14 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(
     assert by_sym["SPXU"]["disarmed"] is True
     assert by_sym["SPXU"]["eligible"] is False
     assert by_sym["SPXU"]["disarmer_state"] == "DISARMED"
+
+    from tier0_sota.openbb_backend import main as dashboard
+
+    monkeypatch.setattr(dashboard, "MANIFEST_DIR", tmp_path)
+    (tmp_path / "finos_catalyst_schedule.json").write_bytes(b"{")
+    radar = build_linked_radar_rows(manifest=m, manifest_dir=tmp_path)
+    assert radar["catalyst_summary"] == dashboard.get_catalyst_schedule_full()["summary"]
+    assert radar["catalyst_summary"]["reason"].startswith("Refused")
 
 
 def test_quant400_nine_p1_reader_fixes_r1_to_r10(tmp_path: Path) -> None:

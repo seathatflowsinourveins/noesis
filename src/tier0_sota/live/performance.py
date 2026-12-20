@@ -33,6 +33,7 @@ from opentelemetry.sdk.metrics.export import (
 )
 from opentelemetry.sdk.resources import Resource
 from prometheus_client import CollectorRegistry, Counter, Gauge, generate_latest
+from prometheus_client.core import GaugeMetricFamily
 
 from tier0_sota import engine as eng
 from tier0_sota.live.compounding_feedback import atomic_write_text
@@ -6736,16 +6737,6 @@ def aggregate_paper_farm_performance(
     )
 
 
-_DEFAULT_CATALYST_FEED_STALENESS: tuple[str, ...] = (
-    "ipo_edgar",
-    "sec_edgar",
-    "fda_openfda",
-    "macro_alfred",
-    "non_market_policy",
-    "earnings_pead",
-)
-
-
 def _resolve_catalyst_schedule(
     schedule: Any = None, *, as_of_ns: int | None = None, data_root: Path | None = None
 ) -> Any:
@@ -6915,84 +6906,94 @@ def export_catalyst_prometheus_metrics(
     return prom_text
 
 
-def _catalyst_measurements(
-    manifest: Mapping[str, Any],
-) -> tuple[dict[tuple[str, str], float], dict[str, float], dict[tuple[str, str], float]]:
-    from tier0_sota.catalysts import read_finos_catalyst_schedule
+class _CatalystMetrics:
+    """One observer generation. A metric family may have no samples."""
 
-    payload = read_finos_catalyst_schedule(manifest.get("catalyst_schedule"))
-    counts: dict[tuple[str, str], float] = {}
-    for row in payload["openbb_rows"]:
-        key = (row["category"], row["direction"])
-        counts[key] = counts.get(key, 0) + 1
-    if not counts:
-        # Only a validated snapshot establishes that zero events were published.
-        counts[("", "")] = 0 if "as_of_ns" in payload else math.nan
-    raw_stale = manifest.get("catalyst_feed_staleness_seconds")
-    staleness = (
-        {str(k): float(v) for k, v in raw_stale.items()}
-        if isinstance(raw_stale, Mapping) and raw_stale
-        else {name: math.nan for name in _DEFAULT_CATALYST_FEED_STALENESS}
-    )
-    caps = {
-        (fac["symbol"], fac.get("archetype_hint") or "NONE"): float(
-            fac["auto_leverage_multiplier_cap"]
+    def __init__(self, manifest: Mapping[str, Any]) -> None:
+        from tier0_sota.catalysts import read_finos_catalyst_schedule
+
+        payload = read_finos_catalyst_schedule(manifest.get("catalyst_schedule"))
+        counts: dict[tuple[str, str], int] = {}
+        for row in payload["openbb_rows"]:
+            key = (row["category"], row["direction"])
+            counts[key] = counts.get(key, 0) + 1
+        events = GaugeMetricFamily(
+            "tier0_catalyst_events_total",
+            "Scheduled point-in-time catalyst events count by category and direction",
+            labels=("category", "direction") if counts else (),
         )
-        for fac in payload["incentive_factors"]
-    }
-    # Keep the instruments observable without inventing a symbol, a cap or a refresh.
-    return counts, staleness, caps or {("", ""): math.nan}
+        for labels, count in counts.items():
+            events.add_metric(labels, count)
+        if not counts and payload["summary"]["status"] in ("available", "empty"):
+            events.add_metric([], 0)
+
+        ages = GaugeMetricFamily(
+            "tier0_catalyst_feed_staleness_seconds",
+            "Age in seconds since last verified point-in-time refresh per catalyst feed",
+            labels=("feed",),
+        )
+        raw = manifest.get("catalyst_feed_staleness_seconds")
+        if isinstance(raw, Mapping):
+            for feed, age in raw.items():
+                if (
+                    isinstance(feed, str)
+                    and feed
+                    and type(age) in (float, int)
+                    and math.isfinite(age)
+                    and age >= 0
+                ):
+                    ages.add_metric([feed], age)
+
+        caps = GaugeMetricFamily(
+            "tier0_catalyst_incentive_leverage_cap",
+            "Pre-planned catalyst auto-leverage multiplier cap by symbol and archetype",
+            labels=("symbol", "archetype"),
+        )
+        for factor in payload["incentive_factors"]:
+            cap_labels = [factor["symbol"]]
+            if hint := factor.get("archetype_hint"):
+                cap_labels.append(hint)
+            caps.add_metric(cap_labels, float(factor["auto_leverage_multiplier_cap"]))
+        self.families = (events, ages, caps)
+
+    def collect(self) -> tuple[GaugeMetricFamily, ...]:
+        return self.families
+
+
+_CATALYST_LOCK = threading.Lock()
+_CATALYST_COLLECTORS: WeakKeyDictionary[CollectorRegistry, _CatalystMetrics] = WeakKeyDictionary()
+_CATALYST_OTEL_SNAPSHOTS: WeakKeyDictionary[Any, dict[str, list[Observation]]] = WeakKeyDictionary()
 
 
 def _emit_catalyst_prometheus_gauges(manifest: Mapping[str, Any], reg: CollectorRegistry) -> None:
-    counts, staleness, caps = _catalyst_measurements(manifest)
-    g_events = Gauge(
-        "tier0_catalyst_events_total",
-        "Scheduled point-in-time catalyst events count by category and direction",
-        ("category", "direction"),
-        registry=reg,
-    )
-    for labels, count in counts.items():
-        g_events.labels(*labels).set(count)
-    g_stale = Gauge(
-        "tier0_catalyst_feed_staleness_seconds",
-        "Age in seconds since last verified point-in-time refresh per catalyst feed",
-        ("feed",),
-        registry=reg,
-    )
-    for feed, age in staleness.items():
-        g_stale.labels(feed).set(age)
-    g_cap = Gauge(
-        "tier0_catalyst_incentive_leverage_cap",
-        "Pre-planned catalyst auto-leverage multiplier cap by symbol and archetype",
-        ("symbol", "archetype"),
-        registry=reg,
-    )
-    for labels, cap in caps.items():
-        g_cap.labels(*labels).set(cap)
+    snapshot = _CatalystMetrics(manifest)
+    with _CATALYST_LOCK:
+        if existing := _CATALYST_COLLECTORS.get(reg):
+            existing.families = snapshot.families
+        else:
+            reg.register(snapshot)
+            _CATALYST_COLLECTORS[reg] = snapshot
 
 
 def _emit_catalyst_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
-    counts, staleness, caps = _catalyst_measurements(manifest)
-    g_events = meter.create_gauge("tier0.catalyst.events_total", unit="")
-    # The OTel SDK drops non-finite measurements. These domains exclude negatives.
-    for (category, direction), count in counts.items():
-        if math.isfinite(count):
-            g_events.set(count, {"category": category, "direction": direction})
-        else:
-            g_events.set(-1, {"status": "unknown"})
-    g_stale = meter.create_gauge("tier0.catalyst.feed_staleness_seconds", unit="")
-    for feed, age in staleness.items():
-        if math.isfinite(age):
-            g_stale.set(age, {"feed": feed})
-        else:
-            g_stale.set(-1, {"feed": feed, "status": "unknown"})
-    g_cap = meter.create_gauge("tier0.catalyst.incentive_leverage_cap", unit="")
-    for (symbol, archetype), cap in caps.items():
-        if math.isfinite(cap):
-            g_cap.set(cap, {"symbol": symbol, "archetype": archetype})
-        else:
-            g_cap.set(-1, {"status": "unknown"})
+    # Cumulative synchronous gauges keep old labels when a later cycle has no sample.
+    points = {
+        family.name.replace("tier0_catalyst_", "tier0.catalyst."): [
+            Observation(s.value, s.labels) for s in family.samples
+        ]
+        for family in _CatalystMetrics(manifest).collect()
+    }
+    with _CATALYST_LOCK:
+        if meter in _CATALYST_OTEL_SNAPSHOTS:
+            _CATALYST_OTEL_SNAPSHOTS[meter].update(points)
+            return
+        _CATALYST_OTEL_SNAPSHOTS[meter] = points
+        for name in points:
+
+            def observe(_options: Any, key: str = name) -> list[Observation]:
+                return points[key]
+
+            meter.create_observable_gauge(name, callbacks=[observe], unit="")
 
 
 def _resolve_live_manifest_file(

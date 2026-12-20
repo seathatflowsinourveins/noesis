@@ -1253,7 +1253,7 @@ def _catalyst_summary(as_of_ns: int, counts: Mapping[str, int], size: int) -> di
 def read_finos_catalyst_schedule(raw: Any) -> dict[str, Any]:
     """Validate the whole snapshot before exposing any table, citation or marker."""
     from tier0_sota.catalyst_feeds import _seal_end
-    from tier0_sota.provenance import PREWALL_FIT_MAX_UTC_NS
+    from tier0_sota.provenance import PREWALL_FIT_MAX_DATE, PREWALL_FIT_MAX_UTC_NS
 
     keys = (
         "openbb_rows",
@@ -1267,6 +1267,7 @@ def read_finos_catalyst_schedule(raw: Any) -> dict[str, Any]:
         return {
             **{key: [] for key in keys},
             "schema_version": FINOS_CATALYST_SCHEDULE_SCHEMA_VERSION,
+            "as_of_ns": None,
             "category_counts": {},
             "metadata": {},
             "prewall_enforced": None,
@@ -1289,38 +1290,95 @@ def read_finos_catalyst_schedule(raw: Any) -> dict[str, Any]:
     if (
         raw.get("schema_version") != FINOS_CATALYST_SCHEDULE_SCHEMA_VERSION
         or type(as_of) is not int
-        or not 0 < as_of <= EFFECTIVE_PREWALL_NS
+        or not 0 < as_of <= PREWALL_FIT_MAX_UTC_NS
         or raw.get("prewall_enforced") is not True
         or not isinstance(raw.get("category_counts"), dict)
-        or not all(
-            isinstance(raw.get(k), list) and all(isinstance(x, dict) for x in raw[k]) for k in keys
-        )
+        or any(type(n) is not int or n < 0 for n in raw["category_counts"].values())
     ):
         return unavailable("Refused invalid catalyst export")
 
     last_second = PREWALL_FIT_MAX_UTC_NS // 1_000_000_000
     seal_end = int(_seal_end().timestamp())
+    event_ids: set[str] = set()
+    fit_end, wall = PREWALL_FIT_MAX_DATE.isoformat(), MAX_PREWALL_DATE.isoformat()
+
+    def sealed_text(value: Any) -> bool:
+        if isinstance(value, str):
+            return any(
+                fit_end < f"{year}-{month}-{day}" <= wall
+                for year, month, day in re.findall(
+                    r"(?<!\d)(\d{4})[-_/]?(\d{2})[-_/]?(\d{2})(?!\d)", value
+                )
+            )
+        if isinstance(value, list):
+            return any(sealed_text(v) for v in value)
+        if isinstance(value, dict):
+            return any(sealed_text(v) for v in value.values())
+        return False
+
     try:
-        for row in raw["openbb_rows"]:
-            scheduled = datetime.fromisoformat(row["scheduled_date_utc"])
-            known = row["known_at_ns"]
-            if (
-                scheduled.tzinfo is None
-                or type(known) is not int
-                or not 0 < known <= min(as_of, PREWALL_FIT_MAX_UTC_NS)
-                or last_second < int(scheduled.timestamp()) < seal_end
-            ):
-                return unavailable("Refused sealed or invalid catalyst event date")
-        for marker in raw["lwc_markers"]:
-            stamp = marker["time"]
-            if (
-                type(stamp) is not int
-                or not 0 < stamp <= 10_000_000_000
-                or last_second < stamp < seal_end
-            ):
-                return unavailable("Refused sealed or invalid catalyst marker date")
-    except (ValueError, KeyError, TypeError, OverflowError, OSError):
-        return unavailable("Refused unreadable catalyst date")
+        for table in keys:
+            if not isinstance(raw.get(table), list):
+                return unavailable("Refused invalid catalyst table")
+            for row in raw[table]:
+                if not isinstance(row, dict):
+                    return unavailable("Refused invalid catalyst row")
+                for field, value in row.items():
+                    if table == "upstream_citations" and field == "retrieved_at_utc":
+                        continue  # Download time is not an event date.
+                    if field in ("as_of_ns", "known_at_ns") and not (
+                        type(value) is int and 0 < value <= as_of
+                    ):
+                        return unavailable("Refused sealed or invalid catalyst knowledge time")
+                    if sealed_text(value):
+                        return unavailable("Refused sealed catalyst date in text")
+                if table == "openbb_rows":
+                    scheduled = datetime.fromisoformat(row["scheduled_date_utc"])
+                    if (
+                        scheduled.tzinfo is None
+                        or "known_at_ns" not in row
+                        or last_second < int(scheduled.timestamp()) < seal_end
+                    ):
+                        return unavailable("Refused sealed or invalid catalyst event date")
+                    CatalystCategory(row["category"])
+                    CatalystDirection(row["direction"])
+                    event_ids.add(_require_non_empty_str(row["event_id"], "event_id"))
+                elif table == "lwc_markers":
+                    stamp = row["time"]
+                    if (
+                        type(stamp) is not int
+                        or not 0 < stamp <= 10_000_000_000
+                        or last_second < stamp < seal_end
+                    ):
+                        return unavailable("Refused sealed or invalid catalyst marker date")
+                elif table in ("incentive_factors", "research_insights"):
+                    if not event_ids:
+                        return unavailable("Refused catalyst data without events")
+                    for field in (
+                        "active_event_ids",
+                        "cited_event_ids",
+                        "citation_ids",
+                        "models_used",
+                    ):
+                        ids = row.get(field, [])
+                        if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids):
+                            return unavailable("Refused malformed catalyst references")
+                        if field.endswith("event_ids") and not event_ids.issuperset(ids):
+                            return unavailable("Refused unknown catalyst event reference")
+                    if table == "incentive_factors":
+                        cap = row["auto_leverage_multiplier_cap"]
+                        if (
+                            not _SYMBOL_RE.fullmatch(row["symbol"])
+                            or isinstance(cap, bool)
+                            or not 0.25 <= float(cap) <= 2.0
+                            or (
+                                row.get("archetype_hint") is not None
+                                and not isinstance(row["archetype_hint"], str)
+                            )
+                        ):
+                            return unavailable("Refused invalid catalyst factor")
+    except (ValueError, KeyError, TypeError, OverflowError, OSError, RecursionError):
+        return unavailable("Refused malformed catalyst export")
 
     return {
         **{k: raw[k] for k in keys},
@@ -1372,7 +1430,6 @@ def build_finos_catalyst_schedule_payload(
         resolved_schedule.events,
         key=lambda item: (item.scheduled_date_utc, item.known_at_ns, item.event_id),
     )
-    prev_marker_sec = 0
     for ev in sorted_events:
         openbb_rows.append(
             {
@@ -1390,11 +1447,8 @@ def build_finos_catalyst_schedule_payload(
                 "citation_id": ev.citation.citation_id,
             }
         )
-        raw_sec = max(1, int(ev.scheduled_date_utc.timestamp()))
-        marker_sec = raw_sec if raw_sec > prev_marker_sec else prev_marker_sec + 1
-        if marker_sec > 10_000_000_000:
-            marker_sec = 10_000_000_000
-        prev_marker_sec = marker_sec
+        # lightweight-charts v5 stacks same-bar markers. Preserve their true second.
+        marker_sec = int(ev.scheduled_date_utc.timestamp())
         lwc_markers.append(
             {
                 "time": marker_sec,

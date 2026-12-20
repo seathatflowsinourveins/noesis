@@ -2000,6 +2000,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "citation_id": "cit_openfda",
                         "source_repo_or_api": "FDA/openFDA",
                         "spdx_license": "CC0-1.0",
+                        "retrieved_at_utc": "2026-10-10T00:00:00Z",
                     }
                 ],
             }
@@ -2042,13 +2043,83 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     assert ins_resp.json()[0]["osi_licenses"] == "CC0-1.0"
     path = manifest_dir / "finos_catalyst_schedule.json"
     original = path.read_text()
-    for case in ("missing", "old", "scheduled", "known", "marker", "empty"):
+    with subtests.test("filtered"):
+        response = client.get("/tier0/catalyst-schedule?category=SEC_FILING")
+        assert response.json() == []
+        assert response.headers["X-Catalyst-Status"] == "empty"
+        assert "category" in response.headers["X-Catalyst-Reason"]
+    with subtests.test("symbol-less"):
+        doc = json.loads(original)
+        doc["openbb_rows"][0]["symbol"] = None
+        doc["research_insights"] = doc["incentive_factors"] = []
+        path.write_text(json.dumps(doc))
+        for table in ("incentive-factors", "research-insights"):
+            response = client.get(f"/tier0/catalyst-{table}")
+            assert response.json() == []
+            assert response.headers["X-Catalyst-Status"] == "empty"
+            assert response.headers["X-Catalyst-Reason"]
+    with subtests.test("full headers"):
+        assert full_resp.headers["X-Catalyst-Status"] == full_resp.json()["summary"]["status"]
+        assert full_resp.headers["X-Catalyst-Reason"] == full_resp.json()["summary"]["reason"]
+
+    from tier0_sota.live import performance
+
+    sealed = 1790899200000000000
+    for table, key, value in [
+        ("openbb_rows", "title", "Oct filing (2026-10-02)"),
+        ("openbb_rows", "event_id", "EVT_2026-10-15"),
+        ("lwc_markers", "event_id", "EVT_20261015"),
+        ("openbb_rows", "metadata", {"links": ["SEC_2026_10_03"]}),
+        ("openbb_rows", "category", None),
+        ("openbb_rows", "direction", []),
+        ("lwc_markers", "text", "BIOT: 2026-10-10"),
+        ("research_insights", "synthesized_brief", "2026-10-14"),
+        ("research_insights", "cited_event_ids", ["unknown"]),
+        ("incentive_factors", "active_event_ids", ["unknown"]),
+        ("incentive_factors", "symbol", None),
+        ("incentive_factors", "archetype_hint", ["bad"]),
+        ("incentive_factors", "auto_leverage_multiplier_cap", None),
+        ("incentive_factors", "auto_leverage_multiplier_cap", "NaN"),
+        ("incentive_factors", "auto_leverage_multiplier_cap", True),
+        *(
+            (table, key, sealed)
+            for table in ("incentive_factors", "research_insights")
+            for key in ("known_at_ns", "as_of_ns")
+        ),
+    ]:
+        with subtests.test(table, field=key, value=value):
+            doc = json.loads(original)
+            if value is None:
+                del doc[table][0][key]
+            else:
+                doc[table][0][key] = value
+            path.write_text(json.dumps(doc))
+            full = main.get_catalyst_schedule_full()
+            assert full["summary"]["status"] == "unavailable" and "BIOT" not in json.dumps(full)
+            _, prom = performance.export_prometheus_metrics({"catalyst_schedule": doc})
+            assert not any(line.startswith("tier0_catalyst_") for line in prom.splitlines())
+
+    for case in (
+        "missing",
+        "old",
+        "as_of",
+        "scheduled",
+        "known",
+        "marker",
+        "empty",
+        "counts",
+        "orphan",
+    ):
         with subtests.test(case):
             doc = json.loads(original)
-            # Make a sealed knowledge clock causal so a future-only check cannot pass.
-            doc["as_of_ns"] = 1792108799999999999
             if case == "old":
                 del doc["metadata"]
+            elif case == "as_of":
+                doc["as_of_ns"] = sealed
+            elif case == "counts":
+                doc["category_counts"]["FDA_CATALYST"] = -1
+            elif case == "orphan":
+                doc["openbb_rows"] = []
             elif case == "scheduled":
                 doc["openbb_rows"][0]["scheduled_date_utc"] = "2026-10-02T00:00:00Z"
             elif case == "known":
@@ -2079,6 +2150,10 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                 case, "Refused"
             )
             assert refused["summary"]["reason"].startswith(expected)
+            assert refused["as_of_ns"] == (doc["as_of_ns"] if case == "empty" else None)
+            full_response = client.get("/tier0/catalyst-schedule/full")
+            assert full_response.headers["X-Catalyst-Reason"].startswith(expected)
+            assert full_response.headers["X-Catalyst-Status"] == refused["summary"]["status"]
             if case == "empty":
                 assert refused["summary"]["status"] == "empty"
                 assert refused["prewall_enforced"] is True

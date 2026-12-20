@@ -1060,7 +1060,7 @@ def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
     openbb_widgets = normalize_openbb_widget_specs(widget_spec_fn())
     ast_violations = count_zero_self_invention_violations(REPO_ROOT)
     _, base_prom = performance.export_prometheus_metrics({"per_lane": {}, "summary": {}})
-    cat_prom = export_cat_metrics()
+    cat_prom = export_cat_metrics(feed_staleness_seconds={"sec_edgar": 120.0})
     emitted_metrics = tuple(
         sorted(
             set(parse_prometheus_metric_names(base_prom))
