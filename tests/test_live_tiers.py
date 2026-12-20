@@ -14955,7 +14955,8 @@ def test_overnight_coverage_requires_current_eligible_supervision(tmp_path: Path
     execution.drive_guard_price(
         guard, Decimal("100"), "OVERNIGHT", trade_ts=now - timedelta(seconds=2)
     )
-    assert row()["unprotected_reason"] == "PRICE_OUTSIDE_SESSION"
+    assert row()["unprotected_reason"] == "PROCESS_ONLY_PRICE_OUTSIDE_SESSION"
+    assert row()["unprotected_shares_count"] == 10
     execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=now)
     assert (
         row()["synthetically_supervised_shares"] == 10 and row()["natively_protected_shares"] == 0
@@ -15475,6 +15476,8 @@ def test_single_guard_fault_does_not_stop_other_symbols(tmp_path: Path) -> None:
 
 
 def test_protection_gap_holds_entries_and_self_clears(tmp_path: Path) -> None:
+    record_path = tmp_path / "paper" / "manifests" / execution.ENTRY_HOLD_RECORDS_FILENAME
+    record_path.mkdir(parents=True)
     # Paper farm. The stop of a held position is cancelled from outside. The next reconcile
     # finds a broker position without a working protective order: entries are held, with cause
     # and time, while that same reconcile puts the stop back. The reconcile after that finds
@@ -15497,6 +15500,7 @@ def test_protection_gap_holds_entries_and_self_clears(tmp_path: Path) -> None:
 
     def candidate_after_the_hold(ctx: SimpleNamespace) -> None:
         seen["cleared_doc"] = ctx.drive.docs[_EXECUTION_STATUS][-1]
+        record_path.rmdir()
         ctx.sip.deliver("MU", "100.00")
 
     run = _run_p3_supervisor(
@@ -15529,6 +15533,8 @@ def test_protection_gap_holds_entries_and_self_clears(tmp_path: Path) -> None:
     # The coverage manifest of the paper farm recorded the gap and its end.
     gaps = [doc["entry_hold_positions"] for doc in run.drive.docs[_COVERAGE_MANIFEST]]
     assert [f"{_PA1}:NVDA"] in gaps and gaps[-1] == []
+
+    assert len(record_path.read_text().splitlines()) == 1
 
     # Live lane: the same check and the same self-clearing hold, written to the live directory.
     live_sim = _live_sim(session="PRE_MARKET")

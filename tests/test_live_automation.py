@@ -6025,6 +6025,13 @@ def test_opposing_inverse_pair_guard_blocks_tqqq_sqqq_and_soxl_soxs_until_flatte
     )
     assert execution.find_opposing_inverse_pair_conflict("SQQQ", "LONG", {}) is None
 
+    for qty in ("NaN", "abc", None, "5", "0"):
+        positions = {"PA1": {"TQQQ": SimpleNamespace(symbol="TQQQ", qty=qty, side="long")}}
+        farm: Any = SimpleNamespace(lanes={}, symbol_lock=SimpleNamespace(snapshot=dict))
+        active = execution._collect_open_symbol_sides(farm, positions=positions)
+        assert active == ({} if qty == "0" else {"TQQQ": ("LONG", "PA1")})
+        assert execution.find_opposing_inverse_pair_conflict("SOXS", "LONG", active) is None
+
     # 2. End-to-end TV half-auto confirmation blocks SQQQ LONG while TQQQ LONG is open on PA3,
     #    then succeeds cleanly once TQQQ is flattened.
     live_dir = tmp_path / "opposing_tv_guard"

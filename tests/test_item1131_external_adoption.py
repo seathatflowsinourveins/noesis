@@ -155,11 +155,17 @@ def test_paper_adoption_preserves_entry_permission(tmp_path: Path) -> None:
     assert len(sim.calls("submit_order")) == 2
     assert tiers._stop_cover_qty(sim, _SYMBOL) == Decimal(3)
     execution.drive_guard_price(guard, Decimal("100"), "RTH", trade_ts=sim.now, now_utc=sim.now)
-    for kind in ("market", "limit"):
+    for kind, status in (
+        ("market", "partially_filled"),
+        ("limit", "partially_filled"),
+        ("market", "pending_new"),
+        ("limit", "pending_replace"),
+        ("limit", "held"),
+    ):
         order = SimpleNamespace(
             symbol=_SYMBOL,
             side="sell",
-            status="partially_filled",
+            status=status,
             type=kind,
             client_order_id="exit-regt-trim-synthetic",
             qty="4",
@@ -178,7 +184,9 @@ def test_paper_adoption_preserves_entry_permission(tmp_path: Path) -> None:
         assert rows[0]["exit_in_flight_shares"] == 3
         assert rows[0]["unprotected_shares_count"] == 3
         assert rows[0]["synthetically_supervised_shares"] == 0
-        assert gaps == []
+        if status == "partially_filled":
+            assert gaps == []
+            assert rows[0]["unprotected_reason"] == "RTH_EXIT_UNFILLED"
     assert lane.entry_hold_reason("AUTONOMOUS_ENTRY") is None
 
 

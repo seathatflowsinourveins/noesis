@@ -2258,10 +2258,15 @@ def _collect_open_symbol_sides(
         if u_sym:
             active[u_sym] = (guard.side, guard.lane.account)
     for acct, acct_positions in (positions or {}).items():
-        for pos in (acct_positions or {}).values():
-            parsed = _parse_position_for_adoption(pos)
-            if parsed is not None:
-                active.setdefault(parsed[0], (parsed[1], acct))
+        for symbol, pos in (acct_positions or {}).items():
+            ident = _position_identity(pos)
+            if isinstance(ident, tuple):
+                active.setdefault(ident[0], (ident[1], acct))
+            elif pos is None or ident == "unknown":
+                u_sym = str(getattr(pos, "symbol", None) or symbol).strip().upper()
+                if u_sym in OPPOSING_INVERSE_PAIR_MAP:
+                    short = _enum_text(getattr(pos, "side", "")) in {"short", "sell"}
+                    active.setdefault(u_sym, ("SHORT" if short else "LONG", acct))
     for acct, lane in farm.lanes.items():
         if not lane.duckdb_path.is_file():
             continue
@@ -13702,7 +13707,6 @@ def _coverage_rows(
                 superseded_ids = superseded_ids | _paper_conflicting_stop_ids(
                     lane_orders or (), sym, exit_side
                 )
-            working = _exit_side_orders(lane_orders or (), sym, exit_side)
             resting = Decimal("0")
             limit_blocked_stop_qty = Decimal("0")
             non_marketable_stop_limit_qty = Decimal("0")
@@ -13740,10 +13744,17 @@ def _coverage_rows(
                     non_marketable_stop_limit_qty += cls.remaining_qty
                 elif cls.state == "UNKNOWN":
                     unknown_stop_qty += cls.remaining_qty
-            for order in working:
+            for order in lane_orders or ():
+                if (
+                    str(getattr(order, "symbol", "")).strip().upper() != sym
+                    or _enum_text(getattr(order, "side", "")) != exit_side
+                ):
+                    continue
                 order_status = _enum_text(getattr(order, "status", ""))
-                if order_status not in {"new", "accepted", "partially_filled"}:
-                    # Exit reservations stay separate from unconfirmed pending_new/pending_replace.
+                confirmed = order_status in {"new", "accepted", "partially_filled"}
+                if not confirmed and not (
+                    session == "RTH" and order_status in {"held", "pending_new", "pending_replace"}
+                ):
                     continue
                 order_cid = str(getattr(order, "client_order_id", "") or "")
                 if not order_cid.startswith(_HARNESS_EXIT_PREFIX):
@@ -13761,6 +13772,7 @@ def _coverage_rows(
                     if (
                         session == "RTH"
                         and lane.environment == "PAPER"
+                        and confirmed
                         and order_cid.startswith(_REGT_TRIM_EXIT_PREFIX)
                         and kind in {"market", "limit"}
                     ):
@@ -13848,8 +13860,8 @@ def _coverage_rows(
                     and arm.broker_order_id == parent_id
                 ):
                     process_only_armed = min(arm.qty, max(0, int(remainder - exit_qty)))
-                    if process_only_armed and reason == "DATA_STALE":
-                        reason = "PROCESS_ONLY_DATA_STALE"
+                    if process_only_armed and reason in {"DATA_STALE", "PRICE_OUTSIDE_SESSION"}:
+                        reason = f"PROCESS_ONLY_{reason}"
             if whole < 1:
                 owner_held_transition: str | None = "FRACTIONAL_SHARES_NO_GTC_STOP"
             elif native_shares >= whole:
@@ -13901,6 +13913,9 @@ def _coverage_rows(
                     "synthetically_supervised_shares": synthetic_shares,
                     "process_only_armed_shares": process_only_armed,
                     "unprotected_shares_count": unprotected_shares,
+                    "entry_unprotected_shares_count": 0
+                    if trim_allows_entry
+                    else unprotected_shares,
                     "fractional_unprotected_qty": str(abs_qty - whole),
                     "mode": mode,
                     "unprotected_reason": reason if unprotected_shares else None,
@@ -14165,6 +14180,9 @@ def build_lossless_coverage_record(
         ),
         "process_only_armed_shares": sum(row["process_only_armed_shares"] for row in rows),
         "unprotected_shares_count": unprotected,
+        "entry_unprotected_shares_count": sum(
+            row["entry_unprotected_shares_count"] for row in rows
+        ),
         "fractional_unprotected_qty": str(fractional),
         "fractional_protection_policy": {
             "mode": "EXPLICIT_FRACTIONAL_GUARD_RTH_DAY_CLOSE",
@@ -14217,6 +14235,7 @@ class EntryHoldRecorder:
     def __init__(self, record_path: Path) -> None:
         self.record_path = Path(record_path)
         self._active: dict[str, Any] | None = None
+        self._pending: deque[dict[str, Any]] = deque(maxlen=64)
 
     @staticmethod
     def _source_lanes_from_positions(positions: Collection[str]) -> list[str]:
@@ -14281,7 +14300,7 @@ class EntryHoldRecorder:
 
     def on_hold_cleared(self, *, now_utc: datetime) -> dict[str, Any] | None:
         if self._active is None:
-            return None
+            return self.flush_pending()
         ts_utc = (
             now_utc.astimezone(UTC) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
         )
@@ -14301,12 +14320,22 @@ class EntryHoldRecorder:
             "skipped_candidates_count": int(ep["skipped_candidates_count"]),
             "skipped_pending_reverses_count": int(ep["skipped_pending_reverses_count"]),
         }
-        self.record_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.record_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
-            fh.flush()
         self._active = None
-        return record
+        if len(self._pending) == self._pending.maxlen:
+            LOG.error(
+                "Entry hold record backlog full, dropping episode %s", self._pending[0]["start_utc"]
+            )
+        self._pending.append(record)
+        return self.flush_pending()
+
+    def flush_pending(self) -> dict[str, Any] | None:
+        last = None
+        while self._pending:
+            self.record_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.record_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(self._pending[0], sort_keys=True) + "\n")
+            last = self._pending.popleft()
+        return last
 
 
 def close_fractional_remainder_rth(
@@ -23469,7 +23498,6 @@ def run_execution(
                         hold_report_status = "ENTRY_HELD"
                 elif entry_hold["held"]:
                     LOG.warning("Entry hold cleared: every broker position is protected")
-                    hold_recorder.on_hold_cleared(now_utc=now_dt)
                     entry_hold.update(
                         held=False,
                         cause=None,
@@ -23480,6 +23508,13 @@ def run_execution(
                     )
                     entry_hold.pop("status_before", None)
                     hold_report_status = base_status
+            try:
+                if complete and not gaps:
+                    hold_recorder.on_hold_cleared(now_utc=now_dt)
+                else:
+                    hold_recorder.flush_pending()
+            except OSError as exc:
+                LOG.warning("Entry hold record pending retry: %s", exc)
             unprotected = sum(row["unprotected_shares_count"] for row in rows)
             # What the record states, without the ages that move on every cycle.
             stated = [
@@ -23532,6 +23567,7 @@ def run_execution(
                 "synthetically_supervised_shares": record["synthetically_supervised_shares"],
                 "process_only_armed_shares": record["process_only_armed_shares"],
                 "unprotected_shares_count": unprotected,
+                "entry_unprotected_shares_count": record["entry_unprotected_shares_count"],
                 "inputs_hash": record["inputs_hash"],
             }
             if hold_report_status is not None:
@@ -23671,7 +23707,7 @@ def run_execution(
         if sess != "CLOSED":
             # Item 736: an exit in progress on a guard that holds no price cannot be driven at
             # a held price. The broker's mark of the position, read for this pass, starts it.
-            unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
+            unprot_cnt = int(coverage_summary.get("entry_unprotected_shares_count", 0))
             for acct, (snap_positions, _snap_orders) in snapshots.items():
                 lane = farm.lanes.get(acct)
                 if lane is None:
@@ -25154,7 +25190,7 @@ def run_execution(
             # is refused and the REST poll supplies the first price.
             guard = guards[sym]
             now_et_dt = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
-            unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
+            unprot_cnt = int(coverage_summary.get("entry_unprotected_shares_count", 0))
             tick_accepted = drive_guard_price(
                 guard,
                 Decimal(str(trade.price)),
@@ -25190,6 +25226,7 @@ def run_execution(
             # (Item 736): only a print the guard took can drive it, and only while that print
             # is inside the entry window on the clock as it is now.
             print_ts = _as_utc(trade.timestamp)
+            pyramid_unprotected = int(coverage_summary.get("unprotected_shares_count", 0))
             if (
                 tick_accepted
                 and session == "RTH"
@@ -25202,7 +25239,7 @@ def run_execution(
                 and guard.regt_trim_target_qty is None
                 and guard.lane.margin_snapshot is not None
                 and guard.lock_tier >= 1
-                and unprot_cnt == 0
+                and pyramid_unprotected == 0
                 and (
                     not is_live
                     or _coverage_increase_hold(
@@ -25233,7 +25270,7 @@ def run_execution(
                     session=session,
                     minute_et=minute_et,
                     now_s=now_et_dt.timestamp(),
-                    unprotected_shares_count=unprot_cnt,
+                    unprotected_shares_count=pyramid_unprotected,
                     entry_hold_held=bool(entry_hold["held"]),
                     check_spread=False,
                     scan_generation=scan_generation,
@@ -25283,7 +25320,7 @@ def run_execution(
                             asset_cache=asset_policy_cache,
                             evidence_dir=evidence_dir,
                             manifest_dir=manifest_dir,
-                            unprotected_shares_count=unprot_cnt,
+                            unprotected_shares_count=pyramid_unprotected,
                             coverage_snapshot=coverage_summary,
                             entry_hold_held=bool(entry_hold["held"]),
                             entry_authority=guard.entry_authority,
@@ -27305,7 +27342,7 @@ def run_execution(
         if sess == "CLOSED":
             return
         now_mono = time.monotonic()
-        unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
+        unprot_cnt = int(coverage_summary.get("entry_unprotected_shares_count", 0))
         # Item 835: the guards by the class of their reads (no working exit order known, then
         # a working reading gone old, then a fresh one), and within a class the guard whose
         # last completed run is oldest, so that a lane short of read room serves its exits in

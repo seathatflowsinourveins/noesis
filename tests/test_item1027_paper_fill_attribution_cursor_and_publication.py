@@ -1165,6 +1165,19 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
     }
     # Clearing again when not held writes nothing.
     assert rec.on_hold_cleared(now_utc=t_end + timedelta(seconds=5)) is None
+
+    rec.record_path = tmp_path
+    for index in range(65):
+        rec.on_hold_active(
+            now_utc=t_start, cause=str(index), positions=["ALPACA_PA1:AMD"], held_lanes=[PA1]
+        )
+        with pytest.raises(IsADirectoryError):
+            rec.on_hold_cleared(now_utc=t_end)
+    rec.record_path = tmp_path / "recovered.jsonl"
+    rec.flush_pending()
+    saved = [json.loads(line) for line in rec.record_path.read_text().splitlines()]
+    assert [row["cause"] for row in saved] == [str(i) for i in range(1, 66)]
+    assert all(row["end_utc"] == t_end.isoformat() for row in saved)
     assert len(record_path.read_text(encoding="utf-8").splitlines()) == 1
 
 

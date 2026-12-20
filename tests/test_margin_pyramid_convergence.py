@@ -1231,6 +1231,7 @@ def test_eod_1550_regt_trim_supervision_e2e_and_flatten(tmp_path: pathlib.Path) 
         last_feed_trade={DataFeed.SIP: sim.now},
     )
     assert cov_inflight["unprotected_shares_count"] == 1500
+    assert cov_inflight["entry_unprotected_shares_count"] == 0
     assert cov_inflight["natively_protected_shares"] == 1500
     assert cov_inflight["synthetically_supervised_shares"] == 0
     assert cov_inflight["entry_hold_positions"] == []
@@ -1801,6 +1802,7 @@ def test_eod_regt_trim_price_dip_submit_failure_and_quiet_tape_flatten(
             last_feed_trade={},
         )
         assert cov_flat["unprotected_shares_count"] == (0 if auto_fill else 1)
+        assert cov_flat["entry_unprotected_shares_count"] == 0
         assert cov_flat["all_shares_protected"] is auto_fill
         assert cov_flat["entry_hold_positions"] == []
 
@@ -2223,6 +2225,7 @@ def test_multi_symbol_eod_1550_regt_trim_account_aggregate_and_concurrent_pyrami
         last_feed_trade={DataFeed.SIP: sim.now},
     )
     assert cov_inflight["unprotected_shares_count"] == 1200
+    assert cov_inflight["entry_unprotected_shares_count"] == 0
     for row in cov_inflight["share_protection_table"]:
         assert row["unprotected_shares_count"] == row["exit_in_flight_shares"]
         assert (
