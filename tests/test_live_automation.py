@@ -2736,7 +2736,7 @@ def _stage_sample_tv_preset(
         "reentry_cooldown_secs": 60,
         "strategy_id": "SignalExecutionStrategy",
         "semi_auto_confirmed": False,
-        "data_source": "tradingview_pine_v6",
+        "data_source": "alpaca_boats" if session == "OVERNIGHT" else "alpaca_sip",
     }
     if rvol is not None:
         payload["rvol"] = rvol
@@ -2749,6 +2749,7 @@ def _stage_sample_tv_preset(
         staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
         watchlist_path=manifest_dir / "missing_wl.json",
         venue=venue,
+        expected_source="alpaca_boats" if session == "OVERNIGHT" else "alpaca_sip",
         live_intake=False,
     )
 
@@ -6042,6 +6043,13 @@ def test_opposing_inverse_pair_guard_blocks_tqqq_sqqq_and_soxl_soxs_until_flatte
         is None
     )
     assert execution.find_opposing_inverse_pair_conflict("SQQQ", "LONG", {}) is None
+
+    for qty in ("NaN", "abc", None, "5", "0"):
+        positions = {"PA1": {"TQQQ": SimpleNamespace(symbol="TQQQ", qty=qty, side="long")}}
+        farm: Any = SimpleNamespace(lanes={}, symbol_lock=SimpleNamespace(snapshot=dict))
+        active = execution._collect_open_symbol_sides(farm, positions=positions)
+        assert active == ({} if qty == "0" else {"TQQQ": ("LONG", "PA1")})
+        assert execution.find_opposing_inverse_pair_conflict("SOXS", "LONG", active) is None
 
     # 2. End-to-end TV half-auto confirmation blocks SQQQ LONG while TQQQ LONG is open on PA3,
     #    then succeeds cleanly once TQQQ is flattened.

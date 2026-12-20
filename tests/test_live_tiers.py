@@ -2306,7 +2306,7 @@ def test_tv_confirm_paper_handoff_refuses_a_live_lane(
         "reentry_cooldown_secs": 60,
         "strategy_id": "SignalExecutionStrategy",
         "semi_auto_confirmed": False,
-        "data_source": "tradingview_pine_v6",
+        "data_source": "alpaca_sip",
     }
 
     def stage(manifest_dir: Path) -> str:
@@ -2315,6 +2315,7 @@ def test_tv_confirm_paper_handoff_refuses_a_live_lane(
             staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
             watchlist_path=manifest_dir / "missing_wl.json",
             venue="ALPACA",
+            expected_source="alpaca_sip",
             live_intake=False,
         )
         return str(staged["alert_id"])
@@ -14810,7 +14811,7 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
     assert counts == {
         "AAA": ("SYNTHETIC_TICK_SUPERVISED", 10, 0, 10, 0),
         "BBB": ("SYNTHETIC_TICK_SUPERVISED", 10, 0, 10, 0),
-        "CCC": ("UNPROTECTED:DATA_STALE", 7, 0, 0, 7),
+        "CCC": ("UNPROTECTED:PROCESS_ONLY_DATA_STALE", 7, 0, 0, 7),
         "DDD": ("UNPROTECTED:NO_GUARD", 5, 0, 0, 5),
         "EEE": ("SYNTHETIC_TICK_SUPERVISED", 2, 0, 2, 0),
         "FFF": ("SYNTHETIC_TICK_SUPERVISED", 8, 0, 8, 0),
@@ -14950,11 +14951,12 @@ def test_overnight_coverage_requires_current_eligible_supervision(tmp_path: Path
     prior = now - timedelta(days=1)
     execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=prior)
     execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=prior, source="REST")
-    assert row()["unprotected_reason"] == "DATA_STALE"
+    assert row()["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
     execution.drive_guard_price(
         guard, Decimal("100"), "OVERNIGHT", trade_ts=now - timedelta(seconds=2)
     )
-    assert row()["unprotected_reason"] == "PRICE_OUTSIDE_SESSION"
+    assert row()["unprotected_reason"] == "PROCESS_ONLY_PRICE_OUTSIDE_SESSION"
+    assert row()["unprotected_shares_count"] == 10
     execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=now)
     assert (
         row()["synthetically_supervised_shares"] == 10 and row()["natively_protected_shares"] == 0
@@ -15474,6 +15476,8 @@ def test_single_guard_fault_does_not_stop_other_symbols(tmp_path: Path) -> None:
 
 
 def test_protection_gap_holds_entries_and_self_clears(tmp_path: Path) -> None:
+    record_path = tmp_path / "paper" / "manifests" / execution.ENTRY_HOLD_RECORDS_FILENAME
+    record_path.mkdir(parents=True)
     # Paper farm. The stop of a held position is cancelled from outside. The next reconcile
     # finds a broker position without a working protective order: entries are held, with cause
     # and time, while that same reconcile puts the stop back. The reconcile after that finds
@@ -15496,6 +15500,7 @@ def test_protection_gap_holds_entries_and_self_clears(tmp_path: Path) -> None:
 
     def candidate_after_the_hold(ctx: SimpleNamespace) -> None:
         seen["cleared_doc"] = ctx.drive.docs[_EXECUTION_STATUS][-1]
+        record_path.rmdir()
         ctx.sip.deliver("MU", "100.00")
 
     run = _run_p3_supervisor(
@@ -15528,6 +15533,8 @@ def test_protection_gap_holds_entries_and_self_clears(tmp_path: Path) -> None:
     # The coverage manifest of the paper farm recorded the gap and its end.
     gaps = [doc["entry_hold_positions"] for doc in run.drive.docs[_COVERAGE_MANIFEST]]
     assert [f"{_PA1}:NVDA"] in gaps and gaps[-1] == []
+
+    assert len(record_path.read_text().splitlines()) == 1
 
     # Live lane: the same check and the same self-clearing hold, written to the live directory.
     live_sim = _live_sim(session="PRE_MARKET")
@@ -15889,6 +15896,7 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
                     "auto_reentry": True,
                     "reentry_cooldown_secs": 60,
                     "strategy_id": "tier0-tv-v6-live-t2",
+                    "data_source": "alpaca_sip",
                     "venue_profile": venue_profile,
                     "qty": 1,
                     "semi_auto_confirmed": semi_auto_confirmed,
@@ -16633,7 +16641,7 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
 
     # Same 20s old exchange print via STREAM (not REST) stays DATA_STALE (> 5s).
     cov_guard.last_price_source = "STREAM"
-    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+    assert cov_row()["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
 
     # REST_QUOTE > 30s exchange age stays fail-closed DATA_STALE even with fresh mono tick.
     execution.drive_guard_price(
@@ -16643,7 +16651,7 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
         trade_ts=now_cov - timedelta(seconds=31),
         source="REST_QUOTE",
     )
-    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+    assert cov_row()["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
 
     # Both stream and REST failing (> 5s monotonic age) stays strict DATA_STALE.
     execution.drive_guard_price(
@@ -16654,7 +16662,7 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
         source="REST_QUOTE",
     )
     cov_guard.last_price_mono -= 6.0
-    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+    assert cov_row()["unprotected_reason"] == "PROCESS_ONLY_DATA_STALE"
 
 
 def test_wave9_live1_preserves_60s_cooldown_and_1share_cap(

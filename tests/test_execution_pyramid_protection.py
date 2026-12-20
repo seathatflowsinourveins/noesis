@@ -696,7 +696,11 @@ def test_adapter_trading_client_retry_defaults(tmp_path: Path, live: bool) -> No
             assert constructor.call_args_list == [
                 call(_FAKE_PAPER_KEY_ID, _FAKE_KEY_VALUE, paper=True)
             ] * len(pf.ALPACA_LANE_PROFILES)
-    assert (client._retry, client._retry_wait, client._retry_codes) == (3, 3, [429, 504])
+    assert (client._retry, client._retry_wait, client._retry_codes) == (
+        3 if live else 0,
+        3,
+        [429, 504],
+    )
 
 
 @pytest.mark.parametrize(

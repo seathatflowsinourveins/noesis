@@ -762,6 +762,29 @@ def test_7_ttl_cancel_success_reads_back_partial_fill_keeps_lock_and_requests_re
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Addendum 2 #1: 2xx TTL cancel must still read back and record a racing partial fill."""
+    delayed = ladder._resting_sims(session="PRE_MARKET")
+    for broker in delayed.values():
+        broker.set_price(_SYM, "100.04")
+        broker.defer_cancels()
+    locks: list[dict[str, str]] = []
+    tiers._run_p3_supervisor(
+        tmp_path / "delayed",
+        delayed,
+        session="PRE_MARKET",
+        ticks=7,
+        script={
+            2: lambda c: c.sip.deliver(_SYM, "100.04", datetime.now(UTC)),
+            6: lambda c: locks.append(c.farm.symbol_lock.snapshot()),
+        },
+        cadence=3600.0,
+        scan_doc=_priority_scan_doc(),
+        constants={
+            "PAPER_PRIORITY_FAST_FILL_TTL_SECS": 0.0,
+            "GUARD_REST_POLL_SECS": 3600.0,
+            "_minute_of_day_et": lambda _: 660,
+        },
+    )
+    assert _SYM in locks[0]
     sims = ladder._resting_sims(session="PRE_MARKET")
     partial_qty = Decimal("4")
     seen: dict[str, Any] = {
