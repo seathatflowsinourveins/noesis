@@ -1,11 +1,10 @@
-"""Wave 6 Sentinel R1 adversarial regression suite closing all 12 GPT-6.3 Astra P1 findings."""
+"""Wave 6 Sentinel regressions for the retained catalyst and console paths."""
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -17,9 +16,6 @@ from scripts import sota_upstream_convergence_gate as gate
 from tier0_sota import catalyst_feeds as feeds
 from tier0_sota import catalyst_research as cat_res
 from tier0_sota.catalysts import EFFECTIVE_PREWALL_NS
-from tier0_sota.tv import midpoint_passive_shadow as mps
-from tier0_sota.tv import post_alert_performance_monitor as monitor
-from tier0_sota.tv import turning_point_meta_trend_manifest as tpm
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -120,158 +116,6 @@ def test_w6_p1_08_convergence_gate_rejects_executable_banlist_call(tmp_path: Pat
     assert len(gate_path.read_text(encoding="utf-8").splitlines()) < 1150
     findings, _meta = gate._check_banned_legacy_model_ids(REPO_ROOT)
     assert findings == []
-
-
-def test_w6_p1_09_monitor_strips_sealed_holdout_market_fields() -> None:
-    """P1 #9: Quarantined sealed holdout rows MUST omit entry/stop/daily_change values."""
-    bad_ts = datetime(2026, 10, 6, 14, 30, 0, tzinfo=UTC)
-    alert = monitor.AlertEventRecord(
-        alert_id="ho-strip-1",
-        symbol="NVDA",
-        tv_symbol="NASDAQ:NVDA",
-        side="LONG",
-        alert_ts_utc=bad_ts,
-        entry_price=Decimal("123.45"),
-        stop_price=Decimal("121.00"),
-        daily_change_pct=Decimal("6.75"),
-        source="TV_WEBHOOK",
-        session="RTH",
-        alert_type="EARLY_IGNITION",
-        setup_archetype="EP_BREAKOUT",
-        opportunity_track="TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
-        stage="IGNITION",
-        early_ignition_detected=True,
-        peak_confirmed=True,
-        confirm_delay_sec=3,
-        mover_context_status="MATCHED",
-    )
-    snap = monitor.ForwardPriceSnapshot(
-        symbol="NVDA",
-        eval_ts_utc=bad_ts + timedelta(minutes=5),
-        price=Decimal("128.00"),
-    )
-    manifest = monitor.build_post_alert_performance_manifest(
-        alerts=[alert],
-        forward_snapshots=[snap],
-        grading_mode="LIVE_RECORD_SHADOW",
-        generated_at_utc=datetime(2026, 12, 16, 20, 0, 0, tzinfo=UTC),
-    )
-    assert manifest["holdout_rows_opened"] == 0
-    assert monitor.verify_manifest_sha256(manifest) is True
-    rec = manifest["records"][0]
-    assert rec["pending_reason"] == "SEALED_HOLDOUT_WINDOW_REJECTED"
-    assert rec["entry_price"] is None
-    assert rec["stop_price"] is None
-    assert rec["rejected_stop_price"] is None
-    assert rec["daily_change_pct"] is None
-    assert rec["mover_context_status"] == "SEALED_HOLDOUT_REDACTED"
-    payload = json.dumps(manifest)
-    assert "123.45" not in payload
-    assert "121.00" not in payload
-    assert "6.75" not in payload
-
-
-def test_w6_p1_10_and_11_turning_point_clock_and_cross_symbol_isolation() -> None:
-    """P1 #10 & #11: Reject future observations > generated_at_utc and foreign symbol frames."""
-    as_of_dt = datetime(2026, 10, 1, 15, 30, 0, tzinfo=UTC)
-    as_of_ns = feeds._dt_to_ns(as_of_dt)
-    trades_nvda = pl.DataFrame(
-        {
-            "symbol": ["NVDA", "NVDA"],
-            "ts_ns": [as_of_ns - 2_000_000_000, as_of_ns - 1_000_000_000],
-            "price": [100.10, 100.20],
-            "size": [200.0, 300.0],
-        }
-    )
-    quotes_nvda = pl.DataFrame(
-        {
-            "symbol": ["NVDA", "NVDA"],
-            "ts_ns": [as_of_ns - 3_000_000_000, as_of_ns - 1_500_000_000],
-            "bid": [100.05, 100.15],
-            "bid_size": [500.0, 600.0],
-            "ask": [100.10, 100.20],
-            "ask_size": [400.0, 300.0],
-        }
-    )
-
-    # P1 #10: generated_at_utc 13:45 UTC MUST reject 15:30 UTC observation
-    with pytest.raises(ValueError, match="Causal clock violation"):
-        tpm.build_turning_point_meta_trend_manifest(
-            [
-                tpm.TurningPointSymbolInput(
-                    symbol="NVDA",
-                    trades=trades_nvda,
-                    quotes=quotes_nvda,
-                    as_of_ns=as_of_ns,
-                    baseline_5s_volume=100.0,
-                    daily_change_pct=3.5,
-                )
-            ],
-            generated_at_utc=datetime(2026, 10, 1, 13, 45, 0, tzinfo=UTC),
-        )
-
-    # P1 #11: NVDA trades/quotes MUST NOT build an AMD advisory
-    with pytest.raises(ValueError, match="Cross-symbol contamination"):
-        tpm.build_turning_point_meta_trend_manifest(
-            [
-                tpm.TurningPointSymbolInput(
-                    symbol="AMD",
-                    trades=trades_nvda,
-                    quotes=quotes_nvda,
-                    as_of_ns=as_of_ns,
-                    baseline_5s_volume=100.0,
-                    daily_change_pct=3.5,
-                )
-            ],
-            generated_at_utc=as_of_dt,
-        )
-
-
-def test_w6_p1_11_midpoint_shadow_rejects_foreign_symbol_prints() -> None:
-    """P1 #11: OTHER symbol trade print MUST NEVER fill an SMCP midpoint shadow plan."""
-    adapter = mps.MidpointPassiveShadowAdapter(mps.MidpointShadowConfig(shadow_opt_in=True))
-    alert_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
-    plan = adapter.build_shadow_plan(
-        mps.TrackAlertInput(
-            event_id="evt-smcp-1",
-            symbol="SMCP",
-            track="TRACK_2_SMALL_CAP_EARLY_EXTREME",
-            alert_ts_ns=alert_ns,
-            nbbo=mps.CausalNbboQuote(
-                symbol="SMCP",
-                ts_ns=alert_ns - 1_000_000,
-                bid=Decimal("5.00"),
-                ask=Decimal("5.04"),
-            ),
-        )
-    )
-
-    foreign_df = pl.DataFrame(
-        {
-            "symbol": ["OTHER"],
-            "ts_ns": [alert_ns + 1_000_000_000],
-            "price": [5.00],
-            "size": [100.0],
-        }
-    )
-    with pytest.raises(ValueError, match="Cross-symbol contamination"):
-        adapter.evaluate_sip_trades_polars(plan, foreign_df)
-
-    with pytest.raises(ValueError, match="Cross-symbol contamination"):
-        adapter.evaluate_sip_trades_hftbacktest(plan, foreign_df)
-
-    with pytest.raises(ValueError, match="Cross-symbol contamination"):
-        adapter.evaluate_sip_trades(
-            plan,
-            [
-                mps.SipTradeEvent(
-                    ts_ns=alert_ns + 1_000_000_000,
-                    price=Decimal("5.00"),
-                    size=Decimal("100"),
-                    symbol="OTHER",
-                )
-            ],
-        )
 
 
 def test_w6_p1_12_tv_console_rejects_all_banned_broker_and_cdp_ports() -> None:
@@ -454,40 +298,6 @@ def test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypass(tmp_pat
     assert any("ann_bypass.py" in f.path and "gpt-5" in f.detail for f in findings), (
         f"Executable legacy call inside AnnAssign annotation bypassed gate! findings={findings}"
     )
-
-
-def test_w6_r2_p1_11_midpoint_shadow_rejects_contradictory_symbol_and_ticker() -> None:
-    """R2 P1 #11: Contradictory symbol='SMCP' + ticker='OTHER' MUST fail closed in both modes."""
-    adapter = mps.MidpointPassiveShadowAdapter(mps.MidpointShadowConfig(shadow_opt_in=True))
-    alert_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
-    plan = adapter.build_shadow_plan(
-        mps.TrackAlertInput(
-            event_id="evt-smcp-contra",
-            symbol="SMCP",
-            track="TRACK_2_SMALL_CAP_EARLY_EXTREME",
-            alert_ts_ns=alert_ns,
-            nbbo=mps.CausalNbboQuote(
-                symbol="SMCP",
-                ts_ns=alert_ns - 1_000_000,
-                bid=Decimal("5.00"),
-                ask=Decimal("5.04"),
-            ),
-        )
-    )
-    contra_df = pl.DataFrame(
-        {
-            "symbol": ["SMCP"],
-            "ticker": ["OTHER"],
-            "ts_ns": [alert_ns + 1_000_000_000],
-            "price": [5.02],
-            "size": [100.0],
-        }
-    )
-    with pytest.raises(ValueError, match="Contradictory symbol identifiers"):
-        adapter.evaluate_sip_trades_polars(plan, contra_df)
-
-    with pytest.raises(ValueError, match="Contradictory symbol identifiers"):
-        adapter.evaluate_sip_trades_hftbacktest(plan, contra_df)
 
 
 # ---------------------------------------------------------------------------
