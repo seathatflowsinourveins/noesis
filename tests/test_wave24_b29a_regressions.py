@@ -1988,17 +1988,12 @@ def _write_neon_promptfoo_suite(suite_dir: Path, *, num_cases: int = 2) -> Path:
     return cfg
 
 
-def test_f4_promptfoo_boundary_straddle_and_single_settlement_clock(
+def test_f4_promptfoo_dry_run_prices_boundary_without_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data"))
     monkeypatch.setenv("TIER0_BANKED_API_POOL_LABEL", "F4-PROMPTFOO")
     monkeypatch.setenv("TIER0_BANKED_API_POOL_MONTHLY_CAP_USD", "200.00")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key-not-real")
-    monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
-    monkeypatch.setattr(
-        pf, "emit_promptfoo_telemetry", lambda *_a, **_k: {"otel_flush_ok": True, "stubbed": True}
-    )
     ledger = PoolLedger.from_env()
     ledger.open(
         month_to_date_spend_usd=Decimal("0"),
@@ -2011,33 +2006,12 @@ def test_f4_promptfoo_boundary_straddle_and_single_settlement_clock(
     pre_suite = pf.load_paid_google_suite(neon_cfg, model="gemini-4-neon", as_of=PRE_2027_01_12)
     post_suite = pf.load_paid_google_suite(neon_cfg, model="gemini-4-neon", as_of=POST_2027_01_12)
     assert post_suite.suite_worst_case_usd > pre_suite.suite_worst_case_usd
-    # Give each case exact worst-case Gemini 4 usage (prompt == byte bound, output == 512)
-    # so any stale 1.00x reserve would immediately trigger STOPPED_SETTLE_ABOVE_RESERVE!
-    for idx, bound_bytes in enumerate(post_suite.case_input_bound_bytes):
-        fake.behave(
-            idx,
-            mode="ok",
-            usage={
-                "prompt": bound_bytes,
-                "completion": 462,
-                "cached": 0,
-                "total": bound_bytes + 512,
-                "numRequests": 1,
-                "completionDetails": {
-                    "reasoning": 50,
-                    "acceptedPrediction": 0,
-                    "rejectedPrediction": 0,
-                    "cacheReadInputTokens": 0,
-                    "cacheCreationInputTokens": 0,
-                },
-            },
-        )
-
     # 1. Tight 1.00x cap at 2027-01-11T23:59:59Z MUST refuse BEFORE invoking Promptfoo.
     ledger_before = ledger.path.read_bytes()
     with pytest.raises(dm.DailyBudgetExceededError):
         pf.run_promptfoo_suite(
             daily_budget_usd=pre_suite.suite_worst_case_usd,
+            dry_run=True,
             offline=False,
             provider="google",
             model="gemini-4-neon",
@@ -2049,120 +2023,21 @@ def test_f4_promptfoo_boundary_straddle_and_single_settlement_clock(
     assert fake.eval_invocations() == []
     assert ledger.path.read_bytes() == ledger_before
 
-    # 2. Advancing clock across 23:59:59Z -> 00:00:01Z during case 0:
-    #    - reserves conservatively at 1.25x (zero settle_above_reserve),
-    #    - ledger settlement and summary telemetry agree EXACTLY on the 1.25x total,
-    #    - never invents cache_creation_input_tokens or uncached_input_tokens.
-    phase = {"now": PRE_2027_01_12}
-    real_run = pf.subprocess.run
-
-    def _advance_during_eval(cmd: list[str], **kwargs: Any) -> Any:
-        res = real_run(cmd, **kwargs)
-        if len(cmd) >= 2 and cmd[1] == "eval":
-            phase["now"] = POST_2027_01_12_PLUS_1S
-        return res
-
-    monkeypatch.setattr(pf.subprocess, "run", _advance_during_eval)
-    straddle_out = tmp_path / "out-straddle" / "pf.json"
-    straddle_out.parent.mkdir(parents=True, exist_ok=True)
     result = pf.run_promptfoo_suite(
-        daily_budget_usd=Decimal("5.00"),
+        daily_budget_usd=post_suite.suite_worst_case_usd,
+        dry_run=True,
         offline=False,
         provider="google",
         model="gemini-4-neon",
         config_path=neon_cfg,
-        output_json_path=straddle_out,
         promptfoo_bin=str(fake.bin_path),
-        clock=lambda: phase["now"],
+        clock=lambda: PRE_2027_01_12,
     )
-    assert result["status"] == "OK"
-    assert all(not c["settle_above_reserve"] for c in result["cases"])
-    assert Decimal(result["pool_ledger"]["reserved_usd"]) == post_suite.suite_worst_case_usd
-    assert Decimal(result["pool_ledger"]["settled_usd"]) == post_suite.suite_worst_case_usd
-    assert Decimal(result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
-        post_suite.suite_worst_case_usd
-    )
-    assert result["summary"]["telemetry"]["cache_creation_input_tokens"] is None
-    assert result["summary"]["telemetry"]["uncached_input_tokens"] is None
-
-    # 3. Mixed boundary suite: case 0 settles at 23:59:59Z (1.00x), case 1 settles at 00:00:01Z
-    #    (1.25x) -> ledger total and telemetry total MUST still match to the exact Decimal!
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data-mixed"))
-    mixed_ledger = PoolLedger.from_env()
-    mixed_ledger.open(
-        month_to_date_spend_usd=Decimal("0"),
-        reason="f4 promptfoo mixed boundary",
-        now=PRE_WINDOW_2027_01_11,
-    )
-    mixed_now = PRE_2027_01_12
-    mixed_evals = 0
-
-    def _advance_on_second_eval(cmd: list[str], **kwargs: Any) -> Any:
-        nonlocal mixed_now, mixed_evals
-        res = real_run(cmd, **kwargs)
-        if len(cmd) >= 2 and cmd[1] == "eval":
-            mixed_evals += 1
-            if mixed_evals >= 2:
-                mixed_now = POST_2027_01_12_PLUS_1S
-        return res
-
-    monkeypatch.setattr(pf.subprocess, "run", _advance_on_second_eval)
-    mixed_out = tmp_path / "out-mixed" / "pf.json"
-    mixed_out.parent.mkdir(parents=True, exist_ok=True)
-    mixed_result = pf.run_promptfoo_suite(
-        daily_budget_usd=Decimal("5.00"),
-        offline=False,
-        provider="google",
-        model="gemini-4-neon",
-        config_path=neon_cfg,
-        output_json_path=mixed_out,
-        promptfoo_bin=str(fake.bin_path),
-        clock=lambda: mixed_now,
-    )
-    expected_mixed = pre_suite.case_worst_case_usd[0] + post_suite.case_worst_case_usd[1]
-    assert mixed_result["status"] == "OK"
-    assert all(not c["settle_above_reserve"] for c in mixed_result["cases"])
-    assert Decimal(mixed_result["pool_ledger"]["settled_usd"]) == expected_mixed
-    assert Decimal(mixed_result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
-        expected_mixed
-    )
-    assert mixed_result["summary"]["telemetry"]["cache_creation_input_tokens"] is None
-    assert mixed_result["summary"]["telemetry"]["uncached_input_tokens"] is None
-
-    # 4. Pre-window control (12:00Z): tight 1.00x cap runs cleanly with exact 1.00x agreement.
-    monkeypatch.setattr(pf.subprocess, "run", real_run)
-    ctrl_ledger_dir = tmp_path / "data-ctrl"
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(ctrl_ledger_dir))
-    ctrl_ledger = PoolLedger.from_env()
-    ctrl_ledger.open(
-        month_to_date_spend_usd=Decimal("0"),
-        reason="f4 promptfoo pre-window ctrl",
-        now=PRE_WINDOW_2027_01_11,
-    )
-    ctrl_out = tmp_path / "out-ctrl" / "pf.json"
-    ctrl_out.parent.mkdir(parents=True, exist_ok=True)
-    ctrl_result = pf.run_promptfoo_suite(
-        daily_budget_usd=pre_suite.suite_worst_case_usd,
-        offline=False,
-        provider="google",
-        model="gemini-4-neon",
-        config_path=neon_cfg,
-        output_json_path=ctrl_out,
-        promptfoo_bin=str(fake.bin_path),
-        clock=lambda: PRE_WINDOW_2027_01_11,
-    )
-    assert ctrl_result["status"] == "OK"
-    assert Decimal(ctrl_result["pool_ledger"]["reserved_usd"]) == pre_suite.suite_worst_case_usd
-    assert Decimal(ctrl_result["pool_ledger"]["settled_usd"]) == pre_suite.suite_worst_case_usd
-    assert Decimal(ctrl_result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
-        pre_suite.suite_worst_case_usd
-    )
-    assert ctrl_result["summary"]["telemetry"]["uncached_input_tokens"] == sum(
-        pre_suite.case_input_bound_bytes
-    )
+    assert Decimal(result["projected_worst_case_usd"]) == post_suite.suite_worst_case_usd
+    assert fake.invocations() == []
+    assert ledger.path.read_bytes() == ledger_before
 
 
-@pytest.mark.parametrize("model", ["gemini-3.5-flash-lite", "gemini-3.8-flash"])
 def test_f4_gemini3_and_embedding_unaffected_after_2027_01_12_and_naive_rejected(
     model: str,
 ) -> None:

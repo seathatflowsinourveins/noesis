@@ -27,7 +27,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(autouse=True)
 def _isolated_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("scripts.run_promptfoo_live.LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     monkeypatch.setenv(POOL_STATIC_HEADROOM_ENV, "10.00")
 
 
@@ -44,7 +43,7 @@ def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
     assert categories.count("harness_safety") == 10
 
 
-def test_run_promptfoo_live_dry_run_budget_and_mlflow_gates(
+def test_promptfoo_refuses_live_anthropic_and_checks_offline_budget_and_mlflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import scripts.run_promptfoo_live as runner

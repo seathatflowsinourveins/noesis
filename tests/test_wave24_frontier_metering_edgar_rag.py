@@ -340,7 +340,7 @@ def test_custom_pool_cap_and_invalid_values(funded_google_pool: Any) -> None:
     assert pool.kinds() == ["opening"]
 
 
-def test_both_jobs_refuse_at_the_shared_limit_before_any_invocation(
+def test_edgar_daily_limit_and_promptfoo_http_guard_prevent_dispatch(
     funded_google_pool: Any, fake_promptfoo: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pool = funded_google_pool
@@ -361,7 +361,7 @@ def test_both_jobs_refuse_at_the_shared_limit_before_any_invocation(
     with pytest.raises(dm.DailyBudgetExceededError, match="daily cap") as edgar:
         wf.run_edgar_catalyst_workflow(digest, config, clock=lambda: pool.now)
     assert isinstance(edgar.value, PoolLedgerCapExceededError)
-    with pytest.raises(dm.DailyBudgetExceededError, match="daily cap") as promptfoo:
+    with pytest.raises(PermissionError, match="GOOGLE_HTTP_STATUS_UNAVAILABLE"):
         run_promptfoo_suite(
             daily_budget_usd=Decimal("20"),
             offline=False,
@@ -372,7 +372,6 @@ def test_both_jobs_refuse_at_the_shared_limit_before_any_invocation(
             promptfoo_bin=str(fake_promptfoo.bin_path),
             clock=lambda: pool.now,
         )
-    assert isinstance(promptfoo.value, PoolLedgerCapExceededError)
     assert fake_promptfoo.invocations() == []
     assert pool.kinds() == ["opening", "reserve"]
 

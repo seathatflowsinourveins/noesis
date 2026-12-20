@@ -715,7 +715,7 @@ def test_gemini_4_carbon_8192_output_floor_across_policy_dspy_and_inspect() -> N
 # ---------------------------------------------------------------------------
 
 
-def test_tier_s_dspy_and_inspect_opposite_family_builders() -> None:
+def test_inspect_opposite_family_builder_and_absent_dspy_builder() -> None:
     assert not hasattr(dsr, "build_tier_s_review_dspy_lm")
     # 3. 2-family author (Gemini + Claude) -> primary is ONLY disjoint Astra; secondary fails.
     inspect_3rd = inspect_eval.build_tier_s_review_inspect_solver(
@@ -1044,10 +1044,10 @@ print("W42_PYTHON_DASH_O_OK")
     assert "W42_PYTHON_DASH_O_OK" in proc.stdout
 
 
-def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy(
+def test_w4_sentinel_inspect_cumulative_runtime_budget_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Paid-API Fable Inspect solver & DSPy LM enforce cumulative daily cap across calls."""
+    """The Inspect solver enforces a cumulative daily cap across calls."""
     import asyncio
     from types import SimpleNamespace
 
@@ -1636,8 +1636,8 @@ def test_w4_sentinel_3_final_edge_cases_toctou_ttl_rank_and_json_string_framing(
     assert len(sync_calls) == 0 and len(async_calls) == 0
 
 
-def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_and_dspy_execution_kwargs() -> None:
-    """astra_effort (high vs max) & fable_effort forward into real Inspect & DSPy execution args."""
+def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_execution_kwargs() -> None:
+    """astra_effort (high vs max) & fable_effort forward into Inspect execution args."""
     import inspect as py_inspect
 
     # 1. Inspect AI Astra effort forwarding (high vs max yield distinct solver + eval kwargs)

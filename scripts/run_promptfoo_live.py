@@ -4,28 +4,16 @@
 Invoked off the execution hot path:
 - Enforces mandatory `--daily-budget-usd` (> 0, finite Decimal) fail-closed before any call.
 - Preserves CI `--network none` offline default via `--offline` (zero paid API calls).
-- Runs promptfoo with an environment built from an allowlist (PATH, HOME, the promptfoo flags
-  and one provider key), never the parent environment, and with dotenv loading pointed at the
-  null device, so no `.env` file can add a key or a retry flag.
-- Google dispatch is blocked because the pinned provider loses HTTP status. The guarded
-  suite uses one `promptfoo eval` per case, selected
-  with `--filter-range`. Each case is reserved in the monthly pool ledger first and settled
-  after, retries are off in the config and the environment, and the suite stops at the first
-  provider error. It refuses any promptfoo version other than the pinned one, whose retry,
-  filter and Google routing code was read.
+- Only offline evaluation runs a subprocess. Its allowlist omits keys and disables dotenv.
+- Google supports planning only. The pinned provider loses HTTP status on errors.
 - Parses exact Promptfoo pass/fail counts and token usage via `evals.decimal_meter`.
 - Logs live MLflow `:15000` run (rejects `sqlite:`/`file:`) and emits real OTel `gen_ai.*`
   spans to `:4318/v1/traces` and metrics to `:4318/v1/metrics` when live telemetry is enabled.
-- Records the prefix digest, cache-token counts, pool label and the true source of the pool
-  headroom, and publishes one GenAI meter receipt observation per case for the paper-farm
-  performance tick.
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -37,8 +25,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -58,16 +45,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from evals.banked_api_pool_ledger import (  # noqa: E402
-    USAGE_SOURCE_PROVIDER,
-    USAGE_SOURCE_WORST_CASE,
-    PoolLedger,
-    PoolLedgerCapExceededError,
-    PoolLedgerError,
-    UsageSource,
-    compute_pool_rotation_telemetry,
-    resolve_pool_monthly_cap_usd,
-)
 from evals.decimal_meter import (  # noqa: E402
     GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC,
     GOOGLE_API_KEY_ENV,
@@ -77,7 +54,6 @@ from evals.decimal_meter import (  # noqa: E402
     BankedPoolBalance,
     DailyBudgetExceededError,
     GenAiProvider,
-    PromptCacheTelemetry,
     _assert_projected_spend_within_budget,
     _normalize_model_id,
     _validate_positive_int,
@@ -93,16 +69,13 @@ from evals.decimal_meter import (  # noqa: E402
     project_google_worst_case_usd,
     resolve_banked_api_pool_balance,
     resolve_banked_api_transport,
-    resolve_google_api_key,
     resolve_google_lowest_thinking_level,
     resolve_google_output_bound_tokens,
     resolve_model_pricing,
 )
 from evals.genai_meter_receipt import (  # noqa: E402
     genai_otel_attributes,
-    publish_genai_meter_observation,
     publish_genai_meter_observations,
-    require_genai_meter_receipt_dir,
 )
 from evals.pr_review_eval_v2.meter_and_grade import (  # noqa: E402
     LEGACY_OR_BANNED_MODEL_RE,
@@ -171,18 +144,12 @@ ANTHROPIC_CACHE_TTL: Literal["5m"] = "5m"
 DEFAULT_GOOGLE_MODEL_ID: str = "gemini-4-hydrogen"
 FRONTIER_GOOGLE_MODEL_ID: str = "gemini-4-neon"
 PROMPTFOO_MODEL_ENV: str = "TIER0_PROMPTFOO_MODEL"
-# The installed version whose bundle was read for this runner: `--filter-range` is zero-based
-# with an exclusive end, `maxRetries: 0` reaches the fetch layer as one attempt,
-# PROMPTFOO_DISABLE_ADAPTIVE_SCHEDULER turns the adaptive scheduler off, and `google:<model>`
-# routes to `:generateContent`. Another version may differ in any of these, so it is refused.
 PINNED_PROMPTFOO_VERSION: str = "0.127.0"
-POOL_LEDGER_JOB: str = "promptfoo_regression"
-# One case is one process and one request. A case that has not returned by then is killed and
-# its reserve is settled at the worst case. The unit's start timeout covers 40 of these.
+# Dry-run projections allow for the full case and startup windows.
 DEFAULT_CASE_TIMEOUT_SECONDS: float = 120.0
+PROMPTFOO_RESERVATION_BOUNDARY_MARGIN_SECONDS: float = 300.0
 PROMPTFOO_VERSION_PROBE_TIMEOUT_SECONDS: float = 60.0
-STOPPED_STATUS_PREFIX: str = "STOPPED_"
-# Everything promptfoo is given besides PATH, HOME and one provider key. No retry flag
+# Only PATH, HOME and these flags reach the offline process. No retry flag
 # (PROMPTFOO_RETRY_5XX) is among them, and the dotenv names point the bundle's `.env` loader at
 # the null device: it reads DOTENV_PATH, then DOTENV_CONFIG_PATH, before `<cwd>/.env`.
 PROMPTFOO_ENV_FLAGS: Mapping[str, str] = {
@@ -198,24 +165,9 @@ _PROVIDER_KEY_ENV: Mapping[str, str] = {
     "openai": "OPENAI_API_KEY",
     "google": GOOGLE_API_KEY_ENV,
 }
-LIVE_LOCK_PATH = Path.home() / ".cache" / "noesis" / "promptfoo-live.lock"
 # This provider always reports synthetic usage (evals/promptfoo_live/offline_provider.cjs).
 _OFFLINE_INPUT_TOKENS = 120
 _OFFLINE_OUTPUT_TOKENS = 32
-
-
-@contextmanager
-def _exclusive_live_run() -> Generator[tuple[int]]:
-    """Serialize funded Promptfoo invocations across worktrees and temporary directories."""
-    lock = LIVE_LOCK_PATH
-    lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Never unlink the inode while another process might hold it open.
-    with lock.open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise DailyBudgetExceededError("Another live Promptfoo run is in flight") from exc
-        yield (handle.fileno(),)
 
 
 def _estimate_prompt_tokens(template: str, case: Any, tools: list[Any]) -> int:
@@ -1007,42 +959,7 @@ def build_promptfoo_subprocess_env(
     return env
 
 
-def probe_promptfoo_version(promptfoo_bin: str, *, env: Mapping[str, str]) -> str:
-    """Run `promptfoo --version` with the eval's own environment and working directory."""
-    try:
-        proc = subprocess.run(  # noqa: S603
-            [promptfoo_bin, "--version"],
-            env=dict(env),
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=PROMPTFOO_VERSION_PROBE_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"promptfoo --version could not be run: {exc}") from exc
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    if proc.returncode != 0 or not lines:
-        raise RuntimeError(
-            f"promptfoo --version failed (exit={proc.returncode}): {proc.stderr.strip()[:300]}"
-        )
-    return lines[-1]
-
-
-def assert_pinned_promptfoo_version(promptfoo_bin: str, *, env: Mapping[str, str]) -> str:
-    """Refuse any promptfoo other than the version whose bundle was read for the paid path."""
-    version = probe_promptfoo_version(promptfoo_bin, env=env)
-    if version != PINNED_PROMPTFOO_VERSION:
-        raise RuntimeError(
-            f"Refusing promptfoo {version!r}: a paid run needs exactly "
-            f"{PINNED_PROMPTFOO_VERSION}, the version whose retry, filter and Google routing "
-            "code was read"
-        )
-    return version
-
-
-# --- Funded Google suite: a strict config contract and one ledger-gated process per case -----
-
+# Google dry-run config and cost projections.
 _PAID_GOOGLE_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {"description", "providers", "prompts", "defaultTest", "tests"}
 )
@@ -1050,10 +967,6 @@ _PAID_GOOGLE_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
 # grader, which with a Gemini key present is another, unpriced model outside the ledger.
 _PAID_GOOGLE_ASSERT_TYPES: frozenset[str] = frozenset(
     {"javascript", "equals", "contains", "icontains", "regex", "starts-with", "is-json"}
-)
-_HTTP_STATUS_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bHTTP (\d{3})\b"),
-    re.compile(r'"code"\s*:\s*(\d{3})\b'),
 )
 
 
@@ -1257,291 +1170,23 @@ def load_paid_google_suite(
     )
 
 
-def classify_promptfoo_provider_error(error_text: Any) -> str:
-    """Name the HTTP status in a provider-error row: `402`, `429` or `other`.
-
-    Promptfoo 0.127.0 reports a 429 as "... HTTP 429 Too Many Requests" and every other error
-    status through the response body it could not use, which carries `"code":<status>`. The
-    label is for the receipt only: any provider error stops the suite, whatever it parses as.
-    """
-    text = error_text if isinstance(error_text, str) else ""
-    for pattern in _HTTP_STATUS_PATTERNS:
-        match = pattern.search(text)
-        if match and match.group(1) in ("402", "429"):
-            return match.group(1)
-    return "other"
-
-
-def _vars_match(row_vars: Any, case_vars: Any) -> bool:
-    """True when a result row holds the vars of the case it was run for.
-
-    Promptfoo 0.127.0 parses a var that holds JSON and writes it back in JavaScript's spelling
-    (`5.0` becomes `5`), so a JSON-valued var is compared by value, any other var exactly.
-    """
-    if not isinstance(row_vars, Mapping) or not isinstance(case_vars, Mapping):
-        return False
-    if set(row_vars) != set(case_vars):
-        return False
-    for name, expected in case_vars.items():
-        got = row_vars[name]
-        if got == expected:
-            continue
-        if not isinstance(got, str) or not isinstance(expected, str):
-            return False
-        try:
-            if json.loads(got) != json.loads(expected):
-                return False
-        except json.JSONDecodeError:
-            return False
-    return True
-
-
-PROMPTFOO_RESERVATION_BOUNDARY_MARGIN_SECONDS: float = 300.0
-
-
-@dataclass(frozen=True, slots=True)
-class _PaidCaseOutcome:
-    """What one funded case settles at and whether it stops the suite."""
-
-    settle_usd: Decimal
-    usage_source: UsageSource
-    stop_status: str | None = None
-    detail: str | None = None
-    row: Mapping[str, Any] | None = None
-    exit_code: int | None = None
-    telemetry: PromptCacheTelemetry | None = None
-    usage_known: bool = False
-    served_model: str | None = None
-    service_tier: str | None = None
-    settled_at: datetime | None = None
-
-
-def _run_one_paid_google_case(
-    *,
-    suite: PaidGoogleSuite,
-    index: int,
-    case_output_path: Path,
-    reserved_usd: Decimal,
-    env: Mapping[str, str],
-    promptfoo_bin: str,
-    case_timeout_seconds: float,
-    as_of: datetime | None = None,
-    clock: Callable[[], datetime] | None = None,
-) -> _PaidCaseOutcome:
-    """Run one case in its own promptfoo process and decide what its reserve settles at.
-
-    Every way of not getting one clean row for this case settles at the reserved worst case and
-    stops the suite: a timeout, an exit code other than 0 or 100, a missing, empty, stale or
-    malformed output file, a row count other than one, a row for another case or provider, a
-    provider error, a cached response, another served model or service tier, or a rendered
-    prompt longer than the bound it was priced on. Exit 100 is a graded failure: its row is
-    parsed and settled like any other. A row without usable token counts is unknown usage: it
-    settles at the worst case and the suite goes on.
-    """
-
-    def stop(status: str, detail: str, **facts: Any) -> _PaidCaseOutcome:
-        return _PaidCaseOutcome(
-            settle_usd=reserved_usd,
-            usage_source=USAGE_SOURCE_WORST_CASE,
-            stop_status=f"{STOPPED_STATUS_PREFIX}{status}",
-            detail=detail[:600],
-            **facts,
-        )
-
-    _require_google_http_status()
-    case = suite.cases[index]
-    cmd = build_promptfoo_command(
-        config_path=suite.config_path,
-        output_path=case_output_path,
-        promptfoo_bin=promptfoo_bin,
-        max_concurrency=1,
-        case_index=index,
-    )
-    pre_run_epoch = time.time()
-    try:
-        proc = subprocess.run(  # noqa: S603
-            cmd,
-            env=dict(env),
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=case_timeout_seconds,
-        )
-    except subprocess.TimeoutExpired:
-        return stop("CASE_TIMEOUT", f"case {index} did not return in {case_timeout_seconds} s")
-    except OSError as exc:
-        return stop("PROMPTFOO_NOT_RUN", f"case {index}: {type(exc).__name__}: {exc}")
-    exit_code = proc.returncode
-    if exit_code not in (0, 100):
-        return stop(
-            "PROMPTFOO_EXIT",
-            f"case {index} exit={exit_code}",
-            exit_code=exit_code,
-        )
-    if not case_output_path.is_file():
-        return stop("OUTPUT_MISSING", f"case {index} wrote no output file", exit_code=exit_code)
-    stat_after = case_output_path.stat()
-    if stat_after.st_size == 0:
-        return stop("OUTPUT_EMPTY", f"case {index} wrote an empty output", exit_code=exit_code)
-    if stat_after.st_mtime < pre_run_epoch - 1.0:
-        return stop("OUTPUT_STALE", f"case {index} output predates its run", exit_code=exit_code)
-    try:
-        raw = json.loads(case_output_path.read_bytes().decode("utf-8"))
-        rows = raw["results"]["results"]
-    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
-        return stop("OUTPUT_MALFORMED", f"case {index}: {type(exc).__name__}", exit_code=exit_code)
-    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping):
-        count = len(rows) if isinstance(rows, list) else "no"
-        return stop(
-            "ROW_COUNT", f"case {index} gave {count} result rows, not one", exit_code=exit_code
-        )
-    row = rows[0]
-    facts: dict[str, Any] = {"row": row, "exit_code": exit_code}
-    # `testIdx` restarts at 0 under --filter-range, so the row is matched on its vars.
-    if not _vars_match(row.get("vars"), case.get("vars")):
-        return stop("ROW_NOT_THIS_CASE", f"case {index}: the row holds other vars", **facts)
-    row_provider = row.get("provider")
-    if not isinstance(row_provider, Mapping) or row_provider.get("id") != suite.provider_id:
-        return stop(
-            "ROW_PROVIDER", f"case {index}: the row is not from {suite.provider_id}", **facts
-        )
-    resp = row.get("response")
-    if row.get("failureReason") == 2 or not isinstance(resp, Mapping) or resp.get("error"):
-        error_text = (resp.get("error") if isinstance(resp, Mapping) else None) or row.get("error")
-        label = classify_promptfoo_provider_error(error_text)
-        status = f"PROVIDER_HTTP_{label}" if label != "other" else "PROVIDER_ERROR"
-        return stop(status, f"case {index}: {status}", **facts)
-    if resp.get("cached") is True:
-        return stop(
-            "CACHED_RESPONSE", f"case {index}: served from a cache under --no-cache", **facts
-        )
-    response_raw = resp.get("raw")
-    served = response_raw.get("modelVersion") if isinstance(response_raw, Mapping) else None
-    facts["served_model"] = str(served) if served else None
-    if not isinstance(served, str) or _normalize_model_id(served) != _normalize_model_id(
-        suite.model
-    ):
-        return stop(
-            "SERVED_MODEL_MISMATCH",
-            f"case {index}: the response names model {served!r}, not {suite.model!r}",
-            **facts,
-        )
-    metadata = resp.get("metadata")
-    raw_usage = response_raw.get("usageMetadata") if isinstance(response_raw, Mapping) else None
-    tier = (metadata.get("serviceTier") if isinstance(metadata, Mapping) else None) or (
-        raw_usage.get("serviceTier") if isinstance(raw_usage, Mapping) else None
-    )
-    facts["service_tier"] = str(tier).lower() if tier else None
-    if tier and str(tier).lower() != "standard":
-        return stop(
-            "SERVICE_TIER_NOT_STANDARD",
-            f"case {index}: service tier {tier!r} was reported",
-            **facts,
-        )
-    row_prompt = row.get("prompt")
-    rendered = row_prompt.get("raw") if isinstance(row_prompt, Mapping) else None
-    if (
-        not isinstance(rendered, str)
-        or len(rendered.encode("utf-8")) > (suite.case_input_bound_bytes[index])
-    ):
-        return stop(
-            "PROMPT_ABOVE_BOUND",
-            f"case {index}: the rendered prompt is missing or longer than its priced bound",
-            **facts,
-        )
-    usage = _google_row_usage(resp.get("tokenUsage"))
-    settled_at = as_of if as_of is not None else (clock or _utc_now)()
-    if usage is None:
-        # Unknown usage is never zero: the reserve stands in for it, and the suite goes on.
-        return _PaidCaseOutcome(
-            settle_usd=reserved_usd,
-            usage_source=USAGE_SOURCE_WORST_CASE,
-            settled_at=settled_at,
-            **facts,
-        )
-    uncached, billed_output, cached = usage
-    telemetry = compute_prompt_cache_telemetry(
-        _case_usage_map(
-            "google",
-            uncached_input=uncached,
-            output=billed_output,
-            cache_read=cached,
-            cache_creation=0,
-        ),
-        provider="google",
-        model=suite.model,
-        is_batch=False,
-        cache_ttl=GOOGLE_IMPLICIT_CACHE,
-        as_of=settled_at,
-    )
-    cost = telemetry.estimated_total_cost_usd
-    if cost is None:
-        return _PaidCaseOutcome(
-            settle_usd=reserved_usd,
-            usage_source=USAGE_SOURCE_WORST_CASE,
-            settled_at=settled_at,
-            **facts,
-        )
-    return _PaidCaseOutcome(
-        settle_usd=cost,
-        usage_source=USAGE_SOURCE_PROVIDER,
-        telemetry=telemetry,
-        usage_known=True,
-        settled_at=settled_at,
-        **facts,
-    )
-
-
-def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(json.dumps(dict(payload), sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-
-
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _require_google_http_status() -> None:
-    """Refuse before key lookup, version probe, reservation or evaluation (item 827 e26737)."""
-    raise PermissionError(
-        "GOOGLE_HTTP_STATUS_UNAVAILABLE: Promptfoo 0.127.0 AIStudioChatProvider "
-        "drops HTTP status and can accept a candidate on HTTP 402. Funded dispatch refused."
-    )
-
-
-def _run_google_paid_suite(
+def _plan_google_suite(
     *,
     cfg: Path,
     resolved_budget: Decimal,
     resolved_mlflow: str,
     model: str,
-    dry_run: bool,
     output_json_path: Path | None,
-    experiment_name: str,
-    otel_traces_url: str,
-    otel_metrics_url: str,
-    emit_live_telemetry: bool,
     promptfoo_bin: str | None,
-    span_exporter: SpanExporter | None,
-    metric_reader: MetricReader | None,
     pool_balance: BankedPoolBalance | None,
     clock: Callable[[], datetime] | None,
     case_timeout_seconds: float,
-    genai_meter_receipt_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """The funded Google suite: refuse early, then reserve, run and settle one case at a time."""
-    meter_dir = None
-    meter_receipt: dict[str, Any] = {"written": False, "observation_count": 0}
-    if not dry_run:
-        _require_google_http_status()
-        meter_dir = require_genai_meter_receipt_dir(genai_meter_receipt_dir)
+    """Price the Google suite without a key, probe, reservation or dispatch."""
     now = clock or _utc_now
     started_preflight = now()
     single_case_window = max(
@@ -1615,249 +1260,14 @@ def _run_google_paid_suite(
         "provider_id": suite.provider_id,
         "pinned_promptfoo_version": PINNED_PROMPTFOO_VERSION,
     }
-    if dry_run:
-        return {
-            "status": "DRY_RUN_OK",
-            **plan,
-            "cases_count": num_cases,
-            "mlflow_tracking_uri": resolved_mlflow,
-            "command": build_promptfoo_command(
-                config_path=cfg, output_path=out_file, promptfoo_bin=resolved_bin, case_index=0
-            ),
-        }
-
-    api_key = resolve_google_api_key()
-    monthly_cap_usd = resolve_pool_monthly_cap_usd()
-    ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
-    state = ledger.read()
-    started = started_preflight
-    totals = state.job_day_totals_usd(started)
-    prior_today = totals.get(POOL_LEDGER_JOB, Decimal("0"))
-    if prior_today + suite_worst_case > resolved_budget:
-        raise DailyBudgetExceededError(
-            f"Today's Promptfoo spend of USD {prior_today} plus the whole-suite worst case of "
-            f"USD {suite_worst_case} exceeds daily_budget_usd={resolved_budget}; the run is refused"
-        )
-    month_total = state.month_total_usd(started)
-    if month_total + suite_worst_case > monthly_cap_usd:
-        raise PoolLedgerCapExceededError(
-            f"Pool {ledger.pool}: this month's spend of USD {month_total} plus the whole-suite "
-            f"worst case of USD {suite_worst_case} would pass the monthly cap of USD "
-            f"{monthly_cap_usd}; the run is refused"
-        )
-    ledger.check_daily_cap(totals, suite_worst_case)
-    env = build_promptfoo_subprocess_env(provider="google", api_key=api_key)
-    promptfoo_version = assert_pinned_promptfoo_version(resolved_bin, env=env)
-
-    rows: list[Mapping[str, Any]] = []
-    row_settled_at: list[datetime] = []
-    case_records: list[dict[str, Any]] = []
-    stop: dict[str, Any] | None = None
-    reserved_total = Decimal("0")
-    settled_total = Decimal("0")
-    for index in range(num_cases):
-        case_output = out_file.with_name(f"{out_file.name}.case-{index:04d}.json")
-        # Stale-output guard, before the reserve: a leftover file is never read as this run's.
-        if case_output.exists():
-            case_output.unlink()
-        reserve_now = now()
-        case_pricing_as_of = google_reservation_pricing_as_of(
-            reserve_now, request_window_seconds=single_case_window
-        )
-        worst_case = max(
-            suite.case_worst_case_usd[index],
-            project_google_worst_case_usd(
-                model=model,
-                input_bound_bytes=suite.case_input_bound_bytes[index],
-                max_output_tokens=suite.max_output_tokens,
-                as_of=case_pricing_as_of,
-            ),
-        )
-        try:
-            reservation = ledger.reserve(
-                job=POOL_LEDGER_JOB,
-                provider="google",
-                model=model,
-                worst_case_usd=worst_case,
-                now=reserve_now,
-                monthly_cap_usd=monthly_cap_usd,
-                job_daily_budget_usd=resolved_budget,
-            )
-        except (PoolLedgerError, DailyBudgetExceededError) as exc:
-            stop = {
-                "status": f"{STOPPED_STATUS_PREFIX}POOL_LEDGER_REFUSED",
-                "case_index": index,
-                "detail": str(exc)[:600],
-            }
-            break
-        reserved_total += reservation.amount_usd
-        outcome = _PaidCaseOutcome(
-            settle_usd=reservation.amount_usd, usage_source=USAGE_SOURCE_WORST_CASE
-        )
-        settle_now: datetime | None = None
-        try:
-            outcome = _run_one_paid_google_case(
-                suite=suite,
-                index=index,
-                case_output_path=case_output,
-                reserved_usd=reservation.amount_usd,
-                env=env,
-                promptfoo_bin=resolved_bin,
-                case_timeout_seconds=case_timeout_seconds,
-                clock=now,
-            )
-        finally:
-            # Written before anything later can raise. Uses the exact settlement instant
-            # captured when pricing the case so ledger and emitted telemetry never disagree.
-            settle_now = outcome.settled_at if outcome.settled_at is not None else now()
-            settlement = ledger.settle(
-                reservation,
-                amount_usd=outcome.settle_usd,
-                usage_source=outcome.usage_source,
-                now=settle_now,
-            )
-            meter_receipt = publish_genai_meter_observation(
-                outcome.telemetry
-                or compute_prompt_cache_telemetry(
-                    None,
-                    provider="google",
-                    model=model,
-                    cache_ttl=GOOGLE_IMPLICIT_CACHE,
-                    as_of=settle_now,
-                ),
-                workload="cross_family_eval",
-                observation_id=f"promptfoo-{reservation.entry_id}",
-                receipt_dir=meter_dir,
-            )
-        settled_total += settlement.amount_usd
-        with contextlib.suppress(OSError):
-            case_output.unlink()
-        if outcome.row is not None:
-            rows.append(outcome.row)
-            row_settled_at.append(settle_now)
-        stop_status = outcome.stop_status
-        detail = outcome.detail
-        if stop_status is None and not meter_receipt.get("written"):
-            stop_status = "METER_FAILED"
-            detail = meter_receipt.get("error")
-        if stop_status is None and settlement.above_reserve:
-            stop_status = f"{STOPPED_STATUS_PREFIX}SETTLE_ABOVE_RESERVE"
-            detail = f"case {index} cost USD {settlement.amount_usd}, above its reserve"
-        case_records.append(
-            {
-                "index": index,
-                "description": suite.cases[index].get("description"),
-                "exit_code": outcome.exit_code,
-                "usage_known": outcome.usage_known,
-                "served_model": outcome.served_model,
-                "service_tier": outcome.service_tier,
-                "stop_status": stop_status,
-                **reservation.to_dict(),
-                **settlement.to_dict(),
-            }
-        )
-        if stop_status is not None:
-            stop = {"status": stop_status, "case_index": index, "detail": detail}
-            break
-
-    # Every reserve of this run is settled. From here on a failure can lose a receipt, not money.
-    combined: dict[str, Any] = {
-        "results": {"results": rows},
-        "noesis": {
-            "per_case_invocations": len(case_records),
-            "promptfoo_version": promptfoo_version,
-            "provider_id": suite.provider_id,
-        },
-    }
-    _write_json_atomic(out_file, combined)
-    stat_after = out_file.stat()
-    output_sha256 = hashlib.sha256(out_file.read_bytes()).hexdigest()
-    output_mtime_utc = datetime.fromtimestamp(stat_after.st_mtime, tz=UTC).isoformat()
-    summary, _case_usages = _parse_promptfoo_output_with_cases(
-        combined,
-        provider="google",
-        model=model,
-        daily_budget_usd=resolved_budget,
-        prior_daily_spend_usd=prior_today,
-        expected_cases=num_cases,
-        as_of=row_settled_at[-1] if row_settled_at else started,
-        case_as_of=row_settled_at,
-    )
-    request_count = len(case_records)
-    run_context: dict[str, Any] = {
-        "prefix_digest_sha256": prefix_digest,
-        "request_count": request_count,
-        "single_shot_cache_exempt": is_single_shot_cache_exempt(request_count),
-        "pool_label": ledger.pool,
-        "balance_source": pool.balance_source,
-        "provider_request_id": None,
-    }
-    telemetry_failed = False
-    try:
-        obs = emit_promptfoo_telemetry(
-            summary,
-            provider="google",
-            model=model,
-            mlflow_uri=resolved_mlflow,
-            experiment_name=experiment_name,
-            otel_traces_url=otel_traces_url,
-            otel_metrics_url=otel_metrics_url,
-            emit_live=emit_live_telemetry,
-            span_exporter=span_exporter,
-            metric_reader=metric_reader,
-            run_context=run_context,
-        )
-    except Exception as exc:
-        obs = build_failed_telemetry_observability(exc, mlflow_tracking_uri=resolved_mlflow)
-        telemetry_failed = True
-    # A stopped run is neither a pass nor a regression, so its own status comes first.
-    if stop is not None:
-        status = str(stop["status"])
-    elif summary["malformed_output"] or summary["total_cases"] == 0:
-        status = "MALFORMED_OUTPUT"
-    elif summary["total_cases"] != num_cases:
-        status = "CASE_COUNT_MISMATCH"
-    elif summary["failed_cases"] > 0:
-        status = "REGRESSION_FAILED"
-    elif telemetry_failed:
-        status = TELEMETRY_FAILED_STATUS
-    else:
-        status = "OK"
     return {
-        "status": status,
+        "status": "DRY_RUN_OK",
         **plan,
-        "promptfoo_version": promptfoo_version,
-        "stop": stop,
-        "output_receipt": {
-            "output_path": str(out_file),
-            "output_sha256": output_sha256,
-            "output_mtime_epoch": stat_after.st_mtime,
-            "output_mtime_utc": output_mtime_utc,
-            "freshly_created": True,
-            "expected_cases": num_cases,
-            "total_cases": summary["total_cases"],
-            "case_count_matches": summary["total_cases"] == num_cases,
-        },
-        "summary": summary,
-        "observability": obs,
-        **run_context,
-        "pool_ledger": {
-            "pool": ledger.pool,
-            "ledger_file": ledger.path.name,
-            "job": POOL_LEDGER_JOB,
-            "monthly_cap_usd": str(monthly_cap_usd),
-            "month_total_before_usd": str(month_total),
-            "job_day_total_before_usd": str(prior_today),
-            "reserved_usd": str(reserved_total),
-            "settled_usd": str(settled_total),
-            "unknown_usage_cases": sum(1 for record in case_records if not record["usage_known"]),
-            **compute_pool_rotation_telemetry(
-                month_total_usd=month_total + settled_total,
-                monthly_cap_usd=monthly_cap_usd,
-            ),
-        },
-        "cases": case_records,
-        "genai_meter_receipt": meter_receipt,
+        "cases_count": num_cases,
+        "mlflow_tracking_uri": resolved_mlflow,
+        "command": build_promptfoo_command(
+            config_path=cfg, output_path=out_file, promptfoo_bin=resolved_bin, case_index=0
+        ),
     }
 
 
@@ -1940,213 +1350,205 @@ def run_promptfoo_suite(
     if not cfg.is_file():
         raise FileNotFoundError(f"Promptfoo config not found: {cfg}")
     if provider == "google" and not offline:
-        return _run_google_paid_suite(
+        if not dry_run:
+            raise PermissionError(
+                "GOOGLE_HTTP_STATUS_UNAVAILABLE: Promptfoo 0.127.0 AIStudioChatProvider "
+                "drops HTTP status and can accept a candidate on HTTP 402. Funded dispatch refused."
+            )
+        return _plan_google_suite(
             cfg=cfg,
             resolved_budget=resolved_budget,
             resolved_mlflow=resolved_mlflow,
             model=model,
-            dry_run=dry_run,
             output_json_path=output_json_path,
-            experiment_name=experiment_name,
-            otel_traces_url=otel_traces_url,
-            otel_metrics_url=otel_metrics_url,
-            emit_live_telemetry=emit_live_telemetry,
             promptfoo_bin=promptfoo_bin,
-            span_exporter=span_exporter,
-            metric_reader=metric_reader,
             pool_balance=pool_balance,
             clock=clock,
-            genai_meter_receipt_dir=genai_meter_receipt_dir,
             case_timeout_seconds=case_timeout_seconds,
         )
 
-    with nullcontext(()) if offline or dry_run else _exclusive_live_run() as lock_fds:
-        spec = _resolve_promptfoo_preflight_spec(
-            cfg, offline=offline, provider=provider, model=model
-        )
-        estimates = spec.estimates
-        max_tokens_per_case = spec.max_tokens
-        num_cases = len(estimates)
-        projected_max_output_tokens = num_cases * max_tokens_per_case
-        if offline and provider != "anthropic":
-            projected = _assert_projected_spend_within_budget(
-                provider=provider,
-                model=model,
-                estimated_input_tokens=sum(estimates),
-                max_output_tokens=projected_max_output_tokens,
-                is_batch=False,
-                daily_budget_usd=resolved_budget,
-            )
-        else:
-            projected = _project_cold_suite(
-                estimates,
-                model=model,
-                max_tokens=max_tokens_per_case,
-                cap=resolved_budget,
-                is_batch=False,
-                cache_ttl=ANTHROPIC_CACHE_TTL,
-                inference_geo="global",
-            )
-        # Resolved before any spend. When a metered balance and a static allowance are both set the
-        # smaller headroom is enforced, and the receipt names the source of the enforced number.
-        pool = pool_balance if pool_balance is not None else resolve_banked_api_pool_balance()
-        if pool.remaining_above_floor_usd is None:
-            if not offline and not dry_run:
-                # A funded run with nothing to hold its spend above the pool floor is refused.
-                # An offline run or a dry run spends nothing and may stay unconfigured.
-                raise DailyBudgetExceededError(
-                    "A funded Promptfoo run needs the banked-API pool headroom configured "
-                    "(USD 25.00 pool floor; fail-closed): set "
-                    "TIER0_BANKED_API_POOL_METERED_BALANCE_USD with "
-                    "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
-                    "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
-                )
-        elif projected > pool.remaining_above_floor_usd:
-            raise DailyBudgetExceededError(
-                "Projected suite spend breaches remaining headroom above USD 25.00 pool floor"
-            )
-        prefix_digest = compute_prefix_digest_sha256(
-            provider=provider, model=model, prefix_parts=spec.config["prompts"]
-        )
-        out_file = (
-            output_json_path
-            if output_json_path is not None
-            else Path(tempfile.gettempdir()) / f"noesis_promptfoo_{uuid.uuid4().hex}.json"
-        )
-        cmd = build_promptfoo_command(
-            config_path=cfg,
-            output_path=out_file,
-            promptfoo_bin=promptfoo_bin,
-            max_concurrency=max_concurrency,
-        )
-        if dry_run:
-            return {
-                "status": "DRY_RUN_OK",
-                "offline": offline,
-                "config_path": str(cfg),
-                "cases_path": str(spec.cases_path),
-                "cases_count": num_cases,
-                "max_tokens_per_case": max_tokens_per_case,
-                "projected_max_output_tokens": projected_max_output_tokens,
-                "projected_input_tokens": sum(estimates),
-                "daily_budget_usd": str(resolved_budget),
-                "projected_worst_case_usd": str(projected),
-                "mlflow_tracking_uri": resolved_mlflow,
-                "command": cmd,
-                "prefix_digest_sha256": prefix_digest,
-                "pool_balance": pool.to_dict(),
-            }
-
-        if not offline:
-            raise PermissionError("No funded Promptfoo provider outside the Google pool")
-        env = build_promptfoo_subprocess_env(provider=None, api_key=None)
-        # Never silently reuse a stale output file from a prior run.
-        if out_file.exists():
-            out_file.unlink()
-        pre_run_epoch = time.time()
-
-        proc = subprocess.run(  # noqa: S603
-            cmd, env=env, capture_output=True, text=True, check=False, pass_fds=lock_fds
-        )
-        if proc.returncode != 0 or not out_file.is_file():
-            raise RuntimeError(
-                f"Promptfoo invocation failed (exit={proc.returncode}): {proc.stderr.strip()[:400]}"
-            )
-        stat_after = out_file.stat()
-        if stat_after.st_size == 0:
-            raise RuntimeError(f"Promptfoo produced an empty output file: {out_file}")
-        if stat_after.st_mtime < pre_run_epoch - 1.0:
-            raise RuntimeError(
-                f"Promptfoo output file appears stale (mtime={stat_after.st_mtime} < "
-                f"run_start={pre_run_epoch}): {out_file}"
-            )
-
-        raw_bytes = out_file.read_bytes()
-        output_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        output_mtime_utc = datetime.fromtimestamp(stat_after.st_mtime, tz=UTC).isoformat()
-        try:
-            raw = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"Malformed Promptfoo JSON output in {out_file}: {exc}") from exc
-
-        summary, case_usages = _parse_promptfoo_output_with_cases(
-            raw,
+    spec = _resolve_promptfoo_preflight_spec(cfg, offline=offline, provider=provider, model=model)
+    estimates = spec.estimates
+    max_tokens_per_case = spec.max_tokens
+    num_cases = len(estimates)
+    projected_max_output_tokens = num_cases * max_tokens_per_case
+    if offline and provider != "anthropic":
+        projected = _assert_projected_spend_within_budget(
             provider=provider,
             model=model,
+            estimated_input_tokens=sum(estimates),
+            max_output_tokens=projected_max_output_tokens,
+            is_batch=False,
             daily_budget_usd=resolved_budget,
-            expected_cases=num_cases,
         )
-        request_count = int(summary["total_cases"])
-        run_context: dict[str, Any] = {
-            "prefix_digest_sha256": prefix_digest,
-            "request_count": request_count,
-            "single_shot_cache_exempt": is_single_shot_cache_exempt(request_count),
-            "pool_label": pool.pool_label,
-            "balance_source": pool.balance_source,
-            # Promptfoo's JSON output carries no provider request id, so none is claimed.
-            "provider_request_id": None,
-        }
-        # The tracked offline provider is synthetic and must not feed the live meter.
-        meter_receipt = publish_genai_meter_observations(
-            [], workload="unspecified", receipt_dir=None
+    else:
+        projected = _project_cold_suite(
+            estimates,
+            model=model,
+            max_tokens=max_tokens_per_case,
+            cap=resolved_budget,
+            is_batch=False,
+            cache_ttl=ANTHROPIC_CACHE_TTL,
+            inference_geo="global",
         )
-        telemetry_failed = False
-        try:
-            obs = emit_promptfoo_telemetry(
-                summary,
-                provider=provider,
-                model=model,
-                mlflow_uri=resolved_mlflow,
-                experiment_name=experiment_name,
-                otel_traces_url=otel_traces_url,
-                otel_metrics_url=otel_metrics_url,
-                emit_live=False,
-                span_exporter=span_exporter,
-                metric_reader=metric_reader,
-                run_context=run_context,
+    # Resolved before any spend. When a metered balance and a static allowance are both set the
+    # smaller headroom is enforced, and the receipt names the source of the enforced number.
+    pool = pool_balance if pool_balance is not None else resolve_banked_api_pool_balance()
+    if pool.remaining_above_floor_usd is None:
+        if not offline and not dry_run:
+            # A funded run with nothing to hold its spend above the pool floor is refused.
+            # An offline run or a dry run spends nothing and may stay unconfigured.
+            raise DailyBudgetExceededError(
+                "A funded Promptfoo run needs the banked-API pool headroom configured "
+                "(USD 25.00 pool floor; fail-closed): set "
+                "TIER0_BANKED_API_POOL_METERED_BALANCE_USD with "
+                "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
+                "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
             )
-        except Exception as exc:
-            obs = build_failed_telemetry_observability(exc, mlflow_tracking_uri=resolved_mlflow)
-            telemetry_failed = True
-        # A wrong suite result outranks a telemetry failure: it is the more important thing to see.
-        if summary["malformed_output"] or summary["total_cases"] == 0:
-            status = "MALFORMED_OUTPUT"
-        elif summary["total_cases"] != num_cases:
-            status = "CASE_COUNT_MISMATCH"
-        elif summary["failed_cases"] > 0:
-            status = "REGRESSION_FAILED"
-        elif meter_receipt.get("error"):
-            status = "METER_FAILED"
-        elif telemetry_failed:
-            status = TELEMETRY_FAILED_STATUS
-        else:
-            status = "OK"
-
+    elif projected > pool.remaining_above_floor_usd:
+        raise DailyBudgetExceededError(
+            "Projected suite spend breaches remaining headroom above USD 25.00 pool floor"
+        )
+    prefix_digest = compute_prefix_digest_sha256(
+        provider=provider, model=model, prefix_parts=spec.config["prompts"]
+    )
+    out_file = (
+        output_json_path
+        if output_json_path is not None
+        else Path(tempfile.gettempdir()) / f"noesis_promptfoo_{uuid.uuid4().hex}.json"
+    )
+    cmd = build_promptfoo_command(
+        config_path=cfg,
+        output_path=out_file,
+        promptfoo_bin=promptfoo_bin,
+        max_concurrency=max_concurrency,
+    )
+    if dry_run:
         return {
-            "status": status,
+            "status": "DRY_RUN_OK",
             "offline": offline,
             "config_path": str(cfg),
-            "expected_cases": num_cases,
-            "projected_worst_case_usd": str(projected),
-            "projected_input_tokens": sum(estimates),
+            "cases_path": str(spec.cases_path),
+            "cases_count": num_cases,
             "max_tokens_per_case": max_tokens_per_case,
             "projected_max_output_tokens": projected_max_output_tokens,
-            "output_receipt": {
-                "output_path": str(out_file),
-                "output_sha256": output_sha256,
-                "output_mtime_epoch": stat_after.st_mtime,
-                "output_mtime_utc": output_mtime_utc,
-                "freshly_created": True,
-                "expected_cases": num_cases,
-                "total_cases": summary["total_cases"],
-                "case_count_matches": summary["total_cases"] == num_cases,
-            },
-            "summary": summary,
-            "observability": obs,
-            **run_context,
+            "projected_input_tokens": sum(estimates),
+            "daily_budget_usd": str(resolved_budget),
+            "projected_worst_case_usd": str(projected),
+            "mlflow_tracking_uri": resolved_mlflow,
+            "command": cmd,
+            "prefix_digest_sha256": prefix_digest,
             "pool_balance": pool.to_dict(),
-            "genai_meter_receipt": meter_receipt,
         }
+
+    if not offline:
+        raise PermissionError("No funded Promptfoo provider outside the Google pool")
+    env = build_promptfoo_subprocess_env(provider=None, api_key=None)
+    # Never silently reuse a stale output file from a prior run.
+    if out_file.exists():
+        out_file.unlink()
+    pre_run_epoch = time.time()
+
+    proc = subprocess.run(  # noqa: S603
+        cmd, env=env, capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0 or not out_file.is_file():
+        raise RuntimeError(
+            f"Promptfoo invocation failed (exit={proc.returncode}): {proc.stderr.strip()[:400]}"
+        )
+    stat_after = out_file.stat()
+    if stat_after.st_size == 0:
+        raise RuntimeError(f"Promptfoo produced an empty output file: {out_file}")
+    if stat_after.st_mtime < pre_run_epoch - 1.0:
+        raise RuntimeError(
+            f"Promptfoo output file appears stale (mtime={stat_after.st_mtime} < "
+            f"run_start={pre_run_epoch}): {out_file}"
+        )
+
+    raw_bytes = out_file.read_bytes()
+    output_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    output_mtime_utc = datetime.fromtimestamp(stat_after.st_mtime, tz=UTC).isoformat()
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Malformed Promptfoo JSON output in {out_file}: {exc}") from exc
+
+    summary, case_usages = _parse_promptfoo_output_with_cases(
+        raw,
+        provider=provider,
+        model=model,
+        daily_budget_usd=resolved_budget,
+        expected_cases=num_cases,
+    )
+    request_count = int(summary["total_cases"])
+    run_context: dict[str, Any] = {
+        "prefix_digest_sha256": prefix_digest,
+        "request_count": request_count,
+        "single_shot_cache_exempt": is_single_shot_cache_exempt(request_count),
+        "pool_label": pool.pool_label,
+        "balance_source": pool.balance_source,
+        # Promptfoo's JSON output carries no provider request id, so none is claimed.
+        "provider_request_id": None,
+    }
+    # The tracked offline provider is synthetic and must not feed the live meter.
+    meter_receipt = publish_genai_meter_observations([], workload="unspecified", receipt_dir=None)
+    telemetry_failed = False
+    try:
+        obs = emit_promptfoo_telemetry(
+            summary,
+            provider=provider,
+            model=model,
+            mlflow_uri=resolved_mlflow,
+            experiment_name=experiment_name,
+            otel_traces_url=otel_traces_url,
+            otel_metrics_url=otel_metrics_url,
+            emit_live=False,
+            span_exporter=span_exporter,
+            metric_reader=metric_reader,
+            run_context=run_context,
+        )
+    except Exception as exc:
+        obs = build_failed_telemetry_observability(exc, mlflow_tracking_uri=resolved_mlflow)
+        telemetry_failed = True
+    # A wrong suite result outranks a telemetry failure: it is the more important thing to see.
+    if summary["malformed_output"] or summary["total_cases"] == 0:
+        status = "MALFORMED_OUTPUT"
+    elif summary["total_cases"] != num_cases:
+        status = "CASE_COUNT_MISMATCH"
+    elif summary["failed_cases"] > 0:
+        status = "REGRESSION_FAILED"
+    elif meter_receipt.get("error"):
+        status = "METER_FAILED"
+    elif telemetry_failed:
+        status = TELEMETRY_FAILED_STATUS
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "offline": offline,
+        "config_path": str(cfg),
+        "expected_cases": num_cases,
+        "projected_worst_case_usd": str(projected),
+        "projected_input_tokens": sum(estimates),
+        "max_tokens_per_case": max_tokens_per_case,
+        "projected_max_output_tokens": projected_max_output_tokens,
+        "output_receipt": {
+            "output_path": str(out_file),
+            "output_sha256": output_sha256,
+            "output_mtime_epoch": stat_after.st_mtime,
+            "output_mtime_utc": output_mtime_utc,
+            "freshly_created": True,
+            "expected_cases": num_cases,
+            "total_cases": summary["total_cases"],
+            "case_count_matches": summary["total_cases"] == num_cases,
+        },
+        "summary": summary,
+        "observability": obs,
+        **run_context,
+        "pool_balance": pool.to_dict(),
+        "genai_meter_receipt": meter_receipt,
+    }
 
 
 def _parse_decimal_arg(raw: str) -> Decimal:

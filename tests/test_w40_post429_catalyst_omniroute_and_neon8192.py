@@ -607,7 +607,7 @@ def test_catalyst_refuses_live_reflection_and_reports_offline_evidence_for_three
         assert not skipped["families_used"]
 
 
-def test_legacy_backwards_compatibility_preserves_api_base_and_iterable_models() -> None:
+def test_legacy_transport_refused_and_offline_iterable_models_keep_api_base() -> None:
     """W50C: unguarded legacy transport fails closed; canonical offline handles iterables."""
     with pytest.raises(OmniRouteDirectPolicyError, match="legacy"):
         run_catalyst_dspy_reflection(

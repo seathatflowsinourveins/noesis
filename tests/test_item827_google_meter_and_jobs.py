@@ -1049,62 +1049,21 @@ def test_google_promptfoo_refuses_before_probe_key_reserve_or_eval(
         pf.run_promptfoo_suite(**kwargs)
     assert fake.invocations() == []
     assert funded_google_pool.kinds() == ["opening"]
+    for retired in ("_exclusive_live_run", "_run_one_paid_google_case", "_run_google_paid_suite"):
+        assert not hasattr(pf, retired)
 
 
-def test_promptfoo_job_runs_the_tracked_google_suite_through_the_ledger(
-    funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The Dagster job with nothing stubbed but the binary and the telemetry sink."""
-    pool = funded_google_pool
-    _job_env(monkeypatch)
-    fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
-    monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
-    monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(
-        pf, "emit_promptfoo_telemetry", lambda *_a, **_k: {"otel_flush_ok": True, "stubbed": True}
-    )
-    result = defs.promptfoo_regression_job.execute_in_process()
-    assert result.success is True
-    assert fake.evaluated_ranges() == [f"{i}:{i + 1}" for i in range(40)]
-    assert pool.kinds() == ["opening", *["reserve", "settle"] * 40]
-    receipt = json.loads(
-        (pool.data_root / "manifests" / "weekday_promptfoo_regression_receipt.json").read_text()
-    )
-    assert receipt["status"] == "OK"
-    assert receipt["pool_ledger_at_start"]["pool"] == pool.label
-    suite = receipt["suite_result"]
-    assert suite["provider_id"] == "google:gemini-4-hydrogen"
-    assert Decimal(suite["pool_ledger"]["reserved_usd"]) == Decimal("1.9637265")
-    assert suite["genai_meter_receipt"]["written"] is True
-    meter = pool.data_root / "manifests" / suite["genai_meter_receipt"]["filename"]
-    assert len(json.loads(meter.read_text())["observations"]) == 40
-    journal = defs.summarize_promptfoo_regression_for_journal(receipt)
-    assert journal["stop"] is None
-    assert journal["pool_ledger"]["pool"] == pool.label
-    assert (journal["passed_cases"], journal["total_cases"]) == (40, 40)
-    assert POOL_FIXTURE_GEMINI_KEY not in json.dumps(receipt)
-
-
-def test_promptfoo_job_fails_and_keeps_its_receipt_when_the_suite_stops_on_a_429(
+def test_promptfoo_job_refuses_before_the_google_provider_or_ledger(
     funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pool = funded_google_pool
     _job_env(monkeypatch)
     fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
-    fake.behave(2, mode="http_429")
-    monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
     monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(pf, "emit_promptfoo_telemetry", lambda *_a, **_k: {"stubbed": True})
-    with pytest.raises(RuntimeError, match="STOPPED_PROVIDER_HTTP_429"):
+    with pytest.raises(PermissionError, match="GOOGLE_HTTP_STATUS_UNAVAILABLE"):
         defs.promptfoo_regression_job.execute_in_process()
-    assert fake.evaluated_ranges() == ["0:1", "1:2", "2:3"]
-    receipt = json.loads(
-        (pool.data_root / "manifests" / "weekday_promptfoo_regression_receipt.json").read_text()
-    )
-    journal = defs.summarize_promptfoo_regression_for_journal(receipt)
-    assert journal["status"] == "STOPPED_PROVIDER_HTTP_429"
-    assert journal["stop"]["case_index"] == 2
-    assert pool.ledger.read().unsettled_reserves() == ()
+    assert fake.invocations() == []
+    assert pool.kinds() == ["opening"]
 
 
 def test_promptfoo_job_still_refuses_an_unconfigured_pool_for_anthropic(

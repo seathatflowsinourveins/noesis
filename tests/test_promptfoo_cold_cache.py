@@ -16,7 +16,6 @@ from scripts import run_promptfoo_live as pf
 
 @pytest.fixture
 def dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
-    monkeypatch.setattr(pf, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock", raising=False)
     for name in (dm.POOL_METERED_BALANCE_ENV, dm.POOL_METERED_BALANCE_AS_OF_ENV):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "20")
@@ -161,26 +160,6 @@ def test_offline_flag_cannot_dispatch_live_config(dispatch: Mock) -> None:
         pf.run_promptfoo_suite(
             config_path=pf.DEFAULT_LIVE_CONFIG, offline=True, daily_budget_usd=Decimal("10")
         )
-    dispatch.assert_not_called()
-
-
-def test_concurrent_live_run_refused_and_lock_released(tmp_path: Path, dispatch: Mock) -> None:
-    cfg = _config(tmp_path, _suite())
-
-    def run() -> None:
-        pf.run_promptfoo_suite(config_path=cfg, offline=False, daily_budget_usd=Decimal("1"))
-
-    for _ in range(2):
-        with pytest.raises(PermissionError, match="funded"):
-            run()
-    dispatch.assert_not_called()
-
-
-def test_priced_snapshot_is_dispatched_once(tmp_path: Path, dispatch: Mock) -> None:
-    cfg = _config(tmp_path, _suite())
-
-    with pytest.raises(PermissionError, match="funded"):
-        pf.run_promptfoo_suite(config_path=cfg, offline=False, daily_budget_usd=Decimal("1"))
     dispatch.assert_not_called()
 
 

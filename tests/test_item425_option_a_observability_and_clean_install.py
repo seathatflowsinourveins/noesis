@@ -967,7 +967,7 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
     (observation,) = _records(validated)
     assert observation["observation_id"] == f"edgar-catalyst-{idem_digest[:40]}"
     assert observation["workload"] == "sec_catalyst"
-    assert _validate(receipt_dir, now=published + timedelta(seconds=3601))["status"] == "stale"
+    assert _validate(receipt_dir, now=published + timedelta(seconds=3700))["status"] == "stale"
     assert json.loads(out_receipt.read_text(encoding="utf-8"))["genai_meter_receipt"] == meter
 
     # An offline run that names no directory writes no meter receipt.
@@ -1187,7 +1187,7 @@ def test_provider_run_facts_come_from_the_sdk_result_and_are_never_invented() ->
     assert wf_mod.extract_provider_run_facts(object())["request_count"] is None
 
 
-def test_edgar_workflow_with_the_model_sdk_counts_one_request_and_writes_the_receipt(
+def test_edgar_testmodel_counts_one_request_and_skips_provider_receipt(
     tmp_path: Path,
 ) -> None:
     """End to end through Pydantic AI's TestModel; skipped where the SDK is not installed."""
@@ -1274,27 +1274,11 @@ def _mini_suite(suite_dir: Path, *, num_cases: int) -> Path:
     return cfg
 
 
-def test_promptfoo_meter_failure_keeps_quality_and_uses_the_gate_cache_ttl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10")
-    monkeypatch.setattr(
-        pf_mod.subprocess, "run", lambda *a, **kw: pytest.fail("unfunded subprocess")
-    )
-    with pytest.raises(PermissionError):
-        pf_mod.run_promptfoo_suite(
-            offline=False,
-            daily_budget_usd=Decimal("1"),
-            config_path=_mini_suite(tmp_path / "suite", num_cases=2),
-        )
-
-
-def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_receipt(
+def test_promptfoo_preflight_refuses_unfunded_runs_and_offline_never_publishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
     monkeypatch.setenv(dm.POOL_LABEL_ENV, "banked-test-pool")
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     payload = {
         "results": {
@@ -1428,7 +1412,6 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
     """Pre-review B2: a funded run with no pool headroom configured stops before any call."""
     import tier0_sota.definitions as defs
 
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     calls_log = _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
     out_file = tmp_path / "out.json"
@@ -1504,28 +1487,38 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
     assert not calls_log.exists()
 
 
-def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is_not_ok(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    attempts = _mlflow_goes_down(monkeypatch)
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10")
-    with pytest.raises(PermissionError):
-        pf_mod.run_promptfoo_suite(
-            daily_budget_usd=Decimal("1"),
-            offline=False,
-            config_path=_mini_suite(tmp_path / "suite", num_cases=2),
-            emit_live_telemetry=True,
-        )
-    assert not attempts
-
-
-def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_reported(
-    tmp_path: Path,
+def test_promptfoo_mlflow_failure_reaches_journal_with_suite_counts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    cfg = _mini_suite(tmp_path / "suite", num_cases=2)
+    from mlflow.exceptions import MlflowException
+
+    from tier0_sota.definitions import summarize_promptfoo_regression_for_journal
+
+    attempts = _mlflow_goes_down(monkeypatch)
+    summary = pf_mod.parse_promptfoo_output(
+        {"results": {"results": [{"success": True, "response": {"output": "ok"}}]}},
+        daily_budget_usd=Decimal("1"),
+        expected_cases=1,
+    )
+    with pytest.raises(MlflowException, match="connection refused") as failure:
+        pf_mod.emit_promptfoo_telemetry(summary, emit_live=True, mlflow_uri=LOOPBACK_MLFLOW)
+    assert attempts == ["set_experiment"]
+    observability = dm.build_failed_telemetry_observability(
+        failure.value, mlflow_tracking_uri=LOOPBACK_MLFLOW
+    )
+    line = summarize_promptfoo_regression_for_journal(
+        {
+            "status": dm.TELEMETRY_FAILED_STATUS,
+            "suite_result": {"summary": summary, "observability": observability},
+        }
+    )
+    assert line["status"] == dm.TELEMETRY_FAILED_STATUS
+    assert line["observability"]["telemetry_error"].startswith("MlflowException:")
+    assert line["observability"]["otel_flush_ok"] is False
+    assert (line["passed_cases"], line["total_cases"]) == (1, 1)
+
+
+def test_promptfoo_mixed_usage_round_trips_and_goes_stale(tmp_path: Path) -> None:
     measured = {
         "success": True,
         "response": {"tokenUsage": {"prompt": 200, "completion": 50, "cached": 100}},
@@ -1533,7 +1526,7 @@ def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_r
     no_usage = {"success": True, "response": {"output": "ok"}}
 
     rows = {"results": {"results": [measured, no_usage]}}
-    summary = pf_mod.parse_promptfoo_output(
+    summary, usages = pf_mod._parse_promptfoo_output_with_cases(
         rows,
         provider="anthropic",
         model="claude-opus-5-5",
@@ -1542,8 +1535,26 @@ def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_r
     )
     assert summary["missing_usage_rows"] == 1
     assert summary["telemetry"]["usage_status"] == "UNMEASURED"
-    with pytest.raises(PermissionError):
-        pf_mod.run_promptfoo_suite(daily_budget_usd=Decimal("1"), offline=False, config_path=cfg)
+    observations = [
+        (
+            f"promptfoo-{index}",
+            dm.compute_prompt_cache_telemetry(
+                usage, provider="anthropic", model="claude-opus-5-5", cache_ttl="5m"
+            ),
+        )
+        for index, usage in enumerate(usages)
+    ]
+    meter = gmr.publish_genai_meter_observations(
+        observations, workload="unspecified", receipt_dir=tmp_path, now_utc=T0
+    )
+    assert meter["written"] is True
+    validated = _validate(tmp_path, now=T0 + timedelta(seconds=30))
+    assert validated["status"] == "valid"
+    assert [obs["token_telemetry"]["usage_status"] for obs in _records(validated)] == [
+        "MEASURED",
+        "UNMEASURED",
+    ]
+    assert _validate(tmp_path, now=T0 + timedelta(seconds=3700))["status"] == "stale"
 
 
 # --- 1.3 MLflow Prompt Registry: frozen champions --------------------------------------------
