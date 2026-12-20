@@ -216,7 +216,53 @@ def test_madr_adrs_catalog_and_zensical_toml() -> None:
         assert not LIVE_ENABLE_RE.search(body), f"{adr_path.name} enables live execution"
 
 
-def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
+_FORBIDDEN_STATIC_PORTS = (*LIVE_PORTS, "9223")
+_FORBIDDEN_EXECSTART_LISTENER_RE = re.compile(
+    r"(?:--(?:remote-debugging-)?port(?:\s+|=)|(?:127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1?\]):)"
+    r"(?:4001|7496|8798|8796|9223)(?![0-9])"
+)
+
+
+def _assert_compose_dir_forbids_ports(docker_dir: Path) -> None:
+    compose_files = sorted(
+        p for p in docker_dir.rglob("*compose*.y*ml") if p.suffix.lower() in {".yml", ".yaml"}
+    )
+    assert compose_files, f"No Compose files found under {docker_dir}"
+    for cpath in compose_files:
+        doc = yaml.safe_load(cpath.read_text(encoding="utf-8").replace("!override", ""))
+        if not isinstance(doc, dict):
+            continue
+        for svc_name, svc in (doc.get("services") or {}).items():
+            if not isinstance(svc, dict):
+                continue
+            for port_entry in svc.get("ports", []):
+                raw_vals = (
+                    [port_entry.get("published", ""), port_entry.get("target", "")]
+                    if isinstance(port_entry, dict)
+                    else [port_entry]
+                )
+                tokens = [seg.split("/", 1)[0] for val in raw_vals for seg in str(val).split(":")]
+                for bad_port in _FORBIDDEN_STATIC_PORTS:
+                    assert bad_port not in tokens, (
+                        f"{cpath.name}:{svc_name} binds forbidden port {bad_port}"
+                    )
+
+
+def _assert_systemd_execstart_forbids_ports(systemd_dir: Path) -> None:
+    service_files = sorted(systemd_dir.glob("*.service"))
+    assert service_files, f"No systemd .service files found under {systemd_dir}"
+    for unit_path in service_files:
+        joined = re.sub(r"\\\r?\n", " ", unit_path.read_text(encoding="utf-8"))
+        for line in joined.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("ExecStart="):
+                match = _FORBIDDEN_EXECSTART_LISTENER_RE.search(stripped)
+                assert match is None, (
+                    f"{unit_path.name} ExecStart binds forbidden port: {match.group(0)!r}"
+                )
+
+
+def test_docker_compose_sota_yaml_mounts_and_no_live_ports(tmp_path: Path) -> None:
     compose_path = REPO_ROOT / "docker" / "compose.sota.yml"
     doc = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
     assert isinstance(doc, dict) and "services" in doc
@@ -264,13 +310,24 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     for bad in ("sk-", "PK", "AKIA", "-----BEGIN"):
         assert bad not in raw_text
 
-    for svc_name, svc in services.items():
-        for port_entry in svc.get("ports", []):
-            host_container = str(port_entry).split(":")
-            for bad_port in LIVE_PORTS:
-                assert bad_port not in host_container, (
-                    f"{svc_name} binds forbidden live port {bad_port}"
-                )
+    _assert_compose_dir_forbids_ports(REPO_ROOT / "docker")
+    # Negative controls: .yaml and long-syntax Compose ports binding 9223 fail closed.
+    bad_yaml_dir = tmp_path / "bad_yaml"
+    bad_yaml_dir.mkdir()
+    (bad_yaml_dir / "compose.override.yaml").write_text(
+        'services:\n  cdp:\n    ports:\n      - "127.0.0.1:9223:9223"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="9223"):
+        _assert_compose_dir_forbids_ports(bad_yaml_dir)
+    bad_long_dir = tmp_path / "bad_long"
+    bad_long_dir.mkdir()
+    (bad_long_dir / "compose.sota.yml").write_text(
+        "services:\n  cdp:\n    ports:\n      - published: 9223\n        target: 8080\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="9223"):
+        _assert_compose_dir_forbids_ports(bad_long_dir)
 
     finos_svc = services["finos-workspace"]
     assert "command" in finos_svc and finos_svc["command"], "finos-workspace must declare a command"
@@ -3711,7 +3768,7 @@ def test_adr0029_live_tier_recipes_and_release_script() -> None:
     )
 
 
-def test_live_supervisor_starts_only_the_verified_frozen_release() -> None:
+def test_live_supervisor_starts_only_the_verified_frozen_release(tmp_path: Path) -> None:
     unit = (REPO_ROOT / "docker/systemd/tier0-live-supervisor.service").read_text(encoding="utf-8")
     pre = unit.split("ExecStartPre=", 1)[1].splitlines()[0]
     assert "ss -H -lnt" in pre and 'test -z "$listeners"' in pre
@@ -3738,6 +3795,33 @@ def test_live_supervisor_starts_only_the_verified_frozen_release() -> None:
     for part in required_in_order:
         assert part in launch
         launch = launch.split(part, 1)[1]
+
+    _assert_systemd_execstart_forbids_ports(REPO_ROOT / "docker" / "systemd")
+    # Positive control: guard mentioning forbidden ports (incl. 9223) is not a listener.
+    guard_ok_dir = tmp_path / "systemd_guard_ok"
+    guard_ok_dir.mkdir()
+    (guard_ok_dir / "guard.service").write_text(
+        "[Service]\n"
+        "ExecStartPre=/usr/bin/bash -c 'ss -H -lnt \"( sport = :9223 )\"'\n"
+        "ExecStart=/usr/bin/bash -lc 'test -z \"$(ss -lntH "
+        '| grep -E ":(4001|7496|8798|8796|9223)\\\\b" || true)" '
+        "&& exec /usr/bin/true'\n",
+        encoding="utf-8",
+    )
+    _assert_systemd_execstart_forbids_ports(guard_ok_dir)
+    # Negative controls: ExecStart listener bindings on 9223 fail closed.
+    for idx, bad_exec in enumerate(
+        (
+            "ExecStart=/usr/bin/chromium --remote-debugging-port=9223",
+            "ExecStart=/usr/bin/websockify 127.0.0.1:9223 127.0.0.1:5900",
+            "ExecStart=/usr/bin/marimo run app.py --host 127.0.0.1 --port 9223",
+        )
+    ):
+        bad_sd = tmp_path / f"systemd_bad_{idx}"
+        bad_sd.mkdir()
+        (bad_sd / "bad.service").write_text(f"[Service]\n{bad_exec}\n", encoding="utf-8")
+        with pytest.raises(AssertionError, match="9223"):
+            _assert_systemd_execstart_forbids_ports(bad_sd)
 
 
 def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:

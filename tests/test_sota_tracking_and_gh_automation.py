@@ -982,10 +982,9 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
 
     # 4. Unpinned external action inside _pytest-shard.yml itself is still caught.
     bad_caller.unlink()
+    shard_orig = shard_wf.read_text(encoding="utf-8")
     shard_wf.write_text(
-        shard_wf.read_text(encoding="utf-8").replace(
-            f"actions/checkout@{pinned_sha}", "actions/checkout@v4"
-        ),
+        shard_orig.replace(f"actions/checkout@{pinned_sha}", "actions/checkout@v4"),
         encoding="utf-8",
     )
     _gh3, violations3 = track_mod._audit_github_automation(tmp_path, offline=True)
@@ -993,6 +992,80 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
         v.startswith("workflow_unpinned_actions:_pytest-shard.yml:") and "actions/checkout@v4" in v
         for v in violations3
     ), violations3
+
+    # 5. Redirected workflow files, symlinked ancestors, and redirected reusable callees
+    #    fail closed before reading their target, while retired filename controls stay active.
+    shard_wf.write_text(shard_orig, encoding="utf-8")
+    outside_callee = tmp_path / "outside-reusable.yml"
+    outside_callee.write_text(shard_orig, encoding="utf-8")
+    outside_symlink = wf_dir / "_symlink-outside-callee.yml"
+    inrepo_symlink = wf_dir / "_symlink-inrepo-callee.yml"
+    try:
+        outside_symlink.symlink_to(outside_callee)
+        inrepo_symlink.symlink_to(shard_wf)
+    except OSError:
+        return
+
+    assert not track_mod._is_valid_same_repo_uses(
+        "./.github/workflows/_symlink-outside-callee.yml", tmp_path, call_site="job"
+    )
+    assert not track_mod._is_valid_same_repo_uses(
+        "./.github/workflows/_symlink-inrepo-callee.yml", tmp_path, call_site="job"
+    )
+    symlink_caller = wf_dir / "symlink-caller.yml"
+    symlink_caller.write_text(
+        textwrap.dedent(
+            """\
+            name: Symlink Caller
+            on: [pull_request]
+            permissions: {}
+            jobs:
+              out_call:
+                uses: ./.github/workflows/_symlink-outside-callee.yml
+              in_call:
+                uses: ./.github/workflows/_symlink-inrepo-callee.yml
+            """
+        ),
+        encoding="utf-8",
+    )
+    retired_link = wf_dir / "multi-model-sota.yml"
+    retired_link.symlink_to(outside_callee)
+    _gh4, violations4 = track_mod._audit_github_automation(tmp_path, offline=True)
+    assert "redirected_workflow_path:_symlink-outside-callee.yml" in violations4, violations4
+    assert "redirected_workflow_path:_symlink-inrepo-callee.yml" in violations4, violations4
+    assert "redirected_workflow_path:multi-model-sota.yml" in violations4, violations4
+    assert "retired_workflow:multi-model-sota.yml" in violations4, violations4
+    assert any(
+        v.startswith("workflow_unpinned_actions:symlink-caller.yml:")
+        and "./.github/workflows/_symlink-outside-callee.yml" in v
+        and "./.github/workflows/_symlink-inrepo-callee.yml" in v
+        for v in violations4
+    ), violations4
+
+    # Symlinked .github/workflows ancestor and symlinked .github ancestor fail closed.
+    ancestor_repo = tmp_path / "ancestor_wf_symlink"
+    outside_wf_dir = tmp_path / "outside_wf_dir"
+    outside_wf_dir.mkdir()
+    (outside_wf_dir / "_pytest-shard.yml").write_text(shard_orig, encoding="utf-8")
+    (ancestor_repo / ".github").mkdir(parents=True)
+    (ancestor_repo / ".github" / "workflows").symlink_to(outside_wf_dir, target_is_directory=True)
+    assert not track_mod._is_valid_same_repo_uses(
+        "./.github/workflows/_pytest-shard.yml", ancestor_repo, call_site="job"
+    )
+    _gh5, violations5 = track_mod._audit_github_automation(ancestor_repo, offline=True)
+    assert "redirected_github_workflows_dir" in violations5, violations5
+
+    gh_ancestor_repo = tmp_path / "ancestor_gh_symlink"
+    outside_gh_dir = tmp_path / "outside_gh_dir"
+    (outside_gh_dir / "workflows").mkdir(parents=True)
+    (outside_gh_dir / "workflows" / "_pytest-shard.yml").write_text(shard_orig, encoding="utf-8")
+    gh_ancestor_repo.mkdir()
+    (gh_ancestor_repo / ".github").symlink_to(outside_gh_dir, target_is_directory=True)
+    assert not track_mod._is_valid_same_repo_uses(
+        "./.github/workflows/_pytest-shard.yml", gh_ancestor_repo, call_site="job"
+    )
+    _gh6, violations6 = track_mod._audit_github_automation(gh_ancestor_repo, offline=True)
+    assert "redirected_github_workflows_dir" in violations6, violations6
 
 
 def test_strict_cli_rejects_non_workflow_call_job_and_step_reusable_workflow(
@@ -1126,6 +1199,64 @@ def test_strict_cli_rejects_non_workflow_call_job_and_step_reusable_workflow(
             and all(ref in v for ref in expected_refs)
             for v in viols
         ), (case_name, viols)
+
+    # Offline --strict CLI passes regular compounding-sota-audit.yml and rejects a symlink to
+    # a byte-identical outside file BEFORE opening/reading the redirected target.
+    redir_repo = tmp_path / "redirected-compounding-audit"
+    redir_full = _clone_repo(redir_repo)
+    redir_cli_args = [
+        "--repo-root",
+        str(redir_repo),
+        "--offline",
+        "--strict",
+        "--json",
+        "--output",
+        "",
+    ]
+    if redir_full:
+        reg_rc, reg_out, reg_err = _run_strict_cli_isolated(
+            redir_cli_args, monkeypatch=monkeypatch, capsys=capsys
+        )
+        assert reg_rc == 0, reg_out + reg_err
+        reg_doc = json.loads(reg_out)
+        assert reg_doc["ok"] is True
+        assert reg_doc["sota_policy_violations"] == []
+
+    wf_target = redir_repo / ".github" / "workflows" / "compounding-sota-audit.yml"
+    outside_copy = tmp_path / "outside-compounding-sota-audit.yml"
+    outside_copy.write_bytes(wf_target.read_bytes())
+    wf_target.unlink()
+    try:
+        wf_target.symlink_to(outside_copy)
+    except OSError:
+        return
+
+    outside_resolved = outside_copy.resolve()
+    orig_read_text = Path.read_text
+    orig_os_open = os.open
+
+    def _forbid_outside_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.resolve() == outside_resolved:
+            raise AssertionError(f"Redirected workflow target was read: {self}")
+        return orig_read_text(self, *args, **kwargs)
+
+    def _forbid_outside_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        cand = Path(os.fsdecode(path))
+        if cand.resolve() == outside_resolved:
+            raise AssertionError(f"Redirected workflow target was opened: {cand}")
+        return orig_os_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _forbid_outside_read_text)
+        mp.setattr(os, "open", _forbid_outside_os_open)
+        redir_rc, redir_out, redir_err = _run_strict_cli_isolated(
+            redir_cli_args, monkeypatch=mp, capsys=capsys
+        )
+    assert redir_rc == 1, redir_out + redir_err
+    redir_doc = json.loads(redir_out)
+    assert redir_doc["ok"] is False
+    redir_viols = redir_doc["sota_policy_violations"]
+    assert "redirected_workflow_path:compounding-sota-audit.yml" in redir_viols, redir_viols
 
 
 def test_strict_cli_enforces_yaml12_on_key_and_workflow_call_event_schema(

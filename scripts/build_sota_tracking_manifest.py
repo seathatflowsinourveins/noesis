@@ -20,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -799,10 +800,58 @@ def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[tuple[Literal["job", 
     return refs
 
 
+def _read_regular_utf8_no_follow(path: Path) -> str:
+    """Read a regular UTF-8 file without following a symlink at the leaf."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _resolve_unredirected_workflows_dir(repo_root: Path) -> tuple[Path | None, str | None]:
+    """Return ``(workflows_resolved, error_code)`` iff ``.github/workflows`` is unredirected."""
+    github_dir = repo_root / ".github"
+    workflows_dir = github_dir / "workflows"
+    if github_dir.is_symlink() or workflows_dir.is_symlink():
+        return None, "redirected_github_workflows_dir"
+    if not workflows_dir.is_dir():
+        return None, "missing_github_workflows_dir"
+    repo_resolved = repo_root.resolve()
+    github_resolved = github_dir.resolve()
+    workflows_resolved = workflows_dir.resolve()
+    if (
+        github_resolved != repo_resolved / ".github"
+        or workflows_resolved != github_resolved / "workflows"
+    ):
+        return None, "redirected_github_workflows_dir"
+    return workflows_resolved, None
+
+
+def _is_unredirected_regular_workflow_file(wf_path: Path, workflows_resolved: Path) -> bool:
+    """Return True iff ``wf_path`` is a regular file directly inside ``workflows_resolved``."""
+    if wf_path.is_symlink():
+        return False
+    try:
+        st = wf_path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    return wf_path.resolve() == workflows_resolved / wf_path.name
+
+
 def _workflow_has_workflow_call_trigger(wf_path: Path) -> bool:
     """Return True iff ``wf_path`` parses as a YAML 1.2 mapping with valid ``workflow_call``."""
     try:
-        loaded = _load_yaml12(wf_path.read_text(encoding="utf-8"))
+        loaded = _load_yaml12(_read_regular_utf8_no_follow(wf_path))
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return False
     if type(loaded) is not dict:
@@ -870,16 +919,15 @@ def _is_valid_same_repo_uses(
         return False
     if len(parts) != 3 or parts[0] != ".github" or parts[1] != "workflows":
         return False
-    repo_resolved = repo_root.resolve()
-    workflows_resolved = (repo_resolved / ".github" / "workflows").resolve()
-    if not workflows_resolved.is_relative_to(repo_resolved):
+    workflows_resolved, wf_dir_err = _resolve_unredirected_workflows_dir(repo_root)
+    if wf_dir_err is not None or workflows_resolved is None:
         return False
-    target = (repo_resolved / Path(*parts)).resolve()
-    if not target.is_relative_to(workflows_resolved) or target.parent != workflows_resolved:
+    raw_target = repo_root / ".github" / "workflows" / parts[2]
+    if raw_target.suffix not in {".yml", ".yaml"}:
         return False
-    if target.suffix not in {".yml", ".yaml"} or not target.is_file():
+    if not _is_unredirected_regular_workflow_file(raw_target, workflows_resolved):
         return False
-    return _workflow_has_workflow_call_trigger(target)
+    return _workflow_has_workflow_call_trigger(raw_target)
 
 
 def _normalize_workflow_triggers(raw_on: Any) -> list[str]:
@@ -902,12 +950,23 @@ def _audit_github_automation(
     violations: list[str] = []
     records: list[WorkflowAuditRecordV1] = []
     workflow_texts: dict[str, str] = {}
+    retired_workflow_seen = False
 
-    if not workflows_dir.is_dir():
-        violations.append("missing_github_workflows_dir")
+    workflows_resolved, wf_dir_err = _resolve_unredirected_workflows_dir(repo_root)
+    if wf_dir_err is not None or workflows_resolved is None:
+        violations.append(wf_dir_err or "missing_github_workflows_dir")
     else:
         for wf_path in sorted(workflows_dir.glob("*.y*ml")):
-            raw_text = wf_path.read_text(encoding="utf-8")
+            if wf_path.name == "multi-model-sota.yml":
+                retired_workflow_seen = True
+            if not _is_unredirected_regular_workflow_file(wf_path, workflows_resolved):
+                violations.append(f"redirected_workflow_path:{wf_path.name}")
+                continue
+            try:
+                raw_text = _read_regular_utf8_no_follow(wf_path)
+            except (OSError, UnicodeDecodeError) as exc:
+                violations.append(f"unreadable_workflow:{wf_path.name}:{exc}")
+                continue
             workflow_texts[wf_path.name] = raw_text
             try:
                 loaded = _load_yaml12(raw_text)
@@ -951,7 +1010,7 @@ def _audit_github_automation(
                 )
             )
 
-    if "multi-model-sota.yml" in workflow_texts:
+    if retired_workflow_seen or "multi-model-sota.yml" in workflow_texts:
         violations.append("retired_workflow:multi-model-sota.yml")
 
     if "compounding-sota-audit.yml" not in workflow_texts:
