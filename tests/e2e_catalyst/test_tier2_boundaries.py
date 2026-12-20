@@ -42,7 +42,6 @@ from tests.e2e_catalyst.conftest import (
 from tests.e2e_catalyst.fixtures.judge_rubrics import (
     REQUIRED_CATALYST_CATEGORIES,
     evaluate_r2_sota_rubric,
-    probe_omniroute_llm_judge,
 )
 from tests.e2e_catalyst.fixtures.pit_catalyst_universe import (
     PITCatalystUniverseBundle,
@@ -955,16 +954,6 @@ def test_t2_f6_03_unreachable_omniroute_returns_none_never_fabricates() -> None:
     assert dspy_res["executed_live"] is False
     assert dspy_res["status"] == "endpoint_unreachable"
     assert dspy_res["metric_score"] is None
-
-    judge_res = probe_omniroute_llm_judge(
-        {"weighted_score": 85.0},
-        live_enabled=True,
-        host="127.0.0.1",
-        port=59999,
-        timeout_s=1.0,
-    )
-    assert judge_res.status == "omniroute_unreachable"
-    assert judge_res.llm_score is None
 
 
 def test_t2_f6_04_xerj_384d_vs_768d_refuses_inplace_overwrite_without_reindex() -> None:

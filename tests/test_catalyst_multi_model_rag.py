@@ -23,7 +23,6 @@ from evals.catalyst_research_eval import (
     EXPECTED_RISK_SHA256,
     catalyst_research_safety_eval,
     endpoint_reachable,
-    omniroute_http_request,
     verify_catalyst_research_eval_suite,
     xerj_http_request,
 )
@@ -426,7 +425,7 @@ def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) 
     with pytest.raises(ValueError, match="non-loopback"):
         endpoint_reachable("https://example.com/v1")
     with pytest.raises(ValueError, match="non-loopback"):
-        omniroute_http_request("GET", "https://example.com/v1/models")
+        xerj_http_request("GET", "https://example.com/_cluster/health")
     with pytest.raises(ValueError, match="forbidden live broker port"):
         xerj_http_request("GET", "http://127.0.0.1:4001/_cluster/health")
 
@@ -446,12 +445,6 @@ def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) 
         )
         is True
     )
-    parsed = omniroute_http_request(
-        "GET",
-        "http://127.0.0.1:20128/v1/models",
-        http_transport=fake_transport,
-    )
-    assert parsed["data"][0]["id"] == "auto/best-reasoning"
     with pytest.raises(RuntimeError, match="HTTP 503"):
         xerj_http_request("GET", "http://127.0.0.1:9200/_cat", http_transport=fake_transport)
 
@@ -638,7 +631,7 @@ def test_operator_checkpoint_replay_peer_resolution_and_factor_adjust(tmp_path: 
 
 
 def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
-    """Exercise both health checks and catalog reads without running services."""
+    """Exercise both health checks without running services."""
     xerj = "http://127.0.0.1:19200"
     router = "http://127.0.0.1:20128"
 
@@ -649,7 +642,6 @@ def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
         return 200, {
             f"{xerj}/_cluster/health": {"status": "green"},
             f"{router}/api/health": {"status": "ok"},
-            f"{router}/v1/models": {"data": []},
         }[url]
 
     assert endpoint_reachable(xerj, path="/_cluster/health", timeout=1.0, http_transport=transport)
@@ -658,10 +650,6 @@ def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
     )
     assert health["status"] in {"green", "yellow"}
     assert endpoint_reachable(f"{router}/api/health", timeout=1.0, http_transport=transport)
-    models = omniroute_http_request(
-        "GET", f"{router}/v1/models", timeout=2.0, http_transport=transport
-    )
-    assert isinstance(models.get("data"), list)
 
 
 def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(

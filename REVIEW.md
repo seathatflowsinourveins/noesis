@@ -46,9 +46,9 @@ Never conflate the following four distinct review states; each requires its own 
 - Maintain **`6/6` stdio MCP `(command, args, env)` parity** across `.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, `.gemini/settings.json`, `opencode.json`, and `.pi/mcp.json` — launching `scripts/nautilus_mcp_server.py --read-only` across all six root configs plus all four bound lane profiles (`.claude/mcp-lanes/sim.mcp.json`, `paper.mcp.json`, `.claude/mcp-lanes/tv.mcp.json`, `gate.mcp.json`, retaining all 11 read tools while omitting `stage_semi_auto_order_preset` server-side), backed by **`16/16` blocked write/off-node MCP tools** (`4` on `codebase-memory`, `11` on `xerj`, and the registry-verified non-read-only `stage_semi_auto_order_preset` on `nautilus-engine`) across `.codex/config.toml` (`disabled_tools`, preserving user selection without forcing `approvals_reviewer` or treating default-true `guardian_approval` as a tool deny) and `.gemini/settings.json` (`excludeTools`), plus narrowly scoped native denies in `.claude/settings.json` (`permissions.deny`) and `opencode.json` (`permissions`).
 - Keep `.claude/skills/` verbatim SHA-locked in `UPSTREAM_SKILLS_LOCK.json` (`0` execute bits, no root `.claude/skills/__init__.py`, defense-in-depth quarantine in `.claude/settings.json` + `ast-grep` + `scripts/sync_manifest.py`).
 
-### 6. Supply-Chain, 3-Family GitHub Actions CI & Zero-Secret Hygiene
+### 6. Supply-Chain, GitHub Actions CI & Zero-Secret Hygiene
 - **`0` unpinned GitHub Actions:** Every external workflow `uses:` MUST be pinned to a full 40-char commit SHA with version comment, `step-security/harden-runner`, and least-privilege `permissions: {}` at workflow root.
-- `.github/workflows/multi-model-sota.yml` maintains all **3 frontier CI families** (`claude-omniroute-or-anthropic-banked`, `codex-omniroute-or-openai`, `gemini-omniroute` under `sota-automation` with zero `GEMINI_API_KEY`, plus explicit-only `gemini-google-banked` scoped to `environment: sota-evals` — recognizing an environment label in YAML does not by itself prove GitHub-side protection — using SHA-pinned `google-github-actions/run-gemini-cli` and pinned CLI `0.72.0` with read-only `tools.core`/`tools.exclude` lockdown, `REVIEW.md` in `context.fileName`, post-checkout `.env`/`.gemini/.env`/`gemini-artifacts` guard independent of `ignoreLocalEnv`, and post-run `verify-output` binding the fresh regular `gemini-artifacts/stdout.log` JSON `.response` to `outputs.summary` and a required receipt while keeping this step's own summary metadata-only; note upstream `run-gemini-cli@f77273f4` L370-403 writes its own action job summary), enforcing strict `https://`-only ASCII global-IP `OMNIROUTE_BASE_URL` validation across all three families, failing closed on unavailable explicit provider requests while preserving optional `all-available` skips, and never interpolating `${{ inputs.* }}` directly into shell `run:` scripts.
+- Run model reviews through Orca using `REVIEW.md`. Keep GitHub Actions free of paid model dispatch.
 - Must pass `actionlint` (`RC=0`), `zizmor --strict-collection --offline --persona=pedantic .` (`0` findings), `gitleaks` (`0` leaks), and never read, print, or commit raw secrets (`.env*`, `age.txt`, tokens, `config.json`).
 
 ### 7. Owner Rule #4 Dual-Workhorse Routing, Fable-Only `<= 50%` Weekly Cap & Lane-2 `claude --bare`
@@ -110,16 +110,14 @@ gitleaks detect --no-git --source . --config .gitleaks.toml --no-banner
 
 ## Native CLI Review & /eval-builder Benchmark Corpus
 
-Use the opposite model family for each PR. These three read-only Unix diff reviews default to `origin/main`. For stacked work, pass the trusted parent branch as the last argument. Before starting a reviewer, each recipe rejects protected paths and runs Gitleaks on the merge base’s `REVIEW.md` and the committed diff through `HEAD`. Changes to the rubric in the PR are part of the patch.
+Use the opposite model family for each PR. These two read-only Unix diff reviews default to `origin/main`. For stacked work, pass the trusted parent branch as the last argument. Before starting a reviewer, each recipe rejects protected paths and runs Gitleaks on the merge base’s `REVIEW.md` and the committed diff through `HEAD`. Changes to the rubric in the PR are part of the patch.
 
 ```bash
 just review-claude
-just review-fable
 just review-codex-diff
 ```
 
-- Use `just review-claude` for routine review. Reserve `just review-fable` for critical risk, causality or CI changes. Check usage first and keep total Claude usage **<= 50% of the weekly Fable budget**.
-- Both print reviews pipe that rubric and diff to `env -u ANTHROPIC_API_KEY claude --model <model> --effort medium --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools "" --no-session-persistence -p`. The models are `claude-opus-5-5` and `claude-fable-5-2`, respectively. For interactive review, use `/code-review` in Claude Code.
+- Use `just review-claude` for an Opus review with tools and MCP servers disabled. For interactive review, use `/code-review` in Claude Code.
 - For Claude-authored PRs, `just review-codex-diff` requires a clean worktree, including untracked files. It runs native `codex exec` with `-m gpt-6.3-astra`, a read-only sandbox and MCP disabled, using `review --base <base>`. The existing file-output commands remain `just codex-review <out> <prompt>` and its alias `just review-codex <out> <prompt>`.
 
 ### Interactive benchmark setup

@@ -41,7 +41,6 @@ NOW = datetime(2026, 12, 15, 23, 59, tzinfo=UTC)
         ("openai", "gpt-6.3-astra", "8", "40", "0.40"),
         ("google", "gemini-4-carbon", "4", "20", "0.20"),
         ("google", "gemini-4-hydrogen", "1.50", "7.50", "0.075"),
-        ("anthropic", "claude-fable-5-2", "8", "40", "0.20"),
         ("anthropic", "claude-opus-5-5", "4", "20", "0.20"),
         ("anthropic", "claude-sonnet-5-5", "2", "10", "0.10"),
         ("google", "gemini-embedding-2", "0.20", "0", None),
@@ -66,6 +65,18 @@ def test_frontier_text_rates_and_admission(
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "google"])
 def test_unknown_model_cannot_spend(provider: dm.GenAiProvider) -> None:
+    for name in ("claude-fable-5-2", "anthropic/claude-fable-5-2-xhigh"):
+        with pytest.raises(ValueError):
+            dm.resolve_model_pricing(provider, name)
+        with pytest.raises(ValueError):
+            dm.resolve_model_pricing(
+                provider,
+                name,
+                pricing_override=dm.resolve_model_pricing("google", "gemini-4-carbon"),
+            )
+        with pytest.raises(PermissionError):
+            dm.resolve_banked_api_transport(model=name, env={})
+
     with pytest.raises(ValueError, match="Unknown model pricing"):
         dm._assert_projected_spend_within_budget(
             provider=provider,
@@ -637,7 +648,6 @@ def test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline(
         ("google", "gemini-4-hydrogen", "implicit", "gcp.gemini"),
         ("google", "gemini-embedding-2", "implicit", "gcp.gemini"),
         ("openai", "gpt-6.3-astra", "in_memory", "openai"),
-        ("anthropic", "claude-fable-5-2", "5m", "anthropic"),
     ],
 )
 def test_meter_receipt_round_trip_preserves_provider_and_model(

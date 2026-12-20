@@ -20,7 +20,6 @@ from typing import Any, Literal
 import pytest
 from dspy.clients.engines.lm15_engine import LM15Engine
 from evals import dspy_self_reflect as dsr
-from evals import tier0_inspect_eval as inspect_eval
 from evals.decimal_meter import DailyBudgetExceededError
 from evals.prompt_cache_bank import EndpointAllowlistError
 
@@ -188,15 +187,6 @@ def test_dspy_omniroute_normalizes_root_url_and_defaults_4096_floor() -> None:
         env=_OMNI_ENV,
     )
     assert lm_env.kwargs["api_base"] == "http://127.0.0.1:20128/v1"
-    cfg_env = inspect_eval.build_optional_live_api_solver(
-        allow_live_api=True,
-        provider="google",
-        model="gemini/gemini-4-hydrogen",
-        transport=None,
-        env=_OMNI_ENV,
-    )
-    assert cfg_env["transport"] == "omniroute-direct"
-    assert cfg_env["model_base_url"] == "http://127.0.0.1:20128/v1"
 
 
 def test_dspy_direct_google_unblocked_and_enforces_key_and_endpoint_isolation() -> None:
@@ -572,234 +562,6 @@ def test_dspy_reflection_and_gepa_offline_omniroute_receipts_and_preflight_guard
 
 
 # ---------------------------------------------------------------------------
-# 2. Inspect AI (`evals/tier0_inspect_eval.py`) Google + omniroute-direct
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("provider", "model", "expected_wire", "expected_inspect_model"),
-    [
-        (
-            "google",
-            "gemini/gemini-4-hydrogen",
-            "gemini/gemini-4-hydrogen",
-            "openai-api/omniroute/gemini/gemini-4-hydrogen",
-        ),
-        (
-            "google",
-            "gemini-4-neon",
-            "gemini/gemini-4-neon",
-            "openai-api/omniroute/gemini/gemini-4-neon",
-        ),
-        (
-            "openai",
-            "openai/gpt-6.3-astra",
-            "openai/gpt-6.3-astra",
-            "openai-api/omniroute/openai/gpt-6.3-astra",
-        ),
-        (
-            "anthropic",
-            "anthropic/claude-opus-5-5",
-            "anthropic/claude-opus-5-5",
-            "openai-api/omniroute/anthropic/claude-opus-5-5",
-        ),
-        (
-            "anthropic",
-            "claude-haiku-5-5",
-            "anthropic/claude-haiku-5-5",
-            "openai-api/omniroute/anthropic/claude-haiku-5-5",
-        ),
-    ],
-)
-def test_inspect_ai_omniroute_direct_admits_all_3_paid_families(
-    provider: Literal["anthropic", "google", "openai"],
-    model: str,
-    expected_wire: str,
-    expected_inspect_model: str,
-) -> None:
-    assert set(inspect_eval.ALLOWED_LIVE_API_PROVIDERS) == {"anthropic", "google", "openai"}
-    cfg = inspect_eval.build_omniroute_live_api_solver(
-        provider=provider,
-        model=model,
-        max_tokens=4096,
-        env=_OMNI_ENV,
-    )
-    assert cfg["mode"] == "live_banked_api"
-    assert cfg["transport"] == "omniroute-direct"
-    assert cfg["base_url"] == "http://127.0.0.1:20128/v1"
-    assert cfg["model_base_url"] == "http://127.0.0.1:20128/v1"
-    assert cfg["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY"}
-    assert cfg["provider"] == provider
-    assert cfg["wire_model"] == expected_wire
-    assert cfg["model"] == expected_inspect_model
-    assert cfg["max_tokens"] == 4096
-    assert cfg["credits_only_fail_closed"] is True
-    assert cfg["emergency_fallback_disabled"] is True
-    assert cfg["api_key_only"] is True
-    assert cfg["combo_routing_permitted"] is False
-    assert cfg["interactive_oauth_admitted"] is False
-    assert cfg["fable_permitted"] is False
-    assert cfg["mlflow_tracking_uri"] == "http://127.0.0.1:15000"
-    assert isinstance(cfg["solver"], list) and len(cfg["solver"]) == 2
-
-    eval_kwargs = inspect_eval.resolve_inspect_eval_kwargs(cfg)
-    assert eval_kwargs["model"] == expected_inspect_model
-    assert eval_kwargs["model_base_url"] == "http://127.0.0.1:20128/v1"
-    assert eval_kwargs["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY"}
-
-
-def test_inspect_ai_omniroute_binds_key_env_var_and_rejects_base_url_env_drift() -> None:
-    # Master key fallback binds api_key_var='OMNIROUTE_MASTER_API_KEY' so Inspect agrees with DSPy.
-    master_env = {**_OMNI_ENV, "OMNIROUTE_MASTER_API_KEY": "master-token-placeholder"}
-    cfg_master = inspect_eval.build_omniroute_live_api_solver(
-        provider="google", model="gemini/gemini-4-hydrogen", env=master_env
-    )
-    assert cfg_master["api_key_env_var"] == "OMNIROUTE_MASTER_API_KEY"
-    assert cfg_master["model_args"] == {"api_key_var": "OMNIROUTE_MASTER_API_KEY"}
-
-    # Scoped OMNIROUTE_API_KEY takes least-privilege precedence over OMNIROUTE_MASTER_API_KEY.
-    scoped_env = {**master_env, "OMNIROUTE_API_KEY": "scoped-token-placeholder"}
-    cfg_scoped = inspect_eval.build_omniroute_live_api_solver(
-        provider="google", model="gemini/gemini-4-hydrogen", env=scoped_env
-    )
-    assert cfg_scoped["api_key_env_var"] == "OMNIROUTE_API_KEY"
-    assert cfg_scoped["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY"}
-
-    # Conflicting OMNIROUTE_BASE_URL in environment vs explicit omniroute_base_url fails closed.
-    drift_env = {
-        "OMNIROUTE_EMERGENCY_FALLBACK": "false",
-        "OMNIROUTE_BASE_URL": "http://127.0.0.1:20999/v1",
-    }
-    with pytest.raises(PermissionError, match="conflicts with explicit omniroute_base_url"):
-        inspect_eval.build_omniroute_live_api_solver(
-            provider="google",
-            model="gemini/gemini-4-hydrogen",
-            omniroute_base_url="http://127.0.0.1:20128/v1",
-            env=drift_env,
-        )
-
-
-def test_inspect_ai_direct_google_unblocked_and_fail_closed_guards() -> None:
-    cfg = inspect_eval.build_optional_live_api_solver(
-        allow_live_api=True,
-        provider="google",
-        model="gemini-4-hydrogen",
-        env={},
-    )
-    assert cfg["mode"] == "live_banked_api"
-    assert cfg["transport"] == "direct"
-    assert cfg["model"] == "google/gemini-4-hydrogen"
-    assert cfg["max_tokens"] == 4096
-    assert cfg["credits_only_fail_closed"] is True
-    assert cfg["fable_permitted"] is False
-
-    # Forbidden Google key env vars fail closed in direct mode.
-    with pytest.raises(PermissionError, match="GOOGLE_API_KEY"):
-        inspect_eval.build_optional_live_api_solver(
-            allow_live_api=True,
-            provider="google",
-            model="gemini-4-hydrogen",
-            env={"GOOGLE_API_KEY": "forbidden"},
-        )
-
-    # Cannot pass omniroute_base_url under direct transport.
-    with pytest.raises(PermissionError, match="omniroute_base_url"):
-        inspect_eval.build_optional_live_api_solver(
-            allow_live_api=True,
-            provider="google",
-            model="gemini-4-hydrogen",
-            omniroute_base_url="http://127.0.0.1:20128/v1",
-            env={},
-        )
-
-
-@pytest.mark.parametrize(
-    ("provider", "bad_model", "exc_type"),
-    [
-        ("google", "combo/best", PermissionError),
-        ("openai", "openai/auto/best-reasoning", PermissionError),
-        ("anthropic", "claude-fable-5-2", PermissionError),
-        ("anthropic", "anthropic/claude-fable-5-2-high", PermissionError),
-        ("anthropic", "claude-fable5-2", PermissionError),
-        ("google", "gemini-3.5-flash-lite", ValueError),
-        ("google", "gemini-3.8-flash", ValueError),
-        ("openai", "gpt-6.2-sol", ValueError),
-        ("openai", "gpt-5-mini", ValueError),
-        ("anthropic", "claude-sonnet-4-6", ValueError),
-        ("anthropic", "claude-3-5-haiku-latest", ValueError),
-        ("openai", "gemini/gemini-4-hydrogen", ValueError),
-        ("openai", "openai/sk-secret-key", ValueError),
-        ("google", "gemini/AIzaFakeGoogleKey", ValueError),
-    ],
-)
-def test_inspect_ai_omniroute_rejects_forbidden_virtual_fable_and_legacy_models(
-    provider: Literal["anthropic", "google", "openai"],
-    bad_model: str,
-    exc_type: type[Exception],
-) -> None:
-    with pytest.raises(exc_type):
-        inspect_eval.build_omniroute_live_api_solver(
-            provider=provider,
-            model=bad_model,
-            max_tokens=4096,
-            env=_OMNI_ENV,
-        )
-
-
-def test_inspect_ai_rejects_sub_4096_nonloopback_fallback_and_card_fallback() -> None:
-    for bad_tokens in (512, 1024, 4095):
-        with pytest.raises(ValueError, match="4096"):
-            inspect_eval.build_omniroute_live_api_solver(
-                provider="google",
-                model="gemini/gemini-4-neon",
-                max_tokens=bad_tokens,
-                env=_OMNI_ENV,
-            )
-        with pytest.raises(ValueError, match="4096"):
-            inspect_eval.build_optional_live_api_solver(
-                allow_live_api=True,
-                provider="google",
-                model="gemini-4-hydrogen",
-                max_tokens=bad_tokens,
-                env={},
-            )
-        with pytest.raises(ValueError, match="4096"):
-            inspect_eval.build_omniroute_live_api_solver(
-                provider="anthropic",
-                model="anthropic/claude-opus-5-5",
-                max_tokens=bad_tokens,
-                env=_OMNI_ENV,
-            )
-
-    with pytest.raises(PermissionError, match="OMNIROUTE_EMERGENCY_FALLBACK=false"):
-        inspect_eval.build_omniroute_live_api_solver(
-            provider="google",
-            model="gemini/gemini-4-hydrogen",
-            env={},
-        )
-    with pytest.raises(PermissionError, match="credits_only_fail_closed"):
-        inspect_eval.build_omniroute_live_api_solver(
-            provider="google",
-            model="gemini/gemini-4-hydrogen",
-            credits_only_fail_closed=False,
-            env=_OMNI_ENV,
-        )
-    for bad_url in (
-        "http://10.0.0.10:20128/v1",
-        "https://remote.example.com:20128/v1",
-        "http://127.0.0.1:4001/v1",
-        "http://127.0.0.1:7496/v1",
-    ):
-        with pytest.raises(PermissionError):
-            inspect_eval.build_omniroute_live_api_solver(
-                provider="google",
-                model="gemini/gemini-4-hydrogen",
-                omniroute_base_url=bad_url,
-                env={"OMNIROUTE_EMERGENCY_FALLBACK": "false"},
-            )
-
-
-# ---------------------------------------------------------------------------
 # 3. Zero-litellm AST contract & `python -O` optimization-resilience proof
 # ---------------------------------------------------------------------------
 
@@ -823,7 +585,6 @@ if __debug__:
     raise SystemExit("Expected python -O (__debug__ must be False)")
 
 from evals import dspy_self_reflect as dsr
-from evals import tier0_inspect_eval as inspect_eval
 
 omni_env = {
     "BANKED_API_TRANSPORT": "omniroute-direct",
@@ -849,12 +610,6 @@ for m in (
     lm = dsr.build_omniroute_dspy_lm(model=m, max_tokens=4096, env=omni_env)
     if lm.kwargs["api_base"] != "http://127.0.0.1:20128/v1" or lm.kwargs["max_tokens"] != 4096:
         raise SystemExit(f"Unexpected DSPy config for {m}")
-
-cfg = inspect_eval.build_omniroute_live_api_solver(
-    provider="google", model="gemini/gemini-4-hydrogen", max_tokens=4096, env=omni_env
-)
-if cfg["base_url"] != "http://127.0.0.1:20128/v1" or cfg["max_tokens"] != 4096:
-    raise SystemExit("Unexpected Inspect AI config")
 
 # Negative fail-closed rejections under python -O
 must_raise(
@@ -929,69 +684,6 @@ must_raise(
 must_raise(
     PermissionError,
     lambda: dsr.build_omniroute_dspy_lm(model="anthropic/claude-fable5-2", env=omni_env),
-)
-must_raise(
-    PermissionError,
-    lambda: inspect_eval.build_omniroute_live_api_solver(
-        provider="anthropic", model="claude-fable-5-2", env=omni_env
-    ),
-)
-must_raise(
-    PermissionError,
-    lambda: inspect_eval.build_omniroute_live_api_solver(
-        provider="google",
-        model="gemini/gemini-4-hydrogen",
-        omniroute_base_url="http://127.0.0.1:7496/v1",
-        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false"},
-    ),
-)
-must_raise(
-    PermissionError,
-    lambda: inspect_eval.build_optional_live_api_solver(
-        allow_live_api=True,
-        provider="google",
-        model="gemini-4-hydrogen",
-        env={"GOOGLE_API_KEY": "forbidden"},
-    ),
-)
-must_raise(
-    PermissionError,
-    lambda: inspect_eval.build_omniroute_live_api_solver(
-        provider="google",
-        model="gemini/gemini-4-hydrogen",
-        omniroute_base_url="http://127.0.0.1:20128/v1",
-        env={
-            "OMNIROUTE_EMERGENCY_FALLBACK": "false",
-            "OMNIROUTE_BASE_URL": "http://127.0.0.1:20999/v1",
-        },
-    ),
-)
-must_raise(
-    PermissionError,
-    lambda: inspect_eval.build_omniroute_live_api_solver(
-        provider="openai", model="openai/auto/best-coding", env=omni_env
-    ),
-)
-must_raise(
-    PermissionError,
-    lambda: inspect_eval.build_omniroute_live_api_solver(
-        provider="google",
-        model="gemini/gemini-4-hydrogen",
-        omniroute_base_url="http://10.0.0.1:20128/v1",
-        env=omni_env,
-    ),
-)
-must_raise(
-    ValueError,
-    lambda: inspect_eval.build_omniroute_live_api_solver(
-        provider="google", model="gemini/gemini-4-neon", max_tokens=512, env=omni_env
-    ),
-)
-must_raise(
-    ValueError,
-    lambda: inspect_eval.build_omniroute_live_api_solver(
-        provider="openai", model="gpt-5-mini", env=omni_env
-    ),
 )
 print("PYTHON_DASH_O_OK")
 """

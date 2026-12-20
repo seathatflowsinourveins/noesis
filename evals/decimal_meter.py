@@ -226,15 +226,6 @@ _ANTH_OPUS_55 = _anth_pricing(
     batch_cache_read_1m="0.10",
     cache_read_multiplier="0.05",
 )
-# https://platform.claude.com/docs/en/about-claude/pricing (2026-12-15).
-# Fable reads cost 2.5% of input. Opus and Sonnet 5.5 retain the rates above/below.
-_ANTH_FABLE_52 = _anth_pricing(
-    "8.00",
-    "40.00",
-    max_input_tokens=1_000_000,
-    batch_cache_read_1m="0.10",
-    cache_read_multiplier="0.025",
-)
 _ANTH_SONNET_45 = _anth_pricing(
     "3.00", "15.00", max_input_tokens=200_000, batch_cache_read_1m="0.15"
 )
@@ -259,7 +250,6 @@ _ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000, batch_c
 
 DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
-        "claude-fable-5-2": _ANTH_FABLE_52,
         "claude-opus-4-5": _ANTH_OPUS_45,
         "claude-opus-4-5-20251101": _ANTH_OPUS_45,
         "claude-opus-4-6": _ANTH_OPUS_1M,
@@ -533,6 +523,8 @@ def resolve_model_pricing(
     total_input_tokens: int | None = None,
 ) -> ModelPricing:
     """Resolve exact pinned Decimal pricing profile; fail closed on unknown models."""
+    if isinstance(model, str) and "fable" in model.casefold():
+        raise ValueError("Fable is prohibited, including pricing overrides")
     if pricing_override is not None:
         if not isinstance(pricing_override, ModelPricing):
             raise ValueError(
@@ -884,6 +876,8 @@ def resolve_banked_api_transport(
         if not isinstance(model, str):
             raise ValueError(f"model must be a string, got {type(model).__name__}")
         norm_model = model.strip().lower()
+        if "fable" in norm_model:
+            raise PermissionError("Fable is prohibited on banked transports")
         if (
             norm_model == "combo"
             or norm_model.startswith("combo/")

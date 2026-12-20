@@ -153,7 +153,6 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         ".github/workflows/security.yml",
         ".github/workflows/docs.yml",
         ".github/workflows/release.yml",
-        ".github/workflows/multi-model-sota.yml",
         ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
@@ -272,7 +271,6 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "security_workflow": ".github/workflows/security.yml",
     "docs_workflow": ".github/workflows/docs.yml",
     "release_workflow": ".github/workflows/release.yml",
-    "multi_model_workflow": ".github/workflows/multi-model-sota.yml",
     "ecosystem_setup": "scripts/setup_clean_ecosystem.ps1",
     "lane_launcher": "scripts/launch_clean_lanes.ps1",
     "paper_farm": "scripts/run_live_paper_farm.ps1",
@@ -3440,7 +3438,6 @@ def build_llm_harness_manifest(
                     "default_systemd_google_model": "gemini-4-neon",
                     "transport_env": "BANKED_API_TRANSPORT",
                     "default_transport_mode": "direct",
-                    "github_actions_environment": "sota-evals",
                     "runbook": "docs/API_BANK_RUNBOOK.md",
                 },
                 "lane_3_zero_llm_trading_hot_path": {
@@ -3453,7 +3450,6 @@ def build_llm_harness_manifest(
                     "live_execution_enabled_default": False,
                 },
             },
-            "github_actions_workflow": ".github/workflows/multi-model-sota.yml",
         },
         "sota_model_and_framework_policy": {
             "enforcement_principle": (
@@ -3463,13 +3459,11 @@ def build_llm_harness_manifest(
             "tracking_manifest_script": "scripts/build_sota_tracking_manifest.py",
             "tracking_manifest_schema": "tier0.sota-multi-runtime-tracking.v1",
             "github_automation_workflows": [
-                ".github/workflows/multi-model-sota.yml",
                 ".github/workflows/compounding-sota-audit.yml",
             ],
             "runtime_defaults": {
                 "claude_code": {
                     "model": "claude-opus-5-5",
-                    "ci_banked_fallback": "opus",
                     "effort": "xhigh",
                     "framework": "claude-code@2.1.347",
                 },

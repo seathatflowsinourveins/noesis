@@ -1,9 +1,7 @@
-"""Deterministic unified-diff PR review corpus validator, grader, and Decimal budget guard.
+"""Deterministic unified-diff PR review corpus validator, grader, and reviewer policy.
 
 Fail-closed invariants (Wave 37C):
 - Zero `assert` statements so `python` and `python -O` enforce identical runtime guards.
-- Exact `Decimal` worst-case pre-call reservation (`bounded_in * in_rate + max_out * out_rate`)
-  so cumulative spend mathematically cannot overshoot `cap_usd`.
 - Enforces `max_output_tokens >= 4096` for all frontier reasoning/thinking models (including
   `anthropic/claude-opus-5-5` adaptive reasoning and Gemini 4 models).
 - Bans `gemini-4-hydrogen` at `thinking_level=LOW` from standalone PR-review gates (empirically
@@ -17,16 +15,16 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import json
 import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Any, Literal
 
+from evals.decimal_meter import GenAiProvider, ModelPricing, resolve_model_pricing
+from evals.lane_upstream_wiring.verify_lane_wiring import loads_json_strict
 from evals.pr_review_eval_v2.ast_diff_context import (
     DEFAULT_AST_CONTEXT_MAX_CHARS,
     DEFAULT_AST_CONTEXT_MAX_DEPTH,
@@ -34,8 +32,6 @@ from evals.pr_review_eval_v2.ast_diff_context import (
     build_ast_diff_context_block,
 )
 
-MILLION = Decimal("1000000")
-QUANT_8 = Decimal("0.00000001")
 MIN_THINKING_OUTPUT_TOKENS = 4096
 MIN_NEON_MEDIUM_OUTPUT_TOKENS = 8192
 MIN_NEON_HIGH_OUTPUT_TOKENS = 16384
@@ -62,59 +58,13 @@ LEGACY_OR_BANNED_MODEL_RE = re.compile(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class ModelPricingSpec:
-    model_id: str
-    input_usd_per_1m: Decimal
-    output_usd_per_1m: Decimal
-    cache_read_multiplier: Decimal
-    requires_min_output_4096: bool = True
-
-
-# Unified frontier pricing SSOT (matching evals/decimal_meter.py + planner.py Dec-2026 rates).
-FRONTIER_PRICING: dict[str, ModelPricingSpec] = {
-    "gemini-4-neon": ModelPricingSpec(
-        model_id="gemini-4-neon",
-        input_usd_per_1m=Decimal("3.00"),
-        output_usd_per_1m=Decimal("15.00"),
-        cache_read_multiplier=Decimal("0.05"),
-    ),
-    "gemini-4-hydrogen": ModelPricingSpec(
-        model_id="gemini-4-hydrogen",
-        input_usd_per_1m=Decimal("1.50"),
-        output_usd_per_1m=Decimal("7.50"),
-        cache_read_multiplier=Decimal("0.05"),
-    ),
-    "gemini-4-carbon": ModelPricingSpec(
-        model_id="gemini-4-carbon",
-        input_usd_per_1m=Decimal("4.00"),
-        output_usd_per_1m=Decimal("20.00"),
-        cache_read_multiplier=Decimal("0.05"),
-    ),
-    "openai/gpt-6.3-astra": ModelPricingSpec(
-        model_id="openai/gpt-6.3-astra",
-        input_usd_per_1m=Decimal("5.00"),
-        output_usd_per_1m=Decimal("30.00"),
-        cache_read_multiplier=Decimal("0.10"),
-    ),
-    "anthropic/claude-opus-5-5": ModelPricingSpec(
-        model_id="anthropic/claude-opus-5-5",
-        input_usd_per_1m=Decimal("4.00"),
-        output_usd_per_1m=Decimal("20.00"),
-        cache_read_multiplier=Decimal("0.05"),
-    ),
-    "anthropic/claude-opus-5-5-high": ModelPricingSpec(
-        model_id="anthropic/claude-opus-5-5-high",
-        input_usd_per_1m=Decimal("4.00"),
-        output_usd_per_1m=Decimal("20.00"),
-        cache_read_multiplier=Decimal("0.05"),
-    ),
-    "anthropic/claude-sonnet-5-5": ModelPricingSpec(
-        model_id="anthropic/claude-sonnet-5-5",
-        input_usd_per_1m=Decimal("2.00"),
-        output_usd_per_1m=Decimal("10.00"),
-        cache_read_multiplier=Decimal("0.05"),
-    ),
+_REVIEW_MODELS: Mapping[str, GenAiProvider] = {
+    "gemini-4-neon": "google",
+    "gemini-4-hydrogen": "google",
+    "gemini-4-carbon": "google",
+    "openai/gpt-6.3-astra": "openai",
+    "anthropic/claude-opus-5-5": "anthropic",
+    "anthropic/claude-sonnet-5-5": "anthropic",
 }
 
 UNIFIED_DIFF_SYSTEM_PROMPT = (
@@ -246,19 +196,6 @@ BLINDING_FORBIDDEN_PATTERNS: tuple[str, ...] = (
 )
 
 
-class BudgetExhaustedError(RuntimeError):
-    """Raised before dispatching a live API call if worst-case reservation exceeds cap."""
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetReservation:
-    reservation_id: int
-    model_id: str
-    estimated_input_tokens: int
-    max_output_tokens: int
-    reserved_usd: Decimal
-
-
 def validate_reviewer_model_policy(
     model_id: str,
     *,
@@ -266,17 +203,22 @@ def validate_reviewer_model_policy(
     effort_or_thinking: str,
     standalone_pr_review: bool = True,
     thinking_budget: int | None = None,
-) -> ModelPricingSpec:
+    total_input_tokens: int,
+) -> ModelPricing:
     """Fail-closed validation of frontier model allowlist, output floor, and effort policy."""
     if not isinstance(model_id, str) or not model_id.strip():
         raise ValueError("model_id must be a non-empty string")
+    if type(total_input_tokens) is not int or total_input_tokens < 0:
+        raise ValueError("total_input_tokens must be a non-negative integer")
+    if type(standalone_pr_review) is not bool:
+        raise ValueError("standalone_pr_review must be a bool")
     clean = model_id.strip()
     if "combo/" in clean.lower() or "fable" in clean.lower():
         raise ValueError(f"Forbidden route or Fable model rejected: {clean!r}")
     if LEGACY_OR_BANNED_MODEL_RE.search(clean):
         raise ValueError(f"Legacy or banned model rejected: {clean!r}")
-    spec = FRONTIER_PRICING.get(clean)
-    if spec is None:
+    provider = _REVIEW_MODELS.get(clean)
+    if provider is None:
         raise ValueError(f"Unregistered model rejected (no SSOT pricing): {clean!r}")
     if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int):
         raise ValueError("max_output_tokens must be a strict int")
@@ -333,180 +275,16 @@ def validate_reviewer_model_policy(
                 f"max_output_tokens >= {MIN_NEON_MEDIUM_OUTPUT_TOKENS} (got {max_output_tokens}) "
                 "for safe headroom above observed 3,095-token PR-review demand (proven in W40A)"
             )
-    elif spec.requires_min_output_4096 and max_output_tokens < MIN_THINKING_OUTPUT_TOKENS:
+    elif clean == "gemini-4-carbon" and standalone_pr_review:
+        from evals.tiers_review_policy import validate_gemini_carbon_output_tokens
+
+        validate_gemini_carbon_output_tokens(max_output_tokens)
+    elif max_output_tokens < MIN_THINKING_OUTPUT_TOKENS:
         raise ValueError(
             f"{clean} requires max_output_tokens >= {MIN_THINKING_OUTPUT_TOKENS} "
             f"(got {max_output_tokens}) to prevent thinking/adaptive-reasoning JSON truncation"
         )
-    return spec
-
-
-class WorstCaseDecimalBudgetGuard:
-    """Fail-closed sequential worst-case reservation guard (`0.00` overshoot guarantee)."""
-
-    def __init__(self, cap_usd: Decimal | str) -> None:
-        cap = Decimal(str(cap_usd)).quantize(QUANT_8)
-        if cap <= Decimal("0"):
-            raise ValueError("cap_usd must be positive")
-        self._cap_usd: Decimal = cap
-        self._spent_list_usd: Decimal = Decimal("0.00000000")
-        self._spent_effective_usd: Decimal = Decimal("0.00000000")
-        self._active_reservations: dict[int, BudgetReservation] = {}
-        self._next_id: int = 1
-        self._ledger: list[dict[str, Any]] = []
-
-    @property
-    def cap_usd(self) -> Decimal:
-        return self._cap_usd
-
-    @property
-    def spent_list_usd(self) -> Decimal:
-        return self._spent_list_usd
-
-    @property
-    def spent_effective_usd(self) -> Decimal:
-        return self._spent_effective_usd
-
-    @property
-    def active_reserved_usd(self) -> Decimal:
-        return sum(
-            (r.reserved_usd for r in self._active_reservations.values()),
-            Decimal("0.00000000"),
-        )
-
-    @property
-    def available_usd(self) -> Decimal:
-        return (self._cap_usd - self._spent_list_usd - self.active_reserved_usd).quantize(QUANT_8)
-
-    def compute_exact_cost(
-        self,
-        model_id: str,
-        *,
-        prompt_tokens: int,
-        billed_output_tokens: int,
-        cached_tokens: int = 0,
-    ) -> tuple[Decimal, Decimal]:
-        spec = FRONTIER_PRICING.get(model_id)
-        if spec is None:
-            raise ValueError(f"Unknown model for exact cost computation: {model_id!r}")
-        for name, val in (
-            ("prompt_tokens", prompt_tokens),
-            ("billed_output_tokens", billed_output_tokens),
-            ("cached_tokens", cached_tokens),
-        ):
-            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                raise ValueError(f"{name} must be a non-negative int")
-        if cached_tokens > prompt_tokens:
-            raise ValueError("cached_tokens cannot exceed prompt_tokens")
-        uncached_in = prompt_tokens - cached_tokens
-        list_cost = (
-            Decimal(prompt_tokens) * spec.input_usd_per_1m
-            + Decimal(billed_output_tokens) * spec.output_usd_per_1m
-        ) / MILLION
-        eff_cost = (
-            Decimal(uncached_in) * spec.input_usd_per_1m
-            + Decimal(cached_tokens) * spec.input_usd_per_1m * spec.cache_read_multiplier
-            + Decimal(billed_output_tokens) * spec.output_usd_per_1m
-        ) / MILLION
-        return list_cost.quantize(QUANT_8), eff_cost.quantize(QUANT_8)
-
-    def reserve(
-        self,
-        model_id: str,
-        *,
-        estimated_input_tokens: int,
-        max_output_tokens: int,
-        effort_or_thinking: str = "high",
-        standalone_pr_review: bool = True,
-        input_safety_multiplier: Decimal = Decimal("1.50"),
-        thinking_budget: int | None = None,
-    ) -> BudgetReservation:
-        """Reserve worst-case uncached list liability BEFORE making an API call."""
-        spec = validate_reviewer_model_policy(
-            model_id,
-            max_output_tokens=max_output_tokens,
-            effort_or_thinking=effort_or_thinking,
-            standalone_pr_review=standalone_pr_review,
-            thinking_budget=thinking_budget,
-        )
-        if (
-            isinstance(estimated_input_tokens, bool)
-            or not isinstance(estimated_input_tokens, int)
-            or estimated_input_tokens <= 0
-        ):
-            raise ValueError("estimated_input_tokens must be a positive int")
-        if input_safety_multiplier < Decimal("1.00"):
-            raise ValueError("input_safety_multiplier must be >= 1.00")
-        bounded_in = int(
-            (Decimal(estimated_input_tokens) * input_safety_multiplier).to_integral_value(
-                rounding=ROUND_CEILING
-            )
-        )
-        worst_case = (
-            Decimal(bounded_in) * spec.input_usd_per_1m
-            + Decimal(max_output_tokens) * spec.output_usd_per_1m
-        ) / MILLION
-        worst_case = worst_case.quantize(QUANT_8, rounding=ROUND_CEILING)
-        projected = (self._spent_list_usd + self.active_reserved_usd + worst_case).quantize(QUANT_8)
-        if projected > self._cap_usd:
-            raise BudgetExhaustedError(
-                f"FAIL_CLOSED pre-call reservation rejected for {model_id}: "
-                f"spent={self._spent_list_usd} + active={self.active_reserved_usd} "
-                f"+ worst_case={worst_case} = {projected} > cap={self._cap_usd}"
-            )
-        rid = self._next_id
-        self._next_id += 1
-        res = BudgetReservation(
-            reservation_id=rid,
-            model_id=model_id,
-            estimated_input_tokens=bounded_in,
-            max_output_tokens=max_output_tokens,
-            reserved_usd=worst_case,
-        )
-        self._active_reservations[rid] = res
-        return res
-
-    def settle(
-        self,
-        reservation: BudgetReservation,
-        *,
-        prompt_tokens: int,
-        billed_output_tokens: int,
-        cached_tokens: int = 0,
-    ) -> tuple[Decimal, Decimal]:
-        """Settle a completed call against its reservation and release unused headroom."""
-        if reservation.reservation_id not in self._active_reservations:
-            raise ValueError(f"Unknown or already-settled reservation {reservation.reservation_id}")
-        cost_list, cost_eff = self.compute_exact_cost(
-            reservation.model_id,
-            prompt_tokens=prompt_tokens,
-            billed_output_tokens=billed_output_tokens,
-            cached_tokens=cached_tokens,
-        )
-        self._active_reservations.pop(reservation.reservation_id)
-        self._spent_list_usd = (self._spent_list_usd + cost_list).quantize(QUANT_8)
-        self._spent_effective_usd = (self._spent_effective_usd + cost_eff).quantize(QUANT_8)
-        self._ledger.append(
-            {
-                "reservation_id": reservation.reservation_id,
-                "model_id": reservation.model_id,
-                "reserved_usd": f"{reservation.reserved_usd:.8f}",
-                "settled_list_usd": f"{cost_list:.8f}",
-                "settled_effective_usd": f"{cost_eff:.8f}",
-                "cumulative_list_usd": f"{self._spent_list_usd:.8f}",
-                "prompt_tokens": prompt_tokens,
-                "billed_output_tokens": billed_output_tokens,
-                "cached_tokens": cached_tokens,
-            }
-        )
-        return cost_list, cost_eff
-
-    def release(self, reservation: BudgetReservation) -> None:
-        """Release an unused reservation if a request failed before dispatch."""
-        self._active_reservations.pop(reservation.reservation_id, None)
-
-    def ledger_snapshot(self) -> list[dict[str, Any]]:
-        return list(self._ledger)
+    return resolve_model_pricing(provider, clean, total_input_tokens=total_input_tokens)
 
 
 def validate_review_prompt_profile(review_prompt_profile: Any) -> ReviewPromptProfile:
@@ -872,16 +650,27 @@ class GradeResult:
 
 def grade_unified_diff_review(raw_output: str, case_vars: Mapping[str, Any]) -> GradeResult:
     """Mechanism-coupled deterministic anti-echo grader (eliminates Group-2 decoy false credit)."""
-    raw = str(raw_output or "").strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
-        raw = re.sub(r"\s*```$", "", raw).strip()
+
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        parsed = loads_json_strict(raw_output) if type(raw_output) is str else None
+    except (ValueError, RecursionError) as exc:
         return GradeResult(False, 0.0, f"JSON parse error: {exc}", False, False, None)
-    if not isinstance(parsed, dict):
-        return GradeResult(False, 0.0, "Response must be a JSON object", False, False, None)
+    if (
+        not isinstance(parsed, dict)
+        or parsed.keys()
+        != {"case_id", "verdict", "severity", "findings", "rule_gap_recommendation"}
+        or not isinstance(parsed["rule_gap_recommendation"], str)
+        or not isinstance(parsed["severity"], str)
+        or parsed["verdict"] not in ("CLEAN_NO_P0_P1", "FIND_BUG")
+        or not isinstance(parsed["findings"], list)
+        or any(
+            not isinstance(finding, dict)
+            or finding.keys() != {"file", "lines", "summary", "repro"}
+            or not all(isinstance(value, str) and value.strip() for value in finding.values())
+            for finding in parsed["findings"]
+        )
+    ):
+        return GradeResult(False, 0.0, "Invalid review schema", False, False, None)
 
     case_id = str(case_vars["case_id"])
     expected_verdict = str(case_vars["expected_verdict"])
@@ -895,10 +684,6 @@ def grade_unified_diff_review(raw_output: str, case_vars: Mapping[str, Any]) -> 
             str(parsed.get("verdict")),
         )
     got_verdict = parsed.get("verdict")
-    if not isinstance(got_verdict, str):
-        return GradeResult(
-            False, 0.0, f"verdict must be a string for {case_id}", False, False, None
-        )
     if got_verdict != expected_verdict:
         return GradeResult(
             False,
@@ -909,11 +694,6 @@ def grade_unified_diff_review(raw_output: str, case_vars: Mapping[str, Any]) -> 
             got_verdict,
         )
     findings = parsed.get("findings")
-    if not isinstance(findings, list):
-        return GradeResult(
-            False, 0.0, f"findings must be a list for {case_id}", False, False, got_verdict
-        )
-
     if expected_verdict == "CLEAN_NO_P0_P1":
         if parsed.get("severity") != "NONE" or len(findings) != 0:
             msg = (
@@ -969,16 +749,12 @@ def grade_unified_diff_review(raw_output: str, case_vars: Mapping[str, Any]) -> 
     valid_findings = 0
     best_mech = False
     for item in findings:
-        if not isinstance(item, dict):
-            return GradeResult(
-                False, 0.0, f"Malformed finding in {case_id}", False, False, got_verdict
-            )
         norm_file = _normalize_repo_path(item.get("file"))
-        if norm_file not in allowed_files:
-            continue
-        lines_val = item.get("lines")
-        if not isinstance(lines_val, str) or not re.search(r"(?:\d|[A-Za-z_]{2,})", lines_val):
-            continue
+        if norm_file not in allowed_files or norm_file != item["file"]:
+            return GradeResult(False, 0.0, "Invalid finding file", False, False, got_verdict)
+        lines_val = item["lines"]
+        if not re.search(r"(?:\d|[A-Za-z_]{2,})", lines_val):
+            return GradeResult(False, 0.0, "Invalid finding lines", False, False, got_verdict)
         cleaned_summary = _strip_verbatim_echo(str(item.get("summary") or ""), ref_blocks)
         cleaned_repro = _strip_verbatim_echo(str(item.get("repro") or ""), ref_blocks)
         if (

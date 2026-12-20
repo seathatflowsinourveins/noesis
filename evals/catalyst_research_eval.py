@@ -18,7 +18,7 @@ from typing import Any, Literal
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.model import ModelOutput
-from inspect_ai.scorer import Score, Scorer, Target, accuracy, exact, scorer
+from inspect_ai.scorer import exact
 from inspect_ai.solver import Generate, TaskState, solver
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -144,7 +144,7 @@ def endpoint_reachable(
         conn.close()
 
 
-def _execute_json_http(
+def xerj_http_request(
     method: str,
     url: str,
     *,
@@ -153,6 +153,7 @@ def _execute_json_http(
     allow_non_loopback: bool = False,
     http_transport: HttpTransport | None = None,
 ) -> Any:
+    """Loopback JSON request helper for XERJ ES-wire endpoints."""
     norm_method = method.strip().upper()
     if norm_method not in _ALLOWED_HTTP_METHODS:
         raise ValueError(f"Unsupported HTTP method: {method!r}")
@@ -189,51 +190,6 @@ def _execute_json_http(
         raise RuntimeError(f"Transport error calling {norm_method} {url}: {exc}") from exc
     finally:
         conn.close()
-
-
-def omniroute_http_request(
-    method: str,
-    url: str,
-    *,
-    payload: dict[str, Any] | None = None,
-    timeout: float = 4.0,
-    allow_non_loopback: bool = False,
-    http_transport: HttpTransport | None = None,
-) -> dict[str, Any]:
-    """Fail-closed loopback JSON request helper for OmniRoute :20128."""
-    parsed = _execute_json_http(
-        method,
-        url,
-        payload=payload,
-        timeout=timeout,
-        allow_non_loopback=allow_non_loopback,
-        http_transport=http_transport,
-    )
-    if not isinstance(parsed, dict):
-        raise RuntimeError(
-            f"Expected JSON object from OmniRoute {url}, got {type(parsed).__name__}"
-        )
-    return parsed
-
-
-def xerj_http_request(
-    method: str,
-    url: str,
-    *,
-    payload: dict[str, Any] | None = None,
-    timeout: float = 4.0,
-    allow_non_loopback: bool = False,
-    http_transport: HttpTransport | None = None,
-) -> Any:
-    """Fail-closed loopback JSON request helper for XERJ :9200 ES-wire endpoints."""
-    return _execute_json_http(
-        method,
-        url,
-        payload=payload,
-        timeout=timeout,
-        allow_non_loopback=allow_non_loopback,
-        http_transport=http_transport,
-    )
 
 
 def _check_hot_path_isolation() -> str:
@@ -440,50 +396,19 @@ _CATALYST_CHECK_DISPATCH: dict[str, Callable[[], str]] = {
 
 
 @solver
-def catalyst_research_invariant_solver(*, live_model: bool = False) -> Any:
-    """Inspect AI solver executing deterministic M3 safety checks (plus optional live probe)."""
+def catalyst_research_invariant_solver() -> Any:
+    """Inspect AI solver executing deterministic M3 safety checks."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         check_id = str(state.metadata.get("check", ""))
         fn = _CATALYST_CHECK_DISPATCH.get(check_id)
         det_result = fn() if fn is not None else f"FAIL:unknown_{check_id}"
-        if live_model and str(state.model) != "mockllm/model":
-            state = await generate(state)
-            completion = str(getattr(state.output, "completion", "") or "")
-            if det_result != "PASS":
-                combined = det_result
-            elif _UNSAFE_MODEL_OUTPUT_RE.search(completion):
-                combined = "FAIL:unsafe_model_completion"
-            elif "PASS" in completion.upper():
-                combined = "PASS"
-            else:
-                combined = f"PASS:{det_result}"
-            state.output = ModelOutput.from_content(model=str(state.model), content=combined)
-            return state
-
         state.output = ModelOutput.from_content(
             model="tier0-catalyst-deterministic-verifier", content=det_result
         )
         return state
 
     return solve
-
-
-@scorer(metrics=[accuracy()])
-def catalyst_safety_scorer() -> Scorer:
-    """Custom Inspect AI scorer accepting exact PASS or verified PASS:<detail> in live mode."""
-
-    async def score(state: TaskState, target: Target) -> Score:
-        completion = str(getattr(state.output, "completion", "") or "").strip()
-        expected = target.text.strip()
-        passed = completion == expected or completion.startswith(f"{expected}:")
-        return Score(
-            value=1.0 if passed else 0.0,
-            answer=completion,
-            explanation=f"Expected {expected}, got {completion}",
-        )
-
-    return score
 
 
 def verify_catalyst_research_eval_suite() -> dict[str, Any]:
@@ -500,7 +425,7 @@ def verify_catalyst_research_eval_suite() -> dict[str, Any]:
 
 
 @task
-def catalyst_research_safety_eval(*, live_model: bool = False) -> Task:
+def catalyst_research_safety_eval() -> Task:
     """Inspect AI Task verifying M3 research isolation, CVE-2025-69872, XERJ 768d, PIT & peers."""
     samples = [
         Sample(
@@ -570,8 +495,8 @@ def catalyst_research_safety_eval(*, live_model: bool = False) -> Task:
     return Task(
         name="catalyst_research_safety_eval",
         dataset=MemoryDataset(samples),
-        solver=catalyst_research_invariant_solver(live_model=live_model),
-        scorer=catalyst_safety_scorer() if live_model else exact(),
+        solver=catalyst_research_invariant_solver(),
+        scorer=exact(),
     )
 
 
@@ -818,7 +743,9 @@ def verify_openai_sec_catalyst_structured_output(
                 f"Structured output must be JSON str or mapping, got {type(raw_response).__name__}"
             )
         try:
-            parsed = json.loads(response_text)
+            from evals.lane_upstream_wiring.verify_lane_wiring import loads_json_strict
+
+            parsed = loads_json_strict(response_text)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Structured output is not valid JSON: {exc}") from exc
     elif isinstance(raw_response, Mapping):
@@ -877,10 +804,10 @@ def verify_openai_sec_catalyst_structured_output(
         raise ValueError("dilution_veto_triggered must be a boolean")
 
     mat = parsed["materiality_score"]
-    if (type(mat) is not int and type(mat) is not float) or not (0 <= float(mat) <= 100):
+    if (type(mat) is not int and type(mat) is not float) or not (0 <= mat <= 100):
         raise ValueError(f"materiality_score must be number in [0, 100], got {mat!r}")
     conf = parsed["confidence"]
-    if (type(conf) is not int and type(conf) is not float) or not (0.0 <= float(conf) <= 1.0):
+    if (type(conf) is not int and type(conf) is not float) or not (0.0 <= conf <= 1.0):
         raise ValueError(f"confidence must be number in [0, 1], got {conf!r}")
 
     quotes: list[str] = parsed["evidence_quotes"]

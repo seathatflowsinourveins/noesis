@@ -521,7 +521,7 @@
     },
     "fitness_bound_accepted_ratio": "52/52",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "52c18a0c79855d6f814ac9a6fa4f7377e1a42383a01e49b7890ba68a55a0d06f"
+    "corpus_sha256": "47d02783b4ef0bbf2e3e73043319cd378e5e688124ea3dce4222f886f9cef011"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -880,7 +880,6 @@
         ".github/workflows/security.yml",
         ".github/workflows/docs.yml",
         ".github/workflows/release.yml",
-        ".github/workflows/multi-model-sota.yml",
         ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
@@ -1057,7 +1056,6 @@
     "security_workflow": ".github/workflows/security.yml",
     "docs_workflow": ".github/workflows/docs.yml",
     "release_workflow": ".github/workflows/release.yml",
-    "multi_model_workflow": ".github/workflows/multi-model-sota.yml",
     "ecosystem_setup": "scripts/setup_clean_ecosystem.ps1",
     "lane_launcher": "scripts/launch_clean_lanes.ps1",
     "paper_farm": "scripts/run_live_paper_farm.ps1",
@@ -1150,7 +1148,6 @@
     ".github/workflows/dependabot-auto-merge.yml",
     ".github/workflows/dependency-review.yml",
     ".github/workflows/docs.yml",
-    ".github/workflows/multi-model-sota.yml",
     ".github/workflows/policy-gate.yml",
     ".github/workflows/pr-auto-update.yml",
     ".github/workflows/release.yml",
