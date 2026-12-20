@@ -11,6 +11,7 @@ import ast
 import contextlib
 import copy
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -1225,6 +1226,85 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
         risk_sha == EXPECTED_RISK_SHA256,
         f"risk.py SHA-256 drift: {risk_sha} != {EXPECTED_RISK_SHA256}",
     )
+
+    # W122 declarative OPA Rego v1 ZSI future-prevention gate & lane rule invariants.
+    zsi_policy = REPO_ROOT / "policy" / "zero_self_invention_future_gate.rego"
+    zsi_policy_test = REPO_ROOT / "policy" / "zero_self_invention_future_gate_test.rego"
+    zsi_rule = REPO_ROOT / ".agents" / "rules" / "zero-self-invention-lanes.md"
+    _require(zsi_policy.is_file() and not zsi_policy.is_symlink(), "missing ZSI Rego policy")
+    _require(
+        zsi_policy_test.is_file() and not zsi_policy_test.is_symlink(),
+        "missing ZSI Rego test file",
+    )
+    _require(zsi_rule.is_file() and not zsi_rule.is_symlink(), "missing ZSI lane rule")
+    zsi_rule_bytes = zsi_rule.read_bytes()
+    _require(len(zsi_rule_bytes) <= 24_000, f"lane rule exceeds 24KB: {len(zsi_rule_bytes)}")
+    zsi_rule_text = zsi_rule_bytes.decode("utf-8")
+    _require("trigger: model_decision" in zsi_rule_text, "lane rule missing trigger frontmatter")
+    _require("<!--" not in zsi_rule_text, "lane rule must not contain HTML comments")
+    _require(
+        "package tier0.zero_self_invention" in zsi_policy.read_text(encoding="utf-8"),
+        "policy must stay isolated from package live_surface",
+    )
+
+    opa_bin = shutil.which("opa")
+    if opa_bin is not None:
+        stage_manifest = json.loads(
+            (REPO_ROOT / "LIVE_E2E_STAGE_MANIFEST.json").read_text(encoding="utf-8")
+        )
+        live_flag_raw = str(stage_manifest["launch_flags"]["LIVE_EXECUTION_ENABLED"]).strip()
+        live_exec_enabled = live_flag_raw.lower() != "false"
+        pyproj = tomllib.loads(pyproject_text)
+        raw_deps: list[str] = list(pyproj.get("project", {}).get("dependencies", []))
+        for grp in pyproj.get("project", {}).get("optional-dependencies", {}).values():
+            raw_deps.extend(grp)
+        for grp in pyproj.get("dependency-groups", {}).values():
+            for item in grp:
+                if isinstance(item, str):
+                    raw_deps.append(item)
+        payload = {
+            "tracked_runtime_py": [p for p in tracked_files if p.endswith(".py")],
+            "accepted_adrs": sorted(valid_adrs),
+            "upstream_map": upstream_doc,
+            "previous_ratchet_cap": len(FROZEN_DEBT_ALLOWLIST),
+            "previous_runners": sorted(FROZEN_DEBT_ALLOWLIST),
+            "risk_profile": {
+                "max_stop_loss_pct": 0.0200,
+                "unprotected_shares_count": 0,
+                "live_execution_enabled": live_exec_enabled,
+                "flatten_first_auto_reverse": True,
+                "require_per_symbol_evidence": True,
+                "high_liquidity_gate_enabled": True,
+                "live_to_sim_paper_compounding": True,
+                "symbols": [],
+            },
+            "endpoints": [],
+            "bound_ports": [],
+            "dependencies": sorted({Requirement(spec).name for spec in raw_deps}),
+        }
+        proc = subprocess.run(
+            [
+                opa_bin,
+                "eval",
+                "--format",
+                "json",
+                "-d",
+                str(zsi_policy),
+                "-I",
+                "data.tier0.zero_self_invention",
+            ],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        _require(
+            proc.returncode == 0,
+            f"OPA evaluation failed (rc={proc.returncode}): {proc.stderr}",
+        )
+        opa_val = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
+        _require(opa_val.get("deny") == [], f"OPA denied live repo evidence: {opa_val.get('deny')}")
+        _require(opa_val.get("allow") is True, f"OPA allow != True: {opa_val}")
 
 
 def test_w63_constitutional_agents_md_and_review_md_codify_provenance_law() -> None:

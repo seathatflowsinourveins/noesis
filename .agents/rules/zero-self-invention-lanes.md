@@ -16,4 +16,4 @@ description: Enforce pure-upstream zero-self-invention provenance, thin OSI trad
 
 3. **Clean Upstream Install & Pre-PR Gate Commands:**
    - Install strictly from locked upstream manifests (`uv sync --locked --group dev`, `mise install`, zero global `pip`).
-   - Verify before every PR: `opa test policy -v`, `python evals/formal_risk_z3.py`, `ast-grep scan --config sgconfig.yml`, `python scripts/sync_manifest.py --check`, `pytest tests/test_w63_zero_self_invention_provenance_gate.py tests/test_w122_opa_zsi_future_gate.py`, and `gitleaks dir --redact .`.
+   - Verify before every PR: `opa test --fail-on-empty policy -v`, `python evals/formal_risk_z3.py`, `ast-grep scan --config sgconfig.yml`, `python scripts/sync_manifest.py --check`, `pytest tests/test_w63_zero_self_invention_provenance_gate.py`, and `gitleaks dir --redact .`.
