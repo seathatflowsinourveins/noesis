@@ -16,6 +16,7 @@ import duckdb
 import pytest
 
 from tier0_sota import risk as risk_kernel
+from tier0_sota.live import alert_after_manifest as publisher
 from tier0_sota.tv import post_alert_sota_cockpit as cockpit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -87,69 +88,8 @@ def _build_synthetic_data_root(tmp_path: Path) -> Path:
     )
 
     _write_json(
-        manifests / "w33_power_hour_alert_after_manifest.json",
-        {
-            "schema_version": "tier0.alert-after-performance.v1",
-            "generated_at_utc": "2026-12-16T20:04:38+00:00",
-            "by_track": {
-                cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE: {
-                    "total_alerts": 131,
-                    "usable_denominator": 6,
-                    "classification_counts": {
-                        "TRUE_EARLY_META_TREND": 5,
-                        "POST_INCENTIVE_CHASE_TRAP": 1,
-                        "FALSE_ALARM_NOISE": 0,
-                        "PENDING_OUTCOME": 125,
-                    },
-                    "mean_net_bps": "281.9933",
-                    "mean_mfe_bps": "327.8143",
-                    "mean_mae_bps": "-37.8210",
-                    "mean_r_multiple": "2.1472",
-                },
-                cockpit.TRACK_2_SMALL_CAP_EARLY_EXTREME: {
-                    "total_alerts": 8,
-                    "usable_denominator": 0,
-                    "classification_counts": {
-                        "TRUE_EARLY_META_TREND": 0,
-                        "POST_INCENTIVE_CHASE_TRAP": 0,
-                        "FALSE_ALARM_NOISE": 0,
-                        "PENDING_OUTCOME": 8,
-                    },
-                    "mean_net_bps": None,
-                    "mean_mfe_bps": None,
-                    "mean_mae_bps": None,
-                    "mean_r_multiple": None,
-                },
-            },
-            "records": [
-                {
-                    "symbol": "MU",
-                    "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-                    "side": "LONG",
-                    "classification": "TRUE_EARLY_META_TREND",
-                    "entry_price": "124.50",
-                    "net_bps": 310.5,
-                    "mfe_bps": 360.0,
-                    "mae_bps": -22.0,
-                    "net_r_multiple": 2.4,
-                    "highest_lossless_tier_reached": "T3_2R_LOCK_135R",
-                    "alert_ts_utc": "2026-12-16T13:22:40Z",
-                },
-                {
-                    "symbol": "SOXL",
-                    "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-                    "side": "LONG",
-                    "classification": "POST_INCENTIVE_CHASE_TRAP",
-                    "entry_price": "43.6250",
-                    "net_bps": -45.0,
-                    "mfe_bps": 18.0,
-                    "mae_bps": -75.0,
-                    "net_r_multiple": -0.4,
-                    "highest_lossless_tier_reached": "NONE",
-                    "alert_ts_utc": "2026-12-15T14:15:00Z",
-                },
-            ],
-        },
+        manifests / publisher.ALERT_AFTER_MANIFEST_FILENAME,
+        publisher.build_alert_after_performance_manifest([], [], generated_at_utc=FIXED_NOW_UTC),
     )
 
     _write_json(
@@ -247,14 +187,36 @@ def test_full_cockpit_snapshot_tracks_safety_optuna_and_tv_blueprint(tmp_path: P
 
     # View 2: Post-alert outcomes + mature_n/30 + NYSE sessions/20 + Optuna CPCV table
     t1, t2 = snap.track_progress
-    assert t1.mature_n == 6 and t1.mature_target == 30
-    assert t1.mature_progress_pct == 20.0
-    assert t1.nyse_sessions_observed == 2
-    assert t1.true_early_meta_trend == 5
-    assert t1.post_incentive_chase_trap == 1
-    assert t1.promotion_gate_status == "INSUFFICIENT_SAMPLE"
-    assert t2.mature_n == 0 and t2.promotion_gate_status == "INSUFFICIENT_SAMPLE"
-    assert snap.post_alert_records_df.height == 2
+    assert "missing:post_alert_performance_manifest" not in snap.safety.degraded_notices
+    assert not any("invalid_schema:" in notice for notice in snap.safety.degraded_notices)
+    assert t1.mature_n == 0 and t1.mature_target == 30
+    assert t1.mature_progress_pct == 0.0
+    assert t1.nyse_sessions_observed == 0
+    assert t1.true_early_meta_trend == 0
+    assert t1.post_incentive_chase_trap == 0
+    assert t1.promotion_gate_status == t2.promotion_gate_status == "INSUFFICIENT_SAMPLE"
+    assert snap.post_alert_records_df.is_empty()
+    event = publisher.AlertAfterEventInput(
+        packet={
+            "case_id": "UNSHOWN",
+            "symbol": "NVDA",
+            "bar_ts_utc": FIXED_NOW_UTC,
+            "filed_at_utc": FIXED_NOW_UTC,
+        },
+        entry_price_ref=Decimal("100"),
+    )
+    manifest = publisher.build_alert_after_performance_manifest(
+        [event], [], generated_at_utc=FIXED_NOW_UTC
+    )
+    assert len(manifest["rows"]) == 1
+    _write_json(data_root / "manifests" / publisher.ALERT_AFTER_MANIFEST_FILENAME, manifest)
+    populated = cockpit.build_cockpit_snapshot(
+        data_root=data_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert populated.safety.degraded_notices == (
+        f"rows_not_displayed:{publisher.ALERT_AFTER_MANIFEST_FILENAME}",
+    )
+    assert populated.post_alert_records_df.is_empty()
     assert snap.optuna_cpcv_df.height == 1
     assert snap.optuna_cpcv_df["verdict"].to_list() == ["ACCEPTED"]
 
@@ -373,7 +335,7 @@ def test_empty_missing_and_corrupt_manifests_fail_closed_gracefully(tmp_path: Pa
     manifests = tmp_path / "corrupt" / "manifests"
     manifests.mkdir(parents=True)
     (manifests / "live_whole_market_movers_manifest.json").write_text("{bad json", encoding="utf-8")
-    (manifests / "w33_power_hour_alert_after_manifest.json").write_text(
+    (manifests / "alert_after_performance_manifest.json").write_text(
         '{"score": NaN}', encoding="utf-8"
     )
     snap_corrupt = cockpit.build_cockpit_snapshot(
@@ -388,7 +350,7 @@ def test_empty_missing_and_corrupt_manifests_fail_closed_gracefully(tmp_path: Pa
         for n in snap_corrupt.safety.degraded_notices
     )
     assert any(
-        "corrupt:w33_power_hour_alert_after_manifest.json" in n
+        "corrupt:alert_after_performance_manifest.json" in n
         for n in snap_corrupt.safety.degraded_notices
     )
     assert (
@@ -845,7 +807,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
 def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
     tmp_path: Path,
 ) -> None:
-    """Tab 5 exposes Track 1/2 asymmetry, W38A OOS baseline, UNAVAILABLE live feed & W39E board."""
+    """Tab 5 exposes Track 1/2 asymmetry, W38A OOS baseline, RETIRED live feed & W39E board."""
     data_root = _build_synthetic_data_root(tmp_path)
     snap = cockpit.build_cockpit_snapshot(
         data_root=data_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
@@ -864,15 +826,15 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
     assert ms.oos_fill_rate_pct == 67.2
     assert ms.oos_effective_rt_cost_bps == 18.84
     assert ms.oos_aggressive_rt_cost_bps == 33.30
-    assert ms.live_feed_status == "UNAVAILABLE"
+    assert ms.live_feed_status == "RETIRED"
     assert ms.live_events_total is None
 
     shadow_rows = {r["track"]: r for r in snap.midpoint_shadow_df.to_dicts()}
     assert shadow_rows["T1 Mid/Large"]["policy"] == "TRACK1_PASSIVE_ENTRY_FORBIDDEN"
-    assert "UNAVAILABLE" in shadow_rows["T1 Mid/Large"]["live_shadow_feed"]
+    assert "RETIRED" in shadow_rows["T1 Mid/Large"]["live_shadow_feed"]
     assert "+13.54bp" in shadow_rows["T2 Small-Cap"]["oos_reference"]
     assert "67.2%" in shadow_rows["T2 Small-Cap"]["oos_reference"]
-    assert "UNAVAILABLE" in shadow_rows["T2 Small-Cap"]["live_shadow_feed"]
+    assert "RETIRED" in shadow_rows["T2 Small-Cap"]["live_shadow_feed"]
     assert shadow_rows["T1 Mid/Large"]["verdict"] == "HOLD_FROZEN"
     assert shadow_rows["T2 Small-Cap"]["verdict"] == "HOLD_FROZEN"
 
@@ -1159,73 +1121,29 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
 
 
 def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path) -> None:
-    """Tab 5 ingests read-only W39D JSON/DuckDB shadow telemetry and fails closed on corruption."""
-    # Case A: JSON manifest with W39D fraction fields + exact 0.0 queue illusion preservation
-    m_json = tmp_path / "shadow_json" / "manifests"
-    _write_json(
-        m_json / "w39_midpoint_passive_shadow_manifest.json",
-        {
-            "schema_version": "tier0.w39-midpoint-passive-shadow.v1",
-            "summary": {
-                "total_events": 16,
-                "track1_blocked_n": 4,
-                "track2_evaluated_n": 12,
-                "strict_through_fill_rate": 0.672,
-                "at_or_through_fill_rate": 0.715,
-                "queue_priority_fill_rate_illusion": 0.0,
-                "mean_effective_rt_cost_bps": 18.84,
-            },
-        },
+    """Retired inputs cannot replace the publisher or populate the shadow scoreboard."""
+    legacy = {
+        "schema_version": "tier0.alert-after-performance.v1",
+        "by_track": {cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE: {"usable_denominator": 30}},
+    }
+    for name in (
+        "w33_power_hour_alert_after_manifest.json",
+        "w30_live_alert_after_performance_manifest.json",
+    ):
+        _write_json(tmp_path / name, legacy)
+    _write_json(tmp_path / publisher.ALERT_AFTER_MANIFEST_FILENAME, legacy)
+    for name in (
+        "w39_midpoint_passive_shadow_manifest.json",
+        "w39_midpoint_passive_shadow_summary.json",
+    ):
+        (tmp_path / name).write_text("{corrupt", encoding="utf-8")
+    (tmp_path / "w39_midpoint_passive_shadow.duckdb").write_bytes(b"invalid")
+    snap = cockpit.build_cockpit_snapshot(
+        data_root=tmp_path, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
     )
-    snap_j = cockpit.build_cockpit_snapshot(
-        data_root=tmp_path / "shadow_json", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
-    )
-    assert snap_j.midpoint_shadow.live_feed_status == "CONNECTED_READ_ONLY"
-    assert snap_j.midpoint_shadow.live_events_total == 16
-    assert snap_j.midpoint_shadow.live_track1_blocked_n == 4
-    assert snap_j.midpoint_shadow.live_track2_evaluated_n == 12
-    assert snap_j.midpoint_shadow.live_strict_fill_rate_pct == 67.2
-    assert snap_j.midpoint_shadow.live_at_or_through_fill_rate_pct == 71.5
-    assert snap_j.midpoint_shadow.live_queue_illusion_pct == 0.0
-    assert snap_j.midpoint_shadow.live_mean_rt_cost_bps == 18.84
-
-    # Case B: Read-only DuckDB table w39_midpoint_passive_shadow_telemetry
-    m_db = tmp_path / "shadow_db" / "manifests"
-    m_db.mkdir(parents=True)
-    db_path = m_db / "w39_midpoint_passive_shadow.duckdb"
-    with duckdb.connect(str(db_path)) as conn:
-        conn.execute(
-            "CREATE TABLE w39_midpoint_passive_shadow_telemetry ("
-            "status VARCHAR, strict_through_filled BOOLEAN, "
-            "at_or_through_filled BOOLEAN, effective_rt_cost_bps DOUBLE)"
-        )
-        conn.execute(
-            "INSERT INTO w39_midpoint_passive_shadow_telemetry VALUES "
-            "('TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED', false, false, NULL), "
-            "('TRACK2_SHADOW_EVALUATED', true, true, 18.50), "
-            "('TRACK2_SHADOW_EVALUATED', false, true, NULL)"
-        )
-    snap_db = cockpit.build_cockpit_snapshot(
-        data_root=tmp_path / "shadow_db", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
-    )
-    assert snap_db.midpoint_shadow.live_feed_status == "CONNECTED_READ_ONLY"
-    assert snap_db.midpoint_shadow.live_events_total == 3
-    assert snap_db.midpoint_shadow.live_track1_blocked_n == 1
-    assert snap_db.midpoint_shadow.live_track2_evaluated_n == 2
-    assert snap_db.midpoint_shadow.live_strict_fill_rate_pct == 50.0
-    assert snap_db.midpoint_shadow.live_at_or_through_fill_rate_pct == 100.0
-    assert snap_db.midpoint_shadow.live_queue_illusion_pct == 50.0
-    assert snap_db.midpoint_shadow.live_mean_rt_cost_bps == 18.5
-
-    # Case C: Corrupt JSON fails closed to UNAVAILABLE with notice
-    m_bad = tmp_path / "shadow_bad" / "manifests"
-    m_bad.mkdir(parents=True)
-    (m_bad / "w39_midpoint_passive_shadow_manifest.json").write_text("{corrupt", encoding="utf-8")
-    snap_bad = cockpit.build_cockpit_snapshot(
-        data_root=tmp_path / "shadow_bad", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
-    )
-    assert snap_bad.midpoint_shadow.live_feed_status == "UNAVAILABLE"
-    assert any(
-        "corrupt:w39_midpoint_passive_shadow_manifest.json" in n
-        for n in snap_bad.safety.degraded_notices
-    )
+    assert snap.midpoint_shadow.live_feed_status == "RETIRED"
+    assert snap.midpoint_shadow.live_events_total is None
+    assert all(t.mature_n == 0 for t in snap.track_progress)
+    notices = snap.safety.degraded_notices
+    assert f"invalid_schema:{publisher.ALERT_AFTER_MANIFEST_FILENAME}" in notices
+    assert not any("w39_" in notice for notice in notices)

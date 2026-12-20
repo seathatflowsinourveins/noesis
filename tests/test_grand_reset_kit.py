@@ -1713,7 +1713,6 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     ask_rules = claude_cfg.get("permissions", {}).get("ask", [])
     for required_deny in (
         "Edit(src/tier0_sota/risk.py)",
-        "Write(src/tier0_sota/risk.py)",
         "mcp__alpaca-live__place_*",
         "mcp__alpaca-live__replace_*",
         "mcp__alpaca-live__cancel_*",

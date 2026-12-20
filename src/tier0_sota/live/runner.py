@@ -92,7 +92,12 @@ from tier0_sota.live.scanner import (
     ObserverRequestException,
     build_live_lane_preset_bundle,
 )
-from tier0_sota.tv.tickets import refresh_tickets_from_paths
+from tier0_sota.tv.tickets import (
+    _atomic_write_text,
+    pack_error,
+    refresh_tickets_from_paths,
+    ticket_pack_update,
+)
 
 LOG = logging.getLogger(__name__)
 NY = ZoneInfo("America/New_York")
@@ -5974,6 +5979,7 @@ def reconcile_staged_tv_presets_for_engine(
     farm: PaperFarmCoordinator,
     session: str,
     *,
+    publish: bool = True,
     movers_doc: dict[str, Any] | None = None,
     tca_allows_entry: bool | None = None,
     active_positions: list[dict[str, Any]] | None = None,
@@ -5986,7 +5992,6 @@ def reconcile_staged_tv_presets_for_engine(
     from tier0_sota.tv.bridge import refuse_live_endpoints
 
     pack_dir = manifest_dir / "tv_sota_pack"
-    pack_dir.mkdir(parents=True, exist_ok=True)
     staged_path = pack_dir / "staged_tv_presets.json"
     if not staged_path.is_file():
         fallback = manifest_dir / "staged_tv_presets.json"
@@ -6355,7 +6360,8 @@ def reconcile_staged_tv_presets_for_engine(
             "--confirm-tv-alert <ALERT_ID> --qty 1 --dry-run"
         ),
     }
-    _atomic_write_json(out_path, coord_doc)
+    if publish:
+        _atomic_write_text(out_path, json.dumps(coord_doc, indent=2) + "\n")
     return coord_doc
 
 
@@ -6392,6 +6398,7 @@ def publish_matched_observer_manifests(
     deferred_status_writes: Mapping[str, Mapping[str, Any]],
     inventory_checks: Mapping[str, Mapping[str, Any]],
     publication_generation_id: str,
+    ticket_refresh: Mapping[str, Any] | None = None,
     prom_output_path: Path | None = None,
     otlp_endpoint: str | None = None,
     genai_expected_content_sha256: str | None = None,
@@ -6420,6 +6427,7 @@ def publish_matched_observer_manifests(
             live_positions=live_positions,
             live_positions_checked_at_utc=live_positions_checked_at,
             publication_generation_id=gen_id,
+            ticket_refresh=ticket_refresh,
         )
 
 
@@ -6584,19 +6592,44 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             output_path=bundle_path,
             tca_allows_entry=tca_ok,
         )
-        coord = reconcile_staged_tv_presets_for_engine(
-            manifest_dir,
-            farm,
-            session,
-            movers_doc=scan,
-            tca_allows_entry=tca_ok,
-        )
-        tickets = refresh_tickets_from_paths(
-            movers_path=movers_path,
-            bundle_path=bundle_path,
-            out_dir=manifest_dir / "tv_sota_pack",
-            venue="ALPACA",
-        )
+        ticket_count = standby_count = None
+        coord: dict[str, Any] = {}
+        pack = manifest_dir / "tv_sota_pack"
+        try:
+            with ticket_pack_update(pack) as fault:
+                # A script mismatch must not change how readable staged presets are evaluated.
+                if not fault or (
+                    fault["error"] in {"PINE_PACK_MISMATCH", "PINE_CHECKOUT_MISMATCH"}
+                    and not fault.get("unsafe_paths")
+                ):
+                    coord = reconcile_staged_tv_presets_for_engine(
+                        manifest_dir,
+                        farm,
+                        session,
+                        movers_doc=scan,
+                        tca_allows_entry=tca_ok,
+                        publish=not fault,
+                    )
+                if fault:
+                    ticket_refresh = fault
+                else:
+                    tickets = refresh_tickets_from_paths(
+                        movers_path=movers_path,
+                        bundle_path=bundle_path,
+                        out_dir=pack,
+                        venue="ALPACA",
+                        _locked=True,
+                    )
+                    if tickets.get("ok") is False:
+                        ticket_refresh = tickets
+                    else:
+                        ticket_count = tickets["staged_count"]
+                        standby_count = len(tickets.get("standby_presets") or ())
+                        ticket_refresh = {"ok": True, "pack_id": tickets.get("pack_id")}
+        except (Exception, SystemExit) as exc:
+            LOG.exception("TradingView ticket refresh failed")
+            ticket_refresh = {"ok": False, "error": pack_error(exc)}
+            ticket_count = standby_count = None
         otlp_url = (
             os.environ.get("TIER0_OTLP_METRICS_URL", "http://127.0.0.1:4318/v1/metrics").strip()
             or None
@@ -6608,6 +6641,7 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
         perf = publish_matched_observer_manifests(
             manifest_dir,
             farm=farm,
+            ticket_refresh=ticket_refresh,
             deferred_status_writes=deferred_status_writes,
             inventory_checks=inventory_checks,
             publication_generation_id=publication_generation_id,
@@ -6616,6 +6650,11 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             genai_expected_content_sha256=expected_genai_sha,
         )
         tv_meta = perf.get("tv_half_auto") or {}
+        if tv_meta.get("available") is False and ticket_refresh["ok"]:
+            ticket_refresh = {"ok": False, "error": tv_meta["reason"]}
+            ticket_count = standby_count = None
+        if not ticket_refresh["ok"]:
+            tv_meta = {}
         venue_handles = coord.get("venue_order_handles") or {}
         ibkr_status = _read_json_dict(farm.ibkr.status_path)
         ibkr_ready = ibkr_status.get("ready") is True
@@ -6628,22 +6667,23 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             "ibkr_tcp_reachable": reachable,
             "ibkr_gateway_ready": ibkr_ready,
             "scan_rows": scan["ranked_count"],
-            "tickets": tickets["staged_count"],
-            "standby_presets": len(tickets.get("standby_presets") or ()),
-            "unusual_vol_count": int(tv_meta.get("unusual_vol_count") or 0),
-            "darkpool_hits_count": int(tv_meta.get("darkpool_hits_count") or 0),
-            "tv_coordination_evaluated": int(coord.get("staged_alerts_evaluated") or 0),
-            "tv_coordination_ready": int(coord.get("ready_for_operator_confirm_count") or 0),
-            "active_positions_count": int(coord.get("active_positions_count") or 0),
-            "adopted_external_positions_count": int(
-                coord.get("adopted_external_positions_count") or 0
-            ),
-            "synthetic_offhours_trailed_count": int(
-                coord.get("synthetic_offhours_trailed_count") or 0
-            ),
-            "peak_reverse_armed_count": int(coord.get("peak_reverse_armed_count") or 0),
-            "rapid_reentry_ready_count": int(coord.get("rapid_reentry_ready_count") or 0),
-            "combined_max_rpm": int(venue_handles.get("combined_max_rpm") or 0),
+            "ticket_refresh": ticket_refresh,
+            "tickets": ticket_count,
+            "standby_presets": standby_count,
+            "unusual_vol_count": int(tv_meta.get("unusual_vol_count") or 0)
+            if ticket_refresh["ok"]
+            else None,
+            "darkpool_hits_count": int(tv_meta.get("darkpool_hits_count") or 0)
+            if ticket_refresh["ok"]
+            else None,
+            "tv_coordination_evaluated": coord.get("staged_alerts_evaluated"),
+            "tv_coordination_ready": coord.get("ready_for_operator_confirm_count"),
+            "active_positions_count": coord.get("active_positions_count"),
+            "adopted_external_positions_count": coord.get("adopted_external_positions_count"),
+            "synthetic_offhours_trailed_count": coord.get("synthetic_offhours_trailed_count"),
+            "peak_reverse_armed_count": coord.get("peak_reverse_armed_count"),
+            "rapid_reentry_ready_count": coord.get("rapid_reentry_ready_count"),
+            "combined_max_rpm": venue_handles.get("combined_max_rpm"),
             "tca_fills": perf["summary"]["tca_fills_count"],
             "paper_live_deployed": perf["paper_live_deployed"],
             "prom_metrics_written": prom_path.is_file(),
@@ -6670,7 +6710,9 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
                     "any_breaker_tripped": coord["any_breaker_tripped"],
                     "semi_auto_confirmed": False,
                     "auto_submit_enabled": False,
-                },
+                }
+                if coord
+                else None,
                 "venue_order_handles": venue_handles,
                 "accounts": {
                     acct: {

@@ -700,7 +700,7 @@ REGISTERED_AGENTS = frozenset({
     "codex", "command-code", "continue", "copilot", "crush", "cursor",
     "devin", "droid", "dsh", "freebuff", "goose", "grok", "hermes",
     "jcode", "kilo", "kimi", "kiro", "mimo-code", "mistral-vibe",
-    "muse", "omp", "openclaw", "openclaude", "opencode", "opencode2",
+    "muse", "omp", "openclaude", "opencode", "opencode2",
     "pi", "prime-agent", "qoder", "qoder-cn", "qwen-code", "rovo",
     "trae", "zcode",
 })
@@ -786,6 +786,8 @@ def is_safe_int(val: object, minimum: int) -> bool:
 def validate_overrides_map(raw_overrides: object, field_name: str) -> tuple[dict[str, str], str]:
     if not isinstance(raw_overrides, dict):
         return {}, f"settings.{field_name} is not a JSON object"
+    if "openclaw" in raw_overrides:
+        return {}, f"settings.{field_name} contains an excluded OpenClaw override"
     parsed: dict[str, str] = {}
     bad = 0
     for k, v in raw_overrides.items():
@@ -1458,7 +1460,7 @@ REGISTERED_AGENTS = frozenset({
     "codex", "command-code", "continue", "copilot", "crush", "cursor",
     "devin", "droid", "dsh", "freebuff", "goose", "grok", "hermes",
     "jcode", "kilo", "kimi", "kiro", "mimo-code", "mistral-vibe",
-    "muse", "omp", "openclaw", "openclaude", "opencode", "opencode2",
+    "muse", "omp", "openclaude", "opencode", "opencode2",
     "pi", "prime-agent", "qoder", "qoder-cn", "qwen-code", "rovo",
     "trae", "zcode",
 })
@@ -1551,6 +1553,8 @@ def is_safe_int(val: object, minimum: int) -> bool:
 def validate_overrides_map(raw_overrides: object, field_name: str) -> tuple[dict[str, str], str]:
     if not isinstance(raw_overrides, dict):
         return {}, f"settings.{field_name} is not a JSON object"
+    if "openclaw" in raw_overrides:
+        return {}, f"settings.{field_name} contains an excluded OpenClaw override"
     parsed: dict[str, str] = {}
     bad = 0
     for k, v in raw_overrides.items():
@@ -2148,7 +2152,7 @@ REGISTERED_AGENTS = frozenset({
     "codex", "command-code", "continue", "copilot", "crush", "cursor",
     "devin", "droid", "dsh", "freebuff", "goose", "grok", "hermes",
     "jcode", "kilo", "kimi", "kiro", "mimo-code", "mistral-vibe",
-    "muse", "omp", "openclaw", "openclaude", "opencode", "opencode2",
+    "muse", "omp", "openclaude", "opencode", "opencode2",
     "pi", "prime-agent", "qoder", "qoder-cn", "qwen-code", "rovo",
     "trae", "zcode",
 })
@@ -2237,6 +2241,8 @@ if preexisted_raw == "true":
     ovr = doc.get("overrides")
     if not isinstance(ovr, dict):
         fail_closed("pre-restart override snapshot 'overrides' is not a JSON object")
+    if "openclaw" in ovr:
+        fail_closed("pre-restart override snapshot contains an excluded OpenClaw override")
     for k, v in ovr.items():
         if not isinstance(k, str) or k not in REGISTERED_AGENTS:
             fail_closed("pre-restart override snapshot contains unsupported agent key")
@@ -3066,7 +3072,7 @@ REGISTERED_AGENTS = frozenset({
     "codex", "command-code", "continue", "copilot", "crush", "cursor",
     "devin", "droid", "dsh", "freebuff", "goose", "grok", "hermes",
     "jcode", "kilo", "kimi", "kiro", "mimo-code", "mistral-vibe",
-    "muse", "omp", "openclaw", "openclaude", "opencode", "opencode2",
+    "muse", "omp", "openclaude", "opencode", "opencode2",
     "pi", "prime-agent", "qoder", "qoder-cn", "qwen-code", "rovo",
     "trae", "zcode",
 })
@@ -3454,6 +3460,8 @@ def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
 def validate_overrides_map(raw_overrides: object, field_name: str, ctx_label: str) -> dict[str, str]:
     if not isinstance(raw_overrides, dict):
         raise RuntimeError(f"non-object {field_name} in {ctx_label}")
+    if "openclaw" in raw_overrides:
+        raise RuntimeError(f"excluded OpenClaw override in {ctx_label}")
     parsed: dict[str, str] = {}
     bad = 0
     for k, v in raw_overrides.items():

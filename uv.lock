@@ -1305,6 +1305,15 @@ requests = [
 ]
 
 [[package]]
+name = "grafana-foundation-sdk"
+version = "0.0.22"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/93/64/6c6d835e194148aefbb65ae30efd9748e3e8791b02d97647b5ea5e75758a/grafana_foundation_sdk-0.0.22.tar.gz", hash = "sha256:be93f9d2bc8728d07613d7fdf40076e301743113d53436715819b5ac301dfe1c", size = 783372, upload-time = "2026-10-29T15:01:37.823Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9f/1a/363f2ccda66ec4332f850a96f88a07483f8c94fab79502b654d5eea2a97e/grafana_foundation_sdk-0.0.22-py3-none-any.whl", hash = "sha256:075f0bfa5da8a4d59cd7c834e171ef6296114605b3bbc7ecf344c4c80808d4cc", size = 535160, upload-time = "2026-10-29T15:01:35.648Z" },
+]
+
+[[package]]
 name = "graphene"
 version = "3.4.3"
 source = { registry = "https://pypi.org/simple" }
@@ -2610,6 +2619,10 @@ evals = [
     { name = "tiktoken" },
     { name = "z3-solver" },
 ]
+l10-dashboards = [
+    { name = "grafana-foundation-sdk" },
+    { name = "perspective-python" },
+]
 observability = [
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp" },
@@ -2696,6 +2709,10 @@ evals = [
     { name = "inspect-ai", specifier = ">=0.3.297" },
     { name = "tiktoken", specifier = "==0.14.0" },
     { name = "z3-solver", specifier = ">=4.13.0" },
+]
+l10-dashboards = [
+    { name = "grafana-foundation-sdk", specifier = "==0.0.22" },
+    { name = "perspective-python", specifier = "==5.12.0" },
 ]
 observability = [
     { name = "opentelemetry-api", specifier = ">=1.30.0" },
@@ -3122,6 +3139,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/08/e3/950e513affdfe1c1864397b4f40d6ed06ec1b54f608e462c27f151dd72df/patsy-1.0.3.tar.gz", hash = "sha256:79ebf4c93ff4d296e58a9d5be2b2ee31bd49d737cf11d70ffbd8a44b2de42e65", size = 399992, upload-time = "2026-08-29T21:35:32.258Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/20/70/cd3cf5cff538323076a879edef02cce6f13f7d75e03d12f211b0a0dbd178/patsy-1.0.3-py2.py3-none-any.whl", hash = "sha256:d3dbebe8fd5f46e29912d030b63c6268647b59bf788a99e2af28a30234cf357c", size = 233318, upload-time = "2026-08-29T21:35:30.913Z" },
+]
+
+[[package]]
+name = "perspective-python"
+version = "5.12.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/24/88/e1953b76e608378bdd23a75a36d748e189df457e02e923a2951856ab88e8/perspective_python-5.12.0.tar.gz", hash = "sha256:53d703e5691b1f43503b09f81975da8f51fcb6e9286d875cc144c0ddd1be563c", size = 10188500, upload-time = "2026-12-07T13:24:04.542Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/03/d7/d665304806a7a77309e77971707a4e98436ef8812242f698189c21231d5e/perspective_python-5.12.0-cp311-abi3-macosx_14_0_arm64.whl", hash = "sha256:92b49196ad041b59311416931fb6d4408636c3686efd1509fa215fb7efd871f4", size = 15543268, upload-time = "2026-12-07T13:23:47.398Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/a8/1fbb6bb85d60bc1614c6da064f40dac0de8bd18ac778fa888e8759ec754f/perspective_python-5.12.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:086dd99338f6ce5a429d4b89126a0f9922f53008ae18c8447d33849c2e7cc407", size = 16732400, upload-time = "2026-12-07T13:23:51.343Z" },
+    { url = "https://files.pythonhosted.org/packages/af/1c/3ccf2efe3e27cfae8fed80f79b3494273cecbf0c689e89cb8affcc765dfc/perspective_python-5.12.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:a9ffefb3cc5d3eb4720138ce63c1a68daafb54ab7c77cde8e13f98a8a5c1f535", size = 17203381, upload-time = "2026-12-07T13:23:54.972Z" },
+    { url = "https://files.pythonhosted.org/packages/de/ea/98ea5c2c3065c1fec2f596d055473494d28b2c37d922bf15624f6f8a3e9e/perspective_python-5.12.0-cp311-abi3-pyemscripten_2026_0_wasm32.whl", hash = "sha256:39f13b7cb099ba517a7dda181976d0b9340cc767bb6774ab69232c6208de1c45", size = 8905911, upload-time = "2026-12-07T13:23:57.616Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/72/13e7e151afc5280d10343eae235cd85264ef5bfd7436f63a24c74f4ee167/perspective_python-5.12.0-cp311-abi3-win_amd64.whl", hash = "sha256:d4550a10bd5463532dfe17daa5e49a14fb272d936b34c733381d2fc9f4abe1a8", size = 15716011, upload-time = "2026-12-07T13:24:01.111Z" },
 ]
 
 [[package]]

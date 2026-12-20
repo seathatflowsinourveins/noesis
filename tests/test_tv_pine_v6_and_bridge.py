@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +18,8 @@ from typing import Any
 import duckdb
 import pytest
 
+from tier0_sota import risk as risk_kernel
+from tier0_sota.provenance import EXPECTED_RISK_SHA256
 from tier0_sota.tv.bridge import (
     TvAlertV1,
     stage_first_hint_top_candidates,
@@ -135,6 +138,178 @@ def _estimate_pine_plot_slots(src: str) -> int:
                 if not c_expr.startswith("color.") or "?" in c_expr:
                     total += 1
     return total
+
+
+def test_pure_upstream_pine_v6_companion_contract_loc_plots_and_alerts() -> None:
+    """Verify pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine strict Wave 34 invariants."""
+    assert PURE_UPSTREAM_PINE.is_file(), f"Missing {PURE_UPSTREAM_PINE}"
+    src = PURE_UPSTREAM_PINE.read_text(encoding="utf-8")
+    lines = src.splitlines()
+    code_only = "\n".join(line.split("//", 1)[0] for line in lines)
+
+    assert len(lines) < 150, f"Expected <150 LOC consolidated ceiling, got {len(lines)}"
+    inputs = re.findall(r"\binput\.[a-z]+\(", code_only)
+    assert len(inputs) <= 9, f"Expected <=9 clean inputs, got {len(inputs)}"
+    assert "i_show_card     = input.bool(false," in code_only
+    assert "i_plot_vwap     = input.bool(false," in code_only
+    slots = _estimate_pine_plot_slots(src)
+    assert slots == 13 and slots <= 16, f"Expected exact 13/16 plot slots, got {slots}"
+
+    assert src.startswith("//@version=6\n")
+    imports = re.findall(r"^\s*import\s+([^\s]+)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)", code_only, re.M)
+    assert imports == [
+        ("TradingView/ta/14", "tvta"),
+        ("TradingView/TechnicalRating/3", "tvtr"),
+        ("TradingView/RelativeValue/3", "tvrv"),
+        ("PineCoders/Time/5", "pctime"),
+    ]
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    admitted = {
+        entry.split(" ", 1)[0].strip()
+        for entry in upstream_doc["official_upstream_org_audit"]["tradingview_active_admitted"]
+    }
+    for lib_id, _ in imports:
+        assert lib_id in admitted, f"Unadmitted library: {lib_id}"
+
+    for legacy_name in RETIRED_LEGACY_PINES:
+        legacy_path = PINE_DIR / legacy_name
+        assert not legacy_path.exists(), f"Retired legacy monolith must stay deleted: {legacy_path}"
+    assert "tvta.relativeVolume(" in code_only and "tvta.requestVolumeDelta(" in code_only
+    assert re.search(
+        r"\[tv_cur_vol,\s*tv_past_vol,\s*_\]\s*=\s*tvta\.relativeVolume\(20,\s*\"1D\",\s*true,\s*false\)",
+        code_only,
+    )
+    assert re.search(
+        r"\[_,\s*_,\s*_,\s*tv_cvd\]\s*=\s*tvta\.requestVolumeDelta\([^,]+,\s*\"1D\"\)",
+        code_only,
+    )
+    assert re.search(r"\[tv_rating_all,\s*_,\s*_\]\s*=\s*tvtr\.calcRatingAll\(\)", code_only)
+    assert "tvtr.ratingStatus(tv_rating_all)" in code_only
+    for required_call in ("ta.vwap(", "ta.supertrend(", "ta.atr(", "ta.roc(", "ta.barssince("):
+        assert required_call in code_only, f"Missing native Pine v6 call: {required_call}"
+
+    for forbidden in (
+        "MINERVINI",
+        "STOCKBEE",
+        "LOSSLESS_TIGHT_SCALP",
+        "vcp_breakout",
+        "ep_momentum_burst",
+        "exhaustion_hammer",
+        "parabolic_top",
+        "hidden_vol_ratio",
+        "vol_buildup_ratio",
+        "avwap_anchor_pv",
+        "fallback_cvd",
+        "barmerge.lookahead_on",
+        "strategy(",
+        "20261206",
+        "hard_stop(",
+        "inward_stop(",
+        "outward_limit(",
+        "rule612_tick(",
+        "collared_stop_limit(",
+        "ny_open_mins",
+        "ny_open_dow",
+    ):
+        assert forbidden not in src, f"Forbidden self-invented/duplicated token: {forbidden}"
+
+    assert "int idx_htf = barstate.isrealtime ? 1 : 0" in code_only
+    assert "int idx_cur = barstate.isrealtime ? 0 : 1" in code_only
+    assert "[r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]" in code_only
+    assert "htf_rating_s[idx_cur]" in code_only
+    assert "htf_st_dir_s[idx_cur]" in code_only
+    assert "htf_roc_s[idx_cur]" in code_only
+    assert "barmerge.gaps_off" in code_only
+    assert "barmerge.lookahead_off" in code_only
+    assert "barstate.isconfirmed" in code_only
+
+    # Pure native Pine v6 session booleans (zero hand-coded clock math)
+    assert "session.ismarket" in code_only
+    assert "session.ispremarket" in code_only
+    assert "session.ispostmarket" in code_only
+    assert 'hour(time, "America/New_York")' not in code_only
+    assert 'hour(time_close, "America/New_York")' not in code_only
+    assert "not na(htf_roc) and htf_roc > 0.0" in code_only
+    assert "not na(htf_roc) and htf_roc < 0.0" in code_only
+
+    # Critical non-delaying ignition invariant: MTF/SuperTrend/TR strictly agreement/sizing-only
+    assert "mtf_delays_ignition=false" in src
+    ign_lines = re.findall(r"^\s*(?:bool\s+)?raw_ign_(?:long|short)\s*=(.+)$", code_only, re.M)
+    assert len(ign_lines) == 2
+    for ign_expr in ign_lines:
+        assert not re.search(r"\b(?:htf_[A-Za-z0-9_]+|st_dir|tv_rating_all)\b", ign_expr), (
+            f"Lagging MTF/SuperTrend/TechnicalRating hard-gate leaked into ignition: {ign_expr}"
+        )
+
+    # Track-aware session execution label & cited blueprint reference (W34 P2)
+    assert 'is_track2 ? "TV_NATIVE_STOP_LIMIT_50BP"' in code_only
+    assert "w34_tv_sota_upstream_landscape_blueprint.md" in src
+    assert "identical in verified /14" not in src
+
+    # Compact <=6-row read-only native preset card
+    assert "table.new(position.bottom_right, 2, 6," in code_only
+    assert len(re.findall(r"\bf_row\(card,", code_only)) == 6
+
+    for op, cl in (("(", ")"), ("[", "]"), ("{", "}")):
+        assert code_only.count(op) == code_only.count(cl), f"Unbalanced {op}{cl}"
+
+    for card_tok in (
+        "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+        "TRACK_2_SMALL_CAP_EARLY_EXTREME",
+        "TV_PRESET_1_RTH_TRACK1",
+        "TV_PRESET_2_RTH_TRACK2",
+        "STOP_LIMIT",
+        "risk.py",
+        "semi_auto_confirmed=false",
+        "order_eligible=False",
+        "paper_only=True",
+        "qty=1",
+    ):
+        assert card_tok in src, f"Missing Rule-612 card contract token: {card_tok}"
+
+    screener_plots = re.findall(
+        r'plot\([^\n]*title="(T0_TA14_[A-Z0-9_]+)"[^\n]*display=display\.data_window',
+        code_only,
+    )
+    assert len(screener_plots) == 5, f"Expected 5 screener plots, got {screener_plots}"
+
+    ac_matches = re.findall(
+        r'^\s*alertcondition\([^,\n]+,\s*title="([^"]+)",\s*message="((?:\\.|[^"\\])*)"\)',
+        code_only,
+        re.M,
+    )
+    titles = [title for title, _ in ac_matches]
+    assert titles == [
+        "PURE_UPSTREAM_EARLY_IGNITION_LONG",
+        "PURE_UPSTREAM_EARLY_IGNITION_SHORT",
+        "PURE_UPSTREAM_CHASE_EXHAUSTION_WARN",
+    ]
+    for title, raw_msg in ac_matches:
+        expanded = json.loads(f'"{raw_msg}"')
+        expanded = expanded.replace("{{ticker}}", "NVDA").replace("{{close}}", "142.50")
+        doc = json.loads(expanded)
+        assert doc["schema_version"] == "tier0.tv-display-alert.v1"
+        assert doc["signal"] == title
+        assert doc["bar_confirmed"] is True
+        assert doc["qty"] == 1
+        assert doc["paper_only"] is True
+        assert doc["semi_auto_confirmed"] is False
+        assert doc["order_eligible"] is False
+        assert doc["trigger_price"] == pytest.approx(142.50)
+
+
+def test_pure_upstream_pine_delegates_rule612_math_to_immutable_risk_kernel() -> None:
+    """Pine companion stays display-only; immutable src/tier0_sota/risk.py owns Rule-612 math."""
+    src = PURE_UPSTREAM_PINE.read_text(encoding="utf-8")
+    assert "Rule-612 stop authority: src/tier0_sota/risk.py" in src
+    assert (
+        hashlib.sha256(Path(risk_kernel.__file__).read_bytes()).hexdigest() == EXPECTED_RISK_SHA256
+    )
+    # Verify risk.py Rule-612 boundary quantization still operates cleanly
+    assert risk_kernel.compute_capped_stop_price(Decimal("142.50"), "LONG") == Decimal("139.65")
+    assert risk_kernel.compute_capped_stop_price(Decimal("0.5000"), "LONG") == Decimal("0.4900")
+    with pytest.raises(ValueError):
+        risk_kernel.compute_capped_stop_price(Decimal("0.0001"), "LONG")
 
 
 def test_pine_v6_plot_slot_budget_le_64() -> None:
@@ -1619,7 +1794,7 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         }
     }
     _flat_nested_ok = {
-        "authenticated": True,
+        "official_tv_mcp": {"authenticated": True, "status": "OK"},
         "watchlist_sync_payload": {
             "watchlist_id": "357504680",
             "alert_bound_watchlist_id": "357553990",
