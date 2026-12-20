@@ -521,7 +521,7 @@
     },
     "fitness_bound_accepted_ratio": "52/52",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "3dd07914696539adfdb35de3530dd58af6b46f3b6e62bb948ff3df40a8015ac3"
+    "corpus_sha256": "3c67456ec648e8122f5679fdc90c8fa30175c84d3e808d15caac56e45bdd2a1b"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1388,7 +1388,6 @@
     "evals/t4_promptfoo/verify-results.cjs",
     "evals/t4_promptfoo/verify-results.test.cjs",
     "evals/tier0_inspect_eval.py",
-    "evals/tiers_review_policy.py",
     "fnox.toml",
     "justfile",
     "mise.lock",

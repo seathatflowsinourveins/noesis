@@ -30,14 +30,23 @@ if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
 from evals.decimal_meter import (  # noqa: E402
     BANKED_API_TRANSPORT_DIRECT,
     BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+    CANONICAL_ASTRA_MODEL,
+    CANONICAL_CARBON_MODEL,
     DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL,
     FORBIDDEN_GOOGLE_KEY_ENV_VARS,
+    OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT,
+    OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS,
     BankedApiTransport,
     DailyBudgetExceededError,
     GenAiProvider,
     _validate_required_daily_budget_usd,
     resolve_banked_api_transport,
     resolve_model_pricing,
+    validate_gemini_carbon_output_tokens,
+    validate_strict_bool,
+)
+from evals.decimal_meter import (  # noqa: E402
+    GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS as GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS,
 )
 from evals.pit_seal import assert_no_sealed_holdout_evidence  # noqa: E402
 from evals.prompt_cache_bank import (  # noqa: E402
@@ -46,17 +55,6 @@ from evals.prompt_cache_bank import (  # noqa: E402
     FORBIDDEN_LIVE_PORTS,
     EndpointAllowlistError,
     validate_provider_endpoint_url,
-)
-from evals.tiers_review_policy import (  # noqa: E402
-    CANONICAL_ASTRA_MODEL,
-    CANONICAL_CARBON_MODEL,
-    OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT,
-    OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS,
-    validate_gemini_carbon_output_tokens,
-    validate_strict_bool,
-)
-from evals.tiers_review_policy import (  # noqa: E402
-    GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS as GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS,
 )
 
 DEFAULT_DIRECT_MODEL = "anthropic/claude-opus-5-5"

@@ -518,14 +518,13 @@ class OmniRouteDirectConfig:
         }
 
 
-def _load_canonical_banked_api_guards() -> tuple[Any, Any, Any]:
-    """Lazily load canonical `evals.dspy_self_reflect`, `evals.decimal_meter`, and review policy."""
+def _load_canonical_banked_api_guards() -> tuple[Any, Any]:
+    """Lazily load canonical `evals.dspy_self_reflect` and `evals.decimal_meter`."""
     _ensure_repo_root_on_sys_path()
     import evals.decimal_meter as decimal_meter
     import evals.dspy_self_reflect as dspy_self_reflect
-    import evals.tiers_review_policy as tiers_review_policy
 
-    return dspy_self_reflect, decimal_meter, tiers_review_policy
+    return dspy_self_reflect, decimal_meter
 
 
 def resolve_omniroute_model_min_tokens(canonical_model: str) -> int:
@@ -888,7 +887,7 @@ def _enforce_paid_model_budget_and_pool_admission(
     context: str,
 ) -> tuple[Decimal, Any, Decimal]:
     """Fail-closed daily/per-call budget & pool-balance admission for ALL paid models."""
-    dspy_reflect, decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
+    dspy_reflect, decimal_meter = _load_canonical_banked_api_guards()
     validated_daily_budget = decimal_meter._validate_required_daily_budget_usd(daily_budget_usd)
     if isinstance(prior_daily_spend_usd, bool) or not isinstance(
         prior_daily_spend_usd, (Decimal, int, float, str)
@@ -1047,7 +1046,7 @@ def resolve_omniroute_direct_config(
     )
     resolved_key, key_source = resolve_omniroute_api_key(api_key=api_key, env=env_snapshot)
 
-    dspy_reflect, decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
+    dspy_reflect, decimal_meter = _load_canonical_banked_api_guards()
     try:
         validated_daily_budget, pool_balance, _projected_usd = (
             _enforce_paid_model_budget_and_pool_admission(
@@ -1274,7 +1273,7 @@ def run_catalyst_dspy_reflection(
         validated_max_tokens = _validate_omniroute_max_tokens(
             raw_mt, min_floor=min_floor, thinking_budget=thinking_budget
         )
-        dspy_reflect, decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
+        dspy_reflect, decimal_meter = _load_canonical_banked_api_guards()
         try:
             decimal_meter._validate_required_daily_budget_usd(daily_budget_usd)
             if cache_control is not None:

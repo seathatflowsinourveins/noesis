@@ -28,20 +28,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
 PROVENANCE_ROOTS: tuple[str, ...] = ("src/", "evals/", "scripts/", "pine/")
+RUNTIME_PY_EXTRA_ROOTS: tuple[str, ...] = ("docker/", "ops/")
 PROVENANCE_SUFFIXES: tuple[str, ...] = (".py", ".pine", ".sh", ".mjs", ".cjs")
 ALLOWED_HOW_NON_RISK: frozenset[str] = frozenset({"install", "integrate", "build-on"})
 ALLOWED_HOW_ALL: frozenset[str] = ALLOWED_HOW_NON_RISK | {"own-logic"}
 OWN_LOGIC_ONLY_PATH = "src/tier0_sota/risk.py"
 ADR_ID_RE = re.compile(r"^ADR-\d{4}$")
 
-DEBT_REGISTER_HARD_CEILING = 7
+DEBT_REGISTER_HARD_CEILING = 6
 FROZEN_DEBT_ALLOWLIST: frozenset[str] = frozenset(
     {
         "evals/banked_api_sota/planner.py",
         "evals/jev_decision_engine.py",
         "evals/pr_review_eval_v2/ast_diff_context.py",
         "evals/pr_review_eval_v2/meter_and_grade.py",
-        "evals/tiers_review_policy.py",
         "scripts/orca_account_failover.py",
         "scripts/run_promptfoo_live.py",
     }
@@ -365,7 +365,7 @@ def _is_boilerplate_init_py(path: Path) -> bool:
 
 
 def discover_tracked_provenance_files(repo_root: Path) -> list[str]:
-    """List tracked `.py`, `.pine`, `.sh`, `.mjs`, `.cjs` files under governed roots."""
+    """List tracked governed files under src/evals/scripts/pine plus runtime .py in docker/ops."""
     git_exe = shutil.which("git")
     _require(git_exe is not None, "git executable is required for provenance discovery")
     if git_exe is None:  # pragma: no cover - unreachable after _require
@@ -383,6 +383,7 @@ def discover_tracked_provenance_files(repo_root: Path) -> list[str]:
             "-z",
             "--",
             *PROVENANCE_ROOTS,
+            *RUNTIME_PY_EXTRA_ROOTS,
         ],
         capture_output=True,
         text=False,
@@ -402,7 +403,14 @@ def discover_tracked_provenance_files(repo_root: Path) -> list[str]:
         if not raw_rel:
             continue
         rel = raw_rel.decode("utf-8", errors="surrogateescape")
-        if not rel.lower().endswith(PROVENANCE_SUFFIXES):
+        rel_lower = rel.lower()
+        if rel.startswith(PROVENANCE_ROOTS):
+            if not rel_lower.endswith(PROVENANCE_SUFFIXES):
+                continue
+        elif rel.startswith(RUNTIME_PY_EXTRA_ROOTS):
+            if not rel_lower.endswith(".py"):
+                continue
+        else:
             continue
         if Path(rel).name == "__init__.py" and _is_boilerplate_init_py(repo_root / rel):
             continue
@@ -1137,6 +1145,10 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
         f"Unexpected PROVENANCE_ROOTS: {PROVENANCE_ROOTS}",
     )
     _require(
+        RUNTIME_PY_EXTRA_ROOTS == ("docker/", "ops/"),
+        f"Unexpected RUNTIME_PY_EXTRA_ROOTS: {RUNTIME_PY_EXTRA_ROOTS}",
+    )
+    _require(
         PROVENANCE_SUFFIXES == (".py", ".pine", ".sh", ".mjs", ".cjs"),
         f"Unexpected PROVENANCE_SUFFIXES: {PROVENANCE_SUFFIXES}",
     )
@@ -1145,13 +1157,19 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     expected = {
         rel
         for rel in upstream_doc["files"]
-        if rel.startswith(PROVENANCE_ROOTS)
-        and rel.lower().endswith(PROVENANCE_SUFFIXES)
+        if (
+            (rel.startswith(PROVENANCE_ROOTS) and rel.lower().endswith(PROVENANCE_SUFFIXES))
+            or (rel.startswith(RUNTIME_PY_EXTRA_ROOTS) and rel.lower().endswith(".py"))
+        )
         and (REPO_ROOT / rel).is_file()
         and not (Path(rel).name == "__init__.py" and _is_boilerplate_init_py(REPO_ROOT / rel))
     }
     missing = sorted(expected.difference(tracked_files))
     _require(not missing, f"Discovery missed mapped code files: {missing}")
+    _require(
+        "docker/marimo/scratchpad.py" in tracked_files and "ops/openbb-odp/app.py" in tracked_files,
+        "Expected docker/marimo/scratchpad.py and ops/openbb-odp/app.py in governed runtime .py",
+    )
 
     cov_errors = validate_provenance_coverage(tracked_files, upstream_doc, valid_adrs)
     _require(cov_errors == [], f"Provenance coverage failures: {cov_errors}")
@@ -1181,6 +1199,10 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     _require(
         not (REPO_ROOT / "evals" / "sota_frameworks_power_router.py").exists(),
         "Retired monolith evals/sota_frameworks_power_router.py must remain deleted",
+    )
+    _require(
+        not (REPO_ROOT / "evals" / "tiers_review_policy.py").exists(),
+        "Retired runner evals/tiers_review_policy.py must remain deleted",
     )
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -1237,6 +1259,8 @@ def test_w63_constitutional_agents_md_and_review_md_codify_provenance_law() -> N
         "scripts/unmapped_custom_runner.py",
         "evals/unmapped_custom_eval.py",
         "src/tier0_sota/unmapped_helper.py",
+        "docker/unmapped_workbench.py",
+        "ops/unmapped_service.py",
         "pine/pure_upstream/unmapped_indicator.pine",
         "scripts/unmapped_helper.sh",
         "evals/unmapped_harness.mjs",
@@ -1362,13 +1386,13 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     base_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
     valid_adrs = _load_valid_adr_ids(REPO_ROOT)
 
-    # 1. Ratchet cap raised above hard ceiling (7 -> 8)
+    # 1. Ratchet cap raised above hard ceiling (6 -> 7)
     doc_cap = copy.deepcopy(base_doc)
     doc_cap["self_invention_debt_register"]["ratchet_cap"] = DEBT_REGISTER_HARD_CEILING + 1
     errs_cap = validate_self_invention_debt_register(doc_cap, REPO_ROOT, valid_adrs)
     _require(any(e.startswith("ratchet_cap_exceeds_ceiling:") for e in errs_cap), str(errs_cap))
 
-    # 2. Adding an 8th unmapped runner (or re-adding retired power router) overflows ratchet_cap
+    # 2. Adding a 7th unmapped runner (or re-adding retired power router) overflows ratchet_cap
     doc_add = copy.deepcopy(base_doc)
     new_runner = "scripts/brand_new_custom_runner.py"
     synthetic_file = tmp_path / new_runner
@@ -1559,8 +1583,8 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         require_base=True,
     )
     _require(
-        f"retired_runner_history_dropped:['evals/banked_api_failover.py', '{retired_router}']"
-        in errs_dropped,
+        "retired_runner_history_dropped:['evals/banked_api_failover.py', "
+        f"'{retired_router}', 'evals/tiers_review_policy.py']" in errs_dropped,
         str(errs_dropped),
     )
 
