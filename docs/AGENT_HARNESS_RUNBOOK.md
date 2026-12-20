@@ -125,7 +125,7 @@ just sota-frameworks-audit                     # Orca, Codex speed defaults, OMX
 just review-codex-diff origin/main             # read-only Codex branch review (Unix, clean worktree)
 just codex-review /tmp/review.md "<brief>"     # read-only Codex conformance review (--sandbox read-only -o)
 just review-pi "<brief>"                       # read-only Pi JSON review (--exclude-tools blocking 19 write/off-node tools)
-just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
+just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/pinescript-mcp)
 just open-agy-wsl                              # open the current worktree in WSLg Antigravity Desktop
 just open-orca-wsl                             # retired per ADR-0034 (fails closed by default; use Windows Orca -> 127.0.0.1:16768)
 ORCA_ALLOW_RETIRED_WSLG_GUI=1 just open-orca-wsl --dry-run --scale 1.75  # emergency non-serve break-glass preview only
