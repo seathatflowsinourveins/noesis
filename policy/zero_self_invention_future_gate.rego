@@ -37,16 +37,34 @@ banned_libraries := {
 	"ta-lib",
 	"vectorbt",
 	"zipline",
+	"zipline-reloaded",
 	"pypfopt",
 	"pyportfolioopt",
 	"riskfolio",
+	"riskfolio-lib",
 	"alphalens",
+	"alphalens-reloaded",
+	"ib-async",
+	"pandas-ta-classic",
 	"wandb",
 	"clearml",
 	"neptune",
 	"prefect",
 	"deepeval",
 	"streamlit",
+	"dash",
+	"gradio",
+	"nicegui",
+	"mkdocs",
+	"mkdocs-material",
+	"black",
+	"isort",
+	"flake8",
+	"bandit",
+	"mypy",
+	"pyright",
+	"pre-commit",
+	"osv-scanner",
 	"finrl",
 	"fingpt",
 	"rdagent",
@@ -96,7 +114,9 @@ default allow := false
 
 required_input_valid if {
 	is_array(input.tracked_runtime_py)
+	count(input.tracked_runtime_py) > 0
 	is_array(input.accepted_adrs)
+	count(input.accepted_adrs) > 0
 	is_object(input.upstream_map)
 	is_object(input.upstream_map.files)
 	is_object(input.upstream_map.self_invention_debt_register)
@@ -128,6 +148,67 @@ required_input_valid if {
 	is_string(input.compounding_profile.manifest_schema)
 }
 
+# Element-level type validation for all required input arrays (P2 #7).
+deny contains msg if {
+	some x in input.tracked_runtime_py
+	not is_string(x)
+	msg := sprintf("tracked_runtime_py entry must be a string: %v", [x])
+}
+
+deny contains msg if {
+	some x in input.accepted_adrs
+	not is_string(x)
+	msg := sprintf("accepted_adrs entry must be a string: %v", [x])
+}
+
+deny contains msg if {
+	some x in input.previous_runners
+	not is_string(x)
+	msg := sprintf("previous_runners entry must be a string: %v", [x])
+}
+
+deny contains msg if {
+	some x in input.endpoints
+	not is_string(x)
+	msg := sprintf("endpoint entry must be a string: %v", [x])
+}
+
+deny contains msg if {
+	some x in input.bound_ports
+	not is_number(x)
+	msg := sprintf("bound_ports entry must be a number: %v", [x])
+}
+
+deny contains msg if {
+	some x in input.dependencies
+	not is_string(x)
+	msg := sprintf("dependency entry must be a string: %v", [x])
+}
+
+deny contains msg if {
+	some sym in input.risk_profile.symbols
+	not valid_symbol_obj(sym)
+	msg := sprintf("risk_profile.symbols entry must be object with string symbol and stage: %v", [sym])
+}
+
+valid_symbol_obj(sym) if {
+	is_object(sym)
+	is_string(sym.symbol)
+	count(trim_space(sym.symbol)) > 0
+	is_string(sym.stage)
+}
+
+# Require mandatory risk kernel in both tracked inventory and upstream_map (P2 #9).
+deny contains "mandatory risk kernel missing from tracked_runtime_py" if {
+	required_input_valid
+	not sole_own_logic_path in input.tracked_runtime_py
+}
+
+deny contains "mandatory risk kernel missing from upstream_map.files" if {
+	required_input_valid
+	not is_object(input.upstream_map.files[sole_own_logic_path])
+}
+
 allow if {
 	required_input_valid
 	count(deny) == 0
@@ -137,10 +218,18 @@ deny contains "missing or malformed required OPA input schema" if {
 	not required_input_valid
 }
 
-# 1. Runtime Python provenance: 100% mapped; valid ADR; sole own-logic == risk.py.
+# 1. Runtime Python provenance: 100% mapped; object entries; valid ADR; sole own-logic == risk.py.
 deny contains msg if {
 	some path, entry in input.upstream_map.files
 	endswith(path, ".py")
+	not is_object(entry)
+	msg := sprintf("malformed non-object provenance entry for %s: %v", [path, entry])
+}
+
+deny contains msg if {
+	some path, entry in input.upstream_map.files
+	endswith(path, ".py")
+	is_object(entry)
 	not valid_py_entry(path, entry)
 	how := object.get(entry, "how", "<missing>")
 	adr := object.get(entry, "adr", "<missing>")
@@ -266,6 +355,7 @@ deny contains msg if {
 
 deny contains msg if {
 	some sym in input.risk_profile.symbols
+	valid_symbol_obj(sym)
 	not sym.stage in valid_promotion_stages
 	msg := sprintf("invalid per-symbol promotion stage for %s: %v", [sym.symbol, sym.stage])
 }
@@ -273,24 +363,28 @@ deny contains msg if {
 # 4. Forbidden live broker host authority (not substring!), ports, normalized banned libs.
 deny contains msg if {
 	some ep in input.endpoints
-	regex.match(`(?i)^(?:https?|wss?|tcp)://(?:[^/@?#]+@)?api\.alpaca\.markets(?::[0-9]+)?(?:[/?#]|$)`, trim_space(ep))
+	is_string(ep)
+	regex.match(`(?i)^(?:https?|wss?|tcp)://(?:[^/@?#]*@)?api\.alpaca\.markets\.?(?::[0-9]+)?(?:[/?#]|$)`, trim_space(ep))
 	msg := "live Alpaca endpoint authority prohibited"
 }
 
 deny contains msg if {
 	some port in input.bound_ports
+	is_number(port)
 	port in forbidden_live_ports
 	msg := sprintf("forbidden live broker or TradingView CDP port: %d", [port])
 }
 
 deny contains msg if {
 	some dep in input.dependencies
+	is_string(dep)
 	normalize_pkg(dep) in banned_libraries
 	msg := sprintf("banned or legacy trading library prohibited: %s", [dep])
 }
 
 deny contains msg if {
 	some dep in input.dependencies
+	is_string(dep)
 	normalize_pkg(dep) in firewalled_pr_review_frameworks
 	msg := sprintf("firewalled PR review framework prohibited: %s", [dep])
 }

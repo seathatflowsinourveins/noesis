@@ -128,8 +128,17 @@ test_slack_ratchet_cap_denied if {
 }
 
 test_retired_runner_resurrection_denied if {
-	bad := json.patch(base_input, [{"op": "add", "path": "/tracked_runtime_py/-", "value": "evals/tiers_review_policy.py"}])
+	bad := json.patch(base_input, [
+		{"op": "add", "path": "/tracked_runtime_py/-", "value": "evals/tiers_review_policy.py"},
+		{
+			"op": "add",
+			"path": "/upstream_map/files/evals~1tiers_review_policy.py",
+			"value": {"how": "build-on", "upstream": "alibaba/open-code-review", "adr": "ADR-0029"},
+		},
+	])
 	not zsi.allow with input as bad
+	some m in zsi.deny with input as bad
+	contains(m, "retired")
 }
 
 test_stop_loss_above_2pct_denied if {
@@ -207,4 +216,54 @@ test_empty_dashboard_bind_hosts_denied if {
 test_invalid_compounding_manifest_schema_denied if {
 	bad := json.patch(base_input, [{"op": "replace", "path": "/compounding_profile/manifest_schema", "value": "custom.unverified.v0"}])
 	not zsi.allow with input as bad
+}
+
+test_canonical_banned_distribution_names_denied if {
+	every pkg in ["riskfolio-lib", "zipline-reloaded", "alphalens-reloaded", "ib_async", "pandas-ta-classic", "dash"] {
+		bad := json.patch(base_input, [{"op": "add", "path": "/dependencies/-", "value": pkg}])
+		not zsi.allow with input as bad
+	}
+}
+
+test_malformed_array_elements_denied if {
+	bad_port := json.patch(base_input, [{"op": "replace", "path": "/bound_ports", "value": ["4001"]}])
+	not zsi.allow with input as bad_port
+	bad_ep := json.patch(base_input, [{"op": "replace", "path": "/endpoints", "value": [5]}])
+	not zsi.allow with input as bad_ep
+	bad_dep := json.patch(base_input, [{"op": "replace", "path": "/dependencies", "value": [{"name": "ta-lib"}]}])
+	not zsi.allow with input as bad_dep
+	bad_sym_null := json.patch(base_input, [{"op": "replace", "path": "/risk_profile/symbols", "value": [null]}])
+	not zsi.allow with input as bad_sym_null
+	bad_sym_missing := json.patch(base_input, [{"op": "replace", "path": "/risk_profile/symbols", "value": [{"stage": "UNVERIFIED"}]}])
+	not zsi.allow with input as bad_sym_missing
+}
+
+test_non_object_provenance_entries_denied if {
+	bad_null := json.patch(base_input, [{"op": "replace", "path": "/upstream_map/files/src~1tier0_sota~1engine.py", "value": null}])
+	not zsi.allow with input as bad_null
+	bad_str := json.patch(base_input, [{"op": "replace", "path": "/upstream_map/files/src~1tier0_sota~1engine.py", "value": "broken"}])
+	not zsi.allow with input as bad_str
+}
+
+test_empty_inventory_and_missing_risk_denied if {
+	bad_empty := json.patch(base_input, [
+		{"op": "replace", "path": "/tracked_runtime_py", "value": []},
+		{"op": "replace", "path": "/upstream_map/files", "value": {}},
+		{"op": "replace", "path": "/accepted_adrs", "value": []},
+	])
+	not zsi.allow with input as bad_empty
+	bad_no_risk := json.patch(base_input, [
+		{"op": "replace", "path": "/tracked_runtime_py", "value": ["src/tier0_sota/engine.py"]},
+		{"op": "remove", "path": "/upstream_map/files/src~1tier0_sota~1risk.py"},
+	])
+	not zsi.allow with input as bad_no_risk
+}
+
+test_alpaca_trailing_dot_and_empty_userinfo_denied if {
+	dot_url := concat("", [concat(".", ["https://api", "alpaca", "markets"]), "./v2/orders"])
+	bad_dot := json.patch(base_input, [{"op": "add", "path": "/endpoints/-", "value": dot_url}])
+	not zsi.allow with input as bad_dot
+	empty_ui := concat("", ["https://@", concat(".", ["api", "alpaca", "markets"]), "/v2/orders"])
+	bad_ui := json.patch(base_input, [{"op": "add", "path": "/endpoints/-", "value": empty_ui}])
+	not zsi.allow with input as bad_ui
 }

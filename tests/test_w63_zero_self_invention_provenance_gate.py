@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -1135,22 +1136,151 @@ def validate_pr_review_ecosystem_firewall(
     return errors
 
 
-def _build_live_compounding_profile(repo_root: Path) -> dict[str, Any]:
-    """Derive real W123 anti-stagnation compounding & pure-OSI dashboard inputs."""
-    comp_manifest = json.loads(
-        (repo_root / "PHILOSOPHY_COMPOUNDING_MANIFEST.json").read_text(encoding="utf-8")
+def _is_custom_dashboard_asset(path: str) -> bool:
+    """Return True for hand-written web assets disallowed under src/ or scripts/."""
+    custom_exts = (".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+    return path.lower().endswith(custom_exts)
+
+
+def _extract_compose_network_evidence(repo_root: Path) -> tuple[list[int], list[str], list[str]]:
+    """Parse ALL docker/compose*.yml port bindings and non-secret launch URLs."""
+    bound_ports: list[int] = []
+    bind_hosts: list[str] = []
+    endpoints: list[str] = []
+    url_re = re.compile(r"(?:https?|wss?|tcp)://[^\s'\",;]+", re.IGNORECASE)
+
+    compose_files = sorted((repo_root / "docker").glob("compose*.yml"))
+    _require(bool(compose_files), "expected docker/compose*.yml launch surfaces")
+    for compose_path in compose_files:
+        raw_text = compose_path.read_text(encoding="utf-8")
+        endpoints.extend(url_re.findall(raw_text))
+        doc = yaml.safe_load(raw_text) or {}
+        for svc_name, svc_cfg in (doc.get("services") or {}).items():
+            if not isinstance(svc_cfg, dict):
+                continue
+            for entry in svc_cfg.get("ports") or []:
+                if isinstance(entry, dict):
+                    host_ip = str(entry.get("host_ip") or "").strip()
+                    bind_hosts.append(host_ip if host_ip else f"<unspecified:{svc_name}>")
+                    pub = entry.get("published")
+                    if isinstance(pub, int) and not isinstance(pub, bool):
+                        bound_ports.append(pub)
+                    elif isinstance(pub, str) and pub.isdigit():
+                        bound_ports.append(int(pub))
+                elif isinstance(entry, str):
+                    spec = entry.split("/", 1)[0].strip()
+                    parts = spec.rsplit(":", 2)
+                    if len(parts) == 3:
+                        host_ip, pub_str, _ = parts
+                        bind_hosts.append(host_ip.strip("[]") or f"<unspecified:{svc_name}>")
+                        if pub_str.isdigit():
+                            bound_ports.append(int(pub_str))
+                    else:
+                        bind_hosts.append(f"<unspecified:{svc_name}>")
+                        if parts[0].isdigit():
+                            bound_ports.append(int(parts[0]))
+                else:
+                    bind_hosts.append(f"<malformed:{svc_name}>")
+
+    env_example = repo_root / ".env.example"
+    if env_example.is_file():
+        endpoints.extend(url_re.findall(env_example.read_text(encoding="utf-8")))
+    return bound_ports, bind_hosts, sorted(set(endpoints))
+
+
+def _extract_systemd_dashboard_hosts(repo_root: Path) -> list[str]:
+    """Require exactly one resolved --host binding for each governed systemd dashboard."""
+    hosts: list[str] = []
+    for svc_rel in (
+        "ops/systemd/tier0-openbb-odp.service",
+        "docker/systemd/tier0-marimo-workbench.service",
+    ):
+        svc_text = (repo_root / svc_rel).read_text(encoding="utf-8")
+        matches = re.findall(r"--host(?:=|\s+)([^\s'\"\\]+)", svc_text)
+        if len(matches) == 1:
+            hosts.append(matches[0])
+        else:
+            hosts.append(f"<missing-or-ambiguous:{svc_rel}>")
+    return hosts
+
+
+def _verify_compounding_behavior_offline(repo_root: Path) -> tuple[bool, bool, bool]:
+    """Exercise offline compounding feedback & reflection entrypoints behaviorally."""
+    from tier0_sota.live.compounding_feedback import (
+        COMPOUNDING_FEEDBACK_SCHEMA,
+        _is_bleeding_lane,
+        _is_healthy_winning_lane,
+        evaluate_symbol_feedback_gate,
     )
-    feedback_src = (repo_root / "src/tier0_sota/live/compounding_feedback.py").read_text(
-        encoding="utf-8"
-    )
+
     reflection_doc = repo_root / "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md"
     reflection_script = repo_root / "scripts/run_compounding_reflection.py"
-    quarantine_enabled = all(
-        tok in feedback_src for tok in ("QUARANTINED", "STEPPED_DOWN", "PROMOTED_WINNER")
-    )
-    compounding_enabled = reflection_doc.is_file() and reflection_script.is_file()
-    paper_ungated = "paper_only" in feedback_src and "live_execution_enabled" in feedback_src
+    reflection_ok = False
+    if (
+        reflection_doc.is_file()
+        and reflection_doc.stat().st_size > 0
+        and reflection_script.is_file()
+    ):
+        tree = ast.parse(reflection_script.read_text(encoding="utf-8"))
+        reflection_ok = any(
+            isinstance(node, ast.FunctionDef)
+            and (node.name == "main" or node.name.startswith("run_"))
+            for node in tree.body
+        )
 
+    probe_policy = {
+        "schema_version": COMPOUNDING_FEEDBACK_SCHEMA,
+        "symbol_rules": {
+            "TESTBLEED": {
+                "status": "QUARANTINED",
+                "notional_multiplier": 0.0,
+                "quarantine_scope": "GLOBAL",
+                "auto_leverage_allowed": False,
+                "lane_overrides": {"ALPACA_PA1": "QUARANTINED"},
+                "reasons": ["W123_OFFLINE_BEHAVIOR_PROBE"],
+            }
+        },
+    }
+    bleeding_detected = _is_bleeding_lane(6, -600.0, 0.40, 0.17) is True
+    winner_detected = _is_healthy_winning_lane(6, 800.0, 2.10) is True
+    live_gate = evaluate_symbol_feedback_gate(
+        None,
+        "TESTBLEED",
+        lane_account="ALPACA_PA1",
+        side="LONG",
+        policy_override=probe_policy,
+        environment="LIVE",
+    )
+    paper_gate = evaluate_symbol_feedback_gate(
+        None,
+        "TESTBLEED",
+        lane_account="ALPACA_PA1",
+        side="LONG",
+        policy_override=probe_policy,
+        environment="PAPER",
+    )
+    quarantine_ok = bleeding_detected and winner_detected and (live_gate.get("allowed") is False)
+    paper_ungated_ok = (
+        paper_gate.get("allowed") is True
+        and paper_gate.get("observational_only") is True
+        and paper_gate.get("would_block") is True
+    )
+    return reflection_ok, quarantine_ok, paper_ungated_ok
+
+
+def _build_live_compounding_profile(
+    repo_root: Path,
+    comp_manifest: dict[str, Any],
+    compose_hosts: list[str],
+) -> dict[str, Any]:
+    """Derive real W123 anti-stagnation compounding & pure-OSI dashboard inputs."""
+    reflection_ok, quarantine_ok, paper_ungated_ok = _verify_compounding_behavior_offline(repo_root)
+
+    _require(
+        _is_custom_dashboard_asset("src/dashboard.css")
+        and _is_custom_dashboard_asset("scripts/dashboard.CSS"),
+        "dashboard hygiene helper must reject .css/.CSS assets",
+    )
     git_exe = shutil.which("git")
     if git_exe is None:
         raise AssertionError("git executable required for dashboard hygiene scan")
@@ -1160,28 +1290,20 @@ def _build_live_compounding_profile(repo_root: Path) -> dict[str, Any]:
         check=True,
         env=_clean_git_env(),
     )
-    custom_exts = (".html", ".htm", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
     custom_dashboards = [
         raw.decode("utf-8", errors="surrogateescape")
         for raw in ls_proc.stdout.split(b"\0")
-        if raw and raw.decode("utf-8", errors="surrogateescape").lower().endswith(custom_exts)
+        if raw and _is_custom_dashboard_asset(raw.decode("utf-8", errors="surrogateescape"))
     ]
 
-    bind_hosts: list[str] = []
-    for svc_rel in (
-        "ops/systemd/tier0-openbb-odp.service",
-        "docker/systemd/tier0-marimo-workbench.service",
-    ):
-        svc_text = (repo_root / svc_rel).read_text(encoding="utf-8")
-        bind_hosts.extend(re.findall(r"--host\s+([^\s'\"\\]+)", svc_text))
-
+    systemd_hosts = _extract_systemd_dashboard_hosts(repo_root)
     return {
-        "deterministic_repeat_on_loss": not quarantine_enabled,
-        "compounding_reflection_enabled": compounding_enabled,
-        "quarantine_stepdown_enabled": quarantine_enabled,
-        "paper_lanes_ungated_by_live": paper_ungated,
+        "deterministic_repeat_on_loss": not quarantine_ok,
+        "compounding_reflection_enabled": reflection_ok,
+        "quarantine_stepdown_enabled": quarantine_ok,
+        "paper_lanes_ungated_by_live": paper_ungated_ok,
         "custom_html_js_dashboard_files": len(custom_dashboards),
-        "dashboard_bind_hosts": bind_hosts,
+        "dashboard_bind_hosts": [*systemd_hosts, *compose_hosts],
         "manifest_schema": str(comp_manifest.get("schema_version", "")),
     }
 
@@ -1299,64 +1421,126 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     )
 
     opa_bin = shutil.which("opa")
-    if opa_bin is not None:
-        stage_manifest = json.loads(
-            (REPO_ROOT / "LIVE_E2E_STAGE_MANIFEST.json").read_text(encoding="utf-8")
-        )
-        live_flag_raw = str(stage_manifest["launch_flags"]["LIVE_EXECUTION_ENABLED"]).strip()
-        live_exec_enabled = live_flag_raw.lower() != "false"
-        pyproj = tomllib.loads(pyproject_text)
-        raw_deps: list[str] = list(pyproj.get("project", {}).get("dependencies", []))
-        for grp in pyproj.get("project", {}).get("optional-dependencies", {}).values():
-            raw_deps.extend(grp)
-        for grp in pyproj.get("dependency-groups", {}).values():
-            for item in grp:
-                if isinstance(item, str):
-                    raw_deps.append(item)
-        payload = {
-            "tracked_runtime_py": [p for p in tracked_files if p.endswith(".py")],
-            "accepted_adrs": sorted(valid_adrs),
-            "upstream_map": upstream_doc,
-            "previous_ratchet_cap": len(FROZEN_DEBT_ALLOWLIST),
-            "previous_runners": sorted(FROZEN_DEBT_ALLOWLIST),
-            "risk_profile": {
-                "max_stop_loss_pct": 0.0200,
-                "unprotected_shares_count": 0,
-                "live_execution_enabled": live_exec_enabled,
-                "flatten_first_auto_reverse": True,
-                "require_per_symbol_evidence": True,
-                "high_liquidity_gate_enabled": True,
-                "live_to_sim_paper_compounding": True,
-                "symbols": [],
-            },
-            "endpoints": [],
-            "bound_ports": [],
-            "dependencies": sorted({Requirement(spec).name for spec in raw_deps}),
-            "compounding_profile": _build_live_compounding_profile(REPO_ROOT),
-        }
-        proc = subprocess.run(
-            [
-                opa_bin,
-                "eval",
-                "--format",
-                "json",
-                "-d",
-                str(zsi_policy),
-                "-I",
-                "data.tier0.zero_self_invention",
-            ],
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        _require(
-            proc.returncode == 0,
-            f"OPA evaluation failed (rc={proc.returncode}): {proc.stderr}",
-        )
-        opa_val = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
-        _require(opa_val.get("deny") == [], f"OPA denied live repo evidence: {opa_val.get('deny')}")
-        _require(opa_val.get("allow") is True, f"OPA allow != True: {opa_val}")
+    _require(opa_bin is not None, "opa executable required for head-checkout ZSI policy gate")
+    if opa_bin is None:
+        raise AssertionError("opa executable required")
+
+    opa_test_proc = subprocess.run(
+        [opa_bin, "test", "--fail-on-empty", str(zsi_policy), str(zsi_policy_test)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    _require(
+        opa_test_proc.returncode == 0,
+        f"OPA policy unit tests failed: {opa_test_proc.stdout}\n{opa_test_proc.stderr}",
+    )
+
+    empty_proc = subprocess.run(
+        [
+            opa_bin,
+            "eval",
+            "--format",
+            "json",
+            "-d",
+            str(zsi_policy),
+            "-I",
+            "data.tier0.zero_self_invention",
+        ],
+        input="{}",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    _require(empty_proc.returncode == 0, f"OPA empty-input eval failed: {empty_proc.stderr}")
+    empty_val = json.loads(empty_proc.stdout)["result"][0]["expressions"][0]["value"]
+    _require(empty_val.get("allow") is False, f"OPA failed open on empty input: {empty_val}")
+    _require(len(empty_val.get("deny") or []) > 0, f"OPA returned empty deny on {{}}: {empty_val}")
+
+    stage_manifest = json.loads(
+        (REPO_ROOT / "LIVE_E2E_STAGE_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    comp_manifest = json.loads(
+        (REPO_ROOT / "PHILOSOPHY_COMPOUNDING_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    live_flag_raw = str(stage_manifest["launch_flags"]["LIVE_EXECUTION_ENABLED"]).strip()
+    live_exec_enabled = live_flag_raw.lower() != "false"
+    phil = comp_manifest["core_trading_philosophy"]
+    risk_kernel = phil["immutable_risk_kernel"]
+    max_stop_pct = float(Decimal(str(risk_kernel["rule_612_max_stop_loss_pct"])))
+    auto_rev_ok = (
+        phil["session_24x5_protection_and_velocity"]["auto_reverse"]
+        == "flatten_first_climax_reverse"
+    )
+    archetypes = phil["decision_making_quality_under_scarcity"][
+        "high_technical_liquidity_foundation_archetypes"
+    ]
+    stage_label = "PAPER" if not live_exec_enabled else "LIVE_ELIGIBLE"
+    symbols = [
+        {"symbol": str(item["symbol"]), "stage": stage_label}
+        for item in archetypes["flagship_examples"]
+    ]
+    _require(bool(symbols), "expected flagship symbols in PHILOSOPHY_COMPOUNDING_MANIFEST.json")
+
+    bound_ports, compose_hosts, endpoints = _extract_compose_network_evidence(REPO_ROOT)
+    pyproj = tomllib.loads(pyproject_text)
+    raw_deps: list[str] = list(pyproj.get("project", {}).get("dependencies", []))
+    for grp in pyproj.get("project", {}).get("optional-dependencies", {}).values():
+        raw_deps.extend(grp)
+    for grp in pyproj.get("dependency-groups", {}).values():
+        for item in grp:
+            if isinstance(item, str):
+                raw_deps.append(item)
+    payload = {
+        "tracked_runtime_py": [p for p in tracked_files if p.endswith(".py")],
+        "accepted_adrs": sorted(valid_adrs),
+        "upstream_map": upstream_doc,
+        "previous_ratchet_cap": len(FROZEN_DEBT_ALLOWLIST),
+        "previous_runners": sorted(FROZEN_DEBT_ALLOWLIST),
+        "risk_profile": {
+            "max_stop_loss_pct": max_stop_pct,
+            "unprotected_shares_count": (
+                0 if (risk_sha == EXPECTED_RISK_SHA256 and not live_exec_enabled) else 1
+            ),
+            "live_execution_enabled": live_exec_enabled,
+            "flatten_first_auto_reverse": auto_rev_ok,
+            "require_per_symbol_evidence": bool(
+                risk_kernel.get("formal_verification") == "evals/formal_risk_z3.py"
+            ),
+            "high_liquidity_gate_enabled": bool(archetypes.get("foundation_tiers")),
+            "live_to_sim_paper_compounding": True,
+            "symbols": symbols,
+        },
+        "endpoints": endpoints,
+        "bound_ports": bound_ports,
+        "dependencies": sorted({Requirement(spec).name for spec in raw_deps}),
+        "compounding_profile": _build_live_compounding_profile(
+            REPO_ROOT, comp_manifest, compose_hosts
+        ),
+    }
+    proc = subprocess.run(
+        [
+            opa_bin,
+            "eval",
+            "--format",
+            "json",
+            "-d",
+            str(zsi_policy),
+            "-I",
+            "data.tier0.zero_self_invention",
+        ],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    _require(
+        proc.returncode == 0,
+        f"OPA evaluation failed (rc={proc.returncode}): {proc.stderr}",
+    )
+    opa_val = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
+    _require(opa_val.get("deny") == [], f"OPA denied live repo evidence: {opa_val.get('deny')}")
+    _require(opa_val.get("allow") is True, f"OPA allow != True: {opa_val}")
 
 
 def test_w63_constitutional_agents_md_and_review_md_codify_provenance_law() -> None:
