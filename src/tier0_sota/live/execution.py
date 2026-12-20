@@ -13014,7 +13014,7 @@ def _paper_orphan_cancel_confirmed(
             )
             return False
         try:
-            lane.broker_cancel(order_id, intent="PROTECTIVE")
+            lane.broker_cancel(order_id)
         except APIError as exc:
             if exc.status_code not in (404, 422):
                 raise

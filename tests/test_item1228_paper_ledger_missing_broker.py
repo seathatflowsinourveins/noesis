@@ -412,7 +412,7 @@ def test_b1_orphaned_stop_leg_released_after_settle_and_lifecycle_ended(tmp_path
             assert not execution._paper_orphan_cancel_confirmed(
                 pa1, child.id, now_after.timestamp()
             )
-        cancel.assert_called_once_with(child.id, intent="PROTECTIVE")
+        cancel.assert_called_once_with(child.id)
     assert not execution._paper_orphan_cancel_confirmed(pa1, child.id, now_after.timestamp())
 
     for code in (404, 422, 429, 504):
