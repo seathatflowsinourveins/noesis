@@ -1514,7 +1514,6 @@ def reconcile_pending_entry_repeg(
     if repeg.supervises_ttl and str(getattr(order, "id", "")) != str(repeg.broker_order_id):
         return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch, "ORDER_UNCONFIRMED")
     if repeg.supervises_ttl and status in TERMINAL:
-        repeg.flat_since_mono = None
         filled = _parse_finite_decimal(getattr(order, "filled_qty", None))
         if (
             filled is None
@@ -1523,6 +1522,8 @@ def reconcile_pending_entry_repeg(
         ):
             return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch)
         if status != "filled":
+            if filled:
+                repeg.flat_since_mono = None
             repeg.filled_qty = filled
             repeg.filled_avg_price = _parse_positive_decimal(
                 getattr(order, "filled_avg_price", None)
@@ -11170,12 +11171,15 @@ def _read_open_orders(broker: Any) -> list[Any] | None:
     return orders
 
 
-def _exit_side_orders(open_orders: Iterable[Any], symbol: str, exit_side: str) -> list[Any]:
+def _exit_side_orders(
+    open_orders: Iterable[Any], symbol: str, exit_side: str, *, include_held_trim: bool = False
+) -> list[Any]:
     """Working exit-side orders of ``symbol``.
 
     A ``held`` leg waits for its parent and reserves no shares, an order with absent status is
     unverified, and an order on its way out (``pending_cancel``) is no longer working: none of
-    these is listed.
+    these is listed. Only the paper trim planner includes a held Reg T trim to avoid
+    submitting a second sale while the first can still activate.
     """
     matched: list[Any] = []
     for order in open_orders:
@@ -11183,7 +11187,12 @@ def _exit_side_orders(open_orders: Iterable[Any], symbol: str, exit_side: str) -
             continue
         if _enum_text(getattr(order, "side", "")) != exit_side:
             continue
-        if _enum_text(getattr(order, "status", "")) in _WORKING_ORDER_STATUSES:
+        status = _enum_text(getattr(order, "status", ""))
+        if status in _WORKING_ORDER_STATUSES or (
+            include_held_trim
+            and status == "held"
+            and str(getattr(order, "client_order_id", "") or "").startswith(_REGT_TRIM_EXIT_PREFIX)
+        ):
             matched.append(order)
     return matched
 
@@ -13026,15 +13035,21 @@ def _forget_orphan_cancel(lane: AlpacaPaperLane, oid: str, *, reason: str = "") 
         )
 
 
+def _expire_orphan_cancel(lane: AlpacaPaperLane, oid: str, now_s: float) -> bool:
+    deadlines = lane.__dict__.setdefault("_orphan_cancel_deadlines", {})
+    if now_s < deadlines.setdefault(oid, now_s + _ORPHAN_CANCEL_WAIT_SECS):
+        return False
+    _forget_orphan_cancel(lane, oid, reason="timeout")
+    return True
+
+
 def _paper_orphan_cancel_confirmed(
     lane: AlpacaPaperLane, order_id: Any, now_s: float, *, standalone_symbol: str | None = None
 ) -> bool:
     """Spend the exit slot immediately. Only the confirming GET can wait for read room."""
     oid = str(order_id)
     pending: dict[str, str | None] = lane.__dict__.setdefault("pending_orphan_cancels", {})
-    deadlines: dict[str, float] = lane.__dict__.setdefault("_orphan_cancel_deadlines", {})
-    if oid in pending and now_s >= deadlines[oid]:
-        _forget_orphan_cancel(lane, oid, reason="timeout")
+    if oid in pending and _expire_orphan_cancel(lane, oid, now_s):
         return False
     if oid not in pending:
         if not lane.rate_budget.try_consume(now_s, is_exit=True):
@@ -13050,12 +13065,14 @@ def _paper_orphan_cancel_confirmed(
         if len(pending) >= _MAX_PENDING_ORPHAN_CANCELS:
             _forget_orphan_cancel(lane, next(iter(pending)), reason="capacity")
         pending[oid] = standalone_symbol
-        deadlines[oid] = now_s + _ORPHAN_CANCEL_WAIT_SECS
+        lane.__dict__.setdefault("_orphan_cancel_deadlines", {})[oid] = (
+            now_s + _ORPHAN_CANCEL_WAIT_SECS
+        )
     if not _consume_read_slot(lane, now_s):
         return False
     try:
         order = lane.trading_client.get_order_by_id(order_id)
-    except (APIError, OSError) as exc:
+    except (APIError, OSError, ValueError) as exc:
         LOG.warning("Orphan stop confirmation pending for %s: %s", oid, exc)
         return False
     if str(getattr(order, "id", "")) != oid:
@@ -13106,9 +13123,8 @@ def ensure_native_protective_stops(
         open_orders: list[Any] | None
         if lane.environment == "PAPER":
             # Also retire tracked OTO requests whose guard no longer calls the helper.
-            for oid, deadline in tuple(lane.__dict__.get("_orphan_cancel_deadlines", {}).items()):
-                if now_utc.timestamp() >= deadline:
-                    _forget_orphan_cancel(lane, oid, reason="timeout")
+            for oid in tuple(getattr(lane, "pending_orphan_cancels", {})):
+                _expire_orphan_cancel(lane, oid, now_utc.timestamp())
         if snapshots is not None:
             if acct not in snapshots:
                 continue
@@ -13276,6 +13292,17 @@ def ensure_native_protective_stops(
         for order in open_orders:
             orphan_sym = str(getattr(order, "symbol", "") or "").strip().upper()
             if lane.environment == "PAPER" and not orphan_sym:
+                if _is_harness_stop(order):
+                    oid = str(getattr(order, "id", None) or order.client_order_id)
+                    reported: dict[str, None] = lane.__dict__.setdefault(
+                        "_reported_symbolless_stops", {}
+                    )
+                    if oid not in reported:
+                        if len(reported) >= runner.OPEN_ORDER_READ_LIMIT:
+                            reported.pop(next(iter(reported)))
+                        reported[oid] = None
+                        LOG.error("Keeping paper stop %s on %s: missing symbol", oid, acct)
+                        actions.append(f"{acct}:{oid}:STOP_SYMBOL_UNKNOWN")
                 continue
             if "" in listed_symbols or orphan_sym in listed_symbols or not _is_harness_stop(order):
                 continue
@@ -13885,7 +13912,8 @@ def _coverage_rows(
             unknown_stop_qty = Decimal("0")
             exit_qty = Decimal("0")
             paper_trim_qty = Decimal("0")
-            all_paper_trim_qty = Decimal("0")
+            has_paper_trim = False
+            confirmed_exit_qty = Decimal("0")
             paper_market_trim_qty = Decimal("0")
             stop_ids: list[str] = []
             stop_classifications: list[dict[str, Any]] = []
@@ -13942,13 +13970,16 @@ def _coverage_rows(
                     and tif in {"day", "gtc"}
                 ):
                     exit_qty += remaining
+                    if confirmed:
+                        confirmed_exit_qty += remaining
                     if (
                         session == "RTH"
                         and lane.environment == "PAPER"
                         and order_cid.startswith(_REGT_TRIM_EXIT_PREFIX)
                         and kind in {"market", "limit"}
+                        and remaining > 0
                     ):
-                        all_paper_trim_qty += remaining
+                        has_paper_trim = True
                         if not confirmed:
                             continue
                         paper_trim_qty += remaining
@@ -13965,8 +13996,11 @@ def _coverage_rows(
                 or non_marketable_stop_limit_qty > Decimal("0")
                 or unknown_stop_qty > Decimal("0")
             )
+            # Only confirmed exits count toward paper trim admission. A pending
+            # order neither completes a short trim nor invalidates a full one.
+            admission_exit_qty = confirmed_exit_qty if has_paper_trim else exit_qty
             unverified_corrective_rth_exit = bool(
-                session == "RTH" and exit_qty > paper_trim_qty and resting_shares < whole
+                session == "RTH" and admission_exit_qty > paper_trim_qty and resting_shares < whole
             )
             residual_market_unverified = bool(
                 stop_limit_non_exec
@@ -13980,7 +14014,6 @@ def _coverage_rows(
                     )
                 )
             )
-            supervised_trim = False
             if remainder:
                 reason = (
                     _synthetic_coverage_gap(guard, session, now_utc, now_mono)
@@ -13988,16 +14021,6 @@ def _coverage_rows(
                     else "ORDERS_UNREADABLE"
                 )
                 if not reason and session == "RTH":
-                    # Before #554 a fresh guard supervised the entire remainder
-                    # for reversals, even for pending or undersized paper trims.
-                    supervised_trim = (
-                        exit_qty == all_paper_trim_qty > 0
-                        and not stop_limit_non_exec
-                        and guard is not None
-                        and not guard.paper_oco_fault
-                        and not guard.deferred_residual_exit
-                        and not guard.crossed_stop_cover_shortfall
-                    )
                     if guard is not None and guard.paper_oco_fault:
                         reason = guard.paper_oco_fault
                     elif limit_blocked_stop_qty > Decimal("0"):
@@ -14021,7 +14044,8 @@ def _coverage_rows(
                 and not residual_market_unverified
                 and (not reason or paper_market_trim_qty >= remainder)
             )
-            if remainder and paper_trim_qty and not reason:
+            supervised_trim = has_paper_trim and not reason
+            if remainder and supervised_trim:
                 reason = "RTH_EXIT_UNFILLED"
             synthetic_shares = remainder if not reason else 0
             unprotected_shares = remainder - synthetic_shares
@@ -14149,7 +14173,7 @@ def _coverage_rows(
                     )
                 )
             )
-            creditable_exit_qty = Decimal("0") if residual_market_unverified else exit_qty
+            creditable_exit_qty = Decimal("0") if residual_market_unverified else admission_exit_qty
             if (
                 whole >= 1
                 and key not in skipped
@@ -15758,7 +15782,13 @@ def reconcile_eod_regt_trims(
             frac_qty = max(Decimal("0"), abs_qty - Decimal(whole))
             guard = guards.get(sym)
             exit_side = "sell" if side == "LONG" else "buy"
-            working_exits = _exit_side_orders(open_orders, sym, exit_side) if whole >= 1 else []
+            working_exits = (
+                _exit_side_orders(
+                    open_orders, sym, exit_side, include_held_trim=lane.environment == "PAPER"
+                )
+                if whole >= 1
+                else []
+            )
             has_regt_in_flight = any(
                 str(getattr(order, "client_order_id", "") or "").startswith(_REGT_TRIM_EXIT_PREFIX)
                 for order in working_exits
@@ -16219,7 +16249,20 @@ def reconcile_eod_regt_trims(
                             guard._observe_open_orders_provenance(
                                 open_orders_after, exit_side=exit_side
                             )
-                            working_after = _exit_side_orders(open_orders_after, sym, exit_side)
+                            working_after = _exit_side_orders(
+                                open_orders_after,
+                                sym,
+                                exit_side,
+                                include_held_trim=lane.environment == "PAPER",
+                            )
+                            if lane.environment == "PAPER" and any(
+                                str(getattr(o, "client_order_id", "") or "").startswith(
+                                    _REGT_TRIM_EXIT_PREFIX
+                                )
+                                for o in working_after
+                            ):
+                                actions.append(f"{acct}:{sym}:REGT_TRIM_IN_FLIGHT")
+                                continue
                             cover = [o for o in working_after if _is_resting_cover_stop(o)]
                             effective_cover = [
                                 o
