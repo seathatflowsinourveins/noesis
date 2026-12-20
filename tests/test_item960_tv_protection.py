@@ -129,6 +129,14 @@ def _confirmed(
     contract = bridge.extract_active_preset_contract(
         payload, input_form="tv_decision11_intake" if case == "publisher" else "tv_alert_v1"
     )
+    if case not in {"pine", "publisher", "no_source", "legacy"}:
+        contract = bridge.staged_contract(payload, origin=bridge.PresetOrigin.SCAN)
+        if case == "unknown_origin":
+            contract["origin"] = "external"
+        if case == "relabel":
+            payload["data_source"] = "tradingview_pine_v6"
+        if case == "declared":
+            contract["market_data_source_policy"] = {"declared_data_source": "tradingview_pine_v6"}
     (staged / "staged_tv_presets.json").write_text(
         json.dumps({"presets": [payload], "preset_contracts_by_alert_id": {alert: contract}})
     )
@@ -172,7 +180,10 @@ def test_confirmed_fill_missing_child(tmp_path: Path, live: bool) -> None:
         _confirmed(tmp_path / "legacy", "pine", live=live)
     with pytest.raises(PermissionError, match="TradingView"):
         _confirmed(tmp_path / "unknown", "no_source", live=live, preview=True)
-    _confirmed(tmp_path / "scan", "publisher", live=live, preview=True)
+    for case in ("publisher", "legacy", "unknown_origin", "relabel", "declared"):
+        with pytest.raises(PermissionError, match="TradingView"):
+            _confirmed(tmp_path / case, case, live=live, preview=True)
+    _confirmed(tmp_path / "scan", "scan", live=live, preview=True)
     receipt, sim, farm = _confirmed(tmp_path, "missing", live=live)
     assert receipt["protection_status"] == "PROTECTION_PENDING"
     assert receipt["eligible_qty"] == 0 and receipt["unresolved_qty"] == 3

@@ -27914,7 +27914,7 @@ def run_execution(
 def _verify_staged_tv_confirmation(
     item: dict[str, Any], doc: dict[str, Any], expected_preset_sha256: str | None
 ) -> None:
-    from tier0_sota.tv.bridge import extract_active_preset_contract
+    from tier0_sota.tv.bridge import require_staged_origin
 
     if expected_preset_sha256 is not None:
         actual_preset_sha = hashlib.sha256(
@@ -27925,18 +27925,12 @@ def _verify_staged_tv_confirmation(
                 "Staged TV preset changed after preview confirmation (preset_sha256 mismatch)"
             )
 
-    target_id = str(item["alert_id"])
-    # The staging writer sets the form outside the alert. The licensed
-    # Decision-11 publisher shares Pine's label with external templates.
-    contracts = doc.get("preset_contracts_by_alert_id")
-    contract = contracts.get(target_id) if isinstance(contracts, Mapping) else None
-    source = str(item.get("data_source") or "").strip().lower()
-    policy = contract.get("market_data_source_policy") if isinstance(contract, Mapping) else None
-    declared = policy.get("declared_data_source") if isinstance(policy, Mapping) else None
-    if (
-        not source or "tradingview_pine_v6" in (source, declared)
-    ) and contract != extract_active_preset_contract(item, input_form="tv_decision11_intake"):
-        raise PermissionError("TradingView presets are display only")
+    try:
+        require_staged_origin(item, doc)
+    except (ValueError, TypeError, ArithmeticError) as exc:
+        raise PermissionError(
+            "TradingView presets are display only without a valid scan origin"
+        ) from exc
 
 
 def _load_staged_tv_preset(
@@ -27947,6 +27941,8 @@ def _load_staged_tv_preset(
     expected_preset_sha256: str | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Locate a staged TV preset by alert_id without mutating staged files."""
+    from tier0_sota.tv.bridge import read_staged_document
+
     target_id = alert_id.strip().lower()
     if not target_id:
         raise ValueError("alert_id must be a non-empty hex identifier")
@@ -27958,9 +27954,7 @@ def _load_staged_tv_preset(
     for path in candidates:
         if not path.is_file():
             continue
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict):
-            continue
+        doc = read_staged_document(path)
         if doc.get("semi_auto_confirmed") is True:
             raise PermissionError(
                 f"Staged preset manifest {path.name} has semi_auto_confirmed=True"

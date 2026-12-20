@@ -50,7 +50,7 @@ from scripts import nautilus_mcp_server as mcp_mod
 from scripts import refresh_live_tier1_telemetry as telemetry_mod
 from scripts import run_multi_runtime_convergence as convergence_mod
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, SimSession
-from tests.tv_pack_fixtures import scan_clock
+from tests.tv_pack_fixtures import available_scan, scan_clock
 
 from tier0_sota import engine, risk
 from tier0_sota import provenance as prov
@@ -145,7 +145,7 @@ def _sample_tv_alert(
     trigger_price: str = "38.50",
     stop_price: str = "38.12",
     limit_collar_bps: int = 50,
-    data_source: str = "tradingview_pine_v6",
+    data_source: str = "alpaca_sip",
     ts_utc: datetime | None = None,
     **overrides: Any,
 ) -> dict[str, Any]:
@@ -323,6 +323,7 @@ def _build_synthetic_ecosystem_root(root: Path, *, now_utc: datetime | None = No
     )
     staged = bridge.stage_tv_alert_preset(
         _sample_tv_alert(ts_utc=ts - timedelta(minutes=1)),
+        origin=bridge.PresetOrigin.SCAN,
         staged_path=tv_pack / "staged_tv_presets.json",
         watchlist_path=manifests / "live_whole_market_movers_manifest.json",
         venue="ALPACA",
@@ -1565,6 +1566,7 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
         disk_path = tmp_path / f"v1_{sess.lower()}" / "staged_tv_presets.json"
         sim = FaultInjectingAlpacaSim(paper=True)
         bridge.stage_tv_alert_preset(
+            origin=bridge.PresetOrigin.SCAN,
             payload=_sample_tv_alert(
                 symbol="SOXL",
                 side="BUY",
@@ -1711,16 +1713,15 @@ def test_tier1_f5_bridge_ingest_stdin_cli_persists_json_duckdb_and_parquet(tmp_p
     )
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)
-    assert out["ok"] is True and out["staged_count"] == 1
-    assert staged.is_file()
-    audit_db = tmp_path / "tv_sota_pack" / "tv_half_auto_audit.duckdb"
+    assert out["ok"] is True and out["staged_count"] == 0
+    assert not staged.exists()
+    audit_db = staged.with_name("tv_half_auto_audit.duckdb")
     assert audit_db.is_file()
-    assert (tmp_path / "tv_sota_pack" / "tv_staged_presets.parquet").is_file()
+    assert not staged.with_name("tv_staged_presets.parquet").exists()
     with duckdb.connect(str(audit_db), read_only=True) as con:
-        rows = con.execute(
-            "SELECT symbol, qty, semi_auto_confirmed FROM tv_staged_presets"
-        ).fetchall()
-        assert rows == [("SOXL", 1, False)]
+        assert con.execute("select count(*) from tv_staged_presets").fetchone() == (0,)
+        assert con.execute("select status from tv_display_alerts").fetchall() == [("DISPLAY_ONLY",)]
+    assert out["display_alerts"][0]["symbol"] == "SOXL"
 
 
 def test_tier1_f5_tickets_preset_setup_microstructure_bva_passes(tmp_path: Path) -> None:
@@ -2319,6 +2320,7 @@ def test_tier2_f3_bridge_live_intake_rejects_rth_bar_labeled_overnight(
         bridge.validate_tv_alert_payload(
             _sample_tv_alert(session="OVERNIGHT", ts_utc=rth_ts - timedelta(minutes=1)),
             venue="ALPACA",
+            expected_source="alpaca_sip",
             live_intake=True,
         )
 
@@ -2586,6 +2588,7 @@ def test_tier2_f5_bridge_live_intake_rejects_stale_bar_older_than_900s(
         bridge.validate_tv_alert_payload(
             _sample_tv_alert(session="OVERNIGHT", ts_utc=stale_bar),
             venue="ALPACA",
+            expected_source="alpaca_sip",
             live_intake=True,
         )
 
@@ -3111,6 +3114,7 @@ def test_tier3_f3_f6_synthetic_precedence_holds_on_closed_xnys_weekend_wall_cloc
 
     staged = bridge.stage_tv_alert_preset(
         _sample_tv_alert(ts_utc=datetime(2026, 11, 30, 3, 0, 0, tzinfo=UTC)),  # Sunday 22:00 ET
+        origin=bridge.PresetOrigin.SCAN,
         staged_path=tmp_path / "tv_sota_pack" / "staged_tv_presets.json",
         watchlist_path=_write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]}),
         venue="ALPACA",
@@ -3128,6 +3132,7 @@ def test_tier3_f3_f6_preview_stage_rejects_closed_xnys_weekend_overnight_bar(
     with pytest.raises(ValueError, match=r"^Cannot stage an OVERNIGHT bar while XNYS was closed$"):
         bridge.stage_tv_alert_preset(
             _sample_tv_alert(ts_utc=datetime(2026, 12, 5, 3, 38, 0, tzinfo=UTC)),
+            origin=bridge.PresetOrigin.SCAN,
             staged_path=staged_path,
             watchlist_path=_write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]}),
             venue="ALPACA",
@@ -3443,13 +3448,19 @@ def test_tier3_f5_f7_tv_stage_to_duckdb_refuses_live_intake_and_keeps_qty1_uncon
     with pytest.raises(ValueError, match="ALPACA_LIVE"):
         bridge.stage_tv_alert_preset(
             _sample_tv_alert(venue_profile="ALPACA_LIVE_PRO_LINE_1000"),
+            expected_source="alpaca_sip",
+            origin=bridge.PresetOrigin.SCAN,
             staged_path=staged,
             watchlist_path=wl,
             venue="ALPACA",
             live_intake=True,
         )
     res = bridge.stage_tv_alert_preset(
-        _sample_tv_alert(), staged_path=staged, watchlist_path=wl, venue="ALPACA"
+        _sample_tv_alert(),
+        origin=bridge.PresetOrigin.SCAN,
+        staged_path=staged,
+        watchlist_path=wl,
+        venue="ALPACA",
     )
     assert res["qty"] == 1 and res["semi_auto_confirmed"] is False
     with duckdb.connect(
@@ -3548,6 +3559,7 @@ def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_polic
     staged_v1 = staged_dir / "staged_tv_presets.json"
     ok_ovn = bridge.stage_tv_alert_preset(
         _sample_tv_alert(session="OVERNIGHT", ts_utc=post_dec6),
+        origin=bridge.PresetOrigin.SCAN,
         staged_path=staged_v1,
         watchlist_path=wl,
         venue="ALPACA",
@@ -3822,6 +3834,13 @@ def test_tier4_scenario3_ci_tv_boats_microstructure_staging_and_fail_closed_live
     assert staged_doc["presets"][0]["qty"] == 1
     assert staged_doc["presets"][0]["semi_auto_confirmed"] is False
     assert staged_doc["presets"][0]["data_source"] == "alpaca_boats"
+    from tier0_sota.live.execution import _load_staged_tv_preset
+
+    aid = staged_doc["presets"][0]["alert_id"]
+    assert staged_doc["preset_contracts_by_alert_id"][aid]["origin"] == "scan"
+    assert (
+        _load_staged_tv_preset(manifests, aid, for_confirmation=True)[0] == staged_doc["presets"][0]
+    )
     with duckdb.connect(str(out_dir / "tv_half_auto_audit.duckdb"), read_only=True) as con:
         rows = con.execute(
             "SELECT symbol, qty, semi_auto_confirmed FROM tv_staged_presets"
@@ -4064,20 +4083,32 @@ def test_r3_f4_failed_duckdb_commit_does_not_publish_active_json_and_retry_recon
     payload = _sample_tv_alert()
     with pytest.raises(duckdb.Error):
         bridge.stage_tv_alert_preset(
-            payload, staged_path=staged_p, watchlist_path=wl, venue="ALPACA"
+            payload,
+            origin=bridge.PresetOrigin.SCAN,
+            staged_path=staged_p,
+            watchlist_path=wl,
+            venue="ALPACA",
         )
     assert not staged_p.exists()
 
     # Now start clean, commit once, remove JSON to simulate post-DuckDB crash, then retry.
     db_p.unlink()
     first = bridge.stage_tv_alert_preset(
-        payload, staged_path=staged_p, watchlist_path=wl, venue="ALPACA"
+        payload,
+        origin=bridge.PresetOrigin.SCAN,
+        staged_path=staged_p,
+        watchlist_path=wl,
+        venue="ALPACA",
     )
     aid = first["alert_id"]
     staged_p.unlink()
 
     retry = bridge.stage_tv_alert_preset(
-        payload, staged_path=staged_p, watchlist_path=wl, venue="ALPACA"
+        payload,
+        origin=bridge.PresetOrigin.SCAN,
+        staged_path=staged_p,
+        watchlist_path=wl,
+        venue="ALPACA",
     )
     assert retry["alert_id"] == aid
     doc = json.loads(staged_p.read_text(encoding="utf-8"))
@@ -4104,6 +4135,7 @@ def test_r3_f5_concurrent_prune_and_stage_preserves_new_ticket_and_contracts(
         is_ext = sess != "RTH"
         return {
             "schema_version": "tier0.tv-alert.v1",
+            "data_source": "alpaca_sip",
             "symbol": sym,
             "ts_utc_ms": ts_ms,
             "bar_confirmed": True,
@@ -4127,12 +4159,14 @@ def test_r3_f5_concurrent_prune_and_stage_preserves_new_ticket_and_contracts(
 
     keep_a = bridge.stage_tv_alert_preset(
         _v1_alert("SOXL", "RTH", now_ms),
+        origin=bridge.PresetOrigin.SCAN,
         staged_path=staged_p,
         watchlist_path=wl_p,
         venue="ALPACA",
     )
     expired_x = bridge.stage_tv_alert_preset(
         _v1_alert("SOXL", "PRE_MARKET", now_ms - 3_600_000),
+        origin=bridge.PresetOrigin.SCAN,
         staged_path=staged_p,
         watchlist_path=wl_p,
         venue="ALPACA",
@@ -4164,6 +4198,7 @@ def test_r3_f5_concurrent_prune_and_stage_preserves_new_ticket_and_contracts(
             assert prune_entered.wait(timeout=5.0)
             staged_b_holder["preset"] = bridge.stage_tv_alert_preset(
                 _v1_alert("NVDA", "RTH", now_ms),
+                origin=bridge.PresetOrigin.SCAN,
                 staged_path=staged_p,
                 watchlist_path=wl_p,
                 venue="ALPACA",
@@ -4227,6 +4262,12 @@ def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fall
     # Case 1: Post-cutover healthy SIP primary (60.01) beats BOATS (40.01).
     staged_sip = tmp_path / "staged_sip.json"
     sip_client = _DualFeedClient(fail_sip=False)
+    _write_json(
+        wl,
+        available_scan(
+            {"entries": [{"symbol": "SOXL", "side": "LONG", "natr_pct": 0.015}]}, post_utc
+        ),
+    )
     res_sip = bridge.stage_symbol_from_live_quote(
         "SOXL",
         staged_path=staged_sip,
@@ -4296,6 +4337,12 @@ def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fall
             }
 
     dark_client = _DarkWindowClient()
+    _write_json(
+        wl,
+        available_scan(
+            {"entries": [{"symbol": "SOXL", "side": "LONG", "natr_pct": 0.015}]}, dark_utc
+        ),
+    )
     res_dark = bridge.stage_symbol_from_live_quote(
         "SOXL",
         staged_path=tmp_path / "staged_dark.json",
@@ -4372,6 +4419,12 @@ def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fall
 
     # A quote-backed row routed to IBKR observes the same Alpaca feed and replays as well.
     staged_ibkr = tmp_path / "staged_ibkr.json"
+    _write_json(
+        wl,
+        available_scan(
+            {"entries": [{"symbol": "SOXL", "side": "LONG", "natr_pct": 0.015}]}, post_utc
+        ),
+    )
     res_ibkr = bridge.stage_symbol_from_live_quote(
         "SOXL",
         staged_path=staged_ibkr,
@@ -4417,6 +4470,7 @@ def test_r4_p1_3_two_os_processes_prune_and_stage_without_fcntl(tmp_path: Path) 
         is_ext = sess != "RTH"
         return {
             "schema_version": "tier0.tv-alert.v1",
+            "data_source": "alpaca_sip",
             "symbol": sym,
             "ts_utc_ms": ts_ms,
             "bar_confirmed": True,
@@ -4440,12 +4494,14 @@ def test_r4_p1_3_two_os_processes_prune_and_stage_without_fcntl(tmp_path: Path) 
 
     keep_soxl = bridge.stage_tv_alert_preset(
         _mk_alert("SOXL", "RTH", now_ms),
+        origin=bridge.PresetOrigin.SCAN,
         staged_path=staged_p,
         watchlist_path=wl_p,
         venue="ALPACA",
     )
     expired = bridge.stage_tv_alert_preset(
         _mk_alert("SOXL", "PRE_MARKET", now_ms - 3_600_000),
+        origin=bridge.PresetOrigin.SCAN,
         staged_path=staged_p,
         watchlist_path=wl_p,
         venue="ALPACA",
@@ -4486,6 +4542,7 @@ while not Path({str(holding)!r}).exists():
 Path({str(attempt)!r}).write_text("attempt", encoding="utf-8")
 res = bridge.stage_tv_alert_preset(
     alert,
+    origin=bridge.PresetOrigin.SCAN,
     staged_path=Path({str(staged_p)!r}),
     watchlist_path=Path({str(wl_p)!r}),
     venue="ALPACA",
@@ -4648,6 +4705,12 @@ def test_r4_p1_5_delayed_quote_response_samples_freshness_at_response_time(
     assert not (tmp_path / "resolve_stale" / "staged_tv_presets.json").exists()
 
     clock_state["now"] = base_utc
+    _write_json(
+        wl,
+        available_scan(
+            {"entries": [{"symbol": "SOXL", "side": "LONG", "natr_pct": 0.015}]}, base_utc
+        ),
+    )
     resolved = bridge.resolve_or_stage_symbol_alert(
         "SOXL",
         staged_path=tmp_path / "resolve_fresh" / "staged_tv_presets.json",
@@ -4818,6 +4881,10 @@ def test_r5_p1_5_quote_age_and_session_are_rechecked_at_return(
     assert not stale_path.exists()
     fresh_path = tmp_path / "resolve_r5_fresh" / "staged_tv_presets.json"
     clock["now"] = at(dark)
+    _write_json(
+        wl,
+        available_scan({"entries": [{"symbol": "ZZSYN", "side": "LONG", "natr_pct": 0.015}]}, dark),
+    )
     resolved = bridge.resolve_or_stage_symbol_alert(
         "ZZSYN",
         staged_path=fresh_path,

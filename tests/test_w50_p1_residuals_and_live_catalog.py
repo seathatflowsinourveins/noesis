@@ -444,7 +444,9 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
             bridge.validate_tv_alert_payload(raw, venue="IBKR", live_intake=False)
         staged_path = tmp_path / "staged_tv_presets.json"
         with pytest.raises(ValueError, match="Invalid TV alert schema"):
-            bridge.stage_tv_alert_preset(raw, staged_path=staged_path, venue="IBKR")
+            bridge.stage_tv_alert_preset(
+                raw, origin=bridge.PresetOrigin.SCAN, staged_path=staged_path, venue="IBKR"
+            )
         assert not staged_path.exists()
 
     # Negative fail-closed validation matrix on TvDisplayAlertV1.
@@ -510,9 +512,12 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     assert out_stdin["order_eligible"] is False
     assert not staged_file.exists()
 
-    # `--live-intake` MUST refuse read-only display alerts fail-closed.
+    disp_file.write_text('{"order_eligible":true,' + json.dumps(alerts[0])[1:])
+    with pytest.raises(ValueError, match="duplicate"):
+        bridge.main(["--validate-display-alert", str(disp_file)])
+    # Retired CLI flag must fail closed.
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(alerts[0])))
-    with pytest.raises(ValueError, match="read-only display telemetry"):
+    with pytest.raises(SystemExit):
         bridge.main(
             [
                 "--ingest-stdin",
@@ -534,7 +539,7 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         bridge.main(["--ingest-stdin", "--staged-path", str(staged_file), "--venue", "IBKR"])
     assert not staged_file.exists()
 
-    # Astra P1-3 regression: `--ingest-file` reads once and stages the exact parsed batch without
+    # Astra P1-3 regression: `--ingest-file` reads once and audits the exact parsed batch without
     # re-opening the file via `ingest_alerts_file()` (zero file-reopen TOCTOU).
     stageable_file = tmp_path / "stageable_batch.json"
     stageable_item = {"schema_version": "tier0.tv-alert.v1", "symbol": "NVDA"}
@@ -546,14 +551,20 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
 
     def _fake_stage(item: Any, **_kwargs: Any) -> dict[str, Any]:
         staged_calls.append(dict(item))
-        return {"alert_id": "0123456789abcdef", "symbol": "NVDA", "semi_auto_confirmed": False}
+        return {
+            "alert_id": "0123456789abcdef",
+            "symbol": "NVDA",
+            "semi_auto_confirmed": False,
+            "staged_at_utc": "unused",
+            "session": "RTH",
+        }
 
     monkeypatch.setattr(bridge, "ingest_alerts_file", _forbid_reopen)
-    monkeypatch.setattr(bridge, "stage_tv_alert_preset", _fake_stage)
+    monkeypatch.setattr(bridge, "validate_tv_alert_payload", _fake_stage)
     bridge.main(["--ingest-file", str(stageable_file), "--staged-path", str(staged_file)])
     out_file_stage = json.loads(capsys.readouterr().out)
     assert out_file_stage["ok"] is True
-    assert out_file_stage["staged_count"] == 1
+    assert out_file_stage["staged_count"] == 0 and not staged_file.exists()
     assert staged_calls == [stageable_item]
 
 

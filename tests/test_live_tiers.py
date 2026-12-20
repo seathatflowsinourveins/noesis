@@ -66,6 +66,7 @@ from tier0_sota.engine import (
 )
 from tier0_sota.live import execution
 from tier0_sota.live import paper_farm as pf
+from tier0_sota.tv.bridge import PresetOrigin
 
 # No test in this module may see a live-looking key in the environment or open an off-host socket.
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
@@ -2312,6 +2313,7 @@ def test_tv_confirm_paper_handoff_refuses_a_live_lane(
     def stage(manifest_dir: Path) -> str:
         staged = stage_tv_alert_preset(
             payload,
+            origin=PresetOrigin.SCAN,
             staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
             watchlist_path=manifest_dir / "missing_wl.json",
             venue="ALPACA",
@@ -15902,6 +15904,11 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
                     "semi_auto_confirmed": semi_auto_confirmed,
                 }
             ],
+        }
+        from tier0_sota.tv.bridge import staged_contract
+
+        doc["preset_contracts_by_alert_id"] = {
+            alert_id: staged_contract(doc["presets"][0], origin=PresetOrigin.SCAN)
         }
         (shared_dir / "staged_tv_presets.json").write_text(json.dumps(doc), encoding="utf-8")
 

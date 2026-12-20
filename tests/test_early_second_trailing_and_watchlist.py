@@ -23,6 +23,8 @@ from alpaca.data.enums import DataFeed
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 from tests.tv_pack_fixtures import refresh_with_payload, scan_json
 
+from tier0_sota.tv.bridge import PresetOrigin
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -813,6 +815,7 @@ def test_submit_confirmed_tv_preset_and_mcp_surfacing(
     }
     staged = stage_tv_alert_preset(
         alert_preset,
+        origin=PresetOrigin.SCAN,
         staged_path=staged_path,
         watchlist_path=tmp_path / "missing_wl.json",
         venue="ALPACA",
@@ -1222,6 +1225,10 @@ def test_run_execution_and_guard_side_parity_prevents_cross_wiring(
 
     monkeypatch.setattr(farm, "route_situations", _route_no_opp)
 
+    def refuse_hand_confirmation(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Autonomous paper entry reached the hand-confirmation check")
+
+    monkeypatch.setattr(execution, "_verify_staged_tv_confirmation", refuse_hand_confirmation)
     refresh_eval_seen = threading.Event()
     handle_eval_seen = threading.Event()
 

@@ -46,6 +46,7 @@ from tier0_sota.tv import (
     stage_tv_alert_preset,
     validate_tv_alert_payload,
 )
+from tier0_sota.tv.bridge import PresetOrigin
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALID_PINE_COLORS = frozenset(
@@ -271,28 +272,379 @@ def test_bridge_validates_all_sessions_rule612_and_refuses_violations() -> None:
         refuse_live_endpoints({"port": 4001})
 
 
-def test_bridge_stage_and_ingest_atomic_round_trip(tmp_path: Path) -> None:
-    staged_path = tmp_path / "staged.json"
-    wl_path = tmp_path / "watchlist.json"
-    wl_path.write_text('{"entries": []}', encoding="utf-8")
+def test_bridge_stage_and_ingest_atomic_round_trip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    subtests: pytest.Subtests,
+) -> None:
+    import io
+    import sys
 
+    import duckdb
+
+    from tier0_sota.live.execution import _load_staged_tv_preset
+    from tier0_sota.tv import bridge, tickets
+
+    wire = _valid_alert()
+    raw = json.dumps(wire)
     alert_file = tmp_path / "alerts.json"
-    alert_file.write_text(json.dumps([_valid_alert(), _valid_alert()]), encoding="utf-8")
+    staged = tmp_path / "staged_tv_presets.json"
+    wl = tmp_path / "missing"
+    db = tmp_path / "tv_half_auto_audit.duckdb"
+    args = ["--staged-path", str(staged), "--watchlist-path", str(wl)]
 
-    staged = ingest_alerts_file(alert_file, staged_path=staged_path, watchlist_path=wl_path)
-    assert len(staged) == 2
-
-    bundle = json.loads(staged_path.read_text(encoding="utf-8"))
-    assert bundle["schema_version"] == "tier0.staged-tv-presets.v1"
-    assert bundle["semi_auto_confirmed"] is False
-    assert len(bundle["presets"]) == 1  # deduplicated by alert_id
-
-    second = stage_tv_alert_preset(
-        _valid_alert(symbol="AMD"), staged_path=staged_path, watchlist_path=wl_path
+    for bad in (
+        "[]",
+        json.dumps([wire, {}]),
+        '{"qty":999,' + raw[1:],
+        '{"symbol":"OLD",' + raw[1:],
+        json.dumps({**wire, "momentum_trigger_reason": {"1": "first", 1: "second"}}),
+        json.dumps({**wire, "origin": "scan"}),
+        json.dumps({**wire, "momentum_trigger_reason": {"origin": "scan"}}),
+    ):
+        for route in ("api", "file", "stdin"):
+            with subtests.test(route=route, bad=bad[:25]):
+                alert_file.write_text(bad)
+                monkeypatch.setattr(sys, "stdin", io.StringIO(bad))
+                with pytest.raises(ValueError):
+                    if route == "api":
+                        ingest_alerts_file(alert_file, staged_path=staged, watchlist_path=wl)
+                    else:
+                        bridge.main(
+                            [
+                                *(
+                                    ["--ingest-file", str(alert_file)]
+                                    if route == "file"
+                                    else ["--ingest-stdin"]
+                                ),
+                                *args,
+                            ]
+                        )
+                assert not staged.exists() and not db.exists()
+    with subtests.test("removed flags"):
+        for flag in ("--no-stage", "--live-intake"):
+            with pytest.raises(SystemExit) as exc:
+                bridge.main(["--ingest-file", str(alert_file), *args, flag])
+            assert exc.value.code == 2
+    capsys.readouterr()
+    with subtests.test("exact decimal IDs and batch audit"):
+        alert_file.write_text("[" + raw + "," + raw.replace("140.0", "140.00000000000000001") + "]")
+        first, second = ingest_alerts_file(alert_file, staged_path=staged, watchlist_path=wl)
+        assert first["alert_id"] == "8acd7f77a1305146"  # Stable ID at 0f752019 for this price.
+        assert first["alert_id"] != second["alert_id"]
+        assert second["trigger_price"] == "140.00000000000000001"
+        assert not staged.exists()
+        with duckdb.connect(str(db), read_only=True) as conn:
+            assert conn.execute(
+                "select count(*) from tv_display_alerts where status='DISPLAY_ONLY'"
+            ).fetchone() == (2,)
+    bp = tickets.build_tv_alert_and_screener_blueprints(
+        {
+            "active_session": "RTH",
+            "venue": "IBKR",
+            "venue_profile": "IBKR_PAPER_4002",
+            "macro_regime": {"regime": 1},
+        },
+        layout_bp={"primary_focus_symbol": "NASDAQ:NVDA"},
+        movers={"entries": [{"symbol": "NVDA", "last_price": 100}]},
+        now_utc=datetime(2026, 2, 4, 15, tzinfo=UTC),
     )
-    assert second["symbol"] == "AMD"
-    bundle2 = json.loads(staged_path.read_text(encoding="utf-8"))
-    assert len(bundle2["presets"]) == 2
+    template = next(
+        t["payload"] for t in bp["tv_alert_v1_templates"] if t["template_id"] == "VCP_EP_BREAKOUT"
+    )
+    matrix = []
+    for original in (wire, template):
+        for source in (
+            "alpaca_sip",
+            "alpaca_boats",
+            "alpaca_screener",
+            "tradingview_pine_v6",
+            None,
+        ):
+            payload = dict(original)
+            if source:
+                payload["data_source"] = source
+            else:
+                payload.pop("data_source")
+            matrix.append(payload)
+            for route in ("file", "stdin", "direct", "legacy"):
+                with subtests.test(route=route, source=source, template=original is template):
+                    staged.unlink(missing_ok=True)
+                    if route == "direct":
+                        with pytest.raises(TypeError, match="origin"):
+                            stage_tv_alert_preset(payload, staged_path=staged, watchlist_path=wl)  # ty: ignore[missing-argument]
+                        for origin in ("unknown", "tradingview", "scan", "manual_scan", None):
+                            with pytest.raises(ValueError, match="origin"):
+                                stage_tv_alert_preset(
+                                    payload,
+                                    origin=origin,  # ty: ignore[invalid-argument-type]
+                                    staged_path=staged,
+                                    watchlist_path=wl,
+                                )
+                        assert not staged.exists()
+                        continue
+                    if route == "legacy":
+                        row = validate_tv_alert_payload(payload)
+                        staged.write_text(json.dumps({"presets": [row]}))
+                        with pytest.raises(PermissionError):
+                            _load_staged_tv_preset(tmp_path, row["alert_id"], for_confirmation=True)
+                        continue
+                    alert_file.write_text(json.dumps(payload))
+                    monkeypatch.setattr(sys, "stdin", io.StringIO(alert_file.read_text()))
+                    bridge.main(
+                        [
+                            *(
+                                ["--ingest-file", str(alert_file)]
+                                if route == "file"
+                                else ["--ingest-stdin"]
+                            ),
+                            *args,
+                        ]
+                    )
+                    out = json.loads(capsys.readouterr().out)
+                    assert not staged.exists() and out["staged_count"] == 0
+                    assert "nothing was staged" in out["message"].lower()
+                    with pytest.raises(ValueError, match="not found"):
+                        _load_staged_tv_preset(
+                            tmp_path, out["display_alerts"][0]["alert_id"], for_confirmation=True
+                        )
+
+    staged.unlink(missing_ok=True)
+    _check_display_consoles(tmp_path, matrix)
+    _check_staged_rewrites(tmp_path, monkeypatch, subtests, capsys)
+
+
+def _check_display_consoles(tmp_path: Path, matrix: list[dict[str, Any]]) -> None:
+    import sys
+
+    from tier0_sota.live.execution import _load_staged_tv_preset
+
+    wire_file = tmp_path / "alerts.json"
+    wire_file.write_text(json.dumps(matrix))
+    console = REPO_ROOT / "scripts" / "tv_console.sh"
+    pack = tmp_path / "tv_sota_pack"
+    bash = shutil.which("bash")
+    assert bash
+    for command in (
+        'tv_ingest "$2"',
+        "tv_ingest -",
+        "tv_ingest_clip",
+        "tv_show NVDA BUY 140 138.25",
+    ):
+        proc = subprocess.run(
+            [
+                bash,
+                "-c",
+                """
+source "$1"
+_tier0_read_clipboard(){ cat "$wire_file"; }
+_tier0_python(){ echo frozen; }
+frozen(){
+    if [[ $2 == -c ]]; then
+        py="$UV_PROJECT_ENVIRONMENT/bin/python"
+        "$py" -B -c "import time; time.time=lambda:1770210000; $3" "${@:4}"
+    else
+        "$UV_PROJECT_ENVIRONMENT/bin/python" "$@"
+    fi
+}
+"""
+                + command,
+                "console",
+                str(console),
+                str(wire_file),
+            ],
+            input=wire_file.read_text(),
+            text=True,
+            check=True,
+            capture_output=True,
+            env={
+                **os.environ,
+                "HOME": str(tmp_path),
+                "wire_file": str(wire_file),
+                "TIER0_DATA_ROOT": str(tmp_path),
+                "TIER0_PACK_DIR": str(pack),
+                "TIER0_MANIFEST_DIR": str(tmp_path),
+                "UV_PROJECT_ENVIRONMENT": sys.prefix,
+            },
+        )
+        result = json.loads(proc.stdout)
+        assert result["display_alert_count"] == (
+            1 if command.startswith("tv_show") else len(matrix)
+        )
+        assert result["staged_count"] == 0 and not (pack / "staged_tv_presets.json").exists()
+        for item in result["display_alerts"]:
+            with pytest.raises(ValueError, match="not found"):
+                _load_staged_tv_preset(tmp_path, item["alert_id"], for_confirmation=True)
+
+
+def _check_staged_rewrites(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subtests: pytest.Subtests,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tier0_sota.live.execution import _load_staged_tv_preset
+    from tier0_sota.tv import bridge
+
+    staged = tmp_path / "staged_tv_presets.json"
+    wl = tmp_path / "missing"
+    db = tmp_path / "tv_sota_pack" / "tv_half_auto_audit.duckdb"
+
+    def stage(data: dict[str, Any], path: Path = staged) -> dict[str, Any]:
+        return stage_tv_alert_preset(
+            data, origin=PresetOrigin.SCAN, staged_path=path, watchlist_path=wl
+        )
+
+    scan = _valid_alert(data_source="alpaca_sip")
+    for mount in ("9p", "drvfs"):
+        cold = tmp_path / mount
+        cold.mkdir()
+        link = tmp_path / f"alias-{mount}"
+        link.symlink_to(cold, target_is_directory=True)
+        info = tmp_path / "mountinfo"
+        info.write_text(
+            f"1 0 8:1 / / rw - ext4 synthetic rw\n2 1 0:9 / {cold} rw - {mount} synthetic rw\n"
+        )
+        with monkeypatch.context() as m:
+            m.setenv("TIER0_MOUNTINFO_PATH", str(info))
+            for dest in (cold, link):
+                with subtests.test(dest=dest), pytest.raises(ValueError, match="filesystem"):
+                    stage(scan, dest / "staged.json")
+
+    staged.unlink(missing_ok=True)
+    now = datetime(2026, 2, 11, 13, tzinfo=UTC)
+    monkeypatch.setattr(bridge.time, "time_ns", lambda: int(now.timestamp() * 1e9))
+    quote = {
+        "payload": scan,
+        "feed": "sip",
+        "quote": {"entry_ref": 140.0},
+        "observed_data_source": "alpaca_sip",
+        "observed_data_ts_utc_ms": scan["ts_utc_ms"],
+    }
+    monkeypatch.setattr(bridge, "fetch_live_quote_stage_inputs", lambda *a, **kw: quote)
+    for option in ("--stage-symbol", "--resolve-symbol"):
+        with subtests.test(missing_scan=option):
+            with pytest.raises(SystemExit) as exc:
+                bridge.main(
+                    [option, "NVDA", "--watchlist-path", str(wl), "--staged-path", str(staged)]
+                )
+            assert exc.value.code == 1 and not staged.exists()
+            refusal = json.loads(capsys.readouterr().out)
+            assert refusal["quote"] == quote["quote"] and not refusal["ok"]
+
+    with subtests.test("unknown ID"):
+        assert not bridge.resolve_or_stage_symbol_alert(
+            "abcdef0123456789", staged_path=staged, now_utc=now
+        )["ok"]
+    for age, side, symbol in (
+        (2, "BUY", "NVDA"),
+        (0, "SELL", "NVDA"),
+        (0, "BUY", "AMD"),
+        (0, "BUY", "NVDA"),
+    ):
+        with subtests.test(age=age, side=side, symbol=symbol):
+            wl.write_text(
+                scan_json(
+                    {
+                        "generated_at_utc": (now - timedelta(days=age)).isoformat(),
+                        "entries": [{"symbol": symbol, "side": side}],
+                    }
+                )
+            )
+            result = bridge.stage_symbol_from_live_quote(
+                "NVDA", staged_path=staged, watchlist_path=wl, venue="IBKR", now_utc=now
+            )
+            assert result["quote"] == quote["quote"]
+            if age or symbol != "NVDA" or side != "BUY":
+                assert not result["ok"] and not staged.exists()
+            else:
+                row, _ = _load_staged_tv_preset(tmp_path, result["alert_id"], for_confirmation=True)
+                assert row == result["preset"]
+                assert (
+                    json.loads(staged.read_text())["preset_contracts_by_alert_id"][
+                        result["alert_id"]
+                    ]["origin"]
+                    == "manual_scan"
+                )
+    wl.unlink()
+    with subtests.test("same ID in the display and staging stores"):
+        raw_doc = json.loads(staged.read_text())
+        row = raw_doc["presets"][0]
+        replay = tmp_path / "replay"
+        replay.write_text(json.dumps(scan))
+        assert (
+            ingest_alerts_file(replay, staged_path=staged, watchlist_path=wl)[0]["alert_id"]
+            == row["alert_id"]
+        )
+        record = bridge.load_tv_staged_preset_audit_record(db, row["alert_id"])
+        assert (
+            record
+            and record["status"] == "ACTIVE_STAGED"
+            and record["contract"]["origin"] == "manual_scan"
+        )
+        for key in (row["symbol"], row["alert_id"]):
+            assert bridge.resolve_or_stage_symbol_alert(
+                key, staged_path=staged, watchlist_path=wl, venue="IBKR", now_utc=now
+            )["reused"]
+        staged.write_text(json.dumps({"presets": [row]}))
+        for key in (row["symbol"], row["alert_id"]):
+            assert not bridge.resolve_or_stage_symbol_alert(
+                key, staged_path=staged, watchlist_path=wl, venue="IBKR", now_utc=now
+            )["ok"]
+        staged.write_text(json.dumps(raw_doc))
+
+    with subtests.test("stale symbols and IDs"):
+        doc = json.loads(staged.read_text())
+        doc["presets"][0]["staged_at_utc"] = (now - timedelta(days=7)).isoformat()
+        staged.write_text(json.dumps(doc))
+        for key in ("NVDA", doc["presets"][0]["alert_id"]):
+            refused = bridge.resolve_or_stage_symbol_alert(
+                key, staged_path=staged, watchlist_path=wl, venue="IBKR", now_utc=now
+            )
+            assert not refused["ok"] and not refused["reused"]
+        result = prune_and_archive_staged_presets(staged_path=staged, now_utc=now)
+        assert result["pruned_counts"]["EXPIRED_SESSION"] == 1
+        archived = bridge.load_tv_staged_preset_audit_record(db, doc["presets"][0]["alert_id"])
+        assert archived and archived["contract"]["origin"] == "manual_scan"
+    for bad_row in (
+        {"qty": 999},
+        {"semi_auto_confirmed": True},
+        {"trigger_price": "NaN"},
+        {"trigger_price": float("nan")},
+    ):
+        with subtests.test(bad_row=bad_row):
+            staged.unlink(missing_ok=True)
+            first = stage(scan)
+            doc = json.loads(staged.read_text())
+            doc["presets"][0].update(bad_row)
+            staged.write_text(json.dumps(doc))
+            other = stage({**scan, "symbol": "AMD"})
+            doc = json.loads(staged.read_text())
+            assert doc["presets"] == [other]
+            assert doc["refused_records"][0]["reason"]
+            assert doc["refused_records"][0]["alert_id"] == first["alert_id"]
+            record = bridge.load_tv_staged_preset_audit_record(db, first["alert_id"])
+            assert record and record["status"] != "ACTIVE_STAGED"
+
+    with subtests.test("failed publication rolls back audit"), monkeypatch.context() as m:
+        before = staged.read_bytes()
+        parquet = db.with_name("tv_staged_presets.parquet")
+        snapshot = parquet.read_bytes()
+        new = {**scan, "symbol": "MSFT"}
+        aid = validate_tv_alert_payload(new)["alert_id"]
+        replace = os.replace
+
+        def interrupt(src: Path, dst: Path) -> None:
+            if Path(dst) == staged:
+                raise OSError("failed to publish")
+            replace(src, dst)
+
+        m.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="failed to publish"):
+            stage(new)
+        assert staged.read_bytes() == before and snapshot == parquet.read_bytes()
+        assert bridge.load_tv_staged_preset_audit_record(db, aid) is None
 
 
 def test_bridge_live_intake_xnys_and_borrow_gate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -557,9 +909,16 @@ def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) 
         movers_path=movers_path, out_dir=pack_dir, venue="ALPACA", now_utc=ts
     )
     assert doc["staged_count"] == 1
+    from tier0_sota.live.execution import _load_staged_tv_preset
+
+    scan_doc = json.loads((pack_dir / "staged_scan_presets.json").read_text())
+    row = scan_doc["presets"][0]
+    assert scan_doc["preset_contracts_by_alert_id"][row["alert_id"]]["origin"] == "scan"
+    assert _load_staged_tv_preset(tmp_path, row["alert_id"], for_confirmation=True)[0] == row
 
     stage_tv_alert_preset(
-        _valid_alert(symbol="AMD"),
+        _valid_alert(data_source="alpaca_sip", symbol="AMD"),
+        origin=PresetOrigin.SCAN,
         staged_path=pack_dir / "staged_tv_presets.json",
         watchlist_path=movers_path,
     )
@@ -598,7 +957,8 @@ def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) 
 
     # Staging at manifest_dir/staged_tv_presets.json routes audit rows into tv_sota_pack DuckDB.
     stage_tv_alert_preset(
-        _valid_alert(symbol="SOXL"),
+        _valid_alert(data_source="alpaca_sip", symbol="SOXL"),
+        origin=PresetOrigin.SCAN,
         staged_path=tmp_path / "staged_tv_presets.json",
         watchlist_path=movers_path,
     )
@@ -1369,6 +1729,7 @@ def test_bridge_duckdb_migration_parquet_and_default_movers_fallback(
 
     staged = stage_tv_alert_preset(
         _valid_alert(
+            data_source="alpaca_sip",
             ts_utc_ms=ts_ms,
             side="SELL",
             session="RTH",
@@ -1384,10 +1745,12 @@ def test_bridge_duckdb_migration_parquet_and_default_movers_fallback(
             script_kind="strategy",
             order_preset_id="tight_near_lossless:RTH:PEAK_REVERSAL",
         ),
+        origin=PresetOrigin.SCAN,
         staged_path=pack_dir / "staged_tv_presets.json",
         watchlist_path=fake_wl,
         venue="IBKR",
         live_intake=True,
+        expected_source="alpaca_sip",
     )
     assert staged["darkpool_trf_ratio"] == pytest.approx(0.42)
     assert staged["script_kind"] == "strategy"
@@ -1490,9 +1853,10 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
     on_now = datetime(2026, 11, 27, 2, 22, 10, tzinfo=UTC)
     out_dir = tmp_path / "tv_sota_pack"
 
-    # Seed a Pine/manual staged alert and Paper Farm execution status to verify closed-loop merge.
+    # Seed a scan preset and Paper Farm execution status to verify closed-loop merge.
     stage_tv_alert_preset(
         _valid_alert(
+            data_source="alpaca_sip",
             symbol="MSTR",
             session="OVERNIGHT",
             order_type="STOP_LIMIT",
@@ -1502,6 +1866,7 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
             script_kind="strategy",
             order_preset_id="OVERNIGHT_24X5_IBKR",
         ),
+        origin=PresetOrigin.SCAN,
         staged_path=out_dir / "staged_tv_presets.json",
         watchlist_path=tmp_path / "unused.json",
         venue="IBKR",
@@ -1837,10 +2202,12 @@ def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
         "function tv-sync-pine",
         "function tv-copy-pure-upstream",
         "function tv-ingest",
+        "function tv-show",
         "function tv-confirm-paper",
     ):
         assert fn in ps1_src
     for retired_fn in (
+        "function tv-stage",
         "function tv-copy-omni",
         "function tv-copy-strategy",
         "function tv-copy-regime",
@@ -1863,6 +2230,10 @@ def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
 
     sh_path = REPO_ROOT / "scripts" / "tv_console.sh"
     sh_src = sh_path.read_text(encoding="utf-8")
+    for src in (sh_src, ps1_src):
+        assert "--live-intake" not in src and "LiveIntake" not in src
+        assert "--ingest-stdin" in src and "--ingest-file" in src
+    assert "--stage-symbol" not in ps1_src
     assert "9223" not in sh_src
     assert "semi_auto_confirmed=false" in sh_src
     assert "http://localhost:11420/" in sh_src
@@ -2104,6 +2475,7 @@ def test_governed_top15_uses_iex_otc_prefixes_and_preserves_separate_manual_pres
     for manual_sym in ("RKLB", "CUSTOMZ"):
         stage_tv_alert_preset(
             _valid_alert(
+                data_source="alpaca_sip",
                 symbol=manual_sym,
                 session="OVERNIGHT",
                 order_type="STOP_LIMIT",
@@ -2111,6 +2483,7 @@ def test_governed_top15_uses_iex_otc_prefixes_and_preserves_separate_manual_pres
                 stop_price=39.6,
                 limit_collar_bps=50.0,
             ),
+            origin=PresetOrigin.SCAN,
             staged_path=out_dir / "staged_tv_presets.json",
             watchlist_path=tmp_path / "unused.json",
             venue="IBKR",
@@ -2478,11 +2851,13 @@ def test_bridge_live_intake_refuses_stage5_live_venue_profile_and_mismatch(
         data_source="tradingview_pine_v6",
     )
     staged_ok = stage_tv_alert_preset(
-        rth_buy,
+        dict(rth_buy, data_source="alpaca_sip"),
+        origin=PresetOrigin.SCAN,
         staged_path=tmp_path / "staged_tv_presets.json",
         watchlist_path=tmp_path / "missing_wl.json",
         venue="ALPACA",
         live_intake=True,
+        expected_source="alpaca_sip",
     )
     assert staged_ok["venue_profile"] == "ALPACA_PAPER_1000"
     assert staged_ok["semi_auto_confirmed"] is False and staged_ok["qty"] == 1
@@ -4047,6 +4422,23 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
         encoding="utf-8",
     )
 
+    from tier0_sota.tv.bridge import staged_contract
+
+    retained = validate_tv_alert_payload(
+        _valid_alert(
+            symbol="SOXL",
+            ts_utc_ms=pre_bar_ms,
+            session="PRE_MARKET",
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            trigger_price=36.28,
+            stop_price=35.83,
+            data_source="alpaca_sip",
+        ),
+        venue="ALPACA",
+    )
+    retained["staged_at_utc"] = "2026-11-27T10:46:15+00:00"
+    retained_contract = staged_contract(retained, origin=PresetOrigin.MANUAL_SCAN)
     staged_path = pack_dir / "staged_tv_presets.json"
     staged_path.write_text(
         json.dumps(
@@ -4054,6 +4446,7 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
                 "schema_version": "tier0.staged-tv-presets.v1",
                 "updated_at_utc": "2026-11-27T10:46:15+00:00",
                 "semi_auto_confirmed": False,
+                "preset_contracts_by_alert_id": {retained["alert_id"]: retained_contract},
                 "presets": [
                     {
                         **_valid_alert(
@@ -4106,19 +4499,7 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
                         "alert_id": "1111222233334444",
                         "staged_at_utc": "2026-11-27T03:00:00+00:00",
                     },
-                    {
-                        **_valid_alert(
-                            symbol="SOXL",
-                            ts_utc_ms=pre_bar_ms,
-                            session="PRE_MARKET",
-                            venue="ALPACA",
-                            venue_profile="ALPACA_PAPER_1000",
-                            trigger_price=36.28,
-                            stop_price=35.83,
-                        ),
-                        "alert_id": "df527f1380ac1fb8",
-                        "staged_at_utc": "2026-11-27T10:46:15+00:00",
-                    },
+                    retained,
                 ],
             }
         ),
@@ -4134,7 +4515,7 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
     assert prune_res["active_session"] == "PRE_MARKET"
     assert prune_res["kept_count"] == 1
     assert prune_res["archived_count"] == 4
-    assert prune_res["kept_alert_ids"] == ["df527f1380ac1fb8"]
+    assert prune_res["kept_alert_ids"] == [retained["alert_id"]]
     assert prune_res["pruned_counts"] == {
         "EXPIRED_SESSION": 1,
         "EXECUTED_ARCHIVED": 2,
@@ -4251,6 +4632,7 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
     staged_after = json.loads(staged_path.read_text(encoding="utf-8"))
     assert staged_after["semi_auto_confirmed"] is False
     assert len(staged_after["presets"]) == 3
+    assert staged_after["preset_contracts_by_alert_id"][retained["alert_id"]] == retained_contract
     for row in staged_after["presets"]:
         assert row["session"] == "PRE_MARKET"
         assert row["venue_profile"] == "ALPACA_PAPER_1000"
@@ -4567,6 +4949,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
     now_ts = datetime(2026, 11, 27, 20, 5, 10, tzinfo=UTC)
     stage_tv_alert_preset(
         _valid_alert(
+            data_source="alpaca_sip",
             venue="ALPACA",
             symbol="COHX",
             session="AFTER_HOURS",
@@ -4575,12 +4958,14 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
             stop_price=10.26,
             limit_collar_bps=35.0,
         ),
+        origin=PresetOrigin.SCAN,
         staged_path=out_dir / "staged_tv_presets.json",
         watchlist_path=tmp_path / "unused.json",
         venue="ALPACA",
     )
     stage_tv_alert_preset(
         _valid_alert(
+            data_source="alpaca_sip",
             venue="ALPACA",
             symbol="AEHL",
             session="AFTER_HOURS",
@@ -4589,6 +4974,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
             stop_price=13.14,
             limit_collar_bps=35.0,
         ),
+        origin=PresetOrigin.SCAN,
         staged_path=out_dir / "staged_tv_presets.json",
         watchlist_path=tmp_path / "unused.json",
         venue="ALPACA",
@@ -6418,8 +6804,7 @@ def test_r4_p1_4_rth_ticket_and_grand_rank_producers_agree_on_entry_limit_stop(
         assert card["stop_now_pct"] == pytest.approx(abs(100.0 - stop))
         assert alerts_by_sym[sym]["payload"]["stop_price"] == card["tv_alert_preset"]["stop_price"]
 
-    # Both alerts stage end to end. The fictional symbols are checked against a temporary
-    # watchlist written for this test, never a manifest under the data root.
+    # Stage only the scan cards. The grand-rank examples are display only.
     wl_path = tmp_path / "wl_r4_p1_4.json"
     wl_doc = {
         "entries": [
@@ -6434,7 +6819,11 @@ def test_r4_p1_4_rth_ticket_and_grand_rank_producers_agree_on_entry_limit_stop(
         validated = validate_tv_alert_payload(payload, watchlist_manifest=wl_doc, venue="ALPACA")
         assert validated["stop_price"] == pytest.approx(stop)
         staged = stage_tv_alert_preset(
-            payload, staged_path=staged_path, watchlist_path=wl_path, venue="ALPACA"
+            by_sym[sym]["tv_alert_preset"],
+            origin=PresetOrigin.SCAN,
+            staged_path=staged_path,
+            watchlist_path=wl_path,
+            venue="ALPACA",
         )
         assert staged["session_order_presets"]["RTH"]["initial_stop_price"] == pytest.approx(stop)
     assert {p["symbol"] for p in json.loads(staged_path.read_text("utf-8"))["presets"]} == {
@@ -8415,11 +8804,11 @@ def test_console_verifies_four_current_scripts_before_sync(
             18,
         ),
         ("_tier0_fnox_paper_run(){ return 19; }", "tv_stage NVDA BUY", 19),
-        ("_tier0_python(){ echo false; }", "tv_stage NVDA BUY 100 99", 1),
+        ("_tier0_python(){ echo false; }", "tv_show NVDA BUY 100 99", 1),
         (
             "_tier0_python(){ echo fake; }; "
             "fake(){ if [[ $2 == -c ]]; then echo payload; else return 21; fi; }",
-            "tv_stage NVDA BUY 100 99",
+            "tv_show NVDA BUY 100 99",
             21,
         ),
     ]:

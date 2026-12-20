@@ -74,6 +74,7 @@ from tier0_sota.live.scanner import (
     build_live_lane_preset_bundle,
 )
 from tier0_sota.risk import MAX_STOP_LOSS_PCT
+from tier0_sota.tv.bridge import PresetOrigin
 
 # Legitimate pre-cutover OVERNIGHT BOATS instant: Thu 2026-12-03 22:00 ET.
 _PRE_CUTOVER_OVERNIGHT_BOATS_UTC = datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC)
@@ -2746,6 +2747,7 @@ def _stage_sample_tv_preset(
         payload["easy_to_borrow"] = easy_to_borrow
     return stage_tv_alert_preset(
         payload,
+        origin=PresetOrigin.SCAN,
         staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
         watchlist_path=manifest_dir / "missing_wl.json",
         venue=venue,
@@ -4330,6 +4332,11 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
             venue_profile="IBKR_PAPER_4002",
         )
     )
+    from tier0_sota.tv.bridge import staged_contract
+
+    staged_doc["preset_contracts_by_alert_id"] = {
+        p["alert_id"]: staged_contract(p, origin=PresetOrigin.SCAN) for p in staged_doc["presets"]
+    }
     staged_path.write_text(json.dumps(staged_doc), encoding="utf-8")
 
     tv_brokers = {acct: _TvConfirmBroker() for acct in ALPACA_LANE_PROFILES}

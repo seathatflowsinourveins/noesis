@@ -642,6 +642,12 @@ def test_live_and_paper_broker_margin_wiring_with_alpaca_sim(tmp_path: pathlib.P
             }
         ],
     }
+    from tier0_sota.tv.bridge import PresetOrigin, staged_contract
+
+    row = staged_doc["presets"][0]
+    staged_doc["preset_contracts_by_alert_id"] = {
+        row["alert_id"]: staged_contract(row, origin=PresetOrigin.SCAN)
+    }
     (shared_dir / "staged_tv_presets.json").write_text(json.dumps(staged_doc), encoding="utf-8")
 
     live_sim = FaultInjectingAlpacaSim(paper=False, session="RTH")
