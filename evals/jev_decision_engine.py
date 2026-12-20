@@ -61,8 +61,8 @@ System-2 LLMs synthesize"*):
    ``DECIDE_EARLY_IGNITION`` (*statistical assumption:* strict-PIT sequential
    non-overlapping horizon outcomes with exchangeable calibration bias), plus
    payoff-aligned finite-sample ``(1 - alpha)`` ``SplitConformalInterval``
-   single-trade uncertainty reporting with sealed sorted residuals and lazy
-   upstream ``mapie`` cross-check (*statistical assumption:* exchangeability of
+   single-trade uncertainty reporting with sealed sorted residuals via
+   upstream ``mapie`` (*statistical assumption:* exchangeability of
    embargoed payoff-normalized residuals), on-disk ``tier0_sota.risk`` SHA-256
    verification, and canonical SHA-256 + fail-closed HMAC-SHA256 sealed
    ``JevDecisionReceipt``.
@@ -84,7 +84,6 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import (
-    ROUND_CEILING,
     ROUND_HALF_EVEN,
     Context,
     Decimal,
@@ -93,8 +92,6 @@ from decimal import (
     Overflow,
     localcontext,
 )
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as pkg_version
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, Literal, Self, cast
@@ -4307,29 +4304,6 @@ def verify_weight_integrity_receipt(
 # ---------------------------------------------------------------------------
 
 
-class _IdentityPointPredictor:
-    """Zero-sklearn-import identity predictor for upstream MAPIE SplitConformalRegressor."""
-
-    def __init__(self) -> None:
-        self.n_features_in_ = 1
-        self.fitted_ = True
-
-    def __sklearn_is_fitted__(self) -> bool:
-        return True
-
-    def fit(self, X: Any, y: Any = None) -> Self:  # noqa: N803
-        return self
-
-    def predict(self, X: Any) -> np.ndarray:  # noqa: N803
-        return np.asarray(X, dtype=float)[:, 0]
-
-    def get_params(self, deep: bool = True) -> dict[str, Any]:
-        return {}
-
-    def set_params(self, **params: Any) -> Self:
-        return self
-
-
 class SplitConformalInterval(BaseModel):
     """Finite-sample (1 - alpha) split-conformal interval with sealed sorted residuals.
 
@@ -4370,29 +4344,148 @@ class SplitConformalInterval(BaseModel):
 
 
 def _conformal_seal_payload(ci: Mapping[str, Any]) -> dict[str, Any]:
-    """Environment-independent canonical digest payload (excludes backend/mapie_version)."""
-    return {
-        "schema_version": ci["schema_version"],
-        "track": ci["track"],
-        "alpha": ci["alpha"],
-        "target_coverage": ci["target_coverage"],
-        "n_calibration": ci["n_calibration"],
-        "order_statistic_rank": ci["order_statistic_rank"],
-        "point_pred_bps": ci["point_pred_bps"],
-        "conformal_quantile_bps": ci["conformal_quantile_bps"],
-        "lower_bps": ci["lower_bps"],
-        "upper_bps": ci["upper_bps"],
-        "interval_width_bps": ci["interval_width_bps"],
-        "decision_ts_utc": ci["decision_ts_utc"],
-        "allow_postwall_live": ci["allow_postwall_live"],
-        "calibration_horizon_seconds": ci["calibration_horizon_seconds"],
-        "calibration_window_start_utc": ci["calibration_window_start_utc"],
-        "calibration_window_end_utc": ci["calibration_window_end_utc"],
-        "calibration_timestamps_sha256": ci["calibration_timestamps_sha256"],
-        "calibration_predictions_sha256": ci["calibration_predictions_sha256"],
-        "calibration_outcomes_sha256": ci["calibration_outcomes_sha256"],
-        "calibration_residuals_sha256": ci["calibration_residuals_sha256"],
+    excluded = {
+        "backend",
+        "mapie_version",
+        "mapie_cross_checked",
+        "interval_sha256",
+        "calibration_sorted_residuals_bps",
     }
+    return {k: ci[k] for k in SplitConformalInterval.model_fields.keys() - excluded}
+
+
+def _calibration_decimal(value: Any, name: str) -> Decimal:
+    return _to_finite_decimal(
+        value, field_name=name, max_sig_digits=50, exc_cls=ReceiptVerificationError
+    )
+
+
+def _mapie_geometry(scores: tuple[Decimal, ...], point: Decimal, alpha: Decimal) -> dict[str, Any]:
+    """Apply MAPIE's finite-sample correction to ordinals so ties and Decimal digits survive."""
+    # MAPIE 1.6 exposes only float bounds through predict_interval. Use its own
+    # correction on one-based positions to recover the exact Decimal at that rank.
+    from mapie.conformity_scores import AbsoluteConformityScore
+    from mapie.utils import _compute_regression_quantile
+
+    with localcontext(_DEC_CTX):
+        coverage = _ONE - alpha
+        try:
+            ranks = np.arange(1, len(scores) + 1)
+            rank = int(_compute_regression_quantile(ranks, np.array([coverage])).item())
+        except ValueError as err:
+            raise JevDecisionEngineError("Insufficient calibration samples for alpha") from err
+        if not 1 <= rank <= len(scores):
+            raise JevDecisionEngineError("Invalid MAPIE order statistic")
+        q = scores[rank - 1]
+        lo, hi = AbsoluteConformityScore().get_estimation_distribution(
+            np.array(point), np.array([-q, q])
+        )
+        return dict(
+            target_coverage=coverage,
+            order_statistic_rank=rank,
+            conformal_quantile_bps=q,
+            lower_bps=lo,
+            upper_bps=hi,
+            interval_width_bps=hi - lo,
+        )
+
+
+class _IdentityPointPredictor:
+    """Present the caller's precomputed predictions to MAPIE without refitting."""
+
+    n_features_in_ = 1
+    fitted_ = True
+
+    def fit(self, X: Any, y: Any = None) -> Self:
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        return X[:, 0]
+
+
+def _mapie_attestation(
+    preds: list[Decimal], outcomes: list[Decimal], coverage: Decimal, targets: tuple[Decimal, ...]
+) -> str | None:
+    # The v1 backend records whether the regressor confirmed the exact Decimal seal.
+    with localcontext(_DEC_CTX):
+        if len(preds) <= max(_ONE / coverage, _ONE / (_ONE - coverage)):
+            return None
+    try:
+        from mapie import __version__
+        from mapie.regression import SplitConformalRegressor
+    except ImportError:
+        return None
+    except Exception as err:
+        raise JevDecisionEngineError(f"MAPIE import failed unexpectedly: {err}") from err
+    try:
+        model = SplitConformalRegressor(
+            estimator=cast(Any, _IdentityPointPredictor()),
+            confidence_level=float(coverage),
+            prefit=True,
+        )
+        model.conformalize(np.asarray(preds, float)[:, None], np.asarray(outcomes, float))
+        # Absolute scores are translation invariant. Center at zero to avoid point cancellation.
+        _, intervals = model.predict_interval(np.zeros((1, 1)))
+        lo, hi = map(float, intervals[0, :, 0])
+        if (
+            not (math.isfinite(lo) and math.isfinite(hi) and lo <= 0 <= hi)
+            or not np.isclose(
+                (hi - lo) / 2,
+                np.asarray(targets, float),
+                rtol=0,
+                atol=1e-6 * max(1, float(targets[0])),
+            ).any()
+        ):
+            raise ValueError("invalid or divergent MAPIE interval")
+        return __version__
+    except Exception as err:
+        raise JevDecisionEngineError(f"MAPIE cross-check failed: {err}") from err
+
+
+def _calibration_window(
+    start: datetime, end: datetime, decision: datetime, horizon: int, live: bool
+) -> None:
+    for stamp in (start, end, decision):
+        _format_utc_datetime(stamp)
+    assert_pit_holdout_seal(decision, allow_postwall_live=live)
+    _assert_window_excludes_sealed_holdout(
+        start, end, allow_postwall_live=live, label="Calibration window"
+    )
+    earliest = start.astimezone(UTC) + timedelta(seconds=horizon)
+    if not earliest <= end.astimezone(UTC) < decision.astimezone(UTC):
+        raise PitIntegrityError("Embargo/causality leakage in calibration window")
+
+
+def _verify_calibration_binding(
+    bound: SplitConformalInterval | MeanEdgeConfidenceBound,
+    track: TrackName | None,
+    decision: datetime | None,
+    live: bool | None,
+    max_alpha: Decimal | None,
+    min_horizon: int,
+) -> Decimal:
+    horizon = bound.calibration_horizon_seconds
+    if type(bound.allow_postwall_live) is not bool:
+        raise ReceiptVerificationError("Calibration allow_postwall_live must be bool")
+    if type(horizon) is not int or horizon < min_horizon:
+        raise PitIntegrityError(f"calibration_horizon_seconds must be an int >= {min_horizon}")
+    alpha = _require_open_unit_interval(bound.alpha, field_name="alpha", max_sig_digits=50)
+    if max_alpha is not None and alpha > max_alpha:
+        raise ReceiptVerificationError(f"Calibration alpha={alpha} exceeds cap {max_alpha}")
+    _calibration_window(
+        bound.calibration_window_start_utc,
+        bound.calibration_window_end_utc,
+        bound.decision_ts_utc,
+        horizon,
+        bound.allow_postwall_live,
+    )
+    if track is not None and bound.track != track:
+        raise ReceiptVerificationError("Calibration track mismatch")
+    if live is not None and bound.allow_postwall_live is not live:
+        raise ReceiptVerificationError("Calibration allow_postwall_live mismatch")
+    if decision is not None and bound.decision_ts_utc.astimezone(UTC) != decision.astimezone(UTC):
+        raise ReceiptVerificationError("Calibration decision_ts_utc mismatch")
+    return alpha
 
 
 def verify_split_conformal_interval(
@@ -4406,134 +4499,42 @@ def verify_split_conformal_interval(
     min_horizon_seconds: int = 0,
     forbid_zero_quantile: bool = False,
 ) -> bool:
-    """Re-verify finite-sample rank, sealed residuals, quantile, attestation consistency, & PIT."""
+    """Revalidate even untrusted model_copy/model_construct receipts."""
     if not isinstance(ci, SplitConformalInterval):
         raise ReceiptVerificationError("Expected SplitConformalInterval")
-    if ci.schema_version != "tier0.split-conformal-interval.v1":
-        raise ReceiptVerificationError("Invalid SplitConformalInterval.schema_version")
-    if type(ci.allow_postwall_live) is not bool or type(ci.mapie_cross_checked) is not bool:
-        raise ReceiptVerificationError("SplitConformalInterval boolean fields must be strict bool")
-    if type(ci.n_calibration) is not int or type(ci.order_statistic_rank) is not int:
-        raise ReceiptVerificationError("SplitConformalInterval counts must be strict ints")
-    if type(ci.calibration_horizon_seconds) is not int or (
-        ci.calibration_horizon_seconds < min_horizon_seconds
-    ):
-        raise PitIntegrityError(
-            f"calibration_horizon_seconds must be an int >= {min_horizon_seconds}"
+    fields = _extract_model_fields(ci, SplitConformalInterval, exc_cls=ReceiptVerificationError)
+    alpha = _verify_calibration_binding(
+        ci,
+        expected_track,
+        expected_decision_ts_utc,
+        expected_allow_postwall_live,
+        max_alpha,
+        min_horizon_seconds,
+    )
+    try:
+        SplitConformalInterval.model_validate(fields, strict=True)
+        scores = tuple(
+            _calibration_decimal(v, "residual") for v in ci.calibration_sorted_residuals_bps
         )
-
-    # P1-3: Mutual consistency of MAPIE attestation fields
+        if len(scores) != ci.n_calibration or scores != tuple(sorted(scores)) or scores[0] < 0:
+            raise ReceiptVerificationError("Invalid sorted calibration residuals")
+        geometry = _mapie_geometry(scores, ci.point_pred_bps, alpha)
+    except ValueError as err:
+        raise ReceiptVerificationError(str(err)) from err
     is_mapie = ci.backend == "mapie_split_conformal"
-    if ci.backend not in {"mapie_split_conformal", "stdlib_exact_split_conformal"}:
-        raise ReceiptVerificationError(f"Unsupported conformal backend: {ci.backend!r}")
-    if (ci.mapie_cross_checked is not is_mapie) or ((ci.mapie_version is not None) is not is_mapie):
-        raise ReceiptVerificationError(
-            "Inconsistent MAPIE attestation fields (backend, mapie_version, mapie_cross_checked)"
-        )
-
-    if expected_track is not None and ci.track != expected_track:
-        raise ReceiptVerificationError(
-            f"SplitConformalInterval.track {ci.track!r} != expected {expected_track!r}"
-        )
-
-    alpha = _require_open_unit_interval(ci.alpha, field_name="alpha", max_sig_digits=50)
-    if max_alpha is not None and alpha > max_alpha:
-        raise ReceiptVerificationError(f"SplitConformalInterval alpha={alpha} > cap {max_alpha}")
-
-    # P1-2: Re-verify sorted residuals digest & recompute conformal_quantile_bps directly!
-    if len(ci.calibration_sorted_residuals_bps) != ci.n_calibration:
-        raise ReceiptVerificationError("calibration_sorted_residuals_bps length != n_calibration")
-    prev_res = _ZERO
-    for idx, r_val in enumerate(ci.calibration_sorted_residuals_bps):
-        r_dec = _to_finite_decimal(
-            r_val,
-            field_name=f"calibration_sorted_residuals_bps[{idx}]",
-            exc_cls=ReceiptVerificationError,
-            max_sig_digits=50,
-        )
-        if r_dec < _ZERO or (idx > 0 and r_dec < prev_res):
-            raise ReceiptVerificationError(
-                "calibration_sorted_residuals_bps must be sorted non-negative Decimals"
-            )
-        prev_res = r_dec
-    recomp_res_sha = canonical_sha256(ci.calibration_sorted_residuals_bps)
-    if not _safe_compare_digest(ci.calibration_residuals_sha256, recomp_res_sha):
-        raise ReceiptVerificationError("calibration_residuals_sha256 mismatch")
-
-    with localcontext(_DEC_CTX):
-        expected_cov = _ONE - alpha
-        if ci.target_coverage != expected_cov:
-            raise ReceiptVerificationError("SplitConformalInterval target_coverage != 1 - alpha")
-        expected_rank = int(
-            (Decimal(ci.n_calibration + 1) * expected_cov).to_integral_value(rounding=ROUND_CEILING)
-        )
-        if not (1 <= expected_rank <= ci.n_calibration) or ci.order_statistic_rank != expected_rank:
-            raise ReceiptVerificationError(
-                f"SplitConformalInterval rank mismatch: expected {expected_rank}, "
-                f"got {ci.order_statistic_rank}"
-            )
-        recomp_quantile = ci.calibration_sorted_residuals_bps[expected_rank - 1]
-        if ci.conformal_quantile_bps != recomp_quantile:
-            raise ReceiptVerificationError(
-                f"conformal_quantile_bps mismatch: expected {recomp_quantile}, "
-                f"got {ci.conformal_quantile_bps}"
-            )
-        if forbid_zero_quantile and ci.conformal_quantile_bps <= _ZERO:
-            raise ReceiptVerificationError(
-                "Degenerate zero conformal quantile rejected (predictions == outcomes)"
-            )
-        expected_lo = ci.point_pred_bps - ci.conformal_quantile_bps
-        expected_hi = ci.point_pred_bps + ci.conformal_quantile_bps
-        expected_w = expected_hi - expected_lo
-        if (
-            ci.conformal_quantile_bps < _ZERO
-            or ci.lower_bps != expected_lo
-            or ci.upper_bps != expected_hi
-            or ci.interval_width_bps != expected_w
-        ):
-            raise ReceiptVerificationError("SplitConformalInterval geometry mismatch")
-
-    _format_utc_datetime(ci.decision_ts_utc)
-    _format_utc_datetime(ci.calibration_window_start_utc)
-    _format_utc_datetime(ci.calibration_window_end_utc)
-    assert_pit_holdout_seal(ci.decision_ts_utc, allow_postwall_live=ci.allow_postwall_live)
-    _assert_window_excludes_sealed_holdout(
-        ci.calibration_window_start_utc,
-        ci.calibration_window_end_utc,
-        allow_postwall_live=ci.allow_postwall_live,
-        label="Split-conformal calibration window",
-    )
-    min_realized_end = ci.calibration_window_start_utc.astimezone(UTC) + timedelta(
-        seconds=ci.calibration_horizon_seconds
-    )
-    if ci.calibration_window_end_utc.astimezone(UTC) < min_realized_end:
-        raise PitIntegrityError(
-            "calibration_window_end_utc < calibration_window_start_utc + horizon"
-        )
-    if ci.calibration_window_end_utc.astimezone(UTC) >= ci.decision_ts_utc.astimezone(UTC):
-        raise PitIntegrityError(
-            "calibration_window_end_utc must strictly precede decision_ts_utc (horizon embargo)"
-        )
-
-    if expected_point_pred_bps is not None and ci.point_pred_bps != expected_point_pred_bps:
-        raise ReceiptVerificationError("SplitConformalInterval point_pred_bps not bound to net_ev")
-    if expected_decision_ts_utc is not None and ci.decision_ts_utc.astimezone(
-        UTC
-    ) != expected_decision_ts_utc.astimezone(UTC):
-        raise ReceiptVerificationError("SplitConformalInterval decision_ts_utc mismatch")
+    if ci.mapie_cross_checked != is_mapie or (ci.mapie_version is not None) != is_mapie:
+        raise ReceiptVerificationError("Inconsistent MAPIE attestation fields")
+    if forbid_zero_quantile and ci.conformal_quantile_bps == _ZERO:
+        raise ReceiptVerificationError("Degenerate zero conformal quantile rejected")
     if (
-        expected_allow_postwall_live is not None
-        and ci.allow_postwall_live is not expected_allow_postwall_live
-    ):
-        raise ReceiptVerificationError("SplitConformalInterval allow_postwall_live mismatch")
-
-    expected_sha = canonical_sha256(
-        _conformal_seal_payload(
-            _extract_model_fields(ci, SplitConformalInterval, exc_cls=ReceiptVerificationError)
+        any(fields[k] != v for k, v in geometry.items())
+        or (expected_point_pred_bps is not None and ci.point_pred_bps != expected_point_pred_bps)
+        or not _safe_compare_digest(ci.calibration_residuals_sha256, canonical_sha256(scores))
+        or not _safe_compare_digest(
+            ci.interval_sha256, canonical_sha256(_conformal_seal_payload(fields))
         )
-    )
-    if not _safe_compare_digest(ci.interval_sha256, expected_sha):
-        raise ReceiptVerificationError("SplitConformalInterval SHA-256 mismatch")
+    ):
+        raise ReceiptVerificationError("SplitConformalInterval geometry, binding or seal mismatch")
     return True
 
 
@@ -4551,216 +4552,78 @@ def compute_split_conformal_interval(
     allow_zero_quantile: bool = False,
     use_mapie: bool = True,
 ) -> SplitConformalInterval:
-    """Compute finite-sample (1 - alpha) split-conformal interval in bps with mandatory PIT seal.
+    """Seal the MAPIE interval. use_mapie controls the additional regression attestation."""
+    from mapie.conformity_scores import AbsoluteConformityScore
 
-    Seals the exact order statistic ``X_(ceil((n+1)*(1-alpha)))`` and sorted residuals.
-    When ``use_mapie=True`` and ``n > max(1/alpha, 1/(1-alpha))``, lazily runs upstream
-    ``mapie.regression.SplitConformalRegressor`` as a cross-check (accepting either exact
-    ``X_(k)`` or conservative ``method="higher"`` ``X_(k+1)`` across MAPIE versions, while
-    wrapping MAPIE/sklearn errors cleanly into ``JevDecisionEngineError``).
-    """
     if type(use_mapie) is not bool or type(allow_zero_quantile) is not bool:
         raise JevDecisionEngineError("use_mapie and allow_zero_quantile must be strict bools")
     if type(allow_postwall_live) is not bool:
         raise PitIntegrityError("allow_postwall_live must be a strict bool")
     if type(calibration_horizon_seconds) is not int or calibration_horizon_seconds < 0:
         raise PitIntegrityError("calibration_horizon_seconds must be a non-negative int")
-
-    point_dec = _to_finite_decimal(point_pred_bps, field_name="point_pred_bps", max_sig_digits=50)
-    alpha_dec = _require_open_unit_interval(
-        alpha, field_name="alpha", exc_cls=JevDecisionEngineError
-    )
-    if len(calibration_predictions_bps) != len(calibration_outcomes_bps):
-        raise JevDecisionEngineError(
-            "calibration_predictions_bps and calibration_outcomes_bps must have equal length"
-        )
     n = len(calibration_predictions_bps)
-    if n < 2:
-        raise JevDecisionEngineError(
-            f"Split-conformal requires n >= 2 calibration samples, got {n}"
-        )
-    if len(calibration_timestamps_utc) != n:
-        raise PitIntegrityError(
-            "Mandatory calibration_timestamps_utc length must match calibration samples"
-        )
-
-    with localcontext(_DEC_CTX):
-        coverage_dec = _ONE - alpha_dec
-        rank_k = int((Decimal(n + 1) * coverage_dec).to_integral_value(rounding=ROUND_CEILING))
-        if not (1 <= rank_k <= n):
-            raise JevDecisionEngineError(
-                f"Insufficient calibration samples n={n} for split-conformal alpha={alpha_dec} "
-                f"(ceil((n+1)*(1-alpha))={rank_k} > n)"
-            )
-        mapie_domain_ok = (Decimal(n) > (_ONE / alpha_dec)) and (Decimal(n) > (_ONE / coverage_dec))
-
-    _format_utc_datetime(decision_ts_utc)
-    assert_pit_holdout_seal(decision_ts_utc, allow_postwall_live=allow_postwall_live)
-    decision_utc = decision_ts_utc.astimezone(UTC)
-    horizon_delta = timedelta(seconds=calibration_horizon_seconds)
-
-    cal_start_utcs: list[datetime] = []
-    cal_realized_utcs: list[datetime] = []
-    for idx, cal_ts in enumerate(calibration_timestamps_utc):
-        _format_utc_datetime(cal_ts)
-        assert_pit_holdout_seal(cal_ts, allow_postwall_live=allow_postwall_live)
-        realized_ts = cal_ts.astimezone(UTC) + horizon_delta
-        assert_pit_holdout_seal(realized_ts, allow_postwall_live=allow_postwall_live)
-        if realized_ts >= decision_utc:
-            raise PitIntegrityError(
-                f"Embargo/causality leakage in calibration_timestamps_utc[{idx}]: "
-                f"realized={_format_utc_datetime(realized_ts)} >= "
-                f"decision={_format_utc_datetime(decision_utc)}"
-            )
-        cal_start_utcs.append(cal_ts.astimezone(UTC))
-        cal_realized_utcs.append(realized_ts)
-
-    window_start = min(cal_start_utcs)
-    window_end = max(cal_realized_utcs)
-    _assert_window_excludes_sealed_holdout(
-        window_start,
-        window_end,
-        allow_postwall_live=allow_postwall_live,
-        label="Split-conformal calibration window",
+    if n < 2 or n != len(calibration_outcomes_bps):
+        raise JevDecisionEngineError("Split-conformal requires n >= 2 equal-length samples")
+    timestamps = tuple(calibration_timestamps_utc)
+    if len(timestamps) != n:
+        raise PitIntegrityError("Mandatory calibration_timestamps_utc length mismatch")
+    # UTC extrema cover every start and realized timestamp, including holdout straddles.
+    stamps = [_format_utc_datetime(ts) for ts in timestamps]
+    starts = [ts.astimezone(UTC) for ts in timestamps]
+    start = min(starts)
+    end = max(starts) + timedelta(seconds=calibration_horizon_seconds)
+    _calibration_window(
+        start, end, decision_ts_utc, calibration_horizon_seconds, allow_postwall_live
     )
-    cal_ts_sha = canonical_sha256([_format_utc_datetime(ts) for ts in cal_start_utcs])
-
-    pred_decs = [
-        _to_finite_decimal(v, field_name=f"calibration_predictions_bps[{i}]", max_sig_digits=50)
-        for i, v in enumerate(calibration_predictions_bps)
+    point = _to_finite_decimal(point_pred_bps, field_name="point_pred_bps", max_sig_digits=50)
+    level = _require_open_unit_interval(alpha, field_name="alpha", exc_cls=JevDecisionEngineError)
+    preds = [
+        _to_finite_decimal(v, field_name="prediction", max_sig_digits=50)
+        for v in calibration_predictions_bps
     ]
-    out_decs = [
-        _to_finite_decimal(v, field_name=f"calibration_outcomes_bps[{i}]", max_sig_digits=50)
-        for i, v in enumerate(calibration_outcomes_bps)
+    outcomes = [
+        _to_finite_decimal(v, field_name="outcome", max_sig_digits=50)
+        for v in calibration_outcomes_bps
     ]
-    preds_sha = canonical_sha256(pred_decs)
-    outs_sha = canonical_sha256(out_decs)
-
     with localcontext(_DEC_CTX):
-        residuals = tuple(
-            sorted(abs(y - y_hat) for y, y_hat in zip(out_decs, pred_decs, strict=True))
+        signed = AbsoluteConformityScore().get_signed_conformity_scores(
+            np.asarray(outcomes), np.asarray(preds)
         )
-        exact_quantile = residuals[rank_k - 1]
-    if not allow_zero_quantile and exact_quantile <= _ZERO:
-        raise JevDecisionEngineError(
-            "Degenerate zero conformal quantile rejected (calibration predictions == outcomes)"
-        )
-    res_sha = canonical_sha256(residuals)
-
-    backend: ConformalBackend = "stdlib_exact_split_conformal"
-    mapie_ver: str | None = None
-    mapie_cross_checked = False
-
-    if use_mapie and mapie_domain_ok:
-        try:
-            from mapie.regression import SplitConformalRegressor
-        except ImportError:
-            SplitConformalRegressor = None  # type: ignore[assignment]
-        except Exception as err:
-            raise JevDecisionEngineError(f"MAPIE import failed unexpectedly: {err}") from err
-
-        if SplitConformalRegressor is not None:
-            try:
-                try:
-                    mapie_ver = pkg_version("mapie")
-                except PackageNotFoundError:
-                    mapie_ver = "installed"
-
-                x_cal = np.array([float(v) for v in pred_decs], dtype=float).reshape(-1, 1)
-                y_cal = np.array([float(v) for v in out_decs], dtype=float)
-                scr = SplitConformalRegressor(
-                    estimator=cast("Any", _IdentityPointPredictor()),
-                    confidence_level=float(coverage_dec),
-                    conformity_score="absolute",
-                    prefit=True,
-                )
-                scr.conformalize(x_cal, y_cal)
-                _, y_pis = scr.predict_interval(np.array([[float(point_dec)]], dtype=float))
-                mapie_lo = float(y_pis[0, 0, 0])
-                mapie_hi = float(y_pis[0, 1, 0])
-            except (
-                ValueError,
-                TypeError,
-                RuntimeError,
-                AttributeError,
-                IndexError,
-                KeyError,
-                ArithmeticError,
-            ) as err:
-                raise JevDecisionEngineError(f"MAPIE cross-check failed: {err}") from err
-
-            if not (math.isfinite(mapie_lo) and math.isfinite(mapie_hi) and mapie_hi >= mapie_lo):
-                raise JevDecisionEngineError("MAPIE returned non-finite or inverted interval")
-            with localcontext(_DEC_CTX):
-                mapie_halfwidth = (Decimal(str(mapie_hi)) - Decimal(str(mapie_lo))) / _TWO
-                tol = Decimal("1e-6") * max(_ONE, abs(exact_quantile))
-                allowed_targets = [exact_quantile]
-                if rank_k < n:
-                    allowed_targets.append(residuals[rank_k])  # conservative method="higher"
-                if not any(abs(mapie_halfwidth - tgt) <= tol for tgt in allowed_targets):
-                    raise JevDecisionEngineError(
-                        f"MAPIE cross-check diverged from valid finite-sample quantiles "
-                        f"{allowed_targets}: got mapie={mapie_halfwidth}"
-                    )
-            backend = "mapie_split_conformal"
-            mapie_cross_checked = True
-
-    with localcontext(_DEC_CTX):
-        lower_bps = point_dec - exact_quantile
-        upper_bps = point_dec + exact_quantile
-        width_bps = upper_bps - lower_bps
-
-    interval_sha = canonical_sha256(
-        _conformal_seal_payload(
-            {
-                "schema_version": "tier0.split-conformal-interval.v1",
-                "track": track,
-                "alpha": alpha_dec,
-                "target_coverage": coverage_dec,
-                "n_calibration": n,
-                "order_statistic_rank": rank_k,
-                "point_pred_bps": point_dec,
-                "conformal_quantile_bps": exact_quantile,
-                "lower_bps": lower_bps,
-                "upper_bps": upper_bps,
-                "interval_width_bps": width_bps,
-                "decision_ts_utc": decision_utc,
-                "allow_postwall_live": allow_postwall_live,
-                "calibration_horizon_seconds": calibration_horizon_seconds,
-                "calibration_window_start_utc": window_start,
-                "calibration_window_end_utc": window_end,
-                "calibration_timestamps_sha256": cal_ts_sha,
-                "calibration_predictions_sha256": preds_sha,
-                "calibration_outcomes_sha256": outs_sha,
-                "calibration_residuals_sha256": res_sha,
-            }
-        )
+        scores = tuple(np.sort(np.abs(signed), kind="stable"))
+    geometry = _mapie_geometry(scores, point, level)
+    if not allow_zero_quantile and geometry["conformal_quantile_bps"] == _ZERO:
+        raise JevDecisionEngineError("Degenerate zero conformal quantile rejected")
+    # Older conservative regressors can return the next order statistic.
+    k = geometry["order_statistic_rank"]
+    version = (
+        _mapie_attestation(preds, outcomes, geometry["target_coverage"], scores[k - 1 : k + 1])
+        if use_mapie
+        else None
     )
-    return SplitConformalInterval(
+    fields: dict[str, Any] = dict(
+        schema_version="tier0.split-conformal-interval.v1",
         track=track,
-        backend=backend,
-        mapie_version=mapie_ver,
-        mapie_cross_checked=mapie_cross_checked,
-        alpha=alpha_dec,
-        target_coverage=coverage_dec,
+        alpha=level,
         n_calibration=n,
-        order_statistic_rank=rank_k,
-        point_pred_bps=point_dec,
-        conformal_quantile_bps=exact_quantile,
-        lower_bps=lower_bps,
-        upper_bps=upper_bps,
-        interval_width_bps=width_bps,
-        decision_ts_utc=decision_utc,
+        point_pred_bps=point,
+        decision_ts_utc=decision_ts_utc.astimezone(UTC),
         allow_postwall_live=allow_postwall_live,
         calibration_horizon_seconds=calibration_horizon_seconds,
-        calibration_window_start_utc=window_start,
-        calibration_window_end_utc=window_end,
-        calibration_timestamps_sha256=cal_ts_sha,
-        calibration_predictions_sha256=preds_sha,
-        calibration_outcomes_sha256=outs_sha,
-        calibration_sorted_residuals_bps=residuals,
-        calibration_residuals_sha256=res_sha,
-        interval_sha256=interval_sha,
+        calibration_window_start_utc=start,
+        calibration_window_end_utc=end,
+        calibration_timestamps_sha256=canonical_sha256(stamps),
+        calibration_predictions_sha256=canonical_sha256(preds),
+        calibration_outcomes_sha256=canonical_sha256(outcomes),
+        calibration_residuals_sha256=canonical_sha256(scores),
+        **geometry,
+    )
+    return SplitConformalInterval(
+        **fields,
+        calibration_sorted_residuals_bps=scores,
+        interval_sha256=canonical_sha256(_conformal_seal_payload(fields)),
+        backend="mapie_split_conformal" if version else "stdlib_exact_split_conformal",
+        mapie_version=version,
+        mapie_cross_checked=version is not None,
     )
 
 
@@ -4866,33 +4729,7 @@ class MeanEdgeConfidenceBound(BaseModel):
 
 
 def _mean_edge_seal_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "schema_version": fields["schema_version"],
-        "method": fields["method"],
-        "track": fields["track"],
-        "alpha": fields["alpha"],
-        "component_alpha": fields["component_alpha"],
-        "target_confidence": fields["target_confidence"],
-        "n_calibration": fields["n_calibration"],
-        "empirical_win_rate": fields["empirical_win_rate"],
-        "mean_predicted_prob": fields["mean_predicted_prob"],
-        "mean_prob_bias": fields["mean_prob_bias"],
-        "prob_bias_radius": fields["prob_bias_radius"],
-        "mean_predicted_ev_bps": fields["mean_predicted_ev_bps"],
-        "mean_realized_edge_bps": fields["mean_realized_edge_bps"],
-        "cohort_realized_radius_bps": fields["cohort_realized_radius_bps"],
-        "cohort_realized_lcb_bps": fields["cohort_realized_lcb_bps"],
-        "current_point_ev_bps": fields["current_point_ev_bps"],
-        "current_payoff_span_bps": fields["current_payoff_span_bps"],
-        "bias_adjusted_lcb_bps": fields["bias_adjusted_lcb_bps"],
-        "mean_edge_lcb_bps": fields["mean_edge_lcb_bps"],
-        "decision_ts_utc": fields["decision_ts_utc"],
-        "allow_postwall_live": fields["allow_postwall_live"],
-        "calibration_horizon_seconds": fields["calibration_horizon_seconds"],
-        "calibration_window_start_utc": fields["calibration_window_start_utc"],
-        "calibration_window_end_utc": fields["calibration_window_end_utc"],
-        "calibration_rows_sha256": fields["calibration_rows_sha256"],
-    }
+    return {k: fields[k] for k in MeanEdgeConfidenceBound.model_fields if k != "bound_sha256"}
 
 
 def verify_mean_edge_confidence_bound(
@@ -4920,40 +4757,23 @@ def verify_mean_edge_confidence_bound(
         raise ReceiptVerificationError(
             f"Unsupported MeanEdgeConfidenceBound method: {bound.method!r}"
         )
-    if type(bound.allow_postwall_live) is not bool:
-        raise ReceiptVerificationError("MeanEdgeConfidenceBound.allow_postwall_live must be bool")
     if type(bound.n_calibration) is not int or bound.n_calibration < 2:
         raise ReceiptVerificationError("MeanEdgeConfidenceBound.n_calibration must be int >= 2")
-    if (
-        type(bound.calibration_horizon_seconds) is not int
-        or bound.calibration_horizon_seconds < min_horizon_seconds
-    ):
-        raise PitIntegrityError(
-            f"MeanEdgeConfidenceBound.calibration_horizon_seconds must be >= {min_horizon_seconds}"
-        )
-    if expected_track is not None and bound.track != expected_track:
-        raise ReceiptVerificationError(
-            f"MeanEdgeConfidenceBound.track {bound.track!r} != expected {expected_track!r}"
-        )
-
-    alpha = _require_open_unit_interval(bound.alpha, field_name="alpha", max_sig_digits=50)
-    if max_alpha is not None and alpha > max_alpha:
-        raise ReceiptVerificationError(
-            f"MeanEdgeConfidenceBound alpha={alpha} exceeds cap {max_alpha}"
-        )
-
+    alpha = _verify_calibration_binding(
+        bound,
+        expected_track,
+        expected_decision_ts_utc,
+        expected_allow_postwall_live,
+        max_alpha,
+        min_horizon_seconds,
+    )
     comp_alpha = _require_open_unit_interval(
         bound.component_alpha, field_name="component_alpha", max_sig_digits=50
     )
     target_conf = _require_open_unit_interval(
         bound.target_confidence, field_name="target_confidence", max_sig_digits=50
     )
-    emp_win = _to_finite_decimal(
-        bound.empirical_win_rate,
-        field_name="empirical_win_rate",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
+    emp_win = _calibration_decimal(bound.empirical_win_rate, "empirical_win_rate")
     if not (_ZERO <= emp_win <= _ONE):
         raise ReceiptVerificationError("empirical_win_rate must lie in [0, 1]")
     mean_pred_p = _require_open_unit_interval(
@@ -4962,66 +4782,18 @@ def verify_mean_edge_confidence_bound(
         exc_cls=ReceiptVerificationError,
         max_sig_digits=50,
     )
-    mean_bias = _to_finite_decimal(
-        bound.mean_prob_bias,
-        field_name="mean_prob_bias",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
+    mean_bias = _calibration_decimal(bound.mean_prob_bias, "mean_prob_bias")
+    bias_rad = _calibration_decimal(bound.prob_bias_radius, "prob_bias_radius")
+    _calibration_decimal(bound.mean_predicted_ev_bps, "mean_predicted_ev_bps")
+    mean_realized = _calibration_decimal(bound.mean_realized_edge_bps, "mean_realized_edge_bps")
+    cohort_rad = _calibration_decimal(
+        bound.cohort_realized_radius_bps, "cohort_realized_radius_bps"
     )
-    bias_rad = _to_finite_decimal(
-        bound.prob_bias_radius,
-        field_name="prob_bias_radius",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
-    _to_finite_decimal(
-        bound.mean_predicted_ev_bps,
-        field_name="mean_predicted_ev_bps",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
-    mean_realized = _to_finite_decimal(
-        bound.mean_realized_edge_bps,
-        field_name="mean_realized_edge_bps",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
-    cohort_rad = _to_finite_decimal(
-        bound.cohort_realized_radius_bps,
-        field_name="cohort_realized_radius_bps",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
-    cohort_lcb = _to_finite_decimal(
-        bound.cohort_realized_lcb_bps,
-        field_name="cohort_realized_lcb_bps",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
-    curr_ev = _to_finite_decimal(
-        bound.current_point_ev_bps,
-        field_name="current_point_ev_bps",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
-    curr_span = _to_finite_decimal(
-        bound.current_payoff_span_bps,
-        field_name="current_payoff_span_bps",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
-    bias_lcb = _to_finite_decimal(
-        bound.bias_adjusted_lcb_bps,
-        field_name="bias_adjusted_lcb_bps",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
-    final_lcb = _to_finite_decimal(
-        bound.mean_edge_lcb_bps,
-        field_name="mean_edge_lcb_bps",
-        exc_cls=ReceiptVerificationError,
-        max_sig_digits=50,
-    )
+    cohort_lcb = _calibration_decimal(bound.cohort_realized_lcb_bps, "cohort_realized_lcb_bps")
+    curr_ev = _calibration_decimal(bound.current_point_ev_bps, "current_point_ev_bps")
+    curr_span = _calibration_decimal(bound.current_payoff_span_bps, "current_payoff_span_bps")
+    bias_lcb = _calibration_decimal(bound.bias_adjusted_lcb_bps, "bias_adjusted_lcb_bps")
+    final_lcb = _calibration_decimal(bound.mean_edge_lcb_bps, "mean_edge_lcb_bps")
     if cohort_rad <= _ZERO or bias_rad <= _ZERO or curr_span <= _ZERO:
         raise ReceiptVerificationError("MeanEdgeConfidenceBound radii and payoff span must be > 0")
 
@@ -5050,37 +4822,6 @@ def verify_mean_edge_confidence_bound(
         if abs(final_lcb - exp_final_lcb) > tol:
             raise ReceiptVerificationError("MeanEdgeConfidenceBound mean_edge_lcb_bps mismatch")
 
-    _format_utc_datetime(bound.decision_ts_utc)
-    _format_utc_datetime(bound.calibration_window_start_utc)
-    _format_utc_datetime(bound.calibration_window_end_utc)
-    assert_pit_holdout_seal(bound.decision_ts_utc, allow_postwall_live=bound.allow_postwall_live)
-    _assert_window_excludes_sealed_holdout(
-        bound.calibration_window_start_utc,
-        bound.calibration_window_end_utc,
-        allow_postwall_live=bound.allow_postwall_live,
-        label="Mean-edge calibration window",
-    )
-    min_realized_end = bound.calibration_window_start_utc.astimezone(UTC) + timedelta(
-        seconds=bound.calibration_horizon_seconds
-    )
-    if bound.calibration_window_end_utc.astimezone(UTC) < min_realized_end:
-        raise PitIntegrityError(
-            "MeanEdgeConfidenceBound calibration_window_end_utc < start + horizon"
-        )
-    if bound.calibration_window_end_utc.astimezone(UTC) >= bound.decision_ts_utc.astimezone(UTC):
-        raise PitIntegrityError(
-            "MeanEdgeConfidenceBound calibration_window_end_utc >= decision_ts_utc"
-        )
-
-    if expected_decision_ts_utc is not None and bound.decision_ts_utc.astimezone(
-        UTC
-    ) != expected_decision_ts_utc.astimezone(UTC):
-        raise ReceiptVerificationError("MeanEdgeConfidenceBound decision_ts_utc mismatch")
-    if (
-        expected_allow_postwall_live is not None
-        and bound.allow_postwall_live is not expected_allow_postwall_live
-    ):
-        raise ReceiptVerificationError("MeanEdgeConfidenceBound allow_postwall_live mismatch")
     if expected_point_ev_bps is not None and abs(curr_ev - expected_point_ev_bps) > tol:
         raise ReceiptVerificationError("MeanEdgeConfidenceBound current_point_ev_bps mismatch")
     if expected_payoff_span_bps is not None and abs(curr_span - expected_payoff_span_bps) > tol:
@@ -6466,37 +6207,20 @@ def _verify_receipt_core(
             "JevDecisionReceipt mean_edge_bound disagrees with sealed calibration_rows"
         )
 
-    exp_ts_sha = canonical_sha256([_format_utc_datetime(ts) for ts in evaluated_cal["start_utcs"]])
-    exp_preds_sha = canonical_sha256(evaluated_cal["aligned_preds"])
-    exp_outs_sha = canonical_sha256(evaluated_cal["aligned_outcomes"])
-    with localcontext(_DEC_CTX):
-        exp_sorted_res = tuple(
-            sorted(
-                abs(y - y_hat)
-                for y, y_hat in zip(
-                    evaluated_cal["aligned_outcomes"],
-                    evaluated_cal["aligned_preds"],
-                    strict=True,
-                )
-            )
-        )
-    if (
-        receipt.conformal_interval.n_calibration != len(evaluated_cal["rows"])
-        or receipt.conformal_interval.calibration_window_start_utc.astimezone(UTC)
-        != evaluated_cal["window_start"]
-        or receipt.conformal_interval.calibration_window_end_utc.astimezone(UTC)
-        != evaluated_cal["window_end"]
-        or not _safe_compare_digest(
-            receipt.conformal_interval.calibration_timestamps_sha256, exp_ts_sha
-        )
-        or not _safe_compare_digest(
-            receipt.conformal_interval.calibration_predictions_sha256, exp_preds_sha
-        )
-        or not _safe_compare_digest(
-            receipt.conformal_interval.calibration_outcomes_sha256, exp_outs_sha
-        )
-        or receipt.conformal_interval.calibration_sorted_residuals_bps != exp_sorted_res
-    ):
+    ci = receipt.conformal_interval
+    rebound = compute_split_conformal_interval(
+        point_pred_bps=ci.point_pred_bps,
+        calibration_predictions_bps=evaluated_cal["aligned_preds"],
+        calibration_outcomes_bps=evaluated_cal["aligned_outcomes"],
+        calibration_timestamps_utc=evaluated_cal["start_utcs"],
+        decision_ts_utc=ci.decision_ts_utc,
+        alpha=ci.alpha,
+        calibration_horizon_seconds=cal_horizon,
+        track=ci.track,
+        allow_postwall_live=ci.allow_postwall_live,
+        use_mapie=False,
+    )
+    if not _safe_compare_digest(ci.interval_sha256, rebound.interval_sha256):
         raise ReceiptVerificationError(
             "SplitConformalInterval is not bound to sealed predictor calibration_rows"
         )
