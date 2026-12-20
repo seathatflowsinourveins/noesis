@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import logging
 import math
@@ -19,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from typing import Any, Literal
@@ -53,7 +52,6 @@ def _apply_mcp_stdio_thread_bounds() -> None:
 
 _apply_mcp_stdio_thread_bounds()
 
-import duckdb  # noqa: E402
 import polars as pl  # noqa: E402
 
 try:  # SDK 1.x: the default groups, where edgartools[ai] still pins mcp<2
@@ -67,7 +65,6 @@ except ModuleNotFoundError:  # SDK 2.x renamed FastMCP to MCPServer (readonly-mc
 
     _MCP_SDK_V2 = True
 from mcp.types import ToolAnnotations  # noqa: E402
-from pydantic import StrictInt  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -110,19 +107,7 @@ from tier0_sota.tv.audit_status import (  # noqa: E402
 )
 from tier0_sota.tv.bridge import (  # noqa: E402
     DEFAULT_MANIFEST_DIR,
-    DEFAULT_STAGED_PATH,
     DEFAULT_WATCHLIST_PATH,
-    _load_watchlist_manifest,
-    _lookup_watchlist_entry,
-    build_session_broker_metadata,
-    compute_session_initial_stop,
-    enrich_session_order_presets_with_broker_metadata,
-    persist_staged_preset_record,
-    refuse_live_endpoints,
-    stage_tv_alert_preset,
-    sync_active_session_stop_and_collar,
-    validate_rth_oto_stop_feasibility,
-    validate_session_preset_contract,
 )
 from tier0_sota.tv.tickets import (  # noqa: E402
     _extract_m4_early_mover_fields,
@@ -139,7 +124,7 @@ def _live(module: str) -> Any:
 
     The package's `__init__` imports `performance`, which needs `prometheus_client` from the
     observability group. Deferring the import lets a strict `--no-default-groups` environment
-    start, initialize and list all twelve tools; a tool that needs the package then fails with
+    start, initialize and list all eleven tools; a tool that needs the package then fails with
     this error naming the missing module instead of the whole server failing to start.
     """
     import importlib
@@ -165,14 +150,6 @@ def read_json_dict_retry(path: Path) -> dict[str, Any] | None:
     return _live("compounding_feedback").read_json_dict_retry(path)
 
 
-def build_symbol_24x5_session_presets(**kwargs: Any) -> dict[str, Any]:
-    return _live("paper_farm").build_symbol_24x5_session_presets(**kwargs)
-
-
-def resolve_alpaca_paper_venue_profile(*args: Any, **kwargs: Any) -> tuple[str, int]:
-    return _live("paper_farm").resolve_alpaca_paper_venue_profile(*args, **kwargs)
-
-
 _NY_TZ = ZoneInfo("America/New_York")
 _DEFAULT_LAKE_ROOT = (
     Path("Z:/sota-data/prewall-lake")
@@ -185,13 +162,8 @@ _FALLBACK_MOVERS_PATH = DEFAULT_MANIFEST_DIR / "live_whole_market_movers_manifes
 LOG = logging.getLogger(__name__)
 
 mcp = FastMCP("tier0-nautilus-engine")
-# MCP tool annotation hints: eleven tools only read local state; the staging tool rewrites
-# the staged-ticket JSON and upserts the local DuckDB audit (no broker or network calls).
 _READ_ONLY_LOCAL = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
-)
-_STAGES_LOCAL_TICKET = ToolAnnotations(
-    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
 )
 
 
@@ -2143,290 +2115,6 @@ def rank_symbols_advisory(
     }
 
 
-def _stage_minimal_order_preset(
-    src: Mapping[str, Any],
-    *,
-    staged_path: str | None,
-    venue: str,
-    watchlist_path: str | None = None,
-) -> dict[str, Any]:
-    refuse_live_endpoints(src)
-    sym = str(src.get("symbol") or "").strip().upper()
-    if not sym or len(sym) > 16 or not sym.replace(".", "").replace("-", "").isalnum():
-        raise ValueError(f"Invalid symbol: {src.get('symbol')!r}")
-    vu = venue.strip().upper()
-    if vu not in ("IBKR", "ALPACA"):
-        raise ValueError(f"Unsupported venue {venue!r}")
-    src_venue = str(src.get("venue") or "").strip().upper()
-    if src_venue and src_venue != vu:
-        raise ValueError(f"Preset venue {src_venue!r} disagrees with routed venue {vu!r}")
-    req_vp = str(src.get("venue_profile") or "").strip().upper()
-    if req_vp:
-        vprof = validate_venue_order_capability(req_vp)
-        if vprof.broker != vu:
-            raise ValueError(f"Preset venue_profile {req_vp!r} disagrees with routed venue {vu!r}")
-        resolved_vp = vprof.venue_id
-    else:
-        resolved_vp = "IBKR_PAPER_4002" if vu == "IBKR" else resolve_alpaca_paper_venue_profile()[0]
-    raw_px: Any = "100.00"
-    for px_key in ("trigger_price", "entry_price", "price"):
-        if px_key in src and src[px_key] is not None:
-            raw_px = src[px_key]
-            break
-    if isinstance(raw_px, bool):
-        raise ValueError(f"Invalid reference price: {raw_px!r}")
-    ref_px = Decimal(str(raw_px))
-    if not ref_px.is_finite() or ref_px <= Decimal("0"):
-        raise ValueError(f"Invalid reference price: {raw_px!r}")
-
-    contract = validate_session_preset_contract(
-        session=src.get("session"),
-        side=src.get("side"),
-        venue=vu,
-        qty=src.get("qty", 1),
-        natr_pct=src.get("natr_pct", "0.020"),
-        order_type=src.get("order_type") if src.get("order_type") is not None else None,
-        limit_collar_bps=(
-            src.get("limit_collar_bps") if src.get("limit_collar_bps") is not None else None
-        ),
-        trailing_schedule=(
-            src.get("trailing_schedule") if src.get("trailing_schedule") is not None else None
-        ),
-        wire_fields=src,
-        ref_price=ref_px,
-        semi_auto_confirmed=src.get("semi_auto_confirmed"),
-        live_execution_enabled=src.get("live_execution_enabled"),
-        paper_only=src.get("paper_only"),
-        validate_local_stop_price=True,
-    )
-    out_side: str = contract["out_side"]
-    route_side: Side = contract["route_side"]
-    natr: Decimal = contract["natr_pct"]
-    prof = contract["profile"]
-    req_sched: str = contract["trailing_schedule"]
-    order_type: str = contract["order_type"]
-    collar: float = contract["limit_collar_bps"]
-
-    if out_side == "SELL":
-        w_path = DEFAULT_WATCHLIST_PATH if watchlist_path is None else Path(watchlist_path)
-        wl_data = _load_watchlist_manifest(w_path)
-        wl_entry = _lookup_watchlist_entry(wl_data, sym)
-        if wl_entry is not None and (
-            not wl_entry.get("shortable", True) or not wl_entry.get("easy_to_borrow", True)
-        ):
-            raise ValueError(f"SELL preset rejected by watchlist borrow gate for {sym}")
-
-    raw_cd = src.get("reentry_cooldown_secs", 60)
-    if isinstance(raw_cd, bool) or type(raw_cd) is not int:
-        raise ValueError(f"reentry_cooldown_secs must be an integer, got {raw_cd!r}")
-    cd = raw_cd
-    if cd < 60 or cd > 86_400:
-        raise ValueError("reentry_cooldown_secs must be in [60, 86400]")
-    handle_spec = build_venue_order_handle_spec(
-        resolved_vp, session=prof.session, trailing_schedule=req_sched
-    )
-    alp_vp = resolved_vp if resolved_vp in ("ALPACA_PAPER_200", "ALPACA_PAPER_1000") else None
-    alp_rpm = (
-        1000 if alp_vp == "ALPACA_PAPER_1000" else (200 if alp_vp == "ALPACA_PAPER_200" else None)
-    )
-    cal_trail = src.get("min_trailing_pct")
-    raw_ts_ms = src.get("ts_utc_ms")
-    if raw_ts_ms is not None:
-        if isinstance(raw_ts_ms, bool) or type(raw_ts_ms) is not int or raw_ts_ms < 0:
-            raise ValueError(f"ts_utc_ms must be a non-negative integer, got {raw_ts_ms!r}")
-        explicit_ts_ms: int | None = raw_ts_ms
-    else:
-        explicit_ts_ms = None
-    staged_now = datetime.now(UTC)
-    effective_ts_ms = (
-        explicit_ts_ms if explicit_ts_ms is not None else int(staged_now.timestamp() * 1000)
-    )
-    raw_ds = str(src.get("data_source") or "").strip() or None
-    raw_obs_ds = str(src.get("observed_data_source") or "").strip() or None
-    raw_obs_ts = src.get("observed_data_ts_utc_ms")
-    obs_ts_ms = (
-        raw_obs_ts
-        if isinstance(raw_obs_ts, int) and not isinstance(raw_obs_ts, bool) and raw_obs_ts >= 0
-        else None
-    )
-    session_presets = enrich_session_order_presets_with_broker_metadata(
-        build_symbol_24x5_session_presets(
-            symbol=sym,
-            side=route_side,
-            ref_price=ref_px,
-            natr_pct=natr,
-            spread_bps=src.get("spread_bps"),
-            calibrated_min_trailing_pct=cal_trail,
-            alpaca_venue_profile=alp_vp,
-            alpaca_max_rpm=alp_rpm,
-            inverse_hedge_symbol=(str(src.get("pair_symbol") or "").strip().upper() or None),
-        ),
-        venue=vu,
-        ts_utc_ms=effective_ts_ms,
-        data_source=raw_ds,
-        active_session=prof.session,
-        observed_data_source=raw_obs_ds,
-        observed_data_ts_utc_ms=obs_ts_ms,
-    )
-    prof_stop_d = Decimal(str(session_presets[prof.session]["initial_stop_price"]))
-    if vu == "ALPACA" and prof.session == "RTH":
-        # The preset builder caps this stop from the entry limit alone. An Alpaca RTH OTO stop
-        # must be inside the cap of the trigger as well, which the shared helper provides.
-        prof_stop_d = compute_session_initial_stop(
-            ref_px,
-            route_side,
-            venue=vu,
-            session=prof.session,
-            max_loss_pct=prof.initial_max_loss_pct,
-        )
-    eff_stop_d = (
-        contract["validated_stop_price"]
-        if contract["validated_stop_price"] is not None
-        else prof_stop_d
-    )
-    active_sp = sync_active_session_stop_and_collar(
-        session_presets,
-        session=prof.session,
-        route_side=route_side,
-        stop_price=eff_stop_d,
-        limit_collar_pct=prof.limit_collar_pct,
-    )
-    validate_rth_oto_stop_feasibility(
-        venue=vu,
-        session=prof.session,
-        route_side=route_side,
-        ref_price=ref_px,
-        entry_limit_price=Decimal(str(active_sp["entry_limit_price"])),
-        stop_price=eff_stop_d,
-    )
-    active_meta = build_session_broker_metadata(
-        prof.session,
-        venue=vu,
-        ts_utc_ms=effective_ts_ms,
-        data_source=raw_ds,
-        observed_data_source=raw_obs_ds,
-        observed_data_ts_utc_ms=obs_ts_ms,
-    )
-    r_locks: dict[str, Any] = {
-        "be_plus_fee_price": active_sp["be_plus_fee_price"],
-        "lock_at_1r": active_sp["lock_at_1r"],
-        "lock_at_2r": active_sp["lock_at_2r"],
-        "lock_at_3r": active_sp["lock_at_3r"],
-        "fast_sell_non_noise_reverse_trigger": active_sp["fast_sell_non_noise_reverse_trigger"],
-    }
-    momentum_reason = {
-        k: v
-        for k, v in (
-            (
-                "calibrated_category",
-                str(src.get("calibrated_category") or src.get("setup_archetype") or "").strip()
-                or None,
-            ),
-            ("rvol", float(src["rvol"]) if src.get("rvol") is not None else None),
-            (
-                "darkpool_trf_ratio",
-                float(src["darkpool_trf_ratio"])
-                if src.get("darkpool_trf_ratio") is not None
-                else None,
-            ),
-            (
-                "technical_alignment_score",
-                float(src["technical_alignment_score"])
-                if src.get("technical_alignment_score") is not None
-                else None,
-            ),
-        )
-        if v is not None
-    }
-    digest_src = (
-        f"minimal:{sym}:{explicit_ts_ms or 0}:{out_side}:{prof.session}:{resolved_vp}:"
-        f"{Decimal(str(float(ref_px)))}:{Decimal(str(float(eff_stop_d)))}:{req_sched}:{collar}"
-    )
-    alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
-    norm_preset: dict[str, Any] = {
-        "alert_id": alert_id,
-        "symbol": sym,
-        "ts_utc_ms": effective_ts_ms,
-        "qty": 1,
-        "side": out_side,
-        "session": prof.session,
-        "venue": vu,
-        "venue_profile": resolved_vp,
-        "order_type": order_type,
-        "trigger_price": float(ref_px),
-        "stop_price": float(eff_stop_d),
-        "limit_collar_bps": collar,
-        "trailing_schedule": req_sched,
-        "min_trailing_pct": float(active_sp["min_trailing_pct"]),
-        "execution_mechanism": active_meta["execution_mechanism"],
-        "broker_entry_order": active_meta["broker_entry_order"],
-        "protective_order_mechanism": active_meta["protective_order_mechanism"],
-        "broker_protective_order": active_meta["broker_protective_order"],
-        "market_data_source_policy": active_meta["market_data_source_policy"],
-        "r_lock_levels": r_locks,
-        "session_order_presets": session_presets,
-        "auto_reverse": bool(src.get("auto_reverse", True)),
-        "auto_reverse_policy": "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE",
-        "auto_reentry": bool(src.get("auto_reentry", True)),
-        "reentry_cooldown_secs": cd,
-        "staged_at_utc": staged_now.isoformat(),
-        "paper_only": True,
-        "semi_auto_confirmed": False,
-        "live_execution_enabled": False,
-        "order_handle_spec": handle_spec,
-        "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
-    }
-    if raw_ds is not None:
-        norm_preset["data_source"] = raw_ds
-    for m4_str_key in ("early_second_stage", "auto_leverage_tier"):
-        if val := str(src.get(m4_str_key) or "").strip():
-            norm_preset[m4_str_key] = val
-    for m4_num_key, hi in (
-        ("mtf_sync_score", 100.0),
-        ("symbol_quality_score", 100.0),
-        ("confidence_score", 1.0),
-        ("max_permitted_leverage", 4.0),
-    ):
-        if src.get(m4_num_key) is not None and not isinstance(src[m4_num_key], bool):
-            nv = float(src[m4_num_key])
-            if not 0.0 <= nv <= hi:
-                raise ValueError(f"{m4_num_key} must be in [0.0, {hi}]")
-            norm_preset[m4_num_key] = round(nv, 4)
-    if momentum_reason:
-        norm_preset["momentum_trigger_reason"] = momentum_reason
-    if src.get("darkpool_trf_ratio") is not None:
-        trf_v = float(src["darkpool_trf_ratio"])
-        if not 0.0 <= trf_v <= 1.0:
-            raise ValueError("darkpool_trf_ratio must be in [0.0, 1.0]")
-        norm_preset["darkpool_trf_ratio"] = round(trf_v, 4)
-    for num_key in ("vol_buildup_ratio", "hidden_volume_ratio"):
-        if src.get(num_key) is not None:
-            nv = float(src[num_key])
-            if nv < 0.0:
-                raise ValueError(f"{num_key} must be >= 0.0")
-            norm_preset[num_key] = round(nv, 4)
-    for bool_key in ("unusual_volume_buildup", "peak_confirmed"):
-        if src.get(bool_key) is not None:
-            norm_preset[bool_key] = bool(src[bool_key])
-    for str_key in ("pair_symbol", "setup_archetype", "order_preset_id"):
-        if val := str(src.get(str_key) or "").strip():
-            norm_preset[str_key] = val.upper() if str_key == "pair_symbol" else val
-    if src.get("script_kind") is not None:
-        sk = str(src["script_kind"]).strip().lower()
-        if sk not in ("indicator", "strategy"):
-            raise ValueError(f"Unsupported script_kind: {src['script_kind']!r}")
-        norm_preset["script_kind"] = sk
-    if staged_path is not None:
-        persist_staged_preset_record(
-            Path(staged_path),
-            norm_preset,
-            source="mcp_minimal",
-            status="ACTIVE_STAGED",
-            input_form="minimal",
-        )
-    return norm_preset
-
-
 def _build_terminal_generation_manifest_payload(
     *,
     symbol: str | None = None,
@@ -2538,7 +2226,7 @@ def get_terminal_generation_manifest(
     fixture helpers).
 
     Exposed via the dedicated opt-in terminal MCP server (`build_terminal_mcp_server()` /
-    `--terminal-mcp`), keeping the default stdio MCP registry pinned at 12 tools and the
+    `--terminal-mcp`), keeping the default stdio MCP registry pinned at 11 tools and the
     SDK 2.x loopback read-only HTTP entry pinned at 2 tools.
     """
     from tier0_sota.terminal.manifest import MAX_ALLOWED_STALENESS_SEC
@@ -2565,134 +2253,16 @@ def build_terminal_mcp_server() -> Any:
     return server
 
 
-@mcp.tool(annotations=_STAGES_LOCAL_TICKET)
-def stage_semi_auto_order_preset(
-    payload: dict[str, Any] | None = None,
-    symbol: str | None = None,
-    side: str | None = None,
-    session: str | None = None,
-    qty: StrictInt = 1,
-    preset: dict[str, Any] | None = None,
-    order_preset: dict[str, Any] | None = None,
-    entry: dict[str, Any] | None = None,
-    staged_path: str | None = None,
-    watchlist_path: str | None = None,
-    venue: str = "IBKR",
-    venue_profile: str | None = None,
-    live_intake: bool = False,
-) -> dict[str, Any]:
-    """Validate and stage a semi-auto qty=1 preset (always semi_auto_confirmed=False)."""
-    if payload is not None and not isinstance(payload, Mapping):
-        return {"ok": False, "error": "payload must be a mapping", "semi_auto_confirmed": False}
-    src: dict[str, Any] = {}
-    for candidate in (entry, order_preset, preset, payload):
-        if isinstance(candidate, Mapping):
-            src.update(candidate)
-    if symbol is not None:
-        src["symbol"] = symbol
-    if side is not None:
-        src["side"] = side
-    if session is not None:
-        src["session"] = session
-    if venue_profile is not None:
-        src["venue_profile"] = venue_profile
-    if isinstance(qty, bool) or type(qty) is not int or qty != 1:
-        src["qty"] = qty
-    elif "qty" not in src:
-        src["qty"] = 1
-    try:
-        for path in (staged_path, watchlist_path):
-            if path is not None and (not path.strip() or Path(path).is_dir()):
-                raise ValueError("Expected a nonempty file path")
-        if "schema_version" in src:
-            vu = venue.strip().upper()
-            if vu not in ("IBKR", "ALPACA"):
-                raise ValueError(f"Unsupported venue {venue!r}")
-            req_vp = str(src.get("venue_profile") or "").strip().upper()
-            if req_vp:
-                vprof = validate_venue_order_capability(req_vp)
-                if vprof.broker != vu:
-                    raise ValueError(
-                        f"Alert venue_profile {req_vp!r} disagrees with routed venue {vu!r}"
-                    )
-                resolved_vp = vprof.venue_id
-            else:
-                resolved_vp = (
-                    "IBKR_PAPER_4002" if vu == "IBKR" else resolve_alpaca_paper_venue_profile()[0]
-                )
-            s_path = DEFAULT_STAGED_PATH if staged_path is None else Path(staged_path)
-            w_path = DEFAULT_WATCHLIST_PATH if watchlist_path is None else Path(watchlist_path)
-            staged = stage_tv_alert_preset(
-                src,
-                staged_path=s_path,
-                watchlist_path=w_path,
-                venue=venue,
-                live_intake=live_intake,
-            )
-            staged_sess = str(staged.get("session") or "RTH")
-            staged_sp = staged["session_order_presets"][staged_sess]
-            staged_with_handle = {
-                **staged,
-                "venue_profile": resolved_vp,
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
-                "broker_entry_order": staged_sp["broker_entry_order"],
-                "protective_order_mechanism": staged_sp["protective_order_mechanism"],
-                "broker_protective_order": staged_sp["broker_protective_order"],
-                "market_data_source_policy": staged_sp["market_data_source_policy"],
-                "order_handle_spec": build_venue_order_handle_spec(
-                    resolved_vp,
-                    session=staged_sess,
-                    trailing_schedule=str(staged.get("trailing_schedule") or "baseline"),
-                ),
-            }
-            return {
-                "ok": True,
-                **staged_with_handle,
-                "semi_auto_confirmed": False,
-                "preset": staged_with_handle,
-                "order_preset": staged_with_handle,
-            }
-        if live_intake:
-            raise ValueError("Live intake requires a complete tier0.tv-alert.v1 payload")
-        norm = _stage_minimal_order_preset(
-            src, staged_path=staged_path, venue=venue, watchlist_path=watchlist_path
-        )
-    except (
-        ValueError,
-        TypeError,
-        KeyError,
-        OSError,
-        OverflowError,
-        PermissionError,
-        InvalidOperation,
-        duckdb.Error,
-        LivePackageUnavailableError,
-        ModuleNotFoundError,
-    ) as exc:
-        return {"ok": False, "error": str(exc), "semi_auto_confirmed": False}
-    return {
-        "ok": True,
-        **norm,
-        "semi_auto_confirmed": False,
-        "order_preset": norm,
-        "preset": norm,
-    }
-
-
 # ---------------------------------------------------------------------------------------------
 # Item 505: loopback read-only HTTP entry (`noesis-nautilus-readonly`, 127.0.0.1:16906/mcp).
 #
 # A separate SDK 2.x `MCPServer` with native stateless Streamable HTTP (protocol 2026-07-28:
 # `server/discover`, no `initialize`, no `Mcp-Session-Id`) registers exactly the two
-# projections below. The twelve stdio tools above stay on `mcp` and are never registered there,
-# so `stage_semi_auto_order_preset` is an unknown tool on that entry and creates nothing.
+# projections below. The eleven stdio tools stay on their own server.
 # Neither projection takes an argument: the operator fixes every source at launch, and no
 # caller can name a path, a clock or an entitlement.
 # ---------------------------------------------------------------------------------------------
 
-STAGER_TOOL_NAME = "stage_semi_auto_order_preset"
 READONLY_SERVER_NAME = "noesis-nautilus-readonly"
 READONLY_LOOPBACK_HOST = "127.0.0.1"
 READONLY_DEFAULT_PORT = 16906
@@ -3157,7 +2727,7 @@ def run_readonly_http(args: argparse.Namespace) -> int:
 
 
 def run_smoke_check() -> dict[str, Any]:
-    """Verify all 12 FastMCP tools register cleanly and pass offline checks."""
+    """Verify all 11 FastMCP tools register cleanly and pass offline checks."""
     expected = [
         "check_prewall_pit_session",
         "compute_risk_sized_stop",
@@ -3170,7 +2740,6 @@ def run_smoke_check() -> dict[str, Any]:
         "inspect_venue_profile",
         "rank_symbols_advisory",
         "run_prewall_native_backbone_parity",
-        "stage_semi_auto_order_preset",
     ]
 
     def _list_tools() -> list[str]:
@@ -3184,7 +2753,7 @@ def run_smoke_check() -> dict[str, Any]:
         tools = _list_tools()
 
     try:
-        _live("paper_farm")  # the staging and manifest checks below need the package
+        _live("compounding_feedback")  # the manifest checks below need the package
         st = get_engine_backbone_status()
         vp = inspect_venue_profile()
         vp_alp1000 = inspect_venue_profile("ALPACA_PAPER_1000")
@@ -3195,12 +2764,6 @@ def run_smoke_check() -> dict[str, Any]:
         pit = check_prewall_pit_session("2026-10-15")
         par = run_prewall_native_backbone_parity()
         with TemporaryDirectory() as tmp:
-            staged = stage_semi_auto_order_preset(
-                symbol="NVDA",
-                side="BUY",
-                session="RTH",
-                staged_path=str(Path(tmp) / "staged.json"),
-            )
             wl_miss = get_live_watchlist_manifest(str(Path(tmp) / "missing_wl.json"))
             pf_miss = get_live_performance_manifest(str(Path(tmp) / "missing_perf.json"))
             wl_refused = get_live_watchlist_manifest("~/.codex/auth.json")
@@ -3240,8 +2803,6 @@ def run_smoke_check() -> dict[str, Any]:
             and int(stop["shares"]) > 0
             and pit["pre_wall_ok"] is True
             and par["overall_ok"] is True
-            and staged["ok"] is True
-            and staged["semi_auto_confirmed"] is False
             and wl_miss["ok"] is False
             and pf_miss["ok"] is False
             and wl_refused["ok"] is False
@@ -3277,7 +2838,7 @@ def run_smoke_check() -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint supporting --smoke/--self-check or stdio MCP transport."""
     ap = argparse.ArgumentParser(description="Tier-0 native NautilusTrader v2 MCP server")
-    ap.add_argument("--smoke", action="store_true", help="Verify all 12 tools offline and exit")
+    ap.add_argument("--smoke", action="store_true", help="Verify all 11 tools offline and exit")
     ap.add_argument("--self-check", action="store_true", help="Alias for --smoke")
     ap.add_argument(
         "--readonly-http",
@@ -3316,7 +2877,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--read-only",
         action="store_true",
-        help="Stdio with the eleven read tools; stage_semi_auto_order_preset is not registered",
+        help="Select the read-only stdio transport (also the default)",
     )
     ap.add_argument(
         "--terminal-mcp",
@@ -3339,10 +2900,6 @@ def main(argv: list[str] | None = None) -> int:
         res = run_smoke_check()
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
-    if args.read_only:
-        # Server-side omission (Hygiene 448/e7940): a call to the stager is an unknown tool
-        # at the protocol layer and never reaches its handler.
-        mcp.remove_tool(STAGER_TOOL_NAME)
     mcp.run(transport="stdio")
     return 0
 

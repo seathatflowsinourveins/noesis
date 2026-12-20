@@ -460,6 +460,27 @@ def test_command_reports_only_complete_receipted_result(
         assert receipts[0].source_age_secs == 200
     preview = p.AlertManifest.model_validate_json((out / p.ALERT_FILE).read_bytes())
     assert preview.alerts == [] and preview.evidence_class == "SCHEMA_VALID_PREVIEW"
+    if case == "current":
+        alert = (out / p.ALERT_FILE).read_bytes()
+        receipt = (out / (p.ALERT_FILE + ".receipt.json")).read_bytes()
+        checked, _ = p.verify_alert_bytes(
+            alert,
+            receipt,
+            expected_companion_published_at_utc=preview.publication.companion_meta_trend_published_at_utc,
+            expected_publisher_code_digest=digest,
+        )
+        assert checked == preview
+        with pytest.raises(ValueError, match="receipt mismatch"):
+            p.verify_alert_bytes(alert + b" ", receipt)
+        unsafe = json.loads(alert)
+        unsafe["safety"]["qty"] = True
+        with pytest.raises(ValueError, match="safety invariants"):
+            p.verify_alert_bytes(json.dumps(unsafe).encode(), receipt)
+        with pytest.raises(ValueError, match="publisher_code_digest"):
+            p.verify_alert_bytes(alert, receipt, expected_publisher_code_digest="0" * 64)
+        with pytest.raises(ValueError, match="companion published_at_utc"):
+            p.verify_alert_bytes(alert, receipt, expected_companion_published_at_utc="wrong-tick")
+
     payload = p.DisplayPayload.model_validate_json((out / p.PAYLOAD_FILE).read_bytes())
     assert bool(payload.sections[2].members) == (reason is None)
     assert bool(payload.sections[3].members) == (reason is None)
@@ -508,6 +529,17 @@ def test_attributable_slot_controls_on_actual_gate(
     assert row.meta_trend.status == "UNAVAILABLE"
     assert row.timeframes.minute.vote is None
     assert row.timeframes.daily.vote is None
+    forming = dict(
+        vote=None,
+        source_vote=None,
+        bar_state="FORMING",
+        bar_close_utc=None,
+        source=None,
+        unavailable_reason="SOURCE_BAR_FORMING",
+    )
+    assert p.Intraday.model_validate(forming).vote is None
+    with pytest.raises(ValueError, match="invalid unattested vote"):
+        p.Intraday.model_validate(forming | {"unavailable_reason": "SOURCE_VOTE_MISSING"})
     assert not evaluation.authorized_entries
 
 
@@ -1382,332 +1414,6 @@ def _licensed_calibration(path) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def test_wave1b_publisher_decision11_post_hook_stages_and_is_idempotent(
-    tmp_path, monkeypatch, frozen_release
-):
-    from tier0_sota.tv import bridge as tv_bridge
-
-    release, digest = frozen_release
-    out, state = tmp_path / "out", tmp_path / "state"
-    out.mkdir(mode=0o700)
-    state.mkdir(mode=0o700)
-    movers = tmp_path / "movers.json"
-    cal = tmp_path / "calibration.json"
-    _licensed_scan(movers, digest=digest)
-    cal_sha = _licensed_calibration(cal)
-    primary_stage = tmp_path / "primary_stage"
-    primary_stage.mkdir(mode=0o700)
-    staged_path = primary_stage / "staged_tv_presets.json"
-    intake_db = primary_stage / "tv_decision11_intake.duckdb"
-    _, recv_clock = _observer(2)
-    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
-    monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
-
-    _, _, verdict = p.publish_generation(
-        movers=movers,
-        ranking=None,
-        out=out,
-        state=state,
-        release=release,
-        calibration=cal,
-        calibration_sha256=cal_sha,
-        prepare=p._prepare_publication,
-        decision11_post_hook={
-            "staged_path": staged_path,
-            "intake_db_path": intake_db,
-            "source_kind": "LICENSED_LOCAL",
-            "receiver_clock_evidence": recv_clock,
-        },
-    )
-    assert verdict == "pass"
-    alert_doc = json.loads((out / p.ALERT_FILE).read_text(encoding="utf-8"))
-    assert len(alert_doc["alerts"]) >= 1
-
-    intake_state = tv_bridge.load_decision11_intake_state(intake_db)
-    assert len(intake_state["tv_intake_receipts"]) == len(alert_doc["alerts"])
-    assert all(r["actionable_preset_emitted"] is True for r in intake_state["tv_intake_receipts"])
-    staged_doc = json.loads(staged_path.read_text(encoding="utf-8"))
-    assert staged_doc["paper_only"] is True
-    assert staged_doc["semi_auto_confirmed"] is False
-    assert staged_doc["live_execution_enabled"] is False
-    assert len(staged_doc["presets"]) == 1
-    assert len(intake_state["tv_intake_receipts"]) == len(alert_doc["alerts"])
-    for preset in staged_doc["presets"]:
-        assert preset["symbol"] == SYMBOL
-        assert preset["qty"] == 1
-        assert preset["semi_auto_confirmed"] is False
-        contract = staged_doc["preset_contracts_by_alert_id"][preset["alert_id"]]
-        assert contract["input_form"] == "tv_decision11_intake"
-
-    # Re-ingesting the identical receipted manifest is strictly idempotent (zero duplicate presets).
-    retry = tv_bridge.ingest_decision11_publisher_manifest(
-        out / p.ALERT_FILE,
-        movers_path=movers,
-        calibration_pin_path=cal,
-        calibration_sha256=cal_sha,
-        release_dir=release,
-        intake_db_path=intake_db,
-        staged_path=staged_path,
-        source_kind="LICENSED_LOCAL",
-        receiver_clock_evidence=recv_clock,
-    )
-    assert retry["ok"] is True
-    assert retry["accepted_count"] == 0
-    assert retry["duplicate_count"] == len(alert_doc["alerts"])
-    assert retry["staged_count"] == 0
-    assert len(tv_bridge.load_decision11_intake_state(intake_db)["tv_intake_receipts"]) == len(
-        alert_doc["alerts"]
-    )
-    assert len(json.loads(staged_path.read_text(encoding="utf-8"))["presets"]) == 1
-
-    # Disallowed origin fails closed before writing any publication output or staging any preset.
-    bad_out, bad_state = tmp_path / "bad_out", tmp_path / "bad_state"
-    bad_out.mkdir(mode=0o700)
-    bad_state.mkdir(mode=0o700)
-    bad_stage = tmp_path / "bad_stage"
-    bad_stage.mkdir(mode=0o700)
-    with pytest.raises(p.PublicationFailure, match="decision11-intake"):
-        p.publish_generation(
-            movers=movers,
-            ranking=None,
-            out=bad_out,
-            state=bad_state,
-            release=release,
-            calibration=cal,
-            calibration_sha256=cal_sha,
-            prepare=p._prepare_publication,
-            decision11_post_hook={
-                "staged_path": bad_stage / "bad_staged.json",
-                "intake_db_path": bad_stage / "bad_intake.duckdb",
-                "source_kind": "TV_SCRAPED_UNVERIFIED",
-                "receiver_clock_evidence": recv_clock,
-            },
-        )
-    assert not (bad_stage / "bad_staged.json").exists()
-
-    # Missing entitlement_ref fails closed in Decision-11 intake with zero staged presets.
-    no_ref_movers = tmp_path / "no_ref_movers.json"
-    _licensed_scan(no_ref_movers, digest=digest, entitlement_ref=None)
-    no_ref_out, no_ref_state = tmp_path / "noref_out", tmp_path / "noref_state"
-    no_ref_out.mkdir(mode=0o700)
-    no_ref_state.mkdir(mode=0o700)
-    noref_stage = tmp_path / "noref_stage"
-    noref_stage.mkdir(mode=0o700)
-    with pytest.raises(p.PublicationFailure, match="decision11-intake"):
-        p.publish_generation(
-            movers=no_ref_movers,
-            ranking=None,
-            out=no_ref_out,
-            state=no_ref_state,
-            release=release,
-            calibration=cal,
-            calibration_sha256=cal_sha,
-            prepare=p._prepare_publication,
-            decision11_post_hook={
-                "staged_path": noref_stage / "noref_staged.json",
-                "intake_db_path": noref_stage / "noref_intake.duckdb",
-                "source_kind": "LICENSED_LOCAL",
-                "receiver_clock_evidence": recv_clock,
-            },
-        )
-    assert not (noref_stage / "noref_staged.json").exists()
-
-    # Tampered alert manifest fails closed against its receipt (and bool qty=True refused).
-    (out / p.ALERT_FILE).write_bytes((out / p.ALERT_FILE).read_bytes() + b" ")
-    with pytest.raises(ValueError, match="receipt mismatch"):
-        tv_bridge.ingest_decision11_publisher_manifest(
-            out / p.ALERT_FILE,
-            movers_path=movers,
-            calibration_pin_path=cal,
-            calibration_sha256=cal_sha,
-            release_dir=release,
-            intake_db_path=intake_db,
-            staged_path=staged_path,
-            source_kind="LICENSED_LOCAL",
-            receiver_clock_evidence=recv_clock,
-        )
-    bad_bool_doc = json.loads((out / p.ALERT_FILE).read_text(encoding="utf-8"))
-    bad_bool_doc["safety"]["qty"] = True
-    with pytest.raises(ValueError, match="safety invariants"):
-        p.verify_alert_bytes(
-            json.dumps(bad_bool_doc).encode("utf-8"),
-            (out / (p.ALERT_FILE + ".receipt.json")).read_bytes(),
-        )
-
-    # Crash-recovery vs archive protection:
-    # 1) Removing staged JSON while TV audit DuckDB still records the preset must NOT resurrect it.
-    # 2) Simulating pre-stage crash (neither JSON nor audit DuckDB written) recovers on retry.
-    # 3) Advancing publication clock between meta & alert writes passes via companion timestamp.
-    rec_out, rec_state = tmp_path / "rec_out", tmp_path / "rec_state"
-    rec_out.mkdir(mode=0o700)
-    rec_state.mkdir(mode=0o700)
-    rec_stage = tmp_path / "rec_stage"
-    rec_stage.mkdir(mode=0o700)
-    rec_staged = rec_stage / "rec_staged.json"
-    rec_db = rec_stage / "rec_intake.duckdb"
-    clock_step = iter((1, 2))
-    monkeypatch.setattr(
-        p, "_capture_publication_clock", lambda gates: _observer(next(clock_step, 2))
-    )
-    _, _, rec_verdict = p.publish_generation(
-        movers=movers,
-        ranking=None,
-        out=rec_out,
-        state=rec_state,
-        release=release,
-        calibration=cal,
-        calibration_sha256=cal_sha,
-        prepare=p._prepare_publication,
-        decision11_post_hook={
-            "staged_path": rec_staged,
-            "intake_db_path": rec_db,
-            "source_kind": "LICENSED_LOCAL",
-            "receiver_clock_evidence": recv_clock,
-        },
-    )
-    assert rec_verdict == "pass" and rec_staged.is_file()
-    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
-
-    # Mismatched calibration bytes fail closed against manifest per-side evidence_sha256.
-    wrong_cal = tmp_path / "wrong_cal.json"
-    wrong_cal.write_text(json.dumps({"schema_version": "tier0.calibration-pin.v1", "cohorts": []}))
-    with pytest.raises(ValueError, match="calibration pin SHA-256"):
-        tv_bridge.ingest_decision11_publisher_manifest(
-            rec_out / p.ALERT_FILE,
-            movers_path=movers,
-            calibration_pin_path=wrong_cal,
-            calibration_sha256=cal_sha,
-            release_dir=release,
-            intake_db_path=rec_db,
-            staged_path=rec_staged,
-            source_kind="LICENSED_LOCAL",
-            receiver_clock_evidence=recv_clock,
-        )
-
-    # Archived preset (in TV DuckDB audit, removed from active JSON) is NOT resurrected on retry.
-    rec_staged.unlink()
-    no_resurrect = tv_bridge.ingest_decision11_publisher_manifest(
-        rec_out / p.ALERT_FILE,
-        movers_path=movers,
-        calibration_pin_path=cal,
-        calibration_sha256=cal_sha,
-        release_dir=release,
-        intake_db_path=rec_db,
-        staged_path=rec_staged,
-        source_kind="LICENSED_LOCAL",
-        receiver_clock_evidence=recv_clock,
-    )
-    assert no_resurrect["ok"] is True and no_resurrect["staged_count"] == 0
-    assert not rec_staged.exists()
-
-    # Corrupt or symlinked TV audit DuckDB MUST fail closed on duplicate retry (never resurrect).
-    import duckdb
-
-    audit_db = tv_bridge._resolve_tv_audit_duckdb_path(rec_staged)
-    audit_db.write_bytes(b"corrupt-duckdb-header-bytes")
-    with pytest.raises((duckdb.Error, ValueError, OSError)):
-        tv_bridge.ingest_decision11_publisher_manifest(
-            rec_out / p.ALERT_FILE,
-            movers_path=movers,
-            calibration_pin_path=cal,
-            calibration_sha256=cal_sha,
-            release_dir=release,
-            intake_db_path=rec_db,
-            staged_path=rec_staged,
-            source_kind="LICENSED_LOCAL",
-            receiver_clock_evidence=recv_clock,
-        )
-    assert not rec_staged.exists()
-
-    symlink_target = tmp_path / "dummy_target.duckdb"
-    symlink_target.write_bytes(b"")
-    audit_db.unlink()
-    audit_db.symlink_to(symlink_target)
-    with pytest.raises(ValueError, match="symlink"):
-        tv_bridge.ingest_decision11_publisher_manifest(
-            rec_out / p.ALERT_FILE,
-            movers_path=movers,
-            calibration_pin_path=cal,
-            calibration_sha256=cal_sha,
-            release_dir=release,
-            intake_db_path=rec_db,
-            staged_path=rec_staged,
-            source_kind="LICENSED_LOCAL",
-            receiver_clock_evidence=recv_clock,
-        )
-    assert not rec_staged.exists()
-
-    # True pre-stage crash (neither active JSON nor TV DuckDB audit written) recovers on retry.
-    audit_db.unlink()
-    recovered = tv_bridge.ingest_decision11_publisher_manifest(
-        rec_out / p.ALERT_FILE,
-        movers_path=movers,
-        calibration_pin_path=cal,
-        calibration_sha256=cal_sha,
-        release_dir=release,
-        intake_db_path=rec_db,
-        staged_path=rec_staged,
-        source_kind="LICENSED_LOCAL",
-        receiver_clock_evidence=recv_clock,
-    )
-    assert recovered["ok"] is True and recovered["duplicate_count"] >= 1
-    assert recovered["staged_count"] >= 1 and rec_staged.is_file()
-
-    # Delayed original writer interleaving: after duplicate recovery + archival (status archived in
-    # DuckDB and removed from active JSON), a delayed newly-accepted writer MUST NOT resurrect or
-    # overwrite the archived audit row as ACTIVE_STAGED.
-    recovered_presets = json.loads(rec_staged.read_text(encoding="utf-8"))["presets"]
-    delayed_preset = dict(recovered_presets[0])
-    delayed_aid = str(delayed_preset["alert_id"])
-    with duckdb.connect(str(audit_db)) as conn:
-        conn.execute(
-            "UPDATE tv_staged_presets SET status = 'EXECUTED_ARCHIVED' WHERE alert_id = ?",
-            [delayed_aid],
-        )
-    rec_staged.unlink()
-    delayed_res: dict[str, Any] = {"accepted": True, "actionable_preset_emitted": True}
-    delayed_staged = tv_bridge._stage_validated_decision11_batch(
-        [(delayed_res, delayed_preset)],
-        staged_path=rec_staged,
-    )
-    assert delayed_staged == []
-    assert "staged_alert_id" not in delayed_res
-    assert not rec_staged.exists()
-    with duckdb.connect(str(audit_db), read_only=True) as conn:
-        row = conn.execute(
-            "SELECT status FROM tv_staged_presets WHERE alert_id = ?", [delayed_aid]
-        ).fetchone()
-    assert row == ("EXECUTED_ARCHIVED",)
-
-    # Scanner-shaped movers without entitlement_ref fail closed by default, and succeed only
-    # when an attributable non-synthetic retained entitlement_ref is supplied explicitly.
-    ext_out, ext_state = tmp_path / "ext_out", tmp_path / "ext_state"
-    ext_out.mkdir(mode=0o700)
-    ext_state.mkdir(mode=0o700)
-    ext_stage = tmp_path / "ext_stage"
-    ext_stage.mkdir(mode=0o700)
-    ext_staged = ext_stage / "ext_staged.json"
-    ext_db = ext_stage / "ext_intake.duckdb"
-    _, _, ext_verdict = p.publish_generation(
-        movers=no_ref_movers,
-        ranking=None,
-        out=ext_out,
-        state=ext_state,
-        release=release,
-        calibration=cal,
-        calibration_sha256=cal_sha,
-        prepare=p._prepare_publication,
-        decision11_post_hook={
-            "staged_path": ext_staged,
-            "intake_db_path": ext_db,
-            "source_kind": "LICENSED_LOCAL",
-            "retained_acquisition_evidence": {"entitlement_ref": "alpaca-sip-entitled-acct-01"},
-            "receiver_clock_evidence": recv_clock,
-        },
-    )
-    assert ext_verdict == "pass" and ext_staged.is_file()
-
-
 def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
     tmp_path, monkeypatch, capsys, frozen_release
 ):
@@ -2250,8 +1956,25 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
     assert not clip_out.exists()
 
 
+def test_publisher_has_no_decision11_intake(capsys):
+    import inspect
+
+    from tier0_sota.tv import bridge
+
+    assert not hasattr(bridge, "ingest_decision11_publisher_manifest")
+    assert "decision11_post_hook" not in inspect.signature(p.publish_generation).parameters
+    for command, args in ((bridge.main, []), (p.main, ["publish"])):
+        with pytest.raises(SystemExit) as exit_info:
+            command([*args, "--help"])
+        assert exit_info.value.code == 0
+        assert "--ingest-decision11" not in capsys.readouterr().out
+
+
 def test_wave1b_systemd_units_and_just_tv_publish_contract():
+    import re
+    import shlex
     from pathlib import Path
+    from unittest.mock import patch
 
     repo_root = Path(__file__).resolve().parents[1]
     service = (repo_root / "docker" / "systemd" / "tier0-tv-publisher.service").read_text(
@@ -2262,6 +1985,8 @@ def test_wave1b_systemd_units_and_just_tv_publish_contract():
     )
     justfile = (repo_root / "justfile").read_text(encoding="utf-8")
 
+    assert "--ingest-decision11" not in service
+    assert "TIER0_TV_PUBLISHER_INGEST_DECISION11" not in service
     assert "UMask=0077" in service
     assert "PrivateNetwork=yes" in service
     assert rc.RISK_KERNEL_SHA256 in service
@@ -2273,204 +1998,23 @@ def test_wave1b_systemd_units_and_just_tv_publish_contract():
     assert "\ntv-publish *args:\n" in justfile
     assert "tier0_sota.tv.publisher" in justfile
 
-
-def test_wave1b_duplicate_recovery_refuses_expired_and_recovers_interrupted_commit_window(
-    tmp_path, monkeypatch, frozen_release
-):
-    """Expired duplicate recovery refuses staging; interrupted commit window recovers."""
-    import duckdb
-
-    from tier0_sota.tv import bridge as tv_bridge
-
-    release, digest = frozen_release
-    out, state = tmp_path / "pub_out", tmp_path / "pub_state"
-    out.mkdir(mode=0o700)
-    state.mkdir(mode=0o700)
-    movers = tmp_path / "movers.json"
-    cal = tmp_path / "cal.json"
-    _licensed_scan(movers, digest=digest)
-    cal_sha = _licensed_calibration(cal)
-
-    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
-    monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
-    _, _, verdict = p.publish_generation(
-        movers=movers,
-        ranking=None,
-        out=out,
-        state=state,
-        release=release,
-        calibration=cal,
-        calibration_sha256=cal_sha,
-        prepare=p._prepare_publication,
-    )
-    assert verdict == "pass"
-
-    fresh_recv = _observer(1)[1]
-    expired_recv = _observer(3600)[1]  # 1 hour later -> well past freshness ceiling
-
-    # A) Interrupted after Decision-11 intake commit (before staging): retrying after expiry MUST
-    #    NOT stage the expired signal even though the historical intake receipt was actionable.
-    exp_dir = tmp_path / "exp_case"
-    exp_dir.mkdir(mode=0o700)
-    exp_staged = exp_dir / "staged_tv_presets.json"
-    exp_db = exp_dir / "intake.duckdb"
-
-    real_stage = tv_bridge._stage_validated_decision11_batch
-
-    def _boom_stage(*args, **kwargs):
-        raise RuntimeError("simulated crash before staging")
-
-    monkeypatch.setattr(tv_bridge, "_stage_validated_decision11_batch", _boom_stage)
-    with pytest.raises(RuntimeError, match="simulated crash before staging"):
-        tv_bridge.ingest_decision11_publisher_manifest(
-            out / p.ALERT_FILE,
-            movers_path=movers,
-            calibration_pin_path=cal,
-            calibration_sha256=cal_sha,
-            release_dir=release,
-            intake_db_path=exp_db,
-            staged_path=exp_staged,
-            source_kind="LICENSED_LOCAL",
-            receiver_clock_evidence=fresh_recv,
-        )
-    monkeypatch.setattr(tv_bridge, "_stage_validated_decision11_batch", real_stage)
-    assert not exp_staged.exists()
-
-    late_retry = tv_bridge.ingest_decision11_publisher_manifest(
-        out / p.ALERT_FILE,
-        movers_path=movers,
-        calibration_pin_path=cal,
-        calibration_sha256=cal_sha,
-        release_dir=release,
-        intake_db_path=exp_db,
-        staged_path=exp_staged,
-        source_kind="LICENSED_LOCAL",
-        receiver_clock_evidence=expired_recv,
-    )
-    assert late_retry["ok"] is True
-    assert late_retry["duplicate_count"] >= 1
-    assert late_retry["staged_count"] == 0
-    assert not exp_staged.exists()
-    assert any(
-        r.get("recovery_eligible") is False
-        and r.get("recovery_refused_outcome")
-        == tv_bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
-        for r in late_retry["results"]
-    )
-
-    # B) Crash AFTER persist_tv_presets_duckdb() commits (simulated _atomic_write_json failure):
-    #    tv_staged_pending_publications preserves recoverability while fresh, and once completed
-    #    the pending table is cleared and archived presets are never resurrected.
-    win_dir = tmp_path / "commit_window"
-    win_dir.mkdir(mode=0o700)
-    win_staged = win_dir / "staged_tv_presets.json"
-    win_db = win_dir / "intake.duckdb"
-    real_atomic_write = tv_bridge._atomic_write_json
-
-    def _fail_json_write(*args, **kwargs):
-        raise OSError("simulated crash after DuckDB audit commit")
-
-    monkeypatch.setattr(tv_bridge, "_atomic_write_json", _fail_json_write)
-    with pytest.raises(OSError, match="simulated crash after DuckDB audit commit"):
-        tv_bridge.ingest_decision11_publisher_manifest(
-            out / p.ALERT_FILE,
-            movers_path=movers,
-            calibration_pin_path=cal,
-            calibration_sha256=cal_sha,
-            release_dir=release,
-            intake_db_path=win_db,
-            staged_path=win_staged,
-            source_kind="LICENSED_LOCAL",
-            receiver_clock_evidence=fresh_recv,
-        )
-    monkeypatch.setattr(tv_bridge, "_atomic_write_json", real_atomic_write)
-    assert not win_staged.exists()
-    audit_db = tv_bridge._resolve_tv_audit_duckdb_path(win_staged)
-    with duckdb.connect(str(audit_db), read_only=True) as conn:
-        staged_row = conn.execute("SELECT COUNT(*) FROM tv_staged_presets").fetchone()
-        pending_row = conn.execute("SELECT COUNT(*) FROM tv_staged_pending_publications").fetchone()
-        assert staged_row is not None and staged_row[0] >= 1
-        assert pending_row is not None and pending_row[0] >= 1
-
-    recovered = tv_bridge.ingest_decision11_publisher_manifest(
-        out / p.ALERT_FILE,
-        movers_path=movers,
-        calibration_pin_path=cal,
-        calibration_sha256=cal_sha,
-        release_dir=release,
-        intake_db_path=win_db,
-        staged_path=win_staged,
-        source_kind="LICENSED_LOCAL",
-        receiver_clock_evidence=fresh_recv,
-    )
-    assert recovered["ok"] is True
-    assert recovered["duplicate_count"] >= 1
-    assert recovered["staged_count"] >= 1
-    assert win_staged.is_file()
-    with duckdb.connect(str(audit_db), read_only=True) as conn:
-        cleared_row = conn.execute("SELECT COUNT(*) FROM tv_staged_pending_publications").fetchone()
-        assert cleared_row is not None and cleared_row[0] == 0
-
-    # Once completed and removed/archived, retry must NOT resurrect.
-    win_staged.unlink()
-    no_resurrect = tv_bridge.ingest_decision11_publisher_manifest(
-        out / p.ALERT_FILE,
-        movers_path=movers,
-        calibration_pin_path=cal,
-        calibration_sha256=cal_sha,
-        release_dir=release,
-        intake_db_path=win_db,
-        staged_path=win_staged,
-        source_kind="LICENSED_LOCAL",
-        receiver_clock_evidence=fresh_recv,
-    )
-    assert no_resurrect["ok"] is True and no_resurrect["staged_count"] == 0
-    assert not win_staged.exists()
-
-    # C) Failure during Parquet export AFTER DuckDB commit also stays recoverable while fresh.
-    pq_dir = tmp_path / "parquet_window"
-    pq_dir.mkdir(mode=0o700)
-    pq_staged = pq_dir / "staged_tv_presets.json"
-    pq_db = pq_dir / "intake.duckdb"
-    real_replace = tv_bridge.os.replace
-
-    def _fail_parquet_replace(src, dst):
-        if str(dst).endswith("tv_staged_presets.parquet"):
-            raise OSError("simulated Parquet export crash after DuckDB commit")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(tv_bridge.os, "replace", _fail_parquet_replace)
-    with pytest.raises(OSError, match="simulated Parquet export crash"):
-        tv_bridge.ingest_decision11_publisher_manifest(
-            out / p.ALERT_FILE,
-            movers_path=movers,
-            calibration_pin_path=cal,
-            calibration_sha256=cal_sha,
-            release_dir=release,
-            intake_db_path=pq_db,
-            staged_path=pq_staged,
-            source_kind="LICENSED_LOCAL",
-            receiver_clock_evidence=fresh_recv,
-        )
-    monkeypatch.setattr(tv_bridge.os, "replace", real_replace)
-    assert not pq_staged.exists()
-
-    pq_recovered = tv_bridge.ingest_decision11_publisher_manifest(
-        out / p.ALERT_FILE,
-        movers_path=movers,
-        calibration_pin_path=cal,
-        calibration_sha256=cal_sha,
-        release_dir=release,
-        intake_db_path=pq_db,
-        staged_path=pq_staged,
-        source_kind="LICENSED_LOCAL",
-        receiver_clock_evidence=fresh_recv,
-    )
-    assert pq_recovered["ok"] is True
-    assert pq_recovered["duplicate_count"] >= 1
-    assert pq_recovered["staged_count"] >= 1
-    assert pq_staged.is_file()
-    assert (pq_dir / "tv_staged_presets.parquet").is_file()
+    # Feed the actual argument arrays, including all optional appends, through argparse.
+    # Stop at the publication boundary without accessing any configured paths.
+    recipe = justfile.split("\ntv-publish *args:\n", 1)[1].split("\n\n", 1)[0]
+    unit = next(line for line in service.splitlines() if line.startswith("ExecStart="))
+    for caller, name in ((recipe, "pub_args"), (unit.replace("$$", "$"), "args")):
+        invocation = caller.split("-m tier0_sota.tv.publisher", 1)[1].strip().removesuffix("'")
+        assert shlex.split(invocation) in ([f"${{{name}[@]}}"], [f"${{{name}[@]}}", "$@"])
+        groups = re.findall(rf"\b{name}\+?=\(([^)]*)\)", caller)
+        assert groups
+        for chunks in (groups[:1], groups):
+            argv = [arg for chunk in chunks for arg in shlex.split(chunk)]
+            with patch.object(
+                p, "publish_generation", return_value=("digest", "stamp", "ok")
+            ) as publish:
+                assert p.main(argv) == 0
+                publish.assert_called_once()
+    assert "TIER0_DATA_ENTITLEMENT_REF" not in recipe + unit
 
 
 def test_wave1b_windows_host_clock_fallback_and_ps1_wsl2_reader_routing(monkeypatch):

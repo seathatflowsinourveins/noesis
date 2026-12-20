@@ -2302,18 +2302,11 @@ def _discover_nautilus_registry_tools(repo_root: Path) -> tuple[tuple[str, ...],
     server_path = repo_root / "scripts" / "nautilus_mcp_server.py"
     tree = ast.parse(server_path.read_text(encoding="utf-8"))
     hints: dict[str, bool] = {}
-    stager_const: str | None = None
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     hints[target.id] = _is_nautilus_readonly_local_annotation(node.value, hints)
-                    if (
-                        target.id == "STAGER_TOOL_NAME"
-                        and isinstance(node.value, ast.Constant)
-                        and isinstance(node.value.value, str)
-                    ):
-                        stager_const = node.value.value
     read_only: list[str] = []
     non_readonly: list[str] = []
     for node in tree.body:
@@ -2331,10 +2324,8 @@ def _discover_nautilus_registry_tools(repo_root: Path) -> tuple[tuple[str, ...],
                 non_readonly.append(node.name)
     if not read_only:
         raise ValueError("scripts/nautilus_mcp_server.py exposes no read-only local MCP tools")
-    if not non_readonly or (stager_const is not None and stager_const not in non_readonly):
-        raise ValueError(
-            "scripts/nautilus_mcp_server.py non-read-only tool registry missing STAGER_TOOL_NAME"
-        )
+    if non_readonly:
+        raise ValueError(f"Unexpected non-read-only nautilus-engine tools: {non_readonly}")
     return tuple(sorted(set(read_only))), tuple(sorted(set(non_readonly)))
 
 
@@ -2349,7 +2340,8 @@ def _verify_nautilus_stager_surface_parity(
 ) -> None:
     """Verify non-read-only nautilus-engine tools are closed across all 7 project surfaces."""
     read_only_tools, non_readonly_tools = _discover_nautilus_registry_tools(repo_root)
-    non_ro_set = set(non_readonly_tools)
+    # Keep the historical stager denied even for clients running older releases.
+    non_ro_set = set(non_readonly_tools).union(_CODEX_REQUIRED_DISABLED_TOOLS["nautilus-engine"])
     ro_set = set(read_only_tools)
 
     lane_surfaces: list[tuple[str, dict[str, Any], bool]] = []
@@ -2458,7 +2450,9 @@ def _verify_codex_project_config(
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
     required_map = dict(_CODEX_REQUIRED_DISABLED_TOOLS)
     if required_nautilus_disabled is not None:
-        required_map["nautilus-engine"] = required_nautilus_disabled
+        required_map["nautilus-engine"] = tuple(
+            sorted(set(required_map["nautilus-engine"]).union(required_nautilus_disabled))
+        )
     for server_name, required_tools in required_map.items():
         srv = mcp_servers.get(server_name)
         raw_disabled = srv.get("disabled_tools") if isinstance(srv, dict) else None
@@ -2500,7 +2494,9 @@ def _verify_gemini_project_config(
         raise ValueError(".gemini/settings.json missing mcpServers mapping")
     required_map = dict(_CODEX_REQUIRED_DISABLED_TOOLS)
     if required_nautilus_disabled is not None:
-        required_map["nautilus-engine"] = required_nautilus_disabled
+        required_map["nautilus-engine"] = tuple(
+            sorted(set(required_map["nautilus-engine"]).union(required_nautilus_disabled))
+        )
     for server_name, required_tools in required_map.items():
         srv = mcp_servers.get(server_name)
         raw_excluded = srv.get("excludeTools") if isinstance(srv, dict) else None
