@@ -579,6 +579,16 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         cmd_text = (REPO_ROOT / cmd_rel).read_text(encoding="utf-8")
         expected_flag = f"--mcp-config {mcp_rel} --strict-mcp-config"
         assert expected_flag in cmd_text, f"{cmd_rel} missing `{expected_flag}`"
+        for required_zsi_token in (
+            "Pure-Upstream Zero-Self-Invention Gate (Mandatory Every Session)",
+            "upstream-map.toml",
+            "self_invention_debt_register",
+            "UPSTREAM_SKILLS_LOCK.json",
+            "test_w63_zero_self_invention_provenance_gate.py",
+        ):
+            assert required_zsi_token in cmd_text, (
+                f"{cmd_rel} missing permanent Pure-Upstream ZSI gate token `{required_zsi_token}`"
+            )
 
         for role in roles:
             meta = _frontmatter(AGENTS_DIR / f"{role}.md")
