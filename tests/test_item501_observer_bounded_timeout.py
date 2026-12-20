@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import random
+import signal
 import socket
 import subprocess
 import sys
@@ -321,6 +322,44 @@ def test_observer_sessions_are_opt_in(monkeypatch):
 
 
 def test_required_failure_keeps_source(tmp_path, monkeypatch):
+    killed = tmp_path / "terminated"
+    killed.mkdir()
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time\n"
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            "from threading import Event\n"
+            "from pathlib import Path\n"
+            "from datetime import UTC, datetime\n"
+            "from tier0_sota.live.runner import _observer_publication\n"
+            "with _observer_publication(Path.cwd(), datetime.now(UTC), time.monotonic()):\n"
+            "    with ThreadPoolExecutor(1) as pool:\n"
+            "        started = Event()\n"
+            "        task = pool.submit(lambda: (started.set(), time.sleep(20)))\n"
+            "        started.wait()\n"
+            "        Path('ready').touch()\n"
+            "        task.result()",
+        ],
+        cwd=killed,
+    ) as child:
+        try:
+            deadline = time.monotonic() + 30
+            while not (killed / "ready").exists():
+                assert child.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            child.terminate()
+            assert child.wait(timeout=1) == -signal.SIGTERM
+        finally:
+            if child.poll() is None:
+                child.kill()
+    status = json.loads((killed / "paper_farm_live_auto_entry_status.json").read_text())
+    interval = json.loads((killed / "observer_failed_intervals.jsonl").read_text())
+    assert status["status"] == interval["status"] == "UNAVAILABLE"
+    assert status["error"] == interval["error"] == "SIGTERM"
+    assert status["scan_rows"] is None and status["failed_at_utc"] == interval["failed_at_utc"]
+
     for name in (MOVERS, RANKING):
         (tmp_path / name).write_text('{"generated_at_utc":"2026-01-01T00:00:00+00:00"}')
     monkeypatch.setattr(runner, "verify_paper_environment", lambda: None)
@@ -340,15 +379,38 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         raise ReadTimeout("synthetic missing market")
 
     monkeypatch.setattr(scanner.ExtremeMoverScanner, "_discover_raw", fail)
+    previous = signal.getsignal(signal.SIGTERM)
     with pytest.raises(ReadTimeout):
         runner.run_cycle(tmp_path, top_k=1, pins=())
     failure = json.loads((tmp_path / "observer_failed_intervals.jsonl").read_text())
     assert failure["status"] == "UNAVAILABLE" and failure["stage_status"]["discover"] == "timeout"
+    assert signal.getsignal(signal.SIGTERM) == previous
     for name in (MOVERS, RANKING):
         assert json.loads((tmp_path / name).read_text()) == {
             "generated_at_utc": "2026-01-01T00:00:00+00:00"
         }
     print(json.dumps(failure))
+
+    def no_space(*args, **kwargs):
+        raise OSError("status disk full")
+
+    monkeypatch.setattr(runner, "_atomic_write_json", no_space)
+    log = tmp_path / "observer_failed_intervals.jsonl"
+    for writable in (True, False):
+        if not writable:
+            log.unlink()
+            log.mkdir()
+        original = PermissionError("refused synthetic account")
+        with (
+            pytest.raises(PermissionError) as caught,
+            runner._observer_publication(tmp_path, datetime.now(UTC), time.monotonic()),
+        ):
+            raise original
+        assert caught.value is original
+        if writable:
+            assert json.loads(log.read_text().splitlines()[-1])["error"] == "PermissionError"
+        else:
+            assert any("log append failed" in note for note in original.__notes__)
 
 
 if __name__ == "__main__":

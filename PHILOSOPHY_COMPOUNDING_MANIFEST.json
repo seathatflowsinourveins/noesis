@@ -311,7 +311,7 @@
         "mlflow"
       ],
       "compounding_outputs": [
-        "MLflow pre-wall experiment runs (http://127.0.0.1:5000/)",
+        "MLflow pre-wall experiment runs (http://127.0.0.1:15000/)",
         "Optuna study trials (http://127.0.0.1:8080/)",
         "Caddy tearsheets (http://127.0.0.1:8793/)",
         "XERJ verified lessons (http://127.0.0.1:9200/)",
@@ -551,7 +551,7 @@
       ],
       "upstream_tracking_propagation": {
         "optuna_storage_env": "TIER0_OPTUNA_STORAGE",
-        "mlflow_tracking_uri": "http://127.0.0.1:5000",
+        "mlflow_tracking_uri": "http://127.0.0.1:15000",
         "upstream_organizations": [
           "alpacahq/alpaca-py",
           "nautechsystems/nautilus_trader",
@@ -561,7 +561,7 @@
         ]
       }
     },
-    "experiment_ledger": {"tool": "mlflow", "url": "http://127.0.0.1:5000/"},
+    "experiment_ledger": {"tool": "mlflow", "url": "http://127.0.0.1:15000/"},
     "execution_ledgers": {"tool": "duckdb", "root": "Z:\\sota-data\\manifests", "sql_ui": "http://127.0.0.1:4213/"},
     "memory_and_lessons": {"tool": "xerj", "url": "http://127.0.0.1:9200/"},
     "safety_and_prompt_evals": {"tools": ["inspect-ai", "dspy", "gepa"], "suite": "evals/tier0_inspect_eval.py", "view_url": "http://127.0.0.1:7575/"},

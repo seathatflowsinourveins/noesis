@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -215,6 +216,20 @@ def test_caddyfile_and_compose_tailscale_https_loopback_invariants() -> None:
 
     tearsheets_env = [str(item) for item in services["tearsheets"].get("environment", [])]
     assert "TIER0_TAILSCALE_HOST=${TIER0_TAILSCALE_HOST:-localhost}" in tearsheets_env
+
+
+def test_remote_profiles_exclude_openclaw_from_default_grants() -> None:
+    """Every standalone validator uses the same grantable agent set."""
+    registries = []
+    for script, count in ((WSL_SETUP_SH, 4), (DOCTOR_SH, 1)):
+        blocks = re.findall(
+            r"REGISTERED_AGENTS = frozenset\((\{.*?\})\)", script.read_text("utf-8"), re.S
+        )
+        assert len(blocks) == count
+        registries.extend(ast.literal_eval(block) for block in blocks)
+    assert all(agents == registries[0] for agents in registries)
+    assert "codex" in registries[0]
+    assert "openclaw" not in registries[0]
 
 
 def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
@@ -4808,6 +4823,13 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             },
         ),
         (
+            "excluded-agent-override",
+            {
+                "nativeChatPermissionMode": "full-access",
+                "agentPermissionOverrides": {"openclaw": "ask"},
+            },
+        ),
+        (
             "unknown-agent-override",
             {
                 "nativeChatPermissionMode": "full-access",
@@ -5131,6 +5153,15 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
                 "agentPermissionDefault": "review-placeholder-sentinel",
             },
             "review-placeholder-sentinel",
+        ),
+        (
+            "excluded-agent-override",
+            {
+                "workspaceDir": target_ws,
+                "nativeChatPermissionMode": "full-access",
+                "agentPermissionOverrides": {"openclaw": "ask"},
+            },
+            None,
         ),
         (
             "unknown-agent-override",
@@ -6578,6 +6609,11 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             "workspaceDir": doc_ws,
             "nativeChatPermissionMode": "full-access",
             "agentPermissionOverrides": {"unregistered-bot": "full-access"},
+        },
+        {
+            "workspaceDir": doc_ws,
+            "nativeChatPermissionMode": "full-access",
+            "agentPermissionOverrides": {"openclaw": "full-access"},
         },
         {
             "workspaceDir": doc_ws,

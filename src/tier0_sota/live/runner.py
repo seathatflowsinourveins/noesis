@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import copy
 import gc
 import hashlib
 import json
@@ -16,8 +17,10 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import weakref
@@ -33,6 +36,7 @@ import duckdb
 from alpaca.common.enums import BaseURL, Sort
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockQuotesRequest, StockTradesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
 
@@ -3676,6 +3680,15 @@ def _backfill_qty_outcome(
     }
 
 
+def _backfill_data_client(data: Any) -> Any:
+    """Share the transport but limit each backfill lookup to one SDK attempt."""
+    if isinstance(data, StockHistoricalDataClient):
+        # alpaca-py 0.45 ignores retry_attempts=0. Never mutate the engine's client.
+        data = copy.copy(data)
+        data._retry = 0
+    return data
+
+
 def backfill_skipped_fills(
     lane: AlpacaPaperLane,
     data: Any,
@@ -3743,6 +3756,7 @@ def backfill_skipped_fills(
     )
     broker = lane.trading_client
     id_filter = set(id_list)
+    data = _backfill_data_client(data)
     with _observe_cycle_lock(
         Path(manifest_dir) / ".paper_farm_observe_cycle.lock",
         attempts=lock_attempts,
@@ -5409,7 +5423,7 @@ def _read_live_positions_for_parity(lane: AlpacaPaperLane, data: Any) -> dict[st
         try:
             with _clamp_observer_deadlines(deadline, lane.trading_client, data):
                 raw_positions = lane.trading_client.get_all_positions()
-            positions = normalize_live_positions(list(raw_positions or ()))
+            positions = normalize_live_positions(raw_positions)
             if positions is None:
                 fault = "broker returned a position without a symbol or a readable quantity"
         except Exception as exc:
@@ -6409,6 +6423,84 @@ def publish_matched_observer_manifests(
         )
 
 
+@contextlib.contextmanager
+def _observer_publication(
+    manifest_dir: Path, activated: datetime, started: float
+) -> Generator[ObserverCycle]:
+    """Publish failures under the same lock as successful cycles, including post-scan failures."""
+    with _observe_cycle_lock(manifest_dir / ".paper_farm_observe_cycle.lock"):
+        observer = ObserverCycle(
+            activated,
+            started,
+            [
+                _read_json_dict(manifest_dir / name).get("generated_at_utc")
+                for name in (
+                    "live_whole_market_movers_manifest.json",
+                    "grand_market_ranking_manifest.json",
+                )
+            ],
+        )
+
+        def publish_failure(exc: Exception | None) -> None:
+            failed_at = datetime.now(UTC).isoformat()
+            failure = {
+                **observer.evidence(),
+                "status": "UNAVAILABLE",
+                "error": "SIGTERM" if exc is None else type(exc).__name__,
+                "failed_at_utc": failed_at,
+            }
+            try:
+                _atomic_write_json(
+                    manifest_dir / "paper_farm_live_auto_entry_status.json",
+                    {
+                        **failure,
+                        "generated_at_utc": failed_at,
+                        "scan_rows": None,
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                    },
+                )
+            except Exception as status_error:
+                if exc is not None:
+                    exc.add_note(
+                        f"Observer failure status write failed: {type(status_error).__name__}"
+                    )
+                    LOG.exception("Could not publish observer failure status")
+            try:
+                with (manifest_dir / "observer_failed_intervals.jsonl").open(
+                    "a", encoding="utf-8"
+                ) as log:
+                    log.write(json.dumps(failure) + "\n")
+            except Exception as log_error:
+                if exc is not None:
+                    exc.add_note(f"Observer failure log append failed: {type(log_error).__name__}")
+                    LOG.exception("Could not append observer failure interval")
+
+        def terminate(signum: int, _frame: Any) -> None:
+            # Unwinding a ThreadPoolExecutor waits for stuck workers. Publish
+            # under the cycle lock and let the kernel terminate the process.
+            signal.signal(signum, signal.SIG_DFL)
+            try:
+                publish_failure(None)
+            finally:
+                signal.raise_signal(signum)
+
+        handle_term = (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        )
+        if handle_term:
+            signal.signal(signal.SIGTERM, terminate)
+        try:
+            yield observer
+        except Exception as exc:
+            publish_failure(exc)
+            raise
+        finally:
+            if handle_term:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
 def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[str, Any]:
     activated = datetime.now(UTC)
     started = time.monotonic()
@@ -6420,14 +6512,8 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
     # Serialize concurrent --observe cycles via a dedicated POSIX flock while holding
     # paper_farm_runner.duckdb ONLY around refresh_accounts() so execution reconciliation
     # is never starved during whole-market scanning or performance aggregation.
-    with _observe_cycle_lock(manifest_dir / ".paper_farm_observe_cycle.lock"):
+    with _observer_publication(manifest_dir, activated, started) as observer:
         movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
-        ranking_path = manifest_dir / "grand_market_ranking_manifest.json"
-        observer = ObserverCycle(
-            activated,
-            started,
-            [_read_json_dict(path).get("generated_at_utc") for path in (movers_path, ranking_path)],
-        )
         farm = PaperFarmCoordinator(manifest_dir)
         now = datetime.now(UTC)
         session = engine.classify_us_equity_session_et(int(now.timestamp() * 1e9))
@@ -6449,46 +6535,33 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             # These lanes and their sessions are owned by this one read-only invocation.
             for lane in farm.lanes.values():
                 observer.mount(lane.trading_client)
-            try:
-                with open_bounded_duckdb(
-                    manifest_dir / "paper_farm_runner.duckdb",
-                    lock_attempts=30,
-                    lock_retry_base_sec=0.1,
-                ):
-                    observer.call(
-                        "account_refresh",
-                        _ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
-                        lambda: refresh_accounts(
-                            farm,
-                            now,
-                            session,
-                            data_client=scanner.data_client,
-                            prefer_execution_status=True,
-                            reconcile_timeout_secs=_ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
-                            inventory_checks=inventory_checks,
-                            publication_generation_id=publication_generation_id,
-                            deferred_status_writes=deferred_status_writes,
-                        ),
-                    )
-                scan = scanner.scan(top_k=top_k, output_path=movers_path)
-            except Exception as exc:
-                # Retain each failed interval across subsequent successful replacements.
-                failure = {
-                    **observer.evidence(),
-                    "status": "UNAVAILABLE",
-                    "error": type(exc).__name__,
-                    "failed_at_utc": datetime.now(UTC).isoformat(),
-                }
-                with (manifest_dir / "observer_failed_intervals.jsonl").open(
-                    "a", encoding="utf-8"
-                ) as log:
-                    log.write(json.dumps(failure) + "\n")
-                raise
+            with open_bounded_duckdb(
+                manifest_dir / "paper_farm_runner.duckdb",
+                lock_attempts=30,
+                lock_retry_base_sec=0.1,
+            ):
+                observer.call(
+                    "account_refresh",
+                    _ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+                    lambda: refresh_accounts(
+                        farm,
+                        now,
+                        session,
+                        data_client=scanner.data_client,
+                        prefer_execution_status=True,
+                        reconcile_timeout_secs=_ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+                        inventory_checks=inventory_checks,
+                        publication_generation_id=publication_generation_id,
+                        deferred_status_writes=deferred_status_writes,
+                    ),
+                )
+            scan = scanner.scan(top_k=top_k, output_path=movers_path)
             reachable = ibkr_future.result()
         if scan.get("reason") == FEED_BOUNDARY_FIRST_MINUTE_NO_BARS:
             # Record this interval in --observe output without regenerating
             # presets or tickets from a previous scan still on disk.
-            return {
+            unavailable = {
+                "generated_at_utc": datetime.now(UTC).isoformat(),
                 "session": scan["session"],
                 "paper_only": True,
                 "live_execution_enabled": False,
@@ -6499,6 +6572,8 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
                 "scan_rows": None,
                 "ibkr_tcp_reachable": reachable,
             }
+            _atomic_write_json(manifest_dir / "paper_farm_live_auto_entry_status.json", unavailable)
+            return unavailable
         from tier0_sota.live.execution import cost_calibration_allows_entry
 
         tca_ok = cost_calibration_allows_entry(manifest_dir)
@@ -6578,6 +6653,7 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             {
                 **result,
                 **feedback_policy_fields(paper_status),
+                "status": "OK",
                 "generated_at_utc": perf["generated_at_utc"],
                 "macro_regime": scan.get("macro_regime") or {},
                 "tv_half_auto": tv_meta,
@@ -7462,6 +7538,15 @@ def backfill_lane_fills_since_anchor(
     Never moves ``paper_activity_cursor``.
     """
     audit_s = _validate_paper_adjudication_lane(lane, audit_ref)
+    target_receipt = Path(manifest_dir) / f"{lane.account.lower()}_backfill_receipt.json"
+    data = _backfill_data_client(data)
+    if receipt_path is not None and Path(receipt_path) != target_receipt:
+        raise ValueError(f"Backfill receipt must be written to {target_receipt}")
+    if target_receipt.is_symlink() or (
+        target_receipt.exists()
+        and (not target_receipt.is_file() or target_receipt.stat().st_nlink != 1)
+    ):
+        raise ValueError("Unsafe backfill receipt destination")
     resolved_anchor = resolve_flat_anchor_utc(
         lane.account,
         {lane.account: anchor_utc} if anchor_utc is not None else PAPER_LANE_FLAT_ANCHORS_UTC,
@@ -7877,15 +7962,16 @@ def backfill_lane_fills_since_anchor(
             test_execution_ids=lane_test_exec,
             test_order_ids=lane_test_orders,
         )
-        raw_positions = broker.get_all_positions()
-        broker_net = normalize_live_positions(list(raw_positions or ())) or {}
-        broker_excl_residuals = dict(broker_net)
-        for r_sym, r_qty in open_adopted_qty.items():
-            adj = broker_excl_residuals.get(r_sym, Decimal("0")) - r_qty
-            if adj == Decimal("0"):
-                broker_excl_residuals.pop(r_sym, None)
-            else:
-                broker_excl_residuals[r_sym] = adj
+        broker_net = _read_live_positions_for_parity(lane, data)
+        broker_excl_residuals = None
+        if broker_net is not None:
+            broker_excl_residuals = dict(broker_net)
+            for r_sym, r_qty in open_adopted_qty.items():
+                adj = broker_excl_residuals.get(r_sym, Decimal("0")) - r_qty
+                if adj == Decimal("0"):
+                    broker_excl_residuals.pop(r_sym, None)
+                else:
+                    broker_excl_residuals[r_sym] = adj
         parity = compute_inventory_parity(
             anchored["_ledger_net_qty"],
             broker_excl_residuals,
@@ -7910,13 +7996,13 @@ def backfill_lane_fills_since_anchor(
                 "parked_execution_ids": sorted(set(parked_ids)),
                 "named_residual_execution_ids": sorted(set(named_residual_ids)),
                 "unaccounted_execution_ids": unaccounted,
-                "all_executions_accounted": len(unaccounted) == 0,
+                "all_executions_accounted": not truncated and not unaccounted,
                 "net_share_agreement_apart_from_residuals": {
-                    "agrees": bool(parity["inventory_parity_ok"] is True),
+                    "agrees": parity["inventory_parity_ok"] if broker_net is not None else None,
                     "reason": parity["inventory_parity_reason"],
-                    "broker_net_qty_by_symbol": {
-                        k: float(v) for k, v in sorted(broker_net.items())
-                    },
+                    "broker_net_qty_by_symbol": {k: float(v) for k, v in sorted(broker_net.items())}
+                    if broker_net is not None
+                    else None,
                     "ledger_net_qty_by_symbol": dict(anchored["anchored_ledger_net_qty_by_symbol"]),
                     "named_residual_qty_by_symbol": {
                         k: float(v) for k, v in sorted(open_adopted_qty.items())
@@ -7925,11 +8011,6 @@ def backfill_lane_fills_since_anchor(
                 },
             },
         }
-        target_receipt = (
-            Path(receipt_path)
-            if receipt_path is not None
-            else Path(manifest_dir) / f"{lane.account.lower()}_backfill_receipt.json"
-        )
         _atomic_write_json(target_receipt, receipt)
         return receipt
 
@@ -7957,7 +8038,6 @@ def _run_backfill_since_anchor_cli(args: argparse.Namespace) -> dict[str, Any]:
         audit_ref=str(args.audit_ref),
         anchor_utc=args.anchor_utc,
         dry_run=dry_run,
-        receipt_path=args.receipt_path,
         max_lookups=args.max_lookups,
     )
 
@@ -8051,7 +8131,6 @@ def main() -> None:
     p.add_argument(
         "--apply", action="store_true", help="With --backfill-since-anchor, apply writes"
     )
-    p.add_argument("--receipt-path", type=Path, default=None)
     p.add_argument("--audit-ref", default=None)
     p.add_argument("--activity-id", action="append", default=None)
     p.add_argument("--max-rows", type=int, default=_DEFAULT_ADJUDICATE_MAX_ROWS)

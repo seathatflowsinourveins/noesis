@@ -535,7 +535,7 @@
         {
           "name": "pydantic-ai-slim",
           "package": "pydantic-ai-slim",
-          "pinned_version": "2.79.0",
+          "pinned_version": "2.81.0",
           "upstream_repo_url": "https://github.com/pydantic/pydantic-ai",
           "upstream_map_layer": "L8",
           "parity_source": "uv_lock",
