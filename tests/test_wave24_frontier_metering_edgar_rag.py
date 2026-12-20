@@ -850,6 +850,28 @@ def test_causal_recall_filters_before_top_k_and_rechecks_xerj_hits() -> None:
         query=query, offline=False, http_transport=search, as_of_ns=100, limit=1
     ) == [{**valid, "_score": 1}]
 
+    start = int(datetime(2026, 10, 2, tzinfo=UTC).timestamp()) * 10**9
+    end = int(datetime(2026, 10, 16, 4, tzinfo=UTC).timestamp()) * 10**9
+    stamps = [start - 1, start, end - 1, end, end + 1]
+    docs = {str(ns): {"title": query, "known_at_ns": ns} for ns in stamps}
+    clauses = []
+
+    def postwall(method: str, url: str, payload: Any, timeout: float) -> tuple[int, Any]:
+        clauses.append(payload["query"]["bool"])
+        return 200, {"hits": {"hits": [{"_source": doc} for doc in docs.values()]}}
+
+    for offline in (False, True):
+        found = recall_catalyst_memory_docs(
+            query=query,
+            offline=offline,
+            store=docs,
+            http_transport=postwall,
+            as_of_ns=end,
+            prewall_enforced=False,
+        )
+        assert [doc["known_at_ns"] for doc in found] == [start - 1, end]
+    assert clauses[0]["must_not"] == [{"range": {"known_at_ns": {"gte": start, "lt": end}}}]
+
 
 def test_risk_is_unchanged() -> None:
     path = Path(__file__).resolve().parents[1] / "src/tier0_sota/risk.py"

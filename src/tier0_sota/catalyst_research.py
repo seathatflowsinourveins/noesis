@@ -1692,10 +1692,11 @@ def recall_catalyst_memory_docs(
         raise ValueError(f"limit must be > 0, got {lim}")
     if type(as_of_ns) is not int or as_of_ns <= 0:
         raise ValueError("Catalyst memory recall requires a positive as_of_ns")
-    if (
-        prewall_enforced
-        and as_of_ns >= int(datetime(2026, 10, 2, tzinfo=UTC).timestamp()) * 1_000_000_000
-    ):
+    from tier0_sota.catalyst_feeds import _dt_to_ns, _seal_end
+    from tier0_sota.provenance import PREWALL_FIT_MAX_UTC_NS
+
+    seal_end = _dt_to_ns(_seal_end())
+    if prewall_enforced and as_of_ns > PREWALL_FIT_MAX_UTC_NS:
         raise ValueError("Catalyst recall cutoff exceeds FIT")
     assert_catalyst_pit_safe(
         known_at_ns=as_of_ns,
@@ -1710,7 +1711,7 @@ def recall_catalyst_memory_docs(
             if source_counts is not None:
                 source_counts["undated_xerj_docs"] = source_counts.get("undated_xerj_docs", 0) + 1
             return False
-        return known <= as_of_ns
+        return known <= as_of_ns and (known <= PREWALL_FIT_MAX_UTC_NS or known >= seal_end)
 
     if offline:
         src_store = store if store is not None else _OFFLINE_MEMORY_STORE.get(clean_index, {})
@@ -1738,6 +1739,9 @@ def recall_catalyst_memory_docs(
                     {"multi_match": {"query": clean_query, "fields": ["title^2", "body", "doc_id"]}}
                 ],
                 "filter": [{"range": {"known_at_ns": {"gt": 0, "lte": as_of_ns}}}],
+                "must_not": [
+                    {"range": {"known_at_ns": {"gte": PREWALL_FIT_MAX_UTC_NS + 1, "lt": seal_end}}}
+                ],
             }
         },
     }

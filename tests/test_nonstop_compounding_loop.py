@@ -316,6 +316,37 @@ def test_dry_run_once_emits_atomic_heartbeat_and_increments_iteration(
         check_failed_pack("REFRESH_FAILED")
     receipt.write_text(original)
 
+    for label, path in (
+        ("paper_farm_performance", tmp_path / "paper_farm_live_performance_manifest.json"),
+        ("tca_calibration", tmp_path / "tca_calibration_manifest.json"),
+        ("tv_engine_coordination", pack / "tv_engine_coordination_manifest.json"),
+    ):
+        saved = path.read_text()
+        for missing in (None, "paper_only", "live_execution_enabled"):
+            with subtests.test(label=label, missing=missing):
+                if missing:
+                    payload = json.loads(saved)
+                    del payload[missing]
+                    path.write_text(json.dumps(payload))
+                else:
+                    path.unlink()
+                stage = mod._run_stage_3_paper_tv_heartbeat(
+                    manifest_dir=tmp_path, now=datetime.now(UTC)
+                )
+                assert stage["paper_only_verified"] is (
+                    True if missing == "live_execution_enabled" else None
+                )
+                assert stage["live_execution_disabled_verified"] is (
+                    True if missing == "paper_only" else None
+                )
+                assert any(
+                    label in warning and (not missing or missing in warning)
+                    for warning in stage["warnings"]
+                )
+            path.write_text(saved)
+    stage = mod._run_stage_3_paper_tv_heartbeat(manifest_dir=tmp_path, now=datetime.now(UTC))
+    assert stage["paper_only_verified"] is stage["live_execution_disabled_verified"] is True
+
     rc1 = mod.main(
         [
             "--once",
@@ -399,7 +430,11 @@ def test_heartbeat_fails_closed_if_manifest_enables_live_execution(
     )
     assert doc["overall_verdict"] == "FAIL"
     assert doc["stages"]["stage_1_early_mover_pit_calibration"]["status"] == "failed"
-    assert doc["stages"]["stage_3_live_paper_tv_heartbeat"]["status"] == "failed"
+    heartbeat = doc["stages"]["stage_3_live_paper_tv_heartbeat"]
+    assert heartbeat["status"] == "failed"
+    assert (
+        heartbeat["paper_only_verified"] is heartbeat["live_execution_disabled_verified"] is False
+    )
 
 
 def test_systemd_units_syntax_and_paper_only_guardrails() -> None:
@@ -1841,6 +1876,11 @@ def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
             str(v).endswith(":/sota-data/manifests") or str(v).endswith(":/sota-data/manifests:ro")
             for v in vols
         ), svc_name
+
+    assert (
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/reflection:/sota-data/reflection"
+        in compose["services"]["dagster-code-server"]["volumes"]
+    )
 
     # Writer/reader round-trip via definitions._resolve_data_root() + performance snapshot.
     import hashlib
