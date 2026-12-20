@@ -450,7 +450,7 @@ def test_w50_zero_runtime_asserts_and_immutable_risk_kernel_sha256() -> None:
 
     modified_runtime_files = (
         "src/tier0_sota/tv/bridge.py",
-        "evals/tiers_review_policy.py",
+        "evals/decimal_meter.py",
         "evals/dspy_self_reflect.py",
         "scripts/orca_account_failover.py",
         "scripts/sync_manifest.py",

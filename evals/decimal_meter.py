@@ -60,10 +60,14 @@ def _validate_finite_non_negative_decimal(value: Any, *, name: str) -> Decimal:
     return value
 
 
-def _validate_strict_bool(value: Any, *, name: str) -> bool:
+def validate_strict_bool(value: Any, *, name: str) -> bool:
+    """Enforce strict `bool` (rejects `int`, `str`, `None`; safe under `python -O`)."""
     if type(value) is not bool:
         raise ValueError(f"{name} must be a strict bool, got {type(value).__name__}")
     return value
+
+
+_validate_strict_bool = validate_strict_bool
 
 
 def _normalize_model_id(model: str) -> str:
@@ -304,6 +308,13 @@ _OAI_GPT5_5 = _oai_pricing(
 # https://developers.openai.com/api/docs/models/gpt-6.3-astra
 # https://developers.openai.com/api/docs/guides/prompt-caching
 OPENAI_ASTRA_MODEL = "gpt-6.3-astra"
+CANONICAL_ASTRA_MODEL: str = OPENAI_ASTRA_MODEL
+CANONICAL_CARBON_MODEL: str = "gemini-4-carbon"
+GEMINI4_MIN_MAX_OUTPUT_TOKENS: int = 4096
+GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS: int = 8192
+GEMINI4_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
+OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS: int = 4096
+OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
 _ASTRA_WRITE_30M = Decimal("1.25")
 _ASTRA_WRITE_12H = Decimal("2.50")
 _OAI_ASTRA_63 = _oai_pricing(
@@ -712,6 +723,36 @@ def _assert_projected_spend_within_budget(
             f"daily_budget_usd={resolved_budget}"
         )
     return projected_total
+
+
+def validate_gemini_carbon_output_tokens(
+    max_tokens: int | None,
+    *,
+    enforce_8192_floor: bool = True,
+) -> int:
+    """Resolve and validate `gemini/gemini-4-carbon` max_output_tokens (`>= 8192` default/review).
+
+    When `max_tokens is None`, always defaults to `8192` (`GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS`).
+    When `enforce_8192_floor=True` (all Tier-S review paths), rejects `< 8192` fail-closed.
+    """
+    strict_floor = validate_strict_bool(enforce_8192_floor, name="enforce_8192_floor")
+    if max_tokens is None:
+        return GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS
+    resolved = _validate_positive_int(max_tokens, name="max_tokens")
+    min_floor = (
+        GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS if strict_floor else GEMINI4_MIN_MAX_OUTPUT_TOKENS
+    )
+    if resolved < min_floor:
+        raise ValueError(
+            f"Gemini-4 Carbon generative call requires max_output_tokens >= {min_floor} "
+            f"(got {resolved}; prevents thinking-token truncation)"
+        )
+    if resolved > GEMINI4_MAX_OUTPUT_TOKENS_LIMIT:
+        raise ValueError(
+            f"Gemini-4 Carbon generative call max_output_tokens={resolved} exceeds model limit "
+            f"({GEMINI4_MAX_OUTPUT_TOKENS_LIMIT})"
+        )
+    return resolved
 
 
 def resolve_google_output_bound_tokens(model: str, max_output_tokens: int | None) -> int:
@@ -1774,6 +1815,8 @@ __all__ = [
     "BankedApiTransport",
     "BankedApiTransportMode",
     "BankedPoolBalance",
+    "CANONICAL_ASTRA_MODEL",
+    "CANONICAL_CARBON_MODEL",
     "DEFAULT_ANTHROPIC_PRICING_BY_MODEL",
     "DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD",
     "DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL",
@@ -1782,11 +1825,16 @@ __all__ = [
     "DEFAULT_OPENAI_PRICING_BY_MODEL",
     "DailyBudgetExceededError",
     "FORBIDDEN_GOOGLE_KEY_ENV_VARS",
+    "GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS",
+    "GEMINI4_MAX_OUTPUT_TOKENS_LIMIT",
+    "GEMINI4_MIN_MAX_OUTPUT_TOKENS",
     "GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC",
     "GEMINI_4_CACHE_WRITE_MULTIPLIER",
     "GEMINI_4_MODELS",
     "GOOGLE_API_KEY_ENV",
     "GOOGLE_IMPLICIT_CACHE",
+    "OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT",
+    "OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS",
     "OPENAI_ASTRA_MODEL",
     "GenAiProvider",
     "GoogleOutputBound",
@@ -1817,5 +1865,7 @@ __all__ = [
     "resolve_model_pricing",
     "resolve_otel_genai_provider_name",
     "resolve_pool_label",
+    "validate_gemini_carbon_output_tokens",
     "validate_genai_low_cardinality_model",
+    "validate_strict_bool",
 ]
