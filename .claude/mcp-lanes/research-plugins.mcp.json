@@ -55,7 +55,7 @@
         "LIVE_EXECUTION_ENABLED": "false"
       }
     },
-    "tradingview": {
+    "pinescript-mcp": {
       "type": "stdio",
       "command": "uvx",
       "args": [

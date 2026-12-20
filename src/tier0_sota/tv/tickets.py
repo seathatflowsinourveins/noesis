@@ -10949,9 +10949,16 @@ def build_tv_alert_and_screener_blueprints(
     from tier0_sota.live.paper_farm import DECISIVE_MAX_SPREAD_BPS
 
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
-    active_sess = str(doc.get("active_session") or current_et_session(ts_utc.astimezone(NY_TZ)))
-    if active_sess not in {"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"}:
-        active_sess = "RTH"
+    reported_active_sess = (
+        str(doc.get("active_session") or current_et_session(ts_utc.astimezone(NY_TZ)))
+        .strip()
+        .upper()
+    )
+    trading_sessions = {"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"}
+    if reported_active_sess not in trading_sessions and reported_active_sess != "CLOSED":
+        reported_active_sess = current_et_session(ts_utc.astimezone(NY_TZ))
+    # TvAlertV1 requires a trading session even when the market is closed.
+    template_sess = reported_active_sess if reported_active_sess in trading_sessions else "RTH"
     vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
     vu = str(doc.get("venue") or ("ALPACA" if vp.startswith("ALPACA_") else "IBKR")).upper()
     macro = dict(doc.get("macro_regime") or {})
@@ -10981,7 +10988,7 @@ def build_tv_alert_and_screener_blueprints(
                 title="First-Hint Pre-Parabolic Unusual Volume Ignition (LONG)",
                 symbol=focus_sym,
                 side="BUY",
-                session=active_sess,
+                session=template_sess,
                 venue=vu,
                 venue_profile=vp,
                 trigger_px=trigger_dec,
@@ -11005,7 +11012,7 @@ def build_tv_alert_and_screener_blueprints(
                 title="Darkpool Bull / Bear Absorption (TRF >= 45% + Hidden Vol >= 1.8x)",
                 symbol=focus_sym,
                 side="BUY",
-                session=active_sess,
+                session=template_sess,
                 venue=vu,
                 venue_profile=vp,
                 trigger_px=trigger_dec,
@@ -11029,7 +11036,7 @@ def build_tv_alert_and_screener_blueprints(
                 title="Minervini VCP / Stockbee EP Breakout (1m-1D Tight Base)",
                 symbol=focus_sym,
                 side="BUY",
-                session=active_sess,
+                session=template_sess,
                 venue=vu,
                 venue_profile=vp,
                 trigger_px=trigger_dec,
@@ -11045,7 +11052,7 @@ def build_tv_alert_and_screener_blueprints(
                 title="Causal 1m/5m/15m/1h/1D Multi-Timeframe Alignment Continuation",
                 symbol=focus_sym,
                 side="BUY",
-                session=active_sess,
+                session=template_sess,
                 venue=vu,
                 venue_profile=vp,
                 trigger_px=trigger_dec,
@@ -11069,7 +11076,7 @@ def build_tv_alert_and_screener_blueprints(
                 ),
                 symbol=focus_sym,
                 side="SELL",
-                session=active_sess,
+                session=template_sess,
                 venue=vu,
                 venue_profile=vp,
                 trigger_px=trigger_dec,
@@ -11094,7 +11101,11 @@ def build_tv_alert_and_screener_blueprints(
     eff_layout = (
         dict(layout_bp)
         if isinstance(layout_bp, Mapping)
-        else build_tv_layout_blueprints(doc, movers=movers, exchange_map=exchange_map)
+        else build_tv_layout_blueprints(
+            {**doc, "active_session": reported_active_sess},
+            movers=movers,
+            exchange_map=exchange_map,
+        )
     )
     disarmed_syms = _extract_grand_disarmed_symbols(
         movers,
@@ -11128,7 +11139,7 @@ def build_tv_alert_and_screener_blueprints(
             grand_alert_cands.append(
                 _build_grand_rank_candidate_alert(
                     cand,
-                    active_sess=active_sess,
+                    active_sess=template_sess,
                     vu=vu,
                     vp=vp,
                     macro_int=macro_int,
@@ -11148,7 +11159,7 @@ def build_tv_alert_and_screener_blueprints(
             grand_alert_cands.append(
                 _build_grand_rank_candidate_alert(
                     cand,
-                    active_sess=active_sess,
+                    active_sess=template_sess,
                     vu=vu,
                     vp=vp,
                     macro_int=macro_int,
@@ -11252,7 +11263,7 @@ def build_tv_alert_and_screener_blueprints(
         "schema_version": "tier0.tv-alert-and-screener-blueprints.v1",
         "generated_at_et": doc.get("generated_at_et") or ts_utc.astimezone(NY_TZ).isoformat(),
         "generated_at_utc": ts_utc.isoformat(),
-        "active_session": active_sess,
+        "active_session": reported_active_sess,
         "venue": vu,
         "venue_profile": vp,
         "primary_focus_symbol": primary_tv_sym,
