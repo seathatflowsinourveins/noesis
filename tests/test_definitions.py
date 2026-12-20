@@ -333,6 +333,25 @@ def test_frontier_trigger_telemetry_mechanized_upstream_watches(
     )
 
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(exist_ok=True)
+    for engines in ({"a": "FAIL", "b": "FAIL"}, {"a": {"status": "FAIL"}}):
+        (manifests / "starred_frontier_landscape_manifest.json").write_text(
+            json.dumps(
+                {
+                    "summary": {
+                        "all_engines_pass": False,
+                        "engines_verified_pass": 0,
+                        "engines_total": len(engines),
+                    },
+                    "engines": engines,
+                }
+            )
+        )
+        failed = frontier_trigger_telemetry()
+        assert isinstance(failed, dict)
+        assert failed["starred_frontier_landscape"]["engines_verified_pass"] == 0
+        assert failed["triggers"]["l11_l13_starred_frontier_graduated"] is False
     rep = frontier_trigger_telemetry()
     assert isinstance(rep, dict)
 

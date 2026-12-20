@@ -759,7 +759,7 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
     manifests.mkdir(parents=True)
     tv_pack.mkdir(parents=True)
 
-    now_utc = datetime(2026, 10, 15, 13, 15, tzinfo=UTC)
+    now_utc = datetime(2026, 10, 1, 13, 15, tzinfo=UTC)
     candidates = [
         {
             "symbol": "NVDA",
@@ -794,7 +794,7 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
                 "ignition_1r_hit_rate": 0.62,
                 "ignition_stop_survival_rate": 0.85,
                 "reconcile_reversal_hit_rate": 0.71,
-                "max_bar_close_utc": "2026-10-14T20:00:00+00:00",
+                "max_bar_close_utc": "2026-09-30T20:00:00+00:00",
             },
         },
         {
@@ -825,7 +825,7 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
                 "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
                 "n_ignition_events": 20,
                 "n_reconcile_events": 8,
-                "max_bar_close_utc": "2026-10-14T20:00:00+00:00",
+                "max_bar_close_utc": "2026-09-30T20:00:00+00:00",
             },
         },
         {
@@ -915,6 +915,11 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
 
     # 4) FastMCP snapshot reads confined manifests & surfaces unified Grand Ranking + sync status.
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    from functools import partial
+
+    monkeypatch.setattr(
+        mcp_srv, "read_ticket_pack", partial(tickets.read_ticket_pack, now_utc=now_utc)
+    )
     snap = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
     assert snap["ok"] is True
     assert snap["read_only"] is True

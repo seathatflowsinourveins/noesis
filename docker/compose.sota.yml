@@ -391,7 +391,7 @@ services:
     <<: *hardened
     image: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
     cpus: "1.0"
-    mem_limit: 512m
+    mem_limit: 1000m
     command:
       - --config=/etc/otelcol-contrib/config.yaml
     ports:
@@ -405,6 +405,7 @@ services:
       - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/live/manifests:/sota-data/live/manifests:ro
     environment:
       - GOMAXPROCS=1
+      - GOMEMLIMIT=640MiB
     depends_on:
       loki:
         condition: service_started

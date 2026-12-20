@@ -10,9 +10,7 @@ Joins per symbol:
    `h128_advisory_band`, `5/5 MTF`, `calibration_pin`, `det_pregate_verdict`, `vpin`)
    enforced strictly through `ranking_contract.evaluate_shared_ranking_gate(...)`.
 2. Live open-alert MTM return (exact `Decimal` bps vs latest price using original alert side).
-3. Rolling mature after-alert scorecard (`mfe_bps`, `mae_bps`, `net_expectancy_bps`,
-   `profit_factor`, `rule612_survival`, `tca_shortfall_bps`, `alpha_half_life_sec`,
-   `compounding_verdict`) strictly filtered by temporal mode walls, causality (`<= now_utc`),
+3. Bar-close grades strictly filtered by temporal mode walls, causality (`<= now_utc`),
    and finalized exit maturity (`RULE_612_STOP`, `R_LOCK_TRAIL_STOP`, `EOD_CLOSE`).
 """
 
@@ -58,7 +56,6 @@ from tier0_sota.live.sip_outcome_grader import (
     AlertSide,
     SipForwardOutcome,
     assert_sip_timestamp_allowed,
-    compute_decimal_profit_factor,
     compute_et_rth_close_utc,
     compute_exact_decimal_return_bps,
 )
@@ -69,12 +66,7 @@ AFTER_ALERT_MANIFEST_FILENAME: Final[str] = "after_alert_performance_live_rank_m
 AFTER_ALERT_PARQUET_FILENAME: Final[str] = "after_alert_performance_live_rank.parquet"
 VALKEY_AFTER_ALERT_RANK_CHANNEL: Final[str] = "tier0:live:after_alert_rank"
 
-CompoundingVerdict = Literal["PROMOTE", "MONITOR", "QUARANTINE", "INSUFFICIENT_DATA"]
 ZERO_DECIMAL: Final[Decimal] = Decimal("0")
-PROMOTE_MIN_MATURE_ALERTS: Final[int] = 5
-PROMOTE_MIN_PF: Final[Decimal] = Decimal("1.50")
-PROMOTE_MIN_RULE612_SURVIVAL: Final[Decimal] = Decimal("0.70")
-QUARANTINE_MAX_RULE612_SURVIVAL: Final[Decimal] = Decimal("0.50")
 MATURE_EXIT_REASONS: Final[frozenset[str]] = frozenset(
     {"RULE_612_STOP", "R_LOCK_TRAIL_STOP", "EOD_CLOSE"}
 )
@@ -849,12 +841,8 @@ class AfterAlertLiveRankRowV1(BaseModel):
     mature_alert_count: int = Field(default=0, ge=0)
     mfe_bps: Decimal | None = None
     mae_bps: Decimal | None = None
-    net_expectancy_bps: Decimal | None = None
-    profit_factor: Decimal | None = None
-    rule612_survival: Decimal | None = None
     tca_shortfall_bps: Decimal | None = None
     alpha_half_life_sec: Decimal | None = None
-    compounding_verdict: CompoundingVerdict = "INSUFFICIENT_DATA"
     # Hard safety locks
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
@@ -882,12 +870,8 @@ class AfterAlertLiveRankSummaryV1(BaseModel):
     mature_alert_total: int = Field(ge=0)
     mean_mfe_bps: Decimal | None = None
     mean_mae_bps: Decimal | None = None
-    net_expectancy_bps: Decimal | None = None
-    profit_factor: Decimal | None = None
-    rule612_survival: Decimal | None = None
     mean_tca_shortfall_bps: Decimal | None = None
     median_alpha_half_life_sec: Decimal | None = None
-    compounding_verdict: CompoundingVerdict = "INSUFFICIENT_DATA"
 
 
 class AfterAlertPerformanceLiveRankManifestV1(BaseModel):
@@ -900,6 +884,7 @@ class AfterAlertPerformanceLiveRankManifestV1(BaseModel):
     )
     generated_at_utc: str
     mode: PreGateMode = "prospective_paper"
+    grade_note: Literal["bar-close grade, not yet checked"] = "bar-close grade, not yet checked"
     scan_id: str | None = None
     ranking_gate_source_available: bool = False
     ranking_gate_source_reason: str | None = None
@@ -941,33 +926,6 @@ def _extract_mtf_ratio(
             clamped = max(0, min(5, aligned))
             return f"{clamped}/5", clamped == 5
     return "0/5", False
-
-
-def _determine_compounding_verdict(
-    *,
-    disarmed: bool,
-    mature_count: int,
-    net_expectancy_bps: Decimal | None,
-    profit_factor: Decimal | None,
-    rule612_survival: Decimal | None,
-) -> CompoundingVerdict:
-    if disarmed:
-        return "QUARANTINE"
-    if mature_count <= 0:
-        return "INSUFFICIENT_DATA"
-    if mature_count >= PROMOTE_MIN_MATURE_ALERTS:
-        if (net_expectancy_bps is not None and net_expectancy_bps < ZERO_DECIMAL) or (
-            rule612_survival is not None and rule612_survival < QUARANTINE_MAX_RULE612_SURVIVAL
-        ):
-            return "QUARANTINE"
-        if (
-            net_expectancy_bps is not None
-            and net_expectancy_bps > ZERO_DECIMAL
-            and (profit_factor is None or profit_factor >= PROMOTE_MIN_PF)
-            and (rule612_survival is None or rule612_survival >= PROMOTE_MIN_RULE612_SURVIVAL)
-        ):
-            return "PROMOTE"
-    return "MONITOR"
 
 
 _RANKING_ROW_COLLECTION_KEYS: Final[tuple[str, ...]] = tuple(
@@ -1844,27 +1802,10 @@ def build_after_alert_performance_live_rank_manifest(
 
         # Mature after-alert scorecard (strictly finalized counterfactual outcomes)
         sym_mature = mature_by_sym.get(sym, [])
-        sym_net_returns = [o.counterfactual_net_return_bps for o in sym_mature]
-        sym_survival = [o.rule612_survival for o in sym_mature if o.rule612_survival is not None]
-        sym_survival_rate = (
-            Decimal(sum(1 for s in sym_survival if s)) / Decimal(len(sym_survival))
-            if sym_survival
-            else None
-        )
         sym_mfe = _mean_decimal([o.mfe_bps for o in sym_mature])
         sym_mae = _mean_decimal([o.mae_bps for o in sym_mature])
-        sym_net_exp = _mean_decimal(sym_net_returns)
-        sym_pf = compute_decimal_profit_factor(sym_net_returns)
         sym_tca = _mean_decimal([o.tca_shortfall_bps for o in sym_mature])
         sym_hl = _median_decimal([o.alpha_half_life_sec for o in sym_mature])
-        verdict = _determine_compounding_verdict(
-            disarmed=is_disarmed,
-            mature_count=len(sym_mature),
-            net_expectancy_bps=sym_net_exp,
-            profit_factor=sym_pf,
-            rule612_survival=sym_survival_rate,
-        )
-
         det_verdict = (
             str(h128_proj.get("pregate_verdict"))
             if h128_proj.get("pregate_verdict") is not None
@@ -1973,12 +1914,8 @@ def build_after_alert_performance_live_rank_manifest(
                 mature_alert_count=len(sym_mature),
                 mfe_bps=sym_mfe,
                 mae_bps=sym_mae,
-                net_expectancy_bps=sym_net_exp,
-                profit_factor=sym_pf,
-                rule612_survival=sym_survival_rate,
                 tca_shortfall_bps=sym_tca,
                 alpha_half_life_sec=sym_hl,
-                compounding_verdict=verdict,
             )
         )
 
@@ -1992,19 +1929,6 @@ def build_after_alert_performance_live_rank_manifest(
         )
     )
 
-    all_net_returns = [o.counterfactual_net_return_bps for o in all_mature]
-    all_surv = [o.rule612_survival for o in all_mature if o.rule612_survival is not None]
-    agg_surv = Decimal(sum(1 for s in all_surv if s)) / Decimal(len(all_surv)) if all_surv else None
-    agg_net_exp = _mean_decimal(all_net_returns)
-    agg_pf = compute_decimal_profit_factor(all_net_returns)
-    agg_verdict = _determine_compounding_verdict(
-        disarmed=False,
-        mature_count=len(all_mature),
-        net_expectancy_bps=agg_net_exp,
-        profit_factor=agg_pf,
-        rule612_survival=agg_surv,
-    )
-
     summary = AfterAlertLiveRankSummaryV1(
         rows_total=len(built_rows),
         eligible_count=sum(1 for r in built_rows if r.shared_gate_eligible),
@@ -2014,12 +1938,8 @@ def build_after_alert_performance_live_rank_manifest(
         mature_alert_total=len(all_mature),
         mean_mfe_bps=_mean_decimal([o.mfe_bps for o in all_mature]),
         mean_mae_bps=_mean_decimal([o.mae_bps for o in all_mature]),
-        net_expectancy_bps=agg_net_exp,
-        profit_factor=agg_pf,
-        rule612_survival=agg_surv,
         mean_tca_shortfall_bps=_mean_decimal([o.tca_shortfall_bps for o in all_mature]),
         median_alpha_half_life_sec=_median_decimal([o.alpha_half_life_sec for o in all_mature]),
-        compounding_verdict=agg_verdict,
     )
 
     return AfterAlertPerformanceLiveRankManifestV1(
@@ -2089,12 +2009,8 @@ def _rows_to_polars_df(rows: Sequence[AfterAlertLiveRankRowV1]) -> pl.DataFrame:
         "mature_alert_count": pl.Int64,
         "mfe_bps": pl.String,
         "mae_bps": pl.String,
-        "net_expectancy_bps": pl.String,
-        "profit_factor": pl.String,
-        "rule612_survival": pl.String,
         "tca_shortfall_bps": pl.String,
         "alpha_half_life_sec": pl.String,
-        "compounding_verdict": pl.String,
         "paper_only": pl.Boolean,
         "live_execution_enabled": pl.Boolean,
         "order_eligible": pl.Boolean,
@@ -2142,7 +2058,7 @@ def write_after_alert_performance_live_rank_manifest(
     os.close(fd)
     tmp_pq_path = Path(tmp_pq)
     try:
-        df.write_parquet(tmp_pq_path)
+        df.write_parquet(tmp_pq_path, metadata={"grade_note": manifest.grade_note})
         with tmp_pq_path.open("rb") as fh:
             pq_bytes = fh.read()
             os.fsync(fh.fileno())
@@ -2188,7 +2104,6 @@ __all__ = [
     "AfterAlertLiveRankRowV1",
     "AfterAlertLiveRankSummaryV1",
     "AfterAlertPerformanceLiveRankManifestV1",
-    "CompoundingVerdict",
     "MATURE_EXIT_REASONS",
     "VALKEY_AFTER_ALERT_RANK_CHANNEL",
     "WatchedSqliteAlertV1",

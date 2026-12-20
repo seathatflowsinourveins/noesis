@@ -329,6 +329,7 @@ def test_gap_tv_09_alert_after_performance_manifest_and_parquet_export(tmp_path:
     assert manifest["holdout_outcome_reads"] == 0
 
     summary = manifest["cohort_summary"]
+    assert "profit_factor" not in json.dumps(summary)
     assert summary["alerts_total"] == 3
     assert summary["graded_count"] == 2  # CASE_UNCONF blocked by DetPreGate
     fp = summary["false_positive_audit"]
@@ -365,6 +366,12 @@ def test_gap_tv_09_alert_after_performance_manifest_and_parquet_export(tmp_path:
     assert receipt["order_eligible"] is False
     loaded = json.loads((out_dir / "alert_after_performance_manifest.json").read_text("utf-8"))
     assert loaded == manifest
+    import polars as pl
+
+    assert (
+        pl.read_parquet_metadata(receipt["parquet_path"])["grade_note"]
+        == "bar-close grade, not yet checked"
+    )
     with duckdb.connect(":memory:") as con:
         pq_count = con.execute(
             "SELECT count(*) FROM read_parquet(?)",

@@ -222,51 +222,9 @@ def _read_json_optional(path: Path) -> dict[str, Any]:
 def _summarize_tv_half_auto(
     manifests_dir: Path, perf_doc: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    perf_tv = (
-        dict(perf_doc["tv_half_auto"])
-        if isinstance(perf_doc, dict) and isinstance(perf_doc.get("tv_half_auto"), dict)
-        else {}
-    )
-    comp = _read_json_optional(manifests_dir / "tv_sota_pack" / "tv_compounding_manifest.json")
-    raw_shas = comp.get("pine_shas")
-    pine_shas: dict[str, Any] = raw_shas if isinstance(raw_shas, dict) else {}
-    pine_count = len(pine_shas) or (1 if comp.get("pine_omni_sha256") else 0)
-    return {
-        "semi_auto_confirmed": False,
-        "live_execution_enabled": False,
-        "qty": 1,
-        "active_session": str(
-            comp.get("active_session") or perf_tv.get("active_session") or "CLOSED"
-        ),
-        "tickets_count": int(comp.get("tickets_count") or perf_tv.get("tickets_count") or 0),
-        "ready_tickets_count": int(
-            comp.get("ready_tickets_count") or perf_tv.get("ready_tickets_count") or 0
-        ),
-        "standby_presets_count": int(
-            comp.get("standby_presets_count") or perf_tv.get("standby_presets_count") or 0
-        ),
-        "staged_presets_total": int(
-            perf_tv.get("staged_presets_total") or comp.get("staged_count") or 0
-        ),
-        "duckdb_audit_rows": int(
-            comp.get("duckdb_audit_rows") or perf_tv.get("duckdb_audit_rows") or 0
-        ),
-        "unusual_vol_count": max(
-            int(comp.get("unusual_vol_count") or 0)
-            + int(comp.get("standby_unusual_vol_count") or 0),
-            int(perf_tv.get("unusual_vol_count") or 0),
-        ),
-        "darkpool_hits_count": max(
-            int(comp.get("darkpool_hits_count") or 0)
-            + int(comp.get("standby_darkpool_hits_count") or 0),
-            int(perf_tv.get("darkpool_hits_count") or 0),
-        ),
-        "darkpool_trf_covered_count": max(
-            int(comp.get("darkpool_trf_covered_count") or 0),
-            int(perf_tv.get("darkpool_trf_covered_count") or 0),
-        ),
-        "pine_scripts_hashed": pine_count,
-    }
+    from scripts.run_compounding_reflection import _collect_tv_compounding_summary
+
+    return _collect_tv_compounding_summary(manifests_dir, perf_doc)
 
 
 _DEFAULT_PAPER_PERF_MAX_AGE_SECONDS = 900.0
@@ -1164,22 +1122,9 @@ def frontier_trigger_telemetry() -> dict[str, object]:
     inspect_audit_ok = bool(insp_block.get("ok", False))
     skills_46_ok = bool(sk_block.get("parity_ok", False))
 
-    starred_summary_block = _sub_dict(starred_doc, "summary")
-    starred_versions = _sub_dict(starred_doc, "versions")
-    starred_engines = _sub_dict(starred_doc, "engines") or _sub_dict(starred_doc, "capabilities")
-    starred_all_ok = bool(
-        starred_summary_block.get("all_engines_pass")
-        or starred_doc.get("all_ok")
-        or starred_doc.get("ok")
-        or (
-            bool(starred_engines)
-            and all(
-                (v.get("status") == "VERIFIED_PASS" if isinstance(v, dict) else bool(v))
-                for v in starred_engines.values()
-            )
-        )
-    )
-    starred_graduated = list(starred_doc.get("graduated_packages") or sorted(starred_versions))
+    from scripts.run_compounding_reflection import _summarize_starred_frontier
+
+    starred = _summarize_starred_frontier(starred_doc)
     tabicl_benchmark = _summarize_l12_tabicl_benchmark(manifests_dir)
     upstream_watches = _evaluate_upstream_watch_triggers()
 
@@ -1203,19 +1148,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
         "alertmanager_9093_healthy": alertmanager_9093_healthy,
         "tv_half_auto_compounding": tv_compounding,
         "l12_tabicl_benchmark": tabicl_benchmark,
-        "starred_frontier_landscape": {
-            "present": bool(starred_doc),
-            "schema_version": starred_doc.get("schema_version"),
-            "generated_at_utc": starred_doc.get("generated_at_utc"),
-            "all_engines_ok": starred_all_ok,
-            "engines_verified_pass": int(
-                starred_summary_block.get("engines_verified_pass") or len(starred_engines)
-            ),
-            "engines_total": int(
-                starred_summary_block.get("engines_total") or len(starred_engines)
-            ),
-            "graduated_packages": starred_graduated,
-        },
+        "starred_frontier_landscape": starred,
         "l15_formal_supply_chain_audit": {
             "present": bool(l15_doc),
             "schema_version": l15_doc.get("schema_version"),
@@ -1236,7 +1169,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
             "l14_alertmanager_9093_live": alertmanager_9093_healthy,
             "l15_dspy_gepa_compiled": gepa_compiled,
             "l15_crosshair_symbolic_verified": crosshair_ok,
-            "l11_l13_starred_frontier_graduated": starred_all_ok,
+            "l11_l13_starred_frontier_graduated": starred["all_engines_ok"],
             "nautilus_ga_reverification": bool(
                 upstream_watches["nautilus_ga_reverification"]["ga_reverification_required"]
             ),
@@ -1360,7 +1293,7 @@ def compounding_self_reflection_snapshot() -> dict[str, object]:
         },
         "inspect_accuracy": payload.get("inspect", {}).get("accuracy"),
         "risk_sha256_match": payload.get("safety", {}).get("risk_sha256_match"),
-        "tv_half_auto": payload.get("tv_half_auto"),
+        "tv_half_auto": _summarize_tv_half_auto(data_root / "manifests"),
         "nonstop_compounding_loop": _summarize_nonstop_compounding_state(loop_dir),
     }
 

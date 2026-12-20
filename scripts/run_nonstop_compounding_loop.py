@@ -1015,7 +1015,7 @@ def _run_stage_3_paper_tv_heartbeat(
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     bundle_path = manifest_dir / "live_lane_order_preset_bundle.json"
     exec_path = manifest_dir / "paper_farm_execution_status.json"
-    coord_path = manifest_dir / "tv_sota_pack" / "tv_engine_coordination_manifest.json"
+    observer_path = manifest_dir / "paper_farm_live_auto_entry_status.json"
     perf_path = manifest_dir / "paper_farm_live_performance_manifest.json"
     tca_path = manifest_dir / "tca_calibration_manifest.json"
     pack_dir = manifest_dir / "tv_sota_pack"
@@ -1023,7 +1023,15 @@ def _run_stage_3_paper_tv_heartbeat(
     movers = _read_json_optional(movers_path)
     bundle = _read_json_optional(bundle_path)
     exec_doc = _read_json_optional(exec_path)
-    coord = _read_json_optional(coord_path)
+    from tier0_sota.tv.tickets import pack_error, read_ticket_pack
+
+    observer = _read_json_optional(observer_path)
+    refresh = _as_dict((observer or {}).get("ticket_refresh")) if observer_path.exists() else None
+    try:
+        state, docs = read_ticket_pack(pack_dir, refresh=refresh, now_utc=now)
+    except (Exception, SystemExit) as exc:
+        state, docs = {"available": False, "reason": pack_error(exc), "age_secs": None}, {}
+    coord = docs.get("tv_engine_coordination_manifest")
     perf = _read_json_optional(perf_path)
     tca = _read_json_optional(tca_path)
 
@@ -1069,26 +1077,27 @@ def _run_stage_3_paper_tv_heartbeat(
         if age is not None and age > max_age_secs:
             warnings.append(f"stale_manifest:{label}:{age}s")
 
-    pack_files = (
-        sorted(p.name for p in pack_dir.iterdir() if p.is_file()) if pack_dir.is_dir() else []
+    handles = _as_dict((coord or {}).get("venue_order_handles"))
+    alpaca_profile = handles.get("alpaca_venue_profile") or None
+    combined_max_rpm = _opt_nonneg_int(handles.get("combined_max_rpm"))
+    combined_exit_reserve_rpm = _opt_nonneg_int(handles.get("combined_exit_reserve_rpm"))
+    alpaca_1000_active = (
+        alpaca_profile == "ALPACA_PAPER_1000" and combined_max_rpm == 6000
+        if alpaca_profile is not None and combined_max_rpm is not None
+        else None
     )
-    pack_latest_age: float | None = None
-    if pack_dir.is_dir() and pack_files:
-        newest_mtime = max((pack_dir / name).stat().st_mtime for name in pack_files)
-        pack_latest_age = round(max(0.0, now.timestamp() - newest_mtime), 2)
-
-    handles = _as_dict(coord.get("venue_order_handles")) if isinstance(coord, dict) else {}
-    if not handles and isinstance(exec_doc, dict):
-        handles = _as_dict(exec_doc.get("venue_order_handles"))
-    alpaca_profile = str(handles.get("alpaca_venue_profile") or "UNKNOWN")
-    combined_max_rpm = int(handles.get("combined_max_rpm") or 0)
-    combined_exit_reserve_rpm = int(handles.get("combined_exit_reserve_rpm") or 0)
-    alpaca_1000_active = alpaca_profile == "ALPACA_PAPER_1000" and combined_max_rpm == 6000
+    if not state["reason"] and (
+        alpaca_1000_active is None
+        or combined_exit_reserve_rpm is None
+        or (coord or {}).get("staged_alerts_evaluated") is None
+        or (coord or {}).get("ready_for_operator_confirm_count") is None
+    ):
+        state = {**state, "reason": "MISSING_TV_FIGURES"}
+    if state["reason"]:
+        warnings.append(f"tv_sota_pack:{state['reason']}")
 
     observe_timer_state = _check_systemd_timer_active("tier0-paper-farm-observe.timer")
     compounding_timer_state = _check_systemd_timer_active("tier0-compounding-loop.timer")
-    if not pack_files:
-        warnings.append("tv_sota_pack_empty_or_missing")
 
     service_probes: dict[str, Any] = {}
     if probe_services:
@@ -1103,15 +1112,18 @@ def _run_stage_3_paper_tv_heartbeat(
         "compounding_loop_timer": compounding_timer_state,
         "violations": violations,
         "warnings": warnings,
-        "paper_only_verified": not any("paper_only" in v for v in violations),
-        "live_execution_disabled_verified": not any("live_execution" in v for v in violations),
+        "paper_only_verified": False
+        if any("paper_only" in v for v in violations)
+        else (True if coord else None),
+        "live_execution_disabled_verified": False
+        if any("live_execution" in v for v in violations)
+        else (True if coord else None),
         "alpaca_venue_profile": alpaca_profile,
         "combined_paper_max_rpm": combined_max_rpm,
         "combined_exit_reserve_rpm": combined_exit_reserve_rpm,
         "alpaca_paper_1000_6000rpm_verified": alpaca_1000_active,
-        "tv_sota_pack_files_count": len(pack_files),
-        "tv_sota_pack_latest_age_secs": pack_latest_age,
-        "tv_mcp_sync_receipt_present": (pack_dir / "tv_mcp_sync_receipt.json").is_file(),
+        "ticket_pack": state,
+        "tv_mcp_sync_receipt_present": True if state["available"] else None,
         "service_probes": service_probes,
         "manifests": {
             "live_whole_market_movers": {

@@ -405,6 +405,10 @@ def _seed_base_runtime_manifests(root: pathlib.Path, now: datetime) -> None:
         },
     )
 
+    from tests.tv_pack_fixtures import complete_pack
+
+    complete_pack(m_dir / "tv_sota_pack", now)
+
 
 def test_risk_kernel_sha256_preserved_for_adr0041() -> None:
     """ADR-0041 keeps src/tier0_sota/risk.py byte-identical and enforces strict Pydantic guards."""
