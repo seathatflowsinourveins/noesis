@@ -16,9 +16,11 @@ import re
 import shutil
 import subprocess
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import yaml
@@ -68,6 +70,113 @@ FIREWALLED_PR_REVIEW_FRAMEWORKS: dict[str, tuple[str, ...]] = {
     "miracodeai/mira": ("mira-reviewer", "mira-ai", "mira"),
     "LegoX/LegoReview": ("legoreview", "lego-review"),
 }
+
+# Canonical normalized banned distributions enforced in upstream-map.toml, pyproject.toml, uv.lock.
+REQUIRED_BANNED_DISTRIBUTIONS: frozenset[str] = frozenset(
+    {
+        "abides",
+        "alphalens",
+        "alphalens-reloaded",
+        "backtesting",
+        "backtrader",
+        "bandit",
+        "black",
+        "ccxt",
+        "clearml",
+        "dash",
+        "deepeval",
+        "fingpt",
+        "finrl",
+        "flake8",
+        "freqtrade",
+        "gradio",
+        "hummingbot",
+        "ib-async",
+        "isort",
+        "jesse",
+        "mkdocs",
+        "mkdocs-material",
+        "mlfinlab",
+        "mypy",
+        "neptune",
+        "nicegui",
+        "osv-scanner",
+        "pandas-datareader",
+        "pandas-ta",
+        "pandas-ta-classic",
+        "pre-commit",
+        "prefect",
+        "py-vollib",
+        "pybroker",
+        "pynecore",
+        "pypfopt",
+        "pyportfolioopt",
+        "pyright",
+        "quantstats",
+        "rd-agent",
+        "rdagent",
+        "riskfolio",
+        "riskfolio-lib",
+        "sktime",
+        "streamlit",
+        "ta-lib",
+        "talib",
+        "tcapy",
+        "tradingview-scraper",
+        "tradingview-screener",
+        "tradingview-ta",
+        "tvdatafeed",
+        "vectorbt",
+        "vollib",
+        "wandb",
+        "yfinance",
+        "zipline",
+        "zipline-reloaded",
+    }
+)
+
+FORBIDDEN_BROKER_AND_CDP_PORTS: frozenset[int] = frozenset({4001, 7496, 8796, 8798, 9223})
+FORBIDDEN_LIVE_ALPACA_HOSTS: frozenset[str] = frozenset({"api.alpaca.markets"})
+AUTHORIZED_HOST_NETWORK_CADDY_SERVICE: tuple[str, str] = ("docker/compose.sota.yml", "tearsheets")
+
+_NETWORK_URL_SCHEMES: frozenset[str] = frozenset({"http", "https", "ws", "wss", "tcp"})
+_NETWORK_URL_RE = re.compile(r"(?:https?|wss?|tcp)://[^\s'\"`,;\]})]+", re.IGNORECASE)
+_SHELL_DEFAULT_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^{}]*)\}")
+_UNRESOLVED_SHELL_VAR_RE = re.compile(r"\$(?:\{[^{}]*\}|[A-Za-z_][A-Za-z0-9_]*)")
+_LOOPBACK_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+_IPV4_WILDCARD_HOST = "0.0.0.0"  # noqa: S104 - static policy target rejected as non-loopback
+_IPV4_WILDCARD_HOSTS: frozenset[str] = frozenset({_IPV4_WILDCARD_HOST, "*"})
+_BIND_FLAGS: frozenset[str] = frozenset(
+    {
+        "--host",
+        "--bind",
+        "--addr",
+        "--address",
+        "--listen",
+        "--listen-http",
+        "--listen-address",
+        "--dev-addr",
+        "--web.listen-address",
+        "-H",
+        "-b",
+    }
+)
+_PORT_FLAGS: frozenset[str] = frozenset(
+    {
+        "--port",
+        "-p",
+        "--remote-debugging-port",
+        "--cdp-port",
+        "--listen-port",
+        "--http-port",
+        "--api-port",
+    }
+)
+_COLON_PORT_RE = re.compile(r"(?<![A-Za-z0-9_:]):(\d{2,5})(?:/|$|(?=\s)|\b)")
+_WILDCARD_OR_HOST_PORT_RE = re.compile(
+    r"^(0\.0\.0\.0|::|\[::\]|\*|\[::1\]|127\.0\.0\.1|localhost)(?::(\d{1,5}))?$",
+    re.IGNORECASE,
+)
 
 
 def _require(condition: bool, message: str) -> None:
@@ -1134,6 +1243,849 @@ def validate_pr_review_ecosystem_firewall(
     return errors
 
 
+def validate_banned_distribution_firewall(
+    upstream_doc: dict[str, Any],
+    pyproject_text: str,
+    uv_lock_text: str,
+) -> list[str]:
+    """Verify upstream-map.toml banned-dist parity and zero banned dists in pyproject/uv.lock."""
+    errors: list[str] = []
+    rules = upstream_doc.get("rules")
+    if not isinstance(rules, dict):
+        return ["missing_rules_table"]
+
+    raw_pkgs = rules.get("banned_packages")
+    raw_libs = rules.get("banned_libraries", [])
+    if not isinstance(raw_pkgs, list) or not isinstance(raw_libs, list):
+        return ["invalid_banned_distribution_lists"]
+
+    seen_pkgs: set[str] = set()
+    dup_pkgs: set[str] = set()
+    for item in raw_pkgs:
+        if not isinstance(item, str) or not item.strip():
+            errors.append(f"invalid_banned_package_entry:{item!r}")
+            continue
+        norm = _normalize_pkg_name(item)
+        if norm in seen_pkgs:
+            dup_pkgs.add(norm)
+        seen_pkgs.add(norm)
+    if dup_pkgs:
+        errors.append(f"duplicate_banned_packages:{sorted(dup_pkgs)}")
+
+    declared_banned = set(seen_pkgs)
+    for item in raw_libs:
+        if isinstance(item, str) and item.strip():
+            declared_banned.add(_normalize_pkg_name(item))
+
+    missing = sorted(REQUIRED_BANNED_DISTRIBUTIONS - declared_banned)
+    if missing:
+        errors.append(f"missing_banned_distributions:{missing}")
+
+    py_pkgs, _ = _extract_pyproject_dependency_tokens(tomllib.loads(pyproject_text))
+    lock_pkgs, _ = _extract_uv_lock_tokens(tomllib.loads(uv_lock_text))
+    for pkg in sorted(declared_banned & py_pkgs):
+        errors.append(f"banned_distribution_in_pyproject:{pkg}")
+    for pkg in sorted(declared_banned & lock_pkgs):
+        errors.append(f"banned_distribution_in_uv_lock:{pkg}")
+    return errors
+
+
+def _normalize_authority_host(raw_host: str) -> tuple[str | None, str | None]:
+    """Normalize a hostname via unquote + NFKC + IDNA ASCII; return (host, error)."""
+    cand = unquote(raw_host).strip()
+    if not cand:
+        return None, None
+    if cand.startswith("[") and cand.endswith("]"):
+        cand = cand[1:-1]
+    cand = unicodedata.normalize("NFKC", cand)
+    cand = cand.replace("\u3002", ".").replace("\uff0e", ".").replace("\uff61", ".")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cand):
+        return None, "ambiguous_url_authority_whitespace"
+    if ":" in cand:
+        return cand.lower().rstrip("."), None
+    stripped = cand.rstrip(".")
+    if not stripped:
+        return None, "empty_url_authority_host"
+    try:
+        ascii_host = stripped.encode("idna").decode("ascii").rstrip(".").lower()
+    except UnicodeError:
+        return None, "invalid_idna_url_authority"
+    return ascii_host, None
+
+
+def validate_alpaca_url_authority(
+    raw_url: str,
+    *,
+    forbidden_hosts: frozenset[str] = FORBIDDEN_LIVE_ALPACA_HOSTS,
+) -> str | None:
+    """Strictly parse URL authority and reject live Alpaca hosts or parser-confusion tricks."""
+    if not isinstance(raw_url, str):
+        return None
+    stripped = raw_url.strip()
+    if "://" not in stripped:
+        return None
+    scheme, remainder = stripped.split("://", 1)
+    if scheme.lower() not in _NETWORK_URL_SCHEMES:
+        return None
+
+    auth_end = len(remainder)
+    for sep in ("/", "?", "#"):
+        idx = remainder.find(sep)
+        if idx != -1 and idx < auth_end:
+            auth_end = idx
+    raw_authority = remainder[:auth_end]
+    if not raw_authority:
+        return None
+
+    if any(
+        ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        for ch in raw_authority
+    ):
+        return "ambiguous_url_authority_whitespace"
+    if "\\" in raw_authority:
+        return "ambiguous_url_authority_backslash"
+    if raw_authority.count("@") > 1:
+        return "ambiguous_url_authority_multi_at"
+
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return "malformed_url_authority"
+
+    norm_forbidden: set[str] = set()
+    for fh in forbidden_hosts:
+        fh_norm, fh_err = _normalize_authority_host(fh)
+        if fh_err is None and fh_norm:
+            norm_forbidden.add(fh_norm)
+
+    candidates: list[str] = []
+    if parsed.hostname:
+        candidates.append(parsed.hostname)
+    for segment in raw_authority.split("@"):
+        host_part = segment
+        if host_part.startswith("["):
+            bracket_end = host_part.find("]")
+            if bracket_end != -1:
+                host_part = host_part[: bracket_end + 1]
+        elif ":" in host_part:
+            host_part = host_part.rsplit(":", 1)[0]
+        if host_part:
+            candidates.append(host_part)
+
+    for cand in candidates:
+        norm_host, err = _normalize_authority_host(cand)
+        if err is not None:
+            return err
+        if norm_host and norm_host in norm_forbidden:
+            return f"forbidden_live_alpaca_host:{norm_host}"
+    return None
+
+
+def _resolve_shell_defaults(text: str) -> str:
+    """Resolve ${VAR:-default} and ${VAR-default} expressions iteratively to their defaults."""
+    cur = text
+    for _ in range(16):
+        nxt = _SHELL_DEFAULT_RE.sub(r"\1", cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+class _ComposeSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader subclass supporting Compose !override / !reset tags safely."""
+
+
+def _construct_compose_tag(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.ScalarNode):
+        return loader.construct_scalar(node)
+    return None
+
+
+_ComposeSafeLoader.add_constructor("!override", _construct_compose_tag)
+_ComposeSafeLoader.add_constructor("!reset", _construct_compose_tag)
+
+
+def _iter_yaml_strings(node: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            out.extend(_iter_yaml_strings(item))
+    elif isinstance(node, dict):
+        for val in node.values():
+            out.extend(_iter_yaml_strings(val))
+    return out
+
+
+def _expand_port_spec(raw: Any) -> list[int | str]:
+    """Expand a port number or range (e.g. '4000-4002'), failing closed on unresolved values."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return [raw]
+    text = _resolve_shell_defaults(str(raw or "")).strip()
+    if not text:
+        return ["<empty-port>"]
+    if _UNRESOLVED_SHELL_VAR_RE.search(text):
+        return [f"<unresolved-port:{text}>"]
+    if text.isdigit():
+        return [int(text)]
+    rng = re.fullmatch(r"(\d+)-(\d+)", text)
+    if rng:
+        lo, hi = int(rng.group(1)), int(rng.group(2))
+        if 0 <= lo <= hi and (hi - lo) <= 1024:
+            return list(range(lo, hi + 1))
+    return [f"<invalid-port:{text}>"]
+
+
+def _parse_compose_port_entry(entry: Any) -> tuple[str, list[int | str], list[int | str]]:
+    """Return (host_ip, published_ports, target_ports) for a Compose ports entry."""
+    if isinstance(entry, dict):
+        raw_host = entry.get("host_ip")
+        host_ip = _resolve_shell_defaults(str(raw_host or "")).strip()
+        pub_ports = _expand_port_spec(entry.get("published")) if "published" in entry else []
+        tgt_ports = _expand_port_spec(entry.get("target")) if "target" in entry else []
+        return host_ip, pub_ports, tgt_ports
+
+    spec = _resolve_shell_defaults(str(entry or "")).strip()
+    spec = spec.split("/", 1)[0].strip()
+    if spec.startswith("["):
+        bracket_end = spec.find("]")
+        if bracket_end != -1 and bracket_end + 1 < len(spec) and spec[bracket_end + 1] == ":":
+            host_ip = spec[: bracket_end + 1]
+            rest = spec[bracket_end + 2 :]
+            if ":" in rest:
+                pub_raw, tgt_raw = rest.rsplit(":", 1)
+                return host_ip, _expand_port_spec(pub_raw), _expand_port_spec(tgt_raw)
+            return host_ip, _expand_port_spec(rest), []
+    parts = spec.rsplit(":", 2)
+    if len(parts) == 3:
+        return parts[0].strip(), _expand_port_spec(parts[1]), _expand_port_spec(parts[2])
+    if len(parts) == 2:
+        return "", _expand_port_spec(parts[0]), _expand_port_spec(parts[1])
+    return "", _expand_port_spec(spec), []
+
+
+def _split_bind_host_port(value: str) -> tuple[str, int | None]:
+    """Split a CLI bind target (host, host:port, [ipv6]:port, :port) into (host, port)."""
+    val = _resolve_shell_defaults(value).strip()
+    if not val:
+        return "", None
+    if val.startswith("["):
+        end = val.find("]")
+        if end != -1:
+            host = val[: end + 1]
+            rest = val[end + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return host, int(rest[1:])
+            return host, None
+    if val.startswith(":") and val[1:].isdigit():
+        return _IPV4_WILDCARD_HOST, int(val[1:])
+    if val.count(":") == 1:
+        h, p = val.split(":", 1)
+        if p.isdigit():
+            return h.strip() or _IPV4_WILDCARD_HOST, int(p)
+    return val, None
+
+
+def _flatten_command_tokens(raw_cmd: Any) -> list[str]:
+    """Flatten Compose list/str command or systemd ExecStart into tokens (incl. sh -c bodies)."""
+    if isinstance(raw_cmd, str):
+        base_tokens = _tokenize_shell_words(raw_cmd)
+    elif isinstance(raw_cmd, list):
+        base_tokens = [str(item) for item in raw_cmd]
+    else:
+        return []
+
+    expanded: list[str] = []
+    shell_names = {"sh", "bash", "dash", "zsh"}
+    idx = 0
+    while idx < len(base_tokens):
+        tok = base_tokens[idx]
+        expanded.append(tok)
+        is_shell_c = (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and "c" in tok[1:]
+            and all(ch in "abefhklmnuvxco" for ch in tok[1:])
+        )
+        preceded_by_shell = any(
+            Path(base_tokens[j]).name in shell_names for j in range(max(0, idx - 4), idx)
+        )
+        if is_shell_c and preceded_by_shell and idx + 1 < len(base_tokens):
+            expanded.extend(_tokenize_shell_words(base_tokens[idx + 1]))
+        idx += 1
+    return expanded
+
+
+def _inspect_command_network_tokens(
+    tokens: list[str],
+    *,
+    scope: str,
+    allow_bridge_ipv4_wildcard: bool,
+    forbidden_ports: frozenset[int],
+) -> list[str]:
+    """Inspect CLI tokens for non-loopback bind flags and forbidden broker/CDP ports."""
+    errors: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = _resolve_shell_defaults(tokens[idx]).strip()
+        flag_name: str | None = None
+        flag_val: str | None = None
+        if "=" in tok and tok.startswith("-"):
+            cand_flag, cand_val = tok.split("=", 1)
+            if cand_flag in _BIND_FLAGS or cand_flag in _PORT_FLAGS:
+                flag_name, flag_val = cand_flag, cand_val
+        elif (tok in _BIND_FLAGS or tok in _PORT_FLAGS or tok == "-h") and idx + 1 < len(tokens):
+            next_val = _resolve_shell_defaults(tokens[idx + 1]).strip()
+            if tok != "-h" or _WILDCARD_OR_HOST_PORT_RE.match(next_val):
+                flag_name, flag_val = tok, next_val
+                idx += 1
+
+        if flag_name is not None and flag_val is not None:
+            if flag_name in _BIND_FLAGS or flag_name == "-h":
+                host, port = _split_bind_host_port(flag_val)
+                host_l = host.lower()
+                if port is not None and port in forbidden_ports:
+                    errors.append(f"forbidden_command_port:{scope}:{flag_name}={flag_val}")
+                if host_l in _IPV4_WILDCARD_HOSTS:
+                    if not allow_bridge_ipv4_wildcard:
+                        errors.append(f"non_loopback_command_bind:{scope}:{flag_name}={flag_val}")
+                elif host_l not in _LOOPBACK_BIND_HOSTS:
+                    errors.append(f"non_loopback_command_bind:{scope}:{flag_name}={flag_val}")
+            elif (
+                flag_name in _PORT_FLAGS and flag_val.isdigit() and int(flag_val) in forbidden_ports
+            ):
+                errors.append(f"forbidden_command_port:{scope}:{flag_name}={flag_val}")
+            idx += 1
+            continue
+
+        direct_match = _WILDCARD_OR_HOST_PORT_RE.match(tok)
+        if direct_match:
+            host_l = direct_match.group(1).lower()
+            port_s = direct_match.group(2)
+            if port_s and int(port_s) in forbidden_ports:
+                errors.append(f"forbidden_command_port:{scope}:{tok}")
+            if host_l in _IPV4_WILDCARD_HOSTS:
+                if not allow_bridge_ipv4_wildcard:
+                    errors.append(f"non_loopback_command_bind:{scope}:{tok}")
+            elif host_l in {"::", "[::]"}:
+                errors.append(f"non_loopback_command_bind:{scope}:{tok}")
+            idx += 1
+            continue
+
+        if tok.isdigit() and int(tok) in forbidden_ports:
+            errors.append(f"forbidden_command_port:{scope}:{tok}")
+        else:
+            for port_match in _COLON_PORT_RE.finditer(tok):
+                port_num = int(port_match.group(1))
+                if port_num in forbidden_ports:
+                    errors.append(f"forbidden_command_port:{scope}:{tok}")
+        idx += 1
+    return errors
+
+
+def _verify_caddyfile_loopback_only(
+    repo_root: Path,
+    svc_cfg: dict[str, Any],
+    forbidden_ports: frozenset[int],
+) -> list[str]:
+    """Verify the authorized tearsheets host-network Caddy service binds strictly 127.0.0.1."""
+    errors: list[str] = []
+    vols = [str(v) for v in (svc_cfg.get("volumes") or [])]
+    if not any("./Caddyfile:/etc/caddy/Caddyfile" in v for v in vols):
+        errors.append("tearsheets_missing_caddyfile_mount")
+    caddy_path = repo_root / "docker" / "Caddyfile"
+    if not caddy_path.is_file():
+        return [*errors, "tearsheets_missing_caddyfile"]
+    raw_lines = [
+        ln.split("#", 1)[0].strip()
+        for ln in caddy_path.read_text(encoding="utf-8").splitlines()
+        if ln.split("#", 1)[0].strip()
+    ]
+    depth = 0
+    in_site_block = False
+    site_header = ""
+    site_has_loopback_bind = False
+    site_count = 0
+    for line in raw_lines:
+        if depth == 0:
+            if line == "{":
+                depth = 1
+                in_site_block = False
+            elif line.endswith("{"):
+                depth = 1
+                in_site_block = True
+                site_header = line[:-1].strip()
+                site_has_loopback_bind = False
+                site_count += 1
+                for port_m in _COLON_PORT_RE.finditer(site_header):
+                    if int(port_m.group(1)) in forbidden_ports:
+                        errors.append(f"tearsheets_caddyfile_forbidden_port:{site_header}")
+            continue
+        if in_site_block and depth == 1 and line.startswith("bind "):
+            bind_targets = line.split()[1:]
+            if bind_targets == ["127.0.0.1"]:
+                site_has_loopback_bind = True
+            else:
+                errors.append(f"tearsheets_caddyfile_non_loopback_bind:{site_header}:{line}")
+        depth += line.count("{") - line.count("}")
+        if depth == 0 and in_site_block:
+            if not site_has_loopback_bind:
+                errors.append(f"tearsheets_caddyfile_missing_bind_loopback:{site_header}")
+            in_site_block = False
+    if site_count == 0:
+        errors.append("tearsheets_caddyfile_no_site_blocks")
+    return errors
+
+
+def validate_compose_network_hardening(
+    repo_root: Path,
+    *,
+    forbidden_ports: frozenset[int] = FORBIDDEN_BROKER_AND_CDP_PORTS,
+    forbidden_hosts: frozenset[str] = FORBIDDEN_LIVE_ALPACA_HOSTS,
+) -> list[str]:
+    """Statically verify all Compose .yml/.yaml files under docker/ and ops/ stay loopback-safe."""
+    errors: list[str] = []
+    parsed_compose: list[tuple[str, Path, dict[str, Any]]] = []
+    for root_name in ("docker", "ops"):
+        root_dir = repo_root / root_name
+        if not root_dir.is_dir():
+            continue
+        for path in sorted(root_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in {".yml", ".yaml"}:
+                continue
+            rel = path.relative_to(repo_root).as_posix()
+            is_named_compose = "compose" in path.name.lower()
+            try:
+                # _ComposeSafeLoader subclasses yaml.SafeLoader (seq/map/scalar only).
+                doc = yaml.load(path.read_text(encoding="utf-8"), Loader=_ComposeSafeLoader) or {}  # noqa: S506
+            except yaml.YAMLError as exc:
+                if is_named_compose:
+                    errors.append(f"invalid_compose_yaml:{rel}:{exc}")
+                continue
+            if not isinstance(doc, dict):
+                continue
+            if is_named_compose or isinstance(doc.get("services"), dict):
+                parsed_compose.append((rel, path, doc))
+
+    if not parsed_compose:
+        return [*errors, "no_compose_files_discovered"]
+
+    host_net_services_by_dir: dict[Path, set[str]] = {}
+    for _rel, path, doc in parsed_compose:
+        services = doc.get("services")
+        if not isinstance(services, dict):
+            continue
+        for svc_name, svc_cfg in services.items():
+            if not isinstance(svc_cfg, dict):
+                continue
+            nm_raw = svc_cfg.get("network_mode")
+            if nm_raw is not None:
+                nm_res = _resolve_shell_defaults(str(nm_raw)).strip().lower()
+                if nm_res == "host":
+                    host_net_services_by_dir.setdefault(path.parent, set()).add(str(svc_name))
+
+    for rel, path, doc in parsed_compose:
+        for raw_str in _iter_yaml_strings(doc):
+            resolved_str = _resolve_shell_defaults(raw_str)
+            for url in _NETWORK_URL_RE.findall(resolved_str):
+                url_err = validate_alpaca_url_authority(url, forbidden_hosts=forbidden_hosts)
+                if url_err is not None:
+                    errors.append(f"compose_forbidden_url:{rel}:{url_err}")
+
+        services = doc.get("services")
+        if not isinstance(services, dict):
+            continue
+        dir_host_svcs = host_net_services_by_dir.get(path.parent, set())
+        for svc_name_raw, svc_cfg in sorted(services.items()):
+            if not isinstance(svc_cfg, dict):
+                continue
+            svc_name = str(svc_name_raw)
+            scope = f"{rel}:{svc_name}"
+            nm_raw = svc_cfg.get("network_mode")
+            nm_resolved = _resolve_shell_defaults(str(nm_raw)).strip() if nm_raw is not None else ""
+            if nm_raw is not None and _UNRESOLVED_SHELL_VAR_RE.search(nm_resolved):
+                errors.append(f"unresolved_compose_network_mode:{scope}:{nm_raw}")
+            nm_lower = nm_resolved.lower()
+            is_service_host_net = (
+                nm_lower.startswith("service:")
+                and nm_lower.split(":", 1)[1].strip() in dir_host_svcs
+            )
+            is_host_net = nm_lower == "host" or svc_name in dir_host_svcs or is_service_host_net
+            if nm_lower == "host":
+                if (rel, svc_name) == AUTHORIZED_HOST_NETWORK_CADDY_SERVICE:
+                    errors.extend(
+                        _verify_caddyfile_loopback_only(repo_root, svc_cfg, forbidden_ports)
+                    )
+                else:
+                    errors.append(f"forbidden_compose_network_mode_host:{scope}")
+            elif is_service_host_net:
+                errors.append(f"forbidden_compose_network_mode_host:{scope}")
+
+            raw_ports = svc_cfg.get("ports")
+            if raw_ports is not None and not isinstance(raw_ports, list):
+                errors.append(f"invalid_compose_ports_type:{scope}")
+            for entry in raw_ports if isinstance(raw_ports, list) else []:
+                host_ip, pub_ports, tgt_ports = _parse_compose_port_entry(entry)
+                if host_ip != "127.0.0.1":
+                    errors.append(f"non_loopback_compose_port_bind:{scope}:{entry!r}")
+                for port in (*pub_ports, *tgt_ports):
+                    if isinstance(port, str):
+                        errors.append(f"unresolved_compose_port:{scope}:{port}")
+                    elif port in forbidden_ports:
+                        errors.append(f"forbidden_compose_port:{scope}:{port}")
+
+            for exp in svc_cfg.get("expose") or []:
+                for port in _expand_port_spec(exp):
+                    if isinstance(port, str):
+                        errors.append(f"unresolved_compose_expose_port:{scope}:{port}")
+                    elif port in forbidden_ports:
+                        errors.append(f"forbidden_compose_expose_port:{scope}:{port}")
+
+            for cmd_key in ("entrypoint", "command"):
+                if cmd_key in svc_cfg and svc_cfg[cmd_key] is not None:
+                    cmd_tokens = _flatten_command_tokens(svc_cfg[cmd_key])
+                    errors.extend(
+                        _inspect_command_network_tokens(
+                            cmd_tokens,
+                            scope=f"{scope}:{cmd_key}",
+                            allow_bridge_ipv4_wildcard=not is_host_net,
+                            forbidden_ports=forbidden_ports,
+                        )
+                    )
+
+    return errors
+
+
+def _parse_systemd_directives(text: str) -> list[tuple[str, str, str]]:
+    """Parse systemd unit directives preserving duplicate keys and backslash continuations."""
+    directives: list[tuple[str, str, str]] = []
+    section = ""
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        raw_line = lines[idx]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            idx += 1
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            idx += 1
+            continue
+        if "=" not in raw_line:
+            idx += 1
+            continue
+        key, val_part = raw_line.split("=", 1)
+        chunks = [val_part.rstrip()]
+        while chunks[-1].endswith("\\") and idx + 1 < len(lines):
+            chunks[-1] = chunks[-1][:-1]
+            idx += 1
+            while idx < len(lines) and lines[idx].lstrip().startswith(("#", ";")):
+                idx += 1
+            if idx < len(lines):
+                chunks.append(lines[idx].strip())
+        directives.append((section, key.strip(), " ".join(c for c in chunks if c).strip()))
+        idx += 1
+    return directives
+
+
+def validate_systemd_network_hardening(
+    repo_root: Path,
+    *,
+    forbidden_ports: frozenset[int] = FORBIDDEN_BROKER_AND_CDP_PORTS,
+    forbidden_hosts: frozenset[str] = FORBIDDEN_LIVE_ALPACA_HOSTS,
+) -> list[str]:
+    """Inspect ALL ExecStart=/ListenStream=/Environment= lines in ops/systemd & docker/systemd."""
+    errors: list[str] = []
+    unit_files: list[Path] = []
+    for root_rel in ("ops/systemd", "docker/systemd"):
+        root_dir = repo_root / root_rel
+        if not root_dir.is_dir():
+            continue
+        for path in sorted(root_dir.rglob("*")):
+            if path.is_file() and path.suffix.lower() in {".service", ".socket", ".conf"}:
+                unit_files.append(path)
+
+    if not unit_files:
+        return ["no_systemd_units_discovered"]
+
+    for unit_path in unit_files:
+        rel = unit_path.relative_to(repo_root).as_posix()
+        directives = _parse_systemd_directives(unit_path.read_text(encoding="utf-8"))
+        exec_idx = 0
+        for _section, key, val in directives:
+            if key == "ExecStart":
+                if not val:
+                    continue
+                exec_idx += 1
+                cmd_str = val.lstrip("-@+!:")
+                resolved_cmd = _resolve_shell_defaults(cmd_str)
+                for url in _NETWORK_URL_RE.findall(resolved_cmd):
+                    url_err = validate_alpaca_url_authority(url, forbidden_hosts=forbidden_hosts)
+                    if url_err is not None:
+                        errors.append(f"systemd_forbidden_url:{rel}:ExecStart#{exec_idx}:{url_err}")
+                tokens = _flatten_command_tokens(resolved_cmd)
+                errors.extend(
+                    _inspect_command_network_tokens(
+                        tokens,
+                        scope=f"{rel}:ExecStart#{exec_idx}",
+                        allow_bridge_ipv4_wildcard=False,
+                        forbidden_ports=forbidden_ports,
+                    )
+                )
+            elif key in {"ListenStream", "ListenDatagram"}:
+                if not val:
+                    continue
+                resolved_listen = _resolve_shell_defaults(val).strip()
+                if resolved_listen.startswith(("/", "@")):
+                    continue
+                if resolved_listen.isdigit():
+                    errors.append(f"non_loopback_systemd_listen:{rel}:{key}={resolved_listen}")
+                    if int(resolved_listen) in forbidden_ports:
+                        errors.append(
+                            f"forbidden_systemd_listen_port:{rel}:{key}={resolved_listen}"
+                        )
+                    continue
+                host, port = _split_bind_host_port(resolved_listen)
+                if host.lower() not in _LOOPBACK_BIND_HOSTS:
+                    errors.append(f"non_loopback_systemd_listen:{rel}:{key}={resolved_listen}")
+                if port is not None and port in forbidden_ports:
+                    errors.append(f"forbidden_systemd_listen_port:{rel}:{key}={resolved_listen}")
+            elif key == "Environment":
+                resolved_env = _resolve_shell_defaults(val)
+                for url in _NETWORK_URL_RE.findall(resolved_env):
+                    url_err = validate_alpaca_url_authority(url, forbidden_hosts=forbidden_hosts)
+                    if url_err is not None:
+                        errors.append(f"systemd_env_forbidden_url:{rel}:{url_err}")
+
+    return errors
+
+
+def _assert_w126_firewall_and_network_self_tests(tmp_path: Path) -> None:
+    """Negative & positive unit self-tests for banned-dist, Compose, systemd, and URL checks."""
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    clean_py = '[project]\nname = "demo"\ndependencies = ["pydantic>=2.0"]\n'
+    clean_lock = 'version = 1\n\n[[package]]\nname = "pydantic"\nversion = "2.14.4"\n'
+
+    # 1. Banned distribution firewall catches newly added normalized distributions & variants.
+    _require(
+        validate_banned_distribution_firewall(upstream_doc, clean_py, clean_lock) == [],
+        "Clean fixture unexpectedly failed banned distribution firewall",
+    )
+    for bad_dep, norm_dep in (
+        ("ib_async>=1.0", "ib-async"),
+        ("PyPfOpt>=1.5", "pypfopt"),
+        ("pandas_ta_classic>=0.3", "pandas-ta-classic"),
+        ("rd_agent>=0.1", "rd-agent"),
+        ("freqtrade>=2026.1", "freqtrade"),
+        ("ccxt>=4.0", "ccxt"),
+        ("pynecore>=0.1", "pynecore"),
+        ("zipline>=1.4", "zipline"),
+    ):
+        bad_py = f'[project]\nname = "demo"\ndependencies = ["{bad_dep}"]\n'
+        errs_py = validate_banned_distribution_firewall(upstream_doc, bad_py, clean_lock)
+        _require(f"banned_distribution_in_pyproject:{norm_dep}" in errs_py, str(errs_py))
+        bad_lock = f'version = 1\n\n[[package]]\nname = "{norm_dep}"\nversion = "1.0.0"\n'
+        errs_lock = validate_banned_distribution_firewall(upstream_doc, clean_py, bad_lock)
+        _require(f"banned_distribution_in_uv_lock:{norm_dep}" in errs_lock, str(errs_lock))
+
+    doc_dup = copy.deepcopy(upstream_doc)
+    doc_dup["rules"]["banned_packages"].append("IB_Async")
+    errs_dup = validate_banned_distribution_firewall(doc_dup, clean_py, clean_lock)
+    _require("duplicate_banned_packages:['ib-async']" in errs_dup, str(errs_dup))
+
+    # 2. Strict live Alpaca URL authority parsing (NFKC/IDNA, multi-@, userinfo, whitespace/tab).
+    for rejected_url in (
+        "https://api.alpaca.markets",
+        "https://api.alpaca.markets/v2/orders",
+        "https://API.ALPACA.MARKETS.",
+        "https://api\uff0ealpaca\uff0emarkets",
+        "https://api\u3002alpaca\u3002markets",
+        "https://paper-api.alpaca.markets@api.alpaca.markets",
+        "https://api.alpaca.markets@paper-api.alpaca.markets",
+        "https://a@b@api.alpaca.markets",
+        "https://api.\talpaca.markets",
+        "https://api. alpaca.markets",
+        "https://api%2ealpaca%2emarkets",
+        "https://api.alpaca.markets\\@paper-api.alpaca.markets",
+        "wss://api.alpaca.markets/stream",
+    ):
+        _require(
+            validate_alpaca_url_authority(rejected_url) is not None,
+            f"Live/ambiguous Alpaca URL was NOT rejected: {rejected_url!r}",
+        )
+    for allowed_url in (
+        "https://paper-api.alpaca.markets",
+        "https://paper-api.alpaca.markets/v2/account",
+        "https://data.alpaca.markets",
+        "https://data.alpaca.markets/v2/stocks/bars",
+        "http://127.0.0.1:15000/health",
+    ):
+        err = validate_alpaca_url_authority(allowed_url)
+        _require(err is None, f"Allowed URL was falsely rejected: {allowed_url!r} -> {err}")
+
+    # 3. Compose .yml/.yaml + override + ${VAR:-default}/${VAR-default} + network_mode:host + CDP.
+    compose_root = tmp_path / "compose_checks"
+    (compose_root / "docker").mkdir(parents=True)
+    (compose_root / "ops").mkdir(parents=True)
+    (compose_root / "docker" / "compose.valid.yaml").write_text(
+        "services:\n"
+        "  ibkr-paper:\n"
+        "    image: tier0-sota-ibkr-paper:10.53.1c\n"
+        "    ports:\n"
+        '      - "127.0.0.1:4002:4004"\n'
+        '      - "${BIND_HOST:-127.0.0.1}:${IBKR_TWS_PAPER-7497}:7497"\n'
+        "    environment:\n"
+        '      APCA_API_BASE_URL: "https://paper-api.alpaca.markets"\n',
+        encoding="utf-8",
+    )
+    valid_compose_errs = validate_compose_network_hardening(compose_root)
+    _require(
+        valid_compose_errs == [],
+        f"Valid loopback paper .yaml Compose config unexpectedly failed: {valid_compose_errs}",
+    )
+
+    (compose_root / "ops" / "compose.override.yaml").write_text(
+        "services:\n"
+        "  hostnet:\n"
+        "    network_mode: ${NET_MODE-host}\n"
+        '    command: ["uvicorn", "app:app", "--host", "${BIND:-0.0.0.0}", "--port", "8080"]\n'
+        "  badports:\n"
+        "    ports: !override\n"
+        '      - "${BIND_IP:-0.0.0.0}:8080:8080"\n'
+        '      - "${BIND_ALT-0.0.0.0}:9223:9223"\n'
+        '      - "127.0.0.1:4000-4002:4000-4002"\n'
+        '      - "127.0.0.1:7496:7496"\n'
+        '    command: ["chromium", "--remote-debugging-port=9223", "--addr", "[::]:8081"]\n'
+        "    environment:\n"
+        '      ALPACA_URL: "https://api\\uff0ealpaca\\uff0emarkets"\n',
+        encoding="utf-8",
+    )
+    compose_errs = validate_compose_network_hardening(compose_root)
+    _require(
+        "forbidden_compose_network_mode_host:ops/compose.override.yaml:hostnet" in compose_errs,
+        str(compose_errs),
+    )
+    _require(
+        any(
+            "non_loopback_command_bind:ops/compose.override.yaml:hostnet:command" in e
+            for e in compose_errs
+        ),
+        str(compose_errs),
+    )
+    _require(
+        any(
+            "non_loopback_compose_port_bind:ops/compose.override.yaml:badports" in e
+            for e in compose_errs
+        ),
+        str(compose_errs),
+    )
+    for bad_port in (4001, 7496, 9223):
+        _require(
+            f"forbidden_compose_port:ops/compose.override.yaml:badports:{bad_port}" in compose_errs,
+            f"Missing forbidden Compose port {bad_port}: {compose_errs}",
+        )
+    _require(
+        "non_loopback_command_bind:ops/compose.override.yaml:badports:command:--addr=[::]:8081"
+        in compose_errs,
+        str(compose_errs),
+    )
+    _require(
+        "forbidden_command_port:ops/compose.override.yaml:badports:command:--remote-debugging-port=9223"
+        in compose_errs,
+        str(compose_errs),
+    )
+    _require(
+        "compose_forbidden_url:ops/compose.override.yaml:forbidden_live_alpaca_host:api.alpaca.markets"
+        in compose_errs,
+        str(compose_errs),
+    )
+
+    # Cross-file override of authorized host-networked service + Caddyfile regression fail closed.
+    caddy_root = tmp_path / "caddy_override_checks"
+    (caddy_root / "docker").mkdir(parents=True)
+    (caddy_root / "docker" / "Caddyfile").write_text(
+        "http://:18793 {\n  file_server\n}\n", encoding="utf-8"
+    )
+    (caddy_root / "docker" / "compose.sota.yml").write_text(
+        "services:\n"
+        "  tearsheets:\n"
+        "    network_mode: host\n"
+        "    volumes:\n"
+        "      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n",
+        encoding="utf-8",
+    )
+    (caddy_root / "docker" / "compose.override.yaml").write_text(
+        "services:\n"
+        "  tearsheets:\n"
+        '    command: ["caddy", "file-server", "--listen", "0.0.0.0:18793"]\n',
+        encoding="utf-8",
+    )
+    caddy_errs = validate_compose_network_hardening(caddy_root)
+    _require(
+        any("tearsheets_caddyfile_missing_bind_loopback" in e for e in caddy_errs),
+        str(caddy_errs),
+    )
+    _require(
+        "non_loopback_command_bind:docker/compose.override.yaml:tearsheets:command:--listen=0.0.0.0:18793"
+        in caddy_errs,
+        str(caddy_errs),
+    )
+
+    # 4. Systemd multi-ExecStart + continuation lines + non-loopback + forbidden live/CDP ports.
+    systemd_root = tmp_path / "systemd_checks"
+    (systemd_root / "ops" / "systemd").mkdir(parents=True)
+    (systemd_root / "docker" / "systemd").mkdir(parents=True)
+    (systemd_root / "ops" / "systemd" / "good.service").write_text(
+        "[Service]\n"
+        "ExecStart=/usr/bin/env bash -lc "
+        '\'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" '
+        "&& exec uvicorn app:app --host 127.0.0.1 --port 6901'\n",
+        encoding="utf-8",
+    )
+    _require(
+        validate_systemd_network_hardening(systemd_root) == [],
+        "Valid loopback systemd unit with ss preflight guard unexpectedly failed",
+    )
+    (systemd_root / "docker" / "systemd" / "multi-exec.service").write_text(
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=/usr/bin/uvicorn app:app --host 127.0.0.1 --port 6901\n"
+        "ExecStart=/usr/bin/uvicorn app:app \\\n"
+        "    --host 0.0.0.0 \\\n"
+        "    --port 9223\n"
+        "ExecStart=/usr/bin/websockify :: 127.0.0.1:4001\n",
+        encoding="utf-8",
+    )
+    systemd_errs = validate_systemd_network_hardening(systemd_root)
+    _require(
+        "non_loopback_command_bind:docker/systemd/multi-exec.service:ExecStart#2:--host=0.0.0.0"
+        in systemd_errs,
+        str(systemd_errs),
+    )
+    _require(
+        "forbidden_command_port:docker/systemd/multi-exec.service:ExecStart#2:--port=9223"
+        in systemd_errs,
+        str(systemd_errs),
+    )
+    _require(
+        "non_loopback_command_bind:docker/systemd/multi-exec.service:ExecStart#3:::"
+        in systemd_errs,
+        str(systemd_errs),
+    )
+    _require(
+        "forbidden_command_port:docker/systemd/multi-exec.service:ExecStart#3:127.0.0.1:4001"
+        in systemd_errs,
+        str(systemd_errs),
+    )
+
+
 def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     """Positive gate: 100% of tracked src/evals/scripts/pine files are mapped with valid ADRs."""
     upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
@@ -1217,6 +2169,31 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
         upstream_doc, pyproject_text, uv_lock_text, workflow_texts=wf_texts
     )
     _require(fw_errors == [], f"PR review firewall failures: {fw_errors}")
+
+    banned_dist_errors = validate_banned_distribution_firewall(
+        upstream_doc, pyproject_text, uv_lock_text
+    )
+    _require(
+        banned_dist_errors == [],
+        f"Banned distribution firewall failures: {banned_dist_errors}",
+    )
+
+    rules_sec = upstream_doc.get("rules", {})
+    live_ports = FORBIDDEN_BROKER_AND_CDP_PORTS | {
+        int(p) for p in rules_sec.get("forbidden_live_ports", [])
+    }
+    live_hosts = FORBIDDEN_LIVE_ALPACA_HOSTS | {
+        str(h) for h in rules_sec.get("forbidden_live_hosts", [])
+    }
+    compose_errors = validate_compose_network_hardening(
+        REPO_ROOT, forbidden_ports=live_ports, forbidden_hosts=live_hosts
+    )
+    _require(compose_errors == [], f"Compose static network failures: {compose_errors}")
+
+    systemd_errors = validate_systemd_network_hardening(
+        REPO_ROOT, forbidden_ports=live_ports, forbidden_hosts=live_hosts
+    )
+    _require(systemd_errors == [], f"Systemd static network failures: {systemd_errors}")
 
     risk_sha = hashlib.sha256(
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
@@ -1587,6 +2564,9 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         f"'{retired_router}', 'evals/tiers_review_policy.py']" in errs_dropped,
         str(errs_dropped),
     )
+
+    # 9. W126 banned-distribution parity, static Compose/systemd network & Alpaca URL self-tests.
+    _assert_w126_firewall_and_network_self_tests(tmp_path)
 
 
 @pytest.mark.parametrize(
