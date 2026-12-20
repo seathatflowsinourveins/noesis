@@ -461,6 +461,10 @@ def test_orca_recorded_version_strings_agree() -> None:
         assert match is not None, f"Missing Orca version pin in {path_label}"
         versions[path_label] = match.group(1)
     assert len(set(versions.values())) == 1, f"Orca version drift across files: {versions}"
+    assert "1.4.315" in orca_yaml, "orca.yaml missing verified live fleet version 1.4.315"
+    assert "19 bots (7 Mac + 12 WSL)" in orca_yaml, (
+        "orca.yaml missing verified live bot topology 19 bots (7 Mac + 12 WSL)"
+    )
 
 
 def test_single_instruction_source_no_forbidden_copies() -> None:
@@ -657,6 +661,18 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         "https://paper-api.alpaca.markets"
     )
 
+    tv_mcp_raw = (REPO_ROOT / ".claude" / "mcp-lanes" / "tv.mcp.json").read_text(encoding="utf-8")
+    assert "9223" not in tv_mcp_raw, "tv.mcp.json must never reference banned CDP port 9223"
+    tv_mcp_servers = json.loads(tv_mcp_raw)["mcpServers"]
+    assert tv_mcp_servers["tradingview"] == {
+        "type": "http",
+        "url": "https://mcp.tradingview.com/mcp",
+    }
+    pine_srv = tv_mcp_servers["pinescript-mcp"]
+    assert pine_srv["type"] == "stdio"
+    assert pine_srv["command"] == "uvx"
+    assert "pinescript-mcp==0.7.7" in pine_srv["args"]
+
 
 def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
     """ADR-0033 Step 4: undocumented ORCA_WORKSPACES_DIR is absent; --worktree-base-path noted."""
@@ -710,6 +726,28 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     codex_gk.write_text(codex_gk.read_text(encoding="utf-8") + "# hand-edit\n", encoding="utf-8")
     temp_rendered = render_generated_runtime_agent_files(tmp_path)
     assert codex_gk.read_text(encoding="utf-8") != temp_rendered[codex_gk]
+
+    required_agent_tokens = (
+        "upstream-map.toml",
+        "self_invention_debt_register",
+        "Delete-to-Add",
+        "UPSTREAM_SKILLS_LOCK.json",
+        "46/46",
+        "test_w63_zero_self_invention_provenance_gate.py",
+        "Live Tier-1 adaptive per-symbol lossless protection",
+        "ungated 24/5 autonomous Paper compounding reflection",
+    )
+    for role in expected_claude_roles:
+        claude_text = (AGENTS_DIR / f"{role}.md").read_text(encoding="utf-8")
+        codex_text = (REPO_ROOT / ".codex" / "agents" / f"{role}.toml").read_text(encoding="utf-8")
+        for label, body in (("claude", claude_text), ("codex", codex_text)):
+            assert "arbitrary loc cap" not in body.lower(), (
+                f"{label} agent {role} retains unqualified 'arbitrary LOC cap' wording"
+            )
+            for token in required_agent_tokens:
+                assert token in body, (
+                    f"{label} agent {role} missing required harness token {token!r}"
+                )
 
 
 @pytest.mark.skipif(shutil.which("just") is None or os.name == "nt", reason="Unix just required")

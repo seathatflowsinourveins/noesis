@@ -15,6 +15,21 @@
       "command": "xerj",
       "args": ["mcp"],
       "env": {"XERJ_DISABLE_FEEDBACK": "true"}
+    },
+    "tradingview": {
+      "type": "http",
+      "url": "https://mcp.tradingview.com/mcp"
+    },
+    "pinescript-mcp": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--python",
+        "3.13",
+        "--from",
+        "pinescript-mcp==0.7.7",
+        "pinescript-mcp"
+      ]
     }
   }
 }
