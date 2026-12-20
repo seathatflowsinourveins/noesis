@@ -389,7 +389,7 @@ def test_sota_eval_builder_workflow_security_and_contract(tmp_path: pathlib.Path
 
     # Run each workflow command separately so set -e cannot hide the second rejection.
     setup, normal, optimized = gate.rstrip().rsplit("\n", 2)
-    for folder in ("promptfoo_live", "pr_review_eval_v2"):
+    for folder in ("promptfoo_live", "pr_review_eval_v2", "lane_upstream_wiring"):
         shutil.copytree(REPO_ROOT / "evals" / folder, tmp_path / "evals" / folder)
     for rel in (
         "pyproject.toml",
