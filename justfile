@@ -1296,6 +1296,8 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     fi
     # Git status otherwise refreshes the index even on a clean checkout.
     export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 PYTHONDONTWRITEBYTECODE=1 UV_NO_SYNC=1
+    step="Git status"
+    trap 'echo "prod-sync FAIL: update failed at $step" >&2' ERR
     status="$(git -C "$repo" status --porcelain)"
     if [[ -n "$status" ]]; then
       echo "prod-sync FAIL: ${repo} has uncommitted changes; refusing sync" >&2
@@ -1306,11 +1308,14 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       cached="$(git -C "$repo" log -1 --format='%cI (%cr)' origin/main)"
       echo "Using cached origin/main only, commit dated $cached. Remote not queried."
     else
+      step="git ls-remote"
       remote="$(git -C "$repo" ls-remote --exit-code origin refs/heads/main)"
       if [[ "${remote%%[[:space:]]*}" != "$(git -C "$repo" rev-parse --verify origin/main 2>/dev/null)" ]]; then
+        step="git fetch"
         git -C "$repo" fetch --quiet origin main
       fi
     fi
+    step="Git and release checks"
     after="$(git -C "$repo" rev-parse origin/main)"
     if ! git -C "$repo" merge-base --is-ancestor "$before" "$after"; then
       echo "prod-sync FAIL: ${repo} HEAD (${before}) is not an ancestor of origin/main (${after})" >&2
@@ -1424,16 +1429,14 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       if [[ ! -e "$release_file" && "$diff_base" != "$after" ]]; then write_marker "$release_file" "$release_base"; fi
       if [[ "$before" != "$after" ]]; then
         if [[ ! -e "$last_applied_file" ]]; then write_marker "$last_applied_file" "$before"; fi
+        step="git merge --ff-only"
         git -C "$repo" merge --ff-only "$after"
       fi
+      step="risk.py verification"
       actual_risk_sha="$(sha256sum "$repo/src/tier0_sota/risk.py" | cut -d' ' -f1)"
       if [[ "$actual_risk_sha" != "$expected_risk_sha" ]]; then
         echo "prod-sync FAIL: risk.py SHA-256 mismatch ($actual_risk_sha)" >&2
         exit 1
-      fi
-      if [[ "$before" == "$after" && "$diff_base" == "$after" && -e "$last_applied_file" ]]; then
-        echo "PROD_SYNC_OK=1 repo=$repo head=${after:0:8} unchanged"
-        exit 0
       fi
     elif [[ "$before" != "$after" ]]; then
       echo "[PLAN] fast-forward to $after"
@@ -1444,6 +1447,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
     compose_up_wait() {
+      step="docker compose up $*"
       if [[ "$mode" == dry-run ]]; then
         echo "[PLAN] docker compose --profile alerting up -d --wait $*"
         return
@@ -1481,6 +1485,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
           return 0
         fi
         if [[ "$attempt" -ge "$max_attempts" ]]; then
+          echo "prod-sync FAIL: update failed at $step after $attempt attempts" >&2
           return 1
         fi
         if [[ "${1:-}" == "--force-recreate" && "$#" -ge 2 ]]; then
@@ -1503,6 +1508,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       if [[ "$mode" == dry-run ]]; then
         echo "[PLAN] mise install --locked"
       else
+        step="mise install --locked"
         MISE_IGNORED_CONFIG_PATHS="${MISE_IGNORED_CONFIG_PATHS:+${MISE_IGNORED_CONFIG_PATHS}:}${HOME}/.config/mise" \
           mise -C "$repo" install --locked
       fi
@@ -1512,6 +1518,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       if [[ "$mode" == dry-run ]]; then
         echo "[PLAN] docker compose build mlflow"
       else
+        step="docker compose build mlflow"
         TIER0_REPO_ROOT="$repo" \
           TIER0_DATA_ROOT="$prod_data_root" \
           TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
@@ -1562,18 +1569,34 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
           echo "prod-sync FAIL: systemctl restart ${unit} failed" >&2
           exit 1
         fi
+        step="OpenBB readiness probe"
         curl -fsS --max-time 2 --retry 29 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:16900/
       fi
     fi
     if [[ "$mode" == dry-run ]]; then
-      if [[ "$diff_base" != "$after" || "$before" != "$after" || ! -e "$last_applied_file" ]]; then
-        echo "[PLAN] run preflight and record $after"
+      if [[ "$diff_base" != "$after" || ! -e "$last_applied_file" ]]; then
+        echo "[PLAN] record $after after successful updates"
       fi
+      echo "[PLAN] run preflight"
       echo "PROD_SYNC_DRY_RUN_OK=1 repo=$repo before=${before:0:8} after=${after:0:8}"
       exit 0
     fi
-    bash "$repo/scripts/preflight_resume.sh"
-    write_marker "$last_applied_file" "$after"
+    # Record completed updates independently of the current workstation verdict.
+    step="display marker"
+    if [[ "$diff_base" != "$after" || ! -e "$last_applied_file" ]]; then
+      write_marker "$last_applied_file" "$after"
+    fi
+    trap - ERR
+    guard_manifest="$(mktemp)"
+    trap 'rm -f -- "$guard_manifest"' EXIT
+    if guard_output="$(bash "$repo/scripts/preflight_resume.sh" --manifest "$guard_manifest" 2>&1)"; then
+      printf '%s\n' "$guard_output"
+    else
+      guard_rc=$?
+      echo "prod-sync FAIL: updated, guard failed (exit $guard_rc)" >&2
+      grep -E '^(\[FAIL\]|FAIL )' <<< "$guard_output" >&2 || printf '%s\n' "$guard_output" >&2
+      exit "$guard_rc"
+    fi
     echo "PROD_SYNC_OK=1 repo=$repo head=${after:0:8}"
 
 # Report upstream dependency drift (majors/caps hidden by lockfile-only) and Dagster upstream watch triggers

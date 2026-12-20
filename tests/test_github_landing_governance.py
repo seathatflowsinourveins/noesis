@@ -2861,7 +2861,12 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     (seed / "docker" / "compose.sota.yml").write_text("services: {}\n", encoding="utf-8")
     (seed / "docker" / "Caddyfile").write_text("# v1\n", encoding="utf-8")
     preflight_stub = seed / "scripts" / "preflight_resume.sh"
-    preflight_stub.write_text("#!/usr/bin/env bash\necho PREFLIGHT_STUB_OK\n", encoding="utf-8")
+    preflight_stub.write_text(
+        '#!/usr/bin/env bash\nif [[ -f "$HOME/guard-failure" ]]; then\n'
+        '  echo "[FAIL] paper_farm_preflight: missing publication_generation_id"\n'
+        '  echo "[VERDICT: FAIL]"\n  exit 1\nfi\necho PREFLIGHT_STUB_OK\n',
+        encoding="utf-8",
+    )
     preflight_stub.chmod(preflight_stub.stat().st_mode | stat.S_IXUSR)
     git(seed, "add", ".")
     git(seed, "commit", "-m", "init")
@@ -3027,8 +3032,16 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "commit", "-m", "src only")
     git(seed, "push", "origin", "main")
 
+    # The display update succeeds while the older release fails the current guard.
+    guard_failure = fake_home / "guard-failure"
+    guard_failure.touch()
     res_b = run_sync("apply", pgrep_rc=0, docker_up_fails=0)
-    assert res_b.returncode == 0, res_b.stdout + res_b.stderr
+    assert res_b.returncode == 1, res_b.stdout + res_b.stderr
+    assert "PROD_SYNC_OK=1" not in res_b.stdout
+    sha_b = subprocess.run(
+        [git_exe, "rev-parse", "HEAD"], cwd=seed, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert marker_file.read_text().strip() == sha_b
     calls_b = log_file.read_text(encoding="utf-8").splitlines()
     assert not any("build mlflow" in c for c in calls_b), calls_b
     assert any(
@@ -3037,6 +3050,21 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     ), calls_b
     assert "systemctl restart tier0-paper-farm-execution.service" not in calls_b
     assert "systemctl restart tier0-openbb-backend.service" in calls_b
+    marker_time = marker_file.stat().st_mtime_ns
+    retry_b = run_sync("apply", pgrep_rc=0, docker_up_fails=0)
+    for failed in (res_b, retry_b):
+        assert failed.returncode == 1
+        assert "PROD_SYNC_OK=1" not in failed.stdout
+        assert "updated, guard failed" in failed.stderr
+        assert "missing publication_generation_id" in failed.stderr.splitlines()[-1]
+    assert not log_file.read_text()
+    guard_failure.unlink()
+    recovered_b = run_sync("apply", pgrep_rc=0, docker_up_fails=0)
+    assert recovered_b.returncode == 0, recovered_b.stderr
+    assert "PREFLIGHT_STUB_OK" in recovered_b.stdout and "PROD_SYNC_OK=1" in recovered_b.stdout
+    assert "guard failed" not in recovered_b.stderr
+    assert not log_file.read_text()
+    assert marker_file.stat().st_mtime_ns == marker_time
 
     # Scenario C: uv.lock with idle venv still leaves the shared environment alone.
     (seed / "uv.lock").write_text("version = 1\n# idle\n", encoding="utf-8")
@@ -3056,9 +3084,13 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "commit", "-m", "compose fail")
     git(seed, "push", "origin", "main")
 
+    before_d = marker_file.read_bytes()
     res_d = run_sync("apply", pgrep_rc=0, docker_up_fails=5)
     assert res_d.returncode != 0
     assert "[RETRY] docker compose up attempt 4/5 failed" in res_d.stderr
+    assert "update failed" in res_d.stderr and "docker compose up" in res_d.stderr
+    assert "guard failed" not in res_d.stderr and "PREFLIGHT_STUB_OK" not in res_d.stdout
+    assert marker_file.read_bytes() == before_d
 
     # E. Canonical checkout/origin guard and a non-executable preflight script.
     (seed / "docker" / "systemd").mkdir(parents=True, exist_ok=True)
@@ -4655,7 +4687,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "measured_at": "2026-12-20T05:48:42Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
-        "unchanged_pair_count": 10937,
+        "unchanged_pair_count": 10921,
         "added_node_ids": [
             (
                 "tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_allows_pi"
@@ -6245,6 +6277,70 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "adwin_and_skchange_regime_changepoints"
             ),
             (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_paper_tca_quote_covera"
+                "ge_duckdb_reproduces_dec16_contract"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_ledger_"
+                "detects_exact_dec16_pre398_regression"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_audit_wsl_24x5_alert_ledger_"
+                "passes_healthy_post398_and_flags_lag_or_holdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_early_ignition_"
+                "shadow_presets_enforces_safety_and_track1_exclusion"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_build_track2_shadow_presets_"
+                "rejects_sealed_holdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_duckdb_session_lockdown_bloc"
+                "ks_external_access_re_enable"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_normalize_tca_causal_quote_p"
+                "rovenance_exact_contract"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_1_sealed_holdout_ny_timez"
+                "one_overnight_boundary_blocked"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p0_2_exact_integer_nanosecon"
+                "d_no_float53_lookahead_drift"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_1_sqlite_parsed_utc_max_n"
+                "egative_lag_and_corrupt_timestamp"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_2_shadow_record_rejects_n"
+                "an_inf_impossible_fill_and_track1_cost"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_p1_3_rejects_bool_as_numeric"
+                "_and_malformed_scanner_strings"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_reserve_track2_early_ignitio"
+                "n_slots_prevents_track1_crowdout"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_scanner_wired_track2_reserva"
+                "tion_preserves_smallcap_under_track1_pressure"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_staged_preset_shadow_sidecar"
+                "_store_causality_lockdown_and_join"
+            ),
+            (
+                "tests/test_wave41_dec16_live_capture_fixes.py::test_verify_risk_kernel_sha256_ma"
+                "tches_immutable_kernel"
+            ),
+            (
                 "tests/test_wave48_turning_point_meta_trend_manifest.py::test_adr0026_cold_"
                 "import_and_zero_src_asserts"
             ),
@@ -6547,9 +6643,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "junit_xml_sha256": "af8e97751a4143aa296bc560bb085bc3883dab77e3cd81597e8454654e688069",
         "delta_pairs_sha256": ("dc955e843765502934da90a5a12a910c5db19a6c6b9a7fde98ea408d6e078d34"),
     },
-    "pair_count": 11065,
-    "pairs_sha256": "16a572865dd28b8c25f23e5d1534f7c817b0540a920b54e970629432ae48096f",
-    "provenance_sha256": "4980b1393a4009bf04d8faae5305a7d63b43e2f31ae3da9fbed76988218f7943",
+    "pair_count": 11049,
+    "pairs_sha256": "36c6e8c1221aabffcffe0702fb909c7671ec9e8e5d7b3129a5632244e33770e2",
+    "provenance_sha256": "855bb6409ce396b6bd6a24e7aabf1332e4b0906e2cae449cbbfbb2c6c87c7b63",
 }
 
 

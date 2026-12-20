@@ -143,7 +143,9 @@ Both WSL audits reject coverage receipts more than 120 seconds old or more than 
 
 Use `just prod-sync "$HOME/noesis" dry-run` for a read-only plan. It prints the date and age of the cached `origin/main` commit. That ref may lag GitHub. Apply checks the remote, fetches only when needed, checks ancestry and the incoming risk digest, then fast-forwards to the verified commit and checks the local digest. The clean-main, native-storage, canonical checkout and origin, and forbidden-port guards still apply.
 
-Apply uses `prod_sync_last_applied_sha` under `TIER0_STATE_ROOT` (default `~/tier0-sota-state`) for the display diff, even when HEAD already advanced. Changes can trigger locked mise installation, a research image build, Compose refreshes for the display stack, Dagster and documentation, and an active OpenBB backend restart and probe. Preflight runs without `--reconcile`. Failure keeps the prior marker for retry. Success advances it even with open Release Ops decisions. A repeat prints those decisions and skips the work.
+Apply uses `prod_sync_last_applied_sha` under `TIER0_STATE_ROOT` (default `~/tier0-sota-state`) for the display diff, even when HEAD already advanced. Changes can trigger locked mise installation, a research image build, Compose refreshes for the display stack, Dagster and documentation, and an active OpenBB backend restart and probe.
+
+If an update step fails, the command exits nonzero and retains the old marker for retry. After all updates succeed it records the new marker, even with open Release Ops decisions. Every apply then runs a fresh preflight without `--reconcile`, using a temporary manifest. An `updated, guard failed` result includes the reason and returns a nonzero exit code. A repeat prints pending decisions and checks the guard again without replaying the updates.
 
 **Release Ops owns the following records in the same state directory.**
 

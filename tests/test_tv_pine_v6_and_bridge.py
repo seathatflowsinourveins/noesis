@@ -1794,7 +1794,7 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         }
     }
     _flat_nested_ok = {
-        "authenticated": True,
+        "official_tv_mcp": {"authenticated": True, "status": "OK"},
         "watchlist_sync_payload": {
             "watchlist_id": "357504680",
             "alert_bound_watchlist_id": "357553990",
