@@ -245,17 +245,28 @@ def test_optuna_single_db_namespacing_and_trial_ledger_cumulative_k(
     )
     assert prov.read_trial_ledger_cumulative_k(ledger) == 1764
 
-    # Passing canonical `<data_root>/manifests` MUST use state_root/mlflow/optuna.db (no split!).
+    # Keep the live namespace intact while exercising the same K in an isolated copy.
+    expected_db = state_root / "mlflow" / "optuna.db"
+    assert rcr._default_optuna_db(canon_manifests, False) == expected_db
+    assert rcr._default_inspect_log_dir(canon_manifests, False) == state_root / "inspect-logs"
+    with pytest.raises(ValueError, match="shared manifests"):
+        rcr.run_compounding_reflection(
+            offline=True, manifest_dir=canon_manifests, write_ledger=True
+        )
+    isolated = tmp_path / "offline-reflection"
+    isolated.mkdir()
+    isolated_ledger = isolated / ledger.name
+    isolated_ledger.write_bytes(ledger.read_bytes())
     rep = rcr.run_compounding_reflection(
         offline=True,
         mode="offline",
-        manifest_dir=canon_manifests,
+        manifest_dir=isolated,
         write_ledger=True,
     )
-    expected_db = state_root / "mlflow" / "optuna.db"
-    assert Path(rep["optuna"]["storage_path"]) == expected_db
-    assert not (canon_manifests / "state" / "optuna.db").exists()
-    assert Path(rep["inspect"]["log_dir"]) == state_root / "inspect-logs"
+    assert Path(rep["optuna"]["storage_path"]) == isolated / "state" / "optuna.db"
+    assert not expected_db.exists()
+    assert Path(rep["inspect"]["log_dir"]) == isolated / "state" / "inspect-logs"
+    assert prov.read_trial_ledger_cumulative_k(ledger) == 1764
 
     # Study name must be namespaced by (mode, data_digest[:8]) with populated user_attrs.
     digest = rep["dataset_provenance"]["dataset_digest"]
@@ -264,7 +275,7 @@ def test_optuna_single_db_namespacing_and_trial_ledger_cumulative_k(
     assert rep["provenance"]["schema_version"] == prov.BACKTEST_RUN_MANIFEST_SCHEMA
     assert rep["compounding_run_id"] == rep["provenance"]["compounding_run_id"]
     assert rep["cross_leg_falsification"]["COMBINED"]["n_trials_total"] == 1767
-    assert prov.read_trial_ledger_cumulative_k(ledger) == 1767
+    assert prov.read_trial_ledger_cumulative_k(isolated_ledger) == 1767
 
     storage = optuna.storages.RDBStorage(url=rep["optuna"]["storage_url"])
     try:

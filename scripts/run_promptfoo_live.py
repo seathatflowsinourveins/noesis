@@ -58,10 +58,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from evals.banked_api_failover import (  # noqa: E402
-    BANNED_OMNIROUTE_COMBO_NAMES,
-    BANNED_OMNIROUTE_NAMESPACES,
-)
 from evals.banked_api_pool_ledger import (  # noqa: E402
     USAGE_SOURCE_PROVIDER,
     USAGE_SOURCE_WORST_CASE,
@@ -112,6 +108,38 @@ from evals.pr_review_eval_v2.meter_and_grade import (  # noqa: E402
     LEGACY_OR_BANNED_MODEL_RE,
     MIN_NEON_VISIBLE_HEADROOM_TOKENS,
     MIN_THINKING_OUTPUT_TOKENS,
+)
+
+# Reject virtual routes and unfunded namespaces even in offline cost projections.
+BANNED_OMNIROUTE_COMBO_NAMES: frozenset[str] = frozenset(
+    {
+        "auto",
+        "combo",
+        "sota-workhorse-auto",
+        "sota-fast-eval-auto",
+        "sota-adversary-cross-family",
+        "sota-embedding-auto",
+    }
+)
+
+BANNED_OMNIROUTE_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "combo",
+        "auto",
+        "dva",
+        "aihorde",
+        "cfp",
+        "ddgw",
+        "mmcode",
+        "unc",
+        "veo-free",
+        "veoaifree-web",
+        "oauth",
+        "openrouter",
+        "bedrock",
+        "vertex",
+        "litellm",
+    }
 )
 
 # Funded suites on Google's Gemini Developer API (frontier hydrogen default + neon quality-first).

@@ -1312,17 +1312,20 @@ def compounding_self_reflection_snapshot() -> dict[str, object]:
         raise PermissionError(
             f"Refused compounding reflection: LIVE_EXECUTION_ENABLED={live_flag!r} is prohibited."
         )
-    manifests_dir = _resolve_data_root() / "manifests"
     active = os.environ.get("TIER0_DAGSTER_ACTIVE_REFLECT", "1").strip() != "0"
     offline_mode = os.environ.get("TIER0_DAGSTER_OFFLINE", "1").strip() != "0"
+    mode: Literal["offline", "lake"] = "offline" if offline_mode else "lake"
+    data_root = _resolve_data_root()
+    manifests_dir = data_root / "reflection" / mode
+    if manifests_dir.resolve().is_relative_to((data_root / "manifests").resolve()):
+        raise ValueError("Dagster reflection cannot write to shared manifests")
 
     if active:
         from scripts.run_compounding_reflection import run_compounding_reflection
 
         payload = run_compounding_reflection(
             offline=offline_mode,
-            mode="offline" if offline_mode else "lake",
-            manifest_dir=manifests_dir,
+            mode=mode,
         )
     else:
         manifest_path = manifests_dir / "compounding_self_reflection_manifest.json"

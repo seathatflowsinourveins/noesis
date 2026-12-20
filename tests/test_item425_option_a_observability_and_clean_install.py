@@ -418,8 +418,9 @@ def test_prefix_digest_is_stable_and_single_shot_exemption_is_exact() -> None:
     )
 
     cfg = wf_mod.WorkflowRunConfig(daily_budget_usd=Decimal("1.00"))
+    assert cfg.provider == "google"
     assert wf_mod.compute_workflow_prefix_digest(cfg) == dm.compute_prefix_digest_sha256(
-        provider="anthropic",
+        provider=cfg.provider,
         model=cfg.model,
         prefix_parts=wf_mod.build_catalyst_system_prompt(),
     )

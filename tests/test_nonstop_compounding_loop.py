@@ -417,7 +417,7 @@ def test_dagster_nonstop_compounding_loop_job_and_manifest_summary(
     assert NONSTOP_COMPOUNDING_TIMER_SPEC["paper_only"] is True
     assert NONSTOP_COMPOUNDING_TIMER_SPEC["live_execution_enabled"] is False
 
-    manifests_dir = tmp_path / "manifests"
+    manifests_dir = tmp_path / "reflection" / "offline"
     _seed_paper_manifests(manifests_dir)
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
     monkeypatch.setenv("TIER0_DAGSTER_ACTIVE_REFLECT", "0")
@@ -426,6 +426,7 @@ def test_dagster_nonstop_compounding_loop_job_and_manifest_summary(
 
     rep = compounding_self_reflection_snapshot()
     assert isinstance(rep, dict)
+    assert not (tmp_path / "manifests").exists()
     loop_summary = rep["nonstop_compounding_loop"]
     assert isinstance(loop_summary, dict)
     assert loop_summary["loop_present"] is True
