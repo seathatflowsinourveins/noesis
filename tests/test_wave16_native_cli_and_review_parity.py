@@ -21,16 +21,21 @@ from tier0_sota.live.scanner import next_xnys_trading_day
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-_RETIRED_CI_GEMINI_GUIDE_RE = re.compile(
-    r"\bci\s+gemini\s+jobs?\b[^\n.!?;]*(?:include|load|context\.filename)",
+_STALE_CI_GEMINI_GUIDE_RE = re.compile(
+    r"\bci\s+gemini\s+jobs?\s+"
+    r"(?:(?:explicitly|automatically|always|still)\s+)?"
+    r"(?:include|load|read)s?\b[^.!?\n]*?(?:review\.md|context\.filename|the\s+guide)",
     re.IGNORECASE,
 )
 _BLANKET_CLAUDE_FABLE_CAP_RE = re.compile(
-    r"\b(?:total|all)\s+claude\s+(?:usage|models?)\b[^\n.!?;]*?(?:<=|≤|50%|weekly\s+fable\s+budget)",
+    r"\b(?:total|all)\s+claude\s+(?:usage|models?)\b[^.!?;,\n]*?"
+    r"(?:<=|≤|50%|weekly\s+fable\s+budget)",
     re.IGNORECASE,
 )
-_EXPLANATORY_NEGATION_RE = re.compile(
-    r"\b(?:do\s+not|does\s+not|don't|doesn't|never|not|no\s+longer|retired|avoid|rather\s+than)\b",
+_CLAUSE_SPLIT_RE = re.compile(r"[,;]|\b(?:and|but|while)\b", re.IGNORECASE)
+_DIRECT_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|does\s+not|don't|doesn't|never|not|no\s+longer)\s+"
+    r"(?!forget\b|fail\b|skip\b|omit\b)",
     re.IGNORECASE,
 )
 
@@ -80,16 +85,18 @@ def _assert_review_md_sections(markdown_text: str, risk_sha: str) -> None:
     assert "guardian_approval = true" not in full_operative, (
         "Misleading guardian_approval no-op claim must stay absent"
     )
-    assert not _RETIRED_CI_GEMINI_GUIDE_RE.search(full_operative), (
+    unwrapped_operative = re.sub(r"(?<!\n)\n(?!\n|\s*(?:[-*+]|\d+\.)\s)", " ", full_operative)
+    normalized_operative = re.sub(r"[*_`]", "", unwrapped_operative)
+    assert not _STALE_CI_GEMINI_GUIDE_RE.search(normalized_operative), (
         "Retired CI Gemini REVIEW.md inclusion claim must stay absent"
     )
-    normalized_operative = re.sub(r"[*_`]", "", full_operative)
-    for clause in re.split(r"[\n.!?;]+", normalized_operative):
-        match = _BLANKET_CLAUDE_FABLE_CAP_RE.search(clause)
-        if match and not _EXPLANATORY_NEGATION_RE.search(clause[: match.start()]):
-            raise AssertionError(
-                f"Overbroad active blanket Claude cap in operative prose: {clause.strip()!r}"
-            )
+    for sentence in re.split(r"[\n.!?]+", normalized_operative):
+        for match in _BLANKET_CLAUDE_FABLE_CAP_RE.finditer(sentence):
+            local_prefix = _CLAUSE_SPLIT_RE.split(sentence[: match.start()])[-1]
+            if not _DIRECT_NEGATION_RE.search(local_prefix):
+                raise AssertionError(
+                    f"Overbroad active blanket Claude cap in operative prose: {sentence.strip()!r}"
+                )
 
     section_requirements: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
@@ -232,6 +239,7 @@ def test_wave16_canonical_review_md_contract() -> None:
     )
     with pytest.raises(AssertionError, match="Retired CI Gemini"):
         _assert_review_md_sections(f"{text}\n{retired_ci_gemini_claim}\n", risk_sha)
+    _assert_review_md_sections(f"{text}\nCI Gemini jobs no longer load the guide.\n", risk_sha)
     _assert_review_md_sections(f"{text}\n<!-- {retired_ci_gemini_claim} -->\n", risk_sha)
     _assert_review_md_sections(
         f"{text}\n```markdown\n{retired_ci_gemini_claim}\n```\n",
@@ -241,12 +249,15 @@ def test_wave16_canonical_review_md_contract() -> None:
     old_active_fable_sentence = (
         "Check usage first and keep total Claude usage **<= 50% of the weekly Fable budget**."
     )
-    with pytest.raises(AssertionError, match="blanket Claude cap"):
-        _assert_review_md_sections(
-            f"{text}\n- {old_active_fable_sentence}\n",
-            risk_sha,
-        )
-    # Explanatory negation and inert HTML comment/fenced examples must remain allowed.
+    for bad_addition in (
+        f"- {old_active_fable_sentence}",
+        "Check usage first and keep total Claude usage\n**<= 50% of the weekly Fable budget**.",
+        "Do not forget to check usage, and keep total Claude usage "
+        "**<= 50% of the weekly Fable budget**.",
+    ):
+        with pytest.raises(AssertionError, match="blanket Claude cap"):
+            _assert_review_md_sections(f"{text}\n{bad_addition}\n", risk_sha)
+    # Direct negation and inert HTML comment/fenced examples must remain allowed.
     _assert_review_md_sections(
         f"{text}\n- Policy note: this repo does **not** keep total Claude usage "
         "**<= 50% of the weekly Fable budget**; the 50% cap applies to Fable alone.\n",

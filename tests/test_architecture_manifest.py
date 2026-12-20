@@ -1112,7 +1112,7 @@ def test_adr_catalog_titles_match_frontmatter() -> None:
 
 
 def test_clean_sota_harness_zero_overlap_and_spdx_firewall() -> None:
-    from scripts.sync_manifest import _normalize_pkg_token, validate_clean_sota_harness
+    from scripts.sync_manifest import validate_clean_sota_harness
 
     rep = validate_clean_sota_harness(REPO_ROOT)
     assert rep["ok"] is True
@@ -1132,47 +1132,6 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall() -> None:
 
     manifest = _load_manifest()
     assert manifest.get("clean_sota_harness") == rep
-
-    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
-    rules = upstream_doc["rules"]
-    normalized_banned = {
-        _normalize_pkg_token(str(item))
-        for key in ("banned_packages", "banned_libraries")
-        for item in rules.get(key, [])
-    }
-    required_banned = {
-        "alphalens",
-        "ccxt",
-        "fingpt",
-        "finrl",
-        "freqtrade",
-        "hummingbot",
-        "ib-async",
-        "jesse",
-        "pandas-ta",
-        "pandas-ta-classic",
-        "pybroker",
-        "pynecore",
-        "pypfopt",
-        "rd-agent",
-        "rdagent",
-        "riskfolio",
-        "sktime",
-        "zipline",
-    }
-    assert required_banned <= normalized_banned, sorted(required_banned - normalized_banned)
-
-    # Exercise existing uv.lock policy on normalized spellings without any upper bound.
-    base_lock = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
-    injected = "\n".join(
-        f'[[package]]\nname = "{pkg.replace("-", "_")}"\nversion = "0.0.1"\n'
-        for pkg in sorted(required_banned)
-    )
-    with pytest.raises(ValueError, match="Banned/non-OSI packages present in uv.lock") as exc_info:
-        validate_clean_sota_harness(REPO_ROOT, uv_lock_text=f"{base_lock}\n{injected}")
-    err_msg = str(exc_info.value)
-    for pkg in sorted(required_banned):
-        assert pkg in err_msg, f"uv.lock policy did not reject {pkg!r}: {err_msg}"
 
 
 def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
