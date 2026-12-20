@@ -73,7 +73,8 @@ def test_structured_cooldown_holds_and_org_seal_rules(tmp_path: Path) -> None:
     assert rules["require_squash_delete_branch"] is True
     assert rules["dot_github_org_seal_lock"]["write_locked"] is True
     assert rules["dot_github_org_seal_lock"]["seal_reference"] == "msg_b5659d23366f"
-    assert rules["targeted_selective_claude"]["weekly_cap_pct"] == 50
+    assert "weekly_cap_model" not in rules["targeted_selective_claude"]
+    assert "fable" not in json.dumps(rules).lower()
 
     eval_repos = {u.name: u for u in lanes["eval_and_durable_agent"].upstream_repos}
     assert eval_repos["inspect-ai"].pinned_version == "0.3.297"
@@ -349,15 +350,11 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
             == []
         )
 
-    # Confirm #446 evals/pr_review_eval_v2/*, #447 REVIEW/convergence,
-    # #458 router, #461 failover, #465 JEV, and #466 Tier-S policy map cleanly.
     mapped_new = resolve_lanes_for_files(
         [
             "evals/REVIEW.md",
-            "evals/banked_api_failover.py",
             "evals/jev_decision_engine.py",
             "evals/pr_review_eval_v2/meter_and_grade.py",
-            "evals/sota_frameworks_power_router.py",
             "evals/tiers_review_policy.py",
             "scripts/sota_upstream_convergence_gate.py",
         ]
@@ -365,18 +362,38 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
     assert mapped_new.clean_merge_eligible is True
     assert mapped_new.unmapped_files == ()
     assert mapped_new.file_to_lanes["evals/REVIEW.md"] == ["eval_and_durable_agent"]
-    assert mapped_new.file_to_lanes["evals/banked_api_failover.py"] == ["eval_and_durable_agent"]
     assert mapped_new.file_to_lanes["evals/jev_decision_engine.py"] == ["eval_and_durable_agent"]
     assert mapped_new.file_to_lanes["evals/tiers_review_policy.py"] == ["eval_and_durable_agent"]
     assert mapped_new.file_to_lanes["evals/pr_review_eval_v2/meter_and_grade.py"] == [
         "eval_and_durable_agent"
     ]
-    assert mapped_new.file_to_lanes["evals/sota_frameworks_power_router.py"] == [
-        "eval_and_durable_agent"
-    ]
     assert mapped_new.file_to_lanes["scripts/sota_upstream_convergence_gate.py"] == [
         "harness_agentic_loop"
     ]
+    # Verified deletion of retired runner preserves owning-lane review coverage,
+    # whereas a resurrected file on disk stays unmapped and fails closed.
+    retired_paths = ["evals/banked_api_failover.py", "evals/sota_frameworks_power_router.py"]
+    deleted = resolve_lanes_for_files(retired_paths)
+    for path in retired_paths:
+        assert deleted.file_to_lanes[path] == ["eval_and_durable_agent"]
+    assert deleted.unmapped_critical_files == ()
+    assert deleted.clean_merge_eligible is True
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        fake_root = Path(td)
+        (fake_root / "upstream-map.toml").write_text(
+            (Path(__file__).resolve().parents[1] / "upstream-map.toml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        for path in retired_paths:
+            resurrected = fake_root / path
+            resurrected.parent.mkdir(parents=True, exist_ok=True)
+            resurrected.write_text("# resurrected monolith\n", encoding="utf-8")
+            mapped = resolve_lanes_for_files([path], repo_root=fake_root)
+            assert mapped.unmapped_critical_files == (path,)
+            assert mapped.clean_merge_eligible is False
 
     # Omitting critical prefixes like scripts/ is rejected.
     no_scripts = copy.deepcopy(raw)

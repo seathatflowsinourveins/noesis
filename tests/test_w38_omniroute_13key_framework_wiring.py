@@ -10,17 +10,14 @@ and identical enforcement under both `python` and `python -O`.
 from __future__ import annotations
 
 import ast
-import http.client
 import subprocess
 import sys
-from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 from dspy.clients.engines.lm15_engine import LM15Engine
 from evals import dspy_self_reflect as dsr
-from evals.decimal_meter import DailyBudgetExceededError
 from evals.prompt_cache_bank import EndpointAllowlistError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,7 +87,7 @@ _OMNI_ENV: dict[str, str] = {
         ),
     ],
 )
-def test_dspy_omniroute_direct_admits_all_3_live_paid_families_zero_litellm(
+def test_dspy_omniroute_offline_plan_validates_three_families(
     input_model: str,
     expected_provider: str,
     expected_wire_model: str,
@@ -121,18 +118,9 @@ def test_dspy_omniroute_direct_admits_all_3_live_paid_families_zero_litellm(
     # Raw key value must never appear in the structured plan dict.
     assert "test-omni-placeholder-key" not in repr(plan)
 
-    lm = dsr.build_omniroute_dspy_lm(model=input_model, max_tokens=4096, env=env)
-    assert lm.model == expected_dspy_model
-    assert lm.model_type == "chat"
-    assert lm.kwargs["api_base"] == "http://127.0.0.1:20128/v1"
-    assert lm.kwargs["max_tokens"] == 4096
-    assert lm.kwargs.get("temperature") is None
-    assert "engine" not in lm.kwargs
-    assert "model_type" not in lm.kwargs
-    assert "litellm" not in sys.modules
-
+    assert not hasattr(dsr, "build_omniroute_dspy_lm")
     # Prove upstream DSPy 3.5.0 native lm15 resolves to OpenAIChatLM with exact OmniRoute wire slug.
-    resolved = str(LM15Engine(model_type="chat").resolve(lm.model))
+    resolved = str(LM15Engine(model_type="chat").resolve(plan["dspy_model"]))
     assert "provider 'openai-chat'" in resolved
     assert f"wire model '{expected_wire_model}'" in resolved
 
@@ -151,59 +139,60 @@ def test_dspy_omniroute_key_precedence_and_no_ambient_openai_key_leak() -> None:
         env=scoped_env,
     )
     assert plan["api_key_source"] == "OMNIROUTE_API_KEY"
-    lm_scoped = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-hydrogen", env=scoped_env)
-    assert lm_scoped.kwargs["api_key"] == "scoped-omni-key"
-
-    # When no OMNIROUTE_* key is configured, an explicit non-secret sentinel is passed so lm15
-    # NEVER falls back to ambient OPENAI_API_KEY and sends a real provider key to 127.0.0.1.
-    no_omni_key_env = {**_OMNI_ENV, "OPENAI_API_KEY": "real-direct-openai-key"}
-    lm_unauth = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-hydrogen", env=no_omni_key_env)
-    assert lm_unauth.kwargs["api_key"] == "omniroute-loopback-no-key"
-    assert lm_unauth.kwargs["api_key"] != "real-direct-openai-key"
+    assert "real-direct-openai-key" not in repr(plan)
+    unconfigured = dsr.resolve_dspy_transport_plan(
+        model="gemini/gemini-4-hydrogen",
+        transport="omniroute-direct",
+        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OPENAI_API_KEY": "unrelated"},
+    )
+    assert unconfigured["api_key_source"] == "loopback_unauthenticated"
+    assert "unrelated" not in repr(unconfigured)
+    assert not hasattr(dsr, "_resolve_omniroute_client_key")
 
 
 def test_dspy_omniroute_normalizes_root_url_and_defaults_4096_floor() -> None:
     env = {"OMNIROUTE_EMERGENCY_FALLBACK": "false"}
-    lm = dsr.build_direct_dspy_lm(
+    lm = dsr.resolve_dspy_transport_plan(
         model="gemini/gemini-4-hydrogen",
         api_base="http://127.0.0.1:20128",
         transport="omniroute-direct",
         env=env,
     )
-    assert lm.kwargs["api_base"] == "http://127.0.0.1:20128/v1"
-    assert lm.kwargs["max_tokens"] == 4096
+    assert lm["api_base"] == "http://127.0.0.1:20128/v1"
+    assert lm["max_tokens"] == 4096
 
-    lm_multi = dsr.build_omniroute_dspy_lm(
+    lm_multi = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct",
         model="gemini/gemini-4-neon",
         max_tokens=8192,
         env=env,
     )
-    assert lm_multi.kwargs["max_tokens"] == 8192
+    assert lm_multi["max_tokens"] == 8192
 
     # Explicit transport=None follows BANKED_API_TRANSPORT from env; default stays direct.
-    lm_env = dsr.build_direct_dspy_lm(
+    lm_env = dsr.resolve_dspy_transport_plan(
         model="gemini/gemini-4-hydrogen",
         transport=None,
         env=_OMNI_ENV,
     )
-    assert lm_env.kwargs["api_base"] == "http://127.0.0.1:20128/v1"
+    assert lm_env["api_base"] == "http://127.0.0.1:20128/v1"
 
 
-def test_dspy_direct_google_unblocked_and_enforces_key_and_endpoint_isolation() -> None:
-    lm = dsr.build_direct_dspy_lm(model="gemini/gemini-4-hydrogen", env={})
-    assert lm.model == "gemini/gemini-4-hydrogen"
-    assert lm.kwargs["api_base"] == "https://generativelanguage.googleapis.com/v1beta"
-    assert lm.kwargs["max_tokens"] == 4096
-    assert lm.kwargs.get("temperature") is None
+def test_dspy_direct_google_plan_enforces_key_and_endpoint_isolation() -> None:
+    lm = dsr.resolve_dspy_transport_plan(model="gemini/gemini-4-hydrogen", env={})
+    assert lm["dspy_model"] == "gemini/gemini-4-hydrogen"
+    assert lm["api_base"] == "https://generativelanguage.googleapis.com/v1beta"
+    assert lm["max_tokens"] == 4096
+    assert lm.get("temperature") is None
 
     with pytest.raises(EndpointAllowlistError):
-        dsr.build_direct_dspy_lm(
+        dsr.resolve_dspy_transport_plan(
             model="gemini/gemini-4-hydrogen",
             api_base="http://127.0.0.1:20128/v1",
             env={},
         )
     with pytest.raises(EndpointAllowlistError, match="ERR_BAD_PATH"):
-        dsr.build_direct_dspy_lm(
+        dsr.resolve_dspy_transport_plan(
             model="gemini/gemini-4-hydrogen",
             api_base="https://generativelanguage.googleapis.com/v1",
             env={},
@@ -216,7 +205,7 @@ def test_dspy_direct_google_unblocked_and_enforces_key_and_endpoint_isolation() 
         "GOOGLE_GENAI_USE_VERTEXAI",
     ):
         with pytest.raises(PermissionError, match=forbidden_var):
-            dsr.build_direct_dspy_lm(
+            dsr.resolve_dspy_transport_plan(
                 model="gemini/gemini-4-hydrogen",
                 env={forbidden_var: "forbidden-override"},
             )
@@ -265,7 +254,9 @@ def test_dspy_omniroute_rejects_forbidden_virtual_fable_and_legacy_models(
     exc_type: type[Exception],
 ) -> None:
     with pytest.raises(exc_type):
-        dsr.build_omniroute_dspy_lm(model=bad_model, max_tokens=4096, env=_OMNI_ENV)
+        dsr.resolve_dspy_transport_plan(
+            transport="omniroute-direct", model=bad_model, max_tokens=4096, env=_OMNI_ENV
+        )
 
 
 @pytest.mark.parametrize("bad_tokens", [0, -1, 512, 1024, 1300, 4095, 65_537, True])
@@ -273,20 +264,22 @@ def test_dspy_rejects_sub_4096_max_output_tokens_on_gemini4_and_omniroute_anthro
     bad_tokens: Any,
 ) -> None:
     with pytest.raises(ValueError):
-        dsr.build_omniroute_dspy_lm(
+        dsr.resolve_dspy_transport_plan(
+            transport="omniroute-direct",
             model="gemini/gemini-4-hydrogen",
             max_tokens=bad_tokens,
             env=_OMNI_ENV,
         )
     with pytest.raises(ValueError):
-        dsr.build_direct_dspy_lm(
+        dsr.resolve_dspy_transport_plan(
             model="gemini/gemini-4-neon",
             max_tokens=bad_tokens,
             env={},
         )
     if bad_tokens != 65_537:
         with pytest.raises(ValueError):
-            dsr.build_omniroute_dspy_lm(
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct",
                 model="anthropic/claude-opus-5-5",
                 max_tokens=bad_tokens,
                 env=_OMNI_ENV,
@@ -301,7 +294,9 @@ def test_dspy_omniroute_rejects_fallback_oauth_nonloopback_live_ports_and_card_f
         {"OMNIROUTE_EMERGENCY_FALLBACK": "1"},
     ):
         with pytest.raises(PermissionError, match="OMNIROUTE_EMERGENCY_FALLBACK=false"):
-            dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-hydrogen", env=bad_env)
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct", model="gemini/gemini-4-hydrogen", env=bad_env
+            )
 
     # Consumer OAuth override env vars fail closed.
     for oauth_env in (
@@ -310,11 +305,14 @@ def test_dspy_omniroute_rejects_fallback_oauth_nonloopback_live_ports_and_card_f
         {"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_AUTH_MODE": "oauth"},
     ):
         with pytest.raises(PermissionError, match="OAuth"):
-            dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-hydrogen", env=oauth_env)
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct", model="gemini/gemini-4-hydrogen", env=oauth_env
+            )
 
     # Disabling credits_only_fail_closed fails closed ($0 card fallback).
     with pytest.raises(PermissionError, match="credits_only_fail_closed"):
-        dsr.build_omniroute_dspy_lm(
+        dsr.resolve_dspy_transport_plan(
+            transport="omniroute-direct",
             model="gemini/gemini-4-hydrogen",
             credits_only_fail_closed=False,
             env=_OMNI_ENV,
@@ -335,7 +333,8 @@ def test_dspy_omniroute_rejects_fallback_oauth_nonloopback_live_ports_and_card_f
         "http://127.0.0.1:20128/combo",
     ):
         with pytest.raises(PermissionError):
-            dsr.build_omniroute_dspy_lm(
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct",
                 model="gemini/gemini-4-hydrogen",
                 api_base=bad_url,
                 env={"OMNIROUTE_EMERGENCY_FALLBACK": "false"},
@@ -348,7 +347,8 @@ def test_dspy_omniroute_rejects_fallback_oauth_nonloopback_live_ports_and_card_f
         "http://127.0.0.1/v1",
     ):
         with pytest.raises(ValueError):
-            dsr.build_omniroute_dspy_lm(
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct",
                 model="gemini/gemini-4-hydrogen",
                 api_base=malformed_url,
                 env={"OMNIROUTE_EMERGENCY_FALLBACK": "false"},
@@ -362,159 +362,22 @@ def test_dspy_omniroute_rejects_fallback_oauth_nonloopback_live_ports_and_card_f
         "openai/claude.fable",
     ):
         with pytest.raises(PermissionError, match="0% Fable"):
-            dsr.build_direct_dspy_lm(model=fable_model, env={})
+            dsr.resolve_dspy_transport_plan(model=fable_model, env={})
     with pytest.raises(ValueError, match="BANKED_API_TRANSPORT"):
-        dsr.build_direct_dspy_lm(model="anthropic/claude-opus-5-5", transport="proxy", env={})
-
-
-@pytest.mark.parametrize(
-    ("provider", "model", "prompt_tok", "comp_tok", "expected_usd"),
-    [
-        # Wave 37 live empirical proof: Hydrogen $1.50/$7.50 per 1M -> $0.0347205
-        ("google", "gemini/gemini-4-hydrogen", 3092, 4011, Decimal("0.0347205")),
-        # Gemini-4 Neon $3.00/$15.00 per 1M -> (1000*3 + 500*15)/1e6 = $0.0105
-        ("google", "gemini/gemini-4-neon", 1000, 500, Decimal("0.0105")),
-        # Gemini-4 Carbon $4.00/$20.00 per 1M -> (1000*4 + 500*20)/1e6 = $0.014
-        ("google", "gemini/gemini-4-carbon", 1000, 500, Decimal("0.014")),
-        # OpenAI GPT-6.3-Astra $8.00/$40.00 per 1M: PR #429 bounds omitted cache_write_tokens
-        # at the 2.50x 12h write rate -> (1000*8*2.50 + 500*40)/1e6 = $0.0400
-        ("openai", "openai/gpt-6.3-astra", 1000, 500, Decimal("0.0400")),
-        # Anthropic Opus 5.5 $4.00/$20.00 per 1M -> (1000*4 + 500*20)/1e6 = $0.014
-        ("anthropic", "anthropic/claude-opus-5-5", 1000, 500, Decimal("0.014")),
-        # Anthropic Sonnet 5.5 $2.00/$10.00 per 1M -> (1000*2 + 500*10)/1e6 = $0.007
-        ("anthropic", "anthropic/claude-sonnet-5-5", 1000, 500, Decimal("0.007")),
-        # Wave 37 live empirical proof: Haiku 5.5 $0.10/$0.50 per 1M -> $0.0014675
-        ("anthropic", "anthropic/claude-haiku-5-5", 3765, 2182, Decimal("0.0014675")),
-    ],
-)
-def test_dspy_spend_cap_callback_meters_all_7_allowlisted_frontier_models_exact_decimal(
-    provider: Literal["anthropic", "google", "openai"],
-    model: str,
-    prompt_tok: int,
-    comp_tok: int,
-    expected_usd: Decimal,
-) -> None:
-    cb = dsr.DailyBudgetSpendCapCallback(
-        provider=provider,
-        model=model,
-        daily_budget_usd=expected_usd + Decimal("0.001"),
-    )
-    cost = cb.meter_entry(
-        {
-            "uuid": f"w38-{model}-1",
-            "usage": {"prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
-        }
-    )
-    assert cost == expected_usd
-    with pytest.raises(DailyBudgetExceededError):
-        cb.meter_entry(
-            {
-                "uuid": f"w38-{model}-2",
-                "usage": {"prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
-            }
+        dsr.resolve_dspy_transport_plan(
+            model="anthropic/claude-opus-5-5", transport="proxy", env={}
         )
 
 
-def test_dspy_spend_cap_callback_meters_astra_explicit_zero_cache_writes_exact_decimal() -> None:
-    # With explicit cache_write_tokens=0, PR #429 bills Astra at exact 1.00x base rate:
-    # (1000*8 + 500*40)/1e6 = $0.028
-    expected_usd = Decimal("0.028")
-    cb = dsr.DailyBudgetSpendCapCallback(
-        provider="openai",
-        model="openai/gpt-6.3-astra",
-        daily_budget_usd=expected_usd + Decimal("0.001"),
-    )
-    usage = {
-        "prompt_tokens": 1000,
-        "completion_tokens": 500,
-        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-    }
-    cost = cb.meter_entry({"uuid": "w38-astra-explicit-zero-1", "usage": usage})
-    assert cost == expected_usd
-    with pytest.raises(DailyBudgetExceededError):
-        cb.meter_entry({"uuid": "w38-astra-explicit-zero-2", "usage": usage})
-
-
-def test_dspy_endpoint_reachable_supports_loopback_omniroute_and_never_probes_broker_ports(
+def test_dspy_refuses_live_endpoints_without_probing_any_port(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured: list[tuple[str, str, dict[str, str]]] = []
-
-    class _FakeResp:
-        def __init__(self, status: int) -> None:
-            self.status = status
-
-        def read(self) -> bytes:
-            return b"{}"
-
-    class _FakeConn:
-        def __init__(self, host: str, timeout: float = 2.0) -> None:
-            self.host = host
-            self.timeout = timeout
-
-        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
-            assert method == "GET"
-            captured.append((self.host, path, dict(headers or {})))
-
-        def getresponse(self) -> _FakeResp:
-            return _FakeResp(200)
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
-    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeConn)
-
-    # Loopback OmniRoute probe is admitted ONLY in omniroute-direct mode.
-    assert (
-        dsr._endpoint_reachable(
-            "http://127.0.0.1:20128/v1",
-            env={"OMNIROUTE_MASTER_API_KEY": "omni-probe-token"},
-            transport_mode="omniroute-direct",
-        )
-        is True
+    monkeypatch.setattr(
+        "http.client.HTTPSConnection", lambda *a, **kw: pytest.fail("unexpected probe")
     )
-    assert captured[-1][0] == "127.0.0.1:20128"
-    assert captured[-1][1] == "/v1/models"
-    assert captured[-1][2]["Authorization"] == "Bearer omni-probe-token"
-
-    assert (
-        dsr._endpoint_reachable(
-            "https://generativelanguage.googleapis.com",
-            env={"GEMINI_API_KEY": "google-probe-token"},
-        )
-        is True
-    )
-    assert captured[-1][0] == "generativelanguage.googleapis.com"
-    assert captured[-1][1] == "/v1beta/models"
-    assert captured[-1][2]["x-goog-api-key"] == "google-probe-token"
-
-    # P1-1: Direct mode MUST NEVER open HTTPConnection or send OmniRoute bearer to 127.0.0.1,
-    # and forbidden broker ports (4001/7496/8796/8798) MUST NEVER open a socket in ANY mode.
-    count_before = len(captured)
-    probe_env = {"OMNIROUTE_MASTER_API_KEY": "must-never-leak-to-broker"}
-    assert dsr._endpoint_reachable("http://127.0.0.1:20128/v1", env=probe_env) is False
-    assert dsr._endpoint_reachable("http://127.0.0.1:4001/v1", env=probe_env) is False
-    assert (
-        dsr._endpoint_reachable(
-            "http://127.0.0.1:7496/v1", env=probe_env, transport_mode="omniroute-direct"
-        )
-        is False
-    )
-    assert dsr._endpoint_reachable("http://192.168.1.99:20128/v1", env=probe_env) is False
-    assert dsr._endpoint_reachable("https://evil.example.com/v1", env=probe_env) is False
-    assert len(captured) == count_before
-
-    # Direct reflection/GEPA fail closed on live broker ports BEFORE any reachability probe.
-    for broker_port in (4001, 7496, 8796, 8798):
-        with pytest.raises(EndpointAllowlistError, match="FORBIDDEN_LIVE_PORT"):
-            dsr.run_live_dspy_reflection(
-                {"optuna": {}},
-                api_base=f"http://127.0.0.1:{broker_port}/v1",
-                offline=False,
-                env=probe_env,
-            )
-    assert len(captured) == count_before
+    for port in (20128, 4001, 7496, 8796, 8798):
+        with pytest.raises(PermissionError):
+            dsr.run_live_dspy_reflection({}, api_base=f"http://127.0.0.1:{port}/v1", offline=False)
 
 
 def test_dspy_reflection_and_gepa_offline_omniroute_receipts_and_preflight_guards() -> None:
@@ -607,26 +470,30 @@ for m in (
     "anthropic/claude-opus-5-5",
     "anthropic/claude-haiku-5-5",
 ):
-    lm = dsr.build_omniroute_dspy_lm(model=m, max_tokens=4096, env=omni_env)
-    if lm.kwargs["api_base"] != "http://127.0.0.1:20128/v1" or lm.kwargs["max_tokens"] != 4096:
+    lm = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model=m, max_tokens=4096, env=omni_env)
+    if lm["api_base"] != "http://127.0.0.1:20128/v1" or lm["max_tokens"] != 4096:
         raise SystemExit(f"Unexpected DSPy config for {m}")
 
 # Negative fail-closed rejections under python -O
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(model="combo/best", env=omni_env),
+    lambda: dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="combo/best", env=omni_env),
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(model="openai/auto/best-reasoning", env=omni_env),
+    lambda: dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="openai/auto/best-reasoning", env=omni_env),
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(model="anthropic/claude-fable-5-2", env=omni_env),
+    lambda: dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="anthropic/claude-fable-5-2", env=omni_env),
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(transport="omniroute-direct",
         model="gemini/gemini-4-hydrogen",
         api_base="http://192.168.1.5:20128/v1",
         env=omni_env,
@@ -634,7 +501,7 @@ must_raise(
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(transport="omniroute-direct",
         model="gemini/gemini-4-hydrogen",
         credits_only_fail_closed=False,
         env=omni_env,
@@ -642,26 +509,29 @@ must_raise(
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-hydrogen", env={}),
+    lambda: dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-4-hydrogen", env={}),
 )
 must_raise(
     ValueError,
-    lambda: dsr.build_omniroute_dspy_lm(model="gemini/gemini-3.5-flash-lite", env=omni_env),
+    lambda: dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-3.5-flash-lite", env=omni_env),
 )
 must_raise(
     ValueError,
-    lambda: dsr.build_omniroute_dspy_lm(model="openai/gpt-6.2-sol", env=omni_env),
+    lambda: dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="openai/gpt-6.2-sol", env=omni_env),
 )
 must_raise(
     ValueError,
-    lambda: dsr.build_omniroute_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(transport="omniroute-direct",
         model="gemini/gemini-4-hydrogen", max_tokens=512, env=omni_env
     ),
 )
 
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(transport="omniroute-direct",
         model="gemini/gemini-4-hydrogen",
         api_base="http://127.0.0.1:4001/v1",
         env=omni_env,
@@ -669,21 +539,22 @@ must_raise(
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(transport="omniroute-direct",
         model="gemini/gemini-4-hydrogen",
         env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_USE_OAUTH": "true"},
     ),
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_direct_dspy_lm(
+    lambda: dsr.resolve_dspy_transport_plan(
         model="gemini/gemini-4-hydrogen",
         env={"GOOGLE_API_KEY": "forbidden"},
     ),
 )
 must_raise(
     PermissionError,
-    lambda: dsr.build_omniroute_dspy_lm(model="anthropic/claude-fable5-2", env=omni_env),
+    lambda: dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="anthropic/claude-fable5-2", env=omni_env),
 )
 print("PYTHON_DASH_O_OK")
 """

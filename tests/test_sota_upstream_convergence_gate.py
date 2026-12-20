@@ -1349,7 +1349,8 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     deny_list = perms["deny"]
     assert isinstance(deny_list, list) and all(isinstance(d, str) and d.strip() for d in deny_list)
     deny_rules = set(deny_list)
-    assert len(deny_list) == len(deny_rules) == 86
+    assert len(deny_list) == len(deny_rules) == 77
+    assert all(rule.partition("(")[0] != "Write" for rule in deny_rules)
     expected_section5_mcp_denies = {
         "mcp__codebase-memory__delete_project",
         "mcp__codebase-memory__index_repository",
@@ -1370,23 +1371,14 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     }
     expected_control_file_denies = {
         "Edit(src/tier0_sota/risk.py)",
-        "Write(src/tier0_sota/risk.py)",
         "Edit(/.claude/settings*.json)",
-        "Write(/.claude/settings*.json)",
         "Edit(/.claude/hooks/**)",
-        "Write(/.claude/hooks/**)",
         "Edit(/.claude/mcp-lanes/**)",
-        "Write(/.claude/mcp-lanes/**)",
         "Edit(/.mcp.json)",
-        "Write(/.mcp.json)",
         "Edit(/.codex/config.toml)",
-        "Write(/.codex/config.toml)",
         "Edit(/.gemini/settings.json)",
-        "Write(/.gemini/settings.json)",
         "Edit(/rules/**)",
-        "Write(/rules/**)",
         "Edit(//**/.claude/settings.json)",
-        "Write(//**/.claude/settings.json)",
     }
     assert {
         "Bash(git * --hard*)",

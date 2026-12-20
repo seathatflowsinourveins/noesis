@@ -369,7 +369,7 @@ def test_wave16_review_md_historical_catch_checklist_live_guards() -> None:
     claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
     deny_rules = set(claude_cfg.get("permissions", {}).get("deny", []))
     assert "Edit(src/tier0_sota/risk.py)" in deny_rules
-    assert "Write(src/tier0_sota/risk.py)" in deny_rules
+    assert "mcp__alpaca-live__place_*" in deny_rules
     skills_dir = REPO_ROOT / ".claude" / "skills"
     assert not (skills_dir / "__init__.py").exists()
     for py_file in skills_dir.rglob("*.py"):

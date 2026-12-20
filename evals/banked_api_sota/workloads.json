@@ -328,7 +328,7 @@
       "transport": "direct",
       "fnox_profile": "banked_api",
       "api_key_env": "GEMINI_API_KEY",
-      "fnox_command_template": "fnox exec --profile banked_api --no-defaults -- uv run --no-sync python evals/edgar_catalyst_workflow.py --model gemini-4-neon --daily-budget-usd 20.00",
+      "fnox_command_template": "fnox exec --profile banked_api --no-defaults -- uv run --no-sync python evals/edgar_catalyst_workflow.py --provider google --model gemini-4-neon --daily-budget-usd 20.00",
       "estimated_input_tokens": 8000,
       "max_output_tokens": 4096,
       "estimated_cache_write_1h_tokens": 0,

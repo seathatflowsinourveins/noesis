@@ -321,6 +321,7 @@ _OAI_ASTRA_63 = _oai_pricing(
 DEFAULT_OPENAI_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
         OPENAI_ASTRA_MODEL: _OAI_ASTRA_63,
+        "text-embedding-3-large": _oai_pricing("0.13", "0.00", "1.00", max_input_tokens=8_191),
         "gpt-5": _OAI_GPT5,
         "gpt-5-2025-08-07": _OAI_GPT5,
         "gpt-5-mini": _OAI_GPT5_MINI,

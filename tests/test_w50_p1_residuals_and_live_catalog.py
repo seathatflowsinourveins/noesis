@@ -28,7 +28,7 @@ import sys
 from typing import Any
 
 import pytest
-from evals import sota_frameworks_power_router as pr
+from evals import dspy_self_reflect as dsr
 from scripts import orca_account_failover as failover
 from scripts import sync_manifest
 from tests.e2e_catalyst.fixtures import judge_rubrics
@@ -39,13 +39,6 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 PURE_UPSTREAM_PINE = REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
 TV_CONSOLE_SH = REPO_ROOT / "scripts" / "tv_console.sh"
-
-_OMNI_ENV: dict[str, str] = {
-    "BANKED_API_TRANSPORT": "omniroute-direct",
-    "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128/v1",
-    "OMNIROUTE_MASTER_API_KEY": "test-synthetic-local-token",
-    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
-}
 
 
 class _FakeHttpResponse:
@@ -162,16 +155,12 @@ def test_gap_omni_1_opencode_and_sync_manifest_use_live_gemini_prefix_for_20128(
     assert sync_models == omni_models
 
 
-def test_gap_omni_1_power_router_separates_ide_effort_aliases_from_omniroute_wire_slugs() -> None:
-    assert "gemini-4-neon-xhigh" in pr.IDE_ONLY_EFFORT_MODEL_IDS
-    assert "gemini-4-hydrogen-high" in pr.IDE_ONLY_EFFORT_MODEL_IDS
-    with pytest.raises(pr.ForbiddenTransportError):
-        pr.format_omniroute_model_slug(pr.VendorFamily.GOOGLE, "gemini-4-neon-xhigh")
-
-    reg = pr.build_dec17_2026_pool_registry(as_of_utc="2026-12-17T02:00:00Z")
-    pools = {p.pool_id: p for p in reg.pools}
-    assert pr._select_reviewer_model_for_pool(pools["OMNI-GEMINI-5X"]) == "gemini-4-neon"
-    assert pr._select_reviewer_model_for_pool(pools["MAC-AGY-ULTRA"]) == "gemini-4-neon-xhigh"
+def test_gap_omni_1_fable_max_is_refused_without_a_paid_builder() -> None:
+    assert not hasattr(dsr, "build_tier_s_review_dspy_lm")
+    with pytest.raises(PermissionError):
+        dsr.validate_frontier_model_and_tokens(
+            "anthropic/claude-fable-5-2-max", transport_mode="omniroute-direct"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -452,7 +441,6 @@ def test_w50_zero_runtime_asserts_and_immutable_risk_kernel_sha256() -> None:
         "src/tier0_sota/tv/bridge.py",
         "evals/tiers_review_policy.py",
         "evals/dspy_self_reflect.py",
-        "evals/sota_frameworks_power_router.py",
         "scripts/orca_account_failover.py",
         "scripts/sync_manifest.py",
     )

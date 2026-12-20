@@ -9,7 +9,7 @@ Off-hot-path Lane-2 planner integrating directly with `evals.decimal_meter` and
   `gemini-3*`, `gpt-6.[0-2]*`, `claude-4*`, `opus-4*`, etc.), refuses interactive OAuth credential
   mixing (`interactive-oauth`, consumer OAuth env overrides), refuses `omniroute-direct` and
   enabled `OMNIROUTE_EMERGENCY_FALLBACK`, and pins `DOTENV_PATH=/dev/null`.
-- Strictly enforces Fable `<= 50%` weekly cap if `claude-fable-5-2` is requested,
+- Refuses Fable at any utilization. Enforces
   the USD 25.00 banked-API pool floor, per-day USD cap (`<= USD 20.00`), monthly
   `PoolLedger` headroom, and Gemini 4 thinking-token output floors (`>= 4096` single-case
   generative, `>= 8192` multi-symbol/batch synthesis; `0` for embedding-only models) before
@@ -60,9 +60,6 @@ from evals.decimal_meter import (  # noqa: E402
     BANKED_API_POOL_FLOOR_USD,
     BANKED_API_TRANSPORT_DIRECT,
     BANKED_API_TRANSPORT_ENV,
-    DEFAULT_ANTHROPIC_PRICING_BY_MODEL,
-    DEFAULT_GOOGLE_PRICING_BY_MODEL,
-    DEFAULT_OPENAI_PRICING_BY_MODEL,
     FORBIDDEN_GOOGLE_KEY_ENV_VARS,
     GOOGLE_API_KEY_ENV,
     OMNIROUTE_BASE_URL_ENV,
@@ -121,7 +118,6 @@ ALLOWED_FRONTIER_MODELS_BY_PROVIDER: Mapping[GenAiProvider, frozenset[str]] = Ma
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
                 "claude-haiku-5-5",
-                "claude-fable-5-2",
             }
         ),
         "openai": frozenset(
@@ -139,25 +135,6 @@ ALLOWED_FRONTIER_MODELS_BY_PROVIDER: Mapping[GenAiProvider, frozenset[str]] = Ma
             }
         ),
     }
-)
-
-PINNED_FRONTIER_PRICING_OVERRIDES: Mapping[tuple[GenAiProvider, str], ModelPricing] = (
-    MappingProxyType(
-        {
-            # Frontier embedding model not yet in evals.decimal_meter default OpenAI table;
-            # gpt-6.3-astra, gemini-embedding-2, gemini-4-{neon,carbon,hydrogen}, and
-            # claude-fable-5-2 are natively priced in evals.decimal_meter (#429).
-            ("openai", "text-embedding-3-large"): ModelPricing(
-                input_usd_per_1m=Decimal("0.13"),
-                output_usd_per_1m=Decimal("0.00"),
-                cache_read_multiplier=Decimal("1.00"),
-                cache_write_5m_multiplier=Decimal("1.00"),
-                cache_write_1h_multiplier=Decimal("1.00"),
-                batch_discount_multiplier=Decimal("0.50"),
-                max_input_tokens=8_191,
-            ),
-        }
-    )
 )
 
 _LEGACY_MODEL_RE: re.Pattern[str] = re.compile(
@@ -234,9 +211,22 @@ _FORBIDDEN_UNCONDITIONAL_BASE_VARS: tuple[str, ...] = (
 )
 _SHELL_METACHAR_RE: re.Pattern[str] = re.compile(r"[&;|`$\n\r\x00<>]")
 _INLINE_ENV_ASSIGN_RE: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_ALLOWED_TEMPLATE_ZERO_ARG_FLAGS: frozenset[str] = frozenset({"--dry-run", "--admit"})
-_ALLOWED_TEMPLATE_VALUE_FLAGS: frozenset[str] = frozenset(
-    {"--provider", "--model", "--daily-budget-usd", "--workload"}
+# Entry point -> launcher, required flags, optional flags. Inspect tasks are
+# deterministic and accept no task arguments or provider overrides.
+_PAID_FLAGS = frozenset({"--provider", "--model", "--daily-budget-usd"})
+_LAUNCH_TARGETS: Mapping[str, tuple[str, frozenset[str], frozenset[str]]] = MappingProxyType(
+    {
+        "scripts/run_promptfoo_live.py": ("python", _PAID_FLAGS, frozenset()),
+        "evals/edgar_catalyst_workflow.py": ("python", _PAID_FLAGS, frozenset()),
+        "evals/dspy_self_reflect.py": ("python", _PAID_FLAGS, frozenset()),
+        "evals/tier0_inspect_eval.py": ("inspect", frozenset({"--model"}), frozenset()),
+        "evals/catalyst_research_eval.py": ("inspect", frozenset({"--model"}), frozenset()),
+        "evals/banked_api_sota/planner.py": (
+            "python",
+            frozenset({"--dry-run", "--workload"}),
+            frozenset({"--provider", "--daily-budget-usd"}),
+        ),
+    }
 )
 _FORBIDDEN_TEMPLATE_ARG_MARKERS: tuple[str, ...] = (
     "base-url",
@@ -392,7 +382,7 @@ def verify_risk_kernel_sha256(repo_root: Path | None = None) -> str:
 
 
 class PricingOverrideSpec(BaseModel):
-    """Exact Decimal pricing override for pinned frontier models outside decimal_meter defaults."""
+    """Legacy input schema. Workload pricing rejects all non-null overrides."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -438,32 +428,6 @@ class PricingOverrideSpec(BaseModel):
                 "pricing_override requires positive cache-write multipliers and batch in (0, 1]"
             )
         return self
-
-    def to_model_pricing(self) -> ModelPricing:
-        return ModelPricing(
-            input_usd_per_1m=_parse_finite_decimal(
-                self.input_usd_per_1m, name="pricing_override.input_usd_per_1m"
-            ),
-            output_usd_per_1m=_parse_finite_decimal(
-                self.output_usd_per_1m, name="pricing_override.output_usd_per_1m"
-            ),
-            cache_read_multiplier=_parse_finite_decimal(
-                self.cache_read_multiplier, name="pricing_override.cache_read_multiplier"
-            ),
-            cache_write_5m_multiplier=_parse_finite_decimal(
-                self.cache_write_5m_multiplier,
-                name="pricing_override.cache_write_5m_multiplier",
-            ),
-            cache_write_1h_multiplier=_parse_finite_decimal(
-                self.cache_write_1h_multiplier,
-                name="pricing_override.cache_write_1h_multiplier",
-            ),
-            batch_discount_multiplier=_parse_finite_decimal(
-                self.batch_discount_multiplier,
-                name="pricing_override.batch_discount_multiplier",
-            ),
-            max_input_tokens=self.max_input_tokens,
-        )
 
 
 class GlobalGuardrailsSpec(BaseModel):
@@ -529,6 +493,7 @@ class CreditPoolSpec(BaseModel):
     pool_floor_usd: str
     monthly_cap_usd: str
     notes: str = Field(min_length=1)
+    shared_credit_member_pool_ids: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _validate_pool_fields(self) -> Self:
@@ -800,14 +765,6 @@ def validate_output_token_contract(
     return min_required
 
 
-def _builtin_pricing_table(provider: GenAiProvider) -> Mapping[str, ModelPricing]:
-    if provider == "anthropic":
-        return DEFAULT_ANTHROPIC_PRICING_BY_MODEL
-    if provider == "openai":
-        return DEFAULT_OPENAI_PRICING_BY_MODEL
-    return DEFAULT_GOOGLE_PRICING_BY_MODEL
-
-
 def validate_model_frontier_policy(provider: GenAiProvider, model: str) -> str:
     """Fail closed on legacy models, combo routing, and unapproved non-frontier models."""
     if not isinstance(model, str) or not model.strip():
@@ -828,6 +785,8 @@ def validate_model_frontier_policy(provider: GenAiProvider, model: str) -> str:
             f"Model {model!r} must be a bare canonical frontier model ID (no prefix routing)"
         )
     norm = _normalize_model_id(raw)
+    if "fable" in norm:
+        raise LegacyModelRejectedError("Fable is prohibited on paid routes")
     allowed = ALLOWED_FRONTIER_MODELS_BY_PROVIDER.get(provider, frozenset())
     if norm not in allowed:
         raise LegacyModelRejectedError(
@@ -840,44 +799,17 @@ def validate_model_frontier_policy(provider: GenAiProvider, model: str) -> str:
 def resolve_workload_pricing(workload: WorkloadSpec) -> tuple[ModelPricing, ModelPricing | None]:
     """Resolve `decimal_meter.ModelPricing` for a workload without duplicating cost math."""
     norm_model = validate_model_frontier_policy(workload.provider, workload.model)
-    builtin = _builtin_pricing_table(workload.provider)
     total_in = (
         workload.estimated_input_tokens
         + workload.estimated_cache_write_1h_tokens
         + workload.estimated_cache_write_5m_tokens
     )
-    if norm_model in builtin:
-        if workload.pricing_override is not None:
-            raise CatalogValidationError(
-                f"Workload {workload.workload_id}: model {norm_model!r} is natively priced in "
-                "evals.decimal_meter; custom pricing_override is disallowed"
-            )
-        resolved = resolve_model_pricing(workload.provider, norm_model, total_input_tokens=total_in)
-        return resolved, None
-
-    override_spec = workload.pricing_override
-    pinned_pricing = PINNED_FRONTIER_PRICING_OVERRIDES.get((workload.provider, norm_model))
-    if override_spec is not None:
-        override_pricing = override_spec.to_model_pricing()
-        if pinned_pricing is not None and override_pricing != pinned_pricing:
-            raise CatalogValidationError(
-                f"Workload {workload.workload_id}: pricing_override for {workload.provider}/"
-                f"{norm_model!r} does not match pinned frontier rates"
-            )
-    else:
-        override_pricing = pinned_pricing
-    if override_pricing is None:
+    if workload.pricing_override is not None:
         raise CatalogValidationError(
-            f"Workload {workload.workload_id}: missing pricing_override for {workload.provider}/"
-            f"{norm_model!r}"
+            f"Workload {workload.workload_id}: model {norm_model!r} is natively priced in "
+            "evals.decimal_meter; custom pricing_override is disallowed"
         )
-    resolved = resolve_model_pricing(
-        workload.provider,
-        norm_model,
-        pricing_override=override_pricing,
-        total_input_tokens=total_in,
-    )
-    return resolved, override_pricing
+    return resolve_model_pricing(workload.provider, norm_model, total_input_tokens=total_in), None
 
 
 def validate_fable_weekly_cap(
@@ -916,7 +848,7 @@ def validate_fable_weekly_cap(
         parsed_pct = arg_pct if arg_pct is not None else env_pct
 
     norm = _normalize_model_id(model)
-    if "fable" in norm:
+    if "fable" in norm and not _LEGACY_MODEL_RE.search(norm):
         if parsed_pct is None:
             if allow_unreported_dry_run:
                 return None
@@ -1158,7 +1090,7 @@ def validate_global_guardrails(guardrails: GlobalGuardrailsSpec) -> None:
         raise SafetyLockViolationError("global_guardrails.immutable_risk_sha256 mismatch")
 
 
-def _validate_fnox_command_template(workload: WorkloadSpec) -> None:
+def _validate_fnox_command_template(workload: WorkloadSpec, catalog_budget: Decimal) -> None:
     """Validate fnox_command_template strictly via shlex.split and exact command allowlist."""
     if _SHELL_METACHAR_RE.search(workload.fnox_command_template):
         raise SafetyLockViolationError(
@@ -1193,13 +1125,21 @@ def _validate_fnox_command_template(workload: WorkloadSpec) -> None:
             "'fnox exec --profile banked_api --no-defaults --'"
         )
 
+    target = _LAUNCH_TARGETS.get(workload.repo_entrypoint)
+    if target is None:
+        raise CatalogValidationError(f"Unapproved entrypoint {workload.repo_entrypoint!r}")
+    launcher, required, optional = target
     expected_module = (
         workload.repo_entrypoint[:-3].replace("/", ".")
         if workload.repo_entrypoint.endswith(".py")
         else workload.repo_entrypoint
     )
     args_tokens: list[str]
-    if cmd_tokens[:4] == ["uv", "run", "--no-sync", "python"] and len(cmd_tokens) >= 5:
+    if (
+        launcher == "python"
+        and cmd_tokens[:4] == ["uv", "run", "--no-sync", "python"]
+        and len(cmd_tokens) >= 5
+    ):
         if cmd_tokens[4] == workload.repo_entrypoint:
             args_tokens = cmd_tokens[5:]
         elif cmd_tokens[4] == "-m" and len(cmd_tokens) >= 6 and cmd_tokens[5] == expected_module:
@@ -1210,7 +1150,8 @@ def _validate_fnox_command_template(workload: WorkloadSpec) -> None:
                 f"{workload.repo_entrypoint!r} or '-m {expected_module}'"
             )
     elif (
-        cmd_tokens[:5] == ["uv", "run", "--no-sync", "inspect", "eval"]
+        launcher == "inspect"
+        and cmd_tokens[:5] == ["uv", "run", "--no-sync", "inspect", "eval"]
         and len(cmd_tokens) >= 6
         and cmd_tokens[5] == workload.repo_entrypoint
     ):
@@ -1221,10 +1162,12 @@ def _validate_fnox_command_template(workload: WorkloadSpec) -> None:
             "'uv run --no-sync python <entrypoint>' or 'uv run --no-sync inspect eval <entrypoint>'"
         )
 
-    _validate_template_args(workload, args_tokens)
+    _validate_template_args(workload, args_tokens, required, optional, catalog_budget)
 
 
-def _validate_allowlisted_flag_value(workload: WorkloadSpec, flag_name: str, arg_val: str) -> None:
+def _validate_allowlisted_flag_value(
+    workload: WorkloadSpec, flag_name: str, arg_val: str, catalog_budget: Decimal
+) -> None:
     """Validate an allowlisted CLI flag value against the workload contract."""
     low = arg_val.lower()
     if "://" in low or "base_url" in low or "api_base" in low:
@@ -1239,7 +1182,12 @@ def _validate_allowlisted_flag_value(workload: WorkloadSpec, flag_name: str, arg
                 f"{workload.provider!r}"
             )
     elif flag_name == "--model":
-        if arg_val not in {workload.model, f"{workload.provider}/{workload.model}"}:
+        expected = (
+            f"{workload.provider}/{workload.model}"
+            if _LAUNCH_TARGETS[workload.repo_entrypoint][0] == "inspect"
+            else workload.model
+        )
+        if arg_val != expected:
             raise CatalogValidationError(
                 f"Workload {workload.workload_id}: template --model {arg_val!r} mismatches "
                 f"{workload.model!r}"
@@ -1256,10 +1204,19 @@ def _validate_allowlisted_flag_value(workload: WorkloadSpec, flag_name: str, arg
             raise CatalogValidationError(
                 f"Workload {workload.workload_id}: --daily-budget-usd must be > 0, got {arg_val!r}"
             )
-        _resolve_daily_budget_cap(parsed_budget)
+        if _resolve_daily_budget_cap(parsed_budget) != catalog_budget:
+            raise CatalogValidationError(
+                f"Workload {workload.workload_id}: --daily-budget-usd mismatches catalog budget"
+            )
 
 
-def _validate_template_args(workload: WorkloadSpec, args_tokens: list[str]) -> None:
+def _validate_template_args(
+    workload: WorkloadSpec,
+    args_tokens: list[str],
+    required: frozenset[str],
+    optional: frozenset[str],
+    catalog_budget: Decimal,
+) -> None:
     """Enforce forbidden-token checks and a strict positive flag allowlist on template args."""
     forbidden_port_strs = {str(port) for port in _FORBIDDEN_LIVE_PORTS}
     for tok in args_tokens:
@@ -1291,15 +1248,21 @@ def _validate_template_args(workload: WorkloadSpec, args_tokens: list[str]) -> N
                     f"Workload {workload.workload_id}: legacy model token {tok!r} in template"
                 )
 
-    seen_value_flags: set[str] = set()
+    seen_flags: set[str] = set()
     idx = 0
     while idx < len(args_tokens):
         tok = args_tokens[idx]
         flag_name, has_eq, eq_val = tok.partition("=")
-        if flag_name in _ALLOWED_TEMPLATE_ZERO_ARG_FLAGS and not has_eq:
+        if flag_name in seen_flags:
+            raise CatalogValidationError(
+                f"Workload {workload.workload_id}: duplicate flag {flag_name!r} in "
+                "fnox_command_template"
+            )
+        seen_flags.add(flag_name)
+        if flag_name == "--dry-run" and flag_name in required and not has_eq:
             idx += 1
             continue
-        if flag_name not in _ALLOWED_TEMPLATE_VALUE_FLAGS:
+        if flag_name == "--dry-run" or flag_name not in required | optional:
             low = tok.lower()
             if any(marker in low for marker in _FORBIDDEN_TEMPLATE_ARG_MARKERS) or tok.startswith(
                 ("-M", "-T")
@@ -1312,12 +1275,6 @@ def _validate_template_args(workload: WorkloadSpec, args_tokens: list[str]) -> N
                 f"Workload {workload.workload_id}: unapproved argument {tok!r} in "
                 "fnox_command_template"
             )
-        if flag_name in seen_value_flags:
-            raise CatalogValidationError(
-                f"Workload {workload.workload_id}: duplicate flag {flag_name!r} in "
-                "fnox_command_template"
-            )
-        seen_value_flags.add(flag_name)
         if has_eq:
             arg_val = eq_val
             idx += 1
@@ -1328,7 +1285,11 @@ def _validate_template_args(workload: WorkloadSpec, args_tokens: list[str]) -> N
                 )
             arg_val = args_tokens[idx + 1]
             idx += 2
-        _validate_allowlisted_flag_value(workload, flag_name, arg_val)
+        _validate_allowlisted_flag_value(workload, flag_name, arg_val, catalog_budget)
+    if missing := required - seen_flags:
+        raise CatalogValidationError(
+            f"Workload {workload.workload_id}: missing required flags {sorted(missing)}"
+        )
 
 
 def validate_workload_policy(
@@ -1338,6 +1299,7 @@ def validate_workload_policy(
     env: Mapping[str, str] | None = None,
     fable_weekly_utilization_pct: Decimal | int | str | None = None,
     allow_unreported_fable_dry_run: bool = False,
+    catalog_budget: Decimal = DEFAULT_DAILY_BUDGET_CAP_USD,
     live_execution_enabled: bool = False,
     paper_only: bool = True,
     gemini4_single_case_min_output_tokens: int = GEMINI4_SINGLE_CASE_MIN_OUTPUT_TOKENS,
@@ -1380,17 +1342,17 @@ def validate_workload_policy(
             f"Workload {workload.workload_id}: causal_known_at_ns_enforced must be True"
         )
 
-    validate_model_frontier_policy(workload.provider, workload.model)
-    validate_output_token_contract(
-        workload,
-        single_case_min=gemini4_single_case_min_output_tokens,
-        multi_symbol_batch_min=gemini4_multi_symbol_batch_min_output_tokens,
-    )
     validate_fable_weekly_cap(
         workload.model,
         fable_weekly_utilization_pct=fable_weekly_utilization_pct,
         env=env,
         allow_unreported_dry_run=allow_unreported_fable_dry_run,
+    )
+    validate_model_frontier_policy(workload.provider, workload.model)
+    validate_output_token_contract(
+        workload,
+        single_case_min=gemini4_single_case_min_output_tokens,
+        multi_symbol_batch_min=gemini4_multi_symbol_batch_min_output_tokens,
     )
     resolve_workload_pricing(workload)
     env_spec = validate_environment_isolation(
@@ -1402,7 +1364,7 @@ def validate_workload_policy(
         live_execution_enabled=live_execution_enabled,
         paper_only=paper_only,
     )
-    _validate_fnox_command_template(workload)
+    _validate_fnox_command_template(workload, catalog_budget)
 
     if pools_by_id is not None:
         pool = pools_by_id.get(workload.pool_id)
@@ -1440,14 +1402,19 @@ def load_workload_catalog(catalog_path: Path | None = None) -> WorkloadCatalog:
             raise CatalogValidationError(f"Duplicate pool_id {pool.pool_id!r} in catalog")
         seen_pools.add(pool.pool_id)
 
-    seen_workloads: set[str] = set()
     pools_by_id = {pool.pool_id: pool for pool in catalog.credit_pools}
+    _validate_shared_credit_links(pools_by_id)
+
+    seen_workloads: set[str] = set()
     for workload in catalog.workloads:
         if workload.workload_id in seen_workloads:
             raise CatalogValidationError(
                 f"Duplicate workload_id {workload.workload_id!r} in catalog"
             )
         seen_workloads.add(workload.workload_id)
+        _validate_fnox_command_template(
+            workload, Decimal(catalog.global_guardrails.daily_budget_cap_usd)
+        )
         if workload.pool_id not in pools_by_id:
             raise CatalogValidationError(
                 f"Workload {workload.workload_id}: unknown pool_id {workload.pool_id!r}"
@@ -1718,7 +1685,7 @@ def _project_workload_cost(
         raise CatalogValidationError(
             f"Workload {workload.workload_id}: runs_per_day must be a positive int"
         )
-    _, override = resolve_workload_pricing(workload)
+    resolve_workload_pricing(workload)
     single_run_usd = _assert_projected_spend_within_budget(
         provider=workload.provider,
         model=workload.model,
@@ -1729,7 +1696,6 @@ def _project_workload_cost(
         prior_daily_spend_usd=Decimal("0"),
         estimated_cache_write_1h_tokens=workload.estimated_cache_write_1h_tokens,
         estimated_cache_write_5m_tokens=workload.estimated_cache_write_5m_tokens,
-        pricing_override=override,
     )
     prior_before_last = prior_daily_spend_usd + single_run_usd * Decimal(workload.runs_per_day - 1)
     _assert_projected_spend_within_budget(
@@ -1742,12 +1708,8 @@ def _project_workload_cost(
         prior_daily_spend_usd=prior_before_last,
         estimated_cache_write_1h_tokens=workload.estimated_cache_write_1h_tokens,
         estimated_cache_write_5m_tokens=workload.estimated_cache_write_5m_tokens,
-        pricing_override=override,
     )
     daily_projected_usd = single_run_usd * Decimal(workload.runs_per_day)
-    pricing_source = (
-        "decimal_meter_builtin" if override is None else "decimal_meter_pricing_override"
-    )
     return WorkloadCostProjection(
         workload_id=workload.workload_id,
         category=workload.category,
@@ -1761,9 +1723,76 @@ def _project_workload_cost(
         runs_per_day=workload.runs_per_day,
         estimated_input_tokens=workload.estimated_input_tokens,
         max_output_tokens=workload.max_output_tokens,
-        pricing_source=pricing_source,
+        pricing_source="decimal_meter_builtin",
         isolated_env_policy=isolated_env_policy,
     )
+
+
+def _validate_shared_credit_links(pools_by_id: Mapping[str, CreditPoolSpec]) -> None:
+    """Validate optional flat shared-credit member pool links fail-closed."""
+    for pool in pools_by_id.values():
+        seen_members: set[str] = set()
+        for member_id in pool.shared_credit_member_pool_ids:
+            if member_id == pool.pool_id:
+                raise CatalogValidationError(
+                    f"Pool {pool.pool_id}: shared_credit_member_pool_ids must not self-reference"
+                )
+            if member_id not in pools_by_id:
+                raise CatalogValidationError(
+                    f"Pool {pool.pool_id}: unknown shared_credit_member_pool_id {member_id!r}"
+                )
+            if member_id in seen_members:
+                raise CatalogValidationError(
+                    f"Pool {pool.pool_id}: duplicate shared_credit_member_pool_id {member_id!r}"
+                )
+            if pools_by_id[member_id].shared_credit_member_pool_ids:
+                raise CatalogValidationError(
+                    f"Pool {pool.pool_id}: shared_credit_member_pool_ids must not nest "
+                    f"({pool.pool_id}->{member_id})"
+                )
+            seen_members.add(member_id)
+
+
+def _enforce_shared_credit_ceilings(
+    pools_by_id: Mapping[str, CreditPoolSpec],
+    pool_totals: Mapping[str, Decimal],
+    *,
+    effective_monthly_cap_by_pool: Mapping[str, Decimal] | None = None,
+) -> None:
+    """Enforce order-independent coupled 31-day ceilings across shared-credit pool members."""
+    _validate_shared_credit_links(pools_by_id)
+    for pool in pools_by_id.values():
+        if not pool.shared_credit_member_pool_ids:
+            continue
+        member_ids = (pool.pool_id, *sorted(pool.shared_credit_member_pool_ids))
+        coupled_daily = sum(
+            (pool_totals.get(pid, Decimal("0")) for pid in member_ids), Decimal("0")
+        )
+        coupled_31d = coupled_daily * Decimal("31")
+        balance = _parse_finite_decimal(
+            pool.credit_balance_usd, name=f"{pool.pool_id}.credit_balance_usd"
+        )
+        floor = _parse_finite_decimal(pool.pool_floor_usd, name=f"{pool.pool_id}.pool_floor_usd")
+        usable_above_floor = balance - floor
+        monthly_cap = _parse_finite_decimal(
+            pool.monthly_cap_usd, name=f"{pool.pool_id}.monthly_cap_usd"
+        )
+        if effective_monthly_cap_by_pool:
+            for pid in member_ids:
+                override_cap = effective_monthly_cap_by_pool.get(pid)
+                if override_cap is not None and override_cap < monthly_cap:
+                    monthly_cap = override_cap
+        if coupled_31d > usable_above_floor:
+            raise DailyBudgetExceededError(
+                f"Shared credit pool {pool.pool_id} members={list(member_ids)}: "
+                f"projected 31d spend USD {coupled_31d} exceeds usable headroom "
+                f"USD {usable_above_floor} above floor USD {floor}"
+            )
+        if coupled_31d > monthly_cap:
+            raise DailyBudgetExceededError(
+                f"Shared credit pool {pool.pool_id} members={list(member_ids)}: "
+                f"projected 31d spend USD {coupled_31d} exceeds monthly cap USD {monthly_cap}"
+            )
 
 
 def build_utilization_plan(
@@ -1830,6 +1859,7 @@ def build_utilization_plan(
             env=source,
             fable_weekly_utilization_pct=fable_weekly_utilization_pct,
             allow_unreported_fable_dry_run=False,
+            catalog_budget=Decimal(loaded_catalog.global_guardrails.daily_budget_cap_usd),
             live_execution_enabled=live_execution_enabled,
             paper_only=paper_only,
             gemini4_single_case_min_output_tokens=(
@@ -1880,6 +1910,14 @@ def build_utilization_plan(
         env=source,
         monthly_cap_usd=monthly_cap_usd,
         pool_spec=single_pool_spec,
+    )
+    effective_caps = (
+        {next(iter(selected_pools)): resolved_monthly_cap} if len(selected_pools) == 1 else None
+    )
+    _enforce_shared_credit_ceilings(
+        pools_by_id,
+        pool_totals,
+        effective_monthly_cap_by_pool=effective_caps,
     )
     balance_status = balance.to_dict()
     effective_plan_daily_cap = resolved_daily_cap
@@ -2020,6 +2058,7 @@ def admit_workload(
         env=source,
         fable_weekly_utilization_pct=fable_weekly_utilization_pct,
         allow_unreported_fable_dry_run=False,
+        catalog_budget=Decimal(loaded_catalog.global_guardrails.daily_budget_cap_usd),
         live_execution_enabled=live_execution_enabled,
         paper_only=paper_only,
         gemini4_single_case_min_output_tokens=(
@@ -2063,6 +2102,11 @@ def admit_workload(
         daily_budget_cap_usd=effective_daily_cap,
         prior_daily_spend_usd=pool_day_total,
         isolated_env_policy=env_spec,
+    )
+    _enforce_shared_credit_ceilings(
+        pools_by_id,
+        {workload.pool_id: projection.daily_projected_usd},
+        effective_monthly_cap_by_pool={workload.pool_id: resolved_monthly_cap},
     )
     ledger.check_daily_cap(
         {"__pool_day__": pool_day_total},

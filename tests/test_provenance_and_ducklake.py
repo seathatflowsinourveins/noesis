@@ -8,6 +8,7 @@ import json
 import tomllib
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import mlflow
 import mlflow.tracking._tracking_service.utils as tracking_utils
@@ -209,6 +210,35 @@ def test_canonical_dossier_writer_and_merit_resolution(tmp_path: Path) -> None:
     assert ev.dossier.doc is not None and ev.dossier.doc["hypothesis_id"] == "H109_TEST"
 
 
+def test_lake_rescores_after_another_study_appends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import run_compounding_reflection as rcr
+
+    ledger = tmp_path / prov.DEFAULT_TRIAL_LEDGER_FILENAME
+    ledger.write_bytes(b'{"K_counted_at_freeze":100}\n')
+    monkeypatch.setattr(
+        rcr, "_load_lake_prewall_dataset", lambda _, **_kw: rcr._build_offline_prewall_dataset()
+    )
+    monkeypatch.setattr(rcr, "_http_reachable", lambda *_a, **_kw: False)
+
+    def race(path: Path, **kwargs: Any) -> dict[str, Any]:
+        prov.append_trial_ledger_entry(
+            path, study_id="other", trials_evaluated=3, prior_k=100, compounding_run_id="other"
+        )
+        return prov.append_trial_ledger_entry(path, **kwargs)
+
+    monkeypatch.setattr(rcr, "append_trial_ledger_entry", race)
+    report = rcr.run_compounding_reflection(manifest_dir=tmp_path)
+    assert prov.read_trial_ledger_cumulative_k(ledger) == 106
+    assert report["trial_ledger"]["initial_cumulative_k"] == 100
+    assert report["trial_ledger"]["prior_cumulative_k"] == 103
+    assert report["trial_ledger"]["cumulative_trials_total"] == 106
+    assert report["provenance"]["n_trials_cumulative"] == 106
+    for score in report["cross_leg_falsification"].values():
+        assert score["n_trials_total"] == 106
+
+
 def test_optuna_single_db_namespacing_and_trial_ledger_cumulative_k(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -245,32 +275,62 @@ def test_optuna_single_db_namespacing_and_trial_ledger_cumulative_k(
     )
     assert prov.read_trial_ledger_cumulative_k(ledger) == 1764
 
-    # Passing canonical `<data_root>/manifests` MUST use state_root/mlflow/optuna.db (no split!).
-    rep = rcr.run_compounding_reflection(
-        offline=True,
-        mode="offline",
-        manifest_dir=canon_manifests,
-        write_ledger=True,
-    )
-    expected_db = state_root / "mlflow" / "optuna.db"
-    assert Path(rep["optuna"]["storage_path"]) == expected_db
-    assert not (canon_manifests / "state" / "optuna.db").exists()
+    # The default lake path must discover both the shared ledger and real Parquet scans.
+    lake = data_root / "prewall-lake"
+    bars, _, quotes, trades, _ = rcr._build_offline_prewall_dataset()
+    for frame, rel in (
+        (bars, "alpaca-sip/raw/bars-1min/2026-10-01/bars.parquet"),
+        (quotes, "published-orb/quotes/NVDA/2026-10-01.parquet"),
+        (trades, "published-orb/trades/NVDA/2026-10-01.parquet"),
+    ):
+        path = lake / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        undated = frame.head(2).with_columns(pl.lit(None, dtype=pl.Int64).alias("t_ns"))
+        pl.concat([frame, undated], how="vertical_relaxed").write_parquet(path)
+
+    monkeypatch.setattr(rcr, "_http_reachable", lambda *_a, **_kw: False)
+    rep = rcr.run_compounding_reflection()
+    assert rep["data_source"] == "prewall_lake_parquet"
+    assert rep["dataset_provenance"]["days_loaded"] == ["2026-10-01"]
+    assert rep["dataset_provenance"]["undated_rows"] == {"bars": 2, "quotes": 2, "trades": 2}
+    assert rep["trial_ledger"]["prior_cumulative_k"] == 1764
+    assert rep["trial_ledger"]["ledger_appended"] is True
+    assert Path(rep["trial_ledger"]["ledger_path"]) == ledger
+    assert prov.read_trial_ledger_cumulative_k(ledger) == 1767
+    assert not (data_root / "reflection" / "lake" / ledger.name).exists()
+    assert Path(rep["optuna"]["storage_path"]) == state_root / "mlflow" / "optuna.db"
     assert Path(rep["inspect"]["log_dir"]) == state_root / "inspect-logs"
+    assert (
+        Path(rep["manifest_path"]) == canon_manifests / "compounding_self_reflection_manifest.json"
+    )
+    assert not (canon_manifests / "compounding_feedback_policy_manifest.json").exists()
+
+    from tier0_sota.openbb_backend import main as cockpit
+
+    monkeypatch.setattr(cockpit, "MANIFEST_DIR", canon_manifests)
+    assert any(
+        row["source"] == "REFLECTION_LOOP" and row["k_trials"] == 1767
+        for row in cockpit.prewall_trial_six_gate_scoreboard()
+    )
+    assert any(
+        row["venue_or_model"].startswith("REFLECTION_L1")
+        for row in cockpit.sim_vs_paper_tca_reconciliation()
+    )
 
     # Study name must be namespaced by (mode, data_digest[:8]) with populated user_attrs.
     digest = rep["dataset_provenance"]["dataset_digest"]
-    expected_study = f"tier0_sota_trailing_robustness_v2_offline_{digest[:8]}"
+    expected_study = f"tier0_sota_trailing_robustness_v2_lake_{digest[:8]}"
     assert rep["optuna"]["study_name"] == expected_study
     assert rep["provenance"]["schema_version"] == prov.BACKTEST_RUN_MANIFEST_SCHEMA
     assert rep["compounding_run_id"] == rep["provenance"]["compounding_run_id"]
     assert rep["cross_leg_falsification"]["COMBINED"]["n_trials_total"] == 1767
-    assert prov.read_trial_ledger_cumulative_k(ledger) == 1767
+    assert rep["provenance"]["n_trials_cumulative"] == 1767
 
     storage = optuna.storages.RDBStorage(url=rep["optuna"]["storage_url"])
     try:
         loaded_study = optuna.load_study(study_name=expected_study, storage=storage)
         attrs = loaded_study.user_attrs
-        assert attrs["mode"] == "offline"
+        assert attrs["mode"] == "lake"
         assert attrs["data_digest"] == digest
         assert attrs["compounding_run_id"] == rep["compounding_run_id"]
         assert "git_commit" in attrs and "split_window" in attrs

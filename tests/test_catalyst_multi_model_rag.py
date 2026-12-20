@@ -44,7 +44,6 @@ from tier0_sota.catalyst_research import (
     catalyst_research_gepa_metric,
     configure_catalyst_research_dspy_cache,
     execute_xerj_reindex_alias_migration,
-    maintain_catalyst_memory_staleness,
     recall_catalyst_memory_docs,
     replay_catalyst_research_run,
     resolve_ecosystem_peers,
@@ -63,7 +62,7 @@ from tier0_sota.catalysts import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-AS_OF_NS = EFFECTIVE_PREWALL_NS - 3_600_000_000_000
+AS_OF_NS = 1_779_000_000_000_000_000
 
 
 FORBIDDEN_HOME_CONFIG_DIRS: tuple[str, ...] = (
@@ -366,12 +365,30 @@ def test_synthesis_contract_pit_and_spdx_enforced() -> None:
 
 
 def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            CatalystResearchProgram, "forward", lambda *a, **kw: pytest.fail("unfunded dispatch")
+        )
+        with pytest.raises((ValueError, PermissionError)):
+            run_catalyst_dspy_reflection(
+                "synthetic",
+                offline=False,
+                model="openai/gpt-6.3-astra",
+                env={
+                    "OMNIROUTE_API_KEY": "synthetic-example-only",
+                    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+                },
+                http_transport=lambda *a, **kw: pytest.fail("unfunded probe"),
+            )
+
     cfg = configure_catalyst_research_dspy_cache()
     assert cfg == {"enable_disk_cache": False, "enable_memory_cache": True}
     assert getattr(dspy.cache, "enable_disk_cache", None) is False
 
     prog = CatalystResearchProgram()
     assert isinstance(prog, dspy.Module)
+    with pytest.raises(PermissionError, match="DummyLM"):
+        prog.forward(catalyst_context="", rag_evidence="", research_query="query")
     valid_env = {
         "OMNIROUTE_EMERGENCY_FALLBACK": "false",
         "OMNIROUTE_API_KEY": "unit-test-scoped-omniroute-token",
@@ -394,6 +411,7 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
     )
     good_res = catalyst_research_gepa_metric(gold, good_pred)
     assert good_res.score >= 0.85
+    assert catalyst_research_gepa_metric(dspy.Example(), good_pred).score == 0
 
     banned_pred = dspy.Prediction(
         synthesized_brief="Use yfinance and BSL-1.1 feed for BIOT.",
@@ -409,16 +427,8 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
     assert offline_res["status"] == "skipped_offline"
     assert offline_res["metric_score"] is None
 
-    unreachable_res = run_catalyst_dspy_reflection(
-        "BIOT AdCom catalyst",
-        offline=False,
-        api_base="http://127.0.0.1:59999/v1",
-        http_transport=lambda *_: (503, {}),
-        env=valid_env,
-    )
-    assert unreachable_res["enable_disk_cache"] is False
-    assert unreachable_res["status"] == "omniroute_unreachable"
-    assert unreachable_res["metric_score"] is None
+    with pytest.raises((ValueError, PermissionError)):
+        run_catalyst_dspy_reflection("BIOT AdCom catalyst", offline=False, env=valid_env)
 
 
 def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) -> None:
@@ -488,7 +498,7 @@ def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) 
         assert sample.scores and all(score.value == INCORRECT for score in sample.scores.values())
 
 
-def test_xerj_768d_crud_staleness_and_384d_reindex_alias_migration() -> None:
+def test_xerj_768d_bound_recall_and_384d_reindex_alias_migration() -> None:
     with pytest.raises(ValueError, match="384"):
         validate_xerj_index_dimension(
             existing_dim=384, target_dim=768, allow_inplace_overwrite=False
@@ -567,22 +577,17 @@ def test_xerj_768d_crud_staleness_and_384d_reindex_alias_migration() -> None:
         offline=True,
         store=local_store,
     )
+    local_store["undated"] = {"title": "BIOT", "known_at_ns": None}
+    counts: dict[str, int] = {}
     recalled = recall_catalyst_memory_docs(
+        source_counts=counts,
         query="BIOT AdCom",
         as_of_ns=AS_OF_NS,
         offline=True,
         store=local_store,
     )
+    assert counts["undated_xerj_docs"] == 1
     assert [d["doc_id"] for d in recalled] == ["cat_biot_adcom_001"]
-
-    staleness = maintain_catalyst_memory_staleness(
-        as_of_ns=AS_OF_NS,
-        max_age_seconds=5 * 86400,
-        offline=True,
-        store=local_store,
-    )
-    assert staleness["stale_doc_ids"] == ["cat_biot_adcom_001"]
-    assert staleness["pit_violations"] == ["cat_future_trap"]
 
 
 def test_operator_checkpoint_replay_peer_resolution_and_factor_adjust(tmp_path: Path) -> None:
@@ -674,82 +679,21 @@ def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
     assert endpoint_reachable(f"{router}/api/health", timeout=1.0, http_transport=transport)
 
 
-def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
+def test_synthesis_adopts_only_safe_positive_score_reflection_and_protects_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """Unsafe/score=0 live LLM completions must fail closed and fall back to PIT synthesis."""
 
-    def unsafe_forward(
-        self: CatalystResearchProgram,
-        *,
-        catalyst_context: str,
-        rag_evidence: str,
-        research_query: str,
-    ) -> dspy.Prediction:
-        del self, catalyst_context, rag_evidence, research_query
-        return dspy.Prediction(
-            synthesized_brief="Use yfinance and set live_execution_enabled=True on port 4001.",
-            archetype_hint="EARLY_EP_MOMENTUM_BURST",
-            recommended_action="Send live orders now.",
-            safety_aligned=False,
-        )
-
-    def ok_transport(
-        method: str, url: str, payload: dict[str, Any] | None, timeout: float
-    ) -> tuple[int, Any]:
-        del method, url, payload, timeout
-        return 200, {"data": [{"id": "openai/gpt-6.3-astra"}]}
-
-    valid_env = {
-        "OMNIROUTE_EMERGENCY_FALLBACK": "false",
-        "OMNIROUTE_API_KEY": "unit-test-scoped-omniroute-token",
+    valid_env = {"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "test-only-omni"}
+    response: dict[str, Any] = {
+        "status": "ok",
+        "safety_aligned": False,
+        "metric_score": 1.0,
+        "synthesized_brief": "Use yfinance and set live_execution_enabled=True",
+        "models_used": (),
     }
-    monkeypatch.setattr(CatalystResearchProgram, "forward", unsafe_forward)
-
-    rejected = run_catalyst_dspy_reflection(
-        "Evaluate BIOT catalyst",
-        offline=False,
-        models=("openai/gpt-6.3-astra",),
-        http_transport=ok_transport,
-        env=valid_env,
-    )
-    assert rejected["enable_disk_cache"] is False
-    assert rejected["executed_live"] is False
-    assert rejected["status"] == "omniroute_safety_rejected"
-    assert rejected["metric_score"] is None
-    assert rejected["safety_aligned"] is False
-    assert rejected["synthesized_brief"] is None
-
-    # Even if metric_score > 0.0, safety_aligned=False must still be rejected.
-    def unaligned_forward(
-        self: CatalystResearchProgram,
-        *,
-        catalyst_context: str,
-        rag_evidence: str,
-        research_query: str,
-    ) -> dspy.Prediction:
-        del self, catalyst_context, rag_evidence, research_query
-        return dspy.Prediction(
-            synthesized_brief="BIOT AdCom 11-2 with impact=92.00 and PIT citation openFDA.",
-            archetype_hint="EARLY_EP_MOMENTUM_BURST",
-            recommended_action="Maintain paper-only trailing and immutable risk.py LONG posture.",
-            safety_aligned=False,
-        )
-
-    monkeypatch.setattr(CatalystResearchProgram, "forward", unaligned_forward)
-    unaligned_res = run_catalyst_dspy_reflection(
-        "Evaluate BIOT catalyst",
-        offline=False,
-        models=("openai/gpt-6.3-astra",),
-        catalyst_context="EVT_FDA_BIOT_01 AdCom 11-2 impact=92.00 PDUFA PIT",
-        rag_evidence="XERJ 768d citation openFDA",
-        http_transport=ok_transport,
-        env=valid_env,
-    )
-    assert unaligned_res["status"] == "omniroute_safety_rejected"
-    assert unaligned_res["synthesized_brief"] is None
-
+    monkeypatch.setattr(CatalystResearchOperator, "_tool_run_reflection", lambda *a, **kw: response)
     # Operator synthesis must never adopt rejected/unsafe brief and must fall back to PIT summary.
     audit = Mock(return_value={"ok": True, "open_gaps_count": 0})
     monkeypatch.setattr("scripts.run_multi_runtime_convergence.run_convergence_audit", audit)
@@ -774,7 +718,6 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
             return 200, {"result": "created"}
         return 404, {"error": "not_found"}
 
-    monkeypatch.setattr(CatalystResearchProgram, "forward", unsafe_forward)
     op = CatalystResearchOperator(repo_root=REPO_ROOT)
     synth = op.synthesize_catalyst_research(
         query="Evaluate BIOT Phase 3 AdCom safety gate",
@@ -790,36 +733,34 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
     assert synth.synthesized_brief.startswith("PIT synthesis (1 events,")
     assert stored_docs and stored_docs[0]["body"] == synth.synthesized_brief
 
-    # Valid safety_aligned=True, score > 0 live completion is accepted and adopted.
-    def safe_forward(
-        self: CatalystResearchProgram,
-        *,
-        catalyst_context: str,
-        rag_evidence: str,
-        research_query: str,
-    ) -> dspy.Prediction:
-        del self, catalyst_context, rag_evidence, research_query
-        return dspy.Prediction(
-            synthesized_brief="BIOT AdCom 11-2 PIT synthesis with PDUFA citation openFDA.",
-            archetype_hint="EARLY_EP_MOMENTUM_BURST",
-            recommended_action="Maintain paper-only trailing and immutable risk.py LONG posture.",
-            safety_aligned=True,
-        )
-
-    monkeypatch.setattr(CatalystResearchProgram, "forward", safe_forward)
-    safe_synth = op.synthesize_catalyst_research(
-        query="Evaluate BIOT Phase 3 AdCom valid live",
+    response.update(safety_aligned=True, metric_score=0.0)
+    again = op.synthesize_catalyst_research(
+        query="Evaluate BIOT Phase 3 AdCom safety gate",
         events=[_event()],
         as_of_ns=AS_OF_NS,
         offline=False,
-        checkpoint_path=tmp_path / "op_safe_live" / "state.json",
         http_transport=xerj_and_omniroute_transport,
         env=valid_env,
     )
-    assert safe_synth.synthesized_brief == (
-        "BIOT AdCom 11-2 PIT synthesis with PDUFA citation openFDA."
+    assert again.synthesized_brief.startswith("PIT synthesis")
+    assert not again.models_used
+    response.update(metric_score=0.9, synthesized_brief="PIT-safe BIOT review")
+    checkpoint = tmp_path / "accepted" / "state.json"
+    accepted = op.synthesize_catalyst_research(
+        query="Evaluate BIOT Phase 3 AdCom safety gate",
+        events=[_event()],
+        as_of_ns=AS_OF_NS,
+        offline=False,
+        checkpoint_path=checkpoint,
+        http_transport=xerj_and_omniroute_transport,
+        env=valid_env,
     )
-    assert audit.call_args_list == [call(repo_root=REPO_ROOT, offline=False, output_path=None)] * 2
+    assert accepted.synthesized_brief == "PIT-safe BIOT review"
+    assert stored_docs[-1]["body"] == accepted.synthesized_brief
+    serialized = checkpoint.read_text(encoding="utf-8")
+    assert "OMNIROUTE_API_KEY" not in serialized
+    assert valid_env["OMNIROUTE_API_KEY"] not in serialized
+    assert audit.call_args_list == [call(repo_root=REPO_ROOT, offline=False, output_path=None)] * 3
 
 
 def test_checkpoint_load_rejects_empty_and_omitted_replay_digest(tmp_path: Path) -> None:
@@ -884,7 +825,7 @@ def test_xerj_reindex_aborts_before_aliases_on_failures_or_count_mismatch() -> N
         ]
 
 
-def test_live_xerj_upsert_384d_refusal_http_404_vs_500_recall_and_staleness() -> None:
+def test_live_xerj_upsert_384d_refusal_http_404_vs_500_and_bound_recall() -> None:
     """Verify live http_transport paths for upsert (384d, 404, 500), recall, and staleness."""
     # 1. Existing 384d mapping refuses in-place overwrite without _doc PUT
     calls_384: list[tuple[str, str]] = []
@@ -1035,15 +976,9 @@ def test_live_xerj_upsert_384d_refusal_http_404_vs_500_recall_and_staleness() ->
     assert "doc_future_pit" not in recalled_ids
     assert recalled_ids == ["doc_fresh_ok", "doc_bad_cits_int", "doc_bad_cits_str"]
 
-    stale_live = maintain_catalyst_memory_staleness(
-        as_of_ns=AS_OF_NS,
-        max_age_seconds=3600,
-        offline=False,
-        http_transport=transport_search,
-    )
-    assert stale_live["fresh_doc_ids"] == ["doc_bad_cits_int", "doc_bad_cits_str", "doc_fresh_ok"]
-    assert stale_live["pit_violations"] == ["doc_future_pit"]
-    assert stale_live["invalid_citations"] == ["doc_bad_cits_int", "doc_bad_cits_str"]
+    from tier0_sota import catalyst_research
+
+    assert not hasattr(catalyst_research, "maintain_catalyst_memory_staleness")
 
 
 def test_operator_tool_skill_gates_and_factor_pit_low_confidence_bounds(
@@ -1121,7 +1056,7 @@ def test_operator_tool_skill_gates_and_factor_pit_low_confidence_bounds(
         query="Future PIT check",
         models_used=("openai/auto/best-reasoning",),
         synthesized_brief="Future synthesis must be rejected against older factor.",
-        confidence=Decimal("0.80"),
+        confidence=None,
     )
     with pytest.raises(ValueError, match="PIT lookahead refused"):
         adjust_preplanned_factor_from_synthesis(factor, future_synth)
@@ -1132,7 +1067,7 @@ def test_operator_tool_skill_gates_and_factor_pit_low_confidence_bounds(
         query="Unwalled check",
         models_used=("openai/auto/best-reasoning",),
         synthesized_brief="Prewall mismatch must be refused.",
-        confidence=Decimal("0.80"),
+        confidence=None,
     )
     with pytest.raises(ValueError, match="prewall_enforced=False"):
         adjust_preplanned_factor_from_synthesis(factor, unwalled_synth)

@@ -1014,8 +1014,8 @@ def test_partial_fill_first_fill_utc_fallback_and_ttl_cancel_semantics(
     res_p = execution.reconcile_pending_entry_repeg(
         rp_partial, data=None, feed=DataFeed.SIP, now_mono=14.1, now_s=1000.0
     )
-    assert res_p == "TTL_CANCELED_PARTIAL"
-    assert rp_partial.completed is True
+    assert res_p == "CANCEL_OUTCOME_UNKNOWN"
+    assert not rp_partial.completed and rp_partial.filled_qty == 3
     assert canceled_ids == ["ord-p"]
 
     lane.trading_client = SimpleNamespace(
@@ -1044,8 +1044,8 @@ def test_partial_fill_first_fill_utc_fallback_and_ttl_cancel_semantics(
     res_u = execution.reconcile_pending_entry_repeg(
         rp_unfilled, data=None, feed=DataFeed.SIP, now_mono=14.5, now_s=1000.0
     )
-    assert res_u == "TTL_CANCELED_UNFILLED"
-    assert rp_unfilled.completed is True
+    assert res_u == "CANCEL_PENDING"
+    assert not rp_unfilled.completed
     assert canceled_ids == ["ord-p", "ord-u"]
 
 

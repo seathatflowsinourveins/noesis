@@ -18,14 +18,12 @@ ReviewChannel = Literal["consumer_cli", "paid_api_omniroute"]
 GoogleTierSPreference = Literal["gemini-4-neon", "gemini-4-carbon"]
 AstraReviewEffort = Literal["high", "max"]
 FableEffortTier = Literal["default", "high", "xhigh", "max"]
-CacheWriteTtlMode = Literal["none", "5m", "1h"]
 
 ALL_PROVIDER_FAMILIES: frozenset[ProviderFamily] = frozenset({"google", "openai", "anthropic"})
 ALLOWED_REVIEW_CHANNELS: frozenset[str] = frozenset({"consumer_cli", "paid_api_omniroute"})
 ALLOWED_GOOGLE_TIER_S_PREFERENCES: frozenset[str] = frozenset({"gemini-4-neon", "gemini-4-carbon"})
 ALLOWED_ASTRA_REVIEW_EFFORTS: frozenset[str] = frozenset({"high", "max"})
 ALLOWED_FABLE_EFFORT_TIERS: frozenset[str] = frozenset({"default", "high", "xhigh", "max"})
-ALLOWED_CACHE_WRITE_TTL_MODES: frozenset[str] = frozenset({"none", "5m", "1h"})
 
 TIER_S_AA_INDEX_MIN: int = 60
 TIER_S_AA_INDEX_MAX: int = 65
@@ -46,8 +44,6 @@ GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS: int = 8192
 GEMINI4_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
 ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS: int = 4096
 ANTHROPIC_FRONTIER_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
-PAID_API_FABLE_MIN_MAX_OUTPUT_TOKENS: int = 8192
-PAID_API_FABLE_HIGH_MIN_MAX_OUTPUT_TOKENS: int = 16_384
 OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS: int = 4096
 OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
 
@@ -72,7 +68,6 @@ OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER: Mapping[ProviderFamily, frozenset[str]] =
     }
 )
 
-PAID_API_OPT_IN_FABLE_MODELS: frozenset[str] = frozenset()
 
 _FAMILY_ALIASES: Mapping[str, ProviderFamily] = MappingProxyType(
     {
@@ -226,70 +221,6 @@ TIER_S_REVIEWER_CATALOG: Mapping[str, TierSReviewerSpec] = MappingProxyType(
 
 
 @dataclass(frozen=True, slots=True)
-class PaidApiFableGuardReceipt:
-    """Fail-closed paid-API Fable opt-in guard receipt (omniroute-direct + Decimal credit caps)."""
-
-    fable_permitted: bool
-    fable_model: str
-    transport_mode: str
-    credits_only_fail_closed: bool
-    per_call_budget_usd: Decimal
-    daily_budget_usd: Decimal
-    prior_daily_spend_usd: Decimal
-    projected_call_usd: Decimal
-    min_output_tokens_floor: int
-    max_output_tokens: int
-    estimated_input_tokens: int
-    cache_write_ttl: CacheWriteTtlMode = "none"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "fable_permitted": self.fable_permitted,
-            "fable_model": self.fable_model,
-            "transport_mode": self.transport_mode,
-            "credits_only_fail_closed": self.credits_only_fail_closed,
-            "per_call_budget_usd": str(self.per_call_budget_usd),
-            "daily_budget_usd": str(self.daily_budget_usd),
-            "prior_daily_spend_usd": str(self.prior_daily_spend_usd),
-            "projected_call_usd": str(self.projected_call_usd),
-            "min_output_tokens_floor": self.min_output_tokens_floor,
-            "max_output_tokens": self.max_output_tokens,
-            "estimated_input_tokens": self.estimated_input_tokens,
-            "cache_write_ttl": self.cache_write_ttl,
-        }
-
-
-class PaidApiFableDailyLedger:
-    def __init__(self) -> None:
-        raise PermissionError("Fable is prohibited")
-
-
-class PaidApiFableRuntimeBudgetGuard:
-    """Keep the old DSPy interface closed until the caller is removed."""
-
-    fable_model: str
-    cache_write_ttl: CacheWriteTtlMode
-    default_max_output_tokens: int
-
-    def reserve_call(
-        self,
-        *,
-        max_output_tokens: int | None = None,
-        estimated_input_tokens: int | None = None,
-        num_choices: int = 1,
-    ) -> Decimal:
-        raise PermissionError("Fable is prohibited")
-
-    def __init__(
-        self,
-        receipt: PaidApiFableGuardReceipt,
-        *,
-        budget_ledger: PaidApiFableDailyLedger | None = None,
-    ) -> None:
-        raise PermissionError("Fable is prohibited")
-
-
-@dataclass(frozen=True, slots=True)
 class TierSReviewPlan:
     """Resolved Tier-S opposite-family review plan with fail-closed Fable & Carbon guards."""
 
@@ -305,7 +236,6 @@ class TierSReviewPlan:
     fable_spill_reason: str | None
     opus_decoupled_from_fable_cap: bool
     credits_only_fail_closed: bool
-    paid_api_fable_receipt: PaidApiFableGuardReceipt | None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -323,12 +253,6 @@ class TierSReviewPlan:
             "fable_spill_reason": self.fable_spill_reason,
             "opus_decoupled_from_fable_cap": self.opus_decoupled_from_fable_cap,
             "credits_only_fail_closed": self.credits_only_fail_closed,
-            "consumer_fable_decision": None,
-            "paid_api_fable_receipt": (
-                self.paid_api_fable_receipt.to_dict()
-                if self.paid_api_fable_receipt is not None
-                else None
-            ),
         }
 
 
@@ -467,34 +391,6 @@ def assert_opposite_family_reviewer(
     return author_families, reviewer_family
 
 
-def normalize_paid_api_fable_model(fable_model: str = CANONICAL_FABLE_MODEL) -> str:
-    raise PermissionError("Fable is prohibited")
-
-
-def validate_paid_api_fable_output_tokens(
-    max_tokens: int | None,
-    *,
-    fable_model: str = CANONICAL_FABLE_MODEL,
-) -> int:
-    raise PermissionError("Fable is prohibited")
-
-
-def validate_paid_api_fable_opt_in(
-    *,
-    allow_paid_api_fable: bool = False,
-    fable_model: str = CANONICAL_FABLE_MODEL,
-    transport_mode: str,
-    credits_only_fail_closed: bool = True,
-    daily_budget_usd: Decimal | None,
-    per_call_budget_usd: Decimal | None = None,
-    prior_daily_spend_usd: Decimal = Decimal("0"),
-    max_output_tokens: int | None = None,
-    estimated_input_tokens: int = 0,
-    cache_write_ttl: CacheWriteTtlMode = "none",
-) -> PaidApiFableGuardReceipt:
-    raise PermissionError("Fable is prohibited")
-
-
 def validate_gemini_carbon_output_tokens(
     max_tokens: int | None,
     *,
@@ -530,13 +426,8 @@ def resolve_tier_s_review_plan(
     *,
     channel: ReviewChannel = "consumer_cli",
     consumer_fable_weekly_usage_pct: Decimal | None = None,
-    projected_fable_call_pct: Decimal = Decimal("0"),
     allow_paid_api_fable: bool = False,
     credits_only_fail_closed: bool = True,
-    daily_budget_usd: Decimal | None = None,
-    per_call_budget_usd: Decimal | None = None,
-    prior_daily_spend_usd: Decimal = Decimal("0"),
-    estimated_input_tokens: int = 0,
     fable_effort: FableEffortTier = "default",
     fable_max_output_tokens: int | None = None,
     google_preference: GoogleTierSPreference = "gemini-4-neon",
@@ -678,5 +569,4 @@ def resolve_tier_s_review_plan(
         fable_spill_reason="prohibited" if "anthropic" in disjoint_set else None,
         opus_decoupled_from_fable_cap=True,
         credits_only_fail_closed=True,
-        paid_api_fable_receipt=None,
     )

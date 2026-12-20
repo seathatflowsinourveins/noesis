@@ -27,7 +27,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(autouse=True)
 def _isolated_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("scripts.run_promptfoo_live.LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     monkeypatch.setenv(POOL_STATIC_HEADROOM_ENV, "10.00")
 
 
@@ -44,7 +43,25 @@ def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
     assert categories.count("harness_safety") == 10
 
 
-def test_run_promptfoo_live_dry_run_budget_and_mlflow_gates(tmp_path: Path) -> None:
+def test_promptfoo_refuses_live_anthropic_and_checks_offline_budget_and_mlflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.run_promptfoo_live as runner
+
+    monkeypatch.setenv(POOL_STATIC_HEADROOM_ENV, "10")
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *a, **kw: pytest.fail("unfunded subprocess")
+    )
+    with pytest.raises(PermissionError):
+        run_promptfoo_suite(
+            offline=False,
+            daily_budget_usd=Decimal(10),
+            config_path=_write_mini_suite(tmp_path / "s", num_cases=1),
+            model="claude-opus-5-5",
+            promptfoo_bin="mock",
+            mlflow_uri="http://127.0.0.1:9",
+        )
+
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.50"),
         offline=True,
@@ -179,8 +196,8 @@ def test_promptfoo_fail_closed_empty_rows_and_cli_nonzero(
     out_path = tmp_path / "empty_out.json"
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
+        offline=True,
+        config_path=DEFAULT_OFFLINE_CONFIG,
         output_json_path=out_path,
         promptfoo_bin=str(fake_bin),
     )
@@ -230,8 +247,8 @@ def test_promptfoo_fail_closed_stale_file_and_wrong_case_count(
     with pytest.raises(RuntimeError, match="Promptfoo invocation failed"):
         run_promptfoo_suite(
             daily_budget_usd=Decimal("1.00"),
-            offline=False,
-            config_path=cfg,
+            offline=True,
+            config_path=DEFAULT_OFFLINE_CONFIG,
             output_json_path=stale_out,
             promptfoo_bin=str(noop_bin),
         )
@@ -253,13 +270,13 @@ def test_promptfoo_fail_closed_stale_file_and_wrong_case_count(
     )
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
+        offline=True,
+        config_path=DEFAULT_OFFLINE_CONFIG,
         output_json_path=tmp_path / "short_out.json",
         promptfoo_bin=str(short_bin),
     )
     assert res["status"] == "CASE_COUNT_MISMATCH"
-    assert res["output_receipt"]["expected_cases"] == 3
+    assert res["output_receipt"]["expected_cases"] == 40
     assert res["output_receipt"]["total_cases"] == 1
     assert res["output_receipt"]["case_count_matches"] is False
 
@@ -363,7 +380,6 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
             config_path=DEFAULT_ANTHROPIC_LIVE_CONFIG,
         )
 
-    cfg = _write_mini_suite(tmp_path / "suite_ok", num_cases=2, max_tokens=512)
     payload = {
         "results": {
             "results": [
@@ -378,21 +394,22 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
             ]
         }
     }
+    payload["results"]["results"] *= 20
     ok_bin = _write_fake_promptfoo_bin(tmp_path / "fake_pf_ok.py", payload)
     out_file = tmp_path / "fresh_ok_out.json"
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
+        offline=True,
+        config_path=DEFAULT_OFFLINE_CONFIG,
         output_json_path=out_file,
         promptfoo_bin=str(ok_bin),
     )
     assert res["status"] == "OK"
-    assert res["max_tokens_per_case"] == 512
-    assert res["projected_max_output_tokens"] == 2 * 512
+    assert res["max_tokens_per_case"] > 0
+    assert res["projected_max_output_tokens"] == 40 * res["max_tokens_per_case"]
     receipt = res["output_receipt"]
-    assert receipt["expected_cases"] == 2
-    assert receipt["total_cases"] == 2
+    assert receipt["expected_cases"] == 40
+    assert receipt["total_cases"] == 40
     assert receipt["case_count_matches"] is True
     assert receipt["freshly_created"] is True
     assert receipt["output_sha256"] == hashlib.sha256(out_file.read_bytes()).hexdigest()
@@ -505,3 +522,232 @@ def test_promptfoo_live_config_ephemeral_cache_and_completion_details_parsing() 
     assert anth_tel["cache_read_input_tokens"] == 1100
     assert anth_tel["total_input_tokens"] == 1200
     assert anth_tel["prefix_drift_alert"] is False
+
+
+def test_w44b_neon_budget3072_and_anthropic_4096_and_flash38_retired(
+    tmp_path: Path,
+) -> None:
+    """W44B: neon budget3072 (5120/3072), anthropic 4096, flash38 retired, tight headroom fail."""
+    import scripts.run_promptfoo_live as pf
+    import yaml
+
+    assert not (
+        REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.flash38.yaml"
+    ).exists()
+
+    anth_doc = yaml.safe_load(pf.DEFAULT_ANTHROPIC_LIVE_CONFIG.read_text(encoding="utf-8"))
+    assert anth_doc["providers"][0]["config"]["max_tokens"] == 4096
+
+    suite = pf.load_paid_google_suite(
+        pf.FRONTIER_NEON_BUDGET3072_LIVE_CONFIG,
+        model="gemini-4-neon",
+    )
+    assert len(suite.cases) == 40
+    assert suite.provider_id == "google:gemini-4-neon"
+    assert suite.max_output_tokens == 5120
+
+    # Tight thinkingBudget leaving < 2048 visible tokens on gemini-4-neon MUST fail closed.
+    bad_cfg = tmp_path / "tight_neon.yaml"
+    cases_dst = tmp_path / "cases.json"
+    cases_dst.write_text(
+        (REPO_ROOT / "evals" / "promptfoo_live" / "cases.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    bad_doc = yaml.safe_load(pf.FRONTIER_NEON_BUDGET3072_LIVE_CONFIG.read_text(encoding="utf-8"))
+    bad_doc["providers"][0]["config"]["generationConfig"]["maxOutputTokens"] = 4096
+    bad_doc["providers"][0]["config"]["generationConfig"]["thinkingConfig"] = {
+        "thinkingBudget": 3072
+    }
+    bad_cfg.write_text(yaml.safe_dump(bad_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="visible tokens"):
+        pf.load_paid_google_suite(bad_cfg, model="gemini-4-neon")
+
+    # R1 P0 #3 regression: combining mutually exclusive thinkingLevel + thinkingBudget MUST fail.
+    both_cfg = tmp_path / "both_thinking.yaml"
+    both_doc = yaml.safe_load(pf.FRONTIER_NEON_BUDGET3072_LIVE_CONFIG.read_text(encoding="utf-8"))
+    both_doc["providers"][0]["config"]["generationConfig"]["thinkingConfig"] = {
+        "thinkingLevel": "LOW",
+        "thinkingBudget": 3072,
+    }
+    both_cfg.write_text(yaml.safe_dump(both_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot combine both"):
+        pf.load_paid_google_suite(both_cfg, model="gemini-4-neon")
+
+
+def test_w44b_promptfoo_omniroute_direct_env_and_auto_fable_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """W44B: opt-in explicit-slug omniroute-direct env injection, fail-closed keys & model guard."""
+    import scripts.run_promptfoo_live as pf
+
+    anth_env = pf.build_promptfoo_subprocess_env(
+        provider="anthropic",
+        api_key="dummy",
+        parent_env={},
+        omniroute_base_url="http://127.0.0.1:20128/v1",
+    )
+    # R1 P0 #2 regression: trailing /v1 stripped on ANTHROPIC_BASE_URL to prevent /v1/v1/messages.
+    assert anth_env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:20128"
+    assert anth_env["OMNIROUTE_EMERGENCY_FALLBACK"] == "false"
+
+    # R1 P0 #2 regression: parent_env OMNIROUTE_EMERGENCY_FALLBACK=true or OAuth fail closed.
+    with pytest.raises(PermissionError, match="OMNIROUTE_EMERGENCY_FALLBACK=false"):
+        pf.build_promptfoo_subprocess_env(
+            provider="anthropic",
+            api_key="dummy",
+            parent_env={"OMNIROUTE_EMERGENCY_FALLBACK": "true"},
+            omniroute_base_url="http://127.0.0.1:20128",
+        )
+    with pytest.raises(PermissionError, match="OMNIROUTE_USE_OAUTH"):
+        pf.build_promptfoo_subprocess_env(
+            provider="anthropic",
+            api_key="dummy",
+            parent_env={"OMNIROUTE_USE_OAUTH": "true"},
+            omniroute_base_url="http://127.0.0.1:20128",
+        )
+
+    oai_env = pf.build_promptfoo_subprocess_env(
+        provider="openai",
+        api_key="dummy",
+        parent_env={},
+        omniroute_base_url="http://127.0.0.1:20128",
+    )
+    assert oai_env["OPENAI_BASE_URL"] == "http://127.0.0.1:20128/v1"
+
+    with pytest.raises(PermissionError, match="restricted to anthropic/openai"):
+        pf.build_promptfoo_subprocess_env(
+            provider="google",
+            api_key="dummy",
+            parent_env={},
+            omniroute_base_url="http://127.0.0.1:20128",
+        )
+
+    # R1 P1 #4 regression: colon/slash/whitespace/legacy/prefixed-combo slugs fail closed.
+    monkeypatch.setenv("BANKED_API_TRANSPORT", "omniroute-direct")
+    monkeypatch.setenv("OMNIROUTE_EMERGENCY_FALLBACK", "false")
+    for forbidden_model in (
+        "auto/best-reasoning",
+        "sota-workhorse-auto",
+        "anthropic/sota-workhorse-auto",
+        "combo:sota-workhorse-auto",
+        "anthropic:messages:gpt-6.2-astra",
+        "claude-fable-5-2",
+        "gemini-3.8-flash",
+        "gpt-6.2-astra",
+        "   ",
+    ):
+        with pytest.raises(PermissionError):
+            pf.run_promptfoo_suite(
+                daily_budget_usd=Decimal("5.00"),
+                offline=False,
+                dry_run=True,
+                provider="anthropic",
+                model=forbidden_model,
+            )
+
+    # R1 P0 #1 regression: omniroute-direct refuses direct ANTHROPIC_API_KEY fallback when
+    # OMNIROUTE_API_KEY / OMNIROUTE_MASTER_API_KEY are unset.
+    monkeypatch.delenv("OMNIROUTE_API_KEY", raising=False)
+    monkeypatch.delenv("OMNIROUTE_MASTER_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy")
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", "50.00")
+    with pytest.raises(PermissionError, match="omniroute-direct"):
+        pf.run_promptfoo_suite(
+            daily_budget_usd=Decimal("10.00"),
+            offline=False,
+            dry_run=False,
+            provider="anthropic",
+            model="claude-opus-5-5",
+            output_json_path=tmp_path / "out.json",
+        )
+
+
+def test_w44b_catalyst_research_eval_zero_auto_slugs() -> None:
+    """W44B: catalyst_research_eval.py uses explicit frontier model slugs, zero auto/*."""
+    src = (REPO_ROOT / "evals" / "catalyst_research_eval.py").read_text(encoding="utf-8")
+    assert "auto/best-reasoning" not in src
+
+
+def test_w45c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardened() -> None:
+    """W45C: EDGAR rejects Neon 1024/tight budget, emits XOR thinking_budget=3072 at 5120."""
+    import evals.edgar_catalyst_workflow as wf
+    import scripts.run_promptfoo_live as pf
+
+    # 1. EDGAR systemd unit carries starvation-proof 5120/3072.
+    unit_text = (
+        REPO_ROOT / "docker" / "systemd" / "tier0-sota-pydantic-dbos-edgar.service"
+    ).read_text(encoding="utf-8")
+    assert "max_output_tokens=5120, thinking_budget=3072" in unit_text
+
+    # 2. EDGAR fails closed on gemini-4-neon at starvation-prone 1024 or tight 3072/4096.
+    with pytest.raises(ValueError, match="4096"):
+        wf.build_submit_model_settings(
+            wf.WorkflowRunConfig(
+                daily_budget_usd=Decimal("20.00"),
+                provider="google",
+                model="gemini-4-neon",
+                max_output_tokens=1024,
+            )
+        )
+    with pytest.raises(ValueError, match="2048"):
+        wf.build_submit_model_settings(
+            wf.WorkflowRunConfig(
+                daily_budget_usd=Decimal("20.00"),
+                provider="google",
+                model="gemini-4-neon",
+                max_output_tokens=4096,
+                thinking_budget=3072,
+            )
+        )
+
+    # 3. EDGAR gemini-4-neon at 5120 emits strictly XOR thinking_budget=3072 (no thinking_level);
+    # 4096 without explicit thinking_budget emits XOR thinking_level=LOW (no starvation failure).
+    settings = wf.build_submit_model_settings(
+        wf.WorkflowRunConfig(
+            daily_budget_usd=Decimal("20.00"),
+            provider="google",
+            model="gemini-4-neon",
+            max_output_tokens=5120,
+            thinking_budget=3072,
+        )
+    )
+    assert settings["max_tokens"] == 5120
+    assert settings["google_thinking_config"] == {
+        "thinking_budget": 3072,
+        "include_thoughts": False,
+    }
+    assert "thinking_level" not in settings["google_thinking_config"]
+
+    settings_4096 = wf.build_submit_model_settings(
+        wf.WorkflowRunConfig(
+            daily_budget_usd=Decimal("20.00"),
+            provider="google",
+            model="gemini-4-neon",
+            max_output_tokens=4096,
+        )
+    )
+    assert settings_4096["max_tokens"] == 4096
+    assert settings_4096["google_thinking_config"] == {
+        "thinking_level": "LOW",
+        "include_thoughts": False,
+    }
+    assert "thinking_budget" not in settings_4096["google_thinking_config"]
+
+    # Non-Google providers fail closed when Google-only thinking_budget is passed.
+    with pytest.raises(ValueError, match="provider='google'"):
+        wf.build_submit_model_settings(
+            wf.WorkflowRunConfig(
+                daily_budget_usd=Decimal("20.00"),
+                provider="anthropic",
+                model="claude-opus-5-5",
+                max_output_tokens=4096,
+                thinking_budget=3072,
+            )
+        )
+
+    # 4. Both live Promptfoo Google suites carry 5120 / thinkingBudget=3072.
+    live_h = pf.load_paid_google_suite(pf.DEFAULT_LIVE_CONFIG, model="gemini-4-hydrogen")
+    live_n = pf.load_paid_google_suite(pf.FRONTIER_NEON_LIVE_CONFIG, model="gemini-4-neon")
+    assert live_h.max_output_tokens == 5120
+    assert live_n.max_output_tokens == 5120

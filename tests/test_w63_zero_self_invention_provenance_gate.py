@@ -34,15 +34,13 @@ ALLOWED_HOW_ALL: frozenset[str] = ALLOWED_HOW_NON_RISK | {"own-logic"}
 OWN_LOGIC_ONLY_PATH = "src/tier0_sota/risk.py"
 ADR_ID_RE = re.compile(r"^ADR-\d{4}$")
 
-DEBT_REGISTER_HARD_CEILING = 9
+DEBT_REGISTER_HARD_CEILING = 7
 FROZEN_DEBT_ALLOWLIST: frozenset[str] = frozenset(
     {
-        "evals/banked_api_failover.py",
         "evals/banked_api_sota/planner.py",
         "evals/jev_decision_engine.py",
         "evals/pr_review_eval_v2/ast_diff_context.py",
         "evals/pr_review_eval_v2/meter_and_grade.py",
-        "evals/sota_frameworks_power_router.py",
         "evals/tiers_review_policy.py",
         "scripts/orca_account_failover.py",
         "scripts/run_promptfoo_live.py",
@@ -612,6 +610,44 @@ def validate_self_invention_debt_register(
         if unregistered_debt:
             errors.append(f"unregistered_frozen_debt_in_files:{sorted(unregistered_debt)}")
 
+    retired_runners = reg.get("retired_runners")
+    seen_retired: set[str] = set()
+    if retired_runners is not None:
+        if not isinstance(retired_runners, list):
+            errors.append("invalid_retired_runners_list")
+        else:
+            for r_idx, r_entry in enumerate(retired_runners):
+                if not isinstance(r_entry, dict):
+                    errors.append(f"invalid_retired_runner_entry:{r_idx}")
+                    continue
+                r_rel = r_entry.get("path")
+                if not isinstance(r_rel, str) or not r_rel.strip():
+                    errors.append(f"missing_retired_runner_path:{r_idx}")
+                    continue
+                if r_rel in seen_retired:
+                    errors.append(f"duplicate_retired_runner:{r_rel}")
+                    continue
+                seen_retired.add(r_rel)
+                r_adr = r_entry.get("adr")
+                if not isinstance(r_adr, str) or r_adr not in valid_adr_ids:
+                    errors.append(f"retired_runner_invalid_adr:{r_rel}:{r_adr!r}")
+                if r_entry.get("status") != "retired_deleted":
+                    errors.append(
+                        f"retired_runner_invalid_status:{r_rel}:{r_entry.get('status')!r}"
+                    )
+                r_loc = r_entry.get("retired_loc")
+                if isinstance(r_loc, bool) or not isinstance(r_loc, int) or r_loc <= 0:
+                    errors.append(f"retired_runner_invalid_loc:{r_rel}:{r_loc!r}")
+                r_lane = r_entry.get("retired_from_lane")
+                if not isinstance(r_lane, str) or not r_lane.strip():
+                    errors.append(f"retired_runner_missing_lane:{r_rel}")
+                if r_rel in seen_paths:
+                    errors.append(f"retired_runner_still_in_active_runners:{r_rel}")
+                if r_rel in mapped_files:
+                    errors.append(f"retired_runner_still_mapped_in_files:{r_rel}")
+                if (repo_root / r_rel).exists():
+                    errors.append(f"retired_runner_resurrected_on_disk:{r_rel}")
+
     if base_debt_register is None:
         if require_base:
             errors.append("missing_base_debt_register")
@@ -623,11 +659,11 @@ def validate_self_invention_debt_register(
             errors.append(f"invalid_base_debt_ratchet_cap:{base_cap!r}")
         elif ratchet_cap > base_cap:
             errors.append(f"debt_ratchet_cap_regressed_vs_base:{ratchet_cap}>{base_cap}")
+        base_paths: set[str] = set()
         base_runners = base_debt_register.get("runners")
         if not isinstance(base_runners, list):
             errors.append("invalid_base_debt_runners")
         else:
-            base_paths: set[str] = set()
             for base_idx, base_entry in enumerate(base_runners):
                 if (
                     not isinstance(base_entry, dict)
@@ -640,6 +676,34 @@ def validate_self_invention_debt_register(
             reintroduced = sorted(seen_paths - base_paths)
             if reintroduced:
                 errors.append(f"debt_runner_reintroduced_vs_base:{reintroduced}")
+        base_retired_raw = base_debt_register.get("retired_runners", [])
+        if not isinstance(base_retired_raw, list):
+            errors.append("invalid_base_debt_retired_runners")
+        else:
+            base_retired_paths: set[str] = set()
+            for br_idx, br_entry in enumerate(base_retired_raw):
+                if (
+                    not isinstance(br_entry, dict)
+                    or not isinstance(br_entry.get("path"), str)
+                    or not br_entry["path"].strip()
+                ):
+                    errors.append(f"invalid_base_debt_retired_runner_entry:{br_idx}")
+                    continue
+                base_retired_paths.add(br_entry["path"])
+            dropped_retired = sorted(base_retired_paths - seen_retired)
+            if dropped_retired:
+                errors.append(f"retired_runner_history_dropped:{dropped_retired}")
+            if isinstance(base_runners, list):
+                newly_retired = seen_retired - base_retired_paths
+                removed_active = base_paths - seen_paths
+                fictitious_retired = sorted(newly_retired - removed_active)
+                if fictitious_retired:
+                    errors.append(f"retired_runner_not_in_base_active:{fictitious_retired}")
+                unrecorded_removed = sorted(removed_active - newly_retired)
+                if unrecorded_removed:
+                    errors.append(
+                        f"removed_active_runner_missing_retirement_record:{unrecorded_removed}"
+                    )
 
     if runners:
         missing_primary = sorted(REQUIRED_DEBT_REPLACEMENT_TARGETS - primary_targets)
@@ -1068,11 +1132,26 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     valid_adrs = _load_valid_adr_ids(REPO_ROOT)
     _require(len(valid_adrs) >= 50, f"Expected >=50 ADRs under docs/adr/, found {len(valid_adrs)}")
 
-    tracked_files = discover_tracked_provenance_files(REPO_ROOT)
     _require(
-        len(tracked_files) >= 163,
-        f"Expected >=163 governed code files, discovered {len(tracked_files)}",
+        PROVENANCE_ROOTS == ("src/", "evals/", "scripts/", "pine/"),
+        f"Unexpected PROVENANCE_ROOTS: {PROVENANCE_ROOTS}",
     )
+    _require(
+        PROVENANCE_SUFFIXES == (".py", ".pine", ".sh", ".mjs", ".cjs"),
+        f"Unexpected PROVENANCE_SUFFIXES: {PROVENANCE_SUFFIXES}",
+    )
+    tracked_files = discover_tracked_provenance_files(REPO_ROOT)
+    _require(bool(tracked_files), "No governed code files discovered")
+    expected = {
+        rel
+        for rel in upstream_doc["files"]
+        if rel.startswith(PROVENANCE_ROOTS)
+        and rel.lower().endswith(PROVENANCE_SUFFIXES)
+        and (REPO_ROOT / rel).is_file()
+        and not (Path(rel).name == "__init__.py" and _is_boilerplate_init_py(REPO_ROOT / rel))
+    }
+    missing = sorted(expected.difference(tracked_files))
+    _require(not missing, f"Discovery missed mapped code files: {missing}")
 
     cov_errors = validate_provenance_coverage(tracked_files, upstream_doc, valid_adrs)
     _require(cov_errors == [], f"Provenance coverage failures: {cov_errors}")
@@ -1090,6 +1169,14 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
         require_base=True,
     )
     _require(debt_errors == [], f"Debt register failures: {debt_errors}")
+    _require(
+        upstream_doc["self_invention_debt_register"]["ratchet_cap"] == DEBT_REGISTER_HARD_CEILING,
+        f"Expected ratcheted debt cap == {DEBT_REGISTER_HARD_CEILING}",
+    )
+    _require(
+        not (REPO_ROOT / "evals" / "sota_frameworks_power_router.py").exists(),
+        "Retired monolith evals/sota_frameworks_power_router.py must remain deleted",
+    )
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     uv_lock_text = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
@@ -1270,13 +1357,13 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     base_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
     valid_adrs = _load_valid_adr_ids(REPO_ROOT)
 
-    # 1. Ratchet cap raised above hard ceiling (9 -> 10)
+    # 1. Ratchet cap raised above hard ceiling (7 -> 8)
     doc_cap = copy.deepcopy(base_doc)
-    doc_cap["self_invention_debt_register"]["ratchet_cap"] = 10
+    doc_cap["self_invention_debt_register"]["ratchet_cap"] = DEBT_REGISTER_HARD_CEILING + 1
     errs_cap = validate_self_invention_debt_register(doc_cap, REPO_ROOT, valid_adrs)
     _require(any(e.startswith("ratchet_cap_exceeds_ceiling:") for e in errs_cap), str(errs_cap))
 
-    # 2. Adding a 10th unmapped runner overflows ratchet_cap AND triggers unmapped + new runner
+    # 2. Adding an 8th unmapped runner (or re-adding retired power router) overflows ratchet_cap
     doc_add = copy.deepcopy(base_doc)
     new_runner = "scripts/brand_new_custom_runner.py"
     synthetic_file = tmp_path / new_runner
@@ -1298,7 +1385,67 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     _require(f"debt_runner_unmapped_in_files:{new_runner}" in errs_add, str(errs_add))
     _require(f"debt_register_admitted_new_runner:{new_runner}" in errs_add, str(errs_add))
 
-    # 3. Swapping an existing runner for a new runner (count stays <= 9) STILL fails!
+    # Re-adding the W113-retired sota_frameworks_power_router.py monolith MUST fail closed.
+    doc_resurrect = copy.deepcopy(base_doc)
+    retired_router = "evals/sota_frameworks_power_router.py"
+    doc_resurrect["self_invention_debt_register"]["runners"].append(
+        {
+            "path": retired_router,
+            "adr": "ADR-0055",
+            "status": "frozen_delete_to_add",
+            "replacement_targets": ["cheaper-inference/OmniRoute"],
+            "retirement_plan": "Must never be resurrected.",
+        }
+    )
+    errs_resurrect = validate_self_invention_debt_register(doc_resurrect, REPO_ROOT, valid_adrs)
+    _require(
+        f"debt_register_admitted_new_runner:{retired_router}" in errs_resurrect,
+        str(errs_resurrect),
+    )
+    _require(
+        f"debt_runner_unmapped_in_files:{retired_router}" in errs_resurrect,
+        str(errs_resurrect),
+    )
+    _require(
+        f"debt_runner_missing_on_disk:{retired_router}" in errs_resurrect,
+        str(errs_resurrect),
+    )
+    _require(
+        f"retired_runner_still_in_active_runners:{retired_router}" in errs_resurrect,
+        str(errs_resurrect),
+    )
+
+    # Resurrecting a retired runner in [files] or on disk MUST fail closed.
+    doc_resurrect_file = copy.deepcopy(base_doc)
+    doc_resurrect_file["files"][retired_router] = {
+        "upstream": "omniroute",
+        "how": "integrate",
+        "adr": "ADR-0055",
+    }
+    errs_resurrect_file = validate_self_invention_debt_register(
+        doc_resurrect_file, REPO_ROOT, valid_adrs
+    )
+    _require(
+        f"retired_runner_still_mapped_in_files:{retired_router}" in errs_resurrect_file,
+        str(errs_resurrect_file),
+    )
+    resurrect_root = tmp_path / "resurrect_disk"
+    for active_entry in base_doc["self_invention_debt_register"]["runners"]:
+        p = resurrect_root / active_entry["path"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# active frozen runner\n", encoding="utf-8")
+    revived_disk = resurrect_root / retired_router
+    revived_disk.parent.mkdir(parents=True, exist_ok=True)
+    revived_disk.write_text("# resurrected monolith\n", encoding="utf-8")
+    errs_resurrect_disk = validate_self_invention_debt_register(
+        base_doc, resurrect_root, valid_adrs, require_base=False
+    )
+    _require(
+        f"retired_runner_resurrected_on_disk:{retired_router}" in errs_resurrect_disk,
+        str(errs_resurrect_disk),
+    )
+
+    # 3. Swapping an existing runner for a new runner (count stays <= 8) STILL fails!
     doc_swap = copy.deepcopy(base_doc)
     doc_swap["self_invention_debt_register"]["runners"][0]["path"] = new_runner
     errs_swap = validate_self_invention_debt_register(doc_swap, REPO_ROOT, valid_adrs)
@@ -1306,11 +1453,11 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     _require(f"debt_runner_unmapped_in_files:{new_runner}" in errs_swap, str(errs_swap))
 
     # 4. Merge-base monotonicity: reintroducing a retired runner vs base FAILS even if in allowlist!
-    base_with_8 = copy.deepcopy(base_doc["self_invention_debt_register"])
-    base_with_8["ratchet_cap"] = 8
-    retired_path = base_with_8["runners"].pop(0)["path"]
+    base_with_6 = copy.deepcopy(base_doc["self_invention_debt_register"])
+    base_with_6["ratchet_cap"] = DEBT_REGISTER_HARD_CEILING - 1
+    retired_path = base_with_6["runners"].pop(0)["path"]
     errs_mono = validate_self_invention_debt_register(
-        base_doc, REPO_ROOT, valid_adrs, base_debt_register=base_with_8
+        base_doc, REPO_ROOT, valid_adrs, base_debt_register=base_with_6
     )
     _require(
         any(e.startswith("debt_ratchet_cap_regressed_vs_base:") for e in errs_mono), str(errs_mono)
@@ -1354,6 +1501,62 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     _require(
         f"unregistered_frozen_debt_in_files:['{extra_debt_path}']" in errs_extra_debt,
         str(errs_extra_debt),
+    )
+
+    # 8. W115 P2-1: fictitious retired runner, invalid retired_loc, missing lane, dropped history.
+    doc_fictitious = copy.deepcopy(base_doc)
+    doc_fictitious["self_invention_debt_register"]["retired_runners"].append(
+        {
+            "path": "evals/never_registered.py",
+            "adr": "ADR-0055",
+            "status": "retired_deleted",
+            "retired_from_lane": "eval_and_durable_agent",
+            "retired_loc": -1,
+        }
+    )
+    errs_fict = validate_self_invention_debt_register(
+        doc_fictitious,
+        REPO_ROOT,
+        valid_adrs,
+        base_debt_register=copy.deepcopy(base_doc["self_invention_debt_register"]),
+        require_base=True,
+    )
+    _require(
+        "retired_runner_not_in_base_active:['evals/never_registered.py']" in errs_fict,
+        str(errs_fict),
+    )
+    _require(
+        "retired_runner_invalid_loc:evals/never_registered.py:-1" in errs_fict,
+        str(errs_fict),
+    )
+    for bad_loc in (0, True):
+        doc_bad_loc = copy.deepcopy(base_doc)
+        doc_bad_loc["self_invention_debt_register"]["retired_runners"][0]["retired_loc"] = bad_loc
+        errs_bad_loc = validate_self_invention_debt_register(doc_bad_loc, REPO_ROOT, valid_adrs)
+        _require(
+            f"retired_runner_invalid_loc:{retired_router}:{bad_loc!r}" in errs_bad_loc,
+            str(errs_bad_loc),
+        )
+    doc_no_lane = copy.deepcopy(base_doc)
+    doc_no_lane["self_invention_debt_register"]["retired_runners"][0].pop("retired_from_lane")
+    errs_no_lane = validate_self_invention_debt_register(doc_no_lane, REPO_ROOT, valid_adrs)
+    _require(
+        f"retired_runner_missing_lane:{retired_router}" in errs_no_lane,
+        str(errs_no_lane),
+    )
+    doc_dropped = copy.deepcopy(base_doc)
+    doc_dropped["self_invention_debt_register"]["retired_runners"] = []
+    errs_dropped = validate_self_invention_debt_register(
+        doc_dropped,
+        REPO_ROOT,
+        valid_adrs,
+        base_debt_register=copy.deepcopy(base_doc["self_invention_debt_register"]),
+        require_base=True,
+    )
+    _require(
+        f"retired_runner_history_dropped:['evals/banked_api_failover.py', '{retired_router}']"
+        in errs_dropped,
+        str(errs_dropped),
     )
 
 

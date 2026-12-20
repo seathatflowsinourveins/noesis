@@ -186,7 +186,7 @@ def test_catalog_rejects_corrupt_schema_duplicate_ids_and_pricing_spoof(tmp_path
     ):
         planner.resolve_workload_pricing(spoofed)
 
-    # Attempting to spoof a lower price override on a pinned override-only frontier model fails.
+    # Embeddings use the same decimal_meter table and cannot be repriced by a workload.
     embed_spoofed = astra.model_copy(
         update={
             "model": "text-embedding-3-large",
@@ -199,7 +199,15 @@ def test_catalog_rejects_corrupt_schema_duplicate_ids_and_pricing_spoof(tmp_path
             ),
         }
     )
-    with pytest.raises(planner.CatalogValidationError, match="pinned frontier rates"):
+    price, override = planner.resolve_workload_pricing(
+        embed_spoofed.model_copy(update={"pricing_override": None, "estimated_input_tokens": 8191})
+    )
+    assert price.input_usd_per_1m == Decimal("0.13")
+    assert price.max_input_tokens == 8191
+    assert override is None
+    with pytest.raises(
+        planner.CatalogValidationError, match="custom pricing_override is disallowed"
+    ):
         planner.resolve_workload_pricing(embed_spoofed)
 
 
@@ -447,6 +455,71 @@ def test_cross_pool_and_multipool_admission_fail_closed(tmp_path: Path) -> None:
     # P0-1: build_utilization_plan(require_ledger=True) rejects multi-pool selection.
     with pytest.raises(planner.CatalogValidationError, match="single pool"):
         planner.build_utilization_plan(env=env_g01, now=clock, require_ledger=True)
+
+
+def test_launch_template_must_bind_its_target_and_required_arguments() -> None:
+    anth = _workload_by_id("w27-promptfoo-pr-eval-builder-anthropic")
+    truncated = anth.fnox_command_template.partition(" --provider")[0]
+    with pytest.raises(planner.CatalogValidationError, match="missing"):
+        planner.validate_workload_policy(
+            anth.model_copy(update={"fnox_command_template": truncated}), env={}
+        )
+
+    catalog = planner.load_workload_catalog()
+    assert len(catalog.workloads) == 9
+    for workload in catalog.workloads:
+        planner.validate_workload_policy(workload, env={})
+        command = workload.fnox_command_template
+        if " inspect eval " in command:
+            required = ("--model",)
+            for extra in ("-T live_audit=true", "--task-args live_model=foo", "--live-model=foo"):
+                with pytest.raises(
+                    (planner.CatalogValidationError, planner.AuthTransportIsolationError)
+                ):
+                    planner.validate_workload_policy(
+                        workload.model_copy(update={"fnox_command_template": f"{command} {extra}"}),
+                        env={},
+                    )
+        elif " --dry-run " in command:
+            required = ("--dry-run", "--workload")
+        else:
+            required = ("--provider", "--model", "--daily-budget-usd")
+        for flag in required:
+            tokens = command.split()
+            idx = tokens.index(flag)
+            part = tokens[idx : idx + (1 if flag == "--dry-run" else 2)]
+            del tokens[idx : idx + len(part)]
+            for reason, mutated in (
+                ("missing", " ".join(tokens)),
+                ("duplicate", command + " " + " ".join(part)),
+            ):
+                with pytest.raises(planner.CatalogValidationError, match=reason):
+                    planner.validate_workload_policy(
+                        workload.model_copy(update={"fnox_command_template": mutated}), env={}
+                    )
+    for original, wrong in (("20.00", "10.00"), ("anthropic", "google"), (anth.model, "other")):
+        with pytest.raises(planner.CatalogValidationError, match="mismatch"):
+            planner.validate_workload_policy(
+                anth.model_copy(
+                    update={
+                        "fnox_command_template": anth.fnox_command_template.replace(original, wrong)
+                    }
+                ),
+                env={},
+            )
+    unknown = "scripts/unlisted.py"
+    with pytest.raises(planner.CatalogValidationError, match="entrypoint"):
+        planner.validate_workload_policy(
+            anth.model_copy(
+                update={
+                    "repo_entrypoint": unknown,
+                    "fnox_command_template": anth.fnox_command_template.replace(
+                        anth.repo_entrypoint, unknown
+                    ),
+                }
+            ),
+            env={},
+        )
 
 
 def test_fnox_command_template_validation_fails_closed(tmp_path: Path) -> None:
@@ -707,11 +780,12 @@ def test_fable_weekly_50_percent_cap_enforced_fail_closed(tmp_path: Path) -> Non
         }
     )
 
+    assert fable_w.model not in planner.ALLOWED_FRONTIER_MODELS_BY_PROVIDER["anthropic"]
     # A reading within the subscription cap cannot admit an unpriced paid model.
     for pct in (Decimal("49.5"), Decimal("50")):
         with pytest.raises(
-            planner.CatalogValidationError,
-            match="missing pricing_override for anthropic/'claude-fable-5-2'",
+            planner.LegacyModelRejectedError,
+            match="Fable is prohibited",
         ):
             planner.admit_workload(fable_w, fable_weekly_utilization_pct=pct, env=env, now=clock)
 
@@ -1545,3 +1619,224 @@ print("OK")
     )
     assert api_res.returncode == 0, f"stdout={api_res.stdout!r}\nstderr={api_res.stderr!r}"
     assert api_res.stdout.strip() == "OK"
+
+
+def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(tmp_path: Path) -> None:
+    """Migrated shared-credit negative control: both workload orders reject joint over-commit."""
+    cat = planner.load_workload_catalog()
+    # Select two distinct Google workloads whose individual 31-day projections each fit
+    # inside a shared $100 usable headroom, while their combined 31-day spend exceeds $100.
+    wl_a = next(
+        w
+        for w in cat.workloads
+        if w.provider == "google" and w.workload_id == "w27-promptfoo-trading-regression-google"
+    )
+    wl_b = next(
+        w
+        for w in cat.workloads
+        if w.provider == "google" and w.workload_id == "w27-dspy-rubric-calibration-google"
+    )
+    # Use a gateway/primary pool coupled to a direct/member pool.
+    gateway_pool = next(p for p in cat.credit_pools if p.pool_id == "WSL-G01")
+    member_pool = next(p for p in cat.credit_pools if p.pool_id == "WSL-G02")
+    wl_direct = wl_a.model_copy(
+        update={
+            "pool_id": member_pool.pool_id,
+            "workload_id": "w115-shared-direct",
+        }
+    )
+    wl_gateway = wl_b.model_copy(
+        update={
+            "pool_id": gateway_pool.pool_id,
+            "workload_id": "w115-shared-gateway",
+        }
+    )
+    cost_a = planner._project_workload_cost(
+        wl_direct,
+        daily_budget_cap_usd=Decimal("20.00"),
+        prior_daily_spend_usd=Decimal("0"),
+        isolated_env_policy={},
+    ).daily_projected_usd * Decimal("31")
+    cost_b = planner._project_workload_cost(
+        wl_gateway,
+        daily_budget_cap_usd=Decimal("20.00"),
+        prior_daily_spend_usd=Decimal("0"),
+        isolated_env_policy={},
+    ).daily_projected_usd * Decimal("31")
+    assert cost_a > Decimal("0") and cost_b > Decimal("0")
+    # Shared usable allowance sits strictly between max(cost_a, cost_b) and cost_a + cost_b.
+    shared_usable = max(cost_a, cost_b) + (min(cost_a, cost_b) / Decimal("2"))
+    shared_usable = shared_usable.quantize(Decimal("0.01"))
+    assert cost_a <= shared_usable and cost_b <= shared_usable
+    assert cost_a + cost_b > shared_usable
+    tight_balance = str(shared_usable + BANKED_API_POOL_FLOOR_USD)
+    tight_cap = str(shared_usable + Decimal("10.00"))
+    updated_pools = []
+    for p in cat.credit_pools:
+        if p.pool_id == gateway_pool.pool_id:
+            updated_pools.append(
+                p.model_copy(
+                    update={
+                        "credit_balance_usd": tight_balance,
+                        "monthly_cap_usd": tight_cap,
+                        "shared_credit_member_pool_ids": (member_pool.pool_id,),
+                    }
+                )
+            )
+        elif p.pool_id == member_pool.pool_id:
+            updated_pools.append(
+                p.model_copy(
+                    update={
+                        "credit_balance_usd": tight_balance,
+                        "monthly_cap_usd": tight_cap,
+                    }
+                )
+            )
+        else:
+            updated_pools.append(p)
+
+    # Order 1: direct first, gateway second -> fails closed!
+    cat_direct_first = cat.model_copy(
+        update={
+            "credit_pools": tuple(updated_pools),
+            "workloads": (wl_direct, wl_gateway),
+        }
+    )
+    with pytest.raises(DailyBudgetExceededError, match="Shared credit pool WSL-G01"):
+        planner.build_utilization_plan(
+            catalog=cat_direct_first,
+            daily_budget_usd=Decimal("20.00"),
+            env=_clean_env(tmp_path),
+        )
+
+    # Order 2: gateway first, direct second -> ALSO fails closed!
+    cat_gateway_first = cat.model_copy(
+        update={
+            "credit_pools": tuple(updated_pools),
+            "workloads": (wl_gateway, wl_direct),
+        }
+    )
+    with pytest.raises(DailyBudgetExceededError, match="Shared credit pool WSL-G01"):
+        planner.build_utilization_plan(
+            catalog=cat_gateway_first,
+            daily_budget_usd=Decimal("20.00"),
+            env=_clean_env(tmp_path),
+        )
+
+    # The member alone overdraws a shared Anthropic balance. The prohibited
+    # variant must fail before the planner can price it or project that balance.
+    anth = _workload_by_id("w27-dspy-catalyst-classifier-anthropic")
+    linked = tuple(
+        pool.model_copy(
+            update={"credit_balance_usd": "25.01", "shared_credit_member_pool_ids": (anth.pool_id,)}
+        )
+        if pool.pool_id == "WSL-A01"
+        else pool
+        for pool in cat.credit_pools
+    )
+    coupled = cat.model_copy(update={"workloads": (anth,), "credit_pools": linked})
+    with pytest.raises(DailyBudgetExceededError, match="Shared credit pool WSL-A01"):
+        planner.build_utilization_plan(catalog=coupled, env={})
+    forbidden = anth.model_copy(
+        update={
+            "model": "claude-fable-5-2",
+            "fnox_command_template": anth.fnox_command_template.replace(
+                anth.model, "claude-fable-5-2"
+            ),
+        }
+    )
+    invalid = coupled.model_copy(update={"workloads": (forbidden,)})
+    with pytest.raises(planner.FableUtilizationCapExceededError):
+        planner.build_utilization_plan(catalog=invalid, env={}, fable_weekly_utilization_pct=51)
+    with pytest.raises(planner.LegacyModelRejectedError, match="Fable is prohibited"):
+        planner.build_utilization_plan(catalog=invalid, env={}, fable_weekly_utilization_pct=50)
+
+    # Self-reference and unknown member links fail closed.
+    bad_self = {
+        p.pool_id: p.model_copy(update={"shared_credit_member_pool_ids": (p.pool_id,)})
+        if p.pool_id == "WSL-G01"
+        else p
+        for p in cat.credit_pools
+    }
+    with pytest.raises(planner.CatalogValidationError, match="must not self-reference"):
+        planner._validate_shared_credit_links(bad_self)
+    bad_unknown = {
+        p.pool_id: p.model_copy(update={"shared_credit_member_pool_ids": ("WSL-G99",)})
+        if p.pool_id == "WSL-G01"
+        else p
+        for p in cat.credit_pools
+    }
+    with pytest.raises(
+        planner.CatalogValidationError, match="unknown shared_credit_member_pool_id"
+    ):
+        planner._validate_shared_credit_links(bad_unknown)
+
+    # Nested shared-credit membership (G01 -> G02 -> G03) fails closed.
+    bad_nested = {
+        p.pool_id: (
+            p.model_copy(update={"shared_credit_member_pool_ids": ("WSL-G02",)})
+            if p.pool_id == "WSL-G01"
+            else p.model_copy(update={"shared_credit_member_pool_ids": ("WSL-G03",)})
+            if p.pool_id == "WSL-G02"
+            else p
+        )
+        for p in cat.credit_pools
+    }
+    with pytest.raises(planner.CatalogValidationError, match="must not nest"):
+        planner._validate_shared_credit_links(bad_nested)
+
+    # Single-workload admit_workload enforces the shared credit ceiling too.
+    admit_pool = gateway_pool.model_copy(
+        update={
+            "credit_balance_usd": str(BANKED_API_POOL_FLOOR_USD + Decimal("0.50")),
+            "monthly_cap_usd": "0.50",
+            "shared_credit_member_pool_ids": (member_pool.pool_id,),
+        }
+    )
+    admit_member = member_pool.model_copy(
+        update={
+            "credit_balance_usd": "100.00",
+            "monthly_cap_usd": "50.00",
+        }
+    )
+    admit_pools = tuple(
+        admit_pool if p.pool_id == "WSL-G01" else admit_member if p.pool_id == "WSL-G02" else p
+        for p in cat.credit_pools
+    )
+    admit_cat = cat.model_copy(update={"credit_pools": admit_pools})
+    _, env_g02, clock = _open_pool(
+        tmp_path, label="WSL-G02", monthly_cap_usd="50.00", metered_balance_usd="100.00"
+    )
+    with pytest.raises(DailyBudgetExceededError, match="Shared credit pool WSL-G01"):
+        planner.admit_workload(
+            wl_direct,
+            catalog=admit_cat,
+            env=env_g02,
+            now=clock,
+            daily_budget_usd=Decimal("20.00"),
+            monthly_cap_usd=Decimal("50.00"),
+        )
+
+    # Ledger-backed build_utilization_plan also enforces resolved effective monthly_cap_usd.
+    plan_pool = gateway_pool.model_copy(
+        update={
+            "credit_balance_usd": "150.00",
+            "monthly_cap_usd": "100.00",
+            "shared_credit_member_pool_ids": (member_pool.pool_id,),
+        }
+    )
+    plan_pools = tuple(
+        plan_pool if p.pool_id == "WSL-G01" else admit_member if p.pool_id == "WSL-G02" else p
+        for p in cat.credit_pools
+    )
+    plan_cat = cat.model_copy(update={"credit_pools": plan_pools, "workloads": (wl_direct,)})
+    with pytest.raises(DailyBudgetExceededError, match="exceeds monthly cap USD 28.00"):
+        planner.build_utilization_plan(
+            catalog=plan_cat,
+            workload_ids=(wl_direct.workload_id,),
+            env=env_g02,
+            now=clock,
+            daily_budget_usd=Decimal("20.00"),
+            monthly_cap_usd=Decimal("28.00"),
+            require_ledger=True,
+        )

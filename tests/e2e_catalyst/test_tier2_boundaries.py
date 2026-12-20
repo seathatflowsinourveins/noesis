@@ -944,16 +944,19 @@ def test_t2_f6_02_dspy_disk_cache_remains_disabled() -> None:
     assert res["enable_disk_cache"] is False
 
 
-def test_t2_f6_03_unreachable_omniroute_returns_none_never_fabricates() -> None:
-    """T2-F6-03: Unreachable loopback OmniRoute returns None scores and never fabricates."""
-    dspy_res = run_live_dspy_reflection(
-        {"optuna": {}, "paper_farm": {}, "inspect": {}},
-        api_base="http://127.0.0.1:59999/v1",
-        offline=False,
+def test_t2_f6_03_unreachable_omniroute_returns_none_never_fabricates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse DSPy before any HTTP request, including when given an unreachable URL."""
+    monkeypatch.setattr(
+        "http.client.HTTPConnection.request", lambda *a, **kw: pytest.fail("network")
     )
-    assert dspy_res["executed_live"] is False
-    assert dspy_res["status"] == "endpoint_unreachable"
-    assert dspy_res["metric_score"] is None
+    with pytest.raises(PermissionError):
+        run_live_dspy_reflection(
+            {"optuna": {}, "paper_farm": {}, "inspect": {}},
+            api_base="http://127.0.0.1:59999/v1",
+            offline=False,
+        )
 
 
 def test_t2_f6_04_xerj_384d_vs_768d_refuses_inplace_overwrite_without_reindex() -> None:

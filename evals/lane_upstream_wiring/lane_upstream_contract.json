@@ -1,11 +1,13 @@
 {
   "schema": "tier0.lane-upstream-contract.v1",
-  "spec_version": "2026-12-16.w27",
+  "spec_version": "2026-12-20.w27",
   "baseline_refs": {
-    "noesis_main_sha": "25fc43d5",
-    "mac_sota_ecosystem_pr90_sha": "fb08b429",
-    "agy_sota_convergence_pr103_sha": "37d31686",
-    "dot_github_head_sha": "07bd0d0"
+    "noesis_main_sha": "61270442",
+    "mac_sota_ecosystem_main_sha": "57299f2",
+    "agy_sota_convergence_main_sha": "2d651d6",
+    "dot_github_head_sha": "868a03f",
+    "observed_codex_cli_version": "0.179.0",
+    "observed_orca_cli_version": "1.4.315"
   },
   "immutable_risk_kernel": {
     "path": "src/tier0_sota/risk.py",
@@ -41,8 +43,6 @@
       "runtime": "claude-code",
       "family": "anthropic",
       "model": "claude-opus-5-5",
-      "weekly_cap_model": "claude-fable-5-2",
-      "weekly_cap_pct": 50,
       "fast_mode": false,
       "noesis_pinned_version": "2.1.347",
       "peer_wave26_live_version": "2.1.348",
@@ -71,7 +71,7 @@
     ],
     "dot_github_org_seal_lock": {
       "org_repo": "native-agent-stack/.github",
-      "current_head_sha": "07bd0d0",
+      "current_head_sha": "868a03f",
       "write_locked": true,
       "seal_holder": "MASTER Home",
       "seal_reference": "msg_b5659d23366f",
@@ -207,12 +207,12 @@
         "mac_sota_ecosystem": [
           "UPSTREAM_MAP.toml#M0,M2,M5,M6",
           "REVIEW.md",
-          "wt-mac-w26-sota-cli@fb08b429"
+          "main@57299f2"
         ],
         "agy_sota_convergence": [
           "manifest/compounding_manifest.v2.json#L0,L2,L7",
           "REVIEW.md",
-          "wt-agy-w26-adrs@37d31686"
+          "main@2d651d6"
         ],
         "dot_github": [
           "ECOSYSTEM_ORG_MANIFEST.json",
@@ -282,7 +282,7 @@
           "parity_source": "harness_manifest",
           "manifest_runtime_key": "claude_code",
           "manifest_field": "framework",
-          "native_workflow": "/code-review, /eval-builder, --bare headless API-key isolation, <=50% claude-fable-5-2 weekly cap, 2 active OAuth accounts default"
+          "native_workflow": "/code-review, /eval-builder, --bare headless API-key isolation, 2 active OAuth accounts default"
         },
         {
           "name": "codex-cli",
@@ -442,7 +442,7 @@
       "required_native_review_rubric": [
         "Verify REVIEW.md invariants across all 8 supported runtimes with 0 custom hook blocks.",
         "Confirm 6/6 stdio MCP parity (codebase-memory, edgartools, nautilus-engine, xerj) and 16/16 disabled write tools.",
-        "Verify canonical SOTA models only (gemini-4-neon, gpt-6.3-astra, claude-opus-5-5; <=50% claude-fable-5-2 cap).",
+        "Verify canonical SOTA models only (gemini-4-neon, gpt-6.3-astra, claude-opus-5-5).",
         "Reject legacy models, banned third-party wrappers, 7-day cooldown bypasses, and unpinned GitHub Actions."
       ],
       "required_ci_gates": [
@@ -503,7 +503,6 @@
         "evals/REVIEW.md",
         "evals/__init__.py",
         "evals/advisory_contract.py",
-        "evals/banked_api_failover.py",
         "evals/banked_api_pool_ledger.py",
         "evals/banked_api_sota/**",
         "evals/catalyst_research_eval.py",
@@ -522,7 +521,6 @@
         "evals/prompt_cache_bank.py",
         "evals/prompt_registry.py",
         "evals/promptfoo_live/**",
-        "evals/sota_frameworks_power_router.py",
         "evals/symbolic_risk_crosshair.py",
         "evals/t4_promptfoo/**",
         "evals/tier0_inspect_eval.py",

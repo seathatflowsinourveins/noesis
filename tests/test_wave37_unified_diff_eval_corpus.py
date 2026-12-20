@@ -216,6 +216,7 @@ def test_worst_case_decimal_budget_guard_mathematically_prevents_overshoot() -> 
     from evals.pr_review_eval_v2 import meter_and_grade
 
     assert not hasattr(meter_and_grade, "WorstCaseDecimalBudgetGuard")
+    assert not (REPO_ROOT / "evals/banked_api_failover.py").exists()
     assert not hasattr(meter_and_grade, "FRONTIER_PRICING")
     for n, out, expected in [(10000, 1000, "0.12"), (100000, 4096, "0.96384")]:
         profile = validate_reviewer_model_policy(
@@ -393,3 +394,26 @@ def test_review_md_upgrade_patch_doc_covers_all_three_target_contracts() -> None
         "WorstCaseDecimalBudgetGuard",
     ):
         assert required in text, f"Missing expected reference {required!r} in W37 patch doc"
+
+
+def test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor() -> None:
+    """Standalone PR review on gemini-4-carbon enforces >= 8192 token floor (fail-closed)."""
+    from evals.pr_review_eval_v2 import validate_reviewer_model_policy
+
+    for tokens in (4096, 8191):
+        with pytest.raises(ValueError, match="8192"):
+            validate_reviewer_model_policy(
+                "gemini-4-carbon",
+                total_input_tokens=1000,
+                max_output_tokens=tokens,
+                effort_or_thinking="high",
+            )
+    for standalone, tokens in ((True, 8192), (False, 4096)):
+        profile = validate_reviewer_model_policy(
+            "gemini-4-carbon",
+            total_input_tokens=1000,
+            max_output_tokens=tokens,
+            effort_or_thinking="high",
+            standalone_pr_review=standalone,
+        )
+        assert profile.input_usd_per_1m == Decimal(4)

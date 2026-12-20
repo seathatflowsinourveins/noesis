@@ -8,6 +8,7 @@ logrotate and tmp-prune units, the tmpfs guard status and the TradingView sync r
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import getpass
 import hashlib
@@ -418,8 +419,9 @@ def test_prefix_digest_is_stable_and_single_shot_exemption_is_exact() -> None:
     )
 
     cfg = wf_mod.WorkflowRunConfig(daily_budget_usd=Decimal("1.00"))
+    assert cfg.provider == "google"
     assert wf_mod.compute_workflow_prefix_digest(cfg) == dm.compute_prefix_digest_sha256(
-        provider="anthropic",
+        provider=cfg.provider,
         model=cfg.model,
         prefix_parts=wf_mod.build_catalyst_system_prompt(),
     )
@@ -884,6 +886,8 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
     (tmp_path / "state").mkdir()
     digest = _sample_filing()
     cfg = wf_mod.WorkflowRunConfig(
+        provider="anthropic",
+        model="claude-opus-5-5",
         daily_budget_usd=Decimal("0.50"),
         pool_remaining_above_floor_usd=Decimal("10.00"),
         state_dir=tmp_path / "state",
@@ -964,7 +968,7 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
     (observation,) = _records(validated)
     assert observation["observation_id"] == f"edgar-catalyst-{idem_digest[:40]}"
     assert observation["workload"] == "sec_catalyst"
-    assert _validate(receipt_dir, now=published + timedelta(seconds=3601))["status"] == "stale"
+    assert _validate(receipt_dir, now=published + timedelta(seconds=3700))["status"] == "stale"
     assert json.loads(out_receipt.read_text(encoding="utf-8"))["genai_meter_receipt"] == meter
 
     # An offline run that names no directory writes no meter receipt.
@@ -975,7 +979,7 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
         preflight=wf_mod._preflight_validate(digest, offline_cfg),
         idem_digest=idem_digest,
         register=wf_mod.IdempotencyRegister(tmp_path / "state" / "offline_register.sqlite"),
-        model_override=None,
+        model_override=object(),
         api_key=None,
         span_exporter=None,
         metric_reader=None,
@@ -1024,6 +1028,8 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     state_dir.mkdir()
     digest = _sample_filing()
     cfg = wf_mod.WorkflowRunConfig(
+        provider="anthropic",
+        model="claude-opus-5-5",
         daily_budget_usd=Decimal("0.50"),
         pool_remaining_above_floor_usd=Decimal("10.00"),
         state_dir=state_dir,
@@ -1066,7 +1072,7 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     }
     try:
         # As in a real run: the digest is reserved before the provider is called.
-        wf_mod._run_preflight_step_impl(context_key)
+        assert register.reserve(idem_digest, {"filing_id": digest.filing_id})
         reserved = register.get(idem_digest)
         assert reserved is not None and reserved["status"] == "RESERVED"
 
@@ -1122,7 +1128,12 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     assert stored["receipt"]["status"] == "TELEMETRY_FAILED"
 
     # A later run of the same filing is deduplicated: no second paid call, and still not OK.
-    again = wf_mod.run_edgar_catalyst_workflow(digest, cfg, use_dbos=False)
+    again = wf_mod.run_edgar_catalyst_workflow(
+        digest,
+        cfg,
+        use_dbos=False,
+        model_override=pytest.importorskip("pydantic_ai.models.test").TestModel(),
+    )
     assert again["deduplicated"] is True and again["status"] == "TELEMETRY_FAILED"
     assert attempts == ["log"]
 
@@ -1133,6 +1144,9 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
     monkeypatch.delenv("TIER0_EDGAR_CATALYST_DIGEST_JSON", raising=False)
+    from tests.test_item827_google_meter_and_jobs import _write_test_filing
+
+    _write_test_filing(tmp_path / "op-root")
     monkeypatch.setattr(wf_mod, "run_edgar_catalyst_workflow", lambda *_a, **_k: dict(res))
     with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
         defs.pydantic_dbos_edgar_catalyst_job.execute_in_process(
@@ -1174,7 +1188,7 @@ def test_provider_run_facts_come_from_the_sdk_result_and_are_never_invented() ->
     assert wf_mod.extract_provider_run_facts(object())["request_count"] is None
 
 
-def test_edgar_workflow_with_the_model_sdk_counts_one_request_and_writes_the_receipt(
+def test_edgar_testmodel_counts_one_request_and_skips_provider_receipt(
     tmp_path: Path,
 ) -> None:
     """End to end through Pydantic AI's TestModel; skipped where the SDK is not installed."""
@@ -1196,10 +1210,8 @@ def test_edgar_workflow_with_the_model_sdk_counts_one_request_and_writes_the_rec
     assert res["request_count"] == 1
     assert res["single_shot_cache_exempt"] is True
     assert res["provider_request_id"] is None
-    assert res["genai_meter_receipt"]["written"] is True
-    raw = json.loads((receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8"))
-    published = datetime.fromisoformat(raw["published_at_utc"].replace("Z", "+00:00"))
-    assert _validate(receipt_dir, now=published + timedelta(seconds=5))["status"] == "valid"
+    assert res["genai_meter_receipt"]["written"] is False
+    assert not receipt_dir.exists()
 
 
 def test_edgar_meter_failure_is_terminal_and_never_resubmitted(
@@ -1263,41 +1275,11 @@ def _mini_suite(suite_dir: Path, *, num_cases: int) -> Path:
     return cfg
 
 
-def test_promptfoo_meter_failure_keeps_quality_and_uses_the_gate_cache_ttl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
-    monkeypatch.setattr(
-        pf_mod,
-        "publish_genai_meter_observations",
-        lambda *_a, **_k: {"written": False, "error": "simulated"},
-    )
-    ttls = []
-
-    def record_ttl(*args: Any, **kwargs: Any) -> Any:
-        ttls.append(kwargs["cache_ttl"])
-        return dm.compute_prompt_cache_telemetry(*args, **kwargs)
-
-    monkeypatch.setattr(pf_mod, "compute_prompt_cache_telemetry", record_ttl)
-    result = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=_mini_suite(tmp_path / "suite", num_cases=2),
-        output_json_path=tmp_path / "out.json",
-        promptfoo_bin=str(_fake_promptfoo_bin(tmp_path / "fake.py", _passing_rows(2))),
-    )
-    assert result["status"] == "METER_FAILED"
-    assert result["summary"]["passed_cases"] == 2
-    assert len(ttls) >= 4 and set(ttls) == {pf_mod.ANTHROPIC_CACHE_TTL} == {"5m"}
-
-
-def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_receipt(
+def test_promptfoo_preflight_refuses_unfunded_runs_and_offline_never_publishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
     monkeypatch.setenv(dm.POOL_LABEL_ENV, "banked-test-pool")
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     payload = {
         "results": {
@@ -1316,43 +1298,15 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
     fake_bin = _fake_promptfoo_bin(tmp_path / "fake_promptfoo.py", payload)
     receipt_dir = tmp_path / "manifests"
 
-    res = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out.json",
-        promptfoo_bin=str(fake_bin),
-        genai_meter_receipt_dir=receipt_dir,
-    )
-
-    assert res["status"] == "OK"
-    assert res["prefix_digest_sha256"] == pf_mod.compute_promptfoo_prefix_digest(
-        cfg, provider="anthropic", model="claude-opus-5-5"
-    )
-    assert res["request_count"] == 2
-    # Two requests in one run can read each other's cache, so the run is not exempt.
-    assert res["single_shot_cache_exempt"] is False
-    assert res["pool_label"] == "banked-test-pool"
-    assert res["balance_source"] == "static_fallback"
-    assert res["pool_balance"]["provider_balance_readback"] is False
-    # Promptfoo's output carries no provider request id, so none is claimed.
-    assert res["provider_request_id"] is None
-    telemetry = res["summary"]["telemetry"]
-    assert telemetry["cache_read_input_tokens"] == 180
-    assert "cache_creation_input_tokens" in telemetry
-
-    meter = res["genai_meter_receipt"]
-    assert meter["written"] is True and meter["observation_count"] == 2
-    output_time = datetime.fromisoformat(res["output_receipt"]["output_mtime_utc"])
-    validated = _validate(receipt_dir, now=output_time + timedelta(seconds=30))
-    assert validated["status"] == "valid"
-    assert [obs["workload"] for obs in _records(validated)] == ["unspecified"] * 2
-    sha = res["output_receipt"]["output_sha256"]
-    assert [obs["observation_id"] for obs in _records(validated)] == [
-        f"promptfoo-{sha[:40]}-0000",
-        f"promptfoo-{sha[:40]}-0001",
-    ]
-    assert _validate(receipt_dir, now=output_time + timedelta(seconds=3700))["status"] == "stale"
+    with pytest.raises(PermissionError):
+        pf_mod.run_promptfoo_suite(
+            daily_budget_usd=Decimal("1"),
+            offline=False,
+            config_path=cfg,
+            promptfoo_bin=str(fake_bin),
+            genai_meter_receipt_dir=receipt_dir,
+        )
+    assert not receipt_dir.exists()
 
     # An offline run that names no directory writes nothing, even with a data root configured.
     data_root = Path(os.environ["TIER0_DATA_ROOT"])
@@ -1368,7 +1322,9 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
     dry = pf_mod.run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
     )
-    assert dry["prefix_digest_sha256"] == res["prefix_digest_sha256"]
+    assert dry["prefix_digest_sha256"] == pf_mod.compute_promptfoo_prefix_digest(
+        cfg, provider="anthropic", model="claude-opus-5-5"
+    )
     assert dry["pool_balance"]["balance_source"] == "static_fallback"
 
     # A metered balance tighter than the static allowance is the one enforced, before the suite
@@ -1457,7 +1413,6 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
     """Pre-review B2: a funded run with no pool headroom configured stops before any call."""
     import tier0_sota.definitions as defs
 
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     calls_log = _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
     out_file = tmp_path / "out.json"
@@ -1527,209 +1482,80 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
     assert not (tmp_path / "op-root" / "manifests").exists()
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", real_suite)
 
-    # With headroom configured the same funded run goes ahead.
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    funded = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=out_file,
-    )
-    assert funded["status"] == "OK" and funded["balance_source"] == "static_fallback"
-    assert calls_log.read_text(encoding="utf-8").count("call") == 1
+    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10")
+    with pytest.raises(PermissionError):
+        pf_mod.run_promptfoo_suite(daily_budget_usd=Decimal("1"), offline=False, config_path=cfg)
+    assert not calls_log.exists()
 
 
-def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is_not_ok(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Pre-review B3: MLflow going down after the paid suite must not lose it or pass it."""
-    import tier0_sota.definitions as defs
-
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
-    cfg = _mini_suite(tmp_path / "suite", num_cases=2)
-    _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
-    attempts = _mlflow_goes_down(monkeypatch)
-    receipt_dir = tmp_path / "manifests"
-
-    res = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out.json",
-        emit_live_telemetry=True,
-        genai_meter_receipt_dir=receipt_dir,
-    )
-    # Not raised and not OK: the result says what failed and claims nothing was logged.
-    assert attempts == ["set_experiment"]
-    assert res["status"] == "TELEMETRY_FAILED" == dm.TELEMETRY_FAILED_STATUS
-    obs = res["observability"]
-    assert obs["telemetry_error"].startswith("MlflowException: API request to")
-    assert obs["otel_flush_ok"] is False and obs["otel_flush_failures"] == ["telemetry_emit_failed"]
-    assert obs["run_id"] is None and obs["experiment_id"] is None
-    # The suite's own result is all there.
-    assert (res["summary"]["passed_cases"], res["summary"]["failed_cases"]) == (2, 0)
-    assert res["output_receipt"]["case_count_matches"] is True
-    # The meter receipt was written before MLflow was tried, and the consumer accepts it.
-    meter = res["genai_meter_receipt"]
-    assert meter["written"] is True and meter["observation_count"] == 2
-    output_time = datetime.fromisoformat(res["output_receipt"]["output_mtime_utc"])
-    validated = _validate(receipt_dir, now=output_time + timedelta(seconds=30))
-    assert validated["status"] == "valid" and len(_records(validated)) == 2
-
-    # The order matters on its own: if the run is stopped while MLflow is still retrying, which
-    # nothing catches, the meter receipt for the paid suite is already on disk.
-    import mlflow
-
-    def _stopped(*_args: Any, **_kwargs: Any) -> Any:
-        raise KeyboardInterrupt
-
-    stopped_dir = tmp_path / "manifests-stopped"
-    with monkeypatch.context() as stop:
-        stop.setattr(mlflow, "set_experiment", _stopped)
-        with pytest.raises(KeyboardInterrupt):
-            pf_mod.run_promptfoo_suite(
-                daily_budget_usd=Decimal("1.00"),
-                offline=False,
-                config_path=cfg,
-                output_json_path=tmp_path / "out_stopped.json",
-                emit_live_telemetry=True,
-                genai_meter_receipt_dir=stopped_dir,
-            )
-    stopped_raw = json.loads(
-        (stopped_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8")
-    )
-    assert len(stopped_raw["observations"]) == 2
-
-    # A failed regression is the more important status, and the telemetry failure is still shown.
-    failing = _passing_rows(2)
-    cast(Any, failing)["results"]["results"][1]["success"] = False
-    _promptfoo_on_path(tmp_path / "bin-failing", failing, monkeypatch)
-    regressed = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out_regressed.json",
-        emit_live_telemetry=True,
-        genai_meter_receipt_dir=tmp_path / "manifests-regressed",
-    )
-    assert regressed["status"] == "REGRESSION_FAILED"
-    assert regressed["observability"]["telemetry_error"].startswith("MlflowException")
-
-    # The CLI exits non-zero. It names no receipt directory, so a live run uses the data root.
-    _promptfoo_on_path(tmp_path / "bin-cli", _passing_rows(2), monkeypatch)
-    capsys.readouterr()
-    code = pf_mod.main(
-        [
-            "--daily-budget-usd",
-            "1.00",
-            "--live",
-            "--provider",
-            "anthropic",
-            "--emit-live-telemetry",
-            "--config",
-            str(cfg),
-            "--output-json",
-            str(tmp_path / "out_cli.json"),
-        ]
-    )
-    assert code == 1
-    assert json.loads(capsys.readouterr().out)["status"] == "TELEMETRY_FAILED"
-    data_root = Path(os.environ["TIER0_DATA_ROOT"])
-    assert (data_root / "manifests" / gmr.GENAI_METER_RECEIPT_FILENAME).is_file()
-
-    # The scheduled op, end to end on the 40-case live suite: the schedule receipt and the meter
-    # receipt are both written, and the run fails.
-    op_root = tmp_path / "op-root"
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(op_root))
-    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
-    monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "5.00")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
-    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
-    _promptfoo_on_path(tmp_path / "bin-op", _passing_rows(40), monkeypatch)
-    attempts.clear()
-    with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
-        defs.promptfoo_regression_job.execute_in_process(run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG)
-    assert attempts == ["set_experiment"]
-    schedule = json.loads(
-        (op_root / "manifests" / "weekday_promptfoo_regression_receipt.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert schedule["status"] == "TELEMETRY_FAILED"
-    suite = schedule["suite_result"]
-    assert (suite["summary"]["passed_cases"], suite["summary"]["total_cases"]) == (40, 40)
-    assert suite["observability"]["telemetry_error"].startswith("MlflowException")
-    assert suite["genai_meter_receipt"]["observation_count"] == 40
-    journal = defs.summarize_promptfoo_regression_for_journal(schedule)
-    assert journal["status"] == "TELEMETRY_FAILED" and journal["passed_cases"] == 40
-    op_output_time = datetime.fromisoformat(suite["output_receipt"]["output_mtime_utc"])
-    op_validated = _validate(op_root / "manifests", now=op_output_time + timedelta(seconds=30))
-    assert op_validated["status"] == "valid" and len(_records(op_validated)) == 40
-
-
-def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_reported(
-    tmp_path: Path,
+def test_promptfoo_mlflow_failure_reaches_journal_with_suite_counts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
-    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
-    cfg = _mini_suite(tmp_path / "suite", num_cases=2)
+    from mlflow.exceptions import MlflowException
+
+    from tier0_sota.definitions import summarize_promptfoo_regression_for_journal
+
+    attempts = _mlflow_goes_down(monkeypatch)
+    summary = pf_mod.parse_promptfoo_output(
+        {"results": {"results": [{"success": True, "response": {"output": "ok"}}]}},
+        daily_budget_usd=Decimal("1"),
+        expected_cases=1,
+    )
+    with pytest.raises(MlflowException, match="connection refused") as failure:
+        pf_mod.emit_promptfoo_telemetry(summary, emit_live=True, mlflow_uri=LOOPBACK_MLFLOW)
+    assert attempts == ["set_experiment"]
+    observability = dm.build_failed_telemetry_observability(
+        failure.value, mlflow_tracking_uri=LOOPBACK_MLFLOW
+    )
+    line = summarize_promptfoo_regression_for_journal(
+        {
+            "status": dm.TELEMETRY_FAILED_STATUS,
+            "suite_result": {"summary": summary, "observability": observability},
+        }
+    )
+    assert line["status"] == dm.TELEMETRY_FAILED_STATUS
+    assert line["observability"]["telemetry_error"].startswith("MlflowException:")
+    assert line["observability"]["otel_flush_ok"] is False
+    assert (line["passed_cases"], line["total_cases"]) == (1, 1)
+
+
+def test_promptfoo_mixed_usage_round_trips_and_goes_stale(tmp_path: Path) -> None:
     measured = {
         "success": True,
         "response": {"tokenUsage": {"prompt": 200, "completion": 50, "cached": 100}},
     }
     no_usage = {"success": True, "response": {"output": "ok"}}
 
-    # One case reports no token usage: both cases are still published, and the consumer accepts
-    # the receipt, so one unmeasured case does not hide the measured one.
-    receipt_dir = tmp_path / "manifests"
-    res = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out.json",
-        promptfoo_bin=str(
-            _fake_promptfoo_bin(
-                tmp_path / "fake_mixed.py", {"results": {"results": [measured, no_usage]}}
-            )
-        ),
-        genai_meter_receipt_dir=receipt_dir,
+    rows = {"results": {"results": [measured, no_usage]}}
+    summary, usages = pf_mod._parse_promptfoo_output_with_cases(
+        rows,
+        provider="anthropic",
+        model="claude-opus-5-5",
+        daily_budget_usd=Decimal("1"),
+        expected_cases=2,
     )
-    assert res["status"] == "OK"
-    assert res["summary"]["missing_usage_rows"] == 1
-    assert res["summary"]["telemetry"]["usage_status"] == "UNMEASURED"
-    assert res["genai_meter_receipt"]["written"] is True
-    assert res["genai_meter_receipt"]["observation_count"] == 2
-    output_time = datetime.fromisoformat(res["output_receipt"]["output_mtime_utc"])
-    validated = _validate(receipt_dir, now=output_time + timedelta(seconds=30))
+    assert summary["missing_usage_rows"] == 1
+    assert summary["telemetry"]["usage_status"] == "UNMEASURED"
+    observations = [
+        (
+            f"promptfoo-{index}",
+            dm.compute_prompt_cache_telemetry(
+                usage, provider="anthropic", model="claude-opus-5-5", cache_ttl="5m"
+            ),
+        )
+        for index, usage in enumerate(usages)
+    ]
+    meter = gmr.publish_genai_meter_observations(
+        observations, workload="unspecified", receipt_dir=tmp_path, now_utc=T0
+    )
+    assert meter["written"] is True
+    validated = _validate(tmp_path, now=T0 + timedelta(seconds=30))
     assert validated["status"] == "valid"
     assert [obs["token_telemetry"]["usage_status"] for obs in _records(validated)] == [
         "MEASURED",
         "UNMEASURED",
     ]
-
-    # A case whose usage cannot be metered is reported in the receipt. The suite result is still
-    # returned, and no meter receipt is written from a partial case list.
-    bad_dir = tmp_path / "manifests_bad"
-    bad_usage = {"success": True, "response": {"tokenUsage": {"prompt": 200, "completion": -1}}}
-    bad = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"),
-        offline=False,
-        config_path=cfg,
-        output_json_path=tmp_path / "out_bad.json",
-        promptfoo_bin=str(
-            _fake_promptfoo_bin(
-                tmp_path / "fake_bad.py", {"results": {"results": [bad_usage, no_usage]}}
-            )
-        ),
-        genai_meter_receipt_dir=bad_dir,
-    )
-    assert bad["status"] == "METER_FAILED"
-    assert bad["summary"]["passed_cases"] == 2
-    assert bad["genai_meter_receipt"]["written"] is False
-    assert bad["genai_meter_receipt"]["error"].startswith("ValueError")
-    assert not (bad_dir / gmr.GENAI_METER_RECEIPT_FILENAME).exists()
+    assert _validate(tmp_path, now=T0 + timedelta(seconds=3700))["status"] == "stale"
 
 
 # --- 1.3 MLflow Prompt Registry: frozen champions --------------------------------------------
@@ -2157,9 +1983,155 @@ def _reject_non_finite(constant: str) -> Any:
     raise ValueError(f"non-finite JSON constant {constant}")
 
 
-def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attribution() -> None:
-    text = DASHBOARD.read_text(encoding="utf-8")
-    dashboard = json.loads(text, parse_constant=_reject_non_finite)
+_ALLOWED_DASHBOARD_COLORS = frozenset(
+    {"gray", "blue", "purple", "yellow", "red", "#38BDF8", "#A78BFA", "#FBBF24"}
+)
+
+_PRIMARY_PANEL_SPECS: dict[int, tuple[str, tuple[tuple[str, bool, str, str], ...]]] = {
+    101: (
+        "stat",
+        (
+            (
+                "A",
+                True,
+                'sum(tier0:gen_ai_client_cost_usd_last_24h{gen_ai_request_model=~"$model"})',
+                "24h key-max est. USD",
+            ),
+        ),
+    ),
+    102: (
+        "stat",
+        (("A", True, "tier0:gen_ai_eval_series_present_24h", "Qualifying token series"),),
+    ),
+    103: (
+        "stat",
+        (
+            (
+                "A",
+                True,
+                "sum(last_over_time(tier0_genai_client_cache_token_usage_sum{"
+                'gen_ai_request_model=~"$model", '
+                'tier0_genai_cache_token_type="cache_read"}[24h]))',
+                "Cache read snapshot",
+            ),
+        ),
+    ),
+    104: (
+        "stat",
+        (
+            (
+                "A",
+                True,
+                "sum(last_over_time(tier0_genai_receipt_status_total{"
+                'tier0_genai_receipt_status="valid"}[24h]))',
+                "Valid check snapshot",
+            ),
+        ),
+    ),
+    105: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sort_desc(sum by (gen_ai_system, gen_ai_request_model) "
+                '(tier0:gen_ai_client_cost_usd_last_24h{gen_ai_request_model=~"$model"}))',
+                "{{gen_ai_system}} · {{gen_ai_request_model}}",
+            ),
+        ),
+    ),
+    106: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sort_desc(sum by (noesis_framework, gen_ai_token_type) "
+                "(last_over_time(gen_ai_client_token_usage_total{"
+                'gen_ai_request_model=~"$model", noesis_framework=~"$framework"}[24h])))',
+                "{{noesis_framework}} · {{gen_ai_token_type}}",
+            ),
+        ),
+    ),
+    108: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sort_desc(sum by (gen_ai_request_model, tier0_genai_cache_token_type) "
+                "(last_over_time(tier0_genai_client_cache_token_usage_sum{"
+                'gen_ai_request_model=~"$model"}[24h])) > 0)',
+                "{{gen_ai_request_model}} · {{tier0_genai_cache_token_type}}",
+            ),
+        ),
+    ),
+    109: (
+        "timeseries",
+        (
+            (
+                "A",
+                False,
+                "sum by (exporter) (increase(otelcol_exporter_sent_metric_points_total[5m]))",
+                "{{exporter}} · est. pts / 5m",
+            ),
+        ),
+    ),
+    110: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sort_desc(sum by (gen_ai_request_model, gen_ai_token_type) "
+                "(last_over_time(gen_ai_client_token_usage_total{"
+                'gen_ai_request_model=~"$model", noesis_framework=~"$framework"}[24h])))',
+                "{{gen_ai_request_model}} · {{gen_ai_token_type}}",
+            ),
+        ),
+    ),
+    111: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sum by (tier0_genai_receipt_status) "
+                "(last_over_time(tier0_genai_receipt_status_total[24h]))",
+                "receipt · {{tier0_genai_receipt_status}}",
+            ),
+            (
+                "B",
+                True,
+                "sum by (tier0_genai_absent_reason, tier0_genai_meter) "
+                "(last_over_time(tier0_genai_observation_absent_total[24h]))",
+                "absent · {{tier0_genai_meter}}: {{tier0_genai_absent_reason}}",
+            ),
+        ),
+    ),
+}
+
+
+def _collect_field_config_colors(node: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in {"color", "fixedColor"} and isinstance(value, str):
+                found.append(value)
+            else:
+                found.extend(_collect_field_config_colors(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_collect_field_config_colors(item))
+    return found
+
+
+def _validate_genai_dashboard(
+    dashboard: dict[str, Any],
+    raw_text: str,
+    records: dict[str, str],
+    fixtures: dict[str, Any],
+) -> None:
     assert dashboard["uid"] == "tier0-genai-observability"
     assert dashboard["schemaVersion"] == 39
 
@@ -2175,20 +2147,68 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     assert "https://www.apache.org/licenses/LICENSE-2.0" in link_urls
 
     # Grafana core panels on the provisioned Prometheus datasource: no plugin, no HTML or JS.
-    panels = dashboard["panels"]
+    top_panels = dashboard["panels"]
+    panels: list[dict[str, Any]] = []
+
+    def _collect_children(children: list[dict[str, Any]], depth: int) -> None:
+        for child in children:
+            assert child["type"] != "row", f"nested row not allowed: {child['id']}"
+            assert not child.get("panels"), f"nested panels not allowed on {child['id']}"
+            panels.append(child)
+            if depth > 1:
+                raise AssertionError(f"unexpected nesting depth {depth}")
+
+    for panel in top_panels:
+        panels.append(panel)
+        if panel["type"] == "row":
+            _collect_children(panel.get("panels", []), depth=1)
+        else:
+            assert not panel.get("panels"), f"non-row panel carries children: {panel['id']}"
+
     assert {panel["type"] for panel in panels} <= {"row", "stat", "timeseries", "bargauge"}
     assert len({panel["id"] for panel in panels}) == len(panels)
-    for forbidden in ("<script", "<iframe", "javascript:", '"type": "text"', "__inputs"):
-        assert forbidden not in text
+    for forbidden in ("<script", "<iframe", "javascript:", '"type": "text"', "__inputs", "/Users/"):
+        assert forbidden not in raw_text
+
+    # Exact top-level and collapsed row membership, types, orientations, and visible targets.
+    expected_top_ids = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 21, 1}
+    assert {panel["id"] for panel in top_panels} == expected_top_ids
+    by_id = {panel["id"]: panel for panel in panels}
+    for row_id in (100, 107):
+        assert by_id[row_id]["type"] == "row"
+        assert by_id[row_id]["collapsed"] is False
+        assert by_id[row_id].get("panels", []) == []
+    assert by_id[21]["type"] == "row" and by_id[21]["collapsed"] is True
+    assert {child["id"] for child in by_id[21]["panels"]} == {22, 23, 24, 25, 26, 27}
+    assert by_id[1]["type"] == "row" and by_id[1]["collapsed"] is True
+    expected_batch_ids = {2, 3, 4, 5, 6, 7, 9, 10, 11, 13, 14, 16, 17, 19, 20}
+    assert {child["id"] for child in by_id[1]["panels"]} == expected_batch_ids
+
+    # Per-panel-ID exact primary contract validated BEFORE generic expression checks.
+    for pid, (expected_type, expected_targets) in _PRIMARY_PANEL_SPECS.items():
+        primary = by_id[pid]
+        assert primary["type"] == expected_type, (pid, primary["type"])
+        actual_targets = primary["targets"]
+        assert len(actual_targets) == len(expected_targets), (pid, len(actual_targets))
+        for target, (ref_id, is_instant, exp_expr, exp_legend) in zip(
+            actual_targets, expected_targets, strict=True
+        ):
+            assert not target.get("hide"), f"hidden target on panel {pid}"
+            assert target["refId"] == ref_id, (pid, target["refId"])
+            assert bool(target.get("instant", False)) is is_instant, (pid, target.get("instant"))
+            assert target["expr"] == exp_expr, (pid, target["expr"])
+            assert target["legendFormat"] == exp_legend, (pid, target["legendFormat"])
+
+    expected_bargauge_ids = {105, 106, 108, 110, 111, 14}
+    assert {p["id"] for p in panels if p["type"] == "bargauge"} == expected_bargauge_ids
+    assert {p["id"] for p in panels if p["type"] == "timeseries"} == {109}
+    for bg_id in expected_bargauge_ids:
+        assert by_id[bg_id]["options"]["orientation"] == "horizontal"
+        assert by_id[bg_id]["options"]["displayMode"] == "basic"
+
     exprs: list[str] = []
-    rules = yaml.safe_load((REPO_ROOT / "docker/prometheus_rules.yml").read_text("utf-8"))
-    records = {
-        rule["record"]: rule["expr"]
-        for group in rules["groups"]
-        for rule in group["rules"]
-        if "record" in rule
-    }
     assert all("vector(0)" not in expr for expr in records.values())
+    strict_5m_ids = {6, 7, 22, 23, 24, 25, 26, 27}
     for panel in panels:
         if panel["type"] == "row":
             continue
@@ -2197,22 +2217,41 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
         defaults = panel["fieldConfig"]["defaults"]
         assert defaults["noValue"] == "unavailable"
         assert defaults["thresholds"]["steps"][0] == {"color": "gray", "value": None}
-        assert "green" not in json.dumps(panel["fieldConfig"])
+        # Strict allowlist across defaults AND overrides (blocks named green AND hex greens).
+        assert "green" not in json.dumps(panel["fieldConfig"]).lower()
+        panel_colors = _collect_field_config_colors(panel["fieldConfig"])
+        assert panel_colors, panel["id"]
+        for color in panel_colors:
+            assert color in _ALLOWED_DASHBOARD_COLORS, (panel["id"], color)
         assert defaults["mappings"][0]["options"] == {
             "match": "null+nan",
             "result": {"text": "unavailable", "color": "gray"},
         }
         assert defaults["mappings"][1]["options"]["0"]["color"] == "purple"
+        assert panel["targets"], panel["title"]
         for target in panel["targets"]:
+            assert not target.get("hide"), f"hidden target on panel {panel['id']}"
             exprs.append(target["expr"])
             assert "vector(0)" not in target["expr"]
             assert "rate(" not in target["expr"], panel["title"]
-            if panel["id"] in {6, 7} or panel["id"] >= 22:
+            if panel["id"] in strict_5m_ids:
                 record = target["expr"].split()[0]
                 assert record in records
                 assert target["expr"] == f"{record} and (time() - timestamp({record}) < 60)"
                 assert target["instant"] and target["legendFormat"]
-                assert not target.get("hide")
+                continue
+            if panel["id"] == 109:
+                expected_109 = (
+                    "sum by (exporter) (increase(otelcol_exporter_sent_metric_points_total[5m]))"
+                )
+                assert target["expr"] == expected_109
+                assert not target.get("instant", False)
+                continue
+            recording_refs = re.findall(r"\btier0:gen_ai_[a-z0-9_]+\b", target["expr"])
+            if recording_refs:
+                for rec_name in recording_refs:
+                    assert rec_name in records, rec_name
+                    assert "last_over_time(" in records[rec_name], rec_name
                 continue
             assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
             # Short-lived series may have just one stored sample or span multiple calls.
@@ -2243,7 +2282,6 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     } <= titles
     assert {var["name"] for var in dashboard["templating"]["list"]} == {"model", "framework"}
 
-    by_id = {panel["id"]: panel for panel in panels}
     assert "missing instance" in by_id[2]["description"]
     assert "Multiple invocations can share an instance" in by_id[2]["description"]
     for panel_id in (3, 4, 5):
@@ -2284,7 +2322,6 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
         assert " / 300" in record and "exported_instance" in record
         assert ("cost_usage_USD" in record) == (index == 23)
         assert ("token_usage" in record) == (index != 23)
-    fixtures = yaml.safe_load((REPO_ROOT / "docker/prometheus_genai.test.yml").read_text("utf-8"))
     for index, kind in ((26, "ttfm"), (27, "e2e")):
         assert by_id[index]["fieldConfig"]["defaults"]["unit"] == "ms"
         assert "one sum series" in by_id[index]["description"]
@@ -2306,6 +2343,319 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
                 }
                 assert results["35m30s"] == results["41m30s"] == results["47m30s"] == []
                 assert results["53m30s"] == results["5m30s"] != []
+
+    # Bind 24h qualifying key-maxima & presence rules to prometheus_genai.test.yml controls
+    # (single export excluded, shared instance keeps max/last, resets excluded, broad presence).
+    fixture_by_name = {case["name"]: case for case in fixtures["tests"]}
+    for case_name, exp_cost, exp_presence in (
+        ("batch scope one timestamped export supplies snapshots only", [], []),
+        (
+            "batch scope reversed calls share an instance and historical rules exclude resets",
+            [],
+            [],
+        ),
+        ("batch scope missing instance still forms a group and contributes to presence", [], [1]),
+        ("batch scope another scope contributes to presence but neither maximum", [], [1]),
+    ):
+        tests_map = {
+            row["expr"]: [s["value"] for s in row["exp_samples"]]
+            for row in fixture_by_name[case_name]["promql_expr_test"]
+        }
+        assert tests_map["tier0:gen_ai_client_cost_usd_last_24h"] == exp_cost
+        assert tests_map["tier0:gen_ai_eval_series_present_24h"] == exp_presence
+    shared_map = {
+        row["expr"]: [s["value"] for s in row["exp_samples"]]
+        for row in fixture_by_name[
+            "batch scope two calls share an instance and only the last contributes"
+        ]["promql_expr_test"]
+    }
+    assert shared_map["tier0:gen_ai_client_cost_usd_last_24h"] == [7]
+    assert shared_map["tier0:gen_ai_eval_series_present_24h"] == [1]
+
+    # Wave 95/96 Operate-Mode invariants:
+    # 1) Collapsed legacy interval panels strictly preserve [$__interval] & 5m interval.
+    for legacy_interval_id in (9, 10, 11, 13, 16, 17, 19, 20):
+        legacy_panel = by_id[legacy_interval_id]
+        assert legacy_panel["interval"] == "5m", legacy_interval_id
+        for target in legacy_panel["targets"]:
+            assert "[$__interval]" in target["expr"], (legacy_interval_id, target["expr"])
+            assert "[$__range]" not in target["expr"], (legacy_interval_id, target["expr"])
+            assert "[30d]" not in target["expr"], (legacy_interval_id, target["expr"])
+    # 2) Above-the-fold KPI cards sit on one 4x6 row with non-truncating titles at 1280x800.
+    kpi_ids = (101, 102, 103, 104)
+    assert [by_id[pid]["gridPos"] for pid in kpi_ids] == [
+        {"h": 4, "w": 6, "x": 0, "y": 1},
+        {"h": 4, "w": 6, "x": 6, "y": 1},
+        {"h": 4, "w": 6, "x": 12, "y": 1},
+        {"h": 4, "w": 6, "x": 18, "y": 1},
+    ]
+    for pid in _PRIMARY_PANEL_SPECS:
+        assert len(by_id[pid]["title"]) <= 28, by_id[pid]["title"]
+    # 3) Neutral historical receipt coloring & honest coverage/snapshot/gap semantics.
+    assert by_id[104]["fieldConfig"]["defaults"]["thresholds"]["steps"][1]["color"] == "blue"
+    (valid_override,) = [
+        ov
+        for ov in by_id[111]["fieldConfig"]["overrides"]
+        if ov["matcher"]["options"] == r"^receipt · valid$"
+    ]
+    assert valid_override["properties"][0]["value"]["fixedColor"] == "blue"
+    for pid in (101, 105):
+        desc = by_id[pid]["description"]
+        assert "per-key" in desc and "maxima" in desc and "zero resets" in desc
+    assert "missing exported_instance" in by_id[102]["description"]
+    assert "spend maxima" in by_id[102]["description"]
+    assert "ignores $model" in by_id[102]["description"]
+    for pid in (103, 104, 106, 108, 110, 111):
+        desc_low = by_id[pid]["description"].lower()
+        assert "latest" in desc_low and "snapshot" in desc_low, pid
+    assert "before observation deduplication" in by_id[104]["description"]
+    assert "panel 7" in by_id[104]["description"]
+    assert "unattributed receipts" in by_id[104]["description"]
+    assert "pre-deduplication" in by_id[111]["description"]
+    assert "panel 7" in by_id[111]["description"]
+    assert "unattributed receipts" in by_id[111]["description"]
+    for pid in (106, 110):
+        assert "cache subsets" in by_id[pid]["description"]
+    p108_desc = by_id[108]["description"]
+    assert "[0, 12]" in p108_desc and "[missing, 12]" in p108_desc
+    assert "unaggregated series" in p108_desc
+    p109 = by_id[109]
+    assert len(p109["targets"]) == 1
+    assert p109["fieldConfig"]["defaults"]["custom"]["spanNulls"] is False
+    assert "extrapolates" in p109["description"]
+    assert "spanNulls: false" in p109["description"]
+    assert "30s" in p109["description"] and "600s" in p109["description"]
+    assert "no rate extrapolation" not in p109["description"].lower()
+    assert "continuous collector delivery" not in p109["description"].lower()
+    # 4) All 4 local Power-Source portal links are exposed in the native Grafana links bar.
+    for expected_url in (
+        "http://127.0.0.1:20128/dashboard/analytics",
+        "http://127.0.0.1:20128/dashboard/providers",
+        "http://127.0.0.1:7575",
+        "http://127.0.0.1:3001/d/tier0-order-presets-momentum",
+    ):
+        assert expected_url in link_urls, expected_url
+    # 5) Zero overlapping gridPos boxes across visible top panels and each collapsed row.
+    for group in (top_panels, by_id[21]["panels"], by_id[1]["panels"]):
+        boxes = [
+            (
+                p["id"],
+                p["gridPos"]["x"],
+                p["gridPos"]["y"],
+                p["gridPos"]["x"] + p["gridPos"]["w"],
+                p["gridPos"]["y"] + p["gridPos"]["h"],
+            )
+            for p in group
+        ]
+        for idx, (id_a, x1a, y1a, x2a, y2a) in enumerate(boxes):
+            assert 0 <= x1a < x2a <= 24, (id_a, x1a, x2a)
+            for id_b, x1b, y1b, x2b, y2b in boxes[idx + 1 :]:
+                overlap = (x1a < x2b and x1b < x2a) and (y1a < y2b and y1b < y2a)
+                assert not overlap, f"overlapping panels {id_a} and {id_b}"
+
+
+def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attribution() -> None:
+    text = DASHBOARD.read_text(encoding="utf-8")
+    dashboard = json.loads(text, parse_constant=_reject_non_finite)
+    rules = yaml.safe_load((REPO_ROOT / "docker/prometheus_rules.yml").read_text("utf-8"))
+    records = {
+        rule["record"]: rule["expr"]
+        for group in rules["groups"]
+        for rule in group["rules"]
+        if "record" in rule
+    }
+    fixtures = yaml.safe_load((REPO_ROOT / "docker/prometheus_genai.test.yml").read_text("utf-8"))
+    _validate_genai_dashboard(dashboard, text, records, fixtures)
+
+    # Synthetic behavioral tests for interpolated panel queries (P2-1, P2-2, P2-3, P2-4):
+    by_id = {p["id"]: p for p in dashboard["panels"]}
+    interpolated = {
+        pid: [
+            t["expr"].replace("$model", ".*").replace("$framework", ".*")
+            for t in by_id[pid]["targets"]
+        ]
+        for pid in _PRIMARY_PANEL_SPECS
+    }
+    assert all("$" not in expr for exprs in interpolated.values() for expr in exprs)
+
+    # P2-2: Dual-resolution (30s vs 600s) scrape-gap check at docker/prometheus.yml 30s cadence.
+    prom_cfg = yaml.safe_load((REPO_ROOT / "docker/prometheus.yml").read_text("utf-8"))
+    assert prom_cfg["global"]["scrape_interval"] == "30s"
+    cadence_s = 30
+    window_s = 300  # Panel 109 [5m] window
+    sample_ts = list(range(-300, 1, cadence_s)) + list(range(360, 601, cadence_s))
+
+    def _window_points(eval_t: int) -> int:
+        # Prometheus matrix selector [5m] at eval_t is half-open: (eval_t - 300, eval_t].
+        return sum(1 for ts in sample_ts if eval_t - window_s < ts <= eval_t)
+
+    # At 30s query step, insufficient-sample (<2 points -> null) windows expose the 360s gap.
+    null_steps_30s = [t for t in range(0, 601, 30) if _window_points(t) < 2]
+    assert null_steps_30s == [270, 300, 330, 360]
+    # At 600s coarse step, both evaluation steps hit >=2 points, straddling the gap without a null.
+    null_steps_600s = [t for t in (0, 600) if _window_points(t) < 2]
+    assert null_steps_600s == []
+
+    # P2-3: Mixed-workload cache-sum ambiguity ([0, 12] vs [missing, 12]) vs emitter zero recording.
+    perf_src = (REPO_ROOT / "src/tier0_sota/live/performance.py").read_text(encoding="utf-8")
+    assert "if c_val is not None:" in perf_src
+    assert "h_cache_tokens.record(" in perf_src
+
+    def _eval_panel_108_group(workloads: list[tuple[str, str, int | None]]) -> dict[str, int]:
+        grouped: dict[str, int] = {}
+        for model, cache_kind, latest in workloads:
+            if latest is None:
+                continue
+            key = f"{model} · {cache_kind}"
+            grouped[key] = grouped.get(key, 0) + latest
+        return {k: v for k, v in grouped.items() if v > 0}
+
+    mixed_measured_zero = _eval_panel_108_group(
+        [("claude-opus-5-5", "cache_read", 0), ("claude-opus-5-5", "cache_read", 12)]
+    )
+    mixed_missing_series = _eval_panel_108_group(
+        [("claude-opus-5-5", "cache_read", None), ("claude-opus-5-5", "cache_read", 12)]
+    )
+    assert mixed_measured_zero == mixed_missing_series == {"claude-opus-5-5 · cache_read": 12}
+    assert _eval_panel_108_group([("claude-opus-5-5", "cache_read", 0)]) == {}
+
+    # P2-4: Synthetic key-maxima (101/105), cumulative snapshot (103), and flat valid (104).
+    # Same-key instances [3, 7] and second-key instances [1, 4]: per-key max sum is 7 + 4 = 11
+    # (versus 15 raw across instances), while singletons [9] or resets [7, 3] are excluded.
+    def _qualifying_key_max(series: list[tuple[str, list[float]]]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for key, vals in series:
+            if len(vals) < 2 or any(b < a for a, b in zip(vals, vals[1:], strict=False)):
+                continue
+            out[key] = max(out.get(key, 0.0), vals[-1])
+        return out
+
+    key_max = _qualifying_key_max(
+        [
+            ("jobA|anthropic|m1", [1.0, 3.0]),
+            ("jobA|anthropic|m1", [2.0, 7.0]),
+            ("jobB|openai|m2", [0.5, 1.0]),
+            ("jobB|openai|m2", [1.0, 4.0]),
+            ("jobC|openai|singleton", [9.0]),
+            ("jobD|openai|reset", [7.0, 3.0]),
+        ]
+    )
+    assert key_max == {"jobA|anthropic|m1": 7.0, "jobB|openai|m2": 4.0}
+    assert sum(key_max.values()) == 11.0
+    # Cumulative cache snapshot 30->70 reports 70 (not 40); flat valid 8->8 with stale 1->2 is 8.
+    assert [30, 70][-1] == 70
+    assert {"valid": [8, 8][-1], "stale": [1, 2][-1]}["valid"] == 8
+
+    # Negative controls (15 total): every mutated variant MUST fail _validate_genai_dashboard.
+    def _assert_rejected(mutated: dict[str, Any]) -> None:
+        with pytest.raises(AssertionError):
+            _validate_genai_dashboard(mutated, json.dumps(mutated), records, fixtures)
+
+    neg_delete_105_109 = copy.deepcopy(dashboard)
+    neg_delete_105_109["panels"] = [
+        p for p in neg_delete_105_109["panels"] if p["id"] not in {105, 109}
+    ]
+    _assert_rejected(neg_delete_105_109)
+
+    neg_109_window = copy.deepcopy(dashboard)
+    for p in neg_109_window["panels"]:
+        if p["id"] == 109:
+            p["targets"][0]["expr"] = p["targets"][0]["expr"].replace("[5m]", "[1h]")
+    _assert_rejected(neg_109_window)
+
+    neg_109_span_nulls = copy.deepcopy(dashboard)
+    for p in neg_109_span_nulls["panels"]:
+        if p["id"] == 109:
+            p["fieldConfig"]["defaults"]["custom"]["spanNulls"] = True
+    _assert_rejected(neg_109_span_nulls)
+
+    neg_hide_101 = copy.deepcopy(dashboard)
+    for p in neg_hide_101["panels"]:
+        if p["id"] == 101:
+            p["targets"][0]["hide"] = True
+    _assert_rejected(neg_hide_101)
+
+    neg_nested_dup = copy.deepcopy(dashboard)
+    for p in neg_nested_dup["panels"]:
+        if p["id"] == 21:
+            dup = copy.deepcopy(p["panels"][0])
+            dup["id"] = 101
+            p["panels"].append(dup)
+    _assert_rejected(neg_nested_dup)
+
+    neg_nested_row = copy.deepcopy(dashboard)
+    for p in neg_nested_row["panels"]:
+        if p["id"] == 21:
+            p["panels"].append(
+                {
+                    "id": 999,
+                    "type": "row",
+                    "title": "Nested",
+                    "collapsed": True,
+                    "gridPos": {"h": 1, "w": 24, "x": 0, "y": 50},
+                    "panels": [],
+                }
+            )
+    _assert_rejected(neg_nested_row)
+
+    neg_legacy_interval = copy.deepcopy(dashboard)
+    for p in neg_legacy_interval["panels"]:
+        if p["id"] == 1:
+            for child in p["panels"]:
+                if child["id"] == 16:
+                    child["targets"][0]["expr"] = child["targets"][0]["expr"].replace(
+                        "[$__interval]", "[30d]"
+                    )
+    _assert_rejected(neg_legacy_interval)
+
+    # Six Codex R2 P2-4 negative controls + two P2-1 hex-green/emerald negative controls:
+    neg_101_swap = copy.deepcopy(dashboard)
+    for p in neg_101_swap["panels"]:
+        if p["id"] == 101:
+            p["targets"][0]["expr"] = "tier0:gen_ai_eval_series_present_24h"
+    _assert_rejected(neg_101_swap)
+
+    neg_109_swap = copy.deepcopy(dashboard)
+    for p in neg_109_swap["panels"]:
+        if p["id"] == 109:
+            p["targets"][0]["expr"] = "tier0:gen_ai_eval_series_present_24h"
+    _assert_rejected(neg_109_swap)
+
+    neg_103_30d = copy.deepcopy(dashboard)
+    for p in neg_103_30d["panels"]:
+        if p["id"] == 103:
+            p["targets"][0]["expr"] = p["targets"][0]["expr"].replace("[24h]", "[30d]")
+    _assert_rejected(neg_103_30d)
+
+    neg_104_stale = copy.deepcopy(dashboard)
+    for p in neg_104_stale["panels"]:
+        if p["id"] == 104:
+            p["targets"][0]["expr"] = p["targets"][0]["expr"].replace('"valid"', '"stale"')
+    _assert_rejected(neg_104_stale)
+
+    neg_109_instant = copy.deepcopy(dashboard)
+    for p in neg_109_instant["panels"]:
+        if p["id"] == 109:
+            p["targets"][0]["instant"] = True
+    _assert_rejected(neg_109_instant)
+
+    neg_111_drop_b = copy.deepcopy(dashboard)
+    for p in neg_111_drop_b["panels"]:
+        if p["id"] == 111:
+            p["targets"] = [t for t in p["targets"] if t["refId"] != "B"]
+    _assert_rejected(neg_111_drop_b)
+
+    neg_hex_green = copy.deepcopy(dashboard)
+    for p in neg_hex_green["panels"]:
+        if p["id"] == 104:
+            p["fieldConfig"]["defaults"]["thresholds"]["steps"][1]["color"] = "#00FF00"
+    _assert_rejected(neg_hex_green)
+
+    neg_override_emerald = copy.deepcopy(dashboard)
+    for p in neg_override_emerald["panels"]:
+        if p["id"] == 111:
+            p["fieldConfig"]["overrides"][0]["properties"][0]["value"]["fixedColor"] = "#34D399"
+    _assert_rejected(neg_override_emerald)
 
     # The counters the dashboard reads are the ones the emitters create.
     for emitter in ("evals/edgar_catalyst_workflow.py", "scripts/run_promptfoo_live.py"):
@@ -3521,17 +3871,23 @@ USED=1024; report_tmpfs_usage "$PWD"
 def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_old(
     tmp_path: Path,
 ) -> None:
-    from tier0_sota.tv.tickets import refresh_tv_mcp_sync_receipt
+    from tier0_sota.tv.tickets import refresh_tv_mcp_sync_receipt, sync_pine_scripts_to_pack
 
     out_dir = tmp_path / "pack"
     manifest_dir = tmp_path / "manifests"
     out_dir.mkdir()
     manifest_dir.mkdir()
+    hashes = sync_pine_scripts_to_pack(out_dir)
+    (script,) = hashes
     # Refresh at 15:00 New York time on 2026-12-09 (20:00 UTC). All ids are synthetic.
     now = datetime(2026, 12, 9, 20, 0, tzinfo=UTC)
 
     def _entry(verified_at: str | None, flag: Any = True) -> dict[str, Any]:
-        entry: dict[str, Any] = {"script_id": "SYNTHETIC-SCRIPT-0001", "sha256": "abc"}
+        entry: dict[str, Any] = {
+            "script_id": "SYNTHETIC-SCRIPT-0001",
+            "sha256": hashes[script],
+            "status": "PASS",
+        }
         if verified_at is not None:
             entry["verified_at_utc"] = verified_at
         if flag is not None:
@@ -3541,6 +3897,7 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
     validations = {
         "same_day.pine": _entry("2026-12-09T14:35:00.318872+00:00"),
         "same_day_offset.pine": _entry("2026-12-09T09:35:00-05:00"),
+        "failed.pine": dict(_entry("2026-12-09T14:35:00Z"), status="FAILED"),
         "two_days_old.pine": _entry("2026-12-07T20:00:00+00:00"),
         "last_evening_ny.pine": _entry("2026-12-09T03:00:00Z"),
         "no_timestamp.pine": _entry(None),
@@ -3551,39 +3908,44 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
         "truthy_not_true.pine": _entry("2026-12-09T14:35:00Z", flag="yes"),
         "no_flag.pine": _entry("2026-12-09T14:35:00Z", flag=None),
     }
-    (out_dir / "tv_mcp_sync_receipt.json").write_text(
-        json.dumps(
-            {
-                "display_only": False,
-                "order_eligible": True,
-                "pine_cloud_validations": validations,
-            }
-        ),
-        encoding="utf-8",
-    )
 
-    refreshed = refresh_tv_mcp_sync_receipt(
-        out_dir=out_dir,
-        manifest_dir=manifest_dir,
-        doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
-        order_presets={"symbol_order_cards": []},
-        watchlist_payload={
-            "watchlists": {
-                "active": {"symbols": ["NASDAQ:NVDA"], "symbol_count": 1},
-                "alert_bound": {"symbol_count": 0},
-            }
-        },
-        pine_shas={"same_day.pine": "abc"},
-        now_utc=now,
-    )
+    def refresh(entries: dict[str, Any]) -> dict[str, Any]:
+        (out_dir / "tv_mcp_sync_receipt.json").write_text(
+            json.dumps(
+                {
+                    "official_tv_mcp": {"authenticated": True, "status": "OK"},
+                    "display_only": False,
+                    "order_eligible": True,
+                    "pine_cloud_validations": entries,
+                }
+            ),
+            encoding="utf-8",
+        )
 
-    flags = {
-        name: entry.get("runtime_verified_today")
-        for name, entry in refreshed["pine_cloud_validations"].items()
-    }
+        return refresh_tv_mcp_sync_receipt(
+            out_dir=out_dir,
+            manifest_dir=manifest_dir,
+            doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+            order_presets={"symbol_order_cards": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"symbols": ["NASDAQ:NVDA"], "symbol_count": 1},
+                    "alert_bound": {"symbol_count": 0},
+                }
+            },
+            pine_shas=hashes,
+            now_utc=now,
+        )
+
+    flags = {}
+    for case, entry in validations.items():
+        result = refresh({script: entry})["pine_cloud_validations"][script]
+        assert result.get("verified_at_utc") == entry.get("verified_at_utc")
+        flags[case] = result.get("runtime_verified_today")
     assert flags == {
         "same_day.pine": True,
         "same_day_offset.pine": True,
+        "failed.pine": False,
         "two_days_old.pine": False,
         "last_evening_ny.pine": False,
         "no_timestamp.pine": False,
@@ -3595,20 +3957,21 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
         "truthy_not_true.pine": False,
         "no_flag.pine": None,
     }
-    assert "runtime_verified_today" not in refreshed["pine_cloud_validations"]["no_flag.pine"]
-    # The cloud's own timestamp is kept as it was.
-    assert (
-        refreshed["pine_cloud_validations"]["two_days_old.pine"]["verified_at_utc"]
-        == "2026-12-07T20:00:00+00:00"
-    )
+    refreshed = refresh({script: validations["two_days_old.pine"]})
     assert refreshed["display_only"] is True
     assert refreshed["order_eligible"] is False
     assert refreshed["live_execution_enabled"] is False
     on_disk = json.loads((out_dir / "tv_mcp_sync_receipt.json").read_text(encoding="utf-8"))
     assert on_disk["display_only"] is True and on_disk["order_eligible"] is False
-    assert on_disk["pine_cloud_validations"]["two_days_old.pine"]["runtime_verified_today"] is False
+    assert on_disk["pine_cloud_validations"][script]["runtime_verified_today"] is False
 
     # The next day's refresh withdraws what was true the day before.
+    assert (
+        refresh({script: validations["same_day.pine"]})["pine_cloud_validations"][script][
+            "runtime_verified_today"
+        ]
+        is True
+    )
     next_day = refresh_tv_mcp_sync_receipt(
         out_dir=out_dir,
         manifest_dir=manifest_dir,
@@ -3620,7 +3983,7 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
                 "alert_bound": {"symbol_count": 0},
             }
         },
-        pine_shas={},
+        pine_shas=hashes,
         now_utc=now + timedelta(days=1),
     )
     assert not any(

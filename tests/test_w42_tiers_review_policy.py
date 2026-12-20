@@ -6,12 +6,21 @@ import ast
 import json
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from evals import dspy_self_reflect as dsr
 from evals import tiers_review_policy as trp
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_OMNI_ENV: dict[str, str] = {
+    "BANKED_API_TRANSPORT": "omniroute-direct",
+    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+    "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128/v1",
+}
+
 
 # ---------------------------------------------------------------------------
 # 1. Catalog invariants, schema contract, zero-assert & zero-litellm AST checks
@@ -244,3 +253,130 @@ def test_paid_api_fable_default_fail_closed_vs_opt_in_credit_capped_policy() -> 
         with pytest.raises(ValueError):
             trp.validate_gemini_carbon_output_tokens(bad)
     assert trp.validate_gemini_carbon_output_tokens(None) == 8192
+
+    assert not hasattr(dsr, "build_tier_s_review_dspy_lm")
+    assert not hasattr(dsr, "_BudgetGuardedFableLM")
+    with pytest.raises(PermissionError):
+        dsr.resolve_dspy_transport_plan(
+            transport="omniroute-direct", model="anthropic/claude-fable-5-2", env=_OMNI_ENV
+        )
+    with pytest.raises(PermissionError):
+        dsr.resolve_dspy_transport_plan(
+            model="anthropic/claude-fable-5-2", daily_budget_usd=Decimal("2.00"), env={}
+        )
+    with pytest.raises(PermissionError):
+        dsr.resolve_dspy_transport_plan(
+            transport="omniroute-direct",
+            model="anthropic/claude-fable-5-2",
+            credits_only_fail_closed=False,
+            daily_budget_usd=Decimal("2.00"),
+            env=_OMNI_ENV,
+        )
+    for suffix in ("", "-high", "-xhigh", "-max"):
+        with pytest.raises(PermissionError):
+            dsr.run_live_dspy_reflection(
+                {}, model="claude-fable-5-2" + suffix, offline=True, env=_OMNI_ENV
+            )
+        model = "anthropic/claude-fable-5-2" + suffix
+        with pytest.raises(PermissionError):
+            dsr.resolve_dspy_transport_plan(model=model, env=_OMNI_ENV)
+        with pytest.raises(PermissionError):
+            dsr.run_live_dspy_reflection({}, model=model, offline=True, env=_OMNI_ENV)
+    for bad_fable_variant in (
+        "anthropic/claude-fable-5-2-ultra",
+        "claude-fable5-2",
+        "anthropic/claude-fable_5_2",
+        "openai/claude-fable-5-2",
+    ):
+        with pytest.raises((PermissionError, ValueError)):
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct",
+                model=bad_fable_variant,
+                daily_budget_usd=Decimal("2.00"),
+                env=_OMNI_ENV,
+            )
+
+
+def test_dspy_review_limits_and_effort() -> None:
+    lm_carbon = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-4-carbon", env=_OMNI_ENV
+    )
+    assert lm_carbon["dspy_model"] == "openai/gemini/gemini-4-carbon"
+    assert lm_carbon["max_tokens"] == 8192
+
+    lm_neon = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-4-neon", env=_OMNI_ENV
+    )
+    assert lm_neon["max_tokens"] == 4096
+
+    lm_hydrogen = dsr.resolve_dspy_transport_plan(
+        transport="omniroute-direct", model="gemini/gemini-4-hydrogen", env=_OMNI_ENV
+    )
+    assert lm_hydrogen["max_tokens"] == 4096
+
+    # All Tier-S review paths strictly enforce >= 8192 (and <= 65536) for gemini-4-carbon.
+    for bad_carbon_tokens in (0, -1, 512, 4096, 8191, 65_537, True):
+        with pytest.raises(ValueError):
+            trp.validate_gemini_carbon_output_tokens(cast(Any, bad_carbon_tokens))
+        with pytest.raises(ValueError):
+            trp.resolve_tier_s_review_plan(
+                "anthropic",
+                channel="consumer_cli",
+                google_preference="gemini-4-carbon",
+                carbon_max_output_tokens=cast(Any, bad_carbon_tokens),
+            )
+        with pytest.raises(ValueError):
+            dsr.resolve_dspy_transport_plan(
+                transport="omniroute-direct",
+                model="gemini/gemini-4-carbon",
+                max_tokens=cast(Any, bad_carbon_tokens),
+                tier_s_review=True,
+                env=_OMNI_ENV,
+            )
+    # Google preference selects Carbon (AA 60, >= 8192) cleanly alongside Neon (AA 62, >= 4096).
+    carbon_plan = trp.resolve_tier_s_review_plan(
+        "anthropic",
+        channel="consumer_cli",
+        google_preference="gemini-4-carbon",
+        carbon_max_output_tokens=12_288,
+    )
+    assert carbon_plan.secondary is not None
+    assert carbon_plan.secondary.wire_model == "gemini/gemini-4-carbon"
+    assert carbon_plan.secondary.aa_index == 60
+    assert carbon_plan.secondary.min_output_tokens == 8192
+    assert carbon_plan.secondary.configured_output_tokens == 12_288
+    assert [alt.canonical_model for alt in carbon_plan.google_tier_s_alternatives] == [
+        "gemini-4-carbon",
+        "gemini-4-neon",
+    ]
+
+    for effort in ("high", "max"):
+        plan = dsr.resolve_dspy_transport_plan(
+            model="openai/gpt-6.3-astra",
+            transport="omniroute-direct",
+            reasoning_effort=effort,
+            env=_OMNI_ENV,
+        )
+        assert plan["reasoning_effort"] == effort
+
+
+def test_dspy_cache_ttl_rejects_opaque_nested_and_cyclic_settings() -> None:
+    for bad_cache in (
+        {"ttl": "7d"},
+        {"custom_ttl": "24h"},
+        SimpleNamespace(ttl="24h"),
+        {"key": "opaque"},
+    ):
+        with pytest.raises(PermissionError):
+            dsr._assert_dspy_cache_ttl_allowed(bad_cache, receipt_ttl="1h", context="offline")
+    for control in (
+        {"retention": "5m", "ttl": "24h"},
+        [{"mode": "off", "ttl": "24h"}],
+        [[{"retention": "5m"}, [{"ttl": "24h"}]]],
+    ):
+        with pytest.raises(PermissionError, match="max_rank=1440m"):
+            dsr._assert_dspy_cache_ttl_allowed(control, receipt_ttl="1h", context="offline")
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+    with pytest.raises(PermissionError, match="Cyclic"):
+        dsr._assert_dspy_cache_ttl_allowed(cyclic, receipt_ttl="1h", context="offline")
