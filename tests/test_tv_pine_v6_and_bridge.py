@@ -17,6 +17,7 @@ from typing import Any
 
 import duckdb
 import pytest
+from tests.tv_pack_fixtures import available_scan, scan_json
 
 from tier0_sota import risk as risk_kernel
 from tier0_sota.provenance import EXPECTED_RISK_SHA256
@@ -575,7 +576,8 @@ def _write_sample_movers_manifest(path: Path) -> None:
         ],
         "entries": [],
     }
-    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    doc["entries"] = doc["first_hint_unusual_volume_movers"]
+    path.write_text(json.dumps(available_scan(doc, datetime.now(UTC)), indent=2), encoding="utf-8")
 
 
 def test_bridge_stage_first_hint_top_cli_and_duckdb(tmp_path: Path) -> None:
@@ -621,6 +623,11 @@ def test_bridge_stage_first_hint_top_cli_and_duckdb(tmp_path: Path) -> None:
     assert staged_doc["semi_auto_confirmed"] is False
     assert staged_doc["live_execution_enabled"] is False
     assert len(staged_doc["presets"]) == 2
+    from tier0_sota.live.execution import _load_staged_tv_preset
+
+    for row in staged_doc["presets"]:
+        assert staged_doc["preset_contracts_by_alert_id"][row["alert_id"]]["origin"] == "scan"
+        assert _load_staged_tv_preset(tmp_path, row["alert_id"], for_confirmation=True)[0] == row
 
     db_path = staged_path.parent / "tv_half_auto_audit.duckdb"
     assert db_path.is_file()
@@ -711,9 +718,9 @@ def test_bridge_stage_first_hint_disarms_false_alarms_and_dedups(tmp_path: Path)
     staged_path = tmp_path / "tv_sota_pack" / "staged_tv_presets.json"
     bar_iso = "2026-10-15T14:30:00+00:00"
     movers_path.write_text(
-        json.dumps(
+        scan_json(
             {
-                "schema_version": "tier0.live-whole-market-movers.v1",
+                "entries": [],
                 "generated_at_utc": bar_iso,
                 "first_hint_unusual_volume_movers": [
                     {
@@ -1333,7 +1340,8 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     )
     assert "display-only" in playbook
     assert "alertcondition()" in playbook
-    assert "alert()" in playbook
+    assert "alert()" not in playbook
+    assert "Only scan-backed presets can be confirmed" in playbook
 
     from tier0_sota.tv.tickets import (
         build_tv_alert_and_screener_blueprints,

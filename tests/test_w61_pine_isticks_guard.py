@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PINE_PATH = REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
 
@@ -83,10 +85,36 @@ def _simulate_w61_pine_timeframe_guards(*, chart_tf: str, i_htf_tf: str) -> dict
     }
 
 
-def test_w61_pine_isticks_guards_request_volume_delta_and_request_security() -> None:
+def test_w61_pine_isticks_guards_request_volume_delta_and_request_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
     raw = PINE_PATH.read_text(encoding="utf-8")
-    assert len(raw.splitlines()) == 141
-    assert '"1T"' not in raw and "'1T'" not in raw and "lookahead_on" not in raw
+    _check_requests()
+    copy = tmp_path / "companion.pine"
+    monkeypatch.setitem(globals(), "PINE_PATH", copy)
+    for replacement in (
+        'string ltf_delta = "10T"',
+        'string ltf_delta = "1" + "T"',
+        'eff_htf_tf := "1"',
+    ):
+        with subtests.test(replacement=replacement), pytest.raises(AssertionError):
+            copy.write_text(re.sub(r"^string ltf_delta = .*", replacement, raw, flags=re.MULTILINE))
+            _check_requests()
+    copy.write_text(
+        "// harmless comment\n" + raw.replace("tvta.er(close, 10)", "tvta.er(close,10)")
+    )
+    _check_requests()
+
+
+def _compact(lines: list[str]) -> list[str]:
+    return ["".join(s.split()) for s in lines]
+
+
+def _check_requests() -> None:
+    raw = PINE_PATH.read_text(encoding="utf-8")
+    joined = re.sub(r"""["']\s*\+\s*["']""", "", raw)
+    assert not re.search(r"""["']\d+T["']""", joined)
+    assert "lookahead_on" not in raw
     statements = _statements()
     assert [s for s in statements if s.startswith("import ")] == [
         "import TradingView/ta/14 as tvta",
@@ -97,35 +125,49 @@ def test_w61_pine_isticks_guards_request_volume_delta_and_request_security() -> 
     calls = re.compile(
         r"\b(?:(?:request|tvta|tvtr|tvrv|pctime)\s*\.\s*\w+|requestVolumeDelta|alertcondition|alert)\s*\("
     )
-    assert [s for s in statements if calls.search(s)] == [
-        "float cum_dvol = tvrv.calcCumulativeSeries(bar_dvol, new_day, false)",
-        'float avg_dvol_tod = tvrv.averageAtTime(bar_dvol, 20, "", true)',
-        '[tv_cur_vol, tv_past_vol, _] = tvta.relativeVolume(20, "", true, false)',
-        "float cvd_val = if not timeframe.isticks "
-        '[_, _, _, tv_cvd] = tvta.requestVolumeDelta(ltf_delta, "") tv_cvd',
-        "float tv_er = tvta.er(close, 10)",
-        "float tv_kama = tvta.kama(close, 10, 2.0, 30.0)",
-        "[tv_rating_all, _, _] = tvtr.calcRatingAll()",
-        'string tv_rating_lbl = str.replace_all(tvtr.ratingStatus(tv_rating_all), "", "")',
-        "f_htf_confirm() => [r_all, _, _] = tvtr.calcRatingAll() "
-        "[_, st_d] = ta.supertrend(3.0, 10) "
-        "[r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]",
-        "[htf_rating_s, htf_st_dir_s, htf_roc_s] = if not timeframe.isticks "
-        "request.security(syminfo.tickerid, eff_htf_tf, f_htf_confirm(), gaps=barmerge.gaps_off, "
-        "lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)",
-        "string sig_age_raw = pctime.formattedNoOfPeriods(sig_age_ms)",
-        'alertcondition(early_ign_long, title="", message="")',
-        'alertcondition(early_ign_short, title="", message="")',
-        'alertcondition(chase_warn, title="", message="")',
-    ]
-    assert 'string safe_htf_tf = na(timeframe.in_seconds(i_htf_tf)) ? "5" : i_htf_tf' in raw
-    assert (
-        "string eff_htf_tf = timeframe.isticks ? safe_htf_tf : "
-        "(timeframe.in_seconds(safe_htf_tf) >= timeframe.in_seconds(timeframe.period) "
-        "? safe_htf_tf : timeframe.period)" in statements
+    assert _compact([s for s in statements if calls.search(s)]) == _compact(
+        [
+            "float cum_dvol = tvrv.calcCumulativeSeries(bar_dvol, new_day, false)",
+            'float avg_dvol_tod = tvrv.averageAtTime(bar_dvol, 20, "", true)',
+            '[tv_cur_vol, tv_past_vol, _] = tvta.relativeVolume(20, "", true, false)',
+            "float cvd_val = if not timeframe.isticks "
+            '[_, _, _, tv_cvd] = tvta.requestVolumeDelta(ltf_delta, "") tv_cvd',
+            "float tv_er = tvta.er(close, 10)",
+            "float tv_kama = tvta.kama(close, 10, 2.0, 30.0)",
+            "[tv_rating_all, _, _] = tvtr.calcRatingAll()",
+            'string tv_rating_lbl = str.replace_all(tvtr.ratingStatus(tv_rating_all), "", "")',
+            "f_htf_confirm() => [r_all, _, _] = tvtr.calcRatingAll() "
+            "[_, st_d] = ta.supertrend(3.0, 10) "
+            "[r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]",
+            "[htf_rating_s, htf_st_dir_s, htf_roc_s] = if not timeframe.isticks "
+            "request.security(syminfo.tickerid, eff_htf_tf, f_htf_confirm(), "
+            "gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, "
+            "ignore_invalid_symbol=true)",
+            "string sig_age_raw = pctime.formattedNoOfPeriods(sig_age_ms)",
+            'alertcondition(early_ign_long, title="", message="")',
+            'alertcondition(early_ign_short, title="", message="")',
+            'alertcondition(chase_warn, title="", message="")',
+        ]
+    )
+    assert 'stringsafe_htf_tf=na(timeframe.in_seconds(i_htf_tf))?"5":i_htf_tf' in "".join(
+        raw.split()
+    )
+    writes = re.compile(r"(\[[\w,\s]+\]|\b\w+)\s*[:+*/%-]?=(?!=|>)")
+    assert _compact(
+        [
+            s
+            for s in statements
+            if any(re.search(r"\beff_htf_tf\b", lhs) for lhs in writes.findall(s))
+        ]
+    ) == _compact(
+        [
+            "string eff_htf_tf = timeframe.isticks ? safe_htf_tf : "
+            "(timeframe.in_seconds(safe_htf_tf) >= timeframe.in_seconds(timeframe.period) "
+            "? safe_htf_tf : timeframe.period)"
+        ]
     )
     for name in ("htf_rating", "htf_st_dir", "htf_roc"):
-        assert f"float {name} = timeframe.isticks ? na : {name}_s[idx_cur]" in statements
+        assert f"float{name}=timeframe.isticks?na:{name}_s[idx_cur]" in _compact(statements)
 
 
 def test_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_htf_inputs() -> None:
@@ -170,19 +212,23 @@ def test_display_alerts_require_confirmed_bars() -> None:
     signal = re.compile(
         r"\b(?:raw_ign_long|raw_ign_short|raw_chase_warn|early_ign_long|early_ign_short|chase_warn)\b"
     )
-    assert [s for s in _statements() if any(signal.search(lhs) for lhs in writes.findall(s))] == [
-        "bool raw_ign_long = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and "
-        "kama_ready and cvd_long_ok and roc_long_ok and close >= vwap_val and close >= tv_kama "
-        "and vwap_z <= i_chase_vwap_z",
-        "bool raw_ign_short = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and "
-        "kama_ready and cvd_short_ok and roc_short_ok and close <= vwap_val and close <= tv_kama "
-        "and vwap_z >= -i_chase_vwap_z",
-        "bool raw_chase_warn = barstate.isconfirmed and vwap_ready and rvol_ok and "
-        "math.abs(vwap_z) > i_chase_vwap_z",
-        "bool early_ign_long = raw_ign_long and (na(b_since_long) or b_since_long >= "
-        "i_cooldown_bars - 1)",
-        "bool early_ign_short = raw_ign_short and (na(b_since_short) or b_since_short >= "
-        "i_cooldown_bars - 1)",
-        "bool chase_warn = raw_chase_warn and (na(b_since_chase) or b_since_chase >= "
-        "i_cooldown_bars - 1)",
-    ]
+    assert _compact(
+        [s for s in _statements() if any(signal.search(lhs) for lhs in writes.findall(s))]
+    ) == _compact(
+        [
+            "bool raw_ign_long = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and "
+            "kama_ready and cvd_long_ok and roc_long_ok and close >= vwap_val and close >= tv_kama "
+            "and vwap_z <= i_chase_vwap_z",
+            "bool raw_ign_short = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and "
+            "kama_ready and cvd_short_ok and roc_short_ok and close <= vwap_val "
+            "and close <= tv_kama and vwap_z >= -i_chase_vwap_z",
+            "bool raw_chase_warn = barstate.isconfirmed and vwap_ready and rvol_ok and "
+            "math.abs(vwap_z) > i_chase_vwap_z",
+            "bool early_ign_long = raw_ign_long and (na(b_since_long) or b_since_long >= "
+            "i_cooldown_bars - 1)",
+            "bool early_ign_short = raw_ign_short and (na(b_since_short) or b_since_short >= "
+            "i_cooldown_bars - 1)",
+            "bool chase_warn = raw_chase_warn and (na(b_since_chase) or b_since_chase >= "
+            "i_cooldown_bars - 1)",
+        ]
+    )
