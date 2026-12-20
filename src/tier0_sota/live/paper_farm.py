@@ -871,8 +871,19 @@ _assert_live_lane_profiles_within_risk_defaults()
 TIGHT_NATR_MAX = Decimal("0.015")
 WIDE_NATR_MIN = Decimal("0.030")
 HIGH_RVOL_MIN = Decimal("3.0")
-INVERSE_HEDGE_SYMBOLS: frozenset[str] = frozenset({"SOXS", "SQQQ", "SPXS", "SDOW", "NVD", "NVDS"})
-SINGLE_STOCK_INVERSE_ETF_MAP: dict[str, str] = {"NVDA": "NVDS"}
+# Nasdaq single-stock daily inverses. Keep Tradr NVDS (-1.5x) and use Direxion Daily
+# Bear 1X tickers for the other names (direxion.com/single-stock-etfs). These are
+# fallback candidates only. Each leg still needs its own quote and session eligibility.
+SINGLE_STOCK_INVERSE_ETF_MAP: dict[str, str] = {
+    "NVDA": "NVDS",
+    "TSLA": "TSLS",
+    "AAPL": "AAPD",
+    "MSFT": "MSFD",
+    "META": "METD",
+}
+INVERSE_HEDGE_SYMBOLS: frozenset[str] = frozenset(
+    {"SOXS", "SQQQ", "SPXS", "SDOW", "NVD", *SINGLE_STOCK_INVERSE_ETF_MAP.values()}
+)
 SESSIONS_24X5: tuple[str, ...] = ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT")
 _SESSION_NOISE_TRAIL_MULT: dict[str, Decimal] = {
     "RTH": Decimal("0.45"),
