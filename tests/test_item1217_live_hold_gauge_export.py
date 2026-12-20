@@ -116,14 +116,14 @@ def _check_coverage_table(root: Path) -> None:
         ("old_hold", "-", "unknown", None, 0, 1, 0, 1, {}),
         ("clean", "clean", "protected", 0, 1, 0, 1, 0, nv),
         ("old_clean", "clean", "unknown", None, None, 0, 0, 1, {}),
-        ("clean", "old_clean", "protected", 0, 1, 0, 1, 0, nv),
+        ("clean", "old_clean", "protected", 0, 1, None, 1, 0, nv),
         ("old_clean", "old_clean", "unknown", None, None, None, 0, 1, {}),
         ("clean", "gap", "source_disagreement", None, None, 1, 1, 0, nv),
         ("clean", "old_gap", "protected", 0, 1, 0, 1, 0, nv),
         ("clean", "old_hold", "protected", 0, 1, 0, 1, 0, nv),
         ("old_clean", "gap", "hold_unprotected", 10, 0, 1, 0, 1, {}),
         ("old_clean", "old_gap", "hold_unprotected", 10, 0, 1, 0, 1, {}),
-        ("gap", "clean", "source_disagreement", None, None, 0, 1, 0, both),
+        ("gap", "clean", "unprotected", 5, 0, 0, 1, 0, both),
         ("old_gap", "clean", "unknown", None, None, 0, 0, 1, {}),
         ("gap", "old_clean", "unprotected", 5, 0, None, 1, 0, both),
         ("old_gap", "old_clean", "unprotected", 5, 0, None, 0, 1, exposed),
@@ -170,18 +170,26 @@ def _check_coverage_table(root: Path) -> None:
     observer_path.write_text(json.dumps(obs["old_gap"]))
     coverage.write_text(json.dumps(dict(executor["clean"], complete=False)))
     assert read() == ("unprotected", 5, 0, 0, 0, 1, exposed)
-    # Newer status with an incomplete audit and an explicit release clears only the hold.
+
+    # The two executor files publish one hold. A newer gap must stay numeric even
+    # when the status file or the observer still reports a clean reading.
+    def stamp(age: int) -> str:
+        return (now - timedelta(seconds=age)).isoformat()
+
+    status = live / "paper_farm_execution_status.json"
     observer_path.write_text("{}")
+    coverage.write_text(json.dumps(dict(bad, generated_at_utc=stamp(15))))
+    status.write_text(json.dumps({"generated_at_utc": stamp(18), "entry_hold": {"held": False}}))
+    assert read() == ("hold_unprotected", 10, 0, 1, 0, 0, {})
+    status.unlink()
+    coverage.write_text(json.dumps(dict(bad, generated_at_utc=stamp(10))))
+    observer_path.write_text(json.dumps(dict(clean, generated_at_utc=stamp(20))))
+    assert read() == ("hold_unprotected", 10, 0, 1, 1, 0, nv)
+    observer_path.write_text(json.dumps(dict(clean, generated_at_utc=stamp(5))))
+    assert read() == ("source_disagreement", None, None, 1, 1, 0, nv)
     coverage.write_text(json.dumps(executor["old_gap"]))
-    status = {
-        "generated_at_utc": fresh,
-        "entry_hold": {"held": False},
-        "lossless_coverage": dict(clear, generated_at_utc=fresh, complete=False),
-    }
-    (live / "paper_farm_execution_status.json").write_text(json.dumps(status))
-    assert read() == ("unprotected", 10, 0, 0, 0, 1, {})
-    observer_path.write_text(json.dumps(dict(obs["flat"], entry_hold={"held": True})))
-    assert read() == ("source_disagreement", None, None, 1, 1, 0, {})
+    observer_path.write_text(json.dumps(obs["clean"] | active))
+    assert read() == ("hold_unprotected", 10, 0, 1, 1, 1, nv)
 
 
 def test_control_a_refused_stop_attach_hold_never_exports_zero_unprotected(

@@ -99,7 +99,8 @@ def test_sweep_a2_prometheus_and_otel_export_reconcile_and_cursor_lag_healthy_an
         for rule in group["rules"]
         if rule.get("alert") == "Tier0LiveCoverageUnknown"
     )
-    assert unknown["expr"] == 'tier0_live_coverage_state{state="unknown"} == 1'
+    assert unknown["expr"] == 'tier0_live_coverage_state{state=~"unknown|source_disagreement"} == 1'
+    assert "disagree" in unknown["annotations"]["summary"]
     assert unknown["for"] == "5m" and unknown["labels"]["severity"] == "warning"
     assert "tier0_paper_farm_reconcile_faults" in rules_by_alert["Tier0PaperReconcileFaultsActive"]
     assert (

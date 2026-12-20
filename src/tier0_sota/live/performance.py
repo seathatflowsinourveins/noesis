@@ -1844,76 +1844,114 @@ def _is_paper_lane_doc(doc: Mapping[str, Any]) -> bool:
     return isinstance(env, str) and env.strip().upper() == "PAPER"
 
 
-def _complete_clear_audit(audit: Mapping[str, Any]) -> bool:
-    return (
-        _live_quantity(audit.get("unprotected_shares_count")) == 0
-        and audit.get("complete") is True
-        and audit.get("all_shares_protected") is True
-    )
-
-
 def _collect_live_executor_hold_state(
     manifest_dir: Path,
     observer_doc: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Read live executor hold/coverage state from its existing published manifests.
 
-    A hold and a coverage audit can have independent publication times. Only explicit
-    hold readings participate in hold selection, even when a newer audit is available.
+    Reads ``lossless_coverage_manifest.json`` and ``paper_farm_execution_status.json``
+    from the live manifest directory (falling back to ``observer_doc["entry_hold"]`` only
+    when neither live executor file is present) so Prometheus/OTel export never reports 0
+    unprotected shares while the executor holds entries and never drops sub-scrape holds.
     """
-
-    def live_doc(filename: str) -> dict[str, Any]:
-        doc = _read_json_safe(_resolve_live_manifest_file(manifest_dir, filename))
-        return {} if _is_paper_lane_doc(doc) else doc
-
-    cov_doc = live_doc("lossless_coverage_manifest.json")
-    exec_doc = live_doc("paper_farm_execution_status.json")
-    holds = [
-        (doc, hold)
-        for doc in (cov_doc, exec_doc, observer_doc)
-        if isinstance(hold := doc.get("entry_hold"), dict) and isinstance(hold.get("held"), bool)
-    ]
-    holds_total = max(
-        (n for _, hold in holds if (n := _live_nonneg_int(hold.get("holds_total"))) is not None),
-        default=None,
+    raw_cov = _read_json_safe(
+        _resolve_live_manifest_file(manifest_dir, "lossless_coverage_manifest.json")
     )
-    fresh_states = {hold["held"] for doc, hold in holds if _live_observation_fresh(doc)}
-    # Keep an active hold unless a strictly newer, fresh reading explicitly clears it.
-    active = [(doc, hold) for doc, hold in holds if hold["held"]]
-    clears = [
-        (doc, hold) for doc, hold in holds if not hold["held"] and _live_observation_fresh(doc)
-    ]
-    retained = [
-        (doc, hold)
-        for doc, hold in active
-        if _live_observation_fresh(doc) or not any(_live_newer(clear, doc) for clear, _ in clears)
-    ]
-    hold_doc, selected_hold = max(
-        retained or clears,
-        key=lambda pair: _parse_receipt_iso_utc(pair[0].get("generated_at_utc")) or 0,
-        default=({}, {}),
+    raw_exec = _read_json_safe(
+        _resolve_live_manifest_file(manifest_dir, "paper_farm_execution_status.json")
     )
-    hold_active = selected_hold.get("held")
+    cov_doc = raw_cov if raw_cov and not _is_paper_lane_doc(raw_cov) else {}
+    exec_doc = raw_exec if raw_exec and not _is_paper_lane_doc(raw_exec) else {}
+
+    cov_ts = _parse_receipt_iso_utc(cov_doc.get("generated_at_utc"))
+    exec_ts = _parse_receipt_iso_utc(exec_doc.get("generated_at_utc"))
+    obs_ts = _parse_receipt_iso_utc(observer_doc.get("generated_at_utc"))
+
+    cov_hold = cov_doc.get("entry_hold") if isinstance(cov_doc.get("entry_hold"), dict) else None
+    exec_hold = exec_doc.get("entry_hold") if isinstance(exec_doc.get("entry_hold"), dict) else None
+    obs_hold = (
+        observer_doc.get("entry_hold") if isinstance(observer_doc.get("entry_hold"), dict) else None
+    )
+
+    selected_hold: dict[str, Any] | None = None
+    hold_generated_at: str | None = None
+    holds_total: int | None = None
+
+    if cov_hold is not None and exec_hold is not None:
+        if cov_ts is not None and exec_ts is not None and exec_ts > cov_ts:
+            selected_hold = exec_hold
+            hold_generated_at = str(exec_doc.get("generated_at_utc"))
+            holds_total = _live_nonneg_int(exec_hold.get("holds_total"))
+        elif cov_ts is not None and exec_ts is not None and cov_ts > exec_ts:
+            selected_hold = cov_hold
+            hold_generated_at = str(cov_doc.get("generated_at_utc"))
+            holds_total = _live_nonneg_int(cov_hold.get("holds_total"))
+        else:
+            # Tied or missing timestamps: fail closed toward an open hold and higher count.
+            if exec_hold.get("held") is True and cov_hold.get("held") is not True:
+                selected_hold = exec_hold
+                hold_generated_at = (
+                    str(exec_doc.get("generated_at_utc"))
+                    if isinstance(exec_doc.get("generated_at_utc"), str)
+                    else None
+                )
+            else:
+                selected_hold = cov_hold
+                hold_generated_at = (
+                    str(cov_doc.get("generated_at_utc"))
+                    if isinstance(cov_doc.get("generated_at_utc"), str)
+                    else None
+                )
+            counts = [
+                n
+                for n in (
+                    _live_nonneg_int(cov_hold.get("holds_total")),
+                    _live_nonneg_int(exec_hold.get("holds_total")),
+                )
+                if n is not None
+            ]
+            holds_total = max(counts) if counts else None
+    elif cov_hold is not None:
+        selected_hold = cov_hold
+        hold_generated_at = (
+            str(cov_doc.get("generated_at_utc"))
+            if isinstance(cov_doc.get("generated_at_utc"), str)
+            else None
+        )
+        holds_total = _live_nonneg_int(cov_hold.get("holds_total"))
+    elif exec_hold is not None:
+        selected_hold = exec_hold
+        hold_generated_at = (
+            str(exec_doc.get("generated_at_utc"))
+            if isinstance(exec_doc.get("generated_at_utc"), str)
+            else None
+        )
+        holds_total = _live_nonneg_int(exec_hold.get("holds_total"))
+    elif obs_hold is not None:
+        selected_hold = obs_hold
+        hold_generated_at = (
+            str(observer_doc.get("generated_at_utc"))
+            if isinstance(observer_doc.get("generated_at_utc"), str)
+            else None
+        )
+        holds_total = _live_nonneg_int(obs_hold.get("holds_total"))
+
+    if holds_total is None and selected_hold is not None:
+        holds_total = _live_nonneg_int(selected_hold.get("holds_total"))
+
+    hold_active: bool | None = None
+    if selected_hold is not None and isinstance(selected_hold.get("held"), bool):
+        hold_active = selected_hold["held"]
 
     raw_exec_cov = exec_doc.get("lossless_coverage")
     exec_cov_sub: dict[str, Any] = raw_exec_cov if isinstance(raw_exec_cov, dict) else {}
-    # A partial audit in the status file cannot erase a gap in the standalone file
-    # (or vice versa). Both publications belong to the same executor.
-    cov_src, prior = sorted(
-        (cov_doc, exec_cov_sub),
-        key=lambda doc: _parse_receipt_iso_utc(doc.get("generated_at_utc")) or 0,
-        reverse=True,
-    )
-    if (
-        _live_quantity(prior.get("unprotected_shares_count"))
-        and not _live_quantity(cov_src.get("unprotected_shares_count"))
-        and not (
-            _complete_clear_audit(cov_src)
-            and _live_observation_fresh(cov_src)
-            and _live_newer(cov_src, prior)
-        )
+    exec_cov_ts = _parse_receipt_iso_utc(exec_cov_sub.get("generated_at_utc"))
+    cov_src: Mapping[str, Any] = cov_doc
+    if not cov_doc or (
+        exec_cov_sub and exec_cov_ts is not None and (cov_ts is None or exec_cov_ts > cov_ts)
     ):
-        cov_src = prior
+        cov_src = exec_cov_sub
 
     exec_unprotected = _live_quantity(cov_src.get("unprotected_shares_count"))
     exec_total_shares = _live_quantity(cov_src.get("position_shares_total"))
@@ -1924,7 +1962,7 @@ def _collect_live_executor_hold_state(
         exec_protected_shares = (native_prot or 0.0) + (synth_prot or 0.0)
 
     exec_open_positions: int | None = None
-    raw_table = cov_src.get("share_protection_table")
+    raw_table = cov_doc.get("share_protection_table")
     if isinstance(raw_table, list):
         exec_open_positions = len([row for row in raw_table if isinstance(row, Mapping)])
     elif isinstance(exec_doc.get("active_positions"), list):
@@ -1934,19 +1972,33 @@ def _collect_live_executor_hold_state(
     if (
         hold_active is True
         and (exec_open_positions is None or exec_open_positions == 0)
+        and selected_hold is not None
         and isinstance(selected_hold.get("positions"), list)
         and len(selected_hold["positions"]) > 0
     ):
         exec_open_positions = len(selected_hold["positions"])
 
+    if hold_generated_at is None:
+        for cand_ts, cand_raw in (
+            (cov_ts, cov_doc.get("generated_at_utc")),
+            (exec_ts, exec_doc.get("generated_at_utc")),
+            (obs_ts, observer_doc.get("generated_at_utc")),
+        ):
+            if cand_ts is not None and isinstance(cand_raw, str):
+                hold_generated_at = cand_raw
+                break
+
     return {
         "present": bool(cov_doc or exec_doc),
-        "generated_at_utc": hold_doc.get("generated_at_utc"),
-        "hold_disagreement": len(fresh_states) > 1,
-        "coverage": {
-            "generated_at_utc": cov_src.get("generated_at_utc"),
-            "clear": _complete_clear_audit(cov_src),
-        },
+        "generated_at_utc": hold_generated_at,
+        # A hold update does not date the independent coverage audit.
+        "coverage_at_utc": cov_src.get("generated_at_utc"),
+        "coverage_clear": (
+            cov_src.get("complete") is True
+            and cov_src.get("all_shares_protected") is True
+            and exec_unprotected == 0
+            and hold_active is not True
+        ),
         "hold_active": hold_active,
         "holds_total": holds_total,
         "unprotected_shares_count": exec_unprotected,
@@ -1961,25 +2013,27 @@ _LIVE_OBSERVATION_MAX_AGE_SECONDS = 180
 
 
 def _live_observation_fresh(doc: Mapping[str, Any]) -> bool:
-    observed = _parse_receipt_iso_utc(doc.get("generated_at_utc"))
+    return _live_timestamp_fresh(_parse_receipt_iso_utc(doc.get("generated_at_utc")))
+
+
+def _live_timestamp_fresh(observed: float | None) -> bool:
     return observed is not None and (
         -5 <= datetime.now(UTC).timestamp() - observed <= _LIVE_OBSERVATION_MAX_AGE_SECONDS
     )
 
 
-def _live_newer(current: Mapping[str, Any], prior: Mapping[str, Any]) -> bool:
-    now = _parse_receipt_iso_utc(current.get("generated_at_utc"))
-    then = _parse_receipt_iso_utc(prior.get("generated_at_utc"))
-    return now is not None and then is not None and now > then
-
-
-def _live_executor_clear(telemetry: Mapping[str, Any]) -> bool:
+def _fresh_executor_clear(telemetry: Mapping[str, Any]) -> bool:
+    """A complete audit can retire an older observer gap, including its symbol rows."""
     executor = telemetry.get("executor_hold")
-    coverage = executor.get("coverage") if isinstance(executor, dict) else None
+    if not isinstance(executor, dict) or executor.get("coverage_clear") is not True:
+        return False
+    observed = _parse_receipt_iso_utc(telemetry.get("generated_at_utc"))
+    audited = _parse_receipt_iso_utc(executor.get("coverage_at_utc"))
     return (
-        isinstance(coverage, dict)
-        and coverage.get("clear") is True
-        and _live_observation_fresh(coverage)
+        observed is not None
+        and audited is not None
+        and observed < audited
+        and _live_timestamp_fresh(audited)
     )
 
 
@@ -2001,9 +2055,7 @@ def _live_position_rows(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     if _live_observation_fresh(source):
         return rows
-    if _live_executor_clear(source) and _live_newer(source["executor_hold"]["coverage"], source):
-        return []
-    return _live_gap_rows(rows)
+    return [] if _fresh_executor_clear(source) else _live_gap_rows(rows)
 
 
 def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
@@ -2132,9 +2184,15 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
             count = None
         total = protected = extended = None
 
+    observer_hold = doc.get("entry_hold")
     return {
         "present": present,
         "stale": bool(doc) and not present,
+        "observer_clear": all_protected is True
+        and position_sum("unprotected_shares") == 0
+        and not (isinstance(observer_hold, dict) and observer_hold.get("held") is True),
+        "observer_hold_released": isinstance(observer_hold, dict)
+        and observer_hold.get("held") is False,
         "read_only": doc.get("read_only") if present else None,
         "live_execution_enabled": doc.get("live_execution_enabled") if present else None,
         "generated_at_utc": generated_at,
@@ -2445,12 +2503,8 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
     obs_ratio = _live_quantity(telemetry.get("extended_hours_protected_ratio"))
     obs_open = _live_quantity(telemetry.get("open_positions_count"))
     obs_all_raw = telemetry.get("all_shares_protected")
-    coverage = exec_hold.get("coverage")
-    if not isinstance(coverage, dict):
-        coverage = exec_hold
-    exec_clear = _live_executor_clear(telemetry)
     if not obs_present:
-        if exec_clear and _live_newer(coverage, telemetry):
+        if _fresh_executor_clear(telemetry):
             obs_unprotected = obs_all_raw = None
         obs_unprotected = obs_unprotected or None
         if not obs_unprotected or (obs_ratio is not None and obs_ratio >= 1.0):
@@ -2462,26 +2516,41 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
 
     hold_active_raw = exec_hold.get("hold_active")
     hold_active: bool | None = hold_active_raw if isinstance(hold_active_raw, bool) else None
-    hold_stale = not _live_observation_fresh(exec_hold)
-    exec_stale = not _live_observation_fresh(coverage)
-    if hold_active is False and hold_stale:
+    exec_stale = not _live_observation_fresh(exec_hold)
+    if hold_active is False and exec_stale:
         hold_active = None
     holds_total = _live_nonneg_int(exec_hold.get("holds_total")) or 0
     exec_unprotected = _live_quantity(exec_hold.get("unprotected_shares_count"))
     exec_open = _live_quantity(exec_hold.get("open_positions_count"))
     exec_total = _live_quantity(exec_hold.get("total_open_shares"))
     exec_protected = _live_quantity(exec_hold.get("protected_shares_count"))
-    obs_clear = obs_present and obs_unprotected == 0 and obs_all_protected is True
-    if obs_clear and exec_stale and _live_newer(telemetry, coverage):
-        exec_unprotected = exec_open = exec_total = exec_protected = None
-    exec_gap = bool(exec_unprotected)
+    obs_ts = _parse_receipt_iso_utc(telemetry.get("generated_at_utc")) if obs_present else None
+    exec_ts = _parse_receipt_iso_utc(exec_hold.get("generated_at_utc"))
+    observer_predates_executor = obs_ts is not None and exec_ts is not None and obs_ts < exec_ts
+    # Preserve the established fresh-source precedence. Only supersede expired
+    # adverse evidence, and require an explicit release for a stale hold.
+    if (
+        exec_stale
+        and telemetry.get("observer_clear") is True
+        and obs_ts is not None
+        and exec_ts is not None
+        and obs_ts > exec_ts
+    ):
+        audited = _parse_receipt_iso_utc(exec_hold.get("coverage_at_utc"))
+        if not exec_unprotected or (
+            audited is not None and audited < obs_ts and not _live_timestamp_fresh(audited)
+        ):
+            exec_unprotected = None
+            if hold_active and telemetry.get("observer_hold_released") is True:
+                hold_active = False
+    exec_reports_gap = hold_active is True or (
+        exec_unprotected is not None and exec_unprotected > 0.0
+    )
 
     nan = float("nan")
     values: dict[str, float] = {
         "telemetry_present": float(obs_present),
-        "telemetry_stale": float(
-            obs_stale or (exec_stale and exec_gap) or (hold_stale and hold_active is True)
-        ),
+        "telemetry_stale": float(obs_stale or (exec_stale and exec_reports_gap)),
         "unprotected_shares_count": (
             float(obs_unprotected) if obs_unprotected is not None else nan
         ),
@@ -2493,22 +2562,58 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
         "protective_hold_active": float(hold_active) if hold_active is not None else nan,
     }
 
-    if (
-        (obs_clear and ((exec_gap and not exec_stale) or (hold_active and not hold_stale)))
-        or (obs_present and obs_all_protected is False and exec_clear)
-        or (exec_hold.get("hold_disagreement") is True and not hold_stale)
-    ):
-        values["unprotected_shares_count"] = nan
-        values["extended_hours_protected_ratio"] = nan
-        values["open_positions_count"] = nan
-        values["all_shares_protected"] = nan
-        return values, "source_disagreement", holds_total
+    if exec_reports_gap:
+        # Broker observer disagrees when it has a contemporaneous (or untimestamped) snapshot
+        # asserting 0 open positions, 0 unprotected shares, or all-protected while the executor
+        # reports an open protective hold or unprotected shares.
+        obs_asserts_clear = obs_present and (
+            obs_unprotected == 0.0 or obs_open == 0.0 or obs_all_protected is True
+        )
+        if obs_asserts_clear and not observer_predates_executor and not exec_stale:
+            values["unprotected_shares_count"] = nan
+            values["extended_hours_protected_ratio"] = nan
+            values["open_positions_count"] = nan
+            values["all_shares_protected"] = nan
+            return values, "source_disagreement", holds_total
 
-    if exec_gap or hold_active:
-        # Never publish zero for a hold without a known positive share count.
-        eff_unprot = max(exec_unprotected or 0.0, obs_unprotected or 0.0) or nan
-        eff_open = max(exec_open or 0.0, (obs_open or 0.0) if obs_present else 0.0) or nan
-        if obs_present and obs_ratio is not None and obs_unprotected:
+        obs_current_unprot = (
+            obs_unprotected
+            if not observer_predates_executor and obs_unprotected is not None
+            else None
+        )
+        obs_current_open = (
+            obs_open
+            if obs_present and not observer_predates_executor and obs_open is not None
+            else None
+        )
+        if exec_unprotected is not None and exec_unprotected > 0.0:
+            eff_unprot = (
+                max(exec_unprotected, obs_current_unprot)
+                if obs_current_unprot is not None
+                else exec_unprotected
+            )
+        elif obs_current_unprot is not None and obs_current_unprot > 0.0:
+            eff_unprot = obs_current_unprot
+        else:
+            # Active hold without a known positive share count: never report 0.
+            eff_unprot = nan
+
+        if exec_open is not None and exec_open > 0.0:
+            eff_open = (
+                max(exec_open, obs_current_open) if obs_current_open is not None else exec_open
+            )
+        elif obs_current_open is not None and obs_current_open > 0.0:
+            eff_open = obs_current_open
+        else:
+            eff_open = nan
+
+        if (
+            obs_present
+            and not observer_predates_executor
+            and obs_ratio is not None
+            and obs_current_unprot is not None
+            and obs_current_unprot > 0.0
+        ):
             eff_ratio = obs_ratio
         elif exec_total is not None and exec_total > 0.0 and exec_protected is not None:
             eff_ratio = round(min(exec_total, exec_protected) / exec_total, 6)
