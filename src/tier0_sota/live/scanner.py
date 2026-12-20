@@ -9333,7 +9333,7 @@ class ExtremeMoverScanner:
             | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
         )
         cands = self._bound_enrichment_candidates(raw_cands, priority_enrichment)
-        if observer and not sweep_snap_meta:
+        if observer and sess != "CLOSED" and not sweep_snap_meta:
             observer.status["sweep"] = "unavailable"
             raise RuntimeError(f"Required whole-market snapshots unavailable ({feed.name})")
         bars_map, trf_stats = required(
@@ -9346,7 +9346,7 @@ class ExtremeMoverScanner:
                 priority_symbols=sorted(pins),
             ),
         )
-        if observer and not any(bars_map.values()):
+        if observer and sess != "CLOSED" and not any(bars_map.values()):
             # The request ends at the previous minute. At the overnight open or
             # SIP handoff it cannot yet include a closed minute of the new feed.
             # The selector keeps 21:00 on BOATS before the cutover.

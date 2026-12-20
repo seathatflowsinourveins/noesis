@@ -56,17 +56,90 @@ _NOW = datetime(2026, 10, 15, 15, 0, tzinfo=UTC)
     ],
 )
 def test_decisive_admission_requires_clear_structural_checks(
-    evidence: dict[str, Any], score: int, reason: str | None
+    evidence: dict[str, Any],
+    score: int,
+    reason: str | None,
+    tmp_path: Path,
+    subtests: pytest.Subtests,
 ) -> None:
-    row = MOVER_ADMISSION_EVIDENCE | {"symbol": "NVDA", "last_price": 100} | evidence
-    decision = pf.evaluate_mtf_decisive_entry(row, side="LONG", environment="PAPER")
-    assert decision["decisive_confidence_score"] == score
-    assert decision["disarm_reasons"] == ([reason] if reason else [])
-    assert decision["admitted"] is (reason is None)
-    if reason:
-        assert (
-            decision["decisive_setup_mode"] == decision["confidence_tier"] == "DISARMED_FALSE_ALARM"
+    from tests.test_item785_paper_farm_routing import _make_farm
+
+    base = MOVER_ADMISSION_EVIDENCE | {
+        "symbol": "NVDA",
+        "last_price": 100,
+        "side": "BUY",
+        "natr_pct": 0.015,
+    }
+    cases = [(evidence, [reason] if reason else [], True)]
+    if reason == "WIDE_SPREAD":
+        weak = {
+            "mtf_aligned_count": 1,
+            "first_hint_uv_ignition": True,
+            "hidden_volume_ratio": 2,
+            "positive_prewall_edge": True,
+        }
+        cases.extend(
+            [
+                (weak, ["MTF_CONFLUENCE_WEAK"], True),
+                (
+                    evidence | {"spread_bps": 35, "negative_prewall_edge": True},
+                    ["WIDE_SPREAD", "NEGATIVE_PREWALL_EDGE"],
+                    True,
+                ),
+                (
+                    evidence | {"adverse_selection_watch": True},
+                    ["WIDE_SPREAD", "ADVERSE_SELECTION_NO_TRIGGER"],
+                    False,
+                ),
+                (evidence | {"spread_bps": 35.01}, ["WIDE_SPREAD"], False),
+                (
+                    evidence | {"decisive_confidence_score": 64},
+                    ["WIDE_SPREAD", "SCORE_BELOW_65"],
+                    False,
+                ),
+                (evidence | {"disarm_reasons": ["WIDE_SPREAD"]}, ["WIDE_SPREAD"], False),
+            ]
         )
+    for i, (inputs, reasons, admitted) in enumerate(cases):
+        with subtests.test(inputs=inputs):
+            row = base | inputs
+            for environment in ("LIVE", "SIM", "PAPER"):
+                decision = pf.evaluate_mtf_decisive_entry(row, side="LONG", environment=environment)
+                if not i:
+                    assert decision["decisive_confidence_score"] == score
+                assert decision["disarm_reasons"] == reasons
+                assert decision["admitted"] is (
+                    admitted and (environment == "PAPER" or not reasons)
+                )
+                if not decision["admitted"]:
+                    assert (
+                        decision["decisive_setup_mode"]
+                        == decision["confidence_tier"]
+                        == "DISARMED_FALSE_ALARM"
+                    )
+            coordinator, _ = _make_farm(tmp_path / str(i))
+            plan = coordinator.route_situations(row, {"NVDA": row}, macro_regime=1, session="RTH")
+            if not admitted:
+                assert plan is None
+                continue
+            assert isinstance(plan, pf.PaperLaneEntryPlan)
+            assert plan.decisive_confidence_score == decision["decisive_confidence_score"]
+            assert plan.model_dump(mode="json").get("decisive_warnings", []) == reasons
+            if reasons:
+                lane = coordinator.lanes[plan.account]
+                assert lane.submit_guarded_entry(
+                    symbol="NVDA",
+                    side="LONG",
+                    ref_price=plan.ref_price,
+                    natr_pct=plan.natr_pct,
+                    session="RTH",
+                    origin=plan.origin,
+                    entry_plan=plan,
+                )
+                with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+                    assert db.execute(
+                        "SELECT strategy_assignment FROM paper_entry_decisions"
+                    ).fetchall() == [(plan.model_dump_json(),)]
 
 
 @pytest.mark.parametrize(

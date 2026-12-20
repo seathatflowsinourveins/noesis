@@ -3993,7 +3993,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, fp)
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirectHandler()
+)
 
 
 def _normalize_loopback_service_url(raw: str) -> str | None:
@@ -8589,13 +8591,19 @@ async def ws_finos_live_after_alert_rank(websocket: WebSocket) -> None:
 
 def _find_staged_629b_preset(alert_id: str) -> tuple[dict[str, Any] | None, str | None]:
     """Delegate strictly to execution._load_staged_tv_preset so preview == submit SSOT."""
+    from tier0_sota import engine
     from tier0_sota.live.execution import _load_staged_tv_preset
+    from tier0_sota.tv.bridge import _expired
 
     clean_id = alert_id.strip()
     if not clean_id:
         return None, None
     try:
-        preset, path = _load_staged_tv_preset(MANIFEST_DIR, clean_id)
+        preset, path = _load_staged_tv_preset(MANIFEST_DIR, clean_id, for_confirmation=True)
+        now = datetime.now(UTC)
+        session = engine.classify_us_equity_session_et(int(now.timestamp() * 1_000_000_000))
+        if _expired(preset, now, session):
+            raise PermissionError("Staged TV preset expired. Stage a new preset for this session.")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError:

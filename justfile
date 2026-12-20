@@ -562,9 +562,10 @@ docker-up:
       validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
     done
     validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
-    for data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+    for data_sub in manifests reflection manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
       validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
     done
+    mkdir -p -- "${data_root}/reflection"
     TIER0_REPO_ROOT="$repo_root" \
       TIER0_DATA_ROOT="$data_root" \
       TIER0_STATE_ROOT="$state_root" \
@@ -814,9 +815,10 @@ docker-restart svc:
       validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
     done
     validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
-    for data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+    for data_sub in manifests reflection manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
       validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
     done
+    mkdir -p -- "${data_root}/reflection"
     TIER0_REPO_ROOT="$repo_root" \
       TIER0_DATA_ROOT="$data_root" \
       TIER0_STATE_ROOT="$state_root" \
@@ -1274,7 +1276,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       validate_prod_sync_data_root "TIER0_STATE_ROOT/${prod_state_sub}" "${state_root}/${prod_state_sub}"
     done
     validate_prod_sync_data_root "TIER0_DATA_ROOT" "$prod_data_root"
-    for prod_data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks ib-gateway-paper; do
+    for prod_data_sub in manifests reflection manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks ib-gateway-paper; do
       validate_prod_sync_data_root "TIER0_DATA_ROOT/${prod_data_sub}" "${prod_data_root}/${prod_data_sub}"
     done
     ss_out="$(ss -lntH)"
@@ -1524,6 +1526,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
         echo "[PLAN] docker compose --profile alerting up -d --wait $*"
         return
       fi
+      mkdir -p -- "${prod_data_root}/reflection"
       if [[ -f "$repo/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
         _ts_out="$(python3 "$repo/scripts/resolve_tailnet_host.py" --format lines)"
         _ts_resolved=()

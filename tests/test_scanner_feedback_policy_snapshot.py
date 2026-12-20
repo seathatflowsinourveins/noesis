@@ -858,7 +858,9 @@ def test_row_override_still_outranks_the_scan_snapshot(
 # --------------------------------------------------------------------------------------
 
 
-def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverScanner:
+def _offline_scanner(
+    tmp_path: Path, now_utc: datetime, *, twin: bool = False
+) -> scanner.ExtremeMoverScanner:
     """``ExtremeMoverScanner`` over generated bars and snapshots: no broker, no network."""
     # Twenty bars: enough for the scan, and under the count that starts the matrix-profile JIT.
     bars_start = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=_SCAN_BARS)
@@ -896,16 +898,24 @@ def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverS
         "CBRS": _snap(117.0, 112.0, 4_000_000.0),
     }
 
+    symbols = ("CBRS", "TWIN") if twin else ("CBRS",)
+    if twin:
+        snaps["TWIN"] = _snap(117.0, 112.0, 4_000_000.0)
+
     class _Screener:
         def get_market_movers(self, _req: Any) -> SimpleNamespace:
             return SimpleNamespace(
-                gainers=[SimpleNamespace(symbol="CBRS", price=117.0, percent_change=4.46)],
+                gainers=[
+                    SimpleNamespace(symbol=s, price=117.0, percent_change=4.46) for s in symbols
+                ],
                 losers=[],
             )
 
         def get_most_actives(self, _req: Any) -> SimpleNamespace:
             return SimpleNamespace(
-                most_actives=[SimpleNamespace(symbol="CBRS", volume=4_000_000.0, trade_count=5000)]
+                most_actives=[
+                    SimpleNamespace(symbol=s, volume=4_000_000.0, trade_count=5000) for s in symbols
+                ]
             )
 
     class _Data:
@@ -940,7 +950,7 @@ def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverS
         screener_client=_Screener(),
         data_client=_Data(),
         trading_client=_Trading(),
-        pin_symbols=("CBRS",),
+        pin_symbols=symbols,
         enable_sec_pit_catalysts=False,
         universe_cache_path=tmp_path / "u.json",
         split_cache_path=tmp_path / "s.json",

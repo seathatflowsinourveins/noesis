@@ -2701,6 +2701,7 @@ def test_runner_resolve_pin_symbols_upgrades_legacy_two_pin_override() -> None:
 def _stage_sample_tv_preset(
     manifest_dir: Path,
     *,
+    staged_at: datetime,
     symbol: str,
     side: str,
     session: str,
@@ -2750,6 +2751,7 @@ def _stage_sample_tv_preset(
         payload["easy_to_borrow"] = easy_to_borrow
     return stage_tv_alert_preset(
         payload,
+        now_utc=staged_at,
         origin=PresetOrigin.SCAN,
         staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
         watchlist_path=manifest_dir / "missing_wl.json",
@@ -2864,6 +2866,7 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
     rth_now = datetime(2026, 10, 15, 15, 0, tzinfo=UTC)  # 11:00 ET RTH
     nvda_staged = _stage_sample_tv_preset(
         rth_dir,
+        staged_at=rth_now,
         symbol="NVDA",
         side="BUY",
         session="RTH",
@@ -2928,6 +2931,7 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
         ext_dir = tmp_path / label
         amd_staged = _stage_sample_tv_preset(
             ext_dir,
+            staged_at=ext_now,
             symbol="AMD",
             side="BUY",
             session=sess_name,
@@ -2963,6 +2967,7 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
     on_now = datetime(2026, 11, 27, 2, 30, tzinfo=UTC)  # 21:30 ET OVERNIGHT
     soxs_staged = _stage_sample_tv_preset(
         on_dir,
+        staged_at=on_now,
         symbol="SOXS",
         side="BUY",
         session="OVERNIGHT",
@@ -2998,6 +3003,7 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
     sell_dir = tmp_path / "overnight_sell"
     sell_staged = _stage_sample_tv_preset(
         sell_dir,
+        staged_at=on_now,
         symbol="SMCI",
         side="SELL",
         session="OVERNIGHT",
@@ -3027,6 +3033,7 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
     lock_dir = tmp_path / "lock_conflict"
     lock_staged = _stage_sample_tv_preset(
         lock_dir,
+        staged_at=rth_now,
         symbol="NVDA",
         side="BUY",
         session="RTH",
@@ -3054,6 +3061,7 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
     dry_dir = tmp_path / "dry_run"
     sqqq_staged = _stage_sample_tv_preset(
         dry_dir,
+        staged_at=on_now,
         symbol="SQQQ",
         side="BUY",
         session="OVERNIGHT",
@@ -3128,8 +3136,10 @@ def test_confirmed_tv_preset_quote_freshness_uses_post_fetch_clock(
 ) -> None:
     from datetime import timedelta
 
+    t0 = datetime(2026, 11, 27, 2, 30, 0, tzinfo=UTC)
     staged = _stage_sample_tv_preset(
         tmp_path,
+        staged_at=t0,
         symbol="SQQQ",
         side="BUY",
         session="OVERNIGHT",
@@ -3143,7 +3153,6 @@ def test_confirmed_tv_preset_quote_freshness_uses_post_fetch_clock(
     brokers = {acct: _TvConfirmBroker() for acct in ALPACA_LANE_PROFILES}
     farm = PaperFarmCoordinator(tmp_path, alpaca_clients=brokers)
 
-    t0 = datetime(2026, 11, 27, 2, 30, 0, tzinfo=UTC)  # 21:30 ET OVERNIGHT
     clock_state = {"now": t0}
 
     class _AdvancingDatetime:
@@ -4352,6 +4361,7 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
     def stage_profile(symbol: str, profile: str) -> str:
         row = _stage_sample_tv_preset(
             tv_dir,
+            staged_at=rth_now,
             symbol=symbol,
             venue=profile.split("_")[0],
             venue_profile=profile,
@@ -5471,9 +5481,10 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
     #    an unchanged scan_generation!
     live_dir = tmp_path / "zero_latency_adopt"
     live_dir.mkdir(parents=True, exist_ok=True)
-    rth_now = datetime.now(UTC)
+    rth_now = datetime(2026, 11, 25, 15, 0, tzinfo=UTC)
     staged = _stage_sample_tv_preset(
         live_dir,
+        staged_at=rth_now,
         symbol="NVDA",
         side="BUY",
         session="RTH",
@@ -5564,11 +5575,7 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
 
     class _AdoptQuotes:
         def get_stock_latest_quote(self, _req: Any) -> dict[str, SimpleNamespace]:
-            return {
-                "NVDA": SimpleNamespace(
-                    bid_price=139.98, ask_price=140.02, timestamp=datetime.now(UTC)
-                )
-            }
+            return {"NVDA": SimpleNamespace(bid_price=139.98, ask_price=140.02, timestamp=rth_now)}
 
     stop_ev = threading.Event()
     tv_submitted = threading.Event()
@@ -5604,6 +5611,7 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
                     tv_submitted.set()
                     receipt = execution.submit_confirmed_tv_preset_paper(
                         live_dir,
+                        now_utc=rth_now,
                         alert_id=str(staged["alert_id"]),
                         qty=1,
                         dry_run=False,
@@ -6066,6 +6074,7 @@ def test_opposing_inverse_pair_guard_blocks_tqqq_sqqq_and_soxl_soxs_until_flatte
     pm_now = datetime(2026, 10, 15, 12, 30, 0, tzinfo=UTC)  # 08:30 ET PRE_MARKET
     staged = _stage_sample_tv_preset(
         live_dir,
+        staged_at=pm_now,
         symbol="SQQQ",
         side="BUY",
         session="PRE_MARKET",
@@ -6666,6 +6675,7 @@ def test_confirm_tv_alert_optional_account_lane_target_and_fail_closed(
     pre_now = datetime(2026, 10, 15, 11, 30, tzinfo=UTC)  # 07:30 ET PRE_MARKET
     sqqq = _stage_sample_tv_preset(
         tmp_path,
+        staged_at=pre_now,
         symbol="SQQQ",
         side="BUY",
         session="PRE_MARKET",
@@ -6679,6 +6689,7 @@ def test_confirm_tv_alert_optional_account_lane_target_and_fail_closed(
     )
     soxs = _stage_sample_tv_preset(
         tmp_path,
+        staged_at=pre_now,
         symbol="SOXS",
         side="BUY",
         session="PRE_MARKET",

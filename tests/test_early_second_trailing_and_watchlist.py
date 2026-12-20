@@ -828,6 +828,7 @@ def test_submit_confirmed_tv_preset_and_mcp_surfacing(
     }
     staged = stage_tv_alert_preset(
         alert_preset,
+        now_utc=datetime.fromtimestamp(alert_preset["ts_utc_ms"] / 1000, tz=UTC),
         origin=PresetOrigin.SCAN,
         staged_path=staged_path,
         watchlist_path=tmp_path / "missing_wl.json",

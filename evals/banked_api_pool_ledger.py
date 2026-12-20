@@ -340,6 +340,20 @@ class LedgerState:
                     totals[job] += self._reserve_amount(entry)
         return totals
 
+    def pool_day_total_usd(self, now: datetime) -> Decimal:
+        """Credits affect the monthly balance but cannot replenish the daily breaker."""
+        day = _require_aware_utc(now).date()
+        return sum(
+            (
+                entry.amount_usd
+                for entry in self.entries
+                if entry.kind == _KIND_ADJUSTMENT
+                and entry.ts_utc.date() == day
+                and entry.amount_usd > 0
+            ),
+            sum(self.job_day_totals_usd(now).values(), Decimal("0")),
+        )
+
     def job_day_total_usd(self, job: str, now: datetime) -> Decimal:
         return self.job_day_totals_usd(now).get(job, Decimal("0"))
 
@@ -728,7 +742,10 @@ class PoolLedger:
                     f"its daily budget of USD {day_budget}; the call is refused"
                 )
             self.check_daily_cap(
-                totals, amount, pool_daily_cap_usd=pool_daily_cap_usd, monthly_cap_usd=cap
+                {"__pool_day__": state.pool_day_total_usd(moment)},
+                amount,
+                pool_daily_cap_usd=pool_daily_cap_usd,
+                monthly_cap_usd=cap,
             )
             line = self._line(
                 _KIND_RESERVE,
@@ -880,7 +897,7 @@ class PoolLedger:
             "remaining_under_cap_usd": str(cap - month_total),
             **rotation,
             "job_day_totals_usd": {job: str(totals[job]) for job in sorted(totals)},
-            "pool_day_total_usd": str(sum(totals.values(), Decimal("0"))),
+            "pool_day_total_usd": str(state.pool_day_total_usd(moment)),
             "pool_daily_cap_usd": str(
                 resolve_pool_daily_cap_usd(override=self.pool_daily_cap_usd, monthly_cap_usd=cap)
             ),

@@ -541,7 +541,7 @@ def test_edgar_refuses_without_the_gemini_key(
 
 
 def test_edgar_gate_passes_on_the_fixture_and_takes_the_day_total_from_the_ledger(
-    funded_google_pool: Any, tmp_path: Path
+    funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The fixture state passes the gate, so each refusal below is its own."""
     pool = funded_google_pool
@@ -577,6 +577,20 @@ def test_edgar_gate_passes_on_the_fixture_and_takes_the_day_total_from_the_ledge
     }
     # The gate only reads. The filing reservation takes the budget before dispatch.
     assert pool.kinds() == ["opening", "reserve"]
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_DAILY_CAP_USD", "15")
+    pool.ledger.reserve(
+        job="other", provider="google", model=MODEL, worst_case_usd=Decimal("3.40"), now=pool.now
+    )
+    pool.ledger.adjust(amount_usd=Decimal("10.00"), reason="manual spend", now=pool.now)
+    state = pool.ledger.read()
+    assert state.pool_day_total_usd(pool.now) == Decimal("13.50")
+    assert state.job_day_totals_usd(pool.now)[wf.POOL_LEDGER_JOB] == Decimal("0.10")
+    assert wf._funded_run_gate(
+        config, preflight, api_key=None, now=pool.now
+    ).prior_daily_spend_usd == Decimal("0.10")
+    preflight["projected_worst_case_usd"] = "2.00"
+    with pytest.raises(PoolLedgerCapExceededError, match="daily cap"):
+        wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
 
 
 def test_edgar_makes_no_call_when_the_monthly_cap_is_reached(
@@ -603,7 +617,9 @@ def test_edgar_gate_allows_a_run_that_lands_exactly_on_the_cap(
     preflight = wf._preflight_validate(_digest(), config)
     worst = Decimal(preflight["projected_worst_case_usd"])
     pool.ledger.adjust(
-        amount_usd=Decimal("25.00") - worst - Decimal("4.84"), reason="test: at cap", now=pool.now
+        amount_usd=Decimal("25.00") - worst - Decimal("4.84"),
+        reason="test: at cap",
+        now=pool.now - timedelta(days=1),
     )
     wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
 
@@ -1511,7 +1527,9 @@ def test_edgar_unit_and_gate_honor_frontier_200_pool_and_env_model(
     monkeypatch.setenv("BANKED_API_TRANSPORT", "direct")
 
     # Bring month spend above 80% ($160.00) on a $200.00 pool: non-blocking soft alert fires!
-    pool.ledger.adjust(amount_usd=Decimal("160.16"), reason="test: 82.5% util", now=pool.now)
+    pool.ledger.adjust(
+        amount_usd=Decimal("160.16"), reason="test: 82.5% util", now=pool.now - timedelta(days=1)
+    )
     seen = defs._assert_off_hot_path_pool_ledger()
     assert seen["monthly_cap_usd"] == "200.00"
     assert seen["soft_alert_threshold_usd"] == "160.00"

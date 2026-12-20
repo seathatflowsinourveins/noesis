@@ -3925,6 +3925,24 @@ class PaperPerformanceAggregator:
             "paper_live_deployed": deployed,
             "paper_live_deployed_blockers": deployed_blockers,
             "execution_status": worker.get("status"),
+            **{
+                key: worker.get(key)
+                for key in (
+                    "entry_scan_status",
+                    "shared_ranking_gate_source_reason",
+                    "shared_ranking_gate_rows",
+                    "shared_ranking_gate_eligible_rows",
+                    "shared_ranking_gate_blocked_rows",
+                    "shared_ranking_gate_blocked_total",
+                    "malformed_scan_entries",
+                    "invalid_row_times",
+                    "invalid_information_times",
+                    "rule_201_state_corrupt",
+                    "rule_201_reason",
+                    "rule_201_short_blocks_total",
+                )
+            },
+            "shared_ranking_gate_session": worker.get("active_session"),
             "entry_hold": entry_hold_surface,
             "entry_hold_positions": list(entry_hold_surface["positions"]),
             "unprotected_reason": entry_hold_surface["unprotected_reason"],
@@ -4497,6 +4515,39 @@ def export_prometheus_metrics(
     for key, prom_name, _, description in _TV_PACK_GAUGES:
         if tv_doc.get(key) is not None:
             Gauge(prom_name, description, registry=reg).set(float(tv_doc[key]))
+    for key, help_text in (
+        (
+            "shared_ranking_gate_blocked_total",
+            "Paper scanner rows refused by the shared ranking gate",
+        ),
+        ("rule_201_short_blocks_total", "Direct paper shorts blocked or rerouted by Rule 201"),
+    ):
+        if manifest.get(key) is not None:
+            Counter(f"tier0_paper_{key}", help_text, registry=reg).inc(manifest[key])
+    gate_rows = manifest.get("shared_ranking_gate_rows")
+    session = manifest.get("shared_ranking_gate_session", manifest.get("active_session"))
+    in_session = session in {"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "EARLY"}
+    if gate_rows is not None:
+        Gauge(
+            "tier0_paper_shared_ranking_gate_all_blocked",
+            "The scan or all eligible paper rows were refused during the current session",
+            registry=reg,
+        ).set(
+            int(
+                in_session
+                and gate_rows > 0
+                and (
+                    bool(manifest.get("shared_ranking_gate_source_reason"))
+                    or manifest.get("entry_scan_status") == "ALL_ROWS_BLOCKED"
+                )
+            )
+        )
+    if manifest.get("rule_201_state_corrupt") is not None:
+        Gauge(
+            "tier0_paper_rule_201_state_corrupt",
+            "Rule 201 state unreadable during a paper session",
+            registry=reg,
+        ).set(int(in_session and manifest["rule_201_state_corrupt"] is True))
     Gauge(
         "tier0_scanner_ranked_count",
         "Whole-market live extreme-mover scanner ranked entries count",

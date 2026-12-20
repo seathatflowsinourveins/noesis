@@ -449,7 +449,9 @@ def test_settle_refuses_a_negative_amount_and_an_unknown_source(funded_google_po
 
 def _bring_month_total_to(pool: Any, target: str) -> None:
     delta = Decimal(target) - pool.ledger.read().month_total_usd(pool.now)
-    pool.ledger.adjust(amount_usd=delta, reason="test: set month total", now=pool.now)
+    pool.ledger.adjust(
+        amount_usd=delta, reason="test: set month total", now=pool.now - timedelta(days=1)
+    )
     assert pool.ledger.read().month_total_usd(pool.now) == Decimal(target)
 
 
@@ -844,6 +846,17 @@ def test_adjust_is_signed_and_counts_in_its_own_month(funded_google_pool: Any) -
     state = pool.ledger.read()
     assert state.month_total_usd(pool.now) == Decimal("6.84")
     assert state.month_total_usd(FIRST_SECOND_OF_JANUARY) == Decimal("9.00")
+
+    today = FIRST_SECOND_OF_JANUARY.replace(month=2)
+    pool.ledger.adjust(amount_usd=Decimal("15"), reason="manual", now=today)
+    pool.ledger.adjust(amount_usd=Decimal("-5"), reason="credit", now=today)
+    with pytest.raises(PoolLedgerCapExceededError, match="daily cap"):
+        _reserve(pool, "10", now=today)
+    assert pool.ledger.read().job_day_totals_usd(today) == {}
+    _reserve(pool, "5", now=today)
+    assert pool.ledger.read().job_day_totals_usd(today) == {JOB: Decimal("5")}
+    assert Decimal(pool.ledger.summarize(now=today)["pool_day_total_usd"]) == 20
+    _assert_refused_and_unchanged(pool, "daily cap", now=today)
 
 
 def _cli_env(monkeypatch: pytest.MonkeyPatch, data_root: Path, label: str) -> None:

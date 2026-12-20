@@ -1977,11 +1977,41 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
         assert paper.status["entry_fault"] is False and "ENTRY_HELD" not in paper.drive.statuses
         assert "ORDER_ACKNOWLEDGED" in paper.drive.statuses
         assert paper.status["managed_symbols"] == [paper.symbol]
-        # Paper output is unchanged: the same stamps, and no live-only key.
+        # Reporting holds must not affect the successful paper order or its stamps.
         assert paper.status["paper_only"] is True
         assert paper.status["live_execution_enabled"] is False
-        assert "entry_holds" not in paper.status
+        assert paper.status["entry_holds"] == {}
         assert paper.status["venue_order_handles"]["paper_only"] is True
+
+    # Three refused prints, one change of reason. The last print gets as far as submit.
+    sims = _paper_sims()
+    for sim in sims.values():
+        sim.set_price("NVDA", "100.00")
+
+    def stale_print(ctx: SimpleNamespace) -> None:
+        ctx.sip.deliver("NVDA", "100.00", datetime.now(UTC) - timedelta(minutes=3))
+
+    def fresh_print(ctx: SimpleNamespace) -> None:
+        ctx.sip.deliver("NVDA", "100.00")
+
+    with mock.patch.object(
+        execution, "_submit_supervised_entry", return_value=(None, None)
+    ) as submit:
+        withheld = _run_p3_supervisor(
+            tmp_path / "withheld",
+            sims,
+            session="RTH",
+            ticks=5,
+            scan_doc=_scan_with_movers("NVDA"),
+            script={2: stale_print, 3: stale_print, 4: fresh_print},
+        )
+    assert submit.call_count == 1
+    assert _entry_submits(sims, "NVDA") == []
+    assert withheld.status["entry_holds"] == {"NVDA": "ENTRY_NOT_SUBMITTED"}
+    assert withheld.status["entry_hold_changes_total"] == {
+        "STALE_ENTRY_PRINT": 1,
+        "ENTRY_NOT_SUBMITTED": 1,
+    }
 
     # 1. The shipped state (no tier-3 opt-in): the scanner candidate is held where candidates
     #    are built, so it is never subscribed and the broker is never asked about it.
@@ -2313,6 +2343,7 @@ def test_tv_confirm_paper_handoff_refuses_a_live_lane(
     def stage(manifest_dir: Path) -> str:
         staged = stage_tv_alert_preset(
             payload,
+            now_utc=confirm_at,
             origin=PresetOrigin.SCAN,
             staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
             watchlist_path=manifest_dir / "missing_wl.json",
@@ -15262,6 +15293,8 @@ def test_entry_rejection_closes_row_and_does_not_hold_entries(tmp_path: Path) ->
     assert run.status["entry_fault"] is False and run.status["entry_hold"]["held"] is False
     assert run.status["entry_hold"]["holds_total"] == 0
     assert run.status["entry_rejected_total"] == {"403": 1}
+    assert run.status["entry_holds"] == {"NVDA": "HTTP_403"}
+    assert run.status["entry_hold_changes_total"] == {"HTTP_403": 1}
     assert run.status["supervision_faults"]["process"] == 0
     rows: list[tuple[Any, ...]] = []
     rejected_lanes = []
@@ -15858,6 +15891,7 @@ def test_tier1_owner_lineage_auto_reverse_and_60s_reentry_on_live(tmp_path: Path
 
 def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
     tmp_path: Path,
+    subtests: pytest.Subtests,
 ) -> None:
     """Tier 2 TV confirmation rides 4-session lossless presets on live and fails closed."""
     shared_dir = tmp_path / "shared"
@@ -15872,6 +15906,7 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
         session: str = "RTH",
         semi_auto_confirmed: bool = False,
         venue_profile: str = LIVE_TIERED_VENUE_ID,
+        staged_at: datetime | None = None,
     ) -> str:
         is_rth = session == "RTH"
         stop_px = 98.5 if side == "BUY" else 101.5
@@ -15906,6 +15941,10 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
         from tier0_sota.tv.bridge import staged_contract, validate_tv_alert_payload
 
         row = validate_tv_alert_payload(doc["presets"][0], venue=venue_profile.split("_")[0])
+        if staged_at is None:
+            row.pop("staged_at_utc")
+        else:
+            row["staged_at_utc"] = staged_at.isoformat()
         doc["presets"] = [row]
         doc["preset_contracts_by_alert_id"] = {
             row["alert_id"]: staged_contract(row, origin=PresetOrigin.SCAN)
@@ -15928,8 +15967,30 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
         return _Quotes()
 
     # 1. Dry-run submits zero broker orders and returns OPERATOR_CONFIRMED preview.
-    dry_id = _write_staged(session="RTH")
+    today = datetime(2026, 12, 2, 15, tzinfo=UTC)
+    for stamp in (datetime(2026, 12, 1, 20, 55, tzinfo=UTC), None, today + timedelta(seconds=1)):
+        with (
+            subtests.test(stamp=stamp),
+            mock.patch.object(execution.runner, "verify_live_environment", return_value=False),
+            mock.patch.object(
+                execution, "cost_calibration_allows_entry", return_value=False
+            ) as cost,
+        ):
+            expired_id = _write_staged(staged_at=stamp)
+            with pytest.raises(
+                PermissionError, match="display only" if stamp is None else "expired"
+            ):
+                execution.submit_confirmed_tv_preset_live(
+                    shared_dir,
+                    alert_id=expired_id,
+                    live_manifest_dir=live_dir,
+                    now_utc=today,
+                    dry_run=True,
+                )
+            cost.assert_not_called()
+
     dry_sim = _live_sim(session="RTH")
+    dry_id = _write_staged(session="RTH", staged_at=dry_sim.now)
     dry_sim.set_price("NVDA", "100.00")
     dry_farm, _ = _live_farm(live_dir, dry_sim)
     with mock.patch.object(execution.runner, "verify_live_environment", lambda: False):
@@ -15978,10 +16039,10 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
         ("OVERNIGHT", "STOP_LIMIT", True, 50.0, "SOXL"),
     ]
     for sess, exp_mode, exp_outside, exp_collar, sym in session_cases:
-        alert_id = _write_staged(symbol=sym, side="BUY", session=sess)
+        sess_sim = _live_sim(session=sess)
+        alert_id = _write_staged(symbol=sym, side="BUY", session=sess, staged_at=sess_sim.now)
         shared_before = _dir_bytes(shared_dir)
         sess_dir = tmp_path / f"live-{sess.lower()}"
-        sess_sim = _live_sim(session=sess)
         sess_sim.set_price(sym, "100.00")
         sess_sim.set_asset(sym, attributes=["overnight_tradable"])
         sess_farm, sess_lane = _live_farm(sess_dir, sess_sim)
@@ -16009,7 +16070,7 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
     # 3. Fail-closed checks: semi_auto_confirmed=True, unwired venue, OVERNIGHT SELL, invalid qty.
     ov_sim = _live_sim(session="OVERNIGHT")
     with mock.patch.object(execution.runner, "verify_live_environment", lambda: False):
-        alert_id = _write_staged(semi_auto_confirmed=True)
+        alert_id = _write_staged(semi_auto_confirmed=True, staged_at=dry_sim.now)
         with pytest.raises(PermissionError, match="TradingView presets"):
             execution.submit_confirmed_tv_preset_live(
                 shared_dir,
@@ -16018,7 +16079,7 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
                 now_utc=dry_sim.now,
                 farm=dry_farm,
             )
-        alert_id = _write_staged(venue_profile="IBKR_LIVE_3000")
+        alert_id = _write_staged(venue_profile="IBKR_LIVE_3000", staged_at=dry_sim.now)
         with pytest.raises(PermissionError, match="Refused live profile"):
             execution.submit_confirmed_tv_preset_live(
                 shared_dir,
@@ -16029,8 +16090,8 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
             )
         with pytest.raises(ValueError, match="ALPACA overnight SHORT unsupported"):
             _write_staged(side="SELL", session="OVERNIGHT")
-        alert_id = _write_staged(side="SELL", session="RTH")
-        with pytest.raises(ValueError, match="ALPACA OVERNIGHT SELL unsupported"):
+        alert_id = _write_staged(side="SELL", session="RTH", staged_at=dry_sim.now)
+        with pytest.raises(PermissionError, match="expired"):
             execution.submit_confirmed_tv_preset_live(
                 shared_dir,
                 alert_id=alert_id,

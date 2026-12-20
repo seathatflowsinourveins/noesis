@@ -319,7 +319,9 @@ def _merge_scanner_candidate_rows(
                 item["natr_pct"] = 0.015
             rows[sym] = item
     for row in rows.values():
-        row.update(_decision_lineage(row, doc))
+        lineage = _decision_lineage(row, doc)
+        row.pop("dossier_hypothesis_id", None)
+        row.update(lineage)
     return rows
 
 
@@ -22913,8 +22915,9 @@ def run_execution(
     cached_tca_watch_map: dict[str, dict[str, Any]] = {}
     adverse_watch_symbols: set[str] = set()
     pending_entry_repegs: dict[str, PendingEntryRepeg] = {}
-    # Live only: symbol -> why its scanner candidate is held (a quiet HOLD, never a fault).
+    # A per-symbol reason describes an entry attempt, independent of the account hold.
     entry_holds: dict[str, str] = {}
+    entry_hold_changes: dict[str, int] = {}
     entry_capital_steps: dict[str, dict[str, Any]] = {}
     asset_policy_cache: dict[Any, conviction.AssetMarginPolicy] = {}
     asset_meta_cache: dict[tuple[str, str], tuple[float, Any]] = {}
@@ -22922,6 +22925,9 @@ def run_execution(
     hold_reason_detail: dict[str, dict[str, Any]] = {}
     next_mover_rotation_queue: list[dict[str, Any]] = []
     disarmed_false_alarms_total = 0
+    paper_scan_status: dict[str, Any] = {}
+    gate_blocked_total = 0
+    rule_201_short_blocks_total = 0
     # Stop coverage and adoption run from broker truth on their own timer (R1, R5).
     adoption_skips: dict[str, dict[str, Any]] = {}
     rebuild_hold_until: dict[str, float] = {}
@@ -23153,9 +23159,6 @@ def run_execution(
             (_file_stat_sig(ledger), _file_stat_sig(Path(f"{ledger}.wal")))
             for ledger in (manifest_dir / _duckdb_filename(acct) for acct in farm.required_accounts)
         )
-
-    def _record_tick_skip(reason: str) -> None:
-        tick_admission_skips[reason] = tick_admission_skips.get(reason, 0) + 1
 
     def admissible_entry_quote(
         sym: str, feed: DataFeed, session: str
@@ -24290,6 +24293,20 @@ def run_execution(
             "event_type": event_type,
             "report_interval_secs": STEADY_STATE_REPORT_INTERVAL_SECS,
             "active_session": curr_sess,
+            **(
+                {
+                    **paper_scan_status,
+                    "shared_ranking_gate_blocked_total": gate_blocked_total,
+                    "rule_201_short_blocks_total": rule_201_short_blocks_total
+                    + sum(
+                        int(ln.counters.get("ssr_short_entry_blocks", 0))
+                        for ln in farm.lanes.values()
+                    ),
+                    "rule_201_state_corrupt": ssr_ledger_state["corrupt"],
+                }
+                if not is_live
+                else {}
+            ),
             # From the coordinator's environment and tier-3 opt-in, never constants.
             "paper_only": farm.environment == "PAPER",
             "live_execution_enabled": farm.autonomous_opt_in is True,
@@ -24483,7 +24500,13 @@ def run_execution(
                 "reconcile_faults": stop_coverage_faults,
                 "adoption_skipped": dict(sorted(adoption_skips.items())),
             },
-        } | ({"entry_holds": dict(sorted(entry_holds.items()))} if is_live else {})
+            "entry_holds": dict(sorted(entry_holds.items())),
+            **(
+                {"entry_hold_changes_total": dict(sorted(entry_hold_changes.items()))}
+                if not is_live
+                else {}
+            ),
+        }
         _atomic_write_json(state_path, payload)
         # Item 736: no terminal feed snapshot is built or published here. ``report`` runs with
         # ``lock`` held, on the tick and on the trade path, and that snapshot is the whole
@@ -24650,6 +24673,7 @@ def run_execution(
                 note_reconcile_recovered()
             return
         nonlocal disarmed_false_alarms_total, scan_deferred_since
+        nonlocal gate_blocked_total, rule_201_short_blocks_total
         # Even a deferred or failed rebuild cannot keep the previous signal alive.
         for guard in guards.values():
             _clear_guard_pyramid_metadata(guard)
@@ -24752,10 +24776,28 @@ def run_execution(
             now_utc=now,
         )
         if not is_live:
+            paper_scan_status.clear()
             rows = _paper_scanner_rows(
                 doc,
                 _get_calibration_trails(),
                 rank_path=evidence_dir / "conviction_potential_universe.json",
+                diagnostics=paper_scan_status,
+            )
+            blocked = sum(row.get("shared_ranking_gate_blocked") is True for row in rows.values())
+            gate_blocked_total += blocked
+            reason = paper_scan_status.get("shared_ranking_gate_source_reason")
+            # Feed health stays independent of scanner admission and protection.
+            paper_scan_status.update(
+                shared_ranking_gate_rows=len(rows),
+                shared_ranking_gate_blocked_rows=blocked,
+                entry_scan_status=reason
+                or (
+                    "ALL_ROWS_BLOCKED"
+                    if blocked and blocked == paper_scan_status["shared_ranking_gate_eligible_rows"]
+                    else "SCANNED"
+                    if rows
+                    else "EMPTY"
+                ),
             )
         latest_ws_rows.clear()
         latest_ws_rows.update(rows)
@@ -24870,6 +24912,8 @@ def run_execution(
         )
         ssr_ledger_corrupt = ssr_ledger_corrupt or doc_ssr_corrupt
         ssr_ledger_state["corrupt"] = ssr_ledger_corrupt
+        if not is_live and ssr_ledger_corrupt:
+            paper_scan_status["rule_201_reason"] = "RULE_201_STATE_CORRUPT"
         ssr_active_symbols.update(merged_doc_ssr)
         for s_k, s_row in list(rows.items()):
             if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
@@ -24902,6 +24946,15 @@ def run_execution(
                     )
                 elif row_until is not None:
                     updated_row["ssr_active_until_date"] = row_until
+                if (
+                    not is_live
+                    and s_row.get("extreme_mover_eligible") is True
+                    and s_row.get("side") in ("SELL", "SHORT")
+                ):
+                    rule_201_short_blocks_total += 1
+                    updated_row["rule_201_reason"] = paper_scan_status.setdefault(
+                        "rule_201_reason", "RULE_201_SSR"
+                    )
                 rows[s_k] = updated_row
 
         def _mtf_priority_rank(r: Mapping[str, Any]) -> int:
@@ -24980,6 +25033,11 @@ def run_execution(
                     "target_lane_id": tgt_lane,
                     "actionable_now": eff_actionable,
                     "hold_reason": eff_reason,
+                    **(
+                        {"rule_201_reason": src_row["rule_201_reason"]}
+                        if not is_live and src_row.get("rule_201_reason")
+                        else {}
+                    ),
                     **observation,
                     "reentry_eligible": cd_ready,
                     "cooldown_remaining_secs": cd_rem,
@@ -25008,13 +25066,29 @@ def run_execution(
             rot_fb_gate = None
             rotation_observation = {} if is_live else feedback_policy_fields(row)
             if not row.get("extreme_mover_eligible"):
+                hold_reason = "NOT_ELIGIBLE"
+                if not is_live and (
+                    paper_scan_status.get("shared_ranking_gate_source_reason")
+                    or row.get("shared_ranking_gate_blocked")
+                    or row.get("paper_invalid_time_fields")
+                ):
+                    hold_reason = (
+                        paper_scan_status.get("shared_ranking_gate_source_reason")
+                        or "SHARED_RANKING_GATE_DISARMED"
+                    )
+                    if not paper_scan_status.get("shared_ranking_gate_source_reason") and row.get(
+                        "paper_invalid_time_fields"
+                    ):
+                        hold_reason = "INVALID_ROW_TIME:" + ",".join(
+                            row["paper_invalid_time_fields"]
+                        )
                 _append_rotation(
                     row,
                     tgt_sym=None,
                     tgt_side=None,
                     tgt_acct=None,
                     tgt_lane=None,
-                    reason="NOT_ELIGIBLE",
+                    reason=hold_reason,
                     actionable=False,
                 )
                 continue
@@ -25392,7 +25466,7 @@ def run_execution(
         report(feed_status(session))
 
     def handle(trade: Any, feed: DataFeed, arrival: tuple[datetime, float] | None = None) -> None:
-        nonlocal disarmed_false_alarms_total
+        nonlocal disarmed_false_alarms_total, rule_201_short_blocks_total
         session = current_session()
         expected_feed = resolve_session_market_feed(session, time.time_ns() + clock_offset_ns)
         if session == "CLOSED" or feed != expected_feed:
@@ -25594,6 +25668,19 @@ def run_execution(
             # loop flushes it at the start of its next tick, at most once a tick.
             trade_path["status_dirty"] = True
             return
+
+        def _record_tick_skip(reason: str) -> None:
+            tick_admission_skips[reason] = tick_admission_skips.get(reason, 0) + 1
+            # A repeat print after an attempt says nothing new about the original outcome.
+            if (
+                is_live
+                or reason == "ALREADY_ATTEMPTED_GENERATION"
+                or entry_holds.get(sym) == reason
+            ):
+                return
+            entry_holds[sym] = reason
+            entry_hold_changes[reason] = entry_hold_changes.get(reason, 0) + 1
+
         # Entries only: LIVE keeps strict 0..5s wall-clock freshness; PAPER accepts fresh WS ticks.
         now_entry_check = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
         if not is_entry_print_fresh(
@@ -25634,7 +25721,13 @@ def run_execution(
                 coverage_snapshot=coverage_summary,
                 ssr_active_symbols=ssr_active_symbols,
             )
+            if not is_live and _rev_reason == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB":
+                rule_201_short_blocks_total += 1
+                paper_scan_status.setdefault("rule_201_reason", "RULE_201_SSR")
+                _record_tick_skip(_rev_reason)
             if dispatched:
+                if not is_live:
+                    entry_holds.pop(sym, None)
                 report("ORDER_ACKNOWLEDGED")
             return
         if not is_live and sym in ibkr_candidates:
@@ -25722,6 +25815,7 @@ def run_execution(
                 best_bid=bid,
             )
             if ibkr_res.get("admitted") is True:
+                entry_holds.pop(sym, None)
                 report("ORDER_ACKNOWLEDGED")
             else:
                 _record_tick_skip(str(ibkr_res.get("reason") or "IBKR_SUBMIT_REFUSED"))
@@ -25930,6 +26024,8 @@ def run_execution(
                     "(symbol=? AND closed_at IS NULL)",
                     [cid, sym],
                 ).fetchone():
+                    if not is_live:
+                        _record_tick_skip("ENTRY_ALREADY_RECORDED")
                     return
                 fire_row = db.execute(
                     "SELECT COUNT(*) FROM paper_entry_decisions "
@@ -25986,6 +26082,8 @@ def run_execution(
                             lane.counters.get("reentry_cooldown_blocks", 0) + 1
                         )
                         attempts.discard(sym)
+                        if not is_live:
+                            _record_tick_skip("REENTRY_COOLDOWN_ACTIVE")
                         return
                 latest_row = db.execute(
                     "SELECT closed_at, close_cause FROM paper_entry_decisions "
@@ -26044,12 +26142,18 @@ def run_execution(
             mtf_sync_buffer=mtf_sync_buffer,
             symbol=sym,
         )
-        if (
-            current_session() != session
-            or not _calibration_allows_entry()
-            or not pre_bar_ok
-            or (now_pre - quote_ts).total_seconds() > 5
-        ):
+        pre_hold = None
+        if current_session() != session:
+            pre_hold = "SESSION_CHANGED"
+        elif not _calibration_allows_entry():
+            pre_hold = "TCA_RECALIBRATION_REQUIRED"
+        elif not pre_bar_ok:
+            pre_hold = "PRE_BAR_STALE_OR_MISSING"
+        elif (now_pre - quote_ts).total_seconds() > 5:
+            pre_hold = "QUOTE_STALE"
+        if pre_hold:
+            if not is_live:
+                _record_tick_skip(pre_hold)
             return
         # Live: a first-time scanner candidate is an autonomous (tier-3) entry gated by Key A
         # merit + Key B opt-in. When TIER0_LIVE_MICRO_1SHARE_ENABLED=true, scanner entries,
@@ -26066,6 +26170,10 @@ def run_execution(
         )
         if not decisive["admitted"]:
             disarmed_false_alarms_total += 1
+            if not is_live:
+                _record_tick_skip(
+                    (decisive.get("disarm_reasons") or ["DECISIVE_ENTRY_DISARMED"])[0]
+                )
             return
         fb_env: Literal["PAPER", "LIVE"] = "LIVE" if is_live else "PAPER"
         fb_gate = evaluate_symbol_feedback_gate(
@@ -26077,7 +26185,10 @@ def run_execution(
         )
         if fb_gate.get("allowed") is not True:
             disarmed_false_alarms_total += 1
-            entry_holds[sym] = "COMPOUNDING_BLEED_QUARANTINE"
+            if is_live:
+                entry_holds[sym] = "COMPOUNDING_BLEED_QUARANTINE"
+            else:
+                _record_tick_skip("COMPOUNDING_BLEED_QUARANTINE")
             return
 
         lineage_candidate = prior_opp_closed or prior_same_closed
@@ -26145,6 +26256,8 @@ def run_execution(
             ladder_risk_fraction = step_cap["risk_qty_fraction"]
         adv_watch_entry = bool(row.get("_adverse_selection_watch") or sym in adverse_watch_symbols)
         if adv_watch_entry and not has_causal_structural_trigger(row.get("_source_row") or row):
+            if not is_live:
+                _record_tick_skip("ADVERSE_SELECTION_WATCH_NO_STRUCTURAL_TRIGGER")
             return
         headroom_rpm = unused_entry_modify_rpm_headroom(lane)
         row_pps = _row_potential_priority_score(row)
@@ -26320,13 +26433,14 @@ def run_execution(
                 ),
             )
             if isinstance(entry_plan, RouteHold):
-                entry_holds[sym] = entry_plan.reason
+                _record_tick_skip(entry_plan.reason)
                 return
             if entry_plan is None or (entry_plan.account, entry_plan.symbol, entry_plan.side) != (
                 lane.account,
                 sym,
                 side,
             ):
+                _record_tick_skip("NO_ENTRY_PLAN" if entry_plan is None else "ENTRY_PLAN_MISMATCH")
                 return
             if fb_gate.get("policy_present") and fb_gate.get("observational_only") is not True:
                 if not fb_gate.get("auto_leverage_allowed", True) and (
@@ -26346,7 +26460,7 @@ def run_execution(
                         lane.profile["max_notional_pct"], fb_mult
                     )
                     if submit_conf_notional_pct <= 0:
-                        entry_holds[sym] = "FEEDBACK_NOTIONAL_ZERO"
+                        _record_tick_skip("FEEDBACK_NOTIONAL_ZERO")
                         return
         if dyn_live_active:
             coverage_hold = _coverage_increase_hold(
@@ -26419,7 +26533,14 @@ def run_execution(
                 raise
             # The lane already closed this decision and released the symbol.
             entry_rejections[str(reject_code)] = entry_rejections.get(str(reject_code), 0) + 1
+            if not is_live:
+                _record_tick_skip(f"HTTP_{reject_code}")
             return
+        if not is_live:
+            if not res:
+                _record_tick_skip("ENTRY_NOT_SUBMITTED")
+                return
+            entry_holds.pop(sym, None)
         if res:
             if entry_plan is not None and entry_plan.confidence_notional_pct is not None:
                 lane.counters["confidence_scaled_entries"] = (
@@ -28493,7 +28614,7 @@ def submit_confirmed_tv_preset_paper(
                 f"allowed paper lanes: {allowed}"
             )
 
-    from tier0_sota.tv.bridge import refuse_live_endpoints, validate_tv_alert_payload
+    from tier0_sota.tv.bridge import _expired, refuse_live_endpoints, validate_tv_alert_payload
 
     raw_preset, staged_source = _load_staged_tv_preset(
         manifest_dir, alert_id, for_confirmation=True, expected_preset_sha256=expected_preset_sha256
@@ -28509,6 +28630,8 @@ def submit_confirmed_tv_preset_paper(
     session = engine.classify_us_equity_session_et(now_ns)
     if session == "CLOSED":
         raise ValueError("Refused TV preset execution while XNYS 24/5 session is CLOSED")
+    if _expired(raw_preset, now, session):
+        raise PermissionError("Staged TV preset expired. Stage a new preset for this session.")
     raw_side = str(raw_preset.get("side") or "").strip().upper()
     raw_sess = str(raw_preset.get("session") or "").strip().upper()
     if raw_side == "SELL" and (session == "OVERNIGHT" or raw_sess == "OVERNIGHT"):
@@ -28997,11 +29120,18 @@ def submit_confirmed_tv_preset_live(
     live_dir = live_manifest_dir if live_manifest_dir is not None else default_live_manifest_dir()
     evidence_dir = _live_evidence_dir(live_dir, shared_dir)
 
-    from tier0_sota.tv.bridge import refuse_live_endpoints, validate_tv_alert_payload
+    from tier0_sota.tv.bridge import _expired, refuse_live_endpoints, validate_tv_alert_payload
 
     raw_preset, staged_source = _load_staged_tv_preset(
         evidence_dir, alert_id, for_confirmation=True
     )
+    now = now_utc or datetime.now(UTC)
+    now_ns = int(now.timestamp() * 1_000_000_000)
+    session = engine.classify_us_equity_session_et(now_ns)
+    if session == "CLOSED":
+        raise ValueError("Refused TV live preset execution while XNYS 24/5 session is CLOSED")
+    if _expired(raw_preset, now, session):
+        raise PermissionError("Staged TV preset expired. Stage a new preset for this session.")
     if raw_preset.get("semi_auto_confirmed") is not False:
         raise PermissionError("Staged TV preset must retain semi_auto_confirmed=False")
     refuse_live_endpoints(raw_preset)
@@ -29019,11 +29149,6 @@ def submit_confirmed_tv_preset_live(
         engine.LIVE_TIERED_VENUE_ID, intent="OPERATOR_CONFIRMED_ENTRY"
     )
 
-    now = now_utc or datetime.now(UTC)
-    now_ns = int(now.timestamp() * 1_000_000_000)
-    session = engine.classify_us_equity_session_et(now_ns)
-    if session == "CLOSED":
-        raise ValueError("Refused TV live preset execution while XNYS 24/5 session is CLOSED")
     raw_side = str(raw_preset.get("side") or "").strip().upper()
     raw_sess = str(raw_preset.get("session") or "").strip().upper()
     if raw_side == "SELL" and (session == "OVERNIGHT" or raw_sess == "OVERNIGHT"):

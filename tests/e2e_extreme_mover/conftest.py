@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -25,7 +25,6 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
 from alpaca.data.models import Bar, Quote, Trade
 from tests.alpaca_sim import FaultInjectingAlpacaSim
-from tests.conftest import LiveBrokerAccessGuard
 from tests.e2e_extreme_mover._helpers import (
     DISCOVERY_WALL_ISO,
     DISCOVERY_WALL_UTC_NS,
@@ -35,6 +34,9 @@ from tests.e2e_extreme_mover._helpers import (
     build_slgl_trade_ticks,
     et_to_utc_ns,
 )
+
+if TYPE_CHECKING:
+    from tests.conftest import LiveBrokerAccessGuard
 
 _NY_TZ = ZoneInfo("America/New_York")
 _SIP_23X5_LAUNCH_NY = datetime(2026, 12, 6, 21, 0, tzinfo=_NY_TZ)
