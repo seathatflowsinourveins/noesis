@@ -569,6 +569,13 @@ def test_t4_s2_mrna_caliber_max_auto_leverage_rth_pyramid_regt_trim_and_tv_rank(
     )
     assert sync_payload["qty"] == 1 and sync_payload["semi_auto_confirmed"] is False
 
+    from functools import partial
+
+    monkeypatch.setattr(
+        mcp_srv,
+        "read_ticket_pack",
+        partial(mcp_srv.read_ticket_pack, now_utc=datetime(2026, 10, 15, 15, 50, 10, tzinfo=UTC)),
+    )
     mcp_adv = mcp_srv.rank_symbols_advisory(
         day="2026-08-19",
         top_k=5,
@@ -780,6 +787,13 @@ def test_t4_s3_market_wide_us_equities_stocks_and_etfs_spike_wave(
     )
     assert sync_payload["qty"] == 1 and sync_payload["semi_auto_confirmed"] is False
     assert sync_payload["zero_cdp"] is True
+    from functools import partial
+
+    monkeypatch.setattr(
+        mcp_srv,
+        "read_ticket_pack",
+        partial(mcp_srv.read_ticket_pack, now_utc=datetime(2026, 10, 15, 14, 30, 8, tzinfo=UTC)),
+    )
     mcp_res = mcp_srv.get_live_watchlist_manifest(str(movers_path))
     assert mcp_res["ok"] is True
     assert mcp_res["tv_sync"]["tickets_count"] >= 1

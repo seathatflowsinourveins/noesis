@@ -50,7 +50,7 @@ from scripts import nautilus_mcp_server as mcp_mod
 from scripts import refresh_live_tier1_telemetry as telemetry_mod
 from scripts import run_multi_runtime_convergence as convergence_mod
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, SimSession
-from tests.tv_pack_fixtures import scan_clock
+from tests.tv_pack_fixtures import complete_pack, scan_clock
 
 from tier0_sota import engine, risk
 from tier0_sota import provenance as prov
@@ -329,6 +329,7 @@ def _build_synthetic_ecosystem_root(root: Path, *, now_utc: datetime | None = No
         live_intake=False,
     )
     assert staged["symbol"] == "SOXL"
+    complete_pack(tv_pack)
 
     with duckdb.connect(str(manifests / "paper_lane_pa1.duckdb")) as con:
         con.execute(

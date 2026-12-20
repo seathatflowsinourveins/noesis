@@ -934,11 +934,16 @@ def test_t3_06_f3_f5_early_second_candidates_rank_into_tv_watchlist_and_mcp(
     assert sync_payload["semi_auto_confirmed"] is False
     assert sync_payload["live_execution_enabled"] is False
 
+    from functools import partial
+
+    monkeypatch.setattr(
+        mcp_srv, "read_ticket_pack", partial(mcp_srv.read_ticket_pack, now_utc=now_utc)
+    )
     mcp_wl = mcp_srv.get_live_watchlist_manifest(str(movers_path))
     assert mcp_wl["ok"] is True
     assert mcp_wl["tv_sync"]["tickets_count"] >= 1
     mcp_adv = mcp_srv.rank_symbols_advisory(
-        day="2026-10-15", top_k=5, min_dollar_volume=100_000.0, root=str(prewall_extreme_mover_lake)
+        day="2026-08-19", top_k=5, min_dollar_volume=100_000.0, root=str(prewall_extreme_mover_lake)
     )
     assert mcp_adv["ok"] is True and mcp_adv["advisory_only"] is True
     assert len(mcp_adv["entries"]) >= 1
