@@ -528,12 +528,10 @@ def _check_staged_rewrites(
 
     class Clock(datetime):
         @classmethod
-        def now(cls, tz: Any = None) -> datetime:
-            return now.astimezone(tz)
+        def now(cls, tz: Any = None) -> Clock:
+            return cls.fromtimestamp(now.timestamp(), tz)
 
-    tick = SimpleNamespace(
-        bid_price=139.95, ask_price=140.0, timestamp=Clock.fromisoformat(now.isoformat())
-    )
+    tick = SimpleNamespace(bid_price=139.95, ask_price=140.0, timestamp=Clock.now(UTC))
     client = SimpleNamespace(get_stock_latest_quote=lambda req: {"NVDA": tick})
     valid = scan_json(
         {"entries": [{"symbol": "NVDA", "side": "BUY"}], "generated_at_utc": now.isoformat()}
