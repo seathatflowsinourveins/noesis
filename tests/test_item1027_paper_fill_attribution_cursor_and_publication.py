@@ -1337,8 +1337,6 @@ def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from alpaca.common.exceptions import APIError
-
     from tier0_sota.live import scanner
 
     calls: list[int] = []
