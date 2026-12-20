@@ -18,6 +18,7 @@ from evals.pr_review_eval_v2.meter_and_grade import (
     grade_unified_diff_review,
     validate_corpus_syntax,
 )
+from tests.test_wave37_unified_diff_eval_corpus import _check_unique_case_content
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEC17_CORPUS_PATH = REPO_ROOT / "evals" / "pr_review_eval_v2" / "dec17_regression_cases.json"
@@ -55,6 +56,7 @@ def test_dec17_regression_corpus_syntax_blinding_and_zero_legacy() -> None:
     expected_ids = [f"eval-{idx:02d}" for idx in range(1, 9)]
     if case_ids != expected_ids:
         pytest.fail(f"Unexpected case_id sequence: {case_ids!r} != {expected_ids!r}")
+    _check_unique_case_content(cases)
 
     bug_cases = [c for c in cases if c["vars"]["expected_verdict"] == "FIND_BUG"]
     clean_cases = [c for c in cases if c["vars"]["expected_verdict"] == "CLEAN_NO_P0_P1"]

@@ -33,15 +33,39 @@ def _load_cases() -> list[dict]:
     return json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
 
 
+def _check_unique_case_content(cases: list[dict]) -> None:
+    for field in ("unified_diff", "parseable_source"):
+        seen: dict[str, str] = {}
+        for case in cases:
+            values = case["vars"]
+            lines = values[field].splitlines()
+            content = "\n".join(line.rstrip() for line in lines).rstrip("\n")
+            if content in seen:
+                raise ValueError(f"Duplicate {field} in {seen[content]} and {values['case_id']}")
+            seen[content] = values["case_id"]
+
+
 def test_corpus_structure_syntax_validity_and_zero_blinding_leaks() -> None:
     cases = _load_cases()
     assert len(cases) == 11
-    assert {c["vars"]["case_id"] for c in cases} == {
+    by_id = {c["vars"]["case_id"]: c["vars"] for c in cases}
+    assert by_id.keys() == {
         *(f"udiff-{i:02d}" for i in range(1, 7)),
         "udiff-08",
         *(f"case-{i:02d}" for i in range(1, 5)),
     }
-    assert len({c["vars"]["unified_diff"] for c in cases}) == len(cases)
+    _check_unique_case_content(cases)
+
+    # Copy each field independently so one rejection cannot mask the other.
+    original, target = by_id["udiff-06"], by_id["udiff-08"]
+    for field in ("unified_diff", "parseable_source"):
+        text = original[field]
+        lines = text.split("\n")
+        lines[4] += " "
+        for copy in (text + "\n", "\n".join(lines), text + "\n  \n"):
+            with pytest.raises(ValueError, match=f"Duplicate {field} in udiff-06 and udiff-08"):
+                _check_unique_case_content([{"vars": original}, {"vars": {**target, field: copy}}])
+
     bug_cases = [c for c in cases if c["vars"]["expected_verdict"] == "FIND_BUG"]
     clean_cases = [c for c in cases if c["vars"]["expected_verdict"] == "CLEAN_NO_P0_P1"]
     assert len(bug_cases) == 7
