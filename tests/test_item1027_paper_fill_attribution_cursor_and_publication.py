@@ -980,7 +980,7 @@ def test_matched_publication_shared_generation_refusal_and_pass(tmp_path: Path) 
         )
     ]
 
-    def ps_ok() -> bool:
+    def ps_ok(reason: str = "OPEN") -> bool | None:
         result = subprocess.run(
             [
                 pwsh,
@@ -989,10 +989,11 @@ def test_matched_publication_shared_generation_refusal_and_pass(tmp_path: Path) 
                 "-Command",
                 "Set-StrictMode -Version Latest; $ErrorActionPreference='Stop'; "
                 "$ManifestDir=$PWD.Path; "
+                f"$SessionReason='{reason}'; $PaperClosed=$false; "
                 "$PerfManifestPath=Join-Path $ManifestDir "
                 "'paper_farm_live_performance_manifest.json'; "
                 + gate
-                + "\nWrite-Output $PerfManifestOk",
+                + "\nif ($PerfManifestOk -and $PaperClosed) { 'CLOSED' } else { $PerfManifestOk }",
             ],
             cwd=tmp_path,
             capture_output=True,
@@ -1000,6 +1001,8 @@ def test_matched_publication_shared_generation_refusal_and_pass(tmp_path: Path) 
             check=True,
             timeout=20,
         )
+        if result.stdout.strip() == "CLOSED":
+            return None
         assert result.stdout.strip() in {"True", "False"}
         return result.stdout.strip() == "True"
 
@@ -1028,12 +1031,50 @@ def test_matched_publication_shared_generation_refusal_and_pass(tmp_path: Path) 
         results.append((result.returncode, ps_ok()))
     assert results == [(0, True)] * 2 + [(1, False)] * 6
 
-    # Compare the same synthetic OPEN publication in both native gates.
+    # Compare the same synthetic publications in both native gates.
     for path in tmp_path.glob("*_live_automation_status.json"):
         lane = json.loads(path.read_text())
         lane["publication_generation_id"] = gen_id
         path.write_text(json.dumps(lane))
     lane = json.loads(pa2_path.read_text())
+    closed = perf_doc | {
+        "paper_live_deployed": False,
+        "execution_status": "CLOSED",
+        "paper_live_deployed_blockers": ["SUPERVISOR:CLOSED", "ALPACA_PA1:worker_fills=0"],
+    }
+    raw = json.dumps(perf_doc)
+    results_by_case = {}
+    for name, reason, publication, expected in (
+        *(
+            (why, why, json.dumps(closed), None)
+            for why in ("weekend", "holiday", "nightly_pause", "early_close")
+        ),
+        ("false-closed", "OPEN", json.dumps(closed), False),
+        ("false-open", "weekend", raw, False),
+        ("overnight", "nightly_pause", raw, True),
+        ("fault", "holiday", json.dumps(closed).replace("worker_fills=0", "fault"), False),
+        ("duplicate", "OPEN", '{"paper_only": false,' + raw[1:], False),
+        (
+            "duplicate-proof",
+            "OPEN",
+            raw.replace(
+                '"inventory_parity_ok": true',
+                '"inventory_parity_ok": false, "inventory_parity_ok": true',
+                1,
+            ),
+            False,
+        ),
+        ("lower-z", "OPEN", raw.replace("+00:00", "z", 1), True),
+    ):
+        perf_path.write_text(publication)
+        bash_result = subprocess.run(
+            [bash, "-c", guard_cmd.removesuffix("OPEN") + reason], capture_output=True
+        )
+        assert bash_result.returncode == {True: 0, False: 1, None: 3}[expected], name
+        result = ps_ok(reason)
+        if result is not expected:
+            results_by_case[name] = result
+    assert not results_by_case
     bad_keys = dict(perf_doc["per_lane"])
     bad_keys["alpaca_pa2"] = bad_keys.pop(PA2)
     bad_proof = dict(perf_doc["per_lane"])
