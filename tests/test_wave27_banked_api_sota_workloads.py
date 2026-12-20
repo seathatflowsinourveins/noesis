@@ -152,7 +152,9 @@ def test_catalog_covers_all_five_sota_categories_and_banked_pools() -> None:
         assert w.max_retries == 0
 
 
-def test_catalog_rejects_corrupt_schema_duplicate_ids_and_pricing_spoof(tmp_path: Path) -> None:
+def test_catalog_rejects_corrupt_schema_duplicate_ids_and_pricing_spoof(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     raw = json.loads(planner.DEFAULT_CATALOG_PATH.read_text(encoding="utf-8"))
 
     bad_schema = dict(raw, schema_version="wrong.v0")
@@ -166,6 +168,27 @@ def test_catalog_rejects_corrupt_schema_duplicate_ids_and_pricing_spoof(tmp_path
     p2.write_text(json.dumps(dup_workloads), encoding="utf-8")
     with pytest.raises(planner.CatalogValidationError, match="Duplicate workload_id"):
         planner.load_workload_catalog(p2)
+
+    pools = {p["pool_id"]: p for p in raw["credit_pools"]}
+    pools["WSL-G02"]["credit_balance_usd"] = "100.00"
+    pools["WSL-G03"]["monthly_cap_usd"] = "1.00"
+    for links in (
+        {"WSL-G01": "WSL-G02", "WSL-G03": "WSL-G02"},
+        {"WSL-G01": "WSL-A01"},
+        {"WSL-G01": "WSL-G01"},
+        {"WSL-G01": "WSL-G02", "WSL-G02": "WSL-G03"},
+        {"WSL-G01": "WSL-G02", "WSL-G02": "WSL-G01"},
+    ):
+        for pid, pool in pools.items():
+            pool["shared_credit_member_pool_ids"] = [links[pid]] if pid in links else []
+        for order in (list(pools.values()), list(reversed(pools.values()))):
+            with subtests.test(links=links, first=order[0]["pool_id"]):
+                p2.write_text(json.dumps(dict(raw, credit_pools=order)), encoding="utf-8")
+                with pytest.raises(planner.CatalogValidationError) as exc:
+                    planner.load_workload_catalog(p2)
+                assert all(pid in str(exc.value) for pid in ("WSL-G01", links["WSL-G01"]))
+                if "WSL-G03" in links:
+                    assert "WSL-G03" in str(exc.value)
 
     # Attempting any custom pricing_override on natively-priced gpt-6.3-astra fails closed.
     astra = _workload_by_id("w27-inspect-ai-crossfamily-boundary-openai")
@@ -1176,7 +1199,9 @@ def test_w35_google_alias_ids_and_partial_model_construct_fail_closed(tmp_path: 
         planner.validate_output_token_contract(partial)
 
 
-def test_w35_legacy_model_precedence_and_required_scope_field(tmp_path: Path) -> None:
+def test_w35_legacy_model_precedence_and_required_scope_field(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     _, env_g01, clock = _open_pool(tmp_path, label="WSL-G01")
     base = _workload_by_id("w27-promptfoo-trading-regression-google")
 
@@ -1208,6 +1233,18 @@ def test_w35_legacy_model_precedence_and_required_scope_field(tmp_path: Path) ->
     raw_missing_scope.pop("is_multi_symbol_synthesis")
     with pytest.raises(ValidationError, match="is_multi_symbol_synthesis"):
         planner.WorkloadSpec.model_validate(raw_missing_scope)
+
+    opus = _workload_by_id("w27-promptfoo-pr-eval-builder-anthropic").model_dump()
+    planner.WorkloadSpec.model_validate(dict(opus, max_output_tokens=1300))
+    for scope in ("is_batch", "is_multi_symbol_synthesis"):
+        for tokens in (1300, 4095, 4096, 65536, 65537):
+            with subtests.test(scope=scope, tokens=tokens):
+                case = {**opus, scope: True, "max_output_tokens": tokens}
+                if tokens in (4096, 65536):
+                    planner.WorkloadSpec.model_validate(case)
+                else:
+                    with pytest.raises(ValidationError, match="max_output_tokens"):
+                        planner.WorkloadSpec.model_validate(case)
 
 
 @pytest.mark.parametrize(
@@ -1321,9 +1358,18 @@ def test_w35_gemini4_multi_symbol_and_batch_require_8192(
     assert decision.admitted is True
 
 
-def test_w35_embedding_stays_zero_and_guardrail_tampering_fails_closed(tmp_path: Path) -> None:
+def test_w35_embedding_stays_zero_and_guardrail_tampering_fails_closed(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     _, env_g04, clock = _open_pool(tmp_path / "g04", label="WSL-G04")
     rag = _workload_by_id("w27-semantic-memory-trading-rag-google")
+    missing = rag.model_dump(exclude={"embedding_dimensions"})
+    for case in (missing, dict(missing, embedding_dimensions=768)):
+        with (
+            subtests.test(dimensions=case.get("embedding_dimensions")),
+            pytest.raises(ValidationError, match="embedding_dimensions"),
+        ):
+            planner.WorkloadSpec.model_validate(case)
 
     # Embedding model admits at 0 (both single and batch) and rejects non-zero max_output_tokens.
     assert planner.admit_workload(rag, env=env_g04, now=clock).admitted is True
@@ -1594,7 +1640,9 @@ print("OK")
     assert api_res.stdout.strip() == "OK"
 
 
-def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(tmp_path: Path) -> None:
+def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     """Migrated shared-credit negative control: both workload orders reject joint over-commit."""
     cat = planner.load_workload_catalog()
     # Select two distinct Google workloads whose individual 31-day projections each fit
@@ -1612,6 +1660,22 @@ def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(tmp_path: Pat
     # Use a gateway/primary pool coupled to a direct/member pool.
     gateway_pool = next(p for p in cat.credit_pools if p.pool_id == "WSL-G01")
     member_pool = next(p for p in cat.credit_pools if p.pool_id == "WSL-G02")
+    owner = gateway_pool.model_copy(update={"shared_credit_member_pool_ids": ("WSL-G02",)})
+    redteam = _workload_by_id("w27-inspect-ai-safety-redteam-google")
+    env = _clean_env(tmp_path)
+    for balance, limiting in (("25.01", None), ("100.00", "WSL-G02"), ("400.00", "WSL-G01")):
+        member = member_pool.model_copy(update={"credit_balance_usd": balance})
+        for order in ((owner, member), (member, owner)):
+            with subtests.test(balance=balance, first=order[0].pool_id):
+                linked_cat = cat.model_copy(update={"credit_pools": order, "workloads": (redteam,)})
+                if limiting is None:
+                    with pytest.raises(DailyBudgetExceededError, match=r"WSL-G02.*0\.01"):
+                        planner.build_utilization_plan(catalog=linked_cat, env=env)
+                else:
+                    plan = planner.build_utilization_plan(catalog=linked_cat, env=env)
+                    limits = plan.pool_balance_status["limiting_pool_by_member"]
+                    assert limits == {"WSL-G02": limiting}
+
     wl_direct = wl_a.model_copy(
         update={
             "pool_id": member_pool.pool_id,
