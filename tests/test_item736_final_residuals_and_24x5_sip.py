@@ -1732,10 +1732,40 @@ def test_ps1_record_gate_unknown_is_never_ok_and_other_gates_keep_their_shape() 
 
 
 def test_ps1_exits_non_zero_whenever_the_verdict_is_not_a_pass() -> None:
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None
     text = PREFLIGHT_PS1.read_text(encoding="utf-8").replace("\r\n", "\n")
-    assert text.endswith("if (-not $AllPassed) {\n    exit 1\n}\nexit 0\n")
-    assert "$AllPassed = $VerdictInfo.Passed" in text
-    assert "-FailureCount $Failures.Count" in text
+    settle = text[text.index("$GatesPassed = ") : text.index("$ManifestObj = ")]
+    decision = text[text.index("if (-not $AllPassed)") :]
+    # A verified closure is neutral. Any failed gate must still override it.
+    for closed, passed, other_failure, verdict in (
+        (True, True, False, "CLOSED"),
+        (True, False, False, "FAIL"),
+        (True, True, True, "FAIL"),
+        (False, True, False, "PASS"),
+    ):
+        script = (
+            "$ErrorActionPreference='Stop'; . $env:TIER0_TEST_PS1; $Json=$true; "
+            f"Record-Gate -Name paper_farm_preflight -Passed ${passed} -Closed:${closed}; "
+            f"Record-Gate -Name other -Passed ${not other_failure}; "
+            + settle
+            + "@{verdict=$Verdict; passed=$AllPassed; lanes=$ReadyLanes; "
+            "paper=$Gates.paper_farm_preflight.ok} | ConvertTo-Json -Compress\n" + decision
+        )
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+            env={**os.environ, "TIER0_TEST_PS1": str(PREFLIGHT_PS1)},
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == int(verdict == "FAIL"), proc.stderr
+        doc = json.loads(proc.stdout)
+        assert doc["verdict"] == verdict
+        assert doc["passed"] is (verdict == "PASS")
+        assert bool(doc["lanes"]) == (verdict == "PASS")
+        assert doc["paper"] is (None if closed and passed else passed)
 
 
 # Advisory timer state transitions, with no external transport.

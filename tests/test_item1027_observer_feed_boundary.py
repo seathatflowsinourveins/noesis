@@ -236,7 +236,7 @@ def test_observer_boundary_is_missing_data_to_execution(
     assert not (shared / "observer_failed_intervals.jsonl").exists()
     assert not (shared / MOVERS).exists() and not (shared / RANKING).exists()
     assert not (shared / "live_lane_order_preset_bundle.json").exists()
-    assert not (shared / "paper_farm_live_auto_entry_status.json").exists()
+    assert json.loads((shared / "paper_farm_live_auto_entry_status.json").read_text()) == result
     assert not (shared / "paper_farm_live_performance_manifest.json").exists()
 
     monkeypatch.setenv("TIER0_VALKEY_ENABLED", "0")

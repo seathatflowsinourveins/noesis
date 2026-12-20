@@ -28,15 +28,19 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import duckdb
 import pytest
 import requests
+from alpaca.common.exceptions import APIError
+from alpaca.data.historical import StockHistoricalDataClient
 
 from tier0_sota.live import execution, merit, paper_farm, performance, runner
 
@@ -968,6 +972,147 @@ def test_matched_publication_shared_generation_refusal_and_pass(tmp_path: Path) 
     assert guard_fail.returncode == 1
     assert "publication_generation_mismatch" in guard_fail.stdout
 
+    # Exercise only the PowerShell manifest gate, never its workstation entry point.
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None
+    ps = (ROOT / "scripts/preflight_resume.ps1").read_text()
+    gate = ps[
+        ps.index("if (Test-Path -LiteralPath $PerfManifestPath)") : ps.index(
+            'Record-Gate -Name "paper_farm_preflight"'
+        )
+    ]
+
+    def ps_ok(reason: str = "OPEN") -> bool | None:
+        result = subprocess.run(
+            [
+                pwsh,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Set-StrictMode -Version Latest; $ErrorActionPreference='Stop'; "
+                "$ManifestDir=$PWD.Path; "
+                f"$SessionReason='{reason}'; $PaperClosed=$false; "
+                "$PerfManifestPath=Join-Path $ManifestDir "
+                "'paper_farm_live_performance_manifest.json'; "
+                + gate
+                + "\nif ($PerfManifestOk -and $PaperClosed) { 'CLOSED' } else { $PerfManifestOk }",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=20,
+        )
+        if result.stdout.strip() == "CLOSED":
+            return None
+        assert result.stdout.strip() in {"True", "False"}
+        return result.stdout.strip() == "True"
+
+    results = []
+    for value in (
+        gen_id,
+        "2026-12-20T02:00:00Z",
+        "x" * 513,
+        None,
+        "",
+        "absent",
+        "missing-lane",
+        "mismatch",
+    ):
+        for path in [perf_path, *tmp_path.glob("*_live_automation_status.json")]:
+            doc = json.loads(path.read_text())
+            for record in [doc, *doc.get("per_lane", {}).values()]:
+                if value == "absent" or (value == "missing-lane" and path == pa2_path):
+                    record.pop("publication_generation_id", None)
+                elif value == "mismatch" and path == pa2_path:
+                    record["publication_generation_id"] = "different"
+                else:
+                    record["publication_generation_id"] = value
+            path.write_text(json.dumps(doc))
+        result = subprocess.run([bash, "-c", guard_cmd], capture_output=True, text=True)
+        results.append((result.returncode, ps_ok()))
+    assert results == [(0, True)] * 2 + [(1, False)] * 6
+
+    # Compare the same synthetic publications in both native gates.
+    for path in tmp_path.glob("*_live_automation_status.json"):
+        lane = json.loads(path.read_text())
+        lane["publication_generation_id"] = gen_id
+        path.write_text(json.dumps(lane))
+    lane = json.loads(pa2_path.read_text())
+    closed = perf_doc | {
+        "paper_live_deployed": False,
+        "execution_status": "CLOSED",
+        "paper_live_deployed_blockers": ["SUPERVISOR:CLOSED", "ALPACA_PA1:worker_fills=0"],
+    }
+    raw = json.dumps(perf_doc)
+    results_by_case = {}
+    for name, reason, publication, expected in (
+        *(
+            (why, why, json.dumps(closed), None)
+            for why in ("weekend", "holiday", "nightly_pause", "early_close")
+        ),
+        ("false-closed", "OPEN", json.dumps(closed), False),
+        ("false-open", "weekend", raw, False),
+        ("overnight", "nightly_pause", raw, True),
+        ("fault", "holiday", json.dumps(closed).replace("worker_fills=0", "fault"), False),
+        ("duplicate", "OPEN", '{"paper_only": false,' + raw[1:], False),
+        (
+            "duplicate-proof",
+            "OPEN",
+            raw.replace(
+                '"inventory_parity_ok": true',
+                '"inventory_parity_ok": false, "inventory_parity_ok": true',
+                1,
+            ),
+            False,
+        ),
+        ("lower-z", "OPEN", raw.replace("+00:00", "z", 1), True),
+    ):
+        perf_path.write_text(publication)
+        bash_result = subprocess.run(
+            [bash, "-c", guard_cmd.removesuffix("OPEN") + reason], capture_output=True
+        )
+        assert bash_result.returncode == {True: 0, False: 1, None: 3}[expected], name
+        result = ps_ok(reason)
+        if result is not expected:
+            results_by_case[name] = result
+    assert not results_by_case
+    bad_keys = dict(perf_doc["per_lane"])
+    bad_keys["alpaca_pa2"] = bad_keys.pop(PA2)
+    bad_proof = dict(perf_doc["per_lane"])
+    bad_proof[PA2] = bad_proof[PA2] | {"inventory_parity_ok": False}
+    accepted = []
+    for name, performance_doc, status in (
+        ("array", [perf_doc], lane),
+        ("lane-array", perf_doc, [lane]),
+        ("case", perf_doc | {"per_lane": bad_keys}, lane),
+        ("flags", perf_doc | {"paper_only": 1, "live_execution_enabled": 0}, lane),
+        ("stale", perf_doc | {"generated_at_utc": "2026-01-01T00:00:00Z"}, lane),
+        ("reconcile", perf_doc, lane | {"reconcile_status": "FAILING"}),
+        ("faults", perf_doc, lane | {"reconcile_faults": 5}),
+        ("parity", perf_doc | {"per_lane": bad_proof}, lane),
+        ("failed-interval", perf_doc, lane),
+    ):
+        perf_path.write_text(json.dumps(performance_doc))
+        pa2_path.write_text(json.dumps(status))
+        if name == "failed-interval":
+            (tmp_path / "observer_failed_intervals.jsonl").write_text(
+                json.dumps({"failed_at_utc": checked_at}) + "\n"
+            )
+        assert subprocess.run([bash, "-c", guard_cmd], capture_output=True).returncode == 1
+        if ps_ok():
+            accepted.append(name)
+    assert not accepted
+
+    log = tmp_path / "observer_failed_intervals.jsonl"
+    log.write_text(json.dumps({"failed_at_utc": "2026-01-01T00:00:00Z"}) + "\n")
+    assert subprocess.run([bash, "-c", guard_cmd], capture_output=True).returncode == 0
+    assert ps_ok()
+    with log.open("a") as stream:
+        stream.write("{")
+    assert subprocess.run([bash, "-c", guard_cmd], capture_output=True).returncode == 1
+    assert not ps_ok()
+
 
 def test_observer_deferred_publication_avoids_not_checked_during_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1170,8 +1315,57 @@ def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
 
 
 def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # Unreadable inventory, exhausted pagination and a colliding dry-run receipt.
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    probe = _SyntheticBroker({}, [], positions=[{"symbol": "BAD", "qty": "bogus"}])
+    empty = _lane(evidence, probe)
+    _seed_decisions(empty.duckdb_path, [("noesis-d", "NVDA", "LONG", "PAPER_MODE1_EARLY_MOMENTUM")])
+
+    def backfill(**kwargs: Any) -> dict[str, Any]:
+        return runner.backfill_lane_fills_since_anchor(
+            empty,
+            _SyntheticQuotes(102.0),
+            manifest_dir=evidence,
+            audit_ref="RD-A",
+            anchor_utc=ANCHOR_UTC,
+            **kwargs,
+        )
+
+    agreement = backfill()["reconciliation"]["net_share_agreement_apart_from_residuals"]
+    with patch.object(probe, "get_all_positions", return_value=None):
+        missing = backfill()["reconciliation"]["net_share_agreement_apart_from_residuals"]
+        assert missing["agrees"] is None and missing["reason"] == "live_positions_unreadable"
+        assert missing["broker_net_qty_by_symbol"] is None
+
+    with patch.object(sys, "argv", ["runner", "--help"]), pytest.raises(SystemExit) as help_exit:
+        runner.main()
+    assert help_exit.value.code == 0
+    assert "--receipt-path" not in capsys.readouterr().out
+    probe.positions.clear()
+    probe.fills = [{"id": "unseen", "transaction_time": T0.isoformat()}]
+    cut = backfill(max_pages=0)
+    assert cut["truncated"] is True
+    probe.fills.clear()
+    served = evidence / "live_whole_market_movers_manifest.json"
+    served.write_text('{"entries":[]}')
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="receipt"):
+            backfill(receipt_path=served, dry_run=dry_run)
+    assert served.read_text() == '{"entries":[]}'
+    fixed = evidence / "alpaca_pa1_backfill_receipt.json"
+    fixed.unlink()
+    fixed.symlink_to(served)
+    with pytest.raises(ValueError, match="receipt"):
+        backfill()
+    assert fixed.is_symlink() and served.read_text() == '{"entries":[]}'
+    assert agreement["agrees"] is None
+    assert agreement["reason"] == "live_positions_unreadable"
+    assert agreement["broker_net_qty_by_symbol"] is None
+    assert cut["reconciliation"]["all_executions_accounted"] is False
+
     parent_cid = "noesis-bf-entry-1"
     adopted_cid = "adopted-ALPACA_PA1-EXT-99990001"
     pyr_cid = f"noesis-pyr-{PARENT_UUID}-11223344"
@@ -1303,7 +1497,28 @@ def test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture
         ),
     )
 
-    receipt_path = tmp_path / "backfill_receipt.json"
+    receipt_path = tmp_path / "alpaca_pa1_backfill_receipt.json"
+    # Count transport attempts in the real SDK for an exit midpoint. The caller may
+    # share its client with the running paper engine and must retain its own retries.
+    data = StockHistoricalDataClient("synthetic", "synthetic")
+    retries = data._retry
+    attempts = []
+    for code in (429, 504):
+        response = requests.Response()
+        response.status_code = code
+        response._content = b'{"message":"synthetic"}'
+        with (
+            patch.object(data._session, "request", return_value=response) as request,
+            patch("alpaca.common.rest.time.sleep"),
+            pytest.raises(APIError),
+        ):
+            runner.backfill_lane_fills_since_anchor(
+                lane, data, manifest_dir=tmp_path, audit_ref="ITEM-1432", anchor_utc=ANCHOR_UTC
+            )
+        assert "/quotes" in request.call_args.args[1]
+        attempts.append(request.call_count)
+        assert data._retry == retries
+    assert attempts == [1, 1]
     # 1) Default call MUST be dry_run=True and mutate nothing.
     with caplog.at_level("WARNING"):
         dry = runner.backfill_lane_fills_since_anchor(

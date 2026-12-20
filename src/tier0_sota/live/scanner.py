@@ -8766,13 +8766,6 @@ class ExtremeMoverScanner:
                     )
                 )
                 top_early_pool = merged_early
-            # Wave 41D: reserve bounded Track-2 (< $10) early-stage slots so liquid Track-1
-            # leaders never crowd out qualifying non-parabolic SMALLCAP_EARLY_1_TO_10 movers.
-            from tier0_sota.tv.dec16_live_capture_adapter import (
-                reserve_track2_early_ignition_slots,
-            )
-
-            top_early_pool = reserve_track2_early_ignition_slots(early_candidates, top_early_pool)
         # Only report measured zeros. A quiet REST response has no halt coverage.
         if strict and len(parsed_all) == len(universe):
             if all(

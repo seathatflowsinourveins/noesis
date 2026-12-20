@@ -96,7 +96,7 @@ off-hot-path-llm = [
     "dbos>=2.0.0",
     "httpx2>=2.16.0",
     "openai>=2.0.0",
-    "pydantic-ai-slim[anthropic,google,openai]>=1.0.0",
+    "pydantic-ai-slim[anthropic,google,openai]>=2.81.0",
 ]
 # 2026-12-18: W90 PR-B L10 pure-upstream dashboard & visual analytics SDKs (NOT in [tool.uv].default-groups
 # so default trading .venv stays free of unimported L10/dashboard packages).

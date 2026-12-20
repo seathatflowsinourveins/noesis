@@ -350,7 +350,8 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
     out = proc.stdout
     assert "http://127.0.0.1:4213/" in out
     assert "http://127.0.0.1:12718/" in out
-    assert "http://127.0.0.1:12736/" in out
+    assert ":12736" not in out
+    assert "Operate Cockpit :" in out
     if sys.platform == "darwin":
         assert "http://localhost:1420/" in out
         assert "http://127.0.0.1:6900/widgets.json" in out
@@ -374,7 +375,6 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
         "TIER0_DUCKDB_UI_PORT": "19999",
         "TIER0_CADDY_PACK_PORT": "20001",
         "TIER0_WSL_MARIMO_PORT": "20002",
-        "TIER0_MAC_MARIMO_PORT": "20003",
     }
     override_env.pop("TIER0_FINOS_URL", None)
     ov_proc = subprocess.run(
@@ -393,7 +393,6 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
         "http://127.0.0.1:19999/",
         "http://127.0.0.1:20001/tv_sota_pack/",
         "http://127.0.0.1:20002/",
-        "http://127.0.0.1:20003/",
     ):
         assert expected in ov_out, f"Missing overridden portal {expected!r} in:\n{ov_out}"
 
@@ -404,8 +403,22 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
         )
         assert sc.returncode == 0, sc.stdout + sc.stderr
 
-    # Astra P1-2: forbidden live broker/CDP ports and non-loopback FINOS URLs fail closed.
-    for bad_port in ("4001", "7496", "8796", "8798", "9223", "80", "70000", "01420", "bad"):
+    # Astra P1-2: forbidden live broker/CDP/retired ports and non-loopback FINOS URLs fail closed.
+    for bad_port in (
+        "4001",
+        "7496",
+        "8796",
+        "8798",
+        "9223",
+        "2718",
+        "2719",
+        "12720",
+        "12736",
+        "80",
+        "70000",
+        "01420",
+        "bad",
+    ):
         bad_env = {**os.environ, "TIER0_OPENBB_PORT": bad_port}
         bad_proc = subprocess.run(
             [str(TV_CONSOLE_SH), "portals"],

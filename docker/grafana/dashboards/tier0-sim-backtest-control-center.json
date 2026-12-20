@@ -54,7 +54,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
-        "defaults": {"unit": "bps", "decimals": 2},
+        "defaults": {"unit": "suffix: bps", "decimals": 2},
         "overrides": []
       },
       "targets": [
@@ -126,7 +126,7 @@
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
         "defaults": {
-          "unit": "bps",
+          "unit": "suffix: bps",
           "decimals": 2,
           "thresholds": {
             "mode": "absolute",

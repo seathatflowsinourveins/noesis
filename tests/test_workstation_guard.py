@@ -24,8 +24,10 @@ def _fresh_paper_farm_manifest(checked_at: str | None = None, **overrides: objec
         "execution_status": "SUPERVISING",
         "paper_only": True,
         "live_execution_enabled": False,
+        "publication_generation_id": "pub-synthetic",
         "per_lane": {
             f"ALPACA_PA{n}": {
+                "publication_generation_id": "pub-synthetic",
                 "inventory_checked_at_utc": checked_at,
                 "inventory_parity_ok": True,
                 "inventory_parity_reason": "ok",
@@ -46,6 +48,7 @@ def _write_healthy_lanes(directory: Path) -> str:
             json.dumps(
                 {
                     "account_alias": f"ALPACA_PA{number}",
+                    "publication_generation_id": "pub-synthetic",
                     "reconcile_status": "OK",
                     "reconcile_faults": 0,
                     "reconcile_caught_up": True,

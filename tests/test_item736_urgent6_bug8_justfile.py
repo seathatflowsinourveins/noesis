@@ -282,6 +282,7 @@ def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
     ok_dir.mkdir()
     stamp = datetime.now(UTC).isoformat()
     proof = {
+        "publication_generation_id": "pub-synthetic",
         "inventory_checked_at_utc": stamp,
         "inventory_parity_ok": True,
         "inventory_parity_reason": "ok",
@@ -298,6 +299,7 @@ def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
                 "execution_status": "SUPERVISING",
                 "paper_live_deployed": True,
                 "paper_live_deployed_blockers": [],
+                "publication_generation_id": "pub-synthetic",
                 "per_lane": {f"ALPACA_PA{n}": proof for n in (1, 2, 3)},
             }
         ),
