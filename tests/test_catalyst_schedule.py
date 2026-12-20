@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
+import pickle
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -359,7 +361,7 @@ def _build_m2_fixture_dir(root: Path) -> dict[str, Path]:
                 "NCT09990005",
                 "PHASE3",
                 "EXTENDED",
-                "2026-10-01T20:00:00Z",
+                "2027-01-08T20:00:00Z",
                 _iso_ns("2026-09-28T12:00:00Z"),
                 0,
                 0,
@@ -641,6 +643,209 @@ def test_catalyst_feeds_zero_raw_http_socket_or_banned_imports() -> None:
     )
 
 
+@pytest.mark.parametrize("bad", [{"n": -1}, {"n": True}, {"": 0}, {" ": 1}, {"n": 1.5}])
+def test_feed_count_contract(bad: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        feeds.FeedSchedule(events=(), as_of_ns=AS_OF_OCT14_NS, metadata=bad)
+
+
+@pytest.mark.parametrize(
+    ("cols", "errors"),
+    [
+        ({"accepted": ["2026-10-16T03:59:59.9999999991Z", "2026-10-01T23:59:59.9999999991Z"]}, 0),
+        ({"accepted": [date(2026, 10, d) for d in (1, 2, 15, 16)]}, 2),
+        ({"accepted": [None] * 3, "filed": ["2026-10-05T12:00:00Z", "2026-10-05", "bad"]}, 1),
+        ({"accepted": ["bad"], "form": [" 8-K "]}, 1),
+        ({"accepted": ["2026-10-01T23:00:00Z"], "known_at_ns": ["1.2"]}, 1),
+    ],
+)
+def test_feed_seal_before_count(tmp_path: Path, cols: dict[str, Any], errors: int) -> None:
+    path = tmp_path / "sec_filings.parquet"
+    pl.DataFrame({"cik": 1, "form": "S-3", **cols}).write_parquet(path)
+    rows = feeds._scan_filings(path, _iso_ns("2026-10-20T12:00:00Z"), False).collect()
+    assert rows["_error"].to_list() == ["time"] * errors
+
+
+def test_feed_filing_clocks_and_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(feeds, "DEFAULT_MARKET_DATA_ROOT", tmp_path)
+    root = tmp_path / "public-tables"
+    root.mkdir()
+    pl.DataFrame(
+        {"cik": [1], "symbol": ["ABC"], "sic": ["2834"], "exchange": ["NYSE"]}
+    ).write_parquet(root / "sec_symbols.parquet")
+    clock = _iso_ns("2026-10-20T12:00:00Z")
+    stamp = "2026-10-01T23:00:00Z"
+    known = _iso_ns(stamp)
+
+    def run(**cols: Any) -> feeds.FeedSchedule:
+        pl.DataFrame({"cik": 1, "form": "S-3", "filed": "2026-10-01", **cols}).write_parquet(
+            root / "sec_filings.parquet"
+        )
+        return feeds.load_unified_catalyst_schedule(as_of_ns=clock, prewall_enforced=False)
+
+    missing = run(accepted=[None], known_at_ns=[known])
+    assert not missing.events and missing.metadata["unreadable_time_count"] == 1
+    valid = run(
+        accepted=[stamp] * 3,
+        known_at_ns=[str(known)] * 3,
+        form=["10-K", " 8-K ", "8-K/A"],
+        items=["Item 1A", "2.02, 7.01,", "2.02,,7.01"],
+    )
+    assert valid.metadata == {"unreadable_time_count": 0, "unreadable_items_count": 0}
+    filings = [e for e in valid.events if e.category == cat.CatalystCategory.SEC_FILING]
+    assert {e.metadata["form"] for e in filings} == {"10-K", "8-K", "8-K/A"}
+    assert all(e.event_window_end_utc == datetime(2026, 10, 2, 7, tzinfo=UTC) for e in filings)
+
+
+def test_feed_plan_and_bar_instants(tmp_path: Path) -> None:
+    known = _iso_ns("2026-09-01T12:00:00Z")
+    path = tmp_path / "fda.parquet"
+    for target in (
+        "2026-10-16",
+        date(2026, 10, 16),
+        "2026-10-16T03:59:59.9999999991Z",
+        "2026-10-16T04:00:00Z",
+    ):
+        pl.DataFrame(
+            {
+                "symbol": ["ABC"],
+                "event_id": ["EVT_FDA"],
+                "spdx_license": ["CC0-1.0"],
+                "citation_source": ["openfda-cder-notices"],
+                "known_at_ns": [known],
+                "target_date_utc": [target],
+            }
+        ).write_parquet(path)
+        for prewall in (False, True):
+            events = feeds.load_fda_catalyst_schedule(
+                fda_catalysts_path=path, as_of_ns=known, prewall_enforced=prewall
+            )
+            if target == "2026-10-16T04:00:00Z":
+                assert len(events) == 1 and events[0].event_window_start_utc == datetime(
+                    2026, 10, 15, 16, tzinfo=UTC
+                )
+            else:
+                assert not events
+
+
+def test_feed_daily_bar_wall() -> None:
+    clock = _iso_ns("2026-10-16T04:00:00Z")
+    bars = pl.DataFrame({"date": [date(2026, 10, 16)]}).lazy()
+    assert feeds._schedule_rows(bars, clock - 1, False).collect().is_empty()
+    assert feeds._schedule_rows(bars, clock, False).collect().height == 1
+
+
+def test_feed_optional_acceptance_and_vintage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(feeds, "DEFAULT_MARKET_DATA_ROOT", tmp_path)
+    root = tmp_path / "public-tables"
+    root.mkdir()
+    publication = _iso_ns("2026-09-15T12:30:00Z")
+    later = _iso_ns("2026-09-18T15:00:00Z")
+    pl.DataFrame(
+        {
+            "symbol": ["ABC", "DEF"],
+            "debut_date": ["2026-09-15"] * 2,
+            "known_at_ns": [str(publication)] * 2,
+            "accepted_at_utc": ["", None],
+        }
+    ).write_parquet(root / "ipo_events.parquet")
+    pl.DataFrame(
+        {
+            "series_id": ["AAA", "BBB"],
+            "observation_date": ["2026-09-10"] * 2,
+            "vintage_date": ["2026-09-15"] * 2,
+            "known_at_ns": [publication - 1, later],
+            "value": [1.0, 2.0],
+        }
+    ).write_parquet(root / "alfred_macro_vintages.parquet")
+    for clock, expected in (
+        (publication - 1, []),
+        (publication, [publication]),
+        (later, [publication, later]),
+    ):
+        events = feeds.load_unified_catalyst_schedule(as_of_ns=clock).events
+        assert sorted(e.known_at_ns for e in events if e.sub_type.startswith("ALFRED_")) == expected
+        assert sum(e.category == cat.CatalystCategory.IPO_SCHEDULE for e in events) == (
+            0 if clock < publication else 4
+        )
+
+
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        ("fda_catalysts", "known_at_ns"),
+        ("ipo_events", "known_at_ns"),
+        ("incentive_calendar", "known_at_ns"),
+        ("alfred", "observation_date"),
+        ("alfred", "vintage_date"),
+        ("sec_symbols", "cik"),
+        ("ipo_events", "accepted_at_utc"),
+        ("bars", "date"),
+        ("fda_catalysts", "target_date_utc"),
+    ],
+)
+def test_feed_bad_input_is_loud(tmp_path: Path, table: str, column: str) -> None:
+    paths = _build_m2_fixture_dir(tmp_path / "public-tables")
+    bars = tmp_path / "bars.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA"],
+            "date": [date(2026, 9, 29)],
+            **{k: [1.0] for k in ("open", "high", "low", "close", "volume")},
+        }
+    ).write_parquet(bars)
+    path = bars if table == "bars" else paths[table]
+    first = pl.read_parquet(path).head(1)
+    known = _iso_ns("2026-09-01T12:00:00Z")
+    sealed = _iso_ns("2026-10-05T12:00:00Z")
+    other = "accepted_at_utc" if column == "known_at_ns" else "known_at_ns"
+    clocks = (
+        ["2026-09-01T12:00:00Z"] * 2 + ["2026-10-05T12:00:00Z"]
+        if column == "known_at_ns"
+        else [known, known, sealed]
+    )
+    frame = pl.concat([first] * 3).with_columns(pl.Series(other, clocks))
+    for broken in (
+        frame.with_columns(pl.lit("DO_NOT_PRINT").alias(column)),
+        frame.with_columns(pl.lit(True).alias(column)),
+        frame.drop(column),
+    ):
+        if column == "accepted_at_utc" and column not in broken:
+            continue
+        broken.write_parquet(path)
+        with pytest.raises(ValueError) as exc:
+            feeds.load_unified_catalyst_schedule(
+                as_of_ns=AS_OF_OCT14_NS,
+                ipo_events_path=paths["ipo_events"],
+                sec_filings_path=paths["sec_filings"],
+                sec_symbols_path=paths["sec_symbols"],
+                fda_catalysts_path=paths["fda_catalysts"],
+                incentive_calendar_path=paths["incentive_calendar"],
+                alfred_vintages_path=paths["alfred"],
+                ohlcv_path=bars,
+            )
+        message = str(exc.value)
+        assert path.name in message and column in message and "2 rows" in message
+        assert "DO_NOT_PRINT" not in message
+
+
+def test_feed_caller_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tier0_sota.live.performance import _resolve_catalyst_schedule_and_factors
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    root = tmp_path / "prewall-lake" / "public-tables"
+    root.mkdir(parents=True)
+    pl.DataFrame(
+        {"symbol": ["ABC"], "debut_date": ["2026-09-01"], "known_at_ns": ["bad"]}
+    ).write_parquet(root / "ipo_events.parquet")
+    for caller in (definitions.catalyst_schedule_asset, _resolve_catalyst_schedule_and_factors):
+        with pytest.raises(ValueError, match=r"ipo_events.parquet.*known_at_ns.*1 row"):
+            caller()
+    assert not (tmp_path / "manifests" / "finos_catalyst_schedule.json").exists()
+
+
 def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise both edges of the UTC/ET union at the actual lazy collection boundary."""
     start = provenance.PREWALL_HOLDOUT_START_UTC_NS
@@ -670,6 +875,7 @@ def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.Monkey
             "cik": [1] * 5,
             "symbol": ["ABC"] * 5,
             "debut_date": ["2026-09-01"] * 5,
+            "lockup_expiry_date": ["2026-10-05"] * 5,
             "accepted_at_utc": times,
             "known_at_ns": [clocks[0]] * 5,
             "lockup_days": [7] * 5,
@@ -703,7 +909,13 @@ def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.Monkey
         }
     ).write_parquet(root / "alfred_macro_vintages.parquet")
     bars = root / "bars.parquet"
-    pl.DataFrame({"symbol": ["OTHER"] * 4, "date": dates}).write_parquet(bars)
+    pl.DataFrame(
+        {
+            "symbol": ["OTHER"] * 4,
+            "date": dates,
+            **{k: [1.0] * 4 for k in ("open", "high", "low", "close", "volume")},
+        }
+    ).write_parquet(bars)
 
     collected: list[pl.DataFrame] = []
     collect = pl.LazyFrame.collect
@@ -737,14 +949,17 @@ def test_schedule_seal_before_collect(tmp_path: Path, monkeypatch: pytest.Monkey
             "vintage_date",
             "_accepted_ns",
         } <= {col for frame in collected for col in frame.columns}
+        assert not any("LOCKUP" in e.sub_type for e in schedule.events)
         for frame in collected:
+            if "lockup_expiry_date" in frame.columns:
+                assert not any(str(d) == "2026-10-05" for d in frame["lockup_expiry_date"])
             for name in ("_accepted_ns", "known_at_ns"):
                 if name in frame.columns:
                     assert set(frame[name]) <= allowed
             for name in ("target_date_utc", "scheduled_date_utc", "accepted_at_utc"):
                 if name in frame.columns:
                     assert not set(frame[name]) & set(times[1:3])
-                    if prewall:
+                    if prewall and name == "accepted_at_utc":
                         assert set(frame[name]) <= {times[0]}
             for name in ("date", "observation_date", "vintage_date"):
                 if name in frame.columns:
@@ -840,7 +1055,7 @@ def test_ipo_sec_fda_macro_nonmarket_polymarket_pit_feeds(tmp_path: Path) -> Non
     assert by_sym_fda["CRLTX"].impact_score < Decimal("50")
     assert by_sym_fda["SPLTX"].direction == cat.CatalystDirection.TWO_SIDED_VOL
     assert by_sym_fda["TERMX"].direction == cat.CatalystDirection.SHORT
-    assert by_sym_fda["RESCH"].scheduled_date_utc.date() == date(2026, 10, 1)
+    assert by_sym_fda["RESCH"].scheduled_date_utc.date() == date(2027, 1, 8)
 
     # 4. Macro + June 2026 Juneteenth OPEX holiday roll + Non-market + SPDX
     macro_events = feeds.load_macro_incentive_schedule(
@@ -894,6 +1109,13 @@ def test_unified_schedule_builder_and_duckdb_persistence(tmp_path: Path) -> None
         as_of_ns=AS_OF_OCT14_NS,
     )
     assert pead_meta["price_bar_gap_exclusions"] == []
+    epoch_bars, _ = feeds.load_pead_catalyst_schedule(
+        sec_filings_path=paths["sec_filings"],
+        sec_symbols_path=paths["sec_symbols"],
+        ohlcv_df=ohlcv.with_columns(pl.col("date").cast(pl.Int32)),
+        as_of_ns=AS_OF_OCT14_NS,
+    )
+    assert not epoch_bars
     assert any(e.symbol == "NVDA" and e.sub_type == "PEAD_BREAKOUT" for e in pead_events)
 
     # Bad bar triggers fail-closed PriceBarGap exclusion
@@ -1027,7 +1249,16 @@ def test_discovery_extensions_and_unreadable_filing_counts(tmp_path: Path) -> No
     assert not schedule.events
     assert schedule.metadata["unreadable_time_count"] == 2
     assert schedule.metadata["unreadable_items_count"] == 2
-    assert json.loads(schedule.model_dump_json())["metadata"] == dict(schedule.metadata)
+    plain = cat.build_catalyst_schedule(events=(), as_of_ns=AS_OF_OCT14_NS)
+    assert schedule.model_dump() == plain.model_dump()
+    assert schedule.model_dump_json() == plain.model_dump_json()
+    assert cat.CatalystScheduleV1.model_validate_json(schedule.model_dump_json()) == plain
+    for restored in (
+        copy.copy(schedule),
+        copy.deepcopy(schedule),
+        pickle.loads(pickle.dumps(schedule)),  # noqa: S301 - generated in this test
+    ):
+        assert restored.metadata == schedule.metadata
     # A good filing must survive beside unreadable evidence without masking the counts.
     records = pl.read_parquet(filings)
     good = records.tail(1).with_columns(pl.lit("2.02").alias("items"))
@@ -1042,6 +1273,8 @@ def test_discovery_extensions_and_unreadable_filing_counts(tmp_path: Path) -> No
         alfred_vintages_path=tmp_path / "none",
     )
     assert mixed.metadata == schedule.metadata
+    assert mixed.model_copy(deep=True).metadata == mixed.metadata
+    assert copy.deepcopy(mixed).model_dump() == mixed.model_dump()
     assert {event.category for event in mixed.events} == {
         cat.CatalystCategory.SEC_FILING,
         cat.CatalystCategory.EARNINGS_PEAD,
@@ -1090,7 +1323,9 @@ def test_dagster_catalyst_schedule_asset_and_provenance_export(
         row["event_id"] for row in finos_doc["openbb_rows"]
     }
     assert all(
-        _iso_ns(row["scheduled_date_utc"]) <= provenance.PREWALL_FIT_MAX_UTC_NS for row in served
+        _iso_ns(row["scheduled_date_utc"]) <= provenance.PREWALL_FIT_MAX_UTC_NS
+        or _iso_ns(row["scheduled_date_utc"]) >= _iso_ns("2026-10-16T04:00:00Z")
+        for row in served
     )
     assert served and len(served) == full_rep["events_count"]
     assert all(row["known_at_ns"] <= provenance.PREWALL_FIT_MAX_UTC_NS for row in served)
@@ -1111,6 +1346,29 @@ def test_dagster_catalyst_schedule_asset_and_provenance_export(
         manifests_dir=tmp_path / "manifests2",
         ledger_dir=tmp_path / "ledger",
     )
+    plain = cat.CatalystScheduleV1.model_validate(sched.model_dump())
+    assert plain.model_dump_json() == sched.model_dump_json()
+    assert prov_rep["schedule_sha256"] == provenance.compute_canonical_sha256(
+        plain.model_dump(mode="json")
+    )
+    provenance.export_finos_catalyst_schedule(
+        sched.model_dump(), output_path=tmp_path / "dump.json"
+    )
+    from tier0_sota.live import scanner
+
+    # Stop immediately after the actual scanner's V1 validation and PIT check.
+    def stop_before_market_read(_ns: int) -> None:
+        raise StopIteration
+
+    monkeypatch.setattr(scanner.eng, "classify_us_equity_session_et", stop_before_market_read)
+    with pytest.raises(StopIteration):
+        scanner.ExtremeMoverScanner().scan(
+            now_utc=datetime(2026, 10, 14, 20, tzinfo=UTC), catalyst_schedule=sched.model_dump()
+        )
+    dumped = provenance.record_catalyst_schedule_provenance(
+        sched.model_dump(), manifests_dir=tmp_path / "manifests3", ledger_dir=tmp_path / "ledger3"
+    )
+    assert dumped["schedule_sha256"] == prov_rep["schedule_sha256"]
     assert prov_rep["schema_version"] == provenance.CATALYST_PROVENANCE_SCHEMA
     assert prov_rep["ducklake_snapshot"]["snapshot_version"] >= 1
 

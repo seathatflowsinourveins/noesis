@@ -705,7 +705,7 @@ def build_pit_catalyst_lake(root_dir: Path) -> PITCatalystUniverseBundle:
                 "NCT09990005",
                 "PHASE3",
                 "EXTENDED",
-                "2026-10-01T20:00:00Z",
+                "2027-01-08T20:00:00Z",
                 iso_to_ns("2026-09-28T12:00:00Z"),
                 0,
                 0,

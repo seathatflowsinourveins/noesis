@@ -758,10 +758,19 @@ def test_w7_r5_p1_05_and_06_polars_rejects_leap_second_and_ns_overflow_years(
     assert not _r5_schedule_single_s3(tmp_path, "26110401T135959Z")
 
 
-def test_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polars() -> None:
+def test_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polars(
+    tmp_path: Path,
+) -> None:
     """R6 P1-1: Spring-forward DST gap & ambiguous fall-back fail closed in Polars."""
     for bad_sec14 in ("20260308023000", "20251102013000"):
         assert _r5_polars_parse(bad_sec14) is None, bad_sec14
+        assert not _r5_schedule_single_s3(tmp_path, bad_sec14)
+        schedule = feeds.load_unified_catalyst_schedule(
+            as_of_ns=EFFECTIVE_PREWALL_NS,
+            sec_filings_path=tmp_path / f"r5_{abs(hash(bad_sec14))}.parquet",
+            sec_symbols_path=tmp_path / "r5_symbols.parquet",
+        )
+        assert schedule.metadata["unreadable_time_count"] == 1
     valid_sec14 = "20261001100000"  # 10:00:00 EDT == 14:00:00 UTC
     pl_ok = _r5_polars_parse(valid_sec14)
     expected_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))

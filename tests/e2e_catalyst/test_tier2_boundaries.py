@@ -146,6 +146,7 @@ def test_t2_f1_01_postwall_424b4_after_2026_10_15_rejected(
 
 
 def test_t2_f1_02_weekend_holiday_180d_lockup_roll_via_exchange_calendars(
+    tmp_path: Path,
     pit_catalyst_bundle: PITCatalystUniverseBundle,
 ) -> None:
     """T2-F1-02: Weekend/holiday 180d lockup rolls forward to next XNYS session (HOLIX)."""
@@ -169,6 +170,27 @@ def test_t2_f1_02_weekend_holiday_180d_lockup_roll_via_exchange_calendars(
     lockup_date = holix_lockups[0].scheduled_date_utc.date()
     assert lockup_date == date(2026, 9, 28)
     assert xnys.is_session(lockup_date.isoformat())
+
+    # April 7 + 180 days rolls to October 5. Only the debut can be published.
+    ipo = tmp_path / "ipo.parquet"
+    for lockup in (None, "2026-10-05", "2026-10-28"):
+        pl.DataFrame(
+            {
+                "symbol": ["AUTO"],
+                "known_at_ns": [iso_to_ns("2026-04-06T21:00:00Z")],
+                "debut_date": ["2026-04-07"],
+                "lockup_days": [180],
+                "lockup_expiry_date": [lockup],
+            }
+        ).write_parquet(ipo)
+        for prewall in (True, False):
+            rows = load_ipo(
+                ipo_events_path=ipo, as_of_ns=DEFAULT_AS_OF_NS, prewall_enforced=prewall
+            )
+            expected = [date(2026, 4, 7)]
+            if lockup == "2026-10-28":
+                expected.append(date(2026, 10, 28))
+            assert [e.scheduled_date_utc.date() for e in rows if e.symbol == "AUTO"] == expected
 
 
 def test_t2_f1_03_rw_withdrawal_cancels_ipo_debut(
@@ -258,12 +280,25 @@ def test_t2_f2_01_known_at_ns_equal_as_of_plus_one_excluded(
     dir_enum = require_attr(catalysts_mod, "CatalystDirection")
     citation_cls = require_attr(catalysts_mod, "UpstreamCitationV1")
 
-    events = load_sec(
-        sec_filings_path=pit_catalyst_bundle.sec_filings_path,
-        sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
-        as_of_ns=DEFAULT_AS_OF_NS,
-    )
-    assert all(e.symbol != "LOOKA" for e in events)
+    # Keep discovery's separate October control above. Isolate the clock from the seal.
+    filings = pit_lake_dir / "clock_only.parquet"
+    pl.DataFrame(
+        {
+            "cik": [9000012],
+            "filed": ["2026-09-30"],
+            "form": ["8-K"],
+            "items": ["2.02"],
+            "accepted": ["2026-09-30T20:00:00.000000001Z"],
+        }
+    ).write_parquet(filings)
+    clock = iso_to_ns("2026-09-30T20:00:00Z")
+    for delta in (0, 1):
+        events = load_sec(
+            sec_filings_path=filings,
+            sec_symbols_path=pit_catalyst_bundle.sec_symbols_path,
+            as_of_ns=clock + delta,
+        )
+        assert [e.symbol for e in events] == (["LOOKA"] if delta else [])
 
     future_event = event_cls(
         event_id="EVT_LOOKAHEAD_TRAP",
@@ -425,7 +460,7 @@ def test_t2_f2_05_non_material_8k_901_only_filtered(
 def test_t2_f3_01_rescheduled_pdufa_pit_t0_vs_t1(
     pit_catalyst_bundle: PITCatalystUniverseBundle,
 ) -> None:
-    """T2-F3-01: Rescheduled PDUFA (RESCH) returns September 29 at t0 and October 1 at t1."""
+    """T2-F3-01: Rescheduled PDUFA (RESCH) returns September 29 at t0 and January 8 at t1."""
     feeds_mod = require_module("tier0_sota.catalyst_feeds", reason="M2 FDA PIT revision")
     load_fda = require_attr(feeds_mod, "load_fda_catalyst_schedule")
 
@@ -443,7 +478,7 @@ def test_t2_f3_01_rescheduled_pdufa_pit_t0_vs_t1(
     )
     resch_t1 = [e for e in t1_events if e.symbol == "RESCH"]
     assert len(resch_t1) == 1
-    assert resch_t1[0].scheduled_date_utc.date() == date(2026, 10, 1)
+    assert resch_t1[0].scheduled_date_utc.date() == date(2027, 1, 8)
 
 
 def test_t2_f3_02_missing_citation_or_non_osi_spdx_rejected(tmp_path: Path) -> None:
