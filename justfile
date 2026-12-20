@@ -1281,7 +1281,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       validate_prod_sync_data_root "TIER0_DATA_ROOT/${prod_data_sub}" "${prod_data_root}/${prod_data_sub}"
     done
     ss_out="$(ss -lntH)"
-    if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
+    if grep -Eq ':(4001|7496|8798|8796|9223)\b' <<< "$ss_out"; then
       echo "prod-sync FAIL: forbidden live broker or CDP port is listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
@@ -1289,13 +1289,13 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       echo "prod-sync FAIL: not a git repository: ${repo}" >&2
       exit 1
     fi
+    export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 PYTHONDONTWRITEBYTECODE=1 UV_NO_SYNC=1
     branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD)"
     if [[ "$branch" != "main" ]]; then
       echo "prod-sync FAIL: ${repo} must be on 'main' (currently '${branch}')" >&2
       exit 1
     fi
     # Git status otherwise refreshes the index even on a clean checkout.
-    export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 PYTHONDONTWRITEBYTECODE=1 UV_NO_SYNC=1
     step="Git status"
     trap 'echo "prod-sync FAIL: update failed at $step" >&2' ERR
     status="$(git -C "$repo" status --porcelain)"
@@ -1304,24 +1304,58 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       exit 1
     fi
     before="$(git -C "$repo" rev-parse HEAD)"
+    if [[ "$(sha256sum "$repo/src/tier0_sota/risk.py" | cut -d' ' -f1)" != "$expected_risk_sha" ]]; then
+      echo "prod-sync FAIL: local risk.py SHA-256 mismatch" >&2
+      exit 1
+    fi
+    last_applied_file="$state_root/prod_sync_last_applied_sha"
+    release_file="$state_root/prod_sync_release_base_sha"
+    for marker in "$last_applied_file" "$release_file"; do
+      if [[ -L "$marker" || ( -e "$marker" && ( ! -f "$marker" || ! -r "$marker" ) ) ]]; then
+        echo "prod-sync FAIL: invalid or unrelated marker $marker" >&2
+        exit 1
+      fi
+    done
+    inspect="$repo"
     if [[ "$mode" == dry-run ]]; then
-      cached="$(git -C "$repo" log -1 --format='%cI (%cr)' origin/main)"
+      after="$(git -C "$repo" rev-parse origin/main)"
+      cached="$(git -C "$repo" log -1 --format='%cI (%cr)' "$after")"
       echo "Using cached origin/main only, commit dated $cached. Remote not queried."
     else
+      repo_real="$(realpath -m -- "$repo" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$repo")"
+      canonical_native_repo=""
+      if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+        canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/noesis")"
+      fi
+      origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
+      if [[ -z "$canonical_native_repo" || "$repo_real" != "$canonical_native_repo" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
+        echo "prod-sync FAIL: refusing to apply from non-canonical checkout (${repo_real}; expected ${canonical_native_repo:-unset}) or untrusted origin" >&2
+        exit 1
+      fi
       step="git ls-remote"
       remote="$(git -C "$repo" ls-remote --exit-code origin refs/heads/main)"
-      if [[ "${remote%%[[:space:]]*}" != "$(git -C "$repo" rev-parse --verify origin/main 2>/dev/null)" ]]; then
-        step="git fetch"
-        git -C "$repo" fetch --quiet origin main
+      after="${remote%%[[:space:]]*}"
+      if [[ "$after" != "$(git -C "$repo" rev-parse --verify origin/main 2>/dev/null)" ]]; then
+        # Check new objects off-checkout. A rejected update must not write refs, index or FETCH_HEAD.
+        step="git fetch into temporary repository"
+        scratch="$(mktemp -d)"
+        trap 'rm -rf -- "$scratch"' EXIT
+        inspect="$scratch/incoming.git"
+        git clone --quiet --bare --shared -- "$repo" "$inspect"
+        git -C "$inspect" remote set-url origin "$origin_url"
+        git -C "$inspect" fetch --quiet origin main
+        if [[ "$(git -C "$inspect" rev-parse FETCH_HEAD)" != "$after" ]]; then
+          echo "prod-sync FAIL: remote main changed during inspection" >&2
+          exit 1
+        fi
       fi
     fi
     step="Git and release checks"
-    after="$(git -C "$repo" rev-parse origin/main)"
-    if ! git -C "$repo" merge-base --is-ancestor "$before" "$after"; then
+    if ! git -C "$inspect" merge-base --is-ancestor "$before" "$after"; then
       echo "prod-sync FAIL: ${repo} HEAD (${before}) is not an ancestor of origin/main (${after})" >&2
       exit 1
     fi
-    incoming_risk_sha="$(git -C "$repo" show "$after:src/tier0_sota/risk.py" | sha256sum | cut -d' ' -f1)"
+    incoming_risk_sha="$(git -C "$inspect" show "$after:src/tier0_sota/risk.py" | sha256sum | cut -d' ' -f1)"
     if [[ "$incoming_risk_sha" != "$expected_risk_sha" ]]; then
       echo "prod-sync FAIL: incoming origin/main risk.py SHA-256 mismatch (${incoming_risk_sha})" >&2
       exit 1
@@ -1329,7 +1363,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     read_marker() {
       local sha
       sha="$(cat "$1")"
-      if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]] || ! git -C "$repo" merge-base --is-ancestor "$sha" "$after"; then
+      if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]] || ! git -C "$inspect" merge-base --is-ancestor "$sha" "$after"; then
         echo "prod-sync FAIL: invalid or unrelated marker $1" >&2
         return 1
       fi
@@ -1337,61 +1371,83 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     }
     write_marker() {
       mkdir -p "$state_root"
-      if ! printf '%s\n' "$2" > "$1.tmp" || ! mv -f "$1.tmp" "$1"; then
+      local tmp
+      if ! tmp="$(mktemp "$1.XXXXXXXX")" || ! printf '%s\n' "$2" > "$tmp" || ! mv -f "$tmp" "$1"; then
         echo "prod-sync FAIL: unable to write $1" >&2
         return 1
       fi
     }
-    last_applied_file="$state_root/prod_sync_last_applied_sha"
-    release_file="$state_root/prod_sync_release_base_sha"
     diff_base="$before"
-    if [[ -e "$last_applied_file" ]]; then diff_base="$(read_marker "$last_applied_file")"; fi
+    if [[ -f "$last_applied_file" ]]; then diff_base="$(read_marker "$last_applied_file")"; fi
     release_base="$diff_base"
-    if [[ -e "$release_file" ]]; then release_base="$(read_marker "$release_file")"; fi
-    changed="$(git -C "$repo" diff --no-renames --name-only "$diff_base..$after")"
-    pending="$(git -C "$repo" diff --no-renames --name-only "$release_base..$after")"
+    if [[ -f "$release_file" ]]; then release_base="$(read_marker "$release_file")"; fi
+    changed="$(git -C "$inspect" diff --no-renames --name-only "$diff_base..$after")"
+    pending="$(git -C "$inspect" diff --no-renames --name-only "$release_base..$after")"
     echo "prod-sync repo=$repo mode=$mode before=${before:0:8} diff_base=${diff_base:0:8} after=${after:0:8}"
     if [[ -n "$changed" ]]; then printf '%s\n' "$changed"; fi
 
-    # daemon-reload (including implicit reloads on enable) reads *all* units.
-    # Report installed drift read-only. No system unit or timer is deployed here.
+    # Discover checkout references at the verified revision, including continued ExecStart lines.
     systemd_dir="/etc/systemd/system"
-    engine_units=(
-      tier0-paper-farm-execution.service tier0-live-supervisor.service
-      tier0-paper-farm-observe.service tier0-paper-farm-observe.timer
-    )
     handoff() {
       echo "[NOTICE] $1 — Release Ops decides under the restart gate."
     }
-    code_change="$(grep -Em1 '^(src/|scripts/live_release\.sh$|pyproject\.toml$|uv\.lock$)' <<< "$pending" || :)"
-    for unit in "${engine_units[@]}"; do
-      rel="docker/systemd/$unit"
+    unit_files="$(git -C "$inspect" ls-tree -r --name-only "$after" -- docker/systemd ops/systemd)"
+    directives='^(ExecStart(Pre|Post)?=|WorkingDirectory=|Environment(File)?=|[[:blank:]]+)'
+    checkout='(TIER0_REPO_ROOT|(HOME\}?|%h|~|/home/[^/ ]+)/noesis([^[:alnum:]_.-]|$))'
+    matches="$(git -C "$inspect" grep -lE "$directives.*$checkout" "$after" -- 'docker/systemd/*.service' 'ops/systemd/*.service' || [[ $? == 1 ]])"
+    code_paths='^(src/|scripts/|evals/|ops/openbb-|docker/marimo/|pyproject[.]toml$|uv[.]lock$)'
+    inputs="$(awk -F/ -v paths="$code_paths" '$0 ~ paths && !seen[$1]++ {printf " %s", $1}' <<< "$pending")"
+    checkout_units=()
+    while IFS= read -r rel; do
+      [[ "$rel" == *.service || "$rel" == *.timer ]] || continue
+      unit="${rel##*/}"
       dst="$systemd_dir/$unit"
       reason=""
-      if [[ -n "$code_change" ]]; then reason="inputs changed ($code_change)"; fi
+      account=""
+      case "$unit" in
+        *paper-farm-*|*live-*|*24x5-*|*workstation-sota-guard*) account="[ACCOUNT] " ;;
+      esac
+      if grep -Fxq "$after:$rel" <<< "$matches"; then
+        timer="${rel%.service}.timer"
+        label="$account$rel"
+        if grep -Fxq "$timer" <<< "$unit_files"; then label+=" (triggered by ${timer##*/})"; fi
+        if [[ -n "$account" && -n "$inputs" ]]; then reason="checkout changes to review:$inputs"; fi
+        checkout_units+=("$label")
+      fi
       if grep -Fxq "$rel" <<< "$pending"; then reason+=" unit file changed"; fi
       if [[ -f "$dst" ]]; then
-        if ! git -C "$repo" show "$after:$rel" | cmp -s - "$dst"; then reason+=" installed file differs"; fi
-        if systemctl is-active --quiet "$unit"; then
-          started="$(systemctl show --timestamp=us+utc -p ActiveEnterTimestamp --value "$unit")"
-          if [[ -n "$started" && "$started" != no && "$started" != n/a ]]; then
-            start_ns="$(date -d "$started" +%s%N)"
-            if [[ "$(date -r "$dst" +%s%N)" -gt "$start_ns" ]]; then reason+=" installed file newer than last start"; fi
+        if ! git -C "$inspect" show "$after:$rel" | cmp -s - "$dst"; then reason+=" installed file differs"; fi
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then
+          if started="$(systemctl show --timestamp=us+utc -p ActiveEnterTimestamp --value "$unit" 2>/dev/null)" &&
+             [[ -n "$started" ]] && start_ns="$(date -d "$started" +%s%N 2>/dev/null)" &&
+             file_ns="$(date -r "$dst" +%s%N 2>/dev/null)" && [[ "$start_ns$file_ns" =~ ^[0-9]+$ ]]; then
+            if [[ "$file_ns" -gt "$start_ns" ]]; then reason+=" installed file newer than last start"; fi
+          else
+            reason+=" start time unknown"
           fi
+        elif [[ $? != 3 ]]; then
+          reason+=" active state unknown"
         fi
-      elif git -C "$repo" cat-file -e "$after:$rel" 2>/dev/null; then
+      elif [[ -n "$account" ]]; then
         reason+=" unit missing locally"
       fi
-      if [[ -n "$reason" ]]; then handoff "$unit $reason"; fi
-    done
+      if [[ -n "$reason" ]]; then handoff "$rel ${reason# }"; fi
+    done <<< "$unit_files"
+    show_checkout_units() {
+      if [[ "${#checkout_units[@]}" -gt 0 ]]; then
+        echo "[NOTICE] $1: these load their code from the checkout and change with this update on next use."
+        echo "  [ACCOUNT] trading, protection or account access. References include shared interpreters and frozen-release checks."
+        printf '  %s\n' "${checkout_units[@]}"
+      fi
+    }
     # Only Release Ops can attest which lock was installed in the shared environment.
     lock_receipt="$state_root/prod_sync_installed_uv_lock_sha256"
-    if git -C "$repo" cat-file -e "$after:uv.lock" 2>/dev/null; then
-      lock_sha="$(git -C "$repo" show "$after:uv.lock" | sha256sum | cut -d' ' -f1)"
+    if git -C "$inspect" cat-file -e "$after:uv.lock" 2>/dev/null; then
+      lock_sha="$(git -C "$inspect" show "$after:uv.lock" | sha256sum | cut -d' ' -f1)"
       lock_status="uv.lock"
       if grep -Fxq uv.lock <<< "$pending"; then lock_status+=" changed"; fi
       installed_lock=""
-      if [[ -r "$lock_receipt" ]]; then installed_lock="$(cat "$lock_receipt")"; fi
+      if [[ -f "$lock_receipt" && -r "$lock_receipt" ]]; then installed_lock="$(cat "$lock_receipt")"; fi
       if [[ ! "$installed_lock" =~ ^[0-9a-f]{64}$ ]]; then
         handoff "$lock_status ($lock_sha), shared .venv installed lock unknown"
       elif [[ "$installed_lock" != "$lock_sha" ]]; then
@@ -1405,30 +1461,32 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       case "$rel" in
         docker/compose.ibkr-paper.yml|docker/Dockerfile.ibkr-paper)
           gateway_changes+=" $rel" ;;
-        docker/systemd/*)
-          if [[ " ${engine_units[*]} " != *" ${rel##*/} "* ]]; then handoff "$rel changed"; fi ;;
+        ops/systemd/*|docker/systemd/*)
+          if [[ "$rel" != *.service && "$rel" != *.timer ]] || ! grep -Fxq "$rel" <<< "$unit_files"; then handoff "$rel changed"; fi ;;
         docker/Dockerfile.sandbox|docker/Dockerfile.xerj|pyproject.toml)
           handoff "$rel changed" ;;
       esac
     done <<< "$pending"
     if [[ -n "$gateway_changes" ]]; then handoff "ibkr-paper inputs changed ($gateway_changes)"; fi
 
+    if [[ "$before" != "$after" ]]; then show_checkout_units "Before fast-forward"; fi
     if [[ "$mode" == apply ]]; then
-      if git -C "$repo" cat-file -e "$after:docker/systemd" 2>/dev/null; then
-        repo_real="$(realpath -m -- "$repo" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$repo")"
-        canonical_native_repo=""
-        if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
-          canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/noesis")"
-        fi
-        origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
-        if [[ -z "$canonical_native_repo" || "$repo_real" != "$canonical_native_repo" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
-          echo "prod-sync FAIL: refusing to apply from non-canonical checkout (${repo_real}; expected ${canonical_native_repo:-unset}) or origin (${origin_url})" >&2
-          exit 1
-        fi
+      if [[ "$diff_base" != "$before" && -n "$changed" ]]; then
+        echo "[NOTICE] Display marker trails HEAD, repeating display work since ${diff_base:0:8} after an incomplete update."
       fi
-      if [[ ! -e "$release_file" && "$diff_base" != "$after" ]]; then write_marker "$release_file" "$release_base"; fi
+      if [[ "$diff_base" != "$after" && -d "$state_root" && ! -w "$state_root" ]]; then
+        echo "prod-sync FAIL: unable to write display marker in $state_root" >&2
+        exit 1
+      fi
+      if [[ ! -f "$release_file" && "$diff_base" != "$after" ]]; then write_marker "$release_file" "$release_base"; fi
+      if [[ "$before" != "$after" && ! -f "$last_applied_file" ]]; then write_marker "$last_applied_file" "$before"; fi
+      if [[ "$inspect" != "$repo" ]]; then
+        step="git fetch verified commit"
+        git -C "$repo" fetch --quiet --no-tags "$inspect" "$after:refs/remotes/origin/main"
+        rm -rf -- "$scratch"
+        trap - EXIT
+      fi
       if [[ "$before" != "$after" ]]; then
-        if [[ ! -e "$last_applied_file" ]]; then write_marker "$last_applied_file" "$before"; fi
         step="git merge --ff-only"
         git -C "$repo" merge --ff-only "$after"
       fi
@@ -1571,10 +1629,12 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
         fi
         step="OpenBB readiness probe"
         curl -fsS --max-time 2 --retry 29 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:16900/
+      else
+        echo "[NOTICE] $unit not restarted (inactive or state unknown)."
       fi
     fi
     if [[ "$mode" == dry-run ]]; then
-      if [[ "$diff_base" != "$after" || ! -e "$last_applied_file" ]]; then
+      if [[ "$diff_base" != "$after" || ! -f "$last_applied_file" ]]; then
         echo "[PLAN] record $after after successful updates"
       fi
       echo "[PLAN] run preflight"
@@ -1583,8 +1643,13 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     fi
     # Record completed updates independently of the current workstation verdict.
     step="display marker"
-    if [[ "$diff_base" != "$after" || ! -e "$last_applied_file" ]]; then
+    if [[ "$diff_base" != "$after" || ! -f "$last_applied_file" ]]; then
       write_marker "$last_applied_file" "$after"
+    fi
+    result="no changes"
+    if [[ "$before" != "$after" || -n "$changed" ]]; then
+      result="updated"
+      if grep -Eq "$code_paths|^(docker|ops)/systemd/" <<< "$changed"; then show_checkout_units "Update summary"; fi
     fi
     trap - ERR
     guard_manifest="$(mktemp)"
@@ -1593,7 +1658,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       printf '%s\n' "$guard_output"
     else
       guard_rc=$?
-      echo "prod-sync FAIL: updated, guard failed (exit $guard_rc)" >&2
+      echo "prod-sync FAIL: $result, guard failed (exit $guard_rc)" >&2
       grep -E '^(\[FAIL\]|FAIL )' <<< "$guard_output" >&2 || printf '%s\n' "$guard_output" >&2
       exit "$guard_rc"
     fi

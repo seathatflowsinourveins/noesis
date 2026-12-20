@@ -2717,7 +2717,7 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     for port in ("4001", "7496", "8798", "8796", "9223"):
         assert port in prod_body, port
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in prod_body
-    pre_merge_risk = 'git -C "$repo" show "$after:src/tier0_sota/risk.py"'
+    pre_merge_risk = 'git -C "$inspect" show "$after:src/tier0_sota/risk.py"'
     assert pre_merge_risk in prod_body
     assert prod_body.index(pre_merge_risk) < prod_body.index('merge --ff-only "$after"')
     assert prod_body.index(pre_merge_risk) < prod_body.index("PROD_SYNC_DRY_RUN_OK=1")
@@ -2774,9 +2774,11 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "--mount=type=cache,target=/root/.cache/uv" in research_df
     assert "pgrep" not in prod_body and "uv sync" not in prod_body
     assert "--force-recreate dagster-code-server dagster-daemon dagster-webserver" in prod_body
-    assert "tier0-paper-farm-execution.service" in prod_body
+    assert "docker/systemd/*.service" in prod_body and "ops/systemd/*.service" in prod_body
     assert "tier0-openbb-backend.service" in prod_body
-    assert "tier0-live-supervisor.service" in prod_body
+    assert "engine_units=" not in prod_body
+    assert prod_body.index("remote get-url origin") < prod_body.index("ls-remote")
+    assert prod_body.index(pre_merge_risk) < prod_body.index('git -C "$repo" fetch')
     assert "prod_sync_last_applied_sha" in prod_body
     for forbidden in (
         "systemctl enable",
@@ -2952,8 +2954,31 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         mountinfo.write_text("22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n", encoding="utf-8")
         mount_env["TIER0_MOUNTINFO_PATH"] = str(mountinfo)
 
+    # Rewrite only the test-copy script's canonical path/origin to target tmp_path
+    # (production justfile has zero env-var bypass for /etc/systemd/system).
+    def render_systemd_fixture_script() -> Path:
+        raw = render_script(prod_repo, "apply").read_text(encoding="utf-8")
+        canon_line = (
+            'canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || '
+            'python3 -c \'import os,sys; print(os.path.realpath(sys.argv[1]))\' "${HOME}/noesis")"'
+        )
+        assert canon_line in raw
+        assert '[[ "$repo_real" != "/mnt/z/noesis"' not in raw
+        origin_rx = (
+            r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
+        )
+        assert origin_rx in raw
+        patched = raw.replace(
+            canon_line,
+            f'canonical_native_repo="{prod_repo.resolve()}"',
+            1,
+        ).replace(origin_rx, f"^{re.escape(str(origin))}$", 1)
+        script_path = tmp_path / "prod_sync_systemd_fixture.sh"
+        script_path.write_text(patched, encoding="utf-8")
+        return script_path
+
     def run_sync(
-        mode: str, *, pgrep_rc: int, docker_up_fails: int
+        mode: str, *, pgrep_rc: int, docker_up_fails: int, trusted: bool = True
     ) -> subprocess.CompletedProcess[str]:
         log_file.write_text("", encoding="utf-8")
         pgrep_rc_file.write_text(f"{pgrep_rc}\n", encoding="utf-8")
@@ -2964,7 +2989,11 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
         }
-        script = render_script(prod_repo, mode)
+        script = (
+            render_systemd_fixture_script()
+            if mode == "apply" and trusted
+            else render_script(prod_repo, mode)
+        )
         return subprocess.run([bash_exe, str(script)], env=env, capture_output=True, text=True)
 
     # Scenario A: full multi-layer update with busy venv + transient EADDRINUSE retry on attempt 1.
@@ -3055,9 +3084,11 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     for failed in (res_b, retry_b):
         assert failed.returncode == 1
         assert "PROD_SYNC_OK=1" not in failed.stdout
-        assert "updated, guard failed" in failed.stderr
+        assert "guard failed" in failed.stderr
         assert "missing publication_generation_id" in failed.stderr.splitlines()[-1]
     assert not log_file.read_text()
+    assert "updated, guard failed" in res_b.stderr
+    assert "updated" not in retry_b.stderr
     guard_failure.unlink()
     recovered_b = run_sync("apply", pgrep_rc=0, docker_up_fails=0)
     assert recovered_b.returncode == 0, recovered_b.stderr
@@ -3109,34 +3140,11 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     prod_preflight.chmod(0o644)
 
     # E1. Reject a non-canonical checkout or origin before advancing it.
-    res_e_noncanon = run_sync("apply", pgrep_rc=1, docker_up_fails=0)
+    res_e_noncanon = run_sync("apply", pgrep_rc=1, docker_up_fails=0, trusted=False)
     assert res_e_noncanon.returncode != 0
     assert "refusing to apply from non-canonical checkout" in (res_e_noncanon.stderr)
     assert "REFUSED_REAL_ETC" not in res_e_noncanon.stderr
     assert "PROD_SYNC_OK=1" not in res_e_noncanon.stdout
-
-    # Rewrite only the test-copy script's canonical path/origin to target tmp_path
-    # (production justfile has zero env-var bypass for /etc/systemd/system).
-    def render_systemd_fixture_script() -> Path:
-        raw = render_script(prod_repo, "apply").read_text(encoding="utf-8")
-        canon_line = (
-            'canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || '
-            'python3 -c \'import os,sys; print(os.path.realpath(sys.argv[1]))\' "${HOME}/noesis")"'
-        )
-        assert canon_line in raw
-        assert '[[ "$repo_real" != "/mnt/z/noesis"' not in raw
-        origin_rx = (
-            r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
-        )
-        assert origin_rx in raw
-        patched = raw.replace(
-            canon_line,
-            f'canonical_native_repo="{prod_repo.resolve()}"',
-            1,
-        ).replace(origin_rx, f"^{re.escape(str(origin))}$", 1)
-        script_path = tmp_path / "prod_sync_systemd_fixture.sh"
-        script_path.write_text(patched, encoding="utf-8")
-        return script_path
 
     env_e = {
         **mount_env,
@@ -3150,7 +3158,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     )
     assert res_e.returncode == 0, res_e.stdout + res_e.stderr
     assert "PREFLIGHT_STUB_OK" in res_e.stdout
-    assert "tier0-workstation-sota-guard.service changed" in res_e.stdout
+    assert "tier0-workstation-sota-guard.service unit file changed" in res_e.stdout
 
     # E5: Real `systemctl restart` failure fails closed (stderr preserved, no PROD_SYNC_OK=1).
     (seed / "src" / "tier0_sota" / "demo.py").write_text("V = 4\n", encoding="utf-8")
@@ -3298,6 +3306,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         capture_output=True,
         text=True,
     )
+    assert "repeating display work" in res_e7_retry.stdout
     assert res_e7_retry.returncode == 0, res_e7_retry.stdout + res_e7_retry.stderr
     assert "PROD_SYNC_OK=1" in res_e7_retry.stdout
     calls_e7_retry = log_file.read_text(encoding="utf-8").splitlines()
@@ -3426,6 +3435,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
     write_shim("docker", f'printf "docker %s\\n" "$*" >> "{log_file}"')
     write_shim(
         "git",
+        'if [[ "$3" == ls-remote || "$3" == fetch ]]; then echo "$3" >> "$HOME/remote"; fi\n'
         'if [[ "$3" == "ls-remote" ]]; then '
         f'exec "{real_git}" ls-remote "{origin_bare}" refs/heads/main; fi\n'
         'if [[ "$CASE" == stale ]]; then\n'
@@ -3451,11 +3461,14 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
     )
     write_shim(
         "systemctl",
+        'if [[ "$CASE" == inactive && "$*" == *openbb-backend* ]]; then exit 3; fi\n'
+        'if [[ "$CASE" == bus && "$1" == show ]]; then exit 1; fi\n'
+        'if [[ "$CASE" == bad-time && "$1" == show ]]; then echo invalid; exit 0; fi\n'
         'if [[ "$CASE" == idle && "$*" == *tier0-live-supervisor.service* ]]; then exit 3; fi\n'
         f'if [[ "${{1:-}}" == "is-active" ]]; then exit 0; fi\n'
         f'if [[ "$CASE" == newer && "$*" == *ActiveEnterTimestamp* ]]; then '
         'echo "2020-01-01 UTC"; exit 0; fi\n'
-        f'if [[ "${{1:-}}" == "show" ]]; then echo "no"; exit 0; fi\n'
+        'if [[ "$1" == show ]]; then echo "2100-01-01 UTC"; exit 0; fi\n'
         f'printf "systemctl %s\\n" "$*" >> "{log_file}"',
     )
 
@@ -3539,6 +3552,13 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
         encoding="utf-8",
     )
 
+    def snapshot(root: Path) -> dict[Path, tuple[bytes, int]]:
+        return {
+            f.relative_to(root): (f.read_bytes(), f.stat().st_mtime_ns)
+            for f in root.rglob("*")
+            if f.is_file()
+        }
+
     # 1. Positive (HTTPS): canonical ext4 checkout + trusted origin -> rc=0 & manual handoff.
     res_pos = run_isolated_prod_sync(
         label="pos_https",
@@ -3581,7 +3601,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
     assert res_pos_ssh.returncode == 0, res_pos_ssh.stdout + res_pos_ssh.stderr
     assert "PROD_SYNC_OK=1" in res_pos_ssh.stdout
     assert not list(pos_units.iterdir())
-    assert "tier0-workstation-sota-guard.service changed" in res_pos_ssh.stdout
+    assert "tier0-workstation-sota-guard.service unit file changed" in res_pos_ssh.stdout
     assert (pos_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
         encoding="utf-8"
     ).strip() == sha_c
@@ -3624,6 +3644,17 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
         assert git(r_dir, "rev-parse", "HEAD") == sha_a
         assert not (h_dir / "tier0-sota-state").exists()
 
+    # Even a missing systemd tree cannot exempt an untrusted URL. Check Git bytes too.
+    for home, repo_dir in (
+        (wrong_home, wrong_repo),
+        (fork_home, fork_repo),
+        (spoof_home, spoof_repo),
+    ):
+        with subtests.test(refusal=home.name):
+            assert not (home / "remote").exists()
+            assert git(repo_dir, "rev-parse", "origin/main") == sha_a
+            assert not (repo_dir / ".git/FETCH_HEAD").exists()
+
     # 4. Adverse: canonical checkout + trusted origin on 9p filesystem -> rc=1 fail-closed early.
     res_9p = run_isolated_prod_sync(
         label="adv_9p_mount",
@@ -3647,19 +3678,15 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
     live = "tier0-live-supervisor.service"
     incident = "e9ae2fb12100eb262b86f3cbcdf9d0438715ace0"
     paper_path = f"docker/systemd/{paper}"
-    unit_text = "[Service]\nExecStart=/usr/bin/true\n"
+    unit_text = "[Service]\nExecStart=%h/noesis/bin/demo\n"
+    duck = "tier0-duckdb-ui.service"
+    for name in (duck, live):
+        (seed / "docker/systemd" / name).write_text(unit_text)
     (seed / paper_path).write_text(unit_text)
     (seed / "uv.lock").write_text("# initial lock\n")
     git(seed, "add", ".")
     git(seed, "commit", "-m", "initial paper unit")
     git(seed, "push", "origin", "main")
-
-    def snapshot(root: Path) -> dict[Path, tuple[bytes, int]]:
-        return {
-            f.relative_to(root): (f.read_bytes(), f.stat().st_mtime_ns)
-            for f in root.rglob("*")
-            if f.is_file()
-        }
 
     def run_case(case: str, home: Path, old: str) -> tuple[list[str], str, str]:
         result = run_isolated_prod_sync(
@@ -3689,6 +3716,13 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
         ("stale", "uv.lock", "build mlflow"),
         ("newer", "", ""),
         ("drift", "", ""),
+        ("duck", "", ""),
+        ("bus", "", ""),
+        ("bad-time", "", ""),
+        ("inactive", "src/tier0_sota/demo.py", "--force-recreate dagster-code-server"),
+        ("receipt-dir", "", ""),
+        ("ops", "ops/systemd/custom.service", ""),
+        ("script", "scripts/run_wsl_24x5_daemon.py", ""),
     ):
         with subtests.test(case=case):
             home = tmp_path / case
@@ -3707,10 +3741,32 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
             installed.write_text(
                 "local edit\n" if case == "drift" else (seed / paper_path).read_text()
             )
+            if case == "duck":
+                (units / duck).write_text("local change")
             original = snapshot(units)
             if path:
                 (seed / path).parent.mkdir(parents=True, exist_ok=True)
-                (seed / path).write_text(f"# {case}\n")
+                if case == "ops":
+                    for name in (
+                        "tier0-wsl-24x5-daemon",
+                        "tier0-live-tier1-telemetry",
+                        "tier0-workstation-sota-guard",
+                    ):
+                        base = "ops" if "24x5" in name else "docker"
+                        for ext in ("service", "timer"):
+                            rel = f"{base}/systemd/{name}.{ext}"
+                            shutil.copyfile(REPO_ROOT / rel, seed / rel)
+                    (seed / path).write_text("[Service]\nWorkingDirectory=%h/noesis/lab\n")
+                    (seed / "ops/systemd/demo.service").write_text(
+                        "[Service]\nEnvironment=ROOT=$HOME/noesis\n"
+                    )
+                    (seed / "ops/systemd/unrelated.service").write_text(
+                        "# /noesis\nExecStart=/bin/true\n"
+                    )
+                else:
+                    (seed / path).write_text(
+                        (unit_text if path.endswith(".service") else "") + f"# {case}\n"
+                    )
                 git(seed, "add", ".")
                 git(seed, "commit", "-m", case)
                 git(seed, "push", "origin", "main")
@@ -3731,6 +3787,8 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
                 marker.parent.mkdir()
                 marker.write_text(current + "\n")
 
+            if case == "receipt-dir":
+                receipt.mkdir()
             initial_git = snapshot(checkout / ".git")
             notices, calls, plan = run_case(case, home, old)
             if case == "dry":
@@ -3768,8 +3826,39 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
                 assert any(
                     name in line and reason in line and "restart gate" in line for line in notices
                 )
+            if case in {"bus", "bad-time"}:
+                assert any(paper in line and "unknown" in line for line in notices)
+            if case == "duck":
+                assert any(duck in line and "installed file differs" in line for line in notices)
+            if case == "inactive":
+                assert "not restarted" in plan
+                assert "systemctl restart" not in calls and "curl" not in calls
+            if case == "receipt-dir":
+                assert "installed lock unknown" in plan
+            if case in {"ops", "script"}:
+                heading = "load their code from the checkout"
+                assert plan.count(heading) == 2
+                first, second = plan.split(heading)[1:]
+                assert "Fast-forward" in first
+                for section in (first.split("Fast-forward")[0], second):
+                    assert "custom.service" in section and "demo.service" in section
+                    assert "unrelated.service" not in section
+                    for name in (
+                        "tier0-wsl-24x5-daemon",
+                        "tier0-live-tier1-telemetry",
+                        "tier0-workstation-sota-guard",
+                    ):
+                        assert any(
+                            "[ACCOUNT]" in ln and f"{name}.service" in ln and f"{name}.timer" in ln
+                            for ln in section.splitlines()
+                        )
+                if case == "ops":
+                    assert any(path in line for line in notices)
+            if case == "stale":
+                assert "repeating display work" in plan
             if case.startswith("ibkr"):
                 assert any(path in line and "restart gate" in line for line in notices)
+                assert "Before fast-forward" in plan and "Update summary" not in plan
             assert marker.read_text().strip() == current
             settled = snapshot(state), snapshot(checkout / ".git")
             repeated, calls, _ = run_case(case, home, old)
@@ -3784,6 +3873,55 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
                 acknowledged, calls, _ = run_case(case, home, old)
                 assert not calls
                 assert not any("uv.lock" in line or paper in line for line in acknowledged)
+
+    # Refusal must preserve every file, including remote-tracking refs and FETCH_HEAD.
+    for case in ("marker-dir", "release-dir", "diverged", "no-units", "risk"):
+        with subtests.test(reject=case):
+            home = tmp_path / case
+            checkout = home / "noesis"
+            units = home / "units"
+            units.mkdir(parents=True)
+            git(home, "clone", "-b", "main", str(origin_bare), str(checkout))
+            git(checkout, "remote", "set-url", "origin", trusted_https)
+            if case in {"marker-dir", "release-dir"}:
+                filename = (
+                    "prod_sync_last_applied_sha"
+                    if case == "marker-dir"
+                    else "prod_sync_release_base_sha"
+                )
+                (home / "tier0-sota-state" / filename).mkdir(parents=True)
+            if case == "risk":
+                (seed / "src/tier0_sota/risk.py").write_text("# mismatched digest\n")
+            if case == "diverged":
+                git(checkout, "config", "user.name", "Test")
+                git(checkout, "config", "user.email", "test@example.com")
+                git(checkout, "commit", "--allow-empty", "-m", "local divergence")
+            if case == "no-units":
+                git(checkout, "remote", "set-url", "origin", "https://github.com/untrusted/noesis")
+                git(seed, "rm", "-r", "docker/systemd", "ops/systemd")
+            (seed / "docs/index.md").write_text(case)
+            git(seed, "add", ".")
+            git(seed, "commit", "-m", case)
+            git(seed, "push", "origin", "main")
+            previous = snapshot(checkout)
+            refused = run_isolated_prod_sync(
+                label=case,
+                home_dir=home,
+                repo_dir=checkout,
+                systemd_out_dir=units,
+                mountinfo_path=mountinfo,
+            )
+            assert refused.returncode != 0, refused.stdout
+            if case.endswith("-dir"):
+                assert "invalid or unrelated marker" in refused.stderr
+            if case == "no-units":
+                assert not (home / "remote").exists()
+                assert "non-canonical checkout" in refused.stderr
+            if case == "diverged":
+                assert "not an ancestor" in refused.stderr
+            if case == "risk":
+                assert "incoming origin/main risk.py" in refused.stderr
+            assert snapshot(checkout) == previous and not log_file.read_text()
 
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:
