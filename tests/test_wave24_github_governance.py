@@ -473,7 +473,7 @@ def test_review_checklist_covers_each_regression() -> None:
             "Wave 45",
             "substance",
             "tv_15",
-            "validate_track_layout_readability",
+            "tests/test_w61_pine_isticks_guard.py",
             "read_file",
         ),
     }.items():

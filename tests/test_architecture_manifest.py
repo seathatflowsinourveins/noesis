@@ -2204,6 +2204,15 @@ def test_wave11_adr0038_and_sota_tv_ecosystem_convergence_metadata() -> None:
     from scripts.sync_manifest import validate_adr_frontmatter_and_sections
 
     adrs = validate_adr_frontmatter_and_sections(REPO_ROOT)
+    notes = (REPO_ROOT / "upstream-map.toml").read_text().splitlines()
+    for retired in (
+        "post_alert_sota_cockpit.py",
+        "tv_indicator_layout_manifest.py",
+        "cv_e2e_verifier.py",
+    ):
+        assert any(
+            line.startswith("#") and "2026-12-20" in line and retired in line for line in notes
+        )
     assert "ADR-0038" in adrs
     fm, _body = adrs["ADR-0038"]
     assert fm.status == "accepted"
@@ -2213,7 +2222,7 @@ def test_wave11_adr0038_and_sota_tv_ecosystem_convergence_metadata() -> None:
     )
     w11 = sota["tv_ecosystem_convergence_wave11"]
     assert w11["authoritative_adr"] == "ADR-0038"
-    assert w11["nautilus_engine_mcp_tools_count"] == 12
+    assert w11["nautilus_engine_mcp_tools_count"] == 11
     assert w11["openbb_backend_widgets_count"] == 24
     assert w11["pinescript_mcp_pypi_pin"] == "pinescript-mcp==0.7.7"
     assert w11["zero_cdp_9223"] is True
@@ -2235,7 +2244,7 @@ def test_wave12_adr0039_and_sota_decisive_engine_metadata() -> None:
     )
     w12 = sota["decisive_mtf_quality_engine_wave12"]
     assert w12["authoritative_adr"] == "ADR-0039"
-    assert w12["nautilus_engine_mcp_tools_count"] == 12
+    assert w12["nautilus_engine_mcp_tools_count"] == 11
     assert w12["openbb_backend_widgets_count"] == 24
     assert w12["pinescript_mcp_pypi_pin"] == "pinescript-mcp==0.7.7"
     assert w12["live_fail_closed_defaults"]["live_execution_enabled_default"] is False
@@ -2272,7 +2281,7 @@ def test_wave13_adr0044_and_sota_grand_ranking_metadata() -> None:
         w13["prewall_playback_study"]["nvda_postwall_diagnostic"]["excluded_from_calibration"]
         is True
     )
-    assert w13["nautilus_engine_mcp_tools_count"] == 12
+    assert w13["nautilus_engine_mcp_tools_count"] == 11
     assert w13["pinescript_mcp_pypi_pin"] == "pinescript-mcp==0.7.7"
     assert w13["wave3_mega_trend_and_dual_lists"]["reto_early_rocket_thin_adv20_tier3_cap"] is True
     assert w13["wave3_mega_trend_and_dual_lists"]["exit_reserve_rpm_min"] == 100

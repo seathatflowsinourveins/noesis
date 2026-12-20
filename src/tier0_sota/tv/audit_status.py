@@ -4,7 +4,7 @@ TV-META 509 specification v1 with Clarifications 01 and 02, served read-only by 
 loopback entry `noesis-nautilus-readonly`. `scripts/nautilus_mcp_server.py` builds one
 `TvBridgeAuditProjection` with its server object, registers the tool and delegates here. The
 projection returns counts under fixed labels, three aggregate instants, the serving code's
-release identity and receipt status UNAVAILABLE / NO_RECEIPT_SOURCE. It never returns a
+release identity and publisher receipt status. It never returns a
 symbol, alert id, price, path, stored label or exception text, never writes, and never calls
 a broker.
 
@@ -113,24 +113,12 @@ _BRIDGE_STORED_INSTANT = re.compile(
     r"(?:\.([0-9]{1,6}))?(Z|[+-][0-9]{2}:[0-9]{2})"
 )
 
-_PUB_RECEIPT_SCHEMA = "tier0.tv-publication-receipt.v1"
 _PUB_RECEIPT_FILENAMES = (
     "tier0_sota_tv_watchlists_live.txt.receipt.json",
     "tv_watchlist_sync_payload.json.receipt.json",
     "live_tv_alert_manifest.json.receipt.json",
     "live_meta_trend_manifest.json.receipt.json",
 )
-_INTAKE_DB_FILENAME = "tv_decision11_intake.duckdb"
-_INTAKE_RECEIPTS_TABLE = "tv_intake_receipts"
-_INTAKE_DISPOSITION_LABELS = ("ENTRY", "DIAGNOSTIC")
-_INTAKE_SELECT_RECEIPTS = (
-    "SELECT event_disposition, actionable_preset_emitted, received_at_utc FROM tv_intake_receipts"
-)
-_INTAKE_RECEIPT_TYPES = {
-    "event_disposition": "VARCHAR",
-    "actionable_preset_emitted": "BOOLEAN",
-    "received_at_utc": "VARCHAR",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,30 +505,13 @@ def _try_probe(path: Path) -> os.stat_result | None:
         return None
 
 
-def _try_read_intake_db(real_db: Path) -> list[Sequence[Any]] | None:
-    try:
-        with _open_store(real_db) as iconn:
-            for statement in _BRIDGE_SESSION_LOCKDOWN:
-                iconn.execute(statement)
-            itables = {str(row[0]) for row in iconn.execute(_BRIDGE_BASE_TABLES_SQL).fetchall()}
-            if _INTAKE_RECEIPTS_TABLE in itables and _has_typed_columns(
-                _bridge_columns(iconn, _INTAKE_RECEIPTS_TABLE), _INTAKE_RECEIPT_TYPES
-            ):
-                return list(iconn.execute(_INTAKE_SELECT_RECEIPTS).fetchall())
-    except Exception:
-        return None
-    return None
-
-
 def _read_content_free_receipts(
     *,
     root: Path,
     store_dir: Path,
     observed: datetime,
-    inline_intake_rows: Sequence[Sequence[Any]] | None = None,
-    inline_intake_present: bool = False,
 ) -> tuple[str, str | None, dict[str, Any] | None]:
-    """Read real content-free publisher receipts + Decision-11 tv_intake_receipts.
+    """Read only the publisher’s content-free receipts.
 
     Strictly contained under `<root>/manifests`; returns only integer counts, fixed enum
     labels, and bounded UTC instants — zero symbols, alert IDs, prices, paths, or errors.
@@ -565,7 +536,7 @@ def _read_content_free_receipts(
         ):
             search_dirs.append(real_dir)
 
-    # 1. Read publisher.py `*.receipt.json` files (strictly contained, regular, st_nlink == 1)
+    # Read publisher.py `*.receipt.json` files (strictly contained, regular, st_nlink == 1)
     pub_present = 0
     pub_invalid = 0
     pub_alerts_total = 0
@@ -621,41 +592,9 @@ def _read_content_free_receipts(
             except Exception:
                 pub_invalid += 1
 
-    # 2. Read Decision-11 `tv_intake_receipts` (inline in audit store or contained intake DuckDB)
-    intake_present = bool(inline_intake_present)
-    intake_rows: list[Sequence[Any]] = list(inline_intake_rows or ())
-    if not intake_present:
-        for directory in search_dirs:
-            resolved_db = _try_resolve(directory / _INTAKE_DB_FILENAME)
-            if resolved_db is None:
-                continue
-            real_db, db_exists = resolved_db
-            if not db_exists or not _strictly_inside(real_db, allowed):
-                continue
-            st = _try_probe(real_db)
-            if not _is_regular(st) or st is None or st.st_nlink != 1:
-                continue
-            fetched_intake = _try_read_intake_db(real_db)
-            if fetched_intake is not None:
-                intake_present = True
-                intake_rows = fetched_intake
-                break
-
-    if pub_present == 0 and pub_invalid == 0 and not intake_present:
+    if not pub_present and not pub_invalid:
         return "UNAVAILABLE", "NO_RECEIPT_SOURCE", None
 
-    valid_intake_rows: list[Sequence[Any]] = []
-    intake_instants: list[datetime] = []
-    intake_invalid_rows = 0
-    for row in intake_rows:
-        inst = _usable_instant(row[2], observed)
-        if inst is None or not isinstance(row[0], str) or not isinstance(row[1], bool):
-            intake_invalid_rows += 1
-            continue
-        valid_intake_rows.append(row)
-        intake_instants.append(inst)
-
-    intake_valid = intake_present and intake_invalid_rows == 0
     counts: dict[str, Any] = {
         "publication_receipts_present": pub_present,
         "publication_receipts_invalid": pub_invalid,
@@ -664,24 +603,17 @@ def _read_content_free_receipts(
         "publication_observed_at_utc_max": (
             _utc_instant(max(pub_instants)) if pub_instants else None
         ),
-        "intake_table_present": intake_present,
-        "intake_receipts_total": len(valid_intake_rows),
-        "intake_actionable_emitted_total": sum(1 for row in valid_intake_rows if row[1] is True),
-        "intake_receipts_by_disposition": _label_counts(
-            [row[0] for row in valid_intake_rows], _INTAKE_DISPOSITION_LABELS
-        ),
-        "intake_received_at_utc_max": (
-            _utc_instant(max(intake_instants)) if intake_instants else None
-        ),
+        # Fixed v1 fields. Retired intake data is never consulted.
+        "intake_table_present": False,
+        "intake_receipts_total": 0,
+        "intake_actionable_emitted_total": 0,
+        "intake_receipts_by_disposition": _label_counts((), ("ENTRY", "DIAGNOSTIC")),
+        "intake_received_at_utc_max": None,
     }
 
-    if pub_present > 0 and intake_valid and pub_invalid == 0:
-        return "AVAILABLE", None, counts
-    if pub_present > 0 and not intake_present and pub_invalid == 0:
+    if not pub_invalid:
         return "PARTIAL", "PUBLICATION_ONLY", counts
-    if intake_valid and pub_present == 0 and pub_invalid == 0:
-        return "PARTIAL", "INTAKE_ONLY", counts
-    if pub_present > 0 or len(valid_intake_rows) > 0:
+    if pub_present:
         return "PARTIAL", "RECEIPT_INVALID", counts
     return "UNAVAILABLE", "RECEIPT_INVALID", counts
 
@@ -774,13 +706,6 @@ def project_tv_bridge_audit_status(
                     contract_rows = (
                         conn.execute(_BRIDGE_SELECT_CONTRACTS).fetchall() if has_contracts else []
                     )
-                    inline_intake_present = False
-                    inline_intake_rows: list[Any] = []
-                    if _INTAKE_RECEIPTS_TABLE in base_tables and _has_typed_columns(
-                        _bridge_columns(conn, _INTAKE_RECEIPTS_TABLE), _INTAKE_RECEIPT_TYPES
-                    ):
-                        inline_intake_present = True
-                        inline_intake_rows = conn.execute(_INTAKE_SELECT_RECEIPTS).fetchall()
                     if _unique_ids(rows) and _unique_ids(contract_rows):
                         invalid = {}
     except Exception:
@@ -804,8 +729,6 @@ def project_tv_bridge_audit_status(
             root=gate[0],
             store_dir=store.parent,
             observed=at,
-            inline_intake_rows=inline_intake_rows,
-            inline_intake_present=inline_intake_present,
         )
     except Exception:
         receipt_status, receipt_reason, receipt_counts = "UNAVAILABLE", "RECEIPT_INVALID", None

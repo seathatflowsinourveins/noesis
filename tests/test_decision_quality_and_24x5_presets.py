@@ -192,23 +192,15 @@ def test_l1_rust_and_fail_closed(direction: str) -> None:
     assert dq.own_gate1_conditions([], actual) == "NOT_MET"
 
 
-def test_real_stage_contract_and_selector(
-    tmp_path: Path, manifests: tuple[dq.Scorecard, dq.Presets]
-) -> None:
-    from scripts.nautilus_mcp_server import stage_semi_auto_order_preset
-
+def test_real_stage_contract_and_selector(manifests: tuple[dq.Scorecard, dq.Presets]) -> None:
     _, presets = manifests
     assert not hasattr(dq, "select_preset")
-    watchlist = str(tmp_path / "no_watchlist.json")
     for p in presets.presets:
         top = p.stage_kwargs
         meta = p.calibration_metadata
         assert top is not None and meta is not None
-        stage = stage_semi_auto_order_preset(**top.model_dump(), watchlist_path=watchlist)
-        assert (
-            stage["ok"] and not stage["semi_auto_confirmed"] and not stage["live_execution_enabled"]
-        )
-        assert stage["order_type"] == ("STOP_MARKET" if p.session == "RTH" else "STOP_LIMIT")
+        assert top.preset.qty == 1
+        assert top.preset.order_type == ("STOP_MARKET" if p.session == "RTH" else "STOP_LIMIT")
         assert meta.outside_hours_extended_hours == (p.session != "RTH")
         assert "min_trailing_pct" not in top.preset.model_dump()
         assert meta.min_trailing_pct == "0.0070"

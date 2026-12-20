@@ -23,7 +23,6 @@ from alpaca.trading.enums import OrderSide, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, StopOrderRequest
 from pydantic import ValidationError
 from scripts import build_persymbol_e2e_manifest as ps_manifest
-from scripts import nautilus_mcp_server as mcp_srv
 from scripts import sync_manifest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.e2e_extreme_mover import _helpers
@@ -1128,21 +1127,6 @@ def test_t2_f5_04_tv_payload_rejects_qty_ne_1_semi_auto_true_zero_cdp_false_non_
     assert wl_payload["qty"] == 1
     assert wl_payload["semi_auto_confirmed"] is False
     assert wl_payload["live_execution_enabled"] is False
-
-    bad_stage = mcp_srv.stage_semi_auto_order_preset(
-        payload={**valid_payload, "qty": 2},
-        staged_path=str(tmp_path / "staged.json"),
-        watchlist_path=str(tmp_path / "wl.json"),
-    )
-    assert bad_stage["ok"] is False
-
-    # Non-US / crypto symbol must be rejected in staged TV preset & watchlist sync.
-    bad_crypto = mcp_srv.stage_semi_auto_order_preset(
-        payload={**valid_payload, "symbol": "BTC/USD"},
-        staged_path=str(tmp_path / "staged2.json"),
-        watchlist_path=str(tmp_path / "wl2.json"),
-    )
-    assert bad_crypto["ok"] is False
 
 
 def test_t2_f5_05_guard_preserves_working_stop_on_broker_422_reject(
