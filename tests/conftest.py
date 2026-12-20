@@ -21,6 +21,11 @@ _root = Path(_collection_dir.name)
 _home = _root / "home"
 _home.mkdir(mode=0o700)
 (_home / "run").mkdir(mode=0o700)
+# Keep installed mise tools discoverable after replacing HOME and XDG_DATA_HOME.
+if "MISE_DATA_DIR" not in os.environ:
+    _mise_dir = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "mise"
+    if _mise_dir.is_dir():
+        os.environ["MISE_DATA_DIR"] = str(_mise_dir)
 NO_MLFLOW_SERVER_URI = "http://127.0.0.1:9"
 os.environ.update(
     HOME=str(_home),

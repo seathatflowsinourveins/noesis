@@ -1306,8 +1306,9 @@ def read_finos_catalyst_schedule(raw: Any) -> dict[str, Any]:
         if isinstance(value, str):
             return any(
                 fit_end < f"{year}-{month}-{day}" <= wall
-                for year, month, day in re.findall(
-                    r"(?<!\d)(\d{4})[-_/]?(\d{2})[-_/]?(\d{2})(?!\d)", value
+                # Require a consistent separator. Underscores may delimit an ID segment.
+                for year, _, month, day in re.findall(
+                    r"(?<![^\W_])(\d{4})([-_/])(\d{2})\2(\d{2})(?![^\W_])", value
                 )
             )
         if isinstance(value, list):
@@ -1344,6 +1345,8 @@ def read_finos_catalyst_schedule(raw: Any) -> dict[str, Any]:
                     CatalystDirection(row["direction"])
                     event_ids.add(_require_non_empty_str(row["event_id"], "event_id"))
                 elif table == "lwc_markers":
+                    if row.get("event_id") not in event_ids:
+                        return unavailable("Refused unknown catalyst marker reference")
                     stamp = row["time"]
                     if (
                         type(stamp) is not int

@@ -6738,7 +6738,11 @@ def aggregate_paper_farm_performance(
 
 
 def _resolve_catalyst_schedule(
-    schedule: Any = None, *, as_of_ns: int | None = None, data_root: Path | None = None
+    schedule: Any = None,
+    *,
+    as_of_ns: int | None = None,
+    data_root: Path | None = None,
+    research_insights: Sequence[Mapping[str, Any]] = (),
 ) -> Any:
     from tier0_sota.catalyst_feeds import load_unified_catalyst_schedule
     from tier0_sota.catalysts import (
@@ -6780,6 +6784,11 @@ def _resolve_catalyst_schedule(
         allow_network=False,
         prewall_enforced=True,
     )
+    cited = {
+        event_id
+        for insight in research_insights
+        for event_id in (insight.get("cited_event_ids") or ())
+    }
     bounded = []
     for category in CatalystCategory:
         ranked = sorted(
@@ -6787,6 +6796,8 @@ def _resolve_catalyst_schedule(
             key=lambda ev: (-ev.impact_score, -ev.known_at_ns, ev.event_id),
         )
         bounded.extend(ranked[:16])
+        if cited:
+            bounded.extend(ev for ev in ranked[16:] if ev.event_id in cited)
     return loaded.model_copy(update={"events": tuple(bounded)})
 
 
@@ -6794,7 +6805,6 @@ def build_finos_catalyst_schedule_export(
     schedule: Any = None,
     *,
     as_of_ns: int | None = None,
-    factors: Sequence[Any] = (),
     research_insights: Sequence[Mapping[str, Any]] = (),
     data_root: Path | None = None,
     output_path: Path | None = None,
@@ -6803,8 +6813,9 @@ def build_finos_catalyst_schedule_export(
     from tier0_sota.catalysts import build_finos_catalyst_schedule_payload
 
     return build_finos_catalyst_schedule_payload(
-        _resolve_catalyst_schedule(schedule, as_of_ns=as_of_ns, data_root=data_root),
-        factors=factors,
+        _resolve_catalyst_schedule(
+            schedule, as_of_ns=as_of_ns, data_root=data_root, research_insights=research_insights
+        ),
         research_insights=research_insights,
         output_path=output_path,
     )
@@ -6888,14 +6899,13 @@ def build_openbb_catalyst_widget_specs() -> dict[str, dict[str, Any]]:
 def export_catalyst_prometheus_metrics(
     schedule: Any = None,
     *,
-    factors: Sequence[Any] = (),
     feed_staleness_seconds: Mapping[str, float] | None = None,
     registry: CollectorRegistry | None = None,
     output_path: Path | None = None,
 ) -> str:
     """Emit official prometheus_client text exposition for ADR-0043 catalyst intelligence."""
     reg = registry if registry is not None else CollectorRegistry()
-    payload = build_finos_catalyst_schedule_export(schedule, factors=factors)
+    payload = build_finos_catalyst_schedule_export(schedule)
     _emit_catalyst_prometheus_gauges(
         {"catalyst_schedule": payload, "catalyst_feed_staleness_seconds": feed_staleness_seconds},
         reg,

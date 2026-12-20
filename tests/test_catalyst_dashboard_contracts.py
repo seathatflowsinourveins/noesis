@@ -171,6 +171,44 @@ def test_finos_catalyst_schedule_export_offline_baseline_and_categories(
     with subtests.test("direct"):
         assert cat.build_finos_catalyst_schedule_payload()["openbb_rows"] == []
 
+    # Round-trip a partial lake with numeric identifiers and post-seal plans.
+    lake = tmp_path / "numbers" / "public-tables"
+    lake.mkdir(parents=True)
+    titles = [
+        "ACME NDA 20261005 approval",
+        "ACME Clinical Trial NCT20261005 Phase 3",
+        "ACME Contract 2026-1005 Award",
+        "ACME 20261005 shares offering",
+        "ACME NDA 20261016 approval",
+        "ACME Reference 2026/10-05",
+        "ACME NCT2026-10-05 and 2026-10-05B",
+    ]
+    fda_path = lake / "fda_catalysts.parquet"
+    plans = pl.DataFrame({"headline": titles}).with_columns(
+        event_id=pl.Series([f"EVT_20261005_{i:02d}" for i in range(len(titles))]),
+        symbol=pl.lit("ACME"),
+        target_date_utc=pl.lit("2026-11-02T14:00:00Z"),
+        known_at_ns=pl.lit(1790800000000000000),
+        spdx_license=pl.lit("CC0-1.0"),
+        citation_source=pl.lit("openfda"),
+    )
+    with subtests.test("numeric titles"):
+        plans.write_parquet(fda_path)
+        doc = perf.build_finos_catalyst_schedule_export(data_root=lake.parent)
+        assert {r["title"] for r in doc["openbb_rows"]} == set(titles)
+        assert cat.read_finos_catalyst_schedule(doc) == doc
+
+    with subtests.test("insight beyond the first sixteen"):
+        ids = [f"EVT_{i:02d}" for i in range(25)]
+        pl.concat([plans.head(1)] * len(ids)).with_columns(
+            event_id=pl.Series(ids), headline=pl.lit("ACME advisory meeting")
+        ).write_parquet(fda_path)
+        doc = perf.build_finos_catalyst_schedule_export(
+            data_root=lake.parent, research_insights=[{"cited_event_ids": [ids[0], ids[-1]]}]
+        )
+        assert {r["event_id"] for r in doc["openbb_rows"]} == {*ids[:16], ids[-1]}
+        assert cat.read_finos_catalyst_schedule(doc) == doc
+
 
 def test_finos_catalyst_schedule_export_pit_and_lwc_markers_strictly_ascending(
     tmp_path: pathlib.Path,
@@ -419,6 +457,8 @@ def test_tv_cockpit_integrates_catalyst_schedule_lwc_v5() -> None:
 
 
 def test_docs_zensical_and_risk_sha256_invariants(tmp_path: pathlib.Path) -> None:
+    guide = (REPO_ROOT / "docs/catalyst_schedule.md").read_text()
+    assert "ascending; events in the same second share a time" in guide
     risk_sha = hashlib.sha256(
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
     ).hexdigest()

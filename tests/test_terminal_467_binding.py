@@ -528,7 +528,7 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(
                 "schema_version": "tier0.finos-catalyst-schedule.v1",
                 "as_of_ns": 1760535000000000000,
                 "metadata": {"unreadable_time_count": 0, "unreadable_items_count": 0},
-                "category_counts": {"EARNINGS_PEAD": 1},
+                "category_counts": {"EARNINGS_PEAD": 1, "FDA_CATALYST": 1},
                 "prewall_enforced": True,
                 "incentive_factors": [],
                 "research_insights": [],
@@ -543,10 +543,19 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(
                         "title": "NVDA Earnings Beat",
                         "known_at_ns": 1760535000000000000,
                         "citation_id": "cit-sec-8k",
-                    }
+                    },
+                    {
+                        "event_id": "EVT_PRODUCT",
+                        "direction": "LONG",
+                        "scheduled_date_utc": "2025-10-15T13:30:00Z",
+                        "known_at_ns": 1760535000000000000,
+                        "category": "FDA_CATALYST",
+                        "symbol": None,
+                    },
                 ],
                 "lwc_markers": [
                     {
+                        "event_id": "EVT_PRODUCT",
                         "category": "FDA_CATALYST",
                         "text": "AMD: PRODUCT_LAUNCH",
                         "time": 1760535000,

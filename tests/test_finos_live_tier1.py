@@ -1968,7 +1968,9 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "citation_id": "cit_openfda",
                     }
                 ],
-                "lwc_markers": [{"time": 1793628000, "text": "BIOT: PDUFA_ADCOM"}],
+                "lwc_markers": [
+                    {"event_id": "EVT_FDA_BIOT", "time": 1793628000, "text": "BIOT: PDUFA_ADCOM"}
+                ],
                 "incentive_factors": [
                     {
                         "symbol": "BIOT",
@@ -2065,10 +2067,16 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     from tier0_sota.live import performance
 
     sealed = 1790899200000000000
+    with subtests.test("sealed date in matching event IDs"):
+        path.write_text(original.replace("EVT_FDA_BIOT", "EVT_SEC_TEST_8-K_2026-10-10"))
+        assert main.get_catalyst_schedule_full()["summary"]["status"] == "unavailable"
     for table, key, value in [
         ("openbb_rows", "title", "Oct filing (2026-10-02)"),
+        ("openbb_rows", "title", "ACME NDA 2026/10/05 approval"),
+        ("openbb_rows", "title", "ACME NDA 2026_10_05 approval"),
         ("openbb_rows", "event_id", "EVT_2026-10-15"),
-        ("lwc_markers", "event_id", "EVT_20261015"),
+        ("lwc_markers", "event_id", "EVT_UNKNOWN"),
+        ("lwc_markers", "event_id", None),
         ("openbb_rows", "metadata", {"links": ["SEC_2026_10_03"]}),
         ("openbb_rows", "category", None),
         ("openbb_rows", "direction", []),
@@ -2109,6 +2117,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
         "empty",
         "counts",
         "orphan",
+        "marker only",
     ):
         with subtests.test(case):
             doc = json.loads(original)
@@ -2120,6 +2129,9 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                 doc["category_counts"]["FDA_CATALYST"] = -1
             elif case == "orphan":
                 doc["openbb_rows"] = []
+            elif case == "marker only":
+                doc["openbb_rows"] = doc["incentive_factors"] = doc["research_insights"] = []
+                doc["category_counts"] = {}
             elif case == "scheduled":
                 doc["openbb_rows"][0]["scheduled_date_utc"] = "2026-10-02T00:00:00Z"
             elif case == "known":
