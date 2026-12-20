@@ -1002,7 +1002,7 @@ def test_paper_rotation_queue_and_hold_reason_detail_in_neutral_regime(farm, tmp
     assert queue["MUU"]["actionable_now"] is False
     assert queue["TSLA"]["hold_reason"] == "IBKR_SUBMITTER_UNARMED"
     assert queue["TSLA"]["target_account"] == IBKR_PAPER_ACCOUNT
-    assert queue["SOXS"]["hold_reason"] == "SHARED_RANKING_GATE_DISARMED"
+    assert queue["SOXS"]["hold_reason"] == "NOT_ELIGIBLE"
     assert status["hold_reason_detail"]["MUU"]["reason"] == "MACRO_REGIME_NEUTRAL"
     assert status["hold_reason_detail"]["TSLA"]["reason"] == "IBKR_SUBMITTER_UNARMED"
 
