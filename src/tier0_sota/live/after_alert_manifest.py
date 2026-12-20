@@ -1307,6 +1307,7 @@ def _validate_doc_temporal_bounds(
     mode: PreGateMode | None,
     as_of_utc: datetime,
     allow_occurrence_context: bool = True,
+    paper_invalid_fields: list[str] | None = None,
 ) -> bool:
     """Recursively validate ALL nested *_utc & temporal fields against strict UTC & <= as_of.
 
@@ -1320,6 +1321,19 @@ def _validate_doc_temporal_bounds(
         return True
 
     def _check_scalar_ts(raw_val: Any, ctx_key: str, *, use_native_occ: bool = False) -> bool:
+        if paper_invalid_fields is not None and isinstance(raw_val, str):
+            # A paper row may use an explicit exchange offset or nanosecond precision.
+            match = re.fullmatch(
+                r"\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d:\d\d(?:[.,](\d+))?(?:Z|[+-]\d\d:?[0-5]\d)", raw_val
+            )
+            if match:
+                try:
+                    instant = datetime.fromisoformat(raw_val).astimezone(UTC)
+                    if (match[1] or "")[6:].strip("0"):
+                        instant += timedelta(microseconds=1)
+                    return instant <= as_of_utc
+                except (ValueError, OverflowError):
+                    return False
         dt = _rc_parse_utc_instant(raw_val) if use_native_occ else _parse_strict_utc_iso(raw_val)
         if dt is None:
             return False
@@ -1367,7 +1381,9 @@ def _validate_doc_temporal_bounds(
                         return False
                     for sub_k, sub_v in raw_val.items():
                         if sub_v is not None and not _check_scalar_ts(sub_v, f"{key}.{sub_k}"):
-                            return False
+                            if paper_invalid_fields is None:
+                                return False
+                            paper_invalid_fields.append(f"{key}.{sub_k}")
                     continue
                 if isinstance(key, str) and raw_val is not None:
                     if key in _FUTURE_ALLOWED_UTC_KEYS:
@@ -1377,7 +1393,9 @@ def _validate_doc_temporal_bounds(
                     if key in _TEMPORAL_TS_KEYS or key.endswith("_utc"):
                         use_native = is_occurrence_row and key == "generated_at_utc"
                         if not _check_scalar_ts(raw_val, key, use_native_occ=use_native):
-                            return False
+                            if paper_invalid_fields is None:
+                                return False
+                            paper_invalid_fields.append(key)
                         continue
                     if key == "open_alert_age_sec":
                         age_dec = _opt_decimal(raw_val)

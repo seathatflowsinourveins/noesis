@@ -599,18 +599,130 @@ def test_distinct_plan_size_and_entry_snapshots(tmp_path, monkeypatch):
     assert plan.feedback_policy_tags()[TAG]["prior"]["sizing"]["verdict"]
 
 
-def test_strict_scanner_cap_does_not_demote_paper(tmp_path):
+def test_strict_scanner_cap_does_not_demote_paper(tmp_path, monkeypatch, subtests):
+    from functools import partial
+
+    from tier0_sota.live import ranking_contract as rc
+
+    now = datetime(2026, 12, 1, 14, 35, tzinfo=UTC)
+    clock = dict(
+        wall_utc=now.isoformat(),
+        boot_id="synthetic",
+        boottime_ns=10**12,
+        monotonic_ns=10**12,
+        clock_resolution_us=1,
+    )
+    monkeypatch.setattr(
+        scanner, "capture_scan_clock_evidence", partial(rc.capture_scan_clock_evidence, **clock)
+    )
+    clock.update(
+        wall_utc=(now + timedelta(seconds=1)).isoformat(),
+        boottime_ns=10**12 + 10**9,
+        monotonic_ns=10**12 + 10**9,
+    )
+    monkeypatch.setattr(
+        rc,
+        "capture_observer_clock_evidence",
+        partial(rc.capture_observer_clock_evidence, read_host_clock=False, **clock),
+    )
+    monkeypatch.setattr(scanner, "_load_persymbol_mtf_playback_lookup", lambda *a, **kw: {})
+    monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **kw: ({}, {}))
+    root = tmp_path / "time"
+    root.mkdir()
+    both = snapshots._offline_scanner(root, now, twin=True).scan(
+        top_k=10, output_path=root / "live_whole_market_movers_manifest.json", now_utc=now
+    )
+    original = next(e for e in both["entries"] if e["symbol"] == "CBRS")
+    for stamp, admit in (
+        ("2026-12-01T14:34:59.123456789Z", True),
+        ("2026-12-01 14:35:00+00:00", True),
+        ("2026-12-01T09:35:00-05:00", True),
+        ("", False),
+        ("2026-12-01T14:35:02Z", False),
+        ("2026-12-01T14:36:00Z", False),
+    ):
+        with subtests.test(stamp=stamp):
+            doc = {
+                **both,
+                "entries": [
+                    {**e, "bar_close_utc": stamp} if e is original else e for e in both["entries"]
+                ],
+                "sweep": {"completed_at_utc": "bad"},
+            }
+            diagnostics: dict[str, Any] = {}
+            rows = farm._paper_scanner_rows(doc, {}, diagnostics=diagnostics)
+            assert diagnostics["invalid_information_times"]["completed_at_utc"] == 1
+            assert diagnostics["invalid_row_times"].get("bar_close_utc", 0) == int(not admit)
+            coordinator, _ = _make_farm(root, now=now)
+            for sym, expected in (("TWIN", True), ("CBRS", admit)):
+                plan = coordinator.route_situations(
+                    rows[sym], rows, macro_regime=1, session="RTH", now_s=now.timestamp()
+                )
+                assert isinstance(plan, farm.PaperLaneEntryPlan) is expected, sym
+            if not admit:
+                assert "bar_close_utc" in rows["CBRS"]["paper_invalid_time_fields"]
+
+    for case in ("clean", "quarantine", "corrupt", "structural"):
+        with subtests.test(case=case):
+            root = tmp_path / case
+            root.mkdir()
+            if case == "corrupt":
+                _write_raw(root, "{")
+            elif case != "clean":
+                _write_policy(root, _policy({"CBRS": _rule("QUARANTINED", 0)}))
+            sc = snapshots._offline_scanner(root, now)
+            doc = sc.scan(
+                top_k=10, output_path=root / "live_whole_market_movers_manifest.json", now_utc=now
+            )
+            entry = next(e for e in doc["entries"] if e["symbol"] == "CBRS")
+            if case == "structural":
+                entry["disarm_reasons"].append("STALE_QUOTE")
+            rows = farm._paper_scanner_rows(doc, {})
+            row = rows["CBRS"]
+            coordinator, _ = _make_farm(root, now=now)
+            plan = coordinator.route_situations(
+                row, rows, macro_regime=1, session="RTH", now_s=now.timestamp()
+            )
+
+            assert row["shared_ranking_gate_source_available"] is True
+            assert row["extreme_mover_eligible"] is (case != "structural")
+            if case != "clean":
+                assert "COMPOUNDING_BLEED_QUARANTINE" in entry["disarm_reasons"]
+                assert "LOW_DECISIVE_SCORE(62.0<65)" in entry["disarm_reasons"]
+                live = farm.evaluate_mtf_decisive_entry(
+                    entry, environment="LIVE", manifest_dir=root
+                )
+                assert (
+                    not live["admitted"]
+                    and "COMPOUNDING_BLEED_QUARANTINE" in live["disarm_reasons"]
+                )
+            if case == "structural":
+                assert plan is None
+                continue
+            assert isinstance(plan, farm.PaperLaneEntryPlan)
+            if case != "clean":
+                assert plan.compounding_feedback_observational_would_block
+                # Same full-scan plan as the running e9ae2fb1 release.
+                assert (
+                    plan.side,
+                    plan.auto_buy_mode,
+                    plan.qty,
+                    str(plan.stop_price),
+                    plan.account,
+                ) == ("LONG", "PAPER_MODE1_EARLY_MOMENTUM", 247, "116.21", "ALPACA_PA1")
+
     _prepare(tmp_path, "quarantine")
     row = _strong_leader_row()
     strict = scanner.evaluate_decisive_moment_and_quality(row, manifest_dir=tmp_path)
     assert "COMPOUNDING_BLEED_QUARANTINE" in strict["disarm_reasons"]
     doc = {
-        "generated_at_utc": alpaca_sim.DEFAULT_START_UTC.isoformat(),
+        "generated_at_utc": now.isoformat(),
         "entries": [row | strict],
         "macro_regime": {"regime": 1},
     }
     frozen = _encoded(doc)
     merged = farm._paper_scanner_rows(doc, {})["NVDA"]
+    assert merged["extreme_mover_eligible"] is True
     paper = farm.evaluate_mtf_decisive_entry(merged, environment="PAPER", manifest_dir=tmp_path)
     assert paper["admitted"] and paper["symbol_quality_tier"] == farm._QUALITY_TIER_1
     assert "COMPOUNDING_BLEED_QUARANTINE" in paper[TAG]["breaches"]
@@ -630,6 +742,54 @@ def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path):
     assert hedge[TAG]["verdict"] == "UNKNOWN"
     assert hedge[TAG]["effect"]["admitted"] is False
     assert hedge[TAG]["effect"]["hold_reasons"] == [hedge["hold_reason"]]
+
+    from tier0_sota.live.performance import export_prometheus_metrics
+
+    short, _, _ = tiers._scan_with_one_mover("RTH", "SHORT")
+    for damaged in (False, True):
+        root = tmp_path / str(damaged)
+        if damaged:
+            (root / "manifests").mkdir(parents=True)
+            (root / "manifests" / execution.DEFAULT_SSR_STATE_FILENAME).write_text("{")
+        short["entries"][0]["ssr_active"] = not damaged
+        status = tiers._run_p3_supervisor(
+            root, tiers._paper_sims(), session="RTH", ticks=2, scan_doc=short
+        ).status
+        assert status["rule_201_short_blocks_total"] >= 1
+        assert status["rule_201_state_corrupt"] is damaged
+        registry, _ = export_prometheus_metrics(status)
+        assert registry.get_sample_value("tier0_paper_rule_201_state_corrupt") == int(damaged)
+        assert (
+            registry.get_sample_value("tier0_paper_rule_201_short_blocks_total")
+            == status["rule_201_short_blocks_total"]
+        )
+        assert status["rule_201_reason"] == (
+            "RULE_201_STATE_CORRUPT" if damaged else "RULE_201_SSR"
+        )
+        assert not any(
+            r.get("target_side") == "SHORT" and r.get("actionable_now")
+            for r in status["next_mover_rotation_queue"]
+        )
+
+    doc["scan_code_digest"] = "broken"
+    blocked = tiers._run_p3_supervisor(
+        tmp_path / "blocked", tiers._paper_sims(), session="RTH", ticks=2, scan_doc=doc
+    ).status
+    assert (
+        blocked["entry_scan_status"]
+        == blocked["shared_ranking_gate_source_reason"]
+        == "UNAVAILABLE_INVALID"
+    )
+    assert blocked["shared_ranking_gate_blocked_total"] == 2
+    assert blocked["shared_ranking_gate_blocked_rows"] == blocked["shared_ranking_gate_rows"] == 2
+    queue = blocked["next_mover_rotation_queue"]
+    assert len(queue) == 2 and all(r["hold_reason"] == "UNAVAILABLE_INVALID" for r in queue)
+    registry, _ = export_prometheus_metrics(blocked)
+    assert registry.get_sample_value("tier0_paper_shared_ranking_gate_blocked_total") == 2
+    assert registry.get_sample_value("tier0_paper_shared_ranking_gate_all_blocked") == 1
+    for quiet in ({"active_session": "CLOSED"}, {"shared_ranking_gate_rows": 0}):
+        registry, _ = export_prometheus_metrics({**blocked, **quiet})
+        assert registry.get_sample_value("tier0_paper_shared_ranking_gate_all_blocked") == 0
 
 
 def test_pending_entry_then_unread_interval_and_clean_flat_snapshot(tmp_path):

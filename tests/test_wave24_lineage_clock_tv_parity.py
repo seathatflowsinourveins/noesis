@@ -53,7 +53,7 @@ def test_production_decision_binds_only_the_supplied_hypothesis(tmp_path: Path) 
         "generated_at_utc": _NOW.isoformat(),
         "macro_regime": {"regime": 1},
         "scan_id": "scan-24",
-        "dossier_binding": {"scan_id": "scan-24", "hypothesis_id": "hyp-24"},
+        "dossier_binding": {"symbol": "NVDA", "scan_id": "scan-24", "hypothesis_id": "hyp-24"},
         "entries": [{"symbol": "NVDA", "last_price": 100, "side": "BUY", "scan_id": "scan-24"}],
     }
     rows = paper_farm._paper_scanner_rows(doc, {})
@@ -156,7 +156,17 @@ def test_dossier_requires_its_own_matching_scan(key: str, bound_scan: str | None
     if bound_scan == "original":
         expected["dossier_hypothesis_id"] = "hyp"
     assert paper_farm._decision_lineage(source) == expected
-    assert paper_farm._decision_lineage(candidate, source) == expected
+    assert paper_farm._decision_lineage(candidate, source) == candidate
+    aapl = {**candidate, "symbol": "AAPL"}
+    foreign = {**source, key: {**binding, "symbol": "NVDA"}}
+    assert paper_farm._decision_lineage(aapl, foreign) == candidate
+    assert paper_farm._decision_lineage({**foreign, **aapl}) == candidate
+    assert (
+        paper_farm._decision_lineage(aapl, {**source, key: {**binding, "symbol": "AAPL"}})
+        == expected
+    )
+    assert paper_farm._verified_preset_lineage(aapl, None) == {}
+    assert paper_farm._verified_preset_lineage(aapl, {"scan_id": "later"}) == {}
 
 
 def test_scanless_candidate_cannot_acquire_lineage_from_another_document() -> None:
@@ -181,12 +191,14 @@ def test_unrelated_or_malformed_binding_never_supplies_merit(tmp_path: Path) -> 
                 "symbol": "AMD",
                 "last_price": 100,
                 "scan_id": "original",
-                "dossier_hypothesis_id": "  ",
+                "dossier_hypothesis_id": "stale",
                 "dossier_binding": {"scan_id": "different", "hypothesis_id": "wrong"},
             }
         ],
     }
     rows = paper_farm._paper_scanner_rows(doc, {})
+    assert "dossier_hypothesis_id" not in rows["AMD"]
+    assert "dossier_hypothesis_id" not in execution._merge_scanner_candidate_rows(doc)["AMD"]
     result = farm.dispatch_high_throughput(
         list(rows.values()),
         macro_regime=1,
@@ -227,7 +239,7 @@ def test_adoption_never_claims_current_mover_lineage(tmp_path: Path) -> None:
     ("scenario", "original_scan", "expected_row"),
     [
         ("same_scan", "original", ("original-hyp", "original")),
-        ("refreshed_scan", "original", (None, "original")),
+        ("refreshed_scan", "original", (None, None)),
         ("forged_hypothesis", "original", (None, "original")),
         ("scanless", None, (None, None)),
     ],
@@ -247,7 +259,7 @@ def test_confirmed_paper_preset_requires_manifest_corroboration_and_never_borrow
         "entries": [mover],
         "macro_regime": {"regime": 1},
         "scan_id": "original",
-        "dossier": {"scan_id": "original", "hypothesis_id": "original-hyp"},
+        "dossier": {"symbol": "NVDA", "scan_id": "original", "hypothesis_id": "original-hyp"},
     }
     ticket = tickets.build_half_auto_tickets(doc, now_utc=_NOW, venue="ALPACA")["tickets"][0]
     reason = ticket["tv_alert_preset"]["momentum_trigger_reason"]
@@ -393,14 +405,18 @@ def test_structural_spread_admission_matches_tickets_and_cards(
             disarm_reasons=[],
         )
     paper = paper_farm.evaluate_mtf_decisive_entry(row, side="LONG", environment="PAPER")
-    assert paper["admitted"] is not hold
+    assert paper["admitted"] is True
     assert paper["disarm_reasons"] == (["WIDE_SPREAD"] if hold else [])
     doc = tickets.build_half_auto_tickets(
         {
             "entries": [row],
             "macro_regime": {"regime": 1},
             "scan_id": "tv-scan",
-            "dossier_hypothesis_id": "tv-dossier",
+            "dossier_binding": {
+                "symbol": "NVDA",
+                "scan_id": "tv-scan",
+                "hypothesis_id": "tv-dossier",
+            },
         },
         now_utc=_NOW,
         venue="ALPACA",

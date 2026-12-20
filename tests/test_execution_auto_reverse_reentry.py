@@ -1213,6 +1213,8 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
         json.dumps(
             {
                 "generated_at_utc": now_iso,
+                "scan_code_digest": "broken",
+                "ssr_active_symbols": {"AMD": fixed_now.date().isoformat()},
                 "macro_regime": {"regime": -1},
                 "entries": [
                     {
@@ -1299,6 +1301,14 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
         (rev_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")
     )
     assert status_doc["auto_reverses_dispatched_total"] == 1
+    assert status_doc["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
+    # Rule 201 can restrict a short after flattening, never the sell that closes the long.
+    assert any(
+        r.symbol == "AMD"
+        and r.side.value == "sell"
+        and str(r.client_order_id).startswith(execution._HARNESS_EXIT_PREFIX)
+        for r in pa1.submitted_requests
+    )
     assert farm.lanes["ALPACA_PA1"].counters["auto_reverses_dispatched"] == 1
     assert any(r.symbol == "SOXS" and r.side.value == "buy" for r in pa1.submitted_requests)
     assert "AMD" in status_doc["reentry_cooldowns"]

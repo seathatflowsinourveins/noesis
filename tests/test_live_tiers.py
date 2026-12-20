@@ -1977,11 +1977,41 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
         assert paper.status["entry_fault"] is False and "ENTRY_HELD" not in paper.drive.statuses
         assert "ORDER_ACKNOWLEDGED" in paper.drive.statuses
         assert paper.status["managed_symbols"] == [paper.symbol]
-        # Paper output is unchanged: the same stamps, and no live-only key.
+        # Reporting holds must not affect the successful paper order or its stamps.
         assert paper.status["paper_only"] is True
         assert paper.status["live_execution_enabled"] is False
-        assert "entry_holds" not in paper.status
+        assert paper.status["entry_holds"] == {}
         assert paper.status["venue_order_handles"]["paper_only"] is True
+
+    # Three refused prints, one change of reason. The last print gets as far as submit.
+    sims = _paper_sims()
+    for sim in sims.values():
+        sim.set_price("NVDA", "100.00")
+
+    def stale_print(ctx: SimpleNamespace) -> None:
+        ctx.sip.deliver("NVDA", "100.00", datetime.now(UTC) - timedelta(minutes=3))
+
+    def fresh_print(ctx: SimpleNamespace) -> None:
+        ctx.sip.deliver("NVDA", "100.00")
+
+    with mock.patch.object(
+        execution, "_submit_supervised_entry", return_value=(None, None)
+    ) as submit:
+        withheld = _run_p3_supervisor(
+            tmp_path / "withheld",
+            sims,
+            session="RTH",
+            ticks=5,
+            scan_doc=_scan_with_movers("NVDA"),
+            script={2: stale_print, 3: stale_print, 4: fresh_print},
+        )
+    assert submit.call_count == 1
+    assert _entry_submits(sims, "NVDA") == []
+    assert withheld.status["entry_holds"] == {"NVDA": "ENTRY_NOT_SUBMITTED"}
+    assert withheld.status["entry_hold_changes_total"] == {
+        "STALE_ENTRY_PRINT": 1,
+        "ENTRY_NOT_SUBMITTED": 1,
+    }
 
     # 1. The shipped state (no tier-3 opt-in): the scanner candidate is held where candidates
     #    are built, so it is never subscribed and the broker is never asked about it.
@@ -15263,6 +15293,8 @@ def test_entry_rejection_closes_row_and_does_not_hold_entries(tmp_path: Path) ->
     assert run.status["entry_fault"] is False and run.status["entry_hold"]["held"] is False
     assert run.status["entry_hold"]["holds_total"] == 0
     assert run.status["entry_rejected_total"] == {"403": 1}
+    assert run.status["entry_holds"] == {"NVDA": "HTTP_403"}
+    assert run.status["entry_hold_changes_total"] == {"HTTP_403": 1}
     assert run.status["supervision_faults"]["process"] == 0
     rows: list[tuple[Any, ...]] = []
     rejected_lanes = []

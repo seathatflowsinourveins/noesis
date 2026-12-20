@@ -996,13 +996,13 @@ def test_paper_rotation_queue_and_hold_reason_detail_in_neutral_regime(farm, tmp
     execution.run_execution(tmp_path, stop=stop, valkey_publisher=publisher)
     assert published.is_set()
     status = json.loads((tmp_path / "paper_farm_execution_status.json").read_text())
-    assert "entry_holds" not in status
+    assert status["entry_holds"] == {}
     queue = {row["symbol"]: row for row in status["next_mover_rotation_queue"]}
     assert queue["MUU"]["hold_reason"] == "MACRO_REGIME_NEUTRAL"
     assert queue["MUU"]["actionable_now"] is False
     assert queue["TSLA"]["hold_reason"] == "IBKR_SUBMITTER_UNARMED"
     assert queue["TSLA"]["target_account"] == IBKR_PAPER_ACCOUNT
-    assert queue["SOXS"]["hold_reason"] == "NOT_ELIGIBLE"
+    assert queue["SOXS"]["hold_reason"] == "SHARED_RANKING_GATE_DISARMED"
     assert status["hold_reason_detail"]["MUU"]["reason"] == "MACRO_REGIME_NEUTRAL"
     assert status["hold_reason_detail"]["TSLA"]["reason"] == "IBKR_SUBMITTER_UNARMED"
 

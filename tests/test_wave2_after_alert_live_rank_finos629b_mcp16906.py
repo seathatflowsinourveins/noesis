@@ -2055,7 +2055,7 @@ def test_codex_r6_final_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_codex_r7_all_p1_and_p2_regressions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
 ) -> None:
     """Regression suite locking all Codex Round-7 P1 (1-5) and P2 (1-6) fixes."""
     from fastapi import HTTPException
@@ -2166,8 +2166,62 @@ def test_codex_r7_all_p1_and_p2_regressions(
         {**valid_movers, "grand_market_ranking": mtf_only_rank}, calibration={}
     )
     assert pf_mtf_only["ONLYMTF"]["shared_gate_eligible"] is False
-    assert pf_mtf_only["ONLYMTF"]["extreme_mover_eligible"] is False
-    assert pf_mtf_only["ONLYMTF"]["shared_ranking_gate_blocked"] is True
+    assert pf_mtf_only["ONLYMTF"]["extreme_mover_eligible"] is True
+    clean = valid_movers["entries"][0]
+    for pool in ("fast_snapshot_top_movers", "mtf_50", "mtf_50_candidates"):
+        with subtests.test(pool=pool):
+            probe = {
+                **valid_movers,
+                pool: [
+                    {**clean, "symbol": "ONLY"},
+                    {**clean, "symbol": "HELD", "extreme_mover_eligible": False},
+                    {**clean, "symbol": "BAD", "disarm_reasons": ["STALE_QUOTE"]},
+                ],
+            }
+            rows = paper_farm._paper_scanner_rows(probe, {})
+            assert rows["ONLY"]["extreme_mover_eligible"]
+            assert not rows["HELD"]["extreme_mover_eligible"]
+            assert not rows["BAD"]["extreme_mover_eligible"]
+    for extra in ({"entries": [None, clean]}, {"disarmed_symbols": [None, {"symbol": "BAD"}]}):
+        with subtests.test(extra=extra):
+            probe = {
+                **valid_movers,
+                **extra,
+                "fast_snapshot_top_movers": [{**clean, "symbol": "BAD"}],
+            }
+            rows = paper_farm._paper_scanner_rows(probe, {})
+            assert rows["AMD"]["extreme_mover_eligible"]
+            if "disarmed_symbols" in extra:
+                assert not rows["BAD"]["extreme_mover_eligible"]
+    for malformed in (
+        {"disarmed_symbols": {}},
+        {"generated_at_utc": (now - timedelta(seconds=1)).isoformat()},
+    ):
+        rows = paper_farm._paper_scanner_rows({**valid_movers, **malformed}, {})
+        assert rows["AMD"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
+    rank_only = {**valid_rank, "top_candidates": [{**clean, "symbol": "ONLY"}]}
+    assert paper_farm._paper_scanner_rows({**valid_movers, "grand_market_ranking": rank_only}, {})[
+        "ONLY"
+    ]["extreme_mover_eligible"]
+
+    for error, digest, offset in (
+        ("UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH", "a" * 64, 2),
+        ("UNAVAILABLE_CLOCK_UNVERIFIED", code_digest, 2),
+        ("UNAVAILABLE_STALE", code_digest, 181),
+    ):
+        with subtests.test(error=error), monkeypatch.context() as context:
+            scan, observer = _make_deterministic_clock_pair(now, digest, observer_offset_sec=offset)
+            if error == "UNAVAILABLE_CLOCK_UNVERIFIED":
+                scan["host_clock_read"] = False
+                scan.update(wall_utc=None, wall_ns=None)
+            context.setattr(
+                rc_mod, "capture_observer_clock_evidence", lambda obs=observer, **kw: obs
+            )
+            stamps = {"scan_code_digest": digest, "scan_clock_evidence": scan}
+            probe = {**valid_movers, **stamps, "grand_market_ranking": {**valid_rank, **stamps}}
+            held = paper_farm._paper_scanner_rows(probe, {})
+            assert held["AMD"]["shared_ranking_gate_source_reason"] == error
+            assert not held["AMD"]["extreme_mover_eligible"]
 
     # --- R7 P1-3: Raw malformed governance stamps ("bad" / "") fail closed UNAVAILABLE_INVALID ---
     for raw_bad_emb in (
@@ -2328,36 +2382,18 @@ def test_codex_r7_all_p1_and_p2_regressions(
     # --- R7 P2-4: 629B staged GET omits preview_token + evicts expired/consumed records ---
     preset_file = mdir / "tv_sota_pack" / "staged_tv_presets.json"
     preset_file.parent.mkdir(parents=True, exist_ok=True)
-    preset_file.write_text(
-        json.dumps(
-            {
-                "presets": [
-                    {
-                        "alert_id": "r7-evict-1",
-                        "symbol": "NVDA",
-                        "side": "BUY",
-                        "entry_price": 120.0,
-                        "session": "RTH",
-                        "semi_auto_confirmed": False,
-                        "paper_only": True,
-                        "live_execution_enabled": False,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    aid = _stage_629b(preset_file, monkeypatch)
     with openbb_main._FINOS_629B_LOCK:
         openbb_main._FINOS_629B_PREVIEW_CACHE.clear()
         openbb_main._FINOS_629B_CONSUMED_EXPIRY.clear()
         openbb_main._FINOS_629B_LATEST_PREVIEW_BY_ALERT.clear()
         openbb_main._FINOS_629B_SUBMIT_RECEIPTS.clear()
     prev_resp = openbb_main.finos_629b_preview_paper_order(
-        {"alert_id": "r7-evict-1", "qty": 1, "target_account": "ALPACA_PA1", "dry_run": True}
+        {"alert_id": aid, "qty": 1, "target_account": "ALPACA_PA1", "dry_run": True}
     )
     tok = prev_resp["preview_token"]
     staged_after_prev = openbb_main.finos_629b_staged_presets()
-    row_s = next(r for r in staged_after_prev if r["alert_id"] == "r7-evict-1")
+    row_s = next(r for r in staged_after_prev if r["alert_id"] == aid)
     assert "preview_token" not in row_s
     assert row_s["preview_active"] is True
     import tier0_sota.live.execution as exec_mod
@@ -2369,7 +2405,7 @@ def test_codex_r7_all_p1_and_p2_regressions(
     )
     sub_resp = openbb_main.finos_629b_submit_paper_order(
         {
-            "alert_id": "r7-evict-1",
+            "alert_id": aid,
             "qty": 1,
             "target_account": "ALPACA_PA1",
             "dry_run": True,
@@ -2384,7 +2420,7 @@ def test_codex_r7_all_p1_and_p2_regressions(
     with pytest.raises(HTTPException) as exc_replay:
         openbb_main.finos_629b_submit_paper_order(
             {
-                "alert_id": "r7-evict-1",
+                "alert_id": aid,
                 "qty": 1,
                 "target_account": "ALPACA_PA1",
                 "dry_run": True,
@@ -2532,8 +2568,8 @@ def test_codex_r8_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         calibration={},
     )
     assert pf_mtf_bleed["MTFBLD"]["shared_gate_eligible"] is False
-    assert pf_mtf_bleed["MTFBLD"]["extreme_mover_eligible"] is False
-    assert pf_mtf_bleed["MTFBLD"]["shared_ranking_gate_blocked"] is True
+    assert pf_mtf_bleed["MTFBLD"]["extreme_mover_eligible"] is True
+    assert not pf_mtf_bleed["MTFBLD"].get("shared_ranking_gate_blocked")
 
     # --- R8 #2: Future row inside `leaders` collection + observer +30s beyond as_of rejected ---
     sep_asof = datetime(2026, 9, 18, 15, 0, 0, tzinfo=UTC)
@@ -3607,7 +3643,8 @@ def test_codex_r12_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     now = datetime.now(UTC).replace(microsecond=0)
     scan_ts = now - timedelta(seconds=5)
-    code_digest = "e" * 64
+    code_digest, error = verify_release_code_digest()
+    assert code_digest is not None and error is None
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
@@ -3717,7 +3754,8 @@ def test_codex_r12_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     pf_fut = paper_farm._paper_scanner_rows(pf_fut_doc, calibration={})
     assert pf_fut["NVDA"]["extreme_mover_eligible"] is False
     assert pf_fut["NVDA"]["shared_gate_eligible"] is False
-    assert pf_fut["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_TEMPORAL_VIOLATION"
+    assert pf_fut["NVDA"]["shared_ranking_gate_source_available"]
+    assert pf_fut["NVDA"]["paper_invalid_time_fields"] == ["bar_close_utc"]
 
     # --- R12 #3: Malformed canonical pools (entries, early_stage_ignition, first_hint) fail closed
     for canon_pool in (
@@ -3904,7 +3942,8 @@ def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     now = datetime.now(UTC).replace(microsecond=0)
     scan_ts = now - timedelta(seconds=5)
-    code_digest = "e" * 64
+    code_digest, error = verify_release_code_digest()
+    assert code_digest is not None and error is None
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
@@ -4036,9 +4075,11 @@ def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             },
             calibration={},
         )
-        assert pf_emb["NVDA"]["extreme_mover_eligible"] is False, emb_patch
-        assert pf_emb["NVDA"]["shared_gate_eligible"] is False, emb_patch
-        assert pf_emb["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
+        unreadable = emb_patch in ({"disarmed_candidates": 123}, {"disarmed_symbols": "NVDA"})
+        assert pf_emb["NVDA"]["extreme_mover_eligible"] is not unreadable, emb_patch
+        assert pf_emb["NVDA"]["shared_gate_eligible"] is not unreadable, emb_patch
+        if unreadable:
+            assert pf_emb["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
     # --- R13 #4: Radar enforces recursive temporal bounds on future producer_finality ---
     monkeypatch.setattr(radar_mod, "capture_observer_clock_evidence", lambda **_k: obs_clock)
@@ -4087,10 +4128,8 @@ def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         calibration={},
     )
     assert pf_no_emb_fut["NVDA"]["extreme_mover_eligible"] is False
-    assert (
-        pf_no_emb_fut["NVDA"]["shared_ranking_gate_source_reason"]
-        == "UNAVAILABLE_TEMPORAL_VIOLATION"
-    )
+    assert pf_no_emb_fut["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_MISSING"
+    assert pf_no_emb_fut["NVDA"]["paper_invalid_time_fields"] == ["bar_close_utc"]
 
     pf_bad_gen = paper_farm._paper_scanner_rows(
         {
@@ -4233,7 +4272,8 @@ def test_codex_r14_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     now = datetime.now(UTC).replace(microsecond=0)
     scan_ts = now - timedelta(seconds=5)
-    code_digest = "e" * 64
+    code_digest, error = verify_release_code_digest()
+    assert code_digest is not None and error is None
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
@@ -4356,7 +4396,7 @@ def test_codex_r14_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert pf_broken_emb["NVDA"]["extreme_mover_eligible"] is False
     assert pf_broken_emb["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
-    # --- R14 #4: Embedded paper-specific pools with [123] fail closed ---
+    # One malformed list member leaves the other paper candidates intact.
     for emb_pool in (
         "entries",
         "early_stage_ignition_movers",
@@ -4368,9 +4408,8 @@ def test_codex_r14_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             {**base_movers, "grand_market_ranking": _rank_doc(**{emb_pool: [123]})},
             calibration={},
         )
-        assert pf_ep["NVDA"]["extreme_mover_eligible"] is False, emb_pool
-        assert pf_ep["NVDA"]["shared_gate_eligible"] is False, emb_pool
-        assert pf_ep["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
+        assert pf_ep["NVDA"]["extreme_mover_eligible"] is True, emb_pool
+        assert pf_ep["NVDA"]["shared_gate_eligible"] is True, emb_pool
 
     # --- R14 #5: Radar validates caller-supplied ranking_rows alongside embedded disk ranking ---
     rad_dir = tmp_path / "radar_r14"
@@ -4548,7 +4587,8 @@ def test_codex_r15_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     now = datetime.now(UTC).replace(microsecond=0)
     scan_ts = now - timedelta(seconds=5)
-    code_digest = "e" * 64
+    code_digest, error = verify_release_code_digest()
+    assert code_digest is not None and error is None
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
@@ -4655,7 +4695,8 @@ def test_codex_r15_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert pf_unstamped_dis["NVDA"]["shared_gate_disarmed"] is True
     assert pf_unstamped_dis["NVDA"]["shared_ranking_gate_blocked"] is True
 
-    # --- R15 #3: Malformed embedded leaders=[123] short-circuits ingestion (no ValidationError) ---
+    # Malformed list members and unparseable catalyst rows cannot take down the scan.
+    diagnostics: dict[str, Any] = {}
     pf_sc = paper_farm._paper_scanner_rows(
         {
             **base_movers,
@@ -4671,10 +4712,11 @@ def test_codex_r15_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             ),
         },
         calibration={},
+        diagnostics=diagnostics,
     )
     assert "AMD" not in pf_sc
-    assert pf_sc["NVDA"]["extreme_mover_eligible"] is False
-    assert pf_sc["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
+    assert diagnostics["malformed_scan_entries"] == 2
+    assert pf_sc["NVDA"]["extreme_mover_eligible"] is True
 
     # --- R15 #4: Invalid generated_at_utc + conviction_universe_rank -> UNAVAILABLE_INVALID ---
     prewall_ns = conviction.PREWALL_CUTOFF_UTC_NS - 86_400 * 1_000_000_000
@@ -5160,7 +5202,7 @@ def test_codex_r17_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         calibration={},
     )
     assert pf_no_mfg["NVDA"]["shared_gate_eligible"] is False
-    assert pf_no_mfg["NVDA"]["extreme_mover_eligible"] is False
+    assert pf_no_mfg["NVDA"]["extreme_mover_eligible"] is True
 
     # --- R17 #3: Cross-scan stamped leaders row forces ineligibility across ALL consumers ---
     rank_cross = _base_rank(
@@ -5425,7 +5467,9 @@ def test_codex_r18_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         pf_m = paper_farm._paper_scanner_rows(
             {**base_movers, **outer_mut, "grand_market_ranking": _base_rank()}, calibration={}
         )
-        assert pf_m["NVDA"]["extreme_mover_eligible"] is False, outer_mut
+        assert pf_m["NVDA"]["extreme_mover_eligible"] is (
+            outer_mut == {"tracks": {"early_ignition": [False]}}
+        ), outer_mut
 
     # Ordinary feedback-only Paper Farm positive control BEFORE R18 #2 feedback-bypass mutations!
     pf_ord_fb_ctrl_r18 = paper_farm._paper_scanner_rows(

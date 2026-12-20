@@ -17,7 +17,7 @@ import re
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -1718,18 +1718,36 @@ def _decision_lineage(
     if scan is None:
         return {}
     lineage: _DecisionLineage = {"scan_id": scan}
+    symbol = str(candidate.get("symbol") or "").strip().upper()
     for source in (candidate, manifest):
         if source is None or _lineage_id(source.get("scan_id")) != scan:
             continue
+        if (
+            source is not candidate
+            and source.get("symbol")
+            and str(source["symbol"]).strip().upper() != symbol
+        ):
+            continue
         hypothesis = _lineage_id(source.get("dossier_hypothesis_id"))
+        if source is not candidate and not source.get("symbol"):
+            hypothesis = None
         for key in ("dossier_binding", "dossier"):
             binding = source.get(key)
-            if isinstance(binding, Mapping) and not hypothesis:
-                if _lineage_id(binding.get("scan_id")) != scan:
-                    continue
-                hypothesis = _lineage_id(binding.get("hypothesis_id")) or _lineage_id(
-                    binding.get("dossier_hypothesis_id")
-                )
+            if not isinstance(binding, Mapping):
+                continue
+            bound = str(binding.get("symbol") or "").strip().upper()
+            if (
+                _lineage_id(binding.get("scan_id")) != scan
+                or (bound and bound != symbol)
+                or (not bound and source is not candidate)
+            ):
+                hypothesis = None
+                break
+            hypothesis = (
+                hypothesis
+                or _lineage_id(binding.get("hypothesis_id"))
+                or _lineage_id(binding.get("dossier_hypothesis_id"))
+            )
         if hypothesis:
             lineage["dossier_hypothesis_id"] = hypothesis
             break
@@ -1741,14 +1759,12 @@ def _verified_preset_lineage(
 ) -> _DecisionLineage:
     """Keep a preset hypothesis only when the manifest confirms the same scan and hypothesis."""
     scan = _lineage_id(preset_reason.get("scan_id"))
-    if scan is None:
+    if scan is None or mover is None:
         return {}
-    lineage: _DecisionLineage = {"scan_id": scan}
-    if mover is None:
-        return lineage
     manifest_lineage = _decision_lineage(mover)
     if manifest_lineage.get("scan_id") != scan:
-        return lineage
+        return {}
+    lineage: _DecisionLineage = {"scan_id": scan}
     manifest_hyp = manifest_lineage.get("dossier_hypothesis_id")
     preset_hyp = _decision_lineage(preset_reason).get("dossier_hypothesis_id")
     if manifest_hyp and preset_hyp == manifest_hyp:
@@ -3452,7 +3468,22 @@ def evaluate_mtf_decisive_entry(
         setup_mode = f"EARLY_RUNNER_SCOUT_{eff_side_out}"
         admitted = True
         quality_tier = _QUALITY_TIER_3
-    elif upstream_disarmed or disarm_reasons or total_score < Decimal("65"):
+    elif (
+        upstream_disarmed
+        or total_score < Decimal("65")
+        or any(
+            eff_env != "PAPER"
+            or not (
+                reason in {"MTF_CONFLUENCE_WEAK", "LOW_VOLUME_CONVICTION", "NEGATIVE_PREWALL_EDGE"}
+                or (
+                    reason == "WIDE_SPREAD"
+                    and spread_bps is not None
+                    and DECISIVE_MAX_SPREAD_BPS < spread_bps <= Decimal("35")
+                )
+            )
+            for reason in disarm_reasons
+        )
+    ):
         conf_tier = "DISARMED_FALSE_ALARM"
         setup_mode = "DISARMED_FALSE_ALARM"
         admitted = False
@@ -4621,6 +4652,7 @@ class PaperLaneEntryPlan(BaseModel):
     lossless_protection: dict[str, Any] | None = None
     decisive_confidence_score: Decimal | None = None
     decisive_setup_mode: str | None = None
+    decisive_warnings: tuple[str, ...] = Field(default=(), exclude_if=lambda tags: not tags)
     confidence_tier: str | None = None
     symbol_quality_tier: str | None = None
     recommended_cash_alloc_pct: Decimal | None = None
@@ -4710,6 +4742,7 @@ def _paper_scanner_rows(
     calibration: Mapping[str, float],
     *,
     rank_path: Path | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Merge all scanner/ranking pools without 15-entry starvation and sort by priority."""
     from tier0_sota.live.after_alert_manifest import (
@@ -4758,6 +4791,94 @@ def _paper_scanner_rows(
         ):
             raise PermissionError("Refused non-paper or unverified grand_market_ranking")
         valid_grand_rank = grand_rank_raw
+
+    # Use private collection copies. The funded and display readers still see the original.
+    outer = dict(doc)
+    sources = [outer]
+    if valid_grand_rank is not None:
+        ranking = dict(valid_grand_rank)
+        outer["grand_market_ranking"] = valid_grand_rank = ranking
+        sources.append(ranking)
+    doc = outer
+    governed = any(
+        k in source for source in sources for k in ("scan_clock_evidence", "scan_code_digest")
+    )
+    pf_obs_clock = capture_observer_clock_evidence() if governed and valid_grand_rank else None
+    pf_as_of = (
+        _parse_strict_utc_iso(pf_obs_clock.get("wall_utc")) if pf_obs_clock else None
+    ) or datetime.now(UTC)
+    bad_rows = 0
+    invalid_times: dict[str, set[str]] = {}
+    time_counts: Counter[str] = Counter()
+    info_counts: Counter[str] = Counter()
+    stamps_ok = True
+    unreadable_disarm_list = False
+    for source in sources:
+        stamps = {
+            k: source[k]
+            for k in ("generated_at_utc", "scan_clock_evidence", "observer_cycle")
+            if k in source
+        }
+        stamps_ok &= _validate_doc_temporal_bounds(stamps, mode=None, as_of_utc=pf_as_of)
+        info_errors: list[str] = []
+        info = {
+            k: v
+            for k, v in source.items()
+            if k not in stamps
+            and k not in UNIFIED_GATE_COLLECTION_KEYS
+            and k not in ("grand_market_ranking", "tracks")
+        }
+        _validate_doc_temporal_bounds(
+            info, mode=None, as_of_utc=pf_as_of, paper_invalid_fields=info_errors
+        )
+        info_counts.update(info_errors)
+        disarmed = source.get("disarmed_symbols")
+        if isinstance(disarmed, (list, tuple)):
+            names: list[str] = []
+            for value in disarmed:
+                if isinstance(value, str) and value.strip():
+                    names.append(value)
+                else:
+                    bad_rows += 1
+                    if isinstance(value, Mapping):
+                        names.extend(resolve_canonical_symbol_identity(value).named_symbols)
+            source["disarmed_symbols"] = names
+        unreadable_disarm_list |= any(
+            key in source and not isinstance(source[key], (list, tuple))
+            for key in ("disarmed_symbols", "disarmed_candidates")
+        )
+        pools = [(source, k) for k in UNIFIED_GATE_COLLECTION_KEYS]
+        if isinstance(source.get("tracks"), Mapping):
+            tracks = dict(source["tracks"])
+            source["tracks"] = tracks
+            pools.extend((tracks, k) for k in tracks)
+        for owner, key in pools:
+            raw = owner.get(key)
+            if not isinstance(raw, (list, tuple)):
+                continue
+            cleaned = []
+            for item in raw:
+                if not isinstance(item, Mapping):
+                    bad_rows += 1
+                    if key == "disarmed_candidates" and isinstance(item, str) and item.strip():
+                        cleaned.append({"symbol": item, "disarmed": True})
+                    continue
+                ident = resolve_canonical_symbol_identity(item)
+                if ident.canonical_symbol is None:
+                    bad_rows += 1
+                    if not ident.named_symbols:
+                        continue
+                fields: list[str] = []
+                if not _validate_doc_temporal_bounds(
+                    item, mode=None, as_of_utc=pf_as_of, paper_invalid_fields=fields
+                ):
+                    fields.append("invalid_temporal_structure")
+                if fields:
+                    time_counts.update(fields)
+                    for name in ident.named_symbols:
+                        invalid_times.setdefault(name, set()).update(fields)
+                cleaned.append(item)
+            owner[key] = cleaned
 
     enrich_fields: tuple[str, ...] = (
         "grand_rank",
@@ -4837,6 +4958,7 @@ def _paper_scanner_rows(
             row["catalyst_factor"] = cf
 
     def _ingest_pool(items: Any, *, pool_name: str, is_primary: bool = False) -> None:
+        nonlocal bad_rows
         if not isinstance(items, (list, tuple)):
             return
         for raw_entry in items:
@@ -4869,7 +4991,11 @@ def _paper_scanner_rows(
                         row["extreme_mover_eligible"] = True
                     if row.get("session") is None and active_session is not None:
                         row["session"] = active_session
-                _validate_and_attach_catalyst(row, sym)
+                try:
+                    _validate_and_attach_catalyst(row, sym)
+                except ValidationError:
+                    bad_rows += 1
+                    continue
                 row["scanner_source_pools"] = [pool_name]
                 rows[sym] = row
             else:
@@ -4976,6 +5102,7 @@ def _paper_scanner_rows(
     )
     outer_extra_malformed = (
         scan_time_invalid
+        or unreadable_disarm_list
         or outer_tracks_malformed
         or outer_dis_syms_malformed
         or any(_collection_is_malformed(doc.get(k)) for k in _all_outer_pool_keys)
@@ -5172,25 +5299,10 @@ def _paper_scanner_rows(
             or any(_scan_governance_stamp_invalid(m) for m in (doc, valid_grand_rank))
         )
         governed_scan = outer_has_gov_key or embedded_has_gov_key
-        has_stamped_clock = isinstance(valid_grand_rank.get("scan_clock_evidence"), Mapping)
-        pf_obs_clock = (
-            capture_observer_clock_evidence() if (has_stamped_clock or governed_scan) else None
-        )
-        pf_as_of = (
-            _parse_strict_utc_iso(pf_obs_clock.get("wall_utc"))
-            if isinstance(pf_obs_clock, Mapping)
-            else None
-        ) or datetime.now(UTC)
-        # R12 #2: Apply the shared recursive temporal validator to BOTH scanner & embedded ranking
-        # docs (and observer clock) before granting paper eligibility.
-        pf_temporal_ok = (
-            _validate_doc_temporal_bounds(doc, mode=None, as_of_utc=pf_as_of)
-            and _validate_doc_temporal_bounds(valid_grand_rank, mode=None, as_of_utc=pf_as_of)
-            and (
-                pf_obs_clock is None
-                or _validate_doc_temporal_bounds(
-                    pf_obs_clock, mode=None, as_of_utc=pf_as_of, allow_occurrence_context=False
-                )
+        pf_temporal_ok = stamps_ok and (
+            pf_obs_clock is None
+            or _validate_doc_temporal_bounds(
+                pf_obs_clock, mode=None, as_of_utc=pf_as_of, allow_occurrence_context=False
             )
         )
         raw_pf_cal = valid_grand_rank.get("calibration_pin")
@@ -5261,7 +5373,7 @@ def _paper_scanner_rows(
                 occ_reasons = {
                     r.upper() for r in _normalize_disarm_reasons(occ_item.get("disarm_reasons"))
                 }
-                occ_non_fb = occ_reasons - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+                occ_non_fb = occ_reasons - set(_paper_feedback_reasons(list(occ_reasons)))
                 is_implicit_outer_dc = is_outer_dis_cands and not (occ_reasons and not occ_non_fb)
                 occ_stamped_other = (
                     "scan_code_digest" in occ_item
@@ -5356,7 +5468,11 @@ def _paper_scanner_rows(
                     is_sg_disarmed
                     and bypass_set
                     and (
-                        bool(sg_reasons_set - bypass_set - _PAPER_FEEDBACK_ONLY_DISARM_REASONS)
+                        bool(
+                            sg_reasons_set
+                            - bypass_set
+                            - set(_paper_feedback_reasons(list(sg_reasons_set)))
+                        )
                         or (not sg_reasons_set and sym in sg_disarmed)
                     )
                 )
@@ -5367,12 +5483,12 @@ def _paper_scanner_rows(
                 target_row["extreme_mover_eligible"] = False
                 continue
 
-            # 3. Governed scans ALWAYS require affirmative canonical raw eligibility & gate
-            #    membership independently of feedback exemptions (feedback bypass only exempts
-            #    feedback-only disarms on rows that already passed raw canonical eligibility!).
-            has_canonical_raw_elig = bool(g_row) and g_row.get("extreme_mover_eligible") is True
+            # Discovery outside the main lists is valid on paper. Every explicit refusal
+            # still applies, including a refusal on a second occurrence of this symbol.
             if governed_scan and (
-                not has_canonical_raw_elig or (not has_valid_paper_bypass and not row_eligible)
+                sym in independent_explicit_disarms
+                and not has_valid_paper_bypass
+                or target_row.get("extreme_mover_eligible") is not True
             ):
                 target_row["shared_ranking_gate_blocked"] = True
                 target_row["extreme_mover_eligible"] = False
@@ -5386,9 +5502,7 @@ def _paper_scanner_rows(
             _scan_governance_stamp_invalid(m)
             for m in ((doc, grand_rank_raw) if isinstance(grand_rank_raw, Mapping) else (doc,))
         )
-        no_emb_temporal_ok = _validate_doc_temporal_bounds(
-            doc, mode=None, as_of_utc=datetime.now(UTC)
-        )
+        no_emb_temporal_ok = stamps_ok
         if grand_rank_raw is not None or raw_stamps_malformed:
             fail_reason = "UNAVAILABLE_INVALID"
         elif not no_emb_temporal_ok:
@@ -5401,11 +5515,7 @@ def _paper_scanner_rows(
             target_row["shared_gate_eligible"] = False
             target_row["shared_ranking_gate_blocked"] = True
             target_row["extreme_mover_eligible"] = False
-    elif (
-        outer_extra_malformed
-        or embedded_ranking_malformed
-        or not _validate_doc_temporal_bounds(doc, mode=None, as_of_utc=datetime.now(UTC))
-    ):
+    elif outer_extra_malformed or embedded_ranking_malformed or not stamps_ok:
         # R11 #1 + R12 #2/#3 + R14 #3: Even without governance stamps, malformed scanner pools,
         # invalid supplied embedded rankings, or future timestamps fail closed unconditionally.
         fail_r = (
@@ -5458,7 +5568,7 @@ def _paper_scanner_rows(
                     else tuple(ident.named_symbols)
                 )
                 dr_set = {r.upper() for r in _normalize_disarm_reasons(item.get("disarm_reasons"))}
-                non_fb = dr_set - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+                non_fb = dr_set - set(_paper_feedback_reasons(list(dr_set)))
                 stamped_other_scan = (
                     "scan_code_digest" in item
                     and (outer_scan_digest is None or item["scan_code_digest"] != outer_scan_digest)
@@ -5488,6 +5598,12 @@ def _paper_scanner_rows(
                     target_row["shared_ranking_gate_blocked"] = True
                     target_row["extreme_mover_eligible"] = False
 
+    if diagnostics is not None:
+        diagnostics.update(
+            malformed_scan_entries=bad_rows,
+            invalid_row_times=dict(time_counts),
+            invalid_information_times=dict(info_counts),
+        )
     macro = doc["macro_regime"]
     raw_vix_level = _parse_optional_decimal(macro.get("stress_vix_level"))
     vixy_pct = _parse_optional_decimal(macro.get("vix_proxy_daily_pct"))
@@ -5501,7 +5617,14 @@ def _paper_scanner_rows(
             # Fail-closed <= 1.0x cap when verified stress is missing or VIXY spikes.
             inferred_stress_vix = Decimal("25")
     for sym, row in rows.items():
-        row.update(_decision_lineage(row, doc))
+        if sym in invalid_times:
+            row["paper_invalid_time_fields"] = sorted(invalid_times[sym])
+            row["shared_gate_eligible"] = False
+            row["shared_ranking_gate_blocked"] = True
+            row["extreme_mover_eligible"] = False
+        lineage = _decision_lineage(row, doc)
+        row.pop("dossier_hypothesis_id", None)
+        row.update(lineage)
         if row.get("min_trailing_pct") is None:
             row["min_trailing_pct"] = calibration.get(sym)
         if inferred_stress_vix is not None:
@@ -7117,6 +7240,9 @@ def resolve_lane_entry_plan(
         lossless_protection=lossless_prot,
         decisive_confidence_score=dec_score,
         decisive_setup_mode=dec_mode,
+        decisive_warnings=tuple((decisive_decision or {}).get("disarm_reasons") or ())
+        if eff_env == "PAPER"
+        else (),
         confidence_tier=dec_conf_tier,
         symbol_quality_tier=dec_qual_tier,
         recommended_cash_alloc_pct=dec_alloc_pct,
