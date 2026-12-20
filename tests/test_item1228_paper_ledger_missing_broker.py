@@ -404,6 +404,17 @@ def test_b1_orphaned_stop_leg_released_after_settle_and_lifecycle_ended(tmp_path
     now_after = sim.now
     positions = runner.refresh_accounts(farm, now_after, "RTH", publish=False)
 
+    with (
+        mock.patch.object(execution, "_consume_read_slot", return_value=False),
+        mock.patch.object(pa1, "broker_cancel") as cancel,
+    ):
+        for _ in range(2):
+            assert not execution._paper_orphan_cancel_confirmed(
+                pa1, child.id, now_after.timestamp()
+            )
+        cancel.assert_called_once_with(child.id, intent="PROTECTIVE")
+    assert not execution._paper_orphan_cancel_confirmed(pa1, child.id, now_after.timestamp())
+
     for code in (404, 422, 429, 504):
         sim.fail_next("cancel_order_by_id", code)
         guards = execution.restore_guards(farm, positions, now_utc=now_after)
@@ -423,6 +434,8 @@ def test_b1_orphaned_stop_leg_released_after_settle_and_lifecycle_ended(tmp_path
     assert cancel_calls == [(child.id, "PROTECTIVE")]
     updated_child = sim.get_order_by_id(child.id)
     assert updated_child.status.value == "canceled"
+    assert str(child.id) not in pa1.cancel_outcomes
+    assert str(child.id) not in pa1.pending_orphan_cancels
     assert pa1.counters.get("orphan_stop_leg_releases", 0) == 1
     assert _open_rows(pa1) == []
     rows = _all_decision_rows(pa1)
@@ -462,6 +475,8 @@ def test_b2_orphan_stop_leg_never_supervised_or_ratcheted_with_broker_replace(
 
     assert "NVDA" not in guards
     assert replace_calls == []
+    assert str(child.id) not in pa1.cancel_outcomes
+    assert str(child.id) not in pa1.pending_orphan_cancels
     assert sim.get_order_by_id(child.id).status.value == "canceled"
 
 

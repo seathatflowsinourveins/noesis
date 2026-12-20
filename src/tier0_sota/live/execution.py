@@ -12911,16 +12911,42 @@ def _ensure_guard_stop_coverage(
     return [tag + ("STOP_RESIZED" if new_qty != current_qty else "STOP_REPRICED")]
 
 
-def _paper_orphan_cancel_confirmed(lane: AlpacaPaperLane, order_id: Any, now_s: float) -> bool:
-    """Reserve the read before requesting cancellation. Only the exact terminal leg settles."""
+def _paper_orphan_cancel_confirmed(
+    lane: AlpacaPaperLane, order_id: Any, now_s: float, *, standalone_symbol: str | None = None
+) -> bool:
+    """Spend the exit slot immediately. Only the confirming GET can wait for read room."""
+    oid = str(order_id)
+    pending: dict[str, str | None] = lane.__dict__.setdefault("pending_orphan_cancels", {})
+    if oid not in pending:
+        if not lane.rate_budget.try_consume(now_s, is_exit=True):
+            lane.counters["stop_attach_deferred_total"] = (
+                lane.counters.get("stop_attach_deferred_total", 0) + 1
+            )
+            return False
+        try:
+            lane.broker_cancel(order_id, intent="PROTECTIVE")
+        except APIError as exc:
+            if exc.status_code not in (404, 422):
+                raise
+        pending[oid] = standalone_symbol
     if not _consume_read_slot(lane, now_s):
         return False
-    result = cancel_paper_order_with_readback(
-        lane, order_id, readback_on_404=True, readback_on_success=True
-    )
-    return result.readback_status in TERMINAL and str(
-        getattr(result.readback_order, "id", "")
-    ) == str(order_id)
+    try:
+        order = lane.trading_client.get_order_by_id(order_id)
+    except (APIError, OSError) as exc:
+        LOG.warning("Orphan stop confirmation pending for %s: %s", oid, exc)
+        return False
+    if str(getattr(order, "id", "")) != oid:
+        return False
+    status = _order_status_text(order)
+    if status in TERMINAL or status in _WORKING_ORDER_STATUSES:
+        # A confirmed working order needs another cancel next cycle. Pending
+        # cancellation and inconclusive reads need only another read.
+        pending.pop(oid, None)
+    if status in TERMINAL:
+        lane.cancel_outcomes.pop(oid, None)
+        return True
+    return False
 
 
 def ensure_native_protective_stops(
@@ -13116,6 +13142,10 @@ def ensure_native_protective_stops(
         # resting it would open a position when it triggers. Release it, but only once its
         # guard is gone: the rebuild that removes the guard reads the positions a second time,
         # so one wrong position list never costs a held position its stop.
+        # An accepted cancel can leave the open book before a read slot is available.
+        orphans: dict[Any, str] = {
+            oid: sym for oid, sym in getattr(lane, "pending_orphan_cancels", {}).items() if sym
+        }
         for order in open_orders:
             orphan_sym = str(getattr(order, "symbol", "") or "").strip().upper()
             if "" in listed_symbols or orphan_sym in listed_symbols or not _is_harness_stop(order):
@@ -13125,7 +13155,12 @@ def ensure_native_protective_stops(
             standing = guards.get(orphan_sym)
             if standing is not None and standing.lane is lane and not standing.lifecycle_closed:
                 continue
-            if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+            if str(order.id) not in orphans:
+                orphans[order.id] = orphan_sym
+        for orphan_id, orphan_sym in orphans.items():
+            if lane.environment != "PAPER" and not lane.rate_budget.try_consume(
+                now_utc.timestamp(), is_exit=True
+            ):
                 lane.counters["stop_attach_deferred_total"] = (
                     lane.counters.get("stop_attach_deferred_total", 0) + 1
                 )
@@ -13133,11 +13168,13 @@ def ensure_native_protective_stops(
                 continue
             try:
                 if lane.environment == "PAPER":
-                    if not _paper_orphan_cancel_confirmed(lane, order.id, now_utc.timestamp()):
+                    if not _paper_orphan_cancel_confirmed(
+                        lane, orphan_id, now_utc.timestamp(), standalone_symbol=orphan_sym
+                    ):
                         actions.append(f"{acct}:{orphan_sym}:STOP_ORPHAN_PENDING")
                         continue
                 else:
-                    lane.broker_cancel(order.id)
+                    lane.broker_cancel(orphan_id)
             except APIError as exc:
                 if lane.environment == "PAPER" or exc.status_code not in (404, 422):
                     LOG.warning(
@@ -19556,6 +19593,13 @@ def restore_guards(
                 ):
                     freshly_filled = 0 <= fill_age < _FRESH_FILL_SETTLE_SECS
                 fill_settled = fill_age >= _FRESH_FILL_SETTLE_SECS
+            if (
+                lane.environment == "PAPER"
+                and guard.child is not None
+                and _order_status_text(guard.child) in TERMINAL
+            ):
+                lane.pending_orphan_cancels.pop(str(guard.child.id), None)
+                lane.cancel_outcomes.pop(str(guard.child.id), None)
             held_ident = _position_identity(pos)
             if position_unknown and isinstance(lane_pos_map, Mapping):
                 LOG.warning("Keeping protective stop for %s/%s, position unknown", acct, sym)
@@ -19595,9 +19639,7 @@ def restore_guards(
                         guard.position_flat_observed = True
                         released = False
                         try:
-                            released = lane.rate_budget.try_consume(
-                                ref_now.timestamp(), is_exit=True
-                            ) and _paper_orphan_cancel_confirmed(
+                            released = _paper_orphan_cancel_confirmed(
                                 lane, child_id, ref_now.timestamp()
                             )
                         except (APIError, OSError) as exc:
@@ -23205,7 +23247,7 @@ def run_execution(
             and guard is not None
             and guard.lane.environment == "PAPER"
             and guard.child is not None
-            and str(guard.child.id) in guard.lane.cancel_outcomes
+            and str(guard.child.id) in guard.lane.pending_orphan_cancels
         ):
             return "orphan stop awaiting terminal read", 0.0
         if "FLAT" in found and isinstance(filled_at, datetime):

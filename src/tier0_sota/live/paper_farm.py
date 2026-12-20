@@ -7576,6 +7576,8 @@ class AlpacaPaperLane:
     _account_entries_gated: bool = field(default=False, init=False)
     supervised_stops: dict[str, ExtendedHoursStopSupervision] = field(default_factory=dict)
     cancel_outcomes: dict[str, PaperCancelOutcome] = field(default_factory=dict, init=False)
+    # Active orphan requests must survive eviction from the bounded outcome history.
+    pending_orphan_cancels: dict[str, str | None] = field(default_factory=dict, init=False)
     # Tranche declines outlive individual guard rebuilds, but never affect exits.
     pyramid_venue_declined: bool = field(default=False, init=False)
     pyramid_refused_until_mono: dict[str, float] = field(default_factory=dict, init=False)
