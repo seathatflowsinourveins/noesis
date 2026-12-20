@@ -28493,7 +28493,7 @@ def submit_confirmed_tv_preset_paper(
                 f"allowed paper lanes: {allowed}"
             )
 
-    from tier0_sota.tv.bridge import refuse_live_endpoints, validate_tv_alert_payload
+    from tier0_sota.tv.bridge import _expired, refuse_live_endpoints, validate_tv_alert_payload
 
     raw_preset, staged_source = _load_staged_tv_preset(
         manifest_dir, alert_id, for_confirmation=True, expected_preset_sha256=expected_preset_sha256
@@ -28509,6 +28509,8 @@ def submit_confirmed_tv_preset_paper(
     session = engine.classify_us_equity_session_et(now_ns)
     if session == "CLOSED":
         raise ValueError("Refused TV preset execution while XNYS 24/5 session is CLOSED")
+    if _expired(raw_preset, now, session):
+        raise PermissionError("Staged TV preset expired. Stage a new preset for this session.")
     raw_side = str(raw_preset.get("side") or "").strip().upper()
     raw_sess = str(raw_preset.get("session") or "").strip().upper()
     if raw_side == "SELL" and (session == "OVERNIGHT" or raw_sess == "OVERNIGHT"):

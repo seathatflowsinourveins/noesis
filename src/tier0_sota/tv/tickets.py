@@ -9331,6 +9331,7 @@ def _publish_tickets(
     diagnostics_dir: Path | None = None,
     diagnostics_sha256: str | None = None,
     coordination_written: bool = False,
+    prune_at_wall_clock: bool = False,
 ) -> dict[str, Any]:
     """Publish validated bytes while holding the pack lock. Commit the receipt last."""
     from tier0_sota.tv import publisher
@@ -9370,7 +9371,7 @@ def _publish_tickets(
                     staged_path=staged_cand,
                     manifest_dir=manifest_dir,
                     duckdb_path=audit_db_path,
-                    now_utc=now_utc,
+                    now_utc=None if prune_at_wall_clock else now_utc,
                 )
             )
     restored = [aid for report in prune_reports for aid in report.pop("restored_alert_ids", [])]
@@ -11742,7 +11743,16 @@ def run_preset_setup_automation(
                 "refresh_status": fault["error"],
                 "prune_ok": False,
             }
-        return _setup_locked(manifest_dir, eff_out_dir, ts_utc, vp, vu, eff_live_intake, max_stage)
+        return _setup_locked(
+            manifest_dir,
+            eff_out_dir,
+            ts_utc,
+            vp,
+            vu,
+            eff_live_intake,
+            max_stage,
+            replay_utc=None if eff_live_intake else now_utc,
+        )
 
 
 def _setup_locked(
@@ -11753,6 +11763,8 @@ def _setup_locked(
     vu: str,
     eff_live_intake: bool,
     max_stage: int,
+    *,
+    replay_utc: datetime | None,
 ) -> dict[str, Any]:
     from tier0_sota.live.paper_farm import _decision_lineage, evaluate_mtf_decisive_entry
 
@@ -12034,6 +12046,7 @@ def _setup_locked(
                     staged_path=staged_path,
                     venue=vu,
                     live_intake=eff_live_intake,
+                    now_utc=replay_utc,
                     expected_source=source,
                 )
             except ValueError:
@@ -12052,6 +12065,7 @@ def _setup_locked(
             venue=vu,
             venue_profile=vp,
             now_utc=ts_utc,
+            prune_at_wall_clock=replay_utc is None,
         )
     if inputs is None:
         _invalidate(eff_out_dir, _pack_fault(input_status))

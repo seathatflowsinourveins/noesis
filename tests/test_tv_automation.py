@@ -1206,9 +1206,63 @@ def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) 
 
 
 def test_xnys_holiday_early_close_and_overnight_alpaca_short_routing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
 ) -> None:
     from zoneinfo import ZoneInfo
+
+    from tier0_sota.live import execution
+    from tier0_sota.tv import bridge
+
+    path = tmp_path / "staged_tv_presets.json"
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "cost_calibration_allows_entry", lambda *_: False)
+    monkeypatch.setattr(
+        execution,
+        "PaperFarmCoordinator",
+        lambda *_a, **_kw: pytest.fail("expired preset reached farm"),
+    )
+    for session, start, end, valid in (
+        ("RTH", "2026-02-04T20:55Z", "2026-02-05T14:35Z", False),
+        ("OVERNIGHT", "2026-02-04T08:45Z", "2026-02-05T01:05Z", False),
+        ("OVERNIGHT", "2026-02-05T01:05Z", "2026-02-05T08:45Z", True),
+        ("RTH", "2026-11-27T17:59Z", "2026-11-27T18:00Z", False),
+        ("RTH", "2026-02-04T20:55Z", "2026-02-04T20:54Z", False),
+    ):
+        staged = datetime.fromisoformat(start)
+        current = datetime.fromisoformat(end)
+        regular = session == "RTH"
+        row = validate_tv_alert_payload(
+            _valid_alert(
+                ts_utc_ms=int(staged.timestamp() * 1000),
+                session=session,
+                venue="ALPACA",
+                order_type="STOP_MARKET" if regular else "STOP_LIMIT",
+                limit_collar_bps=0 if regular else 50,
+                data_source="alpaca_sip" if regular else "alpaca_boats",
+            ),
+            venue="ALPACA",
+        )
+        row["staged_at_utc"] = start
+        aid = row["alert_id"]
+        contract = bridge.staged_contract(row, origin=PresetOrigin.SCAN)
+        path.write_text(
+            json.dumps({"presets": [row], "preset_contracts_by_alert_id": {aid: contract}})
+        )
+        with subtests.test(reuse=start, current=end):
+            result = bridge.resolve_or_stage_symbol_alert(aid, staged_path=path, now_utc=current)
+            assert result["ok"] is valid
+        if not valid:
+            with (
+                subtests.test(confirm=start, current=end),
+                pytest.raises(PermissionError, match="expired"),
+            ):
+                execution.submit_confirmed_tv_preset_paper(
+                    tmp_path, alert_id=aid, now_utc=current, dry_run=True
+                )
+    for bad in (None, "", "bad", "2026-02-04T20:55"):
+        with subtests.test(bad=bad):
+            assert bridge._expired({"session": "RTH", "staged_at_utc": bad}, current, "RTH")
+    path.unlink()
 
     ny = ZoneInfo("America/New_York")
     assert current_et_session(datetime(2026, 11, 26, 19, 59, tzinfo=ny)) == "CLOSED"
@@ -5047,6 +5101,8 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
     assert len(staged_after["presets"]) == 3
     assert staged_after["preset_contracts_by_alert_id"][retained["alert_id"]] == retained_contract
     for row in staged_after["presets"]:
+        if row["symbol"] != "SOXL":
+            assert datetime.fromisoformat(row["staged_at_utc"]) == pre_now
         assert row["session"] == "PRE_MARKET"
         assert row["venue_profile"] == "ALPACA_PAPER_1000"
         assert row["qty"] == 1 and row["semi_auto_confirmed"] is False

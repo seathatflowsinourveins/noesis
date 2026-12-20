@@ -128,7 +128,6 @@ _PAPER_VENUE_PROFILES: frozenset[str] = frozenset(
 _NY_TZ = ZoneInfo("America/New_York")
 _TV_CLIENT_ORDER_RE = re.compile(r"^noesis-tv-([0-9a-f]{16})$", re.IGNORECASE)
 _HEX_ALERT_ID_RE = re.compile(r"^[0-9a-f]{16}$", re.IGNORECASE)
-_ARCHIVE_STALE_AGE_HOURS = 18.0
 _EXECUTED_STATUS_TOKENS: frozenset[str] = frozenset(
     {"EXECUTED", "FILLED", "SUBMITTED", "CONFIRMED", "CLOSED", "ACTIVE", "ACCEPTED"}
 )
@@ -2286,25 +2285,43 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
         return None
     try:
         dt = datetime.fromisoformat(raw.strip())
-    except ValueError:
+        return dt.astimezone(UTC) if dt.tzinfo is not None else None
+    except (ValueError, OverflowError):
         return None
-    return dt.astimezone(UTC) if dt.tzinfo is not None else None
 
 
 def _expired(
     item: Mapping[str, Any], now: datetime, session: str, max_age_ms: int | None = None
 ) -> bool:
     staged = _parse_iso_utc(item.get("staged_at_utc"))
+    if staged is None or staged > now or item.get("session") != session or session == "CLOSED":
+        return True
     bar_ms = _opt_db_int(item.get("ts_utc_ms"))
-    return (
-        item.get("session") != session
-        or (
-            max_age_ms is not None
-            and bar_ms is not None
-            and int(now.timestamp() * 1000) - bar_ms > max_age_ms
-        )
-        or (staged is not None and now - staged > timedelta(hours=_ARCHIVE_STALE_AGE_HOURS))
-    )
+    if (
+        max_age_ms is not None
+        and bar_ms is not None
+        and int(now.timestamp() * 1000) - bar_ms > max_age_ms
+    ):
+        return True
+
+    # The evening part of OVERNIGHT belongs to the following XNYS trading day.
+    local = now.astimezone(_NY_TZ)
+    day = local.date()
+    if session == "OVERNIGHT" and local.hour >= 20:
+        day += timedelta(days=1)
+    bounds = _eng.us_equity_session_bounds_et(day)
+    if bounds is None:
+        return True
+    start_end = {
+        "OVERNIGHT": (
+            bounds.pre_open.replace(hour=20, minute=0) - timedelta(days=1),
+            bounds.pre_open,
+        ),
+        "PRE_MARKET": (bounds.pre_open, bounds.regular_open),
+        "RTH": (bounds.regular_open, bounds.regular_close),
+        "AFTER_HOURS": (bounds.regular_close, bounds.post_close),
+    }.get(session)
+    return start_end is None or not (start_end[0] <= staged <= now < start_end[1])
 
 
 def prune_and_archive_staged_presets(
@@ -2836,6 +2853,7 @@ def stage_tv_alert_preset(
     expected_source: _IntakeSource = "tradingview_pine_v6",
     observed_data_source: str | None = None,
     observed_data_ts_utc_ms: int | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate, prune stale/executed on live intake, deduplicate, and atomically stage preset."""
     if not isinstance(origin, PresetOrigin):
@@ -2852,6 +2870,10 @@ def stage_tv_alert_preset(
         observed_data_source=observed_data_source,
         observed_data_ts_utc_ms=observed_data_ts_utc_ms,
     )
+    if now_utc is not None:
+        if live_intake or now_utc.utcoffset() is None:
+            raise ValueError("Only replay staging accepts a timezone-aware injected clock")
+        preset["staged_at_utc"] = now_utc.astimezone(UTC).isoformat()
     if not live_intake:
         _check_replay_bar(preset)
     restored: list[str] = []

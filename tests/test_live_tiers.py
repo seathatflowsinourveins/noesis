@@ -2313,6 +2313,7 @@ def test_tv_confirm_paper_handoff_refuses_a_live_lane(
     def stage(manifest_dir: Path) -> str:
         staged = stage_tv_alert_preset(
             payload,
+            now_utc=confirm_at,
             origin=PresetOrigin.SCAN,
             staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
             watchlist_path=manifest_dir / "missing_wl.json",

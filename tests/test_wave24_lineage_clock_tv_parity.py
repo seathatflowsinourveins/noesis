@@ -258,6 +258,7 @@ def test_confirmed_paper_preset_requires_manifest_corroboration_and_never_borrow
     preset = bridge.stage_tv_alert_preset(
         ticket["tv_alert_preset"],
         origin=bridge.PresetOrigin.SCAN,
+        now_utc=_NOW,
         staged_path=tmp_path / "staged_tv_presets.json",
         watchlist_path=tmp_path / "missing.json",
         venue="ALPACA",
@@ -949,6 +950,7 @@ def test_confirmed_tv_preset_exact_match_hypothesis_on_both_paths(
     staged = bridge.stage_tv_alert_preset(
         preset_payload,
         origin=bridge.PresetOrigin.SCAN,
+        now_utc=_NOW,
         staged_path=shared_dir / "staged_tv_presets.json",
         watchlist_path=shared_dir / "missing.json",
         venue="ALPACA",

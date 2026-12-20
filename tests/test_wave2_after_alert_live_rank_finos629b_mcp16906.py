@@ -20,6 +20,7 @@ import nautilus_trader
 import polars as pl
 import pytest
 from fastapi.testclient import TestClient
+from tests.test_openbb_backend_629b import _stage_629b
 
 from tier0_sota import risk
 from tier0_sota.live.after_alert_manifest import (
@@ -570,28 +571,7 @@ def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
 
     tv_pack = tmp_path / "tv_sota_pack"
     tv_pack.mkdir(parents=True)
-    staged_doc = {
-        "presets": [
-            {
-                "alert_id": "tv_629b_test_001",
-                "symbol": "NVDA",
-                "side": "BUY",
-                "session": "RTH",
-                "venue_profile": "ALPACA_PAPER_1000",
-                "trigger_price": 120.0,
-                "stop_price": 118.2,
-                "min_trailing_pct": 0.012,
-                "order_type": "LIMIT",
-                "limit_collar_bps": 25.0,
-                "qty": 1,
-                "semi_auto_confirmed": False,
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "staged_at_utc": "2026-12-08T15:00:00+00:00",
-            }
-        ]
-    }
-    (tv_pack / "staged_tv_presets.json").write_text(json.dumps(staged_doc), encoding="utf-8")
+    aid = _stage_629b(tv_pack / "staged_tv_presets.json", monkeypatch)
 
     monkeypatch.setattr(main, "MANIFEST_DIR", tmp_path)
     monkeypatch.setattr(main, "TV_PACK_DIR", tv_pack)
@@ -620,14 +600,14 @@ def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
     # Step 0: GET staged presets (0 broker calls)
     r_get = client.get("/tier0/629b-paper-order/staged")
     assert r_get.status_code == 200
-    assert r_get.json()[0]["alert_id"] == "tv_629b_test_001"
+    assert r_get.json()[0]["alert_id"] == aid
     assert r_get.json()[0]["submit_status"] == "STAGED_AWAITING_PREVIEW"
 
     # Reject submit without preview_token
     r_no_tok = client.post(
         "/tier0/629b-paper-order/submit",
         json={
-            "alert_id": "tv_629b_test_001",
+            "alert_id": aid,
             "qty": 1,
             "target_account": "ALPACA_PA1",
             "preview_token": "",
@@ -642,7 +622,7 @@ def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
     r_live = client.post(
         "/tier0/629b-paper-order/preview",
         json={
-            "alert_id": "tv_629b_test_001",
+            "alert_id": aid,
             "qty": 1,
             "target_account": "ALPACA_LIVE_PRO_LINE_1000",
             "dry_run": True,
@@ -654,7 +634,7 @@ def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
     r_prev = client.post(
         "/tier0/629b-paper-order/preview",
         json={
-            "alert_id": "tv_629b_test_001",
+            "alert_id": aid,
             "qty": 1,
             "target_account": "ALPACA_PA1",
             "dry_run": True,
@@ -680,7 +660,7 @@ def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
     r_sub = client.post(
         "/tier0/629b-paper-order/submit",
         json={
-            "alert_id": "tv_629b_test_001",
+            "alert_id": aid,
             "qty": 1,
             "target_account": "ALPACA_PA1",
             "preview_token": token,
@@ -691,7 +671,7 @@ def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
     )
     assert r_sub.status_code == 200
     assert len(called) == 1
-    assert called[0]["alert_id"] == "tv_629b_test_001"
+    assert called[0]["alert_id"] == aid
     assert called[0]["target_account"] == "ALPACA_PA1"
     assert called[0]["dry_run"] is True
 
@@ -1341,28 +1321,7 @@ def test_codex_r1_manifest_temporal_maturity_sell_side_and_629b_single_use_and_a
     # P1-7: 629B preview_token is single-use, mode-bound, and explicit dry_run is mandatory!
     tv_pack = tmp_path / "tv_sota_pack"
     tv_pack.mkdir(parents=True, exist_ok=True)
-    (tv_pack / "staged_tv_presets.json").write_text(
-        json.dumps(
-            {
-                "presets": [
-                    {
-                        "alert_id": "single_use_001",
-                        "symbol": "NVDA",
-                        "side": "BUY",
-                        "session": "RTH",
-                        "venue_profile": "ALPACA_PAPER_1000",
-                        "trigger_price": 100.0,
-                        "stop_price": 98.5,
-                        "qty": 1,
-                        "semi_auto_confirmed": False,
-                        "paper_only": True,
-                        "live_execution_enabled": False,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    aid = _stage_629b(tv_pack / "staged_tv_presets.json", monkeypatch)
     monkeypatch.setattr(openbb_main, "MANIFEST_DIR", tmp_path)
     monkeypatch.setattr(openbb_main, "TV_PACK_DIR", tv_pack)
     openbb_main._FINOS_629B_PREVIEW_CACHE.clear()
@@ -1379,7 +1338,7 @@ def test_codex_r1_manifest_temporal_maturity_sell_side_and_629b_single_use_and_a
     prev = client.post(
         "/tier0/629b-paper-order/preview",
         json={
-            "alert_id": "single_use_001",
+            "alert_id": aid,
             "qty": 1,
             "target_account": "ALPACA_PA1",
             "dry_run": True,
@@ -1391,7 +1350,7 @@ def test_codex_r1_manifest_temporal_maturity_sell_side_and_629b_single_use_and_a
         client.post(
             "/tier0/629b-paper-order/submit",
             json={
-                "alert_id": "single_use_001",
+                "alert_id": aid,
                 "qty": 1,
                 "target_account": "ALPACA_PA1",
                 "preview_token": tok,
@@ -1406,7 +1365,7 @@ def test_codex_r1_manifest_temporal_maturity_sell_side_and_629b_single_use_and_a
         client.post(
             "/tier0/629b-paper-order/submit",
             json={
-                "alert_id": "single_use_001",
+                "alert_id": aid,
                 "qty": 1,
                 "target_account": "ALPACA_PA1",
                 "preview_token": tok,
@@ -1422,7 +1381,7 @@ def test_codex_r1_manifest_temporal_maturity_sell_side_and_629b_single_use_and_a
         client.post(
             "/tier0/629b-paper-order/submit",
             json={
-                "alert_id": "single_use_001",
+                "alert_id": aid,
                 "qty": 1,
                 "target_account": "ALPACA_PA1",
                 "preview_token": tok,
@@ -1438,7 +1397,7 @@ def test_codex_r1_manifest_temporal_maturity_sell_side_and_629b_single_use_and_a
         client.post(
             "/tier0/629b-paper-order/submit",
             json={
-                "alert_id": "single_use_001",
+                "alert_id": aid,
                 "qty": 1,
                 "target_account": "ALPACA_PA1",
                 "preview_token": tok,
