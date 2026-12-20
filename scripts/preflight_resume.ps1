@@ -1245,8 +1245,8 @@ Invoke-ResticBackupGate
 # Build & atomically write workstation_preflight_resume_manifest.json
 $GatesPassed = @($Gates.Values | Where-Object { $_.ok }).Count
 $GatesTotal = $Gates.Count
-$PaperClosed = $Gates.Contains('paper_farm_preflight') -and $null -eq $Gates['paper_farm_preflight'].ok
-$VerdictInfo = Resolve-PreflightVerdict -FailureCount $Failures.Count -GatesTotal $GatesTotal -CandidateLanes $CandidateLanes -PaperClosed:$PaperClosed
+$VerdictInfo = Resolve-PreflightVerdict -FailureCount $Failures.Count -GatesTotal $GatesTotal -CandidateLanes $CandidateLanes `
+    -PaperClosed:($Gates.Contains('paper_farm_preflight') -and $null -eq $Gates['paper_farm_preflight'].ok)
 $AllPassed = $VerdictInfo.Passed
 $Verdict = $VerdictInfo.Verdict
 $ReadyLanes = $VerdictInfo.ReadyLanes
