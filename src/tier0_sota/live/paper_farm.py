@@ -4061,12 +4061,9 @@ def select_short_or_inverse_fallback(
         is_causal_neutral_admission(meta) or mtf_neutral_long or mtf_neutral_short
     ):
         return None
+    block_inverse = mtf_ctx["block_countertrend_inverse"] and meta.get("peak_confirmed") is not True
     if market_regime == -1 and sym_u in INVERSE_HEDGE_SYMBOLS:
-        if (
-            mtf_ctx["block_countertrend_inverse"]
-            and sym_u in ("SOXS", "SQQQ")
-            and meta.get("peak_confirmed") is not True
-        ):
+        if block_inverse:
             return None
         return sym_u, "LONG", f"INVERSE_HEDGE_{sym_u}"
     neutral_short = (
@@ -4085,6 +4082,8 @@ def select_short_or_inverse_fallback(
             or (is_etb_alpaca and session not in ("OVERNIGHT", "EARLY"))
         ):
             return sym_u, "SHORT", "DIRECT_SHORT_ETB"
+        if block_inverse:
+            return None
         explicit_inv = str(meta.get("inverse_hedge_symbol") or "").strip().upper()
         if explicit_inv in INVERSE_HEDGE_SYMBOLS:
             inv = explicit_inv
@@ -4092,12 +4091,6 @@ def select_short_or_inverse_fallback(
             inv = SINGLE_STOCK_INVERSE_ETF_MAP[sym_u]
         else:
             inv = "SOXS" if sector_hint.upper() in ("SEMI", "SOXX", "SOXL") else "SQQQ"
-        if (
-            mtf_ctx["block_countertrend_inverse"]
-            and inv in ("SOXS", "SQQQ")
-            and meta.get("peak_confirmed") is not True
-        ):
-            return None
         return inv, "LONG", f"INVERSE_HEDGE_{inv}"
     if market_regime == 0:
         if sym_u in INVERSE_HEDGE_SYMBOLS and raw_side not in ("BUY", "LONG"):

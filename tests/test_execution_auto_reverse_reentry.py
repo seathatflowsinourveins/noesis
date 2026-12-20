@@ -23,10 +23,13 @@ from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
 from tier0_sota import engine, risk
 from tier0_sota.live import execution
 from tier0_sota.live.paper_farm import (
+    INVERSE_HEDGE_SYMBOLS,
+    SINGLE_STOCK_INVERSE_ETF_MAP,
     AlpacaLiveVenueCoordinator,
     PaperFarmCoordinator,
     _ensure_entry_decisions_table,
     open_bounded_duckdb,
+    select_short_or_inverse_fallback,
 )
 
 # Legitimate pre-cutover OVERNIGHT BOATS instant: Thu 2026-12-03 22:00 ET.
@@ -539,6 +542,23 @@ def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path)
 
 def test_overnight_alpaca_inverse_etf_substitution_soxs_and_sqqq(tmp_path: Path) -> None:
     """OVERNIGHT Alpaca reverses substitute SOXS/SQQQ LONG and respect opposing pair guard."""
+    # Green tape requires a confirmed peak for both fallback and direct inverse legs.
+    green = {"mtf_sync_state": "PULLBACK_LONG_DIP", "benchmark_daily_pct": {"QQQ": 3.25}}
+    for symbol in ("AAPL", "MSFT", "META", "TSLA", "NVDA", *sorted(INVERSE_HEDGE_SYMBOLS)):
+        direct = symbol in INVERSE_HEDGE_SYMBOLS
+        side = "BUY" if direct else "SELL"
+        inverse = symbol if direct else SINGLE_STOCK_INVERSE_ETF_MAP[symbol]
+        for confirmed in (False, True):
+            route = select_short_or_inverse_fallback(
+                symbol,
+                market_regime=-1,
+                borrow_meta={"side": side, "peak_confirmed": confirmed},
+                session="OVERNIGHT",
+                mtf_sync=green,
+            )
+            expected = (inverse, "LONG", f"INVERSE_HEDGE_{inverse}") if confirmed else None
+            assert route == expected, (symbol, confirmed)
+
     now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
     pa1 = _FakePaperBroker(overnight_symbols={"SOXS", "SQQQ", "AMD", "QQQ"})
     pa3 = _FakePaperBroker(overnight_symbols={"SOXS", "SQQQ", "AMD", "QQQ"})
