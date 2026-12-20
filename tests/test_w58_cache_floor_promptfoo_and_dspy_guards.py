@@ -188,11 +188,12 @@ def test_w58_workloads_catalog_enforces_4096_reasoning_floors_and_zero_embedding
     assert plan.total_projected_daily_usd <= Decimal("20.00")
 
 
-def test_w58_google_omniroute_dspy_pre_call_worst_case_guard_blocks_burst_overshoot(
+def test_google_dspy_has_no_live_builder_or_budget_callback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(dspy.LM, "__call__", lambda *a, **kw: pytest.fail("unfunded dispatch"))
     assert not hasattr(dsr, "build_omniroute_dspy_lm")
+    assert not hasattr(dsr, "DailyBudgetSpendCapCallback")
     with pytest.raises(PermissionError):
         dsr.run_live_dspy_reflection(
             {}, model="gemini/gemini-4-carbon", transport="omniroute-direct", env={}

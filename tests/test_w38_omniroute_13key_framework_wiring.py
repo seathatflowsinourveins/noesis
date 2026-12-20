@@ -12,7 +12,6 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,7 +19,6 @@ import pytest
 from dspy.clients.engines.lm15_engine import LM15Engine
 from evals import dspy_self_reflect as dsr
 from evals import tier0_inspect_eval as inspect_eval
-from evals.decimal_meter import DailyBudgetExceededError
 from evals.prompt_cache_bank import EndpointAllowlistError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,7 +88,7 @@ _OMNI_ENV: dict[str, str] = {
         ),
     ],
 )
-def test_dspy_omniroute_direct_admits_all_3_live_paid_families_zero_litellm(
+def test_dspy_omniroute_offline_plan_validates_three_families(
     input_model: str,
     expected_provider: str,
     expected_wire_model: str,
@@ -143,6 +141,14 @@ def test_dspy_omniroute_key_precedence_and_no_ambient_openai_key_leak() -> None:
     )
     assert plan["api_key_source"] == "OMNIROUTE_API_KEY"
     assert "real-direct-openai-key" not in repr(plan)
+    unconfigured = dsr.resolve_dspy_transport_plan(
+        model="gemini/gemini-4-hydrogen",
+        transport="omniroute-direct",
+        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OPENAI_API_KEY": "unrelated"},
+    )
+    assert unconfigured["api_key_source"] == "loopback_unauthenticated"
+    assert "unrelated" not in repr(unconfigured)
+    assert not hasattr(dsr, "_resolve_omniroute_client_key")
 
 
 def test_dspy_omniroute_normalizes_root_url_and_defaults_4096_floor() -> None:
@@ -182,7 +188,7 @@ def test_dspy_omniroute_normalizes_root_url_and_defaults_4096_floor() -> None:
     assert cfg_env["model_base_url"] == "http://127.0.0.1:20128/v1"
 
 
-def test_dspy_direct_google_unblocked_and_enforces_key_and_endpoint_isolation() -> None:
+def test_dspy_direct_google_plan_enforces_key_and_endpoint_isolation() -> None:
     lm = dsr.resolve_dspy_transport_plan(model="gemini/gemini-4-hydrogen", env={})
     assert lm["dspy_model"] == "gemini/gemini-4-hydrogen"
     assert lm["api_base"] == "https://generativelanguage.googleapis.com/v1beta"
@@ -373,75 +379,7 @@ def test_dspy_omniroute_rejects_fallback_oauth_nonloopback_live_ports_and_card_f
         )
 
 
-@pytest.mark.parametrize(
-    ("provider", "model", "prompt_tok", "comp_tok", "expected_usd"),
-    [
-        # Wave 37 live empirical proof: Hydrogen $1.50/$7.50 per 1M -> $0.0347205
-        ("google", "gemini/gemini-4-hydrogen", 3092, 4011, Decimal("0.0347205")),
-        # Gemini-4 Neon $3.00/$15.00 per 1M -> (1000*3 + 500*15)/1e6 = $0.0105
-        ("google", "gemini/gemini-4-neon", 1000, 500, Decimal("0.0105")),
-        # Gemini-4 Carbon $4.00/$20.00 per 1M -> (1000*4 + 500*20)/1e6 = $0.014
-        ("google", "gemini/gemini-4-carbon", 1000, 500, Decimal("0.014")),
-        # OpenAI GPT-6.3-Astra $8.00/$40.00 per 1M: PR #429 bounds omitted cache_write_tokens
-        # at the 2.50x 12h write rate -> (1000*8*2.50 + 500*40)/1e6 = $0.0400
-        ("openai", "openai/gpt-6.3-astra", 1000, 500, Decimal("0.0400")),
-        # Anthropic Opus 5.5 $4.00/$20.00 per 1M -> (1000*4 + 500*20)/1e6 = $0.014
-        ("anthropic", "anthropic/claude-opus-5-5", 1000, 500, Decimal("0.014")),
-        # Anthropic Sonnet 5.5 $2.00/$10.00 per 1M -> (1000*2 + 500*10)/1e6 = $0.007
-        ("anthropic", "anthropic/claude-sonnet-5-5", 1000, 500, Decimal("0.007")),
-        # Wave 37 live empirical proof: Haiku 5.5 $0.10/$0.50 per 1M -> $0.0014675
-        ("anthropic", "anthropic/claude-haiku-5-5", 3765, 2182, Decimal("0.0014675")),
-    ],
-)
-def test_dspy_spend_cap_callback_meters_all_7_allowlisted_frontier_models_exact_decimal(
-    provider: Literal["anthropic", "google", "openai"],
-    model: str,
-    prompt_tok: int,
-    comp_tok: int,
-    expected_usd: Decimal,
-) -> None:
-    cb = dsr.DailyBudgetSpendCapCallback(
-        provider=provider,
-        model=model,
-        daily_budget_usd=expected_usd + Decimal("0.001"),
-    )
-    cost = cb.meter_entry(
-        {
-            "uuid": f"w38-{model}-1",
-            "usage": {"prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
-        }
-    )
-    assert cost == expected_usd
-    with pytest.raises(DailyBudgetExceededError):
-        cb.meter_entry(
-            {
-                "uuid": f"w38-{model}-2",
-                "usage": {"prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
-            }
-        )
-
-
-def test_dspy_spend_cap_callback_meters_astra_explicit_zero_cache_writes_exact_decimal() -> None:
-    # With explicit cache_write_tokens=0, PR #429 bills Astra at exact 1.00x base rate:
-    # (1000*8 + 500*40)/1e6 = $0.028
-    expected_usd = Decimal("0.028")
-    cb = dsr.DailyBudgetSpendCapCallback(
-        provider="openai",
-        model="openai/gpt-6.3-astra",
-        daily_budget_usd=expected_usd + Decimal("0.001"),
-    )
-    usage = {
-        "prompt_tokens": 1000,
-        "completion_tokens": 500,
-        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-    }
-    cost = cb.meter_entry({"uuid": "w38-astra-explicit-zero-1", "usage": usage})
-    assert cost == expected_usd
-    with pytest.raises(DailyBudgetExceededError):
-        cb.meter_entry({"uuid": "w38-astra-explicit-zero-2", "usage": usage})
-
-
-def test_dspy_endpoint_reachable_supports_loopback_omniroute_and_never_probes_broker_ports(
+def test_dspy_refuses_live_endpoints_without_probing_any_port(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(

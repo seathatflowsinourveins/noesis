@@ -152,7 +152,7 @@ def test_risk_sha256_zero_litellm_and_zero_asserts_in_catalyst_research() -> Non
     )
 
 
-def test_three_family_paid_key_catalog_config_and_lm15_builders() -> None:
+def test_three_family_catalog_validates_plans_without_paid_lm_builders() -> None:
     """Verify all 3 paid-key OmniRoute families wire cleanly on native lm15 with >=4096 floor."""
     assert DEFAULT_OMNIROUTE_API_BASE == "http://127.0.0.1:20128/v1"
     assert DEFAULT_OMNIROUTE_MODELS == ("openai/gpt-6.3-astra",)
@@ -578,7 +578,7 @@ def test_credits_only_emergency_fallback_oauth_and_injected_lm_guards() -> None:
             build_catalyst_gepa_optimizer(reflection_lm=lm)
 
 
-def test_reflection_and_operator_three_family_omniroute_direct_mocked_live(
+def test_catalyst_refuses_live_reflection_and_reports_offline_evidence_for_three_families(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def forbidden(*a: Any, **kw: Any) -> None:
@@ -598,6 +598,13 @@ def test_reflection_and_operator_three_family_omniroute_direct_mocked_live(
             "test", offline=True, model=model, env=VALID_OMNIROUTE_ENV
         )
         assert not skipped["models_used"] and not skipped["executed_live"]
+        assert skipped["status"] == "skipped_offline"
+        assert skipped["metric_score"] is skipped["safety_aligned"] is None
+        assert skipped["synthesized_brief"] is None
+        assert skipped["enable_disk_cache"] is False
+        assert skipped["credits_only_fail_closed"] and skipped["fable_blocked"]
+        assert skipped["api_key_source"] == "OMNIROUTE_API_KEY"
+        assert not skipped["families_used"]
 
 
 def test_legacy_backwards_compatibility_preserves_api_base_and_iterable_models() -> None:

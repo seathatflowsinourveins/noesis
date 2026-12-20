@@ -3,22 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
-import dataclasses
 import hashlib
 import http.client
-import inspect as _py_inspect
 import json
 import math
 import os
 import re
 import sys
-import threading
-import types as _py_types
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from decimal import ROUND_CEILING, Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -27,7 +22,6 @@ from typing import Any, Literal, cast
 
 import dspy
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
-from dspy.utils.callback import BaseCallback
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
@@ -36,16 +30,12 @@ if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
 from evals.decimal_meter import (  # noqa: E402
     BANKED_API_TRANSPORT_DIRECT,
     BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
-    DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL,
     DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL,
     FORBIDDEN_GOOGLE_KEY_ENV_VARS,
-    GOOGLE_IMPLICIT_CACHE,
     BankedApiTransport,
     DailyBudgetExceededError,
     GenAiProvider,
     _validate_required_daily_budget_usd,
-    compute_prompt_cache_telemetry,
-    project_google_worst_case_usd,
     resolve_banked_api_transport,
     resolve_model_pricing,
 )
@@ -76,7 +66,6 @@ DEFAULT_OMNIROUTE_API_BASE = f"{DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL}/v1"
 DEFAULT_OMNIROUTE_FRONTIER_MODEL = "gemini/gemini-4-hydrogen"
 OMNIROUTE_API_KEY_ENV = "OMNIROUTE_API_KEY"
 OMNIROUTE_MASTER_API_KEY_ENV = "OMNIROUTE_MASTER_API_KEY"
-_OMNIROUTE_LOOPBACK_NO_KEY_SENTINEL = "omniroute-loopback-no-key"
 GEMINI4_MIN_MAX_OUTPUT_TOKENS: int = 4096
 GEMINI4_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
 ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS: int = 4096
@@ -506,36 +495,6 @@ def validate_frontier_model_and_tokens(
     )
 
 
-def _resolve_omniroute_client_key(
-    *,
-    api_key: str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> tuple[str, str]:
-    """Resolve OmniRoute client bearer token with least-privilege precedence.
-
-    Precedence: explicit `api_key` -> scoped `OMNIROUTE_API_KEY` -> `OMNIROUTE_MASTER_API_KEY`.
-    When none is configured on loopback, returns a non-secret loopback sentinel so DSPy `lm15`
-    NEVER falls back to ambient `OPENAI_API_KEY` and sends a real provider key to `127.0.0.1`.
-    """
-    if api_key is not None:
-        cleaned = api_key.strip()
-        if not cleaned:
-            raise ValueError("api_key must be non-empty when explicitly provided")
-        return cleaned, "explicit"
-    source = os.environ if env is None else env
-    if scoped := source.get(OMNIROUTE_API_KEY_ENV, "").strip():
-        return scoped, OMNIROUTE_API_KEY_ENV
-    if master := source.get(OMNIROUTE_MASTER_API_KEY_ENV, "").strip():
-        return master, OMNIROUTE_MASTER_API_KEY_ENV
-    return _OMNIROUTE_LOOPBACK_NO_KEY_SENTINEL, "loopback_unauthenticated"
-
-
-def _is_temperature_deprecated_anthropic_model(model: str) -> bool:
-    """Anthropic Claude 5.x models (e.g. claude-opus-5-5, claude-sonnet-5-5) reject temperature."""
-    model_family = model.split("/")[-1].strip().lower()
-    return _ANTHROPIC_DEPRECATED_TEMPERATURE_RE.match(model_family) is not None
-
-
 _ALLOWED_DSPY_REASONING_EFFORTS: frozenset[str] = frozenset(
     {"low", "medium", "high", "xhigh", "max"}
 )
@@ -553,185 +512,6 @@ def _validate_optional_dspy_reasoning_effort(reasoning_effort: str | None) -> st
             f"got {reasoning_effort!r}"
         )
     return norm
-
-
-_FORBIDDEN_DSPY_SMUGGLING_KEYS: frozenset[str] = frozenset(
-    {"model", "messages", "input", "prompt", "tools"}
-)
-_DSPY_NON_PAYLOAD_KWARGS: frozenset[str] = frozenset(
-    {
-        "api_base",
-        "api_key",
-        "max_tokens",
-        "max_completion_tokens",
-        "temperature",
-        "top_p",
-        "top_k",
-        "seed",
-        "n",
-        "num_generations",
-        "num_choices",
-        "reasoning_effort",
-        "effort",
-        "cache",
-        "rollout_id",
-        "model_type",
-        "timeout",
-        "num_retries",
-        "headers",
-        "prompt_cache",
-    }
-)
-
-
-_MAX_DSPY_ESTIMATOR_DEPTH = 32
-_MAX_DSPY_ESTIMATOR_NODES = 50_000
-
-
-def _bump_dspy_estimator_node(visited: list[int]) -> None:
-    visited[0] += 1
-    if visited[0] > _MAX_DSPY_ESTIMATOR_NODES:
-        raise ValueError(
-            "DSPy payload object graph exceeds fail-closed node limit "
-            f"({_MAX_DSPY_ESTIMATOR_NODES})"
-        )
-
-
-def _estimate_dspy_payload_chars(
-    obj: Any,
-    *,
-    _depth: int = 0,
-    _active: set[int] | None = None,
-    _visited: list[int] | None = None,
-) -> int:
-    """Whole-object recursive payload char counter (scalars, BaseModel, callables, DAG-safe)."""
-    if _visited is None:
-        _visited = [0]
-    _bump_dspy_estimator_node(_visited)
-    if obj is None:
-        return 4
-    if isinstance(obj, str):
-        return len(json.dumps(obj, ensure_ascii=True))
-    if isinstance(obj, (bytes, bytearray)):
-        return 2 + ((len(obj) + 2) // 3) * 4
-    if isinstance(obj, (bool, int, float)):
-        return len(str(obj))
-    if isinstance(obj, _py_types.ModuleType):
-        return 0
-    if _depth > _MAX_DSPY_ESTIMATOR_DEPTH:
-        raise ValueError(
-            f"DSPy payload nesting depth exceeds fail-closed limit ({_MAX_DSPY_ESTIMATOR_DEPTH})"
-        )
-    if _active is None:
-        _active = set()
-    obj_id = id(obj)
-    if obj_id in _active:
-        return 0
-    _active.add(obj_id)
-    try:
-        if isinstance(obj, type):
-            schema_fn = getattr(obj, "model_json_schema", None)
-            if callable(schema_fn):
-                try:
-                    schema = schema_fn()
-                except Exception:
-                    schema = None
-                if schema is not None:
-                    return len(
-                        json.dumps(obj.__name__, ensure_ascii=True)
-                    ) + _estimate_dspy_payload_chars(
-                        schema, _depth=_depth + 1, _active=_active, _visited=_visited
-                    )
-            if dataclasses.is_dataclass(obj):
-                fields_payload = [(f.name, str(f.type)) for f in dataclasses.fields(obj)]
-                return len(
-                    json.dumps(obj.__name__, ensure_ascii=True)
-                ) + _estimate_dspy_payload_chars(
-                    fields_payload, _depth=_depth + 1, _active=_active, _visited=_visited
-                )
-            return len(json.dumps(obj.__name__, ensure_ascii=True))
-        if isinstance(obj, Mapping):
-            return 2 + sum(
-                2
-                + _estimate_dspy_payload_chars(
-                    k, _depth=_depth + 1, _active=_active, _visited=_visited
-                )
-                + _estimate_dspy_payload_chars(
-                    v, _depth=_depth + 1, _active=_active, _visited=_visited
-                )
-                for k, v in obj.items()
-            )
-        if isinstance(obj, (list, tuple, set, frozenset)):
-            return 2 + sum(
-                1
-                + _estimate_dspy_payload_chars(
-                    item, _depth=_depth + 1, _active=_active, _visited=_visited
-                )
-                for item in obj
-            )
-        if callable(obj):
-            total = 0
-            fn_name = getattr(obj, "__name__", None)
-            if isinstance(fn_name, str):
-                total += len(fn_name)
-            doc = _py_inspect.getdoc(obj)
-            if doc:
-                total += len(doc)
-            with contextlib.suppress(TypeError, ValueError):
-                total += len(str(_py_inspect.signature(obj)))
-            if not _py_inspect.isroutine(obj) and hasattr(obj, "__dict__"):
-                for k, v in vars(obj).items():
-                    if not k.startswith("_") and not (
-                        _py_inspect.ismethod(v) and getattr(v, "__self__", None) is obj
-                    ):
-                        total += _estimate_dspy_payload_chars(
-                            v, _depth=_depth + 1, _active=_active, _visited=_visited
-                        )
-            return total
-        if dataclasses.is_dataclass(obj):
-            return 2 + sum(
-                len(json.dumps(f.name, ensure_ascii=True))
-                + 2
-                + _estimate_dspy_payload_chars(
-                    getattr(obj, f.name, None),
-                    _depth=_depth + 1,
-                    _active=_active,
-                    _visited=_visited,
-                )
-                for f in dataclasses.fields(obj)
-            )
-        model_dump = getattr(obj, "model_dump", None)
-        if callable(model_dump):
-            try:
-                dumped = model_dump()
-            except Exception:
-                dumped = None
-            if dumped is not None:
-                return _estimate_dspy_payload_chars(
-                    dumped, _depth=_depth + 1, _active=_active, _visited=_visited
-                )
-        total = 0
-        if hasattr(obj, "__dict__"):
-            for k, v in vars(obj).items():
-                if not k.startswith("_") and not (
-                    _py_inspect.ismethod(v) and getattr(v, "__self__", None) is obj
-                ):
-                    total += _estimate_dspy_payload_chars(
-                        v, _depth=_depth + 1, _active=_active, _visited=_visited
-                    )
-        elif hasattr(type(obj), "__slots__"):
-            slots = type(obj).__slots__
-            slot_names = (slots,) if isinstance(slots, str) else slots
-            for slot in slot_names:
-                if isinstance(slot, str) and not slot.startswith("_"):
-                    val = getattr(obj, slot, None)
-                    if not (_py_inspect.ismethod(val) and getattr(val, "__self__", None) is obj):
-                        total += _estimate_dspy_payload_chars(
-                            val, _depth=_depth + 1, _active=_active, _visited=_visited
-                        )
-        return total
-    finally:
-        _active.discard(obj_id)
 
 
 _RECEIPT_CACHE_TTL_RANK_MINUTES: Mapping[str, int] = MappingProxyType(
@@ -945,101 +725,6 @@ def _assert_dspy_cache_ttl_allowed(cache_obj: Any, *, receipt_ttl: str, context:
         )
 
 
-def _collect_nested_mappings(
-    obj: Any, *, _depth: int = 0, _seen: set[int] | None = None
-) -> list[Mapping[str, Any]]:
-    """Collect all nested mappings inside extra_body / Request.config.extensions (fail-closed)."""
-    if obj is None or isinstance(obj, (bool, int, float, str, bytes, bytearray, type)):
-        return []
-    if _depth > 16:
-        raise ValueError("DSPy extra_body/extensions nesting depth exceeds fail-closed limit (16)")
-    if _seen is None:
-        _seen = set()
-    obj_id = id(obj)
-    if obj_id in _seen:
-        return []
-    _seen.add(obj_id)
-    found: list[Mapping[str, Any]] = []
-    if isinstance(obj, Mapping):
-        found.append(obj)
-        for v in obj.values():
-            found.extend(_collect_nested_mappings(v, _depth=_depth + 1, _seen=_seen))
-        return found
-    if isinstance(obj, (list, tuple, set, frozenset)):
-        for item in obj:
-            found.extend(_collect_nested_mappings(item, _depth=_depth + 1, _seen=_seen))
-        return found
-    if dataclasses.is_dataclass(obj):
-        for f in dataclasses.fields(obj):
-            found.extend(
-                _collect_nested_mappings(getattr(obj, f.name, None), _depth=_depth + 1, _seen=_seen)
-            )
-        return found
-    if hasattr(obj, "__dict__"):
-        for k, v in vars(obj).items():
-            if not k.startswith("_") and not callable(v):
-                found.extend(_collect_nested_mappings(v, _depth=_depth + 1, _seen=_seen))
-    return found
-
-
-_GOOGLE_TOK_KEYS = ("max_tokens", "max_completion_tokens", "maxOutputTokens")
-_GOOGLE_MULT_KEYS = ("n", "num_generations", "num_choices")
-
-
-def _validate_google_dspy_output_tokens(
-    raw_tokens: Any, *, canonical_model: str, strict_review: bool = False
-) -> int:
-    if raw_tokens is None or isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int):
-        raise ValueError(f"Google DSPy max_tokens=None or non-int rejected: {raw_tokens!r}")
-    if canonical_model == CANONICAL_CARBON_MODEL:
-        return validate_gemini_carbon_output_tokens(raw_tokens, enforce_8192_floor=strict_review)
-    if not (GEMINI4_MIN_MAX_OUTPUT_TOKENS <= raw_tokens <= GEMINI4_MAX_OUTPUT_TOKENS_LIMIT):
-        raise ValueError(
-            f"Gemini-4 {canonical_model!r} max_output_tokens={raw_tokens} out of bounds"
-        )
-    return raw_tokens
-
-
-def _scan_google_overrides(
-    obj: Any, *, ctx_name: str, model: str, strict: bool = False, nested: bool = False
-) -> list[int]:
-    maps = _collect_nested_mappings(obj) if nested else ([obj] if isinstance(obj, Mapping) else [])
-    caps: list[int] = []
-    for mp in maps:
-        if nested:
-            for bad in _FORBIDDEN_DSPY_SMUGGLING_KEYS:
-                if bad in mp:
-                    raise PermissionError(
-                        f"Forbidden Google DSPy smuggling key {bad!r} in {ctx_name}"
-                    )
-        for mk in _GOOGLE_MULT_KEYS:
-            if mk in mp and (
-                isinstance(mp[mk], bool) or not isinstance(mp[mk], int) or mp[mk] != 1
-            ):
-                raise PermissionError(
-                    f"Google DSPy multi-choice ({ctx_name}[{mk!r}]={mp[mk]!r}) forbidden"
-                )
-        for tk in _GOOGLE_TOK_KEYS:
-            if tk in mp:
-                caps.append(
-                    _validate_google_dspy_output_tokens(
-                        mp[tk], canonical_model=model, strict_review=strict
-                    )
-                )
-    return caps
-
-
-def _coerce_bounded_positive_token_int(raw: Any) -> int | None:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, int):
-        return raw if 0 < raw <= 100_000_000 else None
-    if isinstance(raw, str) and raw.isdigit() and len(raw) <= 9:
-        val = int(raw)
-        return val if val > 0 else None
-    return None
-
-
 def resolve_dspy_transport_plan(
     *,
     model: str = DEFAULT_DIRECT_MODEL,
@@ -1098,7 +783,20 @@ def resolve_dspy_transport_plan(
         if transport_info.base_url is None:
             raise ValueError("OmniRoute transport resolved without a loopback base_url")
         v1_base_url = _normalize_omniroute_v1_base_url(transport_info.base_url)
-        _, key_source = _resolve_omniroute_client_key(api_key=api_key, env=source)
+        # An offline plan only needs the source label. Never resolve a bearer token.
+        if api_key is not None:
+            if not api_key.strip():
+                raise ValueError("api_key must be non-empty when explicitly provided")
+            key_source = "explicit"
+        else:
+            key_source = next(
+                (
+                    name
+                    for name in (OMNIROUTE_API_KEY_ENV, OMNIROUTE_MASTER_API_KEY_ENV)
+                    if source.get(name, "").strip()
+                ),
+                "loopback_unauthenticated",
+            )
         plan: dict[str, Any] = {
             "transport_mode": BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
             "provider": provider,
@@ -1242,314 +940,6 @@ def _sanitize_operational_doc_id(doc_id: Any) -> str | None:
     except ValueError:
         return f"xerj_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]}"
     return raw
-
-
-class DailyBudgetSpendCapCallback(BaseCallback):
-    """Hard runtime USD spend cap callback for DSPy LM calls (exact Decimal metering)."""
-
-    def __init__(
-        self,
-        *,
-        provider: GenAiProvider,
-        model: str,
-        daily_budget_usd: Decimal,
-        prior_daily_spend_usd: Decimal = Decimal("0"),
-        per_call_budget_usd: Decimal | None = None,
-    ) -> None:
-        super().__init__()
-        if "fable" in model.lower():
-            raise PermissionError("Forbidden model on DSPy routes (0% Fable)")
-        self.provider: GenAiProvider = provider
-        self.model: str = model.split("/")[-1].strip() or model
-        self.daily_budget_usd: Decimal = _validate_required_daily_budget_usd(daily_budget_usd)
-        self.per_call_budget_usd: Decimal | None = None
-        if per_call_budget_usd is not None:
-            if isinstance(per_call_budget_usd, bool) or not isinstance(
-                per_call_budget_usd, Decimal
-            ):
-                raise ValueError(
-                    f"per_call_budget_usd must be a finite Decimal, got {per_call_budget_usd!r}"
-                )
-            if not per_call_budget_usd.is_finite():
-                raise ValueError(
-                    f"per_call_budget_usd must be a finite Decimal, got {per_call_budget_usd!r}"
-                )
-            if per_call_budget_usd <= Decimal("0") or per_call_budget_usd > self.daily_budget_usd:
-                raise DailyBudgetExceededError(
-                    f"per_call_budget_usd={per_call_budget_usd} must be in "
-                    f"(0, {self.daily_budget_usd}]"
-                )
-            self.per_call_budget_usd = per_call_budget_usd
-        self.cumulative_spend_usd: Decimal = Decimal(str(prior_daily_spend_usd))
-        self.lm_calls: int = 0
-        self.exceeded_error: DailyBudgetExceededError | None = None
-        self._active_instances: dict[str, tuple[Any, int]] = {}
-        self._metered_keys: set[str] = set()
-        self._cb_lock = threading.RLock()
-        self._inflight_google_reservations: dict[str, Decimal] = {}
-
-    def assert_within_budget(self, *, before_call: bool = False) -> None:
-        if self.exceeded_error is not None:
-            raise self.exceeded_error
-        breached = (
-            self.cumulative_spend_usd >= self.daily_budget_usd
-            if before_call
-            else self.cumulative_spend_usd > self.daily_budget_usd
-        )
-        if breached:
-            err = DailyBudgetExceededError(
-                f"DSPy runtime spend cap reached: cumulative_spend_usd={self.cumulative_spend_usd} "
-                f"vs daily_budget_usd={self.daily_budget_usd}"
-            )
-            self.exceeded_error = err
-            raise err
-
-    def _extract_usage_mapping(self, raw_usage: Any) -> dict[str, Any] | None:
-        if raw_usage is None:
-            return None
-        if isinstance(raw_usage, Mapping):
-            usage_dict = dict(raw_usage)
-        elif hasattr(raw_usage, "model_dump"):
-            usage_dict = dict(raw_usage.model_dump())
-        else:
-            usage_dict = {
-                key: getattr(raw_usage, key)
-                for key in (
-                    "input_tokens",
-                    "output_tokens",
-                    "prompt_tokens",
-                    "completion_tokens",
-                    "cache_read_input_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_creation",
-                    "prompt_tokens_details",
-                    "input_tokens_details",
-                )
-                if getattr(raw_usage, key, None) is not None
-            }
-        if not usage_dict:
-            return None
-        if self.provider == "anthropic":
-            raw_in = (
-                usage_dict["input_tokens"]
-                if usage_dict.get("input_tokens") is not None
-                else usage_dict.get("prompt_tokens")
-            )
-            raw_out = (
-                usage_dict["output_tokens"]
-                if usage_dict.get("output_tokens") is not None
-                else usage_dict.get("completion_tokens")
-            )
-            if raw_in is None or raw_out is None:
-                return None
-            out: dict[str, Any] = {
-                "input_tokens": int(raw_in),
-                "output_tokens": int(raw_out),
-            }
-            if usage_dict.get("cache_read_input_tokens") is not None:
-                out["cache_read_input_tokens"] = int(usage_dict["cache_read_input_tokens"])
-            if usage_dict.get("cache_creation_input_tokens") is not None:
-                out["cache_creation_input_tokens"] = int(usage_dict["cache_creation_input_tokens"])
-            if isinstance(usage_dict.get("cache_creation"), Mapping):
-                out["cache_creation"] = dict(usage_dict["cache_creation"])
-            return out
-        if self.provider == "google":
-            raw_in = (
-                usage_dict["input_tokens"]
-                if usage_dict.get("input_tokens") is not None
-                else usage_dict.get("prompt_tokens")
-            )
-            raw_out = (
-                usage_dict["output_tokens"]
-                if usage_dict.get("output_tokens") is not None
-                else usage_dict.get("completion_tokens")
-            )
-            if raw_in is None or raw_out is None:
-                return None
-            g_out: dict[str, Any] = {
-                "input_tokens": int(raw_in),
-                "output_tokens": int(raw_out),
-            }
-            details = usage_dict.get("input_tokens_details") or usage_dict.get(
-                "prompt_tokens_details"
-            )
-            if isinstance(details, Mapping) and details.get("cached_tokens") is not None:
-                g_out["input_tokens_details"] = {"cached_tokens": int(details["cached_tokens"])}
-            return g_out
-        return usage_dict
-
-    def _compute_call_cost_usd(
-        self,
-        *,
-        entry: Mapping[str, Any] | None = None,
-        outputs: Any = None,
-    ) -> Decimal:
-        raw_usage = entry.get("usage") if isinstance(entry, Mapping) else None
-        if raw_usage is None and outputs is not None:
-            raw_usage = (
-                outputs.get("usage")
-                if isinstance(outputs, Mapping)
-                else getattr(outputs, "usage", None)
-            )
-        usage_map = self._extract_usage_mapping(raw_usage)
-        if usage_map is not None:
-            cache_ttl: Literal["1h", "5m", "24h", "in_memory", "implicit"] = (
-                "5m"
-                if self.provider == "anthropic"
-                else GOOGLE_IMPLICIT_CACHE
-                if self.provider == "google"
-                else "24h"
-            )
-            with localcontext() as ctx:
-                ctx.prec = 50
-                ctx.rounding = ROUND_CEILING
-                tel = compute_prompt_cache_telemetry(
-                    usage_map,
-                    provider=self.provider,
-                    model=self.model,
-                    is_batch=False,
-                    cache_ttl=cache_ttl,
-                    is_warmup=True,
-                    daily_budget_usd=None,
-                )
-            if tel.estimated_total_cost_usd is not None:
-                return tel.estimated_total_cost_usd
-        raise ValueError("DSPy metering requires priced token usage")
-
-    def meter_entry(
-        self,
-        entry: Mapping[str, Any] | None,
-        *,
-        outputs: Any = None,
-        call_key: str | None = None,
-    ) -> Decimal:
-        key = call_key
-        if key is None and isinstance(entry, Mapping):
-            entry_uuid = entry.get("uuid")
-            key = f"uuid:{entry_uuid}" if entry_uuid else f"id:{id(entry)}"
-        if key is not None and key in self._metered_keys:
-            self.assert_within_budget(before_call=False)
-            return Decimal("0")
-
-        call_cost = self._compute_call_cost_usd(entry=entry, outputs=outputs)
-        if key is not None:
-            self._metered_keys.add(key)
-        self.lm_calls += 1
-        with localcontext() as ctx:
-            ctx.prec = max(
-                50,
-                len(self.cumulative_spend_usd.as_tuple().digits)
-                + len(call_cost.as_tuple().digits)
-                + 16,
-            )
-            ctx.rounding = ROUND_CEILING
-            self.cumulative_spend_usd = self.cumulative_spend_usd + call_cost
-        if self.per_call_budget_usd is not None and call_cost > self.per_call_budget_usd:
-            err = DailyBudgetExceededError(
-                f"DSPy per-call spend cap reached: call_cost_usd={call_cost} "
-                f"vs per_call_budget_usd={self.per_call_budget_usd}"
-            )
-            self.exceeded_error = err
-            raise err
-        self.assert_within_budget(before_call=False)
-        return call_cost
-
-    def _reserve_google_pre_call_worst_case(
-        self, call_id: str, instance: Any, inputs: dict[str, Any]
-    ) -> None:
-        nm = self.model.strip().lower().rsplit("/", 1)[-1]
-        if nm not in DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL:
-            return
-        floor = (
-            GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS
-            if nm == CANONICAL_CARBON_MODEL
-            else GEMINI4_MIN_MAX_OUTPUT_TOKENS
-        )
-        caps = [floor]
-        for src in (
-            getattr(instance, "kwargs", None),
-            inputs,
-            inputs.get("kwargs") if isinstance(inputs, Mapping) else None,
-        ):
-            caps.extend(_scan_google_overrides(src, ctx_name="callback", model=nm, nested=False))
-        wc = project_google_worst_case_usd(
-            model=nm,
-            input_bound_bytes=max(1, _estimate_dspy_payload_chars(inputs, _visited=[0])),
-            max_output_tokens=max(caps),
-        )
-        if self.per_call_budget_usd is not None and wc > self.per_call_budget_usd:
-            self.exceeded_error = err = DailyBudgetExceededError(
-                f"Google pre-call USD {wc} > per_call_budget_usd={self.per_call_budget_usd}"
-            )
-            raise err
-        with self._cb_lock, localcontext() as ctx:
-            ctx.prec, ctx.rounding = 50, ROUND_CEILING
-            if call_id in self._inflight_google_reservations:
-                self.exceeded_error = err = DailyBudgetExceededError(
-                    f"Duplicate in-flight DSPy Google call_id={call_id!r} rejected"
-                )
-                raise err
-            inflight_sum = sum(self._inflight_google_reservations.values(), Decimal("0"))
-            proj = self.cumulative_spend_usd + inflight_sum + wc
-            if proj > self.daily_budget_usd:
-                self.exceeded_error = err = DailyBudgetExceededError(
-                    f"Google pre-call worst-case reservation rejected: "
-                    f"{proj} > {self.daily_budget_usd}"
-                )
-                raise err
-            self._inflight_google_reservations[call_id] = wc
-
-    def on_lm_start(self, call_id: str, instance: Any, inputs: dict[str, Any]) -> None:
-        with self._cb_lock:
-            hist = getattr(instance, "history", None)
-            prev_len = len(hist) if isinstance(hist, list) else 0
-            self._active_instances[call_id] = (instance, prev_len)
-            self.assert_within_budget(before_call=True)
-            if self.provider == "google":
-                self._reserve_google_pre_call_worst_case(call_id, instance, inputs)
-
-    def on_lm_end(
-        self,
-        call_id: str,
-        outputs: Any | None,
-        exception: BaseException | None = None,
-    ) -> None:
-        with self._cb_lock:
-            instance, prev_len = self._active_instances.pop(call_id, (None, 0))
-            reserved_wc = self._inflight_google_reservations.pop(call_id, Decimal("0"))
-            if exception is not None:
-                if reserved_wc > Decimal("0"):
-                    with localcontext() as ctx:
-                        ctx.prec, ctx.rounding = 50, ROUND_CEILING
-                        self.cumulative_spend_usd = self.cumulative_spend_usd + reserved_wc
-                    if (
-                        self.cumulative_spend_usd > self.daily_budget_usd
-                        and self.exceeded_error is None
-                    ):
-                        self.exceeded_error = DailyBudgetExceededError(
-                            f"DSPy failed Google call conservative reservation breached cap: "
-                            f"{self.cumulative_spend_usd} > {self.daily_budget_usd}"
-                        )
-                return
-            entry: Mapping[str, Any] | None = None
-            hist = getattr(instance, "history", None) if instance is not None else None
-            if (
-                isinstance(hist, list)
-                and len(hist) == prev_len + 1
-                and not self._inflight_google_reservations
-                and isinstance(hist[-1], Mapping)
-            ):
-                entry = hist[-1]
-            metered = self.meter_entry(
-                entry,
-                outputs=outputs,
-                call_key=None if entry is not None else f"call:{call_id}",
-            )
-            if reserved_wc > Decimal("0") and metered == Decimal("0"):
-                with localcontext() as ctx:
-                    ctx.prec, ctx.rounding = 50, ROUND_CEILING
-                    self.cumulative_spend_usd = self.cumulative_spend_usd + reserved_wc
-                self.assert_within_budget(before_call=False)
 
 
 def philosophy_convergence_metric(

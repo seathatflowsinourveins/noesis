@@ -483,7 +483,7 @@ def test_eval_transport_helpers_fail_closed_and_inspect_mockllm(tmp_path: Path) 
     assert mean_metric is not None and mean_metric.value == 1.0
 
 
-def test_xerj_768d_crud_staleness_and_384d_reindex_alias_migration() -> None:
+def test_xerj_768d_bound_recall_and_384d_reindex_alias_migration() -> None:
     with pytest.raises(ValueError, match="384"):
         validate_xerj_index_dimension(
             existing_dim=384, target_dim=768, allow_inplace_overwrite=False
@@ -669,7 +669,7 @@ def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
     assert isinstance(models.get("data"), list)
 
 
-def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
+def test_synthesis_adopts_only_safe_positive_score_reflection_and_protects_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -734,7 +734,23 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
     )
     assert again.synthesized_brief.startswith("PIT synthesis")
     assert not again.models_used
-    assert audit.call_args_list == [call(repo_root=REPO_ROOT, offline=False, output_path=None)] * 2
+    response.update(metric_score=0.9, synthesized_brief="PIT-safe BIOT review")
+    checkpoint = tmp_path / "accepted" / "state.json"
+    accepted = op.synthesize_catalyst_research(
+        query="Evaluate BIOT Phase 3 AdCom safety gate",
+        events=[_event()],
+        as_of_ns=AS_OF_NS,
+        offline=False,
+        checkpoint_path=checkpoint,
+        http_transport=xerj_and_omniroute_transport,
+        env=valid_env,
+    )
+    assert accepted.synthesized_brief == "PIT-safe BIOT review"
+    assert stored_docs[-1]["body"] == accepted.synthesized_brief
+    serialized = checkpoint.read_text(encoding="utf-8")
+    assert "OMNIROUTE_API_KEY" not in serialized
+    assert valid_env["OMNIROUTE_API_KEY"] not in serialized
+    assert audit.call_args_list == [call(repo_root=REPO_ROOT, offline=False, output_path=None)] * 3
 
 
 def test_checkpoint_load_rejects_empty_and_omitted_replay_digest(tmp_path: Path) -> None:
@@ -799,7 +815,7 @@ def test_xerj_reindex_aborts_before_aliases_on_failures_or_count_mismatch() -> N
         ]
 
 
-def test_live_xerj_upsert_384d_refusal_http_404_vs_500_recall_and_staleness() -> None:
+def test_live_xerj_upsert_384d_refusal_http_404_vs_500_and_bound_recall() -> None:
     """Verify live http_transport paths for upsert (384d, 404, 500), recall, and staleness."""
     # 1. Existing 384d mapping refuses in-place overwrite without _doc PUT
     calls_384: list[tuple[str, str]] = []

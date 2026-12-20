@@ -313,7 +313,7 @@ def test_cold_import_and_ast_isolation_zero_trading_imports() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_build_direct_dspy_lm_omits_temperature_for_claude_5_models(
+def test_paid_dspy_builder_absent_and_fable_plan_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from evals import dspy_self_reflect as reflect
@@ -324,7 +324,7 @@ def test_build_direct_dspy_lm_omits_temperature_for_claude_5_models(
         reflect.resolve_dspy_transport_plan(model="anthropic/claude-fable-5-2")
 
 
-def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
+def test_dspy_gepa_bounded_sources_and_operational_timestamps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from evals import dspy_self_reflect as reflect
@@ -335,15 +335,23 @@ def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
     with pytest.raises(ValueError):
         reflect.collect_mlflow_xerj_reflection_examples()
 
-    """Gap 3: Anthropic v1 api_base, :15000 MLflow default, operational metadata timestamp
-    filtering (strictly preserving Oct 2-15 sealed holdout), and runtime BaseCallback spend cap."""
-
+    import inspect
     from datetime import UTC, datetime
 
     import evals.dspy_self_reflect as refl
-    from dspy.utils.callback import BaseCallback
     from evals.pit_seal import SealedHoldoutViolationError
 
+    assert (
+        inspect.signature(refl.compile_gepa_reflection_program).parameters["mlflow_url"].default
+        == "http://127.0.0.1:15000"
+    )
+    assert refl._sanitize_operational_doc_for_reflection(
+        {
+            "created_at_utc": "2026-11-26T04:00:00Z",
+            "nested": {"updated_at_utc": "2026-11-27T04:00:00Z", "result": 17},
+        },
+        context="operational",
+    ) == {"nested": {"result": 17}}
     cutoff = datetime(2026, 10, 2, tzinfo=UTC)
 
     def bounded(method: str, url: str, *, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -436,33 +444,6 @@ def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
         monkeypatch.setattr(refl, "_http_json_request", _mock_http_bad)
         with pytest.raises(SealedHoldoutViolationError):
             refl.collect_mlflow_xerj_reflection_examples(before_utc=cutoff)
-
-    # (c) DailyBudgetSpendCapCallback is a BaseCallback that aborts mid-compile on spend cap breach.
-    cb = refl.DailyBudgetSpendCapCallback(
-        provider="anthropic",
-        model="anthropic/claude-opus-5-5",
-        daily_budget_usd=Decimal("0.01"),
-    )
-    assert isinstance(cb, BaseCallback)
-    with pytest.raises(ValueError, match="priced token usage"):
-        cb.meter_entry({"cost": "0.0"})
-    # Claude Opus 5.5 list price is USD 4.00 / 20.00 per 1M tokens:
-    # 1,000 input ($0.004) + 100 output ($0.002) = $0.0060 <= $0.01 -> allowed.
-    cb.meter_entry(
-        {"uuid": "call-1", "usage": {"input_tokens": 1000, "output_tokens": 100}},
-    )
-    assert cb.lm_calls == 1
-    assert cb.cumulative_spend_usd == Decimal("0.0060")
-    # Duplicate metering of same uuid must not double-count.
-    cb.meter_entry(
-        {"uuid": "call-1", "usage": {"input_tokens": 1000, "output_tokens": 100}},
-    )
-    assert cb.lm_calls == 1
-    # Second call pushes total to $0.012 > $0.01 -> DailyBudgetExceededError.
-    with pytest.raises(DailyBudgetExceededError):
-        cb.meter_entry(
-            {"uuid": "call-2", "usage": {"input_tokens": 1000, "output_tokens": 100}},
-        )
 
     with pytest.raises(PermissionError):
         refl.compile_gepa_reflection_program(offline=False)

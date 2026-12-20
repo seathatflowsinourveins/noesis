@@ -530,7 +530,7 @@ def test_paid_api_fable_default_fail_closed_vs_opt_in_credit_capped_policy() -> 
             )
 
 
-def test_dspy_and_inspect_paid_api_fable_opt_in_and_runtime_per_call_metering() -> None:
+def test_dspy_refuses_fable_and_inspect_requires_opt_in_and_per_call_metering() -> None:
     # Default allow_paid_api_fable=False stays 0% Fable fail-closed in BOTH DSPy and Inspect AI.
     with pytest.raises(PermissionError):
         dsr.resolve_dspy_transport_plan(model="anthropic/claude-fable-5-2", env=_OMNI_ENV)
@@ -542,10 +542,6 @@ def test_dspy_and_inspect_paid_api_fable_opt_in_and_runtime_per_call_metering() 
         )
 
     for model in trp.PAID_API_OPT_IN_FABLE_MODELS:
-        with pytest.raises(PermissionError):
-            dsr.DailyBudgetSpendCapCallback(
-                provider="anthropic", model=model, daily_budget_usd=Decimal("2")
-            )
         with pytest.raises(PermissionError):
             dsr.run_live_dspy_reflection({}, model=model, offline=True, env=_OMNI_ENV)
 
@@ -848,38 +844,6 @@ def test_astra_p1_2_single_pass_author_snapshot_for_generators_and_stateful_iter
     )
     assert cfg_gen["model"] == "openai-api/omniroute/gemini/gemini-4-carbon"
     assert cfg_gen["max_tokens"] == 12_288
-
-
-def test_astra_p1_3_meter_entry_does_not_suppress_key_after_compute_exception(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Astra P1-3: a failed cost computation must NOT mark call_key as already metered."""
-    cb = dsr.DailyBudgetSpendCapCallback(
-        provider="anthropic",
-        model="anthropic/claude-opus-5-5",
-        daily_budget_usd=Decimal("2.00"),
-        per_call_budget_usd=Decimal("0.50"),
-    )
-    attempts = {"n": 0}
-
-    def _flaky_cost(**_kwargs: Any) -> Decimal:
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise ValueError("transient usage parse failure")
-        return Decimal("1.00")
-
-    monkeypatch.setattr(cb, "_compute_call_cost_usd", _flaky_cost)
-
-    with pytest.raises(ValueError, match="transient usage parse failure"):
-        cb.meter_entry({"usage": {}}, call_key="retry-key-x")
-    assert cb.lm_calls == 0
-    assert cb.cumulative_spend_usd == Decimal("0")
-
-    # Retry with the same call_key MUST meter the $1.00 cost and enforce the $0.50 per-call cap.
-    with pytest.raises(DailyBudgetExceededError, match="per-call spend cap"):
-        cb.meter_entry({"usage": {}}, call_key="retry-key-x")
-    assert cb.lm_calls == 1
-    assert cb.cumulative_spend_usd == Decimal("1.00")
 
 
 # ---------------------------------------------------------------------------
@@ -1650,6 +1614,14 @@ def test_w4_sentinel_3_final_edge_cases_toctou_ttl_rank_and_json_string_framing(
     assert cts.calls == 1
     assert cts_descs == ["short"]
 
+    for bad_cache in (
+        {"ttl": "7d"},
+        {"custom_ttl": "24h"},
+        SimpleNamespace(ttl="24h"),
+        {"key": "opaque"},
+    ):
+        with pytest.raises(PermissionError):
+            dsr._assert_dspy_cache_ttl_allowed(bad_cache, receipt_ttl="1h", context="offline")
     for control in (
         {"retention": "5m", "ttl": "24h"},
         [{"mode": "off", "ttl": "24h"}],
