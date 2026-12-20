@@ -640,21 +640,15 @@ adr = "ADR-0027"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
+# Item 1435, 2026-12-20 UTC. Removed TV SIP capture, turning-point manifests,
+# subsecond ignition and the remaining grader. The desk found no consumers.
 [files."src/tier0_sota/tv/post_alert_sota_cockpit.py"]
 how = "integrate"
 upstream = "polars"
 adr = "ADR-0056"
 secondary_upstreams = ["duckdb", "pydantic", "pandas_market_calendars"]
-feature = "Read-only 5-tab SOTA post-alert performance, early meta-trend universe ranker, Rule-612 safety telemetry, pure-upstream TV catalog, and Track 1/2 midpoint shadow & legacy retirement scoreboard data engine backing the native Marimo Operate-mode cockpit"
+feature = "Read-only 5-tab SOTA post-alert performance, early meta-trend universe ranker, Rule-612 safety telemetry, pure-upstream TV catalog, and historical Track 1/2 scoreboard with the shadow feed marked retired"
 why = "Composes Polars, read-only locked-down DuckDB, Pydantic v2, and NYSE session calendars while delegating all Rule-612 risk math to immutable risk.py without custom HTML/JS or broker calls"
-
-[files."src/tier0_sota/tv/upstream_vs_custom_ab.py"]
-how = "integrate"
-upstream = "scipy"
-adr = "ADR-0055"
-secondary_upstreams = ["numpy", "pydantic", "pandas_market_calendars", "pinescript-mcp"]
-feature = "Strict-PIT paired causal A/B pruning engine comparing pure-upstream TradingView signals against legacy custom proxies using clustered bootstrap, Wilson 95% CI, Bonferroni 2-track FWER, exact Decimal money math, and keyed HMAC-SHA256 replay verification"
-why = "Delegates statistical inference, NYSE 24x5 session calendars, and Pine built-in verification to pinned SciPy/NumPy/Pydantic/pandas_market_calendars/pinescript-mcp upstreams while keeping risk.py immutable"
 
 [files."src/tier0_sota/tv/tv_indicator_layout_manifest.py"]
 how = "integrate"
@@ -664,14 +658,6 @@ secondary_upstreams = ["pinescript-mcp"]
 feature = "Machine-verifiable pure-upstream TradingView indicator-to-layout manifest and Pine v6 (ta/14) static auditor enforcing <150 LOC, <=16/64 plot slots, mtf_delays_ignition=false, 5 Screener Data Window plot contracts, and fail-closed risk.py immutability"
 why = "Enforces strict zero-self-invention admission verification against upstream-map.toml and MIT pinescript-mcp==0.7.7 catalogs with fail-closed paper-only and zero-CDP invariants"
 
-[files."src/tier0_sota/tv/midpoint_passive_shadow.py"]
-how = "integrate"
-upstream = "hftbacktest"
-adr = "ADR-0055"
-secondary_upstreams = ["duckdb", "polars", "pandera", "pydantic", "numpy"]
-feature = "Opt-in Track-2 midpoint-passive (E2_MID_15S + B0) shadow telemetry adapter, Rust hftbacktest==2.4.4 L1 queue/latency passive GTX replay engine (sub-penny 0.0001 tick precision, RiskAdverse/PowerProb/LogProb queue models, IntpOrderLatency), Pandera Polars SIP schema gate, and locked-down DuckDB store with Track-1 fail-closed enforcement and sealed holdout firewall (paper_only=True, order_eligible=False)"
-why = "Delegates Track-2 passive midpoint queue/latency execution replay, DataFrame schema validation, and locked-down telemetry storage to pinned Rust hftbacktest, Pandera, Polars, DuckDB, Pydantic v2, and NumPy without mutating live/paper execution defaults"
-
 [files."src/tier0_sota/tv/dec16_live_capture_adapter.py"]
 how = "integrate"
 upstream = "pydantic"
@@ -679,14 +665,6 @@ adr = "ADR-0055"
 secondary_upstreams = ["polars", "duckdb"]
 feature = "Wave 41D disjoint Dec 16 live capture adapter: Track-2 (< $10) early-ignition slot reservation and non-executable shadow presets, normalized paper TCA causal quote provenance audit, locked-down DuckDB + atomic Polars Parquet 10-field W39D NBBO/shadow sidecar with backward-compatible 30-col LEFT JOIN, and fail-closed read-only WSL 24x5 SQLite alert-ledger durability/pre-#398 regression guard (paper_only=True, order_eligible=False)"
 why = "Closes the three Dec 16 live capture gaps using strictly pinned Pydantic v2, Polars, DuckDB, and stdlib sqlite3/decimal without colliding with open PRs or mutating immutable risk.py"
-
-[files."src/tier0_sota/tv/turning_point_meta_trend_manifest.py"]
-how = "integrate"
-upstream = "pandera"
-adr = "ADR-0058"
-secondary_upstreams = ["polars", "duckdb", "pydantic", "river", "skchange", "pinescript-mcp"]
-feature = "Wave 48B pure-upstream TurningPointMetaTrendManifest strictly composing subsecond_ignition.py (river ADWIN + skchange PELT/CUSUM + Lee-Ready/CKS-OFI/VPIN/sweep + #468 early-RTH TOD Track 1/2 + SkchangeBackendStatus) and tv_indicator_layout_manifest.py (TradingView/ta/14, STD;VWAP, SVP, STD;Volume, STD;Volume%1Delta) with lazy Pandera Polars validation, 6 explicit TurningPointRegime states, post-decision-only MTF telemetry (mtf_delays_ignition=false), 5-scenario Rule-612 lossless order-preset routing via immutable risk.py, and UTC+ET sealed holdout firewall (paper_only=True, order_eligible=False)"
-why = "Unifies sub-second turning-point/one-sided-pressure detection, official TradingView upstream layout verification, and immutable Rule-612 scenario routing via pinned Pandera, Polars, DuckDB, Pydantic v2, river, and skchange with zero custom indicator re-invention"
 
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
@@ -1021,30 +999,6 @@ secondary_upstreams = ["grafana", "prometheus"]
 feature = "Portable live-probed native dashboard manifest generator using environment-resolved manifest paths and configurable OpenBB loopback URL"
 why = "Eliminates hardcoded home or drive paths when auditing upstream dashboard surfaces"
 
-[files."src/tier0_sota/tv/subsecond_ignition.py"]
-how = "integrate"
-upstream = "polars"
-adr = "ADR-0055"
-secondary_upstreams = ["duckdb", "pydantic", "river", "skchange", "nautilus_trader"]
-feature = "Unified sub-second (1s/5s/15s/60s) ignition with strict PIT Lee-Ready (quote_ts < trade_ts), Cont-Kukanov-Stoikov OFI, sweep streaks, VPIN, causal river ADWIN + skchange regime changepoints, Track 1/Track 2 split, POST_INCENTIVE_CHASE_REJECT, non-blocking MTF agreement, and <1e-9 Polars/DuckDB cross-sectional ranking parity"
-why = "Eliminates minute-bar MTF ignition lag and bloated ad-hoc scanners using pinned Polars, DuckDB ASOF JOIN, river/skchange changepoints, and immutable risk.py delegation"
-
-[files."src/tier0_sota/tv/post_alert_grader.py"]
-how = "integrate"
-upstream = "duckdb"
-adr = "ADR-0055"
-secondary_upstreams = ["polars", "pydantic", "pandas-market-calendars", "optuna", "skfolio", "mlflow"]
-feature = "Single canonical append-only DuckDB/Parquet SQL ASOF JOIN + exact Decimal post-alert forward decay grader (T+5s..T+60m, MFE/MAE, Rule-612 survival, TRUE_EARLY_META_TREND vs POST_INCENTIVE_CHASE_TRAP vs FALSE_ALARM_NOISE, FIT <= 2026-10-01 & sealed holdout 2026-10-02..2026-10-15 enforcement, and fail-closed Optuna/skfolio/MLflow compounding tuner payload)"
-why = "Consolidates scattered post-alert outcome graders into one fail-closed append-only DuckDB ASOF JOIN SSOT with Track 1/Track 2 promotion-gate enforcement"
-
-[files."src/tier0_sota/tv/sip_alert_outcome_capture.py"]
-how = "integrate"
-upstream = "alpaca-py"
-adr = "ADR-0056"
-secondary_upstreams = ["duckdb", "polars", "pydantic", "exchange_calendars"]
-feature = "Wave 32/48D real-SIP alert-time NBBO (Sort.DESC limit=1) + attested 1m forward bar capture, Polars +5m/+15m/+30m/+60m windowing, collared STOP_LIMIT exposure, 6/6 Borrow/SSR fail-closed router with narrow XNYS calendar telemetry, synthetic-duplicate promotion ban, and per-track Wilson CI + >=20 NYSE session + monotonic chase-penalized expectancy + CPCV PBO < 0.50 readiness anchored on canonical post_alert_grader (#468)"
-why = "Closes all 5 P0s from the Wave 31 3-Lab stress-test and Wave 47A hardening using strictly pinned alpaca-py, DuckDB, Polars, Pydantic v2, and NYSE session calendars while delegating Rule-612 risk math to immutable risk.py and canonical readiness thresholds to post_alert_grader"
-
 [files."src/tier0_sota/tv/cv_e2e_verifier.py"]
 how = "integrate"
 upstream = "pydantic"
@@ -1052,22 +1006,6 @@ adr = "ADR-0038"
 secondary_upstreams = ["playwright", "mss", "opencv-python-headless", "rapidocr"]
 feature = "Fail-closed read-only ADR-0038 3-stage Computer Vision E2E verification runner contract (Playwright/mss zero-CDP capture -> OpenCV/RapidOCR pixel+badge+leak audit -> off-hot-path banked-API VLM structured JSON verdict)"
 why = "Enforces real visual verification across TradingView.app, FINOS :1420, and Marimo :2719 with zero CDP :9223, zero raw sockets, and zero hot-path LLM SDK imports"
-
-[files."src/tier0_sota/tv/post_alert_performance_monitor.py"]
-how = "integrate"
-upstream = "duckdb"
-adr = "ADR-0056"
-secondary_upstreams = ["polars"]
-feature = "Read-only paper-only post-alert performance monitor (tier0.alert-after-performance.v1) separating TRUE_EARLY_META_TREND from POST_INCENTIVE_CHASE_TRAP and FALSE_ALARM_NOISE with chronological bar-open stop checks, exact Decimal lossless-tier excursion math, and per-track Optuna compounding calibration feeds"
-why = "Delegates DuckDB/Parquet alert archival ingestion and tabular analytics to pinned DuckDB and Polars upstreams while verifying immutable risk.py SHA-256 and strict PIT causal denominator hygiene"
-
-[files."src/tier0_sota/tv/alert_after_compounding_optimizer.py"]
-how = "integrate"
-upstream = "optuna"
-adr = "ADR-0056"
-secondary_upstreams = ["mlflow", "skfolio", "ml4t-diagnostic", "pandas-market-calendars", "polars", "pydantic", "scipy"]
-feature = "Read-only paper-only causal purged walk-forward optimizer (tier0.tv-alert-after-compounding-calibration.v1) wired directly to canonical post_alert_grader (#468), calibrating tiered lossless auto-handle trailing and early->after confirmation bounds via Optuna TPESampler, skfolio CombinatorialPurgedCV PBO falsification, NYSE session/coverage/monotonic chase-trap gates, exact Decimal TCA-parity expectancy, and local file-backed MLflow logging"
-why = "Delegates TPE hyperparameter search, purged combinatorial cross-validation, PBO/DSR falsification, NYSE trading-day counting, tabular telemetry, and local experiment tracking strictly to pinned Optuna, skfolio, ml4t-diagnostic, pandas-market-calendars, Polars, Pydantic, SciPy, and MLflow upstreams while enforcing canonical post_alert_grader (#468) parity and immutable risk.py SHA-256"
 
 
 # Wave 63 Zero-Self-Invention Mandatory Provenance Map (83 evals/ + scripts/ files)
