@@ -42,9 +42,9 @@
     "targeted_selective_claude": {
       "runtime": "claude-code",
       "family": "anthropic",
-      "model": "claude-opus-5-5",
+      "model": "claude-opus-5-6",
       "fast_mode": false,
-      "noesis_pinned_version": "2.1.347",
+      "noesis_pinned_version": "2.1.354",
       "peer_wave26_live_version": "2.1.348",
       "native_workflows": [
         "/code-review",
@@ -292,7 +292,7 @@
         {
           "name": "claude-code",
           "package": "claude-code",
-          "pinned_version": "2.1.347",
+          "pinned_version": "2.1.354",
           "peer_wave26_version": "2.1.348",
           "upstream_repo_url": "https://github.com/anthropics/claude-code",
           "upstream_map_layer": "L9",
@@ -459,7 +459,7 @@
       "required_native_review_rubric": [
         "Verify REVIEW.md invariants across all 8 supported runtimes with 0 custom hook blocks.",
         "Confirm 6/6 stdio MCP parity (codebase-memory, edgartools, nautilus-engine, xerj) and 16/16 disabled write tools.",
-        "Verify canonical SOTA models only (gemini-4-neon, gpt-6.3-astra, claude-opus-5-5).",
+        "Verify canonical SOTA models only (gemini-4-neon, gpt-6.3-astra, claude-opus-5-6, claude-sonnet-5-6).",
         "Reject legacy models, banned third-party wrappers, 7-day cooldown bypasses, and unpinned GitHub Actions."
       ],
       "required_ci_gates": [
