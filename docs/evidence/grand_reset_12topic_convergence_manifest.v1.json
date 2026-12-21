@@ -15,7 +15,7 @@
     ]
   },
   "executed_grand_reset_milestones_2026_12_21": {
-    "noesis_e2e_evidence_rego_pr": "seathatflowsinourveins/noesis#614 (merged e1886659e56981c9156c7abcbf0b24655283bb89)",
+    "noesis_e2e_evidence_rego_reverted": "seathatflowsinourveins/noesis#614 (e1886659) reverted by #615 (194ee1a8147bc76a487cf393ce1e20691ba21566) after R614 post-merge review (4 P1s: submitter self-attestation, 90/218 surviving mutations, no CI consumer); active gates restored to policy/live_surface.rego (129/129) + W63 provenance/firewall + verify_lane_wiring",
     "mac_monolith_retirement_pr": "seathatflowsinourveins/mac-sota-ecosystem#120 (merged 1c60abd92ea517af1bf6ecf6e3e02287eceb6f64, -3,749 LOC / -9,624 lines, ratchet_cap 4->3)",
     "prior_phase0_merged_prs": [
       "seathatflowsinourveins/agy-sota-convergence#122",
