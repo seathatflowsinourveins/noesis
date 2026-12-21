@@ -415,10 +415,10 @@
       },
       {
         "upstream": "open-policy-agent/opa",
-        "locked_in_repo": "1.23.3 (mise.lock, noesis#621; mise.toml allows 1.23)",
+        "locked_in_repo": "1.23.0 at main b9c17051e19c (mise.lock; mise.toml allows 1.23). noesis#621 raised the lock to 1.23.3 and noesis#622 reverted it.",
         "observed_live_2026_12_21": "v1.23.3",
         "spdx": "Apache-2.0",
-        "cooldown_status": "in_sync"
+        "cooldown_status": "locked_below_observed_after_revert_noesis_622"
       },
       {
         "upstream": "jdx/fnox",
