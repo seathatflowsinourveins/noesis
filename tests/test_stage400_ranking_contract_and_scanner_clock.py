@@ -3616,6 +3616,12 @@ def test_a_500_symbol_ranking_still_loads_the_feedback_policy_once(
 
 def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverScanner:
     """``ExtremeMoverScanner`` over generated bars and snapshots: no broker, no network."""
+    from zoneinfo import ZoneInfo
+
+    midnight = datetime.combine(
+        scanner._session_day(now_utc), datetime.min.time(), ZoneInfo("America/New_York")
+    )
+    prior = scanner.previous_xnys_trading_day(midnight.date())
     # Twenty bars: enough for the scan to produce entries.
     count = 20
     bars_start = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=count)
@@ -3638,7 +3644,7 @@ def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverS
                 timestamp=now_utc, bid_price=px - 0.02, ask_price=px + 0.02
             ),
             daily_bar=SimpleNamespace(
-                timestamp=scanner._session_day(now_utc),
+                timestamp=midnight,
                 open=prev,
                 high=px + 0.2,
                 low=px - 0.2,
@@ -3649,7 +3655,7 @@ def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverS
             previous_daily_bar=SimpleNamespace(
                 close=prev,
                 volume=volume * 0.4,
-                timestamp=scanner.previous_xnys_trading_day(scanner._session_day(now_utc)),
+                timestamp=datetime.combine(prior, midnight.timetz()),
             ),
         )
 
