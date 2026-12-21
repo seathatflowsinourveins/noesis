@@ -208,7 +208,8 @@ tv_pine_ci() {
   (
     cd "${TIER0_REPO_ROOT}"
     uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py \
-      tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py
+      tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py \
+      tests/test_w61_pine_isticks_guard.py
   )
 }
 

@@ -4790,6 +4790,25 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
         assert valid["mcp_parity"]["local_mcp_parity"][component]["status"] != "VERIFIED_PASS"
     assert attested["cloud_pine_all_sha256_matched"] is True
     assert attested["cloud_pine_compiles"][name]["sha256_matches_cloud"] is True
+    synced = "VERIFIED_LIVE_CLOUD_SYNC"
+    login = dict(ok, cloud_compiler_status=synced)
+    for change, expected in (
+        ({}, synced),
+        ({"official_tv_mcp": dict(login, authenticated=False)}, "FAILED"),
+        ({"official_tv_mcp": dict(login, status="FAILED")}, "FAILED"),
+        ({"official_tv_mcp": dict(login, endpoint=None)}, "FAILED"),
+        ({"pine_cloud_validations": {}}, "FAILED"),
+        ({"pine_cloud_validations": {name: dict(passed, error_count=1)}}, "FAILED"),
+        ({"scripts": {name: {"status": "FAILED"}}}, "FAILED"),
+    ):
+        with subtests.test(compiler=change):
+            cloud = baseline | {"official_tv_mcp": login} | change
+            conv = tickets.build_tv_upstream_sota_convergence_manifest(
+                {}, pine_shas=synced_shas, tv_cloud_sync=cloud, now_utc=now
+            )
+            official = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
+            assert official["cloud_compiler_status"] == expected
+            assert official["cloud_pine_all_sha256_matched"] is (expected == synced)
     for change in (
         {"status": "FAILED"},
         {"errors": ["failed"]},
@@ -4849,6 +4868,7 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
                             "authenticated": False,
                             "status": "FAILED",
                             "checked_at_utc": stamp,
+                            "cloud_compiler_status": synced,
                         }
                     }
                 )
@@ -4863,6 +4883,7 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
                 write=False,
             )
             assert updated["official_tv_mcp"]["authenticated"] is False
+            assert updated["official_tv_mcp"]["cloud_compiler_status"] == "FAILED"
             assert tickets._summarize_tv_cloud_mcp_sync(updated)["compiled_pass_count"] == 0
 
     for nested in (

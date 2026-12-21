@@ -51,6 +51,9 @@ def test_justfile_tv_tickets_defaults_to_alpaca_paper_1000() -> None:
     # The console must not invoke the root recipe's network-capable fallback.
     console = (REPO_ROOT / "scripts" / "tv_console.sh").read_text(encoding="utf-8")
     pine_console = console.split("tv_pine_ci() {", 1)[1].split("\n}", 1)[0]
+    powershell = (REPO_ROOT / "scripts/tv_console.ps1").read_text(encoding="utf-8")
+    status = powershell.split("function tv-mcp-status {", 1)[1].split("\n}", 1)[0]
+    guide = (REPO_ROOT / "src/tier0_sota/tv/REVIEW.md").read_text(encoding="utf-8")
     assert "uv run --offline --no-sync pytest -q" in pine_console
     assert "uvx" not in pine_console
     assert "just pine-ci" not in pine_console
@@ -60,7 +63,10 @@ def test_justfile_tv_tickets_defaults_to_alpaca_paper_1000() -> None:
         "tests/test_tv_pine_v6_and_bridge.py",
         "tests/test_zero_self_invention_strategies.py",
         "tests/test_wave38_tv_ta14_and_layout_manifest.py",
+        "tests/test_w61_pine_isticks_guard.py",
     ):
         assert suite in pine_console
+        assert suite in status
+        assert suite in guide.split("## Required Verification Commands", 1)[1]
     assert 'TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"' in just_text
     assert "else { '1000' }" in just_text

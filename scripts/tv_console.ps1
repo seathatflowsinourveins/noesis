@@ -131,7 +131,7 @@ function tv-mcp-status {
     if ($LASTEXITCODE -ne 0) { throw "nautilus_mcp_server --smoke exited with code $LASTEXITCODE" }
     Write-Host "[MCP-TV-OFFICIAL] https://mcp.tradingview.com/mcp (personal OAuth 2.1) auth=unverified layout=unverified alerts=unverified" -ForegroundColor Cyan
     Write-Host "[MCP-PINE-LOCAL] pinescript-mcp==0.7.7 offline catalog only. Verify study alerts and layout in Supercharts." -ForegroundColor Cyan
-    Write-Warning "Avoid just pine-ci for offline checks. Its uvx --from pinescript-mcp==0.7.7 fallback can download code. Use uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py"
+    Write-Warning "Avoid just pine-ci for offline checks. Its uvx --from pinescript-mcp==0.7.7 fallback can download code. Use uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py tests/test_w61_pine_isticks_guard.py"
 }
 
 function Resolve-Tier0PublisherOutDir {

@@ -7205,6 +7205,8 @@ def _cloud_evidence(
         entry["sha256_matches_cloud"] = name not in failed
         if "runtime_verified_today" in entry and name in failed:
             entry["runtime_verified_today"] = False
+    if "cloud_compiler_status" in official and (not authenticated or not verified or failed):
+        official["cloud_compiler_status"] = "FAILED"
     return official, authenticated, verified
 
 

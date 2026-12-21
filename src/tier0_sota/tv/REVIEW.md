@@ -62,6 +62,7 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 ### 8. P1 blocking gate for the two-pane chart
 
 These measurements are desk policy for the `1s` and `1m` views. Check the actual saved layout in Supercharts. Use a full-window image with identity, balances and order details hidden. An absent image leaves the layout unverified.
+Run [the tick-chart guard](../../../tests/test_w61_pine_isticks_guard.py) before checking the saved layout.
 
 1. Give the price pane at least 65% of chart height. Keep native `STD;VWAP` as the only VWAP line. Leave `i_plot_vwap=false` and `i_show_card=false`. Keep the Session Volume Profile on the right at up to 20% width. Overlay native volume at the bottom of the price pane with a target height of 15% and a maximum of 20%.
 2. Use one lower pane, at most 35% high, containing only `STD;Volume%1Delta`. [Volume Delta](https://www.tradingview.com/support/solutions/43000725057-volume-delta/) estimates pressure from intrabar prices and volume. Do not interpret it as a venue trade classification. Keep Technical Ratings and Relative Volume at Time out of lower panes.
@@ -77,12 +78,12 @@ Check that rows and the catalog links survive. A catalog URL alone supplies no e
 ## Required Verification Commands
 
 Use the checked-in catalog fixture for offline validation. The root `just pine-ci` recipe can fetch the
-pinned package on a cache miss. The console's `tv_pine_ci` runs the three suites directly with
+pinned package on a cache miss. The console's `tv_pine_ci` runs the four suites directly with
 [uv offline mode](https://docs.astral.sh/uv/reference/cli/#uv-run--offline).
 
 ```bash
 shasum -a 256 src/tier0_sota/risk.py
-uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py
+uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py tests/test_w61_pine_isticks_guard.py
 just tv-e2e
 uv run --no-sync pytest -q tests/test_tv* tests/test_sota_upstream_convergence_gate.py
 uv run --no-sync python scripts/sota_upstream_convergence_gate.py --report-only --json
