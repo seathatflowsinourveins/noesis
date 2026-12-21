@@ -665,9 +665,20 @@ def _supervise(
     trade_updates: bool = False,
     session: str = "PRE_MARKET",
     minute_et: int = 11 * 60,
+    constants: dict[str, Any] | None = None,
+    data_client: Any = None,
 ) -> SimpleNamespace:
     """``run_execution`` over the simulators; ``cadence`` 0 runs a coverage pass on every tick."""
     scan_doc = tiers._scan_with_one_mover(session, "LONG")[0] if scan else None
+    merged_constants: dict[str, Any] = {
+        "GUARD_REST_POLL_SECS": 0.0,
+        # Pin REST price fallback well past slow-runner tick jitter unless a test explicitly
+        # opts in via ``constants``, so default _FreshQuotes(100.0) cannot ratchet non-100 guards.
+        "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
+        "_minute_of_day_et": lambda _now: minute_et,
+    }
+    if constants:
+        merged_constants.update(constants)
     return tiers._run_p3_supervisor(
         root,
         sims,
@@ -677,9 +688,10 @@ def _supervise(
         cadence=cadence,
         scan_doc=scan_doc,
         trade_updates=trade_updates,
+        data_client=data_client,
         # The time of day is fixed: from 15:50 New York time the margin trim reads its own
         # pair in the regular session, and a run must not depend on the hour it is run at.
-        constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: minute_et},
+        constants=merged_constants,
     )
 
 
@@ -7995,3 +8007,67 @@ def test_a_lane_full_through_the_close_has_its_last_skipped_trim_start_on_record
         farm, guards, session="AFTER_HOURS", now_utc=passes[-1] + timedelta(seconds=2)
     )
     assert after_close == [] and len(sim.call_log) == calls
+
+
+def test_supervise_rest_keepalive_fallback_opt_in_drives_guard_deterministically(
+    tmp_path: Path,
+) -> None:
+    """_supervise pins REST fallback by default and exercises keepalive deterministically on opt-in.
+
+    1. Default _supervise pins GUARD_PRICE_REST_FALLBACK_SECS well above wall-clock jitter so a
+       slow runner crossing the 2.0 s production threshold does not poll default _FreshQuotes(100.0)
+       and ratchet an AMD 50.00 guard's stop above broker price.
+    2. Opting in with GUARD_PRICE_REST_FALLBACK_SECS=0.0 and a matching quote client drives the
+       REST keepalive path deterministically with zero faults and intact stop coverage.
+    """
+    # Part 1: Default _supervise resists a simulated 10 s slow-runner monotonic stall.
+    sims_default = _resting_sims()
+    sim_default = sims_default[_ACCOUNT]
+    sim_default.open_position("AMD", 10, "50.00")
+
+    def age_guard_clock(ctx: SimpleNamespace) -> None:
+        ctx.guards["AMD"].supervised_since_mono -= 10.0
+
+    run_default = _supervise(
+        tmp_path / "default-pinned",
+        sims_default,
+        {1: age_guard_clock},
+        ticks=4,
+    )
+    assert run_default.status["data_plane"]["rest_polls"] == 0
+    assert run_default.status["supervision_faults"]["rest_poll"] == 0
+    assert tiers._stop_cover_qty(sim_default, "AMD") == 10
+
+    # Part 2: Explicit opt-in with GUARD_PRICE_REST_FALLBACK_SECS=0.0 exercises REST keepalive.
+    sims_opt_in = _resting_sims()
+    sim_opt_in = sims_opt_in[_ACCOUNT]
+    sim_opt_in.open_position("AMD", 10, "50.00")
+    sim_opt_in.set_price("AMD", "50.50")
+
+    class _AmdQuotes:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
+            self.calls += 1
+            symbols = request.symbol_or_symbols
+            wanted = [symbols] if isinstance(symbols, str) else list(symbols)
+            quote = SimpleNamespace(bid_price=50.50, ask_price=50.51, timestamp=datetime.now(UTC))
+            return dict.fromkeys(wanted, quote)
+
+    quotes = _AmdQuotes()
+    run_opt_in = _supervise(
+        tmp_path / "opt-in-rest",
+        sims_opt_in,
+        {},
+        ticks=4,
+        constants={"GUARD_PRICE_REST_FALLBACK_SECS": 0.0, "GUARD_REST_POLL_SECS": 0.0},
+        data_client=quotes,
+    )
+    assert quotes.calls >= 1
+    assert run_opt_in.status["data_plane"]["rest_polls"] >= 1
+    assert run_opt_in.status["supervision_faults"]["rest_poll"] == 0
+    guard = run_opt_in.ctx.guards["AMD"]
+    assert guard.last_price_source == "REST_QUOTE"
+    assert guard.last_price == Decimal("50.50")
+    assert tiers._stop_cover_qty(sim_opt_in, "AMD") == 10

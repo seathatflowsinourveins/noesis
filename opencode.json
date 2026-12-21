@@ -358,6 +358,56 @@
           "action": "edgartools_*",
           "resource": "*",
           "effect": "deny"
+        },
+        {
+          "action": "tradingview_cancel_paper_orders",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_close_paper_positions",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_create_paper_account",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_delete_alert",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_delete_watchlist",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_initiate_paper_account",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_modify_paper_order",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_place_paper_order",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_remove_from_watchlist",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_update_paper_position_brackets",
+          "resource": "*",
+          "effect": "deny"
         }
       ]
     }
