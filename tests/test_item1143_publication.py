@@ -112,23 +112,14 @@ def test_post_visibility_publication(directory, monkeypatch, hour):
     assert [(directory / f).read_bytes() for f in (RANKED, BOARD)] == before
     ranked = snapshot["ranked_df"]
     assert "same_session_minutes" in ranked["tod_rvol_source"].to_list()
-    # Create a prior-schema publication with the real writer and receipt.
-    commit = ranker._commit
-
-    def legacy(path, raw, identity, frame, board, **kwargs):
-        return commit(path, raw, identity, frame.drop("tod_rvol_source"), board, **kwargs)
-
-    monkeypatch.setattr(ranker, "_commit", legacy)
-    _scan(directory, now)
-    assert "tod_rvol_source" not in pl.read_parquet_schema(directory / RANKED)
+    # A different release must not accept or rewrite the previous generation.
+    monkeypatch.setattr(ranker, "resolve_running_code_digest", lambda: "cd" * 32)
     for engine in ("polars", "duckdb"):
         prior = ranker.load_live_all_market_5pillar_snapshot(
             directory.parent, now_utc=now, engine=engine
         )
-        assert prior["source_path"] == "PARQUET_LIVE"
-        restored = prior["ranked_df"]
-        assert set(restored["tod_rvol_source"]) == {"unknown"}
-        assert restored.drop("tod_rvol_source").equals(ranked.drop("tod_rvol_source"))
+        assert prior["source_path"] == "UNAVAILABLE"
+    assert [(directory / f).read_bytes() for f in (RANKED, BOARD)] == before
 
 
 def test_unavailable_and_cli_preservation(directory, capsys):
@@ -376,10 +367,11 @@ def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch
         assert altered["source_path"] == expected and altered["last_price"] is None
         assert altered["as_of_utc"] == (stamp or None)
         assert altered["price_observed_at_utc"] == observed.isoformat()
-    legacy.write_parquet(paths[0], metadata=metadata)
-    record[RANKED] = hashlib.sha256(paths[0].read_bytes()).hexdigest()
-    receipt.write_text(json.dumps(record))
-    assert load(directory.parent)["source_path"] == "UNAVAILABLE"
+    for incomplete in (legacy, frame.drop("tod_rvol_source")):
+        incomplete.write_parquet(paths[0], metadata=metadata)
+        record[RANKED] = hashlib.sha256(paths[0].read_bytes()).hexdigest()
+        receipt.write_text(json.dumps(record))
+        assert load(directory.parent)["source_path"] == "UNAVAILABLE"
     legacy.write_parquet(paths[0])
     ranker.build_sector_rotation_board(legacy).write_parquet(paths[1])
     receipt.unlink()

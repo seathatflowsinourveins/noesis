@@ -2568,15 +2568,6 @@ def load_live_all_market_5pillar_snapshot(
         identity.update(observed_snapshots=observed, below_sweep_floor=below)
         content = [(directory / name).read_bytes() for name in _FILES]
         ranked, board = (pl.read_parquet(data) for data in content)
-        if "tod_rvol_source" not in ranked.columns:
-            # Only upgrade the exact previous schema. Keep verification of the
-            # original bytes, generation and receipt below intact.
-            schema = _empty_ranked_df().drop("tod_rvol_source").schema
-            if ranked.schema != schema:
-                return result
-            ranked = ranked.with_columns(pl.lit("unknown").alias("tod_rvol_source")).select(
-                RANKED_OUTPUT_COLUMNS
-            )
         expected = {**identity, "row_count": ranked.height, "board_count": board.height}
         metadata = json.dumps(expected, sort_keys=True)
         for name, data in zip(_FILES, content, strict=True):
