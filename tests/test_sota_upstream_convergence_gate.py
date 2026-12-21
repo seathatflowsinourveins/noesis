@@ -1344,12 +1344,12 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     claude_cfg = json.loads(claude_raw)
     assert "hooks" not in claude_cfg
     perms = claude_cfg["permissions"]
-    assert perms.get("defaultMode") in (None, "default", "plan", "acceptEdits", "bypassPermissions")
+    assert perms.get("defaultMode") in (None, "default", "plan", "acceptEdits")
     assert perms["ask"] == []
     deny_list = perms["deny"]
     assert isinstance(deny_list, list) and all(isinstance(d, str) and d.strip() for d in deny_list)
     deny_rules = set(deny_list)
-    assert len(deny_list) == len(deny_rules) == 77
+    assert len(deny_list) == len(deny_rules) == 86
     assert all(rule.partition("(")[0] != "Write" for rule in deny_rules)
     expected_section5_mcp_denies = {
         "mcp__codebase-memory__delete_project",
@@ -1390,6 +1390,15 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
         "Bash(gh api *merge*)",
         *expected_section5_mcp_denies,
         *expected_control_file_denies,
+        "mcp__mlflow__create_experiment",
+        "mcp__mlflow__create_run",
+        "mcp__mlflow__delete_experiment",
+        "mcp__mlflow__delete_run",
+        "mcp__mlflow__link_traces_to_run",
+        "mcp__mlflow__rename_experiment",
+        "mcp__mlflow__restore_experiment",
+        "mcp__mlflow__restore_run",
+        "mcp__mlflow__update_experiment",
     }.issubset(deny_rules)
     assert not any("~/" in entry for entry in expected_control_file_denies)
     sandbox = claude_cfg["sandbox"]
@@ -1410,6 +1419,16 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     assert "--no-ignore" in rules_args and "hidden" in rules_args
 
     # Verify Stage 3 & Architecture Layer MLflow loopback port aligns on :15000 (never stale :5000).
+    lanes = REPO_ROOT / ".claude" / "mcp-lanes"
+    sim = json.loads((lanes / "sim.mcp.json").read_text(encoding="utf-8"))
+    research = json.loads((lanes / "research-plugins.mcp.json").read_text(encoding="utf-8"))
+    mlflow = sim["mcpServers"]["mlflow"]
+    assert mlflow == research["mcpServers"]["mlflow"]
+    assert mlflow["type"] == "stdio"
+    assert mlflow["command"] == "uvx"
+    assert mlflow["env"]["MLFLOW_MCP_TOOLS"] == "experiments,runs"
+    assert mlflow["env"]["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:15000"
+    assert mlflow["env"]["MLFLOW_TRACKING_DISABLE_TELEMETRY"] == "true"
     loop_doc = (REPO_ROOT / "docs" / "COMPOUNDING_SELF_REFLECTION_LOOP.md").read_text("utf-8")
     assert ":5000" not in loop_doc
     assert ":15000" in loop_doc
