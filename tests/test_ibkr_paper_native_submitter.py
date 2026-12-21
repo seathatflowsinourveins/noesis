@@ -3248,9 +3248,12 @@ def test_r6_opt_in_auto_wire_default_off_execution_on_observe_suppressed(
             assert stale["unprotected_shares_count"] is None
 
     _check_paper_read_faults(tmp_path, subtests)
+    _check_paper_stop_snapshots(tmp_path, subtests)
 
 
-def _paper_read_entry(sub: IbkrNativePaperSubmitter, *, overnight: bool = False) -> dict[str, Any]:
+def _paper_read_entry(
+    sub: IbkrNativePaperSubmitter, *, overnight: bool = False, now: datetime | None = None
+) -> dict[str, Any]:
     return sub.submit_entry(
         symbol="SYNTH",
         side="LONG",
@@ -3260,8 +3263,62 @@ def _paper_read_entry(sub: IbkrNativePaperSubmitter, *, overnight: bool = False)
         stop_limit_price=Decimal("97"),
         session="OVERNIGHT" if overnight else "RTH",
         client_order_id="entry",
-        now_utc=datetime(2026, 12, 21, 2 if overnight else 15, 30, tzinfo=UTC),
+        now_utc=now or datetime(2026, 12, 21, 2 if overnight else 15, 30, tzinfo=UTC),
     )
+
+
+def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    for case in (
+        "cancel_with_holding",
+        "missing_accepted_entry",
+        "missing_partial_entry",
+        "missing_stop",
+    ):
+        with subtests.test(case), ThreadPoolExecutor(max_workers=1) as pool:
+            tr = _StubIbkrTransport()
+            adapter = IbkrPaperAdapter(root / case)
+            acct = _du_test_account("6290001")
+            sub = adapter.attach_native_submitter(account_id=acct, transport=tr)
+
+            def read(adapter: IbkrPaperAdapter = adapter) -> dict[str, Any]:
+                assert adapter.submitter is not None
+                adapter.submitter.read_requested.set()
+                pending = adapter.schedule_broker_read(pool)
+                assert pending is not None
+                pending.result(timeout=5)
+                return adapter.broker_read_status()
+
+            if case in ("cancel_with_holding", "missing_accepted_entry", "missing_partial_entry"):
+                tr.positions = [{"symbol": "SYNTH", "qty": 7}]
+                assert read()["unprotected_shares_count"] == 7
+                assert _paper_read_entry(sub)["admitted"]
+                stop_id = tr.open_orders[1]["client_order_id"]
+                partial = case == "missing_partial_entry"
+                if partial:
+                    sub.handle_order_event(
+                        {"client_order_id": "entry", "status": "PARTIALLY_FILLED", "filled_qty": 4}
+                    )
+                # rc10 resolves a missing Accepted as Rejected and a partial as Canceled.
+                status = "REJECTED" if case == "missing_accepted_entry" else "CANCELED"
+                sub.handle_order_event({"client_order_id": "entry", "status": status})
+                if partial:
+                    assert not tr.canceled and sub._armed_protections["SYNTH"]["qty"] == 4
+                else:
+                    assert [cid for cid, _ in tr.canceled] == [stop_id]
+                    assert "SYNTH" not in sub._armed_protections
+                continue
+            assert _paper_read_entry(sub)["admitted"]
+            tr.positions = [{"symbol": "SYNTH", "qty": 10}]
+            stop = tr.open_orders[1]
+            tr.open_orders = [stop]
+            assert read()["result"] == "OK"
+            tr.open_orders = []
+            sub.handle_order_event(
+                {"client_order_id": stop["client_order_id"], "status": "REJECTED"}
+            )
+            assert read()["unprotected_shares_count"] == 10
 
 
 def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:

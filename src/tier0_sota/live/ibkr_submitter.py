@@ -4696,8 +4696,8 @@ class IbkrNativePaperSubmitter:
                     prev_status=prev_status,
                     extra_filled_qty=cand_filled,
                 )
-                confirmed_flat = self._last_known_positions.get(sym, 0) <= 0
-                if sym and not has_fill and confirmed_flat:
+                # Fills belong to this entry. An existing holding cannot keep its stop alive.
+                if sym and not has_fill:
                     dropped_prot = self._pop_entry_armed_protection_locked(sym, cid)
                     if not self._armed_protections_by_entry.get(sym):
                         self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
