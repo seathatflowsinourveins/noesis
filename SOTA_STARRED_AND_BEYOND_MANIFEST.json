@@ -447,8 +447,8 @@
         "spdx": "Apache-2.0",
         "dockerfile": "docker/Dockerfile.xerj",
         "alpine_base": "alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
-        "amd64_sha256": "52917124e506d9d25eaa0d8386c094f18a599fdd29a17b8c7c0bb2dd9ba21144",
-        "arm64_sha256": "691f1bab98cf35ecca1ccc658cec81ffc195e6bb7c363c92c38c11d0bea6c027"
+        "amd64_sha256": "9db2b69303c52b6a08475633fefa42b286f311280fd3a45c0e7aef91dd840c02",
+        "arm64_sha256": "fef722bb02a0b7a847a1ff60500a122080cc184e6855294bc7a32845f0f3bcb7"
       },
       "cross_layer_mcp_references": [
         "dgunning/edgartools (canonical L1 package exposed in L9 via edgartools-mcp)"
