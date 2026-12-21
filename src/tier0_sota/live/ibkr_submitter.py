@@ -54,7 +54,7 @@ from nautilus_trader.adapters.interactive_brokers import (
 from nautilus_trader.common import Environment, LoggerConfig, LogLevel
 from nautilus_trader.config import LiveNodeConfig, LiveRiskEngineConfig
 from nautilus_trader.core import UUID4
-from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode
 from nautilus_trader.model import (
     AccountId,
     ClientId,
@@ -82,6 +82,12 @@ LOG = logging.getLogger(__name__)
 
 IBKR_PAPER_ACCOUNT = "IBKR_DU_4002"
 IBKR_NATIVE_CLIENT_ID = 101
+IBKR_READ_INTERVAL_SECS = 60
+_IBKR_ENTRY_OBSERVATIONS = (
+    "IBKR_BROKER_STATE_UNAVAILABLE",
+    "IBKR_UNPROTECTED_SHARES_HOLD",
+    "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD",
+)
 IBKR_PROBE_CLIENT_ID = 97
 IBKR_PAPER_ALLOWED_PORTS = frozenset({4002, 7497})
 IBKR_GATEWAY_TARGET_VERSION = "10.53.1c"
@@ -759,7 +765,13 @@ def build_nautilus_ibkr_live_node(
         )
         .with_logging(LoggerConfig(stdout_level=LogLevel.ERROR, bypass_logging=True))
         .with_risk_engine_config(node_cfg.risk_engine)
-        .with_reconciliation(True)
+        .with_exec_engine_config(
+            LiveExecutionEngineConfig(
+                reconciliation=True,
+                open_check_interval_secs=IBKR_READ_INTERVAL_SECS,
+                position_check_interval_secs=IBKR_READ_INTERVAL_SECS,
+            )
+        )
         .with_timeout_connection_secs(connection_timeout)
         .with_timeout_reconciliation_secs(5)
         .with_timeout_portfolio_secs(5)
@@ -786,6 +798,7 @@ def build_nautilus_ibkr_order(
     is_exit: bool = False,
     client_id: int = IBKR_NATIVE_CLIENT_ID,
     ts_init_ns: int | None = None,
+    observations: tuple[str, ...] = (),
 ) -> LimitOrder | StopLimitOrder | StopMarketOrder:
     """Build a native NautilusTrader v2 order enforcing the session venue & outsideRth rules."""
     if not contract.admitted:
@@ -816,6 +829,7 @@ def build_nautilus_ibkr_order(
     nt_tif = TimeInForce.GTC if (is_exit and contract.ibkr_session == "RTH") else TimeInForce.DAY
     ts_ns = ts_init_ns if ts_init_ns is not None else int(datetime.now(UTC).timestamp() * 1e9)
     tags = contract.format_nautilus_tags(is_exit=is_exit)
+    tags.extend(observations)
     if contract.omit_outside_rth and any("outsideRth" in t or "outside_rth" in t for t in tags):
         raise ValueError(
             "Invariant violation: outsideRth must be omitted when omit_outside_rth=True"
@@ -1018,6 +1032,7 @@ def _serialize_nautilus_order(order: Any) -> dict[str, Any]:
     leaves_raw = getattr(order, "leaves_qty", 0)
     return {
         "client_order_id": str(getattr(order, "client_order_id", "")),
+        "account_id": str(getattr(order, "account_id", None) or ""),
         "venue_order_id": str(vid) if vid is not None else "",
         "symbol": _extract_symbol(order),
         "instrument_id": str(getattr(order, "instrument_id", "")),
@@ -1027,7 +1042,11 @@ def _serialize_nautilus_order(order: Any) -> dict[str, Any]:
         "leaves_qty": float(str(leaves_raw)) if leaves_raw is not None else 0.0,
         "order_type": _normalize_nautilus_order_type(getattr(order, "order_type", None), order),
         "status": _normalize_nautilus_status(getattr(order, "status", "")),
-        "is_exit": bool(getattr(order, "is_reduce_only", False) or eng.EXIT_TAG in tags),
+        # An external report after restart can lack the original local tags. In that
+        # case require the persisted exit order identity in the coverage filter.
+        "is_exit": True
+        if getattr(order, "is_reduce_only", False) or eng.EXIT_TAG in tags
+        else None,
         "reduce_only": bool(getattr(order, "is_reduce_only", False)),
         "tags": tags,
     }
@@ -1044,6 +1063,7 @@ def _serialize_nautilus_position(pos: Any) -> dict[str, Any]:
         signed_qty = -mag if side == "SHORT" else mag
     return {
         "position_id": str(getattr(pos, "id", "")),
+        "account_id": str(getattr(pos, "account_id", None) or ""),
         "symbol": _extract_symbol(pos),
         "instrument_id": str(getattr(pos, "instrument_id", "")),
         "side": side,
@@ -2502,6 +2522,12 @@ class NautilusIbkrPaperTransport:
             return self.strategy.portfolio
         return None
 
+    def fetch_coverage(self) -> tuple[IbkrTransportReadResult, IbkrTransportReadResult]:
+        """Read both reconciled caches on one turn of the node's owning loop."""
+        return self._call_on_owner_thread(
+            lambda: (self.fetch_open_orders(), self.fetch_positions())
+        )
+
     def fetch_open_orders(self) -> IbkrTransportReadResult:
         """Read open orders from pinned NautilusTrader cache; fail closed when unavailable."""
         pre_reason = self._precheck_unavailable_reason()
@@ -2755,7 +2781,7 @@ class IbkrNativePaperSubmitter:
     - Session-qualified routing (incl. Dec 6 EARLY omitting outsideRth and refusing unarmed
       synthetic protection).
     - Client-order-id idempotency, reconnect recovery, broker order & unique execId
-      reconciliation, unprotected_shares_count == 0 invariant, and fail-closed error 354 surfacing.
+      reconciliation, paper coverage observations, and fail-closed error 354 surfacing.
     """
 
     def __init__(
@@ -2834,6 +2860,9 @@ class IbkrNativePaperSubmitter:
         self.entitlement_fault: bool = False
         self.entitlement_fault_reason: str | None = None
         self.last_read_fault: str | None = None
+        self.read_requested = threading.Event()
+        self.read_requested.set()
+        self.last_good_read: dict[str, Any] = {}
         self.last_late_fill_fault: str | None = None
         self._acked_cids: set[str] = set()
         self.native_covered_shares: int = 0
@@ -2867,6 +2896,7 @@ class IbkrNativePaperSubmitter:
             "native_stops_canceled": 0,
             "native_stop_cancel_failures": 0,
             "over_stacked_stop_faults": 0,
+            **{f"{tag.lower()}_total": 0 for tag in _IBKR_ENTRY_OBSERVATIONS},
             "ibkr_error_100": 0,
             "ibkr_error_162": 0,
             "ibkr_error_201": 0,
@@ -4682,6 +4712,7 @@ class IbkrNativePaperSubmitter:
 
     def handle_order_event(self, payload: Mapping[str, Any]) -> None:
         """Reconcile live Nautilus strategy order callbacks into the durable DuckDB journal."""
+        self.read_requested.set()
         cid = str(payload.get("client_order_id") or "").strip()
         if not cid:
             return
@@ -4815,7 +4846,9 @@ class IbkrNativePaperSubmitter:
         age_s = (ref_now - hb_dt).total_seconds()
         return -5.0 <= age_s <= self.synthetic_heartbeat_max_age_secs
 
-    def _is_synthetic_exit_route_verified_locked(self, ref_now: datetime) -> bool:
+    def _is_synthetic_exit_route_verified_locked(
+        self, ref_now: datetime, *, connection_checked: bool = False
+    ) -> bool:
         active_sess = _classify_active_ibkr_session_at_et(ref_now)
         session_contract = resolve_ibkr_session_order_contract(
             active_sess,
@@ -4827,16 +4860,20 @@ class IbkrNativePaperSubmitter:
             and self._synthetic_supervisor_armed
             and self._synthetic_exit_route_enabled
             and callable(getattr(self.transport, "submit_order", None))
-            and self.transport.is_connected()
+            and (connection_checked or self.transport.is_connected())
             and not self.reconnecting
             and not self.entitlement_fault
             and self.rate_budget.exit_reserve_rpm > 0
             and self._is_synthetic_heartbeat_fresh_locked(ref_now)
         )
 
-    def _recompute_coverage_locked(self, ref_now: datetime) -> None:
+    def _recompute_coverage_locked(
+        self, ref_now: datetime, *, connection_checked: bool = False
+    ) -> None:
         """Compute distinct native vs enforceable-managed coverage; fail closed on any fault."""
-        route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
+        route_ok = self._is_synthetic_exit_route_verified_locked(
+            ref_now, connection_checked=connection_checked
+        )
         total_native = 0
         total_managed = 0
         total_unprotected = 0
@@ -4911,14 +4948,11 @@ class IbkrNativePaperSubmitter:
             or self.live_execution_enabled
             or self.reconnecting
             or self.entitlement_fault
-            or self.last_read_fault is not None
             or not self.transport.is_connected()
         ):
             return False
         if self._last_known_positions:
             self._recompute_coverage_locked(ref_now)
-        if self.unprotected_shares_count > 0 or self.over_stacked_stop_shares > 0:
-            return False
         return (
             self.enforceable_managed_covered_shares == 0
             or self._is_synthetic_exit_route_verified_locked(ref_now)
@@ -4930,7 +4964,10 @@ class IbkrNativePaperSubmitter:
             return False
         if self.counters["orders_accepted"] <= 0 or self.counters["fills"] <= 0:
             return False
-        if self.enforceable_managed_covered_shares > 0:
+        if self.enforceable_managed_covered_shares > 0 or any(
+            self._armed_protections.get(sym, {}).get("synthetic_armed")
+            for sym in self._last_known_positions
+        ):
             return (
                 self._is_synthetic_exit_route_verified_locked(ref_now)
                 and self.synthetic_exit_demonstrated
@@ -4940,7 +4977,7 @@ class IbkrNativePaperSubmitter:
         return self.synthetic_exit_demonstrated or self.counters["protective_exits_accepted"] > 0
 
     def is_ready(self, *, now_utc: datetime | None = None) -> bool:
-        """True iff transport is connected, paper-only, no entitlement fault, and 0 unprotected."""
+        """Paper coverage faults are reported separately from entry readiness."""
         ref_now = now_utc or datetime.now(UTC)
         with self._lock:
             return self._is_ready_locked(ref_now)
@@ -4949,14 +4986,8 @@ class IbkrNativePaperSubmitter:
         ref_now = now_utc or datetime.now(UTC)
         if self.entitlement_fault:
             return self.entitlement_fault_reason or "IBKR_ENTITLEMENT_FAULT_354"
-        if self.last_read_fault is not None:
-            return f"IBKR_BROKER_STATE_UNAVAILABLE:{self.last_read_fault}"
         if self._last_known_positions:
             self._recompute_coverage_locked(ref_now)
-        if self.unprotected_shares_count > 0:
-            return "IBKR_UNPROTECTED_SHARES_HOLD"
-        if self.over_stacked_stop_shares > 0:
-            return "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD"
         if self.reconnecting:
             return "IBKR_RECONNECTING"
         if not self.transport.is_connected():
@@ -5224,6 +5255,19 @@ class IbkrNativePaperSubmitter:
                     "client_order_id": cid,
                 }
 
+            observations = tuple(
+                tag
+                for tag, active in zip(
+                    _IBKR_ENTRY_OBSERVATIONS,
+                    (
+                        self.last_read_fault is not None,
+                        self.unprotected_shares_count > 0,
+                        self.over_stacked_stop_shares > 0,
+                    ),
+                    strict=True,
+                )
+                if active
+            )
             nt_order = build_nautilus_ibkr_order(
                 symbol=sym,
                 side=side,
@@ -5232,11 +5276,14 @@ class IbkrNativePaperSubmitter:
                 client_order_id=cid,
                 limit_price=limit_price,
                 order_type="LIMIT",
+                observations=observations,
                 is_exit=False,
                 client_id=self.client_id,
                 ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
             )
             self.counters["orders_submitted"] += 1
+            for tag in observations:
+                self.counters[f"{tag.lower()}_total"] += 1
             if contract.ibkr_session != "RTH":
                 self.counters["extended_hours_orders"] += 1
 
@@ -5965,6 +6012,8 @@ class IbkrNativePaperSubmitter:
         ref_now = now_utc or datetime.now(UTC)
         with self._lock:
             self.reconnecting = True
+            self.last_read_fault = "IBKR_TRANSPORT_DISCONNECTED"
+            self.read_requested.set()
             self.last_heartbeat_utc = ref_now.isoformat()
             self._recompute_coverage_locked(ref_now)
 
@@ -6043,7 +6092,9 @@ class IbkrNativePaperSubmitter:
         record_tca_fn: Callable[..., Any] | None,
         ref_now: datetime,
         all_orders: Sequence[Mapping[str, Any]] | None = None,
+        read_deadline: float | None = None,
     ) -> dict[str, Any]:
+        coverage_only = read_deadline is not None
         now_iso = ref_now.isoformat()
         new_fills = 0
         duplicate_execs = 0
@@ -6070,8 +6121,9 @@ class IbkrNativePaperSubmitter:
         pos_sides: dict[str, str] = {
             sym: ("LONG" if net > 0 else "SHORT") for sym, net in signed_pos_map.items() if net != 0
         }
-        self._last_known_positions = pos_map
-        self._last_known_position_sides = pos_sides
+        if not coverage_only:
+            self._last_known_positions = pos_map
+            self._last_known_position_sides = pos_sides
 
         # Pre-aggregate batch execution quantities per client_order_id so terminal CANCELED/EXPIRED
         # order transitions observe partial and late fills even before execution rows are persisted.
@@ -6117,7 +6169,7 @@ class IbkrNativePaperSubmitter:
             # (incl. terminal DENIED/REJECTED/CANCELED/EXPIRED/FILLED) so terminal orders settle.
             sync_by_cid: dict[str, Mapping[str, Any]] = {}
             terminal_statuses = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
-            for source_seq in (open_orders, all_orders or ()):
+            for source_seq in () if coverage_only else (open_orders, all_orders or ()):
                 for ord_row in source_seq:
                     cid = str(ord_row.get("client_order_id") or "").strip()
                     if not cid:
@@ -6343,7 +6395,11 @@ class IbkrNativePaperSubmitter:
                 o_cid = str(ord_row.get("client_order_id") or "").strip()
                 o_vid = str(ord_row.get("venue_order_id") or "").strip()
                 tracked = self._orders_by_cid.get(o_cid) if o_cid else None
-                if tracked is not None and tracked.get("is_exit") is False:
+                if tracked is not None and (
+                    tracked.get("is_exit") is False
+                    or tracked.get("account_id") != self.account_id
+                    or tracked.get("symbol") != o_sym
+                ):
                     continue
                 tags_raw = ord_row.get("tags") or ()
                 tags = (
@@ -6389,19 +6445,40 @@ class IbkrNativePaperSubmitter:
             self._reconcile_canceled_stop_cids = None
             self._reconcile_accepted_stops = None
 
-        self.last_read_fault = None
+        if read_deadline is not None:
+            if self.reconnecting or self.read_requested.is_set():
+                raise RuntimeError("IBKR_READ_SUPERSEDED")
+            if time.monotonic() >= read_deadline:
+                raise TimeoutError("IBKR_READ_TIMEOUT")
         self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
         self._last_known_positions = pos_map
         self._last_known_position_sides = pos_sides
-        self._retire_flat_symbol_armed_protections_locked(
-            pos_map=pos_map,
-            open_orders=open_orders,
-            prev_positions=prev_positions,
-        )
+        if not coverage_only:
+            self._retire_flat_symbol_armed_protections_locked(
+                pos_map=pos_map,
+                open_orders=open_orders,
+                prev_positions=prev_positions,
+            )
         self._pending_unprotected_shares = 0
-        self._recompute_coverage_locked(ref_now)
+        self._recompute_coverage_locked(ref_now, connection_checked=coverage_only)
         if self.over_stacked_stop_shares > 0:
             self.counters["over_stacked_stop_faults"] += 1
+        self.last_good_read = {
+            "last_good_read_utc": now_iso,
+            "positions": {sym: qty for sym, qty in signed_pos_map.items() if qty},
+            "native_covered_shares": self.native_covered_shares,
+            "unprotected_shares_count": self.unprotected_shares_count,
+            "over_stacked_stop_shares": self.over_stacked_stop_shares,
+            "over_stacked_since_utc": (
+                (self.last_good_read.get("over_stacked_since_utc") or now_iso)
+                if self.over_stacked_stop_shares
+                else None
+            ),
+            "coverage_by_symbol": dict(self._last_coverage_by_symbol),
+        }
+        self.last_read_fault = None
+        if coverage_only:
+            return self.last_good_read
         self.last_heartbeat_utc = now_iso
         route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
         first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
@@ -6432,11 +6509,15 @@ class IbkrNativePaperSubmitter:
         record_tca_fn: Callable[..., Any] | None = None,
         now_utc: datetime | None = None,
         all_orders: Sequence[Mapping[str, Any]] | None = None,
+        read_deadline: float | None = None,
     ) -> dict[str, Any]:
-        """Reconcile broker orders, unique execId fills, and distinct native vs managed coverage."""
-        ref_now = now_utc or datetime.now(UTC)
+        """Scheduled observations must never replay fills, cancel or re-arm orders."""
         with self._lock:
+            if read_deadline is not None and (executions or all_orders or record_tca_fn):
+                raise ValueError("Expected positions and open orders only")
+            ref_now = now_utc or datetime.now(UTC)
             return self._reconcile_broker_state_locked(
+                read_deadline=read_deadline,
                 open_orders=open_orders,
                 all_orders=all_orders,
                 executions=executions,

@@ -19,6 +19,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
@@ -10343,6 +10344,10 @@ class IbkrPaperAdapter:
     start_equity: Decimal = Decimal("100000")
     symbol_lock: CrossLaneSymbolLock = field(default_factory=CrossLaneSymbolLock)
     submitter: IbkrNativePaperSubmitter | None = None
+    _read_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _read_future: Future[None] | None = field(default=None, init=False, repr=False)
+    _read_deadline: float = field(default=0.0, init=False)
+    _next_read: float = field(default=0.0, init=False)
     rate_budget: rk.ProtectiveExitRateBudget = field(init=False)
     breaker: rk.DailyDrawdownBreaker = field(init=False)
     counters: dict[str, int] = field(init=False)
@@ -10386,6 +10391,7 @@ class IbkrPaperAdapter:
             "ibkr_error_354": 0,
             "ibkr_error_10311": 0,
             "paper_entries_under_breaker_record_only_total": 0,
+            **{f"{tag.lower()}_total": 0 for tag in _ibkr_submitter._IBKR_ENTRY_OBSERVATIONS},
         }
 
     @property
@@ -11068,9 +11074,105 @@ class IbkrPaperAdapter:
         )
         return res
 
+    def broker_read_status(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        """Read a published snapshot without acquiring a broker or submitter lock."""
+        sub = self.submitter
+        good = sub.last_good_read if sub else {}
+        stamp = good.get("last_good_read_utc")
+        fault = sub.last_read_fault if sub else None
+        if stamp and not fault:
+            age = ((now_utc or datetime.now(UTC)) - datetime.fromisoformat(stamp)).total_seconds()
+            if 0 <= age <= 3 * _ibkr_submitter.IBKR_READ_INTERVAL_SECS:
+                result = "OK"
+                if good["unprotected_shares_count"]:
+                    result = "UNPROTECTED"
+                elif good["over_stacked_stop_shares"]:
+                    result = "SURPLUS"
+                return {**good, "result": result, "last_read_fault": None}
+        return {
+            "result": "NOT_READ",
+            "last_good_read_utc": stamp,
+            "last_read_fault": fault,
+            "positions": None,
+            "native_covered_shares": None,
+            "unprotected_shares_count": None,
+            "over_stacked_stop_shares": None,
+            "over_stacked_since_utc": good.get("over_stacked_since_utc"),
+            "coverage_by_symbol": None,
+        }
+
+    def schedule_broker_read(self, pool: ThreadPoolExecutor) -> Future[None] | None:
+        """Coalesce order notifications and timer ticks into one outstanding read."""
+        sub = self.submitter
+        if sub is None:
+            return None
+        with self._read_lock:
+            now = time.monotonic()
+            if self._read_future is not None and not self._read_future.done():
+                if now >= self._read_deadline:
+                    sub.last_read_fault = "IBKR_READ_TIMEOUT"
+                return None
+            if now < self._next_read and not sub.read_requested.is_set():
+                return None
+            self._next_read = now + _ibkr_submitter.IBKR_READ_INTERVAL_SECS
+            self._read_deadline = now + 5
+            sub.read_requested.clear()
+            self._read_future = pool.submit(self._observe_broker, sub)
+            return self._read_future
+
+    def _observe_broker(self, sub: IbkrNativePaperSubmitter) -> None:
+        try:
+            transport = sub.transport
+            if sub.reconnecting:
+                raise ConnectionError
+            if isinstance(transport, _ibkr_submitter.NautilusIbkrPaperTransport):
+                raw_orders, raw_positions = transport.fetch_coverage()
+            else:
+                if not transport.is_connected():
+                    raise ConnectionError
+                raw_orders, raw_positions = (
+                    transport.fetch_open_orders(),
+                    transport.fetch_positions(),
+                )
+            orders_ok, orders, order_error = _normalize_transport_read(raw_orders)
+            positions_ok, positions, position_error = _normalize_transport_read(raw_positions)
+            if not orders_ok or not positions_ok:
+                sub.last_read_fault = order_error or position_error or "IBKR_READ_FAILED"
+                return
+            if time.monotonic() >= self._read_deadline:
+                raise TimeoutError
+            if self.submitter is not sub or not transport.is_connected():
+                raise ConnectionError
+            if any(
+                not str(row.get("symbol") or "").strip()
+                or not float(row["qty"]).is_integer()
+                or (
+                    row.get("account_id")
+                    and str(row["account_id"]).split("-")[-1] != sub.account_id
+                )
+                for row in positions
+            ):
+                raise ValueError("Invalid whole-share position")
+            self.reconcile_broker_state(
+                open_orders=orders,
+                positions=positions,
+                executions=[],
+                read_deadline=self._read_deadline,
+            )
+        except TimeoutError:
+            sub.last_read_fault = "IBKR_READ_TIMEOUT"
+        except ConnectionError:
+            sub.last_read_fault = "IBKR_TRANSPORT_DISCONNECTED"
+        except Exception as exc:
+            sub.last_read_fault = f"IBKR_READ_FAILED:{type(exc).__name__}"
+            logging.getLogger(__name__).warning(
+                "IBKR paper observation failed (%s)", type(exc).__name__
+            )
+
     def reconcile_broker_state(
         self,
         *,
+        read_deadline: float | None = None,
         open_orders: list[dict[str, Any]] | None = None,
         executions: list[dict[str, Any]] | None = None,
         positions: list[dict[str, Any]] | None = None,
@@ -11083,6 +11185,15 @@ class IbkrPaperAdapter:
                 "read_available": False,
                 "reason": "IBKR_SUBMITTER_UNARMED",
             }
+        if read_deadline is not None:
+            if open_orders is None or positions is None or executions != []:
+                raise ValueError("Incomplete paper observation")
+            return self.submitter.reconcile_broker_state(
+                open_orders=open_orders,
+                positions=positions,
+                executions=(),
+                read_deadline=read_deadline,
+            )
         raw_orders = (
             open_orders if open_orders is not None else self.submitter.transport.fetch_open_orders()
         )
@@ -11463,6 +11574,7 @@ class IbkrPaperAdapter:
                 sub_snap["entitlement_fault_reason"] if sub_snap is not None else None
             ),
             "last_read_fault": sub_snap["last_read_fault"] if sub_snap is not None else None,
+            "ibkr_paper": self.broker_read_status(now_utc=now_utc),
             "early_permission_verified": (
                 bool(sub_snap["early_permission_verified"]) if sub_snap is not None else False
             ),

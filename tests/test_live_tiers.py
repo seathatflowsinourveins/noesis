@@ -1822,10 +1822,18 @@ def _drive_live_supervisor(
                 execution.runner, "verify_live_environment", lambda: opt_in, create=True
             )
         )
-        execution.run_execution(live_dir, venue_profile=LIVE_TIERED_VENUE_ID, shared_dir=shared_dir)
+        with mock.patch.object(pf.IbkrPaperAdapter, "__init__", side_effect=AssertionError) as ibkr:
+            execution.run_execution(
+                live_dir, venue_profile=LIVE_TIERED_VENUE_ID, shared_dir=shared_dir
+            )
+            ibkr.assert_not_called()
 
     (farm,) = built
     status = json.loads((live_dir / _EXECUTION_STATUS).read_text("utf-8"))
+    assert "ibkr_paper" not in status and "ibkr_paper" not in status["lossless_coverage"]
+    coverage_path = live_dir / execution.LOSSLESS_COVERAGE_MANIFEST
+    if coverage_path.exists():
+        assert "ibkr_paper" not in json.loads(coverage_path.read_text("utf-8"))
     if sim.calls("get_asset"):
         hold_site = "before submit"  # the admission path ran: clock, asset, quote, ledger
     elif status["entry_holds"]:

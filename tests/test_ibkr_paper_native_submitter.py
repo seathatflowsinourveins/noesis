@@ -1284,11 +1284,9 @@ def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
                     assert rec_mismatch["read_available"] is False
                     assert rec_mismatch["reason"] == "NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
                     assert adapter.submitter is not None
-                    assert adapter.submitter.is_ready() is False
-                    assert (
-                        adapter.submitter.block_reason()
-                        == "IBKR_BROKER_STATE_UNAVAILABLE:NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
-                    )
+                    assert adapter.submitter.is_ready() is True
+                    assert adapter.submitter.block_reason() is None
+                    assert adapter.broker_read_status()["result"] == "NOT_READ"
 
                     transport._portfolio = orig_portfolio
 
@@ -1682,6 +1680,7 @@ def test_real_nautilus_200rc9_livenode_start_in_background_live_read_and_stop(
         assert ex.available is True and ex.items == ()
         assert pos.available is True and pos.items == ()
         assert pos.portfolio_net_flat is True
+        assert transport.fetch_coverage() == (oo, pos)
 
         adapter = IbkrPaperAdapter(tmp_path / "bg_ok", port=4002, client_id=IBKR_NATIVE_CLIENT_ID)
         adapter.attach_native_submitter(
@@ -2536,9 +2535,9 @@ def test_p1d_late_fill_after_cancel_dual_lane_collision_and_rearm_failure_fail_c
     assert sub._orders_by_cid[cid_col]["emergency_flatten_client_order_id"] == exit_cid
     assert sub._orders_by_cid[exit_cid]["is_exit"] is True
 
-    # Fail-closed while emergency flatten is still working (not yet filled).
+    # The working emergency flatten leaves coverage in fault while paper entries continue.
     assert sub.unprotected_shares_count == 3
-    assert sub.is_ready(now_utc=ovn_now + timedelta(seconds=3)) is False
+    assert sub.is_ready(now_utc=ovn_now + timedelta(seconds=3)) is True
 
     # Once emergency flatten fills & broker reconciles flat, 0 unprotected & ALPACA_PA2 keeps lock.
     rec_flat = sub.reconcile_broker_state(
@@ -2638,7 +2637,7 @@ def test_p1d_late_fill_after_cancel_dual_lane_collision_and_rearm_failure_fail_c
     assert miss_transport.submitted[-1][3] is True
     assert int(miss_transport.submitted[-1][0].quantity) == 4
     assert miss_sub.unprotected_shares_count == 4
-    assert miss_sub.is_ready(now_utc=ovn_now + timedelta(seconds=3)) is False
+    assert miss_sub.is_ready(now_utc=ovn_now + timedelta(seconds=3)) is True
 
     # --- Case 3: Restart after 0-fill cancel -> reconcile-discovered late fill re-arms from DB ---
     rst_dir = tmp_path / "p1d_restart"
@@ -2926,7 +2925,7 @@ def test_p1e_rth_incremental_late_fill_cancels_prior_native_stops_and_guards_ove
     assert "LATE_FILL_PRIOR_STOP_CANCEL_FAILED" in str(
         ref_sub._orders_by_cid[cid_ref].get("late_fill_fault") or ""
     )
-    assert ref_sub.is_ready(now_utc=rth_now + timedelta(seconds=3)) is False
+    assert ref_sub.is_ready(now_utc=rth_now + timedelta(seconds=3)) is True
 
     # --- Case 3: Broker-reported over-stacked native stops fail closed ---
     rec_stack = sub.reconcile_broker_state(
@@ -2964,14 +2963,12 @@ def test_p1e_rth_incremental_late_fill_cancels_prior_native_stops_and_guards_ove
     assert rec_stack["over_stacked_stop_shares"] == 3
     assert sub.over_stacked_stop_shares == 3
     assert sub.counters["over_stacked_stop_faults"] >= 1
-    assert sub.is_ready(now_utc=rth_now + timedelta(seconds=5)) is False
-    assert sub.block_reason(now_utc=rth_now + timedelta(seconds=5)) == (
-        "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD"
-    )
+    assert sub.is_ready(now_utc=rth_now + timedelta(seconds=5)) is True
+    assert sub.block_reason(now_utc=rth_now + timedelta(seconds=5)) is None
 
 
 def test_r6_opt_in_auto_wire_default_off_execution_on_observe_suppressed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
 ) -> None:
     """R6: opt-in auto-wire default False; execution attaches on env=1; --observe stays OFF."""
     acct = _du_test_account("6290001")
@@ -3117,6 +3114,220 @@ def test_r6_opt_in_auto_wire_default_off_execution_on_observe_suppressed(
     assert exec_farm.ibkr.submitter.account_id == acct
     assert exec_farm.ibkr.submitter.overnight_permission_verified is False
     assert len(transport_calls) == 1
+
+    # Exercise the real paper supervisor with the same offline streams, including a
+    # fresh submitter on the original journal. Neither a fill callback nor a journal
+    # alone can tell us what remains at the broker.
+    monkeypatch.setattr(eng, "classify_us_equity_session_et", lambda _: "RTH")
+    for case, held, covered in (
+        ("after_fill", 10, 10),
+        ("restart", 10, 10),
+        ("overnight_restart", 10, 0),
+        ("manual", 7, 0),
+        ("partial_fill", 4, 4),
+        ("partial_stop", 10, 6),
+    ):
+        with subtests.test(case):
+            root = tmp_path / case
+            farm = PaperFarmCoordinator(root, alpaca_clients=clients)
+            tr = _StubIbkrTransport()
+            overnight = case == "overnight_restart"
+            sub = farm.ibkr.attach_native_submitter(
+                account_id=acct,
+                transport=tr,
+                overnight_permission_verified=overnight,
+                synthetic_supervisor_armed=overnight,
+            )
+            tr.positions = [{"symbol": "SYNTH", "qty": held, "side": "LONG"}]
+            if case != "manual":
+                entry = _paper_read_entry(sub, overnight=overnight)
+                assert entry["status"] == "ACCEPTED"
+                sub.handle_order_event(
+                    {
+                        "client_order_id": "entry",
+                        "status": "PARTIALLY_FILLED" if held < 10 else "FILLED",
+                        "filled_qty": held,
+                        "cum_filled_qty": held,
+                        "exec_id": "fill",
+                        "fill_price": 100,
+                    }
+                )
+                if held == 10:
+                    tr.open_orders = [o for o in tr.open_orders if o["is_exit"]]
+                if case == "partial_stop":
+                    tr.open_orders[0].update(leaves_qty=covered)
+                if case == "restart":
+                    # External reconciliation can recover the order without local tags.
+                    tr.open_orders[0].pop("is_exit")
+                if case != "after_fill":
+                    sub = farm.ibkr.attach_native_submitter(account_id=acct, transport=tr)
+            assert (len(sub._last_known_positions), sub.unprotected_shares_count) == (0, 0)
+            sent = len(tr.submitted)
+            monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _, current=farm: current)
+            monkeypatch.setattr(farm, "trade_update_streams", lambda: {})
+            execution.run_execution(root, stop=stop, valkey_publisher=publisher)
+            assert (len(sub._last_known_positions), sub.unprotected_shares_count) == (
+                1,
+                held - covered,
+            )
+            assert len(tr.submitted) == sent and not tr.canceled
+            status = farm.ibkr.broker_read_status()
+            assert status["positions"] == {"SYNTH": held}
+            assert status["native_covered_shares"] == covered
+            assert status["unprotected_shares_count"] == held - covered
+            assert status["last_good_read_utc"]
+            assert status["over_stacked_stop_shares"] == (6 if held == 4 else 0)
+            assert bool(status["over_stacked_since_utc"]) == (held == 4)
+            assert status["result"] == (
+                "UNPROTECTED" if held > covered else "SURPLUS" if held == 4 else "OK"
+            )
+            doc = json.loads((root / "paper_farm_execution_status.json").read_text())
+            assert "ibkr_paper" in doc
+            coverage = execution.build_lossless_coverage_record(
+                farm,
+                {},
+                {},
+                session="RTH",
+                now_utc=datetime.now(UTC),
+                last_feed_trade={},
+                open_orders={},
+            )
+            assert coverage["ibkr_paper"] == status
+            assert coverage["unprotected_shares_count"] == coverage["position_shares_total"] == 0
+            stamped = datetime.fromisoformat(status["last_good_read_utc"])
+            assert farm.ibkr.broker_read_status(now_utc=stamped + timedelta(seconds=180)) == status
+            stale = farm.ibkr.broker_read_status(now_utc=stamped + timedelta(seconds=181))
+            assert stale["result"] == "NOT_READ" and stale["positions"] is None
+            assert stale["unprotected_shares_count"] is None
+
+    _check_paper_read_faults(tmp_path, subtests)
+
+
+def _paper_read_entry(sub: IbkrNativePaperSubmitter, *, overnight: bool = False) -> dict[str, Any]:
+    return sub.submit_entry(
+        symbol="SYNTH",
+        side="LONG",
+        qty=10,
+        limit_price=Decimal("100"),
+        stop_price=Decimal("98"),
+        stop_limit_price=Decimal("97"),
+        session="OVERNIGHT" if overnight else "RTH",
+        client_order_id="entry",
+        now_utc=datetime(2026, 12, 21, 2 if overnight else 15, 30, tzinfo=UTC),
+    )
+
+
+def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    for fault in (
+        "IBKR_UNPROTECTED_SHARES_HOLD",
+        "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD",
+        "IBKR_BROKER_STATE_UNAVAILABLE",
+        "IBKR_TRANSPORT_DISCONNECTED",
+        "IBKR_RECONNECTING",
+        "IBKR_ENTITLEMENT_FAULT_354",
+    ):
+        with subtests.test(fault):
+            tr = _StubIbkrTransport()
+            adapter = IbkrPaperAdapter(root / fault)
+            sub = adapter.attach_native_submitter(account_id=_du_test_account(), transport=tr)
+            sub.unprotected_shares_count = int(fault == "IBKR_UNPROTECTED_SHARES_HOLD")
+            sub.over_stacked_stop_shares = int(fault == "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD")
+            sub.last_read_fault = "FAILED" if fault == "IBKR_BROKER_STATE_UNAVAILABLE" else None
+            tr.connected = fault != "IBKR_TRANSPORT_DISCONNECTED"
+            sub.reconnecting = fault == "IBKR_RECONNECTING"
+            sub.entitlement_fault = fault == "IBKR_ENTITLEMENT_FAULT_354"
+            if not tr.connected or sub.reconnecting or sub.entitlement_fault:
+                assert not sub.is_ready() and sub.block_reason() == fault
+                assert _paper_read_entry(sub)["reason"] == fault and not tr.submitted
+            else:
+                assert sub.is_ready() and sub.block_reason() is None
+                result = _paper_read_entry(sub)
+                assert result["admitted"] and fault in result["tags"]
+                assert fault in tr.submitted[0][0].tags
+                assert _paper_read_entry(sub)["idempotent_replay"]
+                assert sub.counters[f"{fault.lower()}_total"] == 1
+
+    for case in (
+        "failed",
+        "disconnected_empty",
+        "timeout",
+        "two_reads",
+        "other_lane_exit",
+        "event",
+        "timer",
+    ):
+        with subtests.test(case), ThreadPoolExecutor(max_workers=2) as pool:
+            adapter = IbkrPaperAdapter(root / case)
+            tr = _StubIbkrTransport()
+            tr.positions = [{"symbol": "MANUAL", "qty": 7}]
+            sub = adapter.attach_native_submitter(account_id=_du_test_account(), transport=tr)
+            assert adapter.broker_read_status()["unprotected_shares_count"] is None
+            first = adapter.schedule_broker_read(pool)
+            assert first is not None
+            first.result(timeout=5)
+            good = adapter.broker_read_status()
+            assert good["unprotected_shares_count"] == 7
+            assert adapter.schedule_broker_read(pool) is None
+            started, release = threading.Event(), threading.Event()
+
+            def fetch(
+                which: str = case,
+                started: threading.Event = started,
+                release: threading.Event = release,
+                tr: _StubIbkrTransport = tr,
+            ) -> list[dict[str, Any]]:
+                started.set()
+                if which == "failed":
+                    raise RuntimeError("unavailable")
+                if which == "disconnected_empty":
+                    tr.connected = False
+                if which in ("two_reads", "other_lane_exit", "timeout"):
+                    assert release.wait(5)
+                return []
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(tr, "fetch_positions", Mock(side_effect=fetch))
+                if case == "timer":
+                    patch.setattr(adapter, "_next_read", 0.0)
+                else:
+                    sub.handle_order_event({"client_order_id": "external", "status": "FILLED"})
+                future = adapter.schedule_broker_read(pool)
+                assert future is not None
+                try:
+                    assert started.wait(2)
+                    if case == "two_reads":
+                        assert adapter.schedule_broker_read(pool) is None
+                    if case == "other_lane_exit":
+                        lane = _FakeTradingClient()
+                        guard = Mock(
+                            lifecycle_closed=False, triggered=True, last_price=Decimal("12")
+                        )
+                        guard.on_price.side_effect = lambda *_a, lane=lane, **_kw: (
+                            lane.submit_order("sell")
+                        )
+                        assert execution.advance_guard_exit(guard, "RTH")
+                        assert lane.submitted_requests == ["sell"] and not future.done()
+                    if case == "timeout":
+                        patch.setattr(adapter, "_read_deadline", 0.0)
+                        assert adapter.schedule_broker_read(pool) is None
+                        assert adapter.broker_read_status()["result"] == "NOT_READ"
+                finally:
+                    release.set()
+                future.result(timeout=5)
+            result = adapter.broker_read_status()
+            if case in ("failed", "disconnected_empty", "timeout"):
+                assert result["result"] == "NOT_READ" and result["unprotected_shares_count"] is None
+                assert result["last_good_read_utc"] == good["last_good_read_utc"]
+                assert sub.unprotected_shares_count == 7 and sub.last_read_fault
+                tr.connected = True
+                assert sub.is_ready() and sub.block_reason() is None
+                entry = _paper_read_entry(sub)
+                assert entry["admitted"]
+                assert "IBKR_BROKER_STATE_UNAVAILABLE" in entry["tags"]
+            else:
+                assert result["result"] == "OK" and result["positions"] == {}
 
 
 def test_r6_early_session_non_inverse_entry_falls_through_to_alpaca_when_ibkr_submitter_off(
@@ -3803,7 +4014,7 @@ def test_p1g_wrong_side_stale_armed_record_refused_and_synthetic_exit_clamped(
     sub._recompute_coverage_locked(now + timedelta(seconds=2))
     assert sub.enforceable_managed_covered_shares == 0
     assert sub.unprotected_shares_count == 5
-    assert sub.is_ready(now_utc=now + timedelta(seconds=2)) is False
+    assert sub.is_ready(now_utc=now + timedelta(seconds=2)) is True
 
     submitted_before = len(transport.submitted)
     refused_wrong_side = sub.trigger_synthetic_protective_exit(
