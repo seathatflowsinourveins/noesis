@@ -21,6 +21,25 @@ from tier0_sota.live.scanner import next_xnys_trading_day
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+_STALE_CI_GEMINI_GUIDE_RE = re.compile(
+    r"\bci\s+gemini\s+jobs?\s+"
+    r"(?:(?:now|explicitly|automatically|always|still|also|already)\s+)*"
+    r"(?:include|load|read)s?\b[^.!?\n]*?(?:review\.md|context\.filename|the\s+guide)",
+    re.IGNORECASE,
+)
+_BLANKET_CLAUDE_FABLE_CAP_RE = re.compile(
+    r"\b(?:total|all)\s+claude\s+(?:usage|models?)\b[^.!?;,\n]*?"
+    r"(?:<=|≤|50%|weekly\s+fable\s+budget)",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[,;]|\b(?:and|but|while)\b", re.IGNORECASE)
+_EXCEED_CAP_RE = re.compile(r"\b(?:exceed|surpass|breach|cross|go\s+over)\w*\b", re.IGNORECASE)
+_DIRECT_CAP_DENIAL_RE = re.compile(
+    r"\b(?:do\s+not|does\s+not|don't|doesn't|never|not|no\s+longer)\s+"
+    r"(?:keep|cap|limit|restrict|impose|enforce|apply|hold|bound)\w*\b",
+    re.IGNORECASE,
+)
+
 
 def _parse_operative_markdown_sections(markdown_text: str) -> dict[str, str]:
     """Strip HTML comments and fenced code blocks, then map heading titles to operative prose."""
@@ -67,6 +86,20 @@ def _assert_review_md_sections(markdown_text: str, risk_sha: str) -> None:
     assert "guardian_approval = true" not in full_operative, (
         "Misleading guardian_approval no-op claim must stay absent"
     )
+    unwrapped_operative = re.sub(r"(?<!\n)\n(?!\n|\s*(?:[-*+]|\d+\.)\s)", " ", full_operative)
+    normalized_operative = re.sub(r"[*_`]", "", unwrapped_operative)
+    assert not _STALE_CI_GEMINI_GUIDE_RE.search(normalized_operative), (
+        "Retired CI Gemini REVIEW.md inclusion claim must stay absent"
+    )
+    for sentence in re.split(r"[\n.!?]+", normalized_operative):
+        for match in _BLANKET_CLAUDE_FABLE_CAP_RE.finditer(sentence):
+            local_prefix = _CLAUSE_SPLIT_RE.split(sentence[: match.start()])[-1]
+            if _EXCEED_CAP_RE.search(match.group(0)) or not _DIRECT_CAP_DENIAL_RE.search(
+                local_prefix
+            ):
+                raise AssertionError(
+                    f"Overbroad active blanket Claude cap in operative prose: {sentence.strip()!r}"
+                )
 
     section_requirements: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
@@ -78,6 +111,9 @@ def _assert_review_md_sections(markdown_text: str, risk_sha: str) -> None:
                 "(d) GitHub Submission",
                 "base/default branch",
                 "exact final head SHA",
+                "Orca",
+                ".gemini/settings.json",
+                '["AGENTS.md", "GEMINI.md"]',
             ),
         ),
         (
@@ -199,6 +235,49 @@ def test_wave16_canonical_review_md_contract() -> None:
             "## Unrelated Notes\nFable alone <= 50% no Fable is permitted in Sentinel\n",
             risk_sha,
         )
+
+    # Negative & positive controls for retired CI Gemini claim and blanket Claude/Fable cap.
+    retired_ci_gemini_claim = (
+        'CI Gemini jobs explicitly include `"REVIEW.md"` in `context.fileName`.'
+    )
+    for bad_ci_claim in (
+        retired_ci_gemini_claim,
+        "CI Gemini jobs now explicitly include `REVIEW.md` in `context.fileName` "
+        "and load it by default.",
+    ):
+        with pytest.raises(AssertionError, match="Retired CI Gemini"):
+            _assert_review_md_sections(f"{text}\n{bad_ci_claim}\n", risk_sha)
+    _assert_review_md_sections(f"{text}\nCI Gemini jobs no longer load the guide.\n", risk_sha)
+    _assert_review_md_sections(f"{text}\n<!-- {retired_ci_gemini_claim} -->\n", risk_sha)
+    _assert_review_md_sections(
+        f"{text}\n```markdown\n{retired_ci_gemini_claim}\n```\n",
+        risk_sha,
+    )
+
+    old_active_fable_sentence = (
+        "Check usage first and keep total Claude usage **<= 50% of the weekly Fable budget**."
+    )
+    for bad_addition in (
+        f"- {old_active_fable_sentence}",
+        "Check usage first and keep total Claude usage\n**<= 50% of the weekly Fable budget**.",
+        "Do not forget to check usage, and keep total Claude usage "
+        "**<= 50% of the weekly Fable budget**.",
+        "Do not let total Claude usage exceed 50% of the weekly Fable budget.",
+    ):
+        with pytest.raises(AssertionError, match="blanket Claude cap"):
+            _assert_review_md_sections(f"{text}\n{bad_addition}\n", risk_sha)
+    # Direct denial and inert HTML comment/fenced examples must remain allowed.
+    for allowed_denial in (
+        "- Policy note: this repo does **not** keep total Claude usage "
+        "**<= 50% of the weekly Fable budget**; the 50% cap applies to Fable alone.",
+        "- Do not limit total Claude usage to 50% of the weekly Fable budget.",
+    ):
+        _assert_review_md_sections(f"{text}\n{allowed_denial}\n", risk_sha)
+    _assert_review_md_sections(f"{text}\n<!-- {old_active_fable_sentence} -->\n", risk_sha)
+    _assert_review_md_sections(
+        f"{text}\n```markdown\n{old_active_fable_sentence}\n```\n",
+        risk_sha,
+    )
 
     arch = json.loads((REPO_ROOT / "ARCHITECTURE_MANIFEST.json").read_text(encoding="utf-8"))
     l9_artifacts = arch["layers"]["L9"]["repo_artifacts"]

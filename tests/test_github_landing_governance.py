@@ -102,7 +102,11 @@ def _triggers(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def test_ruleset_snapshot_states_the_landing_decision() -> None:
-    ruleset = json.loads(RULESET_SNAPSHOT.read_text(encoding="utf-8"))
+    from scripts.run_multi_runtime_convergence import resolve_unredirected_ruleset_snapshot
+
+    snap_path, snap_err = resolve_unredirected_ruleset_snapshot(REPO_ROOT)
+    assert snap_err is None and snap_path == RULESET_SNAPSHOT
+    ruleset = json.loads(snap_path.read_text(encoding="utf-8"))
     assert ruleset["name"] == "protect-main"
     assert ruleset["target"] == "branch"
     assert ruleset["enforcement"] == "active"
@@ -2726,8 +2730,18 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
 
     prod_body = _extract_just_os_recipe(just_text, "prod-sync", "unix")
     assert "set -euo pipefail" in prod_body
-    assert 'ss_out="$(ss -lntH)"' in prod_body
+    assert (
+        "if ! ss_out=\"$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 "
+        'or sport = :8796 or sport = :9223 )\' 2>&1)" || [[ -n "$ss_out" ]]; then'
+    ) in prod_body
     assert "ss -lntH | grep" not in prod_body
+    compound = _extract_just_os_recipe(just_text, "compounding-loop-once", "unix")
+    assert "compounding-loop-once FAIL: cannot exclude" in compound
+    assert (
+        "ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 )'"
+        in compound
+    )
+    assert "9223" not in compound
     for port in ("4001", "7496", "8798", "8796", "9223"):
         assert port in prod_body, port
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in prod_body
@@ -3000,6 +3014,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         env = {
             **mount_env,
             "HOME": str(fake_home),
+            "TMPDIR": str(tmp_path),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
         }
@@ -3020,6 +3035,15 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "commit", "-m", "full update")
     git(seed, "push", "origin", "main")
 
+    for reply in ("exit 2", "echo 'permission denied' >&2", "echo 'LISTEN 0 1 127.0.0.1:7496'"):
+        write_shim("ss", reply)
+        blocked = run_sync("dry-run", pgrep_rc=0, docker_up_fails=0)
+        assert blocked.returncode != 0
+        assert "prod-sync FAIL: cannot exclude" in blocked.stderr
+        assert "PROD_SYNC_DRY_RUN_OK" not in blocked.stdout
+        assert log_file.read_text(encoding="utf-8") == ""
+
+    write_shim("ss", "exit 0")
     dry = run_sync("dry-run", pgrep_rc=0, docker_up_fails=0)
     assert dry.returncode == 0, dry.stderr
     assert "PROD_SYNC_DRY_RUN_OK=1" in dry.stdout
@@ -3163,6 +3187,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     env_e = {
         **mount_env,
         "HOME": str(fake_home),
+        "TMPDIR": str(tmp_path),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
     }
@@ -3518,6 +3543,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
         log_file.write_text("", encoding="utf-8")
         env = {
             "HOME": str(home_dir),
+            "TMPDIR": str(tmp_path),
             "CASE": label,
             "PARENT": parent,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -4646,6 +4672,7 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
         return subprocess.run(
             [bash_exe, str(script_file)],
             env={
+                "TMPDIR": str(tmp_path),
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "REPO": "seathatflowsinourveins/noesis",
                 "GH_TOKEN": auth_val,
