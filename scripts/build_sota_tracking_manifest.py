@@ -20,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -43,6 +44,7 @@ from scripts.run_multi_runtime_convergence import (  # noqa: E402
     _build_cli_json_summary,
     invocation_id,
     orca_status,
+    resolve_unredirected_ruleset_snapshot,
     run_convergence_audit,
 )
 from scripts.sync_manifest import EXPECTED_RISK_SHA256, codex_normal_speed_default  # noqa: E402
@@ -86,6 +88,10 @@ _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 _WORKFLOW_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _SCHEDULE_ENTRY_KEYS: frozenset[str] = frozenset({"cron", "timezone"})
 _SCHEDULE_TIMEZONE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*$")
+_REQUIRED_COMPOUNDING_AUDIT_TRIGGERS: frozenset[str] = frozenset(
+    {"push", "pull_request", "schedule", "workflow_dispatch"}
+)
+_REQUIRED_COMPOUNDING_AUDIT_JOB = "compounding-sota-audit"
 
 # Exact GitHub Actions workflow trigger events per official GitHub `workflow-v1.0.json`.
 _GITHUB_WORKFLOW_EVENTS: frozenset[str] = frozenset(
@@ -799,8 +805,27 @@ def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[tuple[Literal["job", 
     return refs
 
 
+def _unredirected_workflows_dir(repo_root: Path) -> tuple[Path | None, str | None]:
+    github_dir = repo_root / ".github"
+    workflows_dir = github_dir / "workflows"
+    if github_dir.is_symlink() or workflows_dir.is_symlink():
+        return None, "redirected_github_workflows_dir"
+    if not workflows_dir.is_dir():
+        return None, "missing_github_workflows_dir"
+    return workflows_dir, None
+
+
+def _is_regular_unredirected_file(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def _workflow_has_workflow_call_trigger(wf_path: Path) -> bool:
     """Return True iff ``wf_path`` parses as a YAML 1.2 mapping with valid ``workflow_call``."""
+    if not _is_regular_unredirected_file(wf_path):
+        return False
     try:
         loaded = _load_yaml12(wf_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
@@ -870,14 +895,11 @@ def _is_valid_same_repo_uses(
         return False
     if len(parts) != 3 or parts[0] != ".github" or parts[1] != "workflows":
         return False
-    repo_resolved = repo_root.resolve()
-    workflows_resolved = (repo_resolved / ".github" / "workflows").resolve()
-    if not workflows_resolved.is_relative_to(repo_resolved):
+    workflows_dir, wf_dir_err = _unredirected_workflows_dir(repo_root)
+    if wf_dir_err is not None or workflows_dir is None:
         return False
-    target = (repo_resolved / Path(*parts)).resolve()
-    if not target.is_relative_to(workflows_resolved) or target.parent != workflows_resolved:
-        return False
-    if target.suffix not in {".yml", ".yaml"} or not target.is_file():
+    target = workflows_dir / parts[2]
+    if target.suffix not in {".yml", ".yaml"}:
         return False
     return _workflow_has_workflow_call_trigger(target)
 
@@ -897,16 +919,21 @@ def _audit_github_automation(
     *,
     offline: bool,
 ) -> tuple[dict[str, Any], list[str]]:
-    workflows_dir = repo_root / ".github" / "workflows"
-    ruleset_path = repo_root / ".github" / "rulesets" / "protect-main.json"
     violations: list[str] = []
     records: list[WorkflowAuditRecordV1] = []
     workflow_texts: dict[str, str] = {}
+    retired_workflow_seen = False
 
-    if not workflows_dir.is_dir():
-        violations.append("missing_github_workflows_dir")
+    workflows_dir, wf_dir_err = _unredirected_workflows_dir(repo_root)
+    if wf_dir_err is not None or workflows_dir is None:
+        violations.append(wf_dir_err or "missing_github_workflows_dir")
     else:
         for wf_path in sorted(workflows_dir.glob("*.y*ml")):
+            if wf_path.name == "multi-model-sota.yml":
+                retired_workflow_seen = True
+            if not _is_regular_unredirected_file(wf_path):
+                violations.append(f"redirected_workflow_path:{wf_path.name}")
+                continue
             raw_text = wf_path.read_text(encoding="utf-8")
             workflow_texts[wf_path.name] = raw_text
             try:
@@ -940,6 +967,18 @@ def _audit_github_automation(
                     unpinned.append(ref)
             if unpinned:
                 violations.append(f"workflow_unpinned_actions:{wf_path.name}:{unpinned}")
+            if wf_path.name == "compounding-sota-audit.yml":
+                jobs = loaded.get("jobs")
+                audit_job = (
+                    jobs.get(_REQUIRED_COMPOUNDING_AUDIT_JOB) if isinstance(jobs, Mapping) else None
+                )
+                audit_steps = audit_job.get("steps") if isinstance(audit_job, Mapping) else None
+                if not (
+                    set(triggers) >= _REQUIRED_COMPOUNDING_AUDIT_TRIGGERS
+                    and isinstance(audit_steps, list)
+                    and bool(audit_steps)
+                ):
+                    violations.append("invalid_workflow_structure:compounding-sota-audit.yml")
             records.append(
                 WorkflowAuditRecordV1(
                     file=wf_path.name,
@@ -951,16 +990,17 @@ def _audit_github_automation(
                 )
             )
 
-    if "multi-model-sota.yml" in workflow_texts:
+    if retired_workflow_seen or "multi-model-sota.yml" in workflow_texts:
         violations.append("retired_workflow:multi-model-sota.yml")
 
     if "compounding-sota-audit.yml" not in workflow_texts:
         violations.append("missing_workflow:compounding-sota-audit.yml")
 
-    ruleset_present = ruleset_path.is_file()
+    ruleset_path, ruleset_err = resolve_unredirected_ruleset_snapshot(repo_root)
+    ruleset_present = ruleset_path is not None
     ruleset_active_ok = False
-    if not ruleset_present:
-        violations.append("missing_protect_main_ruleset_snapshot")
+    if ruleset_err is not None or ruleset_path is None:
+        violations.append(ruleset_err or "missing_protect_main_ruleset_snapshot")
     else:
         try:
             ruleset_doc = json.loads(ruleset_path.read_text(encoding="utf-8"))
