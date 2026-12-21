@@ -837,9 +837,8 @@ docker-restart svc:
 ibkr-up:
     #!/usr/bin/env bash
     set -euo pipefail
-    ss_out="$(ss -lntH)"
-    if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
-      echo "ibkr-up FAIL: forbidden live IBKR or CDP port listening (4001/7496/8798/8796/9223)" >&2
+    if ! ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 or sport = :9223 )' 2>&1)" || [[ -n "$ss_out" ]]; then
+      echo "ibkr-up FAIL: cannot exclude a live IBKR or CDP listener (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
     validate_native_data_root() {
@@ -1279,9 +1278,8 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     for prod_data_sub in manifests reflection manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks ib-gateway-paper; do
       validate_prod_sync_data_root "TIER0_DATA_ROOT/${prod_data_sub}" "${prod_data_root}/${prod_data_sub}"
     done
-    ss_out="$(ss -lntH)"
-    if grep -Eq ':(4001|7496|8798|8796|9223)\b' <<< "$ss_out"; then
-      echo "prod-sync FAIL: forbidden live broker or CDP port is listening (4001/7496/8798/8796/9223)" >&2
+    if ! ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 or sport = :9223 )' 2>&1)" || [[ -n "$ss_out" ]]; then
+      echo "prod-sync FAIL: cannot exclude a live broker or CDP listener (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
     if [[ ! -d "$repo/.git" ]]; then
@@ -1405,7 +1403,9 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     }
     matches="$(matching_services "$directives.*$checkout")"
     paper_exec='fnox[[:blank:]]+exec[[:blank:]]+--profile([[:blank:]]+|=)paper([[:blank:]]|$)'
-    paper_units="$(matching_services "^(ExecStart(Pre|Post)?=.*|[[:blank:]]+([^#;[:blank:]].*)?)\b$paper_exec")"
+    # Use a POSIX ERE boundary. Apple Git does not recognize \b in grep -E.
+    paper_prefix='^(ExecStart(Pre|Post)?=(.*[^[:alnum:]_])?|[[:blank:]]+([^#;[:blank:]].*[^[:alnum:]_]|[^#;[:alnum:]_])?)'
+    paper_units="$(matching_services "$paper_prefix$paper_exec")"
     # Timers inherit the scope of the paired service in this repository.
     user_scope='^(WantedBy=default[.]target$|# Install path: ~/[.]config/systemd/user/|ExecStart=%h/[.]local/bin/)'
     user_units="$(git -C "$inspect" grep -lE "$user_scope" "$after" -- "${services[@]}" || [[ $? == 1 ]])"
@@ -1437,10 +1437,20 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       if grep -Fxq "$rel" <<< "$pending"; then reason+=" unit file changed"; fi
       if [[ -f "$dst" ]]; then
         if ! git -C "$inspect" show "$after:$rel" | cmp -s - "$dst"; then reason+=" installed file differs"; fi
-        if systemctl "${scope[@]}" is-active --quiet "$unit" 2>/dev/null; then
-          if started="$(systemctl "${scope[@]}" show --timestamp=us+utc -p ActiveEnterTimestamp --value "$unit" 2>/dev/null)" &&
-             [[ -n "$started" ]] && start_ns="$(date -d "$started" +%s%N 2>/dev/null)" &&
-             file_ns="$(date -r "$dst" +%s%N 2>/dev/null)" && [[ "$start_ns$file_ns" =~ ^[0-9]+$ ]]; then
+        # Bash 3.2 treats an empty array as unset under nounset. Only user units get --user.
+        if systemctl ${scope[@]+"${scope[@]}"} is-active --quiet "$unit" 2>/dev/null; then
+          if started="$(systemctl ${scope[@]+"${scope[@]}"} show --timestamp=us+utc -p ActiveEnterTimestamp --value "$unit" 2>/dev/null)" &&
+             [[ -n "$started" ]] && {
+               if [[ "$OSTYPE" == darwin* ]]; then
+                 # Exact UTC midnight only. Incomplete timestamps require manual review.
+                 stamp="$(LC_ALL=C /bin/date -u -j -r 0 -f '%F UTC' "$started" '+%F UTC %s' 2>/dev/null)" &&
+                 [[ "${stamp% *}" == "$started" ]] && start_ns="${stamp##* }000000000" &&
+                 file_ns="$(/bin/date -r "$dst" +%s%N 2>/dev/null)"
+               else
+                 start_ns="$(date -d "$started" +%s%N 2>/dev/null)" &&
+                 file_ns="$(date -r "$dst" +%s%N 2>/dev/null)"
+               fi
+             } && [[ "$start_ns" =~ ^[0-9]+$ && "$file_ns" =~ ^[0-9]+$ ]]; then
             if [[ "$file_ns" -gt "$start_ns" ]]; then reason+=" installed file newer than last start"; fi
           else
             reason+=" start time unknown"
@@ -1964,9 +1974,8 @@ login-launch mode="needed" *args:
           ;;
       esac
     done
-    ss_out="$(ss -lntH)"
-    if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
-      echo "login-launch FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+    if ! ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 or sport = :9223 )' 2>&1)" || [[ -n "$ss_out" ]]; then
+      echo "login-launch FAIL: cannot exclude a live broker or CDP listener (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
@@ -2549,11 +2558,13 @@ codex-worker prompt effort="medium" *args:
       echo "codex-worker FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+    shopt -s nocasematch
+    if [[ "$ss_out" =~ operation[[:space:]]not[[:space:]]permitted|permission[[:space:]]denied|rtnetlink|cannot[[:space:]]open ]]; then
       echo "codex-worker FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
-    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
+    shopt -u nocasematch
+    if [[ "$ss_out" =~ :(4001|7496|8798|8796|9223)([[:space:]]|$) ]]; then
       echo "codex-worker FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
@@ -3335,19 +3346,14 @@ agy-neon prompt effort="xhigh" *args:
       echo "agy-neon FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+    shopt -s nocasematch
+    if [[ "$ss_out" =~ operation[[:space:]]not[[:space:]]permitted|permission[[:space:]]denied|rtnetlink|cannot[[:space:]]open ]]; then
       echo "agy-neon FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
-    set +e
-    grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"
-    port_rc=$?
-    set -e
-    if [[ "$port_rc" -eq 0 ]]; then
+    shopt -u nocasematch
+    if [[ "$ss_out" =~ :(4001|7496|8798|8796|9223)([[:space:]]|$) ]]; then
       echo "agy-neon FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    elif [[ "$port_rc" -gt 1 ]]; then
-      echo "agy-neon FAIL: port scan matcher failed (rc=$port_rc)" >&2
       exit 1
     fi
     export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
@@ -3416,19 +3422,14 @@ agy-parallel spec_dir effort="high" max_batch="4" mode="plan":
       echo "agy-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+    shopt -s nocasematch
+    if [[ "$ss_out" =~ operation[[:space:]]not[[:space:]]permitted|permission[[:space:]]denied|rtnetlink|cannot[[:space:]]open ]]; then
       echo "agy-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
-    set +e
-    grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"
-    port_rc=$?
-    set -e
-    if [[ "$port_rc" -eq 0 ]]; then
+    shopt -u nocasematch
+    if [[ "$ss_out" =~ :(4001|7496|8798|8796|9223)([[:space:]]|$) ]]; then
       echo "agy-parallel FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    elif [[ "$port_rc" -gt 1 ]]; then
-      echo "agy-parallel FAIL: port scan matcher failed (rc=$port_rc)" >&2
       exit 1
     fi
     export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
@@ -3850,7 +3851,7 @@ compound-early-movers *args:
 # Run one fail-closed paper-only non-stop compounding cycle (systemd/Dagster single-tick entrypoint)
 [unix]
 compounding-loop-once *args:
-    test -z "$(ss -lntH | grep -E ':(4001|7496|8798|8796)\b' || true)"
+    if ! ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 )' 2>&1)" || [[ -n "$ss_out" ]]; then echo "compounding-loop-once FAIL: cannot exclude a live broker listener" >&2; exit 1; fi
     FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once {{args}}
 
 # Run one fail-closed paper-only non-stop compounding cycle (systemd/Dagster single-tick entrypoint)
