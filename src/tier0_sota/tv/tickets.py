@@ -7208,7 +7208,8 @@ def _cloud_evidence(
         entry["sha256_matches_cloud"] = name not in failed
         if name in failed:
             entry["status"] = "FAILED"
-            entry["runtime_verified_today"] = False
+            if "runtime_verified_today" in entry:
+                entry["runtime_verified_today"] = False
     if "cloud_compiler_status" in official and (not authenticated or not verified or failed):
         official["cloud_compiler_status"] = "FAILED"
     return official, authenticated, verified
@@ -7354,15 +7355,16 @@ def _summarize_starred_frontier_landscape(doc: Mapping[str, Any] | None) -> dict
 
 def _summarize_l15_formal_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]:
     """Display the paper receipt written by scripts/generate_l15_audit.py."""
+    if not isinstance(doc, Mapping) or not doc:
+        return {"present": False}
     if (
-        not isinstance(doc, Mapping)
-        or doc.get("schema_version") != "tier0.l15-formal-supply-chain-audit.v1"
+        doc.get("schema_version") != "tier0.l15-formal-supply-chain-audit.v1"
         or doc.get("paper_only") is not True
         or doc.get("live_execution_enabled") is not False
         or doc.get("risk_kernel_sha256_match") is not True
         or doc.get("risk_kernel_sha256") != _EXPECTED_RISK_SHA256
     ):
-        return {"present": False}
+        return {"present": False, "crosshair_ok": False, "crosshair_counterexamples": None}
     blocks = {k: v for k, v in doc.items() if isinstance(v, Mapping)}
     ch = blocks.get("crosshair", {})
     skills = blocks.get("skills_lock", {})
