@@ -11077,9 +11077,10 @@ class IbkrPaperAdapter:
     def broker_read_status(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
         """Read a published snapshot without acquiring a broker or submitter lock."""
         sub = self.submitter
-        good = sub.last_good_read if sub else {}
+        # A telemetry-only observer has no native read and cannot attest a flat account.
+        good = getattr(sub, "last_good_read", {})
         stamp = good.get("last_good_read_utc")
-        fault = sub.last_read_fault if sub else None
+        fault = getattr(sub, "last_read_fault", None)
         if stamp and not fault:
             age = ((now_utc or datetime.now(UTC)) - datetime.fromisoformat(stamp)).total_seconds()
             if 0 <= age <= 3 * _ibkr_submitter.IBKR_READ_INTERVAL_SECS:
