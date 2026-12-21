@@ -51,7 +51,6 @@
     }
   },
   "permissions": {
-    "defaultMode": "bypassPermissions",
     "deny": [
       "Edit(~/Documents/upstream/**)",
       "Read(~/Documents/upstream/**)",
@@ -129,6 +128,15 @@
       "mcp__xerj__xerj_memory_store",
       "mcp__xerj__xerj_search",
       "mcp__xerj__xerj_sources",
+      "mcp__mlflow__create_experiment",
+      "mcp__mlflow__create_run",
+      "mcp__mlflow__delete_experiment",
+      "mcp__mlflow__delete_run",
+      "mcp__mlflow__link_traces_to_run",
+      "mcp__mlflow__rename_experiment",
+      "mcp__mlflow__restore_experiment",
+      "mcp__mlflow__restore_run",
+      "mcp__mlflow__update_experiment",
       "mcp__nautilus-engine__stage_semi_auto_order_preset"
     ],
     "ask": []
