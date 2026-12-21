@@ -11079,26 +11079,22 @@ class IbkrPaperAdapter:
         sub = self.submitter
         # A telemetry-only observer has no native read and cannot attest a flat account.
         good = getattr(sub, "last_good_read", {})
-        stamp = good.get("last_good_read_utc")
-        response = good.get("last_broker_response_utc")
         fault = getattr(sub, "last_read_fault", None)
-        if stamp and response and not fault:
-            now = now_utc or datetime.now(UTC)
-            age = (now - datetime.fromisoformat(stamp)).total_seconds()
-            response_age = (now - datetime.fromisoformat(response)).total_seconds()
-            limit = 3 * _ibkr_submitter.IBKR_READ_INTERVAL_SECS
-            # The supervisor timestamps a document before the worker may publish its read.
-            if -5 <= age <= limit and -5 <= response_age < limit:
-                result = "OK"
-                if good["unprotected_shares_count"]:
-                    result = "UNPROTECTED"
-                elif good["over_stacked_stop_shares"]:
-                    result = "SURPLUS"
-                return {**good, "result": result, "last_read_fault": None}
+        return self._read_status(good, fault, now_utc or datetime.now(UTC))
+
+    @staticmethod
+    def _read_status(good: Mapping[str, Any], fault: str | None, now: datetime) -> dict[str, Any]:
+        if not fault and _ibkr_submitter.paper_read_is_fresh(good, now):
+            result = "OK"
+            if good["unprotected_shares_count"]:
+                result = "UNPROTECTED"
+            elif good["over_stacked_stop_shares"]:
+                result = "SURPLUS"
+            return {**good, "result": result, "last_read_fault": None}
         return {
             "result": "NOT_READ",
-            "last_good_read_utc": stamp,
-            "last_broker_response_utc": response,
+            "last_good_read_utc": good.get("last_good_read_utc"),
+            "last_broker_response_utc": good.get("last_broker_response_utc"),
             "last_read_fault": fault,
             "positions": None,
             "native_covered_shares": None,

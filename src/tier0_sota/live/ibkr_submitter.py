@@ -966,6 +966,27 @@ def _ns_to_iso_utc(ts_ns: Any) -> str:
     return datetime.now(UTC).isoformat()
 
 
+def paper_read_is_fresh(snapshot: Mapping[str, Any], now: datetime) -> bool:
+    """Age both timestamps independently, including when a separate observer republishes."""
+    if (
+        snapshot.get("result") == "NOT_READ"
+        or snapshot.get("last_read_fault")
+        or not isinstance(snapshot.get("positions"), dict)
+        or not isinstance(snapshot.get("unprotected_shares_count"), int)
+        or not isinstance(snapshot.get("over_stacked_stop_shares"), int)
+    ):
+        return False
+    try:
+        age = (now - datetime.fromisoformat(snapshot["last_good_read_utc"])).total_seconds()
+        response = datetime.fromisoformat(snapshot["last_broker_response_utc"])
+        response_age = (now - response).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return False
+    limit = 3 * IBKR_READ_INTERVAL_SECS
+    # The supervisor timestamps the document before the worker may publish its read.
+    return -5 <= age <= limit and -5 <= response_age < limit
+
+
 def _parse_iso_utc_or_now(ts_iso: str | None) -> datetime:
     if isinstance(ts_iso, str) and ts_iso.strip():
         try:
@@ -5293,7 +5314,8 @@ class IbkrNativePaperSubmitter:
                 for tag, active in zip(
                     _IBKR_ENTRY_OBSERVATIONS,
                     (
-                        self.last_read_fault is not None,
+                        self.last_read_fault is not None
+                        or not paper_read_is_fresh(self.last_good_read, ref_now),
                         self.unprotected_shares_count > 0,
                         self.over_stacked_stop_shares > 0,
                     ),

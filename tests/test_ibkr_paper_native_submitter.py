@@ -3278,6 +3278,8 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
         "flat_stop",
         "foreign_stop",
         "foreign_only",
+        "before_read",
+        "aged_read",
         "reconnect_gap",
         "missing_stop",
     ):
@@ -3295,6 +3297,19 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
                 pending.result(timeout=5)
                 return adapter.broker_read_status()
 
+            if case in ("before_read", "aged_read"):
+                now = datetime(2026, 12, 21, 15, 30, tzinfo=UTC)
+                if case == "aged_read":
+                    assert read()["result"] == "OK"
+                    stamp = (now - timedelta(seconds=181)).isoformat()
+                    sub.last_good_read.update(
+                        last_good_read_utc=stamp, last_broker_response_utc=stamp
+                    )
+                assert adapter.broker_read_status(now_utc=now)["result"] == "NOT_READ"
+                result = _paper_read_entry(sub, now=now)
+                assert result["admitted"] and "IBKR_BROKER_STATE_UNAVAILABLE" in result["tags"]
+                assert sub.counters["ibkr_broker_state_unavailable_total"] == 1
+                continue
             if case in ("cancel_with_holding", "missing_accepted_entry", "missing_partial_entry"):
                 tr.positions = [{"symbol": "SYNTH", "qty": 7}]
                 assert read()["unprotected_shares_count"] == 7
@@ -3393,7 +3408,12 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
                 future.result(timeout=5)
                 assert adapter.broker_read_status() == good
                 assert sub.last_read_fault is None and sub.read_requested.is_set()
-        entry = _paper_read_entry(sub)
+        # Use the same simulated RTH clock for the entry and its retained snapshot.
+        now = datetime(2026, 12, 21, 15, 30, tzinfo=UTC)
+        sub.last_good_read.update(
+            last_good_read_utc=now.isoformat(), last_broker_response_utc=now.isoformat()
+        )
+        entry = _paper_read_entry(sub, now=now)
         assert entry["admitted"] and "IBKR_BROKER_STATE_UNAVAILABLE" not in entry["tags"]
         assert sub.counters["ibkr_broker_state_unavailable_total"] == 0
         tr.positions = []
