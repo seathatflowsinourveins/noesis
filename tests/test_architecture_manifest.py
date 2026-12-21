@@ -1222,7 +1222,7 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
 
 
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
-    """Enforce 84/84 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
+    """Check package licenses separately from the hosted TradingView OAuth connector."""
     sota = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
@@ -1235,13 +1235,9 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         "ISC",
         "MPL-2.0",
         "NCSA",
-        # Single documented non-package hosted OAuth connector carve-out (tradingview/mcp-official)
-        "Platform-OAuth-2.1",
     }
     weak_copyleft_tokens = {
-        "LGPL-2.1",
         "LGPL-2.1-only",
-        "LGPL-3.0",
         "LGPL-3.0-only",
         "LGPL-3.0-or-later",
     }
@@ -1263,9 +1259,13 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         ]
         is True
     )
-    assert len(frontier_cands) == 84, (
-        f"Expected exact 84 verified OSI frontier candidates: {len(frontier_cands)}"
-    )
+    assert len(frontier_cands) == len({cand["slug"] for cand in frontier_cands}) == 84
+    endpoint = "https://mcp.tradingview.com/mcp"
+    [hosted] = [c for c in frontier_cands if c["status"] == "admitted_user_oauth_connector"]
+    assert hosted["slug"] == hosted["endpoint"] == endpoint
+    assert hosted["license_category"] == "hosted_saas_oauth_service"
+    assert hosted["auth"] == "oauth-2.1"
+    assert "spdx" not in hosted
     assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
         "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
         "in OSI-verified frontier candidates"
@@ -1279,13 +1279,15 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert orca_skills_entry["decision"] == "deferred_missing_first_party_license"
     assert "change-handoff" in str(orca_skills_entry["reason"])
     assert "repository-review" in str(orca_skills_entry["reason"])
-    assert "84/84" in str(
+    assert "83 SPDX" in str(
         sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
             "frontier_candidates_spdx_backfilled"
         ]
     )
     policy_violations: list[tuple[str, str, str]] = []
     for cand in frontier_cands:
+        if cand is hosted:
+            continue
         slug = str(cand.get("slug", ""))
         status = str(cand.get("status", ""))
         spdx = str(cand.get("spdx", "")).strip()
@@ -1304,7 +1306,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         elif status.startswith("reference_only"):
             allowed = permissive_osi_tokens | weak_copyleft_tokens
             if slug in reference_only_gpl_slugs:
-                allowed = allowed | {"GPL-3.0"}
+                allowed = allowed | {"GPL-3.0-or-later"}
         else:
             allowed = permissive_osi_tokens
         if any(tok not in allowed for tok in tokens):
@@ -1414,7 +1416,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
             "accepted_adrs_verified_2026_11_28"
         ]
-        == "43/43 (100%)"
+        == "27 Accepted"
     )
     assert f"**{accepted_adr_count} Accepted**" in (
         REPO_ROOT / "docs" / "adr" / "CATALOG.md"
@@ -1437,8 +1439,11 @@ def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> N
     assert guardrails["zero_llm_on_execution_hot_path"] is True
 
     qc = res["quantconnect_cloud_primary_source_facts"]
-    assert qc["remote_mcp_tools_count"] == 48
-    assert qc["remote_mcp_tool_groups_count"] == 11
+    assert qc["remote_mcp_tools_count"] == 52
+    assert qc["remote_mcp_tool_groups_count"] == 12
+    assert qc["parked"] is True
+    assert qc["enabled"] is False
+    assert qc["current_annual_spend_usd"] == 0
     assert qc["native_asset_plots_and_2d_heatmaps"] is True
     assert qc["native_bar_replay_docs_hits"] == 0
     assert qc["native_24x5_boats_overnight_supported"] is False
