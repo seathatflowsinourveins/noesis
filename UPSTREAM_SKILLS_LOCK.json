@@ -1,6 +1,6 @@
 {
   "schema": "tier0.upstream-skills-lock.v1",
-  "generated_at_utc": "2026-12-20T23:14:38Z",
+  "generated_at_utc": "2026-12-21T14:43:10Z",
   "policy": "UPSTREAM_FIRST_ZERO_OVERLAP_SKILLS",
   "skills_count": 46,
   "skills": [
@@ -776,8 +776,8 @@
         "tearsheet",
         "duckdb"
       ],
-      "skill_sha256": "3595564e6fb598842f5f067e6c9154ec800fee1e5d048afe6180f15297787b41",
-      "dir_sha256": "1fb84d542c46e630b9a091c8cb4781e2f12d4a4c7c971de58747daefd47feba0"
+      "skill_sha256": "3259322e421f674cc3f7997a2940321031a9bcad6d797ef6b1c757cef4d6dc77",
+      "dir_sha256": "cee0e08c8dd07b6bddb60edb0c5ce4ad0c3b19df240059556ef0304d962d333b"
     },
     {
       "skill": "trading-skills-navigator",
@@ -865,5 +865,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "bc9ca4401a06e3d8a267ae9bb805335804a6ec4105a709c6b65493662bb6e919"
+  "lock_sha256": "fc39b01438f373c27210e890ff30e2678cb47470c56449ce83eea4abeea5afbe"
 }

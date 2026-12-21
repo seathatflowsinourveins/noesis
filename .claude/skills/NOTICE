@@ -8,7 +8,7 @@ not guarantee a complete or unmodified checkout of the upstream directory.
 The four tier0-* directives are local policy. Their MIT labels come from
 the project's initial lock at the following revision. They are outside
 the 42 external source records and the third-party licenses below.
-https://github.com/seathatflowsinourveins/noesis/blob/0644bb506e3ea801fa7ee4d403dbb54a9c273806/UPSTREAM_SKILLS_LOCK.json#L622-L699
+https://github.com/seathatflowsinourveins/noesis/blob/0644bb506e3ea801fa7ee4d403dbb54a9c273806/UPSTREAM_SKILLS_LOCK.json#L621-L698
 
 Local changes
 -------------
