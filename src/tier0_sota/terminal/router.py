@@ -93,6 +93,18 @@ def _extract_bars_for_symbol(
     # Validate the published OHLCV before the feed adapter can fill defaults.
     # Use the same symbol, feed and finality requirements as attributable MTF slots.
     default_feed = _normalize_feed_name(feed_sym.get("feed"))
+    seen = feed_sym.get("feeds_seen") or ()
+    if not isinstance(seen, Sequence) or isinstance(seen, (str, bytes)):
+        return bars_by_tf
+    feeds = {_normalize_feed_name(f) for f in seen} - {None}
+    if (
+        any(str(feed_sym.get(k, sym) or "").strip().upper() != sym for k in ("symbol", "S"))
+        or (default_feed is not None and default_feed not in ALLOWED_DATA_FEEDS)
+        or not feeds.issubset(ALLOWED_DATA_FEEDS)
+    ):
+        return bars_by_tf
+    if len(feeds) > 1:
+        default_feed = None
     norm_1m: list[dict[str, Any]] = []
     for iv, iv_secs in INTRADAY_INTERVAL_SECONDS.items():
         by_open = {
@@ -103,10 +115,12 @@ def _extract_bars_for_symbol(
         if isinstance(raw_iv, Sequence) and not isinstance(raw_iv, (str, bytes)):
             direct: dict[int, dict[str, Any]] = {}
             for item in raw_iv:
-                if not isinstance(item, Mapping) or str(item.get("S", sym)).strip().upper() != sym:
+                if not isinstance(item, Mapping) or any(
+                    str(item.get(key, sym) or "").strip().upper() != sym for key in ("symbol", "S")
+                ):
                     continue
-                closed = _normalize_bars([item], asof_ns=asof_ns)
-                if not closed or closed[0]["close_s"] - closed[0]["open_s"] != iv_secs:
+                closed = _normalize_bars([item], asof_ns=asof_ns, timeframe=iv)
+                if not closed:
                     continue
                 norm = _normalize_bar_record(
                     {**item, **closed[0]},
@@ -151,7 +165,9 @@ def _extract_bars_for_symbol(
                 item
                 for item in raw_1d
                 if isinstance(item, Mapping)
-                and all(str(item.get(key, sym)).strip().upper() == sym for key in ("symbol", "S"))
+                and all(
+                    str(item.get(key, sym) or "").strip().upper() == sym for key in ("symbol", "S")
+                )
                 and not item.get("is_updated")
                 and not item.get("is_trade_synthesized")
                 and (
@@ -162,7 +178,7 @@ def _extract_bars_for_symbol(
                 in (ALLOWED_DATA_FEEDS | {None})
             ],
             asof_ns=asof_ns,
-            daily=True,
+            timeframe="1D",
         )
 
     return bars_by_tf

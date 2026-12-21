@@ -15,6 +15,7 @@ Provides strictly causal overlays shared across all 5 chart surfaces (1m/5m/15m/
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final
@@ -31,6 +32,8 @@ from nautilus_trader.indicators import (
     VolumeWeightedAveragePrice,
 )
 
+from tier0_sota.live.terminal_feed_store import INTRADAY_INTERVAL_SECONDS
+
 _NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _VWAP_SOURCE: Final = "nautilus_trader.indicators.VolumeWeightedAveragePrice"
 _UTC_NS: Final = pa.timestamp("ns", tz="UTC")
@@ -46,6 +49,7 @@ _OPEN_FIELDS: Final = (
     "bucket_start_ns",
 )
 _CLOSE_FIELDS: Final = ("close_s", "bar_close_utc", "prior_close_utc")
+_BAR_FIELDS: Final = (*BAR_MAPPING, *BAR_MAPPING.values(), "revision_count")
 
 
 def _parse_epoch_ns(raw: Any) -> int | None:
@@ -74,10 +78,14 @@ def _iso_from_s(ts: int) -> str:
 
 
 def _normalize_bars(
-    bars: Sequence[Mapping[str, Any]], *, asof_ns: int | None = None, daily: bool = False
+    bars: Sequence[Mapping[str, Any]], *, asof_ns: int | None = None, timeframe: str | None = None
 ) -> list[dict[str, Any]]:
     """Only admit real closes on the terminal's whole-second grid."""
-    out: list[dict[str, Any]] = []
+    daily = timeframe == "1D"
+    interval = INTRADAY_INTERVAL_SECONDS.get(timeframe) if timeframe is not None else None
+    if timeframe is not None and not daily and interval is None:
+        return []
+    by_close: dict[int, tuple[float, dict[str, Any]]] = {}
     for source in bars:
         # Never mask a corrupt or conflicting time with a different alias.
         opens = {_parse_epoch_ns(source[k]) for k in _OPEN_FIELDS if k in source}
@@ -96,7 +104,12 @@ def _normalize_bars(
         ):
             continue
         open_s, close_s = open_ns // _NS_PER_S, close_ns // _NS_PER_S
+        if interval is not None and (close_s - open_s != interval or close_s % interval):
+            continue
         # Use the SDK's REST aliases after checking timestamps at full precision.
+        # Check the original values since True == 1 and False == 0 in Python.
+        if any(isinstance(source.get(k), bool) for k in _BAR_FIELDS):
+            continue
         aliases = {
             name: source[key]
             for key, name in BAR_MAPPING.items()
@@ -105,16 +118,12 @@ def _normalize_bars(
         if any(name in source and source[name] != value for name, value in aliases.items()):
             continue
         b = {**source, **aliases} if aliases else source
-        if any(
-            isinstance(b.get(k), bool) for k in ("open", "high", "low", "close", "volume", "vwap")
-        ):
-            continue
         try:
-            if any(
-                not math.isfinite(float(b[k]))
-                for k in ("revision_count", "trade_count")
-                if b.get(k) is not None
-            ):
+            counts = {
+                k: float(b[k]) for k in ("revision_count", "trade_count") if b.get(k) is not None
+            }
+            # The feed adapter converts counts to float and then int. Do not truncate.
+            if any(not n.is_integer() or not 0 <= n < 2**53 for n in counts.values()):
                 continue
             c = float(b["close"])
             if daily and not any(k in b for k in ("open", "high", "low")):
@@ -135,7 +144,12 @@ def _normalize_bars(
             or (vwap is not None and (not math.isfinite(vwap) or vwap <= 0))
         ):
             continue
-        out.append(
+        # Mirror the feed reader's highest-revision rule for direct and daily input.
+        revision = counts.get("revision_count", 0.0)
+        if close_s in by_close and revision < by_close[close_s][0]:
+            continue
+        by_close[close_s] = (
+            revision,
             {
                 "time": open_s,
                 "open_s": open_s,
@@ -148,10 +162,9 @@ def _normalize_bars(
                 "close": c,
                 "volume": v,
                 "vwap": vwap,
-            }
+            },
         )
-    out.sort(key=lambda item: int(item["open_s"]))
-    return out
+    return sorted((row for _, row in by_close.values()), key=lambda item: int(item["open_s"]))
 
 
 def compute_observed_vwap_series(
@@ -243,11 +256,7 @@ def compute_meta_trend_higher_tf_projection(
     """
     low_norm = _normalize_bars(lower_tf_bars)
     # The daily feed may supply only a prior close, plotted at that instant.
-    high_norm = [
-        b
-        for b in _normalize_bars(higher_tf_bars, daily=higher_tf == "1D")
-        if higher_tf == "1D" or b["close_s"] > b["open_s"]
-    ]
+    high_norm = _normalize_bars(higher_tf_bars, timeframe=higher_tf)
     if not low_norm or not high_norm or fast_period <= 0 or slow_period <= 0:
         return {
             "higher_tf": higher_tf,
@@ -317,6 +326,7 @@ def compute_meta_trend_higher_tf_projection(
 def compute_anchored_vwaps(
     bars: Sequence[Mapping[str, Any]],
     *,
+    timeframe: str | None = None,
     rth_asof_utc: str | None = None,
     catalyst_anchor_utc: str | None = None,
     catalyst_knowable_at_utc: str | None = None,
@@ -324,7 +334,7 @@ def compute_anchored_vwaps(
 ) -> dict[str, dict[str, Any]]:
     """Use the snapshot cutoff for RTH, confirmed swing and known-at-catalyst alike."""
     asof_ns = None if rth_asof_utc is None else _parse_epoch_ns(rth_asof_utc) or 0
-    norm = _normalize_bars(bars, asof_ns=asof_ns)
+    norm = _normalize_bars(bars, asof_ns=asof_ns, timeframe=timeframe)
     out: dict[str, dict[str, Any]] = {}
 
     # Determine the session before filtering prices and volume. A rejected first
@@ -672,24 +682,26 @@ def build_nautilus_fill_markers(
     asof_ns: int | None = None,
 ) -> list[dict[str, Any]]:
     """Convert read-only NautilusTrader fill records into lightweight-charts v5 markers."""
-    norm = _normalize_bars(bars)
+    norm = _normalize_bars(bars, asof_ns=asof_ns)
     if not norm or not fills:
         return []
     bar_times = [int(b["open_s"]) for b in norm]
     markers: list[dict[str, Any]] = []
     for f in fills:
-        ts_ns = _parse_epoch_ns(f.get("ts_event", f.get("filled_at", f.get("time"))))
+        # Optional aliases can be null. All populated clocks must agree to the nanosecond.
+        times = {
+            _parse_epoch_ns(f[key])
+            for key in ("ts_event", "filled_at", "time")
+            if f.get(key) is not None
+        }
+        if len(times) != 1:
+            continue
+        ts_ns = times.pop()
         if ts_ns is None or (asof_ns is not None and ts_ns > asof_ns):
             continue
-        ts = ts_ns // _NS_PER_S
-        # Snap to latest bar open_s <= ts so lightweight-charts v5 marker aligns strictly
-        aligned = None
-        for bt in bar_times:
-            if bt <= ts:
-                aligned = bt
-            else:
-                break
-        if aligned is None:
+        # Do not backdate a fill in a gap or a still-open candle onto the preceding bar.
+        i = bisect_right(bar_times, ts_ns // _NS_PER_S) - 1
+        if i < 0 or ts_ns > norm[i]["close_s"] * _NS_PER_S:
             continue
         side = str(f.get("side") or "BUY").strip().upper()
         is_buy = side in {"BUY", "LONG"}
@@ -697,7 +709,7 @@ def build_nautilus_fill_markers(
         px = f.get("price") or f.get("avg_px") or 0
         markers.append(
             {
-                "time": aligned,
+                "time": bar_times[i],
                 "position": "belowBar" if is_buy else "aboveBar",
                 "color": "#26a69a" if is_buy else "#ef5350",
                 "shape": "arrowUp" if is_buy else "arrowDown",
@@ -727,7 +739,7 @@ def build_symbol_overlays_bundle(
     sym = str(symbol).strip().upper()
     source_bars = bars_by_tf.get(timeframe, ())
     asof_ns = None if rth_asof_utc is None else _parse_epoch_ns(rth_asof_utc) or 0
-    primary_bars = _normalize_bars(source_bars, asof_ns=asof_ns, daily=timeframe == "1D")
+    primary_bars = _normalize_bars(source_bars, asof_ns=asof_ns, timeframe=timeframe)
     tf_order = ["1m", "5m", "15m", "1h", "1D"]
     tf_idx = tf_order.index(timeframe) if timeframe in tf_order else 0
 
@@ -748,6 +760,7 @@ def build_symbol_overlays_bundle(
         "session_vwap": compute_observed_vwap_series(primary_bars),
         "anchored_vwaps": compute_anchored_vwaps(
             source_bars,
+            timeframe=timeframe,
             rth_asof_utc=rth_asof_utc,
             catalyst_anchor_utc=catalyst_anchor_utc,
             catalyst_knowable_at_utc=catalyst_knowable_at_utc,

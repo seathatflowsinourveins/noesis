@@ -1849,12 +1849,35 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
     missing = overlays.compute_meta_trend_higher_tf_projection(closed, no_close, higher_tf="1m")
     assert missing["status"] == "UNAVAILABLE"
     assert not missing["fast_ema"] and not missing["slow_ema"]
+    # A newer revision must not suppress a valid bar if its own interval is invalid.
+    for invalid in (
+        {k: v for k, v in closed[0].items() if k != "timestamp"},
+        {**closed[0], "timestamp": t0 + timedelta(seconds=30)},
+        {**closed[0], "timestamp": t0 - timedelta(minutes=1)},
+    ):
+        with subtests.test(interval=invalid.get("timestamp")):
+            repeated = [closed[0], {**invalid, "revision_count": 1, "close": 101.0}]
+            valid_only = overlays.compute_meta_trend_higher_tf_projection(
+                closed, repeated, higher_tf="1m"
+            )
+            assert valid_only["fast_ema"][0]["value"] == bars[0].close
+            primary = overlays.build_symbol_overlays_bundle(
+                symbol="AAPL",
+                timeframe="1m",
+                bars_by_tf={"1m": repeated},
+                rth_asof_utc=(t0 + timedelta(minutes=4)).isoformat(),
+            )
+            assert primary["session_vwap"]["points"] == observed["points"][:1]
+            assert primary["anchored_vwaps"]["rth_open"]["points"] == observed["points"][:1]
 
     prior = "2026-10-13T20:00:00+00:00"
     for daily, visible in (
         ({"prior_close_utc": prior}, True),
         ({"bar_close_utc": prior}, True),
         ({"bar_close_utc": prior, "symbol": "MSFT"}, False),
+        ({"bar_close_utc": prior, "symbol": None}, False),
+        ({"bar_close_utc": prior, "S": "  "}, False),
+        ({"bar_close_utc": prior, "n": True}, False),
         ({"bar_close_utc": prior, "feed": "unlisted"}, False),
         ({"bar_close_utc": prior, "is_updated": True}, False),
         ({"bar_close_utc": prior, "is_trade_synthesized": True}, False),
@@ -1893,6 +1916,22 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
                 assert point["value"] == 97.5
             else:
                 assert daily_trend["status"] == "UNAVAILABLE"
+    older = {"prior_close_utc": prior, "close": 97.5, "revision_count": 1}
+    revised = {**older, "close": 98.5, "revision_count": 2}
+    for rows in ([older, revised], [revised, older], [revised, revised]):
+        with subtests.test(revisions=rows):
+            projected = overlays.compute_meta_trend_higher_tf_projection(
+                closed, rows, higher_tf="1D"
+            )
+            assert projected["fast_ema"][0]["value"] == 98.5
+            snapshot = {"symbols": {"AAPL": {"closed_bars": {"1D": rows}}}}
+            daily_rows = router._extract_bars_for_symbol(
+                symbol="AAPL",
+                asof_utc=t0.isoformat(),
+                manifest_dir=tmp_path,
+                feed_snapshot=snapshot,
+            )
+            assert [r["close"] for r in daily_rows["1D"]] == [98.5]
     assert (
         overlays.compute_meta_trend_higher_tf_projection(closed, no_close, higher_tf="1D")["status"]
         == "UNAVAILABLE"
@@ -2052,6 +2091,51 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
         assert asof_bundle["vbp"]["total_volume"] == bars[0].volume
         assert [p["qty"] for p in asof_bundle["nautilus_fill_markers"]] == [1]
 
+    # The public marker API also accepts raw bars, without a bundle prefilter.
+    # A visible fill cannot make its still-open bar visible early.
+    close_ns = cutoff_s * 1_000_000_000
+    fill_ns = close_ns - 40_000_000_000
+    for snapshot, times, visible in (
+        (close_ns - 30_000_000_000, {"ts_event": fill_ns}, False),
+        (close_ns - 1, {"ts_event": fill_ns}, False),
+        (close_ns, {"ts_event": fill_ns}, True),
+        (close_ns, {"ts_event": close_ns}, True),
+        (close_ns, {"ts_event": close_ns + 1}, False),
+        (close_ns, {"ts_event": None, "filled_at": cutoff}, True),
+        (close_ns, {"ts_event": None, "filled_at": None, "time": cutoff_s}, True),
+        (close_ns, {"ts_event": close_ns, "filled_at": cutoff, "time": cutoff_s}, True),
+        (close_ns, {"ts_event": close_ns, "filled_at": tick_late}, False),
+        (close_ns, {"ts_event": close_ns, "time": fill_ns}, False),
+        (close_ns, {"ts_event": close_ns, "time": "broken"}, False),
+        (close_ns, {"ts_event": False, "filled_at": cutoff}, False),
+        (close_ns, {"ts_event": None}, False),
+        (close_ns, {}, False),
+    ):
+        with subtests.test(marker=times, snapshot=snapshot):
+            markers = overlays.build_nautilus_fill_markers(
+                closed, fills=[{**times, "side": "BUY", "qty": 1, "price": 100.0}], asof_ns=snapshot
+            )
+            assert [m["time"] for m in markers] == ([int(t0.timestamp())] if visible else [])
+
+    # A fill in an unclosed or missing minute cannot be attached to the preceding bar.
+    for rows, snapshot, expected in (
+        (closed, close_ns + 30_000_000_000, []),
+        (closed[:1], close_ns + 60_000_000_000, []),
+        (closed, close_ns + 60_000_000_000, [cutoff_s]),
+    ):
+        with subtests.test(bar_count=len(rows), snapshot=snapshot):
+            fills = [{"ts_event": close_ns + 1, "side": "BUY", "qty": 1, "price": 101.0}]
+            markers = overlays.build_nautilus_fill_markers(rows, fills=fills, asof_ns=snapshot)
+            assert [m["time"] for m in markers] == expected
+            bundle = overlays.build_symbol_overlays_bundle(
+                symbol="AAPL",
+                timeframe="1m",
+                bars_by_tf={"1m": rows},
+                fills=fills,
+                rth_asof_utc=datetime.fromtimestamp(snapshot // 1_000_000_000, UTC).isoformat(),
+            )
+            assert bundle["nautilus_fill_markers"] == markers
+
     # Match the terminal feed's published closed-bar schema. The display
     # must check the raw fields before any price or volume defaults apply.
     minute = {
@@ -2069,6 +2153,11 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
     for update, visible in (
         ({}, True),
         ({"symbol": "MSFT"}, False),
+        ({"symbol": None}, False),
+        ({"symbol": ""}, False),
+        ({"symbol": " ", "S": "AAPL"}, False),
+        ({"S": None}, False),
+        ({"S": " aapl ", "symbol": "aapl"}, True),
         ({"feed": "unlisted"}, False),
         ({"is_updated": True}, False),
         ({"finality_source": None}, False),
@@ -2077,6 +2166,18 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
         ({"volume": -1}, False),
         ({"volume": 0}, True),
         ({"open": False}, False),
+        ({"open": True, "o": 1.0, "low": 1.0}, False),
+        ({"volume": False, "v": 0}, False),
+        ({"volume": 0, "v": False}, False),
+        ({"trade_count": True}, False),
+        ({"n": True}, False),
+        ({"trade_count": False, "n": 0}, False),
+        ({"trade_count": 0, "n": 0, "revision_count": 0}, True),
+        ({"revision_count": False}, False),
+        ({"revision_count": 1.5}, False),
+        ({"revision_count": -1}, False),
+        ({"trade_count": 2.5}, False),
+        ({"n": -1}, False),
         ({"bar_open_utc": "invalid"}, False),
         ({"bar_close_utc": "invalid"}, False),
         ({"bar_close_utc": tick_late}, False),
@@ -2102,6 +2203,23 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
             assert bool(by_tf["1m"]) is visible
             if visible:
                 assert by_tf["1m"][0]["volume"] == update.get("volume", 15_000.0)
+
+    # The enclosing symbol and feeds must agree before either series can be used.
+    for parent, valid in (
+        ({"symbol": "MSFT"}, False),
+        ({"feed": "unlisted"}, False),
+        ({"feeds_seen": ["sip", "unlisted"]}, False),
+        ({"symbol": "aapl", "feed": "SIP", "feeds_seen": ["sip"]}, True),
+    ):
+        with subtests.test(parent=parent):
+            raw = {"1m": [minute], "1D": [revised]}
+            both = router._extract_bars_for_symbol(
+                symbol="AAPL",
+                asof_utc=cutoff.isoformat(),
+                manifest_dir=tmp_path,
+                feed_snapshot={"symbols": {"AAPL": {**parent, "closed_bars": raw}}},
+            )
+            assert bool(both["1m"]) is valid and bool(both["1D"]) is valid
 
     # alpaca-py v0.45.0, alpaca/data/mappings.py (BAR_MAPPING).
     for row in (
