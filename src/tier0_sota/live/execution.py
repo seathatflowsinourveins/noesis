@@ -3711,6 +3711,7 @@ class Guard:
     active_guards_hint: int = 1
     # A later stop can change the exit attribution, never the intent for this lifecycle.
     climax_close_only: bool = False
+    climax_evidence_age_seconds: float | Literal["unknown"] | None = None
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -4698,6 +4699,8 @@ class Guard:
                 payload["paper_close_cause"] = "REGT_EOD_TRIM"
         elif self.is_climax_close_only:
             payload["paper_close_cause"] = "CLIMAX_CLOSE_ONLY"
+        if self.lane.environment == "PAPER" and self.climax_evidence_age_seconds is not None:
+            payload["climax_evidence_age_seconds"] = self.climax_evidence_age_seconds
         if self.paper_oco_legacy_id is not None:
             payload["paper_oco_legacy_id"] = self.paper_oco_legacy_id
             payload["paper_oco_confirmed_at"] = self.paper_oco_confirmed_at
@@ -4755,6 +4758,10 @@ class Guard:
         rev_ctx = parsed.get("reconcile_context")
         if self.reconcile_context is None and isinstance(rev_ctx, Mapping):
             self.reconcile_context = dict(rev_ctx)
+        if self.lane.environment == "PAPER":
+            age = parsed.get("climax_evidence_age_seconds")
+            if age == "unknown" or isinstance(age, (float, int)):
+                self.climax_evidence_age_seconds = age
         self.reverse_flatten = bool(self.reverse_flatten or parsed.get("reverse_flatten"))
         if self.reverse_flatten and self.triggered and parsed.get("regt_trim_flatten") is True:
             self.regt_trim_target_qty = 0
@@ -4794,6 +4801,7 @@ class Guard:
         price: Decimal,
         session: str,
         *,
+        now_utc: datetime | None = None,
         unprotected_shares_count: int = 0,
     ) -> conviction.ExtremeVolumeReconcileInput | None:
         ctx = self.reconcile_context
@@ -4802,6 +4810,10 @@ class Guard:
         raw_reconcile = ctx.get("reconcile_level_px")
         if raw_reconcile is None:
             return None
+        if self.lane.environment == "PAPER":
+            age = _scan_age_seconds(ctx.get("generated_at_utc"), now_utc or datetime.now(UTC))
+            if age is None or not -5 <= age <= 3600:
+                return None
 
         def _dec_or(val: Any, default: Decimal) -> Decimal:
             if val is None or isinstance(val, bool) or val == "":
@@ -4943,6 +4955,12 @@ class Guard:
         if filled <= 0 or (paper and (filled < 1 or self.flatten_without_reverse)):
             return False, decision, None
         if paper:
+            # Record the age once, before either exit can reach the broker. Direct requests
+            # can bring their own evidence without a stored scan.
+            age = _scan_age_seconds(
+                (self.reconcile_context or {}).get("generated_at_utc"), now_utc or datetime.now(UTC)
+            )
+            self.climax_evidence_age_seconds = age if age is not None else "unknown"
             tag = "with_reverse" if reverse else "only"
             key = f"climax_close_{tag}_{req.session}"
             self.lane.counters[key] = self.lane.counters.get(key, 0) + 1
@@ -8182,6 +8200,7 @@ class Guard:
         session: str,
         *,
         reconcile_input: conviction.ExtremeVolumeReconcileInput | None = None,
+        reconcile_now_utc: datetime | None = None,
         unprotected_shares_count: int = 0,
     ) -> None:
         """Tighten a native stop or supervise a collared extended-session exit."""
@@ -8635,14 +8654,18 @@ class Guard:
             and self.reverse_candidate is None
             and not self.flatten_without_reverse
         ):
+            if is_paper_lane and self.reconcile_context is not None:
+                reconcile_now_utc = reconcile_now_utc or datetime.now(UTC)
             eff_req = reconcile_input or self._build_extreme_volume_reconcile_input(
                 price,
                 session,
+                now_utc=reconcile_now_utc,
                 unprotected_shares_count=unprotected_shares_count,
             )
             if eff_req is not None:
                 rev_ok, _rev_dec, _rev_cand = self.maybe_trigger_extreme_volume_reconcile_reverse(
                     eff_req,
+                    now_utc=reconcile_now_utc,
                     drawdown_breaker=self.lane.breaker,
                     rate_budget=self.lane.rate_budget,
                     now_s=time.time(),
@@ -10772,7 +10795,12 @@ def drive_guard_price(
         guard.last_trade_ts = stamp
     guard.last_price_source = source
     try:
-        guard.on_price(price, session, unprotected_shares_count=unprotected_shares_count)
+        guard.on_price(
+            price,
+            session,
+            reconcile_now_utc=clock if guard.lane.environment == "PAPER" else None,
+            unprotected_shares_count=unprotected_shares_count,
+        )
     except Exception as exc:  # noqa: BLE001
         guard.last_price_mono = now_mono
         guard.last_price_lag_secs = lag_secs
@@ -14968,7 +14996,13 @@ def _sync_guard_pyramid_metadata(
                 ),
             }
         )
+        if guard.lane.environment == "PAPER":
+            prev_ctx["generated_at_utc"] = scan_generation
+        changed = guard.lane.environment == "PAPER" and guard.reconcile_context != prev_ctx
         guard.reconcile_context = prev_ctx
+        if changed:
+            # The next trade can arrive after a restart, before any stop or exit write.
+            guard.save()
     elif guard.lane.environment == "PAPER" and guard.reconcile_context is not None:
         # A missing level leaves the signal intact. Only current evidence permits a short.
         guard.reconcile_context["etb_available"] = _verified_etb(row_meta)
@@ -18223,6 +18257,8 @@ def _merge_guard_runtime_state(
         guard.reverse_candidate = dict(prev.reverse_candidate)
     if guard.lane.environment == "PAPER" and (guard.climax_close_only or prev.is_climax_close_only):
         guard._mark_climax_close_only()
+    if guard.lane.environment == "PAPER" and guard.climax_evidence_age_seconds is None:
+        guard.climax_evidence_age_seconds = prev.climax_evidence_age_seconds
     if guard.reconcile_reverse_decision is None and prev.reconcile_reverse_decision is not None:
         guard.reconcile_reverse_decision = dict(prev.reconcile_reverse_decision)
     if guard.reconcile_context is None and prev.reconcile_context is not None:
@@ -25584,6 +25620,7 @@ def run_execution(
                 reconcile_req = guard._build_extreme_volume_reconcile_input(
                     Decimal(str(trade.price)),
                     session,
+                    now_utc=now_et_dt,
                     unprotected_shares_count=unprot_cnt,
                 )
                 if reconcile_req is not None:

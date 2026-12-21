@@ -740,7 +740,7 @@ def _scan(
     execution._sync_guard_pyramid_metadata(
         guard, scan_generation=now.isoformat(), row_meta=rows[guard.symbol]
     )
-    req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now))
+    req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now), now_utc=now)
     assert req is not None
     return req
 
@@ -926,7 +926,7 @@ def _check_missing_scan_row(root: pathlib.Path, now: datetime, case: str, rebuil
     execution._sync_guard_pyramid_metadata(
         guard, scan_generation=None if rebuild else "next", row_meta=None
     )
-    req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now))
+    req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now), now_utc=now)
     _trade(guard, now)
     assert guard.reconcile_context == {**evidence, "etb_available": False}
     assert req and not req.etb_available
@@ -941,6 +941,102 @@ def _check_missing_scan_row(root: pathlib.Path, now: datetime, case: str, rebuil
         decision = conv.evaluate_extreme_volume_reconcile_reverse(req)
         assert decision.route_type == ("DIRECT_LONG" if short else "INVERSE_HEDGE_ETF")
         assert pending[decision.resolved_symbol].reverse_side == decision.execution_side
+
+
+def _check_climax_age(
+    root: pathlib.Path, now: datetime, live: bool, case: str, age: int | str
+) -> None:
+    symbol = "NVDA" if case == "inverse" else "ZCLMX"
+    farm, sim = _farm(root, now, live, symbol, "-3" if case == "short" else "3")
+    guard = _adopt(farm, now)
+    seconds = age if isinstance(age, int) else (26 * 3600 if age == "return" else 60)
+    stamp = now - timedelta(seconds=seconds)
+    _scan(guard, stamp, {})
+    assert guard.reconcile_context
+    if age == "legacy":
+        guard.reconcile_context.pop("generated_at_utc", None)
+    elif age == "invalid":
+        execution._sync_guard_pyramid_metadata(
+            guard,
+            scan_generation="bad",
+            row_meta={"reconcile_level_px": 100, "failed_continuation": True},
+        )
+    elif age == "return":
+        execution._sync_guard_pyramid_metadata(
+            guard, scan_generation=(stamp + timedelta(minutes=1)).isoformat(), row_meta=None
+        )
+        seconds = 59 * 60
+        stamp = now - timedelta(seconds=seconds)
+        _scan(guard, stamp, {})
+    if age in ("legacy", 3600, 3601):
+        if live or age == "legacy":
+            guard.save()
+        guard = _restart(farm, guard, now)
+        positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
+        guard = execution.restore_guards(
+            farm, positions, existing_guards={symbol: guard}, now_utc=now
+        )[symbol]
+        execution._sync_guard_pyramid_metadata(guard, scan_generation=None, row_meta=None)
+    execution._sync_guard_pyramid_metadata(
+        guard,
+        scan_generation=now.isoformat(),
+        row_meta={"symbol": symbol} if age in (3599, 3601) else None,
+    )
+    before = _state(guard)
+    request = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now), now_utc=now)
+    # At 60:01 the print itself is only 59:59 after the scan. The loop clock decides.
+    stamp_at_trade = now - timedelta(seconds=2) if age == 3601 else now
+    assert execution.drive_guard_price(
+        guard, _PRICE, session_at(now), trade_ts=stamp_at_trade, now_utc=now
+    )
+    state, intent = _state(guard)
+    fresh = age not in ("legacy", "invalid") and -5 <= seconds <= 3600
+    assert (request is not None) is (live or fresh)
+    expected = case != "long" if live else fresh
+    assert guard.triggered is expected
+    assert guard.reconcile_context
+    if live:
+        assert "generated_at_utc" not in guard.reconcile_context
+        assert "climax_evidence_age_seconds" not in state
+    elif age not in ("legacy", "invalid"):
+        assert guard.reconcile_context["generated_at_utc"] == stamp.isoformat()
+    if not expected:
+        assert not guard.reverse_flatten and not sim.calls("submit_order")
+        assert (state, intent) == before
+        if age == 26 * 3600 and case == "long":
+            _trade(guard, now, guard.stop)
+            assert guard.triggered and len(sim.calls("submit_order")) == 1
+            assert "climax_evidence_age_seconds" not in _state(guard)[0]
+        return
+    if case == "long":
+        _plain(guard)
+    else:
+        assert intent and state["reconcile_reverse_decision"]["reverse_route"] == (
+            "DIRECT_LONG" if case == "short" else "INVERSE_HEDGE_ETF"
+        )
+    (order,) = sim.inspect_orders()
+    if not live:
+        assert state["climax_evidence_age_seconds"] == seconds
+    if age == "return":
+        sim.advance(121)
+        guard = _restart(farm, guard, sim.now)
+        _trade(guard, sim.now)
+        assert guard.triggered and [o.id for o in sim.inspect_orders()] == [order.id]
+        sim.fill(order.id)
+        assert sim.inspect_position(symbol) is None
+        assert bool(_pending(farm, guard, sim.now)) is (case != "long")
+        if not live:
+            assert _state(guard)[0]["climax_evidence_age_seconds"] == seconds
+
+
+def _age_cases(subtests: pytest.Subtests, root: pathlib.Path, *ages: int | str) -> None:
+    for now in _climax_sessions():
+        for live in (False, True):
+            for case in ("long", "inverse", "short"):
+                for age in ages:
+                    with subtests.test(session=session_at(now), live=live, case=case, age=age):
+                        path = root / session_at(now) / str(live) / case / str(age)
+                        _check_climax_age(path, now, live, case, age)
 
 
 def _check_confirmation_precedes_every_close_only_reason(
@@ -1196,6 +1292,7 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     tmp_path: pathlib.Path,
 ) -> None:
     """Tick supervision triggers flatten-first climax reverse; state survives DuckDB restore."""
+    _age_cases(subtests, tmp_path / "age", "legacy", 3600)
     for instant in _climax_sessions():
         for rebuild in (False, True):
             for case in ("long", "inverse", "short"):
@@ -1234,6 +1331,7 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     # 1. Shallow low-volume pullback via Guard.on_price must NOT arm flatten-first reverse.
     execution._sync_guard_pyramid_metadata(
         guard,
+        scan_generation=sim.now.isoformat(),
         row_meta={
             "vwap_price": "140.50",
             "reconcile_level_px": "142.50",
@@ -1258,7 +1356,9 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     assert guard.reconcile_reverse_decision is None
 
     # 2. Fail-closed safety checks (unprotected shares, drawdown breaker, rate budget).
-    base_req = guard._build_extreme_volume_reconcile_input(Decimal("144.00"), "RTH")
+    base_req = guard._build_extreme_volume_reconcile_input(
+        Decimal("144.00"), "RTH", now_utc=sim.now
+    )
     assert base_req is not None
     unsafe_dec = conv.evaluate_extreme_volume_reconcile_reverse(
         base_req.model_copy(update={"unprotected_shares_count": 1})
@@ -1271,6 +1371,7 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     sim.set_price("NVDA", "144.00")
     execution._sync_guard_pyramid_metadata(
         guard,
+        scan_generation=sim.now.isoformat(),
         row_meta={
             "vwap_price": "139.00",
             "shortable": True,
@@ -1532,6 +1633,7 @@ def test_nvda_premarket_to_rth_pyramid_climax_reconcile_auto_reverse_lossless_ex
     climax_px = guard.stop + Decimal("0.05")
     execution._sync_guard_pyramid_metadata(
         guard,
+        scan_generation=sim.now.isoformat(),
         row_meta={
             "vwap_price": "133.00",
             "shortable": True,
@@ -1759,6 +1861,7 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
     monkeypatch: pytest.MonkeyPatch,
     decisive_climax_request: conv.ExtremeVolumeReconcileInput,
 ) -> None:
+    _age_cases(subtests, tmp_path / "age", "return", 3601)
     for instant in _climax_sessions():
         for case in ("partial", "full", "breach", "gain"):
             with subtests.test(session=session_at(instant), race=case):
@@ -1790,6 +1893,8 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
         decisive_climax_request, now_utc=now
     )
     assert armed
+    assert guard.reconcile_context is None
+    assert _state(guard)[0]["climax_evidence_age_seconds"] == "unknown"
     # Broker finishes flattening before the process can enqueue the opposite leg.
     for order in sim.inspect_orders("open", "NVDA"):
         sim.external_cancel(order.id)
@@ -1864,6 +1969,7 @@ def test_after_hours_non_etb_climax_reconcile_routes_inverse_etf_with_24x5_prote
     tmp_path: pathlib.Path,
 ) -> None:
     """Non-ETB AH climax reconcile triggers flatten-first -> NVDS with 24/5 collared stop."""
+    _age_cases(subtests, tmp_path / "age", -5, 3599)
     for instant in _climax_sessions():
         for live in (False, True):
             root = tmp_path / session_at(instant) / ("live" if live else "paper")
@@ -2441,6 +2547,7 @@ def test_extreme_volume_climax_reconcile_reverse_rejects_shallow_pullback_and_tr
     tmp_path: pathlib.Path,
 ) -> None:
     """Reject shallow low-volume pullbacks; trigger flatten_first only on true climax breaks."""
+    _age_cases(subtests, tmp_path / "age", "invalid", 26 * 3600, -6)
     for instant in _climax_sessions():
         session_root = tmp_path / session_at(instant)
         with subtests.test(session=session_at(instant), case="confirmation order"):
