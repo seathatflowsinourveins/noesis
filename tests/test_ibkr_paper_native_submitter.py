@@ -3265,6 +3265,14 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
         good = adapter.broker_read_status()
         assert good["unprotected_shares_count"] == 7
 
+        with subtests.test("document_time"):
+            read_at = datetime.fromisoformat(good["last_good_read_utc"])
+            boundary = read_at - timedelta(seconds=5)
+            assert adapter.broker_read_status(now_utc=boundary) == good
+            earlier = adapter.broker_read_status(now_utc=boundary - timedelta(microseconds=1))
+            assert earlier["result"] == "NOT_READ"
+            assert earlier["positions"] is None and earlier["unprotected_shares_count"] is None
+
         def interrupted() -> list[dict[str, Any]]:
             sub.handle_order_event({"client_order_id": "external", "status": "FILLED"})
             return []

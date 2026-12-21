@@ -11087,7 +11087,8 @@ class IbkrPaperAdapter:
             age = (now - datetime.fromisoformat(stamp)).total_seconds()
             response_age = (now - datetime.fromisoformat(response)).total_seconds()
             limit = 3 * _ibkr_submitter.IBKR_READ_INTERVAL_SECS
-            if 0 <= age <= limit and 0 <= response_age < limit:
+            # The supervisor timestamps a document before the worker may publish its read.
+            if -5 <= age <= limit and -5 <= response_age < limit:
                 result = "OK"
                 if good["unprotected_shares_count"]:
                     result = "UNPROTECTED"
