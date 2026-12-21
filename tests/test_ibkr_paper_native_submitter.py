@@ -3278,6 +3278,7 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
         "flat_stop",
         "foreign_stop",
         "foreign_only",
+        "reconnect_gap",
         "missing_stop",
     ):
         with subtests.test(case), ThreadPoolExecutor(max_workers=1) as pool:
@@ -3343,9 +3344,17 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
                 continue
             assert read()["result"] == "OK"
             tr.open_orders = []
-            sub.handle_order_event(
-                {"client_order_id": stop["client_order_id"], "status": "REJECTED"}
-            )
+            if case == "reconnect_gap":
+                sub.handle_disconnect()
+                assert sub.handle_reconnect()["reconnected"]
+                assert adapter.broker_read_status()["result"] == "NOT_READ"
+                assert sub.read_requested.is_set()
+                assert read()["result"] == "NOT_READ"  # Last account event predates reconnect.
+                tr.broker_response_utc = datetime.now(UTC)
+            else:
+                sub.handle_order_event(
+                    {"client_order_id": stop["client_order_id"], "status": "REJECTED"}
+                )
             assert read()["unprotected_shares_count"] == 10
 
 

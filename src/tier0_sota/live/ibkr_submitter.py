@@ -2892,6 +2892,7 @@ class IbkrNativePaperSubmitter:
         self.read_requested = threading.Event()
         self.read_requested.set()
         self.last_good_read: dict[str, Any] = {}
+        self._reconnect_started: datetime | None = None
         self.last_late_fill_fault: str | None = None
         self._acked_cids: set[str] = set()
         self.native_covered_shares: int = 0
@@ -6044,6 +6045,7 @@ class IbkrNativePaperSubmitter:
         ref_now = now_utc or datetime.now(UTC)
         with self._lock:
             self.reconnecting = True
+            self.last_good_read = {**self.last_good_read, "result": "NOT_READ"}
             self.last_read_fault = "IBKR_TRANSPORT_DISCONNECTED"
             self.read_requested.set()
             self.last_heartbeat_utc = ref_now.isoformat()
@@ -6059,6 +6061,9 @@ class IbkrNativePaperSubmitter:
         ref_now = now_utc or datetime.now(UTC)
         with self._lock:
             self.reconnecting = True
+            self.last_good_read = {**self.last_good_read, "result": "NOT_READ"}
+            self._reconnect_started = ref_now
+            self.read_requested.set()
             self._recompute_coverage_locked(ref_now)
         ok = self.transport.reconnect()
         if not ok:
@@ -6103,6 +6108,7 @@ class IbkrNativePaperSubmitter:
             self.last_read_fault = None
             self.counters["reconnects"] += 1
             self.reconnecting = False
+            self.read_requested.set()
             if self._synthetic_supervisor_armed and not self.entitlement_fault:
                 self._synthetic_heartbeat_utc = ref_now.isoformat()
             summary = self._reconcile_broker_state_locked(
@@ -6464,8 +6470,15 @@ class IbkrNativePaperSubmitter:
                 return {"read_available": False, "reason": "IBKR_READ_SUPERSEDED"}
             if time.monotonic() >= read_deadline:
                 raise TimeoutError("IBKR_READ_TIMEOUT")
-            if broker_response_utc is None or not (
-                0 <= (ref_now - broker_response_utc).total_seconds() < 3 * IBKR_READ_INTERVAL_SECS
+            if (
+                broker_response_utc is None
+                or (
+                    self._reconnect_started is not None
+                    and broker_response_utc < self._reconnect_started
+                )
+                or not 0
+                <= (ref_now - broker_response_utc).total_seconds()
+                < 3 * IBKR_READ_INTERVAL_SECS
             ):
                 self.last_read_fault = "IBKR_ACCOUNT_RESPONSE_UNAVAILABLE"
                 return {"read_available": False, "reason": self.last_read_fault}
