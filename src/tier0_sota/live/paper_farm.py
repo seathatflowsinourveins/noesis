@@ -5977,13 +5977,10 @@ def _extract_opportunity_confidence_from_row(
             for key in ("tod_rvol", "bar_vol_ratio", "vol_buildup_ratio", "vol_zscore")
         },
     }
-    if environment == "PAPER":
+    if environment == "PAPER" and evidence["tod_rvol"] is None:
         # A missing same-clock baseline earns no credit. Minute RVOL is a
         # different observation and cannot confirm this part of the signal.
-        if evidence["tod_rvol"] is None:
-            evidence["tod_rvol"] = 0
-        elif not isinstance(evidence["tod_rvol"], (int, float, Decimal)):
-            return None
+        evidence["tod_rvol"] = 0
     if any(isinstance(v, bool) for k, v in evidence.items() if k != "crash_detected"):
         return None
     try:

@@ -1583,10 +1583,13 @@ def _check_session_plan(tmp_path, monkeypatch, clock, prior, price, expect, quie
         assert confidence(item) is None
         assert confidence(item, environment="LIVE") is None
         assert confidence(item, environment="PAPER") == zero
-    for invalid in ("bad", "2.5", float("nan"), -1, True, False):
-        assert confidence(measured(invalid), environment="PAPER") is None
-    for env in ("PAPER", "LIVE"):
-        assert confidence(measured(2.5), environment=env) == confidence(measured(2.5))
+    numeric = confidence(measured(2.5))
+    assert numeric is not None
+    for env in (None, "PAPER", "LIVE"):
+        assert confidence(measured(2.5), environment=env) == numeric
+        assert confidence(measured("2.5"), environment=env) == numeric
+        for invalid in ("bad", float("nan"), -1, True, False):
+            assert confidence(measured(invalid), environment=env) is None
 
 
 def _check_session_climax(tmp_path, monkeypatch, clock, side, symbol, ratio, z):

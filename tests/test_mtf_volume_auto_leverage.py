@@ -2338,7 +2338,7 @@ def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scale
                     "shrunk_reconcile_hit_rate": "0.62",
                 },
                 "volume_breakpoint": {
-                    "tod_rvol": 4.8,
+                    "tod_rvol": "4.8",
                     "bar_vol_ratio": "4.1",
                     "vol_buildup_ratio": "3.2",
                     "vol_zscore": "3.6",
@@ -2375,7 +2375,7 @@ def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scale
                     "shrunk_reconcile_hit_rate": "0.70",
                 },
                 "volume_breakpoint": {
-                    "tod_rvol": 4.2,
+                    "tod_rvol": "4.2",
                     "bar_vol_ratio": "4.5",
                     "vol_buildup_ratio": "2.8",
                     "vol_zscore": "3.8",
