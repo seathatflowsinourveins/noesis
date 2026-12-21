@@ -10215,12 +10215,7 @@ class ExtremeMoverScanner:
                 not peak_confirmed
                 and not oversold_climax_confirmed
                 and mv <= -1.5
-                and (
-                    before_open
-                    or is_sudden_vol_surge
-                    or is_overnight_active
-                    or is_tech_breakout_leader
-                )
+                and (is_sudden_vol_surge or is_overnight_active or is_tech_breakout_leader)
                 and sym not in INVERSE_ETF_ANNUAL_EXPENSE_RATES
             ):
                 side = "SHORT"

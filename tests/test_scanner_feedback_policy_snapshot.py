@@ -1104,6 +1104,7 @@ def _session_document(
     volume=True,
     budget=None,
     paper=False,
+    quiet=False,
 ):
     from dataclasses import replace
     from zoneinfo import ZoneInfo
@@ -1198,7 +1199,9 @@ def _session_document(
             for i, bar in enumerate(seq):
                 bar.close = base + (price - base) * (i + 1) / len(seq)
                 bar.open, bar.high, bar.low = bar.close - 0.01, bar.close + 0.02, bar.close - 0.02
-                bar.volume = 200_000 * (1 + 0.5 * i) * (4 if i == len(seq) - 1 else 1)
+                bar.volume = (
+                    200_000 if quiet else 200_000 * (1 + 0.5 * i) * (4 if i == len(seq) - 1 else 1)
+                )
         return out
 
     sc.data_client.get_stock_snapshot = snapshots
@@ -1213,12 +1216,17 @@ def _twin(doc):
 
 
 def _check_session_move(tmp_path, monkeypatch, clock, prior, price, move):
-    doc, _ = _session_document(tmp_path, monkeypatch, clock, prior=prior, price=price)
+    doc, _ = _session_document(
+        tmp_path, monkeypatch, clock, prior=prior, price=price, paper=move < 0
+    )
     row = _twin(doc)
     assert row["prior_close"] == prior
     assert row["change_pct"] == row["session_move_pct"] == row["daily_change_pct"] == move
     if clock not in {"09:30", "11:00"}:
-        assert row["side"] == ("SELL" if move < 0 else "BUY")
+        if move < 0:
+            assert row["sudden_volume_surge"] and row["side"] == "SELL"
+        else:
+            assert row["side"] == "BUY"
         assert row["rvol_normalized"] < 5
 
 
@@ -1244,7 +1252,7 @@ def _check_session_vix(tmp_path, monkeypatch):
 def _check_session_stale_mover_with_today_bar(tmp_path, monkeypatch):
     doc, _ = _session_document(tmp_path, monkeypatch, today=True, prior=90, price=95.4)
     assert _twin(doc)["change_pct"] == 6
-    assert _twin(doc)["side"] == "BUY"
+    assert _twin(doc)["side"] == "BUY", _twin(doc)["potential_category"]
 
 
 def _check_session_unknown(tmp_path, monkeypatch, prior_day):
@@ -1482,12 +1490,14 @@ def _check_session_optional_volume_respects_reserve(tmp_path, monkeypatch):
     assert not budget.throttle_waits
 
 
-def _check_session_plan(tmp_path, monkeypatch, clock, prior, price, expect):
+def _check_session_plan(tmp_path, monkeypatch, clock, prior, price, expect, quiet=False):
     from tests.alpaca_sim import FaultInjectingAlpacaSim
 
     from tier0_sota.live import paper_farm as pf
 
-    doc, _ = _session_document(tmp_path, monkeypatch, clock, prior=prior, price=price, paper=True)
+    doc, _ = _session_document(
+        tmp_path, monkeypatch, clock, prior=prior, price=price, paper=True, quiet=quiet
+    )
     rows = pf._paper_scanner_rows(doc, {})
     row = rows["TWIN"]
     farm = pf.PaperFarmCoordinator(
@@ -1509,6 +1519,20 @@ def _check_session_plan(tmp_path, monkeypatch, clock, prior, price, expect):
 
     plan = route(row)
     if not expect:
+        if quiet:
+            from tests.test_item736_early_below_entry_autosell import _guard, _paper_lane
+
+            from tier0_sota.live import execution
+
+            assert _twin(doc)["side"] == "BUY"
+            decisive = pf.evaluate_mtf_decisive_entry(
+                row, manifest_dir=tmp_path / "manifests", environment="PAPER", side=row["side"]
+            )
+            assert not decisive["admitted"]
+            guard = _guard(_paper_lane(tmp_path), symbol="TWIN", side="LONG")
+            assert not execution.guard_should_flatten_for_flip(
+                guard, market_regime=0, rows=rows, session=row["session"]
+            )
         assert plan is None
         return
     assert isinstance(plan, pf.PaperLaneEntryPlan)
@@ -1551,6 +1575,8 @@ def check_session_publications(tmp_path: Path, subtests: pytest.Subtests) -> Non
             verify(folder, local, *args)
 
     for clock in ("21:00", "09:14"):
+        for price in (108.6, 110.208):
+            check(_check_session_plan, clock, 112, price, False, True)
         for prior, price, expect in (
             (100, 106, True),
             (90, 95.4, True),
