@@ -1186,12 +1186,7 @@ def _twin(doc):
     return next(row for row in doc["entries"] if row["symbol"] == "TWIN")
 
 
-@pytest.mark.parametrize("clock", ["21:00", "09:14", "09:29:59", "09:30", "11:00"])
-@pytest.mark.parametrize(
-    ("prior", "price", "move"),
-    [(112, 112.3, 0.27), (112, 108.6, -3.04), (90, 95.4, 6.0), (100, 106, 6.0), (100, 100.3, 0.3)],
-)
-def test_session_move(tmp_path, monkeypatch, clock, prior, price, move):
+def _check_session_move(tmp_path, monkeypatch, clock, prior, price, move):
     doc, _ = _session_document(tmp_path, monkeypatch, clock, prior=prior, price=price)
     row = _twin(doc)
     assert row["prior_close"] == prior
@@ -1201,38 +1196,32 @@ def test_session_move(tmp_path, monkeypatch, clock, prior, price, move):
         assert row["rvol_normalized"] < 5
 
 
-@pytest.mark.parametrize(
-    ("day", "prior_day"),
-    [("2026-12-21", "2026-12-18"), ("2026-09-08", "2026-09-04"), ("2026-11-30", "2026-11-27")],
-)
-def test_session_calendar(tmp_path, monkeypatch, day, prior_day):
+def _check_session_calendar(tmp_path, monkeypatch, day, prior_day):
     doc, _ = _session_document(tmp_path, monkeypatch, day=day, prior_day=prior_day)
     assert _twin(doc)["prior_close"] == 112
     assert _twin(doc)["prior_close_date"] == prior_day
 
 
-@pytest.mark.parametrize("sweep", [True, False])
-def test_session_split(tmp_path, monkeypatch, sweep):
+def _check_session_split(tmp_path, monkeypatch, sweep):
     doc, _ = _session_document(tmp_path, monkeypatch, "21:00", price=56.15, split=True, sweep=sweep)
     assert _twin(doc)["prior_close"] == 56
     assert _twin(doc)["change_pct"] == 0.27
     assert _twin(doc)["split_adjusted"]
 
 
-def test_session_vix(tmp_path, monkeypatch):
+def _check_session_vix(tmp_path, monkeypatch):
     doc, _ = _session_document(tmp_path, monkeypatch, sweep=False)
     assert doc["macro_regime"]["vix_proxy_daily_pct"] == 0.268
     assert _twin(doc)["prior_close"] == 112
 
 
-def test_session_stale_mover_with_today_bar(tmp_path, monkeypatch):
+def _check_session_stale_mover_with_today_bar(tmp_path, monkeypatch):
     doc, _ = _session_document(tmp_path, monkeypatch, today=True, prior=90, price=95.4)
     assert _twin(doc)["change_pct"] == 6
     assert _twin(doc)["side"] == "BUY"
 
 
-@pytest.mark.parametrize("prior_day", [None, "2026-12-17"])
-def test_session_unknown(tmp_path, monkeypatch, prior_day):
+def _check_session_unknown(tmp_path, monkeypatch, prior_day):
     doc, _ = _session_document(tmp_path, monkeypatch, prior_day=prior_day)
     assert all(row["symbol"] != "TWIN" for name in _READ_LISTS for row in doc[name])
     row = next(r for r in doc["unknown_moves"] if r["symbol"] == "TWIN")
@@ -1241,8 +1230,7 @@ def test_session_unknown(tmp_path, monkeypatch, prior_day):
     assert "TWIN" not in json.dumps(doc["grand_market_ranking"])
 
 
-@pytest.mark.parametrize("volume", [True, False])
-def test_session_funded_document(tmp_path, monkeypatch, volume):
+def _check_session_funded_document(tmp_path, monkeypatch, volume):
     import time
 
     monkeypatch.setattr(scanner, "FLAGSHIP_LIQUID_SYMBOLS", ("TWIN",))
@@ -1287,14 +1275,13 @@ def test_session_funded_document(tmp_path, monkeypatch, volume):
             assert item.get("daily_rvol") is item.get("tod_rvol") is None
 
 
-def test_session_late_first_trade(tmp_path, monkeypatch):
+def _check_session_late_first_trade(tmp_path, monkeypatch):
     doc, _ = _session_document(tmp_path, monkeypatch, "09:35", today=False)
     assert _twin(doc)["prior_close"] == 112
     assert _twin(doc)["change_pct"] == 0.27
 
 
-@pytest.mark.parametrize("clock", ["09:35", "11:00"])
-def test_session_regular_document(tmp_path, monkeypatch, clock):
+def _check_session_regular_document(tmp_path, monkeypatch, clock):
     import hashlib
 
     doc, _ = _session_document(tmp_path, monkeypatch, clock)
@@ -1326,8 +1313,7 @@ def test_session_regular_document(tmp_path, monkeypatch, clock):
     )
 
 
-@pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_session_held_position(tmp_path, monkeypatch, side):
+def _check_session_held_position(tmp_path, monkeypatch, side):
     """The unknown list cannot supply a route, climax row or house-money add."""
     import time
     from decimal import Decimal
@@ -1405,8 +1391,7 @@ def test_session_held_position(tmp_path, monkeypatch, side):
     assert expected[0] == expected[1]
 
 
-@pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_session_held_time_exit(tmp_path, monkeypatch, side):
+def _check_session_held_time_exit(tmp_path, monkeypatch, side):
     from tests.alpaca_sim import FaultInjectingAlpacaSim
 
     from tier0_sota.live import execution, paper_farm, runner
@@ -1444,7 +1429,7 @@ def test_session_held_time_exit(tmp_path, monkeypatch, side):
         assert sim.inspect_position("TWIN") is None
 
 
-def test_session_optional_volume_never_waits(tmp_path, monkeypatch):
+def _check_session_optional_volume_never_waits(tmp_path, monkeypatch):
     from threading import Event
 
     blocked, release = Event(), Event()
@@ -1462,10 +1447,52 @@ def test_session_optional_volume_never_waits(tmp_path, monkeypatch):
         release.set()
 
 
-def test_session_optional_volume_respects_reserve(tmp_path, monkeypatch):
+def _check_session_optional_volume_respects_reserve(tmp_path, monkeypatch):
     budget = scanner.AlgoTraderPlusBudgeter(limit_rpm=1000, safety_floor=1000)
     doc, calls = _session_document(tmp_path, monkeypatch, budget=budget)
     assert not any(req.timeframe.value == scanner.TimeFrame.Hour.value for req in calls)
     assert _twin(doc)["session_volume"] is None
     assert _twin(doc)["rvol"] == 3.51
     assert not budget.throttle_waits
+
+
+def check_session_publications(tmp_path: Path, subtests: pytest.Subtests) -> None:
+    """Exercise the scanner's split, prior-close, VWAP, volume and proxy contract."""
+
+    def check(verify, *args: Any) -> None:
+        case = verify.__name__.removeprefix("_check_session_")
+        folder = tmp_path / case / "-".join(map(str, args)).replace(":", "_")
+        with subtests.test(case, inputs=args), pytest.MonkeyPatch.context() as local:
+            verify(folder, local, *args)
+
+    for prior, price, move in (
+        (112, 112.3, 0.27),
+        (112, 108.6, -3.04),
+        (90, 95.4, 6.0),
+        (100, 106, 6.0),
+        (100, 100.3, 0.3),
+    ):
+        for clock in ("21:00", "09:14", "09:29:59", "09:30", "11:00"):
+            check(_check_session_move, clock, prior, price, move)
+    for day, prior_day in (
+        ("2026-12-21", "2026-12-18"),
+        ("2026-09-08", "2026-09-04"),
+        ("2026-11-30", "2026-11-27"),
+    ):
+        check(_check_session_calendar, day, prior_day)
+    for sweep in (True, False):
+        check(_check_session_split, sweep)
+    check(_check_session_vix)
+    check(_check_session_stale_mover_with_today_bar)
+    for stamp in (None, "2026-12-17"):
+        check(_check_session_unknown, stamp)
+    for volume in (True, False):
+        check(_check_session_funded_document, volume)
+    check(_check_session_late_first_trade)
+    for clock in ("09:35", "11:00"):
+        check(_check_session_regular_document, clock)
+    for side in ("LONG", "SHORT"):
+        check(_check_session_held_position, side)
+        check(_check_session_held_time_exit, side)
+    check(_check_session_optional_volume_never_waits)
+    check(_check_session_optional_volume_respects_reserve)

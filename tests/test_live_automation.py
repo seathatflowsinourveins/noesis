@@ -8558,6 +8558,7 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
 
 def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_proxy(
     tmp_path: Path,
+    subtests: pytest.Subtests,
 ) -> None:
     """Verify reverse-split adj, spread gate, ADV_20, PM ToD RVOL, VWAP cap & VIXY proxy."""
     from datetime import date, timedelta
@@ -8734,6 +8735,10 @@ def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_p
     assert macro["vix_proxy_symbol"] == "VIXY"
     assert macro["vix_proxy_daily_pct"] == pytest.approx(-8.7, abs=0.05)
     assert macro["vix_available"] is True
+
+    from tests.test_scanner_feedback_policy_snapshot import check_session_publications
+
+    check_session_publications(tmp_path, subtests)
 
 
 def test_24x5_calibrated_guard_rth_fast_sell_restart_rehydration_and_closed_preset_fallback(
