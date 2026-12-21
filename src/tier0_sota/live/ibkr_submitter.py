@@ -977,8 +977,12 @@ def paper_read_is_fresh(snapshot: Mapping[str, Any], now: datetime) -> bool:
     ):
         return False
     try:
-        age = (now - datetime.fromisoformat(snapshot["last_good_read_utc"])).total_seconds()
-        response = datetime.fromisoformat(snapshot["last_broker_response_utc"])
+        # The account answer predates the cache read and bounds its age for observers.
+        response = datetime.fromisoformat(snapshot["last_account_response_utc"])
+        read_at = datetime.fromisoformat(
+            snapshot.get("cache_read_utc", snapshot["last_account_response_utc"])
+        )
+        age = (now - read_at).total_seconds()
         response_age = (now - response).total_seconds()
     except (KeyError, TypeError, ValueError):
         return False
@@ -1619,8 +1623,6 @@ class IbkrPaperTransport(Protocol):
         IbkrTransportReadResult | list[dict[str, Any]],
         datetime | None,
     ]: ...
-
-    def reconnect(self) -> bool: ...
 
 
 _T = TypeVar("_T")
@@ -2763,12 +2765,6 @@ class NautilusIbkrPaperTransport:
         except (RuntimeError, TimeoutError):
             return IbkrTransportReadResult(available=False, reason="NAUTILUS_LIVE_NODE_NOT_RUNNING")
 
-    def reconnect(self) -> bool:
-        """Return True iff the mounted Nautilus LiveNode + Strategy are actively running."""
-        if self._disposed:
-            return False
-        return self.is_connected()
-
     def dispose(self) -> None:
         if self._disposed and self.live_node is None and self._bg_thread is None:
             return
@@ -2830,7 +2826,7 @@ class IbkrNativePaperSubmitter:
     - Immutable risk.py DailyDrawdownBreaker (-1.50%), capped stop, and risk sizing.
     - Session-qualified routing (incl. Dec 6 EARLY omitting outsideRth and refusing unarmed
       synthetic protection).
-    - Client-order-id idempotency, reconnect recovery, broker order & unique execId
+    - Client-order-id idempotency, broker order & unique execId
       reconciliation, paper coverage observations, and fail-closed error 354 surfacing.
     """
 
@@ -2906,14 +2902,12 @@ class IbkrNativePaperSubmitter:
             live_execution_enabled=False,
         )
         self._lock = threading.RLock()
-        self.reconnecting: bool = False
         self.entitlement_fault: bool = False
         self.entitlement_fault_reason: str | None = None
         self.last_read_fault: str | None = None
         self.read_requested = threading.Event()
         self.read_requested.set()
         self.last_good_read: dict[str, Any] = {}
-        self._reconnect_started: datetime | None = None
         self.last_late_fill_fault: str | None = None
         self._acked_cids: set[str] = set()
         self.native_covered_shares: int = 0
@@ -2932,7 +2926,6 @@ class IbkrNativePaperSubmitter:
             "orders_accepted": 0,
             "orders_rejected": 0,
             "fills": 0,
-            "reconnects": 0,
             "duplicate_cids_suppressed": 0,
             "protective_exits_submitted": 0,
             "protective_exits_accepted": 0,
@@ -2970,6 +2963,8 @@ class IbkrNativePaperSubmitter:
         self._last_known_position_sides: dict[str, str] = {}
         self._last_native_stop_qty_by_sym: dict[str, int] = {}
         self._last_extra_stop_qty_by_sym: dict[str, int] = {}
+        self._same_side_stop_qty_by_sym: dict[str, int] = {}
+        self._coverage_from_cache = False
         self._last_over_stacked_stops_by_sym: dict[str, dict[str, Any]] = {}
         self._last_coverage_by_symbol: dict[str, dict[str, Any]] = {}
         self._ensure_tables()
@@ -3337,7 +3332,7 @@ class IbkrNativePaperSubmitter:
             or (str(tracked.get("broker_order_id") or "").strip() if tracked is not None else "")
             or None
         )
-        if not self.transport.is_connected() or self.reconnecting:
+        if not self.transport.is_connected():
             self.counters["native_stop_cancel_failures"] += 1
             return False, "NATIVE_STOP_CANCEL_TRANSPORT_UNAVAILABLE"
         resp = self.broker_cancel(cid_s, venue_order_id=vid)
@@ -4036,7 +4031,7 @@ class IbkrNativePaperSubmitter:
                 return True, None
             return False, "LATE_FILL_NATIVE_STOP_SESSION_UNAVAILABLE"
 
-        if not self.transport.is_connected() or self.reconnecting or self.entitlement_fault:
+        if not self.transport.is_connected() or self.entitlement_fault:
             return False, "LATE_FILL_NATIVE_STOP_TRANSPORT_UNAVAILABLE"
         if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
             return False, "LATE_FILL_NATIVE_STOP_EXIT_BUDGET_EXHAUSTED"
@@ -4320,16 +4315,14 @@ class IbkrNativePaperSubmitter:
                 "symbol": sym,
             }
 
-        if self.reconnecting or not self.transport.is_connected():
+        if not self.transport.is_connected():
             self._pending_unprotected_shares += qty
             self._recompute_coverage_locked(ref_now)
             return {
                 "admitted": False,
                 "triggered": True,
                 "status": "REFUSED",
-                "reason": (
-                    "IBKR_RECONNECTING" if self.reconnecting else "IBKR_TRANSPORT_DISCONNECTED"
-                ),
+                "reason": "IBKR_TRANSPORT_DISCONNECTED",
                 "symbol": sym,
             }
 
@@ -4913,7 +4906,6 @@ class IbkrNativePaperSubmitter:
             and self._synthetic_exit_route_enabled
             and callable(getattr(self.transport, "submit_order", None))
             and (connection_checked or self.transport.is_connected())
-            and not self.reconnecting
             and not self.entitlement_fault
             and self.rate_budget.exit_reserve_rpm > 0
             and self._is_synthetic_heartbeat_fresh_locked(ref_now)
@@ -4921,7 +4913,7 @@ class IbkrNativePaperSubmitter:
 
     def _recompute_coverage_locked(
         self, ref_now: datetime, *, connection_checked: bool = False
-    ) -> None:
+    ) -> dict[str, dict[str, Any]]:
         """Compute distinct native vs enforceable-managed coverage; fail closed on any fault."""
         route_ok = self._is_synthetic_exit_route_verified_locked(
             ref_now, connection_checked=connection_checked
@@ -4984,23 +4976,26 @@ class IbkrNativePaperSubmitter:
             coverage_by_symbol[p_sym] = {
                 "position_qty": p_qty,
                 "native_stop_qty": raw_native_stop_qty,
+                "same_side_stop_shares": self._same_side_stop_qty_by_sym.get(p_sym, 0),
                 "native_covered_shares": native_cov,
                 "over_stacked_stop_shares": over_stacked,
                 "enforceable_managed_covered_shares": managed_cov,
                 "unprotected_shares": unprot,
             }
-        self.native_covered_shares = total_native
-        self.enforceable_managed_covered_shares = total_managed
+        # Only the cache snapshot may present these estimates. Later telemetry
+        # recomputations must not promote cached stops into verified coverage.
+        self.native_covered_shares = 0 if self._coverage_from_cache else total_native
+        self.enforceable_managed_covered_shares = 0 if self._coverage_from_cache else total_managed
         self.unprotected_shares_count = total_unprotected + self._pending_unprotected_shares
         self.over_stacked_stop_shares = total_over_stacked
         self._last_over_stacked_stops_by_sym = over_stacked_by_sym
-        self._last_coverage_by_symbol = coverage_by_symbol
+        self._last_coverage_by_symbol = {} if self._coverage_from_cache else coverage_by_symbol
+        return coverage_by_symbol
 
     def _is_ready_locked(self, ref_now: datetime) -> bool:
         if (
             not self.paper_only
             or self.live_execution_enabled
-            or self.reconnecting
             or self.entitlement_fault
             or not self.transport.is_connected()
         ):
@@ -5014,7 +5009,7 @@ class IbkrNativePaperSubmitter:
 
     def _is_first_broker_exercise_qualified_locked(self, ref_now: datetime) -> bool:
         """True iff real broker fill + live verified protection proof (never bare armed counter)."""
-        if not self._is_ready_locked(ref_now):
+        if self._coverage_from_cache or not self._is_ready_locked(ref_now):
             return False
         if self.counters["orders_accepted"] <= 0 or self.counters["fills"] <= 0:
             return False
@@ -5042,8 +5037,6 @@ class IbkrNativePaperSubmitter:
             return self.entitlement_fault_reason or "IBKR_ENTITLEMENT_FAULT_354"
         if self._last_known_positions:
             self._recompute_coverage_locked(ref_now)
-        if self.reconnecting:
-            return "IBKR_RECONNECTING"
         if not self.transport.is_connected():
             return "IBKR_TRANSPORT_DISCONNECTED"
         if not self.breaker.allow_entry() and not (
@@ -5314,8 +5307,8 @@ class IbkrNativePaperSubmitter:
                 for tag, active in zip(
                     _IBKR_ENTRY_OBSERVATIONS,
                     (
-                        self.last_read_fault is not None
-                        or not paper_read_is_fresh(self.last_good_read, ref_now),
+                        # No public IB client report confirms both orders and positions.
+                        True,
                         self.unprotected_shares_count > 0,
                         self.over_stacked_stop_shares > 0,
                     ),
@@ -5748,15 +5741,13 @@ class IbkrNativePaperSubmitter:
                     "reason": self.entitlement_fault_reason or "IBKR_ENTITLEMENT_FAULT_354",
                     "symbol": sym,
                 }
-            if self.reconnecting or not self.transport.is_connected():
+            if not self.transport.is_connected():
                 self._recompute_coverage_locked(ref_now)
                 return {
                     "admitted": False,
                     "triggered": False,
                     "status": "REFUSED",
-                    "reason": (
-                        "IBKR_RECONNECTING" if self.reconnecting else "IBKR_TRANSPORT_DISCONNECTED"
-                    ),
+                    "reason": "IBKR_TRANSPORT_DISCONNECTED",
                     "symbol": sym,
                 }
 
@@ -6062,87 +6053,6 @@ class IbkrNativePaperSubmitter:
                 else "IBKR_ERROR_354_ENTITLEMENT"
             )
 
-    def handle_disconnect(self, *, now_utc: datetime | None = None) -> None:
-        """Mark submitter reconnecting; blocks new entries and fails closed on managed coverage."""
-        ref_now = now_utc or datetime.now(UTC)
-        with self._lock:
-            self.reconnecting = True
-            self.last_good_read = {**self.last_good_read, "result": "NOT_READ"}
-            self.last_read_fault = "IBKR_TRANSPORT_DISCONNECTED"
-            self.read_requested.set()
-            self.last_heartbeat_utc = ref_now.isoformat()
-            self._recompute_coverage_locked(ref_now)
-
-    def handle_reconnect(
-        self,
-        *,
-        record_tca_fn: Callable[..., Any] | None = None,
-        now_utc: datetime | None = None,
-    ) -> dict[str, Any]:
-        """Reconnect transport and reconcile broker open orders, executions, and positions."""
-        ref_now = now_utc or datetime.now(UTC)
-        with self._lock:
-            self.reconnecting = True
-            self.last_good_read = {**self.last_good_read, "result": "NOT_READ"}
-            self._reconnect_started = ref_now
-            self.read_requested.set()
-            self._recompute_coverage_locked(ref_now)
-        ok = self.transport.reconnect()
-        if not ok:
-            with self._lock:
-                self._recompute_coverage_locked(ref_now)
-                unprotected = self.unprotected_shares_count
-            return {
-                "reconnected": False,
-                "reconciled": False,
-                "unprotected_shares_count": unprotected,
-            }
-        raw_open_orders = self.transport.fetch_open_orders()
-        fetch_all_fn = getattr(self.transport, "fetch_all_orders", None)
-        raw_all_orders = fetch_all_fn() if callable(fetch_all_fn) else None
-        raw_executions = self.transport.fetch_executions()
-        raw_positions = self.transport.fetch_positions()
-        oo_ok, open_orders, oo_err = _normalize_transport_read(raw_open_orders)
-        if raw_all_orders is not None:
-            ao_ok, all_orders, ao_err = _normalize_transport_read(raw_all_orders)
-        else:
-            ao_ok, all_orders, ao_err = True, None, None
-        ex_ok, executions, ex_err = _normalize_transport_read(raw_executions)
-        pos_ok, positions, pos_err = _normalize_transport_read(raw_positions)
-        if not (oo_ok and ao_ok and ex_ok and pos_ok):
-            fail_reason = oo_err or ao_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
-            with self._lock:
-                self.last_read_fault = fail_reason
-                self._recompute_coverage_locked(ref_now)
-                unprotected = self.unprotected_shares_count
-            return {
-                "reconnected": True,
-                "reconciled": False,
-                "read_available": False,
-                "reason": fail_reason,
-                "open_orders_available": oo_ok,
-                "all_orders_available": ao_ok,
-                "executions_available": ex_ok,
-                "positions_available": pos_ok,
-                "unprotected_shares_count": unprotected,
-            }
-        with self._lock:
-            self.last_read_fault = None
-            self.counters["reconnects"] += 1
-            self.reconnecting = False
-            self.read_requested.set()
-            if self._synthetic_supervisor_armed and not self.entitlement_fault:
-                self._synthetic_heartbeat_utc = ref_now.isoformat()
-            summary = self._reconcile_broker_state_locked(
-                open_orders=open_orders,
-                all_orders=all_orders,
-                executions=executions,
-                positions=positions,
-                record_tca_fn=record_tca_fn,
-                ref_now=ref_now,
-            )
-        return {"reconnected": True, "reconciled": True, "read_available": True, **summary}
-
     def _reconcile_broker_state_locked(
         self,
         *,
@@ -6442,9 +6352,6 @@ class IbkrNativePaperSubmitter:
                     continue
                 if not self._is_native_stop_order_type(ord_row.get("order_type")):
                     continue
-                o_side = self._normalize_armed_side(ord_row.get("side"))
-                if not o_side or o_side == pos_sides.get(o_sym):
-                    continue
                 owned_exit = (
                     ours
                     and tracked.get("is_exit") is True
@@ -6454,6 +6361,7 @@ class IbkrNativePaperSubmitter:
 
             open_stop_qty_by_sym: dict[str, int] = {}
             extra_stop_qty_by_sym: dict[str, int] = {}
+            same_side_qty: dict[str, int] = {}
             for o_sym, ord_row, owned_exit in working_stops:
                 if owned_exit and o_sym not in pos_sides and o_sym in working_entries:
                     continue
@@ -6474,19 +6382,21 @@ class IbkrNativePaperSubmitter:
                     rem_qty = max(0, int(abs(float(ord_row.get("qty") or 0))))
                 if rem_qty <= 0:
                     continue
-                quantities = (
-                    open_stop_qty_by_sym
-                    if owned_exit and o_sym in pos_sides
-                    else extra_stop_qty_by_sym
-                )
+                o_side = self._normalize_armed_side(ord_row.get("side"))
+                if not o_side:
+                    continue
+                if o_side == pos_sides.get(o_sym):
+                    quantities = same_side_qty
+                elif owned_exit and o_sym in pos_sides:
+                    quantities = open_stop_qty_by_sym
+                else:
+                    quantities = extra_stop_qty_by_sym
                 quantities[o_sym] = quantities.get(o_sym, 0) + rem_qty
         finally:
             self._reconcile_canceled_stop_cids = None
             self._reconcile_accepted_stops = None
 
         if read_deadline is not None:
-            if self.reconnecting:
-                raise ConnectionError("IBKR_TRANSPORT_DISCONNECTED")
             if self.read_requested.is_set():
                 # A newer event already queued the next read. Preserve the last observation.
                 return {"read_available": False, "reason": "IBKR_READ_SUPERSEDED"}
@@ -6494,10 +6404,6 @@ class IbkrNativePaperSubmitter:
                 raise TimeoutError("IBKR_READ_TIMEOUT")
             if (
                 broker_response_utc is None
-                or (
-                    self._reconnect_started is not None
-                    and broker_response_utc < self._reconnect_started
-                )
                 or not 0
                 <= (ref_now - broker_response_utc).total_seconds()
                 < 3 * IBKR_READ_INTERVAL_SECS
@@ -6506,6 +6412,8 @@ class IbkrNativePaperSubmitter:
                 return {"read_available": False, "reason": self.last_read_fault}
         self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
         self._last_extra_stop_qty_by_sym = extra_stop_qty_by_sym
+        self._same_side_stop_qty_by_sym = same_side_qty
+        self._coverage_from_cache = coverage_only
         self._last_known_positions = pos_map
         self._last_known_position_sides = pos_sides
         if not coverage_only:
@@ -6515,15 +6423,17 @@ class IbkrNativePaperSubmitter:
                 prev_positions=prev_positions,
             )
         self._pending_unprotected_shares = 0
-        self._recompute_coverage_locked(ref_now, connection_checked=coverage_only)
+        coverage = self._recompute_coverage_locked(ref_now, connection_checked=coverage_only)
         if self.over_stacked_stop_shares > 0:
             self.counters["over_stacked_stop_faults"] += 1
         if coverage_only and broker_response_utc is not None:
             self.last_good_read = {
-                "last_good_read_utc": now_iso,
-                "last_broker_response_utc": broker_response_utc.isoformat(),
+                "cache_read_utc": now_iso,
+                "last_account_response_utc": broker_response_utc.isoformat(),
                 "positions": {sym: qty for sym, qty in signed_pos_map.items() if qty},
-                "native_covered_shares": self.native_covered_shares,
+                "native_covered_shares": sum(
+                    row["native_covered_shares"] for row in coverage.values()
+                ),
                 "unprotected_shares_count": self.unprotected_shares_count,
                 "over_stacked_stop_shares": self.over_stacked_stop_shares,
                 "over_stacked_since_utc": (
@@ -6531,7 +6441,7 @@ class IbkrNativePaperSubmitter:
                     if self.over_stacked_stop_shares
                     else None
                 ),
-                "coverage_by_symbol": dict(self._last_coverage_by_symbol),
+                "coverage_by_symbol": coverage,
             }
             self.last_read_fault = None
             return self.last_good_read
@@ -6601,7 +6511,6 @@ class IbkrNativePaperSubmitter:
                 "worker_runner_id": self.runner_id,
                 "worker_heartbeat_utc": self.last_heartbeat_utc,
                 "account_id": self.account_id,
-                "reconnecting": self.reconnecting,
                 "entitlement_fault": self.entitlement_fault,
                 "entitlement_fault_reason": self.entitlement_fault_reason,
                 "last_read_fault": self.last_read_fault,

@@ -279,7 +279,6 @@ _IBKR_SUBMITTER_TELEMETRY_KEYS: tuple[str, ...] = (
     "worker_active",
     "worker_client_id",
     "worker_heartbeat_utc",
-    "reconnecting",
     "entitlement_fault",
     "entitlement_fault_reason",
     "last_read_fault",
@@ -11084,24 +11083,33 @@ class IbkrPaperAdapter:
 
     @staticmethod
     def _read_status(good: Mapping[str, Any], fault: str | None, now: datetime) -> dict[str, Any]:
-        if not fault and _ibkr_submitter.paper_read_is_fresh(good, now):
-            result = "OK"
+        fresh = not fault and _ibkr_submitter.paper_read_is_fresh(good, now)
+        result = "NOT_READ"
+        if fresh:
+            result = "CACHE_COVERED"
             if good["unprotected_shares_count"]:
-                result = "UNPROTECTED"
+                result = "CACHE_UNPROTECTED"
             elif good["over_stacked_stop_shares"]:
-                result = "SURPLUS"
-            return {**good, "result": result, "last_read_fault": None}
+                result = "CACHE_SURPLUS"
+        # Select fields explicitly so an observer never republishes an old verdict.
         return {
-            "result": "NOT_READ",
-            "last_good_read_utc": good.get("last_good_read_utc"),
-            "last_broker_response_utc": good.get("last_broker_response_utc"),
+            "result": result,
+            "counts_source": "NAUTILUS_CACHE",
+            "broker_verified": False,
+            "broker_verified_at_utc": None,
+            "last_account_response_utc": good.get("last_account_response_utc"),
             "last_read_fault": fault,
-            "positions": None,
-            "native_covered_shares": None,
-            "unprotected_shares_count": None,
-            "over_stacked_stop_shares": None,
             "over_stacked_since_utc": good.get("over_stacked_since_utc"),
-            "coverage_by_symbol": None,
+            **{
+                key: good.get(key) if fresh else None
+                for key in (
+                    "positions",
+                    "native_covered_shares",
+                    "unprotected_shares_count",
+                    "over_stacked_stop_shares",
+                    "coverage_by_symbol",
+                )
+            },
         }
 
     def schedule_broker_read(self, pool: ThreadPoolExecutor) -> Future[None] | None:
@@ -11126,8 +11134,6 @@ class IbkrPaperAdapter:
     def _observe_broker(self, sub: IbkrNativePaperSubmitter) -> None:
         try:
             transport = sub.transport
-            if sub.reconnecting:
-                raise ConnectionError
             raw_orders, raw_positions, response = transport.fetch_coverage()
             orders_ok, orders, order_error = _normalize_transport_read(raw_orders)
             positions_ok, positions, position_error = _normalize_transport_read(raw_positions)
@@ -11564,7 +11570,6 @@ class IbkrPaperAdapter:
             "worker_heartbeat_utc": (
                 str(sub_snap["worker_heartbeat_utc"]) if sub_snap is not None else None
             ),
-            "reconnecting": bool(sub_snap["reconnecting"]) if sub_snap is not None else False,
             "entitlement_fault": (
                 bool(sub_snap["entitlement_fault"]) if sub_snap is not None else False
             ),
@@ -11670,12 +11675,27 @@ class IbkrPaperAdapter:
                 payload["ibkr_paper"] = self._read_status(
                     snapshot, snapshot.get("last_read_fault"), now_utc or datetime.now(UTC)
                 )
+            if isinstance(snapshot, dict) and "counts_source" not in snapshot:
+                # Older writers also copied cache estimates into the proof fields.
+                payload["native_covered_shares"] = 0
+                payload["enforceable_managed_covered_shares"] = 0
+                payload["first_broker_exercise_qualified"] = False
             if "unprotected_shares_count" in prior:
                 payload["submitter_telemetry_copied"] = True
                 payload["unprotected_shares_count_at_utc"] = _prior_authoritative_count_ts()
             else:
                 payload["submitter_telemetry_copied"] = False
                 payload["unprotected_shares_count_at_utc"] = None
+        payload.pop("reconnecting", None)
+        payload.pop("reconnects", None)
+        # The legacy paper display checks last_read_fault before certifying a
+        # flat account. A cache reading cannot certify either cover or a zero gap.
+        if payload["native_submitter_wired"] and not payload["ibkr_paper"]["broker_verified"]:
+            payload["last_read_fault"] = (
+                payload["last_read_fault"] or "IBKR_BROKER_STATE_UNAVAILABLE"
+            )
+        if payload["ibkr_paper"]["last_account_response_utc"] is not None:
+            payload["unprotected_shares_count_at_utc"] = None
         if probe:
             for key in (
                 "account_id",

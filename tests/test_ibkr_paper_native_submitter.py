@@ -140,7 +140,6 @@ class _StubIbkrTransport:
         self.executions: list[dict[str, Any]] = []
         self.positions: list[dict[str, Any]] = []
         self.broker_response_utc: datetime | None = datetime.now(UTC)
-        self.reconnect_calls = 0
 
     def is_connected(self) -> bool:
         return self.connected
@@ -211,11 +210,6 @@ class _StubIbkrTransport:
         if not self.connected:
             raise ConnectionError
         return self.fetch_open_orders(), self.fetch_positions(), self.broker_response_utc
-
-    def reconnect(self) -> bool:
-        self.reconnect_calls += 1
-        self.connected = True
-        return True
 
 
 def test_nautilus_ibkr_capabilities_and_live_node_config(tmp_path: Path) -> None:
@@ -446,7 +440,7 @@ def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() 
         assert c_closed.admitted is False
 
 
-def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_354(
+def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconciliation_and_354(
     tmp_path: Path,
 ) -> None:
     acct = _du_test_account("1234567")
@@ -511,7 +505,7 @@ def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_3
     assert len(transport.submitted) == 1
     assert adapter.submitter.counters["duplicate_cids_suppressed"] == 1
 
-    # 4. Reconnect & unique execId fill reconciliation (deduplicates repeated execId).
+    # 4. Unique execId fill reconciliation (deduplicates repeated execId).
     transport.executions.append(
         {
             "exec_id": "EXEC-0001",
@@ -527,18 +521,12 @@ def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_3
         }
     )
     transport.positions.append({"symbol": "NVDA", "qty": -res1["qty"]})
-    adapter.submitter.handle_disconnect(now_utc=sun_2030_et)
-    assert adapter.submitter.is_ready(now_utc=sun_2030_et) is False
-    rec_out = adapter.submitter.handle_reconnect(
-        record_tca_fn=adapter.record_broker_fill, now_utc=sun_2030_et
-    )
-    assert rec_out["reconnected"] is True
+    rec_out = adapter.reconcile_broker_state(now_utc=sun_2030_et)
     assert rec_out["new_fills"] == 1
     assert rec_out["native_covered_shares"] == 0
     assert rec_out["enforceable_managed_covered_shares"] == res1["qty"]
     assert rec_out["unprotected_shares_count"] == 0
     assert rec_out["first_broker_exercise_qualified"] is False
-    assert adapter.submitter.counters["reconnects"] == 1
 
     # Replaying the exact same exec_id does not double-count fills.
     rec_again = adapter.reconcile_broker_state(now_utc=sun_2030_et)
@@ -716,14 +704,6 @@ def test_trigger_synthetic_protective_exit_distinct_coverage_and_fail_closed_fau
     assert snap_disc["unprotected_shares_count"] == early_res["qty"]
     assert snap_disc["first_broker_exercise_qualified"] is False
     transport.connected = True
-
-    # 5b. Reconnecting
-    adapter.submitter.handle_disconnect(now_utc=mon_2030_et)
-    snap_reconn = adapter.submitter.telemetry_snapshot(now_utc=mon_2030_et)
-    assert snap_reconn["enforceable_managed_covered_shares"] == 0
-    assert snap_reconn["unprotected_shares_count"] == early_res["qty"]
-    assert snap_reconn["first_broker_exercise_qualified"] is False
-    adapter.submitter.handle_reconnect(now_utc=mon_2030_et)
 
     # 5c. Entitlement fault (error 354)
     adapter.handle_ibkr_error(354, "No market data permissions", now_utc=mon_2030_et)
@@ -3222,11 +3202,15 @@ def test_r6_opt_in_auto_wire_default_off_execution_on_observe_suppressed(
             assert status["positions"] == {"SYNTH": held}
             assert status["native_covered_shares"] == covered
             assert status["unprotected_shares_count"] == held - covered
-            assert status["last_good_read_utc"]
+            assert status["last_account_response_utc"]
             assert status["over_stacked_stop_shares"] == (6 if held == 4 else 0)
             assert bool(status["over_stacked_since_utc"]) == (held == 4)
             assert status["result"] == (
-                "UNPROTECTED" if held > covered else "SURPLUS" if held == 4 else "OK"
+                "CACHE_UNPROTECTED"
+                if held > covered
+                else "CACHE_SURPLUS"
+                if held == 4
+                else "CACHE_COVERED"
             )
             doc = json.loads((root / "paper_farm_execution_status.json").read_text())
             assert "ibkr_paper" in doc
@@ -3240,8 +3224,14 @@ def test_r6_opt_in_auto_wire_default_off_execution_on_observe_suppressed(
                 open_orders={},
             )
             assert coverage["ibkr_paper"] == status
+            assert status["broker_verified"] is False
+            assert status["broker_verified_at_utc"] is None
+            assert status["counts_source"] == "NAUTILUS_CACHE"
+            assert coverage["all_shares_protected"] is False
+            assert coverage["natively_protected_shares"] == 0
+            assert coverage["synthetically_supervised_shares"] == 0
             assert coverage["unprotected_shares_count"] == coverage["position_shares_total"] == 0
-            stamped = datetime.fromisoformat(status["last_broker_response_utc"])
+            stamped = datetime.fromisoformat(status["last_account_response_utc"])
             assert stamped == tr.broker_response_utc
             assert farm.ibkr.broker_read_status(now_utc=stamped + timedelta(seconds=179)) == status
             stale = farm.ibkr.broker_read_status(now_utc=stamped + timedelta(seconds=180))
@@ -3281,7 +3271,6 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
         "foreign_only",
         "before_read",
         "aged_read",
-        "reconnect_gap",
         "missing_stop",
     ):
         with subtests.test(case), ThreadPoolExecutor(max_workers=1) as pool:
@@ -3301,8 +3290,8 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
             if case == "observer_copy":
                 tr.positions = [{"symbol": "SYNTH", "qty": 7}]
                 good = read()
-                assert good["result"] == "UNPROTECTED"
-                stamped = datetime.fromisoformat(good["last_good_read_utc"])
+                assert good["result"] == "CACHE_UNPROTECTED"
+                stamped = datetime.fromisoformat(good["last_account_response_utc"])
                 assert adapter.write_status(now_utc=stamped)["ibkr_paper"] == good
                 observer = IbkrPaperAdapter(root / case)
                 for age in (45, 90, 135, 181):
@@ -3314,16 +3303,17 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
                         assert snapshot == good
                     else:
                         assert snapshot["result"] == "NOT_READ" and snapshot["positions"] is None
-                        assert snapshot["last_good_read_utc"] == good["last_good_read_utc"]
+                        assert (
+                            snapshot["last_account_response_utc"]
+                            == good["last_account_response_utc"]
+                        )
                 continue
             if case in ("before_read", "aged_read"):
                 now = datetime(2026, 12, 21, 15, 30, tzinfo=UTC)
                 if case == "aged_read":
-                    assert read()["result"] == "OK"
+                    assert read()["result"] == "CACHE_COVERED"
                     stamp = (now - timedelta(seconds=181)).isoformat()
-                    sub.last_good_read.update(
-                        last_good_read_utc=stamp, last_broker_response_utc=stamp
-                    )
+                    sub.last_good_read.update(cache_read_utc=stamp, last_account_response_utc=stamp)
                 assert adapter.broker_read_status(now_utc=now)["result"] == "NOT_READ"
                 result = _paper_read_entry(sub, now=now)
                 assert result["admitted"] and "IBKR_BROKER_STATE_UNAVAILABLE" in result["tags"]
@@ -3350,10 +3340,13 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
                 continue
             assert _paper_read_entry(sub)["admitted"]
             if case == "flat_stop":
-                assert read()["result"] == "OK"  # Entry is still working.
+                assert read()["result"] == "CACHE_COVERED"  # Entry is still working.
                 tr.open_orders = tr.open_orders[1:]
                 surplus = read()
-                assert surplus["result"] == "SURPLUS" and surplus["over_stacked_stop_shares"] == 10
+                assert (
+                    surplus["result"] == "CACHE_SURPLUS"
+                    and surplus["over_stacked_stop_shares"] == 10
+                )
                 assert surplus["over_stacked_since_utc"]
                 assert read()["over_stacked_since_utc"] == surplus["over_stacked_since_utc"]
                 continue
@@ -3374,21 +3367,13 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
                 if case == "foreign_only":
                     assert seen["unprotected_shares_count"] == 10
                 else:
-                    assert seen["result"] == "SURPLUS"
+                    assert seen["result"] == "CACHE_SURPLUS"
                 continue
-            assert read()["result"] == "OK"
+            assert read()["result"] == "CACHE_COVERED"
             tr.open_orders = []
-            if case == "reconnect_gap":
-                sub.handle_disconnect()
-                assert sub.handle_reconnect()["reconnected"]
-                assert adapter.broker_read_status()["result"] == "NOT_READ"
-                assert sub.read_requested.is_set()
-                assert read()["result"] == "NOT_READ"  # Last account event predates reconnect.
-                tr.broker_response_utc = datetime.now(UTC)
-            else:
-                sub.handle_order_event(
-                    {"client_order_id": stop["client_order_id"], "status": "REJECTED"}
-                )
+            sub.handle_order_event(
+                {"client_order_id": stop["client_order_id"], "status": "REJECTED"}
+            )
             assert read()["unprotected_shares_count"] == 10
 
 
@@ -3407,7 +3392,7 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
         assert good["unprotected_shares_count"] == 7
 
         with subtests.test("document_time"):
-            read_at = datetime.fromisoformat(good["last_good_read_utc"])
+            read_at = datetime.fromisoformat(sub.last_good_read["cache_read_utc"])
             boundary = read_at - timedelta(seconds=5)
             assert adapter.broker_read_status(now_utc=boundary) == good
             earlier = adapter.broker_read_status(now_utc=boundary - timedelta(microseconds=1))
@@ -3430,11 +3415,11 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
         # Use the same simulated RTH clock for the entry and its retained snapshot.
         now = datetime(2026, 12, 21, 15, 30, tzinfo=UTC)
         sub.last_good_read.update(
-            last_good_read_utc=now.isoformat(), last_broker_response_utc=now.isoformat()
+            cache_read_utc=now.isoformat(), last_account_response_utc=now.isoformat()
         )
         entry = _paper_read_entry(sub, now=now)
-        assert entry["admitted"] and "IBKR_BROKER_STATE_UNAVAILABLE" not in entry["tags"]
-        assert sub.counters["ibkr_broker_state_unavailable_total"] == 0
+        assert entry["admitted"] and "IBKR_BROKER_STATE_UNAVAILABLE" in entry["tags"]
+        assert sub.counters["ibkr_broker_state_unavailable_total"] == 1
         tr.positions = []
         retry = adapter.schedule_broker_read(pool)
         assert retry is not None
@@ -3455,13 +3440,13 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
             future.result(timeout=5)
             missing = adapter.broker_read_status()
             assert missing["result"] == "NOT_READ" and missing["positions"] is None
-            assert missing["last_good_read_utc"] is None and sub.last_read_fault
+            assert missing["last_account_response_utc"] is None and sub.last_read_fault
             tr.broker_response_utc = datetime.now(UTC)
             sub.read_requested.set()
             future = adapter.schedule_broker_read(pool)
             assert future is not None
             future.result(timeout=5)
-            assert adapter.broker_read_status()["result"] == "OK"
+            assert adapter.broker_read_status()["result"] == "CACHE_COVERED"
             assert sub.last_read_fault is None
 
     for fault in (
@@ -3469,7 +3454,6 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
         "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD",
         "IBKR_BROKER_STATE_UNAVAILABLE",
         "IBKR_TRANSPORT_DISCONNECTED",
-        "IBKR_RECONNECTING",
         "IBKR_ENTITLEMENT_FAULT_354",
     ):
         with subtests.test(fault):
@@ -3480,9 +3464,8 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
             sub.over_stacked_stop_shares = int(fault == "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD")
             sub.last_read_fault = "FAILED" if fault == "IBKR_BROKER_STATE_UNAVAILABLE" else None
             tr.connected = fault != "IBKR_TRANSPORT_DISCONNECTED"
-            sub.reconnecting = fault == "IBKR_RECONNECTING"
             sub.entitlement_fault = fault == "IBKR_ENTITLEMENT_FAULT_354"
-            if not tr.connected or sub.reconnecting or sub.entitlement_fault:
+            if not tr.connected or sub.entitlement_fault:
                 assert not sub.is_ready() and sub.block_reason() == fault
                 assert _paper_read_entry(sub)["reason"] == fault and not tr.submitted
             else:
@@ -3563,7 +3546,7 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
             result = adapter.broker_read_status()
             if case in ("failed", "disconnected_empty", "timeout"):
                 assert result["result"] == "NOT_READ" and result["unprotected_shares_count"] is None
-                assert result["last_good_read_utc"] == good["last_good_read_utc"]
+                assert result["last_account_response_utc"] == good["last_account_response_utc"]
                 assert sub.unprotected_shares_count == 7 and sub.last_read_fault
                 tr.connected = True
                 assert sub.is_ready() and sub.block_reason() is None
@@ -3571,7 +3554,7 @@ def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
                 assert entry["admitted"]
                 assert "IBKR_BROKER_STATE_UNAVAILABLE" in entry["tags"]
             else:
-                assert result["result"] == "OK" and result["positions"] == {}
+                assert result["result"] == "CACHE_COVERED" and result["positions"] == {}
 
 
 def test_r6_early_session_non_inverse_entry_falls_through_to_alpaca_when_ibkr_submitter_off(
@@ -4885,3 +4868,139 @@ def test_p1i_flat_retirement_preserves_partially_filled_working_sibling_leaves(
     assert is_exit_b is True
     assert int(last_order_b.quantity) == 3
     assert str(last_order_b.side).rsplit(".", 1)[-1] == broker_exit_side
+
+
+@pytest.mark.parametrize("outage", [90, 181, "during_read"])
+def test_paper_cache_does_not_verify_a_missing_stop(
+    tmp_path: Path, outage: int | str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    tr = _StubIbkrTransport()
+    adapter = IbkrPaperAdapter(tmp_path)
+    sub = adapter.attach_native_submitter(account_id=_du_test_account(), transport=tr)
+    assert _paper_read_entry(sub)["admitted"]
+    tr.positions = [{"symbol": "SYNTH", "qty": 10}]
+    tr.open_orders = tr.open_orders[1:]
+    broker_orders = list(tr.open_orders)
+    started, resume = threading.Event(), threading.Event()
+
+    def blocked_orders() -> list[dict[str, Any]]:
+        started.set()
+        assert resume.wait(3)
+        return list(tr.open_orders)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        initial = datetime.now(UTC) - timedelta(seconds=outage if isinstance(outage, int) else 0)
+        tr.broker_response_utc = initial
+        with monkeypatch.context() as clock:
+            stamp = Mock(wraps=datetime)
+            stamp.now.return_value = initial
+            clock.setattr("tier0_sota.live.ibkr_submitter.datetime", stamp)
+            first = adapter.schedule_broker_read(pool)
+            assert first is not None
+            first.result(timeout=5)
+        assert adapter.broker_read_status(now_utc=initial)["native_covered_shares"] == 10
+        during = None
+        if outage == "during_read":
+            monkeypatch.setattr(tr, "fetch_open_orders", blocked_orders)
+            sub.read_requested.set()
+            pending = adapter.schedule_broker_read(pool)
+            assert pending is not None and started.wait(3)
+        else:
+            assert isinstance(outage, int)
+            during = adapter.broker_read_status(now_utc=initial + timedelta(seconds=outage))
+        # ibapi reconnects transparently. Only the account summary is refreshed.
+        broker_orders.clear()
+        tr.broker_response_utc = datetime.now(UTC)
+        if outage == "during_read":
+            resume.set()
+        else:
+            sub.read_requested.set()
+            pending = adapter.schedule_broker_read(pool)
+        assert pending is not None
+        pending.result(timeout=5)
+        after = adapter.write_status()["ibkr_paper"]
+        assert not broker_orders and len(tr.open_orders) == 1
+        assert after["result"] == "CACHE_COVERED"
+        assert after["last_account_response_utc"] == tr.broker_response_utc.isoformat()
+        assert "last_broker_response_utc" not in after and "last_good_read_utc" not in after
+        if during is not None:
+            assert during["result"] == ("NOT_READ" if outage == 181 else "CACHE_COVERED")
+        for snapshot in (after, during):
+            if snapshot is not None:
+                assert snapshot["broker_verified"] is False
+                assert snapshot["broker_verified_at_utc"] is None
+                assert snapshot["counts_source"] == "NAUTILUS_CACHE"
+
+
+@pytest.mark.parametrize("case", ["same_side", "other_account", "fraction", "entry", "totals"])
+def test_paper_cache_boundaries(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    tr = _StubIbkrTransport()
+    adapter = IbkrPaperAdapter(tmp_path)
+    sub = adapter.attach_native_submitter(account_id=_du_test_account(), transport=tr)
+    if case in ("other_account", "fraction"):
+        tr.positions = [{"symbol": "SYNTH", "qty": 1.5 if case == "fraction" else 10}]
+        if case == "other_account":
+            tr.positions[0]["account_id"] = _du_test_account("8383838")
+    elif case == "entry":
+        now = datetime(2026, 12, 21, 15, 30, tzinfo=UTC)
+        tr.broker_response_utc = now
+        stamp = Mock(wraps=datetime)
+        stamp.now.return_value = now
+        monkeypatch.setattr("tier0_sota.live.ibkr_submitter.datetime", stamp)
+    else:
+        assert _paper_read_entry(sub)["admitted"]
+        tr.open_orders = tr.open_orders[1:]
+        tr.positions = [{"symbol": "SYNTH", "qty": 10}]
+        if case == "same_side":
+            tr.open_orders.append(
+                dict(tr.open_orders[0], client_order_id="foreign", side="BUY", leaves_qty=6)
+            )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = adapter.schedule_broker_read(pool)
+        assert pending is not None
+        pending.result(timeout=5)
+    doc = adapter.write_status()
+    snapshot = doc["ibkr_paper"]
+    if case in ("other_account", "fraction"):
+        assert snapshot["result"] == "NOT_READ"
+        assert snapshot["positions"] is None
+        assert snapshot["last_read_fault"] == "IBKR_READ_FAILED:ValueError"
+    elif case == "entry":
+        assert tr.broker_response_utc is not None
+        now = tr.broker_response_utc
+        assert adapter.broker_read_status(now_utc=now)["positions"] == {}
+        entry = _paper_read_entry(sub, now=now)
+        assert entry["admitted"] and "IBKR_BROKER_STATE_UNAVAILABLE" in entry["tags"]
+        assert "IBKR_BROKER_STATE_UNAVAILABLE" in tr.submitted[0][0].tags
+        assert sub.counters["ibkr_broker_state_unavailable_total"] == 1
+    elif case == "same_side":
+        assert snapshot["over_stacked_stop_shares"] == 0
+        assert snapshot["coverage_by_symbol"]["SYNTH"]["same_side_stop_shares"] == 6
+        assert snapshot["result"] == "CACHE_COVERED"
+        # A sell stop left from the prior long would now increase a short.
+        tr.positions[0]["qty"] = -10
+        tr.open_orders = tr.open_orders[:1]
+        sub.read_requested.set()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = adapter.schedule_broker_read(pool)
+            assert pending is not None
+            pending.result(timeout=5)
+        short = adapter.broker_read_status()
+        assert short["coverage_by_symbol"]["SYNTH"]["same_side_stop_shares"] == 10
+        assert short["result"] == "CACHE_UNPROTECTED"
+        assert short["native_covered_shares"] == short["over_stacked_stop_shares"] == 0
+    else:
+        assert doc["native_covered_shares"] == doc["enforceable_managed_covered_shares"] == 0
+        assert doc["first_broker_exercise_qualified"] is False
+        assert snapshot["result"] == "CACHE_COVERED"
+        assert snapshot["native_covered_shares"] == 10
+        observed = IbkrPaperAdapter(tmp_path).write_status(observation=True)
+        assert observed["native_covered_shares"] == 0
+        assert observed["ibkr_paper"] == snapshot
+        for published in (doc, observed):
+            assert published["last_read_fault"] == "IBKR_BROKER_STATE_UNAVAILABLE"
+            assert published["unprotected_shares_count_at_utc"] is None

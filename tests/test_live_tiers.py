@@ -17877,3 +17877,13 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
         unprotected_shares_count=1,
     )
     assert ok_unprot is False and reason_unprot == "UNPROTECTED_SHARES_PRESENT"
+
+
+def test_live_supervisor_has_no_paper_read_worker(tmp_path: Path) -> None:
+    with mock.patch.object(
+        execution, "ThreadPoolExecutor", wraps=execution.ThreadPoolExecutor
+    ) as pool:
+        run = _drive_live_supervisor(tmp_path, opt_in=False)
+    pool.assert_called_once_with(
+        max_workers=len(run.drive.streams) + len(run.farm.trade_update_streams())
+    )

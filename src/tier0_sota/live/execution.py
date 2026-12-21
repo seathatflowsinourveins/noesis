@@ -14301,8 +14301,9 @@ def build_lossless_coverage_record(
 ) -> dict[str, Any]:
     """Lossless coverage record (R12), schema ``tier0.lossless-coverage.v1``.
 
-    An audit that does not trust the supervisor's guards: every share count comes from two
-    broker reads per lane, the positions (``positions``, as read by the caller) and the open
+    The totals and all_shares_protected cover only the supervised Alpaca lanes.
+    The paper IBKR cache is an independent observation with no broker verification.
+    Each Alpaca share count uses the caller's positions and the open
     orders with their legs (read here unless the caller hands in ``open_orders`` from the same
     read cycle). Per symbol and in total it states ``natively_protected_shares``,
     ``synthetically_supervised_shares`` and ``unprotected_shares_count``; a fractional
