@@ -139,6 +139,7 @@ class _StubIbkrTransport:
         self.open_orders: list[dict[str, Any]] = []
         self.executions: list[dict[str, Any]] = []
         self.positions: list[dict[str, Any]] = []
+        self.broker_response_utc: datetime | None = datetime.now(UTC)
         self.reconnect_calls = 0
 
     def is_connected(self) -> bool:
@@ -205,6 +206,11 @@ class _StubIbkrTransport:
 
     def fetch_positions(self) -> list[dict[str, Any]]:
         return list(self.positions)
+
+    def fetch_coverage(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], datetime | None]:
+        if not self.connected:
+            raise ConnectionError
+        return self.fetch_open_orders(), self.fetch_positions(), self.broker_response_utc
 
     def reconnect(self) -> bool:
         self.reconnect_calls += 1
@@ -1680,7 +1686,34 @@ def test_real_nautilus_200rc9_livenode_start_in_background_live_read_and_stop(
         assert ex.available is True and ex.items == ()
         assert pos.available is True and pos.items == ()
         assert pos.portfolio_net_flat is True
-        assert transport.fetch_coverage() == (oo, pos)
+        # The sandbox implements query_account but marks its AccountState as local.
+        assert transport.fetch_coverage() == (oo, pos, None)
+        assert transport._next_account_query > 0
+        next_query = transport._next_account_query
+        assert transport.fetch_coverage() == (oo, pos, None)
+        assert transport._next_account_query == next_query
+
+        def reported_snapshot() -> None:
+            # Keep the real node and strategy. Substitute only the account event in its cache.
+            cache = transport._resolve_cache()
+            account_id = AccountId(f"INTERACTIVE_BROKERS-{acct}")
+            event = SimpleNamespace(account_id=account_id, is_reported=True, ts_event=1_000_000_000)
+            account = SimpleNamespace(id=account_id, last_event=event)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(
+                    transport,
+                    "_cache",
+                    SimpleNamespace(
+                        account=lambda key: account if key == account_id else None,
+                        orders_open=cache.orders_open,
+                        positions_open=cache.positions_open,
+                    ),
+                )
+                assert transport.fetch_coverage() == (oo, pos, datetime.fromtimestamp(1, UTC))
+                event.account_id = AccountId(f"INTERACTIVE_BROKERS-{_du_test_account()}")
+                assert transport.fetch_coverage() == (oo, pos, None)
+
+        transport._call_on_owner_thread(reported_snapshot)
 
         adapter = IbkrPaperAdapter(tmp_path / "bg_ok", port=4002, client_id=IBKR_NATIVE_CLIENT_ID)
         adapter.attach_native_submitter(
@@ -3194,9 +3227,10 @@ def test_r6_opt_in_auto_wire_default_off_execution_on_observe_suppressed(
             )
             assert coverage["ibkr_paper"] == status
             assert coverage["unprotected_shares_count"] == coverage["position_shares_total"] == 0
-            stamped = datetime.fromisoformat(status["last_good_read_utc"])
-            assert farm.ibkr.broker_read_status(now_utc=stamped + timedelta(seconds=180)) == status
-            stale = farm.ibkr.broker_read_status(now_utc=stamped + timedelta(seconds=181))
+            stamped = datetime.fromisoformat(status["last_broker_response_utc"])
+            assert stamped == tr.broker_response_utc
+            assert farm.ibkr.broker_read_status(now_utc=stamped + timedelta(seconds=179)) == status
+            stale = farm.ibkr.broker_read_status(now_utc=stamped + timedelta(seconds=180))
             assert stale["result"] == "NOT_READ" and stale["positions"] is None
             assert stale["unprotected_shares_count"] is None
 
@@ -3219,6 +3253,28 @@ def _paper_read_entry(sub: IbkrNativePaperSubmitter, *, overnight: bool = False)
 
 def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
     from concurrent.futures import ThreadPoolExecutor
+
+    for case in ("no_response", "old_response"):
+        with subtests.test(case), ThreadPoolExecutor(max_workers=1) as pool:
+            tr = _StubIbkrTransport()
+            adapter = IbkrPaperAdapter(root / case)
+            sub = adapter.attach_native_submitter(account_id=_du_test_account(), transport=tr)
+            tr.broker_response_utc = (
+                None if case == "no_response" else datetime.now(UTC) - timedelta(seconds=181)
+            )
+            future = adapter.schedule_broker_read(pool)
+            assert future is not None
+            future.result(timeout=5)
+            missing = adapter.broker_read_status()
+            assert missing["result"] == "NOT_READ" and missing["positions"] is None
+            assert missing["last_good_read_utc"] is None and sub.last_read_fault
+            tr.broker_response_utc = datetime.now(UTC)
+            sub.read_requested.set()
+            future = adapter.schedule_broker_read(pool)
+            assert future is not None
+            future.result(timeout=5)
+            assert adapter.broker_read_status()["result"] == "OK"
+            assert sub.last_read_fault is None
 
     for fault in (
         "IBKR_UNPROTECTED_SHARES_HOLD",

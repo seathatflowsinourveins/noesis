@@ -11080,10 +11080,14 @@ class IbkrPaperAdapter:
         # A telemetry-only observer has no native read and cannot attest a flat account.
         good = getattr(sub, "last_good_read", {})
         stamp = good.get("last_good_read_utc")
+        response = good.get("last_broker_response_utc")
         fault = getattr(sub, "last_read_fault", None)
-        if stamp and not fault:
-            age = ((now_utc or datetime.now(UTC)) - datetime.fromisoformat(stamp)).total_seconds()
-            if 0 <= age <= 3 * _ibkr_submitter.IBKR_READ_INTERVAL_SECS:
+        if stamp and response and not fault:
+            now = now_utc or datetime.now(UTC)
+            age = (now - datetime.fromisoformat(stamp)).total_seconds()
+            response_age = (now - datetime.fromisoformat(response)).total_seconds()
+            limit = 3 * _ibkr_submitter.IBKR_READ_INTERVAL_SECS
+            if 0 <= age <= limit and 0 <= response_age < limit:
                 result = "OK"
                 if good["unprotected_shares_count"]:
                     result = "UNPROTECTED"
@@ -11093,6 +11097,7 @@ class IbkrPaperAdapter:
         return {
             "result": "NOT_READ",
             "last_good_read_utc": stamp,
+            "last_broker_response_utc": response,
             "last_read_fault": fault,
             "positions": None,
             "native_covered_shares": None,
@@ -11126,15 +11131,7 @@ class IbkrPaperAdapter:
             transport = sub.transport
             if sub.reconnecting:
                 raise ConnectionError
-            if isinstance(transport, _ibkr_submitter.NautilusIbkrPaperTransport):
-                raw_orders, raw_positions = transport.fetch_coverage()
-            else:
-                if not transport.is_connected():
-                    raise ConnectionError
-                raw_orders, raw_positions = (
-                    transport.fetch_open_orders(),
-                    transport.fetch_positions(),
-                )
+            raw_orders, raw_positions, response = transport.fetch_coverage()
             orders_ok, orders, order_error = _normalize_transport_read(raw_orders)
             positions_ok, positions, position_error = _normalize_transport_read(raw_positions)
             if not orders_ok or not positions_ok:
@@ -11159,6 +11156,7 @@ class IbkrPaperAdapter:
                 positions=positions,
                 executions=[],
                 read_deadline=self._read_deadline,
+                broker_response_utc=response,
             )
         except TimeoutError:
             sub.last_read_fault = "IBKR_READ_TIMEOUT"
@@ -11174,6 +11172,7 @@ class IbkrPaperAdapter:
         self,
         *,
         read_deadline: float | None = None,
+        broker_response_utc: datetime | None = None,
         open_orders: list[dict[str, Any]] | None = None,
         executions: list[dict[str, Any]] | None = None,
         positions: list[dict[str, Any]] | None = None,
@@ -11194,6 +11193,7 @@ class IbkrPaperAdapter:
                 positions=positions,
                 executions=(),
                 read_deadline=read_deadline,
+                broker_response_utc=broker_response_utc,
             )
         raw_orders = (
             open_orders if open_orders is not None else self.submitter.transport.fetch_open_orders()

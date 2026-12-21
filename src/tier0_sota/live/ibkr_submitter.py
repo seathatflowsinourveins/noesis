@@ -1588,6 +1588,14 @@ class IbkrPaperTransport(Protocol):
 
     def fetch_positions(self) -> IbkrTransportReadResult | list[dict[str, Any]]: ...
 
+    def fetch_coverage(
+        self,
+    ) -> tuple[
+        IbkrTransportReadResult | list[dict[str, Any]],
+        IbkrTransportReadResult | list[dict[str, Any]],
+        datetime | None,
+    ]: ...
+
     def reconnect(self) -> bool: ...
 
 
@@ -1652,6 +1660,7 @@ class NautilusIbkrPaperTransport:
         self.paper_only = True
         self.live_execution_enabled = False
         self._exec_client_id = exec_client_id
+        self._next_account_query = 0.0
         self.exec_config, self.node_config = build_nautilus_ibkr_exec_client_config(
             account_id=du_acct,
             host=host,
@@ -2522,11 +2531,28 @@ class NautilusIbkrPaperTransport:
             return self.strategy.portfolio
         return None
 
-    def fetch_coverage(self) -> tuple[IbkrTransportReadResult, IbkrTransportReadResult]:
-        """Read both reconciled caches on one turn of the node's owning loop."""
-        return self._call_on_owner_thread(
-            lambda: (self.fetch_open_orders(), self.fetch_positions())
-        )
+    def fetch_coverage(
+        self,
+    ) -> tuple[IbkrTransportReadResult, IbkrTransportReadResult, datetime | None]:
+        """Read both caches and the last reported account event on the node's owning loop."""
+
+        def _read() -> tuple[IbkrTransportReadResult, IbkrTransportReadResult, datetime | None]:
+            orders, positions = self.fetch_open_orders(), self.fetch_positions()
+            if not orders.available or not positions.available or self.strategy is None:
+                return orders, positions, None
+            account_id = AccountId(f"{self._exec_client_id}-{self.account_id}")
+            now = time.monotonic()
+            if now >= self._next_account_query:
+                self._next_account_query = now + IBKR_READ_INTERVAL_SECS
+                # Asynchronous. Dispatch alone never advances the response timestamp.
+                self.strategy.query_account(account_id, client_id=self._exec_client_id)
+            account = self._resolve_cache().account(account_id)
+            event = account.last_event if account is not None else None
+            if event is None or not event.is_reported or event.account_id != account_id:
+                return orders, positions, None
+            return orders, positions, datetime.fromtimestamp(event.ts_event / 1e9, UTC)
+
+        return self._call_on_owner_thread(_read)
 
     def fetch_open_orders(self) -> IbkrTransportReadResult:
         """Read open orders from pinned NautilusTrader cache; fail closed when unavailable."""
@@ -6093,6 +6119,7 @@ class IbkrNativePaperSubmitter:
         ref_now: datetime,
         all_orders: Sequence[Mapping[str, Any]] | None = None,
         read_deadline: float | None = None,
+        broker_response_utc: datetime | None = None,
     ) -> dict[str, Any]:
         coverage_only = read_deadline is not None
         now_iso = ref_now.isoformat()
@@ -6450,6 +6477,11 @@ class IbkrNativePaperSubmitter:
                 raise RuntimeError("IBKR_READ_SUPERSEDED")
             if time.monotonic() >= read_deadline:
                 raise TimeoutError("IBKR_READ_TIMEOUT")
+            if broker_response_utc is None or not (
+                0 <= (ref_now - broker_response_utc).total_seconds() < 3 * IBKR_READ_INTERVAL_SECS
+            ):
+                self.last_read_fault = "IBKR_ACCOUNT_RESPONSE_UNAVAILABLE"
+                return {"read_available": False, "reason": self.last_read_fault}
         self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
         self._last_known_positions = pos_map
         self._last_known_position_sides = pos_sides
@@ -6463,22 +6495,24 @@ class IbkrNativePaperSubmitter:
         self._recompute_coverage_locked(ref_now, connection_checked=coverage_only)
         if self.over_stacked_stop_shares > 0:
             self.counters["over_stacked_stop_faults"] += 1
-        self.last_good_read = {
-            "last_good_read_utc": now_iso,
-            "positions": {sym: qty for sym, qty in signed_pos_map.items() if qty},
-            "native_covered_shares": self.native_covered_shares,
-            "unprotected_shares_count": self.unprotected_shares_count,
-            "over_stacked_stop_shares": self.over_stacked_stop_shares,
-            "over_stacked_since_utc": (
-                (self.last_good_read.get("over_stacked_since_utc") or now_iso)
-                if self.over_stacked_stop_shares
-                else None
-            ),
-            "coverage_by_symbol": dict(self._last_coverage_by_symbol),
-        }
-        self.last_read_fault = None
-        if coverage_only:
+        if coverage_only and broker_response_utc is not None:
+            self.last_good_read = {
+                "last_good_read_utc": now_iso,
+                "last_broker_response_utc": broker_response_utc.isoformat(),
+                "positions": {sym: qty for sym, qty in signed_pos_map.items() if qty},
+                "native_covered_shares": self.native_covered_shares,
+                "unprotected_shares_count": self.unprotected_shares_count,
+                "over_stacked_stop_shares": self.over_stacked_stop_shares,
+                "over_stacked_since_utc": (
+                    (self.last_good_read.get("over_stacked_since_utc") or now_iso)
+                    if self.over_stacked_stop_shares
+                    else None
+                ),
+                "coverage_by_symbol": dict(self._last_coverage_by_symbol),
+            }
+            self.last_read_fault = None
             return self.last_good_read
+        self.last_read_fault = None
         self.last_heartbeat_utc = now_iso
         route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
         first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
@@ -6510,6 +6544,7 @@ class IbkrNativePaperSubmitter:
         now_utc: datetime | None = None,
         all_orders: Sequence[Mapping[str, Any]] | None = None,
         read_deadline: float | None = None,
+        broker_response_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Scheduled observations must never replay fills, cancel or re-arm orders."""
         with self._lock:
@@ -6518,6 +6553,7 @@ class IbkrNativePaperSubmitter:
             ref_now = now_utc or datetime.now(UTC)
             return self._reconcile_broker_state_locked(
                 read_deadline=read_deadline,
+                broker_response_utc=broker_response_utc,
                 open_orders=open_orders,
                 all_orders=all_orders,
                 executions=executions,
