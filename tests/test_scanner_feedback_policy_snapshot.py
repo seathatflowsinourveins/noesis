@@ -1105,6 +1105,8 @@ def _session_document(
     budget=None,
     paper=False,
     quiet=False,
+    symbol="TWIN",
+    climax=None,
 ):
     from dataclasses import replace
     from zoneinfo import ZoneInfo
@@ -1120,7 +1122,7 @@ def _session_document(
         today = not before
     sc = replace(
         _offline_scanner(tmp_path, now, twin=True),
-        pin_symbols=("TWIN",),
+        pin_symbols=(symbol,),
         enable_full_market_sweep=sweep,
         market_data_budgeter=budget or scanner.AlgoTraderPlusBudgeter(),
     )
@@ -1134,7 +1136,7 @@ def _session_document(
         monkeypatch.setattr(
             scanner.ExtremeMoverScanner,
             "_load_recent_split_factors",
-            lambda *_: {"TWIN": {"factor": 0.5, "ex_date": day}},
+            lambda *_: {symbol: {"factor": 0.5, "ex_date": day}},
         )
     base = prior * (0.5 if split else 1.0)
     move = round((price / base - 1) * 100, 2)
@@ -1142,7 +1144,7 @@ def _session_document(
     assert sc.screener_client is not None and sc.data_client is not None
     sc.screener_client.get_market_movers = lambda req: SimpleNamespace(
         gainers=[
-            SimpleNamespace(symbol="TWIN", price=prior if before else price, percent_change=stale)
+            SimpleNamespace(symbol=symbol, price=prior if before else price, percent_change=stale)
         ],
         losers=[],
     )
@@ -1170,7 +1172,9 @@ def _session_document(
             )
             sn.daily_bar = daily(midnight, price) if today else daily(stamp, prior)
             sn.previous_daily_bar = (
-                daily(stamp, prior) if today else daily(midnight - timedelta(days=6), 100.0)
+                daily(stamp, prior)
+                if today
+                else daily(midnight - timedelta(days=6), prior if climax else 100.0)
             )
         return out
 
@@ -1182,7 +1186,7 @@ def _session_document(
             # Only the first hour of each feed traded. Missing data is separate.
             return SimpleNamespace(
                 data={
-                    "TWIN": [
+                    symbol: [
                         SimpleNamespace(
                             timestamp=req.start.replace(tzinfo=UTC),
                             volume=2_000_000
@@ -1196,12 +1200,32 @@ def _session_document(
             )
         out = bars(req)
         for seq in out.data.values():
+            start = (90 if climax[0] == "LONG" else 110) if climax else base
             for i, bar in enumerate(seq):
-                bar.close = base + (price - base) * (i + 1) / len(seq)
+                bar.close = start + (price - start) * (i + 1) / len(seq)
                 bar.open, bar.high, bar.low = bar.close - 0.01, bar.close + 0.02, bar.close - 0.02
                 bar.volume = (
                     200_000 if quiet else 200_000 * (1 + 0.5 * i) * (4 if i == len(seq) - 1 else 1)
                 )
+            if climax:
+                side, ratio, z = climax
+                sign = 1 if side == "LONG" else -1
+                prior_bar, latest = seq[-2:]
+                prior_bar.close = price + sign * 2
+                prior_bar.open = prior_bar.close - sign * 0.1
+                prior_bar.low = prior_bar.close - 0.2
+                prior_bar.high = prior_bar.close + 0.2
+                latest.open = price + sign * 0.5
+                latest.high = price + (2.5 if sign > 0 else 0.1)
+                latest.low = price - (0.1 if sign > 0 else 2.5)
+                # One larger observation gives the desired population standard
+                # deviation while preserving the prior mean of a million shares.
+                n = len(seq) - 2
+                delta = round(1_000_000 * (ratio - 1) / (z * n**0.5))
+                for previous in seq[:-2]:
+                    previous.volume = 1_000_000 - delta
+                prior_bar.volume = 1_000_000 + n * delta
+                latest.volume = round(1_000_000 * ratio)
         return out
 
     sc.data_client.get_stock_snapshot = snapshots
@@ -1565,6 +1589,60 @@ def _check_session_plan(tmp_path, monkeypatch, clock, prior, price, expect, quie
         assert confidence(measured(2.5), environment=env) == confidence(measured(2.5))
 
 
+def _check_session_climax(tmp_path, monkeypatch, clock, side, symbol, ratio, z):
+    from decimal import Decimal
+
+    from tests.test_item736_early_below_entry_autosell import _guard, _paper_lane
+
+    from tier0_sota import conviction
+    from tier0_sota.live import execution, paper_farm
+
+    price = 100
+    prior = 106 if side == "LONG" else 94
+    doc, _ = _session_document(
+        tmp_path,
+        monkeypatch,
+        clock,
+        prior=prior,
+        price=price,
+        climax=(side, ratio, z),
+        symbol=symbol,
+        paper=True,
+    )
+    row = paper_farm._paper_scanner_rows(doc, {})[symbol]
+    assert row["volume_breakpoint"]["tod_rvol"] is None
+    guard = _guard(_paper_lane(tmp_path), symbol=symbol, side=side)
+    guard.parent.filled_avg_price = "90" if side == "LONG" else "110"
+    guard.stop = guard.initial = Decimal("88" if side == "LONG" else "112")
+    execution._sync_guard_pyramid_metadata(
+        guard, row_meta=row, scan_generation=doc["generated_at_utc"]
+    )
+    level = Decimal(str(row["reversal_convergence"]["reconcile_level_px"]))
+    trade = level + Decimal("-0.01" if side == "LONG" else "0.01")
+    req = guard._build_extreme_volume_reconcile_input(trade, row["session"])
+    assert req is not None
+    ok, decision, _ = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+        req, now_utc=datetime.fromisoformat(doc["generated_at_utc"])
+    )
+    assert req.climax_bar_vol_ratio == Decimal(str(ratio))
+    assert req.climax_vol_zscore == Decimal(str(z))
+    assert req.failed_continuation
+    assert req.tod_rvol == 0
+    proxy = conviction.VERIFIED_LEVERAGED_PROXY_MAP.get(symbol)
+    mapped = bool(proxy and proxy.short_proxy)
+    if side == "LONG":
+        assert mapped == (symbol == "SOXX")
+    if ratio < 3.5 or z < 3:
+        assert decision.blocked_reason == "CLIMAX_VOLUME_SHOCK_NOT_MET"
+    elif side == "LONG" and not mapped:
+        assert decision.blocked_reason in {
+            "OVERNIGHT_SHORT_REQUIRES_VERIFIED_INVERSE_HEDGE",
+            "SHORT_NOT_ETB_AND_NO_VERIFIED_INVERSE_HEDGE",
+        }
+    expected = (side == "SHORT" or mapped) and ratio >= 3.5 and z >= 3
+    assert ok == guard.reverse_flatten == guard.triggered == expected
+
+
 def check_session_publications(tmp_path: Path, subtests: pytest.Subtests) -> None:
     """Exercise the scanner's split, prior-close, VWAP, volume and proxy contract."""
 
@@ -1575,6 +1653,10 @@ def check_session_publications(tmp_path: Path, subtests: pytest.Subtests) -> Non
             verify(folder, local, *args)
 
     for clock in ("21:00", "09:14"):
+        for side, symbol in (("LONG", "SOXX"), ("SHORT", "TWIN")):
+            for ratio, z in ((3.5, 3.0), (3.5, 2.9), (3.4, 3.0)):
+                check(_check_session_climax, clock, side, symbol, ratio, z)
+        check(_check_session_climax, clock, "LONG", "TWIN", 3.5, 3.0)
         for price in (108.6, 110.208):
             check(_check_session_plan, clock, 112, price, False, True)
         for prior, price, expect in (
