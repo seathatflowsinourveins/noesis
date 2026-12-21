@@ -1,4 +1,5 @@
 ---
+# Noesis changed the upstream name in this header. See ../NOTICE.
 name: ml4t-backtest-tearsheet
 description: "Generate comprehensive performance reports from backtest returns. Use when summarizing backtest results for review or comparison."
 when_to_use: "Use when evaluating strategy quality beyond a single Sharpe number"
