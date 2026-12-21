@@ -285,6 +285,32 @@ def test_item1027_invalid_generation_never_confirms(tmp_path: Path, bad_stamp: s
     assert result.returncode == 1 and "ALPACA_PA2(reconcile_status=UNVERIFIED" in result.stdout
 
 
+GATEWAY_UNITS = [
+    f"tier0-sota-{job}.{kind}"
+    for job in ("pydantic-dbos-edgar", "promptfoo-regression")
+    for kind in ("timer", "service")
+]
+GATEWAY_SYSTEMCTL = r"""
+if [[ "$1" == --user && "$2" == show && "${!#}" == tier0-sota-* ]]; then
+  load=loaded active=inactive file=disabled
+  [[ ${!#} == *.service ]] && file=static
+  if [[ ${!#} == "${JOB_UNIT:-}" ]]; then
+    case "$JOB_STATE" in
+      enabled*) file=$JOB_STATE ;;
+      active|activating) active=$JOB_STATE ;;
+      masked) load=masked file=masked ;;
+      missing) load=not-found file= ;;
+      invalid) active=unknown ;;
+      incomplete) echo LoadState=loaded; echo ActiveState=inactive; exit 0 ;;
+      timeout) exec /bin/sleep 10 ;;
+      unreadable) exit 1 ;;
+    esac
+  fi
+  printf 'LoadState=%s\nActiveState=%s\nUnitFileState=%s\n' "$load" "$active" "$file"
+  exit 0
+fi
+"""
+
 # Only these simulated peers are visible inside the private mount/network namespace.
 SYSTEMCTL = r"""
 echo "systemctl $*" >> /fixture/calls
@@ -320,7 +346,10 @@ CURL = r"""
 url=${!#}
 case "$url" in
   */widgets.json) echo '{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}'; exit ;;
-  *20128*) echo '{"status":"ok"}'; exit ;;
+  *20128*)
+    echo gateway-curl >> "${CALLS_LOG:-/fixture/calls}"
+    echo "{\"status\":\"${OMNI_STATUS:-ok}\"}"
+    exit "${OMNI_RC:-0}" ;;
 esac
 while (($#)); do
   case "$1" in
@@ -371,7 +400,7 @@ def workstation(tmp_path):
         path.chmod(0o755)
 
     for cmd, body in {
-        "systemctl": SYSTEMCTL,
+        "systemctl": GATEWAY_SYSTEMCTL + SYSTEMCTL,
         "curl": CURL,
         "ss": '[[ "$*" != *-lntH* ]] || echo "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*"',
         "sleep": "exit 0",
@@ -714,6 +743,13 @@ esac
 """
 
 DIRECT_SS = r"""
+if [[ "$*" == *"sport = :20128"* ]]; then
+  echo gateway-ss >> "$CALLS_LOG"
+  [[ "$1" == -Hltn ]] || exit 2
+  if [[ -n "${OMNI_WARNING:-}" ]]; then echo "incomplete socket dump" >&2; fi
+  echo "${OMNI_SOCKETS:-}"
+  exit "${OMNI_SS_RC:-0}"
+fi
 if [[ "$*" == *-lntH* ]]; then
   if [[ -n "${SS_ORCA_OUTPUT:-}" ]]; then
     printf '%s\n' "$SS_ORCA_OUTPUT"
@@ -845,7 +881,7 @@ def preflight_entry(tmp_path: Path):
         path.chmod(0o755)
 
     for cmd, body in {
-        "systemctl": DIRECT_SYSTEMCTL,
+        "systemctl": GATEWAY_SYSTEMCTL + DIRECT_SYSTEMCTL,
         "busctl": DIRECT_BUSCTL,
         "curl": CURL,
         "ss": DIRECT_SS,
@@ -1047,6 +1083,63 @@ def preflight_entry(tmp_path: Path):
             return proc, manifest, calls_log.read_text(encoding="utf-8").splitlines()
 
     return _PreflightEntry(home)
+
+
+@pytest.mark.parametrize("unit", GATEWAY_UNITS)
+@pytest.mark.parametrize(
+    ("state", "listener", "health", "expected", "detail"),
+    [
+        ("enabled", True, "ok", True, "health=ok"),
+        ("active", True, "ok", True, "health=ok"),
+        ("enabled-runtime", False, "down", False, "20128"),
+        ("activating", True, "bad", False, "20128"),
+        ("active", True, "partial", False, "20128"),
+        ("disabled", False, "down", True, "off, no enabled job needs it"),
+        ("disabled", True, "ok", False, "unexpected listener"),
+        ("masked", False, "down", True, "off, no enabled job needs it"),
+        ("missing", False, "down", True, "off, no enabled job needs it"),
+        ("unreadable", False, "ok", False, "cannot read"),
+        ("invalid", False, "ok", False, "cannot read"),
+        ("incomplete", False, "ok", False, "cannot read"),
+        ("timeout", False, "ok", False, "cannot read"),
+    ],
+)
+def test_gateway_job(preflight_entry, unit, state, listener, health, expected, detail):
+    proc, receipt, calls = preflight_entry(
+        JOB_UNIT=unit,
+        JOB_STATE=state,
+        OMNI_SOCKETS="LISTEN 0 128 [::]:20128 [::]:*" if listener else "",
+        OMNI_STATUS="bad" if health == "bad" else "ok",
+        OMNI_RC="28" if health in {"down", "partial"} else "0",
+    )
+    gate = receipt["gates"]["omniroute_local_router"]
+    assert gate["ok"] is expected and detail in gate["detail"], gate
+    assert proc.returncode == int(not expected), receipt["failures"]
+    if detail.startswith("off"):
+        assert all(name in gate["detail"] for name in GATEWAY_UNITS)
+        assert "healthy" not in gate["detail"]
+    if detail == "cannot read":
+        assert unit in gate["detail"]
+    if detail == "cannot read" or state in {"disabled", "masked", "missing"}:
+        assert "gateway-curl" not in calls
+    else:
+        assert "gateway-ss" in calls
+
+
+@pytest.mark.parametrize("unit", GATEWAY_UNITS)
+@pytest.mark.parametrize("state", ["enabled", "disabled"])
+@pytest.mark.parametrize("fault", ["error", "warning"])
+def test_gateway_port_unreadable(preflight_entry, unit, state, fault):
+    proc, receipt, calls = preflight_entry(
+        JOB_UNIT=unit,
+        JOB_STATE=state,
+        OMNI_SS_RC="1" if fault == "error" else "0",
+        OMNI_WARNING="1" if fault == "warning" else "",
+    )
+    gate = receipt["gates"]["omniroute_local_router"]
+    assert proc.returncode == 1 and gate["ok"] is False
+    assert "cannot read" in gate["detail"] and "20128" in gate["detail"]
+    assert "gateway-curl" not in calls
 
 
 @pytest.mark.parametrize(

@@ -1708,25 +1708,59 @@ premarket-wsl:
     repo="${TIER0_PROD_REPO:-$HOME/noesis}"
     data="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
-    check_wsl_audit_safety "$repo"
-    status=$(git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain --untracked-files=normal)
-    [[ -z $status ]] || { echo "FAIL dirty production checkout: $repo" >&2; exit 1; }
-    echo "clean_git=$repo"
-    probe_all_portals
-    echo "healthy_portals=$PORTALS_HEALTHY/15 ${PORTALS_DOWN[*]}"
-    [[ $PORTALS_HEALTHY == 15 ]]
-    probe_omniroute || { echo "FAIL OmniRoute :20128" >&2; exit 1; }
-    echo "omniroute=ok"
-    source scripts/bootstrap_env.sh
-    repo_env=$(resolve_wsl_uv_project_env "$repo" "")
+    rc=0
+    check_wsl_audit_safety "$repo" || { echo "FAIL check_wsl_audit_safety" >&2; rc=1; }
+    if ! status=$(git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain --untracked-files=normal); then
+        echo "FAIL cannot read production checkout: $repo" >&2
+        rc=1
+    elif [[ -n $status ]]; then
+        echo "FAIL dirty production checkout: $repo" >&2
+        rc=1
+    else
+        echo "clean_git=$repo"
+    fi
+    # Only import code from a clean checkout that passed the safety audit.
+    audit_rc=$rc
+    if probe_all_portals; then
+        echo "healthy_portals=$PORTALS_HEALTHY/15 ${PORTALS_DOWN[*]}"
+        [[ $PORTALS_HEALTHY == 15 ]] || rc=1
+    else
+        echo "FAIL probe_all_portals" >&2
+        rc=1
+    fi
+    if detail=$(probe_omniroute); then
+        echo "OmniRoute $detail"
+    else
+        echo "FAIL OmniRoute $detail" >&2
+        rc=1
+    fi
     python=
-    for venv in "${UV_PROJECT_ENVIRONMENT:-$PWD/.venv}" "$repo_env" "$HOME/noesis/.venv"; do
-        if [[ -f $venv/bin/python && -x $venv/bin/python ]]; then python="$venv/bin/python"; break; fi
-    done
-    [[ -n $python ]] || { echo "FAIL no executable Python in the caller, audited ($repo), or shared venv" >&2; exit 1; }
-    paper_farm_preflight "$python" "$repo" "$data/manifests"
-    check_lossless_coverage PAPER "$data/manifests/lossless_coverage_manifest.json"
-    check_lossless_coverage LIVE "$data/live/manifests/lossless_coverage_manifest.json"
+    if (( audit_rc )); then
+        echo "paper_farm_preflight not run: safety or checkout check failed" >&2
+    elif ! source scripts/bootstrap_env.sh || ! repo_env=$(resolve_wsl_uv_project_env "$repo" ""); then
+        echo "paper_farm_preflight not run: cannot resolve Python environment" >&2
+        rc=1
+    else
+        for venv in "${UV_PROJECT_ENVIRONMENT:-$PWD/.venv}" "$repo_env" "$HOME/noesis/.venv"; do
+            if [[ -f $venv/bin/python && -x $venv/bin/python ]]; then python="$venv/bin/python"; break; fi
+        done
+        if [[ -z $python ]]; then
+            echo "paper_farm_preflight not run: no executable Python in the caller, audited ($repo), or shared venv" >&2
+            rc=1
+        elif ! paper_farm_preflight "$python" "$repo" "$data/manifests"; then
+            echo "FAIL paper_farm_preflight" >&2
+            rc=1
+        fi
+    fi
+    if command -v python3 >/dev/null; then
+        check_lossless_coverage PAPER "$data/manifests/lossless_coverage_manifest.json" || { echo "FAIL check_lossless_coverage PAPER" >&2; rc=1; }
+        check_lossless_coverage LIVE "$data/live/manifests/lossless_coverage_manifest.json" || { echo "FAIL check_lossless_coverage LIVE" >&2; rc=1; }
+    else
+        echo "check_lossless_coverage PAPER not run: no python3" >&2
+        echo "check_lossless_coverage LIVE not run: no python3" >&2
+        rc=1
+    fi
+    exit "$rc"
 
 # Run serial EOD checks on one allowed CPU; the documentation build lives in /tmp.
 [linux]

@@ -248,7 +248,8 @@ def test_compounding_sota_audit_workflow_pr_trigger_and_scorecard() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL recipes use Linux tools")
-def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["normal", "gateway", "gateway_unprotected", "portal", "paper"])
+def test_premarket_wsl_fails_closed(tmp_path: Path, case: str) -> None:
     just = shutil.which("just")
     if just is None:
         pytest.skip("just unavailable")
@@ -256,17 +257,34 @@ def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
     bin_dir.mkdir()
     scripts = {
         "ss": """
+            if [[ "$*" == *"sport = :20128"* ]]; then
+                [[ -z ${GATEWAY_DOWN:-} ]] || echo "LISTEN 0 1 127.0.0.1:20128 0.0.0.0:*"
+                exit 0
+            fi
             for port in 4001 7496 8798 8796 9223; do
               [[ $2 == *"sport = :$port or dport = :$port"* ]]
             done
             echo "${SOCKET:-}"; exit "${SS_RC:-0}"
         """,
         "git": 'echo "${GIT_STATUS:-}"',
-        "python": 'echo "paper adapter smoke $0"',
+        "systemctl": """
+            [[ "$1 $2" == "--user show" ]]
+            echo LoadState=loaded
+            echo ActiveState=inactive
+            if [[ -n ${GATEWAY_DOWN:-} && ${!#} == tier0-sota-promptfoo-regression.timer ]]; then
+                echo UnitFileState=enabled
+            else
+                echo UnitFileState=disabled
+            fi
+        """,
+        "python": 'echo "paper adapter smoke $0"; exit "${PAPER_RC:-0}"',
         "curl": """
             url=${!#}
             case "$url" in
-              */api/health) echo '{"status":"ok"}'; exit ;;
+              *:20128/api/health)
+                [[ -z ${GATEWAY_DOWN:-} ]] || exit 7
+                echo '{"status":"ok"}'; exit ;;
+              *:4213/) if [[ -n ${PORTAL_DOWN:-} ]]; then echo 503; exit; fi ;;
               */widgets.json)
                 echo '{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1,"j":1}'; exit ;;
             esac
@@ -322,6 +340,27 @@ def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
 
     write_receipt("PAPER")
     write_receipt("LIVE")
+    if case != "normal":
+        if case == "gateway_unprotected":
+            write_receipt("PAPER", all_shares_protected=False, unprotected_shares_count=3)
+        failed = run(
+            GATEWAY_DOWN="1" if case.startswith("gateway") else "",
+            PORTAL_DOWN="1" if case == "portal" else "",
+            PAPER_RC="1" if case == "paper" else "0",
+        )
+        output = failed.stdout + failed.stderr
+        assert failed.returncode != 0, output
+        assert "paper adapter smoke" in output and "LIVE unprotected_shares_count=0" in output
+        count = 3 if case == "gateway_unprotected" else 0
+        assert f"PAPER unprotected_shares_count={count}" in output
+        if case.startswith("gateway"):
+            assert "FAIL OmniRoute" in output and "20128" in output
+        if case == "portal":
+            assert "healthy_portals=14/15 duckdb-ui" in output
+            assert "off, no enabled job needs it" in output
+        if case == "paper":
+            assert "FAIL paper_farm_preflight" in output
+        return
     ok = run()
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert all(f"{lane} unprotected_shares_count=0" in ok.stdout for lane in ("PAPER", "LIVE"))
@@ -353,6 +392,8 @@ def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
         interpreter.unlink()
     missing = run(**fallback_env)
     assert missing.returncode == 1 and "no executable Python" in missing.stderr
+    assert "paper_farm_preflight not run" in missing.stderr
+    assert "LIVE unprotected_shares_count=0" in missing.stdout
 
     for override, reason in (
         ({"SOCKET": "LISTEN 0 1 [::]:9223 [::]:*"}, "forbidden WSL TCP"),
@@ -364,6 +405,10 @@ def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
     ):
         failed = run(**override)
         assert failed.returncode != 0 and reason in failed.stdout + failed.stderr
+        assert "LIVE unprotected_shares_count=0" in failed.stdout
+        if "SOCKET" in override or "SS_RC" in override or "GIT_STATUS" in override:
+            assert "paper_farm_preflight not run" in failed.stderr
+            assert "paper adapter smoke" not in failed.stdout
 
     now = datetime.now(UTC)
     stale = (now - timedelta(hours=1)).isoformat()
