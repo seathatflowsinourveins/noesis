@@ -14794,8 +14794,8 @@ def _sync_guard_pyramid_metadata(
         guard.legacy_pyramid_orders = ()
     if not isinstance(row_meta, Mapping):
         _clear_guard_pyramid_metadata(guard)
-        if guard.lane.environment == "PAPER":
-            guard.reconcile_context = None
+        if guard.lane.environment == "PAPER" and guard.reconcile_context is not None:
+            guard.reconcile_context["etb_available"] = False
         return
     if scan_generation != guard.pyramid_scan_generation:
         _clear_guard_pyramid_metadata(guard)
@@ -14963,8 +14963,9 @@ def _sync_guard_pyramid_metadata(
             }
         )
         guard.reconcile_context = prev_ctx
-    elif guard.lane.environment == "PAPER":
-        guard.reconcile_context = None
+    elif guard.lane.environment == "PAPER" and guard.reconcile_context is not None:
+        # A missing level leaves the signal intact. Only current evidence permits a short.
+        guard.reconcile_context["etb_available"] = _verified_etb(row_meta)
     row_cf = getattr(sig, "catalyst_factor", None) if sig is not None else None
     if row_cf is None:
         row_cf = row_meta.get("catalyst_factor")

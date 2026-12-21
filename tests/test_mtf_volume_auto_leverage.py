@@ -889,11 +889,50 @@ def _check_borrow_evidence_expires(tmp_path: pathlib.Path, now: datetime, live: 
     ]:
         req = _scan(guard, now, {**_ETB, **change, "etb_available": True})
         assert req.etb_available is live
-    _scan(guard, now, {**_ETB, "etb_available": False})
+    _scan(guard, now, {**_ETB, "etb_available": False}, broken=False)
+    assert guard.reconcile_context
+    evidence = dict(guard.reconcile_context)
+    for row in ({}, _ETB):
+        execution._sync_guard_pyramid_metadata(guard, scan_generation="next", row_meta=row)
+        assert guard.reconcile_context == {**evidence, "etb_available": bool(row) and not live}
     execution._sync_guard_pyramid_metadata(guard, scan_generation="next", row_meta=None)
-    assert (guard.reconcile_context is not None) is live
+    assert guard.reconcile_context == {**evidence, "etb_available": False}
     _trade(guard, now)
     assert not guard.triggered and not sim.calls("submit_order")
+
+
+def _check_missing_scan_row(root: pathlib.Path, now: datetime, case: str, rebuild: bool) -> None:
+    symbol = "NVDA" if case == "inverse" else "ZCLMX"
+    short = case == "short"
+    farm, sim = _farm(root, now, False, symbol, "-3" if short else "3")
+    guard = _adopt(farm, now)
+    assert _scan(guard, now, _ETB).etb_available
+    _trade(guard, now, Decimal("99.99" if short else "100.01"))
+    assert not guard.triggered and guard.reconcile_context
+    evidence = dict(guard.reconcile_context)
+    if rebuild:
+        positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
+        guard = execution.restore_guards(
+            farm, positions, existing_guards={symbol: guard}, now_utc=now
+        )[symbol]
+    execution._sync_guard_pyramid_metadata(
+        guard, scan_generation=None if rebuild else "next", row_meta=None
+    )
+    req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now))
+    _trade(guard, now)
+    assert guard.reconcile_context == {**evidence, "etb_available": False}
+    assert req and not req.etb_available
+    (order,) = sim.inspect_orders()
+    sim.fill(order.id)
+    assert sim.inspect_position(symbol) is None
+    pending = _pending(farm, guard, now)
+    if case == "long":
+        _plain(guard)
+        assert not pending
+    else:
+        decision = conv.evaluate_extreme_volume_reconcile_reverse(req)
+        assert decision.route_type == ("DIRECT_LONG" if short else "INVERSE_HEDGE_ETF")
+        assert pending[decision.resolved_symbol].reverse_side == decision.execution_side
 
 
 def _check_confirmation_precedes_every_close_only_reason(
@@ -1088,6 +1127,11 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
 ) -> None:
     """Tick supervision triggers flatten-first climax reverse; state survives DuckDB restore."""
     for instant in _climax_sessions():
+        for rebuild in (False, True):
+            for case in ("long", "inverse", "short"):
+                root = tmp_path / session_at(instant) / str(rebuild) / case
+                with subtests.test(session=session_at(instant), rebuild=rebuild, case=case):
+                    _check_missing_scan_row(root, instant, case, rebuild)
         for live in (False, True):
             root = tmp_path / session_at(instant) / ("live" if live else "paper")
             for case in ("verified", "unavailable", "unknown"):
