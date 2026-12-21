@@ -271,7 +271,9 @@ def test_replay_count_clock_and_schema_fail_closed(directory, monkeypatch):
 def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch, capsys):
     # #421 and #423 share a schema version, but only the current 54-column
     # file and its matching observations may be rewritten. 977/e34124–26.
-    instant = NOW + timedelta(seconds=3)
+    # Keep the full synthetic minute history inside this session.
+    cutoff = NOW.replace(minute=31)
+    instant = cutoff + timedelta(seconds=3)
     observed = instant - timedelta(seconds=1)
     monkeypatch.setattr(ranker.datetime, "now", classmethod(lambda cls, tz=None: instant))
     scan = _offline_scanner(directory, instant)
@@ -288,7 +290,7 @@ def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch
     monkeypatch.setattr(scan.data_client, "get_stock_snapshot", current)
     doc = scan.scan(now_utc=instant, output_path=directory / MOVERS)
     entry = next(row for row in doc["entries"] if row["symbol"] == "CBRS")
-    assert entry["bar_close_utc"] == NOW.isoformat()
+    assert entry["bar_close_utc"] == cutoff.isoformat()
     paths = [directory / name for name in (RANKED, BOARD)]
     client = TestClient(backend.app)
     load = ranker.load_live_all_market_5pillar_snapshot
@@ -311,8 +313,8 @@ def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch
         assert row["price_observed_at_utc"] == observed.isoformat()
         assert row["last_price"] == 117 and row["daily_chg_pct"] == 4.46
         assert row["avwap_dist_pct"] == enriched["avwap_dist_pct"] != 0
-        assert row["vwap_dist_pct"] == 0
-        assert row["vol_buildup_ratio"] == entry["vol_buildup_ratio"] == 0
+        assert row["vwap_dist_pct"] is None
+        assert row["vol_buildup_ratio"] == entry["vol_buildup_ratio"] == 2
         assert row["natr_pct"] == enriched["natr_pct"]
         assert row["sigma_breakout"] == enriched["sigma_breakout"]
         assert "scenario_cohort" not in row and "avwap_provenance" not in row
@@ -321,13 +323,13 @@ def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch
 
     # SPY is entry-only. Its selected price is from the closed bar, not
     # from a newer quote or trade. The captured CBRS trade is still fresh.
-    later = NOW + timedelta(seconds=MAX_ALLOWED_STALENESS_SEC + 1)
+    later = cutoff + timedelta(seconds=MAX_ALLOWED_STALENESS_SEC + 1)
     with monkeypatch.context() as mp:
         mp.setattr(ranker.datetime, "now", classmethod(lambda cls, tz=None: later))
         by_symbol = {r["symbol"]: r for r in client.get(GET).json()}
         assert by_symbol["CBRS"]["last_price"] == 117
         assert by_symbol["SPY"]["source_path"] == "STALE"
-        assert by_symbol["SPY"]["price_observed_at_utc"] == NOW.isoformat()
+        assert by_symbol["SPY"]["price_observed_at_utc"] == cutoff.isoformat()
         assert by_symbol["SPY"]["last_price"] is None
 
     legacy = frame.drop("as_of_utc", "scenario_cohort", "avwap_provenance")
@@ -411,7 +413,9 @@ def test_full_pre_slice_publication(directory, monkeypatch):
                     daily_bar=SimpleNamespace(
                         open=110, close=110, vwap=None if sym == "QUAL04" else 108, volume=2e6
                     ),
-                    previous_daily_bar=SimpleNamespace(close=100, volume=3e5),
+                    previous_daily_bar=SimpleNamespace(
+                        timestamp="2026-12-07", close=100, volume=3e5
+                    ),
                 )
                 if sym == "CROSSED":
                     snaps[sym].latest_trade.price = 120.0
@@ -467,9 +471,10 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     live = by_symbol["QUAL02"]
     assert live["source_path"] == "PARQUET_LIVE" and live["last_price"] == 110.0
     assert live["daily_chg_pct"] == 10.0
-    assert live["vwap_dist_pct"] is not None
+    assert live["vwap_dist_pct"] is None
     assert live["avwap_dist_pct"] is None
-    assert live["spread_bps"] == live["intraday_from_open_pct"] == 0
+    assert live["spread_bps"] == 0
+    assert live["intraday_from_open_pct"] is None
     assert live["stale_trade_count"] == 1
     assert live["observed_symbol_count"] == frame.height
     assert live["universe_scanned"] == summary["universe_scanned"] == len(universe)
@@ -548,7 +553,7 @@ def test_signed_change_at_display_limit(directory, monkeypatch, a_price, z_price
                     bid_price=prices[sym] - 0.01, ask_price=prices[sym] + 0.01, timestamp=NOW
                 ),
                 daily_bar=SimpleNamespace(open=1000, close=prices[sym], volume=2e6),
-                previous_daily_bar=SimpleNamespace(close=1000, volume=3e5),
+                previous_daily_bar=SimpleNamespace(timestamp="2026-12-07", close=1000, volume=3e5),
             )
             for sym in req.symbol_or_symbols
             if sym in prices
@@ -593,7 +598,7 @@ def test_observed_zero_then_expiry(directory, monkeypatch, capsys):
     flat = SimpleNamespace(
         latest_trade=SimpleNamespace(price=0.5),
         daily_bar=SimpleNamespace(close=0.5, volume=100.0),
-        previous_daily_bar=SimpleNamespace(close=0.5, volume=100.0),
+        previous_daily_bar=SimpleNamespace(timestamp="2026-12-07", close=0.5, volume=100.0),
     )
     monkeypatch.setattr(scan.data_client, "get_stock_snapshot", lambda req: {"FLAT": flat})
     doc = scan.scan(now_utc=NOW, output_path=directory / MOVERS)
@@ -688,6 +693,17 @@ def test_scanner_admission_receipt(directory, monkeypatch, capsys, case):
 
     scan = _offline_scanner(directory, NOW)
     universe = ("CBRS", "SPY", "QQQ", "SOXX", "RSP", "VIXY")
+    # The base fixture only provides bars for the first five names.
+    assert scan.data_client is not None
+    get_bars = scan.data_client.get_stock_bars
+
+    def history(req):
+        result = get_bars(req)
+        if "VIXY" in req.symbol_or_symbols and result.data:
+            result.data["VIXY"] = next(iter(result.data.values()))
+        return result
+
+    monkeypatch.setattr(scan.data_client, "get_stock_bars", history)
     monkeypatch.setattr(
         scanner.ExtremeMoverScanner,
         "_load_nms_universe",

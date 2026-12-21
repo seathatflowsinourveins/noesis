@@ -3638,10 +3638,18 @@ def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverS
                 timestamp=now_utc, bid_price=px - 0.02, ask_price=px + 0.02
             ),
             daily_bar=SimpleNamespace(
-                open=prev, high=px + 0.2, low=px - 0.2, close=px, volume=volume, vwap=px
+                timestamp=scanner._session_day(now_utc),
+                open=prev,
+                high=px + 0.2,
+                low=px - 0.2,
+                close=px,
+                volume=volume,
+                vwap=px,
             ),
             previous_daily_bar=SimpleNamespace(
-                close=prev, volume=volume * 0.4, timestamp=now_utc - timedelta(days=1)
+                close=prev,
+                volume=volume * 0.4,
+                timestamp=scanner.previous_xnys_trading_day(scanner._session_day(now_utc)),
             ),
         )
 
