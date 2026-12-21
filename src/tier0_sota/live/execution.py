@@ -116,6 +116,7 @@ from tier0_sota.live.paper_farm import (
     _lane_exit_reserve_intact,
     _order_group_key,
     _paper_scanner_rows,
+    _verified_etb,
     _verified_preset_lineage,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
@@ -14746,6 +14747,8 @@ def _sync_guard_pyramid_metadata(
         guard.legacy_pyramid_orders = ()
     if not isinstance(row_meta, Mapping):
         _clear_guard_pyramid_metadata(guard)
+        if guard.lane.environment == "PAPER":
+            guard.reconcile_context = None
         return
     if scan_generation != guard.pyramid_scan_generation:
         _clear_guard_pyramid_metadata(guard)
@@ -14905,12 +14908,16 @@ def _sync_guard_pyramid_metadata(
                         prev_ctx.get("reconcile_reversal_hit_rate", "0.45"),
                     ),
                 ),
-                "etb_available": bool(
-                    row_meta.get("etb_available", prev_ctx.get("etb_available", False))
+                "etb_available": (
+                    _verified_etb(row_meta)
+                    if guard.lane.environment == "PAPER"
+                    else bool(row_meta.get("etb_available", prev_ctx.get("etb_available", False)))
                 ),
             }
         )
         guard.reconcile_context = prev_ctx
+    elif guard.lane.environment == "PAPER":
+        guard.reconcile_context = None
     row_cf = getattr(sig, "catalyst_factor", None) if sig is not None else None
     if row_cf is None:
         row_cf = row_meta.get("catalyst_factor")

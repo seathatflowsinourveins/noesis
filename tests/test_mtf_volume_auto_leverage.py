@@ -709,7 +709,9 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
             "failed_continuation": False,
             "n_reconcile_events": 20,
             "reconcile_reversal_hit_rate": "0.60",
-            "etb_available": True,
+            "shortable": True,
+            "easy_to_borrow": True,
+            "borrow_source": "alpaca_paper_asset",
         },
     )
     sim.set_price("NVDA", "142.20")
@@ -734,7 +736,9 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
         guard,
         row_meta={
             "vwap_price": "139.00",
-            "etb_available": True,
+            "shortable": True,
+            "easy_to_borrow": True,
+            "borrow_source": "alpaca_paper_asset",
             "reversal_convergence": {
                 "reversal_stage": "AT_DECISIVE_REVERSAL",
                 "reconcile_level_px": "144.50",
@@ -993,7 +997,9 @@ def test_nvda_premarket_to_rth_pyramid_climax_reconcile_auto_reverse_lossless_ex
         guard,
         row_meta={
             "vwap_price": "133.00",
-            "etb_available": True,
+            "shortable": True,
+            "easy_to_borrow": True,
+            "borrow_source": "alpaca_paper_asset",
             "reversal_convergence": {
                 "reversal_stage": "AT_DECISIVE_REVERSAL",
                 "reconcile_level_px": str(climax_px + Decimal("0.05")),
