@@ -2947,6 +2947,7 @@ class IbkrNativePaperSubmitter:
         self._last_known_positions: dict[str, int] = {}
         self._last_known_position_sides: dict[str, str] = {}
         self._last_native_stop_qty_by_sym: dict[str, int] = {}
+        self._last_extra_stop_qty_by_sym: dict[str, int] = {}
         self._last_over_stacked_stops_by_sym: dict[str, dict[str, Any]] = {}
         self._last_coverage_by_symbol: dict[str, dict[str, Any]] = {}
         self._ensure_tables()
@@ -4909,12 +4910,14 @@ class IbkrNativePaperSubmitter:
         total_over_stacked = 0
         over_stacked_by_sym: dict[str, dict[str, Any]] = {}
         coverage_by_symbol: dict[str, dict[str, Any]] = {}
-        for p_sym, p_qty in sorted(self._last_known_positions.items()):
-            if p_qty <= 0:
-                continue
+        for p_sym in sorted(
+            self._last_known_positions.keys() | self._last_extra_stop_qty_by_sym.keys()
+        ):
+            p_qty = self._last_known_positions.get(p_sym, 0)
             raw_native_stop_qty = self._last_native_stop_qty_by_sym.get(p_sym, 0)
             native_cov = min(p_qty, raw_native_stop_qty)
-            over_stacked = max(0, raw_native_stop_qty - p_qty)
+            extra = self._last_extra_stop_qty_by_sym.get(p_sym, 0)
+            over_stacked = max(0, raw_native_stop_qty - p_qty) + extra
             if over_stacked > 0:
                 total_over_stacked += over_stacked
                 over_stacked_by_sym[p_sym] = {
@@ -6368,19 +6371,8 @@ class IbkrNativePaperSubmitter:
                     self._mark_execution_tca_recorded(p_eid)
                     tca_replayed += 1
 
-            # Strict protective-exit native stop filter:
-            # Require matching open position ownership/symbol, closing/opposite side (SELL stop for
-            # LONG, BUY stop for SHORT; reject entry stops), working venue-acked status (reject
-            # unacknowledged SUBMITTED-only stops), and remaining open quantity (leaves_qty).
+            # Only venue-acknowledged orders can provide cover or reserve a pre-fill stop.
             working_stop_statuses = {"ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "TRIGGERED"}
-            stop_order_types = {
-                "STOP_MARKET",
-                "STOP_LIMIT",
-                "STOPMARKETORDER",
-                "STOPLIMITORDER",
-                "STP",
-                "STP LMT",
-            }
             effective_open_orders: list[Mapping[str, Any]] = []
             seen_open_cids: set[str] = set()
             for ord_row in open_orders:
@@ -6397,21 +6389,13 @@ class IbkrNativePaperSubmitter:
                 ):
                     effective_open_orders.append(acc_row)
 
-            open_stop_qty_by_sym: dict[str, int] = {}
+            # A restarted node can label our orders EXTERNAL. Bind by the broker's client
+            # order ID and the journal, never by a strategy label or a venue ID alone.
+            working_stops: list[tuple[str, Mapping[str, Any], bool]] = []
             for ord_row in effective_open_orders:
                 o_sym = str(ord_row.get("symbol") or "").strip().upper()
-                if not o_sym or o_sym not in pos_sides:
-                    continue
                 o_status = str(ord_row.get("status") or "").strip().upper()
-                o_type = str(ord_row.get("order_type") or "").strip().upper()
-                if o_status not in working_stop_statuses or o_type not in stop_order_types:
-                    continue
-                raw_o_side = str(ord_row.get("side") or "").strip().upper()
-                if not raw_o_side:
-                    continue
-                o_side = self._normalize_armed_side(raw_o_side)
-                required_exit_side = "SHORT" if pos_sides[o_sym] == "LONG" else "LONG"
-                if o_side != required_exit_side:
+                if not o_sym or o_status not in working_stop_statuses:
                     continue
                 # Account ownership binding when account_id is present on the broker order row.
                 raw_o_acct = str(ord_row.get("account_id") or "").strip().upper()
@@ -6419,39 +6403,29 @@ class IbkrNativePaperSubmitter:
                     o_acct_code = raw_o_acct.split("-")[-1] if "-" in raw_o_acct else raw_o_acct
                     if o_acct_code != self.account_id:
                         continue
-                # Reject explicit entry stops; require exit ownership or reduce-only/EXIT_TAG.
-                if ord_row.get("is_exit") is False:
-                    continue
                 o_cid = str(ord_row.get("client_order_id") or "").strip()
-                o_vid = str(ord_row.get("venue_order_id") or "").strip()
-                tracked = self._orders_by_cid.get(o_cid) if o_cid else None
-                if tracked is not None and (
-                    tracked.get("is_exit") is False
-                    or tracked.get("account_id") != self.account_id
-                    or tracked.get("symbol") != o_sym
-                ):
+                tracked = self._orders_by_cid.get(o_cid, {})
+                ours = (
+                    tracked.get("account_id") == self.account_id and tracked.get("symbol") == o_sym
+                )
+                if ours and tracked.get("is_exit") is False:
                     continue
-                tags_raw = ord_row.get("tags") or ()
-                tags = (
-                    {str(t) for t in tags_raw} if not isinstance(tags_raw, (str, bytes)) else set()
-                )
-                armed = self._armed_protections.get(o_sym) or {}
-                armed_cids = {str(armed.get("client_order_id") or "")} | {
-                    str(c) for c in (armed.get("client_order_ids") or ()) if c
-                }
-                armed_vids = {str(armed.get("broker_order_id") or "")} | {
-                    str(v) for v in (armed.get("broker_order_ids") or ()) if v
-                }
+                if not self._is_native_stop_order_type(ord_row.get("order_type")):
+                    continue
+                o_side = self._normalize_armed_side(ord_row.get("side"))
+                if not o_side or o_side == pos_sides.get(o_sym):
+                    continue
                 owned_exit = (
-                    ord_row.get("is_exit") is True
-                    or ord_row.get("reduce_only") is True
-                    or ord_row.get("is_reduce_only") is True
-                    or eng.EXIT_TAG in tags
-                    or (tracked is not None and tracked.get("is_exit") is True)
-                    or (bool(o_cid) and o_cid in armed_cids)
-                    or (bool(o_vid) and o_vid in armed_vids)
+                    ours
+                    and tracked.get("is_exit") is True
+                    and self._is_native_stop_order_type(tracked.get("order_type"))
                 )
-                if not owned_exit:
+                working_stops.append((o_sym, ord_row, owned_exit))
+
+            open_stop_qty_by_sym: dict[str, int] = {}
+            extra_stop_qty_by_sym: dict[str, int] = {}
+            for o_sym, ord_row, owned_exit in working_stops:
+                if o_sym not in pos_sides:
                     continue
                 # Remaining open qty (so partially filled 8-remaining stop covers 8 of 8 shares).
                 rem_raw = ord_row.get("leaves_qty")
@@ -6470,7 +6444,12 @@ class IbkrNativePaperSubmitter:
                     rem_qty = max(0, int(abs(float(ord_row.get("qty") or 0))))
                 if rem_qty <= 0:
                     continue
-                open_stop_qty_by_sym[o_sym] = open_stop_qty_by_sym.get(o_sym, 0) + rem_qty
+                quantities = (
+                    open_stop_qty_by_sym
+                    if owned_exit and o_sym in pos_sides
+                    else extra_stop_qty_by_sym
+                )
+                quantities[o_sym] = quantities.get(o_sym, 0) + rem_qty
         finally:
             self._reconcile_canceled_stop_cids = None
             self._reconcile_accepted_stops = None
@@ -6489,6 +6468,7 @@ class IbkrNativePaperSubmitter:
                 self.last_read_fault = "IBKR_ACCOUNT_RESPONSE_UNAVAILABLE"
                 return {"read_available": False, "reason": self.last_read_fault}
         self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
+        self._last_extra_stop_qty_by_sym = extra_stop_qty_by_sym
         self._last_known_positions = pos_map
         self._last_known_position_sides = pos_sides
         if not coverage_only:

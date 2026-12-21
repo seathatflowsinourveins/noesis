@@ -2973,11 +2973,11 @@ def test_p1e_rth_incremental_late_fill_cancels_prior_native_stops_and_guards_ove
     )
     assert ref_sub.is_ready(now_utc=rth_now + timedelta(seconds=3)) is True
 
-    # --- Case 3: Broker-reported over-stacked native stops fail closed ---
+    # --- Case 3: A journaled stop plus a foreign stop marked as an exit ---
     rec_stack = sub.reconcile_broker_state(
         open_orders=[
             {
-                "client_order_id": "IB-STACK-STOP-1",
+                "client_order_id": stop_7_cid,
                 "venue_order_id": "V-STACK-1",
                 "account_id": acct,
                 "symbol": "NVDA",
@@ -3007,6 +3007,7 @@ def test_p1e_rth_incremental_late_fill_cancels_prior_native_stops_and_guards_ove
         now_utc=rth_now + timedelta(seconds=5),
     )
     assert rec_stack["over_stacked_stop_shares"] == 3
+    assert rec_stack["native_covered_shares"] == 5
     assert sub.over_stacked_stop_shares == 3
     assert sub.counters["over_stacked_stop_faults"] >= 1
     assert sub.is_ready(now_utc=rth_now + timedelta(seconds=5)) is True
@@ -3274,6 +3275,8 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
         "cancel_with_holding",
         "missing_accepted_entry",
         "missing_partial_entry",
+        "foreign_stop",
+        "foreign_only",
         "missing_stop",
     ):
         with subtests.test(case), ThreadPoolExecutor(max_workers=1) as pool:
@@ -3313,6 +3316,22 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
             tr.positions = [{"symbol": "SYNTH", "qty": 10}]
             stop = tr.open_orders[1]
             tr.open_orders = [stop]
+            if case in ("foreign_stop", "foreign_only"):
+                sub = adapter.attach_native_submitter(account_id=acct, transport=tr)
+                stop.update(strategy_id="EXTERNAL", is_exit=None, tags=[])
+                assert read()["native_covered_shares"] == 10
+                foreign = dict(stop, client_order_id="foreign", venue_order_id="other")
+                if case == "foreign_only":
+                    foreign["is_exit"] = True  # Even an explicit exit needs journal ownership.
+                tr.open_orders = [foreign] if case == "foreign_only" else [stop, foreign]
+                seen = read()
+                assert seen["native_covered_shares"] == (0 if case == "foreign_only" else 10)
+                assert seen["over_stacked_stop_shares"] == 10 and seen["over_stacked_since_utc"]
+                if case == "foreign_only":
+                    assert seen["unprotected_shares_count"] == 10
+                else:
+                    assert seen["result"] == "SURPLUS"
+                continue
             assert read()["result"] == "OK"
             tr.open_orders = []
             sub.handle_order_event(
