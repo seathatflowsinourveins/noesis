@@ -1854,12 +1854,29 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
     for daily, visible in (
         ({"prior_close_utc": prior}, True),
         ({"bar_close_utc": prior}, True),
+        ({"bar_close_utc": prior, "symbol": "MSFT"}, False),
+        ({"bar_close_utc": prior, "feed": "unlisted"}, False),
+        ({"bar_close_utc": prior, "is_updated": True}, False),
+        ({"bar_close_utc": prior, "is_trade_synthesized": True}, False),
+        ({"bar_close_utc": prior, "finality_source": "trade_synthesized_unattested"}, False),
+        ({"bar_close_utc": prior, "finality_source": "alpaca_daily_bar_closed"}, True),
+        ({"prior_close_utc": prior, "time": int(datetime.fromisoformat(prior).timestamp())}, True),
         ({"bar_open_utc": prior}, False),
         ({"bar_open_utc": prior, "bar_close_utc": "invalid"}, False),
+        ({"bar_open_utc": "invalid", "bar_close_utc": prior}, False),
+        ({"time": "invalid", "prior_close_utc": prior}, False),
+        ({"bar_close_utc": "2026-10-13T20:00:00"}, False),
+        ({"bar_close_utc": prior, "open": 999, "high": 100, "low": 95}, False),
+        ({"bar_close_utc": prior, "volume": -1}, False),
+        ({"bar_close_utc": prior, "low": 0}, False),
+        ({"bar_close_utc": prior, "high": float("inf")}, False),
+        ({"bar_close_utc": prior, "vwap": float("nan")}, False),
+        ({"bar_close_utc": prior, "close": 0}, False),
+        ({"bar_close_utc": prior, "open": 10**400}, False),
         ({"bar_close_utc": "2026-10-14T20:00:00+00:00"}, False),
     ):
         with subtests.test(daily=daily):
-            feed = {"closed_bars": {"1D": [{**daily, "close": 97.5}]}}
+            feed = {"closed_bars": {"1D": [{"close": 97.5, **daily}]}}
             routed = router._extract_bars_for_symbol(
                 symbol="AAPL",
                 asof_utc=t0.isoformat(),
@@ -1963,3 +1980,187 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
                 rth_asof_utc=snapshot,
             )
             assert from_manifest["anchored_vwaps"]["rth_open"]["status"] == expected
+
+    # All overlay surfaces share the same point-in-time boundary, even without
+    # a router. No bar is available solely because its opening time is known.
+    end = (t0 + timedelta(minutes=4)).isoformat()
+    for snapshot, rows in (
+        (anchor, closed),
+        ("invalid", closed),
+        (end, no_close),
+        (end, [{**closed[0], "bar_close_utc": "invalid"}]),
+        (end, [{**closed[0], "bar_open_utc": "invalid"}]),
+        (end, [{**closed[0], "timestamp": t0.replace(tzinfo=None)}]),
+        (end, [{**closed[0], "bar_close_utc": "2026-10-14T14:31:00"}]),
+    ):
+        with subtests.test(snapshot=snapshot, first=rows[0]):
+            first = overlays.build_symbol_overlays_bundle(
+                symbol="AAPL",
+                timeframe="1m",
+                bars_by_tf={"1m": rows},
+                rth_asof_utc=snapshot,
+                catalyst_anchor_utc=anchor,
+                catalyst_knowable_at_utc=anchor,
+            )
+            assert first["session_vwap"]["status"] == first["vbp"]["status"] == "UNAVAILABLE"
+            assert all(not series["points"] for series in first["anchored_vwaps"].values())
+            direct = overlays.compute_anchored_vwaps(
+                rows,
+                rth_asof_utc=snapshot,
+                catalyst_anchor_utc=anchor,
+                catalyst_knowable_at_utc=anchor,
+            )
+            assert direct == first["anchored_vwaps"]
+
+    cutoff = t0 + timedelta(minutes=1)
+    cutoff_s = int(cutoff.timestamp())
+    for late in (
+        {"bar_close_utc": cutoff + timedelta(microseconds=1)},
+        {"close_s": cutoff_s * 1_000_000_000 + 1},
+        {"close_s": cutoff_s * 1_000 + 1},
+        {"bar_close_utc": cutoff.strftime("%Y-%m-%dT%H:%M:%S.000000001Z")},
+    ):
+        with subtests.test(late=late):
+            high = [{**no_close[0], **late}]
+            trend = overlays.compute_meta_trend_higher_tf_projection(
+                closed[:2], high, higher_tf="1m"
+            )
+            assert trend["status"] == "UNAVAILABLE"
+            assert not overlays.compute_anchored_vwaps(high, rth_asof_utc=cutoff.isoformat())[
+                "rth_open"
+            ]["points"]
+
+    # A fill one nanosecond after the snapshot cannot be snapped backwards.
+    # The same instant must also gate the catalyst and the first chart point.
+    tick_late = cutoff.strftime("%Y-%m-%dT%H:%M:%S.000000001Z")
+    too_soon = overlays.compute_anchored_vwaps(
+        closed,
+        rth_asof_utc=cutoff.isoformat(),
+        catalyst_anchor_utc=anchor,
+        catalyst_knowable_at_utc=tick_late,
+    )
+    assert not too_soon["known_at_catalyst"]["points"]
+    asof_bundle = overlays.build_symbol_overlays_bundle(
+        symbol="AAPL",
+        timeframe="1m",
+        bars_by_tf={"1m": closed},
+        rth_asof_utc=cutoff.isoformat(),
+        fills=[{"ts_event": cutoff_s * 1_000_000_000 + i, "qty": i + 1} for i in (0, 1)],
+    )
+    with subtests.test(boundary="first close"):
+        assert asof_bundle["session_vwap"]["points"] == observed["points"][:1]
+        assert asof_bundle["vbp"]["total_volume"] == bars[0].volume
+        assert [p["qty"] for p in asof_bundle["nautilus_fill_markers"]] == [1]
+
+    # Match the terminal feed's published closed-bar schema. The display
+    # must check the raw fields before any price or volume defaults apply.
+    minute = {
+        "symbol": "AAPL",
+        "feed": "sip",
+        "bar_open_utc": anchor,
+        "bar_close_utc": cutoff.isoformat(),
+        "finality_source": "alpaca_stream_closed_bar",
+        "open": 100.0,
+        "high": 101.2,
+        "low": 99.4,
+        "close": 100.8,
+        "volume": 15_000.0,
+    }
+    for update, visible in (
+        ({}, True),
+        ({"symbol": "MSFT"}, False),
+        ({"feed": "unlisted"}, False),
+        ({"is_updated": True}, False),
+        ({"finality_source": None}, False),
+        ({"open": 999}, False),
+        ({"low": 101}, False),
+        ({"volume": -1}, False),
+        ({"volume": 0}, True),
+        ({"open": False}, False),
+        ({"bar_open_utc": "invalid"}, False),
+        ({"bar_close_utc": "invalid"}, False),
+        ({"bar_close_utc": tick_late}, False),
+        ({"bar_open_utc": cutoff.isoformat()}, False),
+        ({"close_s": cutoff_s - 60}, False),
+        ({"t": end}, False),
+        ({"t_ns": (cutoff_s + 60) * 1_000_000_000}, False),
+        ({"timestamp_ns": (cutoff_s + 60) * 1_000_000_000}, False),
+        ({"bucket_start_ns": (cutoff_s + 60) * 1_000_000_000}, False),
+        ({"S": "MSFT"}, False),
+        ({"v": 1}, False),
+        ({"c": 95}, False),
+        ({"revision_count": 10**400}, False),
+    ):
+        with subtests.test(intraday=update):
+            feed = {"closed_bars": {"1m": [{**minute, **update}]}}
+            by_tf = router._extract_bars_for_symbol(
+                symbol="AAPL",
+                asof_utc=cutoff.isoformat(),
+                manifest_dir=tmp_path,
+                feed_snapshot={"symbols": {"AAPL": feed}},
+            )
+            assert bool(by_tf["1m"]) is visible
+            if visible:
+                assert by_tf["1m"][0]["volume"] == update.get("volume", 15_000.0)
+
+    # alpaca-py v0.45.0, alpaca/data/mappings.py (BAR_MAPPING).
+    for row in (
+        {**{k: v for k, v in minute.items() if k != "volume"}, "v": 15_000, "vw": 100.5},
+        {
+            "t": anchor,
+            "bar_close_utc": cutoff.isoformat(),
+            "o": 100,
+            "h": 101.2,
+            "l": 99.4,
+            "c": 100.8,
+            "v": 15_000,
+            "vw": 100.5,
+            "finality_source": "alpaca_stream_closed_bar",
+        },
+    ):
+        with subtests.test(aliases=tuple(row)):
+            feed = {"closed_bars": {"1m": [row]}}
+            by_tf = router._extract_bars_for_symbol(
+                symbol="AAPL",
+                asof_utc=cutoff.isoformat(),
+                manifest_dir=tmp_path,
+                feed_snapshot={"symbols": {"AAPL": feed}},
+            )
+            assert by_tf["1m"][0]["volume"] == 15_000
+            assert by_tf["1m"][0]["vwap"] == 100.5
+
+    # Match the MTF reader when the latest revision arrives out of order.
+    minutes = [
+        {
+            **minute,
+            "bar_open_utc": (t0 + timedelta(minutes=i)).isoformat(),
+            "bar_close_utc": (cutoff + timedelta(minutes=i)).isoformat(),
+        }
+        for i in range(5)
+    ]
+    old = {**minutes[-1], "revision_count": 1, "close": 100}
+    new = {**minutes[-1], "revision_count": 2, "close": 101}
+    for revisions in ((old, new), (new, old)):
+        with subtests.test(last_revision=revisions[-1]["revision_count"]):
+            feed = {"closed_bars": {"1m": [*minutes[:-1], *revisions]}}
+            by_tf = router._extract_bars_for_symbol(
+                symbol="AAPL",
+                asof_utc=(cutoff + timedelta(minutes=4)).isoformat(),
+                manifest_dir=tmp_path,
+                feed_snapshot={"symbols": {"AAPL": feed}},
+            )
+            assert by_tf["5m"][-1]["close"] == by_tf["1m"][-1]["close"] == 101
+            assert by_tf["5m"][-1]["volume"] == 75_000
+
+    for period in (0, -1):
+        with subtests.test(period=period):
+            assert (
+                overlays.compute_atr_bands_and_rsi(closed, rsi_period=period)["status"]
+                == "UNAVAILABLE"
+            )
+            assert (
+                overlays.compute_meta_trend_higher_tf_projection(
+                    closed, closed, higher_tf="1m", fast_period=period
+                )["status"]
+                == "UNAVAILABLE"
+            )

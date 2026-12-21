@@ -22,6 +22,8 @@ from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
 import polars as pl
+import pyarrow as pa
+from alpaca.data.mappings import BAR_MAPPING
 from nautilus_trader.indicators import (
     AverageTrueRange,
     MovingAverageType,
@@ -29,33 +31,42 @@ from nautilus_trader.indicators import (
     VolumeWeightedAveragePrice,
 )
 
-from tier0_sota.terminal.manifest import parse_utc_instant_strict
-
 _NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _VWAP_SOURCE: Final = "nautilus_trader.indicators.VolumeWeightedAveragePrice"
+_UTC_NS: Final = pa.timestamp("ns", tz="UTC")
+_NS_PER_S: Final = 1_000_000_000
+_OPEN_FIELDS: Final = (
+    "open_s",
+    "time",
+    "bar_open_utc",
+    "timestamp",
+    "t",
+    "timestamp_ns",
+    "t_ns",
+    "bucket_start_ns",
+)
+_CLOSE_FIELDS: Final = ("close_s", "bar_close_utc", "prior_close_utc")
 
 
-def _parse_epoch_s(raw: Any) -> int | None:
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        val = float(raw)
-        if not math.isfinite(val) or val <= 0.0:
+def _parse_epoch_ns(raw: Any) -> int | None:
+    """Keep Nautilus UnixNanos exact. Arrow requires an offset for zoned ISO casts."""
+    try:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            # Same epoch units as terminal_feed_store. Never round integer nanos via float.
+            if isinstance(raw, float) and (not raw.is_integer() or raw >= 2**53):
+                return None
+            unit = "ns" if raw >= 10**16 else "ms" if raw >= 10**12 else "s"
+            instant = pa.scalar(int(raw), type=pa.timestamp(unit, tz="UTC"))
+        elif isinstance(raw, datetime) and raw.utcoffset() is not None:
+            instant = pa.scalar(raw.astimezone(UTC))
+        elif isinstance(raw, str):
+            instant = pa.scalar(raw.strip())
+        else:
             return None
-        if val >= 1e16:
-            return int(val // 1_000_000_000)
-        if val >= 1e12:
-            return int(val // 1_000)
-        return int(val)
-    if isinstance(raw, datetime):
-        dt = raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
-        return int(dt.timestamp())
-    if isinstance(raw, str) and raw.strip():
-        try:
-            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-        return int(dt.timestamp())
-    return None
+        ns = instant.cast(_UTC_NS, safe=True).value
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return ns if ns > 0 else None
 
 
 def _iso_from_s(ts: int) -> str:
@@ -63,26 +74,56 @@ def _iso_from_s(ts: int) -> str:
 
 
 def _normalize_bars(
-    bars: Sequence[Mapping[str, Any]], *, require_close: bool = False
+    bars: Sequence[Mapping[str, Any]], *, asof_ns: int | None = None, daily: bool = False
 ) -> list[dict[str, Any]]:
+    """Only admit real closes on the terminal's whole-second grid."""
     out: list[dict[str, Any]] = []
-    for b in bars:
-        open_s = _parse_epoch_s(
-            b.get("open_s") or b.get("time") or b.get("bar_open_utc") or b.get("timestamp")
-        )
-        close_s = _parse_epoch_s(b.get("close_s") or b.get("bar_close_utc"))
-        if open_s is None and close_s is not None:
-            open_s = close_s
-        if close_s is None and open_s is not None and not require_close:
-            close_s = open_s
-        if open_s is None or close_s is None:
+    for source in bars:
+        # Never mask a corrupt or conflicting time with a different alias.
+        opens = {_parse_epoch_ns(source[k]) for k in _OPEN_FIELDS if k in source}
+        closes = {_parse_epoch_ns(source[k]) for k in _CLOSE_FIELDS if k in source}
+        if len(closes) != 1 or len(opens) > 1:
+            continue
+        close_ns = closes.pop()
+        open_ns = opens.pop() if opens else close_ns
+        if (
+            open_ns is None
+            or close_ns is None
+            or open_ns > close_ns
+            or close_ns % _NS_PER_S
+            or open_ns % _NS_PER_S
+            or (asof_ns is not None and close_ns > asof_ns)
+        ):
+            continue
+        open_s, close_s = open_ns // _NS_PER_S, close_ns // _NS_PER_S
+        # Use the SDK's REST aliases after checking timestamps at full precision.
+        aliases = {
+            name: source[key]
+            for key, name in BAR_MAPPING.items()
+            if key in source and name != "timestamp"
+        }
+        if any(name in source and source[name] != value for name, value in aliases.items()):
+            continue
+        b = {**source, **aliases} if aliases else source
+        if any(
+            isinstance(b.get(k), bool) for k in ("open", "high", "low", "close", "volume", "vwap")
+        ):
             continue
         try:
-            o = float(b["open"])
-            h = float(b["high"])
-            l_val = float(b["low"])
+            if any(
+                not math.isfinite(float(b[k]))
+                for k in ("revision_count", "trade_count")
+                if b.get(k) is not None
+            ):
+                continue
             c = float(b["close"])
+            if daily and not any(k in b for k in ("open", "high", "low")):
+                # Only a prior close was supplied. It becomes observable at the close.
+                o = h = l_val = c
+            else:
+                o, h, l_val = float(b["open"]), float(b["high"]), float(b["low"])
             v = float(b.get("volume", 0.0))
+            vwap = float(b["vwap"]) if b.get("vwap") is not None else None
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if (
@@ -91,7 +132,7 @@ def _normalize_bars(
             or not l_val <= c <= h
             or not l_val <= o <= h
             or v < 0
-            or close_s < open_s
+            or (vwap is not None and (not math.isfinite(vwap) or vwap <= 0))
         ):
             continue
         out.append(
@@ -106,6 +147,7 @@ def _normalize_bars(
                 "low": l_val,
                 "close": c,
                 "volume": v,
+                "vwap": vwap,
             }
         )
     out.sort(key=lambda item: int(item["open_s"]))
@@ -203,14 +245,16 @@ def compute_meta_trend_higher_tf_projection(
     # The daily feed may supply only a prior close, plotted at that instant.
     high_norm = [
         b
-        for b in _normalize_bars(higher_tf_bars, require_close=True)
+        for b in _normalize_bars(higher_tf_bars, daily=higher_tf == "1D")
         if higher_tf == "1D" or b["close_s"] > b["open_s"]
     ]
-    if not low_norm or not high_norm:
+    if not low_norm or not high_norm or fast_period <= 0 or slow_period <= 0:
         return {
             "higher_tf": higher_tf,
             "status": "UNAVAILABLE",
-            "reason": "INSUFFICIENT_HIGHER_TF_CLOSED_BARS",
+            "reason": "INVALID_EMA_PERIOD"
+            if fast_period <= 0 or slow_period <= 0
+            else "INSUFFICIENT_HIGHER_TF_CLOSED_BARS",
             "fast_ema": [],
             "slow_ema": [],
             "band_upper": [],
@@ -278,31 +322,26 @@ def compute_anchored_vwaps(
     catalyst_knowable_at_utc: str | None = None,
     swing_confirm_bars: int = 2,
 ) -> dict[str, dict[str, Any]]:
-    """Compute RTH-open, confirmed-swing, and known-at-catalyst Anchored VWAPs."""
-    norm = _normalize_bars(bars)
+    """Use the snapshot cutoff for RTH, confirmed swing and known-at-catalyst alike."""
+    asof_ns = None if rth_asof_utc is None else _parse_epoch_ns(rth_asof_utc) or 0
+    norm = _normalize_bars(bars, asof_ns=asof_ns)
     out: dict[str, dict[str, Any]] = {}
 
     # Determine the session before filtering prices and volume. A rejected first
     # observation of the new day must not expose yesterday's anchor as current.
     rth_anchor_s: int | None = None
-    rth_bars = norm
-    if rth_asof_utc is not None:
-        asof = parse_utc_instant_strict(rth_asof_utc)
-        last = int(asof.timestamp()) if asof else 0
-        rth_bars = [b for b in norm if b["close_s"] <= last]
-    else:
-        last = max(
+    if asof_ns is None:
+        asof_ns = max(
             (
-                _parse_epoch_s(
-                    b.get("open_s") or b.get("time") or b.get("bar_open_utc") or b.get("timestamp")
-                )
-                or _parse_epoch_s(b.get("close_s") or b.get("bar_close_utc"))
-                or 0
+                _parse_epoch_ns(b[k]) or 0
                 for b in bars
+                for k in (*_OPEN_FIELDS, *_CLOSE_FIELDS)
+                if k in b
             ),
             default=0,
         )
-    if rth_bars and last > 0:
+    last = asof_ns // _NS_PER_S
+    if norm and last > 0:
         day = datetime.fromtimestamp(last, tz=_NY_TZ).date()
         cal = xcals.get_calendar("XNYS")
         if cal.first_session.date() <= day <= cal.last_session.date() and cal.is_session(
@@ -312,7 +351,7 @@ def compute_anchored_vwaps(
             if opened <= last:
                 rth_anchor_s = opened
     out["rth_open"] = compute_observed_vwap_series(
-        rth_bars if rth_anchor_s is not None else [],
+        norm if rth_anchor_s is not None else [],
         anchor_time_s=rth_anchor_s,
         knowable_at_s=rth_anchor_s,
         price_basis="typical_hlc3",
@@ -356,8 +395,8 @@ def compute_anchored_vwaps(
         )
 
     # 3. Known-at-catalyst anchor (strictly gated on catalyst_knowable_at_utc)
-    cat_anchor = parse_utc_instant_strict(catalyst_anchor_utc)
-    cat_knowable = parse_utc_instant_strict(catalyst_knowable_at_utc)
+    cat_anchor = _parse_epoch_ns(catalyst_anchor_utc)
+    cat_knowable = _parse_epoch_ns(catalyst_knowable_at_utc)
     if cat_anchor is None or cat_knowable is None:
         out["known_at_catalyst"] = {
             "status": "UNAVAILABLE",
@@ -372,8 +411,8 @@ def compute_anchored_vwaps(
     else:
         out["known_at_catalyst"] = compute_observed_vwap_series(
             norm,
-            anchor_time_s=math.ceil(cat_anchor.timestamp()),
-            knowable_at_s=math.ceil(cat_knowable.timestamp()),
+            anchor_time_s=(cat_anchor + _NS_PER_S - 1) // _NS_PER_S,
+            knowable_at_s=(cat_knowable + _NS_PER_S - 1) // _NS_PER_S,
             price_basis="typical_hlc3",
             volume_basis="bar_volume",
             source=f"known_at_catalyst_anchor:{_VWAP_SOURCE}",
@@ -391,7 +430,7 @@ def compute_atr_bands_and_rsi(
 ) -> dict[str, Any]:
     """Publish each NautilusTrader Wilder series only after its own warm-up."""
     norm = _normalize_bars(bars)
-    if len(norm) < 2:
+    if len(norm) < 2 or atr_period <= 0 or rsi_period <= 0:
         return {
             "status": "UNAVAILABLE",
             "atr": [],
@@ -629,6 +668,8 @@ def compute_pivot_sr_zones(
 def build_nautilus_fill_markers(
     bars: Sequence[Mapping[str, Any]],
     fills: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    asof_ns: int | None = None,
 ) -> list[dict[str, Any]]:
     """Convert read-only NautilusTrader fill records into lightweight-charts v5 markers."""
     norm = _normalize_bars(bars)
@@ -637,9 +678,10 @@ def build_nautilus_fill_markers(
     bar_times = [int(b["open_s"]) for b in norm]
     markers: list[dict[str, Any]] = []
     for f in fills:
-        ts = _parse_epoch_s(f.get("ts_event") or f.get("filled_at") or f.get("time"))
-        if ts is None:
+        ts_ns = _parse_epoch_ns(f.get("ts_event", f.get("filled_at", f.get("time"))))
+        if ts_ns is None or (asof_ns is not None and ts_ns > asof_ns):
             continue
+        ts = ts_ns // _NS_PER_S
         # Snap to latest bar open_s <= ts so lightweight-charts v5 marker aligns strictly
         aligned = None
         for bt in bar_times:
@@ -681,10 +723,11 @@ def build_symbol_overlays_bundle(
     catalyst_knowable_at_utc: str | None = None,
     fills: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the complete server-computed SSOT overlay bundle for one symbol & timeframe."""
+    """Use the manifest cutoff for every overlay and fill, including direct callers."""
     sym = str(symbol).strip().upper()
     source_bars = bars_by_tf.get(timeframe, ())
-    primary_bars = _normalize_bars(source_bars)
+    asof_ns = None if rth_asof_utc is None else _parse_epoch_ns(rth_asof_utc) or 0
+    primary_bars = _normalize_bars(source_bars, asof_ns=asof_ns, daily=timeframe == "1D")
     tf_order = ["1m", "5m", "15m", "1h", "1D"]
     tf_idx = tf_order.index(timeframe) if timeframe in tf_order else 0
 
@@ -713,5 +756,7 @@ def build_symbol_overlays_bundle(
         "atr_rsi": compute_atr_bands_and_rsi(primary_bars),
         "vbp": compute_anchored_vbp(primary_bars),
         "pivot_sr_zones": compute_pivot_sr_zones(primary_bars),
-        "nautilus_fill_markers": build_nautilus_fill_markers(primary_bars, fills=fills),
+        "nautilus_fill_markers": build_nautilus_fill_markers(
+            primary_bars, fills=fills, asof_ns=asof_ns
+        ),
     }
