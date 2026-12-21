@@ -73,7 +73,6 @@ nav = [
   { "ADR-0057: 4-Provider Banked-API, AST Tier-S Review, 6-Lane Verifier & Item 1220" = "adr/ADR-0057.md" },
   { "ADR-0058: Full SOTA Landscape Saturation Seal (TV Pine v6, Zero-CDP, EdgarTools PIT, CI Gate & Agentic Loops)" = "adr/ADR-0058.md" },
   { "ADR-0059: Grand Reset L09-L11 Upstream Convergence (7d Cooldown Promotions, Holds & CLI Sandbox Audit)" = "adr/ADR-0059.md" },
-  { "ADR-0060: Grand Reset 12-Topic Pure-Upstream SOTA Convergence, Tracked Evidence Manifest & Clean Bot Context Wiring" = "adr/ADR-0060.md" },
 ]
 
 [project.theme]
