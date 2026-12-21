@@ -11660,6 +11660,16 @@ class IbkrPaperAdapter:
             for key in _IBKR_SUBMITTER_TELEMETRY_KEYS:
                 if key in prior:
                     payload[key] = prior[key]
+            # Age the original execution snapshot independently of this observer's clock stamp.
+            snapshot = prior.get("ibkr_paper")
+            if (
+                isinstance(snapshot, dict)
+                and prior.get("native_submitter_wired") is True
+                and (not probe or probe.get("account_id") == prior.get("account_id"))
+            ):
+                payload["ibkr_paper"] = self._read_status(
+                    snapshot, snapshot.get("last_read_fault"), now_utc or datetime.now(UTC)
+                )
             if "unprotected_shares_count" in prior:
                 payload["submitter_telemetry_copied"] = True
                 payload["unprotected_shares_count_at_utc"] = _prior_authoritative_count_ts()

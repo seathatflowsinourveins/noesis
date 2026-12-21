@@ -3272,6 +3272,7 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     for case in (
+        "observer_copy",
         "cancel_with_holding",
         "missing_accepted_entry",
         "missing_partial_entry",
@@ -3297,6 +3298,24 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
                 pending.result(timeout=5)
                 return adapter.broker_read_status()
 
+            if case == "observer_copy":
+                tr.positions = [{"symbol": "SYNTH", "qty": 7}]
+                good = read()
+                assert good["result"] == "UNPROTECTED"
+                stamped = datetime.fromisoformat(good["last_good_read_utc"])
+                assert adapter.write_status(now_utc=stamped)["ibkr_paper"] == good
+                observer = IbkrPaperAdapter(root / case)
+                for age in (45, 90, 135, 181):
+                    doc = observer.write_status(
+                        observation=True, equity=None, now_utc=stamped + timedelta(seconds=age)
+                    )
+                    snapshot = doc["ibkr_paper"]
+                    if age < 180:
+                        assert snapshot == good
+                    else:
+                        assert snapshot["result"] == "NOT_READ" and snapshot["positions"] is None
+                        assert snapshot["last_good_read_utc"] == good["last_good_read_utc"]
+                continue
             if case in ("before_read", "aged_read"):
                 now = datetime(2026, 12, 21, 15, 30, tzinfo=UTC)
                 if case == "aged_read":
