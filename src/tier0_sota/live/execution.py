@@ -4648,6 +4648,14 @@ class Guard:
         """A full margin trim borrows the flatten machinery without requesting a reverse."""
         return self.regt_trim_target_qty == 0
 
+    @property
+    def is_climax_close_only(self) -> bool:
+        return self.lane.environment == "PAPER" and self.trigger_cause == "CLIMAX_CLOSE_ONLY"
+
+    @property
+    def flatten_without_reverse(self) -> bool:
+        return self.is_regt_trim_flatten or self.is_climax_close_only
+
     def _reconcile_state_payload(self) -> str | None:
         if (
             self.pending_entry_qty is None
@@ -4680,6 +4688,8 @@ class Guard:
             payload["regt_trim_flatten"] = True
             if self.lane.environment == "PAPER":
                 payload["paper_close_cause"] = "REGT_EOD_TRIM"
+        elif self.is_climax_close_only:
+            payload["paper_close_cause"] = self.trigger_cause
         if self.paper_oco_legacy_id is not None:
             payload["paper_oco_legacy_id"] = self.paper_oco_legacy_id
             payload["paper_oco_confirmed_at"] = self.paper_oco_confirmed_at
@@ -4746,6 +4756,13 @@ class Guard:
             if self.triggered and parsed.get("regime_trigger"):
                 self.trigger_cause = "REVERSE_FLATTEN"
         self.peak_reverse_armed = bool(self.peak_reverse_armed or parsed.get("peak_reverse_armed"))
+        if (
+            self.lane.environment == "PAPER"
+            and parsed.get("paper_close_cause") == "CLIMAX_CLOSE_ONLY"
+        ):
+            self.trigger_cause = "CLIMAX_CLOSE_ONLY"
+            self.peak_reverse_armed = False
+            self.reverse_candidate = None
         if parsed.get("deferred_residual_exit"):
             self.deferred_residual_exit = True
             if "deferred_residual_allow_nonstop_release" in parsed:
@@ -4900,11 +4917,38 @@ class Guard:
             rate_budget=rate_budget,
             now_s=now_s,
         )
-        if not (decision.should_reverse and decision.flatten_first):
+        paper = self.lane.environment == "PAPER"
+        # Only these route and entry refusals follow every confirmation and safety check.
+        reverse = decision.should_reverse and decision.flatten_first
+        if not reverse and not (
+            paper
+            and decision.blocked_reason
+            in {
+                "OVERNIGHT_SHORT_REQUIRES_VERIFIED_INVERSE_HEDGE",
+                "SHORT_NOT_ETB_AND_NO_VERIFIED_INVERSE_HEDGE",
+                "SIZED_SHARES_ZERO",
+                "PROTECTIVE_EXIT_RATE_RESERVE_ONLY",
+            }
+        ):
             return False, decision, None
-        # A qualifying signal (including a scanner refresh) cannot reverse an unfilled order.
-        if Decimal(str(getattr(self.parent, "filled_qty", None) or "0")) <= 0:
+        # Only a filled order can exit. Paper guards supervise whole shares.
+        filled = Decimal(str(getattr(self.parent, "filled_qty", None) or "0"))
+        if filled <= 0 or (paper and (filled < 1 or self.flatten_without_reverse)):
             return False, decision, None
+        if paper:
+            tag = "with_reverse" if reverse else "only"
+            key = f"climax_close_{tag}_{req.session}"
+            self.lane.counters[key] = self.lane.counters.get(key, 0) + 1
+        if not reverse:
+            self._set_reverse_flatten()
+            self._set_triggered()
+            self.trigger_cause = "CLIMAX_CLOSE_ONLY"
+            self.regime_flip_flatten = False
+            self.peak_reverse_armed = False
+            self.reverse_candidate = None
+            self.save()
+            self.on_price(req.current_price, req.session)
+            return True, decision, None
 
         cand = self._arm_climax_reverse(req.current_price, req.session, now_utc=now_utc)
         if decision.route_type == "INVERSE_HEDGE_ETF":
@@ -8533,7 +8577,10 @@ class Guard:
             fav_gain_pct = fav_gain / entry_px
             if fav_gain_pct >= (fast_sell_gain_protect_pct if is_paper_lane else eff_be_trigger):
                 self.fast_sell_armed = True
-            if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
+            if (
+                fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]
+                and not self.is_climax_close_only
+            ):
                 self.peak_reverse_armed = True
 
         breached = price <= self.stop if long else price >= self.stop
@@ -8580,7 +8627,7 @@ class Guard:
             and not self.triggered
             and not self.reverse_flatten
             and self.reverse_candidate is None
-            and not self.is_regt_trim_flatten
+            and not self.flatten_without_reverse
         ):
             eff_req = reconcile_input or self._build_extreme_volume_reconcile_input(
                 price,
@@ -8964,7 +9011,7 @@ class Guard:
         if (
             (self.peak_reverse_armed or force_exit)
             and self.reverse_candidate is None
-            and not self.is_regt_trim_flatten
+            and not self.flatten_without_reverse
         ):
             self._record_reverse_candidate(price, session, trail_spec, now_utc=now_utc)
         if self.reentry_eligible_after_utc is None:
@@ -10192,7 +10239,7 @@ class Guard:
                 )
         elif self.fast_sell_armed:
             self.lane.counters["fast_sells"] += 1
-        if force_exit or self.peak_reverse_armed:
+        if (force_exit or self.peak_reverse_armed) and not self.is_climax_close_only:
             self.lane.counters["reverses"] += 1
 
 
@@ -20363,7 +20410,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         )
         recorded_cooldowns.append(sym)
 
-        if prev_guard.is_regt_trim_flatten:
+        if prev_guard.flatten_without_reverse:
             continue
         if not (prev_guard.reverse_flatten or prev_guard.reverse_candidate is not None):
             continue
@@ -23504,7 +23551,7 @@ def run_execution(
             if (
                 guard.reverse_flatten
                 and guard.reverse_candidate is None
-                and not guard.is_regt_trim_flatten
+                and not guard.flatten_without_reverse
             ):
                 entry_ref = guard._reference_entry_price() or guard.initial
                 row_px = rows.get(guard.symbol, {}).get("last_price")
@@ -25523,7 +25570,7 @@ def run_execution(
                 and guard.reverse_candidate is None
                 and not guard.lifecycle_closed
                 and not guard.protection_fault_code
-                and not guard.is_regt_trim_flatten
+                and not guard.flatten_without_reverse
             ):
                 reconcile_req = guard._build_extreme_volume_reconcile_input(
                     Decimal(str(trade.price)),
