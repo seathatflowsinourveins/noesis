@@ -248,8 +248,7 @@ def test_compounding_sota_audit_workflow_pr_trigger_and_scorecard() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL recipes use Linux tools")
-@pytest.mark.parametrize("case", ["normal", "gateway", "gateway_unprotected", "portal", "paper"])
-def test_premarket_wsl_fails_closed(tmp_path: Path, case: str) -> None:
+def test_premarket_wsl_fails_closed(tmp_path: Path, subtests: pytest.Subtests) -> None:
     just = shutil.which("just")
     if just is None:
         pytest.skip("just unavailable")
@@ -338,29 +337,34 @@ def test_premarket_wsl_fails_closed(tmp_path: Path, case: str) -> None:
             check=False,
         )
 
-    write_receipt("PAPER")
     write_receipt("LIVE")
-    if case != "normal":
-        if case == "gateway_unprotected":
-            write_receipt("PAPER", all_shares_protected=False, unprotected_shares_count=3)
-        failed = run(
-            GATEWAY_DOWN="1" if case.startswith("gateway") else "",
-            PORTAL_DOWN="1" if case == "portal" else "",
-            PAPER_RC="1" if case == "paper" else "0",
-        )
-        output = failed.stdout + failed.stderr
-        assert failed.returncode != 0, output
-        assert "paper adapter smoke" in output and "LIVE unprotected_shares_count=0" in output
-        count = 3 if case == "gateway_unprotected" else 0
-        assert f"PAPER unprotected_shares_count={count}" in output
-        if case.startswith("gateway"):
-            assert "FAIL OmniRoute" in output and "20128" in output
-        if case == "portal":
-            assert "healthy_portals=14/15 duckdb-ui" in output
-            assert "off, no enabled job needs it" in output
-        if case == "paper":
-            assert "FAIL paper_farm_preflight" in output
-        return
+    for case in ("gateway", "gateway_unprotected", "portal", "paper"):
+        with subtests.test(case=case):
+            unprotected = case == "gateway_unprotected"
+            write_receipt(
+                "PAPER",
+                all_shares_protected=not unprotected,
+                unprotected_shares_count=3 if unprotected else 0,
+            )
+            failed = run(
+                GATEWAY_DOWN="1" if case.startswith("gateway") else "",
+                PORTAL_DOWN="1" if case == "portal" else "",
+                PAPER_RC="1" if case == "paper" else "0",
+            )
+            output = failed.stdout + failed.stderr
+            assert failed.returncode != 0, output
+            assert "paper adapter smoke" in output and "LIVE unprotected_shares_count=0" in output
+            count = 3 if unprotected else 0
+            assert f"PAPER unprotected_shares_count={count}" in output
+            if case.startswith("gateway"):
+                assert "FAIL OmniRoute" in output and "20128" in output
+            if case == "portal":
+                assert "healthy_portals=14/15 duckdb-ui" in output
+                assert "off, no enabled job needs it" in output
+            if case == "paper":
+                assert "FAIL paper_farm_preflight" in output
+
+    write_receipt("PAPER")
     ok = run()
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert all(f"{lane} unprotected_shares_count=0" in ok.stdout for lane in ("PAPER", "LIVE"))

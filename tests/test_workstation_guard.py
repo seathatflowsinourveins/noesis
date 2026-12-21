@@ -1085,10 +1085,8 @@ def preflight_entry(tmp_path: Path):
     return _PreflightEntry(home)
 
 
-@pytest.mark.parametrize("unit", GATEWAY_UNITS)
-@pytest.mark.parametrize(
-    ("state", "listener", "health", "expected", "detail"),
-    [
+def _check_gateway_cases(preflight_entry, subtests: pytest.Subtests) -> None:
+    cases = [
         ("enabled", True, "ok", True, "health=ok"),
         ("active", True, "ok", True, "health=ok"),
         ("enabled-runtime", False, "down", False, "20128"),
@@ -1102,44 +1100,43 @@ def preflight_entry(tmp_path: Path):
         ("invalid", False, "ok", False, "cannot read"),
         ("incomplete", False, "ok", False, "cannot read"),
         ("timeout", False, "ok", False, "cannot read"),
-    ],
-)
-def test_gateway_job(preflight_entry, unit, state, listener, health, expected, detail):
-    proc, receipt, calls = preflight_entry(
-        JOB_UNIT=unit,
-        JOB_STATE=state,
-        OMNI_SOCKETS="LISTEN 0 128 [::]:20128 [::]:*" if listener else "",
-        OMNI_STATUS="bad" if health == "bad" else "ok",
-        OMNI_RC="28" if health in {"down", "partial"} else "0",
-    )
-    gate = receipt["gates"]["omniroute_local_router"]
-    assert gate["ok"] is expected and detail in gate["detail"], gate
-    assert proc.returncode == int(not expected), receipt["failures"]
-    if detail.startswith("off"):
-        assert all(name in gate["detail"] for name in GATEWAY_UNITS)
-        assert "healthy" not in gate["detail"]
-    if detail == "cannot read":
-        assert unit in gate["detail"]
-    if detail == "cannot read" or state in {"disabled", "masked", "missing"}:
-        assert "gateway-curl" not in calls
-    else:
-        assert "gateway-ss" in calls
+    ]
+    for unit in GATEWAY_UNITS:
+        for state, listener, health, expected, detail in cases:
+            with subtests.test(unit=unit, state=state, listener=listener, health=health):
+                proc, receipt, calls = preflight_entry(
+                    JOB_UNIT=unit,
+                    JOB_STATE=state,
+                    OMNI_SOCKETS="LISTEN 0 128 [::]:20128 [::]:*" if listener else "",
+                    OMNI_STATUS="bad" if health == "bad" else "ok",
+                    OMNI_RC="28" if health in {"down", "partial"} else "0",
+                )
+                gate = receipt["gates"]["omniroute_local_router"]
+                assert gate["ok"] is expected and detail in gate["detail"], gate
+                assert proc.returncode == int(not expected), receipt["failures"]
+                if detail.startswith("off"):
+                    assert all(name in gate["detail"] for name in GATEWAY_UNITS)
+                    assert "healthy" not in gate["detail"]
+                if detail == "cannot read":
+                    assert unit in gate["detail"]
+                if detail == "cannot read" or state in {"disabled", "masked", "missing"}:
+                    assert "gateway-curl" not in calls
+                else:
+                    assert "gateway-ss" in calls
 
-
-@pytest.mark.parametrize("unit", GATEWAY_UNITS)
-@pytest.mark.parametrize("state", ["enabled", "disabled"])
-@pytest.mark.parametrize("fault", ["error", "warning"])
-def test_gateway_port_unreadable(preflight_entry, unit, state, fault):
-    proc, receipt, calls = preflight_entry(
-        JOB_UNIT=unit,
-        JOB_STATE=state,
-        OMNI_SS_RC="1" if fault == "error" else "0",
-        OMNI_WARNING="1" if fault == "warning" else "",
-    )
-    gate = receipt["gates"]["omniroute_local_router"]
-    assert proc.returncode == 1 and gate["ok"] is False
-    assert "cannot read" in gate["detail"] and "20128" in gate["detail"]
-    assert "gateway-curl" not in calls
+        for state in ("enabled", "disabled"):
+            for fault in ("error", "warning"):
+                with subtests.test(unit=unit, state=state, fault=fault):
+                    proc, receipt, calls = preflight_entry(
+                        JOB_UNIT=unit,
+                        JOB_STATE=state,
+                        OMNI_SS_RC="1" if fault == "error" else "0",
+                        OMNI_WARNING="1" if fault == "warning" else "",
+                    )
+                    gate = receipt["gates"]["omniroute_local_router"]
+                    assert proc.returncode == 1 and gate["ok"] is False
+                    assert "cannot read" in gate["detail"] and "20128" in gate["detail"]
+                    assert "gateway-curl" not in calls
 
 
 @pytest.mark.parametrize(
@@ -1263,7 +1260,7 @@ def test_b26_separate_runs(preflight_entry) -> None:
 
 @pytest.mark.parametrize("reconcile", [False, True])
 def test_preflight_entry_retired_openbb_bridge_inactive_passes_without_start(
-    preflight_entry, reconcile: bool
+    preflight_entry, reconcile: bool, subtests: pytest.Subtests
 ) -> None:
     proc, receipt, calls = preflight_entry(reconcile=reconcile, BRIDGE_STATE="inactive")
     assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
@@ -1282,6 +1279,8 @@ def test_preflight_entry_retired_openbb_bridge_inactive_passes_without_start(
         for cmd in calls
     )
     assert not any(" enable " in cmd or " start " in cmd for cmd in calls)
+    if not reconcile:
+        _check_gateway_cases(preflight_entry, subtests)
 
 
 @pytest.mark.parametrize("stopped_unit", ["tier0-paper-farm-execution", "tier0-openbb-backend"])
