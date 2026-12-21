@@ -3254,6 +3254,40 @@ def _paper_read_entry(sub: IbkrNativePaperSubmitter, *, overnight: bool = False)
 def _check_paper_read_faults(root: Path, subtests: pytest.Subtests) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
+    with subtests.test("order_burst"), ThreadPoolExecutor(max_workers=1) as pool:
+        tr = _StubIbkrTransport()
+        adapter = IbkrPaperAdapter(root / "order_burst")
+        sub = adapter.attach_native_submitter(account_id=_du_test_account(), transport=tr)
+        tr.positions = [{"symbol": "MANUAL", "qty": 7}]
+        first = adapter.schedule_broker_read(pool)
+        assert first is not None
+        first.result(timeout=5)
+        good = adapter.broker_read_status()
+        assert good["unprotected_shares_count"] == 7
+
+        def interrupted() -> list[dict[str, Any]]:
+            sub.handle_order_event({"client_order_id": "external", "status": "FILLED"})
+            return []
+
+        sub.read_requested.set()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(tr, "fetch_positions", interrupted)
+            for _ in range(3):
+                future = adapter.schedule_broker_read(pool)
+                assert future is not None
+                future.result(timeout=5)
+                assert adapter.broker_read_status() == good
+                assert sub.last_read_fault is None and sub.read_requested.is_set()
+        entry = _paper_read_entry(sub)
+        assert entry["admitted"] and "IBKR_BROKER_STATE_UNAVAILABLE" not in entry["tags"]
+        assert sub.counters["ibkr_broker_state_unavailable_total"] == 0
+        tr.positions = []
+        retry = adapter.schedule_broker_read(pool)
+        assert retry is not None
+        retry.result(timeout=5)
+        assert adapter.broker_read_status()["positions"] == {}
+        assert adapter.schedule_broker_read(pool) is None
+
     for case in ("no_response", "old_response"):
         with subtests.test(case), ThreadPoolExecutor(max_workers=1) as pool:
             tr = _StubIbkrTransport()

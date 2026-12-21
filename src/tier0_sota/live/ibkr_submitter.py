@@ -6473,8 +6473,11 @@ class IbkrNativePaperSubmitter:
             self._reconcile_accepted_stops = None
 
         if read_deadline is not None:
-            if self.reconnecting or self.read_requested.is_set():
-                raise RuntimeError("IBKR_READ_SUPERSEDED")
+            if self.reconnecting:
+                raise ConnectionError("IBKR_TRANSPORT_DISCONNECTED")
+            if self.read_requested.is_set():
+                # A newer event already queued the next read. Preserve the last observation.
+                return {"read_available": False, "reason": "IBKR_READ_SUPERSEDED"}
             if time.monotonic() >= read_deadline:
                 raise TimeoutError("IBKR_READ_TIMEOUT")
             if broker_response_utc is None or not (
