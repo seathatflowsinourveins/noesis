@@ -1,6 +1,6 @@
 {
   "manifest_schema": "tier0.grand-reset-12topic-evidence.v1",
-  "manifest_revision": 2,
+  "manifest_revision": 3,
   "adr_ref": "ADR-0060",
   "generated_date": "2026-12-21",
   "evidence_policy": {
@@ -35,6 +35,9 @@
     "noesis_616_to_617_revert_history": "seathatflowsinourveins/noesis#616 (d4949c9334b2) was reverted by noesis#617 (f1b78c2dce7f) on 5 P1 findings (F1-F5: blanket 40-hex gitleaks allowlist, removed/nonexistent Rego claims, same-family review waiver, and unamended contradictions on ADK/Goose/OpenHands/XERJ/OmniRoute/Bifrost). This ADR-0060 v2 record closes all 5 P1s cleanly.",
     "mac_monolith_retirement_pr": "seathatflowsinourveins/mac-sota-ecosystem#120 (merged 1c60abd92ea5: retired mac_account_rotation_precheck.py, -3,749 LOC / -9,553 lines across the 2 deleted files / -9,624 total PR deletions, ratchet_cap 4 -> 3).",
     "mac_adr0008_amendment_pr": "seathatflowsinourveins/mac-sota-ecosystem#121 (merged bef61b563611: ADR-0008 Living Amendment #10, strictly 8/8 ADRs, 0 ADR-0009).",
+    "mac_wave2_drift_parser_pr": "seathatflowsinourveins/mac-sota-ecosystem#122 (merged c09930d417a7: retired hand-rolled PEP 440/508/marker & YAML parsers in check_upstream_drift.py 2,328 -> 1,826 LOC, -502 LOC, locked packaging==26.4 + pyyaml==6.0.4, 4,606 measured LOC across 3 runners vs 4,650 combined ceiling, 7/7 CI green + Codex GPT-6.3-Astra APPROVE P0=0 P1=0).",
+    "wsl_host_hardening_2026_12_21": "WSL FINOS MySQL/Valkey docker-compose rebound strictly to 127.0.0.1:3306 & 127.0.0.1:6379 (0 wildcard 0.0.0.0 binds, mysql & valkey healthy); 19 stale/merged WSL worktrees pruned (96 -> 77).",
+    "claude_opus_5_6_and_orca_fleet_cutover": "Upgraded Claude Code CLI to 2.1.354 on Mac & WSL; defaulted ~/.claude/settings.json (0o600 backups) to claude-opus-5-6 (fallback claude-sonnet-5-6) superseding claude-fable-5-2 (FrontierCode 2.0 57.6% vs 50.2%, AutomationBench ~63% vs 45%, flat $4/M in / $20/M out, $0.20/M cache read, zero <=50% Fable weekly quota cap); wired all 19 registered Orca bots via native `orca bot set` (5 WSL Claude bots -> claude-opus-5-6 xhigh, 1 Mac Codex bot -> gpt-6.3-astra high, 13 AGY bots -> gemini-4-neon; 2 unregistered local Mac dirs private-vault/week13-studio retained untouched).",
     "prior_phase0_merged_prs": [
       {
         "repo_pr": "seathatflowsinourveins/agy-sota-convergence#122",
@@ -45,6 +48,11 @@
         "repo_pr": "seathatflowsinourveins/agy-sota-convergence#124",
         "merge_commit_prefix_12": "934034c207b8",
         "summary": "Bumped zensical 0.1.5 -> 0.1.6; 12/12 ADRs preserved."
+      },
+      {
+        "repo_pr": "seathatflowsinourveins/agy-sota-convergence#123",
+        "merge_commit_prefix_12": "01bd895b80ca",
+        "summary": "Sealed jdx/mise-action 5.5.0 -> 5.6.1; 12/12 ADRs saturated, 0 open PRs."
       },
       {
         "repo_pr": "seathatflowsinourveins/noesis#607",
@@ -528,8 +536,8 @@
     ],
     "workstation_and_peer_repo_completed": {
       "sole_local_embedding": "embeddinggemma-2:740m (-mxfp8 MLX Mac 1.4 GB / -q8_0 GGUF WSL 1.3 GB; -31.7 GB reclaimed live on 2026-12-21)",
-      "mac_sota_ecosystem_ratchet": "mac#120 (1c60abd92ea5) retired mac_account_rotation_precheck.py (-3,749 LOC / -9,553 lines across 2 files / -9,624 total PR deletions, ratchet_cap 4 -> 3); mac#121 (bef61b563611) recorded ADR-0008 Living Amendment #10 (8/8 ADRs)",
-      "agy_sota_convergence_status": "agy#122 (063d0877bade) & agy#124 (934034c207b8) merged; 12/12 ADRs saturated"
+      "mac_sota_ecosystem_ratchet": "mac#120 (1c60abd92ea5) retired mac_account_rotation_precheck.py (-3,749 LOC / -9,553 lines across 2 files / -9,624 total PR deletions, ratchet_cap 4 -> 3); mac#121 (bef61b563611) recorded ADR-0008 Living Amendment #10 (8/8 ADRs); mac#122 (c09930d417a7) retired hand-rolled drift parsers (-502 LOC, 2,328 -> 1,826 LOC, 4,606 measured LOC across 3 runners vs 4,650 combined ceiling, packaging==26.4 + pyyaml==6.0.4).",
+      "agy_sota_convergence_status": "agy#122 (063d0877bade), agy#124 (934034c207b8) & agy#123 (01bd895b80ca) merged; 12/12 ADRs saturated, 0 open PRs"
     }
   },
   "researched_candidates_not_adopted": {
@@ -1099,8 +1107,10 @@
           "gemini-4-hydrogen"
         ],
         "anthropic": [
-          "claude-opus-5-5",
-          "claude-fable-5-2 (owner <= 50% weekly cap; prohibited in Sentinel per REVIEW.md)"
+          "claude-opus-5-6 (primary, released 2026-12-21, CLI 2.1.354, FrontierCode 2.0 57.6% vs Fable 5.2 50.2%, flat $4/$20, $0.20 cache read, zero <=50% Fable cap; supersedes claude-fable-5-2)",
+          "claude-sonnet-5-6 (released 2026-12-21, fallback)",
+          "claude-opus-5-5 (host-harness fallback where 5-6 is not yet exposed)",
+          "claude-fable-5-2 (superseded for primary agentic workflows; prohibited in Sentinel per REVIEW.md)"
         ],
         "openai": [
           "gpt-6.3-astra"
