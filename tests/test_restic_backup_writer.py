@@ -255,7 +255,7 @@ def captured(tmp_path_factory: pytest.TempPathFactory) -> tuple[Job, dict[str, A
     return job, receipt
 
 
-def test_first_copy_and_checks(captured):
+def test_first_copy_and_checks(captured, tmp_path, subtests: pytest.Subtests):
     job, receipt = captured
     (row,) = job.rows(job.secondary)
     assert row["original"] == receipt["snapshot_id"] == receipt["primary_z"]["snapshot_id"]
@@ -265,6 +265,29 @@ def test_first_copy_and_checks(captured):
     for key in LINKS:
         assert receipt["verified_restore_files"][key] == LINK_OK
     assert receipt["secondary_c"]["restic_copy_ok"] and receipt["secondary_c"]["restic_check_ok"]
+
+    # Restic cmd_copy.go changed the verbose saved line in 0.19. Keep both
+    # formats under test with real snapshots, independent of the installed CLI.
+    output = '> "$WORK_TMP/copy.log"'
+    source = "${SNAPSHOT_ID:0:8}"
+    wrong = f"$(echo {source} | tr 0123456789abcdef 123456789abcdef0)"
+    for name, edit, valid in (
+        ("0.18", "s/ saved.*/ saved/", True),
+        ("0.19+", f"s/ saved.*/ saved, copied from source snapshot {source}/", True),
+        ("wrong-source", f"s/ saved.*/ saved, copied from source snapshot {wrong}/", False),
+        ("duplicate", "/ saved/p", False),
+    ):
+        with subtests.test(message=name):
+            copy = Job(tmp_path / name)
+            script = WRITER.replace(output, f'| sed -E "{edit}" {output}')
+            assert script != WRITER
+            result = copy.receipt(script)["secondary_c"]
+            (destination,) = copy.rows(copy.secondary)
+            if valid:
+                assert result["snapshot_id"] == destination["id"]
+            else:
+                assert result["snapshot_id"] is None
+                assert result["snapshot_id_unproven_reason"] == "copy_output_mismatch"
 
 
 def test_wants_restore(captured):
