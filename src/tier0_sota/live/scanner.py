@@ -892,6 +892,11 @@ class ObserverCycle:
         # Run after the quota hook, before alpaca-py can enter its fixed retry sleep.
         client._session.hooks["response"].append(self._check_response)
 
+    def _record_request_failure(self, exc: RequestException) -> None:
+        # Optional volume can finish during an unrelated required stage.
+        if not _optional_volume.get():
+            self.failure = exc
+
     def _check_response(self, response: Response, **_ignored: Any) -> None:
         if response.status_code == 404 and _is_alpaca_order_lookup_url(
             str(getattr(response, "url", "") or "")
@@ -904,9 +909,7 @@ class ObserverCycle:
             response.raise_for_status()
         except RequestException as exc:
             response.close()
-            # Late optional responses must not fail an unrelated required stage.
-            if not _optional_volume.get():
-                self.failure = exc
+            self._record_request_failure(exc)
             raise
 
 
@@ -955,10 +958,11 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                         if time.monotonic() >= self.cycle.deadline
                         else "Observer response body timed out"
                     )
-                    self.cycle.failure = Timeout(msg)
-                    raise self.cycle.failure from exc
+                    failure = Timeout(msg)
+                    self.cycle._record_request_failure(failure)
+                    raise failure from exc
                 cause = cause.__cause__ or cause.__context__
-            self.cycle.failure = exc
+            self.cycle._record_request_failure(exc)
             raise
 
 
@@ -7881,7 +7885,14 @@ class ExtremeMoverScanner:
     def _start_session_volume(
         self, symbols: Sequence[str], now: datetime
     ) -> dict[DataFeed, Future[dict[str, float]] | None]:
-        """Fetch completed hours only. The existing minute request covers the tail."""
+        """Fetch completed hours only. The existing minute request covers the tail.
+
+        Publication checks only finished futures. The per-feed guard belongs to this
+        scanner instance, so it cannot coordinate separate runner processes. Python
+        joins in-flight workers at process exit even after shutdown(wait=False).
+        The observer caps connect at 2 s and read inactivity at 5 s per request.
+        Continued data delivery can extend the exit wait beyond both limits.
+        """
         start = datetime.combine(_session_day(now), datetime.min.time(), _NY_TZ) - timedelta(
             hours=4
         )

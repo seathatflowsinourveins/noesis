@@ -1107,6 +1107,8 @@ def _session_document(
     quiet=False,
     symbol="TWIN",
     climax=None,
+    minute_lag=0,
+    minute_close=None,
 ):
     from dataclasses import replace
     from zoneinfo import ZoneInfo
@@ -1121,7 +1123,7 @@ def _session_document(
     if today is None:
         today = not before
     sc = replace(
-        _offline_scanner(tmp_path, now, twin=True),
+        _offline_scanner(tmp_path, now - timedelta(minutes=minute_lag), twin=True),
         pin_symbols=(symbol,),
         enable_full_market_sweep=sweep,
         market_data_budgeter=budget or scanner.AlgoTraderPlusBudgeter(),
@@ -1226,6 +1228,11 @@ def _session_document(
                     previous.volume = 1_000_000 - delta
                 prior_bar.volume = 1_000_000 + n * delta
                 latest.volume = round(1_000_000 * ratio)
+        if minute_close is not None and symbol in out.data:
+            latest = out.data[symbol][-1]
+            latest.close = minute_close
+            latest.high = max(latest.high, minute_close)
+            latest.low = min(latest.low, minute_close)
         return out
 
     sc.data_client.get_stock_snapshot = snapshots
@@ -1487,6 +1494,118 @@ def _check_session_held_time_exit(tmp_path, monkeypatch, side):
         assert sim.inspect_position("TWIN") is None
 
 
+def _check_session_conflicting_closes(tmp_path, monkeypatch):
+    base = scanner._SessionBase.at(datetime(2026, 12, 21, 14, 14, tzinfo=UTC), {})
+    stamp = datetime(2026, 12, 18, 5, tzinfo=UTC)
+    snapshot = SimpleNamespace(
+        daily_bar=SimpleNamespace(timestamp=stamp, close=100),
+        previous_daily_bar=SimpleNamespace(timestamp=stamp, close=101),
+    )
+    assert base.resolve("TWIN", snapshot) is None
+    snapshot.previous_daily_bar.close = 100
+    assert base.resolve("TWIN", snapshot) == (snapshot.daily_bar, 100, 1)
+
+
+def _check_session_opening_minutes(tmp_path, monkeypatch):
+    # Only the last five of the twenty returned bars belong to the new session.
+    doc, _ = _session_document(tmp_path, monkeypatch, "20:05", prior=100, price=106)
+    first_open = 100 + 6 * 16 / 20 - 0.01
+    assert _twin(doc)["intraday_window_pct"] == round((106 / first_open - 1) * 100, 2)
+
+
+def _check_session_partial_hour(tmp_path, monkeypatch, lag):
+    from concurrent.futures import Future
+
+    # Complete both feeds deterministically so missing hours cannot mask a missing tail.
+    def hours(*_):
+        result = {}
+        for feed in (scanner.DataFeed.BOATS, scanner.DataFeed.SIP):
+            future = Future()
+            future.set_result({"TWIN": 500.0})
+            result[feed] = future
+        return result
+
+    monkeypatch.setattr(scanner.ExtremeMoverScanner, "_start_session_volume", hours)
+    doc, _ = _session_document(
+        tmp_path, monkeypatch, prior=100, price=104, minute_close=106, minute_lag=lag
+    )
+    row = _twin(doc)
+    if lag:
+        assert row["session_volume"] is None and row["volume_source"] == "unknown"
+    else:
+        assert row["session_volume"] > 1000
+        # The closed minute and snapshot disagree. The candidate's move is stale.
+        assert row["last_price"] == 106
+        assert row["change_pct"] == row["session_move_pct"] == 6
+
+
+def _check_session_optional_transport(tmp_path, monkeypatch, fault):
+    import time
+
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    now = datetime(2026, 12, 21, 2, tzinfo=UTC)  # 21:00 New York, one completed hour.
+    cycle = scanner.ObserverCycle(now, time.monotonic(), [])
+    expected = {
+        "reset": requests.ConnectionError,
+        "read": requests.ReadTimeout,
+        "body": requests.Timeout,
+        "status": requests.HTTPError,
+    }[fault]
+
+    def send(adapter, request, *args):
+        assert isinstance(adapter, scanner.ObserverDeadlineHTTPAdapter)
+        if fault == "reset":
+            raise requests.ConnectionError("reset") from ConnectionResetError()
+        if fault == "read":
+            raise requests.ReadTimeout("read timeout")
+        if fault == "body":
+            raise requests.ConnectionError("body timeout") from TimeoutError()
+        response = requests.Response()
+        response.status_code = 500
+        response._content = b"{}"
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    errors = []
+    with requests.Session() as session:
+
+        def get(path, **kwargs):
+            try:
+                return session.get("https://fixture.invalid" + path).json()
+            except requests.RequestException as exc:
+                errors.append(exc)
+                raise
+
+        client = SimpleNamespace(_session=session, get=get)
+        cycle.mount(client)
+        sc = scanner.ExtremeMoverScanner(
+            data_client=client,
+            observer=cycle,
+            market_data_budgeter=scanner.AlgoTraderPlusBudgeter(),
+        )
+
+        def required():
+            # Only the test waits, forcing the optional error to land during this stage.
+            (future,) = sc._start_session_volume(["TWIN"], now).values()
+            assert future is not None and future.result(timeout=5) == {}
+            assert len(errors) == 1 and isinstance(errors[0], expected)
+            cycle.remaining()
+
+        cycle.call("regime_warmup", 10, required)
+        assert cycle.status["regime_warmup"] == "ok"
+
+        # A required request must still latch even when the client catches the exception.
+        def caught():
+            with pytest.raises(expected):
+                get("/required")
+
+        with pytest.raises(expected):
+            cycle.call("vix", 10, caught)
+
+
 def _check_session_optional_volume_never_waits(tmp_path, monkeypatch):
     from threading import Event
 
@@ -1655,6 +1774,12 @@ def check_session_publications(tmp_path: Path, subtests: pytest.Subtests) -> Non
         with subtests.test(case, inputs=args), pytest.MonkeyPatch.context() as local:
             verify(folder, local, *args)
 
+    for fault in ("reset", "read", "body", "status"):
+        check(_check_session_optional_transport, fault)
+    check(_check_session_conflicting_closes)
+    check(_check_session_opening_minutes)
+    for lag in (0, 14):
+        check(_check_session_partial_hour, lag)
     for clock in ("21:00", "09:14"):
         for side, symbol in (("LONG", "SOXX"), ("SHORT", "TWIN")):
             for ratio, z in ((3.5, 3.0), (3.5, 2.9), (3.4, 3.0)):
