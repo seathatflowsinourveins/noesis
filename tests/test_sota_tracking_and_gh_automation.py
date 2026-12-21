@@ -255,6 +255,16 @@ def test_premarket_wsl_fails_closed(tmp_path: Path, subtests: pytest.Subtests) -
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     scripts = {
+        "bash": """
+            if [[ "$*" != *"/dev/tcp/"* ]]; then exec /bin/bash "$@"; fi
+            case "$2" in
+              "exec 3<>/dev/tcp/::1/20128") [[ -z ${OUTSIDE:-} ]] || exit 0 ;;
+              "exec 3<>/dev/tcp/127.0.0.1/20128") [[ -z ${GATEWAY_DOWN:-} ]] || exit 0 ;;
+              *) exit 2 ;;
+            esac
+            echo "Connection refused" >&2
+            exit 1
+        """,
         "ss": """
             if [[ "$*" == *"sport = :20128"* ]]; then
                 [[ -z ${GATEWAY_DOWN:-} ]] || echo "LISTEN 0 1 127.0.0.1:20128 0.0.0.0:*"
@@ -338,7 +348,7 @@ def test_premarket_wsl_fails_closed(tmp_path: Path, subtests: pytest.Subtests) -
         )
 
     write_receipt("LIVE")
-    for case in ("gateway", "gateway_unprotected", "portal", "paper"):
+    for case in ("gateway", "gateway_unprotected", "portal", "paper", "outside"):
         with subtests.test(case=case):
             unprotected = case == "gateway_unprotected"
             write_receipt(
@@ -350,6 +360,7 @@ def test_premarket_wsl_fails_closed(tmp_path: Path, subtests: pytest.Subtests) -
                 GATEWAY_DOWN="1" if case.startswith("gateway") else "",
                 PORTAL_DOWN="1" if case == "portal" else "",
                 PAPER_RC="1" if case == "paper" else "0",
+                OUTSIDE="1" if case == "outside" else "",
             )
             output = failed.stdout + failed.stderr
             assert failed.returncode != 0, output
@@ -363,6 +374,8 @@ def test_premarket_wsl_fails_closed(tmp_path: Path, subtests: pytest.Subtests) -
                 assert "off, no enabled job needs it" in output
             if case == "paper":
                 assert "FAIL paper_farm_preflight" in output
+            if case == "outside":
+                assert "answers on :20128 but no WSL listener" in output
 
     write_receipt("PAPER")
     ok = run()

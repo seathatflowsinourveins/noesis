@@ -290,6 +290,19 @@ GATEWAY_UNITS = [
     for job in ("pydantic-dbos-edgar", "promptfoo-regression")
     for kind in ("timer", "service")
 ]
+GATEWAY_BASH = r"""
+if [[ "$*" != *"/dev/tcp/"* ]]; then exec /bin/bash "$@"; fi
+case "$2" in
+  "exec 3<>/dev/tcp/127.0.0.1/20128") host=127.0.0.1 ;;
+  "exec 3<>/dev/tcp/::1/20128") host=::1 ;;
+  *) exit 2 ;;
+esac
+echo "gateway-connect $host" >> "${CALLS_LOG:-/fixture/calls}"
+if [[ $host == "${HANG_HOST:-}" ]]; then exec /bin/sleep 10; fi
+if [[ $host == "${ANSWER_HOST-${OMNI_SOCKETS:+127.0.0.1}}" ]]; then exit 0; fi
+echo "bash: /dev/tcp/$host/20128: Connection refused" >&2
+exit 1
+"""
 GATEWAY_SYSTEMCTL = r"""
 if [[ "$1" == --user && "$2" == show && "${!#}" == tier0-sota-* ]]; then
   load=loaded active=inactive file=disabled
@@ -400,6 +413,7 @@ def workstation(tmp_path):
         path.chmod(0o755)
 
     for cmd, body in {
+        "bash": GATEWAY_BASH,
         "systemctl": GATEWAY_SYSTEMCTL + SYSTEMCTL,
         "curl": CURL,
         "ss": '[[ "$*" != *-lntH* ]] || echo "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*"',
@@ -881,6 +895,7 @@ def preflight_entry(tmp_path: Path):
         path.chmod(0o755)
 
     for cmd, body in {
+        "bash": GATEWAY_BASH,
         "systemctl": GATEWAY_SYSTEMCTL + DIRECT_SYSTEMCTL,
         "busctl": DIRECT_BUSCTL,
         "curl": CURL,
@@ -1085,6 +1100,37 @@ def preflight_entry(tmp_path: Path):
     return _PreflightEntry(home)
 
 
+def _check_gateway_loopback(preflight_entry, subtests: pytest.Subtests) -> None:
+    for host in ("127.0.0.1", "::1"):
+        address = f"[{host}]" if host == "::1" else host
+        for needed in (False, True):
+            for case, detail in (
+                ("outside", "answers on :20128 but no WSL listener"),
+                ("closed", "unreachable or unhealthy" if needed else "off, no enabled job"),
+                ("listed", "unreachable or unhealthy" if needed else "unexpected listener"),
+                ("hang", "cannot check"),
+            ):
+                with subtests.test(host=host, needed=needed, case=case):
+                    proc, receipt, calls = preflight_entry(
+                        JOB_UNIT=GATEWAY_UNITS[0],
+                        JOB_STATE="enabled" if needed else "disabled",
+                        OMNI_SOCKETS=f"LISTEN 0 128 {address}:20128 *:*"
+                        if case == "listed"
+                        else "",
+                        ANSWER_HOST=host if case == "outside" else "",
+                        HANG_HOST=host if case == "hang" else "",
+                        OMNI_RC="7",
+                    )
+                    gate = receipt["gates"]["omniroute_local_router"]
+                    expected = case == "closed" and not needed
+                    assert gate["ok"] is expected and detail in gate["detail"], gate
+                    assert proc.returncode == int(not expected)
+                    if case != "closed" or needed:
+                        assert "20128" in gate["detail"]
+                    assert f"gateway-connect {host}" in calls
+                    assert "gateway-curl" not in calls
+
+
 def _check_gateway_cases(preflight_entry, subtests: pytest.Subtests) -> None:
     cases = [
         ("enabled", True, "ok", True, "health=ok"),
@@ -1280,6 +1326,7 @@ def test_preflight_entry_retired_openbb_bridge_inactive_passes_without_start(
     )
     assert not any(" enable " in cmd or " start " in cmd for cmd in calls)
     if not reconcile:
+        _check_gateway_loopback(preflight_entry, subtests)
         _check_gateway_cases(preflight_entry, subtests)
 
 

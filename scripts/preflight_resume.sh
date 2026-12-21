@@ -199,13 +199,28 @@ probe_omniroute() {
       return 1
     fi
   done <<<"$listeners"
-  if [[ $needed == false ]]; then
-    if [[ -n $listeners ]]; then
-      echo "unexpected listener on :20128"
-      return 1
+  # Mirrored WSL can reach a Windows listener that is absent from the Linux socket table.
+  # Open and close without writing. Only an explicit refusal proves a closed address.
+  local host error answered='' unknown=''
+  for host in 127.0.0.1 ::1; do
+    if error=$(LC_ALL=C timeout -k 1s 2s bash -c "exec 3<>/dev/tcp/$host/20128" 2>&1); then
+      answered=$host
+    elif [[ $? != 1 || $error != *"Connection refused" ]]; then
+      unknown=$host
     fi
+  done
+  if [[ -n $answered && -z $listeners ]]; then
+    echo "$answered answers on :20128 but no WSL listener (possibly Windows)"
+    return 1
+  elif [[ -n $listeners && $needed == false ]]; then
+    echo "unexpected listener on :20128"
+    return 1
+  elif [[ -n $unknown ]]; then
+    echo "cannot check TCP connection to $unknown on :20128 (timeout or error)"
+    return 1
+  elif [[ $needed == false ]]; then
     echo "off, no enabled job needs it (checked ${units[*]})"
-  elif [[ -n $listeners ]] && curl --noproxy '*' -fsS --max-time 3 "$url" |
+  elif [[ -n $answered ]] && curl --noproxy '*' -fsS --max-time 3 "$url" |
       jq -es 'length == 1 and .[0].status == "ok"' >/dev/null; then
     echo "health=ok url=$url"
   else
