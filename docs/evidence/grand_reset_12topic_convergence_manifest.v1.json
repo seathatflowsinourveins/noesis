@@ -25,7 +25,7 @@
     },
     "redactions_and_sanitizations_applied": [
       "All 40-hex Git commit SHAs truncated to 12-char lowercase hex prefixes (0 raw 40-hex strings).",
-      "Retired legacy Google model IDs omitted to satisfy test_zero_new_legacy_model_ratchet_across_repo and sota_upstream_convergence_gate.py.",
+      "Model IDs matched by the legacy patterns of test_zero_new_legacy_model_ratchet_across_repo and sota_upstream_convergence_gate.py are omitted. Exception by name: gemini-4-argon, which neither pattern matches and evals/banked_api_sota/planner.py refuses, stays listed under excluded_or_banned_in_repo_policy.",
       "Late Drop #2 retired legacy model mention sanitized to count+note for the same ratchet.",
       "All impersonator references normalized to bare domain strings (github.com/jev-ai, thejevai.com) with zero scheme-prefixed URLs.",
       "Zero local home paths, zero personal emails, and zero raw secrets."
@@ -521,7 +521,7 @@
     ]
   },
   "researched_candidates_not_adopted": {
-    "governance_note": "Every item below is strictly researched_candidate_not_adopted. None overrides ADR-0058, ADR-0059, upstream-map.toml, pyproject.toml, or uv.lock. Adoption requires a dedicated future amending or Delete-to-Add PR satisfying >= 7-day cooldown, SPDX OSI firewall review, and the 5-question Zero-Self-Invention gate.",
+    "governance_note": "Every item in primary_researched_candidates and additional_researched_candidates has the status researched_candidate_not_adopted. Items in excluded_or_banned_in_repo_policy have their own statuses. None overrides ADR-0058, ADR-0059, upstream-map.toml, pyproject.toml, or uv.lock. Adoption requires a dedicated future amending or Delete-to-Add PR satisfying >= 7-day cooldown, SPDX OSI firewall review, and the 5-question Zero-Self-Invention gate.",
     "primary_researched_candidates": [
       {
         "repo": "google/adk-python",
@@ -843,10 +843,10 @@
         "status": "researched_candidate_not_adopted",
         "observed_tag": "v7.3.0",
         "tag_commit_sha_prefix_12": "6fa033bd0e07",
-        "spdx": "BSL-1.1 (non-OSI source-available)",
+        "spdx": "BUSL-1.1 (non-OSI source-available)",
         "osi_approved": false,
         "source_topics": ["T08"],
-        "repo_alignment_note": "Non-OSI BSL-1.1 requires SPDX firewall adjudication; DuckDB + Parquet/DuckLake remain active in noesis L1."
+        "repo_alignment_note": "Non-OSI BUSL-1.1 requires SPDX firewall adjudication; DuckDB + Parquet/DuckLake remain active in noesis L1."
       },
       {
         "repo": "typesafe-ai (official GitHub org ID 171090879)",
@@ -1003,7 +1003,7 @@
         "repo": "open-policy-agent/opa",
         "observed_tag": "v1.23.3",
         "status": "PATCHED",
-        "observed_fixes": "Patches CRITICAL GHSA-3286-9922-cjp3 (<= 1.23.1) and 6 Dec 16 advisories (<= 1.23.2)."
+        "observed_fixes": "Fixes as listed in the release: https://github.com/open-policy-agent/opa/releases/tag/v1.23.3. The earlier CRITICAL GHSA-3286-9922-cjp3 affects versions up to 1.23.1."
       },
       {
         "repo": "maximhq/bifrost",
@@ -1046,7 +1046,7 @@
         "repo": "valkey-io/valkey",
         "observed_tag": "9.2.2",
         "status": "PATCHED",
-        "observed_fixes": "Patches CVE-2026-125939..CVE-2026-125947 (<= 9.2.0-rc2)."
+        "observed_fixes": "Fixes as listed in the release: https://github.com/valkey-io/valkey/releases/tag/9.2.2."
       },
       {
         "repo": "sigstore/cosign",
@@ -1160,7 +1160,7 @@
       "canonical_sha256": "828f97e2f634bd23d4008f979064aedc64821fbe6a44337546a0433191ae3b06",
       "active_in_repo_verified": "nautilus-trader 2.0.0rc10, hftbacktest 2.4.4, alpaca-py 0.45.0, immutable src/tier0_sota/risk.py + z3-solver 5.5.0.0 UNSAT, polars 2.2.0, duckdb 2.0.1, edgartools 6.4.0, mapie 1.6.0, skfolio 1.15.6, ml4t-engineer/diagnostic, skchange, ruptures, stumpy, river, dagster 1.13.31, optuna 5.1.0, no LLM calls on the execution hot path by policy (LLM_HARNESS_MANIFEST.json llm_calls_permitted=false).",
       "researched_candidates_not_adopted": [
-        "man-group/ArcticDB v7.3.0 (BSL-1.1 non-OSI)",
+        "man-group/ArcticDB v7.3.0 (BUSL-1.1 non-OSI)",
         "temporalio/temporal v1.33.0"
       ]
     },
