@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -215,7 +216,10 @@ def test_nonstop_loop_stage4_refresh_and_optuna_env_no_home_leak(tmp_path):
             "total_net_cost_bps DOUBLE, total_is_usd DOUBLE, borrow_tier TEXT, "
             "borrow_days INTEGER, markout_60s_bps DOUBLE, execution_id TEXT)"
         )
+    tcp = tmp_path / "tcp"
+    tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue\n", encoding="utf-8")
     res = loop.run_compounding_iteration(
+        proc_net_paths=(tcp,),
         manifest_dir=manifests_dir,
         data_root=tmp_path,
         skip_calibration=True,
@@ -226,9 +230,20 @@ def test_nonstop_loop_stage4_refresh_and_optuna_env_no_home_leak(tmp_path):
         probe_services=False,
         home_dir=tmp_path,
     )
-    assert res["overall_verdict"] in {"PASS", "WARN"}
     s4 = res["stages"]["stage_4_parity_and_workflow_refresh"]
-    assert s4["status"] in {"ok", "warn"}
+    if sys.platform == "darwin":
+        # The child must inspect the real host independently of the parent fixture.
+        assert res["overall_verdict"] == "FAIL"
+        assert s4["status"] == "failed"
+        assert s4["violations"] == ["adr0040_sim_e2e_failed"]
+        assert s4["steps"]["adr0040_sim_e2e"]["stderr_tail"].endswith(
+            "socket inspection unavailable"
+        )
+        assert s4["manifests"]["adr0040_sim_e2e"]["present"] is False
+        assert not (manifests_dir / loop.ADR0040_SIM_E2E_FILENAME).exists()
+    else:
+        assert res["overall_verdict"] in {"PASS", "WARN"}
+        assert s4["status"] in {"ok", "warn"}
     assert s4["manifests"]["tca_parity"]["present"] is True
     assert s4["manifests"]["persymbol_e2e"]["present"] is True
     assert s4["manifests"]["workflow_1000rpm"]["present"] is True

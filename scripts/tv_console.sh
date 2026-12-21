@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tier-0 SOTA TradingView Operator Console — macOS/WSL2/Linux parity (display-only, semi_auto_confirmed=false).
-# ToU-compliant helpers for Pine v6 sync/clipboard, Order Preset cards, Half-Auto extreme-mover
+# TradingView operator console for local display and staging (semi_auto_confirmed=false).
+# Helpers for Pine v6 clipboard staging, Order Preset cards, Half-Auto extreme-mover
 # tickets, 6-section watchlist generation, display-only alert intake, and E2E verification (zero CDP, zero live ports).
 
 set -euo pipefail
@@ -11,8 +11,7 @@ TIER0_MANIFEST_DIR="${TIER0_MANIFEST_DIR:-${TIER0_DATA_ROOT}/manifests}"
 TIER0_PACK_DIR="${TIER0_PACK_DIR:-${TIER0_MANIFEST_DIR}/tv_sota_pack}"
 
 # Loopback portal ports (env-var overrides supported on all OSes).
-# macOS (Darwin) defaults align to verified local SSH tunnels + Marimo cockpits;
-# Linux/WSL defaults preserve Windows Tailscale Serve forwards.
+# Suggested local and forwarded addresses. No service health or authentication implied.
 if [[ "$(uname -s)" == "Darwin" ]]; then
   _tier0_default_finos_url="http://localhost:1420/"
   TIER0_OPENBB_PORT="${TIER0_OPENBB_PORT:-6900}"
@@ -186,50 +185,30 @@ tv_layout() {
   if [[ ! -f "$quick" ]]; then
     tv_tickets "${1:-ALPACA}" >/dev/null
   fi
+  printf '[TV] Local guide only. Verify the two panes and study alerts in Supercharts.\n'
   cat "$quick"
 }
 
 tv_mcp_status() {
   _tier0_validate_portal_endpoints || return $?
   local py
-  py="$(_tier0_python)"
-  printf '[MCP-ECOSYSTEM] Repo 4-stdio parity + User TV/Pine MCPs (zero CDP):\n'
+  py="$(_tier0_python)" || return $?
   (
-    cd "${TIER0_REPO_ROOT}"
+    cd "${TIER0_REPO_ROOT}" || exit $?
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
       "$py" -B scripts/nautilus_mcp_server.py --smoke
-  )
-  if command -v claude >/dev/null 2>&1; then
-    printf '[MCP-CLAUDE-USER] Registered Claude MCP servers:\n'
-    claude mcp list 2>&1 | head -n 25 || true
-  fi
-  if command -v uvx >/dev/null 2>&1; then
-    printf '[MCP-PINE-LOCAL] uvx pinescript-mcp binary: available (%s)\n' "$(command -v uvx)"
-  fi
-  printf '[PORTALS-OPENBB] '
-  curl -fsS --max-time 3 "http://127.0.0.1:${TIER0_OPENBB_PORT}/health" 2>/dev/null || printf 'offline'
-  printf '\n'
-  printf '[PORTALS-COCKPIT] FINOS=%s OpenBB=http://127.0.0.1:%s WSLMarimo=http://127.0.0.1:%s Chart=lightweight-charts@5 Role=signout-proof-primary\n' \
-    "${TIER0_FINOS_URL}" "${TIER0_OPENBB_PORT}" "${TIER0_WSL_MARIMO_PORT}"
-  local receipt_file="${TIER0_PACK_DIR}/tv_mcp_sync_receipt.json"
-  if [[ -f "$receipt_file" ]]; then
-    "$py" - "$receipt_file" <<'PY' || true
-import json, pathlib, sys
-d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-delta = d.get("watchlist_delta") or {}
-print(
-    f"[TV-MCP-RECEIPT] quota_deferred={bool(d.get('quota_deferred'))} "
-    f"pending_append={delta.get('pending_append_symbols_count', 'n/a')} "
-    f"cloud_synced={delta.get('cloud_synced_count', 'n/a')}/{delta.get('desired_count', 'n/a')}"
-)
-PY
-  fi
+  ) || return $?
+  printf '[MCP-TV-OFFICIAL] https://mcp.tradingview.com/mcp (personal OAuth 2.1) auth=unverified layout=unverified alerts=unverified\n'
+  printf '[MCP-PINE-LOCAL] pinescript-mcp==0.7.7 offline reference only. Verify Pine study alerts and pane layout in Supercharts.\n'
+  printf '[PORTALS] reachability=unverified FINOS=%s OpenBB=http://127.0.0.1:%s\n' \
+    "${TIER0_FINOS_URL}" "${TIER0_OPENBB_PORT}"
 }
 
 tv_pine_ci() {
   (
     cd "${TIER0_REPO_ROOT}"
-    just pine-ci
+    uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py \
+      tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py
   )
 }
 
@@ -890,7 +869,7 @@ tv_portals() {
   printf 'Dagster         : http://127.0.0.1:%s/\n' "${TIER0_DAGSTER_PORT}"
   printf 'DuckDB SQL UI   : http://127.0.0.1:%s/\n' "${TIER0_DUCKDB_UI_PORT}"
   printf 'Caddy TV Pack   : http://127.0.0.1:%s/tv_sota_pack/\n' "${TIER0_CADDY_PACK_PORT}"
-  printf 'WSL Marimo      : http://127.0.0.1:%s/\n' "${TIER0_WSL_MARIMO_PORT}"
+  printf 'Legacy port (unverified) http://127.0.0.1:%s/\n' "${TIER0_WSL_MARIMO_PORT}"
   printf 'Operate Cockpit : %s\n' "${TIER0_FINOS_URL}"
 }
 
@@ -1093,11 +1072,11 @@ tv_land() {
   tv_tickets "$@" || return $?
   tv_sync_pine || return $?
   tv_copy_pure_upstream || return $?
-  printf '[TV-LAND] 3-Click TradingView Landing Checklist (display-only, qty=1, semi_auto_confirmed=false):\n'
+  printf '[TV-LAND] Local chart checklist (display-only, qty=1, semi_auto_confirmed=false)\n'
   printf '  1. Pine Editor Ctrl+V -> Save (pure_upstream/tier0_pure_upstream_sota_24x5.pine is on clipboard; NOT the watchlist path)\n'
   printf '  2. Institutional 2-Pane: Pane 0 (VWAP, Right SVP<=20%%, Vol, T0_PURE_UPSTREAM card/vwap off) + Pane 1 (Volume delta ONLY; Technicals/RelVol DataWindow-only)\n'
   printf '  3. Obtain the private governed display pair and verify both receipts before import.\n'
-  printf '  4. Optional: tv_copy_pure_upstream | tv_presets | tv_handles | tv_ingest_clip | tv_show | tv_stage | tv_confirm_paper <alert_id> --dry-run\n'
+  printf '  4. Check the saved layout and study alerts in Supercharts. Leave webhooks off. Local limits do not prove broker entitlement.\n'
 }
 
 tv_e2e() {
@@ -1142,6 +1121,8 @@ tv_e2e() {
   case "${venue_profile:-${TIER0_VENUE_PROFILE:-}}" in
     ALPACA_PAPER_200) TIER0_ALPACA_RPM=200 ;;
     ALPACA_PAPER_1000) TIER0_ALPACA_RPM=1000 ;;
+    ""|IBKR_PAPER_4002) ;;
+    *) printf '[ERR] Expected a paper venue profile\n' >&2; return 2 ;;
   esac
   case "$TIER0_ALPACA_RPM" in
     ALPACA_PAPER_200) TIER0_ALPACA_RPM=200 ;;

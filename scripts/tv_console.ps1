@@ -3,7 +3,7 @@
 .SYNOPSIS
     Tier-0 SOTA TradingView Operator Console (display-only, semi_auto_confirmed=$false).
 .DESCRIPTION
-    ToU-compliant PowerShell helpers for Pine v6 clipboard staging, Order Preset cards,
+    PowerShell helpers for Pine v6 clipboard staging, Order Preset cards,
     Half-Auto extreme-mover order tickets, watchlist generation, and offline validation
     (zero CDP, zero live ports).
 #>
@@ -88,8 +88,10 @@ function tv-tickets {
 
 function tv-handles {
     [CmdletBinding()]
-    param()
-    Invoke-Tier0Python -Arguments @('-B', '-m', 'tier0_sota.tv.tickets', '--show-handles')
+    param([ValidateSet('', 'IBKR_PAPER_4002', 'ALPACA_PAPER_200', 'ALPACA_PAPER_1000')][string]$VenueProfile = '')
+    $handleArgs = @('-B', '-m', 'tier0_sota.tv.tickets', '--show-handles')
+    if ($VenueProfile) { $handleArgs += @('--venue-profile', $VenueProfile) }
+    Invoke-Tier0Python -Arguments $handleArgs
     if ($LASTEXITCODE -ne 0) { throw "tier0_sota.tv.tickets --show-handles exited with code $LASTEXITCODE" }
 }
 
@@ -117,6 +119,7 @@ function tv-layout {
         tv-tickets -OutDir $OutDir | Out-Null
     }
     if (Test-Path -LiteralPath $quickPath) {
+        Write-Host "[TV] Local guide only. Verify the two panes and study alerts in Supercharts."
         Get-Content -LiteralPath $quickPath -Encoding UTF8
     }
 }
@@ -126,8 +129,9 @@ function tv-mcp-status {
     param()
     Invoke-Tier0Python -Arguments @('-B', (Join-Path $script:Tier0RepoRoot 'scripts\nautilus_mcp_server.py'), '--smoke')
     if ($LASTEXITCODE -ne 0) { throw "nautilus_mcp_server --smoke exited with code $LASTEXITCODE" }
-    Write-Host "[MCP-TV-OFFICIAL] Streamable HTTP + OAuth 2.1 (user scope): https://mcp.tradingview.com/mcp" -ForegroundColor Cyan
-    Write-Host "[MCP-PINE-LOCAL]  Zero-CDP MIT Pine v6 docs/validator: uvx --from pinescript-mcp==0.7.7 pinescript-mcp" -ForegroundColor Cyan
+    Write-Host "[MCP-TV-OFFICIAL] https://mcp.tradingview.com/mcp (personal OAuth 2.1) auth=unverified layout=unverified alerts=unverified" -ForegroundColor Cyan
+    Write-Host "[MCP-PINE-LOCAL] pinescript-mcp==0.7.7 offline catalog only. Verify study alerts and layout in Supercharts." -ForegroundColor Cyan
+    Write-Warning "Avoid just pine-ci for offline checks. Its uvx --from pinescript-mcp==0.7.7 fallback can download code. Use uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py"
 }
 
 function Resolve-Tier0PublisherOutDir {
@@ -451,11 +455,11 @@ function tv-land {
     if (Test-Path -LiteralPath $OutDir) {
         Start-Process $OutDir
     }
-    Write-Host "[TV-LAND] 3-Click TradingView Landing Checklist (display-only, qty=1, semi_auto_confirmed=false):" -ForegroundColor Cyan
+    Write-Host "[TV-LAND] Local chart checklist (display-only, qty=1, semi_auto_confirmed=false)" -ForegroundColor Cyan
     Write-Host "  1. Pine Editor Ctrl+V -> Save (pure_upstream\tier0_pure_upstream_sota_24x5.pine is on your clipboard; NOT the watchlist path)" -ForegroundColor Yellow
     Write-Host "  2. Institutional 2-Pane: Pane 0 (VWAP, Right SVP<=20%, Vol) + Pane 1 (Volume delta ONLY; Technicals/RelVol DataWindow-only)" -ForegroundColor Yellow
     Write-Host "  3. Obtain the private governed display pair and verify both receipts before import." -ForegroundColor Yellow
-    Write-Host "  4. Optional: tv-copy-pure-upstream, tv-presets (Order Cards), tv-handles (1000/3000rpm), tv-confirm-paper -AlertId <id> -DryRun" -ForegroundColor DarkCyan
+    Write-Host "  4. Check the saved layout and study alerts in Supercharts. Leave webhooks off. Local limits do not prove broker entitlement." -ForegroundColor DarkCyan
 }
 
 function tv-e2e {
@@ -464,12 +468,19 @@ function tv-e2e {
         [string]$ManifestDir = $script:Tier0Manifest,
         [string]$OutDir      = $script:Tier0PackDir,
         [ValidateSet('ALPACA', 'IBKR')][string]$Venue = 'ALPACA',
-        [ValidateSet('', 'IBKR_PAPER_4002', 'ALPACA_PAPER_200', 'ALPACA_PAPER_1000', 'IBKR_LIVE_3000', 'ALPACA_LIVE_PRO_LINE_1000', 'ALPACA_LIVE_ELITE_SMART_ROUTER')][string]$VenueProfile = '',
+        [ValidateSet('', 'IBKR_PAPER_4002', 'ALPACA_PAPER_200', 'ALPACA_PAPER_1000')][string]$VenueProfile = '',
         [switch]$SkipLiveScan,
         [switch]$SkipTests
     )
+    if (-not $VenueProfile -and $env:TIER0_VENUE_PROFILE) {
+        $VenueProfile = $env:TIER0_VENUE_PROFILE
+    }
+    $previousRpm = $env:TIER0_ALPACA_RPM
     Push-Location $script:Tier0RepoRoot
     try {
+        if ($VenueProfile -in @('ALPACA_PAPER_200', 'ALPACA_PAPER_1000')) {
+            $env:TIER0_ALPACA_RPM = $VenueProfile.Split('_')[-1]
+        }
         if (-not $SkipLiveScan) {
             $keyFile = if ($env:FNOX_AGE_KEY_FILE) { $env:FNOX_AGE_KEY_FILE } else { [Environment]::GetEnvironmentVariable('FNOX_AGE_KEY_FILE', 'User') }
             if (-not $keyFile) { $keyFile = Join-Path $HOME '.config\fnox\age.txt' }
@@ -480,15 +491,16 @@ function tv-e2e {
                 Write-Host "[TV-E2E] Running authenticated Paper Farm observation scan (--profile paper)..." -ForegroundColor Cyan
                 & fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --observe --manifest-dir $ManifestDir
                 if ($LASTEXITCODE -ne 0) {
-                    Write-Host "[WARN] Live Paper observation scan returned $LASTEXITCODE; continuing with local manifests." -ForegroundColor Yellow
+                    throw "[VERDICT: FAILED] Paper observation scan exited with code $LASTEXITCODE"
                 }
             } else {
-                Write-Host "[INFO] fnox/age key unavailable; refreshing TV pack from local manifests." -ForegroundColor DarkCyan
+                $SkipLiveScan = $true
+                Write-Host "[INFO] Paper observation unavailable. Using local manifests only." -ForegroundColor DarkCyan
             }
         }
         tv-tickets -ManifestDir $ManifestDir -OutDir $OutDir -Venue $Venue -VenueProfile $VenueProfile | Out-Null
         tv-sync-pine -OutDir $OutDir
-        tv-handles | Out-Null
+        tv-handles -VenueProfile $VenueProfile | Out-Null
         if (-not $SkipTests) {
             Invoke-Tier0Python -Arguments @('-m', 'ruff', 'check', 'src/tier0_sota/tv', 'tests/test_tv_automation.py')
             if ($LASTEXITCODE -ne 0) { throw 'ruff check failed' }
@@ -497,8 +509,12 @@ function tv-e2e {
             Invoke-Tier0Python -Arguments @('-m', 'pytest', '-q', 'tests/test_tv_automation.py')
             if ($LASTEXITCODE -ne 0) { throw 'pytest failed' }
         }
-        Write-Host "[VERDICT: PASS] TV automation pack sync, 1000/3000rpm handles, ruff, ty, Pine parity, and pytest verified." -ForegroundColor Green
+        if ($SkipLiveScan -or $SkipTests) {
+            throw "[VERDICT: INCOMPLETE] scan_skipped=$SkipLiveScan tests_skipped=$SkipTests"
+        }
+        Write-Host "[VERDICT: PASS] Paper observation, local pack, handles, ruff, ty and pytest passed. Cloud state unverified." -ForegroundColor Green
     } finally {
+        $env:TIER0_ALPACA_RPM = $previousRpm
         Pop-Location
     }
 }
