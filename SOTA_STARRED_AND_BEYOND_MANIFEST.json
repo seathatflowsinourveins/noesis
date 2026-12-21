@@ -12,45 +12,70 @@
   "spdx_license_firewall": [
     {
       "repo": "treeverse/lakeFS",
-      "spdx": "BSL-1.1",
+      "spdx": "BUSL-1.1",
       "decision": "excluded",
-      "reason": "Non-OSI source-available license excluded under Tier-0 SPDX OSI firewall."
+      "reason": "Business Source License 1.1. Exclude this source-available release under the OSI requirement.",
+      "verification_sources": [
+        "https://github.com/treeverse/lakeFS/blob/182c512d6325560a574f49ed2256f56779070198/LICENSE#L1"
+      ]
     },
     {
       "repo": "restatedev/restate",
-      "spdx": "BSL-1.1",
+      "spdx": "BUSL-1.1",
       "decision": "excluded",
-      "reason": "Non-OSI source-available license excluded under Tier-0 SPDX OSI firewall."
+      "reason": "Business Source License 1.1. Exclude this source-available release under the OSI requirement.",
+      "verification_sources": [
+        "https://github.com/restatedev/restate/blob/c166b90612d7ec14fcbb1cf344acf15803b8988f/LICENSE#L1"
+      ]
     },
     {
       "repo": "Arize-ai/phoenix",
-      "spdx": "ELv2",
+      "spdx": "Elastic-2.0",
       "decision": "excluded",
-      "reason": "Non-OSI Elastic License 2.0 excluded under Tier-0 SPDX OSI firewall."
+      "reason": "The Elastic License 2.0 falls outside the OSI requirement.",
+      "verification_sources": [
+        "https://github.com/Arize-ai/phoenix/blob/36bb7c62e11529ba3da34dd34190d05020f89b7c/LICENSE#L1"
+      ]
     },
     {
       "repo": "NX-AI/tirex",
-      "spdx": "custom",
+      "spdx": "NOASSERTION",
       "decision": "excluded",
-      "reason": "Custom non-OSI license excluded under Tier-0 SPDX OSI firewall."
+      "reason": "NXAI Community License Agreement with additional commercial terms. No OSI grant established.",
+      "verification_sources": [
+        "https://github.com/NX-AI/tirex/blob/5c54c94f78ca5671e7a7a4c6021bbc3cb13c64c6/LICENSE#L1-L33"
+      ]
     },
     {
       "repo": "semgrep/semgrep",
-      "spdx": "Semgrep-Rules-v1.0-Non-OSI",
+      "spdx": "NOASSERTION",
       "decision": "excluded",
-      "reason": "Non-OSI Semgrep Rules License v1.0 and proprietary cross-file SAST excluded; use opengrep/opengrep (LGPL-2.1) or CodeQL + ast-grep."
+      "reason": "The CLI declares LGPL-2.1-or-later and the OCaml package declares LGPL-2.1-only. The separate rules repository uses Semgrep Rules License v1.0. Keep the rules integration excluded.",
+      "verification_sources": [
+        "https://github.com/semgrep/semgrep/blob/1ddf67633d7d8330ca701918e1904a750772017c/cli/pyproject.toml#L23",
+        "https://github.com/semgrep/semgrep/blob/1ddf67633d7d8330ca701918e1904a750772017c/semgrep.opam#L14",
+        "https://github.com/semgrep/semgrep-rules/blob/bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3/LICENSE#L1"
+      ]
     },
     {
       "repo": "peernagy/LOBS5",
-      "spdx": "NOASSERTION",
+      "spdx": "MIT",
       "decision": "excluded",
-      "reason": "No root OSI LICENSE (all-rights-reserved) and commercial LOBSTER data dependency excluded; use microsoft/MarS (MIT)."
+      "reason": "The MIT grant covers the code. The documented NASDAQ LOBSTER dataset requires separate verification of data rights.",
+      "verification_sources": [
+        "https://github.com/peernagy/LOBS5/blob/aa36029e9d348a017d00efc37c6b6dda89fab150/LICENSE#L1-L8",
+        "https://github.com/peernagy/LOBS5/blob/aa36029e9d348a017d00efc37c6b6dda89fab150/README.md#L19"
+      ]
     },
     {
       "repo": "PriorLabs/TabPFN",
-      "spdx": "Non-Commercial-Weights",
+      "spdx": "Apache-2.0",
       "decision": "excluded",
-      "reason": "Apache-2.0 code but non-commercial pretrained weights v2.5/v3 excluded; use soda-inria/tabicl TabICLv2 (BSD-3-Clause)."
+      "reason": "Apache-2.0 covers the project code. The 2.5, 2.6, 3, 3.5 and 3.5-Fast model weights have separate non-commercial terms.",
+      "verification_sources": [
+        "https://github.com/PriorLabs/TabPFN/blob/711dba400013ee4e4a8f5e850c4399f7191882e8/LICENSE#L2-L3",
+        "https://github.com/PriorLabs/TabPFN/blob/711dba400013ee4e4a8f5e850c4399f7191882e8/README.md#L107-L115"
+      ]
     }
   ],
   "rejected_frontier_candidates": [
@@ -78,7 +103,8 @@
     },
     {
       "slug": "LuxAlgo/PineTS",
-      "spdx": "AGPL-3.0",
+      "spdx": "AGPL-3.0-only",
+      "license_evidence": "https://github.com/LuxAlgo/PineTS/blob/7b6a48e1abbb3a15768fdb7978cec09fb3f6e299/package.json#L86",
       "layer": "L3",
       "decision": "excluded_spdx_firewall",
       "reason": "The project offers AGPL and commercial options. This stack already has a simulation engine. https://github.com/LuxAlgo/PineTS/blob/7b6a48e1abbb3a15768fdb7978cec09fb3f6e299/LICENSE-COMMERCIAL.md"
@@ -491,7 +517,7 @@
         "src/tier0_sota/tv/tickets.py",
         "docker/compose.sota.yml"
       ],
-      "scope_boundary": "The plugin names are identifiers required by evals/lane_upstream_wiring/lane_upstream_contract.json. The upstream grid example declares both Community and Enterprise. An MIT license for Community does not cover Enterprise. Verify plugin dependencies separately before use.",
+      "scope_boundary": "The plugin names are identifiers required by evals/lane_upstream_wiring/lane_upstream_contract.json. The finos-labs grid example 2.3.0 declares AG Grid Community and Enterprise 32.3.9. The OpenBQ grid plugin 0.1.1 directly requires AG Grid Enterprise 34.3.0 and AG Charts Enterprise 12.3.0. The MIT grant applies only to Community. Neither identifier authorizes deployment.",
       "verification_sources": [
         "https://github.com/finos-labs/finos-workspace/blob/a0047d50d97c8db901eb802a224da890866dafba/docs/examples/ag-grid/package.json",
         "https://github.com/openbq-org/finos-workspace-plugins/blob/d2bc9ca2a38641fba7e8df5249f9f6dae8c4788d/ag-grid/package.json"
@@ -698,7 +724,7 @@
           "slug": "microsoft/MarS",
           "spdx": "MIT",
           "status": "earned_trigger_watch",
-          "trigger": "generative L2 market simulation (OSI winner replacing un-licensed LOBS5)"
+          "trigger": "Generative order book simulation with independently licensed market data"
         },
         {
           "slug": "cvxgrp/cvxportfolio",
@@ -1241,7 +1267,7 @@
           "spdx": "MIT",
           "zero_cdp": true,
           "status": "reference_only_watch",
-          "trigger": "Curated MIT Pine Script reference directory (distinct from PineCoders GPL-2.0/GPL-3.0 repos excluded from src/)"
+          "trigger": "MIT Pine Script reference directory. The GPL repositories listed in the PineCoders audit remain excluded from src/."
         },
         {
           "slug": "pinecoders/pynescript",
@@ -1390,9 +1416,10 @@
         },
         {
           "repo": "alpacahq/backtrader",
-          "spdx": "GPL-3.0",
+          "spdx": "GPL-3.0-or-later",
+          "license_evidence": "https://github.com/alpacahq/backtrader/blob/61009ba21ec7db254de48fad7226f33d008917f3/backtrader/__init__.py#L8-L10",
           "archived": true,
-          "reason": "Archived GPL-3.0 fork of banned backtrader"
+          "reason": "Archived fork of backtrader, excluded by project policy."
         },
         {
           "repo": "alpacahq/Lean",
@@ -1527,8 +1554,16 @@
           "role": "Study reference for modular Pine Script v6 library organization (zero unverified signal adoption)"
         }
       ],
+      "pinecoders_license_sources": [
+        "https://github.com/pinecoders/pine-utils/blob/659deb224d2ddee8031db82798fed0830fbbd712/LICENSE",
+        "https://github.com/pinecoders/tradingview-pinescript-indicators/blob/8385cc421888bbf31f36407195796bc0eabafb19/LICENSE",
+        "https://github.com/pinecoders/pinescript-cheatsheet/blob/4951770ad6d780b2a3c328e59d20496df189bf0d/LICENSE",
+        "https://github.com/pinecoders/pine-script-mode/blob/f8c8ae596ca6296b9d5f618ff5b82c223d007ed5/LICENSE",
+        "https://github.com/pinecoders/vim-pine-script/blob/565c9bde7af47dfc503808f634f1976df16d4f86/LICENSE",
+        "https://github.com/pinecoders/sublime-pine/blob/3d62f5edbd435d772303d275bab92ddb3f1e7a06/LICENSE"
+      ],
       "excluded_firewall": [
-        "GPL-2.0 / GPL-3.0 strong copyleft PineCoders repos excluded from src/: pinecoders/pine-utils (GPL-3.0), pinecoders/tradingview-pinescript-indicators (GPL-3.0), pinecoders/pinescript-cheatsheet (GPL-3.0), pinecoders/pine-script-mode (GPL-2.0), pinecoders/vim-pine-script (GPL-2.0), pinecoders/sublime-pine (GPL-3.0)",
+        "Exclude the PineCoders GPL repositories from src/. pine-script-mode and vim-pine-script carry GPL v2 text. pine-utils, tradingview-pinescript-indicators, pinescript-cheatsheet and sublime-pine carry GPL v3 text.",
         "Keep exclusions in rejected_frontier_candidates. An unresolved license or duplicate tool role does not qualify a project for admission.",
         "No CDP :9223, unofficial scraping or external webhook relays. See https://www.tradingview.com/mcp/docs/#terms."
       ]
@@ -1788,7 +1823,7 @@
         "repo": "microsoft/MarS",
         "spdx": "MIT",
         "decision": "earned_trigger_l13_watch",
-        "reason": "Generative LMM L2/L3 order-book market simulator (OSI winner replacing unlicensed peernagy/LOBS5); awaits L3 data"
+        "reason": "Generative order book simulation remains on watch pending access to level 3 data. See the separate LOBS5 code and data assessment in spdx_license_firewall."
       },
       {
         "repo": "bashtage/arch",
@@ -1814,7 +1849,8 @@
       },
       {
         "repo": "mementum/backtrader",
-        "spdx": "GPL-3.0",
+        "spdx": "GPL-3.0-or-later",
+        "license_evidence": "https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/backtrader/__init__.py#L8-L10",
         "decision": "banned_l3",
         "reason": "Excluded by project policy. The upstream license file is https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/LICENSE"
       },
@@ -1859,9 +1895,13 @@
       },
       {
         "repo": "aarjaneiro/QtLean",
-        "spdx": "GPL-3.0",
+        "spdx": "NOASSERTION",
         "decision": "excluded_desktop_ui_overlap",
-        "reason": "Qt desktop GUI for rejected L3 engine"
+        "reason": "Overlapping desktop UI. The root file contains GPL v3 text and the main source header specifies LGPL-3.0-or-later. No single grant asserted.",
+        "verification_sources": [
+          "https://github.com/aarjaneiro/QtLean/blob/1ab9b9daaf60a9bfff74a60c3305fad07ff93abe/LICENSE#L1-L2",
+          "https://github.com/aarjaneiro/QtLean/blob/1ab9b9daaf60a9bfff74a60c3305fad07ff93abe/src/main.cpp#L4-L6"
+        ]
       },
       {
         "repo": "ml4t/diagnostic[dashboard]",
@@ -2006,7 +2046,7 @@
       }
     ],
     "rejected": [
-      "Arize-ai/phoenix (ELv2)",
+      "Arize-ai/phoenix (Elastic-2.0)",
       "DeepEval (Inspect overlap)",
       "ReportPortal (Allure overlap)",
       "pytest-html (Allure 3 overlap)",
@@ -2073,8 +2113,7 @@
           "provider": "ORATS",
           "layer": "L4",
           "phase": "Phase 1 (First Paid Upgrade, ADR-0013)",
-          "spdx": "LicenseRef-Commercial-Data-Feed",
-          "spdx_note": "Proprietary commercial REST/FTP US Equity Options vol-surface data API (no repo code admitted into uv.lock)",
+          "license_evidence": "https://orats.com/data-api",
           "installed_in_uv_lock": false,
           "role": "Optional options data under ADR-0013. No subscription or entitlement verified.",
           "disposition": "optional_paid_additive_l4_data_rail"
@@ -2113,17 +2152,17 @@
         {
           "provider": "ThetaData",
           "layer": "L4",
-          "spdx": "LicenseRef-Commercial-Data-Feed",
+          "license_evidence": "https://www.thetadata.net/subscriber-agreement",
           "installed_in_uv_lock": false,
-          "role": "Prosumer US Equity Options historical/intraday tick runner-up to Phase-1 ORATS and Phase-3 Databento OPRA (ADR-0013/ADR-0016)",
+          "role": "US options data alternative under ADR-0013 and ADR-0016. No subscription or entitlement verified.",
           "disposition": "evaluated_runner_up_not_primary"
         },
         {
           "provider": "Cboe LiveVol",
           "layer": "L4",
-          "spdx": "LicenseRef-Commercial-Data-Feed",
+          "license_evidence": "https://datashop.cboe.com/livevol-pro",
           "installed_in_uv_lock": false,
-          "role": "Exchange-direct US Equity Options data runner-up to Phase-1 ORATS (ADR-0013/ADR-0016)",
+          "role": "Exchange options data alternative under ADR-0013 and ADR-0016. No subscription or entitlement verified.",
           "disposition": "evaluated_runner_up_not_primary"
         }
       ],
@@ -2168,9 +2207,9 @@
       },
       {
         "repo": "mementum/backtrader",
-        "verified_license": "GPL version 3 license text",
+        "verified_license": "GPL-3.0-or-later",
         "disposition": "banned_l3",
-        "license_evidence": "https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/LICENSE"
+        "license_evidence": "https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/backtrader/__init__.py#L8-L10"
       },
       {
         "repo": "kernc/backtesting.py",

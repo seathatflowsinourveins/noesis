@@ -20,14 +20,15 @@ LEGACY_PATTERN = re.compile(
     r"tier0-quant(?!-falsification)|CLEAN LIVE|sota-live-tv-harness|"
     r"sota_compounding_1000rpm_harness|RTX 4090"
 )
-NON_OSI_REPOS = {
-    "treeverse/lakeFS",
-    "restatedev/restate",
-    "Arize-ai/phoenix",
-    "NX-AI/tirex",
-    "semgrep/semgrep",
-    "peernagy/LOBS5",
-    "PriorLabs/TabPFN",
+# The exclusions include separate data, rule and model terms even when code is OSI.
+EXCLUDED_REPOS = {
+    "treeverse/lakeFS": "BUSL-1.1",
+    "restatedev/restate": "BUSL-1.1",
+    "Arize-ai/phoenix": "Elastic-2.0",
+    "NX-AI/tirex": "NOASSERTION",
+    "semgrep/semgrep": "NOASSERTION",
+    "peernagy/LOBS5": "MIT",
+    "PriorLabs/TabPFN": "Apache-2.0",
 }
 
 
@@ -122,9 +123,9 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
     man_fw_raw = manifest["spdx_license_firewall"]
     assert isinstance(man_fw_raw, list) and len(man_fw_raw) == 7
     man_fw = {entry["repo"] for entry in man_fw_raw}
-    assert len(NON_OSI_REPOS) == 7
-    assert up_fw == NON_OSI_REPOS
-    assert man_fw == NON_OSI_REPOS
+    assert len(EXCLUDED_REPOS) == 7
+    assert up_fw == EXCLUDED_REPOS.keys()
+    assert man_fw == EXCLUDED_REPOS.keys()
 
     for banned_loc_key in (
         "loc_enforcement",
@@ -354,7 +355,7 @@ def test_standalone_skills_zero_yfinance_and_zero_legacy_refs() -> None:
     assert starred["zero_self_invented_hooks"] is True
     assert list(starred["active_winners_by_layer"].keys()) == [f"L{idx}" for idx in range(11)]
     assert len(starred["spdx_license_firewall"]) == 7
-    assert {e["repo"] for e in starred["spdx_license_firewall"]} == NON_OSI_REPOS
+    assert {e["repo"] for e in starred["spdx_license_firewall"]} == EXCLUDED_REPOS.keys()
     assert list(starred["earned_trigger_frontier_l11_to_l15"].keys()) == [
         f"L{idx}" for idx in range(11, 16)
     ]
@@ -1121,7 +1122,7 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall() -> None:
     assert rep["intra_layer_duplicate_winners"] == []
     assert rep["cross_layer_duplicate_winners"] == []
     assert rep["zero_pre_commit_overlap"] is True
-    assert rep["spdx_firewall_count"] == len(NON_OSI_REPOS)
+    assert rep["spdx_firewall_count"] == len(EXCLUDED_REPOS)
     mapped_num, mapped_den = (int(x) for x in str(rep["src_files_mapped_ratio"]).split("/"))
     assert mapped_den >= 13 and mapped_num == mapped_den
     pw_audit = rep["zero_paper_winners_audit"]
@@ -1251,8 +1252,10 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         for layer_doc in sota["earned_trigger_frontier_l11_to_l15"].values()
         for cand in layer_doc.get("candidates", [])
     ]
-    assert len(sota["spdx_license_firewall"]) == 7
-    assert {e["repo"] for e in sota["spdx_license_firewall"]} == NON_OSI_REPOS
+    exclusions = sota["spdx_license_firewall"]
+    assert len(exclusions) == 7
+    assert {e["repo"]: e["spdx"] for e in exclusions} == EXCLUDED_REPOS
+    assert all(e["decision"] == "excluded" for e in exclusions)
     assert (
         sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
             "spdx_license_firewall_preserved_exact_7"
@@ -1268,10 +1271,24 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert hosted["license_evidence"] == "https://www.tradingview.com/mcp/docs/#terms"
     assert "spdx" not in hosted
     tv = sota["official_upstream_org_audit"]["tradingview_and_pinecoders"]
-    [service] = [entry for entry in tv["active_admitted"] if entry.get("endpoint") == endpoint]
+    display_entries = tv["active_admitted"]
+    [service] = [e for e in display_entries if "endpoint" in e]
+    assert service["endpoint"] == endpoint
+    assert "repo" not in service and "alias" not in service
     assert service["license_category"] == hosted["license_category"]
     assert service["license_evidence"] == hosted["license_evidence"]
     assert "spdx" not in service
+    [imports] = [e for e in display_entries if "alias" in e]
+    assert imports["layer"] == "L3_Pine_v6" and imports["verification_sources"]
+    assert "spdx" not in imports and "repo" not in imports
+    assert all("license_category" not in e for e in display_entries if e is not service)
+    repositories = [e for e in display_entries if "repo" in e]
+    assert len(display_entries) == len(repositories) + 2 == 5
+    assert {e["repo"]: e["spdx"] for e in repositories} == {
+        "tradingview/lightweight-charts": "Apache-2.0",
+        "tradingview/fancy-canvas": "MIT",
+        "paulieb89/pinescript-mcp": "MIT",
+    }
     assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
         "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
         "in OSI-verified frontier candidates"
@@ -1347,7 +1364,6 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert not any("QuantLib" in item for item in sidecar["local_sovereign_core"]), (
         "QuantLib is earned-trigger (not in uv.lock) and must not be listed as active core"
     )
-    allowed_sidecar_spdx = permissive_osi_tokens | {"LicenseRef-Commercial-Data-Feed"}
     complements = sidecar["earned_trigger_local_options_pricing_complements"]
     assert any(
         c["repo"] == "lballabio/QuantLib" and c["installed_in_uv_lock"] is False
@@ -1355,7 +1371,8 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     )
     stratum1_rails = sidecar["paid_additive_stratum1_data_rails"]
     rails_by_name = {r["provider"]: r for r in stratum1_rails}
-    orats_rail = next((r for k, r in rails_by_name.items() if "ORATS" in k), None)
+    assert len(stratum1_rails) == len(rails_by_name) == 2
+    orats_rail = rails_by_name["ORATS"]
     db_rail = next((r for k, r in rails_by_name.items() if "Databento" in k), None)
     assert orats_rail is not None and str(orats_rail.get("phase", "")).startswith("Phase 1")
     assert db_rail is not None and str(db_rail.get("phase", "")).startswith("Phase 3")
@@ -1372,8 +1389,8 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert not any("ORATS" in p for p in stratum2_providers), (
         "ORATS belongs in paid_additive_stratum1_data_rails (L4 Phase-1 data rail), not Stratum 2"
     )
-    for entry in (*complements, *stratum1_rails, *stratum2_sidecars):
-        assert str(entry.get("spdx", "")).strip() in allowed_sidecar_spdx, (
+    for entry in (*complements, db_rail, *stratum2_sidecars):
+        assert str(entry.get("spdx", "")).strip() in permissive_osi_tokens, (
             f"Unexpected sidecar SPDX token: {entry}"
         )
 
@@ -1398,9 +1415,16 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
 
     runners_up = sidecar["evaluated_runners_up"]
     runner_names = {r["provider"] for r in runners_up}
-    assert {"ThetaData", "Cboe LiveVol"}.issubset(runner_names)
+    assert runner_names == {"ThetaData", "Cboe LiveVol"}
+    assert len(runner_names) == len(runners_up)
     assert all(r["installed_in_uv_lock"] is False for r in runners_up)
-    assert all(str(r.get("spdx", "")).strip() in allowed_sidecar_spdx for r in runners_up)
+    data_services = [orats_rail, *runners_up]
+    assert all("spdx" not in entry for entry in data_services)
+    assert {entry["provider"]: entry["license_evidence"] for entry in data_services} == {
+        "ORATS": "https://orats.com/data-api",
+        "ThetaData": "https://www.thetadata.net/subscriber-agreement",
+        "Cboe LiveVol": "https://datashop.cboe.com/livevol-pro",
+    }
 
     final_dec = sota["us_equities_options_sota_convergence_audit"][
         "final_llm_native_engine_dashboard_manifest_decision"
