@@ -137,6 +137,7 @@ RANKED_OUTPUT_COLUMNS: Final[tuple[str, ...]] = (
     "daily_chg_pct",
     "intraday_from_open_pct",
     "tod_rvol",
+    "tod_rvol_source",
     "dollar_vol",
     "spread_bps",
     "vol_buildup_ratio",
@@ -232,6 +233,7 @@ class AllMarket5PillarRow(BaseModel):
     daily_chg_pct: float
     intraday_from_open_pct: float
     tod_rvol: float = Field(ge=0.0)
+    tod_rvol_source: Literal["time_of_day", "same_session_minutes", "unknown"] = "unknown"
     dollar_vol: float = Field(ge=0.0)
     spread_bps: float | None = None
     vol_buildup_ratio: float = Field(ge=0.0)
@@ -708,6 +710,7 @@ def _empty_canonical_input_df() -> pl.DataFrame:
             "daily_chg_pct": pl.Float64,
             "intraday_from_open_pct": pl.Float64,
             "tod_rvol": pl.Float64,
+            "tod_rvol_source": pl.String,
             "dollar_vol": pl.Float64,
             "spread_bps": pl.Float64,
             "spread_bps_eff": pl.Float64,
@@ -754,6 +757,7 @@ def _empty_ranked_df() -> pl.DataFrame:
             "daily_chg_pct": pl.Float64,
             "intraday_from_open_pct": pl.Float64,
             "tod_rvol": pl.Float64,
+            "tod_rvol_source": pl.String,
             "dollar_vol": pl.Float64,
             "spread_bps": pl.Float64,
             "vol_buildup_ratio": pl.Float64,
@@ -890,11 +894,22 @@ def prepare_canonical_input_frame(
 
         intra_open = _safe_float(raw.get("intraday_from_open_pct"), 0.0)
 
+        # Keep the existing scoring precedence. A re-ranked row already carries
+        # its source, while older ranked files cannot prove how the value arose.
         tod_rvol = _safe_opt_float(raw.get("tod_rvol"))
+        source = raw.get("tod_rvol_source", "unknown" if "market_rank" in raw else "time_of_day")
         if tod_rvol is None:
             tod_rvol = _safe_opt_float(vb.get("tod_rvol"))
+            source = vb.get("tod_rvol_source", "time_of_day")
         if tod_rvol is None:
             tod_rvol = _safe_opt_float(raw.get("rvol"))
+            source = "same_session_minutes"
+        if (
+            tod_rvol is None
+            or tod_rvol < 0
+            or source not in ("time_of_day", "same_session_minutes")
+        ):
+            source = "unknown"
         tod_rvol_val = max(0.0, tod_rvol if tod_rvol is not None else 0.0)
 
         dollar_vol = max(0.0, _safe_float(raw.get("dollar_vol"), 0.0))
@@ -1041,6 +1056,7 @@ def prepare_canonical_input_frame(
             "daily_chg_pct": daily_chg,
             "intraday_from_open_pct": intra_open,
             "tod_rvol": tod_rvol_val,
+            "tod_rvol_source": source,
             "dollar_vol": dollar_vol,
             "spread_bps": raw_spread,
             "spread_bps_eff": spread_eff,
@@ -1204,7 +1220,12 @@ def _merge_canonical_rows(base: dict[str, Any], incoming: dict[str, Any]) -> dic
         merged["stage"] = incoming["stage"]
     if merged["price_tier"] == "UNKNOWN" and incoming["price_tier"] != "UNKNOWN":
         merged["price_tier"] = incoming["price_tier"]
-    for pos_key in ("last_price", "tod_rvol", "dollar_vol"):
+    if merged["tod_rvol"] == 0 and (
+        incoming["tod_rvol"] > 0 or merged["tod_rvol_source"] == "unknown"
+    ):
+        merged["tod_rvol"] = incoming["tod_rvol"]
+        merged["tod_rvol_source"] = incoming["tod_rvol_source"]
+    for pos_key in ("last_price", "dollar_vol"):
         if merged[pos_key] <= 0.0 and incoming[pos_key] > 0.0:
             merged[pos_key] = incoming[pos_key]
     if merged["daily_chg_pct"] == 0.0 and incoming["daily_chg_pct"] != 0.0:
@@ -1746,6 +1767,7 @@ SELECT
     daily_chg_pct,
     intraday_from_open_pct,
     tod_rvol,
+    tod_rvol_source,
     dollar_vol,
     spread_bps,
     vol_buildup_ratio,
@@ -2036,6 +2058,13 @@ def _is_valid_ranked_parquet(df: pl.DataFrame) -> bool:
         return False
     if df.is_empty():
         return True
+    if (
+        not df["tod_rvol_source"]
+        .is_in(["time_of_day", "same_session_minutes", "unknown"])
+        .fill_null(False)
+        .all()
+    ):
+        return False
     if any(
         not df[c].drop_nulls().is_finite().all()
         for c, dtype in df.schema.items()
@@ -2539,6 +2568,15 @@ def load_live_all_market_5pillar_snapshot(
         identity.update(observed_snapshots=observed, below_sweep_floor=below)
         content = [(directory / name).read_bytes() for name in _FILES]
         ranked, board = (pl.read_parquet(data) for data in content)
+        if "tod_rvol_source" not in ranked.columns:
+            # Only upgrade the exact previous schema. Keep verification of the
+            # original bytes, generation and receipt below intact.
+            schema = _empty_ranked_df().drop("tod_rvol_source").schema
+            if ranked.schema != schema:
+                return result
+            ranked = ranked.with_columns(pl.lit("unknown").alias("tod_rvol_source")).select(
+                RANKED_OUTPUT_COLUMNS
+            )
         expected = {**identity, "row_count": ranked.height, "board_count": board.height}
         metadata = json.dumps(expected, sort_keys=True)
         for name, data in zip(_FILES, content, strict=True):
@@ -2704,6 +2742,7 @@ _ALL_EXACT_NONNULL_PARITY_COLUMNS: Final[tuple[str, ...]] = (
     "stage",
     "side",
     "session",
+    "tod_rvol_source",
     "avwap_provenance",
     "as_of_utc",
     "scenario_cohort",

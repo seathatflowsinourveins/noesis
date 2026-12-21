@@ -110,6 +110,25 @@ def test_post_visibility_publication(directory, monkeypatch, hour):
     )
     assert seen == [True]
     assert [(directory / f).read_bytes() for f in (RANKED, BOARD)] == before
+    ranked = snapshot["ranked_df"]
+    assert "same_session_minutes" in ranked["tod_rvol_source"].to_list()
+    # Create a prior-schema publication with the real writer and receipt.
+    commit = ranker._commit
+
+    def legacy(path, raw, identity, frame, board, **kwargs):
+        return commit(path, raw, identity, frame.drop("tod_rvol_source"), board, **kwargs)
+
+    monkeypatch.setattr(ranker, "_commit", legacy)
+    _scan(directory, now)
+    assert "tod_rvol_source" not in pl.read_parquet_schema(directory / RANKED)
+    for engine in ("polars", "duckdb"):
+        prior = ranker.load_live_all_market_5pillar_snapshot(
+            directory.parent, now_utc=now, engine=engine
+        )
+        assert prior["source_path"] == "PARQUET_LIVE"
+        restored = prior["ranked_df"]
+        assert set(restored["tod_rvol_source"]) == {"unknown"}
+        assert restored.drop("tod_rvol_source").equals(ranked.drop("tod_rvol_source"))
 
 
 def test_unavailable_and_cli_preservation(directory, capsys):
@@ -269,8 +288,8 @@ def test_replay_count_clock_and_schema_fail_closed(directory, monkeypatch):
 
 
 def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch, capsys):
-    # #421 and #423 share a schema version, but only the current 54-column
-    # file and its matching observations may be rewritten. 977/e34124–26.
+    # #421 and #423 share a schema version. The 51-column file still lacks
+    # the row clock and provenance needed for a rewrite. 977/e34124–26.
     # Keep the full synthetic minute history inside this session.
     cutoff = NOW.replace(minute=31)
     instant = cutoff + timedelta(seconds=3)
@@ -301,7 +320,7 @@ def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch
             os.utime(path, (1, 1))
         snap = load(directory.parent)
         frame = snap["ranked_df"]
-        assert frame.width == 54 and frame.height > 0
+        assert frame.width == 55 and frame.height > 0
         assert snap["as_of_utc"] == instant.isoformat()
         enriched = frame.filter(pl.col("symbol") == "CBRS").row(0, named=True)
         assert enriched["as_of_utc"] == entry["bar_close_utc"]
@@ -332,7 +351,7 @@ def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch
         assert by_symbol["SPY"]["price_observed_at_utc"] == cutoff.isoformat()
         assert by_symbol["SPY"]["last_price"] is None
 
-    legacy = frame.drop("as_of_utc", "scenario_cohort", "avwap_provenance")
+    legacy = frame.drop("as_of_utc", "scenario_cohort", "avwap_provenance", "tod_rvol_source")
     assert legacy.width == 51 and legacy.height > 0
     # A current file timestamp and an updated digest cannot repair an old
     # row clock or make the legacy schema a current publication.
@@ -855,7 +874,7 @@ def test_preserve_both_schema_generations(directory, monkeypatch, capsys):
     _scan(directory)
     ranked, board = (directory / RANKED, directory / BOARD)
     current = pl.read_parquet(ranked)
-    prior = current.drop("as_of_utc", "scenario_cohort", "avwap_provenance")
+    prior = current.drop("as_of_utc", "scenario_cohort", "avwap_provenance", "tod_rvol_source")
     assert current.height == prior.height > 0
     original = ranked.read_bytes()
     movers = directory / MOVERS
@@ -867,9 +886,11 @@ def test_preserve_both_schema_generations(directory, monkeypatch, capsys):
             for p in (ranked, board)
         ]
 
-    for width in (51, 54):
+    for width in (51, 54, 55):
         if width == 51:
             prior.write_parquet(ranked)
+        elif width == 54:
+            current.drop("tod_rvol_source").write_parquet(ranked)
         else:
             ranked.write_bytes(original)
         before = evidence()
