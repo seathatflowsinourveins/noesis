@@ -1,6 +1,6 @@
 {
   "schema": "tier0.upstream-skills-lock.v1",
-  "generated_at_utc": "2026-11-23T13:45:06.230586Z",
+  "generated_at_utc": "2026-12-21T14:43:10Z",
   "policy": "UPSTREAM_FIRST_ZERO_OVERLAP_SKILLS",
   "skills_count": 46,
   "skills": [
@@ -39,7 +39,7 @@
     },
     {
       "skill": "dagster-docs-skill",
-      "origin": "UPSTREAM_VERBATIM",
+      "origin": "UPSTREAM_LOCAL_ADAPTATION",
       "upstream_repo": "https://github.com/dagster-io/dagster",
       "commit_sha": "939bd1ea940e326044090aa4f25b79962c9c3fd4",
       "license": "Apache-2.0",
@@ -51,8 +51,18 @@
         "pipeline",
         "orchestration"
       ],
-      "skill_sha256": "6c5d104bcae6d29acb046ec4c26d41e0e26976971969c5df3067b9f3a3c7c40f",
-      "dir_sha256": "7a2bcd427c18da51c107a372975dd585737587e4650e21a0f793139461f43792"
+      "local_adaptation": {
+        "kind": "frontmatter_only",
+        "adapted_fields": [
+          "name"
+        ],
+        "body_preserved": true,
+        "reason": "Rename dagster-docs to dagster-docs-skill to match the local skill directory.",
+        "upstream_skill_sha256": "dab1322ee32d9acf95bdc87012093fc96a1c1217058fbc3c447db82c448fcfca",
+        "upstream_body_sha256": "93586e345f8aa95ab5a69476a4ff935a439a4fb06677dad34434e495a54c273f"
+      },
+      "skill_sha256": "f13963ffcfeb9b0b7dae1394e98591515f89e6a1587d511f763467f7f1707f57",
+      "dir_sha256": "1b13223b4926965421bdc6555dfefe1cc64f8d93f49d283160fb3d471dbd7aa2"
     },
     {
       "skill": "drawdown-circuit-breaker",
@@ -116,12 +126,12 @@
         "upstream_description_chars": 1170,
         "local_description_chars": 794
       },
-      "skill_sha256": "4cf5b1a68fb228b7f88af61add0d04fc32b85ab06d2e4f7f1bffb902d6294b69",
-      "dir_sha256": "0f8ee09363fc6147c839a474c4ca795ddbe6d126d24edcfb72bf311a135805cf"
+      "skill_sha256": "37dc2b0aa08ad2938fa22baba245d2fa44be150b91800a05b4ca6fb2c0ce86ec",
+      "dir_sha256": "e0fc456e02018d1bc881e1c5fd349694781e3aded65cf63a790153b7d0e3588a"
     },
     {
       "skill": "finos-develop-plugins",
-      "origin": "UPSTREAM_VERBATIM",
+      "origin": "UPSTREAM_LOCAL_ADAPTATION",
       "upstream_repo": "https://github.com/openbq-org/finos-workspace",
       "commit_sha": "a0047d50d97c8db901eb802a224da890866dafba",
       "license": "Apache-2.0",
@@ -134,8 +144,18 @@
         "ag-grid",
         "dashboard"
       ],
-      "skill_sha256": "73c3e6178f77d5f464c3dccd1379bcb5caafc19c1f9c061579f361476f7b76ed",
-      "dir_sha256": "84e9b567cc7a7060306361cf62080a35bea1bdc5d3335ad606cb14fa9bb04a7b"
+      "local_adaptation": {
+        "kind": "frontmatter_only",
+        "adapted_fields": [
+          "name"
+        ],
+        "body_preserved": true,
+        "reason": "Rename develop-plugins to finos-develop-plugins to match the local skill directory.",
+        "upstream_skill_sha256": "909c8184f8c5ade65956fda92c0a101717f5b75d86316827c6799aad66831062",
+        "upstream_body_sha256": "1e10ee2c1ad324ac483a7c2797dbae7a1116c1d42c13aacf7625818ecd69eca6"
+      },
+      "skill_sha256": "280ecd36aae138bbaeddb61305d880eeed571cb0b44165da69daa2580843bc65",
+      "dir_sha256": "3344af208fe4c8e0294cfc1cae018bffaeb02e7be08db0cd8dbbdef9aabfd39c"
     },
     {
       "skill": "ftd-detector",
@@ -259,7 +279,7 @@
     },
     {
       "skill": "ml4t-backtest-tearsheet",
-      "origin": "UPSTREAM_VERBATIM",
+      "origin": "UPSTREAM_LOCAL_ADAPTATION",
       "upstream_repo": "https://github.com/ml4t/skills",
       "commit_sha": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
       "license": "Apache-2.0",
@@ -272,8 +292,18 @@
         "quantstats",
         "nautilus"
       ],
-      "skill_sha256": "9670bcaa96ac48c3d548e1408069df5a4f3795cc86e9037bd9102b817381142d",
-      "dir_sha256": "d384516befb6f9901b2d6dbbba882c7939b3b21c5fbc6720a12b4fed6e2d8797"
+      "local_adaptation": {
+        "kind": "frontmatter_only",
+        "adapted_fields": [
+          "name"
+        ],
+        "body_preserved": true,
+        "reason": "Rename ml4t-tearsheet to ml4t-backtest-tearsheet to match the local skill directory.",
+        "upstream_skill_sha256": "dc409793ec913bfae569dad7ce9ffdca67b10969bada661d7c5e6b7b821d37f5",
+        "upstream_body_sha256": "20911fc3f29d233de56c96fcbcb84bed89e14f59e4eb4c9b4fddbf30c7c26462"
+      },
+      "skill_sha256": "7c3bd493a6772e7955941027bb28d4e135d759952702d4d540c7aef67c3fda9c",
+      "dir_sha256": "c383711f556bd15716381f55ca6176eaf68b6fec8bb2ed1fc10916b30fbf38c3"
     },
     {
       "skill": "ml4t-causal-identification",
@@ -463,7 +493,7 @@
       "upstream_repo": "https://github.com/stablyai/orca",
       "commit_sha": "6d1c1d05c733b7ba27685e586c5b0e9927803654",
       "license": "MIT",
-      "source_rel_path": ".claude/skills/orca-cli/SKILL.md",
+      "source_rel_path": "skills/orca-cli/SKILL.md",
       "keywords": [
         "orca",
         "worktree",
@@ -498,7 +528,7 @@
       "upstream_repo": "https://github.com/stablyai/orca",
       "commit_sha": "6d1c1d05c733b7ba27685e586c5b0e9927803654",
       "license": "MIT",
-      "source_rel_path": ".claude/skills/orchestration/SKILL.md",
+      "source_rel_path": "skills/orchestration/SKILL.md",
       "keywords": [
         "orca",
         "worker",
@@ -684,8 +714,8 @@
         "inspect",
         "code-intel"
       ],
-      "skill_sha256": "a473f3800f0b4eeb56ab54a757279cfa081b0f349e11c7cf214d6a1a2886576d",
-      "dir_sha256": "de87a20caa3634366561f66e19827cd29627729af1f466bc24ee3e42dbd7bb70"
+      "skill_sha256": "92d9043ef37e76a12d41aba41c04d65400d805af2ae6a6fee90b1ef76ef176b5",
+      "dir_sha256": "e307e8c9e34d17840c4f364e4be0e869b1e928b1c9f7880978faf387e452386b"
     },
     {
       "skill": "tier0-quant-falsification",
@@ -703,8 +733,8 @@
         "risk",
         "pit"
       ],
-      "skill_sha256": "22ece1ab523f06db8425b290180cef7ece615d5bc19cd22ef4dad39c1356d2ae",
-      "dir_sha256": "2ce7da6fc4f2cc41ae6bca170f7a9d81b60b319f920633d159e9e84c6db1a4f7"
+      "skill_sha256": "d1f50c24b1e3f18a8a42695fbba62ba37a4fbb596ad81ee64deae19653736cd3",
+      "dir_sha256": "6f1a04978749cfe72f9b6c99b136aa9983fc33a0a08cd4fc56331529c9361803"
     },
     {
       "skill": "tier0-upstream-convergence",
@@ -726,8 +756,8 @@
         "upstream",
         "zensical"
       ],
-      "skill_sha256": "9d7ec21d08ba3a2c8df2303151c2f4d8bd19f68347f46f72e7dddc755f0f5ca6",
-      "dir_sha256": "a83390b2d2b448783ef2836d5b55ebdc2c85e10fd028a7851fbd0754c4c5b777"
+      "skill_sha256": "47b6d62140694e2186062e0b0992812635c8b8dbf42b0b1f60a0d956342b6822",
+      "dir_sha256": "8c5737c78a83c311a4d8183ecd2486f5143d4fa3ba9dd47598a48857c91c6dc9"
     },
     {
       "skill": "tier0-upstream-dashboards-and-observability",
@@ -746,8 +776,8 @@
         "tearsheet",
         "duckdb"
       ],
-      "skill_sha256": "c02e4e3092fe9d385655763178b4c015dc3dc9a3075b8f52f2ae445dd32bd9d0",
-      "dir_sha256": "ae408439fa6a6744805faadfdca24f2e9c7094b09f62e2d8ef447fa6498dd113"
+      "skill_sha256": "3259322e421f674cc3f7997a2940321031a9bcad6d797ef6b1c757cef4d6dc77",
+      "dir_sha256": "cee0e08c8dd07b6bddb60edb0c5ce4ad0c3b19df240059556ef0304d962d333b"
     },
     {
       "skill": "trading-skills-navigator",
@@ -835,5 +865,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "a8cd4c75d295bc13ea9fb9f0892a4859800fffe7435554f8861512b32acd05d9"
+  "lock_sha256": "fc39b01438f373c27210e890ff30e2678cb47470c56449ce83eea4abeea5afbe"
 }

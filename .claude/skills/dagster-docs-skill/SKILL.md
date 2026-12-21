@@ -1,4 +1,5 @@
 ---
+# Noesis changed the upstream name in this header. See ../NOTICE.
 name: dagster-docs-skill
 description:
   Expert guidance for writing documentation for the Dagster docs website. ALWAYS use before creating or updating
