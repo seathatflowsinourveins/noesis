@@ -46,6 +46,14 @@ FROZEN_DEBT_ALLOWLIST: frozenset[str] = frozenset(
         "scripts/run_promptfoo_live.py",
     }
 )
+FROZEN_DEBT_MAX_LOC_CEILING: dict[str, int] = {
+    "evals/banked_api_sota/planner.py": 2164,
+    "evals/jev_decision_engine.py": 6095,
+    "evals/pr_review_eval_v2/ast_diff_context.py": 927,
+    "evals/pr_review_eval_v2/meter_and_grade.py": 823,
+    "scripts/orca_account_failover.py": 5035,
+    "scripts/run_promptfoo_live.py": 1621,
+}
 REQUIRED_DEBT_REPLACEMENT_TARGETS: frozenset[str] = frozenset(
     {
         "alibaba/open-code-review",
@@ -610,6 +618,10 @@ def validate_self_invention_debt_register(
                 actual_loc = runner_path.read_bytes().count(b"\n")
                 if actual_loc > max_loc:
                     errors.append(f"debt_runner_exceeds_max_loc:{rel}:{actual_loc}>{max_loc}")
+            if rel in FROZEN_DEBT_MAX_LOC_CEILING and max_loc > FROZEN_DEBT_MAX_LOC_CEILING[rel]:
+                errors.append(
+                    f"debt_runner_max_loc_exceeds_ceiling:{rel}:{max_loc}>{FROZEN_DEBT_MAX_LOC_CEILING[rel]}"
+                )
 
     if seen_paths != FROZEN_DEBT_ALLOWLIST:
         missing_from_reg = sorted(FROZEN_DEBT_ALLOWLIST - seen_paths)
@@ -691,9 +703,14 @@ def validate_self_invention_debt_register(
                     errors.append(f"invalid_base_debt_runner_entry:{base_idx}")
                     continue
                 base_paths.add(base_entry["path"])
-                base_ml = base_entry.get("max_loc")
-                if not isinstance(base_ml, bool) and isinstance(base_ml, int) and base_ml > 0:
-                    base_max_loc_by_path[base_entry["path"]] = base_ml
+                if "max_loc" in base_entry:
+                    base_ml = base_entry.get("max_loc")
+                    if isinstance(base_ml, bool) or not isinstance(base_ml, int) or base_ml <= 0:
+                        errors.append(
+                            f"invalid_base_debt_runner_max_loc:{base_entry['path']}:{base_ml!r}"
+                        )
+                    else:
+                        base_max_loc_by_path[base_entry["path"]] = base_ml
             reintroduced = sorted(seen_paths - base_paths)
             if reintroduced:
                 errors.append(f"debt_runner_reintroduced_vs_base:{reintroduced}")
@@ -743,6 +760,8 @@ def validate_self_invention_debt_register(
 
     if "laude-institute/rev-engine" in primary_targets:
         errors.append("dropped_target_in_primary_replacement_targets:laude-institute/rev-engine")
+    if "laude-institute/rev-engine" in runner_targets:
+        errors.append("dropped_target_in_runner_replacement_targets:laude-institute/rev-engine")
     if runners:
         missing_primary = sorted(REQUIRED_DEBT_REPLACEMENT_TARGETS - primary_targets)
         if missing_primary:
@@ -2325,4 +2344,45 @@ def test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent() -> Non
     _require(
         "pr-agent" in tokens_nested,
         f"Nested $(...)#suffix hid pr-agent! tokens={tokens_nested}",
+    )
+
+
+def test_w63_negative_max_loc_ceiling_malformed_base_and_rev_engine() -> None:
+    """Wave 136 PR-5: fail closed on uncapped max_loc, malformed base max_loc, and rev-engine."""
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
+
+    # 1. Excess max_loc fails even against uncapped legacy base
+    doc_hi = copy.deepcopy(upstream_doc)
+    doc_hi["self_invention_debt_register"]["runners"][0]["max_loc"] = 999999
+    errs_hi = validate_self_invention_debt_register(
+        doc_hi, REPO_ROOT, valid_adrs, require_base=False
+    )
+    _require(
+        any(e.startswith("debt_runner_max_loc_exceeds_ceiling:") for e in errs_hi),
+        str(errs_hi),
+    )
+
+    # 2. Malformed base max_loc (bool True) fails closed
+    bad_base = copy.deepcopy(upstream_doc["self_invention_debt_register"])
+    bad_base["runners"][0]["max_loc"] = True
+    errs_bb = validate_self_invention_debt_register(
+        upstream_doc, REPO_ROOT, valid_adrs, base_debt_register=bad_base
+    )
+    _require(
+        any(e.startswith("invalid_base_debt_runner_max_loc:") for e in errs_bb),
+        str(errs_bb),
+    )
+
+    # 3. Reintroducing rev-engine in active runner replacement_targets fails closed
+    doc_rev = copy.deepcopy(upstream_doc)
+    doc_rev["self_invention_debt_register"]["runners"][0]["replacement_targets"].append(
+        "laude-institute/rev-engine"
+    )
+    errs_rev = validate_self_invention_debt_register(
+        doc_rev, REPO_ROOT, valid_adrs, require_base=False
+    )
+    _require(
+        "dropped_target_in_runner_replacement_targets:laude-institute/rev-engine" in errs_rev,
+        str(errs_rev),
     )
