@@ -1426,6 +1426,23 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     assert mlflow == research["mcpServers"]["mlflow"]
     assert mlflow["type"] == "stdio"
     assert mlflow["command"] == "uvx"
+    assert mlflow["args"] == [
+        "--isolated",
+        "--no-build",
+        "--python",
+        "3.13",
+        "--exclude-newer",
+        "2026-12-14T04:15:00Z",
+        "--from",
+        "mlflow-skinny[mcp]==3.18.1",
+        "--with",
+        "fastmcp==3.4.15",
+        "--with",
+        "mcp==1.30.0",
+        "mlflow",
+        "mcp",
+        "run",
+    ]
     assert mlflow["env"]["MLFLOW_MCP_TOOLS"] == "experiments,runs"
     assert mlflow["env"]["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:15000"
     assert mlflow["env"]["MLFLOW_TRACKING_DISABLE_TELEMETRY"] == "true"
