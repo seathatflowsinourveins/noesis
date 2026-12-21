@@ -2735,6 +2735,9 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
         'or sport = :8796 or sport = :9223 )\' 2>&1)" || [[ -n "$ss_out" ]]; then'
     ) in prod_body
     assert "ss -lntH | grep" not in prod_body
+    for recipe in ("compounding-loop-once", "live-self-check"):
+        guard = _extract_just_os_recipe(just_text, recipe, "unix")
+        assert f"{recipe} FAIL: cannot exclude" in guard
     for port in ("4001", "7496", "8798", "8796", "9223"):
         assert port in prod_body, port
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in prod_body
@@ -3028,6 +3031,15 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "commit", "-m", "full update")
     git(seed, "push", "origin", "main")
 
+    for reply in ("exit 2", "echo 'permission denied' >&2", "echo 'LISTEN 0 1 127.0.0.1:7496'"):
+        write_shim("ss", reply)
+        blocked = run_sync("dry-run", pgrep_rc=0, docker_up_fails=0)
+        assert blocked.returncode != 0
+        assert "prod-sync FAIL: cannot exclude" in blocked.stderr
+        assert "PROD_SYNC_DRY_RUN_OK" not in blocked.stdout
+        assert log_file.read_text(encoding="utf-8") == ""
+
+    write_shim("ss", "exit 0")
     dry = run_sync("dry-run", pgrep_rc=0, docker_up_fails=0)
     assert dry.returncode == 0, dry.stderr
     assert "PROD_SYNC_DRY_RUN_OK=1" in dry.stdout

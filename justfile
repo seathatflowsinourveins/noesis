@@ -3851,7 +3851,7 @@ compound-early-movers *args:
 # Run one fail-closed paper-only non-stop compounding cycle (systemd/Dagster single-tick entrypoint)
 [unix]
 compounding-loop-once *args:
-    ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 or sport = :9223 )' 2>&1)" || exit 1; test -z "$ss_out"
+    if ! ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 or sport = :9223 )' 2>&1)" || [[ -n "$ss_out" ]]; then echo "compounding-loop-once FAIL: cannot exclude a live broker or CDP listener" >&2; exit 1; fi
     FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once {{args}}
 
 # Run one fail-closed paper-only non-stop compounding cycle (systemd/Dagster single-tick entrypoint)
@@ -4134,7 +4134,7 @@ live-release *pytest_selection:
 [unix]
 live-self-check *args:
     bash scripts/live_release.sh --verify
-    ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 )' 2>&1)" || exit 1; test -z "$ss_out"
+    if ! ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 )' 2>&1)" || [[ -n "$ss_out" ]]; then echo "live-self-check FAIL: cannot exclude a live broker listener" >&2; exit 1; fi
     cd "$(readlink -f "$HOME/tier0-live-releases/current")" && PYTHONPATH="$PWD/src" "{{wsl_venv}}/bin/python" -P -B -c 'import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))' tier0_sota src
     cd "$(readlink -f "$HOME/tier0-live-releases/current")" && FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --live-self-check {{args}}
 
@@ -4149,7 +4149,7 @@ live-up *args:
     #!/usr/bin/env bash
     set -euo pipefail
     bash scripts/live_release.sh --verify
-    ss_out="$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 )' 2>&1)" || exit 1; test -z "$ss_out"
+    test -z "$(ss -lntH | grep -E ':(4001|7496|8798|8796)\b' || true)"
     release_dir="$(readlink -f "$HOME/tier0-live-releases/current")"
     cd "$release_dir"
     PYTHONPATH="$PWD/src" "{{wsl_venv}}/bin/python" -P -B -c 'import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))' tier0_sota src
