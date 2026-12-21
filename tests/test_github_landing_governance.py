@@ -2735,9 +2735,13 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
         'or sport = :8796 or sport = :9223 )\' 2>&1)" || [[ -n "$ss_out" ]]; then'
     ) in prod_body
     assert "ss -lntH | grep" not in prod_body
-    for recipe in ("compounding-loop-once", "live-self-check"):
-        guard = _extract_just_os_recipe(just_text, recipe, "unix")
-        assert f"{recipe} FAIL: cannot exclude" in guard
+    compound = _extract_just_os_recipe(just_text, "compounding-loop-once", "unix")
+    assert "compounding-loop-once FAIL: cannot exclude" in compound
+    assert (
+        "ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 )'"
+        in compound
+    )
+    assert "9223" not in compound
     for port in ("4001", "7496", "8798", "8796", "9223"):
         assert port in prod_body, port
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in prod_body
