@@ -1410,6 +1410,8 @@
     "ops/systemd/tier0-wsl-24x5-daemon.timer",
     "orca.yaml",
     "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+    "policy/e2e_evidence.rego",
+    "policy/e2e_evidence_test.rego",
     "policy/input.jq",
     "policy/live_surface.rego",
     "policy/live_surface_test.rego",
