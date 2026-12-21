@@ -1637,6 +1637,39 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         str(errs_dropped),
     )
 
+    # 9. Wave 136 PR-5: fail closed on uncapped max_loc, malformed base max_loc, and rev-engine.
+    doc_hi = copy.deepcopy(base_doc)
+    doc_hi["self_invention_debt_register"]["runners"][0]["max_loc"] = 999999
+    errs_hi = validate_self_invention_debt_register(
+        doc_hi, REPO_ROOT, valid_adrs, require_base=False
+    )
+    _require(
+        any(e.startswith("debt_runner_max_loc_exceeds_ceiling:") for e in errs_hi),
+        str(errs_hi),
+    )
+
+    bad_base = copy.deepcopy(base_doc["self_invention_debt_register"])
+    bad_base["runners"][0]["max_loc"] = True
+    errs_bb = validate_self_invention_debt_register(
+        base_doc, REPO_ROOT, valid_adrs, base_debt_register=bad_base
+    )
+    _require(
+        any(e.startswith("invalid_base_debt_runner_max_loc:") for e in errs_bb),
+        str(errs_bb),
+    )
+
+    doc_rev = copy.deepcopy(base_doc)
+    doc_rev["self_invention_debt_register"]["runners"][0]["replacement_targets"].append(
+        "laude-institute/rev-engine"
+    )
+    errs_rev = validate_self_invention_debt_register(
+        doc_rev, REPO_ROOT, valid_adrs, require_base=False
+    )
+    _require(
+        "dropped_target_in_runner_replacement_targets:laude-institute/rev-engine" in errs_rev,
+        str(errs_rev),
+    )
+
 
 @pytest.mark.parametrize(
     ("repo_slug", "pkg_token"),
@@ -2344,45 +2377,4 @@ def test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent() -> Non
     _require(
         "pr-agent" in tokens_nested,
         f"Nested $(...)#suffix hid pr-agent! tokens={tokens_nested}",
-    )
-
-
-def test_w63_negative_max_loc_ceiling_malformed_base_and_rev_engine() -> None:
-    """Wave 136 PR-5: fail closed on uncapped max_loc, malformed base max_loc, and rev-engine."""
-    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
-    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
-
-    # 1. Excess max_loc fails even against uncapped legacy base
-    doc_hi = copy.deepcopy(upstream_doc)
-    doc_hi["self_invention_debt_register"]["runners"][0]["max_loc"] = 999999
-    errs_hi = validate_self_invention_debt_register(
-        doc_hi, REPO_ROOT, valid_adrs, require_base=False
-    )
-    _require(
-        any(e.startswith("debt_runner_max_loc_exceeds_ceiling:") for e in errs_hi),
-        str(errs_hi),
-    )
-
-    # 2. Malformed base max_loc (bool True) fails closed
-    bad_base = copy.deepcopy(upstream_doc["self_invention_debt_register"])
-    bad_base["runners"][0]["max_loc"] = True
-    errs_bb = validate_self_invention_debt_register(
-        upstream_doc, REPO_ROOT, valid_adrs, base_debt_register=bad_base
-    )
-    _require(
-        any(e.startswith("invalid_base_debt_runner_max_loc:") for e in errs_bb),
-        str(errs_bb),
-    )
-
-    # 3. Reintroducing rev-engine in active runner replacement_targets fails closed
-    doc_rev = copy.deepcopy(upstream_doc)
-    doc_rev["self_invention_debt_register"]["runners"][0]["replacement_targets"].append(
-        "laude-institute/rev-engine"
-    )
-    errs_rev = validate_self_invention_debt_register(
-        doc_rev, REPO_ROOT, valid_adrs, require_base=False
-    )
-    _require(
-        "dropped_target_in_runner_replacement_targets:laude-institute/rev-engine" in errs_rev,
-        str(errs_rev),
     )
