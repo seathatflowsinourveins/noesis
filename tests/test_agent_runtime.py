@@ -1045,8 +1045,13 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         assert {"action": action, "resource": "*", "effect": "deny"} in permissions
 
     assert "https://www.tradingview.com/mcp/docs/) (read 2026-12-20)" in adr
-    for document in (lane_texts["half-auto-tv"], adr):
-        visible = _LANE_HTML_COMMENT_RE.sub("", document)
+    tv_lane = _LANE_HTML_COMMENT_RE.sub("", lane_texts["half-auto-tv"])
+    adr_limits = (
+        _LANE_HTML_COMMENT_RE.sub("", adr)
+        .partition("## TradingView MCP access and limits\n")[2]
+        .partition("\n## ")[0]
+    )
+    for visible in (tv_lane, adr_limits):
         for term in (
             "TradingView is display only (TradingView Terms of Use section 3).",
             "No automated access outside the official TradingView interfaces "
@@ -1060,10 +1065,24 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
             'including the mcp for llm native sota workflow"',
             "TradingView MCP access is limited to `lane-tv` "
             "(`tv-pine-specialist` with `.claude/mcp-lanes/tv.mcp.json`)",
-            "`NOESIS-TV-META` and `NOESIS-EARLY-MOVERS` (the trading lead)",
+            "`NOESIS-TV-META` and `NOESIS-EARLY-MOVERS` (the trading lead). "
+            "These two bots may use the MCP only to view charts, layouts and alerts, "
+            "never to decide trades.",
             "All other WSL bots, chats, workers, and subagents remain barred.",
+            "Use the TradingView MCP only to answer the owner's own requests "
+            "and show the owner the results.",
+            "Never store or share MCP data, download it in bulk, collect it into datasets "
+            "or use it to train models.",
+            "Exclude MCP data from Sim, Paper, all compounding manifests and every trading "
+            "decision ([TradingView MCP terms](https://www.tradingview.com/mcp/docs/), "
+            "read 2026-12-21).",
         ):
             assert term in visible
+    step_three = tv_lane.partition("\n3. ")[2].partition("\n4. ")[0]
+    assert (
+        "Feed only our own ticket telemetry into Sim/Paper compounding manifests "
+        "(`MLflow`/`XERJ`). Never include TradingView MCP data." in step_three
+    )
 
 
 def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
