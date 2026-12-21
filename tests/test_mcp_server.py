@@ -3162,13 +3162,49 @@ def test_personal_tradingview_endpoint_left_every_shared_profile_and_launcher() 
     shared = [*_project_mcp_config_files(), REPO_ROOT / ".codex" / "config.toml"]
     shared += sorted((REPO_ROOT / ".codex" / "mcp-lanes").glob("*.toml"))
     shared += [REPO_ROOT / "justfile", REPO_ROOT / "orca.yaml"]
+    shared += [
+        REPO_ROOT / "scripts" / "launch_clean_lanes.ps1",
+        REPO_ROOT / "scripts" / "run_multi_runtime_convergence.py",
+    ]
     tv_lane_mcp = REPO_ROOT / ".claude" / "mcp-lanes" / "tv.mcp.json"
+    assert tv_lane_mcp in shared and tv_lane_mcp.is_file()
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        assert len(obj) == len(pairs), "Duplicate JSON keys could mask a second endpoint"
+        return obj
+
+    def check_shared_profile(path: Path, text: str) -> None:
+        if path.suffix == ".json":
+            profile = json.loads(text, object_pairs_hook=unique_object)
+            if path == tv_lane_mcp:
+                tv_servers = profile["mcpServers"]
+                assert tv_servers["tradingview"] == {
+                    "type": "http",
+                    "url": "https://mcp.tradingview.com/mcp",
+                }
+                del tv_servers["tradingview"]
+            text = json.dumps(profile)
+        assert "tradingview-official" not in text.lower(), path
+        assert "mcp.tradingview.com" not in text.lower(), path
+
     for path in shared:
         if path.is_file():
-            text = path.read_text(encoding="utf-8")
-            assert "tradingview-official" not in text, path
-            if path != tv_lane_mcp:
-                assert "mcp.tradingview.com" not in text, path
+            check_shared_profile(path, path.read_text(encoding="utf-8"))
+
+    profile = json.loads(tv_lane_mcp.read_text(encoding="utf-8"))
+    servers = profile["mcpServers"]
+    official = servers["tradingview"]
+    for override in (
+        {"tradingview": {**official, "headers": {}}},
+        {"tradingview": {**official, "type": "sse"}},
+        {"second": official},
+        {"second": {"command": "uvx", "env": {"URL": official["url"]}}},
+    ):
+        with pytest.raises(AssertionError):
+            check_shared_profile(
+                tv_lane_mcp, json.dumps({**profile, "mcpServers": servers | override})
+            )
 
 
 _BLOCK_PROMETHEUS = """
