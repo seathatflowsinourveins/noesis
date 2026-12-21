@@ -216,6 +216,10 @@ def read_joined(
         stamps = [_stable(fd) for fd in fds]
         # Raw bytes only: a digest decodes no column.
         digests = [hashlib.file_digest(fd, "sha256").hexdigest() for fd in fds]
+        # file_digest leaves the stream position unspecified. Darwin fd(4) shares it.
+        # DuckDB uses positional reads for the Parquet scan. Keep the original inode.
+        for fd in fds:
+            fd.seek(0)
         if stamps != [_stable(fd) for fd in fds]:
             raise ValueError("FIT input changed while it was hashed")
         if expected_digests is not None and digests != expected_digests:

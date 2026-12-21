@@ -3421,6 +3421,13 @@ def test_engine_coordination_manifest_active_positions_and_1000rpm_pack_sync(
     assert "https://mcp.tradingview.com/mcp" in quick_md
     assert "pinescript-mcp" in quick_md
     assert "Zero CDP" in quick_md
+    guide = (REPO_ROOT / "src/tier0_sota/tv/REVIEW.md").read_text(encoding="utf-8")
+    for text in (quick_md, guide):
+        assert "lane-tv" in text and "tv.mcp.json" in text
+        assert "delete_alert" in text and "delete_watchlist" in text
+        assert "remove_from_watchlist" in text
+        assert "no webhook" in text.lower()
+        assert "Do not launch shared profiles that include it" not in text
 
     tv_sh = (Path(__file__).resolve().parents[1] / "scripts" / "tv_console.sh").read_text(
         encoding="utf-8"
@@ -3643,7 +3650,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
     assert wl_payload["zero_cdp"] is True and wl_payload["paper_only"] is True
     assert wl_payload["semi_auto_confirmed"] is False
     assert wl_payload["live_execution_enabled"] is False and wl_payload["qty"] == 1
-    assert wl_payload["mcp_optional_user_ide_oauth_only"] is True
+    assert "mcp_optional_user_ide_oauth_only" not in wl_payload
     assert wl_payload["mcp_live_runtime_dependency"] is False
     assert wl_payload["watchlists"]["active"]["watchlist_id"] == "357504680"
     assert wl_payload["watchlists"]["active"]["name"] == "tier0_sota_tv_movers_first_live"
@@ -3958,19 +3965,25 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
         ),
         encoding="utf-8",
     )
+    # Use the field names emitted by scripts/generate_l15_audit.py.
+    audit = {
+        "schema_version": "tier0.l15-formal-supply-chain-audit.v1",
+        "generated_at_utc": "2026-11-25T13:04:45Z",
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "risk_kernel_sha256": hashlib.sha256(
+            (REPO_ROOT / "src/tier0_sota/risk.py").read_bytes()
+        ).hexdigest(),
+        "risk_kernel_sha256_match": True,
+        "z3_formal_proofs": {"all_unsat": True, "proofs_count": 5},
+        "crosshair": {"ok": True, "symbolic_verified": True, "counterexamples": 0},
+        "inspect_ai": {"ok": True, "samples_count": 7},
+        "alertmanager": {"healthy_9093": True},
+        "alertmanager_9093_healthy": True,
+        "skills_lock": {"parity_ok": True, "skills_count": 46, "disk_skills_count": 46},
+    }
     (manifest_dir / "l15_supply_chain_and_formal_audit.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "tier0.l15-formal-supply-chain-audit.v1",
-                "generated_at_utc": "2026-11-25T13:04:45Z",
-                "z3": {"ok": True, "unsat_count": 5, "total": 5},
-                "crosshair": {"ok": True, "symbolic_verified": True, "counterexamples": 0},
-                "inspect_ai": {"ok": True, "passed": 7, "total": 7},
-                "alertmanager": {"healthy": True, "rules_count": 12},
-                "skills": {"ok": True, "locked_skills_count": 46},
-            }
-        ),
-        encoding="utf-8",
+        json.dumps(audit), encoding="utf-8"
     )
 
     doc = refresh_tickets_from_paths(
@@ -4051,6 +4064,39 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert "Dagster Asset Lineage" in quick_md
     assert "starred_frontier_landscape_manifest.json" in quick_md
     assert "l15_supply_chain_and_formal_audit.json" in quick_md
+    assert "Reported locked skills `46`" in quick_md
+    assert "Alertmanager `:9093`" not in quick_md
+    from tier0_sota.tv import tickets as tv
+
+    invalid = tv._summarize_l15_formal_audit(
+        audit
+        | {
+            "skills_lock": {"parity_ok": False, "skills_count": 46},
+            "z3_formal_proofs": {"all_unsat": "false"},
+            "inspect_ai": {"ok": "false"},
+            "crosshair": {"ok": True, "symbolic_verified": True},
+            "alertmanager_9093_healthy": "false",
+        }
+    )
+    assert invalid["locked_skills_count"] is None
+    assert invalid["crosshair_counterexamples"] is None
+    assert not any(
+        invalid[k] for k in ("z3_ok", "inspect_ai_ok", "crosshair_ok", "alertmanager_healthy")
+    )
+    partial = tv.render_tv_layout_quickstart_markdown(
+        layout_bp
+        | {
+            "l15_formal_audit_summary": invalid,
+            "venue_order_handles_summary": {
+                "combined_paper_farm_max_rpm": None,
+                "combined_paper_farm_exit_reserve_rpm": 0,
+            },
+        }
+    )
+    assert "Reported locked skills `unverified`" in partial and "`None` CE" not in partial
+    assert "`unverified rpm`" in partial and "`0 rpm`" in partial
+    assert not tv._summarize_l15_formal_audit(audit | {"schema_version": "unknown"})["present"]
+    assert not tv._summarize_l15_formal_audit(audit | {"risk_kernel_sha256": "0" * 64})["present"]
     assert "PREMARKET_EARLY_IGNITION" in cards_md and "STRONG_BUY" not in cards_md
     assert "AUTO_ADOPTED_EXTERNAL" in tickets_md and "1000 rpm" in tickets_md
 
@@ -4078,7 +4124,12 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     pre_now = datetime(2026, 11, 27, 10, 58, 40, tzinfo=UTC)
     pre_bar_ms = int(datetime(2026, 11, 27, 10, 58, 0, tzinfo=UTC).timestamp() * 1000)
     on_bar_ms = int(datetime(2026, 11, 27, 4, 58, 0, tzinfo=UTC).timestamp() * 1000)
-    from tier0_sota.tv.tickets import _is_session_early_ignition_candidate
+    from tier0_sota.tv.tickets import _is_session_early_ignition_candidate, _scanner_technicals
+
+    # live/scanner.py emits bools for comparisons and numbers for prices and ratios.
+    assert _scanner_technicals(
+        {"technicals": {"above_vwap": 1, "vwap": False, "above_avwap": False, "atr_14": 0}}
+    ) == (None, {"above_avwap": False, "atr_14": 0})
 
     candidate = {
         "symbol": "DRAM",
@@ -4746,6 +4797,18 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
     assert "MCP_CANARY" not in json.dumps(summary)
     assert summary["cloud_watchlist_symbol_count"] is None
     assert summary["pinescript_reference_mcp_status"] == "FAILED"
+    for invalid_ref in ("corrupt", False, []):
+        with subtests.test(invalid_ref=invalid_ref):
+            malformed = {"pinescript_reference_mcp": invalid_ref}
+            reported = tickets._summarize_tv_cloud_mcp_sync(malformed)
+            assert reported["pinescript_reference_mcp_status"] == "FAILED"
+            convergence = tickets.build_tv_upstream_sota_convergence_manifest(
+                {}, tv_cloud_sync=malformed, pine_shas=synced_shas
+            )
+            assert (
+                convergence["mcp_parity"]["local_mcp_parity"]["pinescript_mcp"]["status"]
+                == "FAILED"
+            )
     assert summary["live_execution_enabled"] is None
     assert summary["paper_only"] is None
     local = tickets._detect_local_mcp_parity(
@@ -4790,8 +4853,16 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
         assert valid["mcp_parity"]["local_mcp_parity"][component]["status"] != "VERIFIED_PASS"
     assert attested["cloud_pine_all_sha256_matched"] is True
     assert attested["cloud_pine_compiles"][name]["sha256_matches_cloud"] is True
+    assert attested["cloud_pine_compiles"][name]["status"] == "PASS"
     synced = "VERIFIED_LIVE_CLOUD_SYNC"
     login = dict(ok, cloud_compiler_status=synced)
+    for extreme in ("0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-12:00"):
+        with subtests.test(instant=extreme):
+            assert not tickets._cloud_verification_is_from_today(extreme, now_utc=now)
+            bad_time = {"official_tv_mcp": dict(login, checked_at_utc=extreme)}
+            state, authenticated, _ = tickets._cloud_evidence(baseline, now=now, other=bad_time)
+            assert not authenticated
+            assert state["cloud_compiler_status"] == "FAILED"
     for change, expected in (
         ({}, synced),
         ({"official_tv_mcp": dict(login, authenticated=False)}, "FAILED"),
@@ -4809,6 +4880,8 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
             official = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
             assert official["cloud_compiler_status"] == expected
             assert official["cloud_pine_all_sha256_matched"] is (expected == synced)
+            for row in official["cloud_pine_compiles"].values():
+                assert row["status"] == ("PASS" if expected == synced else "FAILED")
     for change in (
         {"status": "FAILED"},
         {"errors": ["failed"]},
@@ -4836,6 +4909,7 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
                 and official["cloud_pine_sha256_matches_count"] == 0
             )
             assert tickets._summarize_tv_cloud_mcp_sync(cloud)["compiled_pass_count"] == 0
+            assert official["cloud_pine_compiles"][name]["status"] == "FAILED"
     for check in (
         {"scripts": {name: {"status": "FAILED"}}},
         {"official_tv_mcp": {"authenticated": True, "status": "OK"}},
@@ -8548,7 +8622,7 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         sync_receipt=None,
     )
     assert wl["mcp_url"] == "https://mcp.tradingview.com/mcp"
-    assert wl["mcp_optional_user_ide_oauth_only"] is True
+    assert "mcp_optional_user_ide_oauth_only" not in wl
     assert wl["mcp_live_runtime_dependency"] is False
     assert wl["watchlists"]["active"]["watchlist_id"] is None
     assert wl["watchlists"]["alert_bound"]["watchlist_id"] is None
@@ -8560,7 +8634,8 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
     )
     tv_mcp = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
     assert tv_mcp["endpoint"] == "https://mcp.tradingview.com/mcp"
-    assert tv_mcp["optional_user_ide_oauth_only"] is True
+    assert "optional_user_ide_oauth_only" not in tv_mcp
+    assert tv_mcp["transport"] == "streamable_http_oauth_2_1"
     assert tv_mcp["live_runtime_dependency"] is False
     assert tv_mcp["verified_cloud_watchlists"] == {}
 

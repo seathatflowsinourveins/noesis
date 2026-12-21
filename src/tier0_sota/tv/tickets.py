@@ -1290,7 +1290,7 @@ def _opt_float(val: Any, *, min_val: float | None = None) -> float | None:
         return None
     try:
         out = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(out) or (min_val is not None and out < min_val):
         return None
@@ -1318,28 +1318,30 @@ def _scanner_technicals(
     score = row.get("technical_alignment_score")
     if score is None:
         score = fallback.get("technical_alignment_score")
+    flags = ("above_vwap", "above_avwap", "is_true_anchored_vwap")
     return _opt_float(score, min_val=0.0), {
         field: value
         for field, value in metrics.items()
-        if field
-        in (
-            "vwap",
-            "vwap_dist_pct",
-            "above_vwap",
-            "avwap",
-            "avwap_dist_pct",
-            "above_avwap",
-            "is_true_anchored_vwap",
-            "atr_14",
-            "natr_pct",
-            "session_high",
-            "session_low",
-            "prior_bar_high",
-            "prior_bar_low",
-            "lower_wick_ratio",
-            "range_expansion_ratio",
+        if (field in flags and isinstance(value, bool))
+        or (
+            field
+            in (
+                "vwap",
+                "vwap_dist_pct",
+                "avwap",
+                "avwap_dist_pct",
+                "atr_14",
+                "natr_pct",
+                "session_high",
+                "session_low",
+                "prior_bar_high",
+                "prior_bar_low",
+                "lower_wick_ratio",
+                "range_expansion_ratio",
+            )
+            and isinstance(value, (int, float))
+            and _opt_float(value) is not None
         )
-        and (isinstance(value, bool) or isinstance(value, (int, float)) and math.isfinite(value))
     }
 
 
@@ -7095,7 +7097,8 @@ def _cloud_evidence(
                 stamp = datetime.fromisoformat(str(login.get("checked_at_utc")))
                 if stamp.tzinfo is None:
                     raise ValueError("naive login time")
-            except ValueError:
+                stamp = stamp.astimezone(UTC)
+            except (ValueError, OverflowError):
                 if login.get("checked_at_utc") is not None:
                     success = False
                 stamp = (datetime.min if success else datetime.max).replace(tzinfo=UTC)
@@ -7203,7 +7206,8 @@ def _cloud_evidence(
     for key, entry in verified.items():
         name = Path(key).name
         entry["sha256_matches_cloud"] = name not in failed
-        if "runtime_verified_today" in entry and name in failed:
+        if name in failed:
+            entry["status"] = "FAILED"
             entry["runtime_verified_today"] = False
     if "cloud_compiler_status" in official and (not authenticated or not verified or failed):
         official["cloud_compiler_status"] = "FAILED"
@@ -7230,7 +7234,6 @@ def _summarize_tv_cloud_mcp_sync(
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
     raw_pine_ref = doc.get("pinescript_reference_mcp")
-    pine_ref: Mapping[str, Any] = raw_pine_ref if isinstance(raw_pine_ref, Mapping) else {}
     official, _, compiles = _cloud_evidence(doc, now=now_utc or datetime.now(UTC))
     compiled_total = len(compiles)
     compiled_pass = sum(row["sha256_matches_cloud"] is True for row in compiles.values())
@@ -7239,7 +7242,7 @@ def _summarize_tv_cloud_mcp_sync(
     )
     generated = _ticket_timestamp(doc)
     schema = doc.get("schema_version")
-    pine = _detect_local_mcp_parity(pine_ref)["pinescript_mcp"]
+    pine = _detect_local_mcp_parity(raw_pine_ref)["pinescript_mcp"]
     official_status = str(official.get("status") or "").strip()
     return {
         "present": True,
@@ -7252,8 +7255,10 @@ def _summarize_tv_cloud_mcp_sync(
         "post_fix_replay_status": "DEFERRED_DAILY_QUOTA_RESET"
         if doc.get("post_fix_replay_status") == "DEFERRED_DAILY_QUOTA_RESET"
         else None,
-        "pinescript_reference_mcp_status": pine["status"] if pine_ref else None,
-        "pinescript_valid_functions_count": pine["valid_functions"] if pine_ref else None,
+        "pinescript_reference_mcp_status": pine["status"] if raw_pine_ref is not None else None,
+        "pinescript_valid_functions_count": pine["valid_functions"]
+        if raw_pine_ref is not None
+        else None,
         "compiled_pass_count": compiled_pass,
         "compiled_total_count": compiled_total,
         "cloud_watchlist_id": active_id,
@@ -7348,50 +7353,39 @@ def _summarize_starred_frontier_landscape(doc: Mapping[str, Any] | None) -> dict
 
 
 def _summarize_l15_formal_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(doc, Mapping) or not doc:
+    """Display the paper receipt written by scripts/generate_l15_audit.py."""
+    if (
+        not isinstance(doc, Mapping)
+        or doc.get("schema_version") != "tier0.l15-formal-supply-chain-audit.v1"
+        or doc.get("paper_only") is not True
+        or doc.get("live_execution_enabled") is not False
+        or doc.get("risk_kernel_sha256_match") is not True
+        or doc.get("risk_kernel_sha256") != _EXPECTED_RISK_SHA256
+    ):
         return {"present": False}
-    raw_checks = doc.get("checks")
-    checks: Mapping[str, Any] = raw_checks if isinstance(raw_checks, Mapping) else {}
-
-    def _pick(*keys: str) -> Mapping[str, Any]:
-        for k in keys:
-            v = doc.get(k)
-            if isinstance(v, Mapping):
-                return v
-            cv = checks.get(k)
-            if isinstance(cv, Mapping):
-                return cv
-        return {}
-
-    z3_blk = _pick("z3_formal_proofs", "z3", "z3_formal_risk", "formal_risk_z3")
-    ch_blk = _pick("crosshair", "crosshair_symbolic", "symbolic_risk_crosshair")
-    ins_blk = _pick("inspect_ai", "inspect", "inspect_safety_suite")
-    am_blk = _pick("alertmanager", "alerting", "prometheus_alertmanager")
-    sk_blk = _pick("skills_lock", "skills", "skill_evaluator", "upstream_skills")
-    am_healthy = bool(
-        doc.get("alertmanager_9093_healthy")
-        if doc.get("alertmanager_9093_healthy") is not None
-        else am_blk.get("healthy_9093", am_blk.get("healthy", am_blk.get("ok", False)))
-    )
-    ch_ok = bool(ch_blk.get("ok", False)) and (ch_blk.get("symbolic_verified") is True)
-    ch_ce = _opt_int(ch_blk.get("counterexamples"), min_val=0)
-    if not ch_ok:
-        ch_ce = None
-    elif ch_ce is None:
-        ch_ce = 0
+    blocks = {k: v for k, v in doc.items() if isinstance(v, Mapping)}
+    ch = blocks.get("crosshair", {})
+    skills = blocks.get("skills_lock", {})
+    count = _strict_nonneg_int(skills.get("skills_count"))
+    counterexamples = _strict_nonneg_int(ch.get("counterexamples"))
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
-        "z3_ok": bool(z3_blk.get("all_unsat", z3_blk.get("ok", False))),
-        "crosshair_ok": ch_ok,
-        "crosshair_counterexamples": ch_ce,
-        "inspect_ai_ok": bool(ins_blk.get("ok", False)),
-        "alertmanager_healthy": am_healthy,
-        "locked_skills_count": _opt_int(
-            sk_blk.get("locked_skills_count"),
-            min_val=0,
-        ),
+        "z3_ok": blocks.get("z3_formal_proofs", {}).get("all_unsat") is True,
+        "crosshair_ok": ch.get("ok") is True
+        and ch.get("symbolic_verified") is True
+        and counterexamples == 0,
+        "crosshair_counterexamples": counterexamples
+        if ch.get("symbolic_verified") is True
+        else None,
+        "inspect_ai_ok": blocks.get("inspect_ai", {}).get("ok") is True,
+        "alertmanager_healthy": doc.get("alertmanager_9093_healthy") is True
+        and blocks.get("alertmanager", {}).get("healthy_9093") is True,
+        "locked_skills_count": count
+        if skills.get("parity_ok") is True
+        and count == _strict_nonneg_int(skills.get("disk_skills_count"))
+        else None,
     }
 
 
@@ -8158,7 +8152,6 @@ def build_tv_watchlist_sync_payload(
         ],
         "mcp_server": "TradingView MCP Server",
         "mcp_url": _TV_MCP_URL,
-        "mcp_optional_user_ide_oauth_only": True,
         "mcp_live_runtime_dependency": False,
         "top10_membership_symbols": top10_syms,
         "top10_membership_sha256": top10_membership_sha256,
@@ -8264,7 +8257,7 @@ def _strict_nonneg_int(value: Any) -> int | None:
 
 
 def _detect_local_mcp_parity(
-    pine_ref: Mapping[str, Any],
+    pine_ref: object,
     *,
     nautilus_smoke: Mapping[str, Any] | None = None,
     edgartools_receipt: Mapping[str, Any] | None = None,
@@ -8285,7 +8278,9 @@ def _detect_local_mcp_parity(
             if found > 0:
                 nautilus_tools_n = found
 
-    pine_malformed = False
+    pine_malformed = pine_ref is not None and not isinstance(pine_ref, Mapping)
+    if not isinstance(pine_ref, Mapping):
+        pine_ref = {}
     pine_valid_candidates: list[int] = []
     for key in ("valid_count", "validated_functions_count"):
         if key in pine_ref and pine_ref.get(key) is not None:
@@ -8478,14 +8473,15 @@ def _cloud_verification_is_from_today(raw_verified_at: Any, *, now_utc: datetime
         verified_at = datetime.fromisoformat(
             f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
         )
-    except ValueError:
+        if verified_at.tzinfo is None or now_utc.tzinfo is None:
+            return False
+        verified_at = verified_at.astimezone(UTC)
+        age_s = (now_utc - verified_at).total_seconds()
+        if age_s < -_CLOUD_VERIFICATION_FUTURE_SKEW_S or age_s > 86400.0:
+            return False
+        return verified_at.astimezone(NY_TZ).date() == now_utc.astimezone(NY_TZ).date()
+    except (ValueError, OverflowError):
         return False
-    if verified_at.tzinfo is None or verified_at.utcoffset() is None:
-        return False
-    age_s = (now_utc - verified_at).total_seconds()
-    if age_s < -_CLOUD_VERIFICATION_FUTURE_SKEW_S or age_s > 86400.0:
-        return False
-    return verified_at.astimezone(NY_TZ).date() == now_utc.astimezone(NY_TZ).date()
 
 
 def refresh_tv_mcp_sync_receipt(
@@ -8537,7 +8533,7 @@ def refresh_tv_mcp_sync_receipt(
     # Check each observation before discarding function names. Never borrow a success
     # flag from one observation to authenticate counts reported by another.
     reports = [
-        _detect_local_mcp_parity(ref if isinstance(ref, Mapping) else {"ok": False})
+        _detect_local_mcp_parity(ref)
         for source in (existing_receipt, cloud_manifest)
         if (ref := source.get("pinescript_reference_mcp")) is not None
     ]
@@ -9628,8 +9624,8 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     vh = bp.get("venue_order_handles_summary") or {}
     sym = bp.get("primary_focus_symbol") or "No focus symbol"
     alp_prof = vh.get("active_alpaca_profile") or "unverified"
-    max_rpm = vh.get("combined_paper_farm_max_rpm", "unverified")
-    exit_rpm = vh.get("combined_paper_farm_exit_reserve_rpm", "unverified")
+    max_rpm = _strict_nonneg_int(vh.get("combined_paper_farm_max_rpm"))
+    exit_rpm = _strict_nonneg_int(vh.get("combined_paper_farm_exit_reserve_rpm"))
     tune = bp.get("early_mover_tuning_summary") or {}
     audit = bp.get("historical_early_mover_audit_summary") or {}
     cloud = bp.get("tv_cloud_mcp_sync_summary") or {}
@@ -9762,15 +9758,17 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         if frontier.get("present")
         else "- **Starred Frontier Alpha:** Awaiting `starred_frontier_landscape_manifest.json`.\n"
     )
+    locked = _strict_nonneg_int(l15.get("locked_skills_count"))
+    examples = _strict_nonneg_int(l15.get("crosshair_counterexamples"))
     l15_line = (
-        "- **L14-L15 Formal & Alerting Audit (`l15_supply_chain_and_formal_audit.json`):** "
-        f"Z3 `{bool(l15.get('z3_ok', False))}` · "
-        f"CrossHair `{bool(l15.get('crosshair_ok', False))}` "
-        f"(`{l15.get('crosshair_counterexamples', 0)}` CE) · "
-        f"Inspect AI `{bool(l15.get('inspect_ai_ok', False))}` · "
-        f"Alertmanager `:9093` `{'UP' if l15.get('alertmanager_healthy') else 'OFF'}` · "
-        f"Reported locked skills `{l15.get('locked_skills_count', 'unverified')}`\n"
-        if l15.get("present")
+        "- **Reported in `l15_supply_chain_and_formal_audit.json`** · "
+        f"Z3 `{l15.get('z3_ok') is True}` · "
+        f"CrossHair `{l15.get('crosshair_ok') is True}` "
+        f"(`{examples if examples is not None else 'unverified'}` counterexamples) · "
+        f"Inspect AI `{l15.get('inspect_ai_ok') is True}` · "
+        f"Alertmanager health check `{l15.get('alertmanager_healthy') is True}` · "
+        f"Reported locked skills `{locked if locked is not None else 'unverified'}`\n"
+        if l15.get("present") is True
         else (
             "- **L14-L15 Formal & Alerting Audit:** "
             "Awaiting `l15_supply_chain_and_formal_audit.json`.\n"
@@ -9785,7 +9783,8 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         f"| **Recommended Layout Now:** `{bp.get('recommended_layout_now')}` "
         f"| **Primary Focus:** `{sym}`\n"
         f"- **Alpaca profile** · `{alp_prof}`. Combined Alpaca and IBKR paper budgets "
-        f"total `{max_rpm} rpm`, including `{exit_rpm} rpm` reserved for exits. "
+        f"total `{max_rpm if max_rpm is not None else 'unverified'} rpm`, including "
+        f"`{exit_rpm if exit_rpm is not None else 'unverified'} rpm` reserved for exits. "
         "These totals cannot be used as a per-account limit.\n"
         "- `paper_only=true` | `order_eligible=false` "
         "| `semi_auto_confirmed=false` | `live_execution_enabled=false` "
@@ -9834,8 +9833,13 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         f"`xerj`, `nautilus-engine` ({tool_count}local server), `edgartools`. "
         "Check the active lane separately.\n"
         f"- [TradingView MCP Server](https://www.tradingview.com/mcp/docs/) at `{_TV_MCP_URL}` "
-        "uses Streamable HTTP and personal OAuth 2.1. Keep it out of shared bots, work "
-        "research, automated decisions, broker orders and webhook flows. "
+        "uses Streamable HTTP and personal OAuth 2.1. The owner may use `lane-tv` "
+        "with `.claude/mcp-lanes/tv.mcp.json` for display and alerts only. "
+        "Check that the session denies `delete_alert`, `delete_watchlist`, "
+        "`remove_from_watchlist` and all paper-account and order mutations. "
+        "Keep the governed layouts and alert unchanged. Use the `[T0-LIVE]` prefix "
+        "on new agent alerts and no webhook on any agent-created or edited alert. "
+        "No multi-user bots, work research, trading decisions or order routing. "
         "Compare watchlists with `get_watchlist`. Use `validate_pine_script` to check "
         "the exact Pine source. Only simple price alerts are supported by `create_alert`. "
         "Review study alerts in Supercharts. Check state with `get_alerts` and events "
@@ -10862,7 +10866,7 @@ def build_tv_upstream_sota_convergence_manifest(
     cloud_doc = dict(tv_cloud_sync or {})
     raw_pine_ref = cloud_doc.get("pinescript_reference_mcp")
     # Cloud records cannot attest local Nautilus or EDGAR checks.
-    local_mcp = _detect_local_mcp_parity(raw_pine_ref if isinstance(raw_pine_ref, Mapping) else {})
+    local_mcp = _detect_local_mcp_parity(raw_pine_ref)
     official_mcp, cloud_auth, cloud_compiles = _cloud_evidence(
         cloud_doc, now=ts_utc, local=shas_map if repo_shas == PINE_SHA256 else {}
     )
@@ -10944,7 +10948,6 @@ def build_tv_upstream_sota_convergence_manifest(
                 "server_name": "TradingView MCP Server",
                 "endpoint": _TV_MCP_URL,
                 "transport": "streamable_http_oauth_2_1",
-                "optional_user_ide_oauth_only": True,
                 "live_runtime_dependency": False,
                 "authenticated": cloud_auth,
                 "status": cloud_status,
