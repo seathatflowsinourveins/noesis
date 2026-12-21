@@ -12,166 +12,192 @@
   "spdx_license_firewall": [
     {
       "repo": "treeverse/lakeFS",
-      "spdx": "BSL-1.1",
+      "spdx": "BUSL-1.1",
       "decision": "excluded",
-      "reason": "Non-OSI source-available license excluded under Tier-0 SPDX OSI firewall."
+      "reason": "Business Source License 1.1. Exclude this source-available release under the OSI requirement.",
+      "verification_sources": [
+        "https://github.com/treeverse/lakeFS/blob/182c512d6325560a574f49ed2256f56779070198/LICENSE#L1"
+      ]
     },
     {
       "repo": "restatedev/restate",
-      "spdx": "BSL-1.1",
+      "spdx": "BUSL-1.1",
       "decision": "excluded",
-      "reason": "Non-OSI source-available license excluded under Tier-0 SPDX OSI firewall."
+      "reason": "Business Source License 1.1. Exclude this source-available release under the OSI requirement.",
+      "verification_sources": [
+        "https://github.com/restatedev/restate/blob/c166b90612d7ec14fcbb1cf344acf15803b8988f/LICENSE#L1"
+      ]
     },
     {
       "repo": "Arize-ai/phoenix",
-      "spdx": "ELv2",
+      "spdx": "Elastic-2.0",
       "decision": "excluded",
-      "reason": "Non-OSI Elastic License 2.0 excluded under Tier-0 SPDX OSI firewall."
+      "reason": "The Elastic License 2.0 falls outside the OSI requirement.",
+      "verification_sources": [
+        "https://github.com/Arize-ai/phoenix/blob/36bb7c62e11529ba3da34dd34190d05020f89b7c/LICENSE#L1"
+      ]
     },
     {
       "repo": "NX-AI/tirex",
-      "spdx": "custom",
+      "spdx": "NOASSERTION",
       "decision": "excluded",
-      "reason": "Custom non-OSI license excluded under Tier-0 SPDX OSI firewall."
+      "reason": "NXAI Community License Agreement with additional commercial terms. No OSI grant established.",
+      "verification_sources": [
+        "https://github.com/NX-AI/tirex/blob/5c54c94f78ca5671e7a7a4c6021bbc3cb13c64c6/LICENSE#L1-L33"
+      ]
     },
     {
       "repo": "semgrep/semgrep",
-      "spdx": "Semgrep-Rules-v1.0-Non-OSI",
+      "spdx": "NOASSERTION",
       "decision": "excluded",
-      "reason": "Non-OSI Semgrep Rules License v1.0 and proprietary cross-file SAST excluded; use opengrep/opengrep (LGPL-2.1) or CodeQL + ast-grep."
+      "reason": "The CLI declares LGPL-2.1-or-later and the OCaml package declares LGPL-2.1-only. The separate rules repository uses Semgrep Rules License v1.0. Keep the rules integration excluded.",
+      "verification_sources": [
+        "https://github.com/semgrep/semgrep/blob/1ddf67633d7d8330ca701918e1904a750772017c/cli/pyproject.toml#L23",
+        "https://github.com/semgrep/semgrep/blob/1ddf67633d7d8330ca701918e1904a750772017c/semgrep.opam#L14",
+        "https://github.com/semgrep/semgrep-rules/blob/bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3/LICENSE#L1"
+      ]
     },
     {
       "repo": "peernagy/LOBS5",
-      "spdx": "NOASSERTION",
+      "spdx": "MIT",
       "decision": "excluded",
-      "reason": "No root OSI LICENSE (all-rights-reserved) and commercial LOBSTER data dependency excluded; use microsoft/MarS (MIT)."
+      "reason": "The MIT grant covers the code. The documented NASDAQ LOBSTER dataset requires separate verification of data rights.",
+      "verification_sources": [
+        "https://github.com/peernagy/LOBS5/blob/aa36029e9d348a017d00efc37c6b6dda89fab150/LICENSE#L1-L8",
+        "https://github.com/peernagy/LOBS5/blob/aa36029e9d348a017d00efc37c6b6dda89fab150/README.md#L19"
+      ]
     },
     {
       "repo": "PriorLabs/TabPFN",
-      "spdx": "Non-Commercial-Weights",
+      "spdx": "Apache-2.0",
       "decision": "excluded",
-      "reason": "Apache-2.0 code but non-commercial pretrained weights v2.5/v3 excluded; use soda-inria/tabicl TabICLv2 (BSD-3-Clause)."
+      "reason": "Apache-2.0 covers the project code. The 2.5, 2.6, 3, 3.5 and 3.5-Fast model weights have separate non-commercial terms.",
+      "verification_sources": [
+        "https://github.com/PriorLabs/TabPFN/blob/711dba400013ee4e4a8f5e850c4399f7191882e8/LICENSE#L2-L3",
+        "https://github.com/PriorLabs/TabPFN/blob/711dba400013ee4e4a8f5e850c4399f7191882e8/README.md#L107-L115"
+      ]
     }
   ],
   "rejected_frontier_candidates": [
     {
       "slug": "pineforge-4pass/pineforge-codegen-oss",
       "pypi": "pineforge-codegen==1.14.0",
-      "spdx": "PineForge-Source-License-1.2",
+      "spdx": "NOASSERTION",
       "layer": "L15",
       "decision": "excluded_spdx_firewall",
-      "reason": "Engine C++ kernel is Apache-2.0, but Python Pine v6 transpiler pineforge-codegen==1.14.0 uses non-OSI PineForge Source License 1.2 banning Commercial Use / prop-firm / fund / SaaS use; firewalled and excluded from pyproject.toml/uv.lock/justfile."
+      "reason": "PineForge Source License 1.2. The source license limits commercial use. https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/0ba0656c7357f42d3d217b89dce0382a54548146/LICENSE"
     },
     {
       "slug": "daviddme/TradingView-Unified-MCP",
       "spdx": "NOASSERTION",
       "layer": "L15",
       "decision": "excluded_spdx_firewall",
-      "reason": "Reports NOASSERTION license and undocumented TradingView scraping."
+      "reason": "Legacy exclusion. No public source or grant verified for this name."
     },
     {
       "slug": "FerroxLabs/tvcontrol",
       "spdx": "NOASSERTION",
       "layer": "L15",
       "decision": "excluded_spdx_firewall",
-      "reason": "Reports NOASSERTION license and relies on banned CDP browser automation."
+      "reason": "Legacy exclusion. No public source or grant verified for this name."
     },
     {
       "slug": "LuxAlgo/PineTS",
-      "spdx": "AGPL-3.0",
+      "spdx": "AGPL-3.0-only",
+      "license_evidence": "https://github.com/LuxAlgo/PineTS/blob/7b6a48e1abbb3a15768fdb7978cec09fb3f6e299/package.json#L86",
       "layer": "L3",
       "decision": "excluded_spdx_firewall",
-      "reason": "AGPL-3.0 copyleft runtime overlapping single-engine NautilusTrader v2 and lightweight-charts v5."
+      "reason": "The project offers AGPL and commercial options. This stack already has a simulation engine. https://github.com/LuxAlgo/PineTS/blob/7b6a48e1abbb3a15768fdb7978cec09fb3f6e299/LICENSE-COMMERCIAL.md"
     },
     {
       "slug": "TreborNamor/TradingView-Machine-Learning-GUI",
       "spdx": "MIT",
       "layer": "L4",
-      "decision": "banned_tou_scraping",
-      "reason": "Unofficial TradingView WebSocket scraping and banned ta-lib dependency; use alpacahq/alpaca-py + ml4t-engineer."
+      "decision": "pruned",
+      "reason": "The name now resolves to an offline strategy toolkit. Keep one engine. https://github.com/TreborNamor/strategy-workbench-ml/blob/feb2021b600d4655941a8f48ee04af24f48d9414/README.md"
     },
     {
       "slug": "tradingview-mcp",
       "layer": "L15",
       "decision": "pruned",
-      "reason": "Unofficial community tradingview-mcp forks (atilaahmettaner/tradingview-mcp, tradesdontlie/tradingview-mcp, Moon Dev CDP forks) rely on banned CDP (:9223) or undocumented scraping and remain permanently pruned. Use TradingView's official first-party hosted OAuth 2.1 MCP (https://mcp.tradingview.com/mcp, Streamable HTTP, zero CDP) for watchlists/alerts/Pine v6 validation+backtesting, paired with local nautilus-engine MCP + Pine v6 + Pydantic TvAlertV1 + tradingview/lightweight-charts."
+      "reason": "Keep community servers and browser control on :9223 out of this lane. The supported personal connector is https://www.tradingview.com/mcp/docs/."
     },
     {
       "slug": "tradingview/charting_library",
-      "spdx": "Proprietary-Commercial",
+      "spdx": "NOASSERTION",
       "layer": "L10",
       "decision": "excluded_spdx_firewall",
-      "reason": "Proprietary TradingView Advanced Charts commercial license (examples repo MIT glue only); use tradingview/lightweight-charts (Apache-2.0)."
+      "reason": "No verified public OSI grant for this product. Keep the separate chart renderer. https://www.tradingview.com/advanced-charts/"
     },
     {
       "slug": "revanthpobala/pinescript-vscode-extension",
-      "spdx": "Modified-MIT-Non-OSI",
+      "spdx": "MIT",
       "layer": "L15",
-      "decision": "excluded_spdx_firewall",
-      "reason": "Non-standard Modified MIT attribution license fails strict SPDX OSI gate; use official https://mcp.tradingview.com/mcp or strict MIT local companion MCPs paulieb89/pinescript-mcp (PyPI pinescript-mcp==0.7.7) and TradersPost/pine-mcp (Pine docs MCP only) or reference-only trugurpala/pinescriptv6."
+      "decision": "pruned",
+      "reason": "The editor extension duplicates a local Pine tooling role. Its license contains the MIT grant. https://github.com/revanthpobala/pinescript-vscode-extension/blob/56c7b37fc36a8d49b987e298cf367ca636c4dbce/LICENSE.txt"
     },
     {
       "slug": "folknor/pine-tools",
-      "spdx": "NOASSERTION",
+      "spdx": "MIT",
       "layer": "L15",
-      "decision": "excluded_spdx_firewall",
-      "reason": "GitHub repository reports license NOASSERTION (fails Tier-0 SPDX OSI firewall) and is unpublished on PyPI/npm; use official https://mcp.tradingview.com/mcp or strict MIT local companion MCPs paulieb89/pinescript-mcp (uvx) and TradersPost/pine-mcp (npx, Pine docs MCP only)."
+      "decision": "pruned",
+      "reason": "Overlaps local Pine tools. The license contains the MIT grant and a separate non-affiliation disclaimer. https://github.com/folknor/pine-tools/blob/27df06322eb2c4c1cae727a337fb243738aeb843/LICENSE"
     },
     {
       "slug": "tradingview-pine-seeds/docs",
-      "spdx": "Platform-ToU-Deprecated",
+      "spdx": "NOASSERTION",
       "layer": "L4",
-      "decision": "rejected_deprecated_eod_only",
-      "reason": "TradingView suspended new Pine Seeds repositories and only supported EOD daily bars, unsuitable for 24/5 intraday extreme movers."
+      "decision": "pruned",
+      "reason": "New seed repositories are suspended. Existing repositories retain support. https://github.com/tradingview-pine-seeds/docs/blob/632f1806797a3222231380053ac581a92132c8f0/README.md#L4"
     },
     {
       "slug": "brian-the-dev/python-tradingview-ta",
       "spdx": "MIT",
       "layer": "L4",
-      "decision": "banned_tou_scraping",
-      "reason": "Unofficial TradingView HTTP scanner scraping violating ToU; banned in upstream-map.toml and ast-grep (use alpacahq/alpaca-py)."
+      "decision": "pruned",
+      "reason": "The maintainer describes an unofficial wrapper. Keep the vendor connector for personal display. https://github.com/AnalyzerREST/python-tradingview-ta/blob/4a113824cae1920ac501d76b9022a7dd48ff9fac/README.md"
     },
     {
       "slug": "shner-elmo/TradingView-Screener",
-      "spdx": "MIT",
+      "spdx": "NOASSERTION",
       "layer": "L4",
-      "decision": "banned_tou_scraping",
-      "reason": "Unofficial TradingView scanner API scraping violating ToU; use official alpacahq/alpaca-py ScreenerClient + SIP/BOATS."
+      "decision": "pruned",
+      "reason": "Legacy exclusion. No public source or grant verified for this name."
     },
     {
       "slug": "rongardF/tvdatafeed",
-      "spdx": "MIT",
+      "spdx": "NOASSERTION",
       "layer": "L4",
-      "decision": "banned_tou_scraping",
-      "reason": "Unofficial TradingView WebSocket data scraper violating ToU; use official alpacahq/alpaca-py and prewall-lake."
+      "decision": "pruned",
+      "reason": "Legacy exclusion. No public source or grant verified for this name."
     },
     {
       "slug": "Mathieu2301/TradingView-API",
       "spdx": "ISC",
       "layer": "L4",
-      "decision": "banned_tou_scraping",
-      "reason": "Undocumented TradingView WebSocket/page API scraper violating ToU."
+      "decision": "pruned",
+      "reason": "Now TickWire. The current README describes exchange and broker APIs. Keep the existing provider SDK. https://github.com/Mathieu2301/TickWire/blob/1e3019970e563934db46ee1c1a34785de4eff78f/README.md"
     },
     {
       "slug": "mnwato/tradingview-scraper",
       "spdx": "MIT",
       "layer": "L4",
-      "decision": "banned_tou_scraping",
-      "reason": "Undocumented TradingView page scraper violating ToU."
+      "decision": "pruned",
+      "reason": "The project describes scraping. This stack excludes scraped data. https://github.com/mnwato/tradingview-scraper/blob/68ea546a7a4b78b49da2b7417824b8ee44d237d5/README.md"
     },
     {
       "slug": "louisnw01/lightweight-charts-python",
       "spdx": "MIT",
       "layer": "L10",
       "decision": "rejected_l10_overlap",
-      "reason": "Local desktop WebView/PyQt wrapper duplicating hosted L10 FINOS Workspace (:1420) + OpenBB (:6900) + tradingview/lightweight-charts v5."
+      "reason": "Additional independent chart wrapper duplicates the existing renderer. https://github.com/louisnw01/lightweight-charts-python/blob/052d778beda66f569175cbe6774aba5d3e3b1dea/README.md"
     },
     {
       "slug": "proprietary-tv-webhook-relays",
-      "spdx": "Proprietary-SaaS",
+      "spdx": "NOASSERTION",
       "layer": "L4",
       "decision": "excluded_spdx_and_loopback",
-      "reason": "Commercial cloud webhook relays (TradersPost proprietary commercial SaaS webhook relay \u2014 explicitly distinct from MIT TradersPost/pine-mcp Pine docs MCP \u2014 plus 3Commas, CrossTrade, PickMyTrade, Autoview) violate SPDX OSI firewall, loopback isolation, and semi_auto_confirmed=false."
+      "reason": "Local category for excluded external relays. No service is authorized to relay chart data into execution. https://www.tradingview.com/policies/"
     },
     {
       "slug": "raw-unfiltered-alpaca-mcp-server",
@@ -403,7 +429,7 @@
     "L9": {
       "name": "Multi-Model Harness, Code Graph, OmniRoute & Upstream MCPs",
       "winners": [
-        "stablyai/orca",
+        "stablyai/orca (WSL installer pin v1.4.288 in scripts/remote/setup_noesis_wsl_remote_host.sh#L22-L29, https://github.com/stablyai/orca/releases/tag/v1.4.288)",
         "cheaper-inference/OmniRoute",
         "DeusData/codebase-memory-mcp",
         "xerj-org/xerj",
@@ -468,8 +494,8 @@
       "name": "Institutional UI & Visual Analytics",
       "winners": [
         "openbq-org/finos-workspace",
-        "openbq-org/finos-workspace-plugins (ag-grid@2.3.0, plotly-charts@2.5.0 for unmodified upstream artifacts)",
-        "OpenBB-finance/OpenBB",
+        "openbq-org/finos-workspace-plugins",
+        "openbq-org/OpenBB",
         "openbq-org/backends-for-openbb",
         "tradingview/lightweight-charts",
         "ag-grid/ag-grid (ag-grid-community MIT)"
@@ -490,6 +516,11 @@
         "src/tier0_sota/tv/bridge.py",
         "src/tier0_sota/tv/tickets.py",
         "docker/compose.sota.yml"
+      ],
+      "scope_boundary": "The plugin names are identifiers required by evals/lane_upstream_wiring/lane_upstream_contract.json. The finos-labs grid example 2.3.0 declares AG Grid Community and Enterprise 32.3.9. The OpenBQ grid plugin 0.1.1 directly requires AG Grid Enterprise 34.3.0 and AG Charts Enterprise 12.3.0. The MIT grant applies only to Community. Neither identifier authorizes deployment.",
+      "verification_sources": [
+        "https://github.com/finos-labs/finos-workspace/blob/a0047d50d97c8db901eb802a224da890866dafba/docs/examples/ag-grid/package.json",
+        "https://github.com/openbq-org/finos-workspace-plugins/blob/d2bc9ca2a38641fba7e8df5249f9f6dae8c4788d/ag-grid/package.json"
       ]
     }
   },
@@ -598,6 +629,8 @@
           "slug": "soda-inria/tabicl",
           "alias": "TabICLv2",
           "spdx": "BSD-3-Clause",
+          "spdx_note": "The forecast directory carries Apache-2.0 terms. Check model weights separately from code.",
+          "license_evidence": "https://github.com/soda-inria/tabicl/blob/5cbfd7911897f727e858bafab0ebc4eca513a97c/LICENSE#L29-L35",
           "status": "earned_trigger_watch",
           "trigger": "in-context tabular benchmark (replaces non-commercial TabPFN weights)"
         },
@@ -691,14 +724,15 @@
           "slug": "microsoft/MarS",
           "spdx": "MIT",
           "status": "earned_trigger_watch",
-          "trigger": "generative L2 market simulation (OSI winner replacing un-licensed LOBS5)"
+          "trigger": "Generative order book simulation with independently licensed market data"
         },
         {
           "slug": "cvxgrp/cvxportfolio",
-          "spdx": "GPL-3.0",
+          "spdx": "GPL-3.0-or-later",
           "status": "reference_only_watch",
           "trigger": "> 10 concurrent multi-day positions",
-          "spdx_note": "GPL-3.0 copyleft (reference-only, not imported in src/ per ADR-0015)"
+          "spdx_note": "The source header permits later versions. The package metadata uses the shorter GPLv3 label. Reference only under ADR-0015.",
+          "license_evidence": "https://github.com/cvxgrp/cvxportfolio/blob/351c782b9b8b395c1a5f886b77e0d55f1bc9396e/cvxportfolio/__init__.py#L5-L10"
         },
         {
           "slug": "ERGO-Code/HiGHS",
@@ -763,11 +797,11 @@
           "spdx": "Apache-2.0",
           "status": "admitted_readonly_sql_scratchpad",
           "version": "0.26.0",
-          "url": "http://127.0.0.1:2718/",
+          "url": "http://127.0.0.1:12718/",
           "pure_py_pep723": true,
           "zero_ipynb": true,
           "adr": "ADR-0021",
-          "trigger": "Read-only pre-wall DuckDB SQL via the token-protected marimo service, isolated from the project environment"
+          "trigger": "Isolated, read-only workbench. See docker/systemd/tier0-marimo-workbench.service for the host binding and ADR-0021 for access controls."
         },
         {
           "slug": "temporalio/temporal",
@@ -825,14 +859,15 @@
           "pytest_plugin": "allure-pytest==2.16.2",
           "pyproject_group": "test-reports",
           "recipe": "just test-report",
-          "url": "http://127.0.0.1:8793/test-reports/allure/",
+          "url": "http://127.0.0.1:18793/test-reports/allure/",
           "license_evidence": "https://github.com/allure-framework/allure3/blob/82bcaf76619b004269bc1621d53bb223ff63bf16/LICENSE.txt",
           "adr": "ADR-0021 / ADR-0024",
-          "trigger": "Zero-container static single-file upstream test dashboard served via Caddy :8793/test-reports/allure/ (crossed gap trigger: repo had 0 test-result UI)"
+          "trigger": "The just test-report recipe produces the Allure report. The WSL host address follows docker/Caddyfile."
         },
         {
           "slug": "langfuse/langfuse",
           "spdx": "MIT",
+          "license_evidence": "https://github.com/langfuse/langfuse/blob/8c2cdc7bff426524d636f3081d38ab3bcb3bf10a/LICENSE#L3-L7",
           "spdx_note": "OSS core is MIT; ee/ commercial folders cause GitHub API NOASSERTION \u2014 require MIT-only build verification before admission",
           "status": "earned_trigger_watch",
           "trigger": "LLM trace scaling beyond MLflow"
@@ -847,7 +882,8 @@
         "snyk/agent-scan",
         "alpacahq/alpaca-mcp-server",
         "paulieb89/pinescript-mcp",
-        "tradingview/mcp-official",
+        "mlflow/mlflow",
+        "https://mcp.tradingview.com/mcp",
         "pytest-dev/pytest-xdist",
         "open-policy-agent/opa"
       ],
@@ -858,7 +894,7 @@
         "nextest-rs/nextest",
         "opengrep/opengrep",
         "sigstore/cosign",
-        "slsa-framework/slsa-verifier",
+        "slsa-framework/verifier",
         "promptfoo/promptfoo",
         "OpenHands/OpenHands",
         "microsoft/PyRIT",
@@ -886,7 +922,6 @@
         "trugurpala/pinescriptv6",
         "TradersPost/pine-mcp",
         "optuna/optuna-mcp",
-        "mlflow/mlflow-mcp",
         "google-antigravity/antigravity-sdk-python",
         "agentclientprotocol/python-sdk",
         "astral-sh/agent-plugins",
@@ -908,7 +943,9 @@
             "evals/symbolic_risk_crosshair.py"
           ],
           "adr": "ADR-0028",
-          "trigger": "bounded symbolic exploration on risk.py (ADMITTED via isolated uvx crosshair-tool==0.0.114 in ADR-0028: 5 PEP-316 contracts + 30 parity cases, 0 counterexamples, 0 mypy in uv.lock)"
+          "trigger": "bounded symbolic exploration on risk.py (ADMITTED via isolated uvx crosshair-tool==0.0.114 in ADR-0028: 5 PEP-316 contracts + 30 parity cases, 0 counterexamples, 0 mypy in uv.lock)",
+          "license_evidence": "https://github.com/pschanely/CrossHair/blob/0b39c5bc3b02478f49cbe046df0d09f15101dcf4/LICENSE",
+          "spdx_note": "MIT covers the default source. The distribution also includes Apache and PSF terms."
         },
         {
           "slug": "boxed/mutmut",
@@ -960,9 +997,10 @@
         },
         {
           "slug": "opengrep/opengrep",
-          "spdx": "LGPL-2.1",
+          "spdx": "LGPL-2.1-only",
           "status": "earned_trigger_watch",
-          "trigger": "OSI cross-file SAST beyond ast-grep + CodeQL (replaces non-OSI Semgrep rules)"
+          "trigger": "Consider cross-file analysis only for gaps in ast-grep and CodeQL. Review component terms before use.",
+          "license_evidence": "https://github.com/opengrep/opengrep/blob/efe383962ff9135c9e3b71a5d95eec94c81d1405/opam/semgrep.opam#L20"
         },
         {
           "slug": "sigstore/cosign",
@@ -971,10 +1009,11 @@
           "trigger": "container artifact signing"
         },
         {
-          "slug": "slsa-framework/slsa-verifier",
+          "slug": "slsa-framework/verifier",
           "spdx": "Apache-2.0",
+          "license_evidence": "https://github.com/slsa-framework/verifier/blob/0b91f72dbec0db17175611b52835177be1f156bb/LICENSE",
           "status": "earned_trigger_watch",
-          "trigger": "build provenance verification"
+          "trigger": "Build provenance verification. The archived project names this successor at https://github.com/slsa-framework/slsa-verifier/blob/a88ca0a4bc9ac1b9ab0e327f627da3df02f472d5/README.md#L1-L7. Check the new CLI before adoption."
         },
         {
           "slug": "open-policy-agent/opa",
@@ -1152,7 +1191,8 @@
           "status": "earned_trigger_watch",
           "user_scope_plugin_only": true,
           "repo_mcp_parity_impact": "none (user-scope plugin only; preserves 6/6 repo stdio MCP parity)",
-          "trigger": "Official Apache-2.0 OpenBB MCP server for user-scope AGY plugin wiring alongside OpenBB :6900"
+          "trigger": "The upstream OpenBB repository includes the Apache-2.0 MCP extension. Keep it on watch until the project needs a separate server.",
+          "license_evidence": "https://github.com/openbq-org/OpenBB/blob/97d575ea360144bafb71e986040f27f9df5d6cef/openbb_platform/extensions/mcp_server/pyproject.toml#L1-L6"
         },
         {
           "slug": "ag-ui-protocol/ag-ui",
@@ -1193,20 +1233,14 @@
           "mode": "paper-only",
           "endpoint": "https://paper-api.alpaca.markets",
           "status": "admitted_off_repo_paper_plugin",
-          "plugin_name": "alpaca-sota-mcp",
-          "plugin_path": "~/.gemini/config/plugins/alpaca-sota-mcp/",
-          "tools_count": 72,
-          "repo_mcp_parity_impact": "none (off-repo global Antigravity plugin via runtime fnox exec --profile paper; preserves exact 4-stdio-MCP parity across all 6 repo configs and zero pyproject.toml/uv.lock addition)",
-          "fail_closed_guards": [
-            "ALPACA_PAPER_TRADE=True",
-            "LIVE_EXECUTION_ENABLED=false",
-            "refuses AK* live key prefix, ALPACA_PAPER_TRADE=False, LIVE_EXECUTION_ENABLED=true, and api.alpaca.markets (exit 78)",
-            "passive ss check for forbidden live/CDP ports 4001/7496/8798/8796/9223",
-            "24/5 lossless trailing & Decimal risk sizing stay locked inside src/tier0_sota/risk.py + nautilus-engine + NautilusTrader v2"
-          ],
-          "upstream_map_repo_policy": "raw-unfiltered-alpaca-mcp-server explicitly rejected inside repo L4 at upstream-map.toml:141 so immutable src/tier0_sota/risk.py & live_execution_enabled=False are never bypassed; in-repo MCP remains local nautilus-engine FastMCP",
-          "live_smoke_receipt": "/mnt/z/sota-data/manifests/alpaca_mcp_smoke_receipt.json",
-          "trigger": "Official first-party paper-api.alpaca.markets MCP (MIT, PyPI 2.4.1) isolated as off-repo paper-only plugin"
+          "upstream_map_repo_policy": "L4 in upstream-map.toml rejects the raw unfiltered broker server. The optional research profile selects data toolsets only. Keep broker MCPs off Mac and live execution disabled.",
+          "trigger": "The entry in .claude/mcp-lanes/research-plugins.mcp.json uses paper mode. Configuration does not establish access or runtime enforcement. The upstream release pins FastMCP 3.4.7. Review GHSA-7xgj-8392-5q4r before use.",
+          "license_evidence": "https://github.com/alpacahq/alpaca-mcp-server/blob/63cc4278d87b31f3ed4efcfaa55624095c6d7be8/LICENSE",
+          "verification_sources": [
+            "https://docs.alpaca.markets/us/docs/trading-api-mcp",
+            "https://github.com/alpacahq/alpaca-mcp-server/blob/63cc4278d87b31f3ed4efcfaa55624095c6d7be8/pyproject.toml#L33",
+            "https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-7xgj-8392-5q4r"
+          ]
         },
         {
           "slug": "alpacahq/alpaca-skills",
@@ -1216,29 +1250,32 @@
         },
         {
           "slug": "nautechsystems/nautilus_agents",
-          "spdx": "LGPL-3.0",
+          "spdx": "LGPL-3.0-only",
           "status": "earned_trigger_watch",
-          "trigger": "Official Rust Agents SDK for NautilusTrader (must remain strictly off synchronous execution hot path per no-llm-on-execution-hot-path)"
+          "trigger": "Official Rust Agents SDK for NautilusTrader (must remain strictly off synchronous execution hot path per no-llm-on-execution-hot-path)",
+          "license_evidence": "https://github.com/nautechsystems/nautilus_agents/blob/3de1df62e02bc8f535e2742164ed50a7a8707913/Cargo.toml#L7"
         },
         {
           "slug": "nautechsystems/nautilus_engineering",
-          "spdx": "LGPL-3.0",
+          "spdx": "LGPL-3.0-or-later",
           "status": "reference_only_watch",
-          "trigger": "Official NautilusTrader engineering standards, lint & pre-commit reference"
+          "trigger": "Official NautilusTrader engineering standards, lint & pre-commit reference",
+          "license_evidence": "https://github.com/nautechsystems/nautilus_engineering/blob/a4c1d9032abef3a497689326018efebba824871d/README.md#L80-L83"
         },
         {
           "slug": "pinecoders/awesome-pinescript",
           "spdx": "MIT",
           "zero_cdp": true,
           "status": "reference_only_watch",
-          "trigger": "Curated MIT Pine Script reference directory (distinct from PineCoders GPL-2.0/GPL-3.0 repos excluded from src/)"
+          "trigger": "MIT Pine Script reference directory. The GPL repositories listed in the PineCoders audit remain excluded from src/."
         },
         {
           "slug": "pinecoders/pynescript",
-          "spdx": "LGPL-3.0",
+          "spdx": "LGPL-3.0-or-later",
           "zero_cdp": true,
           "status": "earned_trigger_watch",
-          "trigger": "Python ANTLR4 Pine Script AST parser (watch-only; defer unless local offline AST linting beyond official TradingView MCP & pinescript-mcp is earned)"
+          "trigger": "Python ANTLR4 Pine Script AST parser (watch-only; defer unless local offline AST linting beyond official TradingView MCP & pinescript-mcp is earned)",
+          "license_evidence": "https://github.com/pinecoders/pynescript/blob/0b9b4d0b0cd40d7d98c939830ccd06527a90c4d5/pyproject.toml#L11-L17"
         },
         {
           "slug": "trugurpala/pinescriptv6",
@@ -1253,9 +1290,12 @@
           "status": "admitted_on_demand_companion",
           "zero_cdp": true,
           "pypi": "pinescript-mcp==0.7.7",
-          "invocation": "uvx --from pinescript-mcp==0.7.7 pinescript-mcp",
           "role": "zero_cdp_local_pine_v6_companion_mcp",
-          "trigger": "on-demand zero-CDP MIT Pine Script v6 local docs/syntax companion MCP via uvx --from pinescript-mcp==0.7.7 pinescript-mcp (outside pyproject.toml and all 6/6 repo 4-stdio-MCP parity configs)"
+          "trigger": "The TV and research profiles reference this third-party documentation helper. Keep it isolated from TradingView account access and the execution path. Recheck the pinned dependencies before use.",
+          "verification_sources": [
+            "https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0/pyproject.toml",
+            "https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-7xgj-8392-5q4r"
+          ]
         },
         {
           "slug": "TradersPost/pine-mcp",
@@ -1263,85 +1303,60 @@
           "status": "earned_trigger_watch",
           "zero_cdp": true,
           "npm": "pinescript-mcp-server",
-          "invocation": "npx -y pinescript-mcp-server",
           "role": "zero_cdp_local_pine_v6_docs_companion_mcp",
           "scope_boundary": "MIT Pine Script docs MCP ONLY; TradersPost proprietary commercial SaaS webhook relay remains excluded under SPDX OSI firewall",
-          "trigger": "on-demand zero-CDP MIT Node Pine Script v6 docs companion MCP via npx -y pinescript-mcp-server (Pine docs MCP only; commercial SaaS relay excluded)"
+          "trigger": "Watch only. Its Pine documentation role overlaps the existing helper. The external webhook relay remains excluded."
         },
         {
           "slug": "optuna/optuna-mcp",
           "spdx": "MIT",
+          "license_evidence": "https://github.com/optuna/optuna-mcp/blob/1396061e9b0372a67832048f24f3697c4058e1f2/LICENSE",
           "pypi": "optuna-mcp==0.2.0",
-          "runtime_pins": [
-            "optuna==5.1.0",
-            "mcp==1.30.0",
-            "python==3.13"
-          ],
-          "status": "admitted_off_repo_research_mcp_plugin",
-          "plugin_name": "quant-research-sota-mcp",
-          "plugin_path": "~/.gemini/config/plugins/quant-research-sota-mcp/",
-          "tools_count": 26,
-          "storage_target": "sqlite:///$HOME/tier0-sota-state/mlflow/optuna.db",
-          "repo_mcp_parity_impact": "none (off-repo global Antigravity plugin; preserves exact 4-stdio-MCP parity across all 6 repo configs and zero pyproject.toml/uv.lock addition)",
-          "execution_hot_path_isolation": "strictly outer-research-loop only (ADR-0018, ADR-0025, no-llm-on-execution-hot-path)",
-          "canonical_manifest": "/mnt/z/sota-data/manifests/tier0_sota_full_llm_native_ecosystem_manifest.json",
-          "trigger": "Official Optuna MCP server (MIT, 0.2.0, 26 tools) admitted as off-repo research plugin bound to live Optuna RDB store"
+          "status": "earned_trigger_watch",
+          "trigger": "Keep optuna-mcp out of the project dependencies. The uvx entries in .claude/mcp-lanes/{research-plugins,sim}.mcp.json do not establish runtime availability. Version 0.2.0 requires Plotly and Torch. See https://github.com/optuna/optuna-mcp/blob/1396061e9b0372a67832048f24f3697c4058e1f2/pyproject.toml#L23-L35."
         },
         {
-          "slug": "mlflow/mlflow-mcp",
-          "alias": "mlflow[mcp]",
+          "slug": "mlflow/mlflow",
+          "alias": "mlflow-skinny[mcp]",
           "spdx": "Apache-2.0",
-          "pypi": "mlflow==3.18.0",
-          "runtime_pins": [
-            "fastmcp==2.14.7",
-            "mcp==1.30.0",
-            "python==3.13"
-          ],
-          "status": "admitted_off_repo_research_mcp_plugin",
-          "plugin_name": "quant-research-sota-mcp",
-          "plugin_path": "~/.gemini/config/plugins/quant-research-sota-mcp/",
-          "tools_count": 26,
-          "tracking_uri": "http://127.0.0.1:5000",
-          "repo_mcp_parity_impact": "none (off-repo global Antigravity plugin via uvx; preserves exact 4-stdio-MCP parity across all 6 repo configs and zero pyproject.toml/uv.lock addition)",
-          "execution_hot_path_isolation": "strictly outer-research-loop only (ADR-0018, ADR-0025, no-llm-on-execution-hot-path)",
-          "canonical_manifest": "/mnt/z/sota-data/manifests/tier0_sota_full_llm_native_ecosystem_manifest.json",
-          "trigger": "Official MLflow 3 MCP server (Apache-2.0, 3.18.0, 26 tools) admitted as off-repo research plugin bound to live MLflow 3 server :5000"
+          "license_evidence": "https://github.com/mlflow/mlflow/blob/76d5d5ab12004c0670d1990b21c76d685edd0f76/LICENSE.txt",
+          "status": "admitted_isolated_uvx_cli",
+          "trigger": "The project declares mlflow in pyproject.toml. The research and simulation lanes run the upstream MCP server through uvx. See .claude/mcp-lanes/research-plugins.mcp.json and .claude/mcp-lanes/sim.mcp.json for the command, dependency pins and loopback URI. Registration depends on the selected groups in https://github.com/mlflow/mlflow/blob/76d5d5ab12004c0670d1990b21c76d685edd0f76/mlflow/mcp/server.py#L184-L246."
         },
         {
-          "slug": "tradingview/mcp-official",
-          "spdx": "Platform-OAuth-2.1",
+          "slug": "https://mcp.tradingview.com/mcp",
           "license_category": "hosted_saas_oauth_service",
-          "spdx_carve_out_note": "Non-package vendor-hosted SaaS endpoint authenticated via OAuth 2.1 (exempt from Python OSI library package firewall)",
+          "license_evidence": "https://www.tradingview.com/mcp/docs/#terms",
           "endpoint": "https://mcp.tradingview.com/mcp",
           "transport": "streamable-http",
           "auth": "oauth-2.1",
           "plan_requirement": "TradingView Essential+ paid plans",
           "zero_cdp": true,
           "status": "admitted_user_oauth_connector",
-          "repo_mcp_parity_impact": "none (user/IDE OAuth connector in Antigravity/Claude/Cursor; preserves exact 4-stdio-MCP parity across all 6 repo configs)",
           "capabilities": [
-            "watchlists_crud: list_watchlists, get_watchlist, get_active_watchlist, create_watchlist, delete_watchlist, add_to_watchlist, remove_from_watchlist, update_watchlist",
-            "alerts_crud_and_logs",
-            "pine_v6_compiler_and_backtest: validate_pine_script, run_pine_indicator, run_pine_backtest (incl. Deep Backtesting), search_pine_scripts, get_pine_script_source, create_pine_script, update_pine_script"
+            "Personal display and watchlist inspection",
+            "Simple price alerts and alert history within the effective permissions",
+            "Pine validation and display checks"
           ],
           "explicit_exclusions": [
-            "no native Supercharts Order Panel Presets",
-            "no direct broker order execution"
+            "No layout editing or Order Panel presets through MCP",
+            "MCP cannot create study, multi-condition or webhook alerts. It cannot update alerts that use webhooks. Alert history can include webhook delivery status.",
+            "No deletion, removal, paper-account changes or order operations in the display lane",
+            "No automated trading or trading decisions"
           ],
-          "local_execution_ssot": "nautilus-engine + src/tier0_sota/tv/tickets.py + src/tier0_sota/live/execution.py (paper_only=True, live_execution_enabled=False, qty=1, semi_auto_confirmed=False)",
-          "trigger": "Official TradingView first-party hosted Streamable HTTP + OAuth 2.1 MCP for watchlists CRUD, alerts CRUD/logs, and Pine v6 validation/backtest (zero CDP)"
+          "trigger": "Personal OAuth only. For provider limits see https://www.tradingview.com/mcp/docs/#create_alert and https://www.tradingview.com/mcp/docs/#update_alert. For delivery status see https://www.tradingview.com/mcp/docs/#get_alerts_log. REVIEW.md section 8 sets the local display policy."
         }
       ]
     }
   },
   "official_upstream_org_audit": {
-    "verified_date": "2026-11-27",
+    "verified_date": "2026-12-21",
     "verification_sources": [
-      "https://api.github.com/orgs/alpacahq/repos?per_page=100",
-      "https://api.github.com/orgs/nautechsystems/repos?per_page=100",
-      "https://api.github.com/orgs/tradingview/repos?per_page=100",
-      "https://api.github.com/orgs/pinecoders/repos?per_page=100",
-      "https://pypi.org/pypi/alpaca-mcp-server/json"
+      "https://api.github.com/orgs/alpacahq/repos?type=public&per_page=100",
+      "https://api.github.com/orgs/nautechsystems/repos?type=public&per_page=100",
+      "https://api.github.com/orgs/tradingview/repos?type=public&per_page=100",
+      "https://api.github.com/orgs/pinecoders/repos?type=public&per_page=100",
+      "https://pypi.org/pypi/alpaca-mcp-server/2.4.1/json"
     ],
     "alpacahq": {
       "repos_total": 93,
@@ -1359,7 +1374,7 @@
           "spdx": "MIT",
           "pinned": "2.4.1",
           "layer": "L15_off_repo_plugin",
-          "role": "Official first-party MCP isolated in off-repo paper-only plugin alpaca-sota-mcp (72 tools, ALPACA_PAPER_TRADE=True)"
+          "role": "Optional paper data profile in .claude/mcp-lanes/research-plugins.mcp.json. The enabled toolsets determine which tools are registered. See https://docs.alpaca.markets/us/docs/trading-api-mcp."
         }
       ],
       "active_watches": [
@@ -1401,9 +1416,10 @@
         },
         {
           "repo": "alpacahq/backtrader",
-          "spdx": "GPL-3.0",
+          "spdx": "GPL-3.0-or-later",
+          "license_evidence": "https://github.com/alpacahq/backtrader/blob/61009ba21ec7db254de48fad7226f33d008917f3/backtrader/__init__.py#L8-L10",
           "archived": true,
-          "reason": "Archived GPL-3.0 fork of banned backtrader"
+          "reason": "Archived fork of backtrader, excluded by project policy."
         },
         {
           "repo": "alpacahq/Lean",
@@ -1420,8 +1436,8 @@
       ]
     },
     "nautechsystems": {
-      "repos_total": 6,
-      "archived_count": 2,
+      "repos_total": 5,
+      "archived_count": 1,
       "active_admitted": [
         {
           "repo": "nautechsystems/nautilus_trader",
@@ -1429,21 +1445,23 @@
           "pinned": "2.0.0rc10",
           "status": "release_candidate",
           "ga_reverification_required": true,
-          "license_evidence": "https://github.com/nautechsystems/nautilus_trader/blob/b4c86589876551b9f2422defbc42c61c156a0d76/LICENSE",
+          "license_evidence": "https://github.com/nautechsystems/nautilus_trader/blob/09d9233f940a52eeba235063367dc3338cd15313/LICENSE",
           "layer": "L3",
-          "role": "Single-engine Rust-native Sim == Paper == Live execution, BacktestEngine/SANDBOX SSOT & built-in InteractiveBrokers adapter (:4002 paper-only)"
+          "role": "The project pins the release candidate in pyproject.toml. Simulation results do not qualify paper or live execution."
         }
       ],
       "active_watches": [
         {
           "repo": "nautechsystems/nautilus_agents",
-          "spdx": "LGPL-3.0",
-          "role": "Official Rust Agents SDK (earned-trigger watch; strictly off synchronous execution hot path)"
+          "spdx": "LGPL-3.0-only",
+          "role": "Official Rust Agents SDK (earned-trigger watch; strictly off synchronous execution hot path)",
+          "license_evidence": "https://github.com/nautechsystems/nautilus_agents/blob/3de1df62e02bc8f535e2742164ed50a7a8707913/Cargo.toml#L7"
         },
         {
           "repo": "nautechsystems/nautilus_engineering",
-          "spdx": "LGPL-3.0",
-          "role": "Official NautilusTrader engineering standards & lint/pre-commit reference"
+          "spdx": "LGPL-3.0-or-later",
+          "role": "Official NautilusTrader engineering standards & lint/pre-commit reference",
+          "license_evidence": "https://github.com/nautechsystems/nautilus_engineering/blob/a4c1d9032abef3a497689326018efebba824871d/README.md#L80-L83"
         }
       ],
       "excluded_archived_or_unlicensed": [
@@ -1452,12 +1470,6 @@
           "spdx": "NONE",
           "archived": true,
           "reason": "Archived IB API mirror superseded by native nautilus_trader InteractiveBrokers adapter"
-        },
-        {
-          "repo": "nautechsystems/nautilus_experiments",
-          "spdx": "NONE",
-          "archived": true,
-          "reason": "Archived experimental scratch repo"
         }
       ]
     },
@@ -1478,10 +1490,9 @@
           "role": "Official canvas helper for lightweight-charts"
         },
         {
-          "repo": "tradingview/mcp-official",
-          "spdx": "Platform-OAuth-2.1",
+          "endpoint": "https://mcp.tradingview.com/mcp",
           "license_category": "hosted_saas_oauth_service",
-          "spdx_carve_out_note": "Hosted TradingView endpoint (OAuth 2.1 SaaS connector, non-package)",
+          "license_evidence": "https://www.tradingview.com/mcp/docs/#terms",
           "layer": "L15_off_repo_plugin",
           "role": "Official first-party https://mcp.tradingview.com/mcp (zero CDP, watchlists/alerts/Pine v6)"
         },
@@ -1493,12 +1504,16 @@
           "role": "Zero-CDP MIT local Pine v6 docs/syntax companion MCP"
         },
         {
-          "repo": "TradingView/ta/10 + TradingView/TechnicalRating/3 + STD;VWAP",
-          "spdx": "Official-Pine-StdLib",
-          "license_category": "platform_builtin_stdlib",
-          "spdx_carve_out_note": "TradingView built-in Pine Script v6 standard runtime libraries evaluated server-side on TradingView (non-package)",
+          "alias": "TradingView/ta/14, TradingView/TechnicalRating/3, TradingView/RelativeValue/3, PineCoders/Time/5",
           "layer": "L3_Pine_v6",
-          "role": "Official TradingView Pine Script v6 libraries imported in pine/*.pine"
+          "role": "Versioned imports at pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine lines 8 to 11. The native VWAP overlay is a separate chart setting.",
+          "verification_sources": [
+            "https://www.tradingview.com/pine-script-docs/concepts/libraries/",
+            "https://www.tradingview.com/script/BICzyhq0-ta/",
+            "https://www.tradingview.com/script/jDWyb5PG-TechnicalRating/",
+            "https://www.tradingview.com/script/cZnSLls2-RelativeValue/",
+            "https://www.tradingview.com/script/tyeeNU9I-Time/"
+          ]
         }
       ],
       "verified_osi_references": [
@@ -1514,8 +1529,9 @@
         },
         {
           "repo": "pinecoders/pynescript",
-          "spdx": "LGPL-3.0",
-          "role": "ANTLR4 Pine Script AST parser (watch-only)"
+          "spdx": "LGPL-3.0-or-later",
+          "role": "ANTLR4 Pine Script AST parser (watch-only)",
+          "license_evidence": "https://github.com/pinecoders/pynescript/blob/0b9b4d0b0cd40d7d98c939830ccd06527a90c4d5/pyproject.toml#L11-L17"
         },
         {
           "repo": "pinecoders/pynecore",
@@ -1538,15 +1554,25 @@
           "role": "Study reference for modular Pine Script v6 library organization (zero unverified signal adoption)"
         }
       ],
+      "pinecoders_license_sources": [
+        "https://github.com/pinecoders/pine-utils/blob/659deb224d2ddee8031db82798fed0830fbbd712/LICENSE",
+        "https://github.com/pinecoders/tradingview-pinescript-indicators/blob/8385cc421888bbf31f36407195796bc0eabafb19/LICENSE",
+        "https://github.com/pinecoders/pinescript-cheatsheet/blob/4951770ad6d780b2a3c328e59d20496df189bf0d/LICENSE",
+        "https://github.com/pinecoders/pine-script-mode/blob/f8c8ae596ca6296b9d5f618ff5b82c223d007ed5/LICENSE",
+        "https://github.com/pinecoders/vim-pine-script/blob/565c9bde7af47dfc503808f634f1976df16d4f86/LICENSE",
+        "https://github.com/pinecoders/sublime-pine/blob/3d62f5edbd435d772303d275bab92ddb3f1e7a06/LICENSE"
+      ],
       "excluded_firewall": [
-        "GPL-2.0 / GPL-3.0 strong copyleft PineCoders repos excluded from src/: pinecoders/pine-utils (GPL-3.0), pinecoders/tradingview-pinescript-indicators (GPL-3.0), pinecoders/pinescript-cheatsheet (GPL-3.0), pinecoders/pine-script-mode (GPL-2.0), pinecoders/vim-pine-script (GPL-2.0), pinecoders/sublime-pine (GPL-3.0)",
-        "NOASSERTION / non-OSI / proprietary: pineforge-4pass/pineforge-codegen-oss (PineForge-Source-License-1.2), daviddme/TradingView-Unified-MCP (NOASSERTION), FerroxLabs/tvcontrol (NOASSERTION), LuxAlgo/PineTS (AGPL-3.0), folknor/pine-tools (NOASSERTION), pinecoders/pine-script-syntax-highlighting (archived NOASSERTION), tradingview/charting_library (Proprietary-Commercial), revanthpobala/pinescript-vscode-extension (Modified-MIT-Non-OSI), tradingview/yahoo_datafeed (unlicensed + banned Yahoo)",
-        "CDP :9223 & ToU scrapers: atilaahmettaner/tradingview-mcp, tradesdontlie/tradingview-mcp, python-tradingview-ta, TradingView-Screener, tvdatafeed, TradingView-API, tradingview-scraper, TreborNamor/TradingView-Machine-Learning-GUI (WS + ta-lib)"
+        "Exclude the PineCoders GPL repositories from src/. pine-script-mode and vim-pine-script carry GPL v2 text. pine-utils, tradingview-pinescript-indicators, pinescript-cheatsheet and sublime-pine carry GPL v3 text.",
+        "Keep exclusions in rejected_frontier_candidates. An unresolved license or duplicate tool role does not qualify a project for admission.",
+        "No CDP :9223, unofficial scraping or external webhook relays. See https://www.tradingview.com/mcp/docs/#terms."
       ]
-    }
+    },
+    "scope_boundary": "Public repository counts include forks, archived projects and listings with restricted content. Entries below describe repository configuration or watch decisions. No running service, user permission or broker access is inferred."
   },
   "backtest_platform_and_dashboard_form_audit": {
     "verified_date": "2026-11-27",
+    "updated_date": "2026-12-21",
     "authoritative_adrs": [
       "ADR-0003",
       "ADR-0016",
@@ -1599,7 +1625,7 @@
             "repo": "caddyserver/caddy",
             "version": "2.11.9-alpine",
             "spdx": "Apache-2.0",
-            "endpoint": "http://127.0.0.1:8793/tearsheets/"
+            "endpoint": "http://127.0.0.1:18793/tearsheets/"
           }
         ]
       },
@@ -1608,34 +1634,34 @@
         "repos": [
           {
             "repo": "mlflow/mlflow",
-            "version": "3.18.0",
+            "version": "3.18.1",
             "spdx": "Apache-2.0",
-            "endpoint": "http://127.0.0.1:5000"
+            "endpoint": "http://127.0.0.1:15000"
           },
           {
             "repo": "optuna/optuna-dashboard",
             "version": "0.21.0",
             "spdx": "MIT",
-            "endpoint": "http://127.0.0.1:8080/dashboard"
+            "endpoint": "http://127.0.0.1:18080/dashboard"
           },
           {
             "repo": "dagster-io/dagster",
             "version": "1.13.31",
             "spdx": "Apache-2.0",
             "note": "OSS core only (commercial Dagster+ excluded)",
-            "endpoint": "http://127.0.0.1:3000"
+            "endpoint": "http://127.0.0.1:13000"
           },
           {
             "repo": "UKGovernmentBEIS/inspect_ai",
-            "version": "0.3.292",
+            "version": "0.3.297",
             "spdx": "MIT",
-            "endpoint": "http://127.0.0.1:7575"
+            "endpoint": "http://127.0.0.1:17575"
           },
           {
             "repo": "zensical/zensical",
             "version": "0.1.4",
             "spdx": "MIT",
-            "endpoint": "http://127.0.0.1:8010"
+            "endpoint": "http://127.0.0.1:18010"
           },
           {
             "repo": "allure-framework/allure3",
@@ -1643,8 +1669,13 @@
             "pytest_plugin": "allure-pytest==2.16.2",
             "spdx": "Apache-2.0",
             "license_evidence": "https://github.com/allure-framework/allure3/blob/82bcaf76619b004269bc1621d53bb223ff63bf16/LICENSE.txt",
-            "endpoint": "http://127.0.0.1:8793/test-reports/allure/"
+            "endpoint": "http://127.0.0.1:18793/test-reports/allure/"
           }
+        ],
+        "verification_sources": [
+          "uv.lock",
+          "docker/compose.sota.yml",
+          "justfile"
         ]
       },
       "form_c_institutional_terminal": {
@@ -1653,20 +1684,18 @@
           {
             "repo": "openbq-org/finos-workspace",
             "spdx": "Apache-2.0",
-            "endpoint": "http://127.0.0.1:1420"
+            "endpoint": "http://127.0.0.1:11420"
           },
           {
             "repo": "openbq-org/finos-workspace-plugins",
             "spdx": "Apache-2.0",
-            "plugins": [
-              "ag-grid@2.3.0",
-              "plotly-charts@2.5.0"
-            ]
+            "note": "See L10 for the local plugin identifiers and the separate dependency licenses."
           },
           {
-            "repo": "OpenBB-finance/OpenBB",
+            "repo": "openbq-org/OpenBB",
             "spdx": "Apache-2.0",
-            "note": "V5+ Apache-2.0 (migrated from V4 AGPL-3.0-only); paired with openbq-org/backends-for-openbb MIT on :6900"
+            "note": "The host endpoint in justfile is http://127.0.0.1:16900/widgets.json.",
+            "license_evidence": "https://github.com/openbq-org/OpenBB/blob/97d575ea360144bafb71e986040f27f9df5d6cef/LICENSE#L1-L6"
           },
           {
             "repo": "tradingview/lightweight-charts",
@@ -1676,7 +1705,7 @@
           {
             "repo": "ag-grid/ag-grid",
             "spdx": "MIT",
-            "note": "ag-grid-community ONLY (aggrid-livegrid + aggrid-sql DuckDB-WASM); Enterprise commercial EULA blocked"
+            "note": "The MIT scope is ag-grid-community. The separate Enterprise package is excluded."
           }
         ]
       },
@@ -1696,13 +1725,13 @@
             "repo": "prometheus/prometheus",
             "version": "v3.16.0",
             "spdx": "Apache-2.0",
-            "endpoint": "http://127.0.0.1:9090"
+            "endpoint": "http://127.0.0.1:19090"
           },
           {
             "repo": "prometheus/alertmanager",
             "version": "v0.35.1",
             "spdx": "Apache-2.0",
-            "endpoint": "http://127.0.0.1:9093"
+            "endpoint": "http://127.0.0.1:19093"
           },
           {
             "repo": "open-telemetry/opentelemetry-collector-contrib",
@@ -1722,7 +1751,7 @@
       },
       "form_e_frontier_watches": {
         "name": "Earned-Trigger 2026 Frontier Backtest UI Watches (ADR-0018 4-Gate Watch; 5 watches incl. finos/perspective awaiting official FINOS plugin)",
-        "admitted_off_repo_workbench_note": "marimo 0.26.0 (Apache-2.0) runs in an isolated tool environment on 127.0.0.1:2718. The tracked service admits only docker/marimo/scratchpad.py for read-only DuckDB SQL (ADR-0021).",
+        "admitted_off_repo_workbench_note": "The WSL service binds marimo to 127.0.0.1:12718 and runs docker/marimo/scratchpad.py. See docker/systemd/tier0-marimo-workbench.service and ADR-0021.",
         "storage_watch_cross_reference": "L11 high-volume storage watch (vortex-data/vortex for lake > 100 GB/run) lives canonically under earned_trigger_frontier_l11_to_l15.L11",
         "repos": [
           {
@@ -1760,7 +1789,7 @@
     "evaluated_backtest_engine_peers": [
       {
         "repo": "QuantConnect/Lean",
-        "companion_mcp": "QuantConnect/mcp-server (Apache-2.0, 48 cloud MCP tools across 11 groups)",
+        "companion_mcp": "https://github.com/QuantConnect/mcp-server documents the hosted, paid connector. See quantconnect_cloud_primary_source_facts for the dated tool inventory.",
         "spdx": "Apache-2.0",
         "decision": "rejected_l3_overlap",
         "reason": "Strong turnkey cloud US equities/options data & QuantConnect/mcp-server workflow, but C#/.NET/pythonnet runtime split & commercial cloud credit model lose to local-first Python 3.13 + Rust NautilusTrader v2 + hftbacktest + Disk-Z prewall-lake + local stdio MCPs (ADR-0016)",
@@ -1794,7 +1823,7 @@
         "repo": "microsoft/MarS",
         "spdx": "MIT",
         "decision": "earned_trigger_l13_watch",
-        "reason": "Generative LMM L2/L3 order-book market simulator (OSI winner replacing unlicensed peernagy/LOBS5); awaits L3 data"
+        "reason": "Generative order book simulation remains on watch pending access to level 3 data. See the separate LOBS5 code and data assessment in spdx_license_firewall."
       },
       {
         "repo": "bashtage/arch",
@@ -1814,15 +1843,16 @@
       },
       {
         "repo": "polakowo/vectorbt",
-        "spdx": "Apache-2.0 + Commons Clause v1.0 (Non-OSI) / Pro commercial",
+        "spdx": "NOASSERTION",
         "decision": "banned_l3",
-        "reason": "Root LICENSE.md enforces non-OSI Commons Clause v1.0; vectorized bar engine breaks Sim==Paper==Live parity; commercial Pro fails OSI firewall"
+        "reason": "The Commons Clause restricts the Apache grant. Keep excluded. https://github.com/polakowo/vectorbt/blob/16eae937db92ce990db544af5ac9434b1b1f4226/LICENSE.md#L1-L11"
       },
       {
         "repo": "mementum/backtrader",
-        "spdx": "GPL-3.0",
+        "spdx": "GPL-3.0-or-later",
+        "license_evidence": "https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/backtrader/__init__.py#L8-L10",
         "decision": "banned_l3",
-        "reason": "Unmaintained bar-loop engine banned in upstream-map.toml and ast-grep"
+        "reason": "Excluded by project policy. The upstream license file is https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/LICENSE"
       },
       {
         "repo": "stefan-jansen/zipline-reloaded",
@@ -1832,9 +1862,9 @@
       },
       {
         "repo": "freqtrade/freqtrade",
-        "spdx": "GPL-3.0",
+        "spdx": "GPL-3.0-only",
         "decision": "banned_l3",
-        "reason": "Crypto-centric GPL-3.0 bot banned in upstream-map.toml and ast-grep"
+        "reason": "Outside the US equities and options scope. https://github.com/freqtrade/freqtrade/blob/43d87a6a9d305d6e1d732575214d7aa51896be94/pyproject.toml#L16"
       },
       {
         "repo": "hummingbot/hummingbot",
@@ -1851,46 +1881,45 @@
         "reason": "Community FastAPI+React admin UI coupling web server state to NautilusTrader and duplicating official FINOS/OpenBB/Grafana/MLflow"
       },
       {
-        "repo": "openzim/nautilus-webui",
-        "spdx": "GPL-3.0",
-        "decision": "excluded_redundant_custom_ui",
-        "reason": "SaaS-style community wrapper duplicating official L6/L10 upstream platforms"
-      },
-      {
         "repo": "mirkovicdev/HFTENGINE",
-        "spdx": "NOASSERTION (Custom/Other)",
+        "spdx": "MIT",
         "decision": "excluded_tui_overlap",
-        "reason": "Crypto Binance-focused VGA TUI for hftbacktest; defer L2/L3 visual replay to rerun-io/rerun (MIT/Apache-2.0)"
+        "reason": "The replay uses Binance futures data. Keep outside the US equity research scope. https://github.com/mirkovicdev/HFTENGINE/blob/8d7e2904d86d40265b05a366d57e296ee0cd5d98/README.md#L3-L6",
+        "license_evidence": "https://github.com/mirkovicdev/HFTENGINE/blob/8d7e2904d86d40265b05a366d57e296ee0cd5d98/LICENSE"
       },
       {
         "repo": "neosun100/lean-allinone",
-        "spdx": "NONE (Unlicensed)",
+        "spdx": "NOASSERTION",
         "decision": "excluded_l3_ui_overlap",
-        "reason": "Third-party Lean Docker/WebUI bundle for rejected L3 engine"
+        "reason": "No verified grant for this third-party Lean distribution. Keep excluded. https://github.com/neosun100/lean-allinone/blob/24136c00545cb17f30b8474c8ad8ba5da07ce482/README.md"
       },
       {
         "repo": "aarjaneiro/QtLean",
-        "spdx": "GPL-3.0",
+        "spdx": "NOASSERTION",
         "decision": "excluded_desktop_ui_overlap",
-        "reason": "Qt desktop GUI for rejected L3 engine"
+        "reason": "Overlapping desktop UI. The root file contains GPL v3 text and the main source header specifies LGPL-3.0-or-later. No single grant asserted.",
+        "verification_sources": [
+          "https://github.com/aarjaneiro/QtLean/blob/1ab9b9daaf60a9bfff74a60c3305fad07ff93abe/LICENSE#L1-L2",
+          "https://github.com/aarjaneiro/QtLean/blob/1ab9b9daaf60a9bfff74a60c3305fad07ff93abe/src/main.cpp#L4-L6"
+        ]
       },
       {
         "repo": "ml4t/diagnostic[dashboard]",
         "spdx": "MIT",
         "decision": "excluded_streamlit_extra",
-        "reason": "Optional extra pulls banned streamlit; use ml4t-diagnostic pure Plotly HTML tearsheet API served via Caddy :8793"
+        "reason": "The dashboard extra depends on Streamlit. Leave the extra disabled. https://github.com/ml4t/diagnostic/blob/9e94401a8df000c4a6385bd7c794a5f6651f226b/pyproject.toml#L152-L155"
       },
       {
         "repo": "ranaroussi/quantstats",
         "spdx": "Apache-2.0",
         "decision": "banned_l5",
-        "reason": "Pulls banned yfinance and omits CPCV/DSR/PBO/SPA/HAC multiple-testing falsification"
+        "reason": "The package depends on yfinance, which is excluded. https://github.com/ranaroussi/quantstats/blob/d1a214fb906e76f974f45cdccf923b601c67a756/pyproject.toml#L54"
       },
       {
         "repo": "ReportPortal",
         "spdx": "Apache-2.0",
         "decision": "excluded_resource_bloat",
-        "reason": "~9 Docker services and >= 6 GB RAM violates ADR-0026 resource budget and duplicates Allure Report 3 + Grafana"
+        "reason": "Duplicates the Allure reporting role. https://github.com/reportportal/reportportal/blob/0d4cda4b1396b17fcfdee172851cd1c1292a2a28/README.md"
       },
       {
         "repo": "pytest-html",
@@ -1900,30 +1929,26 @@
       },
       {
         "repo": "Arize-ai/phoenix",
-        "spdx": "ELv2",
+        "spdx": "Elastic-2.0",
         "decision": "excluded_spdx_firewall",
-        "reason": "Elastic License 2.0 is non-OSI and rejected in spdx_license_firewall"
+        "reason": "Excluded by the licensing policy. https://github.com/Arize-ai/phoenix/blob/36bb7c62e11529ba3da34dd34190d05020f89b7c/pyproject.toml#L6"
       }
-    ]
+    ],
+    "scope_boundary": "Loopback endpoints are host addresses from docker/compose.sota.yml and justfile. Only a current probe can establish availability."
   },
   "test_engine_and_dashboard_stratum_audit": {
     "verified_date": "2026-11-27",
+    "updated_date": "2026-12-21",
     "authoritative_adrs": [
       "ADR-0021",
       "ADR-0024",
       "ADR-0026"
     ],
-    "serial_baseline": {
-      "passed": 210,
-      "duration_secs": 298.33,
-      "top8_slowest_secs": 160.8,
-      "vcpus": 8
-    },
     "active_strata": {
       "s1_core_runner": {
         "tool": "pytest==9.2.0",
         "spdx": "MIT",
-        "ci_junitxml": "test-results/junit.xml via actions/upload-artifact v7.0.2",
+        "ci_junitxml": "Each .github/workflows/_pytest-shard.yml job writes test-results/junit-shard-<index>.xml under the runner temporary directory.",
         "parallel": "pytest-xdist>=3.8.0 (-n auto --dist worksteal)"
       },
       "s2_formal_symbolic_mutation": [
@@ -1933,10 +1958,11 @@
           "note": "File-level weak copyleft, unmodified"
         },
         {
-          "tool": "z3-solver==5.4.1.0",
+          "tool": "z3-solver==5.5.0.0",
           "spdx": "MIT",
           "proof_kind": "exhaustive_smt_unsat_refutation",
-          "recipe": "just z3"
+          "recipe": "just z3",
+          "version_source": "uv.lock"
         },
         {
           "tool": "pschanely/CrossHair",
@@ -1954,8 +1980,8 @@
         }
       ],
       "s3_llm_and_agent_evals": [
-        "UKGovernmentBEIS/inspect_ai==0.3.292 (:7575)",
-        "mlflow/mlflow==3.18.0 (:5000)",
+        "UKGovernmentBEIS/inspect_ai==0.3.297 (127.0.0.1:17575)",
+        "mlflow/mlflow==3.18.1 (127.0.0.1:15000)",
         "stanfordnlp/dspy==3.5.0 + gepa==0.1.4",
         "NVIDIA/SkillEvaluator"
       ],
@@ -1963,16 +1989,16 @@
         "tool": "allure-framework/allure3==3.33.0 + allure-pytest==2.16.2",
         "spdx": "Apache-2.0",
         "recipe": "just test-report",
-        "url": "http://127.0.0.1:8793/test-reports/allure/",
-        "junit_url": "http://127.0.0.1:8793/test-reports/junit.xml",
+        "url": "http://127.0.0.1:18793/test-reports/allure/",
+        "junit_url": "http://127.0.0.1:18793/test-reports/junit.xml",
         "custom_html_js_mjs": false
       },
       "s5_static_supply_chain": [
         "ruff",
         "ty",
         "deptry",
-        "ast-grep (29 rules in rules/zero_self_invention.yml: 28 error plus 1 warning)",
-        "prek (10/10)",
+        "ast-grep (sgconfig.yml and rules/)",
+        "prek (.pre-commit-config.yaml)",
         "gitleaks",
         "zizmor",
         "trivy (vuln/secret/misconfig + just license-audit fs/rootfs SPDX wired into just security over installed venv wheels)",
@@ -2020,15 +2046,16 @@
       }
     ],
     "rejected": [
-      "Arize-ai/phoenix (ELv2)",
+      "Arize-ai/phoenix (Elastic-2.0)",
       "DeepEval (Inspect overlap)",
-      "ReportPortal (>=6 GB / ~9 containers)",
+      "ReportPortal (Allure overlap)",
       "pytest-html (Allure 3 overlap)",
       "boxed/cosmic-ray (mutmut overlap)"
     ]
   },
   "us_equities_options_sota_convergence_audit": {
     "verified_date": "2026-11-28",
+    "updated_date": "2026-12-21",
     "asset_scope": "US Equities, Stocks, and US Equity Options ONLY (zero crypto)",
     "authoritative_adrs": [
       "ADR-0012",
@@ -2050,21 +2077,15 @@
     "live_execution_enabled": false,
     "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
     "excluded_crypto_only_repos": [
-      "freqtrade/freqtrade (57,343\u2605, GPL-3.0)",
-      "hummingbot/hummingbot (21,417\u2605, Apache-2.0)",
-      "ccxt/ccxt (45,008\u2605, MIT)",
-      "barter-rs/barter-rs (2,379\u2605, MIT, crypto-only connectors)",
-      "jesse-ai/jesse (MIT)"
+      "freqtrade/freqtrade",
+      "hummingbot/hummingbot",
+      "ccxt/ccxt",
+      "barter-rs/barter-rs",
+      "jesse-ai/jesse"
     ],
     "two_horse_l3_verdict": {
-      "sovereign_active_core": "nautechsystems/nautilus_trader v2 (31,871\u2605, LGPL-3.0-only, 2.0.0rc10) + nkaz001/hftbacktest (5,148\u2605, MIT, 2.4.4, native databento.py L2/L3 converter) + alpacahq/alpaca-py (1,614\u2605, Apache-2.0, 0.45.0, 24/5 BOATS + Options L1-L3 atomic MLEG) + immutable Decimal risk.py (Z3/CrossHair); earned-trigger OSI pricing complement (not installed in uv.lock today): lballabio/QuantLib (7,812\u2605, BSD-3-Clause, v1.44 American options PDE/trees & Heston/SABR)",
-      "nautilus_v2_rc9_us_options_gaps_verified": [
-        "OptionExerciseModule = 0 (only CfdSwapModule & FXRolloverInterestModule)",
-        "corporate actions / splits / dividends engine = 0",
-        "OCC / Reg-T combo spread margin = 0",
-        "native Alpaca / Polygon adapters = 0 (2/21 adapters serve US Equities/Options: interactive_brokers, databento)"
-      ],
-      "hybrid_dual_stratum_options_decision": "REJECT replacing Nautilus v2 with QuantConnect/Lean (22,760\u2605, Apache-2.0, C#/.NET/pythonnet); when US Equity Options research activates, pair paid additive L4 data rails (Phase-1 ORATS $199-$899/mo smoothed IV/Greeks feed and Phase-3 earned-trigger Databento OPRA per ADR-0013) and earned-trigger local lballabio/QuantLib with optional Stratum-2 off-repo QuantConnect Cloud Remote MCP (QuantConnect/mcp-server 81\u2605 2-file stub -> https://www.quantconnect.com/api/v2/mcp, parked disabled off-repo at $0/yr; $306/yr minimum annual floor per ADR-0016 \u00a78) as an additive cloud research lab, independently falsifying locally before sovereign alpaca-py MLEG / IBKR execution."
+      "sovereign_active_core": "The project lock selects NautilusTrader 2.0.0rc10 for simulation and hftbacktest 2.4.4 for queue analysis. See pyproject.toml, uv.lock and ADR-0016.",
+      "hybrid_dual_stratum_options_decision": "ADR-0016 keeps NautilusTrader as the local engine. External options research remains separate and requires local validation."
     },
     "paid_additive_us_options_sidecar": {
       "asset_scope": "US Equities, Stocks, and US Equity Options ONLY",
@@ -2082,7 +2103,8 @@
           "version_reference": "1.44",
           "installed_in_uv_lock": false,
           "role": "Earned-trigger OSI American equity options PDE/trees & Heston/SABR pricing complement (not installed in pyproject.toml/uv.lock today; admit upon US Equity Options research activation)",
-          "disposition": "earned_trigger_not_installed"
+          "disposition": "earned_trigger_not_installed",
+          "license_evidence": "https://github.com/lballabio/QuantLib/blob/e367902384c1ea027859e8d4d117c7defb54101b/LICENSE.TXT"
         }
       ],
       "local_refalsification_required_before_execution": true,
@@ -2091,11 +2113,9 @@
           "provider": "ORATS",
           "layer": "L4",
           "phase": "Phase 1 (First Paid Upgrade, ADR-0013)",
-          "spdx": "LicenseRef-Commercial-Data-Feed",
-          "spdx_note": "Proprietary commercial REST/FTP US Equity Options vol-surface data API (no repo code admitted into uv.lock)",
-          "pricing_floor": "$199-$899/mo",
+          "license_evidence": "https://orats.com/data-api",
           "installed_in_uv_lock": false,
-          "role": "Stratum-1 Phase-1 paid additive L4 smoothed IV surface, historical Greeks, and US Equity Options data rail (excluded as a core L3 execution engine; distinct from Stratum-2 QuantConnect Cloud lab)",
+          "role": "Optional options data under ADR-0013. No subscription or entitlement verified.",
           "disposition": "optional_paid_additive_l4_data_rail"
         },
         {
@@ -2104,11 +2124,10 @@
           "phase": "Phase 3 (Earned-Trigger Microstructure & Flow, ADR-0013)",
           "client_repo": "databento/databento-python",
           "spdx": "Apache-2.0",
-          "version": "0.91.0",
           "installed_in_uv_lock": false,
-          "official_mcp_repos": 0,
-          "role": "Stratum-1 Phase-3 earned-trigger paid additive market-data rail (NY4 colo MBO/MBP-10 & historical OPRA ticks, ~$0.04/GB); native NautilusTrader (US equities/OPRA) & hftbacktest (US equities MBO/MBP-10 only) adapters",
-          "disposition": "optional_paid_additive_l4_data_rail"
+          "role": "Optional market data under ADR-0013. Verify feeds, entitlements and price before use.",
+          "disposition": "optional_paid_additive_l4_data_rail",
+          "license_evidence": "https://github.com/databento/databento-python/blob/fad69e2460ecf8136f063310deed6dac9e3ab2b1/pyproject.toml#L7"
         }
       ],
       "paid_additive_stratum2_off_repo_sidecars": [
@@ -2117,34 +2136,33 @@
           "endpoint": "https://www.quantconnect.com/api/v2/mcp",
           "companion_stub_repo": "QuantConnect/mcp-server",
           "spdx": "Apache-2.0",
-          "spdx_note": "2-file Apache-2.0 stub repository pointing to hosted commercial cloud MCP",
+          "spdx_note": "Apache-2.0 covers the repository. QuantConnect sets separate access terms for the hosted service.",
           "parked": true,
           "enabled": false,
           "current_annual_spend_usd": 0,
           "annual_pricing_floor_usd": 306,
-          "pricing_floor": "$0/yr parked disabled off-repo ($306/yr minimum annual floor: Researcher + $216/yr A1-1 Agent Node; $756/yr coupon / $844/yr regular annual pack per ADR-0016 \u00a78)",
+          "pricing_floor": "$0/yr allocated while disabled. ADR-0016 records $306/yr as a historical estimate. Confirm pricing and obtain separate owner approval before any spend.",
           "installed_in_uv_lock": false,
-          "role": "Optional Stratum-2 off-repo US Equity Options corporate-actions/exercise/assignment cloud research lab (parked disabled at $0/yr; never replaces local NautilusTrader v2 L3 core)",
-          "disposition": "optional_paid_additive_off_repo_sidecar"
+          "role": "Disabled off-repository research service. A remote connection requires a paid agent node. https://github.com/QuantConnect/mcp-server/blob/ddb05ab0b0c2e4d1f4f680e96e8cce28a7ab9abc/README.md#L12",
+          "disposition": "optional_paid_additive_off_repo_sidecar",
+          "license_evidence": "https://github.com/QuantConnect/mcp-server/blob/ddb05ab0b0c2e4d1f4f680e96e8cce28a7ab9abc/LICENSE"
         }
       ],
       "evaluated_runners_up": [
         {
           "provider": "ThetaData",
           "layer": "L4",
-          "spdx": "LicenseRef-Commercial-Data-Feed",
-          "pricing_floor": "$40-$160/mo",
+          "license_evidence": "https://www.thetadata.net/subscriber-agreement",
           "installed_in_uv_lock": false,
-          "role": "Prosumer US Equity Options historical/intraday tick runner-up to Phase-1 ORATS and Phase-3 Databento OPRA (ADR-0013/ADR-0016)",
+          "role": "US options data alternative under ADR-0013 and ADR-0016. No subscription or entitlement verified.",
           "disposition": "evaluated_runner_up_not_primary"
         },
         {
           "provider": "Cboe LiveVol",
           "layer": "L4",
-          "spdx": "LicenseRef-Commercial-Data-Feed",
-          "pricing_floor": "$350-$420/mo",
+          "license_evidence": "https://datashop.cboe.com/livevol-pro",
           "installed_in_uv_lock": false,
-          "role": "Exchange-direct US Equity Options data runner-up to Phase-1 ORATS (ADR-0013/ADR-0016)",
+          "role": "Exchange options data alternative under ADR-0013 and ADR-0016. No subscription or entitlement verified.",
           "disposition": "evaluated_runner_up_not_primary"
         }
       ],
@@ -2157,14 +2175,12 @@
     },
     "final_llm_native_engine_dashboard_manifest_decision": {
       "verified_date": "2026-11-28",
-      "audit_lens": "pure_engineering_quality_and_sota_ness_first",
+      "updated_date": "2026-12-21",
       "canonical_decision_manifest_path": "/mnt/z/sota-data/manifests/tier0_final_llm_native_engine_dashboard_manifest.json",
       "verdict_id": "TIER0_CONVERGED_HYBRID_SOTA_ECOSYSTEM_V1",
-      "overall_sota_score": 9.6,
-      "single_turnkey_saas_runner_up": "QuantConnect Cloud (8.8/10) \u2014 adopted strictly as optional Stratum-2 off-repo US Options research sidecar",
       "sovereign_engine_core": "nautechsystems/nautilus_trader v2 + nkaz001/hftbacktest + alpacahq/alpaca-py + immutable pure-Decimal risk.py (Z3/CrossHair)",
-      "llm_native_mcp_and_rd_plane": "9 active MCP endpoints (238 tools incl. nautilus-engine, mlflow, optuna, alpaca, tradingview, edgartools, xerj, codebase-memory) + DSPy/GEPA/Inspect Dual-Flywheel; microsoft/RD-Agent + Qlib audited as daily-research-only pattern reference; TauricResearch/TradingAgents rejected as trading engine",
-      "advanced_backtest_dashboard_4_forms": "Form 1 marimo read-only SQL :2718 + Form 2 Nautilus/ml4t-diagnostic/skfolio/Allure3 Caddy :8793 + Form 3 MLflow/Optuna/Dagster/Inspect/Zensical/XERJ + Form 4 FINOS/OpenBB/Perspective/Grafana/Prometheus/Alertmanager/OTel/DuckDB",
+      "llm_native_mcp_and_rd_plane": "See .claude/mcp-lanes/ for project profiles and .claude/settings.json for Claude Code permissions. Tool registration and account access depend on the client and current session.",
+      "advanced_backtest_dashboard_4_forms": "ADR-0021 covers the isolated workbench, upstream reports, control panels and research dashboards. Check the host bindings in docker/compose.sota.yml, docker/Caddyfile and docker/systemd/tier0-marimo-workbench.service.",
       "paper_only": true,
       "live_execution_enabled": false,
       "replaces_nautilus_v2_l3_ssot": false,
@@ -2173,142 +2189,77 @@
     "root_license_audit_findings": [
       {
         "repo": "polakowo/vectorbt",
-        "stars": 9970,
-        "verified_license": "Apache-2.0 + Commons Clause v1.0 (Non-OSI) / Pro commercial ($25/mo)",
-        "disposition": "banned_l3"
+        "verified_license": "Apache-2.0 with Commons Clause restrictions",
+        "disposition": "banned_l3",
+        "license_evidence": "https://github.com/polakowo/vectorbt/blob/16eae937db92ce990db544af5ac9434b1b1f4226/LICENSE.md"
       },
       {
         "repo": "StockSharp/StockSharp",
-        "stars": 11171,
-        "verified_license": "Proprietary Custom Source-Available (Non-OSI, API NOASSERTION)",
-        "disposition": "rejected_non_osi_proprietary"
+        "verified_license": "StockSharp custom license notice",
+        "disposition": "rejected_non_osi_proprietary",
+        "license_evidence": "https://github.com/StockSharp/StockSharp/blob/085fc220d6578aef47a3c77350499b547d3c1db8/LICENSE"
       },
       {
         "repo": "Lumiwealth/lumibot",
-        "stars": 2258,
-        "verified_license": "GPL-3.0 (Strong Copyleft, coarse Python bar loop)",
-        "disposition": "rejected_gpl3"
+        "verified_license": "GPL version 3 license text",
+        "disposition": "rejected_gpl3",
+        "license_evidence": "https://github.com/Lumiwealth/lumibot/blob/db500a08bacd0b646286f956dc55a6d860d895b1/LICENSE"
       },
       {
         "repo": "mementum/backtrader",
-        "stars": 23825,
-        "verified_license": "GPL-3.0 (Strong Copyleft, unmaintained since 2024-08-19)",
-        "disposition": "banned_l3"
+        "verified_license": "GPL-3.0-or-later",
+        "disposition": "banned_l3",
+        "license_evidence": "https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/backtrader/__init__.py#L8-L10"
       },
       {
         "repo": "kernc/backtesting.py",
-        "stars": 9308,
-        "verified_license": "AGPL-3.0 (Network Copyleft, single-asset only)",
-        "disposition": "rejected_agpl3"
+        "verified_license": "AGPL version 3 license text",
+        "disposition": "rejected_agpl3",
+        "license_evidence": "https://github.com/kernc/backtesting.py/blob/ca2e2611621e472542ba90f7243a1fa06a7d7108/LICENSE.md"
       },
       {
         "repo": "cvxgrp/cvxportfolio",
-        "stars": 1327,
-        "verified_license": "GPL-3.0 (Strong Copyleft)",
-        "disposition": "reference_only_watch"
+        "verified_license": "GPL-3.0-or-later",
+        "disposition": "reference_only_watch",
+        "license_evidence": "https://github.com/cvxgrp/cvxportfolio/blob/351c782b9b8b395c1a5f886b77e0d55f1bc9396e/cvxportfolio/__init__.py#L5-L10"
       },
       {
         "repo": "lballabio/QuantLib",
-        "stars": 7812,
-        "verified_license": "BSD-3-Clause (OSI-approved; API NOASSERTION)",
-        "disposition": "earned_trigger_us_options_pricing_winner"
+        "verified_license": "BSD-3-Clause",
+        "disposition": "earned_trigger_us_options_pricing_winner",
+        "license_evidence": "https://github.com/lballabio/QuantLib/blob/e367902384c1ea027859e8d4d117c7defb54101b/LICENSE.TXT"
       },
       {
         "repo": "openbq-org/OpenBB",
-        "stars": 75807,
-        "verified_license": "Apache-2.0 (V5+ pure OSI; API NOASSERTION)",
-        "disposition": "active_l10_terminal_winner"
+        "verified_license": "Apache-2.0 at the project root",
+        "disposition": "active_l10_terminal_winner",
+        "license_evidence": "https://github.com/openbq-org/OpenBB/blob/97d575ea360144bafb71e986040f27f9df5d6cef/LICENSE"
       }
     ],
-    "why_oss_engines_omit_web_dashboards": {
-      "oss_parity_finding": "Both NautilusTrader OSS (Plotly tearsheets + Parquet/Redis/Postgres; web UI reserved for NautilusTrader Pro/Cloud) and QuantConnect/LEAN OSS (local web GUI deprecated; static QuantConnect.Report lean report HTML only; interactive web IDE/Greeks reserved for Paid QuantConnect Cloud) omit bundled live web dashboards.",
-      "three_structural_reasons": [
-        "Hot-path determinism, latency & blast-radius isolation (no HTTP/WebSocket/JS/OAuth inside Rust/C# OMS)",
-        "Open-core commercial monetization boundary (Nautilus OSS vs Pro/Cloud; LEAN OSS vs QC Cloud)",
-        "Institutional separation of concerns (headless L3 OMS emitting open formats into specialized L6/L10 UIs: read-only marimo DuckDB SQL :2718, OpenBB/FINOS options-ready terminal :1420/:6900, ml4t-diagnostic/skfolio/Nautilus native HTML :8793, Grafana :3001, MLflow 3 :5000, Optuna :8080)"
-      ]
-    },
     "llm_native_and_mcp_convergence": {
-      "scientific_guardrail": "Glasserman & Lin (arXiv:2309.17322): pre-trained LLMs suffer both look-ahead bias and large-cap distraction effect -> zero LLMs on execution hot paths; deterministic compiled code + pre-wall PIT + 6-gate falsification + ticker anonymization on historical text evals.",
+      "scientific_guardrail": "Keep language models off the execution path. For look-ahead bias in language-model backtests see https://arxiv.org/abs/2309.17322.",
       "active_l8_winners": [
-        "stanfordnlp/dspy (39,268\u2605, 3.5.0)",
-        "gepa-ai/gepa (7,621\u2605, 0.1.4)",
-        "UKGovernmentBEIS/inspect_ai (3,354\u2605, 0.3.292, 7/7 CI evals)"
+        "stanfordnlp/dspy (3.5.0)",
+        "gepa-ai/gepa (0.1.4)",
+        "UKGovernmentBEIS/inspect_ai (0.3.297)"
       ],
       "audited_llm_quant_peers": {
-        "microsoft/RD-Agent": "15,526\u2605 MIT v1.0.0 (arXiv:2505.15155) \u2014 off-repo research reference only (Qlib-coupled)",
-        "TauricResearch/TradingAgents": "123,953\u2605 Apache-2.0 v1.0.1 \u2014 hot-path unsafe sequential LangGraph debate; conceptual cold-path reference only",
-        "AI4Finance-Foundation/FinRobot_and_FinRL": "8,491\u2605 / 17,195\u2605 \u2014 rejected (no PIT/6-gate/execution parity)"
+        "microsoft/RD-Agent": "https://github.com/microsoft/RD-Agent/blob/484776c211e4fbbeef03e0ec00d6bbee7362a4f4/README.md",
+        "TauricResearch/TradingAgents": "https://github.com/TauricResearch/TradingAgents/blob/1d94c9c3a81567987d56b14b093f98fa995b71cd/README.md",
+        "AI4Finance-Foundation/FinRobot": "https://github.com/AI4Finance-Foundation/FinRobot/blob/b22459c0a7dcabb3113097f82fa9461534d428f3/README.md",
+        "AI4Finance-Foundation/FinRL": "https://github.com/AI4Finance-Foundation/FinRL/blob/f99a934d06d30f4816c2d06b4fcf79ce76081f60/README.md"
       },
-      "live_workstation_mcp_tools_d0533de": 226,
-      "live_cached_antigravity_mcp_tools_verified": 238,
-      "live_workstation_mcp_endpoints_d0533de": 9,
-      "active_runtimes_count": 8,
-      "multi_model_router": "cheaper-inference/OmniRoute :20128 (MIT, 591 live routed models)",
+      "multi_model_router": "https://github.com/cheaper-inference/OmniRoute. Verify model availability and account permissions separately.",
       "watched_first_party_mcps": [
-        "openbb-mcp-server (v2.0.1, Apache-2.0)",
-        "IBKR Official Public MCP (https://api.ibkr.com/v1/api/mcp-public \u2014 Tier-3 broker/options-IV, zero backtester)",
-        "massive-com/mcp_massive (404\u2605, MIT \u2014 Tier-3 US stocks/options market-data MCP)",
-        "Option Omega Official Remote MCP (https://mcp.optionomega.com/mcp \u2014 Tier-2 backtest-only 1m/1s-IMSL SPX/SPY 0DTE)",
-        "QuantConnect Cloud Remote MCP (optional paid off-repo US Options lab \u2014 sole Tier-1 GA full-lifecycle cloud MCP)"
-      ],
-      "official_databento_mcp_repos": 0,
-      "databento_note": "Zero official MCP repos under github.com/databento as of 2026-11-28; use official databento/databento-python (336\u2605, Apache-2.0, v0.91.0) directly."
-    },
-    "paid_saas_llm_native_4tier_summary": {
-      "source_manifest": "/mnt/z/sota-data/manifests/swarm_us_eq_opt_saas_llm_native_audit.json",
-      "nothing_credible_missed": true,
-      "tier_1_code_first_executable_mcp": [
-        "QuantConnect Cloud (https://www.quantconnect.com/api/v2/mcp \u2014 sole GA Tier-1 48-tool executable MCP across 11 groups + 2D/3D heatmaps + PSR + OPRA US Options; optional off-repo sidecar only)",
-        "NautilusTrader Pro / Cloud (1-node Free / multi-node Paid Dashboard + hosted docs MCP 2-5 tools / 10-200 req/day; Cloud rolling out)",
-        "TradingView (https://mcp.tradingview.com/mcp 38 tools + pinescript-mcp 12 tools \u2014 active half-auto visual/Pine v6 companion)"
-      ],
-      "tier_2_retail_nocode_excluded": [
-        "Option Omega (official backtest-only MCP + 1s IMSL SPX/SPY 0DTE; closed web-form backtester)",
-        "NexusTrade (official OAuth MCP 100+ tools 60 rpm; retail rule engine lacking Rust queue/CPCV/Z3)",
-        "Composer (REST API only; daily ETF/stock rebalancing)",
-        "Option Alpha, OptionStrat/ONE, TradeStation/Wealth-Lab/Portfolio123/QuantRocket, TrendSpider/Trade Ideas/Surmount/QuantMage, FinChat/Koyfin/Perplexity Finance/Kavout/Danelfin/Magnifi (ORATS is classified under paid_additive_us_options_sidecar.paid_additive_stratum1_data_rails as an L4 Phase-1 paid smoothed-IV/Greeks data rail alongside Databento OPRA, distinct from Stratum-2 QuantConnect Cloud Remote MCP)"
-      ],
-      "tier_3_official_broker_data_mcps": [
-        "IBKR Official Public MCP (https://api.ibkr.com/v1/api/mcp-public)",
-        "alpacahq/alpaca-mcp-server (1,120\u2605, MIT, 72 tools \u2014 active off-repo paper-only)",
-        "massive-com/mcp_massive (404\u2605, MIT)",
-        "openbb-mcp-server (2.0.1, Apache-2.0)",
-        "edgartools-mcp (6.4.0, MIT \u2014 active repo stdio MCP)"
-      ],
-      "tier_4_enterprise_and_defunct": [
-        "Bloomberg BQuant / FactSet / Kensho / Qraft / Algotrader / Numerai (enterprise closed or tournament)",
-        "SigTech (sigtech.com \u2014 PERMANENTLY SHUT DOWN / DEFUNCT)",
-        "Capitalise.ai (ACQUIRED BY KRAKEN \u2014 pivoted to Kraken Pro crypto)"
-      ]
-    },
-    "sota_runtimes_48entry_convergence_summary": {
-      "source_manifest": "/mnt/z/sota-data/manifests/swarm_sota_runtimes_convergence_audit.json",
-      "candidates_audited_total": 48,
-      "active_8_runtimes_plus_router": [
-        "Antigravity (1.5.20 CLI / 2.35.2 Desktop; gemini-pro-orchestrator-neon default via ~/.gemini/antigravity-cli/settings.json, Planner gemini-4-neon xhigh + Executor gemini-4-hydrogen high, agy acp + run_workflow + .agents/skills.json; 9 live MCP endpoints / 238 live cached tools)",
-        "anthropics/claude-code (157,342\u2605, 2.1.332)",
-        "openai/codex (136,659\u2605, Apache-2.0, Rust 0.172.0)",
-        "google-gemini/gemini-cli (109,256\u2605, Apache-2.0, 0.71.1)",
-        "anomalyco/opencode (redirect from sst/opencode, 229,657\u2605, MIT, v2.4.2)",
-        "can1357/oh-my-pi (40,046\u2605, MIT, omp/19.3.0)",
-        "earendil-works/pi (redirect from badlogic/pi-mono, 124,378\u2605, MIT, 1.7.0)",
-        "stablyai/orca (142,809\u2605, MIT, v1.4.288)",
-        "cheaper-inference/OmniRoute (redirect from diegosouzapw/OmniRoute, 90,809\u2605, MIT, v3.8.55 @ 07315b10ac3293c54187b125a8041b097937bd19, npm sha256=419036b6fb8e9861eaa9d1400bdb133df671686e2c94cfc7c5a52bf5dc930b76, :20128 591 routed models)"
-      ],
-      "key_peer_dispositions": [
-        "aaif-goose/goose (57,087\u2605 Apache-2.0 Rust) & OpenHands (94,474\u2605 MIT) \u2014 Watch overlap/benchmark",
-        "RooCodeInc/Roo-Code (24,238\u2605) \u2014 ARCHIVED; Aider-AI/aider (50,288\u2605) \u2014 Superseded",
-        "microsoft/autogen (61,967\u2605) \u2014 ARCHIVED + CC-BY-4.0 non-OSI (microsoft/agent-framework HTTP 404)",
-        "BerriAI/litellm (64,050\u2605) \u2014 NOASSERTION dual license + OmniRoute overlap",
-        "code-yeongyu/oh-my-openagent (renamed from oh-my-opencode, 71,160\u2605) \u2014 NOASSERTION + purged hook overlay alongside OMC/OMX/oh-my-harness/superpowers/900s Codex stop-hooks",
-        "DSPy 3.5.0 + GEPA 0.1.4 + Inspect AI 0.3.292 active core; pydantic/pydantic-ai (21,436\u2605 MIT) watch",
-        "AAIF standards: MCP (pinned 1.30.0 vs upstream v2.3.0), AGENTS.md (25,737\u2605), Agent Skills (27,701\u2605) active; A2A (v1.0.1), ACP (schema-v1.35.0), AG-UI watched"
+        "OpenBB MCP server. See the L15 package and upstream extension.",
+        "https://github.com/massive-com/mcp_massive/blob/1e161a8c50b69bd467b092e0721e30908ab94eb6/README.md",
+        "https://www.quantconnect.com/docs/v2/ai-assistance/mcp-server/key-concepts#04-Tools"
       ]
     }
   },
   "full_ecosystem_sota_saturation_audit": {
     "verified_date": "2026-11-28",
+    "updated_date": "2026-12-21",
     "asset_scope": "US Equities, Stocks, and US Equity Options ONLY (zero crypto)",
     "paper_only": true,
     "live_execution_enabled": false,
@@ -2321,28 +2272,22 @@
       "/mnt/z/sota-data/manifests/convergence_rounds/round1_multihour_loop_and_adr24_audit.json"
     ],
     "coverage_metrics": {
-      "layers_saturated": "16/16 (L0-L15)",
-      "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "43/43 (100%)",
-      "all_31_adrs_7col_evidence_saturated_2026_11_29": "47/47 (100%: 43 accepted + 4 superseded)",
-      "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake + 8 verified AGY/plugin OSI entries -> 84/84 (0 missing; stablyai/orca-workflow-skills deferred with NOASSERTION until first-party OSI license)",
+      "accepted_adrs_verified_2026_11_28": "27 Accepted",
+      "frontier_candidates_spdx_backfilled": "83 SPDX declarations and one hosted TradingView OAuth endpoint. Check component, service and model terms separately.",
       "spdx_license_firewall_preserved_exact_7": true,
-      "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
-      "codex_paper_gatekeeper_toml_transport_fixed": true,
-      "live_antigravity_mcp_tools": "238 live cached tools across 9 endpoints (6/6 repo 4-stdio-MCP parity intact)",
-      "live_workstation_portals_http_200": "22/22 surfaces (19/19 Docker containers + 7-tab marimo :2718 + OmniRoute :20128 591-603 models)",
-      "live_compounding_totals": "Cycle #19 PASS, Optuna 2 studies / 1,233 complete trials, MLflow 9 experiments / 178 runs, 390 paper_tca_fills rows, 29 XERJ lessons"
+      "verification_sources": [
+        "https://github.com/seathatflowsinourveins/noesis/blob/3084a3715585e9f0f22cbd4e2a7b2be73f3e7109/docs/adr/CATALOG.md#L3"
+      ]
     },
     "autonomous_multi_runtime_convergence_loop": {
       "script_path": "scripts/run_multi_runtime_convergence.py",
       "status_manifest_path": "/mnt/z/sota-data/manifests/multi_runtime_convergence_status.json",
-      "retired_off_repo_script_path": "/mnt/z/sota-data/hosted-research-frameworks/multi-runtime-convergence/run_multi_runtime_saturation_loop.sh",
-      "systemd_user_timer": "~/.config/systemd/user/tier0-multi-runtime-convergence.timer (active/enabled, every 2h, Persistent=true, CPUQuota=400%, MemoryMax=6G)",
-      "live_once_verified": "4/4 parallel workers exit_code=0 (codex normal-speed 34s + claude plan 45s + omp OmniRoute 11s + mechanical 11s; 16/16 portals HTTP 200; XERJ synced)"
+      "scope_boundary": "The script and output paths describe the workflow. Check the current run and its per-runtime results before reporting successful execution."
     }
   },
   "dual_ecosystem_zero_rebuild_hosting_resolution": {
     "verified_date": "2026-11-28",
+    "updated_date": "2026-12-21",
     "asset_scope": "US Equities, Stocks & US Equity Options ONLY (zero crypto)",
     "verdict": "USE_UPSTREAM_NATIVE_SPECIALISTS_REBUILD_NOTHING",
     "authoritative_adrs": [
@@ -2364,8 +2309,8 @@
     },
     "quantconnect_cloud_primary_source_facts": {
       "remote_mcp_endpoint": "https://www.quantconnect.com/api/v2/mcp",
-      "remote_mcp_tools_count": 48,
-      "remote_mcp_tool_groups_count": 11,
+      "remote_mcp_tools_count": 52,
+      "remote_mcp_tool_groups_count": 12,
       "native_asset_plots_and_2d_heatmaps": true,
       "native_bar_replay_docs_hits": 0,
       "native_24x5_boats_overnight_supported": false,
@@ -2373,14 +2318,23 @@
       "enabled": false,
       "current_annual_spend_usd": 0,
       "annual_pricing_floor_usd": 306,
-      "modular_mcp_pricing_floor_usd_monthly": "$0/yr parked disabled off-repo ($306/yr annual floor: Researcher + $216/yr A1-1 node; $756/yr coupon / $844/yr regular annual pack per ADR-0016 \u00a78)"
+      "modular_mcp_pricing_floor_usd_monthly": "$0/yr allocated while disabled. ADR-0016 records $306/yr as a historical estimate. Confirm pricing and obtain separate owner approval before any spend.",
+      "verification_sources": [
+        "https://www.quantconnect.com/docs/v2/ai-assistance/mcp-server/key-concepts#04-Tools",
+        "https://cdn.quantconnect.com/mcp/mcp-snapshot.json",
+        "https://github.com/QuantConnect/Documentation/blob/92df9e618d891ab7ce3e675db4d82a2cc822896c/09%20AI%20Assistance/08%20MCP%20Server/01%20Key%20Concepts/04%20Tools.php#L4-L24",
+        "https://github.com/QuantConnect/Documentation/blob/92df9e618d891ab7ce3e675db4d82a2cc822896c/Resources/mcp/tools.php#L1-L16"
+      ],
+      "scope_boundary": "Documentation on 2026-12-21 listed 49 snapshot tools plus create_project, list_projects and read_project. No remote session was opened. Replay and overnight coverage remain unqualified for the local workflow under ADR-0016. Pricing records concern the parked project budget."
     },
     "sovereign_local_and_tradingview_rails": {
       "nautilus_v2_hosting_model": "LiveNode / BacktestNode 1-node-per-process (TradingNode removed in 2.0.0rc10)",
-      "nautilus_native_per_symbol_fills": "create_bars_with_fills (Plotly OHLC + buy/sell triangles + rangeslider on Caddy :8793/tearsheets/)",
-      "nautilus_pro_boundary": "Live-node monitoring + 2-5 tool docs MCP only (no backtest/replay UI)",
-      "tradingview_official_mcp_tools": 38,
-      "tradingview_supercharts_bar_replay": true
+      "nautilus_native_per_symbol_fills": "The local report path uses NautilusTrader charts. See docker/Caddyfile for the WSL loopback address http://127.0.0.1:18793/tearsheets/.",
+      "tradingview_supercharts_bar_replay": true,
+      "verification_sources": [
+        "https://www.tradingview.com/mcp/docs/",
+        "https://www.tradingview.com/support/solutions/43000474024-how-do-i-turn-bar-replay-on/"
+      ]
     },
     "honest_marimo_boundary": {
       "classification": "readonly_duckdb_sql_scratchpad",
