@@ -14,8 +14,28 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 - Check the imports on lines 8–11 of `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine` against [TradingView/ta/14](https://www.tradingview.com/script/BICzyhq0-ta/), [TradingView/TechnicalRating/3](https://www.tradingview.com/script/jDWyb5PG-TechnicalRating/), [TradingView/RelativeValue/3](https://www.tradingview.com/script/cZnSLls2-RelativeValue/) and the community library [PineCoders/Time/5](https://www.tradingview.com/script/tyeeNU9I-Time/). Check the release notes for each version. Native `ta.vwap` is a Pine built-in. Thresholds, combinations of signals and pane sizes are local decisions.
 - Reject Python copies of indicator primitives already available from the pinned upstreams. See `rules/zero_self_invention.yml` and the [Pine v6 reference](https://www.tradingview.com/pine-script-reference/v6/).
 - The [local MIT catalog](../../../tests/tv_pack_fixtures.py) checks names offline. Match it to the [release](https://github.com/paulieb89/pinescript-mcp/tree/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0) and retain its [license](https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0/LICENSE). The [server package](https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0/pyproject.toml) pins dependencies affected by [MCP](https://github.com/modelcontextprotocol/python-sdk/security/advisories/GHSA-jpw9-pfvf-9f58), [FastMCP](https://github.com/advisories/GHSA-7xgj-8392-5q4r) and [Starlette](https://github.com/advisories/GHSA-82w8-qh3p-5jfq) advisories. Keep the server out of CI.
-- Only a matching TradingView compiler result proves compilation. The owner may use the [official MCP](https://www.tradingview.com/mcp/docs/) at `https://mcp.tradingview.com/mcp` through the [`lane-tv` profile](../../../.claude/mcp-lanes/tv.mcp.json) for personal display and alerts. Apply [TradingView's personal-use terms](https://www.tradingview.com/mcp/docs/#terms-of-use) to each session. No shared credential, multi-user bot, work research, CDP, trading decisions or order routing.
-- Check [ADR-0027](../../../docs/adr/ADR-0027.md) and the effective launch permissions before use. Deny `delete_alert`, `delete_watchlist`, `remove_from_watchlist` and all paper-account and order mutations. Keep the governed layouts and alert unchanged. Agent-created alerts carry the `[T0-LIVE]` prefix. Require **no webhook** on any agent-created or edited alert. Verify the [alert restrictions](https://www.tradingview.com/mcp/docs/#create_alert) separately from sign-in.
+- Only a matching TradingView compiler result proves compilation.
+
+#### TradingView MCP access
+
+Apply [ADR-0027](../../../docs/adr/ADR-0027.md#tradingview-mcp-access-and-limits) and [TradingView’s personal-use terms](https://www.tradingview.com/mcp/docs/#terms-of-use) to each session. Use the [official MCP](https://www.tradingview.com/mcp/docs/) at `https://mcp.tradingview.com/mcp` only for the owner’s own requests and personal display. Check the effective launch permissions before use.
+
+- Only `lane-tv` through `tv-pine-specialist` with [`.claude/mcp-lanes/tv.mcp.json`](../../../.claude/mcp-lanes/tv.mcp.json), `NOESIS-TV-META` and `NOESIS-EARLY-MOVERS` (the trading lead) may use the MCP. The two bots may only view charts, layouts and alerts. They must never decide trades. All other WSL bots, chats, workers and subagents are barred.
+- Never share credentials or use a multi-user bot, workplace research workflow or CDP. Never store, share or bulk-download MCP data, collect it into datasets or use it to train models. Keep it out of Sim, Paper, compounding manifests and all trading decisions. No TradingView input may reach paper or live orders.
+- Keep the governed layouts and alert `357055160` unchanged. Prefix agent-created alerts with `[T0-LIVE]`. Require **no webhook** on any alert an agent creates or edits. Check [alert restrictions](https://www.tradingview.com/mcp/docs/#create_alert) separately from sign-in.
+
+Verify that the specialist denies these ten tools by exact name. Recheck new catalog entries against the same limits.
+
+- `mcp__tradingview__delete_watchlist`
+- `mcp__tradingview__remove_from_watchlist`
+- `mcp__tradingview__delete_alert`
+- `mcp__tradingview__initiate_paper_account`
+- `mcp__tradingview__create_paper_account`
+- `mcp__tradingview__place_paper_order`
+- `mcp__tradingview__modify_paper_order`
+- `mcp__tradingview__cancel_paper_orders`
+- `mcp__tradingview__close_paper_positions`
+- `mcp__tradingview__update_paper_position_brackets`
 
 ### 2. Confirmed bars and higher timeframes
 

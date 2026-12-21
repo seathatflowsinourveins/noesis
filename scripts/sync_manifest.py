@@ -2090,6 +2090,11 @@ def _expected_opencode_agent_deny_actions(
         deny_actions.append("subagent")
     if "edgartools" not in declared_servers:
         deny_actions.append("edgartools_*")
+    deny_actions.extend(
+        tool.removeprefix("mcp__").replace("__", "_", 1)
+        for tool in sorted(disallowed)
+        if tool.startswith("mcp__")
+    )
     return tuple(deny_actions)
 
 
@@ -2162,6 +2167,13 @@ def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
     for role, fm, body, is_orchestrator, is_read_only in specs:
         other_roles = [r for r in all_roles if r != role]
         role_effort = str(fm["effort"]).strip()
+        # Codex and OMP do not register lane servers here. Preserve explicit exclusions
+        # in the role instructions without adding parent-only MCP configuration.
+        denied_mcp = [
+            tool for tool in _parse_tool_list(fm.get("disallowedTools")) if tool.startswith("mcp__")
+        ]
+        if denied_mcp and not is_read_only:
+            body += "\n- Never call " + ", ".join(f"`{tool}`" for tool in denied_mcp) + "."
         rendered[repo_root / ".codex" / "agents" / f"{role}.toml"] = _render_codex_agent_toml(
             role,
             fm,

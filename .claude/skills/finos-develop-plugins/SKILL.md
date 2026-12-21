@@ -1,4 +1,5 @@
 ---
+# Noesis changed the upstream name in this header. See ../NOTICE.
 name: finos-develop-plugins
 description: Covers building a FINOS Workspace widget plugin from the docs/examples packages, checking it with scripts.plugin_check, writing its checksum, approving, enabling and granting it in Admin Portal, Widgets, iterating with Patch, Minor and Major development versions on a MODE=local stack, proxies, secrets, plugin backends, plugin skills, tests and the nightly interop workflow, and shipping pinned versions to a deployment. Use for requests such as "build a widget plugin", "try the plotly example", "run plugin_check", "write the plugin checksum", "approve the plugin", "start a patch version of a plugin", "add a proxy secret", "run a plugin backend", "ship the plugin to production".
 ---
