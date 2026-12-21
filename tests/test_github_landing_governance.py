@@ -2730,7 +2730,10 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
 
     prod_body = _extract_just_os_recipe(just_text, "prod-sync", "unix")
     assert "set -euo pipefail" in prod_body
-    assert 'ss_out="$(ss -lntH)"' in prod_body
+    assert (
+        "if ! ss_out=\"$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 "
+        'or sport = :8796 or sport = :9223 )\' 2>&1)" || [[ -n "$ss_out" ]]; then'
+    ) in prod_body
     assert "ss -lntH | grep" not in prod_body
     for port in ("4001", "7496", "8798", "8796", "9223"):
         assert port in prod_body, port
@@ -3004,6 +3007,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         env = {
             **mount_env,
             "HOME": str(fake_home),
+            "TMPDIR": str(tmp_path),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
         }
@@ -3167,6 +3171,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     env_e = {
         **mount_env,
         "HOME": str(fake_home),
+        "TMPDIR": str(tmp_path),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
     }
@@ -3522,6 +3527,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
         log_file.write_text("", encoding="utf-8")
         env = {
             "HOME": str(home_dir),
+            "TMPDIR": str(tmp_path),
             "CASE": label,
             "PARENT": parent,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -4650,6 +4656,7 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
         return subprocess.run(
             [bash_exe, str(script_file)],
             env={
+                "TMPDIR": str(tmp_path),
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "REPO": "seathatflowsinourveins/noesis",
                 "GH_TOKEN": auth_val,
