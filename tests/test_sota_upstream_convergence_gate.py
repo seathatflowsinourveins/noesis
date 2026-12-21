@@ -1424,6 +1424,7 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     research = json.loads((lanes / "research-plugins.mcp.json").read_text(encoding="utf-8"))
     mlflow = sim["mcpServers"]["mlflow"]
     assert mlflow == research["mcpServers"]["mlflow"]
+    assert set(mlflow) == {"type", "command", "args", "env"}
     assert mlflow["type"] == "stdio"
     assert mlflow["command"] == "uvx"
     assert mlflow["args"] == [
@@ -1443,9 +1444,11 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
         "mcp",
         "run",
     ]
-    assert mlflow["env"]["MLFLOW_MCP_TOOLS"] == "experiments,runs"
-    assert mlflow["env"]["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:15000"
-    assert mlflow["env"]["MLFLOW_TRACKING_DISABLE_TELEMETRY"] == "true"
+    assert mlflow["env"] == {
+        "MLFLOW_MCP_TOOLS": "experiments,runs",
+        "MLFLOW_TRACKING_URI": "http://127.0.0.1:15000",
+        "MLFLOW_TRACKING_DISABLE_TELEMETRY": "true",
+    }
     loop_doc = (REPO_ROOT / "docs" / "COMPOUNDING_SELF_REFLECTION_LOOP.md").read_text("utf-8")
     assert ":5000" not in loop_doc
     assert ":15000" in loop_doc
