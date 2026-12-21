@@ -3275,6 +3275,7 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
         "cancel_with_holding",
         "missing_accepted_entry",
         "missing_partial_entry",
+        "flat_stop",
         "foreign_stop",
         "foreign_only",
         "missing_stop",
@@ -3313,6 +3314,14 @@ def _check_paper_stop_snapshots(root: Path, subtests: pytest.Subtests) -> None:
                     assert "SYNTH" not in sub._armed_protections
                 continue
             assert _paper_read_entry(sub)["admitted"]
+            if case == "flat_stop":
+                assert read()["result"] == "OK"  # Entry is still working.
+                tr.open_orders = tr.open_orders[1:]
+                surplus = read()
+                assert surplus["result"] == "SURPLUS" and surplus["over_stacked_stop_shares"] == 10
+                assert surplus["over_stacked_since_utc"]
+                assert read()["over_stacked_since_utc"] == surplus["over_stacked_since_utc"]
+                continue
             tr.positions = [{"symbol": "SYNTH", "qty": 10}]
             stop = tr.open_orders[1]
             tr.open_orders = [stop]

@@ -6391,6 +6391,7 @@ class IbkrNativePaperSubmitter:
 
             # A restarted node can label our orders EXTERNAL. Bind by the broker's client
             # order ID and the journal, never by a strategy label or a venue ID alone.
+            working_entries: set[str] = set()
             working_stops: list[tuple[str, Mapping[str, Any], bool]] = []
             for ord_row in effective_open_orders:
                 o_sym = str(ord_row.get("symbol") or "").strip().upper()
@@ -6409,6 +6410,7 @@ class IbkrNativePaperSubmitter:
                     tracked.get("account_id") == self.account_id and tracked.get("symbol") == o_sym
                 )
                 if ours and tracked.get("is_exit") is False:
+                    working_entries.add(o_sym)
                     continue
                 if not self._is_native_stop_order_type(ord_row.get("order_type")):
                     continue
@@ -6425,7 +6427,7 @@ class IbkrNativePaperSubmitter:
             open_stop_qty_by_sym: dict[str, int] = {}
             extra_stop_qty_by_sym: dict[str, int] = {}
             for o_sym, ord_row, owned_exit in working_stops:
-                if o_sym not in pos_sides:
+                if owned_exit and o_sym not in pos_sides and o_sym in working_entries:
                     continue
                 # Remaining open qty (so partially filled 8-remaining stop covers 8 of 8 shares).
                 rem_raw = ord_row.get("leaves_qty")
