@@ -58,7 +58,8 @@ test_google_quorum_waived_allows if {
 }
 
 test_non_visual_allowlisted_with_paths_allows if {
-	x := object.union(base_opposite, {
+	x := object.union(object.remove(base_opposite, ["file_sha256s"]), {
+		"file_sha256s": {"adrs/ADR-0001.md": valid_sha},
 		"visual_scope": "non_visual_allowlisted",
 		"non_visual_allowlist_paths": ["adrs/"],
 		"browser_check": "not-applicable",
@@ -66,6 +67,26 @@ test_non_visual_allowlisted_with_paths_allows if {
 		"visual_review_agent_perceptual": "not-applicable",
 	})
 	e2e_evidence.allow with input as x
+}
+
+test_non_visual_uncovered_or_visual_file_denied if {
+	# Uncovered README.md despite adrs/ allowlist
+	u := object.union(base_opposite, {
+		"visual_scope": "non_visual_allowlisted",
+		"non_visual_allowlist_paths": ["adrs/"],
+		"browser_check": "not-applicable",
+		"visual_review_machine_receipt": "not-applicable",
+		"visual_review_agent_perceptual": "not-applicable",
+	})
+	not e2e_evidence.allow with input as u
+
+	# Visual file extension under allowlisted directory
+	v := object.union(object.remove(u, ["file_sha256s"]), {"file_sha256s": {"adrs/diagram.png": valid_sha}})
+	not e2e_evidence.allow with input as v
+
+	# Path traversal escape
+	t := object.union(object.remove(u, ["file_sha256s"]), {"file_sha256s": {"adrs/../ui/page.html": valid_sha}})
+	not e2e_evidence.allow with input as t
 }
 
 test_non_visual_without_paths_denied if {
@@ -101,6 +122,19 @@ test_same_family_without_waiver_denied if {
 
 test_same_model_denied_even_with_waiver if {
 	x := object.union(base_google_quorum, {"reviewer_model": "gemini-4-neon-xhigh"})
+	not e2e_evidence.allow with input as x
+}
+
+test_alias_double_counting_and_self_review_denied if {
+	x := object.union(base_google_quorum, {
+		"author_model": "gemini-4-neon",
+		"reviewer_model": "gemini-4-neon-xhigh",
+		"panel_models": [
+			"gemini-4-neon",
+			"gemini-4-neon-xhigh",
+			"gemini-helium-xhigh",
+		],
+	})
 	not e2e_evidence.allow with input as x
 }
 

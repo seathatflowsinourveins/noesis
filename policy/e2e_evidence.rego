@@ -13,20 +13,55 @@ allowed_author_families := {"anthropic", "openai", "google", "bot"}
 
 allowed_reviewer_families := {"anthropic", "openai", "google"}
 
-google_sota_models := {
-	"gemini-4-neon",
-	"gemini-4-neon-xhigh",
-	"gemini-4-carbon",
-	"gemini-4-carbon-high",
-	"gemini-helium",
-	"gemini-helium-xhigh",
-	"gemini-4-hydrogen",
-	"gemini-4-hydrogen-xhigh",
+google_model_aliases := {
+	"gemini-4-neon": "gemini-4-neon",
+	"gemini-4-neon-xhigh": "gemini-4-neon",
+	"gemini-4-carbon": "gemini-4-carbon",
+	"gemini-4-carbon-high": "gemini-4-carbon",
+	"gemini-helium": "gemini-helium",
+	"gemini-helium-xhigh": "gemini-helium",
+	"gemini-4-hydrogen": "gemini-4-hydrogen",
+	"gemini-4-hydrogen-xhigh": "gemini-4-hydrogen",
 }
+
+visual_extension_regex := `(?i)\.(png|jpe?g|webp|gif|svg|html?|pine)$`
 
 hex64_regex := `^[0-9a-f]{64}$`
 
 _norm(s) := lower(trim_space(s))
+
+_canon_model(s) := google_model_aliases[_norm(s)] if {
+	_norm(s) in object.keys(google_model_aliases)
+} else := _norm(s)
+
+_is_clean_rel_path(p) if {
+	is_string(p)
+	tp := trim_space(p)
+	tp != ""
+	not startswith(tp, "/")
+	not contains(tp, `\`)
+	not contains(tp, "..")
+}
+
+_path_covered(k, allowlist) if {
+	tk := trim_space(k)
+	_is_clean_rel_path(tk)
+	not regex.match(visual_extension_regex, tk)
+	some entry in allowlist
+	_is_clean_rel_path(entry)
+	te := trim_space(entry)
+	not regex.match(visual_extension_regex, te)
+	_entry_matches(tk, te)
+}
+
+_entry_matches(tk, te) if {
+	tk == te
+}
+
+_entry_matches(tk, te) if {
+	endswith(te, "/")
+	startswith(tk, te)
+}
 
 _is_valid_sha256(s) if {
 	is_string(s)
@@ -73,7 +108,7 @@ _core_invariants_ok if {
 	_norm(input.reviewer_family) != "bot"
 	_norm(input.author_model) != ""
 	_norm(input.reviewer_model) != ""
-	_norm(input.author_model) != _norm(input.reviewer_model)
+	_canon_model(input.author_model) != _canon_model(input.reviewer_model)
 	_no_forbidden_scripts_in_manifest
 }
 
@@ -88,8 +123,12 @@ _visual_ok if {
 	is_array(input.non_visual_allowlist_paths)
 	count(input.non_visual_allowlist_paths) > 0
 	every p in input.non_visual_allowlist_paths {
-		is_string(p)
-		trim_space(p) != ""
+		_is_clean_rel_path(p)
+	}
+	is_object(input.file_sha256s)
+	count(input.file_sha256s) > 0
+	every k, _ in input.file_sha256s {
+		_path_covered(k, input.non_visual_allowlist_paths)
 	}
 	input.browser_check == "not-applicable"
 	input.visual_review_machine_receipt == "not-applicable"
@@ -109,10 +148,11 @@ _multi_google_quorum_ok if {
 	input.audit_waiver.authorized_by == "owner"
 	input.audit_waiver.scope == "multi_google_family_quorum"
 	is_array(input.panel_models)
-	distinct_panel := {_norm(m) | some m in input.panel_models; is_string(m); _norm(m) in google_sota_models}
+	canon_google := {v | some _, v in google_model_aliases}
+	distinct_panel := {_canon_model(m) | some m in input.panel_models; is_string(m); _canon_model(m) in canon_google}
 	count(distinct_panel) >= 3
-	_norm(input.reviewer_model) in distinct_panel
-	_norm(input.author_model) in distinct_panel
+	_canon_model(input.reviewer_model) in distinct_panel
+	_canon_model(input.author_model) in distinct_panel
 }
 
 allow if {
