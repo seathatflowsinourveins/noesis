@@ -25,12 +25,16 @@
       "type": "stdio",
       "command": "uvx",
       "args": [
+        "--isolated",
+        "--no-build",
         "--python",
         "3.13",
+        "--exclude-newer",
+        "2026-12-14T04:15:00Z",
         "--from",
-        "mlflow==3.18.0",
+        "mlflow-skinny[mcp]==3.18.1",
         "--with",
-        "fastmcp==2.14.7",
+        "fastmcp==3.4.15",
         "--with",
         "mcp==1.30.0",
         "mlflow",
@@ -39,7 +43,7 @@
       ],
       "env": {
         "MLFLOW_TRACKING_URI": "http://127.0.0.1:15000",
-        "MLFLOW_MCP_TOOLS": "ml",
+        "MLFLOW_MCP_TOOLS": "experiments,runs",
         "MLFLOW_TRACKING_DISABLE_TELEMETRY": "true"
       }
     },
