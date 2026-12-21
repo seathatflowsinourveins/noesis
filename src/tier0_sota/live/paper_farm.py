@@ -5902,6 +5902,7 @@ def _extract_opportunity_confidence_from_row(
     side: rk.Side,
     session: str,
     macro_regime: int,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> conviction.SymbolOpportunityConfidence | None:
     """Build SymbolOpportunityConfidence from explicit or grand-market-ranking row metadata."""
     explicit_opp = row.get("opportunity_confidence")
@@ -5976,6 +5977,13 @@ def _extract_opportunity_confidence_from_row(
             for key in ("tod_rvol", "bar_vol_ratio", "vol_buildup_ratio", "vol_zscore")
         },
     }
+    if environment == "PAPER":
+        # A missing same-clock baseline earns no credit. Minute RVOL is a
+        # different observation and cannot confirm this part of the signal.
+        if evidence["tod_rvol"] is None:
+            evidence["tod_rvol"] = 0
+        elif not isinstance(evidence["tod_rvol"], (int, float, Decimal)):
+            return None
     if any(isinstance(v, bool) for k, v in evidence.items() if k != "crash_detected"):
         return None
     try:
@@ -12030,6 +12038,7 @@ class PaperFarmCoordinator:
             side=side,
             session=session,
             macro_regime=macro_regime,
+            environment=self.environment,
         )
         if grand_opportunity is None and (
             any(
@@ -12112,6 +12121,13 @@ class PaperFarmCoordinator:
             environment=self.environment,
         )
 
+        if plan and self.environment == "PAPER" and grand_opportunity is not None:
+            raw_volume = merged_row.get("volume_breakpoint")
+            volume = raw_volume if isinstance(raw_volume, Mapping) else {}
+            if volume.get("tod_rvol", merged_row.get("tod_rvol")) is None:
+                plan = plan.model_copy(
+                    update={"decisive_warnings": (*plan.decisive_warnings, "TOD_RVOL_UNKNOWN")}
+                )
         return (
             plan.model_copy(update={"source_symbol": source}) if plan and target != source else plan
         )

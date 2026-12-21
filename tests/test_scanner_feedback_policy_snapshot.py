@@ -1066,6 +1066,26 @@ def test_policy_file_bytes_are_json_the_loader_accepts(tmp_path: Path) -> None:
 
 
 # Session measurements are checked at the file boundary used by both readers.
+def _paper_clock(monkeypatch, now):
+    from tests.test_stage400_ranking_contract_and_scanner_clock import _scan_evidence
+
+    from tier0_sota.live import ranking_contract
+
+    def produced(*, generated_at_utc, scan_code_digest, **kwargs):
+        return _scan_evidence(generated_at_utc, scan_code_digest)
+
+    observed = ranking_contract.capture_observer_clock_evidence(
+        wall_utc=(now + timedelta(milliseconds=102)).isoformat(),
+        boot_id="boot-a",
+        boottime_ns=10**12 + 100_000_000,
+        monotonic_ns=10**12 + 100_000_000,
+        clock_resolution_us=1,
+        read_host_clock=False,
+    )
+    monkeypatch.setattr(scanner, "capture_scan_clock_evidence", produced)
+    monkeypatch.setattr(ranking_contract, "capture_observer_clock_evidence", lambda: observed)
+
+
 _READ_LISTS = ("entries", "first_hint_unusual_volume_movers", "early_stage_ignition_movers")
 
 
@@ -1083,6 +1103,7 @@ def _session_document(
     sweep=True,
     volume=True,
     budget=None,
+    paper=False,
 ):
     from dataclasses import replace
     from zoneinfo import ZoneInfo
@@ -1104,7 +1125,10 @@ def _session_document(
     )
     monkeypatch.setattr(scanner, "_load_persymbol_mtf_playback_lookup", lambda *a, **kw: {})
     monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **kw: ({}, {}))
-    monkeypatch.setattr(scanner, "resolve_running_code_digest", lambda: SCAN_DIGEST)
+    if paper:
+        _paper_clock(monkeypatch, now)
+    else:
+        monkeypatch.setattr(scanner, "resolve_running_code_digest", lambda: SCAN_DIGEST)
     if split:
         monkeypatch.setattr(
             scanner.ExtremeMoverScanner,
@@ -1160,7 +1184,9 @@ def _session_document(
                     "TWIN": [
                         SimpleNamespace(
                             timestamp=req.start.replace(tzinfo=UTC),
-                            volume=700 if req.feed == scanner.DataFeed.BOATS else 300,
+                            volume=2_000_000
+                            if paper
+                            else (700 if req.feed == scanner.DataFeed.BOATS else 300),
                         )
                     ]
                 }
@@ -1456,6 +1482,65 @@ def _check_session_optional_volume_respects_reserve(tmp_path, monkeypatch):
     assert not budget.throttle_waits
 
 
+def _check_session_plan(tmp_path, monkeypatch, clock, prior, price, expect):
+    from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+    from tier0_sota.live import paper_farm as pf
+
+    doc, _ = _session_document(tmp_path, monkeypatch, clock, prior=prior, price=price, paper=True)
+    rows = pf._paper_scanner_rows(doc, {})
+    row = rows["TWIN"]
+    farm = pf.PaperFarmCoordinator(
+        tmp_path / "manifests",
+        alpaca_clients={a: FaultInjectingAlpacaSim() for a in pf.ALPACA_LANE_PROFILES},
+    )
+
+    def route(item):
+        return farm.route_situations(
+            item,
+            rows | {"TWIN": item},
+            session=row["session"],
+            macro_regime=1,
+            ibkr_ready=False,
+            now_s=datetime.fromisoformat(doc["generated_at_utc"]).timestamp(),
+            adverse_watch_symbols={},
+            market_indicator_mtf_sync=doc["market_indicator_mtf_sync"],
+        )
+
+    plan = route(row)
+    if not expect:
+        assert plan is None
+        return
+    assert isinstance(plan, pf.PaperLaneEntryPlan)
+    assert plan.side == "LONG" and plan.qty > 0
+    assert "TOD_RVOL_UNKNOWN" in plan.decisive_warnings
+    assert row["volume_breakpoint"]["tod_rvol"] is None
+
+    def confidence(item, **kwargs):
+        return pf._extract_opportunity_confidence_from_row(
+            item, source="TWIN", side="LONG", session=row["session"], macro_regime=1, **kwargs
+        )
+
+    def measured(value):
+        return row | {"volume_breakpoint": row["volume_breakpoint"] | {"tod_rvol": value}}
+
+    missing = row | {"volume_breakpoint": dict(row["volume_breakpoint"])}
+    del missing["volume_breakpoint"]["tod_rvol"]
+    missing.pop("tod_rvol", None)
+    assert "TOD_RVOL_UNKNOWN" in route(missing).decisive_warnings
+    assert "TOD_RVOL_UNKNOWN" not in route(measured(0)).decisive_warnings
+    zero = confidence(measured(0))
+    assert zero is not None and not zero.early_extreme_volume_confirmed
+    for item in (row, missing):
+        assert confidence(item) is None
+        assert confidence(item, environment="LIVE") is None
+        assert confidence(item, environment="PAPER") == zero
+    for invalid in ("bad", "2.5", float("nan"), -1, True, False):
+        assert confidence(measured(invalid), environment="PAPER") is None
+    for env in ("PAPER", "LIVE"):
+        assert confidence(measured(2.5), environment=env) == confidence(measured(2.5))
+
+
 def check_session_publications(tmp_path: Path, subtests: pytest.Subtests) -> None:
     """Exercise the scanner's split, prior-close, VWAP, volume and proxy contract."""
 
@@ -1465,6 +1550,14 @@ def check_session_publications(tmp_path: Path, subtests: pytest.Subtests) -> Non
         with subtests.test(case, inputs=args), pytest.MonkeyPatch.context() as local:
             verify(folder, local, *args)
 
+    for clock in ("21:00", "09:14"):
+        for prior, price, expect in (
+            (100, 106, True),
+            (90, 95.4, True),
+            (112, 112.3, False),
+            (100, 100.3, False),
+        ):
+            check(_check_session_plan, clock, prior, price, expect)
     for prior, price, move in (
         (112, 112.3, 0.27),
         (112, 108.6, -3.04),
