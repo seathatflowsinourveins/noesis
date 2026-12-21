@@ -3709,6 +3709,8 @@ class Guard:
     first_fill_utc: datetime | None = None
     # Active guard count hint for N_g-scaled PAPER stop-ratchet cadence.
     active_guards_hint: int = 1
+    # A later stop can change the exit attribution, never the intent for this lifecycle.
+    climax_close_only: bool = False
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -4650,7 +4652,12 @@ class Guard:
 
     @property
     def is_climax_close_only(self) -> bool:
-        return self.lane.environment == "PAPER" and self.trigger_cause == "CLIMAX_CLOSE_ONLY"
+        return self.lane.environment == "PAPER" and self.climax_close_only
+
+    def _mark_climax_close_only(self) -> None:
+        self.climax_close_only = True
+        self.peak_reverse_armed = False
+        self.reverse_candidate = None
 
     @property
     def flatten_without_reverse(self) -> bool:
@@ -4664,6 +4671,7 @@ class Guard:
             and self.reverse_candidate is None
             and self.reconcile_context is None
             and not self.reverse_flatten
+            and not self.is_climax_close_only
             and not self.peak_reverse_armed
             and not self.deferred_residual_exit
             and self.pyramid_pending_cid is None
@@ -4689,7 +4697,7 @@ class Guard:
             if self.lane.environment == "PAPER":
                 payload["paper_close_cause"] = "REGT_EOD_TRIM"
         elif self.is_climax_close_only:
-            payload["paper_close_cause"] = self.trigger_cause
+            payload["paper_close_cause"] = "CLIMAX_CLOSE_ONLY"
         if self.paper_oco_legacy_id is not None:
             payload["paper_oco_legacy_id"] = self.paper_oco_legacy_id
             payload["paper_oco_confirmed_at"] = self.paper_oco_confirmed_at
@@ -4761,8 +4769,7 @@ class Guard:
             and parsed.get("paper_close_cause") == "CLIMAX_CLOSE_ONLY"
         ):
             self.trigger_cause = "CLIMAX_CLOSE_ONLY"
-            self.peak_reverse_armed = False
-            self.reverse_candidate = None
+            self._mark_climax_close_only()
         if parsed.get("deferred_residual_exit"):
             self.deferred_residual_exit = True
             if "deferred_residual_allow_nonstop_release" in parsed:
@@ -4939,13 +4946,12 @@ class Guard:
             tag = "with_reverse" if reverse else "only"
             key = f"climax_close_{tag}_{req.session}"
             self.lane.counters[key] = self.lane.counters.get(key, 0) + 1
-        if not reverse:
+        if paper and not reverse:
             self._set_reverse_flatten()
             self._set_triggered()
             self.trigger_cause = "CLIMAX_CLOSE_ONLY"
             self.regime_flip_flatten = False
-            self.peak_reverse_armed = False
-            self.reverse_candidate = None
+            self._mark_climax_close_only()
             self.save()
             self.on_price(req.current_price, req.session)
             return True, decision, None
@@ -18215,6 +18221,8 @@ def _merge_guard_runtime_state(
     guard.reverse_flatten = bool(guard.reverse_flatten or prev.reverse_flatten)
     if guard.reverse_candidate is None and prev.reverse_candidate is not None:
         guard.reverse_candidate = dict(prev.reverse_candidate)
+    if guard.lane.environment == "PAPER" and (guard.climax_close_only or prev.is_climax_close_only):
+        guard._mark_climax_close_only()
     if guard.reconcile_reverse_decision is None and prev.reconcile_reverse_decision is not None:
         guard.reconcile_reverse_decision = dict(prev.reconcile_reverse_decision)
     if guard.reconcile_context is None and prev.reconcile_context is not None:

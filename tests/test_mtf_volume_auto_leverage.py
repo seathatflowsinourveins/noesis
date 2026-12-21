@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -764,7 +765,7 @@ def _state(guard: execution.Guard) -> tuple[dict[str, Any], str | None]:
 def _plain(guard: execution.Guard) -> None:
     state, intent = _state(guard)
     assert guard.triggered and guard.reverse_flatten
-    assert guard.trigger_cause == state["paper_close_cause"] == "CLIMAX_CLOSE_ONLY"
+    assert guard.is_climax_close_only and state["paper_close_cause"] == "CLIMAX_CLOSE_ONLY"
     assert guard.reverse_candidate is state["reverse_candidate"] is intent is None
     assert guard.reconcile_reverse_decision is state["reconcile_reverse_decision"] is None
     assert guard.peak_reverse_armed is state["peak_reverse_armed"] is False
@@ -780,13 +781,17 @@ def _restart(
 
 
 def _pending(
-    farm: pf.PaperFarmCoordinator, guard: execution.Guard, now: datetime
+    farm: pf.PaperFarmCoordinator,
+    guard: execution.Guard,
+    now: datetime,
+    *,
+    expect_flat: bool = False,
 ) -> dict[str, execution.PendingReverseCandidate]:
     positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
     previous = {guard.symbol: guard}
     active = execution.restore_guards(farm, positions, existing_guards=previous, now_utc=now)
     pending: dict[str, execution.PendingReverseCandidate] = {}
-    execution.reconcile_closed_guards_for_reverse_and_reentry(
+    result = execution.reconcile_closed_guards_for_reverse_and_reentry(
         farm,
         prev_guards=previous,
         active_guards=active,
@@ -796,6 +801,9 @@ def _pending(
         session=session_at(now),
         now_utc=now,
     )
+    if expect_flat:
+        assert result["closed_symbols"] == [guard.symbol]
+        assert not result["enqueued_reverses"]
     execution._restore_reverse_queue(farm, pending, now_utc=now)
     return pending
 
@@ -1037,6 +1045,68 @@ def _check_stop_reservation(tmp_path: pathlib.Path, now: datetime, live: bool) -
     assert sim.inspect_position(guard.symbol) is None
     assert len(sim.calls("submit_order")) == 1
     assert not _pending(farm, guard, now)
+
+
+def _check_plain_close_race(root: pathlib.Path, now: datetime, case: str) -> None:
+    farm, sim = _farm(root, now, False)
+    stop = None
+    if case in {"partial", "full"}:
+        stop = sim.submit_order(
+            StopOrderRequest(
+                symbol="ZCLMX",
+                qty=3,
+                side=OrderSide.SELL,
+                time_in_force=TimeInForce.GTC,
+                stop_price=95,
+            )
+        )
+        sim.defer_cancels(stop.id)
+    guard = _adopt(farm, now)
+    _scan(guard, now, {})
+    stale = replace(guard, peak_reverse_armed=True)
+    sim.reset_call_log()
+    _trade(guard, now)
+    assert guard.trigger_cause == "CLIMAX_CLOSE_ONLY"
+    _plain(guard)
+    if stop:
+        assert sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
+        if case == "partial":
+            sim.fill_partial(stop.id, 1)
+    elif case == "gain":
+        _trade(guard, now, Decimal(130))
+        assert guard.fast_sell_armed
+        _trade(guard, now, Decimal(120))
+    else:
+        _trade(guard, now, guard.stop - Decimal("0.01"))
+    # Force a competing attribution even if the normal trigger checks suppressed it.
+    guard.trigger_cause = "FAST_SELL_GAIN_PROTECT" if case == "gain" else "STOP_BREACH"
+    guard.save()
+    restored = _restart(farm, guard, now)
+    _plain(restored)
+    other = replace(stale, client_id="next")
+    assert not execution._merge_guard_runtime_state(other, guard).is_climax_close_only
+    merged = execution._merge_guard_runtime_state(stale, guard)
+    assert merged.is_climax_close_only and not merged.peak_reverse_armed
+    guard = execution._merge_guard_runtime_state(restored, guard)
+    _plain(guard)
+    if stop:
+        if case == "full":
+            sim.fill(stop.id)
+        else:
+            sim.complete_cancel(stop.id)
+        guard.child = sim.get_order_by_id(stop.id)
+    if case != "full":
+        guard.last_exit_check = 0
+        _trade(guard, now)
+        _plain(guard)
+        (order,) = sim.inspect_orders()
+        assert Decimal(str(order.qty)) == (2 if case == "partial" else 3)
+        sim.fill(order.id)
+    assert len(sim.calls("submit_order")) == (0 if case == "full" else 1)
+    assert sim.inspect_position(guard.symbol) is None
+    assert not sim.inspect_orders()
+    assert not _pending(farm, guard, now, expect_flat=True)
+    assert _state(guard)[1] is None
 
 
 def _check_unfilled(tmp_path: pathlib.Path, now: datetime, live: bool) -> None:
@@ -1690,6 +1760,9 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
     decisive_climax_request: conv.ExtremeVolumeReconcileInput,
 ) -> None:
     for instant in _climax_sessions():
+        for case in ("partial", "full", "breach", "gain"):
+            with subtests.test(session=session_at(instant), race=case):
+                _check_plain_close_race(tmp_path / session_at(instant) / case, instant, case)
         for live in (False, True):
             root = tmp_path / session_at(instant) / ("live" if live else "paper")
             for inverse in (False, True):
