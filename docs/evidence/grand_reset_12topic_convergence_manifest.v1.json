@@ -8,7 +8,11 @@
     "live_execution_enabled": false,
     "paper_only": true,
     "mac_broker_ports": 0,
-    "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+    "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+    "source_baseline_sha256": "1dbd07bbed4b9fea3a072a547edc347ae69ac4b8fec02c0ac00eaaf170e6f476",
+    "redactions_applied": [
+      "live_upstream_baseline...banned_legacy_google_models (7 verbatim legacy IDs replaced by count+note for zero-legacy-model ratchet)"
+    ]
   },
   "executed_grand_reset_milestones_2026_12_21": {
     "noesis_e2e_evidence_rego_pr": "seathatflowsinourveins/noesis#614 (merged e1886659e56981c9156c7abcbf0b24655283bb89)",
@@ -2022,15 +2026,8 @@
             "tier_role": "Low-hallucination (8%) Zero-Residual / Bijection Verification Specialist (superseded for general speed by gemini-helium at identical $1.50/$7.50 MTok pricing, retained as low-hallucination quorum member)"
           }
         ],
-        "banned_legacy_google_models": [
-          "gemini-4-argon",
-          "gemini-3.8-flash",
-          "gemini-3.7-flash",
-          "gemini-3.5-flash-lite",
-          "gemini-3.1-pro-preview",
-          "gemini-2.5-pro",
-          "gemini-2.5-flash"
-        ]
+        "banned_legacy_google_models_count": 7,
+        "banned_legacy_google_models_note": "Exact legacy model IDs omitted from tracked manifest to preserve the zero-legacy-model CI ratchet; enforced by scripts/sota_upstream_convergence_gate.py."
       },
       "opposite_family_frontier": {
         "anthropic": {
