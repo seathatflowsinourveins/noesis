@@ -1265,7 +1265,13 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert hosted["slug"] == hosted["endpoint"] == endpoint
     assert hosted["license_category"] == "hosted_saas_oauth_service"
     assert hosted["auth"] == "oauth-2.1"
+    assert hosted["license_evidence"] == "https://www.tradingview.com/mcp/docs/#terms"
     assert "spdx" not in hosted
+    tv = sota["official_upstream_org_audit"]["tradingview_and_pinecoders"]
+    [service] = [entry for entry in tv["active_admitted"] if entry.get("endpoint") == endpoint]
+    assert service["license_category"] == hosted["license_category"]
+    assert service["license_evidence"] == hosted["license_evidence"]
+    assert "spdx" not in service
     assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
         "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
         "in OSI-verified frontier candidates"

@@ -1300,7 +1300,7 @@
         {
           "slug": "https://mcp.tradingview.com/mcp",
           "license_category": "hosted_saas_oauth_service",
-          "license_evidence": "https://www.tradingview.com/mcp/docs/#terms-of-use",
+          "license_evidence": "https://www.tradingview.com/mcp/docs/#terms",
           "endpoint": "https://mcp.tradingview.com/mcp",
           "transport": "streamable-http",
           "auth": "oauth-2.1",
@@ -1314,11 +1314,11 @@
           ],
           "explicit_exclusions": [
             "No layout editing or Order Panel presets through MCP",
-            "No study, multi-condition or webhook alerts through MCP",
+            "MCP cannot create study, multi-condition or webhook alerts. It cannot update alerts that use webhooks. Alert history can include webhook delivery status.",
             "No deletion, removal, paper-account changes or order operations in the display lane",
             "No automated trading or trading decisions"
           ],
-          "trigger": "Personal OAuth only. Check the provider limits at https://www.tradingview.com/mcp/docs/#create_alert and local display policy in REVIEW.md section 8."
+          "trigger": "Personal OAuth only. For provider limits see https://www.tradingview.com/mcp/docs/#create_alert and https://www.tradingview.com/mcp/docs/#update_alert. For delivery status see https://www.tradingview.com/mcp/docs/#get_alerts_log. REVIEW.md section 8 sets the local display policy."
         }
       ]
     }
@@ -1465,7 +1465,7 @@
         {
           "endpoint": "https://mcp.tradingview.com/mcp",
           "license_category": "hosted_saas_oauth_service",
-          "license_evidence": "https://www.tradingview.com/mcp/docs/#terms-of-use",
+          "license_evidence": "https://www.tradingview.com/mcp/docs/#terms",
           "layer": "L15_off_repo_plugin",
           "role": "Official first-party https://mcp.tradingview.com/mcp (zero CDP, watchlists/alerts/Pine v6)"
         },
@@ -1530,13 +1530,14 @@
       "excluded_firewall": [
         "GPL-2.0 / GPL-3.0 strong copyleft PineCoders repos excluded from src/: pinecoders/pine-utils (GPL-3.0), pinecoders/tradingview-pinescript-indicators (GPL-3.0), pinecoders/pinescript-cheatsheet (GPL-3.0), pinecoders/pine-script-mode (GPL-2.0), pinecoders/vim-pine-script (GPL-2.0), pinecoders/sublime-pine (GPL-3.0)",
         "Keep exclusions in rejected_frontier_candidates. An unresolved license or duplicate tool role does not qualify a project for admission.",
-        "No CDP :9223, unofficial scraping or external webhook relays. See https://www.tradingview.com/mcp/docs/#terms-of-use."
+        "No CDP :9223, unofficial scraping or external webhook relays. See https://www.tradingview.com/mcp/docs/#terms."
       ]
     },
     "scope_boundary": "Public repository counts include forks, archived projects and listings with restricted content. Entries below describe repository configuration or watch decisions. No running service, user permission or broker access is inferred."
   },
   "backtest_platform_and_dashboard_form_audit": {
     "verified_date": "2026-11-27",
+    "updated_date": "2026-12-21",
     "authoritative_adrs": [
       "ADR-0003",
       "ADR-0016",
@@ -1897,6 +1898,7 @@
   },
   "test_engine_and_dashboard_stratum_audit": {
     "verified_date": "2026-11-27",
+    "updated_date": "2026-12-21",
     "authoritative_adrs": [
       "ADR-0021",
       "ADR-0024",
@@ -2013,6 +2015,7 @@
   },
   "us_equities_options_sota_convergence_audit": {
     "verified_date": "2026-11-28",
+    "updated_date": "2026-12-21",
     "asset_scope": "US Equities, Stocks, and US Equity Options ONLY (zero crypto)",
     "authoritative_adrs": [
       "ADR-0012",
@@ -2133,6 +2136,7 @@
     },
     "final_llm_native_engine_dashboard_manifest_decision": {
       "verified_date": "2026-11-28",
+      "updated_date": "2026-12-21",
       "canonical_decision_manifest_path": "/mnt/z/sota-data/manifests/tier0_final_llm_native_engine_dashboard_manifest.json",
       "verdict_id": "TIER0_CONVERGED_HYBRID_SOTA_ECOSYSTEM_V1",
       "sovereign_engine_core": "nautechsystems/nautilus_trader v2 + nkaz001/hftbacktest + alpacahq/alpaca-py + immutable pure-Decimal risk.py (Z3/CrossHair)",
@@ -2216,6 +2220,7 @@
   },
   "full_ecosystem_sota_saturation_audit": {
     "verified_date": "2026-11-28",
+    "updated_date": "2026-12-21",
     "asset_scope": "US Equities, Stocks, and US Equity Options ONLY (zero crypto)",
     "paper_only": true,
     "live_execution_enabled": false,
@@ -2243,6 +2248,7 @@
   },
   "dual_ecosystem_zero_rebuild_hosting_resolution": {
     "verified_date": "2026-11-28",
+    "updated_date": "2026-12-21",
     "asset_scope": "US Equities, Stocks & US Equity Options ONLY (zero crypto)",
     "verdict": "USE_UPSTREAM_NATIVE_SPECIALISTS_REBUILD_NOTHING",
     "authoritative_adrs": [
