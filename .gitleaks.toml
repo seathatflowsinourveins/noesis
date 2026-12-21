@@ -38,7 +38,19 @@ paths = [
   '''(?:^|/)\.gitleaks\.toml$''',
 ]
 
-[allowlist]
+[[allowlists]]
+description = "Allow 40-hex lowercase Git commit SHAs inside the tracked 12-topic convergence evidence manifest (never real tokens)."
+condition = "AND"
+targetRules = ["sourcegraph-access-token"]
+paths = [
+  '''(?:^|/)docs/evidence/grand_reset_12topic_convergence_manifest\.v1\.json$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^[0-9a-f]{40}$''',
+]
+
+[[allowlists]]
 description = "Exclude local virtualenvs, caches, DVC cache, and MLflow/DuckDB artifacts ignored by git."
 paths = [
   '''(?:^|/)\.venv/''',

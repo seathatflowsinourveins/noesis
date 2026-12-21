@@ -1,0 +1,2228 @@
+{
+  "manifest_schema": "tier0.grand-reset-12topic-evidence.v1",
+  "adr_ref": "ADR-0060",
+  "generated_date": "2026-12-21",
+  "evidence_policy": {
+    "observed_live_upstream_vs_lockfile_cooldown": "Versions in live_upstream_baseline reflect primary-source GitHub/OSV/Ollama/HF observations as of 2026-12-21T17:08:00Z. Repository lockfiles (uv.lock, mise.lock, pyproject.toml, package locks) remain governed by the >= 7-day supply-chain cooldown gate and are NOT auto-bumped by this evidence record.",
+    "zero_self_invention": true,
+    "live_execution_enabled": false,
+    "paper_only": true,
+    "mac_broker_ports": 0,
+    "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+  },
+  "executed_grand_reset_milestones_2026_12_21": {
+    "noesis_e2e_evidence_rego_pr": "seathatflowsinourveins/noesis#614 (merged e1886659e56981c9156c7abcbf0b24655283bb89)",
+    "mac_monolith_retirement_pr": "seathatflowsinourveins/mac-sota-ecosystem#120 (merged 1c60abd92ea517af1bf6ecf6e3e02287eceb6f64, -3,749 LOC / -9,624 lines, ratchet_cap 4->3)",
+    "prior_phase0_merged_prs": [
+      "seathatflowsinourveins/agy-sota-convergence#122",
+      "seathatflowsinourveins/agy-sota-convergence#124",
+      "seathatflowsinourveins/noesis#607"
+    ],
+    "ollama_reclaimed_gb": {
+      "mac_sole_model": "embeddinggemma-2:740m-mxfp8",
+      "mac_reclaimed_gb": 8.5,
+      "wsl_sole_model": "embeddinggemma-2:740m-q8_0",
+      "wsl_reclaimed_gb": 23.2,
+      "total_reclaimed_gb": 31.7
+    },
+    "scratch_drop_archives_disposition": {
+      "total_input_files": 38,
+      "disposition_counts": {
+        "canonical_kept": 12,
+        "exact_duplicate_deleted": 14,
+        "superseded_archived": 4,
+        "supplement_archived": 3,
+        "quarantined_legacy_rejected": 5
+      },
+      "source_archive_sha256_provenance": [
+        {
+          "topic_id": "T01",
+          "source_filename": "01_adr_research_zero_self_invent_2026dec.zip",
+          "sha256": "dc87b04c3b91ab7f73cbd100bc23163b56d53c67825754dd605b4c6a1ed70772",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T02",
+          "source_filename": "02_agentic_loops_multicli_orchestration_2026dec (1).zip",
+          "sha256": "d24e301554c8cca74571d3cf8d7b21f61bbc029ea991943ac27aba867fefcb8d",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T03",
+          "source_filename": "03_model_pools_gateway_embeddings_2026dec.zip",
+          "sha256": "443420c0d5da07edec2b62d664eff7e1ccc5cef48dbb594bb7d951cfbb7f0914",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T04",
+          "source_filename": "04_context_skills_codegraph_memory_2026dec.zip",
+          "sha256": "6fd4db3ed44f1db2308677e259dd80ef15a82ca8ebf713a510726270e483bcf3",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T05",
+          "source_filename": "05_protocols_sandboxes_supplychain_2026dec (1).zip",
+          "sha256": "58384113679a6503afc3a06f07c0520101160e23fc425cb518e6f352f861b97d",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T06",
+          "source_filename": "06_github_org_ci_mergequeue_2026dec.zip",
+          "sha256": "a3b6d1c39a95942ce33327f005143878ec16d213c8337b7d6fc87637de6cde5d",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T07",
+          "source_filename": "07_adversarial_review_cv_e2e_evals_2026dec.zip",
+          "sha256": "1501e1750f62ba31c86ab919aec3bd7ed5783f4ff6599c025408286e414b7d8a",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T08",
+          "source_filename": "08_quant_llm_research_execution_risk_2026dec.zip",
+          "sha256": "828f97e2f634bd23d4008f979064aedc64821fbe6a44337546a0433191ae3b06",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T09",
+          "source_filename": "09_tradingview_mcp_cockpits_cv_2026dec (1).zip",
+          "sha256": "a6a3700a770f279992de5369934efd8ff9e01c2807242157d7d41232916b93ae",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T10",
+          "source_filename": "10_lane_souls_orca_fleet_grand_reset_2026dec.zip",
+          "sha256": "7b3d420887ae435321d99cf73055a12e55de23adc5e543a900d8bd4d26a42fe1",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T11",
+          "source_filename": "11_sim_4paper_jev_compounding_live_2026dec.zip",
+          "sha256": "a75bbef0be069b03eb669a3a97783757532bd93913c07e55c8b650b699fd04d1",
+          "disposition": "canonical_kept"
+        },
+        {
+          "topic_id": "T12",
+          "source_filename": "12_all_layers_continuous_loops_sota_refs_2026dec.zip",
+          "sha256": "5091b7d8d89c0902c647fe70159b2c6e48e1d1905f23e93ccec443bc8c3afd7a",
+          "disposition": "canonical_kept"
+        }
+      ]
+    }
+  },
+  "live_upstream_baseline": {
+    "schema_metadata": {
+      "schema_version": "1.0.0",
+      "wave": "F0",
+      "artifact_id": "ORCHESTRATION_BASELINE_2026DEC21",
+      "baseline_date": "2026-12-21",
+      "verified_at_utc": "2026-12-21T17:08:00Z",
+      "verifier_agent": "w133-baseline-carbon",
+      "verifier_family": "google",
+      "verification_sources": [
+        "GitHub REST API v3 (gh api repos/*, releases/latest, releases, git/ref/tags, commits, license, security-advisories, orgs/*)",
+        "OSV.dev Batch Query API v1 (PyPI, Go, crates.io, npm)",
+        "Ollama Registry v2 Manifest API (registry.ollama.ai/v2/library/embeddinggemma-2/manifests/*)",
+        "HuggingFace Hub API (google/embeddinggemma-2)"
+      ],
+      "summary_counts": {
+        "category_repo_entries_verified": 66,
+        "active_or_staged_primary_repos": 65,
+        "optional_non_osi_companion_repos": 1,
+        "official_orgs_verified": 1,
+        "typesafe_official_subrepos_verified": 4,
+        "local_embedding_variants_verified": 2,
+        "falsified_or_banned_entries_verified": 17,
+        "falsified_or_banned_github_repos_verified": 12,
+        "total_live_github_repos_verified": 82,
+        "version_bumps_detected": 16,
+        "unpatched_critical_cves_on_primary_winners": 0,
+        "staged_pre_ga_high_ghsa_alerts": 1
+      }
+    },
+    "critical_cve_alerts": {
+      "unpatched_critical_cve_count_primary_winners": 0,
+      "headline_status": "CLEAR_ZERO_UNPATCHED_CRITICAL_CVES_ON_PRIMARY_WINNERS",
+      "active_high_advisory_watch": [
+        {
+          "repo": "github/gh-aw",
+          "deployment_status": "staged_pre_ga",
+          "pinned_ga_tag": "v1.4.8",
+          "pinned_ga_commit_sha": "8320375318b28229673a6b518c5208d774f7f30c",
+          "latest_prerelease_tag": "v1.5.2",
+          "latest_prerelease_commit_sha": "c90d0f1bc222ff2b3315e85bd1ba38dd09af21be",
+          "ghsa_id": "GHSA-x3gj-fvw8-g4j9",
+          "cve_id": null,
+          "severity": "HIGH",
+          "published_at": "2026-12-07T23:19:54Z",
+          "advisory_summary": "on.bots allowlist bypass: any user can impersonate an allowlisted bot by username",
+          "advisory_vulnerable_range": "github/gh-aw-actions >= 0.57; github.com/github/gh-aw >= 0.56.1",
+          "advisory_patched_versions_field": "",
+          "forensic_verification": "In the live GitHub Advisory Database as of 2026-12-21T17:06Z, GHSA-x3gj-fvw8-g4j9 still reports patched_versions='' (empty/open-ended >= 0.56.1), even though PR #83928 (commit 5b9859c08a3afb70cbbbe247b92d43ade1060957, merged 2026-12-03T17:03:24Z, 142 commits before v1.4.8) added Bot account-type verification + TLA+ model BotAllowlistAdmission.tla to check_membership.cjs, check_permissions_utils.cjs, and compute_text.cjs. Furthermore, all releases after v1.4.8 (v1.4.13..v1.4.15, v1.5.0, v1.5.2 on 2026-12-20) remain marked prerelease=true.",
+          "mandatory_mitigation": "Keep github/gh-aw strictly in staged_pre_ga at v1.4.8 (SHA-pinned); forbid all on.bots allowlist entries across every workflow (0 on.bots usage); enforce actor provenance via numeric GitHub App ID, OIDC check-runs, and GitHub Merge Queue."
+        }
+      ],
+      "recent_december_2026_patched_advisories_verified": [
+        {
+          "repo": "open-policy-agent/opa",
+          "pinned_tag": "v1.23.3",
+          "status": "PATCHED",
+          "verified_fixes": "Patches GHSA-3286-9922-cjp3 (CRITICAL interned empty-set leak, <= 1.23.1) and 6 Dec 16, 2026 advisories including HIGH GHSA-9fg8-2894-vcxm, GHSA-23v7-jj5x-3vqm, GHSA-vr2q-gvqr-8546, GHSA-7f3v-xhx9-r8wj (all <= 1.23.2)."
+        },
+        {
+          "repo": "maximhq/bifrost",
+          "pinned_tag": "transports/v2.9.2",
+          "status": "PATCHED",
+          "verified_fixes": "Patches all 4 Dec 17, 2026 advisories: CVE-2026-54537 / GHSA-hg8m-cwc4-9587 (HIGH), CVE-2026-54536 / GHSA-384j-jcc5-7f2g (MEDIUM), CVE-2026-54534 / GHSA-4j49-ch4f-26wq (MEDIUM), and GHSA-ch26-q7x6-75x2 (MEDIUM) (all patched in transports/v2 >= 2.3.0)."
+        },
+        {
+          "repo": "anthropics/claude-code-action",
+          "pinned_tag": "v1.0.298",
+          "status": "PATCHED",
+          "verified_fixes": "Patches GHSA-3p87-cmgv-85j2 (HIGH untrusted content handling, published 2026-12-16, patched in 1.0.298; floating tag v1 resolves to identical commit SHA bbf0250c9672175517039bce8e01e0ec1dfc7b23)."
+        },
+        {
+          "repo": "dagster-io/dagster",
+          "pinned_tag": "1.13.35",
+          "status": "PATCHED",
+          "verified_fixes": "Patches GHSA-qvwh-82p5-wch3 (HIGH) and GHSA-rh7c-vh57-5v55 (MEDIUM) published 2026-12-15 (patched in 1.13.34), plus GHSA-fg36-9vq2-6v57 (HIGH, patched in 1.13.31)."
+        },
+        {
+          "repo": "anomalyco/opencode",
+          "pinned_tag": "v2.6.6",
+          "status": "PATCHED",
+          "verified_fixes": "Patches CVE-2026-154438 / GHSA-6rrh-crf8-pfvx (HIGH RCE via /api/fs/read/, published 2026-12-12, patched in 2.2.6)."
+        },
+        {
+          "repo": "UKGovernmentBEIS/inspect_ai",
+          "pinned_tag": "0.3.298",
+          "status": "PATCHED",
+          "verified_fixes": "Patches GHSA-842h-2m37-r4xw (HIGH dataset record host command execution, published 2026-12-09, patched in 0.3.297)."
+        },
+        {
+          "repo": "pydantic/pydantic-ai",
+          "pinned_tag": "v2.83.0",
+          "status": "PATCHED",
+          "verified_fixes": "Patches CVE-2026-148142, CVE-2026-149781, and CVE-2026-148247 (published 2026-12-09, patched in 2.80.0)."
+        },
+        {
+          "repo": "valkey-io/valkey",
+          "pinned_tag": "9.2.2",
+          "status": "PATCHED",
+          "verified_fixes": "Patches 8 HIGH advisories CVE-2026-125939..CVE-2026-125947 published 2026-12-08 (affecting <= 9.2.0-rc2; 9.2.2 released 2026-12-09)."
+        },
+        {
+          "repo": "sigstore/cosign",
+          "pinned_tag": "v3.1.7",
+          "status": "PATCHED",
+          "verified_fixes": "Patches CVE-2026-154345 / GHSA-m887-h3mp-ww97 and 3 additional Dec 3, 2026 attestation verification advisories (patched in 3.1.6)."
+        },
+        {
+          "repo": "agentgateway/agentgateway",
+          "pinned_tag": "v1.8.1",
+          "status": "PATCHED",
+          "verified_fixes": "Patches 5 Dec 1, 2026 MCP/ReferenceGrant advisories GHSA-cmpv-28qp-fqjm, GHSA-8qfj-9cv9-8898, GHSA-jpww-24cc-55hq, GHSA-865q-jmwq-g7g3, GHSA-gghm-86rw-mm23 (all < v1.8.0)."
+        }
+      ],
+      "banned_tool_cve_reinforcement": {
+        "repo": "BerriAI/litellm",
+        "osv_pypi_vuln_count": 85,
+        "dec_16_18_2026_critical_high_burst": [
+          "GHSA-pr9m-xfj5-j534 (CRITICAL, 2026-12-18): Unauthenticated proxy_admin takeover via failed-authentication spend-log query injection",
+          "GHSA-6g5v-v6mm-qqfv (CRITICAL, 2026-12-18): Mixed-case form Content-Type header lets any virtual key bypass request body checks and read proxy credentials",
+          "GHSA-w3rf-r5cc-8jcg (HIGH, 2026-12-18): Authenticated spend-log query injection yields proxy_admin and custom_code guardrail escapes container sandbox",
+          "GHSA-9wxp-g93x-vmcv (HIGH, 2026-12-18): Unauthenticated arbitrary spend injection via request metadata",
+          "GHSA-p8hg-wgxh-3m7x (HIGH, 2026-12-18): Unauthenticated SSRF to internal hosts via MCP OAuth discovery endpoints"
+        ],
+        "verdict": "PERMANENT_HARD_BAN_RECONFIRMED"
+      }
+    },
+    "version_bumps_since_prior_pins": [
+      {
+        "repo": "stablyai/orca",
+        "prior_pin": "v1.4.315 / v1.4.316",
+        "live_latest_tag": "v1.4.317",
+        "tag_commit_sha": "5a2408883302b8630fb6552c7cfda6ee25221fda",
+        "published_at": "2026-12-21T16:01:28Z",
+        "bump_type": "ga_patch"
+      },
+      {
+        "repo": "hindsightai/hindsight",
+        "prior_pin": "v1.3.3",
+        "live_latest_tag": "v1.4.0",
+        "tag_commit_sha": "cdeaebc53b7fbdc609f885ae00a013625675b684",
+        "published_at": "2026-12-21T15:46:39Z",
+        "bump_type": "ga_minor"
+      },
+      {
+        "repo": "alibaba/open-code-review",
+        "prior_pin": "v1.14.11 / v1.14.16",
+        "live_latest_tag": "v1.14.17",
+        "tag_commit_sha": "b3d51d1260798705a67a6e771b5d2c1b35d1bc79",
+        "published_at": "2026-12-21T11:23:48Z",
+        "bump_type": "ga_patch"
+      },
+      {
+        "repo": "cisco-ai-defense/skill-scanner",
+        "prior_pin": "2.3.3",
+        "live_latest_tag": "2.3.4",
+        "tag_commit_sha": "737309ac2981a3e6a33f917273a65883b6da7041",
+        "published_at": "2026-12-21T07:50:08Z",
+        "bump_type": "ga_patch"
+      },
+      {
+        "repo": "gastownhall/beads",
+        "prior_pin": "v1.4.0",
+        "live_latest_tag": "v1.4.1",
+        "tag_commit_sha": "10e87ad8dcc56494b6ba48f729d3366ecdb2c394",
+        "published_at": "2026-12-21T07:48:12Z",
+        "bump_type": "ga_patch"
+      },
+      {
+        "repo": "j178/prek",
+        "prior_pin": "v0.6.1",
+        "live_latest_tag": "v0.6.2",
+        "tag_commit_sha": "8b60ba11d50f6c73a33886d70a78876893a6b925",
+        "published_at": "2026-12-21T05:40:05Z",
+        "bump_type": "ga_patch"
+      },
+      {
+        "repo": "mksglu/context-mode",
+        "prior_pin": "v2.2.22",
+        "live_latest_tag": "v2.2.23",
+        "tag_commit_sha": "0d3ca986ffbbc2fba04f517b41be07824a40d7a6",
+        "published_at": "2026-12-21T04:56:30Z",
+        "bump_type": "ga_patch"
+      },
+      {
+        "repo": "trycua/cua",
+        "prior_pin": "pre-2026-12-21 monorepo tags",
+        "live_latest_tag": "cua-spaces-v0.43.0 (sdk: cua-sdk-v0.33.0)",
+        "tag_commit_sha": "02b82465602a57ad3274e9858dff31e62301c2dc",
+        "published_at": "2026-12-21T03:44:07Z",
+        "bump_type": "ga_monorepo_release"
+      },
+      {
+        "repo": "anomalyco/opencode",
+        "prior_pin": "v2.6.5",
+        "live_latest_tag": "v2.6.6",
+        "tag_commit_sha": "bd15a6c20e7fc1af357e209f5627f184e644c40c",
+        "published_at": "2026-12-20T07:28:46Z",
+        "bump_type": "ga_patch"
+      },
+      {
+        "repo": "joshrotenberg/adrs",
+        "prior_pin": "v0.12.1 (floor) / v0.14.1",
+        "live_latest_tag": "v0.15.0",
+        "tag_commit_sha": "688e48bbc3e5eee68529c14667cfcea881facc2a",
+        "published_at": "2026-12-20T02:40:50Z",
+        "bump_type": "ga_minor"
+      },
+      {
+        "repo": "pydantic/pydantic-ai",
+        "prior_pin": "2.81.0 (repo upstream-map)",
+        "live_latest_tag": "v2.83.0",
+        "tag_commit_sha": "673c8b24bda051be5b0c27bf9dbbdcfb6d20b6c7",
+        "published_at": "2026-12-19T13:25:09Z",
+        "bump_type": "ga_minor"
+      },
+      {
+        "repo": "dbos-inc/dbos-transact-py",
+        "prior_pin": "3.7.0 (repo upstream-map)",
+        "live_latest_tag": "3.9.0",
+        "tag_commit_sha": "685f5122431859a7440c8b77645224522d55deb8",
+        "published_at": "2026-12-18T16:55:16Z",
+        "bump_type": "ga_minor"
+      },
+      {
+        "repo": "UKGovernmentBEIS/inspect_ai",
+        "prior_pin": "0.3.297 (repo upstream-map)",
+        "live_latest_tag": "0.3.298",
+        "tag_commit_sha": "0ee33ae393bfa23ba064ab234c87a31d7670c7ab",
+        "published_at": "2026-12-16T13:53:21Z",
+        "bump_type": "ga_patch"
+      },
+      {
+        "repo": "github/gh-aw",
+        "prior_pin": "v1.4.8 (GA)",
+        "live_latest_tag": "v1.4.8 (GA unchanged; prerelease v1.5.2 on 2026-12-20)",
+        "tag_commit_sha": "8320375318b28229673a6b518c5208d774f7f30c",
+        "published_at": "2026-12-20T17:53:14Z",
+        "bump_type": "prerelease_stream_only"
+      },
+      {
+        "repo": "lancedb/lancedb",
+        "prior_pin": "v0.42.1 (GA)",
+        "live_latest_tag": "v0.42.1 (GA unchanged; prerelease v0.43.0-beta.16 on 2026-12-21)",
+        "tag_commit_sha": "b21c885fcced6deeaa8b13111d09eb06742c1361",
+        "published_at": "2026-12-21T13:59:33Z",
+        "bump_type": "prerelease_stream_only"
+      },
+      {
+        "repo": "openai/codex",
+        "prior_pin": "rust-v0.179.0 (GA)",
+        "live_latest_tag": "rust-v0.179.0 (GA unchanged; prerelease rust-v0.180.0-alpha.16 on 2026-12-21)",
+        "tag_commit_sha": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+        "published_at": "2026-12-21T10:23:41Z",
+        "bump_type": "prerelease_stream_only"
+      }
+    ],
+    "categories": {
+      "1_multi_model_orchestration_sdks": [
+        {
+          "repo": "google/adk-python",
+          "repo_id": 958830659,
+          "url": "https://github.com/google/adk-python",
+          "latest_tag": "v2.17.1",
+          "tag_commit_sha": "a30fa28f47da2c77b2a8b4719f1978ed77ddd565",
+          "head_commit_sha": "cabb13699c4c83bdced476b2dcc622174eab9f9b",
+          "release_published_at": "2026-12-17T23:22:02Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T02:55:46Z",
+          "stars": 22769,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 repo GHSAs; 2 historical PyPI OSV advisories (GHSA-rg7c-g689-fr3x, PYSEC-2026-344) patched in v2.x.",
+          "role": "Primary Google/A2A Python multi-agent orchestration SDK (v1 maintenance branch v1.40.0 also maintained; use native Gemini/Bifrost OpenAI adapter, never LiteLlm)."
+        },
+        {
+          "repo": "pydantic/pydantic-ai",
+          "repo_id": 818331198,
+          "url": "https://github.com/pydantic/pydantic-ai",
+          "latest_tag": "v2.83.0",
+          "tag_commit_sha": "673c8b24bda051be5b0c27bf9dbbdcfb6d20b6c7",
+          "head_commit_sha": "283db2370f82da9a1102bec5f8d3a218f459828e",
+          "release_published_at": "2026-12-19T13:25:09Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T17:05:28Z",
+          "stars": 21850,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Dec 9, 2026 advisories (CVE-2026-148142, CVE-2026-149781, CVE-2026-148247) patched in >= 2.80.0.",
+          "role": "Primary typed Python agent & structured-output SDK across off-hot-path research, evals, and DBOS/Temporal activities."
+        },
+        {
+          "repo": "openai/openai-agents-python",
+          "repo_id": 946380199,
+          "url": "https://github.com/openai/openai-agents-python",
+          "latest_tag": "v0.28.0",
+          "tag_commit_sha": "bc66eb31a815c818e1b5c22a712114dfd0e725a2",
+          "head_commit_sha": "9eb4e8379f905d91c9e71cdba70f9412d36304f2",
+          "release_published_at": "2026-12-18T17:02:54Z",
+          "is_prerelease": false,
+          "notable_prerelease": "v1.0.0-alpha.7 (cd4bbb420976627d2b9a59a1a35636b148581493, 2026-12-14T18:53:29Z)",
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:52:57Z",
+          "stars": 31457,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 PyPI OSV advisories.",
+          "role": "Primary OpenAI Responses/handoff Python agent SDK."
+        },
+        {
+          "repo": "anthropics/claude-agent-sdk-python",
+          "repo_id": 1000486904,
+          "url": "https://github.com/anthropics/claude-agent-sdk-python",
+          "latest_tag": "v0.2.200",
+          "tag_commit_sha": "a1ee24436e8d3e16ef8ae070d48df18142621372",
+          "head_commit_sha": "a1ee24436e8d3e16ef8ae070d48df18142621372",
+          "release_published_at": "2026-12-18T21:18:44Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-18T21:18:43Z",
+          "stars": 8834,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "1 historical CRITICAL CVE-2026-96620 / GHSA-h4mw-j7qp-8mwm patched in >= 0.2.121.",
+          "role": "Official Anthropic Claude Agent SDK for Python programmatic harness control."
+        },
+        {
+          "repo": "strands-agents/harness-sdk",
+          "redirected_from": "strands-agents/sdk-python",
+          "redirect_verified": true,
+          "repo_id": 983715534,
+          "url": "https://github.com/strands-agents/harness-sdk",
+          "latest_tag": "harness-cli/v0.7.1",
+          "tag_commit_sha": "4dd252ca403fa57d5d84bf19b3e3e5f140e68dbc",
+          "additional_monorepo_tags": {
+            "python/v1.70.0": "28fad81faac0d841153f224f3c7b8700755ff982",
+            "harness-python/v0.8.0": "28fad81faac0d841153f224f3c7b8700755ff982",
+            "typescript/v1.29.0": "2026-12-15T21:39:14Z"
+          },
+          "head_commit_sha": "e47744c3b59a18850095eeea58241285921f2282",
+          "release_published_at": "2026-12-16T18:53:45Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T08:01:48Z",
+          "stars": 9555,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "3 historical advisories (CVE-2026-115419, GHSA-3w55-933p-8pv5, GHSA-763v-5pjm-fx36) all patched in strands-agents >= 1.48.0.",
+          "role": "AWS/Strands multi-language agent & harness SDK (verified live HTTP redirect from strands-agents/sdk-python)."
+        }
+      ],
+      "2_multicli_fleet_issue_board_harnesses": [
+        {
+          "repo": "stablyai/orca",
+          "repo_id": 1183888342,
+          "url": "https://github.com/stablyai/orca",
+          "latest_tag": "v1.4.317",
+          "tag_commit_sha": "5a2408883302b8630fb6552c7cfda6ee25221fda",
+          "head_commit_sha": "cd6aa7dcff833b9df47d9a7ad86fc98cde382bc0",
+          "release_published_at": "2026-12-21T16:01:28Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T17:05:05Z",
+          "stars": 201623,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "SOLE primary multi-CLI fleet supervisor, worktree orchestrator, PR watcher, native OAuth account switcher, and worker-DAG harness across Lanes 0..3."
+        },
+        {
+          "repo": "openai/symphony",
+          "repo_id": 1167965563,
+          "url": "https://github.com/openai/symphony",
+          "latest_tag": "v0.0.3",
+          "tag_commit_sha": "1c0fb6c8e8ef9031a2c861e62af5f9e66cee39cb",
+          "head_commit_sha": "be10a1b79df723d6d7612b5651c8522704dafb2e",
+          "release_published_at": "2026-09-15T22:06:25Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-09-15T22:14:59Z",
+          "stars": 28569,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Declarative WORKFLOW.md issue-board control-plane pattern reference (last upstream commit 2026-09-15; pattern adopted declaratively without custom daemon overlap)."
+        },
+        {
+          "repo": "anomalyco/opencode",
+          "repo_id": 975734319,
+          "url": "https://github.com/anomalyco/opencode",
+          "latest_tag": "v2.6.6",
+          "tag_commit_sha": "bd15a6c20e7fc1af357e209f5627f184e644c40c",
+          "head_commit_sha": "fce01ce26aaf6702ad81a625f8b47c4b61fe2f19",
+          "release_published_at": "2026-12-20T07:28:46Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T17:05:55Z",
+          "stars": 235012,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "4 historical GHSAs (latest CVE-2026-154438 / GHSA-6rrh-crf8-pfvx patched in >= 2.2.6).",
+          "role": "OSI terminal/ACP multi-provider coding CLI supported natively by Orca account & worker dispatch."
+        },
+        {
+          "repo": "aaif-goose/goose",
+          "repo_id": 846698999,
+          "url": "https://github.com/aaif-goose/goose",
+          "latest_tag": "v1.64.0",
+          "tag_commit_sha": "360f14ee4502bc815f57a632632dd516c983e816",
+          "head_commit_sha": "d7dcf763dfddd8e2fe123320fcee593c555406e6",
+          "release_published_at": "2026-12-17T17:58:54Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-19T12:20:03Z",
+          "stars": 57990,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "4 historical HIGH advisories all patched in >= 1.61.1.",
+          "role": "AAIF (Linux Foundation) Apache-2.0 MCP/ACP reference coding agent harness."
+        },
+        {
+          "repo": "OpenHands/OpenHands",
+          "repo_id": 771302083,
+          "url": "https://github.com/OpenHands/OpenHands",
+          "latest_tag": "v1.57.0",
+          "tag_commit_sha": "af4f0df1ebeea27be15b126553c084123a3327a6",
+          "head_commit_sha": "d2a519e3efe89628f9f83c41a2e824b55a761695",
+          "release_published_at": "2026-12-18T20:34:48Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:01:04Z",
+          "stars": 96015,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "1 historical HIGH CVE-2026-33718 patched in >= 1.5.0.",
+          "role": "Hosted autonomous container-sandboxed software engineering server for isolated batch remediation."
+        },
+        {
+          "repo": "anthropics/claude-code",
+          "repo_id": 937253475,
+          "url": "https://github.com/anthropics/claude-code",
+          "latest_tag": "v2.1.353",
+          "tag_commit_sha": "fbe9d926ef1009f0e584ff97c4c9126771349f2c",
+          "head_commit_sha": "1f121d9cf2ba4c044b5376c8e062e8bc9fa6ac74",
+          "release_published_at": "2026-12-18T20:34:55Z",
+          "is_prerelease": false,
+          "spdx_api": "NOASSERTION",
+          "verified_license": "Proprietary (Anthropic Commercial Terms of Service)",
+          "osi_approved": false,
+          "archived": false,
+          "pushed_at": "2026-12-21T04:34:57Z",
+          "stars": 160004,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All historical CLI advisories patched in >= 2.1.260.",
+          "role": "Primary Anthropic frontier coding CLI (/loop, --worktree, Agent Teams, --bare, native MCP)."
+        },
+        {
+          "repo": "openai/codex",
+          "repo_id": 965415649,
+          "url": "https://github.com/openai/codex",
+          "latest_tag": "rust-v0.179.0",
+          "tag_commit_sha": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+          "head_commit_sha": "afce0bf442ee956119b0511c5a2b0e78b1567ab6",
+          "release_published_at": "2026-12-17T22:51:58Z",
+          "is_prerelease": false,
+          "notable_prerelease": "rust-v0.180.0-alpha.16 (2026-12-21T10:23:41Z)",
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:43:01Z",
+          "stars": 139500,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "Historical CVE-2025-59532 / GHSA-xrxf-jgv3-qmrm patched well prior to 0.179.0.",
+          "role": "Primary OpenAI Rust frontier coding CLI (exec, review, app-server, mcp, Clean-profile model pinning)."
+        },
+        {
+          "repo": "google-gemini/gemini-cli",
+          "repo_id": 968197216,
+          "url": "https://github.com/google-gemini/gemini-cli",
+          "latest_tag": "v0.74.1",
+          "tag_commit_sha": "b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0",
+          "head_commit_sha": "84cf74b131c2fce9c57d6f7aa7fff2602149b146",
+          "release_published_at": "2026-12-17T20:49:21Z",
+          "is_prerelease": false,
+          "notable_prerelease": "v0.75.0-preview.1 (2026-12-17T20:53:56Z)",
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T00:39:25Z",
+          "stars": 110156,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "Historical GHSA-wpqr-6v78-jr5g patched in >= 0.39.1.",
+          "role": "Official Apache-2.0 Google Gemini terminal CLI companion to Google Antigravity (AGY 1.6.1+ /swarm & run_workflow)."
+        }
+      ],
+      "3_durable_execution_data_event_orchestration": [
+        {
+          "repo": "temporalio/temporal",
+          "repo_id": 215654064,
+          "url": "https://github.com/temporalio/temporal",
+          "latest_tag": "v1.33.0",
+          "tag_commit_sha": "27a8c6b8ba594e23f2664f08d59dc4c5255c8c5b",
+          "head_commit_sha": "8e93fea2dcac3b517f0bd1d3522f85d745e81b05",
+          "release_published_at": "2026-12-17T15:53:07Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:53:55Z",
+          "stars": 25202,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 repo GHSAs; historical Go OSV entries (latest GO-2026-5766 Jun 2026) patched prior to v1.33.0.",
+          "role": "SOLE_PRIMARY_OSI_DURABLE_ENGINE \u2014 MIT-licensed durable execution & multi-day cross-repo saga/approval holder."
+        },
+        {
+          "repo": "dbos-inc/dbos-transact-py",
+          "repo_id": 831077841,
+          "url": "https://github.com/dbos-inc/dbos-transact-py",
+          "latest_tag": "3.9.0",
+          "tag_commit_sha": "685f5122431859a7440c8b77645224522d55deb8",
+          "head_commit_sha": "debed2056f474db6af337ffc9fa20f727c5fa8c4",
+          "release_published_at": "2026-12-18T16:55:16Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T17:01:55Z",
+          "stars": 1770,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 PyPI OSV advisories.",
+          "role": "Embedded library-only SQLite/Postgres durable step journaling paired natively with PydanticAI (DBOSDurability) when zero external server is desired."
+        },
+        {
+          "repo": "dagster-io/dagster",
+          "repo_id": 131619646,
+          "url": "https://github.com/dagster-io/dagster",
+          "latest_tag": "1.13.35",
+          "tag_commit_sha": "c1126af45c8a48e297bbca3461ea9153d1c343d5",
+          "head_commit_sha": "8ba0d556ebf177694e3fdf5d965bd917449d061b",
+          "release_published_at": "2026-12-18T23:05:01Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-18T23:04:26Z",
+          "stars": 16572,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Dec 15, 2026 advisories (GHSA-qvwh-82p5-wch3, GHSA-rh7c-vh57-5v55) patched in >= 1.13.34.",
+          "role": "SOLE declarative data/feature/backtest asset lineage orchestrator (never used as an agent chat loop)."
+        },
+        {
+          "repo": "nats-io/nats-server",
+          "repo_id": 6443435,
+          "url": "https://github.com/nats-io/nats-server",
+          "latest_tag": "v2.15.4",
+          "tag_commit_sha": "0045630c9d65e23d6173642b071d4c5d78d0de87",
+          "head_commit_sha": "99d56b4888e14d33fa42bae3cf9cc3e81607291f",
+          "release_published_at": "2026-12-15T14:29:37Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T12:41:56Z",
+          "stars": 21409,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Nov 2026 leafnode/JetStream advisories patched in >= 2.15.3.",
+          "role": "OSI Apache-2.0 low-latency event bus & JetStream message fabric (strictly loopback/mTLS bound)."
+        },
+        {
+          "repo": "valkey-io/valkey",
+          "repo_id": 775743011,
+          "url": "https://github.com/valkey-io/valkey",
+          "latest_tag": "9.2.2",
+          "tag_commit_sha": "c949477343c6fcdd984530d905f8b73f35951da8",
+          "head_commit_sha": "fabd20c02d333031f161bc408d4586286d93a1f7",
+          "release_published_at": "2026-12-09T02:45:35Z",
+          "is_prerelease": false,
+          "spdx_api": "BSD-3-Clause",
+          "verified_license": "BSD-3-Clause",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T10:14:31Z",
+          "stars": 28104,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Dec 8, 2026 advisories (CVE-2026-125939..CVE-2026-125947, <= 9.2.0-rc2) patched in 9.2.2.",
+          "role": "Linux Foundation OSI BSD-3-Clause in-memory state/rate-limit/cache store (strictly 127.0.0.1)."
+        },
+        {
+          "repo": "restatedev/restate",
+          "repo_id": 585196214,
+          "url": "https://github.com/restatedev/restate",
+          "latest_tag": "v1.8.2",
+          "tag_commit_sha": "9599f7b2e9efbdefb444ab40ff8bb73415f5af11",
+          "head_commit_sha": "c9ec13e60ed1227e1925d81d838c928e8fdebd47",
+          "release_published_at": "2026-12-17T00:27:29Z",
+          "is_prerelease": false,
+          "spdx_api": "NOASSERTION",
+          "verified_license": "BUSL-1.1",
+          "osi_approved": false,
+          "license_verification_proof": "Verified live from repos/restatedev/restate/contents/LICENSE: 'Business Source License 1.1; Licensor: Restate Software, Inc., Restate GmbH; Additional Use Grant prohibits Public Restate Platform Service.'",
+          "archived": false,
+          "pushed_at": "2026-12-21T16:58:49Z",
+          "stars": 4854,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "OPTIONAL_COMPANION_NOTE_ONLY \u2014 Non-OSI BUSL-1.1 Rust Virtual Objects/Awakeables engine; excluded from primary OSI durable engine slot in favor of MIT temporalio/temporal."
+        }
+      ],
+      "4_ci_loops_and_gateways": [
+        {
+          "repo": "github/gh-aw",
+          "repo_id": 1036865607,
+          "url": "https://github.com/github/gh-aw",
+          "latest_tag": "v1.4.8",
+          "tag_commit_sha": "8320375318b28229673a6b518c5208d774f7f30c",
+          "head_commit_sha": "25d7e08d156b19d0322779766f4b03798e37dca5",
+          "release_published_at": "2026-12-05T05:27:31Z",
+          "is_prerelease": false,
+          "latest_prerelease": {
+            "tag_name": "v1.5.2",
+            "tag_commit_sha": "c90d0f1bc222ff2b3315e85bd1ba38dd09af21be",
+            "published_at": "2026-12-20T17:53:14Z",
+            "prior_prereleases": [
+              "v1.5.0",
+              "v1.4.15",
+              "v1.4.14",
+              "v1.4.13"
+            ]
+          },
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T17:00:41Z",
+          "stars": 5871,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "WATCH: GHSA-x3gj-fvw8-g4j9 (HIGH, published 2026-12-07) still lists patched_versions='' (>= 0.56.1) in GitHub Advisory DB despite PR #83928 (5b9859c0, 2026-12-03) landing prior to v1.4.8; GHSA-6qjx-fg8m-w7mf (HIGH) patched in 1.4.6 (< 1.4.8). Held in staged_pre_ga with 0 on.bots usage.",
+          "role": "staged_pre_ga GitHub Agentic Workflows Markdown compiler (read-only triage/reporting only; 0 on.bots entries; never unattended merge authority)."
+        },
+        {
+          "repo": "openai/codex-action",
+          "repo_id": 1068091251,
+          "url": "https://github.com/openai/codex-action",
+          "latest_tag": "v1.16",
+          "tag_commit_sha": "72a8252ca7bc8723ad872daa57b92783c378dc11",
+          "head_commit_sha": "72a8252ca7bc8723ad872daa57b92783c378dc11",
+          "release_published_at": "2026-12-18T20:25:52Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-18T20:24:14Z",
+          "stars": 1340,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Official SHA-pinned GitHub Action for OpenAI family CI reviews & Stage 4 opposite-family receipts."
+        },
+        {
+          "repo": "anthropics/claude-code-action",
+          "repo_id": 986421638,
+          "url": "https://github.com/anthropics/claude-code-action",
+          "latest_tag": "v1.0.298",
+          "floating_major_tag": "v1",
+          "tag_commit_sha": "bbf0250c9672175517039bce8e01e0ec1dfc7b23",
+          "head_commit_sha": "900b4e4012c91a2eec5090052a40db5ade04e996",
+          "release_published_at": "2026-12-12T02:23:19Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-18T22:26:13Z",
+          "stars": 10402,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "GHSA-3p87-cmgv-85j2 (HIGH, 2026-12-16) patched in v1.0.298 (commit bbf0250c9672175517039bce8e01e0ec1dfc7b23).",
+          "role": "Official SHA-pinned GitHub Action for Anthropic family CI reviews & Stage 4 opposite-family receipts."
+        },
+        {
+          "repo": "google-github-actions/run-gemini-cli",
+          "repo_id": 1018098280,
+          "url": "https://github.com/google-github-actions/run-gemini-cli",
+          "latest_tag": "v0.1.22",
+          "tag_commit_sha": "f77273f4c914e4bf38440cf36a0369cb64a37489",
+          "head_commit_sha": "9cf9fde495d46c76c738de06b5dcbc322260e65b",
+          "release_published_at": "2026-04-24T02:30:16Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-18T20:46:32Z",
+          "stars": 2170,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "Historical CRITICAL GHSA-wpqr-6v78-jr5g patched in v0.1.22.",
+          "role": "Official SHA-pinned GitHub Action for Google Gemini family CI reviews & Stage 4 opposite-family receipts."
+        },
+        {
+          "repo": "actions/create-github-app-token",
+          "repo_id": 642580244,
+          "url": "https://github.com/actions/create-github-app-token",
+          "latest_tag": "v3.5.0",
+          "tag_commit_sha": "acaece7d8da19e4b5d04e168913c70a76932682e",
+          "head_commit_sha": "fb0797294328306dc0f5b538cf6e30e37198ed31",
+          "release_published_at": "2026-12-18T16:07:11Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-20T05:02:56Z",
+          "stars": 942,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Official short-lived scoped GitHub App installation token minter replacing static PATs in CI."
+        },
+        {
+          "repo": "step-security/harden-runner",
+          "repo_id": 422287306,
+          "url": "https://github.com/step-security/harden-runner",
+          "latest_tag": "v2.24.1",
+          "tag_commit_sha": "2729a7c62761011636927c1fdd6ae297c79cf96c",
+          "head_commit_sha": "2729a7c62761011636927c1fdd6ae297c79cf96c",
+          "release_published_at": "2026-12-18T17:01:25Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-18T17:31:30Z",
+          "stars": 1323,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All historical DoH/DNS-TCP egress bypasses patched in >= 2.16.0.",
+          "role": "eBPF/network egress enforcement & runtime audit on GitHub Actions runners."
+        },
+        {
+          "repo": "maximhq/bifrost",
+          "repo_id": 951115072,
+          "url": "https://github.com/maximhq/bifrost",
+          "latest_tag": "transports/v2.9.2",
+          "monorepo_latest_release_api_tag": "ent-v2.9.2-base",
+          "tag_commit_sha": "8dd4e5ce78e8571546a0020561ae66b141cc4ceb",
+          "head_commit_sha": "a2d3797ae58786f24a9ae6ed6050fd2d30aba91c",
+          "release_published_at": "2026-12-18T14:34:56Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:49:17Z",
+          "stars": 10585,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All 7 historical advisories (including 4 published 2026-12-17) patched in transports/v2 >= 2.3.0.",
+          "role": "SOLE workstation Lane-2 banked API gateway (127.0.0.1 loopback, built-in Web UI, virtual keys, budgets, OTel, response-ID fidelity guard; 0% OAuth mixing)."
+        },
+        {
+          "repo": "agentgateway/agentgateway",
+          "repo_id": 950891299,
+          "url": "https://github.com/agentgateway/agentgateway",
+          "latest_tag": "v1.8.1",
+          "tag_commit_sha": "b22a72a024a29699b559ea8df2deb32c7bcb4ccf",
+          "head_commit_sha": "a0979709c08b4ff96189133945c02fb0b03e8c35",
+          "release_published_at": "2026-12-01T16:30:21Z",
+          "is_prerelease": false,
+          "notable_prerelease": "v1.9.0-alpha.1 (2026-12-19T04:00:23Z)",
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T13:09:50Z",
+          "stars": 6973,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All 10 historical advisories patched in >= v1.8.0.",
+          "role": "Linux Foundation / CNCF Rust K8s MCP + A2A edge data-plane gateway."
+        },
+        {
+          "repo": "theagentrouter/agent-router",
+          "redirected_from": "envoyproxy/ai-gateway",
+          "redirect_verified": true,
+          "repo_id": 875880554,
+          "url": "https://github.com/theagentrouter/agent-router",
+          "latest_tag": "v1.3.0",
+          "tag_commit_sha": "d63bb19f04ff775d251b8a2ad2c1fa7840c4f634",
+          "head_commit_sha": "3db4707523635605ce51d85a7c5cc36099f50061",
+          "release_published_at": "2026-11-18T18:44:18Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T15:29:49Z",
+          "stars": 2544,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Nov 6, 2026 advisories (including HIGH GHSA-mgwh-j6v5-5mf8) patched in >= 1.2.1.",
+          "role": "Envoy Gateway K8s LLM/MCP Ingress control plane (verified live redirect from envoyproxy/ai-gateway)."
+        }
+      ],
+      "5_context_skills_codegraph_memory_embeddings": [
+        {
+          "repo": "mksglu/context-mode",
+          "repo_id": 1164477708,
+          "url": "https://github.com/mksglu/context-mode",
+          "latest_tag": "v2.2.23",
+          "tag_commit_sha": "0d3ca986ffbbc2fba04f517b41be07824a40d7a6",
+          "head_commit_sha": "5efa794a93d613a066d0b32aa38291ed68c9274b",
+          "release_published_at": "2026-12-21T04:56:30Z",
+          "is_prerelease": false,
+          "spdx_api": "NOASSERTION",
+          "verified_license": "Elastic-2.0 (ELv2 source-available non-OSI; permitted for local dev & internal CI, prohibited as hosted SaaS)",
+          "osi_approved": false,
+          "archived": false,
+          "pushed_at": "2026-12-21T13:26:18Z",
+          "stars": 43614,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 npm OSV advisories.",
+          "role": "Subprocess output virtualization & FTS5 context-compression MCP server."
+        },
+        {
+          "repo": "DeusData/codebase-memory-mcp",
+          "repo_id": 1166102148,
+          "url": "https://github.com/DeusData/codebase-memory-mcp",
+          "latest_tag": "v0.13.0",
+          "tag_commit_sha": "297cc707df4ec53f54e3abfe4e73713f545602a4",
+          "head_commit_sha": "a8e55218974ac32f11a51636f623c215ba7bec04",
+          "release_published_at": "2026-12-09T20:37:26Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T17:02:09Z",
+          "stars": 50232,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "5 historical Nov 2026 advisories (CVE-2026-114494..114499) all patched in >= 0.10.0.",
+          "role": "SOLE deterministic tree-sitter AST & call-graph MCP server."
+        },
+        {
+          "repo": "gastownhall/beads",
+          "repo_id": 1074561042,
+          "url": "https://github.com/gastownhall/beads",
+          "latest_tag": "v1.4.1",
+          "tag_commit_sha": "10e87ad8dcc56494b6ba48f729d3366ecdb2c394",
+          "head_commit_sha": "d021f43ba033056bf87a02768f85747f418f96b8",
+          "release_published_at": "2026-12-21T07:48:12Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T07:26:37Z",
+          "stars": 29761,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Git-backed distributed agent issue-graph & cross-session task dependency tracker."
+        },
+        {
+          "repo": "hindsightai/hindsight",
+          "repo_id": 1086419061,
+          "url": "https://github.com/hindsightai/hindsight",
+          "latest_tag": "v1.4.0",
+          "tag_commit_sha": "cdeaebc53b7fbdc609f885ae00a013625675b684",
+          "head_commit_sha": "7385a8e1a0b978d89ac081deb3d2556cf5520762",
+          "release_published_at": "2026-12-21T15:46:39Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T15:48:19Z",
+          "stars": 75621,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "SOLE episodic/semantic/reflective long-term agent memory engine."
+        },
+        {
+          "repo": "cisco-ai-defense/skill-scanner",
+          "repo_id": 1144727401,
+          "url": "https://github.com/cisco-ai-defense/skill-scanner",
+          "latest_tag": "2.3.4",
+          "tag_commit_sha": "737309ac2981a3e6a33f917273a65883b6da7041",
+          "head_commit_sha": "8ca4e5a880ac2b284870ea0470a352650c274d2c",
+          "release_published_at": "2026-12-21T07:50:08Z",
+          "is_prerelease": false,
+          "spdx_api": "NOASSERTION",
+          "verified_license": "Apache-2.0 (verified live from LICENSE file header: Cisco Systems Apache License 2.0)",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T11:51:10Z",
+          "stars": 2874,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "1 historical MEDIUM CVE-2026-26057 / GHSA-ppfx-73j5-fhxc patched in >= 1.0.2.",
+          "role": "Static & prompt-injection security scanner for SKILL.md and MCP skill bundles."
+        },
+        {
+          "repo": "lancedb/lancedb",
+          "repo_id": 607441698,
+          "url": "https://github.com/lancedb/lancedb",
+          "latest_tag": "v0.42.1",
+          "tag_commit_sha": "b21c885fcced6deeaa8b13111d09eb06742c1361",
+          "head_commit_sha": "c655c3df885d257a1cde69f8f279745b315d0440",
+          "release_published_at": "2026-11-30T21:58:09Z",
+          "is_prerelease": false,
+          "notable_prerelease": "v0.43.0-beta.16 (2026-12-21T13:59:33Z)",
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:58:25Z",
+          "stars": 12120,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "GHSA-x8v2-vj73-gfwm (HIGH, <= 0.40.0) and GHSA-jw4x-p897-vx6q (< 0.40.0) patched in >= 0.41.0.",
+          "role": "Embedded Arrow/Lance multimodal vector & hybrid search storage engine (never raw conversational memory without Hindsight)."
+        },
+        {
+          "repo": "ollama/ollama",
+          "repo_id": 658928958,
+          "url": "https://github.com/ollama/ollama",
+          "latest_tag": "v0.40.25",
+          "tag_commit_sha": "8a71c43b48a2f3adc89651b62d0ee95060f08cea",
+          "head_commit_sha": "660a5de9ac871df5414594320a133d21b101f6d6",
+          "release_published_at": "2026-12-19T09:09:59Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:45:02Z",
+          "stars": 190949,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 repo GHSAs; bind strictly OLLAMA_HOST=127.0.0.1:11434.",
+          "role": "Local loopback-only embedding runtime (127.0.0.1:11434; local chat models retired)."
+        },
+        {
+          "model_family": "embeddinggemma-2:740m",
+          "upstream_hf_repo": "google/embeddinggemma-2",
+          "hf_downloads": 214924,
+          "hf_likes": 3382,
+          "verified_license": "Apache-2.0 (subject to Gemma Terms of Use; weights never vendored into git)",
+          "variants_verified": {
+            "cross_platform_gguf": {
+              "ollama_tag": "embeddinggemma-2:740m-q8_0",
+              "default_alias": "embeddinggemma-2:740m",
+              "runner": "llamacpp",
+              "format": "gguf",
+              "manifest_config_digest": "sha256:bee15587bacd25fd66b558cca24a3806313c43da235226d779b78f3fdccfc87b",
+              "model_layer_digest": "sha256:111e84992a0406bacb70d11dddd8874001c783cc56b82c462ec82a2f5b8d08b1",
+              "projector_layer_digest": "sha256:74bf65c860d292a1eebafd7ca85b44532a2528f03017f9204fe1695916d2c66f",
+              "total_bytes": 1284852512,
+              "target_hosts": [
+                "Linux x86_64 / WSL2 CUDA",
+                "Cross-platform GGUF"
+              ]
+            },
+            "apple_silicon_mlx": {
+              "ollama_tag": "embeddinggemma-2:740m-mxfp8",
+              "local_ollama_image_id": "a4efd357164f",
+              "format": "mlx_safetensors_mxfp8",
+              "manifest_config_digest": "sha256:d8fa946f669a9fef411f12672111f78f6b502c32fe4bf824b02a062b5e7b2fbc",
+              "size_display": "1.4 GB",
+              "target_hosts": [
+                "Apple Silicon macOS (Lane 3 MAC-OPS MLX)"
+              ]
+            }
+          },
+          "role": "SOLE local embedding model across all retrieval, Hindsight memory, and LanceDB vector indexes (768d MRL multimodal/code)."
+        }
+      ],
+      "6_policy_security_review_cv_e2e_quant_tv": [
+        {
+          "repo": "j178/prek",
+          "repo_id": 868811259,
+          "url": "https://github.com/j178/prek",
+          "latest_tag": "v0.6.2",
+          "tag_commit_sha": "8b60ba11d50f6c73a33886d70a78876893a6b925",
+          "head_commit_sha": "8dcfe73bfc8ed3116f81a2baf6a867c7f7b7bd25",
+          "release_published_at": "2026-12-21T05:40:05Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T15:14:59Z",
+          "stars": 8979,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 crates.io OSV advisories.",
+          "role": "Rust native pre-commit / git-hook runner (prek.toml)."
+        },
+        {
+          "repo": "open-policy-agent/opa",
+          "repo_id": 48714685,
+          "url": "https://github.com/open-policy-agent/opa",
+          "latest_tag": "v1.23.3",
+          "tag_commit_sha": "709b0ad609bf523d997db014361069a2e2ba56c2",
+          "head_commit_sha": "e3ddbda56c4cfa298c126c83d3183c3db9c53a65",
+          "release_published_at": "2026-12-16T19:21:58Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:24:31Z",
+          "stars": 12610,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Dec 9 & Dec 16, 2026 advisories patched in v1.23.3.",
+          "role": "Primary declarative Rego v1 fail-closed policy gate (default allow := false; unification opa eval --fail ... 'data.e2e_evidence.allow = true')."
+        },
+        {
+          "repo": "cedar-policy/cedar",
+          "repo_id": 632518057,
+          "url": "https://github.com/cedar-policy/cedar",
+          "latest_tag": "v4.16.0",
+          "cli_tag": "cedar-policy-cli-v4.16.0",
+          "tag_commit_sha": "0fec026978317f36d5f996bbfac0cc80defe5f0b",
+          "head_commit_sha": "88843e5551198dc7dbb737e895d7e7ff09463807",
+          "release_published_at": "2026-12-16T19:01:38Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:38:25Z",
+          "stars": 1971,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "GHSA-m84h-6f26-p3p7 (HIGH) and GHSA-c33x-vcv4-vg3g patched in >= 4.13.",
+          "role": "Formally verified entity/action authorization & SymCC symbolic policy analyzer (cedar-policy-symcc-v0.10.0)."
+        },
+        {
+          "repo": "ast-grep/ast-grep",
+          "repo_id": 509566212,
+          "url": "https://github.com/ast-grep/ast-grep",
+          "latest_tag": "0.51.4",
+          "tag_commit_sha": "b4e26d34ab208745f5af446b287c6939d6c59b9c",
+          "head_commit_sha": "3f61d925f18226cd84cd3efb4703df63b616d5be",
+          "release_published_at": "2026-12-12T21:32:46Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T01:26:29Z",
+          "stars": 17159,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "CRITICAL GHSA-xx6h-xcfw-vf5j (< 0.50.0) and MEDIUM GHSA-fj5f-4qw6-hhpg (0.51.0) patched in >= 0.51.1.",
+          "role": "Declarative YAML structural AST linter & banned-import enforcer (sgconfig.yml)."
+        },
+        {
+          "repo": "gitleaks/gitleaks",
+          "repo_id": 119190187,
+          "url": "https://github.com/gitleaks/gitleaks",
+          "latest_tag": "v8.30.1",
+          "tag_commit_sha": "83d9cd684c87d95d656c1458ef04895a7f1cbd8e",
+          "head_commit_sha": "5f6ec56cfa6f8c67648d863582c7ae2f206d5c1c",
+          "release_published_at": "2026-03-21T02:17:58Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-09T04:11:55Z",
+          "stars": 31991,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs. NOTE: Use condition='AND' + targetRules=['sourcegraph-access-token'] + regexTarget='secret' for 40-hex SHA allowlists so files are never skipped.",
+          "role": "Fail-closed secret scanner across commits and directory trees."
+        },
+        {
+          "repo": "rhysd/actionlint",
+          "repo_id": 370668507,
+          "url": "https://github.com/rhysd/actionlint",
+          "latest_tag": "v1.7.12",
+          "tag_commit_sha": "914e7df21a07ef503a81201c76d2b11c789d3fca",
+          "head_commit_sha": "011a6d15e749bb3f2d771eed9c7aa0e7e3e10ee7",
+          "release_published_at": "2026-03-30T17:49:21Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-07-16T06:05:57Z",
+          "stars": 4502,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Static type & expression checker for GitHub Actions workflows."
+        },
+        {
+          "repo": "zizmorcore/zizmor",
+          "repo_id": 844670429,
+          "url": "https://github.com/zizmorcore/zizmor",
+          "latest_tag": "v1.33.1",
+          "tag_commit_sha": "0af0be985a4cae71ecfaa64ef574a94b35dc722a",
+          "head_commit_sha": "e861826137568f6c76fc89d1a5f55e520f47d6bd",
+          "release_published_at": "2026-11-22T22:36:57Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T13:35:23Z",
+          "stars": 7369,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "CVE-2026-102289 (=1.27.0) patched in 1.28.0.",
+          "role": "GitHub Actions supply-chain, injection, and SHA-pinning security auditor."
+        },
+        {
+          "repo": "aquasecurity/trivy",
+          "repo_id": 180687624,
+          "url": "https://github.com/aquasecurity/trivy",
+          "latest_tag": "v0.77.0",
+          "tag_commit_sha": "4443afacf0ed5869ea54462418ba06d9aaecdc0d",
+          "head_commit_sha": "86cdabeeda6557ee0625c6ed80e7ca87d67df2a3",
+          "release_published_at": "2026-12-01T10:54:41Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T14:19:30Z",
+          "stars": 41261,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All historical advisories (including Mar 2026 CVE-2026-33634 on =0.69.4 and Jun 2026 < 0.72.0) resolved well prior to v0.77.0.",
+          "role": "Container, filesystem, IaC, and vulnerability scanner."
+        },
+        {
+          "repo": "anchore/syft",
+          "repo_id": 262126497,
+          "url": "https://github.com/anchore/syft",
+          "latest_tag": "v1.58.0",
+          "tag_commit_sha": "0849d9ac0695f61ecbfa508ae7371db90d35ddea",
+          "head_commit_sha": "ce24ad3ac1e0b91f355d244b00e66d25d6b2c866",
+          "release_published_at": "2026-12-16T19:39:57Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-20T10:18:53Z",
+          "stars": 10108,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All historical advisories patched in >= v1.52.0.",
+          "role": "CycloneDX / SPDX SBOM generator."
+        },
+        {
+          "repo": "anchore/grype",
+          "repo_id": 267054247,
+          "url": "https://github.com/anchore/grype",
+          "latest_tag": "v0.124.0",
+          "tag_commit_sha": "f28c64817b91de352e6ecc6e90303b644c627b70",
+          "head_commit_sha": "6b0f2cddd74bdd45a7381c2466465ecccfacb768",
+          "release_published_at": "2026-12-17T13:51:48Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-18T20:37:58Z",
+          "stars": 13510,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "CVE-2025-65965 patched in >= 0.104.1.",
+          "role": "SBOM & container vulnerability matcher paired with Syft."
+        },
+        {
+          "repo": "google/osv-scanner",
+          "repo_id": 565629124,
+          "url": "https://github.com/google/osv-scanner",
+          "latest_tag": "v2.8.0",
+          "tag_commit_sha": "5c1b03db0f3b2748c69987dccbe5b360ed0135f7",
+          "head_commit_sha": "891965e6e24434c9f9aa27149e2bd68c7620ecda",
+          "release_published_at": "2026-12-17T03:46:48Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T01:15:12Z",
+          "stars": 11849,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 Go OSV advisories.",
+          "role": "Lockfile & reachability-aware OSV vulnerability scanner."
+        },
+        {
+          "repo": "sigstore/cosign",
+          "repo_id": 335952417,
+          "url": "https://github.com/sigstore/cosign",
+          "latest_tag": "v3.1.7",
+          "tag_commit_sha": "b885999ed48e497e2d8992e9bb89a3b69eedf687",
+          "head_commit_sha": "7916e3d32e2d64891ebdac3238a2faf4bf938e3d",
+          "release_published_at": "2026-12-17T18:32:50Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:24:31Z",
+          "stars": 6556,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Dec 3, 2026 advisories (<= 3.1.5) patched in >= 3.1.6.",
+          "role": "Keyless OIDC Fulcio/Rekor attestation & Stage 3/4 receipt signer."
+        },
+        {
+          "repo": "microsoft/agent-governance-toolkit",
+          "repo_id": 1171111467,
+          "url": "https://github.com/microsoft/agent-governance-toolkit",
+          "latest_tag": "v4.1.0",
+          "tag_commit_sha": "0de71ca6c95cf8b9b975ac96f48eaa7826bbe258",
+          "head_commit_sha": "c2e5be624eb2a66a10e1a8c529b9dbd5b01488eb",
+          "release_published_at": "2026-06-09T23:11:52Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T09:15:34Z",
+          "stars": 6814,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "OWASP Agentic Top 10 / MCP policy & capability governance toolkit for Lane 0 and Lane 2."
+        },
+        {
+          "repo": "pydantic/monty",
+          "repo_id": 646426100,
+          "url": "https://github.com/pydantic/monty",
+          "latest_tag": "v1.7.0",
+          "tag_commit_sha": "46a2daa8a6273216bd3969d23576bfcfa998b460",
+          "head_commit_sha": "23fd0db1e73f390ba85b7467f7d455457c13c642",
+          "release_published_at": "2026-11-24T14:37:41Z",
+          "is_prerelease": false,
+          "notable_prerelease": "v1.8.0-beta.4 (2026-12-18T10:44:14Z)",
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:58:02Z",
+          "stars": 9372,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Capability-free Rust-sandboxed Python subset interpreter for safe Code-Mode execution."
+        },
+        {
+          "repo": "spiffe/spire",
+          "repo_id": 100061496,
+          "url": "https://github.com/spiffe/spire",
+          "latest_tag": "v1.16.1",
+          "tag_commit_sha": "c81100d0ea9d9975dfdc12a378cdc3ad25b41a5a",
+          "head_commit_sha": "245f1ace00601509c94ddf2506aa60ba930e326c",
+          "release_published_at": "2026-12-14T15:58:07Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T13:51:30Z",
+          "stars": 2677,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 advisories since 2022.",
+          "role": "CNCF graduated workload identity & short-lived X.509/JWT-SVID attestation plane."
+        },
+        {
+          "repo": "alibaba/open-code-review",
+          "repo_id": 1241960226,
+          "url": "https://github.com/alibaba/open-code-review",
+          "latest_tag": "v1.14.17",
+          "tag_commit_sha": "b3d51d1260798705a67a6e771b5d2c1b35d1bc79",
+          "head_commit_sha": "51bf5e259b546d7fb98e25dc9cf41c2f185f1e69",
+          "release_published_at": "2026-12-21T11:23:48Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T11:40:21Z",
+          "stars": 59750,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "GHSA-wwg6-qfxw-xffj (< 1.11.1) patched in >= 1.11.1. NOTE: override action.yml llm_extra_body thinking:disabled when calling claude-fable-5-2 / claude-opus-5-5.",
+          "role": "Lane 2 SENTINEL-REVIEW multi-family adversarial PR code-review engine."
+        },
+        {
+          "repo": "trycua/cua",
+          "repo_id": 925270205,
+          "url": "https://github.com/trycua/cua",
+          "latest_tag": "cua-spaces-v0.43.0",
+          "tag_commit_sha": "02b82465602a57ad3274e9858dff31e62301c2dc",
+          "additional_monorepo_tags": {
+            "cua-sdk-v0.33.0": "1424a5bf481e2e7403b17a4bd461442ebbc73c11",
+            "cua-spacesd-v0.21.0": "2026-12-21T03:28:02Z",
+            "bench-v0.4.45": "2026-12-21T15:24:53Z"
+          },
+          "head_commit_sha": "5c1a1de834d22779e8e06b878f1c08ead34b3780",
+          "release_published_at": "2026-12-21T03:44:07Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:36:28Z",
+          "stars": 36676,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Oct 2026 advisories patched in cua-agent >= 0.9.1 / cua-spaces >= 0.11.0 / cua-driver >= 0.37.0.",
+          "role": "Desktop/VM Computer-Use Agent harness for Stage 3 native-window CV E2E verification in Lane 2."
+        },
+        {
+          "repo": "microsoft/playwright-mcp",
+          "repo_id": 952688112,
+          "url": "https://github.com/microsoft/playwright-mcp",
+          "latest_tag": "v0.0.88",
+          "tag_commit_sha": "8725bb0ab6791d126c60561ba9c78b2782fe7779",
+          "head_commit_sha": "d999f6290b793329fb243f2c3f2a7313439a4264",
+          "release_published_at": "2026-12-17T23:28:40Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T14:50:55Z",
+          "stars": 41303,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 repo GHSAs; historical npm GHSA-6fg3-hvw7-2fwq (Feb 2026) resolved.",
+          "role": "Real-browser accessibility-tree & screenshot MCP for Stage 3 CV E2E gates."
+        },
+        {
+          "repo": "tt-a1i/archify",
+          "repo_id": 1211139949,
+          "url": "https://github.com/tt-a1i/archify",
+          "latest_tag": "v3.4.0",
+          "tag_commit_sha": "50e924bcff4a9c89feb831b3ba94539e9cd84f72",
+          "head_commit_sha": "35b223035dc0f99287838ed3d51f9ac373877ffe",
+          "release_published_at": "2026-12-18T19:03:10Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T05:20:11Z",
+          "stars": 112965,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Interactive HTML/PNG/SVG architecture visualizer with deterministic browser-check & visual-check sidecar receipts."
+        },
+        {
+          "repo": "UKGovernmentBEIS/inspect_ai",
+          "repo_id": 718665019,
+          "url": "https://github.com/UKGovernmentBEIS/inspect_ai",
+          "latest_tag": "0.3.298",
+          "tag_commit_sha": "0ee33ae393bfa23ba064ab234c87a31d7670c7ab",
+          "head_commit_sha": "50ae8482b83ddd0411c829c14fbdb08aab29d848",
+          "release_published_at": "2026-12-16T13:53:21Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:45:14Z",
+          "stars": 3599,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "GHSA-842h-2m37-r4xw (HIGH, Dec 9, 2026) patched in >= 0.3.297.",
+          "role": "UK AISI multi-turn agent behavioral, safety, and compounding-handbook evaluation harness."
+        },
+        {
+          "repo": "promptfoo/promptfoo",
+          "repo_id": 633927609,
+          "url": "https://github.com/promptfoo/promptfoo",
+          "latest_tag": "0.128.0",
+          "tag_commit_sha": "b6605ddad940b7768fcfae9a18258ca550fbaf2a",
+          "head_commit_sha": "974ae7774a2c245226003a6322ba4eef5cb2bd73",
+          "release_published_at": "2026-12-13T07:33:50Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T17:01:19Z",
+          "stars": 28695,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 npm OSV advisories.",
+          "role": "Declarative red-team, prompt-injection, and regression assertion matrix runner in Lane 2."
+        },
+        {
+          "repo": "nautechsystems/nautilus_trader",
+          "repo_id": 138552196,
+          "url": "https://github.com/nautechsystems/nautilus_trader",
+          "latest_tag": "v1.231.0",
+          "tag_commit_sha": "27a8e54e7ac3c57d6cbf8891f0283dfbaee97317",
+          "pinned_v2_rc": {
+            "tag_name": "v2.0.0rc11",
+            "tag_commit_sha": "94490f6e9c61db83253c19a082f45c4ab1079772",
+            "published_at": "2026-12-14T03:27:08Z",
+            "is_prerelease": true
+          },
+          "head_commit_sha": "dc602b201aa918d4bebde868d9fd99614d077b2b",
+          "release_published_at": "2026-08-02T18:53:49Z",
+          "is_prerelease": false,
+          "spdx_api": "LGPL-3.0",
+          "verified_license": "LGPL-3.0-only",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:56:14Z",
+          "stars": 32523,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 PyPI OSV advisories.",
+          "role": "SOLE Rust-core event-driven Sim/Paper/Live execution engine (0-LLM hot path; v2.0.0rc11 soak target)."
+        },
+        {
+          "repo": "man-group/ArcticDB",
+          "repo_id": 564689243,
+          "url": "https://github.com/man-group/ArcticDB",
+          "latest_tag": "v7.3.0",
+          "tag_commit_sha": "6fa033bd0e074bbad2cab4dd34e033a2678c9bc8",
+          "head_commit_sha": "df701fef2efd07b5c896cbc02bd17369e5641066",
+          "release_published_at": "2026-12-16T14:01:55Z",
+          "is_prerelease": false,
+          "spdx_api": "NOASSERTION",
+          "verified_license": "BSL-1.1 (Business Source License 1.1 by Man Group Operations Limited; non-OSI source-available, transparent SPDX recorded)",
+          "osi_approved": false,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:28:49Z",
+          "stars": 3092,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 PyPI OSV advisories.",
+          "role": "Bitemporal point-in-time (as_of) C++ DataFrame tick/bar versioned store for leak-free Sim & CPCV."
+        },
+        {
+          "repo": "duckdb/duckdb",
+          "repo_id": 138754790,
+          "url": "https://github.com/duckdb/duckdb",
+          "latest_tag": "v2.0.1",
+          "tag_commit_sha": "8d78114e90a53823803660bf821f6073ac87da8c",
+          "head_commit_sha": "abdae2df1784f910f5ddc31ad0db7cddfdb25f72",
+          "release_published_at": "2026-11-20T13:34:16Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T16:59:07Z",
+          "stars": 44205,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All historical advisories (<= 1.4.1) patched well prior to v2.0.1.",
+          "role": "In-process analytical OLAP SQL engine over Parquet/Arrow."
+        },
+        {
+          "repo": "optuna/optuna",
+          "repo_id": 122299416,
+          "url": "https://github.com/optuna/optuna",
+          "latest_tag": "v5.1.0",
+          "tag_commit_sha": "aee308aaee8ef65e32143158d1acdddaa85ff950",
+          "head_commit_sha": "9fa7c90e431008144a828c90b4e09c5a347df06e",
+          "release_published_at": "2026-11-16T05:08:18Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-11T09:23:11Z",
+          "stars": 15211,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 PyPI OSV advisories.",
+          "role": "Bayesian/TPE multi-objective hyperparameter optimizer gated by 8/3 CPCV + DSR/PBO."
+        },
+        {
+          "repo": "microsoft/RD-Agent",
+          "repo_id": 781261349,
+          "url": "https://github.com/microsoft/RD-Agent",
+          "latest_tag": "v1.0.0",
+          "tag_commit_sha": "484776c211e4fbbeef03e0ec00d6bbee7362a4f4",
+          "head_commit_sha": "484776c211e4fbbeef03e0ec00d6bbee7362a4f4",
+          "release_published_at": "2026-09-23T11:05:33Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-10T16:02:43Z",
+          "stars": 15845,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; isolate in sandboxed container with pickle disabled.",
+          "role": "Off-hot-path autonomous quant factor/model hypothesis generation loop in Lane 1."
+        },
+        {
+          "github_org": "typesafe-ai",
+          "org_id": 171090879,
+          "org_id_confirmed": true,
+          "url": "https://github.com/typesafe-ai",
+          "blog": "https://typesafe.ai/",
+          "created_at": "2024-05-28T20:57:18Z",
+          "updated_at": "2026-12-16T21:34:13Z",
+          "public_repos_count": 13,
+          "official_jev_repositories": [
+            {
+              "repo": "typesafe-ai/typesafe-sdk-python",
+              "repo_id": 1357590729,
+              "latest_tag": "v0.7.6",
+              "tag_commit_sha": "023fdc925d740a6ab4a7a31488b75c90e6bd289e",
+              "head_commit_sha": "023fdc925d740a6ab4a7a31488b75c90e6bd289e",
+              "spdx_api": "MIT",
+              "archived": false,
+              "pushed_at": "2026-11-25T10:49:56Z",
+              "stars": 323
+            },
+            {
+              "repo": "typesafe-ai/system-one-adapter-python",
+              "repo_id": 1328238153,
+              "latest_tag": "v0.2.1",
+              "tag_commit_sha": "e1d4cc938204b22fc5a3c3aca7044072fe3f712d",
+              "head_commit_sha": "e1d4cc938204b22fc5a3c3aca7044072fe3f712d",
+              "spdx_api": "MIT",
+              "archived": false,
+              "pushed_at": "2026-11-15T04:43:51Z",
+              "stars": 413
+            },
+            {
+              "repo": "typesafe-ai/WorkflowEvals",
+              "repo_id": 1393951114,
+              "latest_tag": "HEAD-only (0 tags)",
+              "head_commit_sha": "0ac3b8ad845429f0d8e064ecfb2430a47c5a25cb",
+              "spdx_api": "Apache-2.0",
+              "archived": false,
+              "pushed_at": "2026-12-08T00:39:45Z",
+              "stars": 25
+            },
+            {
+              "repo": "typesafe-ai/typesafe-sdk-js",
+              "repo_id": 1357635350,
+              "latest_tag": "v0.7.0",
+              "tag_commit_sha": "b844cd1aca12855a5d24a2df52a1401c86e7d37a",
+              "head_commit_sha": "23cd91bcba32af875e31be5a6e41bdfd586d33ea",
+              "spdx_api": "MIT",
+              "archived": false,
+              "pushed_at": "2026-12-09T20:53:46Z",
+              "stars": 290
+            }
+          ],
+          "unpatched_critical_cves": 0,
+          "role": "SOLE authentic official TypeSafe / System One / JEV provenance anchor for Paper Lane 4 (IBKR_DU_4002 :4002 paper_jev_shadow_v1)."
+        },
+        {
+          "repo": "jdx/mise",
+          "repo_id": 586920414,
+          "url": "https://github.com/jdx/mise",
+          "latest_tag": "v2026.12.14",
+          "tag_commit_sha": "e169c8a0362409866a7293714a9e9922ef804945",
+          "head_commit_sha": "ead2371ae2e1e9ba15512e987a45558172e11d90",
+          "release_published_at": "2026-12-19T21:33:57Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T15:16:17Z",
+          "stars": 37263,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All Oct 2026 CLI advisories patched in >= 2026.10.14 (note: sub-crate mise-sigstore GHSA-r9rm-ppfv-c993 worked around/patched in main mise >= 2026.10.0; verify cosign directly via sigstore/cosign v3.1.7).",
+          "role": "SOLE polyglot CLI toolchain & declarative task runner (mise.toml)."
+        },
+        {
+          "repo": "astral-sh/uv",
+          "repo_id": 699532645,
+          "url": "https://github.com/astral-sh/uv",
+          "latest_tag": "0.14.0",
+          "tag_commit_sha": "5fa93ac02c84eea0a6dd6eb672562b94d79a75a6",
+          "head_commit_sha": "75fc4cd2c832ce395c72e606490fc9bd7401188b",
+          "release_published_at": "2026-12-17T22:59:47Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0 OR MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T15:54:16Z",
+          "stars": 93582,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "All historical advisories (latest GHSA-vjvj-3m3f-fgmm LOW <= 0.13.9) patched in >= 0.13.11.",
+          "role": "SOLE Python package, lockfile, and isolated venv manager."
+        },
+        {
+          "repo": "jdx/fnox",
+          "repo_id": 1078762196,
+          "url": "https://github.com/jdx/fnox",
+          "latest_tag": "v1.54.0",
+          "tag_commit_sha": "d68f4f985dbfba10d7b928f07882d6b9403af2cb",
+          "head_commit_sha": "cdf845a7b76fa5d1c4bf342729c383f892f3cfa7",
+          "release_published_at": "2026-12-19T00:22:42Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-21T08:32:08Z",
+          "stars": 2513,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs; 0 crates.io OSV advisories.",
+          "role": "Declarative secret-provider & profile injector (fnox exec --profile banked_api --no-defaults; 0 raw .env files)."
+        },
+        {
+          "repo": "joshrotenberg/adrs",
+          "repo_id": 345395038,
+          "url": "https://github.com/joshrotenberg/adrs",
+          "latest_tag": "v0.15.0",
+          "tag_commit_sha": "688e48bbc3e5eee68529c14667cfcea881facc2a",
+          "head_commit_sha": "688e48bbc3e5eee68529c14667cfcea881facc2a",
+          "release_published_at": "2026-12-20T02:40:50Z",
+          "is_prerelease": false,
+          "spdx_api": "Apache-2.0",
+          "verified_license": "Apache-2.0 OR MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-20T02:36:44Z",
+          "stars": 194,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Rust native MADR 4.0 ADR lifecycle CLI."
+        },
+        {
+          "repo": "zensical/zensical",
+          "repo_id": 985664957,
+          "url": "https://github.com/zensical/zensical",
+          "latest_tag": "v0.1.7",
+          "tag_commit_sha": "ba5838af883151c39b8fa2e4060d6b90b633efe8",
+          "head_commit_sha": "20c7a79d89a04d2b50c5af093f4b6f1554fb3581",
+          "release_published_at": "2026-12-17T16:58:39Z",
+          "is_prerelease": false,
+          "spdx_api": "MIT",
+          "verified_license": "MIT",
+          "osi_approved": true,
+          "archived": false,
+          "pushed_at": "2026-12-20T13:29:11Z",
+          "stars": 6475,
+          "unpatched_critical_cves": 0,
+          "advisory_status": "0 GHSAs.",
+          "role": "Modern static ADR/documentation portal generator superseding legacy MkDocs Material."
+        }
+      ]
+    },
+    "falsified_or_banned": [
+      {
+        "target": "BerriAI/litellm",
+        "kind": "github_repo",
+        "status": "PERMANENTLY_BANNED",
+        "live_verification": {
+          "repo_id": 671269505,
+          "latest_tag": "v1.114.2",
+          "spdx_api": "NOASSERTION",
+          "archived": false,
+          "pushed_at": "2026-12-21T17:05:49Z",
+          "stars": 65450,
+          "osv_pypi_vulns": 85
+        },
+        "ban_rationale": "Chronic catastrophic security record (85 PyPI OSV vulnerabilities including 10 new CRITICAL/HIGH advisories on Dec 16-18, 2026: unauthenticated proxy_admin takeover GHSA-pr9m-xfj5-j534, virtual-key credential exfiltration GHSA-6g5v-v6mm-qqfv, container sandbox escape GHSA-w3rf-r5cc-8jcg), enterprise license split (NOASSERTION), and Python proxy overhead vs Go fasthttp maximhq/bifrost."
+      },
+      {
+        "target": "tensorzero/tensorzero",
+        "kind": "github_repo",
+        "status": "FALSIFIED_AND_ARCHIVED",
+        "live_verification": {
+          "repo_id": 829640443,
+          "latest_tag": "2026.6.0",
+          "spdx_api": "Apache-2.0",
+          "archived": true,
+          "pushed_at": "2026-06-11T01:48:44Z",
+          "stars": 11705
+        },
+        "ban_rationale": "Confirmed ARCHIVED upstream (archived=true, frozen since 2026-06-11 after HIGH SSRF/file-read CVE-2026-54457)."
+      },
+      {
+        "target": "Portkey-AI/gateway",
+        "kind": "github_repo",
+        "status": "FALSIFIED",
+        "live_verification": {
+          "repo_id": 682080300,
+          "latest_tag": "v1.15.2",
+          "release_published_at": "2026-01-12T08:46:07Z",
+          "spdx_api": "MIT",
+          "archived": false,
+          "pushed_at": "2026-11-20T03:19:48Z",
+          "stars": 13539
+        },
+        "ban_rationale": "Stale OSS release cadence (no GitHub release since v1.15.2 on 2026-01-12, 11+ months stale) and SaaS-gated governance/budget UI vs self-hosted maximhq/bifrost transports/v2.9.2."
+      },
+      {
+        "target": "microsoft/autogen",
+        "kind": "github_repo",
+        "status": "FALSIFIED_AND_ARCHIVED",
+        "live_verification": {
+          "repo_id": 680120071,
+          "latest_tag": "python-v0.7.5",
+          "release_published_at": "2025-09-30T06:18:26Z",
+          "spdx_api": "CC-BY-4.0",
+          "archived": true,
+          "pushed_at": "2026-11-12T10:19:36Z",
+          "stars": 62013
+        },
+        "ban_rationale": "Confirmed ARCHIVED upstream (archived=true, non-code CC-BY-4.0 SPDX, last release Sep 2025)."
+      },
+      {
+        "target": "microsoft/semantic-kernel",
+        "kind": "github_repo",
+        "status": "FALSIFIED_AND_BANNED",
+        "live_verification": {
+          "repo_id": 607289185,
+          "latest_tag": "python-1.48.0",
+          "spdx_api": "MIT",
+          "archived": false,
+          "pushed_at": "2026-12-18T19:39:13Z",
+          "stars": 28901
+        },
+        "ban_rationale": "Legacy enterprise C#/Python abstraction bloat with 2026 CRITICAL RCE/arbitrary-file-write CVEs (CVE-2026-26030, CVE-2026-25592); superseded by direct PydanticAI / OpenAI Agents / Google ADK."
+      },
+      {
+        "target": "crewAIInc/crewAI",
+        "kind": "github_repo",
+        "status": "FALSIFIED_AND_BANNED",
+        "live_verification": {
+          "repo_id": 710601088,
+          "latest_tag": "1.15.54",
+          "spdx_api": "MIT",
+          "archived": false,
+          "pushed_at": "2026-12-21T17:01:47Z",
+          "stars": 62100
+        },
+        "ban_rationale": "Role-play prompt ritual bloat, opaque implicit memory/tool coupling, and Nov 2026 HIGH deserialization/SQL-injection advisories (GHSA-wp6h-6xxh-g8fp, GHSA-r7cq-p8qg-7h3w)."
+      },
+      {
+        "target": "langchain-ai/langchain",
+        "kind": "github_repo",
+        "status": "FALSIFIED_AND_BANNED",
+        "live_verification": {
+          "repo_id": 552661142,
+          "latest_tag": "langchain-core==1.9.6",
+          "spdx_api": "MIT",
+          "archived": false,
+          "pushed_at": "2026-12-21T15:00:10Z",
+          "stars": 151029,
+          "osv_pypi_vulns": 45
+        },
+        "ban_rationale": "Heavyweight wrapper indirection, 45 PyPI OSV vulnerabilities (serialization injection, path traversal, unsafe load() allowlists), and strict Pure-Upstream zero-wrapper doctrine."
+      },
+      {
+        "target": "langchain-ai/langgraph",
+        "kind": "github_repo",
+        "status": "FALSIFIED_AND_BANNED",
+        "live_verification": {
+          "repo_id": 676672661,
+          "latest_tag": "1.3.5",
+          "spdx_api": "MIT",
+          "archived": false,
+          "pushed_at": "2026-12-21T14:48:02Z",
+          "stars": 46602
+        },
+        "ban_rationale": "Proprietary graph-DSL lock-in + recurring checkpoint deserialization & namespace-boundary vulnerabilities (GHSA-p437-qqcj-92cc Dec 17, 2026; CVE-2026-115883; CVE-2026-115885); superseded by PydanticAI + Temporal/DBOS."
+      },
+      {
+        "target": "router-for-me/CLIProxyAPI",
+        "kind": "github_repo_oauth_firewall",
+        "status": "BANNED_FOR_OAUTH_PROXYING",
+        "live_verification": {
+          "repo_id": 1012087571,
+          "latest_tag": "v8.1.35",
+          "spdx_api": "MIT",
+          "archived": false,
+          "pushed_at": "2026-12-21T14:27:04Z",
+          "stars": 61079
+        },
+        "ban_rationale": "Strict Lane-1 OAuth ToS / account-ban firewall: consumer OAuth subscriptions (Claude Max, ChatGPT Pro/Plus, Google AI Ultra/AGY) must NEVER transit third-party API translation proxies (0% OAuth mixing; use native Orca account select + native CLI harnesses only)."
+      },
+      {
+        "target": "xerj",
+        "kind": "github_repo",
+        "status": "FALSIFIED_AND_EXCLUDED",
+        "live_verification": {
+          "repo": "xerj-org/xerj",
+          "repo_id": 1284653133,
+          "latest_tag": "v1.0.0-rc.107",
+          "spdx_api": "Apache-2.0",
+          "archived": false,
+          "pushed_at": "2026-12-21T16:33:09Z",
+          "stars": 28024
+        },
+        "ban_rationale": "Falsified on two architectural collisions: (1) ships closed-source proprietary release binary extras (xerj_facts_ask) despite Apache-2.0 engine source, and (2) collides directly with Hindsight memory layer via forced xerj_memory_store/recall tools while lacking deep AST call-graph precision vs DeusData/codebase-memory-mcp."
+      },
+      {
+        "target": "github.com/jev-ai",
+        "kind": "impersonator_origin",
+        "status": "PERMANENTLY_BLOCKLISTED",
+        "live_verification": {
+          "org_login": "jev-ai",
+          "org_id": 331556946,
+          "created_at": "2026-09-20T08:21:00Z",
+          "public_repos": 14
+        },
+        "ban_rationale": "Unofficial lookalike organization (ID 331556946, created Sep 2026) impersonating official TypeSafe System One / JEV (github.com/typesafe-ai, org ID 171090879, created May 2024); permanently blocklisted in OPA Rego fail-closed provenance policy."
+      },
+      {
+        "target": "thejevai.com",
+        "kind": "impersonator_domain",
+        "status": "PERMANENTLY_BLOCKLISTED",
+        "live_verification": {
+          "associated_impersonator_org_id": 331556946
+        },
+        "ban_rationale": "Credential-harvesting proxy domain paired with unofficial github.com/jev-ai; permanently blocklisted across all configs, skills, and Rego policies (official domain is typesafe.ai)."
+      },
+      {
+        "target": "gemini-4-argon",
+        "kind": "retired_model",
+        "status": "DEPRECATED_AND_BANNED",
+        "live_verification": {
+          "deprecated_effective_date": "2026-12-15",
+          "replacement_model": "gemini-4-carbon"
+        },
+        "ban_rationale": "Deprecated by Google effective Dec 15, 2026 (new project calls rejected; legacy calls auto-routed to gemini-4-carbon). Replaced across all configs by gemini-4-carbon, gemini-4-neon, and gemini-helium."
+      },
+      {
+        "target": "granite4:3b",
+        "kind": "retired_local_model",
+        "status": "RETIRED_AND_BANNED",
+        "live_verification": {
+          "runtime": "ollama",
+          "replacement": "Frontier cloud SOTA models only (0 local sub-frontier chat models)"
+        },
+        "ban_rationale": "Sub-frontier 3B WSL local chat model retired under Pure Technical SOTA Quality rule; Ollama :11434 is restricted strictly to embeddinggemma-2:740m embeddings."
+      },
+      {
+        "target": "nemotron-3.5-embed:8b-q8_0",
+        "kind": "retired_local_embedding_model",
+        "status": "RETIRED_AND_BANNED",
+        "live_verification": {
+          "local_size": "8.5 GB",
+          "replacement": "embeddinggemma-2:740m (-q8_0 GGUF 1.28 GB / -mxfp8 MLX 1.4 GB)"
+        },
+        "ban_rationale": "Heavy 8.5 GB footprint and dual-embedding index split retired in favor of sole 768d MRL multimodal/code winner embeddinggemma-2:740m."
+      },
+      {
+        "target": "cheaper-inference/OmniRoute",
+        "kind": "github_repo_gateway_reject",
+        "status": "FALSIFIED_AND_BANNED",
+        "live_verification": {
+          "repo_id": 1157102282,
+          "latest_tag": "v3.8.55",
+          "spdx_api": "MIT",
+          "archived": false,
+          "pushed_at": "2026-12-21T17:05:36Z",
+          "stars": 95425
+        },
+        "ban_rationale": "Retired to enforce single-gateway discipline on maximhq/bifrost (:20128 listener forbidden), avoiding dual-gateway split-brain and prior CRITICAL RCE history (CVE-2026-88062)."
+      },
+      {
+        "target": "QuantumNous/new-api",
+        "kind": "github_repo_gateway_reject",
+        "status": "FALSIFIED",
+        "live_verification": {
+          "repo_id": 717197250,
+          "latest_tag": "v1.0.0-rc.53",
+          "spdx_api": "AGPL-3.0",
+          "archived": false,
+          "pushed_at": "2026-12-21T09:07:12Z",
+          "stars": 53929
+        },
+        "ban_rationale": "AGPL-3.0 copyleft + 10+ 2026 CRITICAL/HIGH quota-overflow, root-token-leak, and SSRF CVEs (CVE-2026-71479, CVE-2026-64859, CVE-2026-64865) vs clean Apache-2.0 maximhq/bifrost transports/v2.9.2."
+      }
+    ],
+    "multi_google_models": {
+      "google_family": {
+        "family_id": "google",
+        "active_sota_quorum": [
+          {
+            "model_id": "gemini-4-neon",
+            "recommended_effort": "xhigh",
+            "tier_role": "Tier-0 Frontier Flagship Architect, Deep Synthesis & Opposite-Family Reviewer for Anthropic/OpenAI authors",
+            "context_window": "1M"
+          },
+          {
+            "model_id": "gemini-helium",
+            "naming_note": "Canonical slug is gemini-helium (no -4- infix); GA 2026-12-18",
+            "recommended_effort": "xhigh",
+            "tier_role": "High-throughput Agentic Terminal/Science & Independent Google Quorum Challenger/Verifier (243 tok/s; AA Index v5.1 = 55 at xhigh)",
+            "hallucination_guard": "18% hallucination rate under xhigh; route factual/citation-critical fallback checks to gemini-4-hydrogen (8%) or gemini-4-carbon"
+          },
+          {
+            "model_id": "gemini-4-carbon",
+            "recommended_effort": "high",
+            "tier_role": "Primary Paid-Tier Multimodal/CV, Primary-Source Baseline Verifier & Direct Replacement for deprecated gemini-4-argon (AA Index v5.1 = 55)",
+            "context_window": "1M"
+          },
+          {
+            "model_id": "gemini-4-hydrogen",
+            "recommended_effort": "high",
+            "tier_role": "Low-hallucination (8%) Zero-Residual / Bijection Verification Specialist (superseded for general speed by gemini-helium at identical $1.50/$7.50 MTok pricing, retained as low-hallucination quorum member)"
+          }
+        ],
+        "banned_legacy_google_models": [
+          "gemini-4-argon",
+          "gemini-3.8-flash",
+          "gemini-3.7-flash",
+          "gemini-3.5-flash-lite",
+          "gemini-3.1-pro-preview",
+          "gemini-2.5-pro",
+          "gemini-2.5-flash"
+        ]
+      },
+      "opposite_family_frontier": {
+        "anthropic": {
+          "family_id": "anthropic",
+          "models": [
+            {
+              "model_id": "claude-fable-5-2",
+              "recommended_effort": "max",
+              "tier_role": "Primary Anthropic Frontier Author & Unwaived Opposite-Family Adversarial Auditor (1M context, 128K output, always-on adaptive thinking)",
+              "api_wire_guard": "Never send thinking:{type:'disabled'}, budget_tokens, or forced tool_choice (returns HTTP 400)"
+            },
+            {
+              "model_id": "claude-opus-5-5",
+              "recommended_effort": "high",
+              "tier_role": "Cap-Overflow Anthropic Frontier Backup & Stage 4 Opposite-Family Auditor (always-on adaptive thinking)"
+            }
+          ]
+        },
+        "openai": {
+          "family_id": "openai",
+          "models": [
+            {
+              "model_id": "gpt-6.3-astra",
+              "recommended_effort": "max_or_high",
+              "tier_role": "Primary OpenAI Frontier Author, Codex 0.179.0 Clean-Profile Lead & Opposite-Family Adversarial Auditor",
+              "token_cliff_guard": "Enforce <= 272K context compaction guard to avoid >272K 2x input / 1.5x output pricing cliff"
+            }
+          ]
+        }
+      },
+      "stage_4_adversarial_contract": {
+        "author_family_allowed": [
+          "anthropic",
+          "openai",
+          "google",
+          "bot"
+        ],
+        "reviewer_family_allowed": [
+          "anthropic",
+          "openai",
+          "google"
+        ],
+        "bot_reviewer_forbidden": true,
+        "require_opposite_family": true,
+        "owner_waived_multi_google_quorum_rule": "Permitted ONLY on explicit owner waiver during third-party quota exhaustion; requires >= 3 distinct Google frontier models across author, challenger, and verifier (e.g., gemini-4-neon + gemini-4-carbon + gemini-helium + gemini-4-hydrogen).",
+        "pass_criteria": "p0_count == 0 AND p1_count == 0 within max_adversarial_rounds <= 2",
+        "round_2_circuit_breaker": "REJECT_AND_ESCALATE_TO_OWNER (never auto-admit or auto-run Round 3)"
+      }
+    },
+    "lane_orchestration_map": {
+      "operational_lanes": {
+        "lane_0_master": {
+          "lane_id": "Lane 0 \u2014 MASTER",
+          "host": "WSL primary control plane (noesis)",
+          "owned_scopes": [
+            "noesis-sota/.github",
+            "noesis-sota/foundation",
+            "Serial GitHub Merge Queue custody"
+          ],
+          "auth_routing": "Lane-1 native OAuth via stablyai/orca v1.4.317 (0% OAuth proxy mixing) + Lane-2 banked API pool admin via maximhq/bifrost transports/v2.9.2 (127.0.0.1)",
+          "assigned_upstreams": [
+            "stablyai/orca (v1.4.317)",
+            "temporalio/temporal (v1.33.0 SOLE primary OSI durable saga engine)",
+            "maximhq/bifrost (transports/v2.9.2)",
+            "open-policy-agent/opa (v1.23.3)",
+            "cedar-policy/cedar (v4.16.0)",
+            "ast-grep/ast-grep (0.51.4)",
+            "j178/prek (v0.6.2)",
+            "joshrotenberg/adrs (v0.15.0)",
+            "zensical/zensical (v0.1.7)",
+            "tt-a1i/archify (v3.4.0)",
+            "gastownhall/beads (v1.4.1)",
+            "hindsightai/hindsight (v1.4.0)",
+            "jdx/mise (v2026.12.14)",
+            "astral-sh/uv (0.14.0)",
+            "jdx/fnox (v1.54.0)"
+          ]
+        },
+        "lane_1_noesis_early_movers": {
+          "lane_id": "Lane 1 \u2014 NOESIS-EARLY-MOVERS",
+          "host": "WSL quant & trading execution workspace",
+          "owned_scopes": [
+            "noesis-sota/noesis (enforced by OPA lane_path_boundaries.rego)"
+          ],
+          "hot_path_rule": "0 LLMs on execution hot path; LIVE_EXECUTION_ENABLED=false default",
+          "assigned_upstreams": [
+            "nautechsystems/nautilus_trader (v2.0.0rc11 / v1.231.0)",
+            "man-group/ArcticDB (v7.3.0)",
+            "duckdb/duckdb (v2.0.1)",
+            "dagster-io/dagster (1.13.35)",
+            "optuna/optuna (v5.1.0)",
+            "microsoft/RD-Agent (v1.0.0 off-hot-path sandboxed)",
+            "pydantic/pydantic-ai (v2.83.0 off-hot-path)",
+            "dbos-inc/dbos-transact-py (3.9.0)",
+            "typesafe-ai/* (org ID 171090879 official JEV SDKs)",
+            "Official TradingView MCP (mcp.tradingview.com/mcp)"
+          ]
+        },
+        "lane_2_sentinel_review": {
+          "lane_id": "Lane 2 \u2014 SENTINEL-REVIEW",
+          "host": "Dedicated read-only verification & gate authority",
+          "owned_scopes": [
+            "SOLE executor of Stage 3 Computer Vision E2E and Stage 4 Opposite-Family Adversarial Audit across ALL 4 operational lanes (full read-only checkout, 0 direct code-authoring writes)"
+          ],
+          "assigned_upstreams": [
+            "alibaba/open-code-review (v1.14.17)",
+            "trycua/cua (cua-spaces-v0.43.0 / cua-sdk-v0.33.0)",
+            "microsoft/playwright-mcp (v0.0.88)",
+            "UKGovernmentBEIS/inspect_ai (0.3.298)",
+            "promptfoo/promptfoo (0.128.0)",
+            "microsoft/agent-governance-toolkit (v4.1.0)",
+            "cisco-ai-defense/skill-scanner (2.3.4)",
+            "gitleaks/gitleaks (v8.30.1)",
+            "zizmorcore/zizmor (v1.33.1)",
+            "rhysd/actionlint (v1.7.12)",
+            "aquasecurity/trivy (v0.77.0)",
+            "anchore/syft (v1.58.0)",
+            "anchore/grype (v0.124.0)",
+            "google/osv-scanner (v2.8.0)",
+            "sigstore/cosign (v3.1.7)",
+            "openai/codex-action (v1.16)",
+            "anthropics/claude-code-action (v1.0.298)",
+            "google-github-actions/run-gemini-cli (v0.1.22)"
+          ]
+        },
+        "lane_3_mac_ops": {
+          "lane_id": "Lane 3 \u2014 MAC-OPS",
+          "host": "Apple Silicon macOS standby & local MLX embedding node",
+          "owned_scopes": [
+            "Watch-only standby, 0 merge authority, MAC_BROKER_PORTS=0, outbound-only telemetry"
+          ],
+          "assigned_upstreams": [
+            "ollama/ollama (v0.40.25 on 127.0.0.1:11434)",
+            "embeddinggemma-2:740m-mxfp8 (Apple Silicon MLX sole local embedding)",
+            "mksglu/context-mode (v2.2.23)",
+            "DeusData/codebase-memory-mcp (v0.13.0)",
+            "lancedb/lancedb (v0.42.1)",
+            "pydantic/monty (v1.7.0)"
+          ]
+        },
+        "airgapped_personal_domains": {
+          "count": 3,
+          "lanes": [
+            "ATELIER-MASTER",
+            "PRIVATE-VAULT",
+            "WEEK13-STUDIO"
+          ],
+          "isolation_rule": "Strictly outside noesis-sota org; 0 shared credentials, 0 worktree crossover (4 operational + 3 airgapped = 7 total fleet slots)."
+        }
+      },
+      "trading_lifecycle_lanes": {
+        "1_sim_24_7": {
+          "cadence": "24/7 continuous causal backtest & falsification",
+          "engine_stack": [
+            "nautechsystems/nautilus_trader (v2.0.0rc11)",
+            "man-group/ArcticDB (v7.3.0 bitemporal PIT as_of)",
+            "duckdb/duckdb (v2.0.1)",
+            "dagster-io/dagster (1.13.35)",
+            "optuna/optuna (v5.1.0)"
+          ],
+          "statistical_gates": "FIT <= 2026-10-01, sealed holdout 2026-10-02..2026-10-15, skfolio 8/3 CPCV (56 splits / 21 OOS paths), MAPIE 1.6 conformal bounds, 6-gate falsification (DSR >= 0.95, PBO < 0.50, SPA, HAC, min_l1_fills >= 16)."
+        },
+        "2_four_paper_lanes_24_5": {
+          "decoupling_rule": "Autonomous 24/5 paper execution NEVER gated by LIVE release holds",
+          "lanes": [
+            {
+              "paper_lane": "Paper Lane 1 \u2014 ALPACA_PA1 (L1_ORB_BURST)",
+              "architecture": "Early extreme-mover ORB burst & Empirical-Bayes auto-leverage (nautilus_trader, alpaca-py, ml4t-engineer, river ADWIN, ruptures/skchange/stumpy)."
+            },
+            {
+              "paper_lane": "Paper Lane 2 \u2014 ALPACA_PA2 (L2_STRUCTURAL_TREND)",
+              "architecture": "Structural AVWAP + catalyst/macro trend runner (edgartools, fredapi, OpenBB v5.0.0, LightGBM/CatBoost/TabPFN-3.5, chronos/timesfm regime overlays only)."
+            },
+            {
+              "paper_lane": "Paper Lane 3 \u2014 ALPACA_PA3 (L3_AVWAP_TIGHT_LOCK)",
+              "architecture": "Tight adaptive lossless protection, 2-vote exit, flatten-first climax reversal & hedge (MAPIE 1.6 conformal bounds, skfolio/Clarabel.rs, Z3 5.5.0 Rule-612 risk kernel)."
+            },
+            {
+              "paper_lane": "Paper Lane 4 \u2014 IBKR_DU_4002 (:4002, 3,000 RPM) + Official JEV (paper_jev_shadow_v1)",
+              "architecture": "Official github.com/typesafe-ai (org ID 171090879: typesafe-sdk-python v0.7.6, system-one-adapter-python v0.2.1, WorkflowEvals) + MAPIE 1.6 + Inspect AI 0.3.298 + DSPy/GEPA + nautilus_trader IBKR Paper :4002; NO_TRADE abstention, order_eligible=false shadow calibration, joint CPCV PBO < 0.50 AND DSR >= 0.95 promotion lock."
+            }
+          ]
+        },
+        "3_compounding_handbook": {
+          "loop_contract": "Execution-ID-reconciled FIFO loss attribution & 60s markouts (fail-closed reject on reconcile_status=UNVERIFIED) -> session-specific BE+fee recalibration (PRE/RTH/AFTER/OVN, 10-35 bps) -> Optuna v5.1.0 + skfolio + MAPIE + DSPy/GEPA + Inspect AI 0.3.298 challenge -> 6-gate verified handbook promotion so losing presets never repeat."
+        },
+        "4_live_plus_tv_lossless": {
+          "default_gate": "LIVE_EXECUTION_ENABLED=false default (irreducible owner gate for live capital; live broker ports 4001,7496,8798,8796 closed by default)",
+          "protection_contract": "Live lossless_coverage_manifest.json always supersedes derived packs; unprotected_shares_count == 0; fast-sell below entry + auto-reentry + flatten-first climax reversal; 4-tier progressive profit lock; Rule-612 <= 2.00%; -1.50% daily fuse; 1,000 RPM (900 active / 100 exit reserve).",
+          "tradingview_sync": "Official hosted MCP endpoint mcp.tradingview.com/mcp exclusively (0 unofficial CDP :9223); 141-LOC Pine Script v6 2-pane layout (>= 65% candle pane + sole STD;Volume%1Delta)."
+        }
+      }
+    }
+  }
+}
