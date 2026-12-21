@@ -23,7 +23,7 @@ from nautilus_trader.common import Environment, LoggerConfig, LogLevel
 from nautilus_trader.config import LiveRiskEngineConfig
 from nautilus_trader.core import UUID4
 from nautilus_trader.execution import MakerTakerFeeModel
-from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode
 from nautilus_trader.model import (
     AccountId,
     AccountType,
@@ -246,9 +246,22 @@ def test_nautilus_ibkr_capabilities_and_live_node_config(tmp_path: Path) -> None
     assert node_cfg.risk_engine.bypass is False
     assert str(node_cfg.risk_engine.max_order_submit_rate) == "50/00:00:01"
 
-    node = build_nautilus_ibkr_live_node(account_id=acct, port=4002, client_id=101)
+    configs: list[LiveExecutionEngineConfig] = []
+
+    def capture_config(**kwargs: Any) -> LiveExecutionEngineConfig:
+        config = LiveExecutionEngineConfig(**kwargs)
+        configs.append(config)
+        return config
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("tier0_sota.live.ibkr_submitter.LiveExecutionEngineConfig", capture_config)
+        node = build_nautilus_ibkr_live_node(account_id=acct, port=4002, client_id=101)
     try:
         assert str(node.trader_id) == "TIER0-IBKR-101"
+        (config,) = configs
+        assert (config.open_check_lookback_mins, config.open_check_open_only) == (None, False)
+        assert config.open_check_interval_secs == 60
+        assert (config.open_check_missing_retries + 1) * config.open_check_interval_secs <= 600
     finally:
         node.dispose()
         del node

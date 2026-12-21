@@ -769,6 +769,9 @@ def build_nautilus_ibkr_live_node(
             LiveExecutionEngineConfig(
                 reconciliation=True,
                 open_check_interval_secs=IBKR_READ_INTERVAL_SECS,
+                # Include old GTC stops and let complete targeted queries settle missing orders.
+                open_check_lookback_mins=None,
+                open_check_open_only=False,
                 position_check_interval_secs=IBKR_READ_INTERVAL_SECS,
             )
         )
