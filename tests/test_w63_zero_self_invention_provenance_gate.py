@@ -49,7 +49,6 @@ FROZEN_DEBT_ALLOWLIST: frozenset[str] = frozenset(
 REQUIRED_DEBT_REPLACEMENT_TARGETS: frozenset[str] = frozenset(
     {
         "alibaba/open-code-review",
-        "laude-institute/rev-engine",
         "inspect-ai",
         "promptfoo",
     }
@@ -602,6 +601,16 @@ def validate_self_invention_debt_register(
         if not isinstance(plan, str) or not plan.strip():
             errors.append(f"debt_runner_missing_retirement_plan:{rel}")
 
+        max_loc = entry.get("max_loc")
+        if isinstance(max_loc, bool) or not isinstance(max_loc, int) or max_loc <= 0:
+            errors.append(f"debt_runner_invalid_max_loc:{rel}:{max_loc!r}")
+        else:
+            runner_path = repo_root / rel
+            if runner_path.is_file():
+                actual_loc = runner_path.read_bytes().count(b"\n")
+                if actual_loc > max_loc:
+                    errors.append(f"debt_runner_exceeds_max_loc:{rel}:{actual_loc}>{max_loc}")
+
     if seen_paths != FROZEN_DEBT_ALLOWLIST:
         missing_from_reg = sorted(FROZEN_DEBT_ALLOWLIST - seen_paths)
         if missing_from_reg:
@@ -672,6 +681,7 @@ def validate_self_invention_debt_register(
         if not isinstance(base_runners, list):
             errors.append("invalid_base_debt_runners")
         else:
+            base_max_loc_by_path: dict[str, int] = {}
             for base_idx, base_entry in enumerate(base_runners):
                 if (
                     not isinstance(base_entry, dict)
@@ -681,9 +691,27 @@ def validate_self_invention_debt_register(
                     errors.append(f"invalid_base_debt_runner_entry:{base_idx}")
                     continue
                 base_paths.add(base_entry["path"])
+                base_ml = base_entry.get("max_loc")
+                if not isinstance(base_ml, bool) and isinstance(base_ml, int) and base_ml > 0:
+                    base_max_loc_by_path[base_entry["path"]] = base_ml
             reintroduced = sorted(seen_paths - base_paths)
             if reintroduced:
                 errors.append(f"debt_runner_reintroduced_vs_base:{reintroduced}")
+            for entry in runners:
+                if not isinstance(entry, dict):
+                    continue
+                r_p = entry.get("path")
+                r_ml = entry.get("max_loc")
+                if (
+                    isinstance(r_p, str)
+                    and r_p in base_max_loc_by_path
+                    and not isinstance(r_ml, bool)
+                    and isinstance(r_ml, int)
+                    and r_ml > base_max_loc_by_path[r_p]
+                ):
+                    errors.append(
+                        f"debt_runner_max_loc_regressed_vs_base:{r_p}:{r_ml}>{base_max_loc_by_path[r_p]}"
+                    )
         base_retired_raw = base_debt_register.get("retired_runners", [])
         if not isinstance(base_retired_raw, list):
             errors.append("invalid_base_debt_retired_runners")
@@ -713,6 +741,8 @@ def validate_self_invention_debt_register(
                         f"removed_active_runner_missing_retirement_record:{unrecorded_removed}"
                     )
 
+    if "laude-institute/rev-engine" in primary_targets:
+        errors.append("dropped_target_in_primary_replacement_targets:laude-institute/rev-engine")
     if runners:
         missing_primary = sorted(REQUIRED_DEBT_REPLACEMENT_TARGETS - primary_targets)
         if missing_primary:
