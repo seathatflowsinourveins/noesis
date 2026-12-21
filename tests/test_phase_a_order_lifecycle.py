@@ -230,7 +230,7 @@ def test_r26_replacement_whose_cancel_is_not_answered_never_lets_both_stops_fill
 def test_r28_reversal_entry_never_adds_to_a_position_a_leftover_exit_opened(
     second_exit: bool,
 ) -> None:
-    """R28 case 1: on_position_closed refuses auto-reverse while any order remains active."""
+    """R28 case 1: reverse only when the cache shows no open orders or position."""
 
     class _SizeHeld(_Recorder):
         peak, entry_max, by_exit = 0, 0, 0
@@ -272,6 +272,7 @@ def test_r28_reversal_entry_never_adds_to_a_position_a_leftover_exit_opened(
     assert s.opened == ["LONG", "SHORT"] and s.entry_max > 0, seen
     if second_exit:
         assert stops == [_ST.FILLED] * 2 and s.by_exit == 1, seen
+        assert s.auto_reverses == 0 and flat, seen
     else:
         assert stops[:1] == [_ST.FILLED] and s.by_exit == 0 and s.auto_reverses == 1, seen
     assert s.peak <= s.entry_max, seen

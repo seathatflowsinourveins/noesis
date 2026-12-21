@@ -1715,15 +1715,18 @@ def test_r3_postwall_observational_current_week_latency_not_falsely_refused(
     assert nvda_bad["rth_min_trailing_pct"] is None
 
 
-def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity() -> None:
+def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     """D2A-01: NautilusTrader v2 VWAP & short-history ATR match legacy formulas to 1e-12."""
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
     from types import SimpleNamespace
 
     from tier0_sota.live import scanner
+    from tier0_sota.terminal import overlays, router
 
-    # Construct 4 RTH bars (14:30..14:33 UTC -> 09:30..09:33 ET on 2026-10-14).
+    # Construct 4 RTH bars (14:30..14:33 UTC -> 10:30..10:33 ET on 2026-10-14).
     t0 = datetime(2026, 10, 14, 14, 30, tzinfo=UTC)
     bars = [
         SimpleNamespace(
@@ -1811,3 +1814,152 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity() -> None:
         expected_atr, rel=0.0, abs=1e-12
     )
     assert scanner._nautilus_short_history_atr(bars[:1]) is None
+
+    # The display uses the same tick inputs. Nautilus Wilder averages only
+    # publish after the requested number of ranges or price changes.
+    closed = [{**vars(bar), "bar_close_utc": bar.timestamp + timedelta(minutes=1)} for bar in bars]
+    observed = overlays.compute_observed_vwap_series(closed)
+    assert observed["source"] == "nautilus_trader.indicators.VolumeWeightedAveragePrice"
+    assert observed["latest_value"] == pytest.approx(expected_full_vwap, abs=0.00005)
+    assert observed["points"][2]["value"] == observed["points"][1]["value"]
+    assert observed["cumulative_volume"] == sum(b.volume for b in bars)
+    unready = overlays.compute_atr_bands_and_rsi(closed)
+    assert unready["status"] == "UNAVAILABLE"
+    assert unready["atr"] == unready["rsi"] == unready["upper_band"] == unready["lower_band"] == []
+    ready = overlays.compute_atr_bands_and_rsi(closed, atr_period=4, rsi_period=3)
+    last_time = int(bars[-1].timestamp.timestamp())
+    assert ready["atr"] == [{"time": last_time, "value": round(expected_atr, 6)}]
+    assert ready["rsi"] == [{"time": last_time, "value": 100.0}]
+    assert ready["upper_band"][0]["value"] == pytest.approx(bars[-1].close + 2 * expected_atr)
+    assert ready["lower_band"][0]["value"] == pytest.approx(bars[-1].close - 2 * expected_atr)
+    flat = [{**bar, "open": 100, "high": 100, "low": 100, "close": 100} for bar in closed]
+    assert overlays.compute_atr_bands_and_rsi(flat, rsi_period=3)["rsi"] == [
+        {"time": last_time, "value": 50.0}
+    ]
+
+    # Projection uses the opening timestamp of the receiving bar. The last
+    # source candle has not closed yet and no 14-range band is ready.
+    projected = overlays.compute_meta_trend_higher_tf_projection(closed, closed, higher_tf="1m")
+    for key, period in (("fast_ema", 8), ("slow_ema", 21)):
+        ema = pl.Series([b.close for b in bars[:-1]]).ewm_mean(span=period, adjust=False)
+        assert [point["value"] for point in projected[key]] == [round(x, 6) for x in ema]
+        assert all(point["source_htf_close_s"] <= point["time"] for point in projected[key])
+    assert projected["band_upper"] == projected["band_lower"] == []
+    no_close = [{k: v for k, v in row.items() if k != "bar_close_utc"} for row in closed]
+    missing = overlays.compute_meta_trend_higher_tf_projection(closed, no_close, higher_tf="1m")
+    assert missing["status"] == "UNAVAILABLE"
+    assert not missing["fast_ema"] and not missing["slow_ema"]
+
+    prior = "2026-10-13T20:00:00+00:00"
+    for daily, visible in (
+        ({"prior_close_utc": prior}, True),
+        ({"bar_close_utc": prior}, True),
+        ({"bar_open_utc": prior}, False),
+        ({"bar_open_utc": prior, "bar_close_utc": "invalid"}, False),
+        ({"bar_close_utc": "2026-10-14T20:00:00+00:00"}, False),
+    ):
+        with subtests.test(daily=daily):
+            feed = {"closed_bars": {"1D": [{**daily, "close": 97.5}]}}
+            routed = router._extract_bars_for_symbol(
+                symbol="AAPL",
+                asof_utc=t0.isoformat(),
+                manifest_dir=tmp_path,
+                feed_snapshot={"symbols": {"AAPL": feed}},
+            )
+            assert bool(routed["1D"]) is visible
+            daily_trend = overlays.compute_meta_trend_higher_tf_projection(
+                closed, routed["1D"], higher_tf="1D"
+            )
+            if visible:
+                point = daily_trend["fast_ema"][0]
+                assert point["source_htf_close_s"] == int(datetime.fromisoformat(prior).timestamp())
+                assert point["value"] == 97.5
+            else:
+                assert daily_trend["status"] == "UNAVAILABLE"
+    assert (
+        overlays.compute_meta_trend_higher_tf_projection(closed, no_close, higher_tf="1D")["status"]
+        == "UNAVAILABLE"
+    )
+
+    # NautilusTrader 2.0.0rc10, test_wilder_smoothed_series
+    # https://github.com/nautechsystems/nautilus_trader/blob/09d9233f940a52eeba235063367dc3338cd15313/crates/indicators/src/momentum/rsi.rs#L332-L342
+    sample = [
+        {
+            "time": last_time + i * 60,
+            "close_s": last_time + (i + 1) * 60,
+            "open": p,
+            "high": p + 1,
+            "low": p - 0.5,
+            "close": p,
+            "volume": 1,
+        }
+        for i, p in enumerate((1.0, 2.0, 1.0, 3.0, 2.0))
+    ]
+    mixed = overlays.compute_atr_bands_and_rsi(sample, rsi_period=3)["rsi"]
+    assert [p["value"] for p in mixed] == [75.0, 54.5455]
+
+    stable = [
+        {**sample[-1], "time": last_time + i * 60, "close_s": last_time + (i + 1) * 60}
+        for i in range(16)
+    ]
+    future = {**stable[-1], "high": 999.0, "close": 999.0}
+    bands = overlays.compute_meta_trend_higher_tf_projection(
+        stable, [*stable[:-1], future], higher_tf="1m"
+    )
+    for key, price in (("band_upper", 4.25), ("band_lower", -0.25)):
+        assert bands[key] == [
+            {"time": last_time + i * 60, "source_htf_close_s": last_time + i * 60, "value": price}
+            for i in (14, 15)
+        ]
+    invalid = overlays.compute_observed_vwap_series([{**sample[0], "open": 999}])
+    assert invalid["status"] == "UNAVAILABLE"
+
+    anchor = t0.isoformat()
+    for knowable in (None, "bad", "2026-10-14T14:32:00"):
+        av = overlays.compute_anchored_vwaps(
+            closed, catalyst_anchor_utc=anchor, catalyst_knowable_at_utc=knowable
+        )
+        assert av["known_at_catalyst"]["status"] == "UNAVAILABLE"
+        assert not av["known_at_catalyst"]["points"]
+    for day, hour in ((15, 12), (17, 14)):
+        dt = t0.replace(day=day, hour=hour)
+        later = {**closed[0], "timestamp": dt, "bar_close_utc": dt + timedelta(minutes=1)}
+        rth = overlays.compute_anchored_vwaps([*closed, later])["rth_open"]
+        assert rth["status"] == "UNAVAILABLE"
+        assert not rth["points"]
+    rth = overlays.compute_anchored_vwaps(closed)["rth_open"]
+    assert rth["anchor_time"] == "2026-10-14T13:30:00+00:00"
+    later_open = t0 + timedelta(days=1)
+    rejected = {
+        **closed[0],
+        "timestamp": later_open,
+        "bar_close_utc": later_open + timedelta(minutes=1),
+        "volume": -1,
+    }
+    # Session selection must see the rejected row, even when input is unsorted.
+    mixed_days = [rejected, *closed]
+    bundle = overlays.build_symbol_overlays_bundle(
+        symbol="AAPL", timeframe="1m", bars_by_tf={"1m": mixed_days}
+    )
+    for name, anchors in (
+        ("direct", overlays.compute_anchored_vwaps(mixed_days)),
+        ("bundle", bundle["anchored_vwaps"]),
+    ):
+        with subtests.test(source=name):
+            assert anchors["rth_open"]["status"] == "UNAVAILABLE"
+            assert not anchors["rth_open"]["points"]
+    # The feed can discard today's invalid bar before the bundle sees it.
+    for snapshot, expected in (
+        ((t0 + timedelta(minutes=4)).isoformat(), "AVAILABLE"),
+        (later_open.isoformat(), "UNAVAILABLE"),
+        ("bad", "UNAVAILABLE"),
+        (t0.isoformat(), "UNAVAILABLE"),
+    ):
+        with subtests.test(snapshot=snapshot):
+            from_manifest = overlays.build_symbol_overlays_bundle(
+                symbol="AAPL",
+                timeframe="1m",
+                bars_by_tf={"1m": closed},
+                rth_asof_utc=snapshot,
+            )
+            assert from_manifest["anchored_vwaps"]["rth_open"]["status"] == expected

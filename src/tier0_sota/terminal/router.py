@@ -140,11 +140,11 @@ def _extract_bars_for_symbol(
                 continue
             open_dt = _parse_utc_instant(item.get("bar_open_utc") or item.get("time"))
             close_dt = _parse_utc_instant(item.get("bar_close_utc") or item.get("prior_close_utc"))
-            if open_dt is None and close_dt is not None:
-                open_dt = close_dt
-            if close_dt is None and open_dt is not None:
-                close_dt = open_dt
-            if open_dt is None or close_dt is None or close_dt > asof_dt:
+            if close_dt is None or close_dt > asof_dt:
+                continue
+            # A prior close can stand alone. Its first observable time is the close.
+            open_dt = open_dt or close_dt
+            if open_dt > close_dt:
                 continue
             try:
                 cl = float(item["close"])
@@ -368,6 +368,7 @@ def create_terminal_router(
             symbol=sym,
             timeframe=tf,
             bars_by_tf=bars_by_tf,
+            rth_asof_utc=manifest.asof_utc,
             catalyst_anchor_utc=catalyst_anchor_utc,
             catalyst_knowable_at_utc=catalyst_knowable_at_utc,
             fills=fills,

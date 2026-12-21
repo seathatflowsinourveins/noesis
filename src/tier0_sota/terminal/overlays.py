@@ -1,8 +1,8 @@
 """Server-computed zero-lookahead SSOT chart overlays (Item 629A / Item 631).
 
 Provides strictly causal overlays shared across all 5 chart surfaces (1m/5m/15m/1h/1D):
-- Session & Anchored VWAP (reusing ``tier0_sota.discovery`` typical-price * volume math
-  while strictly refusing zero-volume fallback as observed VWAP).
+- Session & anchored VWAP using NautilusTrader with per-bar HLC/3 and volume.
+  No output precedes the first positive observation.
 - Closed 15m / 1h / 1D Meta-Trend bands & EMAs projected onto lower-TF charts with
   zero lookahead (higher-TF bar visible only for ``t >= bar_close_utc``).
 - Anchored VWAPs: ``rth_open``, ``confirmed_swing``, ``known_at_catalyst`` with full
@@ -20,7 +20,19 @@ from datetime import UTC, datetime
 from typing import Any, Final
 from zoneinfo import ZoneInfo
 
+import exchange_calendars as xcals
+import polars as pl
+from nautilus_trader.indicators import (
+    AverageTrueRange,
+    MovingAverageType,
+    RelativeStrengthIndex,
+    VolumeWeightedAveragePrice,
+)
+
+from tier0_sota.terminal.manifest import parse_utc_instant_strict
+
 _NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+_VWAP_SOURCE: Final = "nautilus_trader.indicators.VolumeWeightedAveragePrice"
 
 
 def _parse_epoch_s(raw: Any) -> int | None:
@@ -50,7 +62,9 @@ def _iso_from_s(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=UTC).isoformat()
 
 
-def _normalize_bars(bars: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _normalize_bars(
+    bars: Sequence[Mapping[str, Any]], *, require_close: bool = False
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for b in bars:
         open_s = _parse_epoch_s(
@@ -59,7 +73,7 @@ def _normalize_bars(bars: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         close_s = _parse_epoch_s(b.get("close_s") or b.get("bar_close_utc"))
         if open_s is None and close_s is not None:
             open_s = close_s
-        if close_s is None and open_s is not None:
+        if close_s is None and open_s is not None and not require_close:
             close_s = open_s
         if open_s is None or close_s is None:
             continue
@@ -68,10 +82,17 @@ def _normalize_bars(bars: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             h = float(b["high"])
             l_val = float(b["low"])
             c = float(b["close"])
-            v = max(0.0, float(b.get("volume", 0.0)))
-        except (KeyError, TypeError, ValueError):
+            v = float(b.get("volume", 0.0))
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        if not all(math.isfinite(x) for x in (o, h, l_val, c, v)) or c <= 0.0:
+        if (
+            not all(math.isfinite(x) for x in (o, h, l_val, c, v))
+            or l_val <= 0
+            or not l_val <= c <= h
+            or not l_val <= o <= h
+            or v < 0
+            or close_s < open_s
+        ):
             continue
         out.append(
             {
@@ -81,15 +102,10 @@ def _normalize_bars(bars: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "bar_open_utc": _iso_from_s(open_s),
                 "bar_close_utc": _iso_from_s(close_s),
                 "open": o,
-                "high": max(h, o, c),
-                "low": min(l_val, o, c),
+                "high": h,
+                "low": l_val,
                 "close": c,
                 "volume": v,
-                "vwap": float(b["vwap"])
-                if b.get("vwap") is not None
-                and math.isfinite(float(b["vwap"]))
-                and float(b["vwap"]) > 0.0
-                else None,
             }
         )
     out.sort(key=lambda item: int(item["open_s"]))
@@ -103,9 +119,9 @@ def compute_observed_vwap_series(
     knowable_at_s: int | None = None,
     price_basis: str = "typical_hlc3",
     volume_basis: str = "bar_volume",
-    source: str = "tier0_sota.discovery.typical_vwap",
+    source: str = _VWAP_SOURCE,
 ) -> dict[str, Any]:
-    """Compute strictly causal VWAP / Anchored VWAP reusing discovery.py HLC/3 * V math.
+    """Start a fresh NautilusTrader VWAP at the selected anchor using the HLC/3 price.
 
     Strictly refuses zero-volume fallback as observed VWAP: whenever cumulative volume
     from the anchor is ``<= 0``, no fabricated price is emitted and status is
@@ -127,7 +143,7 @@ def compute_observed_vwap_series(
     eff_anchor = anchor_time_s if anchor_time_s is not None else int(norm[0]["open_s"])
     eff_knowable = max(eff_anchor, knowable_at_s) if knowable_at_s is not None else eff_anchor
 
-    pv_sum = 0.0
+    vwap = VolumeWeightedAveragePrice()
     v_sum = 0.0
     points: list[dict[str, Any]] = []
     for bar in norm:
@@ -138,11 +154,11 @@ def compute_observed_vwap_series(
         tp = (float(bar["high"]) + float(bar["low"]) + float(bar["close"])) / 3.0
         vol = float(bar["volume"])
         if vol > 0.0:
-            pv_sum += tp * vol
+            vwap.update_raw(tp, vol)
             v_sum += vol
         # Strictly causal visibility: emit only once knowable_at has elapsed AND volume > 0
-        if close_s >= eff_knowable and v_sum > 0.0:
-            points.append({"time": open_s, "value": round(pv_sum / v_sum, 6)})
+        if close_s >= eff_knowable and vwap.initialized:
+            points.append({"time": open_s, "value": round(vwap.value, 6)})
 
     if v_sum <= 0.0 or not points:
         return {
@@ -170,20 +186,6 @@ def compute_observed_vwap_series(
     }
 
 
-def _compute_ema_series(bars: Sequence[Mapping[str, Any]], period: int) -> list[dict[str, Any]]:
-    if not bars or period <= 0:
-        return []
-    alpha = 2.0 / (period + 1.0)
-    ema = float(bars[0]["close"])
-    out: list[dict[str, Any]] = [
-        {"time": int(bars[0]["open_s"]), "close_s": int(bars[0]["close_s"]), "value": round(ema, 6)}
-    ]
-    for b in bars[1:]:
-        ema = alpha * float(b["close"]) + (1.0 - alpha) * ema
-        out.append({"time": int(b["open_s"]), "close_s": int(b["close_s"]), "value": round(ema, 6)})
-    return out
-
-
 def compute_meta_trend_higher_tf_projection(
     lower_tf_bars: Sequence[Mapping[str, Any]],
     higher_tf_bars: Sequence[Mapping[str, Any]],
@@ -198,7 +200,12 @@ def compute_meta_trend_higher_tf_projection(
     projected onto any lower-TF bar whose ``open_s < htf_close_s``.
     """
     low_norm = _normalize_bars(lower_tf_bars)
-    high_norm = _normalize_bars(higher_tf_bars)
+    # The daily feed may supply only a prior close, plotted at that instant.
+    high_norm = [
+        b
+        for b in _normalize_bars(higher_tf_bars, require_close=True)
+        if higher_tf == "1D" or b["close_s"] > b["open_s"]
+    ]
     if not low_norm or not high_norm:
         return {
             "higher_tf": higher_tf,
@@ -210,24 +217,12 @@ def compute_meta_trend_higher_tf_projection(
             "band_lower": [],
         }
 
-    htf_fast = _compute_ema_series(high_norm, fast_period)
-    htf_slow = _compute_ema_series(high_norm, slow_period)
-
-    # Precompute higher-TF true range rolling mean for causal Meta-Trend bands
-    tr_vals: list[float] = []
-    for idx, b in enumerate(high_norm):
-        prev_c = float(high_norm[idx - 1]["close"]) if idx > 0 else float(b["open"])
-        tr = max(
-            float(b["high"]) - float(b["low"]),
-            abs(float(b["high"]) - prev_c),
-            abs(float(b["low"]) - prev_c),
-        )
-        tr_vals.append(tr)
-    atr_htf: list[float] = []
-    running_atr = tr_vals[0]
-    for tr in tr_vals:
-        running_atr = (running_atr * 13.0 + tr) / 14.0
-        atr_htf.append(running_atr)
+    # Polars adjust=False retains first-close seeding, including the first projection.
+    # https://docs.pola.rs/api/python/stable/reference/series/api/polars.Series.ewm_mean.html
+    closes = pl.Series([b["close"] for b in high_norm])
+    htf_fast = closes.ewm_mean(span=fast_period, adjust=False).to_list()
+    htf_slow = closes.ewm_mean(span=slow_period, adjust=False).to_list()
+    atr = AverageTrueRange(14, MovingAverageType.Wilder, use_previous=True)
 
     # Strictly causal pointer: advance h_idx only when high_norm[h_idx].close_s <= l_bar.open_s
     fast_proj: list[dict[str, Any]] = []
@@ -241,15 +236,19 @@ def compute_meta_trend_higher_tf_projection(
         lt = int(l_bar["open_s"])
         while (h_idx + 1) < n_high and int(high_norm[h_idx + 1]["close_s"]) <= lt:
             h_idx += 1
+            bar = high_norm[h_idx]
+            atr.update_raw(bar["high"], bar["low"], bar["close"])
         if h_idx < 0:
             continue
-        fv = float(htf_fast[h_idx]["value"])
-        sv = float(htf_slow[h_idx]["value"])
-        band_w = atr_htf[h_idx] * 1.5
-        mid = (fv + sv) / 2.0
+        fv = round(htf_fast[h_idx], 6)
+        sv = round(htf_slow[h_idx], 6)
         src_close_s = int(high_norm[h_idx]["close_s"])
-        fast_proj.append({"time": lt, "value": round(fv, 6), "source_htf_close_s": src_close_s})
-        slow_proj.append({"time": lt, "value": round(sv, 6), "source_htf_close_s": src_close_s})
+        fast_proj.append({"time": lt, "value": fv, "source_htf_close_s": src_close_s})
+        slow_proj.append({"time": lt, "value": sv, "source_htf_close_s": src_close_s})
+        if not atr.initialized:
+            continue
+        band_w = atr.value * 1.5
+        mid = (fv + sv) / 2.0
         upper_proj.append(
             {"time": lt, "value": round(mid + band_w, 6), "source_htf_close_s": src_close_s}
         )
@@ -274,6 +273,7 @@ def compute_meta_trend_higher_tf_projection(
 def compute_anchored_vwaps(
     bars: Sequence[Mapping[str, Any]],
     *,
+    rth_asof_utc: str | None = None,
     catalyst_anchor_utc: str | None = None,
     catalyst_knowable_at_utc: str | None = None,
     swing_confirm_bars: int = 2,
@@ -282,23 +282,42 @@ def compute_anchored_vwaps(
     norm = _normalize_bars(bars)
     out: dict[str, dict[str, Any]] = {}
 
-    # 1. RTH-open anchor (09:30 America/New_York of latest session in bars)
+    # Determine the session before filtering prices and volume. A rejected first
+    # observation of the new day must not expose yesterday's anchor as current.
     rth_anchor_s: int | None = None
-    for b in reversed(norm):
-        ny_dt = datetime.fromtimestamp(int(b["open_s"]), tz=UTC).astimezone(_NY_TZ)
-        rth_open_ny = ny_dt.replace(hour=9, minute=30, second=0, microsecond=0)
-        if ny_dt >= rth_open_ny:
-            rth_anchor_s = int(rth_open_ny.astimezone(UTC).timestamp())
-            break
-    if rth_anchor_s is None and norm:
-        rth_anchor_s = int(norm[0]["open_s"])
+    rth_bars = norm
+    if rth_asof_utc is not None:
+        asof = parse_utc_instant_strict(rth_asof_utc)
+        last = int(asof.timestamp()) if asof else 0
+        rth_bars = [b for b in norm if b["close_s"] <= last]
+    else:
+        last = max(
+            (
+                _parse_epoch_s(
+                    b.get("open_s") or b.get("time") or b.get("bar_open_utc") or b.get("timestamp")
+                )
+                or _parse_epoch_s(b.get("close_s") or b.get("bar_close_utc"))
+                or 0
+                for b in bars
+            ),
+            default=0,
+        )
+    if rth_bars and last > 0:
+        day = datetime.fromtimestamp(last, tz=_NY_TZ).date()
+        cal = xcals.get_calendar("XNYS")
+        if cal.first_session.date() <= day <= cal.last_session.date() and cal.is_session(
+            day.isoformat()
+        ):
+            opened = int(cal.session_open(day.isoformat()).timestamp())
+            if opened <= last:
+                rth_anchor_s = opened
     out["rth_open"] = compute_observed_vwap_series(
-        norm,
+        rth_bars if rth_anchor_s is not None else [],
         anchor_time_s=rth_anchor_s,
         knowable_at_s=rth_anchor_s,
         price_basis="typical_hlc3",
         volume_basis="bar_volume",
-        source="rth_open_anchor:tier0_sota.discovery",
+        source=f"rth_open_anchor:{_VWAP_SOURCE}",
     )
 
     # 2. Confirmed-swing anchor (strictly causal: requires swing_confirm_bars to the right)
@@ -323,7 +342,7 @@ def compute_anchored_vwaps(
             "knowable_at": None,
             "price_basis": "typical_hlc3",
             "volume_basis": "bar_volume",
-            "source": "confirmed_swing_anchor:tier0_sota.discovery",
+            "source": f"confirmed_swing_anchor:{_VWAP_SOURCE}",
             "points": [],
         }
     else:
@@ -333,13 +352,13 @@ def compute_anchored_vwaps(
             knowable_at_s=swing_knowable_s,
             price_basis="typical_hlc3",
             volume_basis="bar_volume",
-            source="confirmed_swing_anchor:tier0_sota.discovery",
+            source=f"confirmed_swing_anchor:{_VWAP_SOURCE}",
         )
 
     # 3. Known-at-catalyst anchor (strictly gated on catalyst_knowable_at_utc)
-    cat_anchor_s = _parse_epoch_s(catalyst_anchor_utc)
-    cat_knowable_s = _parse_epoch_s(catalyst_knowable_at_utc) or cat_anchor_s
-    if cat_anchor_s is None:
+    cat_anchor = parse_utc_instant_strict(catalyst_anchor_utc)
+    cat_knowable = parse_utc_instant_strict(catalyst_knowable_at_utc)
+    if cat_anchor is None or cat_knowable is None:
         out["known_at_catalyst"] = {
             "status": "UNAVAILABLE",
             "reason": "NO_PIT_CATALYST_ANCHOR",
@@ -347,17 +366,17 @@ def compute_anchored_vwaps(
             "knowable_at": None,
             "price_basis": "typical_hlc3",
             "volume_basis": "bar_volume",
-            "source": "known_at_catalyst_anchor:tier0_sota.discovery",
+            "source": f"known_at_catalyst_anchor:{_VWAP_SOURCE}",
             "points": [],
         }
     else:
         out["known_at_catalyst"] = compute_observed_vwap_series(
             norm,
-            anchor_time_s=cat_anchor_s,
-            knowable_at_s=cat_knowable_s,
+            anchor_time_s=math.ceil(cat_anchor.timestamp()),
+            knowable_at_s=math.ceil(cat_knowable.timestamp()),
             price_basis="typical_hlc3",
             volume_basis="bar_volume",
-            source="known_at_catalyst_anchor:tier0_sota.discovery",
+            source=f"known_at_catalyst_anchor:{_VWAP_SOURCE}",
         )
 
     return out
@@ -370,7 +389,7 @@ def compute_atr_bands_and_rsi(
     atr_mult: float = 2.0,
     rsi_period: int = 14,
 ) -> dict[str, Any]:
-    """Compute causal Wilder ATR bands and RSI."""
+    """Publish each NautilusTrader Wilder series only after its own warm-up."""
     norm = _normalize_bars(bars)
     if len(norm) < 2:
         return {
@@ -386,43 +405,22 @@ def compute_atr_bands_and_rsi(
     lower_series: list[dict[str, Any]] = []
     rsi_series: list[dict[str, Any]] = []
 
-    atr_val = float(norm[0]["high"]) - float(norm[0]["low"])
-    avg_gain = 0.0
-    avg_loss = 0.0
-
-    for i, b in enumerate(norm):
+    atr = AverageTrueRange(atr_period, MovingAverageType.Wilder, use_previous=True)
+    rsi = RelativeStrengthIndex(rsi_period, MovingAverageType.Wilder)
+    for b in norm:
         ts = int(b["open_s"])
         cl = float(b["close"])
-        if i == 0:
-            tr = float(b["high"]) - float(b["low"])
-            atr_val = tr
-        else:
-            prev_c = float(norm[i - 1]["close"])
-            tr = max(
-                float(b["high"]) - float(b["low"]),
-                abs(float(b["high"]) - prev_c),
-                abs(float(b["low"]) - prev_c),
-            )
-            atr_val = ((atr_val * (atr_period - 1)) + tr) / float(atr_period)
-            delta = cl - prev_c
-            gain = max(delta, 0.0)
-            loss = max(-delta, 0.0)
-            avg_gain = ((avg_gain * (rsi_period - 1)) + gain) / float(rsi_period)
-            avg_loss = ((avg_loss * (rsi_period - 1)) + loss) / float(rsi_period)
-
-        atr_series.append({"time": ts, "value": round(atr_val, 6)})
-        upper_series.append({"time": ts, "value": round(cl + atr_mult * atr_val, 6)})
-        lower_series.append({"time": ts, "value": round(cl - atr_mult * atr_val, 6)})
-        if i > 0:
-            if avg_loss <= 1e-12:
-                rsi_val = 100.0 if avg_gain > 0.0 else 50.0
-            else:
-                rs = avg_gain / avg_loss
-                rsi_val = 100.0 - (100.0 / (1.0 + rs))
-            rsi_series.append({"time": ts, "value": round(rsi_val, 4)})
+        atr.update_raw(b["high"], b["low"], cl)
+        rsi.update_raw(cl)
+        if atr.initialized:
+            atr_series.append({"time": ts, "value": round(atr.value, 6)})
+            upper_series.append({"time": ts, "value": round(cl + atr_mult * atr.value, 6)})
+            lower_series.append({"time": ts, "value": round(cl - atr_mult * atr.value, 6)})
+        if rsi.initialized:
+            rsi_series.append({"time": ts, "value": round(rsi.value, 4)})
 
     return {
-        "status": "AVAILABLE",
+        "status": "AVAILABLE" if atr_series or rsi_series else "UNAVAILABLE",
         "atr_period": atr_period,
         "atr_mult": atr_mult,
         "rsi_period": rsi_period,
@@ -678,13 +676,15 @@ def build_symbol_overlays_bundle(
     symbol: str,
     timeframe: str,
     bars_by_tf: Mapping[str, Sequence[Mapping[str, Any]]],
+    rth_asof_utc: str | None = None,
     catalyst_anchor_utc: str | None = None,
     catalyst_knowable_at_utc: str | None = None,
     fills: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete server-computed SSOT overlay bundle for one symbol & timeframe."""
     sym = str(symbol).strip().upper()
-    primary_bars = _normalize_bars(bars_by_tf.get(timeframe, ()))
+    source_bars = bars_by_tf.get(timeframe, ())
+    primary_bars = _normalize_bars(source_bars)
     tf_order = ["1m", "5m", "15m", "1h", "1D"]
     tf_idx = tf_order.index(timeframe) if timeframe in tf_order else 0
 
@@ -704,7 +704,8 @@ def build_symbol_overlays_bundle(
         "read_only": True,
         "session_vwap": compute_observed_vwap_series(primary_bars),
         "anchored_vwaps": compute_anchored_vwaps(
-            primary_bars,
+            source_bars,
+            rth_asof_utc=rth_asof_utc,
             catalyst_anchor_utc=catalyst_anchor_utc,
             catalyst_knowable_at_utc=catalyst_knowable_at_utc,
         ),
