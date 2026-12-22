@@ -11257,6 +11257,7 @@ class IbkrPaperAdapter:
                 "symbol": sym,
                 "side": side,
             }
+        observation = _paper_entry_natr(entry_plan, natr_pct)
         res = self.submitter.submit_entry(
             symbol=sym,
             side=side,
@@ -11271,6 +11272,7 @@ class IbkrPaperAdapter:
             trailing_schedule=sched,
             limit_collar_bps=float(prof.limit_collar_bps),
             reverse_scan_decision=reverse_scan_decision,
+            natr_observation=observation,
             ssr_unknown=bool(ssr_tag),
         )
         self._sync_submitter_counters()
@@ -11303,7 +11305,7 @@ class IbkrPaperAdapter:
         return (
             sizing
             | res
-            | (_paper_entry_natr(entry_plan, natr_pct) if res.get("admitted") is True else {})
+            | (observation if res.get("admitted") is True else {})
             | _ibkr_policy_tags(
                 entry_plan,
                 res.get("reason") if res.get("admitted") is False else None,

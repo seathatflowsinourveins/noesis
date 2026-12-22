@@ -371,7 +371,17 @@ def test_ibkr_reverse_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ta
     )
     age = 3600 if tagged else 45
     stamp = (now - timedelta(seconds=age)).isoformat()
-    (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps({"generated_at_utc": stamp}))
+    observation = dict(
+        natr_status="measured",
+        natr_valid_bars=18,
+        natr_invalid_bars=0,
+        natr_gaps=1,
+        natr_cause=None,
+    )
+    target = dict(observation, symbol="NVDA", natr_pct=0.024)
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(
+        json.dumps({"generated_at_utc": stamp, "entries": [target]})
+    )
     quotes = _FakeDataClient({"NVDA": (139.99, 140.01)})
     quotes.now_override = now
     result = ex.admit_pending_reverse_on_tick(
@@ -393,6 +403,8 @@ def test_ibkr_reverse_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ta
         order = db.execute("SELECT * FROM ibkr_paper_orders WHERE NOT is_exit")
         [values] = order.fetchall()
         row = dict(zip([column[0] for column in order.description], values, strict=True))
+    assert {key: row[key] for key in observation} == observation
+    assert row["natr_width_source"] == "source_guard"
     assert row.get("reverse_scan_decision")
     decision = json.loads(row["reverse_scan_decision"])
     assert decision["scan_age_seconds"] == age

@@ -1443,6 +1443,11 @@ def test_execution_normal_entry_ibkr_positive_and_unavailable_controls(
             "bar_close_utc": now_iso,
             "last_price": 140.0,
             "natr_pct": 0.02,
+            "natr_status": "short",
+            "natr_valid_bars": 9,
+            "natr_invalid_bars": 1,
+            "natr_gaps": 2,
+            "natr_cause": "fewer_than_14",
             "rvol_normalized": 3.5,
             "extreme_mover_eligible": True,
             "shortable": True,
@@ -1534,6 +1539,13 @@ def test_execution_normal_entry_ibkr_positive_and_unavailable_controls(
         execution.run_execution(case_dir, stop=stop, valkey_publisher=publisher)
         status = json.loads((case_dir / "paper_farm_execution_status.json").read_text("utf-8"))
         assert all(not c.submitted_requests for c in clients.values())
+        if transport.submitted:
+            assert farm.ibkr.submitter is not None
+            with duckdb.connect(str(farm.ibkr.submitter.duckdb_path), read_only=True) as db:
+                assert db.execute(
+                    "SELECT natr_status,natr_valid_bars,natr_invalid_bars,natr_gaps,"
+                    "natr_cause,natr_width_source FROM ibkr_paper_orders WHERE NOT is_exit"
+                ).fetchall() == [("short", 9, 1, 2, "fewer_than_14", "row")]
         return status, transport
 
     # 1. Positive control (post-21:00 ET): wired IBKR submits natively on SIP with zero Alpaca leak.
