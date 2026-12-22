@@ -298,7 +298,12 @@ case "$2" in
   *) exit 2 ;;
 esac
 echo "gateway-connect $host" >> "${CALLS_LOG:-/fixture/calls}"
+echo "gateway-start $EPOCHREALTIME" >> "${CALLS_LOG:-/fixture/calls}"
 if [[ $host == "${HANG_HOST:-}" ]]; then exec /bin/sleep 10; fi
+if [[ $host == ::1 && ${NO_IPV6:-} == yes ]]; then
+  echo "Address family not supported by protocol" >&2
+  exit 1
+fi
 if [[ $host == "${ANSWER_HOST-${OMNI_SOCKETS:+127.0.0.1}}" ]]; then exit 0; fi
 echo "bash: /dev/tcp/$host/20128: Connection refused" >&2
 exit 1
@@ -314,6 +319,7 @@ if [[ "$1" == --user && "$2" == show && "${!#}" == tier0-sota-* ]]; then
       masked) load=masked file=masked ;;
       missing) load=not-found file= ;;
       invalid) active=unknown ;;
+      invalid-file) file=unknown ;;
       incomplete) echo LoadState=loaded; echo ActiveState=inactive; exit 0 ;;
       timeout) exec /bin/sleep 10 ;;
       unreadable) exit 1 ;;
@@ -1108,7 +1114,7 @@ def _check_gateway_loopback(preflight_entry, subtests: pytest.Subtests) -> None:
                 ("outside", "answers on :20128 but no WSL listener"),
                 ("closed", "unreachable or unhealthy" if needed else "off, no enabled job"),
                 ("listed", "unreachable or unhealthy" if needed else "unexpected listener"),
-                ("hang", "cannot check"),
+                ("hang", "unreachable or unhealthy" if needed else "off, no enabled job"),
             ):
                 with subtests.test(host=host, needed=needed, case=case):
                     proc, receipt, calls = preflight_entry(
@@ -1122,13 +1128,40 @@ def _check_gateway_loopback(preflight_entry, subtests: pytest.Subtests) -> None:
                         OMNI_RC="7",
                     )
                     gate = receipt["gates"]["omniroute_local_router"]
-                    expected = case == "closed" and not needed
+                    expected = case in {"closed", "hang"} and not needed
                     assert gate["ok"] is expected and detail in gate["detail"], gate
                     assert proc.returncode == int(not expected)
-                    if case != "closed" or needed:
+                    if not expected:
                         assert "20128" in gate["detail"]
                     assert f"gateway-connect {host}" in calls
                     assert "gateway-curl" not in calls
+
+    # Mirrored IPv4 can time out while an outside IPv6 responder is reachable.
+    for needed in (False, True):
+        with subtests.test(outside_ipv6=True, needed=needed):
+            proc, receipt, calls = preflight_entry(
+                JOB_UNIT=GATEWAY_UNITS[0],
+                JOB_STATE="enabled" if needed else "disabled",
+                HANG_HOST="127.0.0.1",
+                ANSWER_HOST="::1",
+            )
+            gate = receipt["gates"]["omniroute_local_router"]
+            assert proc.returncode == 1 and gate["ok"] is False
+            assert "::1 answers on :20128 but no WSL listener" in gate["detail"]
+            starts = [float(c.split()[1]) for c in calls if c.startswith("gateway-start ")]
+            assert len(starts) == 2 and abs(starts[1] - starts[0]) < 1.9, starts
+            assert "gateway-curl" not in calls
+
+    with subtests.test(no_ipv6=True):
+        proc, receipt, calls = preflight_entry(
+            JOB_UNIT=GATEWAY_UNITS[0],
+            JOB_STATE="enabled",
+            OMNI_SOCKETS="LISTEN 0 128 127.0.0.1:20128 *:*",
+            NO_IPV6="yes",
+        )
+        gate = receipt["gates"]["omniroute_local_router"]
+        assert proc.returncode == 0 and gate["ok"] is True, gate
+        assert "health=ok" in gate["detail"] and "gateway-curl" in calls
 
 
 def _check_gateway_cases(preflight_entry, subtests: pytest.Subtests) -> None:
@@ -1144,6 +1177,7 @@ def _check_gateway_cases(preflight_entry, subtests: pytest.Subtests) -> None:
         ("missing", False, "down", True, "off, no enabled job needs it"),
         ("unreadable", False, "ok", False, "cannot read"),
         ("invalid", False, "ok", False, "cannot read"),
+        ("invalid-file", False, "ok", False, "cannot read"),
         ("incomplete", False, "ok", False, "cannot read"),
         ("timeout", False, "ok", False, "cannot read"),
     ]
