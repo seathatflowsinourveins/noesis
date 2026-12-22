@@ -5,19 +5,24 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+from contextlib import ExitStack
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import pytest
 from alpaca.data.enums import DataFeed
-from alpaca.trading.enums import AccountStatus, AssetExchange
+from alpaca.trading.enums import AccountStatus, AssetExchange, OrderSide, TimeInForce
 from alpaca.trading.models import Asset, TradeAccount
+from alpaca.trading.requests import StopOrderRequest
 from pydantic import ValidationError
-from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests import test_live_tiers as tiers
+from tests.alpaca_sim import FaultInjectingAlpacaSim, session_at
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -669,10 +674,803 @@ def test_grand_rank_posteriors_are_used_once_and_missing_counts_fail_closed() ->
     assert scarce.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE"
 
 
+_PRICE = Decimal(100)
+_ETB = {"easy_to_borrow": True, "shortable": True, "borrow_source": "alpaca_paper_asset"}
+_NO_SHORT = "SHORT_NOT_ETB_AND_NO_VERIFIED_INVERSE_HEDGE"
+_NIGHT = "OVERNIGHT_SHORT_REQUIRES_VERIFIED_INVERSE_HEDGE"
+_RESERVE = "PROTECTIVE_EXIT_RATE_RESERVE_ONLY"
+_ZERO = "SIZED_SHARES_ZERO"
+
+
+def _climax_sessions():
+    for clock in ("21:00", "09:14", "10:05", "17:00"):
+        local = datetime.fromisoformat(f"2026-09-21T{clock}")
+        yield local.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(UTC)
+
+
+def _farm(
+    root: pathlib.Path, now: datetime, live: bool, symbol: str = "ZCLMX", qty: str = "3"
+) -> tuple[pf.PaperFarmCoordinator, FaultInjectingAlpacaSim]:
+    root.mkdir(parents=True)
+    sim = FaultInjectingAlpacaSim(start=now, auto_fill=False, paper=not live)
+    sim.set_asset(symbol, fractionable=True)
+    sim.set_price(symbol, _PRICE)
+    if Decimal(qty):
+        sim.open_position(symbol, qty, _PRICE)
+    farm: pf.PaperFarmCoordinator
+    if live:
+        farm = pf.AlpacaLiveVenueCoordinator(root, trading_client=sim)
+    else:
+        clients = {key: FaultInjectingAlpacaSim(start=now) for key in pf.ALPACA_LANE_PROFILES}
+        clients[next(iter(clients))] = sim
+        farm = pf.PaperFarmCoordinator(root, alpaca_clients=clients)
+    runner.refresh_accounts(farm, now, session_at(now), publish=False)
+    return farm, sim
+
+
+def _adopt(farm: pf.PaperFarmCoordinator, now: datetime) -> execution.Guard:
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, {}, session=session_at(now), now_utc=now, attach_stops=False
+    )
+    return guard
+
+
+def _sync_live_scan(guard: execution.Guard, doc: dict[str, Any]) -> None:
+    path = guard.lane.duckdb_path.parent / "live_whole_market_movers_manifest.json"
+    path.write_text(json.dumps(doc))
+    rows = pf._paper_scanner_rows(doc, {})
+    signature = execution._scan_signature(path)
+    assert signature is not None
+    execution._sync_guard_pyramid_metadata(
+        guard,
+        scan_generation=doc["generated_at_utc"],
+        row_meta=rows.get(guard.symbol),
+        scan_source=(path, signature),
+    )
+
+
+def _scan(
+    guard: execution.Guard,
+    now: datetime,
+    borrow: dict[str, Any],
+    *,
+    z: float = 3,
+    broken: bool = True,
+) -> conv.ExtremeVolumeReconcileInput:
+    row = {
+        "symbol": guard.symbol,
+        "side": guard.side,
+        "last_price": 100,
+        "reversal_convergence": {
+            "reconcile_level_px": 100 if broken else 99,
+            "wick_rejection_ratio": 0.6,
+            "vwap_dist_natr": 3,
+            "auto_reverse_ready": True,
+        },
+        "volume_breakpoint": {"bar_vol_ratio": 3.5, "vol_zscore": z, "tod_rvol": 0},
+        "playback_scarcity": {"reconcile_events_n": 50, "shrunk_reconcile_hit_rate": 0.8},
+        **borrow,
+    }
+    doc = {"generated_at_utc": now.isoformat(), "entries": [row], "macro_regime": {"regime": 0}}
+    if guard.lane.environment == "LIVE":
+        _sync_live_scan(guard, doc)
+        with ExitStack() as clock:
+            tiers._anchor_execution_clock(clock, now)
+            req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now))
+        assert req is not None
+        return req
+    rows = pf._paper_scanner_rows(doc, {})
+    execution._sync_guard_pyramid_metadata(
+        guard, scan_generation=now.isoformat(), row_meta=rows[guard.symbol]
+    )
+    req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now), now_utc=now)
+    assert req is not None
+    return req
+
+
+def _trade(guard: execution.Guard, now: datetime, price: Decimal = _PRICE) -> None:
+    with ExitStack() as clock:
+        if guard.lane.environment == "LIVE":
+            tiers._anchor_execution_clock(clock, now)
+        assert execution.drive_guard_price(guard, price, session_at(now), trade_ts=now, now_utc=now)
+    if guard.protection_fault_code:
+        assert guard.triggered and guard.protection_fault_code == "DEFERRED_STOP_FILLED_UNCOVERED"
+
+
+def _state(guard: execution.Guard) -> tuple[dict[str, Any], str | None]:
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        row = db.execute(
+            "SELECT reconcile_reverse_state, reverse_queue_state FROM paper_entry_decisions "
+            "WHERE client_order_id=?",
+            [guard.client_id],
+        ).fetchone()
+    assert row
+    return json.loads(row[0] or "{}"), row[1]
+
+
+def _no_live_signal(
+    guard: execution.Guard, sim: FaultInjectingAlpacaSim, now: datetime, price: Decimal = _PRICE
+) -> None:
+    with ExitStack() as clock:
+        tiers._anchor_execution_clock(clock, now)
+        assert guard._build_extreme_volume_reconcile_input(price, session_at(now)) is None
+    assert guard.reconcile_context is guard.reconcile_scan is None
+    assert not sim.calls("cancel_order_by_id")
+    assert _state(guard)[1] is None
+
+
+def _plain(guard: execution.Guard) -> None:
+    state, intent = _state(guard)
+    assert guard.triggered and guard.reverse_flatten
+    assert guard.is_climax_close_only and state["paper_close_cause"] == "CLIMAX_CLOSE_ONLY"
+    assert guard.reverse_candidate is state["reverse_candidate"] is intent is None
+    assert guard.reconcile_reverse_decision is state["reconcile_reverse_decision"] is None
+    assert guard.peak_reverse_armed is state["peak_reverse_armed"] is False
+
+
+def _restart(
+    farm: pf.PaperFarmCoordinator, guard: execution.Guard, now: datetime
+) -> execution.Guard:
+    positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
+    restored = execution.restore_guards(farm, positions, now_utc=now)[guard.symbol]
+    assert restored is not guard and restored.client_id == guard.client_id
+    if restored.lane.environment == "LIVE":
+        pending: dict[str, execution.PendingReverseCandidate] = {}
+        execution._restore_reverse_queue(farm, pending, now_utc=now)
+        assert not pending and not restored.reverse_armed_here
+        assert restored.reconcile_context is restored.reconcile_scan is None
+        assert _state(restored)[1] is None
+    return restored
+
+
+def _pending(
+    farm: pf.PaperFarmCoordinator,
+    guard: execution.Guard,
+    now: datetime,
+    *,
+    expect_flat: bool = False,
+) -> dict[str, execution.PendingReverseCandidate]:
+    positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
+    previous = {guard.symbol: guard}
+    active = execution.restore_guards(farm, positions, existing_guards=previous, now_utc=now)
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    result = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards=previous,
+        active_guards=active,
+        positions=positions,
+        pending_reverses=pending,
+        reentry_cooldowns={},
+        session=session_at(now),
+        now_utc=now,
+    )
+    if expect_flat:
+        assert result["closed_symbols"] == [guard.symbol]
+        assert not result["enqueued_reverses"]
+    execution._restore_reverse_queue(farm, pending, now_utc=now)
+    return pending
+
+
+def _check_scan_trade(tmp_path: pathlib.Path, now: datetime, live: bool, case: str) -> None:
+    session = session_at(now)
+    symbol = "NVDA" if case == "inverse" else "ZCLMX"
+    short = case in {"short", "zero", "reserve"}
+    farm, sim = _farm(tmp_path, now, live, symbol, "-3" if short else "3")
+    guard = _adopt(farm, now)
+    if case == "zero":
+        guard.lane.start_equity = Decimal(1)
+    if case == "reserve":
+        # Every slot belongs to exits. Even the first entry request must be refused.
+        guard.lane.rate_budget = rk.ProtectiveExitRateBudget(100, Decimal(1))
+    borrow = _ETB if case == "verified" else {**_ETB, "easy_to_borrow": False}
+    req = _scan(
+        guard,
+        now,
+        {} if case == "unknown" else borrow,
+        z=2.9 if case == "low_z" else 3,
+        broken=case != "level",
+    )
+    decision = conv.evaluate_extreme_volume_reconcile_reverse(
+        req,
+        rate_budget=rk.ProtectiveExitRateBudget(100, Decimal(1)) if case == "reserve" else None,
+    )
+    before = _state(guard)
+    _trade(guard, now)
+    assert req.etb_available is (case == "verified" and not live)
+    route = {"inverse": "INVERSE_HEDGE_ETF", "short": "DIRECT_LONG"}.get(case)
+    if case == "verified" and not live and session != "OVERNIGHT":
+        route = "DIRECT_SHORT_ETB"
+    reason = {
+        "low_z": "CLIMAX_VOLUME_SHOCK_NOT_MET",
+        "level": "RECONCILE_LEVEL_NOT_BROKEN",
+        "zero": _ZERO,
+        "reserve": _RESERVE,
+    }.get(case, _NIGHT if session == "OVERNIGHT" else _NO_SHORT)
+    assert decision.blocked_reason == (None if route else reason)
+    if case in {"low_z", "level"} or (live and not route):
+        assert not guard.triggered and not guard.reverse_flatten
+        assert not sim.calls("submit_order")
+        assert _state(guard) == before
+        return
+    assert guard.triggered
+    if route:
+        state, intent = _state(guard)
+        assert intent and json.loads(intent)["reverse_symbol"] == decision.resolved_symbol
+        assert state["reconcile_reverse_decision"]["reverse_route"] == route
+        assert guard.peak_reverse_armed and guard.reverse_candidate
+        assert "paper_close_cause" not in state
+    else:
+        _plain(guard)
+        assert not guard.lane.counters["reverses"]
+        if case == "reserve":
+            assert guard.lane.rate_budget._timestamps
+        # A later peak must never rearm the ordinary peak-reversal path.
+        guard.peak_favorable_px = Decimal(70 if short else 130)
+    for _ in range(3):
+        _trade(guard, now)
+    if not route:
+        _plain(guard)
+    assert len(sim.calls("submit_order")) == 1
+    (order,) = sim.inspect_orders()
+    assert Decimal(str(order.qty)) == 3
+    assert order.side and order.side.value == ("buy" if short else "sell")
+    assert order.type and order.type.value == ("market" if session == "RTH" else "limit")
+    sim.fill(order.id)
+    assert sim.inspect_position(symbol) is None
+    pending = _pending(farm, guard, now)
+    if route:
+        assert pending[decision.resolved_symbol].reverse_symbol == decision.resolved_symbol
+        assert pending[decision.resolved_symbol].reverse_side == decision.execution_side
+    else:
+        assert pending == {}
+    counts = {k: v for k, v in guard.lane.counters.items() if k.startswith("climax_close_")}
+    tag = "with_reverse" if route else "only"
+    assert counts == ({} if live else {f"climax_close_{tag}_{session}": 1})
+
+
+def _check_borrow_evidence_expires(tmp_path: pathlib.Path, now: datetime, live: bool) -> None:
+    farm, sim = _farm(tmp_path, now, live)
+    guard = _adopt(farm, now)
+    for change in [
+        {"shortable": 1},
+        {"easy_to_borrow": "true"},
+        {"borrow_status": "HTB"},
+        {"borrow_source": "ibkr_paper_4002"},
+        {"borrow_source": None},
+    ]:
+        req = _scan(guard, now, {**_ETB, **change, "etb_available": True})
+        assert req.etb_available is live
+    _scan(guard, now, {**_ETB, "etb_available": False}, broken=False)
+    assert guard.reconcile_context
+    if live:
+        for row in ({}, _ETB, None):
+            _scan(guard, now, {**_ETB, "etb_available": True}, broken=False)
+            _sync_live_scan(
+                guard,
+                {
+                    "generated_at_utc": now.isoformat(),
+                    "entries": [] if row is None else [{"symbol": guard.symbol, **row}],
+                    "macro_regime": {"regime": 0},
+                },
+            )
+            _trade(guard, now)
+            _no_live_signal(guard, sim, now)
+            assert not guard.triggered and not sim.calls("submit_order")
+        return
+    evidence = dict(guard.reconcile_context)
+    for row in ({}, _ETB):
+        execution._sync_guard_pyramid_metadata(guard, scan_generation="next", row_meta=row)
+        assert guard.reconcile_context == {**evidence, "etb_available": bool(row) and not live}
+    execution._sync_guard_pyramid_metadata(guard, scan_generation="next", row_meta=None)
+    assert guard.reconcile_context == {**evidence, "etb_available": False}
+    _trade(guard, now)
+    assert not guard.triggered and not sim.calls("submit_order")
+
+
+def _check_borrow_recovery(
+    root: pathlib.Path, now: datetime, live: bool, cold: bool, case: str
+) -> None:
+    first = now - timedelta(minutes=5)
+    farm, sim = _farm(root, first, live)
+    guard = _adopt(farm, first)
+    _scan(guard, first, {} if case == "upgrade" else _ETB, broken=False)
+    _trade(guard, first + timedelta(seconds=1))
+    assert not guard.triggered
+    row = {"symbol": guard.symbol, "side": guard.side, "last_price": 100}
+    if case == "no_level_not_etb":
+        row.update(_ETB, easy_to_borrow=False)
+    elif case in {"current", "upgrade"}:
+        row.update(_ETB)
+    generation = (now - timedelta(minutes=1)).isoformat()
+    doc = {
+        "generated_at_utc": generation,
+        "entries": [] if case == "row_gone" else [row],
+        "macro_regime": {"regime": 0},
+    }
+    if live:
+        _sync_live_scan(guard, doc)
+    else:
+        rows = pf._paper_scanner_rows(doc, {})
+        execution._sync_guard_pyramid_metadata(
+            guard, scan_generation=generation, row_meta=rows.get(guard.symbol)
+        )
+    verified = case in {"current", "upgrade"}
+    saved = _state(guard)
+    positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
+    restored = execution.restore_guards(
+        farm, positions, existing_guards=None if cold else {guard.symbol: guard}, now_utc=now
+    )[guard.symbol]
+    # A coverage pass or startup can be followed by a trade before any further scan sync.
+    price = Decimal(99)
+    if live:
+        _no_live_signal(restored, sim, now, price)
+        _trade(restored, now, price)
+        _no_live_signal(restored, sim, now, price)
+        assert not restored.triggered and not sim.calls("submit_order")
+        assert _state(restored) == saved
+        return
+    req = restored._build_extreme_volume_reconcile_input(price, session_at(now), now_utc=now)
+    _trade(restored, now, price)
+    (order,) = sim.inspect_orders()
+    sim.fill(order.id)
+    assert sim.inspect_position(guard.symbol) is None
+    pending = _pending(farm, restored, now)
+    if verified and not cold:
+        assert req and req.etb_available
+        assert pending[guard.symbol].reverse_side == "SHORT"
+    else:
+        assert not pending
+        _plain(restored)
+        assert req and not req.etb_available
+    assert saved[0]["reconcile_context"]["etb_available"] is verified
+
+
+def _check_missing_scan_row(root: pathlib.Path, now: datetime, case: str, rebuild: bool) -> None:
+    symbol = "NVDA" if case == "inverse" else "ZCLMX"
+    short = case == "short"
+    farm, sim = _farm(root, now, False, symbol, "-3" if short else "3")
+    guard = _adopt(farm, now)
+    assert _scan(guard, now, _ETB).etb_available
+    _trade(guard, now, Decimal("99.99" if short else "100.01"))
+    assert not guard.triggered and guard.reconcile_context
+    evidence = dict(guard.reconcile_context)
+    if rebuild:
+        positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
+        guard = execution.restore_guards(
+            farm, positions, existing_guards={symbol: guard}, now_utc=now
+        )[symbol]
+    execution._sync_guard_pyramid_metadata(
+        guard, scan_generation=None if rebuild else "next", row_meta=None
+    )
+    req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now), now_utc=now)
+    _trade(guard, now)
+    assert guard.reconcile_context == {**evidence, "etb_available": False}
+    assert req and not req.etb_available
+    (order,) = sim.inspect_orders()
+    sim.fill(order.id)
+    assert sim.inspect_position(symbol) is None
+    pending = _pending(farm, guard, now)
+    if case == "long":
+        _plain(guard)
+        assert not pending
+    else:
+        decision = conv.evaluate_extreme_volume_reconcile_reverse(req)
+        assert decision.route_type == ("DIRECT_LONG" if short else "INVERSE_HEDGE_ETF")
+        assert pending[decision.resolved_symbol].reverse_side == decision.execution_side
+
+
+def _check_climax_age(
+    root: pathlib.Path, now: datetime, live: bool, case: str, age: int | str
+) -> None:
+    symbol = "NVDA" if case == "inverse" else "ZCLMX"
+    farm, sim = _farm(root, now, live, symbol, "-3" if case == "short" else "3")
+    guard = _adopt(farm, now)
+    seconds = age if isinstance(age, int) else (26 * 3600 if age == "return" else 60)
+    stamp = now - timedelta(seconds=seconds)
+    _scan(guard, stamp, {})
+    assert guard.reconcile_context
+    if live:
+        assert "generated_at_utc" not in guard.reconcile_context
+    if age == "legacy":
+        guard.reconcile_context.pop("generated_at_utc", None)
+    elif live and age == "invalid":
+        assert guard.reconcile_scan
+        doc = json.loads(guard.reconcile_scan[0].read_text())
+        _sync_live_scan(guard, {**doc, "generated_at_utc": "bad"})
+    elif age == "invalid":
+        execution._sync_guard_pyramid_metadata(
+            guard,
+            scan_generation="bad",
+            row_meta={"reconcile_level_px": 100, "failed_continuation": True},
+        )
+    elif age == "return":
+        execution._sync_guard_pyramid_metadata(
+            guard, scan_generation=(stamp + timedelta(minutes=1)).isoformat(), row_meta=None
+        )
+        if live:
+            _no_live_signal(guard, sim, now)
+        seconds = 59 * 60
+        stamp = now - timedelta(seconds=seconds)
+        _scan(guard, stamp, {})
+    if age in ("legacy", 3600, 3601):
+        if live or age == "legacy":
+            guard.save()
+        guard = _restart(farm, guard, now)
+        positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
+        guard = execution.restore_guards(
+            farm, positions, existing_guards={symbol: guard}, now_utc=now
+        )[symbol]
+        execution._sync_guard_pyramid_metadata(guard, scan_generation=None, row_meta=None)
+    if live:
+        # LIVE uses the publication clock. Even the 59-minute replacement has expired.
+        _no_live_signal(guard, sim, now)
+    execution._sync_guard_pyramid_metadata(
+        guard,
+        scan_generation=now.isoformat(),
+        row_meta={"symbol": symbol} if age in (3599, 3601) else None,
+    )
+    before = _state(guard)
+    if live:
+        _no_live_signal(guard, sim, now)
+        request = _scan(guard, now, {}) if age == "return" else None
+    else:
+        request = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now), now_utc=now)
+    # At 60:01 the print itself is only 59:59 after the scan. The loop clock decides.
+    stamp_at_trade = now - timedelta(seconds=2) if age == 3601 else now
+    with ExitStack() as clock:
+        if live:
+            tiers._anchor_execution_clock(clock, now)
+        assert execution.drive_guard_price(
+            guard, _PRICE, session_at(now), trade_ts=stamp_at_trade, now_utc=now
+        )
+    state, intent = _state(guard)
+    fresh = age not in ("legacy", "invalid") and -5 <= seconds <= 3600
+    assert (request is not None) is (age == "return" if live else fresh)
+    expected = (age == "return" and case != "long") if live else fresh
+    assert guard.triggered is expected
+    if live:
+        if age == "return":
+            assert guard.reconcile_context and "generated_at_utc" not in guard.reconcile_context
+        else:
+            _no_live_signal(guard, sim, now)
+        assert "climax_evidence_age_seconds" not in state
+    else:
+        assert guard.reconcile_context
+        if age not in ("legacy", "invalid"):
+            assert guard.reconcile_context["generated_at_utc"] == stamp.isoformat()
+    if not expected:
+        assert not guard.reverse_flatten and not sim.calls("submit_order")
+        assert (state, intent) == before
+        if age == 26 * 3600 and case == "long":
+            _trade(guard, now, guard.stop)
+            assert guard.triggered and len(sim.calls("submit_order")) == 1
+            assert "climax_evidence_age_seconds" not in _state(guard)[0]
+        return
+    if case == "long":
+        _plain(guard)
+    else:
+        assert intent and state["reconcile_reverse_decision"]["reverse_route"] == (
+            "DIRECT_LONG" if case == "short" else "INVERSE_HEDGE_ETF"
+        )
+    (order,) = sim.inspect_orders()
+    if not live:
+        assert state["climax_evidence_age_seconds"] == seconds
+    if age == "return":
+        sim.advance(121)
+        guard = _restart(farm, guard, sim.now)
+        _trade(guard, sim.now)
+        assert guard.triggered and [o.id for o in sim.inspect_orders()] == [order.id]
+        sim.fill(order.id)
+        assert sim.inspect_position(symbol) is None
+        if live:
+            _no_live_signal(guard, sim, sim.now)
+        assert bool(_pending(farm, guard, sim.now)) is (case != "long" and not live)
+        if not live:
+            assert _state(guard)[0]["climax_evidence_age_seconds"] == seconds
+
+
+def _age_cases(subtests: pytest.Subtests, root: pathlib.Path, *ages: int | str) -> None:
+    for now in _climax_sessions():
+        for live in (False, True):
+            for case in ("long", "inverse", "short"):
+                for age in ages:
+                    with subtests.test(session=session_at(now), live=live, case=case, age=age):
+                        path = root / session_at(now) / str(live) / case / str(age)
+                        _check_climax_age(path, now, live, case, age)
+
+
+def _check_confirmation_precedes_every_close_only_reason(
+    tmp_path: pathlib.Path, now: datetime
+) -> None:
+    farm, sim = _farm(tmp_path, now, False)
+    guard = _adopt(farm, now)
+    base = _scan(guard, now, {})
+    for block, settings in [
+        (_NIGHT, {"session": "OVERNIGHT"}),
+        (_NO_SHORT, {"session": "RTH"}),
+        (_ZERO, {"session": "RTH", "etb_available": True, "equity_usd": Decimal(1)}),
+        (_RESERVE, {"session": "RTH", "etb_available": True}),
+    ]:
+        req = base.model_copy(update=settings)
+        budget = rk.ProtectiveExitRateBudget(100, Decimal(1)) if block == _RESERVE else None
+        assert (
+            conv.evaluate_extreme_volume_reconcile_reverse(req, rate_budget=budget).blocked_reason
+            == block
+        )
+        for expected, change in [
+            ("SESSION_CLOSED", {"session": "CLOSED"}),
+            ("UNPROTECTED_SHARES_PRESENT", {"unprotected_shares_count": 1}),
+            ("DAILY_DRAWDOWN_FUSE_TRIPPED", {}),
+            ("EXTENSION_BELOW_CLIMAX_THRESHOLD", {"vwap_extension_natr": Decimal(0)}),
+            ("CLIMAX_VOLUME_SHOCK_NOT_MET", {"climax_bar_vol_ratio": Decimal("3.4")}),
+            ("CLIMAX_VOLUME_SHOCK_NOT_MET", {"climax_vol_zscore": Decimal("2.9")}),
+            ("REJECTION_WICK_OR_FAILED_CONTINUATION_NOT_MET", {"rejection_wick_ratio": Decimal(0)}),
+            ("RECONCILE_LEVEL_NOT_BROKEN", {"reconcile_level_px": Decimal(99)}),
+            ("RECONCILE_CONFIDENCE_BELOW_THRESHOLD", {"reconcile_reversal_hit_rate": Decimal(0)}),
+        ]:
+            guard.lane._account_entries_gated = not change
+            ok, decision, candidate = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+                req.model_copy(update=change),
+                rate_budget=budget,
+                drawdown_breaker=rk.DailyDrawdownBreaker(_PRICE, tripped=True)
+                if not change
+                else None,
+            )
+            assert decision.blocked_reason == expected
+            assert not ok and candidate is None
+    assert not guard.triggered and not sim.calls("submit_order")
+
+
+def _check_restart_before_and_during_fill(
+    tmp_path: pathlib.Path, now: datetime, live: bool, inverse: bool
+) -> None:
+    symbol = "NVDA" if inverse else "ZCLMX"
+    farm, sim = _farm(tmp_path, now, live, symbol)
+    guard = _adopt(farm, now)
+    _scan(guard, now, {})
+    guard.peak_reverse_armed = True
+    before = _state(guard)
+    _trade(guard, now)
+    if live and not inverse:
+        assert _state(guard) == before
+        guard = _restart(farm, guard, now)
+        _no_live_signal(guard, sim, now)
+        _scan(guard, now, {})
+        _trade(guard, now)
+        assert _state(guard) == before
+        assert not sim.calls("submit_order") and not guard.triggered
+        return
+    (order,) = sim.inspect_orders()
+    if live:
+        assert guard.reverse_armed_here and _state(guard)[1] is not None
+    for partial in (False, True):
+        if partial:
+            sim.fill_partial(order.id, 1)
+        guard = _restart(farm, guard, now)
+        _trade(guard, now)
+        if inverse:
+            assert guard.reverse_candidate and guard.peak_reverse_armed
+            if live:
+                _no_live_signal(guard, sim, now)
+            else:
+                assert _state(guard)[1] is not None
+        else:
+            _plain(guard)
+        assert [o.id for o in sim.inspect_orders()] == [order.id]
+    sim.fill(order.id)
+    assert sim.inspect_position(symbol) is None
+    assert len(sim.calls("submit_order")) == 1
+    assert bool(_pending(farm, guard, now)) is (inverse and not live)
+
+
+def _check_stop_reservation(tmp_path: pathlib.Path, now: datetime, live: bool) -> None:
+    farm, sim = _farm(tmp_path, now, live)
+    stop = sim.submit_order(
+        StopOrderRequest(
+            symbol="ZCLMX", qty=3, side=OrderSide.SELL, time_in_force=TimeInForce.GTC, stop_price=95
+        )
+    )
+    guard = _adopt(farm, now)
+    _scan(guard, now, {})
+    before = _state(guard)
+    sim.reset_call_log()
+    _trade(guard, now)
+    if live:
+        assert _state(guard) == before
+        assert not sim.calls("submit_order") and not sim.calls("cancel_order_by_id")
+        return
+    _plain(guard)
+    assert sim.inspect_order(stop.id).status.value == "canceled"
+    (order,) = sim.inspect_orders()
+    assert Decimal(str(order.qty)) == 3
+    sim.fill(order.id)
+    assert sim.inspect_position(guard.symbol) is None
+    assert len(sim.calls("submit_order")) == 1
+    assert not _pending(farm, guard, now)
+
+
+def _check_plain_close_race(root: pathlib.Path, now: datetime, case: str) -> None:
+    farm, sim = _farm(root, now, False)
+    stop = None
+    if case in {"partial", "full"}:
+        stop = sim.submit_order(
+            StopOrderRequest(
+                symbol="ZCLMX",
+                qty=3,
+                side=OrderSide.SELL,
+                time_in_force=TimeInForce.GTC,
+                stop_price=95,
+            )
+        )
+        sim.defer_cancels(stop.id)
+    guard = _adopt(farm, now)
+    _scan(guard, now, {})
+    stale = replace(guard, peak_reverse_armed=True)
+    sim.reset_call_log()
+    _trade(guard, now)
+    assert guard.trigger_cause == "CLIMAX_CLOSE_ONLY"
+    _plain(guard)
+    if stop:
+        assert sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
+        if case == "partial":
+            sim.fill_partial(stop.id, 1)
+    elif case == "gain":
+        _trade(guard, now, Decimal(130))
+        assert guard.fast_sell_armed
+        _trade(guard, now, Decimal(120))
+    else:
+        _trade(guard, now, guard.stop - Decimal("0.01"))
+    # Force a competing attribution even if the normal trigger checks suppressed it.
+    guard.trigger_cause = "FAST_SELL_GAIN_PROTECT" if case == "gain" else "STOP_BREACH"
+    guard.save()
+    restored = _restart(farm, guard, now)
+    _plain(restored)
+    other = replace(stale, client_id="next")
+    assert not execution._merge_guard_runtime_state(other, guard).is_climax_close_only
+    merged = execution._merge_guard_runtime_state(stale, guard)
+    assert merged.is_climax_close_only and not merged.peak_reverse_armed
+    guard = execution._merge_guard_runtime_state(restored, guard)
+    _plain(guard)
+    if stop:
+        if case == "full":
+            sim.fill(stop.id)
+        else:
+            sim.complete_cancel(stop.id)
+        guard.child = sim.get_order_by_id(stop.id)
+    if case != "full":
+        guard.last_exit_check = 0
+        _trade(guard, now)
+        _plain(guard)
+        (order,) = sim.inspect_orders()
+        assert Decimal(str(order.qty)) == (2 if case == "partial" else 3)
+        sim.fill(order.id)
+    assert len(sim.calls("submit_order")) == (0 if case == "full" else 1)
+    assert sim.inspect_position(guard.symbol) is None
+    assert not sim.inspect_orders()
+    assert not _pending(farm, guard, now, expect_flat=True)
+    assert _state(guard)[1] is None
+
+
+def _check_unfilled(tmp_path: pathlib.Path, now: datetime, live: bool) -> None:
+    farm, sim = _farm(tmp_path, now, live, qty="0")
+    guard = execution._pending_entry_guard(
+        next(iter(farm.lanes.values())),
+        "waiting",
+        "ZCLMX",
+        "LONG",
+        Decimal(98),
+        Decimal(98),
+        Decimal("0.015"),
+        session_at(now),
+        False,
+        "SCANNER",
+        "AUTONOMOUS",
+        Decimal(3),
+        None,
+    )
+    _scan(guard, now, {})
+    before = guard._reconcile_state_payload()
+    _trade(guard, now)
+    assert guard._reconcile_state_payload() == before
+    assert not guard.triggered and not guard.reverse_candidate and not sim.calls("submit_order")
+
+
+def _fraction_visible(
+    farm: pf.PaperFarmCoordinator, sim: FaultInjectingAlpacaSim, now: datetime
+) -> None:
+    session = session_at(now)
+    positions = runner.refresh_accounts(farm, now, session, publish=False)
+    assert not execution.adopt_unmanaged_broker_positions(
+        farm, {}, positions=positions, session=session, now_utc=now
+    )
+    rows, _ = execution._coverage_rows(
+        farm, {}, positions, {acct: [] for acct in farm.lanes}, session=session, now_utc=now
+    )
+    (row,) = rows
+    assert row["mode"] == "UNPROTECTED:FRACTIONAL_ONLY"
+    assert Decimal(row["fractional_unprotected_qty"]) == Decimal("0.25")
+    assert Decimal(str(sim.get_open_position("ZCLMX").qty)) == Decimal("0.25")
+    assert not sim.inspect_orders()
+
+
+def _check_fraction_only(tmp_path: pathlib.Path, now: datetime, live: bool) -> None:
+    farm, sim = _farm(tmp_path, now, live, qty="0.25")
+    _fraction_visible(farm, sim, now)
+    assert not sim.calls("submit_order")
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    execution._restore_reverse_queue(farm, pending, now_utc=now)
+    assert not pending
+
+
+def _check_fraction_exit(tmp_path: pathlib.Path, now: datetime, live: bool, stop: bool) -> None:
+    farm, sim = _farm(tmp_path, now, live, qty="3.25")
+    guard = _adopt(farm, now)
+    if not stop:
+        _scan(guard, now, {})
+    before = _state(guard)
+    _trade(guard, now, guard.stop if stop else _PRICE)
+    if live and not stop:
+        assert _state(guard) == before
+        assert not sim.calls("submit_order")
+        return
+    (order,) = sim.inspect_orders()
+    assert Decimal(str(order.qty)) == 3
+    if not stop:
+        _plain(guard)
+    sim.fill(order.id)
+    guard = _restart(farm, guard, now)
+    _trade(guard, now)
+    if live:
+        _no_live_signal(guard, sim, now)
+    assert guard.lifecycle_closed
+    if not stop:
+        _plain(guard)
+    _trade(guard, now)
+    assert not _pending(farm, guard, now)
+    _fraction_visible(farm, sim, now)
+    assert not execution.restore_guards(
+        farm, runner.refresh_accounts(farm, now, session_at(now), publish=False), now_utc=now
+    )
+    assert len(sim.calls("submit_order")) == 1
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
 def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
+    subtests: pytest.Subtests,
     tmp_path: pathlib.Path,
 ) -> None:
     """Tick supervision triggers flatten-first climax reverse; state survives DuckDB restore."""
+    for instant in _climax_sessions():
+        session = session_at(instant)
+        if session == "OVERNIGHT":
+            continue
+        for live in (False, True):
+            for cold in (False, True):
+                for case in (
+                    "row_gone",
+                    "no_level_not_etb",
+                    "no_level_unknown",
+                    "current",
+                    "upgrade",
+                ):
+                    with subtests.test(session=session, live=live, cold=cold, borrow=case):
+                        root = tmp_path / session / str(live) / str(cold) / case
+                        _check_borrow_recovery(root, instant, live, cold, case)
+    _age_cases(subtests, tmp_path / "age", "legacy", 3600)
+    for instant in _climax_sessions():
+        for rebuild in (False, True):
+            for case in ("long", "inverse", "short"):
+                root = tmp_path / session_at(instant) / str(rebuild) / case
+                with subtests.test(session=session_at(instant), rebuild=rebuild, case=case):
+                    _check_missing_scan_row(root, instant, case, rebuild)
+        for live in (False, True):
+            root = tmp_path / session_at(instant) / ("live" if live else "paper")
+            for case in ("verified", "unavailable", "unknown"):
+                with subtests.test(session=session_at(instant), live=live, case=case):
+                    _check_scan_trade(root / case, instant, live, case)
+            with subtests.test(session=session_at(instant), live=live, case="borrow refresh"):
+                _check_borrow_evidence_expires(root / "refresh", instant, live)
+
     sim = FaultInjectingAlpacaSim(session="RTH")
     sim.set_account(equity="100000", last_equity="100000", multiplier="4")
     sim.set_asset("NVDA", marginable=True, shortable=True, margin_requirement_long="25")
@@ -697,6 +1495,7 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     # 1. Shallow low-volume pullback via Guard.on_price must NOT arm flatten-first reverse.
     execution._sync_guard_pyramid_metadata(
         guard,
+        scan_generation=sim.now.isoformat(),
         row_meta={
             "vwap_price": "140.50",
             "reconcile_level_px": "142.50",
@@ -709,7 +1508,9 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
             "failed_continuation": False,
             "n_reconcile_events": 20,
             "reconcile_reversal_hit_rate": "0.60",
-            "etb_available": True,
+            "shortable": True,
+            "easy_to_borrow": True,
+            "borrow_source": "alpaca_paper_asset",
         },
     )
     sim.set_price("NVDA", "142.20")
@@ -719,7 +1520,9 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     assert guard.reconcile_reverse_decision is None
 
     # 2. Fail-closed safety checks (unprotected shares, drawdown breaker, rate budget).
-    base_req = guard._build_extreme_volume_reconcile_input(Decimal("144.00"), "RTH")
+    base_req = guard._build_extreme_volume_reconcile_input(
+        Decimal("144.00"), "RTH", now_utc=sim.now
+    )
     assert base_req is not None
     unsafe_dec = conv.evaluate_extreme_volume_reconcile_reverse(
         base_req.model_copy(update={"unprotected_shares_count": 1})
@@ -732,9 +1535,12 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     sim.set_price("NVDA", "144.00")
     execution._sync_guard_pyramid_metadata(
         guard,
+        scan_generation=sim.now.isoformat(),
         row_meta={
             "vwap_price": "139.00",
-            "etb_available": True,
+            "shortable": True,
+            "easy_to_borrow": True,
+            "borrow_source": "alpaca_paper_asset",
             "reversal_convergence": {
                 "reversal_stage": "AT_DECISIVE_REVERSAL",
                 "reconcile_level_px": "144.50",
@@ -991,9 +1797,12 @@ def test_nvda_premarket_to_rth_pyramid_climax_reconcile_auto_reverse_lossless_ex
     climax_px = guard.stop + Decimal("0.05")
     execution._sync_guard_pyramid_metadata(
         guard,
+        scan_generation=sim.now.isoformat(),
         row_meta={
             "vwap_price": "133.00",
-            "etb_available": True,
+            "shortable": True,
+            "easy_to_borrow": True,
+            "borrow_source": "alpaca_paper_asset",
             "reversal_convergence": {
                 "reversal_stage": "AT_DECISIVE_REVERSAL",
                 "reconcile_level_px": str(climax_px + Decimal("0.05")),
@@ -1163,9 +1972,21 @@ def decisive_climax_request() -> conv.ExtremeVolumeReconcileInput:
     )
 
 
+@pytest.mark.usefixtures("no_live_broker_access")
 def test_unfilled_parent_never_journals_a_climax_reverse(
-    tmp_path: pathlib.Path, decisive_climax_request: conv.ExtremeVolumeReconcileInput
+    subtests: pytest.Subtests,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    decisive_climax_request: conv.ExtremeVolumeReconcileInput,
 ) -> None:
+    for instant in _climax_sessions():
+        for live in (False, True):
+            root = tmp_path / session_at(instant) / ("live" if live else "paper")
+            with subtests.test(session=session_at(instant), live=live, case="unfilled"):
+                _check_unfilled(root / "unfilled", instant, live)
+            with subtests.test(session=session_at(instant), live=live, case="fraction only"):
+                _check_fraction_only(root / "fraction", instant, live)
+
     clients = {acct: FaultInjectingAlpacaSim(auto_fill=False) for acct in pf.ALPACA_LANE_PROFILES}
     farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
     lane = farm.lanes["ALPACA_PA1"]
@@ -1187,22 +2008,44 @@ def test_unfilled_parent_never_journals_a_climax_reverse(
         db.execute(
             "INSERT INTO paper_entry_decisions (client_order_id) VALUES (?)", [guard.client_id]
         )
-    armed, decision, candidate = guard.maybe_trigger_extreme_volume_reconcile_reverse(
-        decisive_climax_request
+    monkeypatch.setattr(
+        execution.Guard, "on_price", lambda *_: pytest.fail("No whole share to exit")
     )
-    assert decision.should_reverse  # Market evidence qualifies; broker fill does not.
-    assert not armed and candidate is None and not guard.reverse_flatten
+    for filled in ("0", "0.25"):
+        guard.parent.filled_qty = filled
+        armed, decision, candidate = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+            decisive_climax_request
+        )
+        assert decision.should_reverse  # Market evidence qualifies; broker fill does not.
+        assert not armed and candidate is None and not guard.reverse_flatten
     with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
         assert db.execute("SELECT reverse_queue_state FROM paper_entry_decisions").fetchall() == [
             (None,)
         ]
 
 
+@pytest.mark.usefixtures("no_live_broker_access")
 def test_reverse_restart_after_exit_and_during_inflight_order(
+    subtests: pytest.Subtests,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     decisive_climax_request: conv.ExtremeVolumeReconcileInput,
 ) -> None:
+    _age_cases(subtests, tmp_path / "age", "return", 3601)
+    for instant in _climax_sessions():
+        for case in ("partial", "full", "breach", "gain"):
+            with subtests.test(session=session_at(instant), race=case):
+                _check_plain_close_race(tmp_path / session_at(instant) / case, instant, case)
+        for live in (False, True):
+            root = tmp_path / session_at(instant) / ("live" if live else "paper")
+            for inverse in (False, True):
+                with subtests.test(session=session_at(instant), live=live, inverse=inverse):
+                    _check_restart_before_and_during_fill(
+                        root / str(inverse), instant, live, inverse
+                    )
+            with subtests.test(session=session_at(instant), live=live, case="resting stop"):
+                _check_stop_reservation(root / "stop", instant, live)
+
     now = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
     clients = {
         acct: FaultInjectingAlpacaSim(start=now, auto_fill=False)
@@ -1220,6 +2063,8 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
         decisive_climax_request, now_utc=now
     )
     assert armed
+    assert guard.reconcile_context is None
+    assert _state(guard)[0]["climax_evidence_age_seconds"] == "unknown"
     # Broker finishes flattening before the process can enqueue the opposite leg.
     for order in sim.inspect_orders("open", "NVDA"):
         sim.external_cancel(order.id)
@@ -1288,10 +2133,25 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
     assert coverage["natively_protected_shares"] > 0 and coverage["unprotected_shares_count"] == 0
 
 
+@pytest.mark.usefixtures("no_live_broker_access")
 def test_after_hours_non_etb_climax_reconcile_routes_inverse_etf_with_24x5_protection(
+    subtests: pytest.Subtests,
     tmp_path: pathlib.Path,
 ) -> None:
     """Non-ETB AH climax reconcile triggers flatten-first -> NVDS with 24/5 collared stop."""
+    _age_cases(subtests, tmp_path / "age", -5, 3599)
+    for instant in _climax_sessions():
+        for live in (False, True):
+            root = tmp_path / session_at(instant) / ("live" if live else "paper")
+            for case in ("inverse", "short"):
+                with subtests.test(session=session_at(instant), live=live, case=case):
+                    _check_scan_trade(root / case, instant, live, case)
+            for stop in (False, True):
+                with subtests.test(
+                    session=session_at(instant), live=live, fraction=True, stop=stop
+                ):
+                    _check_fraction_exit(root / str(stop), instant, live, stop)
+
     ah_utc = datetime(2026, 11, 30, 22, 0, tzinfo=UTC)  # 17:00 ET AFTER_HOURS
     sim = FaultInjectingAlpacaSim(
         start=ah_utc,
@@ -1851,10 +2711,23 @@ def test_scarcity_empirical_bayes_penalizes_thin_history_and_unlocks_nvda_max_au
     assert plan.paper_only is True and plan.live_execution_enabled is False
 
 
+@pytest.mark.usefixtures("no_live_broker_access")
 def test_extreme_volume_climax_reconcile_reverse_rejects_shallow_pullback_and_triggers_flatten_first(  # noqa: E501
+    subtests: pytest.Subtests,
     tmp_path: pathlib.Path,
 ) -> None:
     """Reject shallow low-volume pullbacks; trigger flatten_first only on true climax breaks."""
+    _age_cases(subtests, tmp_path / "age", "invalid", 26 * 3600, -6)
+    for instant in _climax_sessions():
+        session_root = tmp_path / session_at(instant)
+        with subtests.test(session=session_at(instant), case="confirmation order"):
+            _check_confirmation_precedes_every_close_only_reason(session_root / "order", instant)
+        for live in (False, True):
+            root = session_root / ("live" if live else "paper")
+            for case in ("low_z", "level", "zero", "reserve"):
+                with subtests.test(session=session_at(instant), live=live, case=case):
+                    _check_scan_trade(root / case, instant, live, case)
+
     sim = FaultInjectingAlpacaSim(session="RTH")
     sim.set_account(equity="100000", last_equity="100000", multiplier="4")
     sim.set_asset("NVDA", marginable=True, shortable=True, margin_requirement_long="25")

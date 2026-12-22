@@ -21,9 +21,12 @@ from tests.test_live_tiers import (
     _FAKE_KEY_VALUE,
     _FAKE_LIVE_KEY_ID,
     _FAKE_PAPER_KEY_ID,
+    _SCAN_MANIFEST,
+    _clear_ssr,
     _position_qty,
     _resting_stops,
     _run_p3_supervisor,
+    _scan_with_movers,
     _stop_cover_qty,
     _tick,
 )
@@ -79,6 +82,8 @@ def _covered(
 def _add(guard: ex.Guard) -> dict[str, Any]:
     guard.last_stop_replace_mono = guard.last_pyramid_mono = 0
     long = guard.side == "LONG"
+    if not long:
+        (guard.lane.manifest_dir / _SCAN_MANIFEST).write_text(json.dumps(_clear_ssr(_NOW)))
     return ex.execute_house_money_pyramid_tranche(
         guard.lane,
         guard,
@@ -1253,6 +1258,7 @@ def test_supervisor_holds_immediately_when_tranche_reports_pending(tmp_path: Pat
             session="RTH",
             ticks=5,
             script={3: prints},
+            scan_doc=_scan_with_movers("NVDA"),
             constants={"_minute_of_day_et": lambda _dt: 660, "GUARD_REST_POLL_SECS": 3600.0},
         )
     assert run.status["supervision_faults"]["process"] == 0

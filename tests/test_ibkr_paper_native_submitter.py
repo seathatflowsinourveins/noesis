@@ -451,6 +451,9 @@ def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_3
         ref_price=Decimal("140.00"),
         session="OVERNIGHT",
         now_utc=sun_2030_et,
+        best_bid=Decimal("140.00"),
+        best_ask=Decimal("140.00") + Decimal("0.02"),
+        quote_time=sun_2030_et,
         client_order_id="cid-early-unarmed",
     )
     assert refused["admitted"] is False
@@ -466,6 +469,9 @@ def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_3
         ref_price=Decimal("140.00"),
         session="OVERNIGHT",
         now_utc=sun_2030_et,
+        best_bid=Decimal("140.00"),
+        best_ask=Decimal("140.00") + Decimal("0.02"),
+        quote_time=sun_2030_et,
         client_order_id="cid-early-1",
     )
     assert res1["admitted"] is True
@@ -486,6 +492,9 @@ def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_3
         ref_price=Decimal("140.00"),
         session="OVERNIGHT",
         now_utc=sun_2030_et,
+        best_bid=Decimal("140.00"),
+        best_ask=Decimal("140.00") + Decimal("0.02"),
+        quote_time=sun_2030_et,
         client_order_id="cid-early-1",
     )
     assert res_dup["idempotent_replay"] is True
@@ -541,6 +550,9 @@ def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_3
         ref_price=Decimal("400.00"),
         session="OVERNIGHT",
         now_utc=sun_2030_et,
+        best_bid=Decimal("400.00"),
+        best_ask=Decimal("400.00") + Decimal("0.02"),
+        quote_time=sun_2030_et,
         client_order_id="cid-after-354",
     )
     assert blocked["admitted"] is False
@@ -594,6 +606,9 @@ def test_trigger_synthetic_protective_exit_distinct_coverage_and_fail_closed_fau
         ref_price=Decimal("140.00"),
         session="EARLY",
         now_utc=mon_2030_et,
+        best_bid=Decimal("140.00"),
+        best_ask=Decimal("140.00") + Decimal("0.02"),
+        quote_time=mon_2030_et,
         client_order_id="cid-early-nvda-unverified",
     )
     assert unver_early["admitted"] is False
@@ -609,6 +624,9 @@ def test_trigger_synthetic_protective_exit_distinct_coverage_and_fail_closed_fau
         ref_price=Decimal("140.00"),
         session="EARLY",
         now_utc=mon_2030_et,
+        best_bid=Decimal("140.00"),
+        best_ask=Decimal("140.00") + Decimal("0.02"),
+        quote_time=mon_2030_et,
         client_order_id="cid-early-nvda",
     )
     assert early_res["admitted"] is True
@@ -763,6 +781,9 @@ def test_ibkr_worker_verified_truthful_in_performance_aggregator(tmp_path: Path)
         ref_price=Decimal("140.00"),
         session="OVERNIGHT",
         now_utc=sun_2110_et,
+        best_bid=Decimal("140.00"),
+        best_ask=Decimal("140.00") + Decimal("0.02"),
+        quote_time=sun_2110_et,
         client_order_id="cid-perf-unverified",
     )
     assert refused_ovn["admitted"] is False
@@ -777,6 +798,9 @@ def test_ibkr_worker_verified_truthful_in_performance_aggregator(tmp_path: Path)
         ref_price=Decimal("140.00"),
         session="OVERNIGHT",
         now_utc=sun_2110_et,
+        best_bid=Decimal("140.00"),
+        best_ask=Decimal("140.00") + Decimal("0.02"),
+        quote_time=sun_2110_et,
         client_order_id="cid-perf-1",
     )
     assert sub["admitted"] is True
@@ -916,6 +940,9 @@ def test_dispatch_movers_routes_and_submits_natively_to_ibkr_when_wired(tmp_path
         "shortable": True,
         "easy_to_borrow": True,
         "borrow_source": "ibkr_paper_4002",
+        "best_bid": 140,
+        "best_ask": 140.02,
+        "latest_quote_timestamp_utc": sun_2110_et.isoformat(),
     }
     # Fail-closed default: unverified OVERNIGHT permission & unarmed supervisor block submission.
     routed_default = farm.dispatch_movers(

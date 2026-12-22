@@ -21,7 +21,7 @@ from tests.test_execution_auto_reverse_reentry import (
     _make_closed_or_open_guard,
     _make_farm,
 )
-from tests.test_live_tiers import _live_lane
+from tests.test_live_tiers import _SCAN_MANIFEST, _clear_ssr, _live_lane
 
 from tier0_sota import conviction, engine, risk
 from tier0_sota.live import execution, paper_farm
@@ -136,6 +136,7 @@ def test_ready_overnight_etb_or_inverse_fallback(farm):
         "NVDA",
         "SHORT",
     )
+    (farm.ibkr.manifest_dir / _SCAN_MANIFEST).write_text(json.dumps(_clear_ssr(datetime.now(UTC))))
     (receipt,) = farm.dispatch_movers([rows["NVDA"]], macro_regime=-1, session="OVERNIGHT")
     assert receipt["plan_only"] and receipt["account"] == IBKR_PAPER_ACCOUNT
     assert receipt["qty"] == plan.qty and "broker_order_id" not in receipt

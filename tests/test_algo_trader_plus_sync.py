@@ -720,8 +720,12 @@ def test_sweep_full_market_movers_captures_slgl_rth_extreme_mover(tmp_path: Path
             latest_quote=SimpleNamespace(
                 timestamp=now_utc, bid_price=186.60, ask_price=191.83
             ),  # ~276.4 bps
-            daily_bar=SimpleNamespace(open=70.0, close=189.215, volume=2_400_000.0, vwap=150.0),
-            previous_daily_bar=SimpleNamespace(close=54.78, volume=100_000.0),
+            daily_bar=SimpleNamespace(
+                timestamp=now_utc, open=70.0, close=189.215, volume=2_400_000.0, vwap=150.0
+            ),
+            previous_daily_bar=SimpleNamespace(
+                timestamp=now_utc - timedelta(days=1), close=54.78, volume=100_000.0
+            ),
         )
     }
 

@@ -16,7 +16,7 @@ from scripts import run_multi_runtime_convergence as conv_mod
 from scripts import sync_manifest as sync_mod
 
 from tier0_sota.live.ibkr_submitter import resolve_ibkr_session_order_contract
-from tier0_sota.live.paper_farm import evaluate_pretrade_ssr_short_entry, is_row_ssr_active
+from tier0_sota.live.paper_farm import evaluate_pretrade_ssr_short_entry, resolve_ssr_status
 from tier0_sota.live.scanner import next_xnys_trading_day
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -478,10 +478,14 @@ def test_wave16_review_md_historical_catch_checklist_live_guards() -> None:
         ).allowed
         is False
     )
-    assert is_row_ssr_active(
-        {"ssr_active_until_date": "2026-12-01bad"},
-        symbol="NVDA",
-        now_utc=datetime(2026, 12, 7, 15, 0, tzinfo=UTC),
+    assert (
+        resolve_ssr_status(
+            "NVDA",
+            row={"ssr_active_until_date": "2025-12-01bad"},
+            root=None,
+            now=datetime(2025, 12, 1, 15, 0, tzinfo=UTC),
+        )
+        == "unknown"
     )
     ovn = resolve_ibkr_session_order_contract(
         "OVERNIGHT", now_utc=datetime(2026, 12, 7, 2, 5, tzinfo=UTC)

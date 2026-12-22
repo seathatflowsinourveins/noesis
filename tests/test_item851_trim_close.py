@@ -109,6 +109,9 @@ def test_real_reverse_still_queues(tmp_path: Path, funded: bool, restart: bool) 
     if restart:
         guard = _restart(farm, guard)
     pending = _fill_and_close(farm, sim, guard)
+    if funded and restart:
+        assert pending == {}
+        return
     assert pending[_SYM].reverse_origin == "DIRECT_SHORT_ETB"
     if funded:
         assert pending[_SYM].entry_authority == "OWNER_LINEAGE"

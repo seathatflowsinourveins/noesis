@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-22T09:46:09Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5134,6 +5134,77 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachin"
                 "e::runTest"
             ),
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[2]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[H]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[P]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[boundary]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[crossed]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[expired]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[manual]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[missing ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[missing bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[no resume]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[old mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[old row]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[untimed mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[untimed row]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[0]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[61]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[7]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[boundary]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[crossed]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[expired]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[manual]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[missing ask"
+                "_size]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[missing bid"
+                "_size]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[no resume]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[old mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[old row]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed ben"
+                "chmark]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed row]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[QUOTE_STALE]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[REVERSE_"
+                "SCAN_CHANGED]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse 2]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse H]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[aged]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[breach]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[current]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[deleted]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[elapsed]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[missing]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[no level]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[race]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[torn]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[unreadable]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[withdrawn]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads[get"
+                "_all_positions]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads[get"
+                "_orders]"
+            ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
                 "odel_counts_one_request_and_skips_provider_receipt"
@@ -5220,6 +5291,113 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_ap"
                 "pends"
             ),
+            "tests/test_rule201.py::test_add_explicit_false[False-False]",
+            "tests/test_rule201.py::test_add_explicit_false[False-True]",
+            "tests/test_rule201.py::test_add_explicit_false[True-False]",
+            "tests/test_rule201.py::test_add_explicit_false[True-True]",
+            "tests/test_rule201.py::test_budget_and_refusal_preserve_positive",
+            "tests/test_rule201.py::test_burst_routes",
+            "tests/test_rule201.py::test_clear_requires_fresh_complete_symbol_evidence",
+            "tests/test_rule201.py::test_confirmed_short[False]",
+            "tests/test_rule201.py::test_confirmed_short[True]",
+            "tests/test_rule201.py::test_ibkr_unknown",
+            "tests/test_rule201.py::test_missing_prior_close",
+            "tests/test_rule201.py::test_no_quote[0-96-1]",
+            "tests/test_rule201.py::test_no_quote[95-94-1]",
+            "tests/test_rule201.py::test_no_quote[95-96--1]",
+            "tests/test_rule201.py::test_no_quote[95-96-6]",
+            "tests/test_rule201.py::test_no_quote[95-None-1]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[cover-False]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[cover-True]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[exit-False]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[exit-True]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[long-False]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[long-True]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[stop-False]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[stop-True]",
+            "tests/test_rule201.py::test_official_status_and_restart[A-3-False]",
+            "tests/test_rule201.py::test_official_status_and_restart[A-E-True]",
+            "tests/test_rule201.py::test_official_status_and_restart[B-E-True]",
+            "tests/test_rule201.py::test_official_status_and_restart[C-E-False]",
+            "tests/test_rule201.py::test_official_status_and_restart[O-E-False]",
+            "tests/test_rule201.py::test_partial_history_cannot_clear[error]",
+            "tests/test_rule201.py::test_partial_history_cannot_clear[gap]",
+            "tests/test_rule201.py::test_partial_history_cannot_clear[quota]",
+            "tests/test_rule201.py::test_partial_minute_and_rollover",
+            "tests/test_rule201.py::test_reader_rechecks_window",
+            "tests/test_rule201.py::test_reverse_without_scan_restriction",
+            "tests/test_rule201.py::test_sparse_session[absent-unknown]",
+            "tests/test_rule201.py::test_sparse_session[clear-clear]",
+            "tests/test_rule201.py::test_sparse_session[daily_token-unknown]",
+            "tests/test_rule201.py::test_sparse_session[empty-unknown]",
+            "tests/test_rule201.py::test_sparse_session[failed-unknown]",
+            "tests/test_rule201.py::test_sparse_session[invalid-unknown]",
+            "tests/test_rule201.py::test_sparse_session[invalid_trigger-active]",
+            "tests/test_rule201.py::test_sparse_session[nan-unknown]",
+            "tests/test_rule201.py::test_sparse_session[prior_token-unknown]",
+            "tests/test_rule201.py::test_sparse_session[quota-unknown]",
+            "tests/test_rule201.py::test_sparse_session[token-unknown]",
+            "tests/test_rule201.py::test_sparse_session[token_trigger-active]",
+            "tests/test_rule201.py::test_sparse_session[trigger-active]",
+            "tests/test_rule201.py::test_sparse_snapshot_low",
+            "tests/test_rule201.py::test_sparse_thread_order",
+            "tests/test_rule201.py::test_unknown_entry[DIRECT_SHORT_ETB-False]",
+            "tests/test_rule201.py::test_unknown_entry[DIRECT_SHORT_ETB-True]",
+            "tests/test_rule201.py::test_unknown_entry[PEAK_CLIMAX_AUTO_REVERSE-False]",
+            "tests/test_rule201.py::test_unknown_entry[PEAK_CLIMAX_AUTO_REVERSE-True]",
+            "tests/test_rule201.py::test_unknown_entry[TREND_ALIGNED_SHORT_REENTRY-False]",
+            "tests/test_rule201.py::test_unknown_entry[TREND_ALIGNED_SHORT_REENTRY-True]",
+            "tests/test_rule201.py::test_window[drop0-active]",
+            "tests/test_rule201.py::test_window[drop1-active]",
+            "tests/test_rule201.py::test_window[drop2-clear]",
+            "tests/test_rule201.py::test_window[drop3-clear]",
+            "tests/test_rule201.py::test_window[drop4-active]",
+            "tests/test_rule201_round1.py::test_conflicting_close[100-110-unknown]",
+            "tests/test_rule201_round1.py::test_conflicting_close[105.55-105.56-unknown]",
+            "tests/test_rule201_round1.py::test_conflicting_close[110-100-unknown]",
+            "tests/test_rule201_round1.py::test_conflicting_close[110-111-active]",
+            "tests/test_rule201_round1.py::test_conflicting_close[99-100-clear]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[corrupt]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[duplicate]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[expiry]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[midnight]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[secondary]",
+            "tests/test_rule201_round1.py::test_live_batch_old_bid",
+            "tests/test_rule201_round1.py::test_new_minute_cannot_clear_history",
+            "tests/test_rule201_round1.py::test_no_quote_order_identity",
+            "tests/test_rule201_round1.py::test_opening_scan[minute]",
+            "tests/test_rule201_round1.py::test_opening_scan[trade]",
+            "tests/test_rule201_round1.py::test_opening_scan[unchanged]",
+            "tests/test_rule201_round1.py::test_overnight_reference",
+            "tests/test_rule201_round1.py::test_paper_batch_quote_timestamp",
+            "tests/test_rule201_round1.py::test_paper_entry_ledger_tag",
+            "tests/test_rule201_round1.py::test_paper_one_unpriceable_order",
+            "tests/test_rule201_round1.py::test_repeg_budget[False-False-False]",
+            "tests/test_rule201_round1.py::test_repeg_budget[False-False-True]",
+            "tests/test_rule201_round1.py::test_repeg_budget[False-True-False]",
+            "tests/test_rule201_round1.py::test_repeg_budget[False-True-True]",
+            "tests/test_rule201_round1.py::test_repeg_budget[True-False-False]",
+            "tests/test_rule201_round1.py::test_repeg_budget[True-False-True]",
+            "tests/test_rule201_round1.py::test_repeg_budget[True-True-False]",
+            "tests/test_rule201_round1.py::test_repeg_budget[True-True-True]",
+            "tests/test_rule201_round1.py::test_restricted_quote_age[ibkr]",
+            "tests/test_rule201_round1.py::test_restricted_quote_age[live]",
+            "tests/test_rule201_round1.py::test_restricted_quote_age[paper]",
+            "tests/test_rule201_round1.py::test_reverse_checks_own_state",
+            "tests/test_rule201_round1.py::test_scanner_status_write_failure",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[both]",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[readonly]",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[shared]",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[writable]",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[write_failure]",
+            "tests/test_rule201_round1.py::test_wrong_daily_session",
+            "tests/test_rule201_round2.py::test_live_preset_own_restriction",
+            "tests/test_rule201_round2.py::test_official_status_does_not_block_loop",
+            "tests/test_rule201_round2.py::test_selected_names_get_first_history_pages",
+            "tests/test_rule201_round2.py::test_trade_needs_bar_to_carry[closed]",
+            "tests/test_rule201_round2.py::test_trade_needs_bar_to_carry[none]",
+            "tests/test_rule201_round2.py::test_trade_needs_bar_to_carry[open]",
+            "tests/test_rule201_round2.py::test_trade_only_expires_on_refresh",
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_m"
                 "ath_to_immutable_risk_kernel"
@@ -8547,6 +8725,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
+            "uv run --frozen --group off-hot-path-llm "
             "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
             "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
             "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
@@ -8852,14 +9031,27 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            " tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+            " tests/test_item1184_scan_generation.py::test_live_running_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_signal_print"
+            " tests/test_item1184_scan_generation.py::test_live_add_evidence"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+            " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/sparse-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-sparse.xml tests/test_rule201.py"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/r1-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-r1.xml tests/test_rule201_round1.py"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/r2-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-r2.xml tests/test_rule201_round2.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "7c090aebf3bd5930dc9bf7daa7320c79d5b6cd90a0af30989482078e57013695",
+        "delta_pairs_sha256": "5fad9591064992082169030925c4ad5686ada01a988fcd59e4ebe6481c01ce79",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10890,
+    "pairs_sha256": "6f31e401ce0ae4deffcbe7ec458985743cc483d6c17552d42230f95baa0259b2",
+    "provenance_sha256": "479550e0b872b7d3d0575247d133507f1df92e44870088887f683b77fcf06464",
 }
 
 

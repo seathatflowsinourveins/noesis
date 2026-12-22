@@ -145,7 +145,20 @@ class _FakeScreener:
         )
 
 
+def _dated_snapshots(req: Any, day: str, closes: dict[str, float]) -> dict[str, SimpleNamespace]:
+    return {
+        sym: SimpleNamespace(previous_daily_bar=SimpleNamespace(timestamp=day, close=closes[sym]))
+        for sym in req.symbol_or_symbols
+        if sym in closes
+    }
+
+
 class _FakeDataClient:
+    def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+        return _dated_snapshots(
+            req, "2026-10-14", {"AAPL": 225, "SOXL": 29.5, "SMCI": 37.8, "SOXS": 26.2}
+        )
+
     def get_stock_bars(self, _req: object) -> SimpleNamespace:
         base = [_make_bar(10.0, 10.0, 100.0) for _ in range(10)]
         return SimpleNamespace(
@@ -854,7 +867,14 @@ def test_extended_hours_stop_supervision_and_submit_vs_fill_separation(tmp_path:
         symbol="SOXL", side="LONG", ref_price=Decimal("40.00"), session="PRE_MARKET", now_s=1001.0
     )
     aft_res = lane.submit_guarded_entry(
-        symbol="SMCI", side="SHORT", ref_price=Decimal("50.00"), session="AFTER_HOURS", now_s=1002.0
+        symbol="SMCI",
+        side="SHORT",
+        ref_price=Decimal("50.00"),
+        session="AFTER_HOURS",
+        now_s=1002.0,
+        best_bid=Decimal("50"),
+        best_ask=Decimal("50.02"),
+        quote_time=datetime.fromtimestamp(1002, UTC),
     )
     assert rth_res is not None and pre_res is not None and aft_res is not None
 
@@ -1044,7 +1064,14 @@ def test_tca_duckdb_persistence_and_performance_manifest_aggregation(tmp_path: P
         symbol="SOXL", side="LONG", ref_price=Decimal("40.00"), session="PRE_MARKET", now_s=4001.0
     )
     s3 = pa3.submit_guarded_entry(
-        symbol="SMCI", side="SHORT", ref_price=Decimal("50.00"), session="AFTER_HOURS", now_s=4002.0
+        symbol="SMCI",
+        side="SHORT",
+        ref_price=Decimal("50.00"),
+        session="AFTER_HOURS",
+        now_s=4002.0,
+        best_bid=Decimal("50"),
+        best_ask=Decimal("50.02"),
+        quote_time=datetime.fromtimestamp(4002, UTC),
     )
     # Submit an additional order that remains unfilled to prove submitted_vs_filled_ratio < 1.0.
     s4 = pa1.submit_guarded_entry(
@@ -2163,6 +2190,9 @@ def test_scanner_same_session_overnight_rvol_without_rth_dilution(tmp_path: Path
     tqqq_on = [_make_ts_bar(now_utc - timedelta(minutes=1), 70.0, 74.0, 2_000.0)]
 
     class _OvernightBarsData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(req, "2026-10-15", {"SOXS": 52.2, "SQQQ": 52.2, "TQQQ": 70})
+
         def get_stock_bars(self, _req: object) -> SimpleNamespace:
             return SimpleNamespace(
                 data={
@@ -2214,6 +2244,13 @@ def test_overnight_universe_seeding_discovers_boats_leaders() -> None:
             return SimpleNamespace(gainers=[], losers=[])
 
     class _SeedData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(
+                req,
+                "2026-11-25",
+                {"NVDA": 130, "META": 580, **dict.fromkeys(DEFAULT_PIN_SYMBOLS, 30)},
+            )
+
         def get_stock_bars(self, req: object) -> SimpleNamespace:
             requested_symbols.extend(getattr(req, "symbol_or_symbols", ()))
             nvda_bars = [
@@ -2229,7 +2266,16 @@ def test_overnight_universe_seeding_discovers_boats_leaders() -> None:
                 _make_ts_bar(on_start + timedelta(minutes=i), 580.0, 580.1, 100.0)
                 for i in range(20)
             ]
-            return SimpleNamespace(data={"NVDA": nvda_bars, "META": meta_flat})
+            return SimpleNamespace(
+                data={
+                    "NVDA": nvda_bars,
+                    "META": meta_flat,
+                    **{
+                        s: [_make_ts_bar(now_utc - timedelta(minutes=1), 30, 30, 100)]
+                        for s in DEFAULT_PIN_SYMBOLS
+                    },
+                }
+            )
 
     scanner = ExtremeMoverScanner(
         screener_client=_EmptyScreener(),
@@ -2500,6 +2546,9 @@ def test_scanner_unusual_volume_buildup_absorption_and_causal_peak_confirmed() -
             )
 
     class _UvData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(req, "2026-10-14", {"SMCI": 100, "NVDA": 50})
+
         def get_stock_bars(self, _req: object) -> SimpleNamespace:
             return SimpleNamespace(data={"SMCI": peak_bars, "NVDA": abs_bars})
 
@@ -3260,6 +3309,11 @@ def test_scanner_trf_block_separation_exchange_and_overnight_core3_regime() -> N
     ]
 
     class _OvernightCore3Data:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(
+                req, "2026-11-25", {"NVDA": 130, "AMD": 150, "META": 580, "SOXL": 30}
+            )
+
         def get_stock_bars(self, _req: object) -> SimpleNamespace:
             return SimpleNamespace(
                 data={
@@ -3267,6 +3321,7 @@ def test_scanner_trf_block_separation_exchange_and_overnight_core3_regime() -> N
                     "QQQ": _trend_bars(500.0, 0.12, 20_000.0),
                     "SOXX": _trend_bars(220.0, 0.06, 15_000.0),
                     # RSP intentionally omitted to prove core-3 overnight regime works without RSP.
+                    "SOXL": [_make_ts_bar(now_utc - timedelta(minutes=1), 30, 30, 100)],
                     "NVDA": nvda_ext,
                     "AMD": amd_buildup,
                     "META": meta_flat,
@@ -4564,6 +4619,9 @@ def test_scanner_upgrade2_sip_conditions_borrow_status_ssr_and_bounded_funnel() 
     requested_bar_syms: list[str] = []
 
     class _SsrDataClient:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(req, "2026-10-14", {"CRSH": 100})
+
         def get_stock_bars(self, req: Any) -> SimpleNamespace:
             requested_bar_syms.extend(list(req.symbol_or_symbols))
             # Prior session close = 100.0; session low touches 89.50 (-10.5% -> SSR triggers!)
@@ -4875,9 +4933,22 @@ def test_scanner_early_categories_nvda_breakout_leader_pit_weights_and_bundle_10
             return SimpleNamespace(gainers=[], losers=[])
 
     class _CatData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(
+                req, "2026-10-14", {"NVDA": 140, "SRGE": 60, "AAPL": 225, "SOXL": 30, "SOXS": 30}
+            )
+
         def get_stock_bars(self, _req: Any) -> SimpleNamespace:
             return SimpleNamespace(
-                data={"NVDA": nvda_breakout, "SRGE": surge_bars, "AAPL": aapl_flat}
+                data={
+                    "NVDA": nvda_breakout,
+                    "SRGE": surge_bars,
+                    "AAPL": aapl_flat,
+                    **{
+                        s: [_make_ts_bar(now_utc - timedelta(minutes=1), 30, 30, 100)]
+                        for s in ("SOXL", "SOXS")
+                    },
+                }
             )
 
         def get_stock_trades(self, _req: Any) -> SimpleNamespace:
@@ -5376,6 +5447,9 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
             return SimpleNamespace(gainers=[], losers=[])
 
     class _PreData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(req, "2026-10-14", {"NVDA": 133.44})
+
         def get_stock_bars(self, _req: Any) -> SimpleNamespace:
             return SimpleNamespace(data={"NVDA": pre_bars})
 
@@ -6943,6 +7017,9 @@ def test_reconcile_fills_accepts_etb_reentry_and_auto_reverse_and_fails_closed_u
         origin="DIRECT_SHORT_ETB_REENTRY",
         prior_close=Decimal("34.00"),
         client_order_id="cid-etb-reentry",
+        best_bid=Decimal("34.23"),
+        best_ask=Decimal("34.23") + Decimal("0.02"),
+        quote_time=datetime.now(UTC),
     )
     s2 = lane.submit_guarded_entry(
         symbol="SMCI",
@@ -6952,6 +7029,9 @@ def test_reconcile_fills_accepts_etb_reentry_and_auto_reverse_and_fails_closed_u
         origin="DIRECT_SHORT_ETB_AUTO_REVERSE",
         prior_close=Decimal("42.00"),
         client_order_id="cid-etb-autorev",
+        best_bid=Decimal("42.10"),
+        best_ask=Decimal("42.10") + Decimal("0.02"),
+        quote_time=datetime.now(UTC),
     )
     assert s1 is not None and s2 is not None
     client.confirmed["ord-1"] = SimpleNamespace(
@@ -6993,6 +7073,9 @@ def test_reconcile_fills_accepts_etb_reentry_and_auto_reverse_and_fails_closed_u
         origin="UNVERIFIED_SHORT",
         prior_close=Decimal("34.00"),
         client_order_id="cid-unverified-short",
+        best_bid=Decimal("34.20"),
+        best_ask=Decimal("34.20") + Decimal("0.02"),
+        quote_time=datetime.now(UTC),
     )
     assert s_bad is not None
     bad_client.confirmed["ord-1"] = SimpleNamespace(
@@ -7059,7 +7142,9 @@ def test_scanner_gap_fade_in_green_tape_uses_prev_daily_close_and_emits_reasons(
                 else list(req.symbol_or_symbols)
             )
             return {
-                s: SimpleNamespace(previous_daily_bar=SimpleNamespace(close=prev_closes[s]))
+                s: SimpleNamespace(
+                    previous_daily_bar=SimpleNamespace(timestamp="2026-11-25", close=prev_closes[s])
+                )
                 for s in syms
                 if s in prev_closes
             }
@@ -7422,8 +7507,10 @@ def test_scanner_full_market_sweep_captures_early_stage_and_smallcap_movers_with
                 timestamp=now_utc, bid_price=px - 0.01, ask_price=px + 0.01
             ),
             latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
-            daily_bar=SimpleNamespace(open=dopen, close=px, volume=dvol, vwap=dvwap),
-            previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol),
+            daily_bar=SimpleNamespace(
+                timestamp=now_utc, open=dopen, close=px, volume=dvol, vwap=dvwap
+            ),
+            previous_daily_bar=SimpleNamespace(timestamp="2026-11-25", close=prev_c, volume=pvol),
         )
 
     snaps = {
@@ -8427,8 +8514,14 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
             latest_quote=SimpleNamespace(
                 bid_price=px - 0.01, ask_price=px + 0.01, bid_size=100, ask_size=100, timestamp=at
             ),
-            daily_bar=SimpleNamespace(open=prev_c, close=px, volume=dvol, vwap=(prev_c + px) / 2.0),
-            previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol),
+            daily_bar=SimpleNamespace(
+                timestamp=at, open=prev_c, close=px, volume=dvol, vwap=(prev_c + px) / 2.0
+            ),
+            previous_daily_bar=SimpleNamespace(
+                timestamp="2026-11-25" if at.month == 11 else "2026-10-14",
+                close=prev_c,
+                volume=pvol,
+            ),
         )
 
     # Regular 09:45 ET: FLAT has normal 10.67% volume (with noisy last-5m bar uptick) -> blocked;
@@ -8488,6 +8581,7 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
 
 def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_proxy(
     tmp_path: Path,
+    subtests: pytest.Subtests,
 ) -> None:
     """Verify reverse-split adj, spread gate, ADV_20, PM ToD RVOL, VWAP cap & VIXY proxy."""
     from datetime import date, timedelta
@@ -8526,7 +8620,9 @@ def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_p
         return SimpleNamespace(
             latest_trade=SimpleNamespace(timestamp=now_rth, price=px),
             latest_quote=SimpleNamespace(timestamp=now_rth, bid_price=bid, ask_price=ask),
-            daily_bar=SimpleNamespace(open=dvwap, close=px, volume=dvol, vwap=dvwap),
+            daily_bar=SimpleNamespace(
+                timestamp=now_rth, open=dvwap, close=px, volume=dvol, vwap=dvwap
+            ),
             previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol, timestamp=prior_day),
         )
 
@@ -8662,6 +8758,10 @@ def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_p
     assert macro["vix_proxy_symbol"] == "VIXY"
     assert macro["vix_proxy_daily_pct"] == pytest.approx(-8.7, abs=0.05)
     assert macro["vix_available"] is True
+
+    from tests.test_scanner_feedback_policy_snapshot import check_session_publications
+
+    check_session_publications(tmp_path, subtests)
 
 
 def test_24x5_calibrated_guard_rth_fast_sell_restart_rehydration_and_closed_preset_fallback(
@@ -9416,6 +9516,9 @@ def test_overnight_scanner_backfills_96h_regime_warmup_without_polluting_session
     }
 
     class _OvernightWarmupData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(req, "2026-11-27", {"NVDA": 130})
+
         def __init__(self) -> None:
             self.bar_requests: list[Any] = []
 
@@ -9495,6 +9598,9 @@ def test_early_session_causal_mean_true_range_initializes_natr_under_14_bars() -
     }
 
     class _EarlyBarsData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            return _dated_snapshots(req, "2026-11-27", {"NVDA": 20, "PLTR": 50, "AMD": 50})
+
         def get_stock_bars(self, _req: object) -> SimpleNamespace:
             return SimpleNamespace(
                 data={
@@ -9860,8 +9966,12 @@ def test_overnight_unanimous_green_tape_reconciles_to_bull_not_neutral(tmp_path:
                 px = 33.44 if s == "VIXY" else float(bars_map[s][49].close)
                 out[s] = SimpleNamespace(
                     latest_trade=SimpleNamespace(price=px),
-                    daily_bar=SimpleNamespace(open=px, close=px, volume=400_000.0, vwap=px),
-                    previous_daily_bar=SimpleNamespace(close=prev_closes[s], volume=200_000.0),
+                    daily_bar=SimpleNamespace(
+                        timestamp=now_utc, open=px, close=px, volume=400_000.0, vwap=px
+                    ),
+                    previous_daily_bar=SimpleNamespace(
+                        timestamp="2026-11-27", close=prev_closes[s], volume=200_000.0
+                    ),
                 )
             return out
 
@@ -10055,12 +10165,15 @@ def test_scanner_early_long_short_avwap_oversold_and_parabolic_reversals_with_tr
                 ask_price=float(b_list[-1].close) * 1.0005,
             ),
             daily_bar=SimpleNamespace(
+                timestamp=now_utc,
                 open=float(b_list[0].open),
                 close=float(b_list[-1].close),
                 volume=sum(float(x.volume) for x in b_list),
                 vwap=float(b_list[-1].close) * 0.995,
             ),
-            previous_daily_bar=SimpleNamespace(close=prev_closes[sym], volume=1_500_000.0),
+            previous_daily_bar=SimpleNamespace(
+                timestamp="2026-10-14", close=prev_closes[sym], volume=1_500_000.0
+            ),
         )
         for sym, b_list in bars_data.items()
     }
