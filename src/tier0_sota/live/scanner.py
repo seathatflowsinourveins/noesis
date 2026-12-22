@@ -2288,21 +2288,6 @@ def _parse_iso_date_opt(raw: date | str | None) -> date | None:
     return _parse_ssr_strict_iso_date(raw)
 
 
-def _bar_et_date(bar: Any) -> date | None:
-    ts = _ga(bar, "timestamp")
-    if isinstance(ts, datetime):
-        dt = (
-            ts.astimezone(_NY_TZ)
-            if ts.tzinfo is not None
-            else ts.replace(tzinfo=UTC).astimezone(_NY_TZ)
-        )
-        return dt.date()
-    t_ns = _ga(bar, "t_ns")
-    if isinstance(t_ns, (int, float)) and not isinstance(t_ns, bool) and t_ns > 0:
-        return datetime.fromtimestamp(float(t_ns) / 1e9, tz=UTC).astimezone(_NY_TZ).date()
-    return None
-
-
 def _ssr_drop_breached(low_px: float, ref_close: float) -> bool:
     """Exact Decimal Rule 201 threshold check (low <= ref_close * 0.90), avoiding float drift."""
     if (
@@ -7460,13 +7445,16 @@ class ExtremeMoverScanner:
             _, until = indicator
             self._official_ssr[sym] = max(until, self._official_ssr.get(sym, until))
             if self.ssr_state_path:
-                save_persisted_ssr_active_map(
-                    self.ssr_state_path,
-                    self._official_ssr,
-                    as_of_date=received.astimezone(_NY_TZ).date(),
-                    generated_at_utc=received.isoformat(),
-                    official=self._official_ssr,
-                )
+                try:
+                    save_persisted_ssr_active_map(
+                        self.ssr_state_path,
+                        self._official_ssr,
+                        as_of_date=received.astimezone(_NY_TZ).date(),
+                        generated_at_utc=received.isoformat(),
+                        official=self._official_ssr,
+                    )
+                except (OSError, ValueError):
+                    LOG.exception("Could not persist official SSR for %s, retaining in memory", sym)
 
     def mark_status_gap(self, at: datetime) -> None:
         if _parse_utc_iso_opt(at) is None:

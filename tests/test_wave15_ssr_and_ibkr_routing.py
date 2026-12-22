@@ -314,6 +314,9 @@ def test_pretrade_ssr_short_gate_sim_parity_and_inverse_hedge_routing(tmp_path: 
         origin="DIRECT_SHORT_ETB",
         ssr_active=True,
         best_bid=Decimal("90.00"),
+        best_ask=Decimal("90.02"),
+        now_s=rule.NOW.timestamp(),
+        quote_time=rule.NOW,
     )
     assert blocked is None
     assert lane.counters.get("ssr_short_entry_blocks") == 1
@@ -330,6 +333,9 @@ def test_pretrade_ssr_short_gate_sim_parity_and_inverse_hedge_routing(tmp_path: 
         entry_limit_override=Decimal("90.01"),
         ssr_active=True,
         best_bid=Decimal("90.00"),
+        best_ask=Decimal("90.02"),
+        now_s=rule.NOW.timestamp(),
+        quote_time=rule.NOW,
     )
     assert admitted is not None
     assert Decimal(str(admitted["limit_price"])) == Decimal("90.01")
@@ -344,9 +350,11 @@ def test_pretrade_ssr_short_gate_sim_parity_and_inverse_hedge_routing(tmp_path: 
         ref_price=Decimal("90.00"),
         session="RTH",
         origin="DIRECT_SHORT_ETB",
-        now_utc=datetime(2026, 12, 7, 15, 0, tzinfo=UTC),
+        now_utc=rule.NOW,
         ssr_active=True,
         best_bid=Decimal("90.00"),
+        best_ask=Decimal("90.02"),
+        quote_time=rule.NOW,
     )
     assert ibkr_refused["admitted"] is False
     assert ibkr_refused["reason"] == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
@@ -690,7 +698,8 @@ def test_r2_p1_passive_short_repeg_and_pyramid_addon_blocked_under_ssr(tmp_path:
     )
     assert outcome == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
     assert len(spy.replaced) == 0
-    assert lane.counters.get("ssr_short_entry_blocks") == 1
+    assert not lane.counters.get("ssr_short_entry_blocks")
+    assert repeg.completed and lane.counters["SSR_REPRICE_SKIPPED"] == 1
 
     # 2. House-money short pyramid add-on (collared IOC below NBB) -> BLOCKED under SSR!
     guard = Guard(
@@ -714,7 +723,9 @@ def test_r2_p1_passive_short_repeg_and_pyramid_addon_blocked_under_ssr(tmp_path:
         lane,
         guard,
         session="RTH",
-        now_utc=datetime(2026, 12, 7, 15, 0, tzinfo=UTC),
+        now_utc=rule.NOW,
+        quote_time=rule.NOW,
+        best_ask=Decimal("96.02"),
         quote_price=Decimal("96.00"),
         spread_bps=Decimal("2"),
         best_bid=Decimal("96.00"),
@@ -919,7 +930,7 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
         initial_limit_price=Decimal("96.05"),
         current_limit_price=Decimal("96.05"),
         hard_limit_price=Decimal("95.80"),
-        max_repegs=1,
+        max_repegs=3,
         cadence_secs=0.0,
         last_repeg_mono=0.0,
         ssr_active=False,  # Deliberately False; must be discovered via shared evidence_dir!
