@@ -1,13 +1,17 @@
 """Offline NATR observations. Nothing in these fields selects a price or an order."""
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests import test_paper_lane_strategy_assignment as strategy
 from tests import test_scanner_feedback_policy_snapshot as fixtures
 
+from tier0_sota.live import execution as ex
+from tier0_sota.live import paper_farm as farm
 from tier0_sota.live import scanner
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
@@ -126,3 +130,89 @@ def test_short_fallback_skipped_bar_and_unscored_discovery():
     assert obs["natr_status"] == "short" and obs["natr_invalid_bars"] == 1
     assert scanner._natr_observation(bars, None)["natr_cause"] == "invalid_bars"
     assert scanner._natr_observation(bars, None, evaluated=False)["natr_cause"] == "not_evaluated"
+
+
+def _journal(lane):
+    with ex.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        columns = (*FIELDS, "natr_width_source")
+        record = db.execute(
+            "SELECT natr_status,natr_valid_bars,natr_invalid_bars,natr_gaps,natr_cause,"
+            "natr_width_source FROM paper_entry_decisions"
+        ).fetchone()
+        assert record
+        return dict(zip(columns, record, strict=True))
+
+
+@pytest.mark.parametrize("source", ["row", "fixed_0.015", "conviction_signal"])
+def test_width_source(tmp_path, source):
+    paper, _ = strategy._make_farm(tmp_path)
+    measured = source == "row"
+    obs = scanner._natr_observation(
+        _bars(14, "clean") if measured else [], 0.3 if measured else None
+    )
+    row = dict(obs, last_price=50, natr_pct=0.015 if measured else None)
+    signal = strategy.signal("IBM", natr_pct="0.024") if source == "conviction_signal" else None
+    plan = farm.resolve_lane_entry_plan(
+        paper.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="RTH",
+        market_rows={"IBM": row},
+        signal=signal,
+        now_s=NOW.timestamp(),
+    )
+    assert plan and plan.natr_pct == D("0.024" if signal else "0.015")
+    lane = paper.lanes[plan.account]
+    result = lane.submit_guarded_entry(
+        symbol="IBM",
+        side="LONG",
+        ref_price=plan.ref_price,
+        natr_pct=plan.natr_pct,
+        entry_plan=plan,
+        now_s=NOW.timestamp(),
+    )
+    assert result
+    expected = obs | {"natr_width_source": source}
+    assert _journal(lane) == expected
+    assert {k: result[k] for k in expected} == expected
+    assert not set(expected).intersection(plan.model_dump())
+    assert D(str(lane.trading_client.submitted_requests[0].stop_loss.stop_price)) == plan.stop_price
+
+
+@pytest.mark.parametrize("ibkr", [True, False])
+@pytest.mark.parametrize("present", [True, False])
+def test_burst_record(tmp_path, ibkr, present):
+    paper, _ = strategy._make_farm(tmp_path)
+    obs = scanner._natr_observation(_bars(3, "middle") if present else [], 0.3 if present else None)
+    row = dict(obs, symbol="ABC", side="LONG", last_price=90, natr_pct=0.015 if present else None)
+    out = paper.dispatch_high_throughput(
+        [row], macro_regime=1, session="RTH", include_ibkr=ibkr, now_s=NOW.timestamp()
+    )
+    (result,) = out["admitted"]
+    assert (result["account"] == farm.IBKR_PAPER_ACCOUNT) is ibkr
+    expected = obs | {"natr_width_source": "row" if present else "fixed_0.015"}
+    assert {k: result[k] for k in expected} == expected
+    if not ibkr:
+        assert _journal(paper.lanes[result["account"]]) == expected
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_adoption(tmp_path, present):
+    from tests.test_live_tiers import FaultInjectingAlpacaSim
+
+    sims = {a: FaultInjectingAlpacaSim(session="RTH") for a in farm.ALPACA_LANE_PROFILES}
+    paper = farm.PaperFarmCoordinator(tmp_path, alpaca_clients=sims, auto_wire_ibkr_submitter=False)
+    account = next(iter(sims))
+    sims[account].open_position("ABC", 2, "90")
+    sims[account].set_price("ABC", "90.20")
+    obs = scanner._natr_observation(
+        _bars(13, "clean") if present else [], 0.25 if present else None
+    )
+    rows = {"ABC": dict(obs, natr_pct=0.015 if present else None)}
+    (guard,) = ex.adopt_unmanaged_broker_positions(
+        paper, {}, session="RTH", movers_by_symbol=rows, now_utc=NOW, attach_stops=False
+    )
+    assert guard.natr == D("0.015")
+    assert _journal(paper.lanes[account]) == obs | {
+        "natr_width_source": "row" if present else "fixed_0.015"
+    }

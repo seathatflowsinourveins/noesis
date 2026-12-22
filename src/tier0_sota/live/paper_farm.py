@@ -1697,7 +1697,38 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     # Only prospective decisions with explicit evidence can qualify for dossier merit.
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS dossier_hypothesis_id TEXT",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS scan_id TEXT",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS natr_status VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS natr_valid_bars INTEGER",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS natr_invalid_bars INTEGER",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS natr_gaps INTEGER",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS natr_cause VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS natr_width_source VARCHAR",
 )
+
+
+_DEFAULT_NATR = Decimal("0.015")
+
+
+def _entry_natr(row: Mapping[str, Any] | None, source: str) -> dict[str, Any]:
+    """Copy only journal-safe observations. Legacy scans cannot attest bar counts."""
+    row = row or {}
+    if source == "row" and row.get("_natr_defaulted") is True:
+        source = "fixed_0.015"
+    status = row.get("natr_status")
+    cause = row.get("natr_cause")
+    return {
+        "natr_status": status
+        if status in ("measured", "short", "invalid_bars", "none")
+        else "none",
+        **{
+            k: v if type(v := row.get(k)) is int and 0 <= v < 2**31 else None
+            for k in ("natr_valid_bars", "natr_invalid_bars", "natr_gaps")
+        },
+        "natr_cause": cause
+        if isinstance(cause, str)
+        else (None if status == "measured" else "unavailable"),
+        "natr_width_source": source,
+    }
 
 
 class _DecisionLineage(TypedDict, total=False):
@@ -4855,6 +4886,11 @@ class PaperLaneEntryPlan(BaseModel):
     live_execution_enabled: Literal[False] = False
 
     @cached_property
+    def _natr(self) -> dict[str, Any]:
+        """Keep the observation out of plan equality and serialized strategy assignments."""
+        return {}
+
+    @cached_property
     def _sizing(self) -> dict[str, Any]:
         """Keep observation metadata out of the admission journal and model equality."""
         return {}
@@ -4910,6 +4946,17 @@ def _paper_lane_available(lane: AlpacaPaperLane | IbkrPaperAdapter, now_s: float
     if lane.paper_only is not True or lane.live_execution_enabled is not False:
         raise PermissionError(_NON_PAPER_REFUSAL)
     return lane.daily_breaker_allows_entry() and _lane_exit_reserve_intact(lane, now_s)
+
+
+def _paper_entry_natr(
+    plan: PaperLaneEntryPlan | None, width: Decimal, row: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    if plan and plan._natr:
+        return plan._natr
+    # Identity distinguishes an omitted width from an explicit row value of exactly 0.015.
+    return _entry_natr(
+        row, "fixed_0.015" if width is _DEFAULT_NATR else ("row" if row is not None else "caller")
+    )
 
 
 def _paper_scanner_rows(
@@ -6934,10 +6981,15 @@ def resolve_lane_entry_plan(
     if symbol_lock is not None and {source, target}.intersection(symbol_lock.snapshot()):
         return None
     raw_natr = row.get("natr_pct")
+    width_source = "row" if raw_natr is not None else "fixed_0.015"
     if raw_natr is None and eff_signal is not None:
         if target != source:
             return None  # Never apply the underlying NATR to a different instrument.
         raw_natr = eff_signal.natr_pct
+        if signal is not None:
+            width_source = "conviction_signal"
+        elif early_second_signal and "natr_pct" not in row and early_second_signal.natr_pct:
+            width_source = "early_second_signal"
     natr = _to_finite_decimal(raw_natr if raw_natr is not None else "0.015", "natr_pct")
     selected_lane: AlpacaPaperLane | None = None
     combined_row = dict(src_row) | dict(row)
@@ -7456,6 +7508,7 @@ def resolve_lane_entry_plan(
         excluded_from_fit=True,
     )
     if eff_env == "PAPER":
+        plan._natr.update(_entry_natr(row, width_source))
         plan._sizing.update(
             basis.sizing(
                 plan_time,
@@ -8809,7 +8862,8 @@ class AlpacaPaperLane:
         symbol: str,
         side: rk.Side,
         ref_price: Decimal,
-        natr_pct: Decimal = Decimal("0.015"),
+        natr_pct: Decimal = _DEFAULT_NATR,
+        natr_row: Mapping[str, Any] | None = None,
         arrival_price: Decimal | None = None,
         annual_borrow_rate: Decimal | None = None,
         prior_close: Decimal | None = None,
@@ -9325,6 +9379,9 @@ class AlpacaPaperLane:
         )
 
         request = LimitOrderRequest(**req_kw)
+        observation = (
+            _paper_entry_natr(entry_plan, natr_pct, natr_row) if self.environment == "PAPER" else {}
+        )
         entry_params = (
             client_order_id,
             sym,
@@ -9375,6 +9432,7 @@ class AlpacaPaperLane:
             eff_fb_would_block,
             _lineage_id(dossier_hypothesis_id),
             _lineage_id(scan_id),
+            *(observation.values() if observation else (None,) * 6),
         )
         entry_sql = (
             "INSERT INTO paper_entry_decisions "
@@ -9385,9 +9443,10 @@ class AlpacaPaperLane:
             "auto_buy_mode,lane_aggressiveness_profile,mode4_subpattern,buy_vol_source,"
             "consec_buyin_bars,potential_priority_score,parameter_provenance,"
             "observational_postwall_paper,excluded_from_fit,compounding_feedback_status,"
-            "compounding_feedback_observational_would_block,dossier_hypothesis_id,scan_id) "
+            "compounding_feedback_observational_would_block,dossier_hypothesis_id,scan_id,"
+            "natr_status,natr_valid_bars,natr_invalid_bars,natr_gaps,natr_cause,natr_width_source) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         if not self.symbol_lock.try_claim(sym, self.account):
             return None
@@ -9507,6 +9566,7 @@ class AlpacaPaperLane:
         return {
             **sizing,
             **({"ssr_tag": ssr_tag} if ssr_tag else {}),
+            **observation,
             "broker_order_id": broker_order_id,
             "client_order_id": client_order_id,
             "status": order_status,
@@ -10863,7 +10923,8 @@ class IbkrPaperAdapter:
         symbol: str,
         side: rk.Side,
         ref_price: Decimal,
-        natr_pct: Decimal = Decimal("0.015"),
+        natr_pct: Decimal = _DEFAULT_NATR,
+        natr_row: Mapping[str, Any] | None = None,
         session: str = "RTH",
         origin: str = "AUTO_ENTRY",
         now_s: float | None = None,
@@ -11020,6 +11081,7 @@ class IbkrPaperAdapter:
             "origin": origin,
             "is_exit": is_exit,
             **({} if is_exit else _ibkr_policy_tags(entry_plan)),
+            **({} if is_exit else _paper_entry_natr(entry_plan, natr_pct, natr_row)),
             **({"plan_only": True} if entry_plan is not None else {}),
             "trailing_schedule": sched,
             "entry_order_type": "LIMIT" if (is_ext or not is_exit) else "MARKET",
@@ -11042,7 +11104,7 @@ class IbkrPaperAdapter:
         symbol: str,
         side: rk.Side,
         ref_price: Decimal,
-        natr_pct: Decimal = Decimal("0.015"),
+        natr_pct: Decimal = _DEFAULT_NATR,
         session: str = "OVERNIGHT",
         origin: str = "AUTO_ENTRY",
         entry_plan: PaperLaneEntryPlan | None = None,
@@ -11210,6 +11272,7 @@ class IbkrPaperAdapter:
         return (
             sizing
             | res
+            | (_paper_entry_natr(entry_plan, natr_pct) if res.get("admitted") is True else {})
             | _ibkr_policy_tags(
                 entry_plan,
                 res.get("reason") if res.get("admitted") is False else None,
@@ -12344,6 +12407,16 @@ class PaperFarmCoordinator:
             environment=self.environment,
         )
 
+        if (
+            plan
+            and raw is None
+            and signal
+            and plan._natr.get("natr_width_source") == "conviction_signal"
+        ):
+            # A conviction signal built here took the item's width or the fixed fallback.
+            plan._natr["natr_width_source"] = (
+                "row" if _first_optional_decimal(opp_row, "natr_pct") else "fixed_0.015"
+            )
         if plan and self.environment == "PAPER" and grand_opportunity is not None:
             raw_volume = merged_row.get("volume_breakpoint")
             volume = raw_volume if isinstance(raw_volume, Mapping) else {}
@@ -12525,12 +12598,12 @@ class PaperFarmCoordinator:
                     natr_d = (
                         _to_finite_decimal(target["natr_pct"], "natr_pct")
                         if target.get("natr_pct") is not None
-                        else Decimal("0.015")
+                        else _DEFAULT_NATR
                     )
                 except (InvalidOperation, ValueError):
-                    natr_d = Decimal("0.015")
+                    natr_d = _DEFAULT_NATR
                 if natr_d < _DEC_ZERO:
-                    natr_d = Decimal("0.015")
+                    natr_d = _DEFAULT_NATR
                 target_ssr_ht = side == "SHORT" and (
                     is_row_ssr_active(target, symbol=target_sym, now_utc=ts_i_utc)
                     or is_row_ssr_active(item, symbol=target_sym, now_utc=ts_i_utc)
@@ -12547,6 +12620,7 @@ class PaperFarmCoordinator:
                         side=side,
                         ref_price=px,
                         natr_pct=natr_d,
+                        natr_row=target,
                         session=session,
                         origin=origin,
                         now_s=ts_i,
@@ -12569,6 +12643,7 @@ class PaperFarmCoordinator:
                             side=side,
                             ref_price=px,
                             natr_pct=natr_d,
+                            natr_row=target,
                             session=session,
                             origin=origin,
                             now_s=ts_i,

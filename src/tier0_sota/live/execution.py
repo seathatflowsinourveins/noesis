@@ -112,6 +112,7 @@ from tier0_sota.live.paper_farm import (
     _duckdb_filename,
     _ensure_entry_decisions_quarantine_table,
     _ensure_entry_decisions_table,
+    _entry_natr,
     _entry_refusal_http,
     _feedback_notional,
     _lane_exit_reserve_intact,
@@ -325,6 +326,7 @@ def _merge_scanner_candidate_rows(
                     natr_ok = False
             if not natr_ok:
                 item["natr_pct"] = 0.015
+                item["_natr_defaulted"] = True
             rows[sym] = item
     for row in rows.values():
         lineage = _decision_lineage(row, doc)
@@ -18141,10 +18143,12 @@ def adopt_unmanaged_broker_positions(
             mover = movers.get(sym, {})
             raw_natr = mover.get("natr_pct")
             natr_d = Decimal("0.015")
+            width_source = "fixed_0.015"
             if raw_natr not in (None, "", 0) and not isinstance(raw_natr, bool):
                 cand_natr = Decimal(str(raw_natr))
                 if cand_natr.is_finite() and cand_natr > Decimal("0"):
                     natr_d = cand_natr
+                    width_source = "row"
             raw_spread = mover.get("spread_bps")
             spread_d = Decimal("5") if active_session == "RTH" else Decimal("8")
             if raw_spread not in (None, "") and not isinstance(raw_spread, bool):
@@ -18269,8 +18273,10 @@ def adopt_unmanaged_broker_positions(
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                     "annual_rate,prior_close,initial_stop,natr_pct,active_stop,exit_triggered,"
                     "adopted_external,entry_authority,entry_qty,adoption_anchor_price,"
-                    "dossier_hypothesis_id,scan_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "dossier_hypothesis_id,scan_id,natr_status,natr_valid_bars,natr_invalid_bars,"
+                    "natr_gaps,natr_cause,natr_width_source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, ?, ?, ?, ?)",
                     (
                         cid,
                         sym,
@@ -18291,6 +18297,11 @@ def adopt_unmanaged_broker_positions(
                         anchor_px,
                         None,
                         None,
+                        *(
+                            _entry_natr(mover, width_source).values()
+                            if lane.environment == "PAPER"
+                            else (None,) * 6
+                        ),
                     ),
                 )
             if active_session != "RTH":
@@ -21315,6 +21326,7 @@ def admit_pending_reverse_on_tick(
     rev_cal_trail = pending_rev.calibrated_min_trailing_pct
     plan = None
     target_natr = pending_rev.natr_pct
+    width_source = "source_guard"
     target_spread_bps = (
         (ask - bid) * Decimal("20000") / (bid + ask) if (bid + ask) > 0 else pending_rev.spread_bps
     )
@@ -21325,6 +21337,7 @@ def admit_pending_reverse_on_tick(
                 parsed_natr = Decimal(str(raw_target_natr))
                 if parsed_natr.is_finite() and parsed_natr > 0:
                     target_natr = parsed_natr
+                    width_source = "row"
         if rev_cal_trail is None:
             rev_cal_trail = _parse_calibrated_min_trailing_pct(
                 _load_calibration_trails_from_dir(manifest_dir).get(eff_sym)
@@ -21357,6 +21370,7 @@ def admit_pending_reverse_on_tick(
             or (ibkr_short and plan.account != IBKR_PAPER_ACCOUNT)
         ):
             return False, "PAPER_ASSIGNMENT_UNAVAILABLE"
+        plan._natr.update(_entry_natr(target_row, width_source))
         if plan.account == IBKR_PAPER_ACCOUNT:
             pending_reverses[sym] = replace(pending_rev, strategy_assignment=plan)
             if not farm.ibkr.is_submitter_ready(now_utc=now):
@@ -29289,6 +29303,7 @@ def submit_confirmed_tv_preset_paper(
 
         annual_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)))
         mover = _lookup_mover_entry(manifest_dir, sym)
+        observation = _entry_natr(mover, "confirmed_preset")
         lineage = _verified_preset_lineage(validated.get("momentum_trigger_reason") or {}, mover)
         prior_close = _mover_prior_close(mover)
         if origin.startswith("INVERSE_HEDGE_") and prior_close is None:
@@ -29325,8 +29340,9 @@ def submit_confirmed_tv_preset_paper(
                 "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                 "annual_rate,prior_close,initial_stop,natr_pct,strategy_assignment,"
                 "taken_under_paper_breaker_override,entry_qty,dossier_hypothesis_id,scan_id,"
-                "reconcile_reverse_state) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "reconcile_reverse_state,natr_status,natr_valid_bars,natr_invalid_bars,natr_gaps,"
+                "natr_cause,natr_width_source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     cid,
                     sym,
@@ -29345,6 +29361,7 @@ def submit_confirmed_tv_preset_paper(
                     lineage.get("dossier_hypothesis_id"),
                     lineage.get("scan_id"),
                     json.dumps({"ssr_tag": ssr_tag}) if ssr_tag else None,
+                    *observation.values(),
                 ),
             )
         order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)
@@ -29399,6 +29416,7 @@ def submit_confirmed_tv_preset_paper(
             "dry_run": False,
             "would_submit": False,
             "submitted": True,
+            **observation,
             **paper_feedback_policy_tags(
                 tv_fb_gate,
                 environment="PAPER",
