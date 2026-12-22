@@ -2330,7 +2330,7 @@ def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> Non
             "unverified latest claim",
         ),
         (
-            adr0005_text.replace("`nautilus-trader==2.0.0rc10`", "`nautilus-trader==9.9.9`"),
+            adr0005_text.replace("`nautilus-trader==2.0.0rc11`", "`nautilus-trader==9.9.9`"),
             "nautilus-trader adr=9.9.9",
         ),
         # A582 P2-E distribution binding: substituting an unrelated locked package (mapie==1.6.0)
