@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -20,6 +21,7 @@ from alpaca.trading.enums import AccountStatus, AssetExchange, OrderSide, TimeIn
 from alpaca.trading.models import Asset, TradeAccount
 from alpaca.trading.requests import StopOrderRequest
 from pydantic import ValidationError
+from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim, session_at
 
 from tier0_sota import conviction as conv
@@ -713,6 +715,20 @@ def _adopt(farm: pf.PaperFarmCoordinator, now: datetime) -> execution.Guard:
     return guard
 
 
+def _sync_live_scan(guard: execution.Guard, doc: dict[str, Any]) -> None:
+    path = guard.lane.duckdb_path.parent / "live_whole_market_movers_manifest.json"
+    path.write_text(json.dumps(doc))
+    rows = pf._paper_scanner_rows(doc, {})
+    signature = execution._scan_signature(path)
+    assert signature is not None
+    execution._sync_guard_pyramid_metadata(
+        guard,
+        scan_generation=doc["generated_at_utc"],
+        row_meta=rows.get(guard.symbol),
+        scan_source=(path, signature),
+    )
+
+
 def _scan(
     guard: execution.Guard,
     now: datetime,
@@ -736,6 +752,13 @@ def _scan(
         **borrow,
     }
     doc = {"generated_at_utc": now.isoformat(), "entries": [row], "macro_regime": {"regime": 0}}
+    if guard.lane.environment == "LIVE":
+        _sync_live_scan(guard, doc)
+        with ExitStack() as clock:
+            tiers._anchor_execution_clock(clock, now)
+            req = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now))
+        assert req is not None
+        return req
     rows = pf._paper_scanner_rows(doc, {})
     execution._sync_guard_pyramid_metadata(
         guard, scan_generation=now.isoformat(), row_meta=rows[guard.symbol]
@@ -746,7 +769,10 @@ def _scan(
 
 
 def _trade(guard: execution.Guard, now: datetime, price: Decimal = _PRICE) -> None:
-    assert execution.drive_guard_price(guard, price, session_at(now), trade_ts=now, now_utc=now)
+    with ExitStack() as clock:
+        if guard.lane.environment == "LIVE":
+            tiers._anchor_execution_clock(clock, now)
+        assert execution.drive_guard_price(guard, price, session_at(now), trade_ts=now, now_utc=now)
     if guard.protection_fault_code:
         assert guard.triggered and guard.protection_fault_code == "DEFERRED_STOP_FILLED_UNCOVERED"
 
@@ -760,6 +786,17 @@ def _state(guard: execution.Guard) -> tuple[dict[str, Any], str | None]:
         ).fetchone()
     assert row
     return json.loads(row[0] or "{}"), row[1]
+
+
+def _no_live_signal(
+    guard: execution.Guard, sim: FaultInjectingAlpacaSim, now: datetime, price: Decimal = _PRICE
+) -> None:
+    with ExitStack() as clock:
+        tiers._anchor_execution_clock(clock, now)
+        assert guard._build_extreme_volume_reconcile_input(price, session_at(now)) is None
+    assert guard.reconcile_context is guard.reconcile_scan is None
+    assert not sim.calls("cancel_order_by_id")
+    assert _state(guard)[1] is None
 
 
 def _plain(guard: execution.Guard) -> None:
@@ -777,6 +814,12 @@ def _restart(
     positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
     restored = execution.restore_guards(farm, positions, now_utc=now)[guard.symbol]
     assert restored is not guard and restored.client_id == guard.client_id
+    if restored.lane.environment == "LIVE":
+        pending: dict[str, execution.PendingReverseCandidate] = {}
+        execution._restore_reverse_queue(farm, pending, now_utc=now)
+        assert not pending and not restored.reverse_armed_here
+        assert restored.reconcile_context is restored.reconcile_scan is None
+        assert _state(restored)[1] is None
     return restored
 
 
@@ -899,6 +942,21 @@ def _check_borrow_evidence_expires(tmp_path: pathlib.Path, now: datetime, live: 
         assert req.etb_available is live
     _scan(guard, now, {**_ETB, "etb_available": False}, broken=False)
     assert guard.reconcile_context
+    if live:
+        for row in ({}, _ETB, None):
+            _scan(guard, now, {**_ETB, "etb_available": True}, broken=False)
+            _sync_live_scan(
+                guard,
+                {
+                    "generated_at_utc": now.isoformat(),
+                    "entries": [] if row is None else [{"symbol": guard.symbol, **row}],
+                    "macro_regime": {"regime": 0},
+                },
+            )
+            _trade(guard, now)
+            _no_live_signal(guard, sim, now)
+            assert not guard.triggered and not sim.calls("submit_order")
+        return
     evidence = dict(guard.reconcile_context)
     for row in ({}, _ETB):
         execution._sync_guard_pyramid_metadata(guard, scan_generation="next", row_meta=row)
@@ -929,10 +987,13 @@ def _check_borrow_recovery(
         "entries": [] if case == "row_gone" else [row],
         "macro_regime": {"regime": 0},
     }
-    rows = pf._paper_scanner_rows(doc, {})
-    execution._sync_guard_pyramid_metadata(
-        guard, scan_generation=generation, row_meta=rows.get(guard.symbol)
-    )
+    if live:
+        _sync_live_scan(guard, doc)
+    else:
+        rows = pf._paper_scanner_rows(doc, {})
+        execution._sync_guard_pyramid_metadata(
+            guard, scan_generation=generation, row_meta=rows.get(guard.symbol)
+        )
     verified = case in {"current", "upgrade"}
     saved = _state(guard)
     positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
@@ -941,12 +1002,15 @@ def _check_borrow_recovery(
     )[guard.symbol]
     # A coverage pass or startup can be followed by a trade before any further scan sync.
     price = Decimal(99)
-    req = restored._build_extreme_volume_reconcile_input(price, session_at(now), now_utc=now)
-    _trade(restored, now, price)
     if live:
+        _no_live_signal(restored, sim, now, price)
+        _trade(restored, now, price)
+        _no_live_signal(restored, sim, now, price)
         assert not restored.triggered and not sim.calls("submit_order")
         assert _state(restored) == saved
         return
+    req = restored._build_extreme_volume_reconcile_input(price, session_at(now), now_utc=now)
+    _trade(restored, now, price)
     (order,) = sim.inspect_orders()
     sim.fill(order.id)
     assert sim.inspect_position(guard.symbol) is None
@@ -1005,8 +1069,14 @@ def _check_climax_age(
     stamp = now - timedelta(seconds=seconds)
     _scan(guard, stamp, {})
     assert guard.reconcile_context
+    if live:
+        assert "generated_at_utc" not in guard.reconcile_context
     if age == "legacy":
         guard.reconcile_context.pop("generated_at_utc", None)
+    elif live and age == "invalid":
+        assert guard.reconcile_scan
+        doc = json.loads(guard.reconcile_scan[0].read_text())
+        _sync_live_scan(guard, {**doc, "generated_at_utc": "bad"})
     elif age == "invalid":
         execution._sync_guard_pyramid_metadata(
             guard,
@@ -1017,6 +1087,8 @@ def _check_climax_age(
         execution._sync_guard_pyramid_metadata(
             guard, scan_generation=(stamp + timedelta(minutes=1)).isoformat(), row_meta=None
         )
+        if live:
+            _no_live_signal(guard, sim, now)
         seconds = 59 * 60
         stamp = now - timedelta(seconds=seconds)
         _scan(guard, stamp, {})
@@ -1029,29 +1101,43 @@ def _check_climax_age(
             farm, positions, existing_guards={symbol: guard}, now_utc=now
         )[symbol]
         execution._sync_guard_pyramid_metadata(guard, scan_generation=None, row_meta=None)
+    if live:
+        # LIVE uses the publication clock. Even the 59-minute replacement has expired.
+        _no_live_signal(guard, sim, now)
     execution._sync_guard_pyramid_metadata(
         guard,
         scan_generation=now.isoformat(),
         row_meta={"symbol": symbol} if age in (3599, 3601) else None,
     )
     before = _state(guard)
-    request = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now), now_utc=now)
+    if live:
+        _no_live_signal(guard, sim, now)
+        request = _scan(guard, now, {}) if age == "return" else None
+    else:
+        request = guard._build_extreme_volume_reconcile_input(_PRICE, session_at(now), now_utc=now)
     # At 60:01 the print itself is only 59:59 after the scan. The loop clock decides.
     stamp_at_trade = now - timedelta(seconds=2) if age == 3601 else now
-    assert execution.drive_guard_price(
-        guard, _PRICE, session_at(now), trade_ts=stamp_at_trade, now_utc=now
-    )
+    with ExitStack() as clock:
+        if live:
+            tiers._anchor_execution_clock(clock, now)
+        assert execution.drive_guard_price(
+            guard, _PRICE, session_at(now), trade_ts=stamp_at_trade, now_utc=now
+        )
     state, intent = _state(guard)
     fresh = age not in ("legacy", "invalid") and -5 <= seconds <= 3600
-    assert (request is not None) is (live or fresh)
-    expected = case != "long" if live else fresh
+    assert (request is not None) is (age == "return" if live else fresh)
+    expected = (age == "return" and case != "long") if live else fresh
     assert guard.triggered is expected
-    assert guard.reconcile_context
     if live:
-        assert "generated_at_utc" not in guard.reconcile_context
+        if age == "return":
+            assert guard.reconcile_context and "generated_at_utc" not in guard.reconcile_context
+        else:
+            _no_live_signal(guard, sim, now)
         assert "climax_evidence_age_seconds" not in state
-    elif age not in ("legacy", "invalid"):
-        assert guard.reconcile_context["generated_at_utc"] == stamp.isoformat()
+    else:
+        assert guard.reconcile_context
+        if age not in ("legacy", "invalid"):
+            assert guard.reconcile_context["generated_at_utc"] == stamp.isoformat()
     if not expected:
         assert not guard.reverse_flatten and not sim.calls("submit_order")
         assert (state, intent) == before
@@ -1076,7 +1162,9 @@ def _check_climax_age(
         assert guard.triggered and [o.id for o in sim.inspect_orders()] == [order.id]
         sim.fill(order.id)
         assert sim.inspect_position(symbol) is None
-        assert bool(_pending(farm, guard, sim.now)) is (case != "long")
+        if live:
+            _no_live_signal(guard, sim, sim.now)
+        assert bool(_pending(farm, guard, sim.now)) is (case != "long" and not live)
         if not live:
             assert _state(guard)[0]["climax_evidence_age_seconds"] == seconds
 
@@ -1146,12 +1234,15 @@ def _check_restart_before_and_during_fill(
     if live and not inverse:
         assert _state(guard) == before
         guard = _restart(farm, guard, now)
+        _no_live_signal(guard, sim, now)
         _scan(guard, now, {})
         _trade(guard, now)
         assert _state(guard) == before
         assert not sim.calls("submit_order") and not guard.triggered
         return
     (order,) = sim.inspect_orders()
+    if live:
+        assert guard.reverse_armed_here and _state(guard)[1] is not None
     for partial in (False, True):
         if partial:
             sim.fill_partial(order.id, 1)
@@ -1159,14 +1250,17 @@ def _check_restart_before_and_during_fill(
         _trade(guard, now)
         if inverse:
             assert guard.reverse_candidate and guard.peak_reverse_armed
-            assert _state(guard)[1] is not None
+            if live:
+                _no_live_signal(guard, sim, now)
+            else:
+                assert _state(guard)[1] is not None
         else:
             _plain(guard)
         assert [o.id for o in sim.inspect_orders()] == [order.id]
     sim.fill(order.id)
     assert sim.inspect_position(symbol) is None
     assert len(sim.calls("submit_order")) == 1
-    assert bool(_pending(farm, guard, now)) is inverse
+    assert bool(_pending(farm, guard, now)) is (inverse and not live)
 
 
 def _check_stop_reservation(tmp_path: pathlib.Path, now: datetime, live: bool) -> None:
@@ -1326,6 +1420,8 @@ def _check_fraction_exit(tmp_path: pathlib.Path, now: datetime, live: bool, stop
     sim.fill(order.id)
     guard = _restart(farm, guard, now)
     _trade(guard, now)
+    if live:
+        _no_live_signal(guard, sim, now)
     assert guard.lifecycle_closed
     if not stop:
         _plain(guard)
