@@ -1408,9 +1408,33 @@ def fetch_stock_bars_paginated(
     max_pages: int = 10_000,
     optional: bool = False,
 ) -> dict[str, list[Any]]:
-    """Fetch all `StockBarsRequest` pages without truncating trailing symbols."""
+    """Fetch bars, keeping the original mapping API for enrichment callers."""
+    bars, _ = _fetch_stock_bars_pages(
+        client,
+        request,
+        budgeter=budgeter,
+        page_limit=page_limit,
+        max_pages=max_pages,
+        optional=optional,
+    )
+    return bars
+
+
+def _fetch_stock_bars_pages(
+    client: Any,
+    request: StockBarsRequest,
+    *,
+    budgeter: AlgoTraderPlusBudgeter | None,
+    page_limit: int = 10_000,
+    max_pages: int,
+    optional: bool,
+    raw_fields: bool = False,
+) -> tuple[dict[str, list[Any]], bool]:
+    """Return the bars seen and whether the provider exhausted the requested range."""
+    from alpaca.data.mappings import BAR_MAPPING
+
     if client is None:
-        return {}
+        return {}, False
     eff_budgeter = budgeter or _DEFAULT_MARKET_DATA_BUDGETER
     eff_budgeter.attach_to_client(client)
     eff_page_limit = min(max(1, int(page_limit)), 10_000)
@@ -1430,7 +1454,7 @@ def fetch_stock_bars_paginated(
                 page_params.pop("page_token", None)
             resp = get_fn("/stocks/bars", data=page_params)
             if not isinstance(resp, Mapping):
-                break
+                return out, False
             raw_bars = resp.get("bars")
             if isinstance(raw_bars, Mapping):
                 for raw_sym, items in raw_bars.items():
@@ -1439,12 +1463,16 @@ def fetch_stock_bars_paginated(
                         continue
                     bucket = out.setdefault(sym, [])
                     for item in items:
-                        bucket.append(_coerce_bar_obj(sym, item))
+                        if raw_fields and isinstance(item, dict):
+                            # A malformed low must not discard other triggers on this page.
+                            bucket.append({BAR_MAPPING.get(k, k): v for k, v in item.items()})
+                        else:
+                            bucket.append(_coerce_bar_obj(sym, item))
             next_tok = resp.get("next_page_token")
             if not next_tok:
-                break
+                return out, isinstance(raw_bars, Mapping)
             page_token = str(next_tok)
-        return out
+        return out, False
 
     eff_budgeter.acquire(optional=optional)
     res = client.get_stock_bars(request)
@@ -1453,7 +1481,7 @@ def fetch_stock_bars_paginated(
         data_map = res if isinstance(res, Mapping) else {}
     return {
         str(k).strip().upper(): list(v or ()) for k, v in data_map.items() if str(k or "").strip()
-    }
+    }, not _ga(res, "next_page_token")
 
 
 def fetch_stock_trades_paginated(
@@ -7921,9 +7949,9 @@ class ExtremeMoverScanner:
         # One page per 25 symbols x 390 minutes. A partial page cannot prove clear.
         def read(
             batch: list[str], start: datetime, end: datetime, frame: TimeFrame
-        ) -> Mapping[str, Sequence[Any]]:
-            if self.data_client is None or start >= end:
-                return {}
+        ) -> tuple[dict[str, list[Any]], bool]:
+            if start >= end:
+                return {}, True
             token = _optional_volume.set(True)
             try:
                 req = StockBarsRequest(
@@ -7934,8 +7962,13 @@ class ExtremeMoverScanner:
                     feed=DataFeed.SIP,
                     adjustment=Adjustment.SPLIT,
                 )
-                return fetch_stock_bars_paginated(
-                    self.data_client, req, budgeter=budget, max_pages=1, optional=True
+                return _fetch_stock_bars_pages(
+                    self.data_client,
+                    req,
+                    budgeter=budget,
+                    max_pages=1,
+                    optional=True,
+                    raw_fields=True,
                 )
             except (
                 APIError,
@@ -7947,18 +7980,29 @@ class ExtremeMoverScanner:
                 AttributeError,
             ):
                 LOG.warning("Rule 201 history unavailable for %d symbols", len(batch))
-                return {}
+                return {}, False
             finally:
                 _optional_volume.reset(token)
 
-        refs: Mapping[str, Sequence[Any]] = {}
-        for offset in range(0, len(symbols), 25):
-            batch = list(symbols[offset : offset + 25])
-            if offset % 200 == 0:
-                refs = read(
-                    list(symbols[offset : offset + 200]), first_ref, windows[0][1], TimeFrame.Day
+        # Submit independent pages together. Only this thread merges rows, in input order.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            daily = {
+                i: pool.submit(
+                    read, list(symbols[i : i + 200]), first_ref, windows[0][1], TimeFrame.Day
                 )
-            sessions = [read(batch, start, end, TimeFrame.Minute) for start, end, _ in windows]
+                for i in range(0, len(symbols), 200)
+            }
+            minutes = {
+                i: [
+                    pool.submit(read, list(symbols[i : i + 25]), start, end, TimeFrame.Minute)
+                    for start, end, _ in windows
+                ]
+                for i in range(0, len(symbols), 25)
+            }
+        for offset, pages in minutes.items():
+            batch = symbols[offset : offset + 25]
+            refs, refs_complete = daily[offset // 200 * 200].result()
+            sessions = [page.result() for page in pages]
             for sym in batch:
                 until = active.get(sym)
                 if (official := self._official_ssr.get(sym)) and official >= day:
@@ -7978,24 +8022,40 @@ class ExtremeMoverScanner:
                             None,
                         )
                     )
+                    history, window_complete = sessions[index]
+                    if not index or closes is None:
+                        window_complete &= refs_complete
                     lows: dict[datetime, float] = {}
-                    for bar in sessions[index].get(sym, ()):
+                    for bar in history.get(sym, ()):
                         stamp = _parse_utc_iso_opt(_ga(bar, "timestamp"))
-                        low = _f(_ga(bar, "low"))
+                        low = _safe_finite(_ga(bar, "low"))
                         if (
-                            stamp is not None
-                            and start <= stamp < end
-                            and not (stamp.second or stamp.microsecond)
-                            and math.isfinite(low)
-                            and low > 0
+                            stamp is None
+                            or stamp.second
+                            or stamp.microsecond
+                            or low is None
+                            or low <= 0
                         ):
+                            window_complete = False
+                        elif start <= stamp < end:
                             lows[stamp] = min(low, lows.get(stamp, low))
-                    minutes = int((end - start).total_seconds() / 60)
+                    # Alpaca omits intervals without a qualifying print. An empty session
+                    # still cannot establish that this symbol was represented in the feed.
+                    if start < end and not lows:
+                        window_complete = False
+                    snapshot = (snapshots or {}).get(sym, {})
+                    newest = _parse_utc_iso_opt(snapshot.get("minute_bar_timestamp_utc"))
+                    if newest and start <= newest < end and (not lows or newest >= max(lows)):
+                        low = _safe_finite(snapshot.get("minute_bar_low"))
+                        if newest.second or newest.microsecond or low is None or low <= 0:
+                            window_complete = False
+                        else:
+                            lows[newest] = min(low, lows.get(newest, low))
                     if (
-                        not reference
+                        not window_complete
+                        or not reference
                         or not math.isfinite(reference)
                         or reference <= 0
-                        or len(lows) != minutes
                     ):
                         complete = False
                     minimum = min(lows.values(), default=None)
@@ -8013,7 +8073,6 @@ class ExtremeMoverScanner:
                                 minimum = min(low, minimum or low)
                     if index and snapshots:
                         # A current trade can trigger even before the next closed minute arrives.
-                        snapshot = snapshots.get(sym, {})
                         trade_time = _parse_utc_iso_opt(snapshot.get("latest_trade_timestamp_utc"))
                         price = _f(snapshot.get("last_price"))
                         if (
@@ -8032,6 +8091,7 @@ class ExtremeMoverScanner:
                             "start": start.isoformat(),
                             "end": end.isoformat(),
                             "minutes": len(lows),
+                            "complete": window_complete,
                             "prior_close_date": ref_day.isoformat(),
                             "prior_close": reference,
                             "low": minimum,
@@ -8046,10 +8106,7 @@ class ExtremeMoverScanner:
                     "ssr_source": "official" if official_active else "estimate",
                     "ssr_feed": "cta_status" if official_active else "sip_1m",
                     "ssr_windows": proof,
-                    # A negative estimate is only as current as the last completed minute.
-                    "ssr_as_of_utc": (
-                        now.replace(second=0, microsecond=0) if complete and not until else now
-                    ).isoformat(),
+                    "ssr_as_of_utc": now.isoformat(),
                     "ssr_active": bool(until),
                     "ssr_active_until_date": until.isoformat() if until else None,
                     "ssr_carried_over_t1": until == day,
@@ -8756,6 +8813,7 @@ class ExtremeMoverScanner:
                     "best_ask": ask,
                     "latest_quote_timestamp_utc": lq_time.isoformat() if lq_time else None,
                     "minute_bar_timestamp_utc": mb_time.isoformat() if mb_time else None,
+                    "minute_bar_low": _safe_finite(_ga(mb, "low")),
                     "daily_bar_timestamp_utc": db_time.isoformat() if db_time else None,
                     "pdb_timestamp_utc": pdb_time.isoformat() if pdb_time else None,
                     "pdb_session_date": pdb_day,
@@ -8973,6 +9031,7 @@ class ExtremeMoverScanner:
                 ),
                 "price_observed_at_utc": rec["price_observed_at_utc"],
                 "minute_bar_timestamp_utc": rec.get("minute_bar_timestamp_utc"),
+                "minute_bar_low": rec.get("minute_bar_low"),
                 "daily_bar_timestamp_utc": rec.get("daily_bar_timestamp_utc"),
                 "pdb_timestamp_utc": rec.get("pdb_timestamp_utc"),
                 "pdb_session_date": rec.get("pdb_session_date"),

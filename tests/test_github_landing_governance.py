@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T06:30:43Z",
+        "measured_at": "2026-12-22T07:22:52Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5326,6 +5326,21 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_rule201.py::test_partial_minute_and_rollover",
             "tests/test_rule201.py::test_reader_rechecks_window",
             "tests/test_rule201.py::test_reverse_without_scan_restriction",
+            "tests/test_rule201.py::test_sparse_session[absent-unknown]",
+            "tests/test_rule201.py::test_sparse_session[clear-clear]",
+            "tests/test_rule201.py::test_sparse_session[daily_token-unknown]",
+            "tests/test_rule201.py::test_sparse_session[empty-unknown]",
+            "tests/test_rule201.py::test_sparse_session[failed-unknown]",
+            "tests/test_rule201.py::test_sparse_session[invalid-unknown]",
+            "tests/test_rule201.py::test_sparse_session[invalid_trigger-active]",
+            "tests/test_rule201.py::test_sparse_session[nan-unknown]",
+            "tests/test_rule201.py::test_sparse_session[prior_token-unknown]",
+            "tests/test_rule201.py::test_sparse_session[quota-unknown]",
+            "tests/test_rule201.py::test_sparse_session[token-unknown]",
+            "tests/test_rule201.py::test_sparse_session[token_trigger-active]",
+            "tests/test_rule201.py::test_sparse_session[trigger-active]",
+            "tests/test_rule201.py::test_sparse_snapshot_low",
+            "tests/test_rule201.py::test_sparse_thread_order",
             "tests/test_rule201.py::test_unknown_entry[DIRECT_SHORT_ETB-False]",
             "tests/test_rule201.py::test_unknown_entry[DIRECT_SHORT_ETB-True]",
             "tests/test_rule201.py::test_unknown_entry[PEAK_CLIMAX_AUTO_REVERSE-False]",
@@ -8977,16 +8992,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
             " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
             " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
-            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/mode4-base -p no:xdist"
-            " --tb=short --junitxml=$TMPDIR/delta.xml tests/test_rule201.py"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/sparse-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-sparse.xml tests/test_rule201.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9aad8a1ec6ef6831cda834c141e02de70845e94e2073663bee32f99d6120ce91",
-        "delta_pairs_sha256": "af5a1143bca2a468a5d6e60126481732984b053b9897b4de8748a7bebe3ecfdb",
+        "junit_xml_sha256": "d26db55ef17838fc2331ef28b82d91b288e5c1329b5357a759dc95e629884856",
+        "delta_pairs_sha256": "52fe200eb810ebf7a8713afc62026d6dd06125b54ae24df18ce793c895b728cf",
     },
-    "pair_count": 10829,
-    "pairs_sha256": "25604117cbded1b0517b0ebdfe926d5ee75dd3c0419a1fcdfa04e3b6996b37a5",
-    "provenance_sha256": "e7b9f6239b697319b15e3053979d9ca4a5e6d51221be3f4dec902e898bf0d12b",
+    "pair_count": 10844,
+    "pairs_sha256": "19e0956647959b2f1f46451bc3c54008ae67d6c28ee6691ad0657bff5830dd78",
+    "provenance_sha256": "970fd9d24030b61dc640ce2d3263c896f2cca74f503021b82854a860c0f7aae9",
 }
 
 

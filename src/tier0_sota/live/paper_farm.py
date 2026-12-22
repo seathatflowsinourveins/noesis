@@ -3890,7 +3890,9 @@ def _ssr_clear(row: Mapping[str, Any], sym: str, stamp: datetime) -> bool:
             w["start"] != start.isoformat()
             or w["end"] != end.isoformat()
             or type(w["minutes"]) is not int
-            or w["minutes"] != minutes
+            or w["complete"] is not True
+            or not 0 <= w["minutes"] <= minutes
+            or (minutes > 0 and w["minutes"] == 0)
             or w["prior_close_date"] != prior.isoformat()
             or close is None
             or close <= 0
@@ -3995,12 +3997,10 @@ def resolve_ssr_status(
             ):
                 continue
             stamp = datetime.fromisoformat(doc["generated_at_utc"])
-            cutoff = stamp.replace(second=0, microsecond=0)
             clear = (
-                stamp <= now
-                and 0 <= (now - cutoff).total_seconds() < PAPER_SCANNER_BAR_FRESHNESS_SECS
+                0 <= (now - stamp).total_seconds() < PAPER_SCANNER_BAR_FRESHNESS_SECS
                 and stamp.astimezone(_NY_TZ).date() == day
-                and all(_ssr_clear(r, sym, cutoff) for r in records)
+                and all(_ssr_clear(r, sym, stamp) for r in records)
             )
         except (
             OSError,

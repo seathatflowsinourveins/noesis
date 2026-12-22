@@ -1625,6 +1625,7 @@ def _clear_ssr(now: datetime, symbol: str = "NVDA") -> dict[str, Any]:
             "end": end.isoformat(),
             "prior_close": 100,
             "minutes": int((end - start).total_seconds() / 60),
+            "complete": True,
             "low": 98 if end > start else None,
             "prior_close_date": day.isoformat(),
         }
@@ -1637,7 +1638,7 @@ def _clear_ssr(now: datetime, symbol: str = "NVDA") -> dict[str, Any]:
             symbol: {
                 "ssr_symbol": symbol,
                 "ssr_source": "estimate",
-                "ssr_as_of_utc": now.replace(second=0, microsecond=0).isoformat(),
+                "ssr_as_of_utc": now.isoformat(),
                 "ssr_windows": windows,
                 "ssr_status": "clear",
                 "ssr_feed": "sip_1m",

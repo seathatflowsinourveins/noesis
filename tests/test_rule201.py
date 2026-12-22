@@ -1,6 +1,7 @@
 """Offline Rule 201 scan, recovery and order-boundary contracts."""
 
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -71,6 +72,11 @@ def test_window(drop: datetime, expected: str) -> None:
 def test_partial_minute_and_rollover() -> None:
     bars = Bars()
     scanner = scan.ExtremeMoverScanner(data_client=bars)
+    before = scanner._ssr_evidence(["ABC"], OPEN + timedelta(seconds=59), {"ABC": 100}, {}, False)[
+        "ABC"
+    ]
+    assert before["ssr_status"] == "clear"
+    assert before["ssr_windows"][1]["minutes"] == 0 and len(bars.calls) == 2
     quote = {"ABC": {"latest_trade_timestamp_utc": NOW.isoformat(), "last_price": 90}}
     assert (
         scanner._ssr_evidence(["ABC"], NOW, {"ABC": 100}, {}, False, snapshots=quote)["ABC"][
@@ -123,6 +129,184 @@ def test_clear_requires_fresh_complete_symbol_evidence(tmp_path: Path) -> None:
     assert farm.resolve_ssr_status("ABC", now=NOW, root=tmp_path, active=False) == "active"
 
 
+CLOSE = datetime(2025, 12, 2, 21, tzinfo=UTC)
+
+
+class Sparse:
+    """Exercise the raw response and the page token used by StockHistoricalDataClient."""
+
+    def __init__(self, case: str = "clear") -> None:
+        self.case = case
+        self.requests: list[dict[str, Any]] = []
+
+    def get(self, path: str, data: dict[str, Any]) -> dict[str, Any]:
+        assert path == "/stocks/bars"
+        self.requests.append(data)
+        start = datetime.fromisoformat(data["start"])
+        daily = str(data["timeframe"]) == "1Day"
+        next_page = None
+
+        def raw(stamp: datetime) -> dict[str, Any]:
+            return {
+                "t": stamp.isoformat(),
+                "o": 98,
+                "h": 101,
+                "l": 95,
+                "c": 100,
+                "v": 100,
+                "n": 1,
+                "vw": 99,
+            }
+
+        if daily:
+            bars = [raw(start)]
+            if self.case == "daily_token":
+                next_page = "more"
+        else:
+            assert datetime.fromisoformat(data["end"]) == start + timedelta(minutes=389)
+            bars = [raw(start + timedelta(minutes=9 * i)) for i in range(40)]
+            if start.date() != CLOSE.date() and self.case == "prior_token":
+                next_page = "more"
+            if start.date() == CLOSE.date():
+                if self.case in ("trigger", "token_trigger", "invalid_trigger") and data[
+                    "symbols"
+                ].startswith("ABC"):
+                    bars[7]["l"] = 90
+                if self.case in ("token", "token_trigger"):
+                    next_page = "more"
+                if self.case == "invalid":
+                    bars[19]["l"] = 0
+                if self.case == "nan":
+                    bars[19]["l"] = float("nan")
+                if self.case in ("absent", "invalid_trigger"):
+                    del bars[19]["l"]
+                if self.case == "empty":
+                    bars.clear()
+                if self.case == "failed":
+                    raise OSError("unavailable")
+        return {"bars": {s: bars for s in data["symbols"].split(",")}, "next_page_token": next_page}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("clear", "clear"),
+        ("trigger", "active"),
+        ("token", "unknown"),
+        ("token_trigger", "active"),
+        ("invalid_trigger", "active"),
+        ("prior_token", "unknown"),
+        ("daily_token", "unknown"),
+        ("invalid", "unknown"),
+        ("absent", "unknown"),
+        ("nan", "unknown"),
+        ("empty", "unknown"),
+        ("failed", "unknown"),
+        ("quota", "unknown"),
+    ],
+)
+def test_sparse_session(tmp_path: Path, case: str, expected: str) -> None:
+    client = Sparse(case)
+    budget = scan.AlgoTraderPlusBudgeter(limit_rpm=1 if case == "quota" else 10000)
+    scanner = scan.ExtremeMoverScanner(data_client=client, market_data_budgeter=budget)
+    row = scanner._ssr_evidence(["ABC"], CLOSE, {"ABC": 100}, {}, False)["ABC"]
+    assert len(client.requests) == (0 if case == "quota" else 3)
+    assert row["ssr_status"] == expected
+    if case in ("clear", "trigger"):
+        assert [(w["minutes"], w["complete"]) for w in row["ssr_windows"]] == [
+            (40, True),
+            (40, True),
+        ]
+    if case in (
+        "token",
+        "token_trigger",
+        "invalid",
+        "absent",
+        "nan",
+        "failed",
+        "quota",
+        "invalid_trigger",
+    ):
+        assert row["ssr_windows"][1]["complete"] is False
+    if case in ("daily_token", "prior_token"):
+        assert row["ssr_windows"][0]["complete"] is False
+    if case == "empty":
+        assert row["ssr_windows"][1]["minutes"] == 0 and not row["ssr_windows"][1]["complete"]
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(
+        json.dumps(
+            {
+                "generated_at_utc": CLOSE.isoformat(),
+                "entries": [dict(row, symbol="ABC")],
+                "ssr_active_symbols": {},
+            }
+        )
+    )
+    assert farm.resolve_ssr_status("ABC", now=CLOSE, root=tmp_path) == expected
+
+
+def test_sparse_snapshot_low(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Client(Sparse):
+        def get_stock_snapshot(self, request: Any) -> Any:
+            return {
+                "ABC": SimpleNamespace(
+                    latest_trade=SimpleNamespace(timestamp=CLOSE, price=99),
+                    latest_quote=SimpleNamespace(timestamp=CLOSE, bid_price=98.99, ask_price=99.01),
+                    minute_bar=SimpleNamespace(timestamp=CLOSE - timedelta(minutes=1), low=89),
+                    previous_daily_bar=SimpleNamespace(timestamp=OPEN, close=100, volume=500000),
+                )
+            }
+
+    monkeypatch.setattr(scan.ExtremeMoverScanner, "_load_nms_universe", lambda *_: {"ABC": "NYSE"})
+    monkeypatch.setattr(scan.ExtremeMoverScanner, "_load_or_fetch_adv20", lambda *_: {})
+    scanner = scan.ExtremeMoverScanner(data_client=Client(), enable_full_market_sweep=True)
+    *_, snapshots = scanner._sweep_full_market_movers(CLOSE, "RTH", scan.DataFeed.SIP)
+    assert snapshots["ABC"]["last_price"] == 99
+    row = scanner._ssr_evidence(["ABC"], CLOSE, {"ABC": 100}, {}, False, snapshots=snapshots)["ABC"]
+    assert row["ssr_status"] == "active"
+    assert row["ssr_windows"][1]["low"] == 89
+    assert row["ssr_windows"][1]["minutes"] == 41
+    for stamp in (CLOSE, CLOSE - timedelta(hours=7)):
+        snapshots["ABC"]["minute_bar_timestamp_utc"] = stamp.isoformat()
+        row = scanner._ssr_evidence(["ABC"], CLOSE, {"ABC": 100}, {}, False, snapshots=snapshots)[
+            "ABC"
+        ]
+        assert row["ssr_status"] == "clear"
+
+
+def test_sparse_thread_order() -> None:
+    class Reordered(Sparse):
+        def __init__(self, delay_today: bool):
+            super().__init__("trigger")
+            self.delay_today = delay_today
+            self.ready = threading.Event()
+            self.done: list[bool] = []
+            self.threads: set[int] = set()
+
+        def get(self, path: str, data: dict[str, Any]) -> dict[str, Any]:
+            self.threads.add(threading.get_ident())
+            result = super().get(path, data)
+            if str(data["timeframe"]) == "1Min" and data["symbols"].startswith("ABC"):
+                today = datetime.fromisoformat(data["start"]).date() == CLOSE.date()
+                if today == self.delay_today:
+                    assert self.ready.wait(timeout=5)
+                self.done.append(today)
+                self.ready.set()
+            return result
+
+    symbols = ["ABC"] + [f"S{i}" for i in range(89)]
+    results = []
+    for delay in (False, True):
+        client = Reordered(delay)
+        scanner = scan.ExtremeMoverScanner(data_client=client)
+        rows = scanner._ssr_evidence(symbols, CLOSE, dict.fromkeys(symbols, 100.0), {}, False)
+        assert client.done == [not delay, delay]
+        assert list(rows) == symbols and len(client.requests) == 9
+        assert 2 <= len(client.threads) <= 4
+        assert [row["ssr_status"] for row in rows.values()] == ["active"] * 25 + ["clear"] * 65
+        results.append(rows)
+    assert results[0] == results[1]
+
+
 @pytest.mark.parametrize("problem", ["gap", "error", "quota"])
 def test_partial_history_cannot_clear(problem: str) -> None:
     class Partial(Bars):
@@ -131,7 +315,7 @@ def test_partial_history_cannot_clear(problem: str) -> None:
                 raise OSError("missing page")
             result = super().get_stock_bars(req)
             if str(req.timeframe) == str(scan.TimeFrame.Minute):
-                result["ABC"].pop()
+                result["ABC"].clear()
             return result
 
     bars = Partial()
@@ -150,7 +334,10 @@ def test_reader_rechecks_window(tmp_path: Path) -> None:
     path = tmp_path / "live_whole_market_movers_manifest.json"
     doc["generated_at_utc"] = NOW.isoformat()
     for key, bad in (
-        ("minutes", 1),
+        ("minutes", 0),
+        ("minutes", 391),
+        ("complete", False),
+        ("complete", 1),
         ("prior_close", None),
         ("prior_close_date", "2025-11-21"),
         ("low", 89),
@@ -168,16 +355,25 @@ def test_reader_rechecks_window(tmp_path: Path) -> None:
     assert (
         farm.resolve_ssr_status("ABC", root=tmp_path, now=NOW + timedelta(seconds=90)) == "unknown"
     )
-    # A late scan cannot make an earlier cutoff look fresh by redating the document.
+    # A scan 59 seconds into a minute has the same 90-second lifetime.
     late = NOW + timedelta(seconds=59)
     scanner = scan.ExtremeMoverScanner(data_client=Bars())
     record = scanner._ssr_evidence(["ABC"], late, {"ABC": 100}, {}, False)["ABC"]
-    assert record["ssr_as_of_utc"] == NOW.isoformat()
-    path.write_text(json.dumps(dict(doc, generated_at_utc=late.isoformat(), entries=[record])))
-    assert farm.resolve_ssr_status("ABC", root=tmp_path, now=late) == "clear"
-    assert (
-        farm.resolve_ssr_status("ABC", root=tmp_path, now=late + timedelta(seconds=31)) == "unknown"
+    assert record["ssr_as_of_utc"] == late.isoformat()
+    path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": late.isoformat(),
+                "entries": [dict(record, symbol="ABC")],
+                "ssr_active_symbols": {},
+            }
+        )
     )
+    for seconds, expected in ((-1, "unknown"), (0, "clear"), (89, "clear"), (90, "unknown")):
+        assert (
+            farm.resolve_ssr_status("ABC", root=tmp_path, now=late + timedelta(seconds=seconds))
+            == expected
+        )
     path.write_text(json.dumps(doc))
     ledger = tmp_path / scan.DEFAULT_SSR_STATE_FILENAME
     ledger.mkdir()
