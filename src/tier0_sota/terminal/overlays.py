@@ -323,6 +323,41 @@ def compute_meta_trend_higher_tf_projection(
     }
 
 
+def _rth_open_vwap(
+    bars: Sequence[Mapping[str, Any]], last: int, timeframe: str | None
+) -> dict[str, Any]:
+    """Keep the most recently opened XNYS session, including its actual closing time."""
+    cal = xcals.get_calendar("XNYS")
+    cutoff = datetime.fromtimestamp(last, tz=UTC)
+    index = int(cal.opens_nanos.searchsorted(last * _NS_PER_S, side="right")) - 1
+    source = f"rth_open_anchor:{_VWAP_SOURCE}"
+    if index < 0 or cutoff.astimezone(_NY_TZ).date() > cal.last_session.date():
+        return {
+            **compute_observed_vwap_series([], source=source),
+            "reason": "NO_SESSION_HAS_OPENED" if index < 0 else "OUTSIDE_XNYS_CALENDAR",
+        }
+
+    opened, closed = cal.session_open_close(cal.sessions[index])
+    start = int(opened.timestamp())
+    end = min(last, int(closed.timestamp()))
+    interval = INTRADAY_INTERVAL_SECONDS.get(timeframe or "1m")
+    unavailable = compute_observed_vwap_series(
+        [], anchor_time_s=start, knowable_at_s=start, source=source
+    )
+    if interval is None:
+        return {**unavailable, "reason": "INTRADAY_BARS_REQUIRED"}
+    expected = range(start, end - interval + 1, interval)
+    if not expected:
+        return {**unavailable, "reason": "NO_CLOSED_RTH_BARS"}
+    by_open = {b["open_s"]: b for b in bars if b["close_s"] - b["open_s"] == interval}
+    missing = [_iso_from_s(t) for t in expected if t not in by_open]
+    if missing:
+        return {**unavailable, "reason": "MISSING_RTH_BARS", "missing_bar_opens": missing}
+    return compute_observed_vwap_series(
+        [by_open[t] for t in expected], anchor_time_s=start, knowable_at_s=start, source=source
+    )
+
+
 def compute_anchored_vwaps(
     bars: Sequence[Mapping[str, Any]],
     *,
@@ -337,9 +372,7 @@ def compute_anchored_vwaps(
     norm = _normalize_bars(bars, asof_ns=asof_ns, timeframe=timeframe)
     out: dict[str, dict[str, Any]] = {}
 
-    # Determine the session before filtering prices and volume. A rejected first
-    # observation of the new day must not expose yesterday's anchor as current.
-    rth_anchor_s: int | None = None
+    # A rejected observation can advance the snapshot but cannot fill a gap.
     if asof_ns is None:
         asof_ns = max(
             (
@@ -350,24 +383,9 @@ def compute_anchored_vwaps(
             ),
             default=0,
         )
-    last = asof_ns // _NS_PER_S
-    if norm and last > 0:
-        day = datetime.fromtimestamp(last, tz=_NY_TZ).date()
-        cal = xcals.get_calendar("XNYS")
-        if cal.first_session.date() <= day <= cal.last_session.date() and cal.is_session(
-            day.isoformat()
-        ):
-            opened = int(cal.session_open(day.isoformat()).timestamp())
-            if opened <= last:
-                rth_anchor_s = opened
-    out["rth_open"] = compute_observed_vwap_series(
-        norm if rth_anchor_s is not None else [],
-        anchor_time_s=rth_anchor_s,
-        knowable_at_s=rth_anchor_s,
-        price_basis="typical_hlc3",
-        volume_basis="bar_volume",
-        source=f"rth_open_anchor:{_VWAP_SOURCE}",
-    )
+    out["rth_open"] = _rth_open_vwap(norm, asof_ns // _NS_PER_S, timeframe)
+    if rth_asof_utc is not None and not asof_ns:
+        out["rth_open"]["reason"] = "INVALID_SNAPSHOT_TIME"
 
     # 2. Confirmed-swing anchor (strictly causal: requires swing_confirm_bars to the right)
     swing_anchor_s: int | None = None

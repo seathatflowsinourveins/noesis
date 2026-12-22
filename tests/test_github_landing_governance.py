@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-22T09:14:28Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5220,6 +5220,20 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_ap"
                 "pends"
             ),
+            "tests/test_terminal_629a.py::test_five_minute_session_counts_only_complete_intervals",
+            "tests/test_terminal_629a.py::"
+            "test_incomplete_session_names_missing_minutes[late-start]",
+            "tests/test_terminal_629a.py::test_incomplete_session_names_missing_minutes[middle]",
+            "tests/test_terminal_629a.py::"
+            "test_incomplete_session_names_missing_minutes[stale-tail]",
+            "tests/test_terminal_629a.py::"
+            "test_last_open_survives_until_next_session[before-next-open]",
+            "tests/test_terminal_629a.py::test_last_open_survives_until_next_session[christmas]",
+            "tests/test_terminal_629a.py::test_last_open_survives_until_next_session[early-close]",
+            "tests/test_terminal_629a.py::test_last_open_survives_until_next_session[midnight]",
+            "tests/test_terminal_629a.py::test_last_open_survives_until_next_session[saturday]",
+            "tests/test_terminal_629a.py::test_next_open_replaces_friday_before_first_close",
+            "tests/test_terminal_629a.py::test_no_observation_has_no_session_anchor",
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_m"
                 "ath_to_immutable_risk_kernel"
@@ -8852,14 +8866,20 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            # The second suite was measured separately. Keep the original suite intact
+            # and replace the local hostname with the same public placeholder.
+            "\nuv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short "
+            "--junitxml=.github/test-durations-delta.xml tests/test_terminal_629a.py "
+            "-k 'last_open_survives or incomplete_session_names or next_open_replaces "
+            "or no_observation_has or five_minute_session_counts'"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "104b4e696b341a17d64d147343f6571fb4a5c0a7f955ce175ec4574383acbb37",
+        "delta_pairs_sha256": "0e3105b2719017be1a2fd100f24cf7975755a622a4252dca66786f8a7a6e7b2f",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10741,
+    "pairs_sha256": "531afe33c2d1ee5b91b10bf30b95687d141d0766e052c1eff1079bda7bf9c81f",
+    "provenance_sha256": "3b5c1dfb7bdc23e969a1297cc8d55bdd6aee7813657001b2c622fdd646b755c3",
 }
 
 

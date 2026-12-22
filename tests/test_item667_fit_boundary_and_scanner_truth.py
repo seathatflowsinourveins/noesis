@@ -1726,8 +1726,8 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
     from tier0_sota.live import scanner
     from tier0_sota.terminal import overlays, router
 
-    # Construct 4 RTH bars (14:30..14:33 UTC -> 10:30..10:33 ET on 2026-10-14).
-    t0 = datetime(2026, 10, 14, 14, 30, tzinfo=UTC)
+    # Construct 4 RTH bars (13:30..13:33 UTC -> 09:30..09:33 ET on 2026-09-16).
+    t0 = datetime(2026, 9, 16, 13, 30, tzinfo=UTC)
     bars = [
         SimpleNamespace(
             timestamp=t0 + timedelta(minutes=0),
@@ -1865,12 +1865,12 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
                 symbol="AAPL",
                 timeframe="1m",
                 bars_by_tf={"1m": repeated},
-                rth_asof_utc=(t0 + timedelta(minutes=4)).isoformat(),
+                rth_asof_utc=(t0 + timedelta(minutes=1)).isoformat(),
             )
             assert primary["session_vwap"]["points"] == observed["points"][:1]
             assert primary["anchored_vwaps"]["rth_open"]["points"] == observed["points"][:1]
 
-    prior = "2026-10-13T20:00:00+00:00"
+    prior = "2026-09-15T20:00:00+00:00"
     for daily, visible in (
         ({"prior_close_utc": prior}, True),
         ({"bar_close_utc": prior}, True),
@@ -1888,7 +1888,7 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
         ({"bar_open_utc": prior, "bar_close_utc": "invalid"}, False),
         ({"bar_open_utc": "invalid", "bar_close_utc": prior}, False),
         ({"time": "invalid", "prior_close_utc": prior}, False),
-        ({"bar_close_utc": "2026-10-13T20:00:00"}, False),
+        ({"bar_close_utc": "2026-09-15T20:00:00"}, False),
         ({"bar_close_utc": prior, "open": 999, "high": 100, "low": 95}, False),
         ({"bar_close_utc": prior, "volume": -1}, False),
         ({"bar_close_utc": prior, "low": 0}, False),
@@ -1896,7 +1896,7 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
         ({"bar_close_utc": prior, "vwap": float("nan")}, False),
         ({"bar_close_utc": prior, "close": 0}, False),
         ({"bar_close_utc": prior, "open": 10**400}, False),
-        ({"bar_close_utc": "2026-10-14T20:00:00+00:00"}, False),
+        ({"bar_close_utc": "2026-09-16T20:00:00+00:00"}, False),
     ):
         with subtests.test(daily=daily):
             feed = {"closed_bars": {"1D": [{"close": 97.5, **daily}]}}
@@ -1971,20 +1971,20 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
     assert invalid["status"] == "UNAVAILABLE"
 
     anchor = t0.isoformat()
-    for knowable in (None, "bad", "2026-10-14T14:32:00"):
+    for knowable in (None, "bad", "2026-09-16T13:32:00"):
         av = overlays.compute_anchored_vwaps(
             closed, catalyst_anchor_utc=anchor, catalyst_knowable_at_utc=knowable
         )
         assert av["known_at_catalyst"]["status"] == "UNAVAILABLE"
         assert not av["known_at_catalyst"]["points"]
-    for day, hour in ((15, 12), (17, 14)):
+    for day, hour in ((17, 12), (19, 14)):
         dt = t0.replace(day=day, hour=hour)
         later = {**closed[0], "timestamp": dt, "bar_close_utc": dt + timedelta(minutes=1)}
         rth = overlays.compute_anchored_vwaps([*closed, later])["rth_open"]
         assert rth["status"] == "UNAVAILABLE"
         assert not rth["points"]
     rth = overlays.compute_anchored_vwaps(closed)["rth_open"]
-    assert rth["anchor_time"] == "2026-10-14T13:30:00+00:00"
+    assert rth["anchor_time"] == "2026-09-16T13:30:00+00:00"
     later_open = t0 + timedelta(days=1)
     rejected = {
         **closed[0],
@@ -2030,7 +2030,7 @@ def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity(
         (end, [{**closed[0], "bar_close_utc": "invalid"}]),
         (end, [{**closed[0], "bar_open_utc": "invalid"}]),
         (end, [{**closed[0], "timestamp": t0.replace(tzinfo=None)}]),
-        (end, [{**closed[0], "bar_close_utc": "2026-10-14T14:31:00"}]),
+        (end, [{**closed[0], "bar_close_utc": "2026-09-16T13:31:00"}]),
     ):
         with subtests.test(snapshot=snapshot, first=rows[0]):
             first = overlays.build_symbol_overlays_bundle(

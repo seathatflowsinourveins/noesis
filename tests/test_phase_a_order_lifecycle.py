@@ -34,9 +34,9 @@ def _et_ns(y: int, m: int, d: int, hh: int, mm: int) -> int:
     return int(datetime(y, m, d, hh, mm, tzinfo=_NY_TZ).astimezone(UTC).timestamp() * 1e9)
 
 
-T0_RTH = _et_ns(2026, 10, 14, 10, 0)
-T0_RTH_TO_AH = _et_ns(2026, 10, 14, 15, 56)  # bars 0-2 RTH (15:57..15:59), bar 3+ AH (16:00+)
-T0_AH = _et_ns(2026, 10, 14, 17, 0)
+T0_RTH = _et_ns(2026, 9, 16, 10, 0)
+T0_RTH_TO_AH = _et_ns(2026, 9, 16, 15, 56)  # bars 0-2 RTH (15:57..15:59), bar 3+ AH (16:00+)
+T0_AH = _et_ns(2026, 9, 16, 17, 0)
 
 
 class _Recorder(SignalExecutionStrategy):
@@ -272,6 +272,8 @@ def test_r28_reversal_entry_never_adds_to_a_position_a_leftover_exit_opened(
     assert s.opened == ["LONG", "SHORT"] and s.entry_max > 0, seen
     if second_exit:
         assert stops == [_ST.FILLED] * 2 and s.by_exit == 1, seen
+        # Without the cache guard only rc11 reaches 397 shares against the 200-share cap
+        # and fails this case. Pinned rc10 stays within the cap with or without the guard.
         assert s.auto_reverses == 0 and flat, seen
     else:
         assert stops[:1] == [_ST.FILLED] and s.by_exit == 0 and s.auto_reverses == 1, seen
