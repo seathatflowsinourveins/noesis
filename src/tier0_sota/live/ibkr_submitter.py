@@ -786,6 +786,7 @@ def build_nautilus_ibkr_order(
     is_exit: bool = False,
     client_id: int = IBKR_NATIVE_CLIENT_ID,
     ts_init_ns: int | None = None,
+    ssr_unknown: bool = False,
 ) -> LimitOrder | StopLimitOrder | StopMarketOrder:
     """Build a native NautilusTrader v2 order enforcing the session venue & outsideRth rules."""
     if not contract.admitted:
@@ -816,6 +817,8 @@ def build_nautilus_ibkr_order(
     nt_tif = TimeInForce.GTC if (is_exit and contract.ibkr_session == "RTH") else TimeInForce.DAY
     ts_ns = ts_init_ns if ts_init_ns is not None else int(datetime.now(UTC).timestamp() * 1e9)
     tags = contract.format_nautilus_tags(is_exit=is_exit)
+    if ssr_unknown and side == "SHORT" and not is_exit:
+        tags.append("SSR_STATUS_UNKNOWN")
     if contract.omit_outside_rth and any("outsideRth" in t or "outside_rth" in t for t in tags):
         raise ValueError(
             "Invariant violation: outsideRth must be omitted when omit_outside_rth=True"
@@ -5060,6 +5063,7 @@ class IbkrNativePaperSubmitter:
         trailing_schedule: str = "baseline",
         limit_collar_bps: float = 50.0,
         reverse_scan_decision: Mapping[str, Any] | None = None,
+        ssr_unknown: bool = False,
     ) -> dict[str, Any]:
         """Submit a guarded IBKR paper entry + executable protection via NautilusTrader adapter."""
         validate_ibkr_paper_endpoint(
@@ -5233,6 +5237,7 @@ class IbkrNativePaperSubmitter:
                 limit_price=limit_price,
                 order_type="LIMIT",
                 is_exit=False,
+                ssr_unknown=ssr_unknown,
                 client_id=self.client_id,
                 ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
             )

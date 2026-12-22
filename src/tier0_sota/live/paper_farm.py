@@ -13,7 +13,6 @@ import json
 import logging
 import math
 import os
-import re
 import tempfile
 import threading
 import time
@@ -3865,7 +3864,209 @@ def resolve_dynamic_confidence_sizing(
     }
 
 
-_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+PAPER_SCANNER_BAR_FRESHNESS_SECS = 90.0
+SSRStatus = Literal["active", "clear", "unknown"]
+
+
+def _ssr_clear(row: Mapping[str, Any], sym: str, stamp: datetime) -> bool:
+    from tier0_sota.live.scanner import _ssr_drop_breached, ssr_windows
+
+    if (
+        row.get("ssr_status") != "clear"
+        or row.get("ssr_symbol") != sym
+        or str(row.get("symbol", sym)).strip().upper() != sym
+        or row.get("ssr_source") != "estimate"
+        or row.get("ssr_feed") != "sip_1m"
+        or row.get("ssr_as_of_utc") != stamp.isoformat()
+        or row.get("ssr_active") is not False
+        or row.get("ssr_active_until_date") is not None
+    ):
+        return False
+    for w, (start, end, prior) in zip(row["ssr_windows"], ssr_windows(stamp), strict=True):
+        minutes = int((end - start).total_seconds() / 60)
+        close = _parse_optional_decimal(w["prior_close"])
+        low = _parse_optional_decimal(w["low"])
+        if (
+            w["start"] != start.isoformat()
+            or w["end"] != end.isoformat()
+            or type(w["minutes"]) is not int
+            or w["minutes"] != minutes
+            or w["prior_close_date"] != prior.isoformat()
+            or close is None
+            or close <= 0
+            or not math.isfinite(float(close))
+            or (
+                (minutes or w["low"] is not None)
+                and (
+                    low is None
+                    or low <= 0
+                    or not math.isfinite(float(low))
+                    or _ssr_drop_breached(float(low), float(close))
+                )
+            )
+        ):
+            return False
+    return True
+
+
+def resolve_ssr_status(
+    symbol: str,
+    *,
+    now: datetime,
+    root: Path | None,
+    active: bool | None = False,
+    row: Mapping[str, Any] | None = None,
+    symbols: Mapping[str, date | str] | None = None,
+    secondary: Path | None = None,
+) -> SSRStatus:
+    """Only a fresh scanner proof clears. Unexpired positive evidence always wins."""
+    from tier0_sota.live.scanner import (
+        DEFAULT_SSR_STATE_FILENAME,
+        _parse_ssr_strict_iso_date,
+        load_persisted_ssr_active_map,
+    )
+
+    sym = symbol.strip().upper()
+    day = now.astimezone(_NY_TZ).date()
+    if active or is_row_ssr_active(
+        row, symbol=sym, ssr_active_until_by_symbol=symbols, now_utc=now
+    ):
+        return "active"
+    clear = False
+    corrupt = any(
+        isinstance(key, str)
+        and key.strip().upper() == sym
+        and _parse_ssr_strict_iso_date(value) is None
+        for key, value in (symbols or {}).items()
+    )
+    if (
+        row
+        and row.get("ssr_active_until_date") is not None
+        and _parse_ssr_strict_iso_date(row["ssr_active_until_date"]) is None
+    ):
+        corrupt = True
+    for directory in dict.fromkeys((root, secondary)):
+        if directory is None:
+            continue
+        try:
+            if sym in load_persisted_ssr_active_map(
+                directory / DEFAULT_SSR_STATE_FILENAME, as_of_date=day
+            ):
+                return "active"
+        except (OSError, ValueError):
+            corrupt = True
+        path = directory / "live_whole_market_movers_manifest.json"
+        try:
+            if not path.exists():
+                continue
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            ledger = doc.get("ssr_active_symbols")
+            if isinstance(ledger, dict):
+                for key, value in ledger.items():
+                    if not key.strip():
+                        corrupt = True
+                    if key.strip().upper() == sym:
+                        if (expiry := _parse_ssr_strict_iso_date(value)) is None:
+                            corrupt = True
+                        elif expiry >= day:
+                            return "active"
+            records = [
+                r
+                for pool in (
+                    "entries",
+                    "first_hint_unusual_volume_movers",
+                    "early_stage_ignition_movers",
+                )
+                for r in (doc.get(pool) or ())
+                if isinstance(r, dict)
+                and str(r.get("symbol")).strip().upper() == sym
+                and any(key in r for key in ("ssr_status", "ssr_active_until_date", "ssr_active"))
+            ]
+            records.extend(
+                v for k, v in doc.get("ssr_by_symbol", {}).items() if k.strip().upper() == sym
+            )
+            if any(is_row_ssr_active(r, symbol=sym, now_utc=now) for r in records):
+                return "active"
+            if (
+                directory != root
+                or doc.get("ssr_state_corrupt")
+                or not isinstance(ledger, dict)
+                or not records
+            ):
+                continue
+            stamp = datetime.fromisoformat(doc["generated_at_utc"])
+            clear = (
+                0 <= (now - stamp).total_seconds() < PAPER_SCANNER_BAR_FRESHNESS_SECS
+                and stamp.astimezone(_NY_TZ).date() == day
+                and all(_ssr_clear(r, sym, stamp) for r in records)
+            )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            OverflowError,
+            RecursionError,
+        ):
+            corrupt = True
+    return "clear" if clear and not corrupt else "unknown"
+
+
+def count_ssr(lane: Any, reason: str, now: datetime) -> None:
+    for key in (reason, f"{reason}:{now.astimezone(_NY_TZ).date()}"):
+        lane.counters[key] = lane.counters.get(key, 0) + 1
+
+
+def ssr_quote_valid(bid: Decimal | None, ask: Decimal | None, stamp: Any, now: datetime) -> bool:
+    if isinstance(stamp, str):
+        try:
+            stamp = datetime.fromisoformat(stamp)
+        except ValueError:
+            return False
+    return (
+        isinstance(stamp, datetime)
+        and stamp.tzinfo is not None
+        and 0 <= (now - stamp).total_seconds() <= 5
+        and isinstance(bid, Decimal)
+        and isinstance(ask, Decimal)
+        and bid.is_finite()
+        and ask.is_finite()
+        and 0 < bid <= ask
+    )
+
+
+def ssr_short_limit(
+    lane: Any,
+    symbol: str,
+    status: SSRStatus,
+    price: Decimal,
+    bid: Decimal | None,
+    ask: Decimal | None,
+    stamp: Any,
+    now: datetime,
+) -> SsrOrderEvaluation:
+    """Use the shared Rule 612 uptick grid. Only unknown PAPER may move an aggressive limit."""
+    if status == "clear":
+        return SsrOrderEvaluation(True, None, "OK")
+    if status == "unknown":
+        if not isinstance(lane, IbkrPaperAdapter) and lane.environment != "PAPER":
+            return SsrOrderEvaluation(False, None, "SSR_STATUS_UNKNOWN")
+        if not ssr_quote_valid(bid, ask, stamp, now):
+            count_ssr(lane, "SSR_NO_QUOTE", now)
+            return SsrOrderEvaluation(False, None, "SSR_NO_QUOTE")
+    decision = evaluate_pretrade_ssr_short_entry(
+        symbol=symbol,
+        side="SHORT",
+        ssr_active=True,
+        order_price=price,
+        best_bid=bid,
+        is_market=False,
+        is_exit=False,
+    )
+    if status == "unknown" and (decision.allowed or decision.repriced_price is not None):
+        return SsrOrderEvaluation(True, decision.repriced_price, "SSR_STATUS_UNKNOWN")
+    return decision
 
 
 def is_row_ssr_active(
@@ -3874,64 +4075,32 @@ def is_row_ssr_active(
     symbol: str | None = None,
     ssr_active_until_by_symbol: Mapping[str, date | str] | None = None,
     now_utc: datetime | None = None,
-    _visited: set[int] | None = None,
 ) -> bool:
-    """Return True if SEC Reg SHO Rule 201 SSR is active today (direct flag or T+1 carry-over)."""
-    cur_et_day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
-    visited = _visited if _visited is not None else set()
-    if isinstance(meta, Mapping) and id(meta) not in visited:
-        visited.add(id(meta))
-        raw_until = meta.get("ssr_active_until_date")
-        parsed_until: date | None = None
-        has_explicit_until = False
-        if isinstance(raw_until, date) and not isinstance(raw_until, datetime):
-            parsed_until = raw_until
-            has_explicit_until = True
-        elif isinstance(raw_until, str) and raw_until.strip():
-            has_explicit_until = True
-            clean_until = raw_until.strip()
-            if _STRICT_ISO_DATE_RE.match(clean_until):
-                try:
-                    parsed_until = date.fromisoformat(clean_until)
-                except ValueError:
-                    parsed_until = None
-        elif raw_until is not None and raw_until != "":
-            has_explicit_until = True
-            parsed_until = None
+    """Legacy positive projection. False alone never authorizes a short."""
+    from tier0_sota.live.scanner import _parse_ssr_strict_iso_date
 
-        if has_explicit_until:
-            if parsed_until is None:
-                return True  # Malformed explicit expiry -> fail closed unconditionally.
-            if cur_et_day <= parsed_until:
-                return True
-            # Outer row carries a valid expired date: skip stale _source_row recursion,
-            # while still checking external ssr_active_until_by_symbol for newer re-triggers.
-        else:
-            if meta.get("ssr_active") is True:
-                return True
-            src_row = meta.get("_source_row")
-            if (
-                isinstance(src_row, Mapping)
-                and id(src_row) not in visited
-                and is_row_ssr_active(src_row, symbol=symbol, now_utc=now_utc, _visited=visited)
-            ):
-                return True
-    if ssr_active_until_by_symbol and symbol:
-        raw_map_val = ssr_active_until_by_symbol.get(symbol.strip().upper())
-        if isinstance(raw_map_val, date) and not isinstance(raw_map_val, datetime):
-            if cur_et_day <= raw_map_val:
-                return True
-        elif isinstance(raw_map_val, str) and raw_map_val.strip():
-            clean_map = raw_map_val.strip()
-            if not _STRICT_ISO_DATE_RE.match(clean_map):
-                return True  # Malformed active-until entry in SSR map -> fail closed.
-            try:
-                if cur_et_day <= date.fromisoformat(clean_map):
-                    return True
-            except ValueError:
-                return True
-        elif raw_map_val is not None and raw_map_val != "":
+    day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
+    if (
+        symbol
+        and ssr_active_until_by_symbol
+        and any(
+            isinstance(key, str)
+            and key.strip().upper() == symbol.strip().upper()
+            and (until := _parse_ssr_strict_iso_date(value)) is not None
+            and until >= day
+            for key, value in ssr_active_until_by_symbol.items()
+        )
+    ):
+        return True
+    visited = set()
+    while isinstance(meta, Mapping) and id(meta) not in visited:
+        visited.add(id(meta))
+        until = _parse_ssr_strict_iso_date(meta.get("ssr_active_until_date"))
+        if until is not None:
+            return until >= day
+        if meta.get("ssr_active") is True or meta.get("ssr_status") == "active":
             return True
+        meta = meta.get("_source_row")
     return False
 
 
@@ -8683,6 +8852,9 @@ class AlpacaPaperLane:
         ssr_active: bool = False,
         best_bid: Decimal | None = None,
         ssr_uptick_exempt: bool = False,
+        best_ask: Decimal | None = None,
+        quote_time: datetime | str | None = None,
+        ssr_root: Path | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -8816,22 +8988,31 @@ class AlpacaPaperLane:
             if ovr_d <= _DEC_ZERO:
                 raise ValueError(f"Invalid entry_limit_override: {entry_limit_override!r}")
             lim_d = min(hard_lim_d, ovr_d) if side == "LONG" else max(hard_lim_d, ovr_d)
-        if side == "SHORT" and ssr_active:
-            ssr_eval = evaluate_pretrade_ssr_short_entry(
-                symbol=sym,
-                side=side,
-                ssr_active=True,
-                order_price=lim_d,
-                best_bid=best_bid,
-                is_market=False,
-                is_exit=False,
-                uptick_exempt=ssr_uptick_exempt,
+        ssr_tag = None
+        if side == "SHORT":
+            if now_s is not None and not math.isfinite(now_s):
+                raise ValueError(f"now_s must be finite, got {now_s!r}")
+            ssr_now = datetime.fromtimestamp(now_s, UTC) if now_s is not None else datetime.now(UTC)
+            status = resolve_ssr_status(
+                sym,
+                now=ssr_now,
+                root=ssr_root or self.manifest_dir,
+                secondary=self.manifest_dir,
+                active=ssr_active,
+            )
+            ssr_eval = ssr_short_limit(
+                self, sym, status, lim_d, best_bid, best_ask, quote_time, ssr_now
             )
             if not ssr_eval.allowed:
-                self.counters["ssr_short_entry_blocks"] = (
-                    self.counters.get("ssr_short_entry_blocks", 0) + 1
-                )
+                if ssr_eval.reason != "SSR_NO_QUOTE":
+                    self.counters["ssr_short_entry_blocks"] = (
+                        self.counters.get("ssr_short_entry_blocks", 0) + 1
+                    )
                 return None
+            if status == "unknown":
+                ssr_tag = ssr_eval.reason
+                lim_d = ssr_eval.repriced_price or lim_d
+                entry_limit_override = lim_d
         # Preserve the immutable 2% cap even at the worst permitted entry fill.
         if entry_plan is not None:
             if entry_limit_override is None and lim_d != entry_plan.limit_price:
@@ -9160,6 +9341,7 @@ class AlpacaPaperLane:
             json.dumps(
                 {
                     "reconcile_reverse_decision": reverse_decision,
+                    **({"ssr_tag": ssr_tag} if ssr_tag else {}),
                     **(
                         {"reverse_scan_decision": reverse_scan_decision}
                         if reverse_scan_decision
@@ -9168,7 +9350,10 @@ class AlpacaPaperLane:
                     **({"pending_entry_cid": client_order_id} if handoff_pending else {}),
                 }
             )
-            if reverse_decision is not None or reverse_scan_decision is not None or handoff_pending
+            if reverse_decision is not None
+            or reverse_scan_decision is not None
+            or handoff_pending
+            or ssr_tag
             else None,
             taken_under_override,
             eff_auto_buy_mode,
@@ -9240,6 +9425,8 @@ class AlpacaPaperLane:
         order_status = str(getattr(order, "status", "SUBMITTED"))
 
         self.counters["orders_submitted"] += 1
+        if ssr_tag:
+            count_ssr(self, ssr_tag, datetime.fromtimestamp(ts_s, UTC))
         self.counters["auto_shorts"] += int(side == "SHORT")
         self.counters["reverses"] += int("REVERSE" in origin)
         self.counters["reentries"] += int("REENTRY" in origin)
@@ -9313,6 +9500,7 @@ class AlpacaPaperLane:
             self._record_order(order_row)
         return {
             **sizing,
+            **({"ssr_tag": ssr_tag} if ssr_tag else {}),
             "broker_order_id": broker_order_id,
             "client_order_id": client_order_id,
             "status": order_status,
@@ -10678,6 +10866,10 @@ class IbkrPaperAdapter:
         entry_plan: PaperLaneEntryPlan | None = None,
         risk_per_trade_pct: Decimal = Decimal("0.0050"),
         max_notional_pct: Decimal = Decimal("0.20"),
+        ssr_active: bool = False,
+        best_bid: Decimal | None = None,
+        best_ask: Decimal | None = None,
+        quote_time: datetime | str | None = None,
     ) -> dict[str, Any] | None:
         """Build the native protected IBKR paper order spec with session-verified routing.
 
@@ -10740,6 +10932,24 @@ class IbkrPaperAdapter:
         )
         if not contract.admitted:
             return None
+        sched, sp_map = eng.select_pooled_trailing_schedule(natr_d)
+        prof_session = "OVERNIGHT" if contract.ibkr_session == "EARLY" else contract.ibkr_session
+        prof = eng.get_session_protection_profile(prof_session, sp_map)
+        is_ext = contract.ibkr_session != "RTH"
+        entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
+        lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
+        ssr_tag = None
+        if not is_exit and side == "SHORT":
+            ref_now = now_utc or datetime.fromtimestamp(ts_s, UTC)
+            status = resolve_ssr_status(sym, now=ref_now, root=self.manifest_dir, active=ssr_active)
+            decision = ssr_short_limit(
+                self, sym, status, lim_d, best_bid, best_ask, quote_time, ref_now
+            )
+            if not decision.allowed:
+                return None
+            if status == "unknown":
+                lim_d = decision.repriced_price or lim_d
+                ssr_tag = decision.reason
         if entry_plan is not None:
             if sym in self.symbol_lock.snapshot() or not _paper_lane_available(self, ts_s):
                 return None
@@ -10752,12 +10962,6 @@ class IbkrPaperAdapter:
                 if not is_exit:
                     self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
                 return None
-        sched, sp_map = eng.select_pooled_trailing_schedule(natr_d)
-        prof_session = "OVERNIGHT" if contract.ibkr_session == "EARLY" else contract.ibkr_session
-        prof = eng.get_session_protection_profile(prof_session, sp_map)
-        is_ext = contract.ibkr_session != "RTH"
-        entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
-        lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
         desired_ibkr_stop = _reanchor_desired_stop_for_limit(
             lim_d,
             side,
@@ -10790,8 +10994,11 @@ class IbkrPaperAdapter:
                 self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
             return None
         tags = contract.format_nautilus_tags(is_exit=is_exit)
+        if ssr_tag:
+            tags.append(ssr_tag)
         return {
             **sizing,
+            **({"ssr_tag": ssr_tag} if ssr_tag else {}),
             "account": IBKR_PAPER_ACCOUNT,
             "lane_id": "IBKR_SMART_24X5",
             "endpoint": f"ibkr://127.0.0.1:{self.port}",
@@ -10840,6 +11047,9 @@ class IbkrPaperAdapter:
         ssr_active: bool = False,
         best_bid: Decimal | None = None,
         ssr_uptick_exempt: bool = False,
+        best_ask: Decimal | None = None,
+        quote_time: datetime | str | None = None,
+        ssr_root: Path | None = None,
         reverse_scan_decision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Submit a guarded paper order natively through the NautilusTrader IBKR submitter."""
@@ -10891,17 +11101,21 @@ class IbkrPaperAdapter:
         is_ext = contract.ibkr_session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
-        if side == "SHORT" and ssr_active:
-            ssr_eval = evaluate_pretrade_ssr_short_entry(
-                symbol=sym,
-                side=side,
-                ssr_active=True,
-                order_price=lim_d,
-                best_bid=best_bid,
-                is_market=False,
-                is_exit=False,
-                uptick_exempt=ssr_uptick_exempt,
+        ssr_tag = None
+        if side == "SHORT":
+            status = resolve_ssr_status(
+                sym,
+                now=ref_now,
+                root=ssr_root or self.manifest_dir,
+                secondary=self.manifest_dir,
+                active=ssr_active,
             )
+            ssr_eval = ssr_short_limit(
+                self, sym, status, lim_d, best_bid, best_ask, quote_time, ref_now
+            )
+            if status == "unknown" and ssr_eval.allowed:
+                ssr_tag = ssr_eval.reason
+                lim_d = ssr_eval.repriced_price or lim_d
             if not ssr_eval.allowed:
                 return {
                     "admitted": False,
@@ -10956,9 +11170,13 @@ class IbkrPaperAdapter:
             trailing_schedule=sched,
             limit_collar_bps=float(prof.limit_collar_bps),
             reverse_scan_decision=reverse_scan_decision,
+            ssr_unknown=bool(ssr_tag),
         )
         self._sync_submitter_counters()
         if res.get("admitted") is True:
+            if ssr_tag and not res.get("idempotent_replay"):
+                count_ssr(self, ssr_tag, ref_now)
+                res["ssr_tag"] = ssr_tag
             if side == "SHORT":
                 self.counters["auto_shorts"] += 1
             if self.is_under_paper_breaker_override:
@@ -12161,9 +12379,10 @@ class PaperFarmCoordinator:
             if not isinstance(plan, PaperLaneEntryPlan):
                 continue
             target = rows[plan.symbol]
-            target_ssr_active = is_row_ssr_active(
-                target, symbol=plan.symbol, now_utc=now_utc
-            ) or is_row_ssr_active(item, symbol=plan.symbol, now_utc=now_utc)
+            target_ssr_active = plan.side == "SHORT" and (
+                is_row_ssr_active(target, symbol=plan.symbol, now_utc=now_utc)
+                or is_row_ssr_active(item, symbol=plan.symbol, now_utc=now_utc)
+            )
             target_best_bid = _parse_optional_decimal(
                 target.get("best_bid")
                 if target.get("best_bid") is not None
@@ -12182,6 +12401,10 @@ class PaperFarmCoordinator:
                         now_utc=now_utc,
                         ssr_active=target_ssr_active,
                         best_bid=target_best_bid,
+                        best_ask=_parse_optional_decimal(
+                            target.get("best_ask", target.get("ask_price"))
+                        ),
+                        quote_time=target.get("latest_quote_timestamp_utc"),
                     )
                     res = sub_res if sub_res.get("admitted") is True else None
                 else:
@@ -12194,6 +12417,12 @@ class PaperFarmCoordinator:
                         natr_pct=plan.natr_pct,
                         entry_plan=plan,
                         now_s=now_s,
+                        ssr_active=target_ssr_active,
+                        best_bid=target_best_bid,
+                        best_ask=_parse_optional_decimal(
+                            target.get("best_ask", target.get("ask_price"))
+                        ),
+                        quote_time=target.get("latest_quote_timestamp_utc"),
                     )
             else:
                 raw_bar_close = target.get("mtf_bar_close_utc") or target.get("bar_close_utc")
@@ -12214,6 +12443,10 @@ class PaperFarmCoordinator:
                     mtf_bar_close_utc=str(raw_bar_close) if raw_bar_close is not None else None,
                     ssr_active=target_ssr_active,
                     best_bid=target_best_bid,
+                    best_ask=_parse_optional_decimal(
+                        target.get("best_ask", target.get("ask_price"))
+                    ),
+                    quote_time=target.get("latest_quote_timestamp_utc"),
                     **_decision_lineage(target),
                 )
             if res is not None:
@@ -12290,9 +12523,10 @@ class PaperFarmCoordinator:
                     natr_d = Decimal("0.015")
                 if natr_d < _DEC_ZERO:
                     natr_d = Decimal("0.015")
-                target_ssr_ht = is_row_ssr_active(
-                    target, symbol=target_sym, now_utc=ts_i_utc
-                ) or is_row_ssr_active(item, symbol=target_sym, now_utc=ts_i_utc)
+                target_ssr_ht = side == "SHORT" and (
+                    is_row_ssr_active(target, symbol=target_sym, now_utc=ts_i_utc)
+                    or is_row_ssr_active(item, symbol=target_sym, now_utc=ts_i_utc)
+                )
                 target_bid_ht = _parse_optional_decimal(
                     target.get("best_bid")
                     if target.get("best_bid") is not None
@@ -12308,6 +12542,12 @@ class PaperFarmCoordinator:
                         session=session,
                         origin=origin,
                         now_s=ts_i,
+                        ssr_active=target_ssr_ht,
+                        best_bid=target_bid_ht,
+                        best_ask=_parse_optional_decimal(
+                            target.get("best_ask", target.get("ask_price"))
+                        ),
+                        quote_time=target.get("latest_quote_timestamp_utc"),
                     )
                 if res is None and lane_names:
                     for offset in range(len(lane_names)):
@@ -12334,6 +12574,10 @@ class PaperFarmCoordinator:
                             ),
                             ssr_active=target_ssr_ht,
                             best_bid=target_bid_ht,
+                            best_ask=_parse_optional_decimal(
+                                target.get("best_ask", target.get("ask_price"))
+                            ),
+                            quote_time=target.get("latest_quote_timestamp_utc"),
                             **_decision_lineage(target),
                         )
                         if alp_res is not None:
@@ -12519,9 +12763,10 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
             if lane is None:
                 continue
             natr_d = _parse_optional_decimal(target.get("natr_pct"))
-            target_ssr_live = is_row_ssr_active(
-                target, symbol=target_sym, now_utc=now_utc
-            ) or is_row_ssr_active(item, symbol=target_sym, now_utc=now_utc)
+            target_ssr_live = side == "SHORT" and (
+                is_row_ssr_active(target, symbol=target_sym, now_utc=now_utc)
+                or is_row_ssr_active(item, symbol=target_sym, now_utc=now_utc)
+            )
             target_bid_live = _parse_optional_decimal(
                 target.get("best_bid")
                 if target.get("best_bid") is not None
@@ -12545,6 +12790,8 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
                 ),
                 ssr_active=target_ssr_live,
                 best_bid=target_bid_live,
+                best_ask=_parse_optional_decimal(target.get("best_ask", target.get("ask_price"))),
+                quote_time=target.get("latest_quote_timestamp_utc"),
             )
             if res is not None:
                 routed.append(res | {"account": lane.account, "lane_id": lane.profile["lane_id"]})

@@ -1406,6 +1406,7 @@ def fetch_stock_bars_paginated(
     budgeter: AlgoTraderPlusBudgeter | None = None,
     page_limit: int = 10_000,
     max_pages: int = 10_000,
+    optional: bool = False,
 ) -> dict[str, list[Any]]:
     """Fetch all `StockBarsRequest` pages without truncating trailing symbols."""
     if client is None:
@@ -1420,7 +1421,7 @@ def fetch_stock_bars_paginated(
         out: dict[str, list[Any]] = {}
         page_token: str | None = None
         for _ in range(max_pages):
-            eff_budgeter.acquire()
+            eff_budgeter.acquire(optional=optional)
             page_params = dict(base_params)
             page_params["limit"] = eff_page_limit
             if page_token is not None:
@@ -1445,7 +1446,7 @@ def fetch_stock_bars_paginated(
             page_token = str(next_tok)
         return out
 
-    eff_budgeter.acquire()
+    eff_budgeter.acquire(optional=optional)
     res = client.get_stock_bars(request)
     data_map = _ga(res, "data")
     if not isinstance(data_map, Mapping):
@@ -2286,10 +2287,10 @@ def _ssr_drop_breached(low_px: float, ref_close: float) -> bool:
 
 
 def load_persisted_ssr_active_map(
-    path: Path | None, *, as_of_date: date | None = None
+    path: Path | None, *, as_of_date: date | None = None, official: dict[str, date] | None = None
 ) -> dict[str, date]:
     """Load persisted Reg SHO Rule 201 active-until dates, failing closed on corrupt JSON."""
-    if path is None or not path.is_file():
+    if path is None:
         return {}
 
     def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -2302,10 +2303,12 @@ def load_persisted_ssr_active_map(
 
     try:
         raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except FileNotFoundError:
+        return {}
     except SsrStateCorruptError:
         LOG.error("Persisted SSR state file %s contains duplicate JSON keys", path)
         raise
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         LOG.error("Persisted SSR state file %s is corrupt/unreadable: %s", path, exc)
         raise SsrStateCorruptError(f"Corrupt or unreadable SSR state file {path}: {exc}") from exc
     if not isinstance(raw, Mapping):
@@ -2337,6 +2340,8 @@ def load_persisted_ssr_active_map(
         if as_of_date is not None and as_of_date > until_d:
             continue
         out[sym] = until_d
+        if official is not None and isinstance(val, Mapping) and val.get("source") == "official":
+            official[sym] = max(until_d, official.get(sym, until_d))
     return out
 
 
@@ -2346,6 +2351,7 @@ def save_persisted_ssr_active_map(
     *,
     as_of_date: date | None = None,
     generated_at_utc: str | None = None,
+    official: Mapping[str, date] | None = None,
 ) -> None:
     """Persist active Reg SHO Rule 201 carry-over dates with locked read-merge-write."""
     if path is None:
@@ -2358,10 +2364,11 @@ def save_persisted_ssr_active_map(
         else:  # pragma: no cover
             LOG.warning("fcntl unavailable on this platform; SSR ledger merge is unlocked")
         try:
+            sources = dict(official or {})
             merged: dict[str, date] = {}
             if path.is_file():
                 for sym_e, until_e in load_persisted_ssr_active_map(
-                    path, as_of_date=as_of_date
+                    path, as_of_date=as_of_date, official=sources
                 ).items():
                     merged[sym_e] = until_e
             for sym_raw, until_d in active_until_by_symbol.items():
@@ -2373,7 +2380,12 @@ def save_persisted_ssr_active_map(
                 prev = merged.get(sym)
                 if prev is None or until_d > prev:
                     merged[sym] = until_d
-            pruned = {sym: until_d.isoformat() for sym, until_d in sorted(merged.items())}
+            pruned = {
+                sym: {"active_until_date": until_d.isoformat(), "source": "official"}
+                if sources.get(sym) == until_d
+                else until_d.isoformat()
+                for sym, until_d in sorted(merged.items())
+            }
             payload = {
                 "schema_version": "tier0.ssr-rule201-state.v1",
                 "generated_at_utc": generated_at_utc or datetime.now(UTC).isoformat(),
@@ -2386,6 +2398,34 @@ def save_persisted_ssr_active_map(
         finally:
             if _fcntl is not None:
                 _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+
+
+def ssr_windows(now: datetime) -> list[tuple[datetime, datetime, date]]:
+    """XNYS [open, closed-minute cutoff) and reference day, oldest first."""
+    cal = disc.get_xnys_calendar()
+    day = now.astimezone(_NY_TZ).date()
+    current = cal.date_to_session(day.isoformat(), direction="next")
+    windows = []
+    for session in (cal.previous_session(current), current):
+        start = cal.session_open(session).to_pydatetime()
+        end = min(cal.session_close(session).to_pydatetime(), now.replace(second=0, microsecond=0))
+        windows.append((start, max(start, end), cal.previous_session(session).date()))
+    return windows
+
+
+def official_ssr(event: Any, received: datetime) -> tuple[str, date] | None:
+    """Alpaca CTA status E (not reason E). UTP has no documented SSR status."""
+    if (
+        _ga(event, "tape", _ga(event, "z")) not in ("A", "B")
+        or _ga(event, "status_code", _ga(event, "sc")) != "E"
+    ):
+        return None
+    stamp = _parse_utc_iso_opt(_ga(event, "timestamp", _ga(event, "t")))
+    sym = str(_ga(event, "symbol", _ga(event, "S")) or "").strip().upper()
+    if not sym or stamp is None or stamp > received:
+        return None
+    until = next_xnys_trading_day(stamp.astimezone(_NY_TZ).date())
+    return (sym, until) if until >= received.astimezone(_NY_TZ).date() else None
 
 
 def evaluate_ssr_rule201_state(
@@ -7499,6 +7539,9 @@ class ExtremeMoverScanner:
     market_data_budgeter: AlgoTraderPlusBudgeter | None = None
     df10_baselines_path: Path | None = None
     ssr_state_path: Path | None = None
+    _official_ssr: dict[str, date] = field(
+        default_factory=dict, init=False, compare=False, repr=False
+    )
     _ssr_active_until_date: dict[str, date] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -7533,6 +7576,18 @@ class ExtremeMoverScanner:
         self._trading_states.setdefault(sym, _TradingState(gap=self._status_channel.gap)).observe(
             event, received
         )
+
+        if indicator := official_ssr(event, received):
+            _, until = indicator
+            self._official_ssr[sym] = max(until, self._official_ssr.get(sym, until))
+            if self.ssr_state_path:
+                save_persisted_ssr_active_map(
+                    self.ssr_state_path,
+                    self._official_ssr,
+                    as_of_date=received.astimezone(_NY_TZ).date(),
+                    generated_at_utc=received.isoformat(),
+                    official=self._official_ssr,
+                )
 
     def mark_status_gap(self, at: datetime) -> None:
         if _parse_utc_iso_opt(at) is None:
@@ -7842,6 +7897,161 @@ class ExtremeMoverScanner:
         active = [s for s in syms if bars_map.get(s) or s in prio]
         active.sort(key=_rank_key)
         return active[:max_targets]
+
+    def _ssr_evidence(
+        self,
+        symbols: Sequence[str],
+        now: datetime,
+        closes: Mapping[str, float] | None,
+        active: dict[str, date],
+        corrupt: bool,
+        recent: Mapping[str, Sequence[Any]] | None = None,
+        snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Separate SIP minute windows leave ranking and ATR inputs unchanged."""
+        windows = ssr_windows(now)
+        budget = self._market_data_budgeter()
+        result: dict[str, dict[str, Any]] = {}
+        day = now.astimezone(_NY_TZ).date()
+        first_ref = datetime.combine(windows[0][2], datetime.min.time(), _NY_TZ)
+        session_close = (
+            disc.get_xnys_calendar().session_close(windows[1][0].date().isoformat()).to_pydatetime()
+        )
+
+        # One page per 25 symbols x 390 minutes. A partial page cannot prove clear.
+        def read(
+            batch: list[str], start: datetime, end: datetime, frame: TimeFrame
+        ) -> Mapping[str, Sequence[Any]]:
+            if self.data_client is None or start >= end:
+                return {}
+            token = _optional_volume.set(True)
+            try:
+                req = StockBarsRequest(
+                    symbol_or_symbols=batch,
+                    timeframe=frame,
+                    start=start,
+                    end=end - timedelta(minutes=1),
+                    feed=DataFeed.SIP,
+                    adjustment=Adjustment.SPLIT,
+                )
+                return fetch_stock_bars_paginated(
+                    self.data_client, req, budgeter=budget, max_pages=1, optional=True
+                )
+            except (
+                APIError,
+                RequestException,
+                OSError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+                AttributeError,
+            ):
+                LOG.warning("Rule 201 history unavailable for %d symbols", len(batch))
+                return {}
+            finally:
+                _optional_volume.reset(token)
+
+        refs: Mapping[str, Sequence[Any]] = {}
+        for offset in range(0, len(symbols), 25):
+            batch = list(symbols[offset : offset + 25])
+            if offset % 200 == 0:
+                refs = read(
+                    list(symbols[offset : offset + 200]), first_ref, windows[0][1], TimeFrame.Day
+                )
+            sessions = [read(batch, start, end, TimeFrame.Minute) for start, end, _ in windows]
+            for sym in batch:
+                until = active.get(sym)
+                if (official := self._official_ssr.get(sym)) and official >= day:
+                    until = max(official, until or official)
+                proof = []
+                complete = not corrupt
+                for index, (start, end, ref_day) in enumerate(windows):
+                    reference = (
+                        closes.get(sym)
+                        if index and closes is not None
+                        else next(
+                            (
+                                _f(_ga(bar, "close"))
+                                for bar in refs.get(sym, ())
+                                if _daily_bar_date(bar) == ref_day
+                            ),
+                            None,
+                        )
+                    )
+                    lows: dict[datetime, float] = {}
+                    for bar in sessions[index].get(sym, ()):
+                        stamp = _parse_utc_iso_opt(_ga(bar, "timestamp"))
+                        low = _f(_ga(bar, "low"))
+                        if (
+                            stamp is not None
+                            and start <= stamp < end
+                            and not (stamp.second or stamp.microsecond)
+                            and math.isfinite(low)
+                            and low > 0
+                        ):
+                            lows[stamp] = min(low, lows.get(stamp, low))
+                    minutes = int((end - start).total_seconds() / 60)
+                    if (
+                        not reference
+                        or not math.isfinite(reference)
+                        or reference <= 0
+                        or len(lows) != minutes
+                    ):
+                        complete = False
+                    minimum = min(lows.values(), default=None)
+                    # Preserve positive evidence from the original enrichment even on quota refusal.
+                    if index and recent:
+                        for bar in recent.get(sym, ()):
+                            stamp = _parse_utc_iso_opt(_ga(bar, "timestamp"))
+                            low = _f(_ga(bar, "low"), _f(_ga(bar, "close")))
+                            if (
+                                stamp is not None
+                                and start <= stamp < end
+                                and low > 0
+                                and math.isfinite(low)
+                            ):
+                                minimum = min(low, minimum or low)
+                    if index and snapshots:
+                        # A current trade can trigger even before the next closed minute arrives.
+                        snapshot = snapshots.get(sym, {})
+                        trade_time = _parse_utc_iso_opt(snapshot.get("latest_trade_timestamp_utc"))
+                        price = _f(snapshot.get("last_price"))
+                        if (
+                            trade_time
+                            and start <= trade_time <= now
+                            and trade_time < session_close
+                            and math.isfinite(price)
+                            and price > 0
+                        ):
+                            minimum = min(price, minimum or price)
+                    if reference and minimum and _ssr_drop_breached(minimum, reference):
+                        expiry = next_xnys_trading_day(start.astimezone(_NY_TZ).date())
+                        until = max(expiry, until or expiry)
+                    proof.append(
+                        {
+                            "start": start.isoformat(),
+                            "end": end.isoformat(),
+                            "minutes": len(lows),
+                            "prior_close_date": ref_day.isoformat(),
+                            "prior_close": reference,
+                            "low": minimum,
+                        }
+                    )
+                if until:
+                    active[sym] = until
+                official_active = bool(until and self._official_ssr.get(sym) == until)
+                result[sym] = {
+                    "ssr_symbol": sym,
+                    "ssr_status": "active" if until else "clear" if complete else "unknown",
+                    "ssr_source": "official" if official_active else "estimate",
+                    "ssr_feed": "cta_status" if official_active else "sip_1m",
+                    "ssr_windows": proof,
+                    "ssr_as_of_utc": now.isoformat(),
+                    "ssr_active": bool(until),
+                    "ssr_active_until_date": until.isoformat() if until else None,
+                    "ssr_carried_over_t1": until == day,
+                }
+        return result
 
     def _fetch_bars_batched(
         self,
@@ -8539,6 +8749,8 @@ class ExtremeMoverScanner:
                     "is_large_cap_liquid": is_large_cap_liquid,
                     "latest_trade_timestamp_utc": lt_time.isoformat() if lt_time else None,
                     "price_observed_at_utc": price_time.isoformat() if price_time else None,
+                    "best_bid": bid,
+                    "best_ask": ask,
                     "latest_quote_timestamp_utc": lq_time.isoformat() if lq_time else None,
                     "minute_bar_timestamp_utc": mb_time.isoformat() if mb_time else None,
                     "daily_bar_timestamp_utc": db_time.isoformat() if db_time else None,
@@ -8694,6 +8906,8 @@ class ExtremeMoverScanner:
 
             admission = {
                 "latest_trade_timestamp_utc": rec["latest_trade_timestamp_utc"],
+                "best_bid": rec.get("best_bid"),
+                "best_ask": rec.get("best_ask"),
                 "latest_quote_timestamp_utc": rec["latest_quote_timestamp_utc"],
                 **{
                     k: v
@@ -9831,7 +10045,9 @@ class ExtremeMoverScanner:
         }
         ssr_state_corrupt = False
         try:
-            persisted_ssr = load_persisted_ssr_active_map(eff_ssr_state_path, as_of_date=cur_et_day)
+            persisted_ssr = load_persisted_ssr_active_map(
+                eff_ssr_state_path, as_of_date=cur_et_day, official=self._official_ssr
+            )
         except SsrStateCorruptError:
             LOG.error(
                 "Persisted SSR state %s is corrupt; failing closed for all symbols until repaired",
@@ -9843,6 +10059,30 @@ class ExtremeMoverScanner:
             prev_u = active_ssr_until.get(sym_k)
             if prev_u is None or until_d > prev_u:
                 active_ssr_until[sym_k] = until_d
+        for symbol, until in self._official_ssr.copy().items():
+            if until >= cur_et_day:
+                active_ssr_until[symbol] = max(until, active_ssr_until.get(symbol, until))
+        ssr_rows = self._ssr_evidence(
+            list(cands),
+            now,
+            prev_closes if base.prior == ssr_windows(now)[1][2] else None,
+            active_ssr_until,
+            ssr_state_corrupt,
+            bars_map,
+            admitted_snapshots,
+        )
+        for symbol, record in unknown.items():
+            record.update(
+                ssr_rows.get(
+                    symbol,
+                    {
+                        "ssr_symbol": symbol,
+                        "ssr_status": "unknown",
+                        "ssr_source": "estimate",
+                        "ssr_as_of_utc": now.isoformat(),
+                    },
+                )
+            )
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
         completed_hours = [f.result() if f is not None and f.done() else {} for f in hours.values()]
         feeds = [source.value for source in hours]
@@ -9906,6 +10146,7 @@ class ExtremeMoverScanner:
                 if sym not in unknown:
                     reason = "NO_VALID_PRIOR_SESSION_CLOSE" if not prior_close else "NO_PRICE"
                     unknown[sym] = _unknown_move(sym, reason, now, feed, bars=sb)
+                    unknown[sym].update(ssr_rows[sym])
                     if prior_close:
                         unknown[sym]["prior_close_date"] = base.prior.isoformat()
                 continue
@@ -9951,41 +10192,6 @@ class ExtremeMoverScanner:
                 )
                 == sess
             )
-            rth_confirmed_px = px if (sess == "RTH" and bar_sess_match) else None
-            rth_prior_close_move_pct = (
-                float(
-                    ((Decimal(str(px)) / Decimal(str(prior_close))) - Decimal("1")) * Decimal("100")
-                )
-                if (
-                    rth_confirmed_px is not None
-                    and prior_close is not None
-                    and math.isfinite(px)
-                    and math.isfinite(prior_close)
-                    and prior_close > 0.0
-                    and px > 0.0
-                )
-                else 0.0
-            )
-            ssr_state = evaluate_ssr_rule201_state(
-                sb,
-                sess,
-                prior_close,
-                rth_prior_close_move_pct,
-                now_utc=now,
-                active_until_date=active_ssr_until.get(sym),
-                current_price=rth_confirmed_px,
-            )
-            ssr_active = bool(ssr_state["ssr_active"] or ssr_state_corrupt)
-            ssr_carried_over_t1 = bool(ssr_state["ssr_carried_over_t1"])
-            ssr_active_until_iso = ssr_state["ssr_active_until_date"] or (
-                cur_et_day.isoformat() if ssr_state_corrupt else None
-            )
-            if ssr_active_until_iso is not None:
-                parsed_u = _parse_iso_date_opt(ssr_active_until_iso)
-                if parsed_u is not None:
-                    prev_u = active_ssr_until.get(sym)
-                    if prev_u is None or parsed_u > prev_u:
-                        active_ssr_until[sym] = parsed_u
             annual_borrow_rate = INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)
             is_ext = (
                 sess != "CLOSED"
@@ -10407,9 +10613,10 @@ class ExtremeMoverScanner:
                     if before_open
                     else sm.get("volume_source", "unknown"),
                     "volume_feeds": feeds,
-                    "ssr_active": ssr_active,
-                    "ssr_carried_over_t1": ssr_carried_over_t1,
-                    "ssr_active_until_date": ssr_active_until_iso,
+                    **ssr_rows[sym],
+                    "best_bid": sm.get("best_bid"),
+                    "best_ask": sm.get("best_ask"),
+                    "latest_quote_timestamp_utc": sm.get("latest_quote_timestamp_utc"),
                     "annual_borrow_rate": annual_borrow_rate,
                     "session_move_pct": round(mv, 2),
                     "daily_change_pct": round(daily_mv, 2),
@@ -11089,6 +11296,7 @@ class ExtremeMoverScanner:
                 eff_ssr_state_path,
                 self._ssr_active_until_date,
                 as_of_date=cur_et_day,
+                official=self._official_ssr,
                 generated_at_utc=now.isoformat(),
             )
         ssr_active_symbols_map = {
@@ -11101,6 +11309,7 @@ class ExtremeMoverScanner:
             "generated_at_utc": now.isoformat(),
             SCAN_CODE_DIGEST_FIELD: scan_code_digest,
             "ssr_active_symbols": ssr_active_symbols_map,
+            "ssr_by_symbol": ssr_rows,
             "ssr_state_corrupt": ssr_state_corrupt,
             "scan_clock_evidence": scan_clock_evidence,
             "market_data_feed": feed.value,
@@ -13206,6 +13415,7 @@ def build_live_lane_preset_bundle(
                 "collar_bps": float(prof.limit_collar_bps),
                 "stop_price": row.get("initial_stop_px"),
                 "prior_close": row.get("prior_close"),
+                **{key: value for key, value in row.items() if key.startswith("ssr_")},
                 "ssr_active": bool(row.get("ssr_active")),
                 "ssr_carried_over_t1": bool(row.get("ssr_carried_over_t1")),
                 "ssr_active_until_date": row.get("ssr_active_until_date"),
