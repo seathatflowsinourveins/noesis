@@ -728,18 +728,18 @@ def _natr_observation(
             previous = stamp
     invalid = len(bars) - valid
     status, cause = "none", None
-    if not bars:
+    if not evaluated:
+        cause = "not_evaluated"
+    elif not bars:
         cause = "no_bars"
     elif dropped:
         cause = "snapshot_replaced_bars"
-    elif not evaluated:
-        cause = "not_evaluated"
     elif invalid and (value is None or fallback is None or not all(map(_valid_natr_bar, fallback))):
         cause = "invalid_bars"
         if value is not None:
             status = "invalid_bars"
     elif len(fallback if fallback is not None else bars) < 14:
-        cause = "fewer_than_14"
+        cause = "fewer_than_14" if len(bars) < 14 else "invalid_bars"
         if value is not None:
             status = "short"
     elif value is None:
@@ -753,6 +753,18 @@ def _natr_observation(
         natr_gaps=gaps,
         natr_cause=cause,
     )
+
+
+def _row_natr(
+    row: Mapping[str, Any], observations: Mapping[str, Mapping[str, Any]]
+) -> Mapping[str, Any]:
+    observation = observations.get(row["symbol"])
+    if observation is None:
+        return _natr_observation((), None, evaluated=False)
+    if "natr_pct" not in row and observation["natr_cause"] != "not_evaluated":
+        # Discovery and ranking rows can share a symbol without carrying its value.
+        return dict(observation, natr_status="none", natr_cause="not_on_row")
+    return observation
 
 
 def _nautilus_short_history_atr(
@@ -11200,14 +11212,13 @@ class ExtremeMoverScanner:
         for symbol, bars in bars_map.items():
             if symbol not in natr_by_symbol:
                 natr_by_symbol[symbol] = _natr_observation(bars, None, evaluated=False)
-        empty_natr = _natr_observation((), None)
         for row in (
             *combined_ranking_candidates,
             *unknown.values(),
             *signed.get("top_gainers", ()),
             *signed.get("top_losers", ()),
         ):
-            observation = natr_by_symbol.get(row["symbol"], empty_natr)
+            observation = _row_natr(row, natr_by_symbol)
             row.update(observation)
             if isinstance(row.get("technicals"), dict):
                 row["technicals"].update(observation)
@@ -12967,7 +12978,7 @@ def build_grand_market_ranking(
     def _clean(rec: dict[str, Any], rank_idx: int | None) -> dict[str, Any]:
         out = {k: v for k, v in rec.items() if not k.startswith("_")}
         if natr_by_symbol is not None:
-            out.update(natr_by_symbol.get(out["symbol"]) or _natr_observation((), None))
+            out.update(_row_natr(out, natr_by_symbol))
         out["grand_rank"] = rank_idx
         out[SCAN_CODE_DIGEST_FIELD] = eff_scan_code_digest
         return out

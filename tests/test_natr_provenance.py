@@ -85,26 +85,26 @@ def test_scan_window(tmp_path, monkeypatch, n, kind, status, valid, invalid, gap
     assert {k: row["technicals"][k] for k in FIELDS} == expected
     assert (row["natr_pct"] is None) == (status == "none")
 
-    # Byte projections captured from 66bb722f5968 with identical fixture inputs.
+    # Byte projections captured from 7d5dd722cb68 with identical fixture inputs.
     def original(pairs):
         return {k: v for k, v in pairs if k not in FIELDS}
 
     old = json.loads(json.dumps(doc), object_pairs_hook=original)
     old["full_market_sweep_summary"]["elapsed_secs"] = 0
     payload = json.dumps(old, indent=2).replace(str(tmp_path), "TMP") + "\n"
-    steady = "c9b5c370b510ae668681a1c91742bb6ff71a9c0817a82e31087aaf98e422d377"
+    steady = "710ffb0c21262e8867496ef22c72a6637923c53bc7cf6291b8e1566b3816565d"
     assert (
         hashlib.sha256(payload.encode()).hexdigest()
         == {
-            (0, "clean"): "f121d08d142eb84aea57447c6e6e66d0dbf2a03cf13f96bb34e7be5497a8d18a",
-            (1, "clean"): "34b5d2f6c7e6e9639fc211b476b69330ecfe17c01d159aff4c4d2ea70c9e33f6",
-            (2, "clean"): "8e7e3bf90ae5243281aa59d89851a94b30648cb744373a287f4e3a082e9dc075",
+            (0, "clean"): "06e3e2488d9322b6e21352500c1d2cdb53182554cb1cfef2831af744b7181675",
+            (1, "clean"): "bebb660784479b76c942dd8502bf14149ab98dc802a8516ac3045bad8cea35e6",
+            (2, "clean"): "621fb3295f065614dc7418dfae72c73636b76b707237ff594f81bd8c33b4ec56",
             (13, "clean"): steady,
             (14, "clean"): steady,
             (14, "gap"): steady,
-            (13, "first"): "d5f6a59e4d1b772db4027a05f69500f1352d18997f33ea9341b064617f317208",
-            (14, "middle"): "521847d82bad11cddcba7b69df187ddeab706b98e34e53720e6eeb673a1ae934",
-            (15, "last"): "23f48ca22440ef571c33f30f91f44b4295a12412f55a40881f51eb358616434b",
+            (13, "first"): "a612cd39e1de8e9635de770691bb7e77333118ca13b8e35913ece6f48f13d400",
+            (14, "middle"): "f8a7f58e01f5307c47550b2a25dee9d8c15c85b993730f623918624b91f44ed2",
+            (15, "last"): "a329e9dc803321cc71b7635988a98f9403b7b34bfc773645fc86f8e2d5eff0f9",
         }[n, kind]
     )
     for key in (
@@ -116,7 +116,12 @@ def test_scan_window(tmp_path, monkeypatch, n, kind, status, valid, invalid, gap
         for item in doc[key]:
             assert expected.keys() <= item.keys()
             if item["symbol"] == "TWIN":
-                assert {k: item[k] for k in FIELDS} == expected
+                local = (
+                    expected
+                    if "natr_pct" in item
+                    else dict(expected, natr_status="none", natr_cause="not_on_row")
+                )
+                assert {k: item[k] for k in FIELDS} == local
     ranking = doc["grand_market_ranking"]
     for item in [*ranking["top_candidates"], *ranking["disarmed_candidates"]]:
         assert expected.keys() <= item.keys()
