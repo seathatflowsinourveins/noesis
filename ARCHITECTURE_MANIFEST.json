@@ -531,7 +531,7 @@
     },
     "fitness_bound_accepted_ratio": "54/54",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "92223ea3e76aa690b405604207d41433be0ce9c378742e6aa4692f1d13cb9374"
+    "corpus_sha256": "d52611a6fa7428997480350e91e1e4e74064766d80b60bbf4b2ef5a108998a9c"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1618,6 +1618,7 @@
     "tests/e2e_extreme_mover/test_tier3_cross_feature_combinations.py",
     "tests/e2e_extreme_mover/test_tier4_real_world_scenarios.py",
     "tests/fixed_horizon_l1_fixtures.py",
+    "tests/fixtures/alert-ledger-121cdb30.json",
     "tests/fixtures/readonly_mcp/SYNTHETIC-STORE-EDGE-2.tsv",
     "tests/fixtures/readonly_mcp/SYNTHETIC-STORE-EDGE.tsv",
     "tests/fixtures/readonly_mcp/SYNTHETIC-STORE.tsv",

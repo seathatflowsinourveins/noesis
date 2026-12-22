@@ -156,6 +156,14 @@ The marker tracks the whole update. If a step or marker write fails, or the proc
 
 Under the restart gate, Release Ops reviews the engine release and shared environment, handles unit installation, manager reload, timer activation and necessary restarts, and handles any IBKR Paper rebuild or recreation and attended login via `just ibkr-up`. A systemd manager reload rereads every unit, including paper and funded definitions, so this applies even to a DuckDB UI unit edit. Sandbox and XERJ image changes also require manual review. A successful display marker grants no restart or trading authority.
 
+#### Rolling the WSL advisory daemon back to the fixed-close reader
+
+A checkout change can affect the next timer tick. The reader in `121cdb30` rejects early-close grades because it expects both a 16:00 New York deadline and a bar within 60 seconds of its target. Changing only the clamp flag cannot restore compatibility.
+
+1. Before the older daemon can run, have Release Ops use the restart gate to pause the advisory timer, let any writer finish and close all connections to the advisory ledger. Resolve the actual path from `--alert-ledger-db`, then `TIER0_WSL_24X5_ALERT_LEDGER_DB`, then `wsl_24x5_alert_ledger.sqlite3` under the manifest directory. Leave the display history ledger alone.
+2. Move the advisory database and any matching `-wal` and `-shm` files together to a new, protected archive directory. Preserve their names, permissions and contents. Verify the archived set and that the original paths are empty before proceeding. If the ledger cannot be isolated or preserved, hold the rollback. See [SQLite WAL persistence](https://www.sqlite.org/wal.html#the_wal_file).
+3. Under the same release approval, let the older daemon create a fresh ledger at the original path. Verify a successful cycle and a new advisory manifest. Pending grades and cumulative counts start over. Keep the archived ledger for a compatible reader and never replay alerts or splice rows into the new file.
+
 ### Hosted Pytest 10-Shard `.test_durations` Regeneration Procedure
 
 `.github/workflows/ci.yml` partitions the full hosted pytest suite across 10 independent runners (`pytest-shard-1` .. `pytest-shard-10`, calling `.github/workflows/_pytest-shard.yml` with `shard_total: 10`, `timeout-minutes: 15`, and `pytest-split==0.11.0 --splitting-algorithm least_duration`) using root `.test_durations`. Ordinary CI enforces **strict 0-drift full `node_id` bijection** (`0` missing, `0` obsolete; zero warning-only thresholds) and cryptographically bound provenance (`TEST_DURATIONS_PROVENANCE`, `provenance_sha256`, `pairs_sha256`) via two non-circular modes that never weaken checks or omit tests:

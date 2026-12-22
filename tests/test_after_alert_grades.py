@@ -7,7 +7,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from scripts import run_wsl_24x5_daemon as daemon
@@ -190,6 +190,7 @@ def test_grades_page_distinguishes_open_empty_unreadable_and_gross_zero(
     db = tmp_path / "alerts.sqlite3"
     monkeypatch.setattr(main, "_resolve_alert_ledger_sqlite_path", lambda: db)
     client = TestClient(main.app)
+    monkeypatch.setattr(main, "datetime", _AtAlert)
 
     def row() -> dict[str, Any]:
         response = client.get("/tier0/sip-alert-grades")
@@ -228,6 +229,7 @@ def test_grades_page_distinguishes_open_empty_unreadable_and_gross_zero(
     assert pending["gross_bps"] == pending["net_bps"] == "unavailable"
     outcomes, _ = grade_sip_forward_outcomes([alert], [_bar(T + MINUTE)], mode="prewall_pit")
     assert ledger.record_graded_outcomes(outcomes, graded_at_utc=T + MINUTE) == 1
+    monkeypatch.setattr(main, "datetime", datetime)
     graded = row()
     assert graded["status"] == "bar-close grade, not yet checked, not E56"
     assert Decimal(graded["gross_bps"]) == 0 and graded["net_bps"] == "unavailable"
@@ -413,6 +415,39 @@ def test_shared_gate_matches_base_for_radar_and_paper_cases() -> None:
         parsed = parse_shared_ranking_gate_result(raw)
         results.append((raw, parsed))
     assert results[0][0]["rows"][0]["eligible"] is True
+    # R17 and R19 were previously exercised only through the removed projection.
+    for invalid in (False, [], 42, "bad"):
+        for observed in (None, observer):
+            bad: Any = invalid
+            rejected = evaluate_shared_ranking_gate_unified(
+                ranking_doc=bad,
+                movers_doc=movers,
+                observed_clock=observed,
+                expected_code_digest=digest,
+            )
+            assert rejected["source_unavailable_reason"] == "UNAVAILABLE_INVALID"
+            assert parse_shared_ranking_gate_result(rejected)["source_available"] is False
+    from unittest.mock import patch
+
+    from tier0_sota.live import after_alert_manifest as gate
+
+    with patch.object(
+        gate, "evaluate_shared_ranking_gate", wraps=gate.evaluate_shared_ranking_gate
+    ) as native:
+        as_tuple = evaluate_shared_ranking_gate_unified(
+            ranking_doc=dict(ranking, top_candidates=(candidate,)),
+            movers_doc=movers,
+            observed_clock=observer,
+            expected_code_digest=digest,
+        )
+        assert native.call_args.kwargs["ranking_doc"]["top_candidates"] == [candidate]
+    assert as_tuple == results[0][0]
+    assert (
+        parse_shared_ranking_gate_result(
+            dict(results[0][0], source_unavailable_reason="UNAVAILABLE_INVALID")
+        )["source_available"]
+        is False
+    )
     wire = json.dumps(results, default=sorted, sort_keys=True, separators=(",", ":"))
     assert (
         hashlib.sha256(wire.encode()).hexdigest()
@@ -470,3 +505,309 @@ def test_old_close_cannot_block_new_alerts_or_resume_grading(
         assert db.execute("SELECT case_id, status FROM alert_horizon_outcomes").fetchall() == [
             ("sample", "GRADED")
         ]
+
+
+class _AtAlert(datetime):
+    @classmethod
+    def now(cls, tz: Any = None) -> Self:
+        return cls.fromtimestamp(T.timestamp(), tz=tz)
+
+
+def test_disarm_clears_both_side_permissions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tier0_sota.live import after_alert_manifest as gate
+
+    row = dict(symbol="AAA", eligible=True, entry_authorized_by_side={"LONG": True, "SHORT": True})
+    monkeypatch.setattr(gate, "evaluate_shared_ranking_gate", lambda **_: {"rows": [row]})
+    result = gate.evaluate_shared_ranking_gate_unified(
+        ranking_doc={}, movers_doc={"disarmed_symbols": ["AAA"]}
+    )
+    assert result["rows"][0]["entry_authorized_by_side"] == {"LONG": False, "SHORT": False}
+
+
+@pytest.fixture
+def old_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Unedited rows from 121cdb30 append_alerts and record_graded_outcomes at +5m."""
+    from tier0_sota.openbb_backend import main
+
+    path = tmp_path / "legacy.sqlite3"
+    daemon.AppendOnlyAlertLedger(path)
+    source = Path(__file__).parent / "fixtures" / "alert-ledger-121cdb30.json"
+    tables = json.loads(source.read_text())
+    with closing(sqlite3.connect(path)) as db, db:
+        for table in ("alerts", "alert_grading_queue", "alert_horizon_outcomes"):
+            rows = tables[table]
+            placeholders = ",".join("?" for _ in rows[0])
+            db.executemany(
+                f"INSERT INTO {table} VALUES ({placeholders})",  # noqa: S608
+                [tuple(r.values()) for r in rows],
+            )
+
+    class OldClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Self:
+            return cls(2025, 12, 26, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(main, "datetime", OldClock)
+    monkeypatch.setattr(main, "_resolve_alert_ledger_sqlite_path", lambda: path)
+    return path
+
+
+def _page() -> dict[str, Any]:
+    from tier0_sota.openbb_backend import main
+
+    return {r["symbol"]: r for r in main.sip_alert_grades()["rowData"]}
+
+
+def test_real_121cdb30_records(old_ledger: Path) -> None:
+    rows = _page()
+    for symbol in ("CLOSE", "LATE", "NIGHT"):
+        assert rows[symbol]["status"] == "unavailable (right censored)"
+    for symbol in ("PRE", "REG"):
+        assert rows[symbol]["gross_bps"] == "25.00"
+    assert rows["HOL"]["status"] == "old grade, fixed 16:00 close, not used"
+    with closing(sqlite3.connect(old_ledger)) as db, db:
+        db.execute("UPDATE alert_grading_queue SET right_censored=1 WHERE case_id='PRE'")
+        db.execute("UPDATE alert_grading_queue SET right_censored=0 WHERE case_id='LATE'")
+        db.execute("""UPDATE alert_grading_queue SET outcome_json=json_set(outcome_json,
+            '$.sip_forward_outcome.rth_close_utc', NULL) WHERE case_id='NIGHT'""")
+    damaged = _page()
+    for symbol in ("PRE", "LATE", "NIGHT"):
+        assert damaged[symbol]["status"] == "unavailable (inconsistent ledger)"
+
+
+def test_old_record_without_sip_is_distinct(old_ledger: Path) -> None:
+    with closing(sqlite3.connect(old_ledger)) as db, db:
+        db.execute("""UPDATE alert_grading_queue SET outcome_json=json_remove(outcome_json,
+            '$.sip_forward_outcome') WHERE case_id='REG'""")
+    assert _page()["REG"]["status"] == "old record without a grade"
+
+
+@pytest.mark.parametrize("damage", ["broken", "duplicate", "outside"])
+def test_broken_row_does_not_hide_neighbors(old_ledger: Path, damage: str) -> None:
+    with closing(sqlite3.connect(old_ledger)) as db, db:
+        if damage == "outside":
+            db.execute(
+                "UPDATE alert_grading_queue SET alert_ts_utc='1900-01-01T15:00:00Z' "
+                "WHERE case_id='REG'"
+            )
+        else:
+            db.execute(
+                "UPDATE alert_grading_queue SET outcome_json=? WHERE case_id='REG'",
+                ("{" if damage == "broken" else '{"x":1,"x":2}',),
+            )
+    rows = _page()
+    assert len(rows) == 6 and rows["REG"]["status"] == "unreadable record"
+    assert rows["PRE"]["gross_bps"] == "25.00"
+
+
+@pytest.mark.parametrize("fault", ["premature", "future", "early-bar", "clamp", "wrong-close"])
+def test_grade_rejects_invalid_evidence(old_ledger: Path, fault: str) -> None:
+    with closing(sqlite3.connect(old_ledger)) as db, db:
+        doc = json.loads(
+            db.execute(
+                "SELECT outcome_json FROM alert_grading_queue WHERE case_id='REG'"
+            ).fetchone()[0]
+        )
+        obs = doc["horizons"]["5m"]
+        if fault == "premature":
+            obs["recorded_at_utc"] = "2025-12-16T15:04:59+00:00"
+        elif fault == "future":
+            obs["recorded_at_utc"] = "2025-12-27T00:00:00+00:00"
+        elif fault == "early-bar":
+            obs["bar_ts_utc"] = "2025-12-16T15:03:59+00:00"
+        elif fault == "clamp":
+            obs["rth_clamped"] = True
+        else:
+            doc["sip_forward_outcome"]["rth_close_utc"] = "2025-12-16T22:00:00Z"
+        db.execute(
+            "UPDATE alert_grading_queue SET outcome_json=? WHERE case_id='REG'", (json.dumps(doc),)
+        )
+        db.execute(
+            """UPDATE alert_horizon_outcomes SET outcome_json=?,recorded_at_utc=?
+                    WHERE case_id='REG' AND horizon='5m'""",
+            (json.dumps(obs), obs["recorded_at_utc"]),
+        )
+    assert _page()["REG"]["status"] == "unavailable (inconsistent ledger)"
+    if fault == "wrong-close":
+        with pytest.raises(RuntimeError, match="Corrupt stored SIP session close"):
+            daemon.AppendOnlyAlertLedger(old_ledger).summarize_committed_outcomes(
+                mode="prospective_paper"
+            )
+
+
+@pytest.mark.parametrize("scope", ["newest", "mode", "feed"])
+def test_latest_hundred_only_from_advisory_sip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    from tier0_sota.openbb_backend import main
+
+    ledger = daemon.AppendOnlyAlertLedger(tmp_path / "alerts.db")
+    monkeypatch.setattr(main, "_resolve_alert_ledger_sqlite_path", lambda: ledger.db_path)
+    records = [
+        (_alert(T - i * MINUTE).model_copy(update={"case_id": str(i), "symbol": f"S{i}"}), {})
+        for i in range(103)
+    ]
+    ledger.append_alerts(
+        records=records,
+        mode="prospective_paper",
+        feed="alpaca_sip",
+        scan_code_digest="a" * 64,
+        emitted_at_utc=T,
+    )
+    with closing(sqlite3.connect(ledger.db_path)) as db, db:
+        if scope == "mode":
+            db.execute("UPDATE alert_grading_queue SET mode='prewall_pit' WHERE case_id='0'")
+        elif scope == "feed":
+            db.execute("UPDATE alert_grading_queue SET feed='offline_synthetic' WHERE case_id='0'")
+    offset = int(scope != "newest")
+    assert list(_page()) == [f"S{i}" for i in range(offset, 100 + offset)]
+
+
+def test_missing_five_minute_bar_and_rounded_gross(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tier0_sota.openbb_backend import main
+
+    ledger = daemon.AppendOnlyAlertLedger(tmp_path / "grades.db")
+    monkeypatch.setattr(main, "_resolve_alert_ledger_sqlite_path", lambda: ledger.db_path)
+    start = T - 120 * MINUTE
+    alerts = [
+        _alert(start).model_copy(update={"case_id": s, "symbol": s}) for s in ("AAA", "BBB", "CCC")
+    ]
+    ledger.append_alerts(
+        records=[(a, {}) for a in alerts],
+        mode="prospective_paper",
+        feed="alpaca_sip",
+        scan_code_digest="a" * 64,
+        emitted_at_utc=start,
+    )
+    bars = [_bar(start + i * MINUTE) for i in (15, 60)]
+    bars.append(
+        SipBar(symbol="BBB", bar_ts_utc=start + 5 * MINUTE, close=Decimal("100.72999901351484"))
+    )
+    outcomes, _ = grade_sip_forward_outcomes(alerts, bars, mode="prewall_pit")
+    ledger.record_graded_outcomes(outcomes, graded_at_utc=T)
+    rows = _page()
+    assert rows["AAA"]["status"] == "missing 5m bar (15m, 60m graded)"
+    assert rows["CCC"]["status"] == "missing 5m bar"
+    assert rows["BBB"]["gross_bps"] == "73.00"
+    with closing(sqlite3.connect(ledger.db_path)) as db:
+        value = db.execute(
+            "SELECT fwd_bps FROM alert_horizon_outcomes WHERE case_id='BBB'"
+        ).fetchone()[0]
+        assert Decimal(value) == outcomes[1].fwd_5m_bps and Decimal(value) != 73
+
+
+def test_unfinished_minute_cannot_be_graded() -> None:
+
+    bar = _bar(T, open=Decimal(99), high=Decimal(101), low=Decimal(97))
+    assert daemon._closed_sip_bars([bar], T + MINUTE - timedelta(microseconds=1)) == []
+    assert len(daemon._closed_sip_bars([bar], T + MINUTE)) == 1
+
+
+def test_input_digest_covers_each_ohlc_field() -> None:
+    import polars as pl
+
+    bar = _bar(T, open=Decimal(99), high=Decimal(101), low=Decimal(97))
+    frame = pl.DataFrame({"bar_ts_utc": [T], "symbol": ["AAA"]})
+    digests = {
+        daemon._compute_input_provenance(frame, [b])[0]
+        for b in [
+            bar,
+            *(
+                bar.model_copy(update={k: Decimal(v)})
+                for k, v in [("open", 98), ("high", 102), ("low", 96), ("close", 101)]
+            ),
+        ]
+    }
+    assert len(digests) == 5
+
+
+def test_offline_excursions_stop_at_half_day_close() -> None:
+    from tier0_sota.live.alert_after_manifest import AlertAfterBar, _compute_excursions_and_reversal
+
+    (out,), _ = grade_sip_forward_outcomes([_alert()], [_bar(T + MINUTE)], mode="prewall_pit")
+    bars = [
+        AlertAfterBar(symbol="AAA", bar_ts_utc=T + MINUTE * i, close=Decimal(price))
+        for i, price in [(1, 101), (2, 110)]
+    ]
+    result, _ = _compute_excursions_and_reversal(
+        alert_ts_utc=T,
+        side="LONG",
+        entry_price=Decimal(100),
+        stop_price=Decimal(98),
+        outcome=out,
+        causal_bars=bars,
+    )
+    assert result.mfe_bps is not None and Decimal(result.mfe_bps) == 100
+
+
+def test_pending_ohlc_rejections_preserve_missing_horizon(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    start = T - 90 * MINUTE
+    good = dict(o=100, h=101, l=99, c=100)
+
+    class Client:
+        def get_stock_bars(self, request: Any) -> dict[str, Any]:
+            rows = [dict(good, t=(start + i * MINUTE).isoformat()) for i in range(15)]
+            for i, key in enumerate(("o", "h", "l")):
+                del rows[i][key]
+            rows[4]["h"] = 99
+            rows[5]["l"] = 101
+            rows[6]["o"] = 120
+            return {"AAA": rows}
+
+    rejected: set[tuple[str, datetime]] = set()
+    bars = daemon._fetch_pending_grading_sip_bars(
+        ["AAA"], now_utc=T, earliest_bar_utc=start, client=Client(), rejected_closes=rejected
+    )
+    assert json.loads(capsys.readouterr().err) == {"pending_ohlc_rejected": {"AAA": 6}}
+    assert len(bars) == 9 and rejected == {("AAA", start + i * MINUTE) for i in [1, 2, 3, 5, 6, 7]}
+    ledger = daemon.AppendOnlyAlertLedger(tmp_path / "pending.db")
+    event = _alert(start)
+    ledger.append_alerts(
+        records=[(event, {})],
+        mode="prewall_pit",
+        feed="alpaca_sip",
+        scan_code_digest="a" * 64,
+        emitted_at_utc=start,
+    )
+    outcomes, _ = grade_sip_forward_outcomes(
+        [event], daemon._closed_sip_bars(bars, T), mode="prewall_pit"
+    )
+    assert outcomes[0].fwd_5m_bar_ts_utc == start + 4 * MINUTE
+    ledger.record_graded_outcomes_detailed(outcomes, graded_at_utc=T, rejected_closes=rejected)
+    summary = ledger.summarize_committed_outcomes(mode="prewall_pit")
+    assert summary.horizon_5m.n_graded == 0 and summary.horizon_15m.n_graded == 1
+    retry, _ = grade_sip_forward_outcomes([event], [_bar(start + 5 * MINUTE)], mode="prewall_pit")
+    assert ledger.record_graded_outcomes(retry, graded_at_utc=T + MINUTE) == 1
+    assert ledger.summarize_committed_outcomes(mode="prewall_pit").horizon_5m.n_graded == 1
+    good["c"] = 0
+    with pytest.raises(daemon.AlpacaSipBarsError, match="invalid c"):
+        daemon._fetch_pending_grading_sip_bars(
+            ["AAA"], now_utc=T, earliest_bar_utc=start, client=Client()
+        )
+
+
+def test_validation_caches_only_session_dates_and_parses_queue_once(old_ledger: Path) -> None:
+    from unittest.mock import patch
+
+    ledger = daemon.AppendOnlyAlertLedger(old_ledger)
+    daemon._session_close.cache_clear()
+    with patch.object(
+        daemon, "_parse_strict_json_object", wraps=daemon._parse_strict_json_object
+    ) as parse:
+        ledger.summarize_committed_outcomes(mode="prospective_paper")
+        queue_reads = [
+            c
+            for c in parse.call_args_list
+            if c.kwargs["field_name"].startswith("alert_grading_queue.outcome_json")
+        ]
+        assert len(queue_reads) == 6
+    info = daemon._session_close.cache_info()
+    assert info.misses == 2 and info.maxsize is not None
+    with closing(sqlite3.connect(old_ledger)) as db, db:
+        db.execute("UPDATE alert_grading_queue SET outcome_json='{' WHERE case_id='REG'")
+    with pytest.raises(RuntimeError, match="outcome_json"):
+        ledger.summarize_committed_outcomes(mode="prospective_paper")

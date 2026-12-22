@@ -569,7 +569,7 @@ why = "Delegates strict telemetry validation and exact Decimal risk/drawdown bou
 
 [files."src/tier0_sota/live/after_alert_manifest.py"]
 how = "integrate"
-upstream = "pydantic"
+upstream = "re"
 adr = "ADR-0053"
 secondary_upstreams = ["decimal"]
 feature = "Shared ranking gate normalization and temporal validation for the paper scanner and radar"

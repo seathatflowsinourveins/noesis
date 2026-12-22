@@ -8159,6 +8159,21 @@ def _resolve_alert_ledger_sqlite_path() -> Path:
 
 
 def _alert_grade(row: sqlite3.Row) -> dict[str, Any]:
+    """Keep malformed evidence local to one alert."""
+    try:
+        return _read_alert_grade(row)
+    except (ValueError, TypeError, OverflowError, RecursionError, InvalidOperation):
+        return {
+            "symbol": row["symbol"],
+            "alert_utc": row["alert_ts_utc"],
+            "side": row["side"] if row["side"] in ("LONG", "SHORT") else "unknown",
+            "status": "unreadable record",
+            "gross_bps": "unavailable",
+            "net_bps": "unavailable",
+        }
+
+
+def _read_alert_grade(row: sqlite3.Row) -> dict[str, Any]:
     """Read only the immutable five-minute observation. Never infer a net value."""
     from tier0_sota.live.sip_outcome_grader import is_fixed_close_receipt, xnys_alert_session
 
@@ -8178,24 +8193,21 @@ def _alert_grade(row: sqlite3.Row) -> dict[str, Any]:
         return result
     if row["status"] is None:
         if not row["horizon_5m_graded"] and not row["right_censored"]:
-            result["status"] = "open alert"
+            later = [h for h in ("15m", "60m") if row[f"horizon_{h}_graded"]]
+            if later:
+                result["status"] = f"missing 5m bar ({', '.join(later)} graded)"
+            elif datetime.now(UTC) >= min(stamp + timedelta(minutes=60), close or stamp):
+                result["status"] = "missing 5m bar"
+            else:
+                result["status"] = "open alert"
         return result
     if side == "unknown" or row["horizon_5m_graded"] != 1 or not row["queue_json"]:
         return result
     queue = json.loads(row["queue_json"], object_pairs_hook=_unique_fields)
     if not isinstance(queue, dict) or not isinstance(queue.get("horizons"), dict):
         return result
-    outcome = queue.get("sip_forward_outcome")
-    if not isinstance(outcome, dict):
-        return result
-    for key in ("case_id", "symbol", "side", "entry_price"):
-        if queue.get(key) != row[key] or outcome.get(key) != row[key]:
-            return result
-    if (
-        _parse_utc_iso(outcome.get("alert_ts_utc")) != stamp
-        or row["right_censored"] not in (0, 1)
-        or outcome.get("right_censored") is not bool(row["right_censored"])
-    ):
+    identity = ("case_id", "symbol", "side", "entry_price")
+    if any(queue.get(key) != row[key] for key in identity):
         return result
     observation = json.loads(row["outcome_json"], object_pairs_hook=_unique_fields)
     if (
@@ -8206,14 +8218,47 @@ def _alert_grade(row: sqlite3.Row) -> dict[str, Any]:
         return result
     if any(observation.get(key) != row[key] for key in ("status", "recorded_at_utc", "fwd_bps")):
         return result
-    if row["right_censored"]:
-        if row["status"] == "RIGHT_CENSORED" and row["fwd_bps"] is None:
-            result["status"] = "unavailable (right censored)"
+    if row["right_censored"] not in (0, 1) or bool(row["right_censored"]) != (
+        row["status"] == "RIGHT_CENSORED"
+    ):
+        return result
+    if "sip_forward_outcome" not in queue:
+        result["status"] = "old record without a grade"
+        return result
+    outcome = queue["sip_forward_outcome"]
+    if (
+        not isinstance(outcome, dict)
+        or any(outcome.get(key) != row[key] for key in identity)
+        or _parse_utc_iso(outcome.get("alert_ts_utc")) != stamp
+    ):
         return result
     stored = _parse_utc_iso(outcome.get("rth_close_utc"))
+    if row["right_censored"]:
+        # 121cdb30 censored these rows in the writer, after serializing the grade.
+        legacy = (
+            outcome.get("right_censored") is False
+            and session == "after close"
+            and stored is not None
+            and stamp >= stored
+            and is_fixed_close_receipt(stamp, stored)
+        )
+        if (
+            (outcome.get("right_censored") is True or legacy)
+            and row["status"] == "RIGHT_CENSORED"
+            and row["fwd_bps"] is None
+            and observation.get("bar_ts_utc") is None
+        ):
+            result["status"] = "unavailable (right censored)"
+        return result
+    if outcome.get("right_censored") is not False:
+        return result
     bar = _parse_utc_iso(observation.get("bar_ts_utc"))
     recorded = _parse_utc_iso(row["recorded_at_utc"])
-    if stored is None or bar is None or recorded is None:
+    if stored is None or bar is None or recorded is None or row["fwd_bps"] is None:
+        return result
+    gross = Decimal(row["fwd_bps"])
+    # Match the daemon's persisted decimal bound before expanding fixed-point text.
+    if not gross.is_finite() or gross.copy_abs() > Decimal("1e12"):
         return result
     # Validate the observation against its original deadline before labelling an old grade.
     horizon = stamp + timedelta(minutes=5)
@@ -8223,12 +8268,11 @@ def _alert_grade(row: sqlite3.Row) -> dict[str, Any]:
         and observation.get("rth_clamped") is (horizon > stored)
         and stamp < bar <= target <= recorded <= datetime.now(UTC)
         and target - bar <= timedelta(minutes=1)
-        and row["fwd_bps"] is not None
-        and Decimal(row["fwd_bps"]).is_finite()
     ):
         if stored == close:
             result.update(
-                status="bar-close grade, not yet checked, not E56", gross_bps=row["fwd_bps"]
+                status="bar-close grade, not yet checked, not E56",
+                gross_bps=format(gross, ".2f"),
             )
         elif is_fixed_close_receipt(stamp, stored):
             result["status"] = "old grade, fixed 16:00 close, not used"
@@ -8247,7 +8291,8 @@ def sip_alert_grades() -> dict[str, Any]:
                 for row in db.execute(
                     """
                     SELECT q.case_id, q.symbol, q.side, q.entry_price, q.alert_ts_utc,
-                           q.horizon_5m_graded, q.right_censored, q.outcome_json AS queue_json,
+                           q.horizon_5m_graded, q.horizon_15m_graded, q.horizon_60m_graded,
+                           q.right_censored, q.outcome_json AS queue_json,
                            h.status, h.recorded_at_utc, h.fwd_bps, h.outcome_json
                     FROM alert_grading_queue q
                     LEFT JOIN alert_horizon_outcomes h ON h.case_id=q.case_id AND h.horizon='5m'
@@ -8256,7 +8301,7 @@ def sip_alert_grades() -> dict[str, Any]:
                     """
                 )
             ]
-    except (sqlite3.Error, OSError, ValueError, RecursionError, InvalidOperation):
+    except (sqlite3.Error, OSError):
         rows = [{"status": "unavailable (unreadable ledger)"}]
     return {
         "columnDefs": [
