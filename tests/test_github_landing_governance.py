@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T07:22:52Z",
+        "measured_at": "2026-12-22T08:41:38Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5352,6 +5352,45 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_rule201.py::test_window[drop2-clear]",
             "tests/test_rule201.py::test_window[drop3-clear]",
             "tests/test_rule201.py::test_window[drop4-active]",
+            "tests/test_rule201_round1.py::test_conflicting_close[100-110-unknown]",
+            "tests/test_rule201_round1.py::test_conflicting_close[105.55-105.56-unknown]",
+            "tests/test_rule201_round1.py::test_conflicting_close[110-100-unknown]",
+            "tests/test_rule201_round1.py::test_conflicting_close[110-111-active]",
+            "tests/test_rule201_round1.py::test_conflicting_close[99-100-clear]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[corrupt]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[duplicate]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[expiry]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[midnight]",
+            "tests/test_rule201_round1.py::test_incomplete_clear[secondary]",
+            "tests/test_rule201_round1.py::test_live_batch_old_bid",
+            "tests/test_rule201_round1.py::test_new_minute_cannot_clear_history",
+            "tests/test_rule201_round1.py::test_no_quote_order_identity",
+            "tests/test_rule201_round1.py::test_opening_scan[minute]",
+            "tests/test_rule201_round1.py::test_opening_scan[trade]",
+            "tests/test_rule201_round1.py::test_opening_scan[unchanged]",
+            "tests/test_rule201_round1.py::test_overnight_reference",
+            "tests/test_rule201_round1.py::test_paper_batch_quote_timestamp",
+            "tests/test_rule201_round1.py::test_paper_entry_ledger_tag",
+            "tests/test_rule201_round1.py::test_paper_one_unpriceable_order",
+            "tests/test_rule201_round1.py::test_repeg_budget[False-False-False]",
+            "tests/test_rule201_round1.py::test_repeg_budget[False-False-True]",
+            "tests/test_rule201_round1.py::test_repeg_budget[False-True-False]",
+            "tests/test_rule201_round1.py::test_repeg_budget[False-True-True]",
+            "tests/test_rule201_round1.py::test_repeg_budget[True-False-False]",
+            "tests/test_rule201_round1.py::test_repeg_budget[True-False-True]",
+            "tests/test_rule201_round1.py::test_repeg_budget[True-True-False]",
+            "tests/test_rule201_round1.py::test_repeg_budget[True-True-True]",
+            "tests/test_rule201_round1.py::test_restricted_quote_age[ibkr]",
+            "tests/test_rule201_round1.py::test_restricted_quote_age[live]",
+            "tests/test_rule201_round1.py::test_restricted_quote_age[paper]",
+            "tests/test_rule201_round1.py::test_reverse_checks_own_state",
+            "tests/test_rule201_round1.py::test_scanner_status_write_failure",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[both]",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[readonly]",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[shared]",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[writable]",
+            "tests/test_rule201_round1.py::test_supervisor_status_isolation[write_failure]",
+            "tests/test_rule201_round1.py::test_wrong_daily_session",
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_m"
                 "ath_to_immutable_risk_kernel"
@@ -8994,14 +9033,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
             "\npytest -p no:cacheprovider --basetemp=$TMPDIR/sparse-mode-base -p no:xdist"
             " --tb=short --junitxml=$TMPDIR/delta-sparse.xml tests/test_rule201.py"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/r1-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-r1.xml tests/test_rule201_round1.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "d26db55ef17838fc2331ef28b82d91b288e5c1329b5357a759dc95e629884856",
-        "delta_pairs_sha256": "52fe200eb810ebf7a8713afc62026d6dd06125b54ae24df18ce793c895b728cf",
+        "junit_xml_sha256": "02dd901c7397c469eb84a887a6ab936520b6efae207311546a7a011aec3caaf6",
+        "delta_pairs_sha256": "039506db85f4acf5f3a6d808aeea216e91b364b4527f4c35c4b8374b2ed62956",
     },
-    "pair_count": 10844,
-    "pairs_sha256": "19e0956647959b2f1f46451bc3c54008ae67d6c28ee6691ad0657bff5830dd78",
-    "provenance_sha256": "970fd9d24030b61dc640ce2d3263c896f2cca74f503021b82854a860c0f7aae9",
+    "pair_count": 10883,
+    "pairs_sha256": "d2a9a8d98fe8f9c2b50d6cce0151b050fc4cc81f40d038ac8b3ce1f88fa37a48",
+    "provenance_sha256": "d85806ca4ad5271b19c8df46a3574a8242bf6d9472a47e5d87bdd2bbdc896289",
 }
 
 
