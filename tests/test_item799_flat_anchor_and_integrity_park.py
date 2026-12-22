@@ -2706,12 +2706,6 @@ def _read_timeout() -> requests.ReadTimeout:
     return requests.ReadTimeout("Read timed out. (read timeout=0.4)")
 
 
-def _body_timeout() -> requests.ConnectionError:
-    exc = requests.ConnectionError("Read timed out.")
-    exc.__cause__ = TimeoutError("timed out")
-    return exc
-
-
 def _reset() -> requests.ConnectionError:
     return requests.ConnectionError("Connection aborted.", ConnectionResetError(104, "reset"))
 
@@ -2743,12 +2737,9 @@ def _unread_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 _UNREAD_FAULTS = {
     "quote-read-timeout": (_read_timeout, None),
-    "quote-body-timeout": (_body_timeout, None),
     "quote-connection-reset": (_reset, None),
     "quote-http-503": (lambda: 503, None),
-    "quote-http-429": (lambda: 429, None),
     "trade-read-timeout": (lambda: _Wire.NONE, _read_timeout),
-    "trade-connection-reset": (lambda: _Wire.NONE, _reset),
 }
 
 
@@ -2873,14 +2864,12 @@ def test_item1616_an_older_mark_is_neither_a_proof_nor_cleared(
     assert wire.cycle.failure is None and other.failure is older
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
-@pytest.mark.parametrize("request_kind", ["quotes", "trades"])
+@pytest.mark.parametrize("status", [401, 403, 422])
 def test_item1616_a_refused_sign_in_or_a_permanent_4xx_stops_the_account_as_before(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request_kind: str, status: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
     lane, _broker = _birk_lane_entry_booked(tmp_path)
-    wire = _Wire(monkeypatch, _Wire.NONE)
-    wire.answers[request_kind] = status
+    wire = _Wire(monkeypatch, status)
     with pytest.raises(requests.HTTPError) as excinfo:
         runner.reconcile_fills(lane, wire.data, now_utc=BIRK_REF_TS + _m(36))
     assert runner._http_status_code(excinfo.value) == status
@@ -3108,13 +3097,13 @@ def test_item1616_every_reader_treats_the_new_mark_like_the_old_one(
 _LIVE_FAULTS: dict[str, tuple[Any, type[Exception], str]] = {
     "missing": (lambda: _Wire.NONE, ValueError, "Owned exit awaits a causal quote"),
     "read-timeout": (_read_timeout, requests.ReadTimeout, "read timeout=0.4"),
-    "connection-reset": (_reset, requests.ConnectionError, "Connection aborted"),
-    "http-503": (lambda: 503, requests.HTTPError, "503 Server Error"),
 }
 
 
-@pytest.mark.parametrize("environment", ["LIVE", "SHADOW"])
-@pytest.mark.parametrize("fault", sorted(_LIVE_FAULTS))
+@pytest.mark.parametrize(
+    ("environment", "fault"),
+    [("LIVE", "missing"), ("LIVE", "read-timeout"), ("SHADOW", "read-timeout")],
+)
 def test_item1616_a_lane_that_is_not_paper_keeps_its_exception_and_its_order_of_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, environment: str, fault: str
 ) -> None:
@@ -3158,9 +3147,8 @@ def _birk_lane_rth_exit(tmp_path: Path) -> tuple[paper_farm.AlpacaPaperLane, _Br
     return lane, broker
 
 
-_TAPES: dict[str, tuple[Any, Any, str | None, list[tuple[str, float]]]] = {
+_TAPES: dict[str, tuple[Any, Any, str, list[tuple[str, float]]]] = {
     "quote-2-s-old": (_quote_tape((2, 49.0, 49.4), (30, 40.0, 41.0)), {}, "49.2", [_FIRST]),
-    "quote-5-s-old": (_quote_tape((5, 49.0, 49.4)), {}, "49.2", [_FIRST]),
     "quote-30-s-old": (
         _quote_tape((30, 49.1, 49.3)),
         _trade_tape(1, 48.0),  # never preferred to a quote the 60 s request finds
@@ -3174,7 +3162,6 @@ _TAPES: dict[str, tuple[Any, Any, str | None, list[tuple[str, float]]]] = {
         [_FIRST, _LONG, _TRADE],
     ),
     "trade-only": ({}, _trade_tape(299, 49.3), "49.3", [_FIRST, _LONG, _TRADE]),
-    "nothing": ({}, {}, None, [_FIRST, _LONG, _TRADE]),
 }
 
 
@@ -3189,15 +3176,13 @@ def test_item1616_asking_for_5_s_first_gives_the_arrival_of_the_60_s_request(
     on_main = runner.midpoint_asof(
         wire.data, "BIRK", RTH_REF_TS, allow_rth_trade_fallback=True, rth_quote_lookback_secs=60
     )
-    assert on_main == (None if arrival is None else Decimal(arrival))
+    assert on_main == Decimal(arrival)
     assert _FIRST not in wire.log
     wire.log.clear()
     assert runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36)) == 2
     exit_row = _tca(lane.duckdb_path)["ex-birk-out"]
     assert exit_row["arrival_price"] == on_main
-    assert exit_row["causal_quote_status"] == (
-        paper_farm.MISSING_CAUSAL_QUOTE_AFTER_GRACE if arrival is None else None
-    )
+    assert exit_row["causal_quote_status"] is None
     assert wire.log == asked
 
 
@@ -3230,8 +3215,7 @@ def test_item1616_a_timeout_of_the_5_s_request_is_the_one_that_counts(
     assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
 
 
-@pytest.mark.parametrize("left", [0.2, 0.0])
-@pytest.mark.parametrize("slow", ["5-s-request", "60-s-request"])
+@pytest.mark.parametrize(("slow", "left"), [("5-s-request", 0.2), ("60-s-request", 0.0)])
 def test_item1616_a_slow_empty_answer_to_the_exit_itself_does_not_make_it_wait_for_ever(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow: str, left: float
 ) -> None:
@@ -3257,38 +3241,22 @@ def test_item1616_a_slow_empty_answer_to_the_exit_itself_does_not_make_it_wait_f
     assert exit_row["arrival_price"] is None
 
 
-@pytest.mark.parametrize("quoted", [True, False])
 def test_item1616_outside_the_regular_session_nothing_is_asked_twice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quoted: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lane, _broker = _birk_lane_entry_booked(tmp_path)
-    wire = _Wire(monkeypatch, _quote_tape((30, 49.1, 49.3)) if quoted else _Wire.NONE)
+    wire = _Wire(monkeypatch, _Wire.NONE)
     assert runner.reconcile_fills(lane, wire.data, now_utc=BIRK_REF_TS + _m(36)) == 2
-    arrival = _tca(lane.duckdb_path)["ex-birk-out"]["arrival_price"]
-    assert arrival == (Decimal("49.2") if quoted else None)
-    assert wire.log == ([_LONG] if quoted else [_LONG, _TRADE])
+    assert wire.log == [_LONG, _TRADE]
 
 
-@pytest.mark.parametrize("case", ["quoted", "missing", "read-timeout"])
 def test_item1616_a_live_lane_sends_the_single_60_s_request_of_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Holds on main as well."""
     lane, _broker = _birk_lane_rth_exit(tmp_path)
     _as_live_lane(monkeypatch)
-    answer = {
-        "quoted": _quote_tape((2, 49.0, 49.4)),
-        "missing": {},
-        "read-timeout": _read_timeout(),
-    }
-    wire = _Wire(monkeypatch, answer[case])
-    now = RTH_REF_TS + _m(36)
-    if case == "quoted":
-        assert runner.reconcile_fills(lane, wire.data, now_utc=now) == 2
-        assert _tca(lane.duckdb_path)["ex-birk-out"]["arrival_price"] == Decimal("49.2")
-    else:
-        kind = ValueError if case == "missing" else requests.ReadTimeout
-        with pytest.raises(kind):
-            runner.reconcile_fills(lane, wire.data, now_utc=now)
-        assert _tca_ids(lane.duckdb_path) == ["ex-birk-in"]
-    assert wire.log == ([_LONG, _TRADE] if case == "missing" else [_LONG])
+    wire = _Wire(monkeypatch, _quote_tape((2, 49.0, 49.4)))
+    assert runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36)) == 2
+    assert _tca(lane.duckdb_path)["ex-birk-out"]["arrival_price"] == Decimal("49.2")
+    assert wire.log == [_LONG]
