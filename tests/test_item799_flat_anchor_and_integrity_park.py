@@ -2828,8 +2828,8 @@ def test_item1616_an_unread_quote_changes_only_the_mark_of_the_booked_row(
     assert missing == unread
 
 
-@pytest.mark.parametrize("case", ["deadline-passed", "short-tail", "short-tail-for-the-trade"])
-def test_item1616_a_slice_used_up_before_the_request_proves_nothing_and_waits(
+@pytest.mark.parametrize("case", ["deadline-passed", "short-tail"])
+def test_item1616_a_slice_used_up_before_the_quote_was_asked_proves_nothing_and_waits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     lane, _broker = _birk_lane_entry_booked(tmp_path)
@@ -2837,26 +2837,15 @@ def test_item1616_a_slice_used_up_before_the_request_proves_nothing_and_waits(
     wire = _Wire(monkeypatch, _read_timeout())
     now = _stopped_clock(monkeypatch)
     fair = runner._RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
-    asked = ["quotes"]
-    if case == "short-tail-for-the-trade":
-        # The quote is answered (nothing there) but took the slice: the trade gets the tail.
-        def _slow_empty(_start: datetime, _end: datetime) -> dict[str, Any]:
-            now[0] = wire.cycle.deadline - (fair - 0.01)
-            return _Wire.NONE
-
-        wire.answers = {"quotes": _slow_empty, "trades": _read_timeout()}
-        asked = ["quotes", "trades"]
-    else:
-        wire.cycle.deadline = now[0] + (fair - 0.01 if case == "short-tail" else 0.0)
+    wire.cycle.deadline = now[0] + (fair - 0.01 if case == "short-tail" else 0.0)
     with pytest.raises(requests.Timeout):
         runner.reconcile_fills(lane, wire.data, now_utc=BIRK_REF_TS + _m(36))
-    assert wire.sent == ([] if case == "deadline-passed" else asked)
+    assert wire.sent == (["quotes"] if case == "short-tail" else [])
     assert _tca_ids(db) == ["ex-birk-in"] and _parked(db) == {}
     assert lane.counters.get("reconcile_missing_causal_quote_fills", 0) == 0
 
     # With exactly the headroom left the same request counts.
     wire.fresh_cycle().deadline = now[0] + fair
-    wire.answers = {"quotes": _read_timeout(), "trades": _Wire.NONE}
     assert runner.reconcile_fills(lane, wire.data, now_utc=BIRK_REF_TS + _m(36)) == 2
     assert "ex-birk-out" in _tca_ids(db)
 
@@ -3222,6 +3211,12 @@ def test_item1616_a_timeout_of_the_5_s_request_is_the_one_that_counts(
         runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + timedelta(seconds=300))
     assert wire.log == [_FIRST]  # the longer request is not sent in this run
     assert _tca_ids(db) == ["ex-birk-in"]
+    # Nor by a client without an observer cycle, whose transport would send it.
+    mounted, wire.data = wire.data, StockHistoricalDataClient("synthetic-key", "synthetic-secret")
+    with pytest.raises(requests.ReadTimeout):
+        runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + timedelta(seconds=300))
+    assert wire.log == [_FIRST, _FIRST]
+    wire.data = mounted
     # Asked with too little of the slice left it proves nothing.
     now = _stopped_clock(monkeypatch)
     wire.fresh_cycle().deadline = now[0] + 0.2
@@ -3235,23 +3230,31 @@ def test_item1616_a_timeout_of_the_5_s_request_is_the_one_that_counts(
     assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
 
 
-def test_item1616_a_60_s_request_left_with_the_tail_of_the_slice_waits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("left", [0.2, 0.0])
+@pytest.mark.parametrize("slow", ["5-s-request", "60-s-request"])
+def test_item1616_a_slow_empty_answer_to_the_exit_itself_does_not_make_it_wait_for_ever(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow: str, left: float
 ) -> None:
+    """The next request of the same exit gets the tail (or is not sent): so it would every run."""
     lane, _broker = _birk_lane_rth_exit(tmp_path)
     now = _stopped_clock(monkeypatch)
+    slow_window = timedelta(seconds=5 if slow == "5-s-request" else 60)
 
     def _quotes(start: datetime, end: datetime) -> Any:
-        if end - start > timedelta(seconds=5):
+        if end - start > slow_window:
             return _read_timeout()
-        now[0] = wire.cycle.deadline - 0.2
+        if end - start == slow_window:
+            now[0] = wire.cycle.deadline - left
         return _Wire.NONE
 
-    wire = _Wire(monkeypatch, _quotes)
-    with pytest.raises(requests.Timeout):
-        runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36))
-    assert wire.log == [_FIRST, _LONG]
-    assert _tca_ids(lane.duckdb_path) == ["ex-birk-in"]
+    wire = _Wire(monkeypatch, _quotes, _read_timeout())
+    assert runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36)) == 2
+    asked = [_FIRST, _LONG, _TRADE][: (1 if slow == "5-s-request" else 2) + (left > 0)]
+    assert wire.log == asked
+    assert wire.cycle.failure is None
+    exit_row = _tca(lane.duckdb_path)["ex-birk-out"]
+    assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
+    assert exit_row["arrival_price"] is None
 
 
 @pytest.mark.parametrize("quoted", [True, False])

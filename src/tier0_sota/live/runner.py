@@ -820,17 +820,11 @@ def midpoint_asof(
     *,
     allow_rth_trade_fallback: bool = False,
     rth_quote_lookback_secs: int = 5,
-    fair_reads_out: list[bool] | None = None,
 ) -> Decimal | None:
-    """Return a strictly causal midpoint (or causal trade price fallback) at or before ``at``.
-
-    ``fair_reads_out`` gets one ``_has_fair_read_time`` per request, right before it is sent.
-    """
+    """Return a strictly causal midpoint (or causal trade price fallback) at or before ``at``."""
     session = engine.classify_us_equity_session_et(int(at.timestamp() * 1e9))
     feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
     quote_lookback = rth_quote_lookback_secs if session == "RTH" else 60
-    if fair_reads_out is not None:
-        fair_reads_out.append(_has_fair_read_time(data))
     quotes = data.get_stock_quotes(
         StockQuotesRequest(
             symbol_or_symbols=symbol,
@@ -849,8 +843,6 @@ def midpoint_asof(
         ):
             return (Decimal(str(quote.bid_price)) + Decimal(str(quote.ask_price))) / 2
     if (session != "RTH" or allow_rth_trade_fallback) and hasattr(data, "get_stock_trades"):
-        if fair_reads_out is not None:
-            fair_reads_out.append(_has_fair_read_time(data))
         trades = data.get_stock_trades(
             StockTradesRequest(
                 symbol_or_symbols=symbol,
@@ -1133,8 +1125,8 @@ def _build_exit_context_tuple(
 ) -> tuple:
     """Resolve decision benchmark and causal arrival midpoint for an owned exit order.
 
-    A quote (or fallback trade) request that a transient fault cut off, although it had a fair
-    time to read, is noted in ``unread_quote_out``. The fault itself is raised all the same.
+    A transient fault of a quote (or fallback trade) request, asked with a fair time to read, is
+    noted in ``unread_quote_out``. The fault itself is raised all the same.
     """
     if synthetic:
         with open_bounded_duckdb(
@@ -1178,13 +1170,15 @@ def _build_exit_context_tuple(
             owner_cid=cid,
         )
 
-    fair_reads: list[bool] = []
+    # Judged once, before the first request: what the exit's own requests then take of the slice
+    # they would take in every later run too, and waiting for a better one would never end.
+    fair_read = _has_fair_read_time(data)
     mid = None
     try:
         if session == "RTH" and getattr(lane, "environment", None) == "PAPER":
             # The newest quote of the last 5 s is also the newest of the last 60 s, and it is read
             # much faster for a busy name. A fault here raises: the longer request is not sent.
-            mid = midpoint_asof(data, order.symbol, ref_ts, fair_reads_out=fair_reads)
+            mid = midpoint_asof(data, order.symbol, ref_ts)
         if mid is None:
             mid = midpoint_asof(
                 data,
@@ -1192,12 +1186,11 @@ def _build_exit_context_tuple(
                 ref_ts,
                 allow_rth_trade_fallback=True,
                 rth_quote_lookback_secs=60,
-                fair_reads_out=fair_reads,
             )
     except ObserverRequestException as exc:
         if (
             unread_quote_out is not None
-            and any(fair_reads[-1:])
+            and fair_read
             and _is_transient_reconcile_observer_error(exc)
         ):
             unread_quote_out.append(
