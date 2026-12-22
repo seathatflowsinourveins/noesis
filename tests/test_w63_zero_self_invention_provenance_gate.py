@@ -467,9 +467,10 @@ def validate_provenance_coverage(
 
 
 def _canonical_target(raw: str) -> str:
-    """Lower-case owner/repo without GitHub URL prefix, `@pin`, `.git` or closing punctuation."""
-    slug = raw.lower().removeprefix("https://github.com/").partition("@")[0]
-    return slug.rstrip("/.:").removesuffix(".git").rstrip("/")
+    """Lower-case owner/repo of a target or GitHub link, without path, query, fragment or pin."""
+    link = r"(?:(?:https?://)?(?:www\.)?github\.com/)?([\w.-]+/[\w.-]+)"
+    match = re.search(link, raw.lower())
+    return match[1].rstrip("._-").removesuffix(".git") if match else ""
 
 
 def _load_base_debt_register(repo_root: Path) -> dict[str, Any]:
@@ -483,7 +484,7 @@ def _load_base_debt_register(repo_root: Path) -> dict[str, Any]:
         raise RuntimeError("base_debt_register_unavailable:git_executable_missing")
     safe_dir = f"safe.directory={repo_root.resolve().as_posix()}"
 
-    def git(*args: str) -> str:
+    def git(*args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
         try:
             proc = subprocess.run(
                 [git_exe, "-c", safe_dir, "-C", str(repo_root), *args],
@@ -494,20 +495,21 @@ def _load_base_debt_register(repo_root: Path) -> dict[str, Any]:
             )
         except OSError as exc:
             raise RuntimeError(f"base_debt_register_unavailable:git_exec_error:{exc}") from exc
-        if proc.returncode != 0:
+        if proc.returncode not in ok:
             detail = proc.stderr.strip() or f"rc={proc.returncode}"
             raise RuntimeError(f"base_debt_register_unavailable:git {' '.join(args)}({detail})")
-        return proc.stdout.strip()
+        return proc
 
     main_ref = "refs/remotes/origin/main"
-    if not git("for-each-ref", main_ref):
+    # Exit code 2 means that this exact ref is missing; a broken ref gives 1 and raises.
+    if git("show-ref", "--exists", main_ref, ok=(0, 2)).returncode:
         main_ref = "refs/heads/main"
-    base = git("merge-base", "HEAD", main_ref)
-    if base == git("rev-parse", "--verify", "HEAD"):
-        base = git("rev-parse", "--verify", "HEAD^1")
+    base = git("merge-base", "HEAD", main_ref).stdout.strip()
+    if base == git("rev-parse", "--verify", "HEAD").stdout.strip():
+        base = git("rev-parse", "--verify", "HEAD^1").stdout.strip()
     ref_spec = f"{base}:upstream-map.toml"
     try:
-        reg = tomllib.loads(git("show", ref_spec)).get("self_invention_debt_register")
+        reg = tomllib.loads(git("show", ref_spec).stdout).get("self_invention_debt_register")
     except tomllib.TOMLDecodeError as exc:
         raise RuntimeError(
             f"base_debt_register_unavailable:{ref_spec}(invalid_toml:{exc})"
@@ -773,11 +775,11 @@ def validate_self_invention_debt_register(
                         f"removed_active_runner_missing_retirement_record:{unrecorded_removed}"
                     )
 
-    active = {k: v for k, v in reg.items() if k not in ("runners", *DROPPED_DEBT_TARGET_HISTORY)}
+    active = [(k, v) for k, v in reg.items() if k not in ("runners", *DROPPED_DEBT_TARGET_HISTORY)]
     for idx, entry in enumerate(runners):
         if isinstance(entry, dict):
-            active |= {f"runners[{idx}].{k}": v for k, v in entry.items()}
-    for place, value in active.items():
+            active += [(f"runners[{idx}].{k}", v) for k, v in entry.items()]
+    for place, value in active:
         text = " ".join(map(str, value)) if isinstance(value, list) else str(value)
         words = re.split(r"[\s,;()\[\]{}'\"`]+", text)
         if DROPPED_DEBT_TARGET in map(_canonical_target, words):
@@ -1642,6 +1644,7 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         f"retired_runner_missing_lane:{retired_router}" in errs_no_lane,
         str(errs_no_lane),
     )
+    retired = base_doc["self_invention_debt_register"]["retired_runners"]
     doc_dropped = copy.deepcopy(base_doc)
     doc_dropped["self_invention_debt_register"]["retired_runners"] = []
     errs_dropped = validate_self_invention_debt_register(
@@ -1652,8 +1655,7 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         require_base=True,
     )
     _require(
-        "retired_runner_history_dropped:['evals/banked_api_failover.py', "
-        f"'{retired_router}', 'evals/tiers_review_policy.py']" in errs_dropped,
+        f"retired_runner_history_dropped:{sorted(e['path'] for e in retired)}" in errs_dropped,
         str(errs_dropped),
     )
 
@@ -1666,11 +1668,13 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
 
     key = "self_invention_debt_register"
     size_root = tmp_path / "size_gate"
-    for entry in base_doc[key]["runners"]:
+    runners = base_doc[key]["runners"]
+    for entry in runners:
         path = size_root / entry["path"]
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"pass\n" * entry["max_loc"])
-    rel, cap = (base_doc[key]["runners"][0][k] for k in ("path", "max_loc"))
+    rel, cap = (runners[0][k] for k in ("path", "max_loc"))
+    ceiling = FROZEN_DEBT_MAX_LOC_CEILING[rel]
     runner, full = size_root / rel, b"pass\n" * cap
 
     def size_errors(max_loc: object = cap, base_loc: object = cap) -> list[str]:
@@ -1685,7 +1689,7 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         )
 
     over = [f"debt_runner_exceeds_max_loc:{rel}:{cap + 1}>{cap}"]
-    above_ceiling = [f"debt_runner_max_loc_exceeds_ceiling:{rel}:{cap + 1}>{cap}"]
+    above_ceiling = [f"debt_runner_max_loc_exceeds_ceiling:{rel}:{ceiling + 1}>{ceiling}"]
     for case, content, max_loc, base_loc, want in (
         ("exactly at the limit", full, cap, cap, []),
         ("at the limit without a last line end", full[:-1], cap, cap, []),
@@ -1702,7 +1706,7 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
             cap,
             [f"{over[0].rsplit(':', 1)[0]}:{cap}>{cap - 1}"],
         ),
-        ("cap above the ceiling", full, cap + 1, cap + 1, above_ceiling),
+        ("cap above the ceiling", full, ceiling + 1, ceiling + 1, above_ceiling),
         (
             "cap above the base",
             full,
@@ -1719,7 +1723,7 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         expect(f"current max_loc {bad!r}", size_errors(max_loc=bad), want)
         want = [f"invalid_base_debt_runner_max_loc:{rel}:{bad!r}"]
         expect(f"base max_loc {bad!r}", size_errors(base_loc=bad), want)
-    for position in (0, DEBT_REGISTER_HARD_CEILING):
+    for position in (0, len(runners)):
         base = copy.deepcopy(base_doc[key])
         base["runners"].insert(position, copy.deepcopy(base["runners"][0]))
         errs = validate_self_invention_debt_register(
@@ -1728,42 +1732,44 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         expect(f"duplicate base path {position}", errs, [f"duplicate_base_debt_runner:{rel}"])
 
     outside = tmp_path / "outside"
-    linked = [f"debt_runner_behind_symlink:{rel}"]
     for case, link in (("linked file", runner), ("linked directory", runner.parent)):
+        behind = [e["path"] for e in runners if (size_root / e["path"]).is_relative_to(link)]
         link.rename(outside)
         link.symlink_to(outside)
-        expect(case, size_errors(), linked)
+        expect(case, size_errors(), [f"debt_runner_behind_symlink:{path}" for path in behind])
         link.unlink()
-        expect(f"{case}, then removed", size_errors(), [f"debt_runner_missing_on_disk:{rel}"])
+        gone = [f"debt_runner_missing_on_disk:{path}" for path in behind]
+        expect(f"{case}, then removed", size_errors(), gone)
         outside.rename(link)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(Path, "read_bytes", lambda _self: (_ for _ in ()).throw(PermissionError("no")))
-        unreadable = [f"debt_runner_unreadable:{e['path']}:no" for e in base_doc[key]["runners"]]
+        unreadable = [f"debt_runner_unreadable:{e['path']}:no" for e in runners]
         expect("unreadable files", size_errors(), unreadable)
 
     slug = DROPPED_DEBT_TARGET
     url = f"https://github.com/{slug}"
-    runner_lists = [f"runners[{i}].replacement_targets" for i in range(DEBT_REGISTER_HARD_CEILING)]
-    refused = (slug, f" {slug}\n", slug.upper(), f"{slug}@028dbfa4", url, f"{url}.git", f"{url}/")
-    target_cases = [
-        (place, target, target != f"{slug}-next")
-        for place in ("primary_upstream_replacement_targets", *runner_lists)
-        for target in (*refused, f"{url}.git@028dbfa4", f"{slug}-next")
+    refused = (slug, f" {slug}\n", slug.upper(), f"{slug}@028dbfa4", f"{slug}!", f"{url}.git@v1")
+    refused += (f"{url}/tree/main", f"{url}#readme", f"<http://www.github.com/{slug}/?tab=readme>")
+    rows = range(len(runners))
+    target_cases: list[tuple[int | None, str, str, bool]] = [
+        (row, "primary_upstream_replacement_targets" if row is None else "replacement_targets", *t)
+        for row in (None, *rows)
+        for t in (*((r, True) for r in refused), (f"{url}-next", False), ("rev-engine", False))
     ]
+    target_cases += [(row, "retirement_plan", f"Replace by {url}.", True) for row in rows]
     target_cases += [
-        ("e2_held_pilot_target", f"{slug}@028dbfa4", True),
-        ("runners[5].retirement_plan", f"Replace by {url}.", True),
-        ("dropped_pilot_target_note", f"Dropped {slug}.", False),
-        ("retired_runners[0].replacement_targets", slug, False),
+        (None, "e2_held_pilot_target", f"{slug}@028dbfa4", True),
+        (None, "runners[0].replacement_targets", slug, True),  # a key that looks like a place
+        (None, "dropped_pilot_target_note", f"Dropped {slug}.", False),
     ]
-    for place, target, is_refused in target_cases:
+    for row, name, target, is_refused in target_cases:
         doc = copy.deepcopy(base_doc)
-        *parents, name = re.findall(r"\w+", place)
-        holder = doc[key][parents[0]][int(parents[1])] if parents else doc[key]
-        holder[name] = [*holder[name], target] if name.endswith("_targets") else target
+        holder = doc[key] if row is None else doc[key]["runners"][row]
+        holder[name] = [*holder.get(name, []), target] if name.endswith("_targets") else target
         errs = validate_self_invention_debt_register(
             doc, REPO_ROOT, valid_adrs, base_debt_register=base_doc[key]
         )
+        place = name if row is None else f"runners[{row}].{name}"
         want = [f"dropped_target_in_active_field:{place}:{slug}"] if is_refused else []
         expect(f"{place} {target!r}", errs, want)
 
@@ -1791,24 +1797,36 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     git("merge", "-q", "-s", "ours", "-m", "pull request merge ref", feature)
     merge_ref = git("rev-parse", "HEAD").strip()
     newer = commit(4, tip)
+    unavailable = "base_debt_register_unavailable"
+
+    def base_cap() -> object:
+        try:
+            return _load_base_debt_register(repo)["ratchet_cap"]
+        except RuntimeError as exc:
+            return str(exc).partition(":")[0]
+
     for case, head, origin_main, local_main, want in (
         ("pull request merge ref", merge_ref, tip, None, 3),
         ("pull request merge ref, main moved on", merge_ref, newer, None, 3),
         ("push to main", tip, tip, tip, 2),
         ("push to main, main moved on", tip, newer, tip, 2),
         ("local branch behind main, stale local main", feature, tip, root, 2),
+        ("first commit on main", root, tip, tip, unavailable),
         ("local branch without origin/main", feature, None, tip, 2),
-        ("no main at all", feature, None, None, "base_debt_register_unavailable"),
-        ("first commit on main", root, tip, tip, "base_debt_register_unavailable"),
+        ("no main at all", feature, None, None, unavailable),
     ):
         git("checkout", "-q", "--detach", head)
         for ref, sha in (("remotes/origin/main", origin_main), ("heads/main", local_main)):
             git("update-ref", *(("-d", f"refs/{ref}") if sha is None else (f"refs/{ref}", sha)))
-        try:
-            got: object = _load_base_debt_register(repo)["ratchet_cap"]
-        except RuntimeError as exc:
-            got = str(exc).partition(":")[0]
-        expect(case, got, want)
+        expect(case, base_cap(), want)
+    git("update-ref", "refs/heads/main", tip)
+    git("update-ref", "refs/remotes/origin/main/topic", tip)
+    expect("only a branch below the name origin/main", base_cap(), 2)
+    git("update-ref", "-d", "refs/remotes/origin/main/topic")
+    broken_ref = repo / ".git" / "refs" / "remotes" / "origin" / "main"
+    broken_ref.parent.mkdir(parents=True, exist_ok=True)
+    broken_ref.write_text("broken\n")
+    expect("broken origin/main beside a good local main", base_cap(), unavailable)
     _require(not wrong, "\n".join(wrong))
 
 

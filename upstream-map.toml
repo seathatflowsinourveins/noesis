@@ -1143,7 +1143,7 @@ adr = "ADR-0057"
 secondary_upstreams = ["codebase-memory-mcp"]
 disposition = "frozen_self_invention_debt"
 feature = "Hand-rolled stdlib-AST parent/sibling/callee diff context expander (frozen in debt register)"
-why = "Hand-built AST diff slicer written solely to patch single-shot diff-only PR review prompts (udiff-05 Defect-A); superseded by upstream reviewers with native read-only repo tools and codebase-memory-mcp."
+why = "Hand-built AST diff slicer written solely to patch single-shot diff-only PR review prompts (udiff-05 Defect-A); planned successor: upstream reviewers with native read-only repo tools and codebase-memory-mcp."
 
 [files."evals/pr_review_eval_v2/meter_and_grade.py"]
 how = "integrate"
