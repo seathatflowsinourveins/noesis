@@ -7847,6 +7847,7 @@ class ExtremeMoverScanner:
                 if (official := self._official_ssr.get(sym)) and official >= day:
                     until = max(official, until or official)
                 proof = []
+                trade_only = False
                 complete = not corrupt
                 for index, (start, end, ref_day) in enumerate(windows):
                     daily_close = next(
@@ -7894,19 +7895,20 @@ class ExtremeMoverScanner:
                         or reference <= 0
                     ):
                         complete = False
-                    minimum = min(lows.values(), default=None)
+                    bar_low = min(lows.values(), default=None)
                     # Preserve positive evidence from the original enrichment even on quota refusal.
                     if index and recent:
                         for bar in recent.get(sym, ()):
                             stamp = _parse_utc_iso_opt(_ga(bar, "timestamp"))
-                            low = _f(_ga(bar, "low"), _f(_ga(bar, "close")))
+                            low = _f(_ga(bar, "low"))
                             if (
                                 stamp is not None
                                 and start <= stamp < end
                                 and low > 0
                                 and math.isfinite(low)
                             ):
-                                minimum = min(low, minimum or low)
+                                bar_low = min(low, bar_low or low)
+                    trade_price = None
                     if index and snapshots:
                         # A snapshot may arrive after the scan starts. New prints can trigger
                         # but never extend the completed history used to establish clearance.
@@ -7921,7 +7923,7 @@ class ExtremeMoverScanner:
                             and latest_low
                             and latest_low > 0
                         ):
-                            minimum = min(latest_low, minimum or latest_low)
+                            bar_low = min(latest_low, bar_low or latest_low)
                         trade_time = _parse_utc_iso_opt(snapshot.get("latest_trade_timestamp_utc"))
                         price = _f(snapshot.get("last_price"))
                         if (
@@ -7931,7 +7933,8 @@ class ExtremeMoverScanner:
                             and math.isfinite(price)
                             and price > 0
                         ):
-                            minimum = min(price, minimum or price)
+                            trade_price = price
+                    minimum = min(trade_price, bar_low or trade_price) if trade_price else bar_low
                     triggered = bool(
                         reference and minimum and _ssr_drop_breached(minimum, reference)
                     )
@@ -7945,9 +7948,19 @@ class ExtremeMoverScanner:
                     ):
                         # Conflicting reference prices cannot establish either outcome.
                         complete = window_complete = False
-                    elif triggered:
-                        expiry = next_xnys_trading_day(start.astimezone(_NY_TZ).date())
-                        until = max(expiry, until or expiry)
+                    elif triggered and reference:
+                        # A print need not qualify for the minute low. Carry only if the
+                        # bar itself breached against every available reference.
+                        strict_close = (
+                            min(reference, daily_close)
+                            if index and daily_close and daily_close > 0
+                            else reference
+                        )
+                        if bar_low and _ssr_drop_breached(bar_low, strict_close):
+                            expiry = next_xnys_trading_day(start.astimezone(_NY_TZ).date())
+                            until = max(expiry, until or expiry)
+                        else:
+                            trade_only = True
                     proof.append(
                         {
                             "start": start.isoformat(),
@@ -7961,15 +7974,16 @@ class ExtremeMoverScanner:
                     )
                 if until:
                     active[sym] = until
+                active_now = bool(until) or trade_only
                 official_active = bool(until and self._official_ssr.get(sym) == until)
                 result[sym] = {
                     "ssr_symbol": sym,
-                    "ssr_status": "active" if until else "clear" if complete else "unknown",
+                    "ssr_status": "active" if active_now else "clear" if complete else "unknown",
                     "ssr_source": "official" if official_active else "estimate",
                     "ssr_feed": "cta_status" if official_active else "sip_1m",
                     "ssr_windows": proof,
                     "ssr_as_of_utc": now.isoformat(),
-                    "ssr_active": bool(until),
+                    "ssr_active": active_now,
                     "ssr_active_until_date": until.isoformat() if until else None,
                     "ssr_carried_over_t1": until == day,
                 }
@@ -10648,8 +10662,9 @@ class ExtremeMoverScanner:
             lambda: lookup_alpaca_paper_borrow(selected_syms, self.trading_client, as_of=now),
             {},
         )
+        # Give published entries the first pages if the scan deadline cuts history short.
         ssr_rows = self._ssr_evidence(
-            list(cands),
+            list(dict.fromkeys((*selected_syms, *cands))),
             now,
             prev_closes if base.prior == ssr_windows(now)[1][2] else None,
             active_ssr_until,

@@ -25288,7 +25288,13 @@ def run_execution(
             if not _parse_ssr_iso_date_strict(ssr_active_symbols[symbol]):
                 ssr_active_symbols[symbol] = expiry.isoformat()
         for s_k, s_row in list(rows.items()):
-            if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
+            # Never turn a scan-only trade into an expiry that outlives this generation.
+            scan_only = (
+                s_row.get("ssr_status") == "active"
+                and s_row.get("ssr_source") == "estimate"
+                and s_row.get("ssr_active_until_date") is None
+            )
+            if not scan_only and is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
                 raw_row_until = s_row.get("ssr_active_until_date")
                 row_cand = (
                     cur_et_day.isoformat()
@@ -25303,8 +25309,11 @@ def run_execution(
                 ):
                     ssr_active_symbols[s_k] = merged_row_u
             row_until = ssr_active_symbols.get(s_k)
-            if row_until is not None and is_row_ssr_active(
-                None, symbol=s_k, ssr_active_until_by_symbol=ssr_active_symbols, now_utc=now
+            if scan_only or (
+                row_until is not None
+                and is_row_ssr_active(
+                    None, symbol=s_k, ssr_active_until_by_symbol=ssr_active_symbols, now_utc=now
+                )
             ):
                 updated_row = dict(s_row)
                 updated_row["ssr_active"] = True
@@ -27610,7 +27619,7 @@ def run_execution(
                     last_fault_log = time.monotonic()
                     LOG.exception("Paper broker or protection error")
 
-    # Item 736: the three handlers below and the trading-status one run on the stream's own
+    # Item 736: the three handlers below run on the stream's own
     # event loop, one message at a time, so they must not block: no supervisor ``lock``, no
     # file or network I/O. They only update the in-memory buffer.
     def process_bar(bar: Any, feed: DataFeed) -> None:
@@ -27641,24 +27650,20 @@ def run_execution(
             mtf_sync_buffer.on_quote(quote, feed=feed)
             note_guard_nbbo(quote)
 
-    def process_trading_status(status_ev: Any, feed: DataFeed) -> None:
-        received = datetime.now(UTC)
-        if indicator := official_ssr(status_ev, received):
-            sym, until = indicator
-            with lock:
-                previous = _parse_ssr_iso_date_strict(ssr_active_symbols.get(sym, ""))
-                ssr_active_symbols[sym] = max(until, previous or until).isoformat()
-            try:
-                save_persisted_ssr_active_map(
-                    manifest_dir / DEFAULT_SSR_STATE_FILENAME,
-                    {sym: until},
-                    as_of_date=received.astimezone(_NY_TZ).date(),
-                    generated_at_utc=received.isoformat(),
-                    official={sym: until},
-                )
-            except (OSError, ValueError):
-                LOG.exception("Could not persist official SSR for %s, retaining in memory", sym)
-        mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=is_live)
+    def record_official_ssr(sym: str, until: date, received: datetime) -> None:
+        with lock:
+            previous = _parse_ssr_iso_date_strict(ssr_active_symbols.get(sym, ""))
+            ssr_active_symbols[sym] = max(until, previous or until).isoformat()
+        try:
+            save_persisted_ssr_active_map(
+                manifest_dir / DEFAULT_SSR_STATE_FILENAME,
+                {sym: until},
+                as_of_date=received.astimezone(_NY_TZ).date(),
+                generated_at_utc=received.isoformat(),
+                official={sym: until},
+            )
+        except (OSError, ValueError):
+            LOG.exception("Could not persist official SSR for %s, retaining in memory", sym)
 
     def note_guard_nbbo(quote: Any) -> None:
         """Cache the stream NBBO on the symbol's guard for the early below-entry corroboration.
@@ -27718,7 +27723,11 @@ def run_execution(
 
     def status_callback(feed: DataFeed):
         async def on_status(status_ev):
-            process_trading_status(status_ev, feed)
+            received = datetime.now(UTC)
+            if indicator := official_ssr(status_ev, received):
+                # Only a restriction needs the supervisor lock and a file write.
+                await asyncio.to_thread(record_official_ssr, *indicator, received)
+            mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=is_live)
 
         return on_status
 
