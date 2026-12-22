@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T06:12:25Z",
+        "measured_at": "2026-12-22T06:19:08Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10512,
@@ -4967,6 +4967,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_after_alert_grades.py::test_no_session_has_no_close[at-close]",
             "tests/test_after_alert_grades.py::test_no_session_has_no_close[before-open]",
             "tests/test_after_alert_grades.py::test_no_session_has_no_close[holiday]",
+            (
+                "tests/test_after_alert_grades.py::test_old_close_cannot_block_new_alerts_or_re"
+                "sume_grading[half-day]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_old_close_cannot_block_new_alerts_or_re"
+                "sume_grading[premarket]"
+            ),
             (
                 "tests/test_after_alert_grades.py::test_partial_costs_do_not_reprice_other_exit"
                 "s_or_the_cohort"
@@ -8948,12 +8956,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "osing_leg_ratchet_stop"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "c5bd154891beb886fb96871c4afa784f24526938e21022f687db4ecc1cd3b97b",
-        "delta_pairs_sha256": "f7ab78d81dd4e66feb497f602eea9cd099c0faf9d9ce6a9d166f2055de9ebeb9",
+        "junit_xml_sha256": "5ec814ef1520fdfdcd6eac1b52cdd4622bd4a23081e93f9e3805a37a18a01995",
+        "delta_pairs_sha256": "183db6fbaf362f59a0cd0e2827653ac9d42276cd18ce2911630f99cbaea2dcd9",
     },
-    "pair_count": 10744,
-    "pairs_sha256": "84dc0a323b57696ca8772ea45ad7643561f2f31e9e829ff21f31052b7207554b",
-    "provenance_sha256": "3433d653cc854e61b5ed32d406f10eef2521d701ed12622bab4630e17100d7f9",
+    "pair_count": 10746,
+    "pairs_sha256": "0ee7e6e2284e2dfeb967bd86c818e66e27edaaa16186c0684ffe23cf064f14f8",
+    "provenance_sha256": "6b39de9bf3a0ec8fd8eaed0461ed8073b3a21ed8fd2d2133eb628842162bef1d",
 }
 
 

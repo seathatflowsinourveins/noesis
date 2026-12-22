@@ -278,3 +278,55 @@ def test_shared_gate_matches_base_for_radar_and_paper_cases() -> None:
         hashlib.sha256(wire.encode()).hexdigest()
         == "5ebe17798da9beb383d6fd4cb647f76fc439634198745ffa549308abd3da5a92"
     )
+
+
+@pytest.mark.parametrize("hour", [13, 16], ids=["premarket", "half-day"])
+def test_old_close_cannot_block_new_alerts_or_resume_grading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hour: int
+) -> None:
+    from tier0_sota.live import sip_outcome_grader as grader
+
+    ledger = daemon.AppendOnlyAlertLedger(tmp_path / "advisory.sqlite3")
+    stamp = T.replace(hour=hour, minute=0)
+    event = _alert(stamp)
+    feed = "offline_synthetic"
+    with monkeypatch.context() as old:
+        # Reproduce a partial receipt made under the previous fixed-close rule.
+        for module in (grader, daemon):
+            old.setattr(module, "compute_et_rth_close_utc", lambda ts: ts.replace(hour=20))
+        ledger.append_alerts(
+            records=[(event, {})],
+            emitted_at_utc=stamp,
+            mode="prewall_pit",
+            feed=feed,
+            scan_code_digest="a" * 64,
+        )
+        at = stamp + 5 * MINUTE
+        outcomes, _ = grade_sip_forward_outcomes([event], [_bar(at)], mode="prewall_pit")
+        assert ledger.record_graded_outcomes(outcomes, graded_at_utc=at) == 1
+
+    fresh = _alert().model_copy(update={"case_id": "fresh", "symbol": "BBB"})
+    assert (
+        ledger.append_alerts(
+            records=[(fresh, {})],
+            emitted_at_utc=T,
+            mode="prewall_pit",
+            feed=feed,
+            scan_code_digest="b" * 64,
+        )
+        == 1
+    )
+    assert ledger.list_pending_symbols_and_earliest_ts(mode="prewall_pit") == (("BBB",), T)
+    pending, _, _ = ledger.load_mature_alerts_for_grading(
+        mode="prewall_pit", eval_now_utc=T + MINUTE, max_bar_ts_utc=T + MINUTE
+    )
+    assert [item.case_id for item in pending] == ["fresh"]
+    with pytest.raises(RuntimeError, match="Cannot extend a superseded SIP grade"):
+        ledger.record_graded_outcomes(outcomes, graded_at_utc=T + MINUTE)
+    summary = ledger.summarize_committed_outcomes(mode="prewall_pit", feed=feed)
+    assert summary.n_total == 2 and summary.horizon_5m.n_graded == 0
+    assert summary.n_horizon_shortfall == 1
+    with closing(sqlite3.connect(ledger.db_path)) as db:
+        assert db.execute("SELECT case_id, status FROM alert_horizon_outcomes").fetchall() == [
+            ("sample", "GRADED")
+        ]

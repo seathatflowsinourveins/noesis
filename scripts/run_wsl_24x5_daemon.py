@@ -2004,12 +2004,36 @@ def _require_aware_utc(dt: datetime, *, field_name: str) -> datetime:
         raise RuntimeError(f"Corrupt {field_name}={dt!r}: {exc}") from exc
 
 
+def _superseded_close(raw: str | None, stamp: datetime) -> datetime | None:
+    """Identify a pre-calendar receipt. Its stored close is for integrity checks only."""
+    if raw is None:
+        return None
+    doc = _parse_strict_json_object(raw, field_name="alert_grading_queue.outcome_json")
+    outcome = doc.get("sip_forward_outcome")
+    if not isinstance(outcome, dict) or outcome.get("rth_close_utc") is None:
+        return None
+    stored = _parse_ledger_ts_utc(outcome["rth_close_utc"], field_name="rth_close_utc")
+    if stored == compute_et_rth_close_utc(stamp):
+        return None
+    # Only the old writer's exact same-day receipt qualifies. Never invent a session,
+    # repair a malformed grade, or use this timestamp to grade another horizon.
+    local = stored.astimezone(NY_TZ)
+    if (
+        local.date() != stamp.astimezone(NY_TZ).date()
+        or (local.hour, local.minute, local.second, local.microsecond) != (16, 0, 0, 0)
+        or _parse_ledger_ts_utc(outcome.get("alert_ts_utc"), field_name="alert_ts_utc") != stamp
+    ):
+        raise RuntimeError("Corrupt stored SIP session close")
+    return stored
+
+
 def _validate_graded_horizon_bar_ts(
     *,
     case_id: str,
     horizon_key: str,
     horizon_minutes: int,
     alert_ts_utc: datetime,
+    rth_close: datetime | None,
     bar_ts_utc: datetime | None,
     rth_clamped: bool,
 ) -> datetime:
@@ -2026,8 +2050,7 @@ def _validate_graded_horizon_bar_ts(
             f"Corrupt GRADED horizon {horizon_key}: sealed holdout bar_ts_utc "
             f"{bar_dt.isoformat()} for {case_id}"
         )
-    rth_close = compute_et_rth_close_utc(alert_ts_utc)
-    if rth_close is None:
+    if rth_close is None or alert_ts_utc >= rth_close:
         raise RuntimeError(
             f"Corrupt GRADED horizon {horizon_key}: after-hours alert cannot be GRADED "
             f"for {case_id}"
@@ -2181,7 +2204,7 @@ class AppendOnlyAlertLedger:
     ) -> tuple[tuple[str, ...], datetime | None]:
         """Return symbols with ungraded alerts and earliest pending alert timestamp."""
         sql = (
-            "SELECT symbol, alert_ts_utc FROM alert_grading_queue "
+            "SELECT symbol, alert_ts_utc, outcome_json FROM alert_grading_queue "
             "WHERE mode = ? "
             "AND (horizon_5m_graded = 0 OR horizon_15m_graded = 0 OR horizon_60m_graded = 0)"
         )
@@ -2194,13 +2217,16 @@ class AppendOnlyAlertLedger:
             params.append(feed)
         with self._connect() as con:
             rows = con.execute(sql, tuple(params)).fetchall()
-        syms = sorted({str(r[0]).strip().upper() for r in rows if r[0]})
+        syms: set[str] = set()
         earliest: datetime | None = None
-        for _, raw_ts in rows:
+        for symbol, raw_ts, raw_outcome in rows:
             ts = _parse_ledger_ts_utc(raw_ts, field_name="alert_grading_queue.alert_ts_utc")
+            if _superseded_close(raw_outcome, ts) is not None:
+                continue
+            syms.add(str(symbol).strip().upper())
             if earliest is None or ts < earliest:
                 earliest = ts
-        return tuple(syms), earliest
+        return tuple(sorted(syms)), earliest
 
     def count_prior_same_et_day_timestamps(
         self,
@@ -2459,7 +2485,8 @@ class AppendOnlyAlertLedger:
         )
         sql = (
             "SELECT case_id, symbol, alert_ts_utc, entry_price, side, "
-            "horizon_5m_graded, horizon_15m_graded, horizon_60m_graded, right_censored "
+            "horizon_5m_graded, horizon_15m_graded, horizon_60m_graded, "
+            "right_censored, outcome_json "
             "FROM alert_grading_queue WHERE mode = ?"
         )
         params: list[Any] = [mode]
@@ -2481,7 +2508,7 @@ class AppendOnlyAlertLedger:
         total_count = len(rows)
         mature: list[SipAlertEvent] = []
         pending_immature = 0
-        for case_id, symbol, raw_ts, raw_price, side, g5, g15, g60, rc_flag in rows:
+        for case_id, symbol, raw_ts, raw_price, side, g5, g15, g60, rc_flag, raw_outcome in rows:
             if g5 not in (0, 1) or g15 not in (0, 1) or g60 not in (0, 1) or rc_flag not in (0, 1):
                 raise RuntimeError(
                     f"Corrupt alert_grading_queue binary flags for case_id={case_id!r}: "
@@ -2508,6 +2535,8 @@ class AppendOnlyAlertLedger:
                 raise RuntimeError(
                     f"Corrupt alert_grading_queue.side={side!r} for case_id={case_id!r}"
                 )
+            if _superseded_close(raw_outcome, alert_ts) is not None:
+                continue
             try:
                 if eval_now < alert_ts:
                     pending_immature += 1
@@ -2637,6 +2666,8 @@ class AppendOnlyAlertLedger:
                     )
                     for r in existing_h_meta
                 ]
+                if _superseded_close(q_row[0], q_alert_ts) is not None:
+                    raise RuntimeError(f"Cannot extend a superseded SIP grade for {out.case_id}")
                 if q_row[0] is not None:
                     merged_doc = _parse_strict_json_object(
                         q_row[0], field_name=f"alert_grading_queue.outcome_json({out.case_id})"
@@ -2730,6 +2761,7 @@ class AppendOnlyAlertLedger:
                             horizon_key=h_key,
                             horizon_minutes=h_min,
                             alert_ts_utc=alert_ts,
+                            rth_close=rth_close,
                             bar_ts_utc=bar_ts_val,
                             rth_clamped=clamped_flag,
                         )
@@ -3173,7 +3205,6 @@ class AppendOnlyAlertLedger:
                         f"{h_bar_ts_by_case[cid_str][hk].isoformat()} > recorded_at_utc "
                         f"{parsed_rec_ts.isoformat()} for {cid_str}:{hk}"
                     )
-                by_h[hk].append(bps_val)
             elif status == "RIGHT_CENSORED":
                 if raw_bps is not None or h_doc.get("fwd_bps") is not None:
                     raise RuntimeError(
@@ -3311,7 +3342,8 @@ class AppendOnlyAlertLedger:
                     f"outcomes={sorted(statuses)} for {cid_str}"
                 )
             case_statuses = h_status_by_case.get(cid_str, {})
-            case_rth_close = compute_et_rth_close_utc(alert_ts)
+            archived_close = _superseded_close(q_outcome_json, alert_ts)
+            case_rth_close = archived_close or compute_et_rth_close_utc(alert_ts)
             case_rec_map = h_rec_ts_by_case.get(cid_str, {})
             for hk, h_doc_item in case_h_docs.items():
                 rec_ts = case_rec_map[hk]
@@ -3328,6 +3360,7 @@ class AppendOnlyAlertLedger:
                         horizon_key=hk,
                         horizon_minutes=h_min,
                         alert_ts_utc=alert_ts,
+                        rth_close=case_rth_close,
                         bar_ts_utc=b_ts,
                         rth_clamped=bool(h_doc_item.get("rth_clamped")),
                     )
@@ -3422,6 +3455,13 @@ class AppendOnlyAlertLedger:
                         f"Corrupt alert_grading_queue: ungraded case has persisted grading "
                         f"metadata for {cid_str}"
                     )
+            if archived_close is not None and "GRADED" in statuses:
+                # Keep the immutable history but never count an incompatible observation.
+                n_shortfall += 1
+                continue
+            for hk, item in case_h_docs.items():
+                if item["status"] == "GRADED":
+                    by_h[hk].append(Decimal(item["fwd_bps"]))
             if rc_flag == 1:
                 n_cens += 1
             elif 1 <= (int(g5) + int(g15) + int(g60)) <= 2:
