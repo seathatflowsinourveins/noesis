@@ -1868,6 +1868,14 @@ _OPENCODE_DEFAULT_PROVIDERS: dict[str, Any] = {
                 "name": "OmniRoute Direct GPT-6.3 Astra (API Key)",
                 "limit": {"context": 200000, "output": 64000},
             },
+            "anthropic/claude-opus-5-6": {
+                "name": "OmniRoute Direct Claude Opus 5.6 (API Key)",
+                "limit": {"context": 200000, "output": 64000},
+            },
+            "anthropic/claude-sonnet-5-6": {
+                "name": "OmniRoute Direct Claude Sonnet 5.6 (API Key)",
+                "limit": {"context": 200000, "output": 64000},
+            },
             "anthropic/claude-opus-5-5": {
                 "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
                 "limit": {"context": 200000, "output": 64000},
@@ -3250,7 +3258,7 @@ def build_llm_harness_manifest(
             },
             "tier2_intra_family": {
                 "claude_code": {
-                    "version": "2.1.347",
+                    "version": "2.1.354",
                     "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
                     "subagent_model": claude_cfg["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -3372,7 +3380,15 @@ def build_llm_harness_manifest(
             "claude_code_interactive_auth": {
                 "mode": "native-oauth-only",
                 "available_models_restricted": False,
-                "supported_models": ["claude-opus-5-5", "opus", "sonnet", "haiku", "opusplan"],
+                "supported_models": [
+                    "claude-opus-5-6",
+                    "claude-sonnet-5-6",
+                    "claude-opus-5-5",
+                    "opus",
+                    "sonnet",
+                    "haiku",
+                    "opusplan",
+                ],
                 "zero_global_api_key_override": True,
             },
             "orca_multi_account_failover": {
@@ -3471,9 +3487,10 @@ def build_llm_harness_manifest(
             ],
             "runtime_defaults": {
                 "claude_code": {
-                    "model": "claude-opus-5-5",
+                    "model": "claude-opus-5-6",
+                    "fallback_model": "claude-sonnet-5-6",
                     "effort": "xhigh",
-                    "framework": "claude-code@2.1.347",
+                    "framework": "claude-code@2.1.354",
                 },
                 "codex": {
                     "model": str(codex_cfg.get("model") or "gpt-6.3-astra"),
@@ -3539,16 +3556,21 @@ def build_llm_harness_manifest(
                 "targeted_selective_usage": {
                     "runtime": "claude_code",
                     "family": "anthropic",
-                    "model": "claude-opus-5-5",
+                    "model": "claude-opus-5-6",
+                    "fallback_model": "claude-sonnet-5-6",
+                    "agy_hosted_compat_model": "claude-opus-5-5",
                     "auth_mode": "native-oauth-only",
                     "native_plugins": ["code-review", "pr-review-toolkit"],
                     "usage_posture": "selective_targeted_only",
+                    "fable_model": "claude-fable-5-2",
                     "fable_weekly_utilization_cap_pct": 50,
                     "fable_in_sentinel_allowed": False,
                     "headroom_policy": (
-                        "Apply the owner's <= 50% weekly utilization cap to Fable only "
-                        "(no Fable in Sentinel; does not cap other Claude models or alter "
-                        "orca_account_failover.py DEFAULT_THRESHOLD_PCT=82.0 mechanical fallback)."
+                        "Apply the owner's <= 50% weekly utilization cap to claude-fable-5-2 "
+                        "(Fable only; no Fable in Sentinel). claude-opus-5-6 and "
+                        "claude-sonnet-5-6 (plus claude-opus-5-5 for AGY-hosted compatibility) "
+                        "are exempt from Fable's <= 50% cap and do not alter "
+                        "orca_account_failover.py DEFAULT_THRESHOLD_PCT=82.0 mechanical fallback."
                     ),
                 },
             },
