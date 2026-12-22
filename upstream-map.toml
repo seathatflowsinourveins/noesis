@@ -453,7 +453,7 @@ upstream = "alpaca-py"
 adr = "ADR-0038"
 secondary_upstreams = ["pydantic", "sqlite3"]
 feature = "Offline manual order journal with immutable display context and broker protection observations"
-why = "Uses native TradeUpdate, Order and Position models with isolated SQLite transactions so display evidence stays apart from execution and performance ledgers"
+why = "ADR-0038 section 2 (2026-12-22) isolates manual records from execution and performance ledgers. Native TradeUpdate, Order and Position models retain the evidence in a dedicated SQLite journal."
 
 [files."src/tier0_sota/live/runner.py"]
 how = "integrate"

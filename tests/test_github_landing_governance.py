@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T05:02:17Z",
+        "measured_at": "2026-12-22T06:08:11Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5176,146 +5176,195 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
                 "opt_in_drives_guard_deterministically"
             ),
-            ("tests/test_manual_order_journal.py::test_accepted_successor_loses_to_original_fill"),
-            ("tests/test_manual_order_journal.py::test_account_keys_never_inferred"),
-            ("tests/test_manual_order_journal.py::test_after_hours[limit-False-True-gap]"),
-            ("tests/test_manual_order_journal.py::test_after_hours[limit-True-False-gap]"),
-            ("tests/test_manual_order_journal.py::test_after_hours[limit-True-None-unknown]"),
-            ("tests/test_manual_order_journal.py::test_after_hours[limit-True-True-covered]"),
-            ("tests/test_manual_order_journal.py::test_after_hours[stop-True-True-gap]"),
-            ("tests/test_manual_order_journal.py::test_after_hours[stop_limit-True-True-gap]"),
-            ("tests/test_manual_order_journal.py::test_after_hours[trailing_stop-True-True-gap]"),
+            "tests/test_manual_order_journal.py::test_accepted_successor_loses_to_original_fill",
+            "tests/test_manual_order_journal.py::test_account_keys_never_inferred",
+            "tests/test_manual_order_journal.py::test_after_hours[limit-False-True-gap]",
+            "tests/test_manual_order_journal.py::test_after_hours[limit-True-False-gap]",
+            "tests/test_manual_order_journal.py::test_after_hours[limit-True-None-unknown]",
+            "tests/test_manual_order_journal.py::test_after_hours[limit-True-True-covered]",
+            "tests/test_manual_order_journal.py::test_after_hours[stop-True-True-gap]",
+            "tests/test_manual_order_journal.py::test_after_hours[stop_limit-True-True-gap]",
+            "tests/test_manual_order_journal.py::test_after_hours[trailing_stop-True-True-gap]",
             (
-                "tests/test_manual_order_journal.py::test_conflict_rolls_back_and_unmatched_corr"
-                "ection_stays_unknown"
+                "tests/test_manual_order_journal.py::test_bad_optional_wire_field_keeps_execut"
+                "ion[position_qty]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_conflicting_or_cyclic_links_do_not_rep"
-                "lace_the_record"
+                "tests/test_manual_order_journal.py::test_bad_optional_wire_field_keeps_execut"
+                "ion[price]"
+            ),
+            "tests/test_manual_order_journal.py::test_boundary_catches_indirection_and_sql",
+            "tests/test_manual_order_journal.py::test_case_sensitive_and_oco_ids",
+            "tests/test_manual_order_journal.py::test_closed_limit",
+            (
+                "tests/test_manual_order_journal.py::test_conflict_rolls_back_and_unmatched_co"
+                "rrection_stays_unknown"
             ),
             (
-                "tests/test_manual_order_journal.py::test_context_frozen_through_replay_and_late"
-                "_correction"
-            ),
-            ("tests/test_manual_order_journal.py::test_context_rejects_future_or_unexplained_null"),
-            ("tests/test_manual_order_journal.py::test_explicit_negative_broker_proof"),
-            (
-                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[ALPA"
-                "CA_OPEN_ORDERS-True-unknown]"
+                "tests/test_manual_order_journal.py::test_conflicting_or_cyclic_links_do_not_r"
+                "eplace_the_record[False]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[CACH"
-                "E_OPEN_ORDERS-True-unknown]"
+                "tests/test_manual_order_journal.py::test_conflicting_or_cyclic_links_do_not_r"
+                "eplace_the_record[True]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IBKR"
-                "_BROKER-False-unknown]"
+                "tests/test_manual_order_journal.py::test_context_frozen_through_replay_and_la"
+                "te_correction"
+            ),
+            "tests/test_manual_order_journal.py::test_context_rejects_future_or_unexplained_null",
+            "tests/test_manual_order_journal.py::test_equal_time_confirmation[False]",
+            "tests/test_manual_order_journal.py::test_equal_time_confirmation[True]",
+            "tests/test_manual_order_journal.py::test_explicit_negative_broker_proof",
+            "tests/test_manual_order_journal.py::test_future_event_and_bad_context_keep_fill",
+            "tests/test_manual_order_journal.py::test_history_reasons",
+            (
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[AL"
+                "PACA_OPEN_ORDERS-True-unknown]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IBKR"
-                "_BROKER-None-unknown]"
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[CA"
+                "CHE_OPEN_ORDERS-True-unknown]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IBKR"
-                "_BROKER-True-covered]"
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IB"
+                "KR_BROKER-False-unknown]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[NAUT"
-                "ILUS_CACHE_ONLY-True-unknown]"
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IB"
+                "KR_BROKER-None-unknown]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_local_floor_does_not_cover_and_unread_"
-                "is_not_empty"
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IB"
+                "KR_BROKER-True-covered]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_missing_execution_id_uses_cumulative_q"
-                "uantity"
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[NA"
+                "UTILUS_CACHE_ONLY-True-unknown]"
+            ),
+            "tests/test_manual_order_journal.py::test_id_producers",
+            (
+                "tests/test_manual_order_journal.py::test_local_floor_does_not_cover_and_unrea"
+                "d_is_not_empty"
             ),
             (
-                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event[c"
-                "anceled]"
+                "tests/test_manual_order_journal.py::test_manual_history_survives_takeover[reg"
+                "t-trail-]"
+            ),
+            "tests/test_manual_order_journal.py::test_manual_history_survives_takeover[stop-]",
+            "tests/test_manual_order_journal.py::test_manual_oco[stop_loss]",
+            "tests/test_manual_order_journal.py::test_manual_oco[take_profit]",
+            "tests/test_manual_order_journal.py::test_manual_protection_from_read[stop]",
+            "tests/test_manual_order_journal.py::test_manual_protection_from_read[stop_limit]",
+            (
+                "tests/test_manual_order_journal.py::test_missing_execution_id_uses_cumulative"
+                "_quantity"
             ),
             (
-                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event[e"
-                "xpired]"
+                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event"
+                "[canceled]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event[r"
-                "ejected]"
-            ),
-            ("tests/test_manual_order_journal.py::test_no_child_or_owned_chain_is_an_entry"),
-            ("tests/test_manual_order_journal.py::test_no_production_importer"),
-            ("tests/test_manual_order_journal.py::test_permutations_and_midstream_restart"),
-            ("tests/test_manual_order_journal.py::test_position_update_disagreement"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[A]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[B]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[C]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[D]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[E]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[F]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[G]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[H]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[I]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[J]"),
-            ("tests/test_manual_order_journal.py::test_previous_protection[K]"),
-            (
-                "tests/test_manual_order_journal.py::test_reconciliation_does_not_change_previou"
-                "s_gap"
-            ),
-            ("tests/test_manual_order_journal.py::test_six_deliveries_flat_between_scans"),
-            ("tests/test_manual_order_journal.py::test_snapshot_completeness_requires_a_boolean"),
-            (
-                "tests/test_manual_order_journal.py::test_tied_broker_timestamps_do_not_reopen_a"
-                "_fill"
+                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event"
+                "[expired]"
             ),
             (
-                "tests/test_manual_order_journal.py::test_unlabelled_child_from_group_cannot_be_"
-                "an_entry"
+                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event"
+                "[rejected]"
             ),
-            ("tests/test_manual_order_journal.py::test_unproven_working_terms[entry]"),
-            ("tests/test_manual_order_journal.py::test_unproven_working_terms[future]"),
-            ("tests/test_manual_order_journal.py::test_unproven_working_terms[no-limit]"),
-            ("tests/test_manual_order_journal.py::test_unproven_working_terms[no-trail]"),
-            ("tests/test_manual_order_journal.py::test_unproven_working_terms[no-trigger]"),
-            ("tests/test_manual_order_journal.py::test_unproven_working_terms[successor]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[accepted]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[canceled]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[conflict]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[disagreement]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[duplicate-fraction]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[excess-fill]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[exclusive]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[fractional-fill]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[halt]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[missing-certainty]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[missing-completeness]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[missing-expected]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[missing-filled]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[missing-leaves]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[missing-link]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[missing-side]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[negative]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[nonfinite]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[orphan]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[other-account]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[other-entry]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[other-symbol]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[overhang]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[overlap]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[partial-entry]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[partial]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[pending]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[rejected]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[replacing]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[residual]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[same-side-short]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[short]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[split]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[trail]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[unlinked]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[unread-position]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[wrong-side]"),
-            ("tests/test_manual_order_journal.py::test_working_residual[zero]"),
+            "tests/test_manual_order_journal.py::test_native_ibkr_ids[ENTRY]",
+            "tests/test_manual_order_journal.py::test_native_ibkr_ids[EXIT]",
+            "tests/test_manual_order_journal.py::test_native_ibkr_ids[LATE_FLATTEN]",
+            "tests/test_manual_order_journal.py::test_native_ibkr_ids[LATE_STOP]",
+            "tests/test_manual_order_journal.py::test_native_ibkr_ids[STOP]",
+            "tests/test_manual_order_journal.py::test_native_stop_limit[no-price]",
+            "tests/test_manual_order_journal.py::test_native_stop_limit[short]",
+            "tests/test_manual_order_journal.py::test_native_stop_limit[split]",
+            "tests/test_manual_order_journal.py::test_native_stop_limit[through]",
+            "tests/test_manual_order_journal.py::test_native_stop_limit[unmarketable]",
+            "tests/test_manual_order_journal.py::test_native_stop_limit[within]",
+            "tests/test_manual_order_journal.py::test_no_child_or_owned_chain_is_an_entry",
+            "tests/test_manual_order_journal.py::test_no_production_importer",
+            "tests/test_manual_order_journal.py::test_our_failed_replacement_does_not_take_over",
+            "tests/test_manual_order_journal.py::test_parent_changed_on_repeat",
+            "tests/test_manual_order_journal.py::test_permutations_and_midstream_restart",
+            "tests/test_manual_order_journal.py::test_position_update_disagreement",
+            "tests/test_manual_order_journal.py::test_previous_protection[A]",
+            "tests/test_manual_order_journal.py::test_previous_protection[B]",
+            "tests/test_manual_order_journal.py::test_previous_protection[C]",
+            "tests/test_manual_order_journal.py::test_previous_protection[D]",
+            "tests/test_manual_order_journal.py::test_previous_protection[E]",
+            "tests/test_manual_order_journal.py::test_previous_protection[F]",
+            "tests/test_manual_order_journal.py::test_previous_protection[G]",
+            "tests/test_manual_order_journal.py::test_previous_protection[H]",
+            "tests/test_manual_order_journal.py::test_previous_protection[I]",
+            "tests/test_manual_order_journal.py::test_previous_protection[J]",
+            "tests/test_manual_order_journal.py::test_previous_protection[K]",
+            "tests/test_manual_order_journal.py::test_private_journal",
+            "tests/test_manual_order_journal.py::test_read_as_of[-1]",
+            "tests/test_manual_order_journal.py::test_read_as_of[2000]",
+            "tests/test_manual_order_journal.py::test_read_as_of[2001]",
+            "tests/test_manual_order_journal.py::test_read_as_of[50]",
+            "tests/test_manual_order_journal.py::test_read_crosses_regular_close",
+            "tests/test_manual_order_journal.py::test_reconciliation_does_not_change_previous_gap",
+            "tests/test_manual_order_journal.py::test_six_deliveries_flat_between_scans",
+            "tests/test_manual_order_journal.py::test_snapshot_completeness_requires_a_boolean",
+            "tests/test_manual_order_journal.py::test_tied_broker_timestamps_do_not_reopen_a_fill",
+            "tests/test_manual_order_journal.py::test_tied_final_status[canceled]",
+            "tests/test_manual_order_journal.py::test_tied_final_status[expired]",
+            "tests/test_manual_order_journal.py::test_tied_final_status[rejected]",
+            (
+                "tests/test_manual_order_journal.py::test_unlabelled_child_from_group_cannot_b"
+                "e_an_entry"
+            ),
+            "tests/test_manual_order_journal.py::test_unproven_working_terms[entry]",
+            "tests/test_manual_order_journal.py::test_unproven_working_terms[future]",
+            "tests/test_manual_order_journal.py::test_unproven_working_terms[no-limit]",
+            "tests/test_manual_order_journal.py::test_unproven_working_terms[no-trail]",
+            "tests/test_manual_order_journal.py::test_unproven_working_terms[no-trigger]",
+            "tests/test_manual_order_journal.py::test_unproven_working_terms[successor]",
+            "tests/test_manual_order_journal.py::test_unseen_predecessor_is_not_manual[False]",
+            "tests/test_manual_order_journal.py::test_unseen_predecessor_is_not_manual[True]",
+            "tests/test_manual_order_journal.py::test_working_residual[accepted]",
+            "tests/test_manual_order_journal.py::test_working_residual[canceled]",
+            "tests/test_manual_order_journal.py::test_working_residual[conflict]",
+            "tests/test_manual_order_journal.py::test_working_residual[disagreement]",
+            "tests/test_manual_order_journal.py::test_working_residual[duplicate-fraction]",
+            "tests/test_manual_order_journal.py::test_working_residual[excess-fill]",
+            "tests/test_manual_order_journal.py::test_working_residual[exclusive]",
+            "tests/test_manual_order_journal.py::test_working_residual[fractional-fill]",
+            "tests/test_manual_order_journal.py::test_working_residual[halt]",
+            "tests/test_manual_order_journal.py::test_working_residual[missing-certainty]",
+            "tests/test_manual_order_journal.py::test_working_residual[missing-completeness]",
+            "tests/test_manual_order_journal.py::test_working_residual[missing-expected]",
+            "tests/test_manual_order_journal.py::test_working_residual[missing-filled]",
+            "tests/test_manual_order_journal.py::test_working_residual[missing-leaves]",
+            "tests/test_manual_order_journal.py::test_working_residual[missing-link]",
+            "tests/test_manual_order_journal.py::test_working_residual[missing-side]",
+            "tests/test_manual_order_journal.py::test_working_residual[negative]",
+            "tests/test_manual_order_journal.py::test_working_residual[nonfinite]",
+            "tests/test_manual_order_journal.py::test_working_residual[orphan]",
+            "tests/test_manual_order_journal.py::test_working_residual[other-account]",
+            "tests/test_manual_order_journal.py::test_working_residual[other-entry]",
+            "tests/test_manual_order_journal.py::test_working_residual[other-symbol]",
+            "tests/test_manual_order_journal.py::test_working_residual[overhang]",
+            "tests/test_manual_order_journal.py::test_working_residual[overlap]",
+            "tests/test_manual_order_journal.py::test_working_residual[partial-entry]",
+            "tests/test_manual_order_journal.py::test_working_residual[partial]",
+            "tests/test_manual_order_journal.py::test_working_residual[pending]",
+            "tests/test_manual_order_journal.py::test_working_residual[rejected]",
+            "tests/test_manual_order_journal.py::test_working_residual[replacing]",
+            "tests/test_manual_order_journal.py::test_working_residual[residual]",
+            "tests/test_manual_order_journal.py::test_working_residual[same-side-short]",
+            "tests/test_manual_order_journal.py::test_working_residual[short]",
+            "tests/test_manual_order_journal.py::test_working_residual[split]",
+            "tests/test_manual_order_journal.py::test_working_residual[trail]",
+            "tests/test_manual_order_journal.py::test_working_residual[unlinked]",
+            "tests/test_manual_order_journal.py::test_working_residual[unread-position]",
+            "tests/test_manual_order_journal.py::test_working_residual[wrong-side]",
+            "tests/test_manual_order_journal.py::test_working_residual[zero]",
+            "tests/test_manual_order_journal.py::test_wrong_position[sign]",
+            "tests/test_manual_order_journal.py::test_wrong_position[symbol]",
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -8687,322 +8736,52 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
-            "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
-            "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
-            "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
-            "st_retired_pine_digest_cannot_supply_the_new_script tests/test_ast_grep_evals_up"
-            "stream_guard.py::test_evals_ast_grep_allows_pinned_upstreams_and_httpx2 'tests/t"
-            "est_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patt"
-            "erns[bad_aliased_eval.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_ev"
-            "als_ast_grep_detects_forbidden_patterns[bad_backslash_import_litellm.py]' 'tests"
-            "/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pa"
-            "tterns[bad_backslash_multi_import_litellm.py]' 'tests/test_ast_grep_evals_upstre"
-            "am_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_alias_fs"
-            "tring.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_det"
-            "ects_forbidden_patterns[bad_getattr_alias_import_module.py]' 'tests/test_ast_gre"
-            "p_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_ge"
-            "tattr_alias_join_list.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_ev"
-            "als_ast_grep_detects_forbidden_patterns[bad_getattr_alias_join_suffix.py]' 'test"
-            "s/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_p"
-            "atterns[bad_getattr_alias_split_imp.py]' 'tests/test_ast_grep_evals_upstream_gua"
-            "rd.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_x_module_impor"
-            "t_module.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_"
-            "detects_forbidden_patterns[bad_getattribute_alias_split.py]' 'tests/test_ast_gre"
-            "p_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_im"
-            "port_module_litellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eval"
-            "s_ast_grep_detects_forbidden_patterns[bad_langchain_from_import.py]' 'tests/test"
-            "_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pattern"
-            "s[bad_litellm_import.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eva"
-            "ls_ast_grep_detects_forbidden_patterns[bad_live_exec_true.py]' 'tests/test_ast_g"
-            "rep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_"
-            "multi_import_litellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eva"
-            "ls_ast_grep_detects_forbidden_patterns[bad_nonliteral_exec.py]' 'tests/test_ast_"
-            "grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad"
-            "_nonliteral_import_module.py]' 'tests/test_ast_grep_evals_upstream_guard.py::tes"
-            "t_evals_ast_grep_detects_forbidden_patterns[bad_sys_modules_alias.py]' 'tests/te"
-            "st_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patte"
-            "rns[bad_yfinance_import.py]' tests/test_ast_grep_evals_upstream_guard.py::test_l"
-            "ive_evals_pass_ast_grep_scan tests/test_backtest_node_and_h110.py::test_lake_ref"
-            "lection_lock_refuses_second_run_and_releases_on_failure tests/test_backtest_node"
-            "_and_h110.py::test_offline_reflection_atomic_summary_ignores_precreated_tmp_syml"
-            "ink 'tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_share"
-            "d_state[inspect_log_dir]' 'tests/test_backtest_node_and_h110.py::test_offline_re"
-            "flection_refuses_shared_state[manifest_dir]' 'tests/test_backtest_node_and_h110."
-            "py::test_offline_reflection_refuses_shared_state[optuna_db]' tests/test_backtest"
-            "_node_and_h110.py::test_reflection_blank_ledger_lines_and_size_change tests/test"
-            "_catalyst_multi_model_rag.py::test_live_xerj_upsert_384d_refusal_http_404_vs_500"
-            "_and_bound_recall tests/test_catalyst_multi_model_rag.py::test_synthesis_adopts_"
-            "only_safe_positive_score_reflection_and_protects_checkpoint tests/test_catalyst_"
-            "multi_model_rag.py::test_xerj_768d_bound_recall_and_384d_reindex_alias_migration"
-            " tests/test_catalyst_schedule.py::test_discovery_extensions_and_unreadable_filin"
-            "g_counts 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-ob"
-            "servation_date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[a"
-            "lfred-vintage_date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_lo"
-            "ud[bars-date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[fda"
-            "_catalysts-known_at_ns]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_i"
-            "s_loud[fda_catalysts-target_date_utc]' 'tests/test_catalyst_schedule.py::test_fe"
-            "ed_bad_input_is_loud[incentive_calendar-known_at_ns]' 'tests/test_catalyst_sched"
-            "ule.py::test_feed_bad_input_is_loud[ipo_events-accepted_at_utc]' 'tests/test_cat"
-            "alyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-known_at_ns]' 'tests/t"
-            "est_catalyst_schedule.py::test_feed_bad_input_is_loud[sec_symbols-cik]' tests/te"
-            "st_catalyst_schedule.py::test_feed_caller_errors 'tests/test_catalyst_schedule.p"
-            "y::test_feed_count_contract[bad0]' 'tests/test_catalyst_schedule.py::test_feed_c"
-            "ount_contract[bad1]' 'tests/test_catalyst_schedule.py::test_feed_count_contract["
-            "bad2]' 'tests/test_catalyst_schedule.py::test_feed_count_contract[bad3]' 'tests/"
-            "test_catalyst_schedule.py::test_feed_count_contract[bad4]' tests/test_catalyst_s"
-            "chedule.py::test_feed_daily_bar_wall tests/test_catalyst_schedule.py::test_feed_"
-            "filing_clocks_and_items tests/test_catalyst_schedule.py::test_feed_optional_acce"
-            "ptance_and_vintage tests/test_catalyst_schedule.py::test_feed_plan_and_bar_insta"
-            "nts 'tests/test_catalyst_schedule.py::test_feed_seal_before_count[cols0-0]' 'tes"
-            "ts/test_catalyst_schedule.py::test_feed_seal_before_count[cols1-2]' 'tests/test_"
-            "catalyst_schedule.py::test_feed_seal_before_count[cols2-1]' 'tests/test_catalyst"
-            "_schedule.py::test_feed_seal_before_count[cols3-1]' 'tests/test_catalyst_schedul"
-            "e.py::test_feed_seal_before_count[cols4-1]' tests/test_catalyst_schedule.py::tes"
-            "t_schedule_seal_before_collect tests/test_dual_machine_remote.py::test_remote_pr"
-            "ofiles_exclude_openclaw_from_default_grants tests/test_e2e_1000rpm_ecosystem_res"
-            "olution.py::test_tier1_f6_mcp_smoke_cli_returns_11_tools_and_fail_closed tests/t"
-            "est_formal_and_evals.py::test_catalyst_structured_output 'tests/test_formal_and_"
-            "evals.py::test_deterministic_inspect_scores_require_literal_bound_pass[catalyst]"
-            "' 'tests/test_formal_and_evals.py::test_deterministic_inspect_scores_require_lit"
-            "eral_bound_pass[memory]' 'tests/test_formal_and_evals.py::test_deterministic_ins"
-            "pect_scores_require_literal_bound_pass[replay]' tests/test_hypothesis_stateful_i"
-            "nvariants.py::TestBankedApiPoolLedgerStateMachine::runTest tests/test_hypothesis"
-            "_stateful_invariants.py::TestDetPreGateAndTvAlertStateMachine::runTest tests/tes"
-            "t_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachine::runTes"
-            "t tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_tes"
-            "tmodel_counts_one_request_and_skips_provider_receipt tests/test_item425_option_a"
-            "_observability_and_clean_install.py::test_promptfoo_mixed_usage_round_trips_and_"
-            "goes_stale tests/test_item425_option_a_observability_and_clean_install.py::test_"
-            "promptfoo_mlflow_failure_reaches_journal_with_suite_counts tests/test_item425_op"
-            "tion_a_observability_and_clean_install.py::test_promptfoo_preflight_refuses_unfu"
-            "nded_runs_and_offline_never_publishes tests/test_item827_google_meter_and_jobs.p"
-            "y::test_promptfoo_job_refuses_before_the_google_provider_or_ledger tests/test_it"
-            "em827_promptfoo_google_pool.py::test_google_promptfoo_refuses_proxy_even_with_fa"
-            "llback_disabled tests/test_item827_promptfoo_google_pool.py::test_thinking_token"
-            "s_are_counted_as_output 'tests/test_item827_promptfoo_google_pool.py::test_unkno"
-            "wn_usage_is_not_zero[None]' 'tests/test_item827_promptfoo_google_pool.py::test_u"
-            "nknown_usage_is_not_zero[usage1]' 'tests/test_item827_promptfoo_google_pool.py::"
-            "test_unknown_usage_is_not_zero[usage2]' 'tests/test_item827_promptfoo_google_poo"
-            "l.py::test_unknown_usage_is_not_zero[usage3]' 'tests/test_item827_promptfoo_goog"
-            "le_pool.py::test_unknown_usage_is_not_zero[usage4]' 'tests/test_item827_promptfo"
-            "o_google_pool.py::test_unknown_usage_is_not_zero[usage5]' 'tests/test_item827_pr"
-            "omptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]' 'tests/test_item"
-            "827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]' 'tests/tes"
-            "t_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]' 'tes"
-            "ts/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"
-            "' tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallbac"
-            "k_opt_in_drives_guard_deterministically"
-            " tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch test"
-            "s/test_mcp_server.py::test_manifests_ranking tests/test_mcp_server.py::test_mcp_"
-            "watchlist_tv_sync 'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stag"
-            "er_server_side[default]' 'tests/test_mcp_server.py::test_read_only_stdio_omits_t"
-            "he_stager_server_side[read-only]' tests/test_mcp_server.py::test_readonly_entry_"
-            "registers_exactly_two_tools_and_keeps_eleven_stdio tests/test_prompt_cache_bank."
-            "py::test_dspy_gepa_bounded_sources_and_operational_timestamps tests/test_prompt_"
-            "cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused tests/test_p"
-            "romptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_offline_budge"
-            "t_and_mlflow tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero"
-            "_auto_slugs tests/test_promptfoo_live.py::test_w44b_neon_budget3072_and_anthropi"
-            "c_4096_and_flash38_retired tests/test_promptfoo_live.py::test_w44b_promptfoo_omn"
-            "iroute_direct_env_and_auto_fable_rejection tests/test_promptfoo_live.py::test_w4"
-            "5c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardened tests/tes"
-            "t_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends tes"
-            "ts/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_math"
-            "_to_immutable_risk_kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstrea"
-            "m_pine_v6_companion_contract_loc_plots_and_alerts 'tests/test_tv_publisher_contr"
-            "acts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[live_me"
-            "ta_trend_manifest.v1.schema.json-meta-rows-not-an-array]' 'tests/test_tv_publish"
-            "er_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema"
-            "[tv_alert_publication.v1.schema.json-alert-alerts-not-an-array]' 'tests/test_tv_"
-            "publisher_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jso"
-            "nschema[tv_publication_receipt.v1.schema.json-receipt-byte_length-not-an-integer"
-            "]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fai"
-            "l_closed_under_jsonschema[tv_watchlist_sync_payload.v2.schema.json-display-secti"
-            "ons-not-an-array]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_"
-            "are_valid_draft_2020_12_with_model_parity[live_meta_trend_manifest.v1.schema.jso"
-            "n-MetaManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_ar"
-            "e_valid_draft_2020_12_with_model_parity[tv_alert_publication.v1.schema.json-Aler"
-            "tManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_val"
-            "id_draft_2020_12_with_model_parity[tv_publication_receipt.v1.schema.json-Publica"
-            "tionReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_v"
-            "alid_draft_2020_12_with_model_parity[tv_subminute_alert_receipt.v1.schema.json-S"
-            "ubMinuteAlertReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_sche"
-            "mas_are_valid_draft_2020_12_with_model_parity[tv_watchlist_sync_payload.v2.schem"
-            "a.json-DisplayPayload]' tests/test_tv_publisher_contracts.py::test_nested_nullab"
-            "ility_drift_is_rejected_by_shape_parity tests/test_tv_publisher_integration.py::"
-            "test_publisher_has_no_decision11_intake tests/test_w38_omniroute_13key_framework"
-            "_wiring.py::test_dspy_direct_google_plan_enforces_key_and_endpoint_isolation 'te"
-            "sts/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_pl"
-            "an_validates_three_families[anthropic/claude-haiku-5-5-anthropic-anthropic/claud"
-            "e-haiku-5-5-openai/anthropic/claude-haiku-5-5]' 'tests/test_w38_omniroute_13key_"
-            "framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_families[a"
-            "nthropic/claude-opus-5-5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/cl"
-            "aude-opus-5-5]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_o"
-            "mniroute_offline_plan_validates_three_families[anthropic/claude-sonnet-5-5-anthr"
-            "opic-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]' 'tests/tes"
-            "t_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_vali"
-            "dates_three_families[gemini/gemini-4-carbon-google-gemini/gemini-4-carbon-openai"
-            "/gemini/gemini-4-carbon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::t"
-            "est_dspy_omniroute_offline_plan_validates_three_families[gemini/gemini-4-hydroge"
-            "n-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_"
-            "w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_valida"
-            "tes_three_families[gemini/gemini-4-neon-google-gemini/gemini-4-neon-openai/gemin"
-            "i/gemini-4-neon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy"
-            "_omniroute_offline_plan_validates_three_families[google/gemini-4-hydrogen-google"
-            "-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_w38_omni"
-            "route_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_thre"
-            "e_families[openai/gpt-6.3-astra-openai-openai/gpt-6.3-astra-openai/openai/gpt-6."
-            "3-astra]' tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_"
-            "live_endpoints_without_probing_any_port tests/test_w40_post429_catalyst_omnirout"
-            "e_and_neon8192.py::test_catalyst_refuses_live_reflection_and_reports_offline_evi"
-            "dence_for_three_families tests/test_w40_post429_catalyst_omniroute_and_neon8192."
-            "py::test_legacy_transport_refused_and_offline_iterable_models_keep_api_base test"
-            "s/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_catalog"
-            "_validates_plans_without_paid_lm_builders tests/test_w42_tiers_review_policy.py:"
-            ":test_dspy_cache_ttl_rejects_opaque_nested_and_cyclic_settings tests/test_w42_ti"
-            "ers_review_policy.py::test_dspy_review_limits_and_effort tests/test_w42_tiers_re"
-            "view_policy.py::test_retained_decimal_meter_token_guards_and_ast_hygiene tests/t"
-            "est_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_is_refused_w"
-            "ithout_a_paid_builder tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::t"
-            "est_google_dspy_has_no_live_builder_or_budget_callback tests/test_w61_pine_istic"
-            "ks_guard.py::test_display_alerts_require_confirmed_bars tests/test_w61_pine_isti"
-            "cks_guard.py::test_w61_pine_isticks_guards_request_volume_delta_and_request_secu"
-            "rity tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m"
-            "_1d_and_tick_htf_inputs tests/test_w63_zero_self_invention_provenance_gate.py::t"
-            "est_w63_constitutional_agents_md_and_review_md_codify_provenance_law tests/test_"
-            "w63_zero_self_invention_provenance_gate.py::test_w63_live_repo_zero_self_inventi"
-            "on_provenance_gate_passes tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate "
-            "'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewa"
-            "lled_pr_review_frameworks_blocked_in_deps[Agent-Field/pr-af-pr-af]' 'tests/test_"
-            "w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_revi"
-            "ew_frameworks_blocked_in_deps[LegoX/LegoReview-legoreview]' 'tests/test_w63_zero"
-            "_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frame"
-            "works_blocked_in_deps[The-PR-Agent/pr-agent-pr-agent]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks"
-            "_blocked_in_deps[block/review-block-review]' 'tests/test_w63_zero_self_invention"
-            "_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_i"
-            "n_deps[kodustech/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_provena"
-            "nce_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[m"
-            "iracodeai/mira-mira-reviewer]' 'tests/test_w63_zero_self_invention_provenance_ga"
-            "te.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[seoes/p"
-            "roval-proval]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_"
-            "negative_firewalled_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agen"
-            "ts-klaussy-agents]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[the-open-engine/ze"
-            "roshot-zeroshot]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w6"
-            "3_negative_invalid_how_own_logic_and_missing_adr_fail_gate 'tests/test_w63_zero_"
-            "self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fai"
-            "ls_gate[docker/unmapped_workbench.py]' 'tests/test_w63_zero_self_invention_prove"
-            "nance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapp"
-            "ed_custom_eval.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]' 'te"
-            "sts/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_"
-            "synthetic_file_fails_gate[evals/unmapped_harness.mjs]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_g"
-            "ate[ops/unmapped_service.py]' 'tests/test_w63_zero_self_invention_provenance_gat"
-            "e.py::test_w63_negative_unmapped_synthetic_file_fails_gate[pine/pure_upstream/un"
-            "mapped_indicator.pine]' 'tests/test_w63_zero_self_invention_provenance_gate.py::"
-            "test_w63_negative_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_run"
-            "ner.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negati"
-            "ve_unmapped_synthetic_file_fails_gate[scripts/unmapped_helper.sh]' 'tests/test_w"
-            "63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_"
-            "file_fails_gate[src/tier0_sota/unmapped_helper.py]' tests/test_w63_zero_self_inv"
-            "ention_provenance_gate.py::test_w7_r6_p1_5_executable_init_py_rhs_and_annotation"
-            "_cannot_bypass_provenance tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w7_r6_p1_6_non_ascii_and_quoted_tracked_paths_discovered_via_nul_delimited"
-            "_git tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_7_pr_r"
-            "eview_firewall_blocks_build_system_requires_and_workflow_run_steps tests/test_w6"
-            "3_zero_self_invention_provenance_gate.py::test_w7_r6_p2_5_base_debt_register_ret"
-            "rieval_failure_fails_closed tests/test_w63_zero_self_invention_provenance_gate.p"
-            "y::test_w7_r7_p1_d_boilerplate_init_blocks_arbitrary_subscripts_and_shadowed_typ"
-            "ing tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_e_workf"
-            "low_run_firewall_does_not_truncate_at_quoted_hash tests/test_w63_zero_self_inven"
-            "tion_provenance_gate.py::test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_"
-            "lf_paths tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r8_p1_03"
-            "_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent tests/test_w89_upstream_disc"
-            "overy_and_promotion_sota.py::TestLivePromotionStateMachine::runTest tests/test_w"
-            "89_upstream_discovery_and_promotion_sota.py::test_compute_causal_market_regime_p"
-            "refix_non_lookahead 'tests/test_w89_upstream_discovery_and_promotion_sota.py::te"
-            "st_detect_skchange_regime_anomalies_rejects_bad_inputs[empty]' 'tests/test_w89_u"
-            "pstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_r"
-            "ejects_bad_inputs[nan_value]' 'tests/test_w89_upstream_discovery_and_promotion_s"
-            "ota.py::test_detect_skchange_regime_anomalies_rejects_bad_inputs[neg_inf]' 'test"
-            "s/test_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime"
-            "_anomalies_rejects_bad_inputs[pos_inf]' tests/test_w89_upstream_discovery_and_pr"
-            "omotion_sota.py::test_detect_skchange_regime_anomalies_stationary_and_shift test"
-            "s/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_bar_schema_a"
-            "nd_causal_validation_pass 'tests/test_w89_upstream_discovery_and_promotion_sota."
-            "py::test_discovery_validate_causal_bars_rejects_invalid_frames[inverted_high_low"
-            "]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_vali"
-            "date_causal_bars_rejects_invalid_frames[nan_close]' 'tests/test_w89_upstream_dis"
-            "covery_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_invali"
-            "d_frames[negative_volume]' 'tests/test_w89_upstream_discovery_and_promotion_sota"
-            ".py::test_discovery_validate_causal_bars_rejects_invalid_frames[non_positive_ope"
-            "n]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_val"
-            "idate_causal_bars_rejects_invalid_frames[post_wall_timestamp]' tests/test_w89_up"
-            "stream_discovery_and_promotion_sota.py::test_live_promotion_paper_to_promoted_to"
-            "_demoted_liveness tests/test_w89_upstream_discovery_and_promotion_sota.py::test_"
-            "river_adwin_detects_step_shift_and_ignores_stationary tests/test_w89_upstream_di"
-            "scovery_and_promotion_sota.py::test_ruptures_pelt_threshold_parity_short_and_shi"
-            "fted tests/test_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuses"
-            "_missing_run_id tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_run"
-            "_prices_boundary_without_dispatch tests/test_wave24_frontier_metering_edgar_rag."
-            "py::test_edgar_daily_limit_and_promptfoo_http_guard_prevent_dispatch tests/test_"
-            "wave24_frontier_metering_edgar_rag.py::test_pinned_pricing_cannot_be_overridden "
-            "tests/test_wave24_frontier_metering_edgar_rag.py::test_projected_spend_rejects_i"
-            "nvalid_token_counts tests/test_wave27_banked_api_sota_workloads.py::test_fable_i"
-            "s_prohibited_regardless_of_utilization tests/test_wave27_banked_api_sota_workloa"
-            "ds.py::test_launch_template_must_bind_its_target_and_required_arguments tests/te"
-            "st_wave27_banked_api_sota_workloads.py::test_w115_p2_shared_credit_ceiling_fails"
-            "_closed_in_both_orders 'tests/test_wave27_lane_upstream_wiring.py::test_lane_ups"
-            "tream_contract_jsonschema_rejects_governance_drift[allow_admin_bypass]' 'tests/t"
-            "est_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejec"
-            "ts_governance_drift[bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py::t"
-            "est_lane_upstream_contract_jsonschema_rejects_governance_drift[missing_trading_l"
-            "ane]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_js"
-            "onschema_rejects_governance_drift[non_https_upstream_url]' 'tests/test_wave27_la"
-            "ne_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance"
-            "_drift[nonzero_p0_cap]' tests/test_wave27_lane_upstream_wiring.py::test_lane_ups"
-            "tream_contract_passes_draft_2020_12_jsonschema tests/test_wave37_unified_diff_ev"
-            "al_corpus.py::test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor t"
-            "ests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_ab"
-            "sent tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_an"
-            "d_risk_kernel_digest tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p"
-            "1_01_schedule_and_space_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_12_p1"
-            "_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedule_befor"
-            "e_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared"
-            "_accession_dilution_veto_is_order_invariant tests/test_wave6_sentinel_r1_12_p1_c"
-            "losure.py::test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypass "
-            "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_fractional_n"
-            "s_and_lowercase_t_reject_lookahead tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w6_r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_before_collect"
-            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_malfo"
-            "rmed_double_colon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_12_p"
-            "1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_p"
-            "olars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_01_load_sec_"
-            "catalyst_schedule_preserves_exact_ns_acceptance tests/test_wave6_sentinel_r1_12_"
-            "p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks t"
-            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precision_"
-            "iso_parses_in_python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polars tests/tes"
-            "t_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_polars_rejects_lea"
-            "p_second_and_ns_overflow_years tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
-            "st_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polar"
-            "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
-            "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
-            "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
-            ' && uv run --no-sync pytest -p no:xdist -p no:cacheprovider --basetemp="$TMPDIR'
-            '/base" -q --tb=short --junitxml=.github/test-durations-delta.xml tests/test_man'
-            "ual_order_journal.py"
+            "git diff --exit-code 121cdb30fdc742bfe6471451bf17fce501fdb38c -- "
+            "tests/e2e_catalyst/test_tier1_happy_path.py "
+            "tests/test_architecture_manifest.py "
+            "tests/test_ast_grep_evals_upstream_guard.py "
+            "tests/test_backtest_node_and_h110.py tests/test_catalyst_multi_model_rag.py "
+            "tests/test_catalyst_schedule.py tests/test_dual_machine_remote.py "
+            "tests/test_e2e_1000rpm_ecosystem_resolution.py "
+            "tests/test_formal_and_evals.py tests/test_hypothesis_stateful_invariants.py "
+            "tests/test_item425_option_a_observability_and_clean_install.py "
+            "tests/test_item827_google_meter_and_jobs.py "
+            "tests/test_item827_promptfoo_google_pool.py "
+            "tests/test_item835_exit_ladder_reads.py tests/test_mcp_server.py "
+            "tests/test_prompt_cache_bank.py tests/test_promptfoo_live.py "
+            "tests/test_provenance_and_ducklake.py tests/test_tv_pine_v6_and_bridge.py "
+            "tests/test_tv_publisher_contracts.py tests/test_tv_publisher_integration.py "
+            "tests/test_w38_omniroute_13key_framework_wiring.py "
+            "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py "
+            "tests/test_w42_tiers_review_policy.py "
+            "tests/test_w50_p1_residuals_and_live_catalog.py "
+            "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py "
+            "tests/test_w61_pine_isticks_guard.py "
+            "tests/test_w63_zero_self_invention_provenance_gate.py "
+            "tests/test_w89_upstream_discovery_and_promotion_sota.py "
+            "tests/test_wave24_b29a_regressions.py "
+            "tests/test_wave24_frontier_metering_edgar_rag.py "
+            "tests/test_wave27_banked_api_sota_workloads.py "
+            "tests/test_wave27_lane_upstream_wiring.py "
+            "tests/test_wave37_unified_diff_eval_corpus.py "
+            "tests/test_wave38_tv_ta14_and_layout_manifest.py "
+            "tests/test_wave3_subsecond_and_post_alert_grader.py "
+            "tests/test_wave6_sentinel_r1_12_p1_closure.py && git show "
+            "121cdb30fdc742bfe6471451bf17fce501fdb38c:.github/test-durations-delta.xml > "
+            '"$TMPDIR/base.xml" && uv run --no-sync pytest -p no:xdist -p '
+            'no:cacheprovider --basetemp="$TMPDIR/r1base" -q --tb=short '
+            '--junitxml="$TMPDIR/journal.xml" tests/test_manual_order_journal.py && { sed'
+            " 's|</testsuites>||' \"$TMPDIR/base.xml\" && sed -E 's/^.*<testsuite "
+            '/<testsuite /;s/hostname="[^"]*"/hostname="sandbox"/\' "$TMPDIR/journal.xml";'
+            " } > .github/test-durations-delta.xml"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "cb36432895b09f535349f4659d68ed658e408202fd61b33fc8fa4872c4b323ee",
-        "delta_pairs_sha256": "8eba51d44811ddb13bddefe5c5d1a35940560faeea1f32b59a81f4783e20d946",
+        "junit_xml_sha256": "cdfb9b439fda83395b8de6aae461e6ae6706f751fb2b604c58e1fc01696b8ff9",
+        "delta_pairs_sha256": "90b826865b08f786914c84ecafa6da275915b5465904da5505f9daf0d493e5ce",
     },
-    "pair_count": 10819,
-    "pairs_sha256": "4aa0221da5b59baba8d9294ee660ba8dad2a9e2570f853fad6ecee2105551667",
-    "provenance_sha256": "78b5ed3041b0e5bd7fc517b15060bc74f485777ca9c1cbd28cb04f9dbc16a1c2",
+    "pair_count": 10862,
+    "pairs_sha256": "0fd2dd604089a51fe31c2f35e35fee0c9b4b376449dad5e25ae2c2254ac537ba",
+    "provenance_sha256": "bb7cdabc114221ea6204c287a72f8967d1be45c314772fc6ec9700e6f1264c7f",
 }
 
 

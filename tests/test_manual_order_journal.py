@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
@@ -11,7 +12,9 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import permutations
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
@@ -272,9 +275,12 @@ def test_context_rejects_future_or_unexplained_null(db: sqlite3.Connection) -> N
             values={"missing": None},
             reasons={} if time == NOW else {"missing": "no_source"},
         )
-        with pytest.raises(ValueError):
-            journal.record(db, PAPER, update(), received=NOW, context=ctx)
-    assert not documents(db)
+        journal.record(
+            db, PAPER, update(oid=ENTRY if time == NOW else NEXT), received=NOW, context=ctx
+        )
+    assert len(documents(db)) == 2
+    for doc in documents(db):
+        assert doc["moments"][0]["context"]["reasons"]["context"] == "invalid_or_future"
 
 
 def test_no_child_or_owned_chain_is_an_entry(db: sqlite3.Connection) -> None:
@@ -287,7 +293,9 @@ def test_no_child_or_owned_chain_is_an_entry(db: sqlite3.Connection) -> None:
         db, PAPER, update(client_order_id="local"), received=NOW, owned_ids=frozenset({"local"})
     )
     journal.record(db, PAPER, update(oid=STOP, group_role="stop_loss"), received=NOW)
-    journal.record(db, PAPER, update(oid=CLOSE), received=NOW, parent_id=ENTRY)
+    journal.record(
+        db, PAPER, update(oid=CLOSE, group_role="take_profit"), received=NOW, parent_id=ENTRY
+    )
     assert documents(db) == []
     leg = order(UUID(int=51))
     journal.record(db, PAPER, update(oid=leg.id), received=NOW)
@@ -305,16 +313,49 @@ def test_account_keys_never_inferred(db: sqlite3.Connection) -> None:
         journal.AccountKey.model_validate(dict(venue="ALPACA", alias="sample"))
 
 
-def test_no_production_importer() -> None:
-    root = Path(__file__).resolve().parents[1]
-    for directory in ("src", "scripts", "evals"):
-        for path in (root / directory).rglob("*.py"):
-            source = path.read_text(encoding="utf-8")
-            if "manual_order_journal" not in source:
+def consumers(root: Path) -> Iterator[Path]:
+    for directory in ("src", "scripts", "evals", "ops", "docker"):
+        for path in (root / directory).rglob("*"):
+            if path.is_symlink() or not path.is_file() or path == Path(journal.__file__):
                 continue
-            for node in ast.walk(ast.parse(source)):
-                if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
-                    assert "manual_order_journal" not in ast.unparse(node), path
+            if ".venv" in path.parts or path.name.startswith(".env"):
+                continue
+            if (
+                path.suffix not in {".py", ".sh", ".sql", ".service", ".timer", ".yaml", ".yml"}
+                and "systemd" not in path.parts
+                and not path.name.startswith("Dockerfile")
+            ):
+                continue
+            source = path.read_text(encoding="utf-8").casefold()
+            if any(
+                name in source
+                for name in (
+                    "manual_order_journal",
+                    "manual_orders",
+                    "unresolved_orders",
+                )
+            ) or re.search(r"\b(?:from|join)\s+[`'\"\[]?moments\b", source):
+                yield path
+
+
+def test_no_production_importer() -> None:
+    assert not list(consumers(Path(__file__).resolve().parents[1]))
+
+
+def test_boundary_catches_indirection_and_sql(tmp_path: Path) -> None:
+    examples = {
+        "src/decision.py": "name = 'tier0_sota.manual_order_journal'",
+        "scripts/merit.py": "query = 'SELECT record FROM MANUAL_ORDERS'",
+        "scripts/direct.py": "query = 'SELECT * FROM unresolved_orders'",
+        "ops/projection.sql": "SELECT fact FROM moments",
+        "ops/display/app.py": "from tier0_sota import manual_order_journal",
+        "docker/systemd/run.service": "ExecStart=python -m tier0_sota.manual_order_journal",
+    }
+    for name, contents in examples.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+    assert set(consumers(tmp_path)) == {tmp_path / name for name in examples}
 
 
 @pytest.mark.parametrize(
@@ -366,7 +407,7 @@ def test_previous_protection(
     ("read", "verdict", "remaining"),
     [
         (snapshot(orders=[stop(type="trailing_stop", trail_percent="1")]), "covered", "0"),
-        (snapshot(orders=[stop(status="accepted")]), "gap", "10"),
+        (snapshot(orders=[stop(status="accepted")]), "unknown", None),
         (snapshot(orders=[stop(status="pending_new")]), "gap", "10"),
         (snapshot(orders=[stop(status="pending_replace")]), "unknown", None),
         (snapshot(orders=[stop(qty="7")]), "gap", "3"),
@@ -415,7 +456,7 @@ def test_previous_protection(
             snapshot(
                 orders=[
                     stop(qty="4", group_id=CLOSE),
-                    order(NEXT, side="sell", type="stop", group_id=CLOSE, qty="6"),
+                    order(NEXT, side="sell", type="stop", group_id=CLOSE, qty="6", stop_price="82"),
                 ],
                 linked={NEXT, STOP},
             ),
@@ -426,7 +467,7 @@ def test_previous_protection(
             snapshot(
                 orders=[
                     stop(qty="4", replaces=NEXT),
-                    order(NEXT, side="sell", type="stop", qty="6"),
+                    order(NEXT, side="sell", type="stop", qty="6", stop_price="82"),
                 ],
                 linked={NEXT, STOP},
             ),
@@ -592,13 +633,25 @@ def test_explicit_negative_broker_proof(db: sqlite3.Connection) -> None:
     assert moment(db, snapshot(broker_verified=False))["protection"] == "unknown"
 
 
-def test_conflicting_or_cyclic_links_do_not_replace_the_record(db: sqlite3.Connection) -> None:
-    journal.record(db, PAPER, update("replaced", replaced_by=NEXT), received=NOW)
-    previous = documents(db)
-    for event in [update(oid=NEXT, replaces=CLOSE), update(oid=ENTRY, replaces=NEXT)]:
-        with pytest.raises(ValueError, match="conflicting|cyclic"):
-            journal.record(db, PAPER, event, received=NOW)
-        assert documents(db) == previous
+@pytest.mark.parametrize("cycle", [False, True])
+def test_conflicting_or_cyclic_links_do_not_replace_the_record(cycle: bool) -> None:
+    events = [
+        update(oid=ENTRY, replaces=NEXT) if cycle else update(oid=NEXT, replaces=CLOSE),
+        update("new", 1, NEXT, replaces=ENTRY),
+        update("fill", 2, NEXT, replaces=ENTRY, units=3, ref=10, filled_qty="3"),
+    ]
+    results = set()
+    for sequence in permutations(events):
+        with closing(journal.open_journal(Path(":memory:"))) as db:
+            for event in sequence:
+                journal.record(db, PAPER, event, received=event.timestamp)
+            assert not documents(db)
+            rows = db.execute("SELECT record FROM unresolved_orders ORDER BY root").fetchall()
+            results.add(tuple(rows))
+            docs = [json.loads(row) for (row,) in rows]
+            assert sum(r["fill_count"] for r in docs) == 1
+            assert all("invalid_lineage" in r["history_reasons"] for r in docs)
+    assert len(results) == 1
 
 
 def test_reconciliation_does_not_change_previous_gap(db: sqlite3.Connection) -> None:
@@ -610,3 +663,355 @@ def test_reconciliation_does_not_change_previous_gap(db: sqlite3.Connection) -> 
     first, second = documents(db)[0]["moments"]
     assert first["protection"] == "gap" and first["uncovered"] == "10"
     assert second["protection"] == "covered" and second["uncovered"] == "0"
+
+
+@pytest.mark.parametrize(
+    ("qty", "price", "limit", "plain", "expected", "gap"),
+    [
+        ("10", "40", "47.5", 0, "gap", "10"),
+        ("10", "50", "200", 0, "gap", "10"),
+        ("10", None, "47.5", 0, "unknown", None),
+        ("-10", "60", "52.5", 0, "gap", "10"),
+        ("10", "47", "47.5", 6, "gap", "4"),
+        ("10", "47.8", "47.5", 0, "covered", "0"),
+    ],
+    ids=["through", "unmarketable", "no-price", "short", "split", "within"],
+)
+def test_native_stop_limit(
+    db: sqlite3.Connection,
+    qty: str,
+    price: str | None,
+    limit: str,
+    plain: int,
+    expected: str,
+    gap: str | None,
+) -> None:
+    child = stop(
+        type="stop_limit",
+        qty=str(10 - plain),
+        side="sell" if qty == "10" else "buy",
+        stop_price="48" if qty == "10" else "52",
+        limit_price=limit,
+    )
+    orders = [child]
+    if plain:
+        orders.append(order(CLOSE, side="sell", qty=str(plain), type="stop", stop_price="48"))
+    read = snapshot(qty=qty, orders=orders, linked={o.id for o in orders})
+    assert isinstance(read.position, Position)
+    read.position.current_price = price
+    result = moment(db, read)
+    assert (result["protection"], result["uncovered"]) == (expected, gap)
+
+
+@pytest.mark.parametrize("prefix", ["regt-trail-", "stop-"])
+def test_manual_history_survives_takeover(db: sqlite3.Connection, prefix: str) -> None:
+    original: dict[str, Any] = dict(type="stop", side="sell", stop_price="48")
+    ours: dict[str, Any] = dict(client_order_id=prefix + "test", replaces=ENTRY)
+    for event in [
+        update(**original),
+        update("partial_fill", 1, units=3, ref=10, filled_qty="3", **original),
+        update("replaced", 2, replaced_by=NEXT, **original),
+        update("new", 3, NEXT, **ours),
+        update("replaced", 4, NEXT, **ours, replaced_by=CLOSE),
+        update("fill", 5, CLOSE, units=7, ref=11, replaces=NEXT, client_order_id="stop-again"),
+    ]:
+        journal.record(db, PAPER, event, received=event.timestamp)
+    (doc,) = documents(db)
+    assert doc["root"] == str(ENTRY) and doc["status"] == "taken_over"
+    assert doc["fill_count"] == 1 and Decimal(doc["filled_delta"]) == -3
+    assert doc["takeover"] == {
+        "time": (NOW + timedelta(milliseconds=2)).isoformat(),
+        "order": str(NEXT),
+    }
+    assert doc["taken_over"][-1]["id"] == str(CLOSE)
+
+
+@pytest.mark.parametrize("role", ["ENTRY", "STOP", "LATE_STOP", "EXIT", "LATE_FLATTEN"])
+def test_native_ibkr_ids(db: sqlite3.Connection, role: str) -> None:
+    from tier0_sota.live.ibkr_submitter import _deterministic_ibkr_cid
+
+    cid = _deterministic_ibkr_cid("CASE_A", "LONG", "RTH", role, "sample")
+    journal.record(db, IB, update(client_order_id=cid), received=NOW)
+    assert not documents(db)
+
+
+def test_case_sensitive_and_oco_ids(db: sqlite3.Connection) -> None:
+    journal.record(db, PAPER, update(client_order_id=f"oco-{NEXT}"), received=NOW)
+    assert not documents(db)
+    journal.record(db, PAPER, update(oid=NEXT, client_order_id="Stop-by-hand"), received=NOW)
+    assert [doc["root"] for doc in documents(db)] == [str(NEXT)]
+
+
+@pytest.mark.parametrize("ours", [False, True])
+def test_unseen_predecessor_is_not_manual(db: sqlite3.Connection, ours: bool) -> None:
+    fill = update(
+        "fill",
+        10,
+        NEXT,
+        units=10,
+        filled_qty="10",
+        ref=11,
+        replaces=ENTRY,
+        client_order_id=str(UUID(int=99)),
+    )
+    journal.record(db, PAPER, fill, received=fill.timestamp)
+    assert documents(db) == []
+    (raw,) = db.execute("SELECT record FROM unresolved_orders").fetchone()
+    doc = json.loads(raw)
+    assert doc["origin"] == "unknown" and "unread_predecessor" in doc["history_reasons"]
+    journal.record(db, PAPER, update(client_order_id="noesis-test" if ours else ""), received=NOW)
+    assert len(documents(db)) == int(not ours)
+    assert not db.execute("SELECT * FROM unresolved_orders").fetchall()
+    if not ours:
+        assert "missing_replaced" in documents(db)[0]["history_reasons"]
+
+
+def test_id_producers(db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tier0_sota.live import execution, ibkr_submitter, paper_farm
+
+    # Exercise the actual OCO request builder with in-memory reads and a recording mock.
+    guard = MagicMock(
+        symbol="CASE_A", side="LONG", stop=Decimal("80"), native_stop_waiting_for_price=False
+    )
+    guard.paper_oco_legacy_id, guard.paper_oco_confirmed_at = str(NEXT), NOW
+    guard.lane.environment = "PAPER"
+    guard.lane.broker_submit.return_value = order()
+    reads = MagicMock()
+    reads.get_order_by_id.return_value = order(NEXT, side="sell", qty="10", status="canceled")
+    monkeypatch.setattr(execution, "_LadderReads", MagicMock(return_value=reads))
+    books = [
+        SimpleNamespace(settled=True, qty=10, free=10, current=Decimal("83"), verified=v)
+        for v in (False, True)
+    ]
+    monkeypatch.setattr(execution, "_pyramid_book", MagicMock(side_effect=books))
+    assert execution._paper_pair_legacy_limit(guard, str(NEXT), now_s=1) == "PAPER_OCO_ACCEPTED"
+    paper_id = paper_farm.build_deterministic_paper_client_order_id
+    ids = {
+        execution.Guard._next_stop_client_id.__name__: execution.Guard._next_stop_client_id(guard),
+        ibkr_submitter._deterministic_ibkr_cid.__name__: ibkr_submitter._deterministic_ibkr_cid(
+            "CASE_A", "LONG", "RTH", "ENTRY", "sample"
+        ),
+        paper_id.__name__: paper_id("CASE_A", "1m", NOW.isoformat(), "LONG"),
+    }
+    for index, cid in enumerate(
+        [*ids.values(), guard.lane.broker_submit.call_args.args[0].client_order_id]
+    ):
+        journal.record(
+            db, PAPER, update(oid=UUID(int=100 + index), client_order_id=cid), received=NOW
+        )
+    assert not documents(db)
+
+    # Discover dedicated generators and inline broker namespaces independently of runner.
+    generators = set()
+    # These only recognize or look up existing IDs. Any new ID function needs a fixture.
+    lookups = {
+        ("paper_farm.py", "get_order_by_client_id"),
+        ("runner.py", "_is_legacy_unattributed_exit_cid"),
+        ("runner.py", "_is_synthetic_exit_cid"),
+        ("runner.py", "_is_test_order_cid"),
+        ("runner.py", "_is_engine_named_cid"),
+        ("runner.py", "root_cid"),
+        ("runner.py", "_exit_parent_owner_cid"),
+        ("runner.py", "_same_side_parent_owner_cid"),
+        ("runner.py", "_resolve_pyramid_add_cid"),
+        ("runner.py", "_resolve_harness_stop_cid"),
+    }
+    for path in Path(execution.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name.endswith(("_cid", "client_id", "client_order_id"))
+                and (path.name, node.name) not in lookups
+            ):
+                generators.add(node.name)
+            if (
+                isinstance(node, ast.Assign)
+                and any(
+                    ast.unparse(t).endswith(("cid", "client_id", "client_order_id"))
+                    for t in node.targets
+                )
+            ) or (isinstance(node, ast.keyword) and node.arg == "client_order_id"):
+                for expr in ast.walk(node.value):
+                    if not isinstance(expr, ast.JoinedStr):
+                        continue
+                    first = expr.values[0]
+                    if (
+                        isinstance(first, ast.Constant)
+                        and isinstance(first.value, str)
+                        and "-" in first.value
+                    ):
+                        assert first.value.startswith(journal._OWN), (path, first.value)
+                    if (
+                        isinstance(first, ast.FormattedValue)
+                        and isinstance(first.value, ast.Name)
+                        and first.value.id.endswith("_PREFIX")
+                    ):
+                        assert getattr(execution, first.value.id).startswith(journal._OWN)
+    assert generators == ids.keys()
+
+
+@pytest.mark.parametrize("delay", [-1, 50, 2000, 2001])
+def test_read_as_of(db: sqlite3.Connection, delay: int) -> None:
+    at = NOW + timedelta(milliseconds=delay)
+    result = moment(db, snapshot(at=at, orders=[stop(updated_at=at)]))
+    assert datetime.fromisoformat(result["received"]) == NOW
+    assert datetime.fromisoformat(result["as_of"]) == at
+    if 0 <= delay <= 2000:
+        assert result["protection"] == "covered"
+    else:
+        assert result["protection"] == "unknown" and result["reason"] == "read_outside_window"
+
+
+def test_read_crosses_regular_close(db: sqlite3.Connection) -> None:
+    close = NOW.replace(hour=20)
+    result = moment(db, snapshot(at=close), at=close - timedelta(milliseconds=1))
+    assert result["protection"] == "gap"
+
+
+@pytest.mark.parametrize("field", ["sign", "symbol"])
+def test_wrong_position(db: sqlite3.Connection, field: str) -> None:
+    read = snapshot()
+    assert isinstance(read.position, Position)
+    if field == "symbol":
+        read.position.symbol = "OTHER"
+    else:
+        read.position.qty = "-10"
+        read.expected_qty = Decimal("-10")
+        read.open_orders = [stop(side="buy")]
+    assert moment(db, read)["protection"] == "unknown"
+
+
+def test_closed_limit(db: sqlite3.Connection) -> None:
+    saturday = NOW + timedelta(days=3)
+    child = stop(type="limit", limit_price="82", extended_hours=True)
+    result = moment(db, snapshot(at=saturday, orders=[child], acting_limits={STOP}), at=saturday)
+    assert result["protection"] == "gap"
+
+
+def test_future_event_and_bad_context_keep_fill(db: sqlite3.Connection) -> None:
+    ctx = dict(time=NOW, source="stored", values={"opaque": float("nan")}, reasons={})
+    journal.record(
+        db,
+        PAPER,
+        update("fill", 5, ref=10, units=10),
+        received=NOW,
+        context=ctx,
+        evidence=snapshot(),
+    )
+    (doc,) = documents(db)
+    (event,) = doc["moments"]
+    assert doc["fill_count"] == 1
+    assert event["protection"] == "unknown" and event["reason"] == "future_event"
+    assert event["context"]["reasons"]["context"] == "invalid_or_future"
+
+
+@pytest.mark.parametrize("final", ["canceled", "expired", "rejected"])
+def test_tied_final_status(final: str) -> None:
+    for events in permutations(["pending_new", "new", "pending_cancel", final]):
+        with closing(journal.open_journal(Path(":memory:"))) as db:
+            for event in events:
+                journal.record(db, PAPER, update(event), received=NOW)
+            assert documents(db)[0]["status"] == final
+
+
+def test_history_reasons(db: sqlite3.Connection) -> None:
+    journal.record(db, PAPER, update(), received=NOW)
+    assert documents(db)[0]["history_reasons"] == ["no_independent_audit"]
+    journal.record(
+        db,
+        PAPER,
+        update("fill", 1, NEXT, replaces=ENTRY, units=4, ref=20, filled_qty="10"),
+        received=NOW + timedelta(seconds=1),
+    )
+    (doc,) = documents(db)
+    assert doc["history_reasons"] == ["missing_fills", "missing_replaced"]
+    assert doc["status"] == "unknown" and doc["history_complete"] == "unknown"
+
+
+@pytest.mark.parametrize("kind", ["stop", "stop_limit"])
+def test_manual_protection_from_read(db: sqlite3.Connection, kind: str) -> None:
+    child = stop(type=kind, limit_price="81")
+    journal.record(db, PAPER, update(), received=NOW, evidence=snapshot(orders=[child]))
+    journal.record(db, PAPER, TradeUpdate(event="new", order=child, timestamp=NOW), received=NOW)
+    entry, protective = documents(db)
+    assert entry["role"] == "order" and protective["role"] == "protection"
+
+
+@pytest.mark.parametrize("leg", ["take_profit", "stop_loss"])
+def test_manual_oco(db: sqlite3.Connection, leg: str) -> None:
+    fields: dict[str, Any] = dict(order_class="oco", side="sell", group_id=CLOSE)
+    journal.record(db, PAPER, update(), received=NOW)
+    for role, oid in [("stop_loss", STOP), ("take_profit", NEXT)]:
+        event = (
+            update("fill", 1, oid, units=10, ref=10, group_role=role, **fields)
+            if role == leg
+            else update("canceled", 2, oid, group_role=role, **fields)
+        )
+        journal.record(db, PAPER, event, received=event.timestamp)
+    _, exit_doc = documents(db)
+    assert exit_doc["role"] == "exit" and Decimal(exit_doc["filled_delta"]) == -10
+    assert exit_doc["status"] == "filled"
+
+
+def test_parent_changed_on_repeat(db: sqlite3.Connection) -> None:
+    event = update("fill", units=1, ref=20)
+    for parent in (None, NEXT, NEXT):
+        journal.record(db, PAPER, event, received=NOW, parent_id=parent)
+    (doc,) = documents(db)
+    assert doc["role"] == "protection" and doc["fill_count"] == 1
+    assert "parent_changed" in doc["history_reasons"]
+    assert [m["parent"] for m in doc["moments"]] == ["", str(NEXT)]
+
+
+def test_private_journal(tmp_path: Path) -> None:
+    for alias in ["1" * 8, "DU" + "2" * 7, "sample@example.invalid", "127.0.0.1"]:
+        with pytest.raises(ValidationError):
+            journal.AccountKey(venue="IBKR", environment="PAPER", alias=alias)
+    path = tmp_path / "private.db"
+    with closing(journal.open_journal(path)) as db:
+        journal.record(db, PAPER, update(client_order_id="private-value"), received=NOW)
+        assert "private-value" not in json.dumps(db.execute("SELECT * FROM moments").fetchall())
+        assert "private-value" not in json.dumps(documents(db))
+        for suffix in ("", "-wal", "-shm"):
+            assert (tmp_path / ("private.db" + suffix)).stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("field", ["position_qty", "price"])
+def test_bad_optional_wire_field_keeps_execution(db: sqlite3.Connection, field: str) -> None:
+    event = update("fill", units=10, ref=11)
+    setattr(event, field, float("nan"))
+    journal.record(db, PAPER, event, received=NOW, evidence=snapshot())
+    (doc,) = documents(db)
+    assert Decimal(doc["filled_delta"]) == 10
+    assert doc["moments"][0]["reason"] == f"invalid_{field}"
+
+
+@pytest.mark.parametrize("ours", [False, True])
+def test_equal_time_confirmation(ours: bool) -> None:
+    events = [
+        update(),
+        update("replaced", 1, replaced_by=NEXT),
+        update("new", 1, NEXT, replaces=ENTRY, client_order_id="stop-next" if ours else ""),
+    ]
+    for sequence in permutations(events):
+        with closing(journal.open_journal(Path(":memory:"))) as db:
+            for event in sequence:
+                journal.record(db, PAPER, event, received=event.timestamp)
+            (doc,) = documents(db)
+            assert doc["active"] == str(NEXT)
+            assert doc["status"] == ("taken_over" if ours else "new")
+            assert len(doc["taken_over"]) == int(ours)
+            assert doc["history_reasons"] == ["no_independent_audit"]
+
+
+def test_our_failed_replacement_does_not_take_over(db: sqlite3.Connection) -> None:
+    for event in [
+        update(),
+        update("pending_replace", 1, replaced_by=NEXT),
+        update("fill", 2, units=10, ref=11),
+        update("rejected", 3, NEXT, replaces=ENTRY, client_order_id="stop-rejected"),
+    ]:
+        journal.record(db, PAPER, event, received=event.timestamp)
+    (doc,) = documents(db)
+    assert doc["status"] == "filled" and doc["takeover"] is None and doc["taken_over"] == []
+    assert Decimal(doc["filled_delta"]) == 10
