@@ -802,6 +802,7 @@ def fetch_alpaca_sip_bars(
     earliest_bar_utc: datetime | None = None,
     max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
     publication: _SipPublication | None = None,
+    rejected_closes: set[tuple[str, datetime]] | None = None,
 ) -> tuple[pl.DataFrame, list[SipBar]]:
     """Fetch read-only Alpaca SIP 1m bars and shape them for `run_once()` (fail-closed).
 
@@ -812,6 +813,7 @@ def fetch_alpaca_sip_bars(
     print before that close and `session_open` is the first print of the current session
     segment. Any missing credential, SDK/transport error, malformed bar, bar-cap overrun, empty
     result or newest bar older than `max_bar_age_sec` raises `AlpacaSipBarsError`.
+    Impossible OHLC ordering excludes the minute from grading only.
     """
     universe = normalize_symbols(symbols)
     now = _normalize_bar_ts_utc(now_utc)
@@ -981,21 +983,34 @@ def fetch_alpaca_sip_bars(
     )
     # Preserve grading bars for every fetched symbol (including pending-only symbols dropped
     # from active-session ranking across session rollovers) independently of ranking eligibility.
-    try:
-        sip_bars = [
-            SipBar(
-                symbol=row["symbol"],
-                bar_ts_utc=row["bar_ts_utc"],
-                open=Decimal(str(row["open"])),
-                high=Decimal(str(row["high"])),
-                low=Decimal(str(row["low"])),
-                close=Decimal(str(row["close"])),
+    sip_bars: list[SipBar] = []
+    invalid: set[tuple[str, datetime]] = set()
+    for sym in universe:
+        for row in sorted(parsed.get(sym, []), key=lambda r: r["bar_ts_utc"]):
+            try:
+                sip_bars.append(
+                    SipBar(
+                        symbol=sym,
+                        bar_ts_utc=row["bar_ts_utc"],
+                        open=Decimal(str(row["open"])),
+                        high=Decimal(str(row["high"])),
+                        low=Decimal(str(row["low"])),
+                        close=Decimal(str(row["close"])),
+                    )
+                )
+            except ValueError:
+                # Required prices passed the ranking checks above. An impossible
+                # price path cannot grade a horizon or stand in for its close.
+                invalid.add((sym, row["bar_ts_utc"] + SIP_BAR_INTERVAL))
+    if invalid:
+        invalid.difference_update((b.symbol, b.bar_ts_utc + SIP_BAR_INTERVAL) for b in sip_bars)
+        if rejected_closes is not None:
+            rejected_closes.update(invalid)
+        if invalid:
+            print(
+                json.dumps({"active_ohlc_rejected": Counter(sym for sym, _ in invalid)}),
+                file=sys.stderr,
             )
-            for sym in universe
-            for row in sorted(parsed.get(sym, []), key=lambda r: r["bar_ts_utc"])
-        ]
-    except (InvalidOperation, ValueError) as exc:
-        raise AlpacaSipBarsError(f"Alpaca SIP bar OHLC invalid for grading: {exc}") from exc
     return bars_df, sip_bars
 
 
@@ -2868,7 +2883,27 @@ class AppendOnlyAlertLedger:
                     merged_doc["entry_price"] = str(out.entry_price)
                     merged_doc["horizons"] = horizon_map
                     merged_doc["horizon_shortfall"] = list(remaining_shortfalls)
-                    merged_doc["sip_forward_outcome"] = out.model_dump(mode="json")
+                    detail = out.model_dump(mode="json")
+                    if rejected_closes and rth_close is not None:
+                        # Keep the serialized detail consistent with the horizon rows.
+                        # A close within the grader's tolerance can be a minute early.
+                        deadlines = {
+                            f"{n}m": min(alert_ts + timedelta(minutes=n), rth_close)
+                            for n in (1, 5, 15, 60)
+                        }
+                        deadlines["eod"] = rth_close
+                        for key, deadline in deadlines.items():
+                            minute = deadline.replace(second=0, microsecond=0)
+                            if (out.symbol, minute) not in rejected_closes:
+                                continue
+                            detail[f"fwd_{key}_bps"] = None
+                            detail[f"net_{key}_bps"] = None
+                            detail[f"fwd_{key}_bar_ts_utc"] = None
+                            if key == "eod":
+                                detail["eod_shortfall"] = True
+                            elif key != "1m" and f"+{key}" not in detail["horizon_shortfall"]:
+                                detail["horizon_shortfall"].append(f"+{key}")
+                    merged_doc["sip_forward_outcome"] = detail
                     con.execute(
                         """
                         UPDATE alert_grading_queue
@@ -4550,6 +4585,7 @@ def main(argv: list[str] | None = None) -> int:
                     earliest_bar_utc=None,
                     max_bar_age_sec=args.max_bar_age_sec,
                     publication=publication,
+                    rejected_closes=rejected_closes,
                 )
                 if pending_syms and earliest_pending_ts is not None and captured_clients:
                     pending_sip_bars = _fetch_pending_grading_sip_bars(
@@ -4559,16 +4595,17 @@ def main(argv: list[str] | None = None) -> int:
                         client=captured_clients[-1],
                         rejected_closes=rejected_closes,
                     )
-                    if rejected_closes:
-                        rejected_closes.difference_update(
-                            (b.symbol, b.bar_ts_utc + SIP_BAR_INTERVAL) for b in external_sip_bars
-                        )
                     if pending_sip_bars:
                         by_key = {(b.symbol, b.bar_ts_utc): b for b in external_sip_bars}
                         for pb in pending_sip_bars:
                             by_key[(pb.symbol, pb.bar_ts_utc)] = pb
                         external_sip_bars = sorted(
                             by_key.values(), key=lambda b: (b.symbol, b.bar_ts_utc)
+                        )
+                    if rejected_closes:
+                        # Either request can supply the intact minute.
+                        rejected_closes.difference_update(
+                            (b.symbol, b.bar_ts_utc + SIP_BAR_INTERVAL) for b in external_sip_bars
                         )
                 if captured_clients:
                     external_nbbo_spreads, external_quote_ts = fetch_alpaca_sip_nbbo_quotes(

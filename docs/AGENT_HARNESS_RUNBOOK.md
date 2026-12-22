@@ -160,9 +160,53 @@ Under the restart gate, Release Ops reviews the engine release and shared enviro
 
 A checkout change can affect the next timer tick. The reader in `121cdb30` rejects early-close grades because it expects both a 16:00 New York deadline and a bar within 60 seconds of its target. Changing only the clamp flag cannot restore compatibility.
 
-1. Before the older daemon can run, have Release Ops use the restart gate to pause the advisory timer, let any writer finish and close all connections to the advisory ledger. Resolve the actual path from `--alert-ledger-db`, then `TIER0_WSL_24X5_ALERT_LEDGER_DB`, then `wsl_24x5_alert_ledger.sqlite3` under the manifest directory. Leave the display history ledger alone.
-2. Move the advisory database and any matching `-wal` and `-shm` files together to a new, protected archive directory. Preserve their names, permissions and contents. Verify the archived set and that the original paths are empty before proceeding. If the ledger cannot be isolated or preserved, hold the rollback. See [SQLite WAL persistence](https://www.sqlite.org/wal.html#the_wal_file).
-3. Under the same release approval, let the older daemon create a fresh ledger at the original path. Verify a successful cycle and a new advisory manifest. Pending grades and cumulative counts start over. Keep the archived ledger for a compatible reader and never replay alerts or splice rows into the new file.
+Release Ops runs these Bash commands under the restart gate. Stop before changing the checkout. Leave the separate display history ledger alone.
+
+1. Pause the timer and let the one-shot service finish. Repeat the two `show` commands until both units are inactive, the service has `MainPID=0` and no job is queued. Hold if another launcher can start a writer.
+
+   ```bash
+   timer=tier0-wsl-24x5-daemon.timer
+   service=tier0-wsl-24x5-daemon.service
+   systemctl --user stop "$timer"
+   systemctl --user show "$timer" -p ActiveState -p SubState -p Job
+   systemctl --user show "$service" -p ActiveState -p SubState -p Job -p MainPID -p WorkingDirectory
+   ```
+
+2. Resolve the paths from the installed service, including its overrides. Use the service working directory for relative paths. Set `manifest_arg` and `ledger_arg` to the effective `--manifest-dir` and `--alert-ledger-db` arguments if present. Use only the two named path variables from the service environment. Leave absent inputs empty. The manifest default is relative to the repository root, which is the shipped working directory. Stop if the effective paths are uncertain.
+
+   ```bash
+   cd -- "$(systemctl --user show "$service" -p WorkingDirectory --value)"
+   manifest_dir=${manifest_arg:-${TIER0_WSL_DAEMON_MANIFEST_DIR:-"$PWD/artifacts/wsl_24x5_daemon"}}
+   ledger=${ledger_arg:-${TIER0_WSL_24X5_ALERT_LEDGER_DB:-"$manifest_dir/wsl_24x5_alert_ledger.sqlite3"}}
+   files=("$ledger")
+   for companion in "$ledger-wal" "$ledger-shm"; do
+       if [[ -e "$companion" || -L "$companion" ]]; then files+=("$companion"); fi
+   done
+   ls -l -- "${files[@]}"
+   fuser -v "${files[@]}"
+   ```
+
+   Require a regular advisory database, no symlinks and no open handles, including readers. An empty `fuser` result with status 1 and no diagnostics means no matching handles. If a process is listed, wait for it to close the file, then rebuild the file list and repeat. Hold on errors, insufficient visibility or any change to the set.
+
+3. Archive the database with its existing SQLite companions in a private directory beside it. Verify the move before allowing the older checkout to run. All source paths must be absent and every listed file must be present under its original name in the archive. On a partial move, keep the timer stopped and preserve both sets. See [SQLite WAL persistence](https://www.sqlite.org/wal.html#the_wal_file).
+
+   ```bash
+   archive=$(mktemp -d -- "$ledger.archive.XXXXXXXX") &&
+       mv -- "${files[@]}" "$archive/" &&
+       ls -l -- "$archive/"
+   [[ ! -e "$ledger" && ! -e "$ledger-wal" && ! -e "$ledger-shm" ]]
+   ```
+
+4. After the approved rollback, resume the timer. Check the next service run and confirm a fresh advisory manifest and database at the resolved paths.
+
+   ```bash
+   systemctl --user start "$timer"
+   systemctl --user list-timers "$timer"
+   journalctl --user -u "$service" -n 20 --no-pager
+   ls -l -- "$manifest_dir/wsl_24x5_daemon_manifest.json" "$ledger"
+   ```
+
+Pending grades and cumulative counts start over. The same-day repeat count per symbol also resets to zero, affecting the pre-gate for the rest of that day. The grade panel no longer shows archived alerts. Keep the archive for a compatible reader. Never replay alerts or splice rows into the new ledger.
 
 ### Hosted Pytest 10-Shard `.test_durations` Regeneration Procedure
 

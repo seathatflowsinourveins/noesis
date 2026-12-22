@@ -811,3 +811,261 @@ def test_validation_caches_only_session_dates_and_parses_queue_once(old_ledger: 
         db.execute("UPDATE alert_grading_queue SET outcome_json='{' WHERE case_id='REG'")
     with pytest.raises(RuntimeError, match="outcome_json"):
         ledger.summarize_committed_outcomes(mode="prospective_paper")
+
+
+# Monday at 15:45 New York. The prior-close lookback contains this minute
+# until the following Tuesday's close.
+_BAD_OPEN = datetime(2025, 12, 22, 20, 45, tzinfo=UTC)
+_SYMBOLS = ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF")
+
+
+class _MinuteClient:
+    def __init__(self, active: str, pending: str) -> None:
+        self.active = active
+        self.pending = pending
+
+    def get_stock_bars(self, request_params: Any) -> dict[str, Any]:
+        start = request_params.start.replace(tzinfo=UTC)
+        end = request_params.end.replace(tzinfo=UTC).replace(second=0, microsecond=0)
+        response = {}
+        symbols = request_params.symbol_or_symbols
+        for i, symbol in enumerate(symbols):
+            rows = []
+            # Previous close, recent ranking history and the original alert window.
+            times = {
+                start,
+                *(end - n * MINUTE for n in range(1, 17)),
+                *(_BAD_OPEN + n * MINUTE for n in range(-6, 15)),
+            }
+            for stamp in sorted(t for t in times if start <= t < end):
+                price = 100 + i + (i + 1) * stamp.minute / 100
+                row = dict(
+                    t=stamp.isoformat(),
+                    o=price,
+                    h=price + 1,
+                    l=price - 1,
+                    c=price,
+                    v=2000 + i,
+                    vw=price,
+                )
+                if symbol == "AAA" and stamp == _BAD_OPEN:
+                    action = self.pending if len(symbols) == 1 else self.active
+                    if action == "omit":
+                        continue
+                    if action in ("o", "h", "l"):
+                        del row[action]
+                    if action == "bad":
+                        row["h"] = price - 0.1
+                    if action == "corrected":
+                        rows.append(dict(row, h=price - 0.1))
+                rows.append(row)
+            response[symbol] = rows
+        return response
+
+
+@pytest.fixture
+def advisory_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> Any:
+    from functools import partial
+
+    from tier0_sota.live import sip_outcome_grader
+
+    # The SIP CLI requires prospective mode. Move its start with the synthetic
+    # clock so the entire fixture stays before the research cutoff.
+    monkeypatch.setattr(
+        sip_outcome_grader, "PROSPECTIVE_PAPER_START_UTC", _BAD_OPEN - timedelta(days=7)
+    )
+
+    class ClockType(type):
+        def __instancecheck__(cls, obj: object) -> bool:
+            return isinstance(obj, datetime)
+
+    monkeypatch.setattr(daemon, "resolve_alpaca_env_creds", lambda *_: ("fake", "fake"))
+    monkeypatch.setattr(
+        daemon,
+        "run_once",
+        partial(
+            daemon.run_once,
+            sec_offline_filings={s: [] for s in _SYMBOLS},
+            scan_code_digest="1" * 64,
+        ),
+    )
+
+    def invoke(when: datetime, *, active: str, pending: str | None) -> tuple[str, dict[str, str]]:
+        class Clock(datetime, metaclass=ClockType):
+            @classmethod
+            def now(cls, tz: Any = None) -> Self:
+                return cls.fromtimestamp(when.timestamp(), tz)
+
+        monkeypatch.setattr(daemon, "datetime", Clock)
+        monkeypatch.setattr(
+            daemon, "_default_bars_client", lambda *_: _MinuteClient(active, pending or "omit")
+        )
+        monkeypatch.setattr(
+            daemon,
+            "fetch_alpaca_sip_nbbo_quotes",
+            lambda symbols, **_: (
+                {s: 3.0 for s in symbols},
+                {s: when - timedelta(milliseconds=100) for s in symbols},
+            ),
+        )
+        db = tmp_path / daemon.ALERT_LEDGER_FILENAME
+        if pending:
+            alert = _alert(_BAD_OPEN - 4 * MINUTE)
+            daemon.AppendOnlyAlertLedger(db).append_alerts(
+                records=[(alert, {})],
+                mode="prospective_paper",
+                feed="alpaca_sip",
+                scan_code_digest="a" * 64,
+                emitted_at_utc=alert.alert_ts_utc,
+            )
+        rc = daemon.main(
+            [
+                "--once",
+                "--bars-source",
+                "alpaca_sip",
+                "--manifest-dir",
+                str(tmp_path),
+                "--symbols",
+                ",".join(_SYMBOLS),
+            ]
+        )
+        err = capsys.readouterr().err
+        assert rc == 0, err
+        assert (tmp_path / daemon.MANIFEST_FILENAME).is_file()
+        with closing(sqlite3.connect(db)) as con:
+            grades = dict(
+                con.execute(
+                    "SELECT horizon, status FROM alert_horizon_outcomes WHERE case_id='sample'"
+                )
+            )
+        return err, grades
+
+    return invoke
+
+
+@pytest.mark.parametrize("pending", [None, "bad"], ids=["active-only", "also-pending"])
+@pytest.mark.parametrize(
+    "day,hour,minute",
+    [(22, 15, 46), (22, 16, 30), (23, 5, 0), (23, 10, 0), (23, 15, 59), (23, 16, 1)],
+)
+def test_active_impossible_minute_publishes(
+    advisory_tick: Any, pending: str | None, day: int, hour: int, minute: int
+) -> None:
+    when = datetime(2025, 12, day, hour + 5, minute, 8, tzinfo=UTC)
+    err, grades = advisory_tick(when, active="bad", pending=pending)
+    assert ('"active_ohlc_rejected": {"AAA": 1}' in err) == (
+        when < _BAD_OPEN + timedelta(days=1, minutes=15)
+    )
+    assert "5m" not in grades
+    if pending and when > _BAD_OPEN + 15 * MINUTE:
+        assert grades["15m"] == "GRADED"
+
+
+@pytest.mark.parametrize(
+    ("active", "pending", "graded"),
+    [
+        ("omit", "bad", False),
+        ("bad", "omit", False),
+        ("good", "bad", True),
+        ("bad", "good", True),
+        ("omit", "corrected", True),
+    ],
+)
+def test_rejected_minute_handover(
+    advisory_tick: Any, active: str, pending: str, graded: bool
+) -> None:
+    err, grades = advisory_tick(
+        _BAD_OPEN + timedelta(minutes=12, seconds=8), active=active, pending=pending
+    )
+    assert grades["15m"] == "GRADED"
+    if graded:
+        assert grades["5m"] == "GRADED"
+    else:
+        assert "5m" not in grades
+    assert ("pending_ohlc_rejected" in err) == (pending == "bad")
+
+
+def test_active_rejection_only_excludes_grading_bar(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(daemon, "resolve_alpaca_env_creds", lambda *_: ("fake", "fake"))
+    rejected: set[tuple[str, datetime]] = set()
+    frame, bars = daemon.fetch_alpaca_sip_bars(
+        _SYMBOLS,
+        now_utc=_BAD_OPEN + MINUTE,
+        bars_client_factory=lambda *_: _MinuteClient("bad", "omit"),
+        rejected_closes=rejected,
+    )
+    row = frame.filter(symbol="AAA", bar_ts_utc=_BAD_OPEN).row(0, named=True)
+    assert row["high"] < row["close"] == 100.45
+    assert rejected == {("AAA", _BAD_OPEN + MINUTE)}
+    assert {b.symbol for b in bars if b.bar_ts_utc == _BAD_OPEN} == set(_SYMBOLS) - {"AAA"}
+    assert len(bars) == frame.height - 1
+
+
+@pytest.mark.parametrize("missing", ["o", "h", "l"])
+def test_active_ranking_still_requires_ohl(monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    monkeypatch.setattr(daemon, "resolve_alpaca_env_creds", lambda *_: ("fake", "fake"))
+    with pytest.raises(daemon.AlpacaSipBarsError, match=f"invalid {missing}"):
+        daemon.fetch_alpaca_sip_bars(
+            _SYMBOLS,
+            now_utc=_BAD_OPEN + MINUTE,
+            bars_client_factory=lambda *_: _MinuteClient(missing, "omit"),
+        )
+
+
+@pytest.mark.parametrize("clamped", [False, True], ids=["floor", "half-day"])
+def test_rejected_minute_matches_effective_target(tmp_path: Path, clamped: bool) -> None:
+    start = T - MINUTE if clamped else T - timedelta(minutes=30, seconds=30)
+    target = T + MINUTE if clamped else start + 5 * MINUTE
+    # An observation within the grader's 60-second tolerance would be accepted
+    # if the ledger missed either the calendar clamp or the minute boundary.
+    fallback = target - timedelta(seconds=45)
+    alert = _alert(start)
+    ledger = daemon.AppendOnlyAlertLedger(tmp_path / "pending.db")
+    ledger.append_alerts(
+        records=[(alert, {})],
+        mode="prewall_pit",
+        feed="alpaca_sip",
+        scan_code_digest="a" * 64,
+        emitted_at_utc=start,
+    )
+    outcomes, _ = grade_sip_forward_outcomes([alert], [_bar(fallback)], mode="prewall_pit")
+    assert outcomes[0].fwd_5m_bar_ts_utc == fallback
+    ledger.record_graded_outcomes_detailed(
+        outcomes,
+        graded_at_utc=target + MINUTE,
+        rejected_closes={("AAA", target.replace(second=0, microsecond=0))},
+    )
+    assert ledger.summarize_committed_outcomes(mode="prewall_pit").horizon_5m.n_graded == 0
+
+
+def test_stored_detail_omits_rejected_minute_returns(tmp_path: Path) -> None:
+    start = T - 90 * MINUTE
+    db = tmp_path / "detail.db"
+    ledger = daemon.AppendOnlyAlertLedger(db)
+    alert = _alert(start, entry_spread_bps=Decimal(6), cost_bps_per_side=Decimal(1))
+    ledger.append_alerts(
+        records=[(alert, {})],
+        mode="prewall_pit",
+        feed="alpaca_sip",
+        scan_code_digest="a" * 64,
+        emitted_at_utc=start,
+    )
+    bars = [_bar(start + i * MINUTE, spread_bps=Decimal(4)) for i in (1, 4, 15, 59, 90)]
+    outcomes, _ = grade_sip_forward_outcomes([alert], bars, mode="prewall_pit")
+    rejected = {("AAA", start + i * MINUTE) for i in (5, 60, 91)}
+    ledger.record_graded_outcomes_detailed(
+        outcomes, graded_at_utc=T + MINUTE, rejected_closes=rejected
+    )
+    with closing(sqlite3.connect(db)) as con:
+        doc = json.loads(con.execute("SELECT outcome_json FROM alert_grading_queue").fetchone()[0])
+    detail = doc["sip_forward_outcome"]
+    assert list(doc["horizons"]) == ["15m"]
+    for key in ("5m", "60m", "eod"):
+        for field in (f"fwd_{key}_bps", f"net_{key}_bps", f"fwd_{key}_bar_ts_utc"):
+            assert getattr(outcomes[0], field) is not None
+            assert detail[field] is None
+    assert detail["horizon_shortfall"] == ["+5m", "+60m"]
+    assert detail["eod_shortfall"] is True
+    assert Decimal(detail["fwd_15m_bps"]) == 0 and Decimal(detail["net_15m_bps"]) == -7
