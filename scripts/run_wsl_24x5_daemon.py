@@ -71,6 +71,7 @@ from tier0_sota.live.scanner import (
 )
 from tier0_sota.live.scanner import Timeout as ObserverTimeout
 from tier0_sota.live.sip_outcome_grader import (
+    SIP_BAR_INTERVAL,
     AlertSide,
     HorizonMinutes,
     SipAlertEvent,
@@ -407,6 +408,9 @@ def _compute_input_provenance(
         sip_rows.append(
             {
                 "bar_ts_utc": bar_ts_utc.isoformat(),
+                "open": str(bar.open),
+                "high": str(bar.high),
+                "low": str(bar.low),
                 "close": str(bar.close),
                 "symbol": bar.symbol,
             }
@@ -979,13 +983,16 @@ def fetch_alpaca_sip_bars(
             SipBar(
                 symbol=row["symbol"],
                 bar_ts_utc=row["bar_ts_utc"],
+                open=Decimal(str(row["open"])),
+                high=Decimal(str(row["high"])),
+                low=Decimal(str(row["low"])),
                 close=Decimal(str(row["close"])),
             )
             for sym in universe
             for row in sorted(parsed.get(sym, []), key=lambda r: r["bar_ts_utc"])
         ]
     except (InvalidOperation, ValueError) as exc:
-        raise AlpacaSipBarsError(f"Alpaca SIP bar close invalid for grading: {exc}") from exc
+        raise AlpacaSipBarsError(f"Alpaca SIP bar OHLC invalid for grading: {exc}") from exc
     return bars_df, sip_bars
 
 
@@ -1073,9 +1080,19 @@ def _fetch_pending_grading_sip_bars(
                         f"Alpaca pending bar {sym} at {bar_ts} is after now={now}"
                     )
                 close_px = _positive_price(item, "c", sym)
-                parsed_slice.append(
-                    SipBar(symbol=sym, bar_ts_utc=bar_ts, close=Decimal(str(close_px)))
-                )
+                try:
+                    parsed_slice.append(
+                        SipBar(
+                            symbol=sym,
+                            bar_ts_utc=bar_ts,
+                            close=Decimal(str(close_px)),
+                            open=Decimal(str(_positive_price(item, "o", sym))),
+                            high=Decimal(str(_positive_price(item, "h", sym))),
+                            low=Decimal(str(_positive_price(item, "l", sym))),
+                        )
+                    )
+                except (InvalidOperation, ValueError) as exc:
+                    raise AlpacaSipBarsError(f"Invalid pending OHLC for {sym}") from exc
         if batch_total >= max_bars:
             if len(batch) > 1:
                 mid_sym = len(batch) // 2
@@ -2010,7 +2027,7 @@ def _validate_graded_horizon_bar_ts(
             f"{bar_dt.isoformat()} for {case_id}"
         )
     rth_close = compute_et_rth_close_utc(alert_ts_utc)
-    if alert_ts_utc >= rth_close:
+    if rth_close is None:
         raise RuntimeError(
             f"Corrupt GRADED horizon {horizon_key}: after-hours alert cannot be GRADED "
             f"for {case_id}"
@@ -2496,7 +2513,7 @@ class AppendOnlyAlertLedger:
                     pending_immature += 1
                     continue
                 rth_close = compute_et_rth_close_utc(alert_ts)
-                after_hours_terminal = alert_ts >= rth_close
+                after_hours_terminal = rth_close is None
                 sym_max = sym_max_map.get(sym_u, fallback_max)
                 if not after_hours_terminal and (sym_max is None or sym_max <= alert_ts):
                     pending_immature += 1
@@ -2505,7 +2522,7 @@ class AppendOnlyAlertLedger:
                 if effective_now < alert_ts:
                     pending_immature += 1
                     continue
-                rth_clamped_ready = after_hours_terminal or (alert_ts < rth_close <= effective_now)
+                rth_clamped_ready = rth_close is None or rth_close <= effective_now
                 due_5 = int(g5) == 0 and (
                     effective_now >= alert_ts + min_horizon or rth_clamped_ready
                 )
@@ -2632,18 +2649,23 @@ class AppendOnlyAlertLedger:
                 alert_ts = _require_aware_utc(
                     out.alert_ts_utc, field_name=f"SipForwardOutcome.alert_ts_utc({out.case_id})"
                 )
-                supplied_rth_close = _require_aware_utc(
-                    out.rth_close_utc, field_name=f"SipForwardOutcome.rth_close_utc({out.case_id})"
+                supplied_rth_close = (
+                    None
+                    if out.rth_close_utc is None
+                    else _require_aware_utc(
+                        out.rth_close_utc,
+                        field_name=f"SipForwardOutcome.rth_close_utc({out.case_id})",
+                    )
                 )
                 canonical_rth_close = compute_et_rth_close_utc(alert_ts)
                 if supplied_rth_close != canonical_rth_close:
                     raise RuntimeError(
                         f"Corrupt SipForwardOutcome.rth_close_utc="
-                        f"{supplied_rth_close.isoformat()} != canonical "
-                        f"{canonical_rth_close.isoformat()} for {out.case_id}"
+                        f"{supplied_rth_close} != canonical "
+                        f"{canonical_rth_close} for {out.case_id}"
                     )
                 rth_close = canonical_rth_close
-                after_hours_censored = alert_ts >= rth_close
+                after_hours_censored = rth_close is None
                 has_any_fwd = any(
                     v is not None
                     for v in (
@@ -2671,7 +2693,7 @@ class AppendOnlyAlertLedger:
                 effective_now = min(graded_at, sym_max) if sym_max is not None else graded_at
                 if effective_now < alert_ts:
                     continue
-                rth_clamped_ready = after_hours_censored or (alert_ts < rth_close <= effective_now)
+                rth_clamped_ready = rth_close is None or rth_close <= effective_now
 
                 horizon_specs: tuple[
                     tuple[str, int, Decimal | None, datetime | None, bool], ...
@@ -3309,6 +3331,8 @@ class AppendOnlyAlertLedger:
                         bar_ts_utc=b_ts,
                         rth_clamped=bool(h_doc_item.get("rth_clamped")),
                     )
+                    if case_rth_close is None:
+                        raise RuntimeError(f"Graded alert outside XNYS session: {cid_str}")
                     maturity_floor = min(alert_ts + timedelta(minutes=h_min), case_rth_close)
                     if rec_ts < maturity_floor:
                         raise RuntimeError(
@@ -3452,6 +3476,15 @@ class AppendOnlyAlertLedger:
             if con.in_transaction:
                 con.execute("ROLLBACK")
             con.close()
+
+
+def _closed_sip_bars(bars: Sequence[SipBar], as_of: datetime) -> list[SipBar]:
+    """Convert provider minute opens to observation times without dropping the price path."""
+    return [
+        bar.model_copy(update={"bar_ts_utc": bar.bar_ts_utc + SIP_BAR_INTERVAL})
+        for bar in bars
+        if bar.bar_ts_utc + SIP_BAR_INTERVAL <= as_of
+    ]
 
 
 def run_once(
@@ -4027,16 +4060,7 @@ def run_once(
         )
         total_ledger_count = committed_cumulative_summary.n_total
     else:
-        # Alpaca 1m bars are open-stamped while `close` is knowable only at bar_open + 60s.
-        close_stamped_sip_bars = [
-            SipBar(
-                symbol=b.symbol,
-                bar_ts_utc=_normalize_bar_ts_utc(b.bar_ts_utc) + timedelta(minutes=1),
-                close=b.close,
-            )
-            for b in causal_raw_sip_bars
-            if _normalize_bar_ts_utc(b.bar_ts_utc) + timedelta(minutes=1) <= generated_at_utc
-        ]
+        close_stamped_sip_bars = _closed_sip_bars(causal_raw_sip_bars, generated_at_utc)
         max_bar_ts_by_symbol: dict[str, datetime] = {}
         for b in close_stamped_sip_bars:
             b_sym = str(b.symbol).strip().upper()
@@ -4136,55 +4160,6 @@ def run_once(
 
     manifest_path = manifest_dir / MANIFEST_FILENAME
     _atomic_write_json(manifest_path, manifest_payload)
-    if not is_synthetic:
-        from tier0_sota.live.after_alert_manifest import (
-            build_after_alert_performance_live_rank_manifest,
-            load_mature_outcomes_from_alert_ledger,
-            load_watched_sqlite_alerts,
-            write_after_alert_performance_live_rank_manifest,
-        )
-
-        def _read_optional_manifest(p: Path) -> dict[str, Any] | None:
-            if not p.is_file():
-                return None
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return None
-            return loaded if isinstance(loaded, dict) else None
-
-        live_rank_doc = _read_optional_manifest(manifest_dir / "grand_market_ranking_manifest.json")
-        live_movers_doc = _read_optional_manifest(
-            manifest_dir / "live_whole_market_movers_manifest.json"
-        )
-        raw_emb = (
-            live_movers_doc.get("grand_market_ranking")
-            if isinstance(live_movers_doc, dict)
-            else None
-        )
-        eff_rank_doc: dict[str, Any] = (
-            live_rank_doc
-            if live_rank_doc is not None
-            else (raw_emb if isinstance(raw_emb, dict) else {})
-        )
-        ledger_mature = load_mature_outcomes_from_alert_ledger(
-            ledger.db_path, mode=mode, as_of_utc=generated_at_utc
-        )
-        ledger_watched = load_watched_sqlite_alerts(ledger.db_path)
-        if eff_rank_doc or ledger_mature or ledger_watched:
-            aa_manifest = build_after_alert_performance_live_rank_manifest(
-                ranking_doc=eff_rank_doc,
-                movers_doc=live_movers_doc,
-                standalone_ranking_doc=live_rank_doc if live_movers_doc is not None else None,
-                mature_outcomes=ledger_mature,
-                watched_alerts=ledger_watched,
-                mode=mode,
-                now_utc=generated_at_utc,
-            )
-            write_after_alert_performance_live_rank_manifest(
-                aa_manifest,
-                manifest_dir=manifest_dir,
-            )
     if publication is not None:
         publication.manifest_published = True
     return manifest_path

@@ -24,11 +24,13 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -310,13 +312,16 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "data": {"streamEndpoint": "/ws/finos_live_movers"},
         "gridData": {"w": 40, "h": 14},
     },
-    "tier0_finos_live_after_alert_rank": {
-        "name": "After-Alert Performance & Live Symbol Ranking (aggrid-livegrid)",
-        "description": "Live keyed leaderboard over Valkey pub/sub (tier0:live:after_alert_rank) joining shared-gate live rank, open-alert MTM bps, and DuckLake 1.1 observations (bar-close grade, not yet checked).",  # noqa: E501
-        "category": "Tier-0 Live Execution",
-        "type": "aggrid-livegrid",
-        "endpoint": "tier0/finos-live-after-alert-rank",
-        "data": {"streamEndpoint": "/ws/finos_live_after_alert_rank"},
+    "tier0_sip_alert_grades": {
+        "name": "Five-minute alert grades",
+        "description": (
+            "One row per alert. A bar-close grade, not yet checked, not E56. "
+            "Net unavailable because the ledger lacks complete costs."
+        ),
+        "category": "Tier-0 Market Data",
+        "type": "aggrid-table",
+        "endpoint": "tier0/sip-alert-grades",
+        "refetchInterval": 15000,
         "gridData": {"w": 40, "h": 14},
     },
     "tier0_629b_tv_paper_order_entry": {
@@ -8115,33 +8120,6 @@ async def ws_finos_live_tier1(websocket: WebSocket) -> None:
     )
 
 
-_FINOS_AFTER_ALERT_RANK_COLS: list[dict[str, Any]] = [
-    {"field": "symbol", "headerName": "Symbol", "pinned": "left", "width": 100},
-    {"field": "side", "headerName": "Side", "width": 85},
-    {"field": "grand_rank", "headerName": "Rank", "width": 80},
-    {"field": "grand_rank_score", "headerName": "Grand Score", "width": 115},
-    {"field": "xs_pct_rank_1m", "headerName": "XS Pct 1m", "width": 105},
-    {"field": "xs_rank_jump_3m", "headerName": "XS Jump 3m", "width": 110},
-    {"field": "h128_advisory_band", "headerName": "H128 Band", "width": 150},
-    {"field": "mtf_alignment_ratio", "headerName": "MTF 5/5", "width": 95},
-    {"field": "det_pregate_verdict", "headerName": "DetPreGate", "width": 165},
-    {"field": "vpin", "headerName": "VPIN", "width": 90},
-    {"field": "shared_gate_eligible", "headerName": "Gate Elig", "width": 100},
-    {"field": "shared_gate_disarmed", "headerName": "Disarmed", "width": 95},
-    {"field": "open_alert_mtm_bps", "headerName": "Open MTM bps", "width": 125},
-    {
-        "field": "mature_alert_count",
-        "headerName": "N (bar-close grade, not yet checked)",
-        "width": 320,
-    },
-    {"field": "mfe_bps", "headerName": "MFE bps", "width": 105},
-    {"field": "mae_bps", "headerName": "MAE bps", "width": 105},
-    {"field": "tca_shortfall_bps", "headerName": "TCA bps", "width": 100},
-    {"field": "calibration_pin", "headerName": "Cal Pin", "width": 140},
-    {"field": "watched_alert_identity", "headerName": "Watched ID", "width": 200},
-    {"field": "ducklake_snapshot_version", "headerName": "DL Ver", "width": 85},
-]
-
 _FINOS_629B_CONFIRM_PHRASE = "CONFIRM PAPER ORDER"
 _FINOS_629B_PREVIEW_TTL_SECONDS = 120
 _FINOS_629B_LOCK = threading.Lock()
@@ -8172,28 +8150,6 @@ def _prune_629b_preview_cache_locked(now: datetime) -> None:
         _FINOS_629B_CONSUMED_EXPIRY.pop(dig, None)
 
 
-def _inspect_json_mapping_file(path: Path) -> tuple[bool, bool, dict[str, Any] | None]:
-    """Return (exists, is_valid_nonempty_dict, payload) without conflating missing vs malformed."""
-    exists = path.exists() or path.is_symlink()
-    if not exists:
-        return False, False, None
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        return True, False, None
-    if isinstance(loaded, dict) and bool(loaded):
-        return True, True, loaded
-    return True, False, None
-
-
-def _resolve_watched_sqlite_path() -> Path:
-    """Prefer PR #374 private OpenBB display_store path; fallback to MANIFEST_DIR."""
-    primary = display_store.DISPLAY_ROOT / display_store.DATABASE
-    if primary.is_file():
-        return primary
-    return MANIFEST_DIR / display_store.DATABASE
-
-
 def _resolve_alert_ledger_sqlite_path() -> Path:
     """Resolve the daemon's SQLite alert/outcome ledger path (env override or MANIFEST_DIR)."""
     env_p = os.environ.get("TIER0_WSL_ALERT_LEDGER_DB", "").strip()
@@ -8202,391 +8158,105 @@ def _resolve_alert_ledger_sqlite_path() -> Path:
     return MANIFEST_DIR / "wsl_24x5_alert_ledger.sqlite3"
 
 
-def _build_live_after_alert_rank_rows(
-    *, source: str = "rest_snapshot", channel: str = "tier0:live:after_alert_rank"
-) -> list[dict[str, Any]]:
-    """Build live keyed leaderboard rows enforcing evaluate_shared_ranking_gate fail-closed."""
-    from tier0_sota.live.after_alert_manifest import (
-        AFTER_ALERT_LIVE_RANK_SCHEMA,
-        AFTER_ALERT_MANIFEST_FILENAME,
-        AfterAlertLiveRankRowV1,
-        _inspect_watched_identity,
-        _parse_strict_utc_iso,
-        _validate_doc_temporal_bounds,
-        build_after_alert_performance_live_rank_manifest,
-        evaluate_shared_ranking_gate_unified,
-        load_mature_outcomes_from_alert_ledger,
-        load_watched_sqlite_alerts,
-        parse_canonical_scan_id,
-        parse_shared_ranking_gate_result,
-    )
-    from tier0_sota.live.ranking_contract import (
-        capture_observer_clock_evidence,
-    )
-    from tier0_sota.live.sip_outcome_grader import assert_sip_timestamp_allowed
+def _alert_grade(row: sqlite3.Row) -> dict[str, Any]:
+    """Read only the immutable five-minute observation. Never infer a net value."""
+    from tier0_sota.live.sip_outcome_grader import compute_et_rth_close_utc
 
-    manifest_doc = _load_json(MANIFEST_DIR / AFTER_ALERT_MANIFEST_FILENAME, {})
-    standalone_exists, has_standalone, standalone_ranking_doc = _inspect_json_mapping_file(
-        MANIFEST_DIR / "grand_market_ranking_manifest.json"
-    )
-    # P1-1: Malformed/truncated/null/[]/{}/bad-UTF8 standalone file MUST fail closed, never ignored.
-    standalone_malformed = standalone_exists and not has_standalone
-    movers_exists, has_movers, movers_doc = _inspect_json_mapping_file(
-        MANIFEST_DIR / "live_whole_market_movers_manifest.json"
-    )
-    movers_malformed = movers_exists and not has_movers
-    embedded_ranking = (
-        movers_doc.get("grand_market_ranking")
-        if has_movers
-        and movers_doc is not None
-        and isinstance(movers_doc.get("grand_market_ranking"), dict)
-        else None
-    )
-    has_embedded = isinstance(embedded_ranking, dict) and bool(embedded_ranking)
-    ranking_doc: dict[str, Any] = (
-        embedded_ranking
-        if has_embedded and embedded_ranking is not None
-        else (
-            standalone_ranking_doc if has_standalone and standalone_ranking_doc is not None else {}
-        )
-    )
-    standalone_arg: dict[str, Any] | None = (
-        standalone_ranking_doc
-        if (has_embedded and has_standalone and standalone_ranking_doc is not None)
-        else None
-    )
-    has_ranking = has_embedded or has_standalone
-    disk_file_invalid = standalone_malformed or movers_malformed
-
-    # R24: Capture observer clock FIRST, then validate with allow_occurrence_context=False
-    # alongside all live docs BEFORE gate evaluation OR cached leaderboard reuse.
-    obs_clock = (
-        capture_observer_clock_evidence()
-        if has_ranking and isinstance(ranking_doc.get("scan_clock_evidence"), dict)
-        else None
-    )
-    now_live = datetime.now(UTC)
-    obs_clock_temporally_ok = True
-    if obs_clock is not None:
-        if not isinstance(obs_clock, dict) or (
-            obs_clock.get("wall_utc") is None and obs_clock.get("captured_at_utc") is None
-        ):
-            obs_clock_temporally_ok = False
-        else:
-            obs_clock_temporally_ok = _validate_doc_temporal_bounds(
-                obs_clock,
-                mode="prospective_paper",
-                as_of_utc=now_live,
-                allow_occurrence_context=False,
-            )
-
-    # R9 #2 + R24: Apply document-level, row-level, & observer-clock temporal causality validation
-    # before evaluating the live gate or reusing ANY cached leaderboard data.
-    live_docs_temporally_ok = (
-        obs_clock_temporally_ok
-        and _validate_doc_temporal_bounds(
-            ranking_doc if has_ranking else None,
-            mode="prospective_paper",
-            as_of_utc=now_live,
-        )
-        and _validate_doc_temporal_bounds(
-            movers_doc if has_movers else None,
-            mode="prospective_paper",
-            as_of_utc=now_live,
-        )
-        and _validate_doc_temporal_bounds(
-            standalone_arg,
-            mode="prospective_paper",
-            as_of_utc=now_live,
-        )
-    )
-
-    # Enforce evaluate_shared_ranking_gate comparing embedded vs standalone scans.
-    live_view: dict[str, Any] | None = None
-    if has_ranking and live_docs_temporally_ok:
-        raw_cal = ranking_doc.get("calibration_pin")
-        cal_pin_arg = raw_cal if isinstance(raw_cal, dict) else None
-        raw_gate = evaluate_shared_ranking_gate_unified(
-            ranking_doc=ranking_doc,
-            movers_doc=movers_doc if has_movers else None,
-            standalone_ranking_doc=standalone_arg,
-            observed_clock=obs_clock,
-            calibration_pin=cal_pin_arg,
-        )
-        live_view = parse_shared_ranking_gate_result(raw_gate)
-
-    # P2-3 + R8 #6 + R9 #2/#4: Strictly validate cached manifest mode, strict RFC3339 timestamps
-    # (no +00:60 / OverflowError), UNCONDITIONAL <=180s freshness, row-level temporal validity,
-    # and complete matching live scan identity (scan_id + digest + ranking_generated_at_utc).
-    cached_manifest_valid = False
+    result = {
+        "symbol": row["symbol"],
+        "alert_utc": row["alert_ts_utc"],
+        "gross_bps": "unavailable",
+        "net_bps": "unavailable",
+        "status": "unavailable (inconsistent ledger)",
+    }
+    if row["status"] is None:
+        if not row["horizon_5m_graded"] and not row["right_censored"]:
+            result["status"] = "open alert"
+        return result
+    if row["horizon_5m_graded"] != 1 or not row["queue_json"]:
+        return result
+    queue = json.loads(row["queue_json"], object_pairs_hook=_unique_fields)
+    if not isinstance(queue, dict) or not isinstance(queue.get("horizons"), dict):
+        return result
+    outcome = queue.get("sip_forward_outcome")
+    if not isinstance(outcome, dict):
+        return result
+    for key in ("case_id", "symbol", "side", "entry_price"):
+        if queue.get(key) != row[key] or outcome.get(key) != row[key]:
+            return result
+    stamp = _parse_utc_iso(row["alert_ts_utc"])
     if (
-        live_docs_temporally_ok
-        and isinstance(manifest_doc, dict)
-        and manifest_doc.get("schema_version") == AFTER_ALERT_LIVE_RANK_SCHEMA
-        and isinstance(manifest_doc.get("rows"), list)
-        and manifest_doc.get("mode") == "prospective_paper"
+        stamp is None
+        or _parse_utc_iso(outcome.get("alert_ts_utc")) != stamp
+        or row["right_censored"] not in (0, 1)
+        or outcome.get("right_censored") is not bool(row["right_censored"])
     ):
-        cached_gen_dt = _parse_strict_utc_iso(manifest_doc.get("generated_at_utc"))
-        if cached_gen_dt is not None:
-            try:
-                assert_sip_timestamp_allowed(
-                    cached_gen_dt, mode="prospective_paper", context="cached_leaderboard_manifest"
+        return result
+    observation = json.loads(row["outcome_json"], object_pairs_hook=_unique_fields)
+    if (
+        not isinstance(observation, dict)
+        or observation.get("horizon") != "5m"
+        or queue["horizons"].get("5m") != observation
+    ):
+        return result
+    if any(observation.get(key) != row[key] for key in ("status", "recorded_at_utc", "fwd_bps")):
+        return result
+    if row["right_censored"]:
+        if row["status"] == "RIGHT_CENSORED" and row["fwd_bps"] is None:
+            result["status"] = "unavailable (right censored)"
+        return result
+    close = compute_et_rth_close_utc(stamp)
+    bar = _parse_utc_iso(observation.get("bar_ts_utc"))
+    recorded = _parse_utc_iso(row["recorded_at_utc"])
+    if close is None or bar is None or recorded is None:
+        return result
+    target = min(stamp + timedelta(minutes=5), close)
+    if (
+        row["status"] == "GRADED"
+        and _parse_utc_iso(outcome.get("rth_close_utc")) == close
+        and stamp < bar <= target <= recorded <= datetime.now(UTC)
+        and target - bar <= timedelta(minutes=1)
+        and row["fwd_bps"] is not None
+        and Decimal(row["fwd_bps"]).is_finite()
+    ):
+        result.update(status="bar-close grade, not yet checked, not E56", gross_bps=row["fwd_bps"])
+    return result
+
+
+@app.get("/tier0/sip-alert-grades")
+def sip_alert_grades() -> dict[str, Any]:
+    """Read the latest advisory alerts directly, without a cache or a ranking join."""
+    path = _resolve_alert_ledger_sqlite_path()
+    try:
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            rows = [
+                _alert_grade(row)
+                for row in db.execute(
+                    """
+                    SELECT q.case_id, q.symbol, q.side, q.entry_price, q.alert_ts_utc,
+                           q.horizon_5m_graded, q.right_censored, q.outcome_json AS queue_json,
+                           h.status, h.recorded_at_utc, h.fwd_bps, h.outcome_json
+                    FROM alert_grading_queue q
+                    LEFT JOIN alert_horizon_outcomes h ON h.case_id=q.case_id AND h.horizon='5m'
+                    WHERE q.mode='prospective_paper' AND q.feed='alpaca_sip'
+                    ORDER BY q.alert_ts_utc DESC, q.case_id DESC LIMIT 100
+                    """
                 )
-                cached_temporal_ok = (
-                    cached_gen_dt <= now_live
-                    and (now_live - cached_gen_dt) <= timedelta(seconds=180)
-                    and _validate_doc_temporal_bounds(
-                        manifest_doc,
-                        mode="prospective_paper",
-                        as_of_utc=cached_gen_dt,
-                        allow_occurrence_context=False,
-                    )
-                )
-            except ValueError:
-                cached_temporal_ok = False
-        else:
-            cached_temporal_ok = False
-
-        if cached_temporal_ok and cached_gen_dt is not None:
-            from tier0_sota.live.ranking_contract import is_valid_sha256_hex
-
-            identity_ok = True
-            cached_scan_id = manifest_doc.get("scan_id")
-            cached_digest = manifest_doc.get("ranking_scan_code_digest")
-            raw_cached_rank_gen = manifest_doc.get("ranking_generated_at_utc")
-            cached_rank_gen_dt: datetime | None = None
-
-            # R10 #5 + R11 #3/#4: Strictly validate zero-offset UTC timestamps, canonical
-            # "<64-hex>@<utc>" scan_id format, and generation ordering independently of live files.
-            if raw_cached_rank_gen is not None:
-                cached_rank_gen_dt = _parse_strict_utc_iso(raw_cached_rank_gen)
-                if cached_rank_gen_dt is None or cached_rank_gen_dt > cached_gen_dt:
-                    identity_ok = False
-                else:
-                    try:
-                        assert_sip_timestamp_allowed(
-                            cached_rank_gen_dt,
-                            mode="prospective_paper",
-                            context="cached_leaderboard_ranking_generated_at",
-                        )
-                    except ValueError:
-                        identity_ok = False
-            if cached_digest is not None and not is_valid_sha256_hex(cached_digest):
-                identity_ok = False
-
-            if cached_scan_id is not None:
-                parsed_sid = parse_canonical_scan_id(
-                    cached_scan_id,
-                    mode="prospective_paper",
-                    as_of_utc=cached_gen_dt,
-                    context="cached_leaderboard_scan_id",
-                )
-                if parsed_sid is None:
-                    identity_ok = False
-                else:
-                    sid_digest, sid_dt = parsed_sid
-                    if cached_digest is not None and sid_digest != cached_digest:
-                        identity_ok = False
-                    if cached_rank_gen_dt is not None and sid_dt != cached_rank_gen_dt:
-                        identity_ok = False
-
-            # R12 #6 + R13 #7 + R16 #4: Validate every cached row scan_id AND watched_alert_identity
-            # (with effective scan_id) before accepting cached rows.
-            if identity_ok:
-                for raw_row in manifest_doc["rows"]:
-                    if not isinstance(raw_row, dict):
-                        continue
-                    row_sid = raw_row.get("scan_id")
-                    if row_sid is not None and (
-                        parse_canonical_scan_id(
-                            row_sid,
-                            mode="prospective_paper",
-                            as_of_utc=cached_gen_dt,
-                            context="cached_leaderboard_row_scan_id",
-                        )
-                        is None
-                    ):
-                        identity_ok = False
-                        break
-                    w_ident = raw_row.get("watched_alert_identity")
-                    if w_ident is not None:
-                        if not isinstance(w_ident, str) or not w_ident.strip():
-                            identity_ok = False
-                            break
-                        w_ok, eff_w_sid = _inspect_watched_identity(
-                            identity=w_ident,
-                            symbol=str(raw_row.get("symbol") or ""),
-                            feed=str(raw_row.get("feed") or ""),
-                            pool=str(raw_row.get("pool") or ""),
-                            stage=(
-                                str(raw_row.get("stage"))
-                                if raw_row.get("stage") is not None
-                                else None
-                            ),
-                            scan_id=row_sid if isinstance(row_sid, str) else None,
-                        )
-                        if not w_ok or (
-                            eff_w_sid is not None
-                            and parse_canonical_scan_id(
-                                eff_w_sid,
-                                mode="prospective_paper",
-                                as_of_utc=cached_gen_dt,
-                                context="cached_leaderboard_watched_scan_id",
-                            )
-                            is None
-                        ):
-                            identity_ok = False
-                            break
-
-            if identity_ok and has_ranking:
-                live_scan_id = live_view["scan_id"] if live_view is not None else None
-                live_digest = ranking_doc.get("scan_code_digest")
-                live_rank_gen_dt = _parse_strict_utc_iso(ranking_doc.get("generated_at_utc"))
-                # Require COMPLETE matching identity on ranked cache reuse.
-                if (
-                    not live_scan_id
-                    or cached_scan_id != live_scan_id
-                    or not isinstance(live_digest, str)
-                    or not live_digest.strip()
-                    or cached_digest != live_digest
-                    or live_rank_gen_dt is None
-                    or cached_rank_gen_dt is None
-                    or cached_rank_gen_dt != live_rank_gen_dt
-                    or cached_gen_dt < live_rank_gen_dt
-                ):
-                    identity_ok = False
-            cached_manifest_valid = identity_ok
-
-    if cached_manifest_valid:
-        dl_ver = manifest_doc.get("ducklake_snapshot_version")
-        live_available = (
-            bool(live_view["source_available"]) and not disk_file_invalid
-            if live_view is not None
-            else False
-        )
-        live_disarmed: set[str] = (
-            set(live_view["disarmed_symbols"]) if live_view is not None else set()
-        )
-        live_rows_map: dict[str, Any] = (
-            dict(live_view["rows_by_sym"]) if live_view is not None else {}
-        )
-
-        out: list[dict[str, Any]] = []
-        for raw in manifest_doc["rows"]:
-            if not isinstance(raw, dict):
-                continue
-            row = {k: v for k, v in raw.items() if k in AfterAlertLiveRankRowV1.model_fields}
-            sym = str(row.get("symbol") or "").strip().upper()
-            if not sym:
-                continue
-            if live_view is not None and not disk_file_invalid:
-                g_row = live_rows_map.get(sym)
-                is_disarmed = sym in live_disarmed or (
-                    isinstance(g_row, dict) and bool(g_row.get("disarmed"))
-                )
-                is_eligible = (
-                    live_available
-                    and isinstance(g_row, dict)
-                    and bool(g_row.get("eligible"))
-                    and not is_disarmed
-                )
-                raw_auth = (
-                    g_row.get("entry_authorized_by_side") if isinstance(g_row, dict) else None
-                )
-                auth_map = raw_auth if isinstance(raw_auth, dict) else {}
-                row["shared_gate_disarmed"] = is_disarmed
-                row["shared_gate_eligible"] = is_eligible
-                row["shared_gate_entry_authorized_long"] = (
-                    live_available and bool(auth_map.get("LONG", False)) and not is_disarmed
-                )
-                row["shared_gate_entry_authorized_short"] = (
-                    live_available and bool(auth_map.get("SHORT", False)) and not is_disarmed
-                )
-            else:
-                # Fail-closed: malformed standalone/movers OR missing live gate clears eligibility.
-                row["shared_gate_eligible"] = False
-                row["shared_gate_entry_authorized_long"] = False
-                row["shared_gate_entry_authorized_short"] = False
-            row["ducklake_snapshot_version"] = dl_ver
-            row["stream_source"] = source
-            row["stream_channel"] = channel
-            out.append(row)
-        return out
-
-    watched_alerts = load_watched_sqlite_alerts(_resolve_watched_sqlite_path())
-    mature_outcomes = load_mature_outcomes_from_alert_ledger(
-        _resolve_alert_ledger_sqlite_path(),
-        mode="prospective_paper",
-        as_of_utc=now_live,
-    )
-    if not has_ranking and not watched_alerts and not mature_outcomes:
-        return []
-
-    built = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=ranking_doc if has_ranking else {},
-        movers_doc=movers_doc if has_movers else None,
-        standalone_ranking_doc=standalone_arg,
-        mature_outcomes=mature_outcomes,
-        watched_alerts=watched_alerts,
-        observed_clock=obs_clock,
-        now_utc=now_live,
-    )
-    dumped = built.model_dump(mode="json")
-    rows_out: list[dict[str, Any]] = []
-    for item in dumped.get("rows") or []:
-        row = dict(item)
-        if disk_file_invalid or not live_docs_temporally_ok:
-            # P1-1: Malformed standalone or movers JSON on disk forces fail-closed eligibility.
-            row["shared_gate_eligible"] = False
-            row["shared_gate_entry_authorized_long"] = False
-            row["shared_gate_entry_authorized_short"] = False
-        row["ducklake_snapshot_version"] = dumped.get("ducklake_snapshot_version")
-        row["stream_source"] = source
-        row["stream_channel"] = channel
-        rows_out.append(row)
-    return rows_out
-
-
-@app.get("/tier0/finos-live-after-alert-rank")
-def finos_live_after_alert_rank() -> dict[str, Any]:
-    """FINOS ag-grid@2.3.0 aggrid-livegrid snapshot for after-alert performance & live rank."""
-    rows = _build_live_after_alert_rank_rows(
-        source="rest_snapshot", channel="tier0:live:after_alert_rank"
-    )
+            ]
+    except (sqlite3.Error, OSError, ValueError, RecursionError, InvalidOperation):
+        rows = [{"status": "unavailable (unreadable ledger)"}]
     return {
-        "columnDefs": _FINOS_AFTER_ALERT_RANK_COLS,
-        "rowData": _with_finos_id(rows, "symbol"),
+        "columnDefs": [
+            {"field": "symbol", "headerName": "Symbol"},
+            {"field": "alert_utc", "headerName": "Alert (UTC)"},
+            {"field": "status", "headerName": "Status", "width": 360},
+            {"field": "gross_bps", "headerName": "Gross (bps)"},
+            {"field": "net_bps", "headerName": "Net (bps)"},
+        ],
+        "rowData": rows or [{"status": "unavailable (no alerts)"}],
         "gridOptions": {},
     }
-
-
-@app.websocket("/ws/finos_live_after_alert_rank")
-async def ws_finos_live_after_alert_rank(websocket: WebSocket) -> None:
-    """FINOS ag-grid@2.3.0 WebSocket ({op: snapshot|upsert|remove}) over Valkey pub/sub."""
-    from tier0_sota.live.after_alert_manifest import (
-        AFTER_ALERT_MANIFEST_FILENAME,
-        VALKEY_AFTER_ALERT_RANK_CHANNEL,
-    )
-
-    watch_paths: tuple[Path, ...] = (
-        MANIFEST_DIR / AFTER_ALERT_MANIFEST_FILENAME,
-        MANIFEST_DIR / "grand_market_ranking_manifest.json",
-        MANIFEST_DIR / "live_whole_market_movers_manifest.json",
-        _resolve_watched_sqlite_path(),
-        _resolve_alert_ledger_sqlite_path(),
-    )
-    await _stream_finos_aggrid_ws(
-        websocket,
-        channel=VALKEY_AFTER_ALERT_RANK_CHANNEL,
-        row_id_col="symbol",
-        watch_paths=watch_paths,
-        initial_fn=lambda: _build_live_after_alert_rank_rows(
-            source="initial_snapshot", channel=VALKEY_AFTER_ALERT_RANK_CHANNEL
-        ),
-        delta_fn=lambda: _build_live_after_alert_rank_rows(
-            source="manifest_mtime_delta", channel=VALKEY_AFTER_ALERT_RANK_CHANNEL
-        ),
-    )
 
 
 def _find_staged_629b_preset(alert_id: str) -> tuple[dict[str, Any] | None, str | None]:

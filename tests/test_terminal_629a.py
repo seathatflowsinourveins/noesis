@@ -67,7 +67,7 @@ from tier0_sota.terminal.router import create_terminal_app
 from tier0_sota.tv import publisher
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_APPS_JSON_SHA256 = "fa05ce6149f5090a0699a90e0f1dddfdbfa91e1e5b0f7ff5790a156c698f490e"
+EXPECTED_APPS_JSON_SHA256 = "522422734f55f7d926fc08293346e7447baf7c5f5ea91a2e437e317382757298"
 
 
 def _load_mcp_module() -> Any:
@@ -711,7 +711,7 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
         "/api/terminal/radar",
     }
     expected_wave2_gets = {
-        "/tier0/finos-live-after-alert-rank",
+        "/tier0/sip-alert-grades",
         "/tier0/629b-paper-order/staged",
     }
     expected_wave21_gets = {

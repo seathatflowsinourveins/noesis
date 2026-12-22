@@ -359,7 +359,7 @@ def _compute_excursions_and_reversal(
 
     rth_close_utc = compute_et_rth_close_utc(alert_ts_utc)
     window_end = alert_ts_utc + _MAX_EXCURSION_WINDOW
-    if alert_ts_utc < rth_close_utc:
+    if rth_close_utc is not None:
         window_end = min(window_end, rth_close_utc)
     window_bars = [bar for bar in causal_bars if alert_ts_utc < bar.bar_ts_utc <= window_end]
 

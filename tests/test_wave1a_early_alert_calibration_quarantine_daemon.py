@@ -5545,7 +5545,7 @@ def test_wave1a_round22_1m_censor_contradiction_and_persisted_ts_invariants(
             (rec_ts2, json.dumps(q_doc2, sort_keys=True), cid2),
         )
         con.commit()
-    assert rth_close2 > alert_dt2
+    assert rth_close2 is not None and rth_close2 > alert_dt2
     with pytest.raises(RuntimeError, match="RIGHT_CENSORED bar_ts_utc"):
         ledger2.summarize_committed_outcomes(mode="prospective_paper", feed="alpaca_sip")
 

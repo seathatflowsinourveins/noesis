@@ -531,7 +531,7 @@
     },
     "fitness_bound_accepted_ratio": "54/54",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "658957e7890f357c2f360a3b9d123a470bf8ef093f67c86520fd6de1d4bd5f8e"
+    "corpus_sha256": "c3f45cc42e5f6279e9cb151f719d641566140eb353a47d308646472494b76b60"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1688,6 +1688,7 @@
     "tests/movers_support.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
     "tests/test_adr0040_real_order_e2e.py",
+    "tests/test_after_alert_grades.py",
     "tests/test_agent_runtime.py",
     "tests/test_algo_trader_plus_sync.py",
     "tests/test_all_market_sector_ranker.py",

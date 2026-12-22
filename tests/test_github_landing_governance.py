@@ -4924,14 +4924,60 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-22T06:12:25Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
-        "unchanged_pair_count": 10518,
+        "unchanged_pair_count": 10512,
         "added_node_ids": [
             (
                 "tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_dates_are_"
                 "observed_only"
+            ),
+            ("tests/test_after_alert_grades.py::test_daemon_preserves_active_and_pending_ohlc"),
+            (
+                "tests/test_after_alert_grades.py::test_grades_page_distinguishes_open_empty_un"
+                "readable_and_gross_zero"
+            ),
+            "tests/test_after_alert_grades.py::test_half_day_excludes_later_stop",
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[all]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[entry]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[exit]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[fee]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[none]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[zero]"
+            ),
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[2000-new-york]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[at-close]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[before-open]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[holiday]",
+            (
+                "tests/test_after_alert_grades.py::test_partial_costs_do_not_reprice_other_exit"
+                "s_or_the_cohort"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_shared_gate_matches_base_for_radar_and_"
+                "paper_cases"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_straddling_bar_is_close_only_for_horizo"
+                "ns_and_excluded_from_path"
             ),
             (
                 "tests/test_architecture_manifest.py::test_retired_pine_digest_cannot_supply_the_"
@@ -5600,6 +5646,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_passes_dr"
                 "aft_2020_12_jsonschema"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_codex_r1_62"
+                "9b_single_use_and_audit_guard"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_finos_629b_"
+                "native_type_form"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_pr411_closi"
+                "ng_leg_ratchet_stop"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_shared_rank"
+                "ing_gate_enforced_across_radar_and_paper_farm"
             ),
             (
                 "tests/test_wave37_unified_diff_eval_corpus.py::test_w4_sentinel_standalone_carbo"
@@ -7865,6 +7927,30 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "nonical_post_alert_grader_and_fail_closed_gates"
             ),
             (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_codex_r1_ma"
+                "nifest_temporal_maturity_sell_side_and_629b_single_use_and_audit_guard"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_codex_r24_a"
+                "uto_captured_observer_clock_validation"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_ducklake11_"
+                "acid_time_travel_and_unified_after_alert_manifest"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_finos_live_"
+                "after_alert_leaderboard_and_629b_native_type_form"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_pr411_codex"
+                "_review_closing_leg_ratchet_stop_and_mature_wiring"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_shared_rank"
+                "ing_gate_enforced_across_openbb_radar_and_paper_farm"
+            ),
+            (
                 "tests/test_wave30_post_alert_performance_monitor.py::test_causal_lookahead_rejec"
                 "ted_fail_closed"
             ),
@@ -8852,14 +8938,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            " && python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml="
+            ".github/test-durations-delta.xml tests/test_after_alert_grades.py tests/test_w"
+            "ave2_after_alert_live_rank_finos629b_mcp16906.py::test_finos_629b_native_type_"
+            "form tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_shared"
+            "_ranking_gate_enforced_across_radar_and_paper_farm tests/test_wave2_after_aler"
+            "t_live_rank_finos629b_mcp16906.py::test_codex_r1_629b_single_use_and_audit_gua"
+            "rd tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_pr411_cl"
+            "osing_leg_ratchet_stop"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "c5bd154891beb886fb96871c4afa784f24526938e21022f687db4ecc1cd3b97b",
+        "delta_pairs_sha256": "f7ab78d81dd4e66feb497f602eea9cd099c0faf9d9ce6a9d166f2055de9ebeb9",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10744,
+    "pairs_sha256": "84dc0a323b57696ca8772ea45ad7643561f2f31e9e829ff21f31052b7207554b",
+    "provenance_sha256": "3433d653cc854e61b5ed32d406f10eef2521d701ed12622bab4630e17100d7f9",
 }
 
 

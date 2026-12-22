@@ -569,19 +569,19 @@ why = "Delegates strict telemetry validation and exact Decimal risk/drawdown bou
 
 [files."src/tier0_sota/live/after_alert_manifest.py"]
 how = "integrate"
-upstream = "duckdb/ducklake"
-adr = "ADR-0028"
-secondary_upstreams = ["pydantic", "polars", "duckdb"]
-feature = "Unified tier0.after-alert-performance-live-rank.v1 atomic JSON+Parquet manifest joining shared-gate live symbol rank, PR #374 watched.sqlite3 alert identity, live open-alert MTM bps, and DuckLake 1.1 ACID AT (VERSION => n) rolling mature after-alert scorecard"
-why = "Delegates schema validation, Parquet serialization, and ACID time-travel snapshots strictly to pinned Pydantic v2, Polars, DuckDB, and graduated L1 DuckLake 1.1"
+upstream = "pydantic"
+adr = "ADR-0053"
+secondary_upstreams = ["decimal"]
+feature = "Shared ranking gate normalization and temporal validation for the paper scanner and radar"
+why = "Applies the existing ranking_contract clock and symbol checks to both readers without consuming outcome data"
 
 [files."src/tier0_sota/live/sip_outcome_grader.py"]
 how = "integrate"
 upstream = "pydantic"
-adr = "ADR-0050"
-secondary_upstreams = ["decimal"]
-feature = "Strict-causal SIP post-alert forward outcome grader (+5m/+15m/+60m) enforcing bar_ts > alert_ts, America/New_York 16:00 RTH clamp across EDT/EST, exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection"
-why = "Computes exact Decimal post-alert outcome cohorts with stdlib zoneinfo/bisect/Decimal and Pydantic v2 models without network or broker dependencies"
+adr = "ADR-0051"
+secondary_upstreams = ["decimal", "exchange_calendars"]
+feature = "Causal SIP bar-close returns through the XNYS session close, including early closes. Stops and excursions use whole post-alert minutes. Net requires both spreads and an explicit fee."
+why = "Uses the cached exchange_calendars XNYS schedule, Pydantic and Decimal for offline grading within the existing time limits"
 
 [files."src/tier0_sota/live/durable_alert_grader.py"]
 how = "integrate"
@@ -604,7 +604,7 @@ how = "integrate"
 upstream = "polars"
 adr = "ADR-0017"
 secondary_upstreams = ["duckdb", "pydantic"]
-feature = "Single-shot (--once) WSL-native 24/5 advisory daemon verifying immutable risk.py SHA-256 and LIVE_EXECUTION_ENABLED=false, running Polars/DuckDB XS-ranker parity, DetPreGate, SIP forward grader, and durable batch grader, and atomically writing wsl_24x5_daemon_manifest.json with zero Mac dependency"
+feature = "Single-shot (--once) WSL-native 24/5 advisory daemon verifying immutable risk.py SHA-256 and LIVE_EXECUTION_ENABLED=false, running Polars/DuckDB XS-ranker parity, DetPreGate, OHLC SIP forward grader, and durable batch grader, and atomically writing wsl_24x5_daemon_manifest.json with zero Mac dependency"
 why = "Drives deterministic offline/local WSL2 24/5 advisory cycles via native systemd timer with zero polling loops and zero Mac SSH dependency"
 
 [files."ops/systemd/tier0-wsl-24x5-daemon.service"]
@@ -970,7 +970,7 @@ how = "integrate"
 upstream = "fastapi"
 adr = "ADR-0052"
 secondary_upstreams = ["duckdb", "openbb-workspace", "uvicorn"]
-feature = "Portable FINOS / OpenBB Workspace backend preserving all 34 original GET routes, 5 terminal data GETs (39 total), 29 widgets, 1 app / 5 tabs, stock aggrid-livegrid 2.3.0 snapshot/upsert/remove WS delta protocol, shared provenance fields, and :1420 CORS compatibility"
+feature = "FINOS / OpenBB Workspace backend with ledger-backed alert history and a separate read-only five-minute gross grade table, terminal data, aggrid-livegrid streams and CORS"
 why = "Serves FINOS Workspace declarative widgets, aggrid-livegrid streams, and read-only /api/terminal/* data under native ext4 TIER0_DATA_ROOT custody"
 
 [files."src/tier0_sota/openbb_backend/movers.py"]

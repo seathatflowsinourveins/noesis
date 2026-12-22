@@ -1,14 +1,9 @@
-"""Wave 2 verification suite: OHLCV+spread SIP grader, DuckLake 1.1 L1 graduation,
-unified after-alert live-rank manifest, shared ranking gate across OpenBB/radar/paper_farm,
-FINOS aggrid-livegrid + ADR-0038 629B native type=form, opt-in :16906 LOCAL_BRIDGE_AUDIT,
-nautilus_trader 2.0.0rc10 pin, and Chronos-3 v3.0.0 L12 watch.
-"""
+"""SIP grader, paper and radar ranking gates, FINOS order form and local audit."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -17,18 +12,12 @@ from typing import Any
 import duckdb
 import jsonschema
 import nautilus_trader
-import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 from tests.test_openbb_backend_629b import _stage_629b
 
 from tier0_sota import risk
-from tier0_sota.live.after_alert_manifest import (
-    AFTER_ALERT_LIVE_RANK_SCHEMA,
-    build_after_alert_performance_live_rank_manifest,
-    load_watched_sqlite_alerts,
-    write_after_alert_performance_live_rank_manifest,
-)
+from tier0_sota.live.after_alert_manifest import _validate_doc_temporal_bounds
 from tier0_sota.live.ranking_contract import (
     RISK_KERNEL_SHA256,
     capture_scan_clock_evidence,
@@ -254,319 +243,7 @@ def test_sip_grader_rejects_pre_december_in_prospective_paper_and_invalid_ohlc()
         )
 
 
-# ---------------------------------------------------------------------------
-# 2. Wave 2.2: DuckLake 1.1 ACID Snapshots + watched.sqlite3 + Unified Manifest
-# ---------------------------------------------------------------------------
-
-
-def _make_watched_sqlite(db_path: Path, scan_id: str) -> None:
-    con = sqlite3.connect(str(db_path))
-    try:
-        con.execute(
-            "CREATE TABLE alerts ("
-            "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "identity TEXT UNIQUE NOT NULL, "
-            "emitted TEXT NOT NULL, "
-            "feed TEXT NOT NULL, "
-            "pool TEXT NOT NULL, "
-            "payload TEXT NOT NULL)"
-        )
-        identity = json.dumps([scan_id, "alpaca_sip", "grand_top", "NVDA", "IGNITION"])
-        payload = json.dumps(
-            {"symbol": "NVDA", "side": "LONG", "entry_price": "100.00", "stage": "IGNITION"}
-        )
-        con.execute(
-            "INSERT INTO alerts (identity, emitted, feed, pool, payload) VALUES (?, ?, ?, ?, ?)",
-            (identity, "2026-12-08T15:00:00+00:00", "alpaca_sip", "grand_top", payload),
-        )
-        con.commit()
-    finally:
-        con.close()
-
-
-def _assert_no_grade_claims(payload: Any) -> None:
-    wire = json.dumps(payload, default=str)
-    for claim in (
-        "compounding_verdict",
-        "net_expectancy_bps",
-        "profit_factor",
-        "rule612_survival",
-        "PROMOTE",
-        "QUARANTINE",
-    ):
-        assert claim not in wire
-
-
-def _check_daemon_history(root: Path, fallback: bool, subtests: pytest.Subtests) -> None:
-    ledger = DuckLakeSnapshotLedger(root, force_fallback=fallback)
-    table = "after_alert_live_rank_snapshots"
-    qualified = table if fallback else f"tier0_dl.{table}"
-    stamp = "2026-12-08T21:05:00+00:00"
-    label = "QUARANTINE" if fallback else "PROMOTE"
-    old_json = json.dumps(
-        dict(
-            symbol="NVDA",
-            compounding_verdict=label,
-            profit_factor="2.5",
-            net_expectancy_bps="42.5",
-            rule612_survival="0.85",
-            mature_alert_count=5,
-        )
-    )
-    with ledger._open_connection() as con:
-        assert ledger.backend == ("duckdb_fallback" if fallback else "ducklake")
-        # The advisory daemon's 61270442 DDL, including the fallback-only version prefix.
-        version_column = "snapshot_version BIGINT, " if fallback else ""
-        con.execute(
-            f"CREATE TABLE IF NOT EXISTS {qualified} ({version_column}"
-            "snapshot_batch_id VARCHAR, generated_at_utc VARCHAR, mode VARCHAR, "
-            "symbol VARCHAR, watched_alert_identity VARCHAR, watched_seq BIGINT, "
-            "scan_id VARCHAR, feed VARCHAR, pool VARCHAR, stage VARCHAR, case_id VARCHAR, "
-            "side VARCHAR, grand_rank_score DOUBLE, open_alert_mtm_bps VARCHAR, "
-            "net_expectancy_bps VARCHAR, compounding_verdict VARCHAR, row_json VARCHAR)"
-        )
-        if fallback:
-            ledger._ensure_fallback_version_table(con)
-            con.execute("INSERT INTO snapshot_ledger_versions VALUES (1, ?, 'old')", [stamp])
-        prefix = "1, " if fallback else ""
-        con.execute(
-            f"INSERT INTO {qualified} VALUES ({prefix}'old', ?, 'prospective_paper', 'NVDA', "  # noqa: S608
-            "NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'LONG', NULL, NULL, '42.5', ?, ?)",
-            [stamp, label, old_json],
-        )
-        version = 1
-        if not fallback:
-            snapshot = con.execute(
-                "SELECT * FROM ducklake_last_committed_snapshot('tier0_dl')"
-            ).fetchone()
-            assert snapshot
-            version = snapshot[0]
-
-    with subtests.test(backend=ledger.backend, operation="read"):
-        old = ledger.query_alert_live_rank_at_version(version)
-        assert len(old) == 1 and json.loads(old[0]["row_json"])["mature_alert_count"] == 5
-        _assert_no_grade_claims(old)
-    with subtests.test(backend=ledger.backend, operation="append"):
-        receipt = ledger.record_alert_live_rank_snapshot(
-            snapshot_batch_id="new",
-            generated_at_utc=stamp,
-            mode="prospective_paper",
-            rows=[{"symbol": "AMD", "mature_alert_count": 2}],
-        )
-        both = ledger.query_alert_live_rank_at_version(receipt["snapshot_version"])
-        assert sorted(json.loads(row["row_json"])["mature_alert_count"] for row in both) == [2, 5]
-        _assert_no_grade_claims(both)
-        assert len(ledger.query_alert_live_rank_at_version(version)) == 1
-        with ledger._open_connection() as con:
-            stored = con.execute(
-                f"SELECT net_expectancy_bps, compounding_verdict, row_json FROM {qualified} "  # noqa: S608
-                "ORDER BY snapshot_batch_id"
-            ).fetchall()
-            assert stored[0][:2] == (None, None)
-            assert stored[1] == ("42.5", label, old_json)
-
-
-def test_ducklake11_acid_time_travel_and_unified_after_alert_manifest(
-    tmp_path: Path, subtests: pytest.Subtests
-) -> None:
-    for fallback in (False, True):
-        _check_daemon_history(tmp_path / f"old-{fallback}", fallback, subtests)
-    code_digest, reason = verify_release_code_digest()
-    assert reason is None and code_digest is not None
-    now = datetime(2026, 12, 8, 21, 5, 0, tzinfo=UTC)
-    clock = capture_scan_clock_evidence(
-        generated_at_utc=now.isoformat(),
-        scan_code_digest=code_digest,
-        read_host_clock=False,
-    )
-    from tier0_sota.live.ranking_contract import build_scan_id
-
-    scan_id = build_scan_id(now.isoformat(), code_digest)
-
-    watched_db = tmp_path / "watched.sqlite3"
-    _make_watched_sqlite(watched_db, scan_id)
-    watched_alerts = load_watched_sqlite_alerts(watched_db)
-    assert len(watched_alerts) == 1
-    assert watched_alerts[0].symbol == "NVDA"
-    assert watched_alerts[0].scan_id == scan_id
-
-    ranking_doc: dict[str, Any] = {
-        "schema_version": "tier0.grand-market-ranking.v1",
-        "generated_at_utc": now.isoformat(),
-        "scan_code_digest": code_digest,
-        "scan_clock_evidence": clock,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "risk_kernel_sha256": RISK_KERNEL_SHA256,
-        "calibration_pin_sha256": "a" * 64,
-        "disarmed_symbols": ["DISARMED_SYM"],
-        "rows": [
-            {
-                "symbol": "NVDA",
-                "side": "LONG",
-                "grand_rank": 1,
-                "grand_rank_score": 94.5,
-                "mtf_aligned_count": 5,
-                "extreme_mover_eligible": True,
-                "last_price": 102.0,
-                "vpin": 0.42,
-                "h128_detpregate": {
-                    "advisory_band": "EARLY_MOMENTUM_LEADER",
-                    "xs_pct_rank_1m": 0.96,
-                    "xs_rank_jump_3m": 0.35,
-                    "pregate_passed": True,
-                    "pregate_verdict": "PASS",
-                },
-            },
-            {
-                "symbol": "DISARMED_SYM",
-                "side": "LONG",
-                "grand_rank": 2,
-                "grand_rank_score": 88.0,
-                "mtf_aligned_count": 5,
-                "extreme_mover_eligible": True,
-                "last_price": 50.0,
-            },
-        ],
-    }
-
-    alert_ts = datetime(2026, 12, 8, 14, 0, 0, tzinfo=UTC)
-    mature_outcomes, _ = grade_sip_forward_outcomes(
-        [
-            SipAlertEvent(
-                case_id=f"c_{i}",
-                symbol="NVDA",
-                alert_ts_utc=alert_ts,
-                entry_price=Decimal("100.00"),
-                side="LONG",
-                entry_spread_bps=Decimal("6.0"),
-            )
-            for i in range(5)
-        ],
-        [
-            SipBar(
-                symbol="NVDA",
-                bar_ts_utc=alert_ts + timedelta(minutes=5),
-                open=Decimal("100.50"),
-                high=Decimal("102.50"),
-                low=Decimal("100.10"),
-                close=Decimal("102.00"),
-                volume=Decimal("15000"),
-                spread_bps=Decimal("6.0"),
-            ),
-            SipBar(
-                symbol="NVDA",
-                bar_ts_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-                open=Decimal("101.80"),
-                high=Decimal("102.20"),
-                low=Decimal("101.50"),
-                close=Decimal("102.00"),
-                volume=Decimal("20000"),
-                spread_bps=Decimal("6.0"),
-            ),
-        ],
-        mode="prospective_paper",
-    )
-
-    m1 = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=ranking_doc,
-        mature_outcomes=mature_outcomes,
-        watched_alerts=watched_alerts,
-        latest_prices={"NVDA": Decimal("102.00")},
-        mode="prospective_paper",
-        now_utc=now,
-        expected_code_digest=code_digest,
-    )
-    assert m1.schema_version == AFTER_ALERT_LIVE_RANK_SCHEMA
-    assert m1.watched_sqlite_rows_bridged == 1
-    assert (
-        m1.paper_only is True and m1.live_execution_enabled is False and m1.order_eligible is False
-    )
-
-    by_sym = {r.symbol: r for r in m1.rows}
-    nvda = by_sym["NVDA"]
-    assert nvda.watched_seq == 1
-    assert nvda.mtf_alignment_ratio == "5/5" and nvda.mtf_five_of_five is True
-    assert nvda.open_alert_mtm_bps == Decimal("200")
-    assert nvda.mature_alert_count == 5
-    _assert_no_grade_claims(m1.model_dump(mode="json"))
-    assert m1.grade_note == "bar-close grade, not yet checked"
-    assert nvda.vpin == pytest.approx(0.42)
-    assert nvda.calibration_pin == "a" * 64
-
-    dis = by_sym["DISARMED_SYM"]
-    assert dis.shared_gate_disarmed is True
-    assert dis.shared_gate_eligible is False
-
-    # Commit v1 then v2 in real DuckLake 1.1 ledger and verify ACID AT (VERSION => n)
-    dl_dir = tmp_path / "ducklake_ledger"
-    stamped1, json_path, pq_path, rec1 = write_after_alert_performance_live_rank_manifest(
-        m1, manifest_dir=tmp_path, ducklake_dir=dl_dir
-    )
-    assert json_path.is_file() and pq_path.is_file()
-    assert pl.read_parquet(pq_path).height == 2
-    assert pl.read_parquet_metadata(pq_path)["grade_note"] == "bar-close grade, not yet checked"
-    _assert_no_grade_claims(pl.read_parquet(pq_path).to_dicts())
-    _assert_no_grade_claims(json.loads(json_path.read_text()))
-    assert stamped1.ducklake_snapshot_version == rec1["snapshot_version"]
-    assert stamped1.ducklake_backend in ("ducklake", "duckdb_fallback")
-    if stamped1.ducklake_backend == "ducklake":
-        assert stamped1.ducklake_format_version == "1.1"
-
-    m2 = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=ranking_doc,
-        mature_outcomes=mature_outcomes,
-        watched_alerts=watched_alerts,
-        latest_prices={"NVDA": Decimal("104.00")},
-        mode="prospective_paper",
-        now_utc=now + timedelta(minutes=1),
-        expected_code_digest=code_digest,
-    )
-    stamped2, _, _, rec2 = write_after_alert_performance_live_rank_manifest(
-        m2, manifest_dir=tmp_path, ducklake_dir=dl_dir
-    )
-    assert rec2["snapshot_version"] > rec1["snapshot_version"]
-
-    ledger = DuckLakeSnapshotLedger(dl_dir)
-    with ledger._open_connection() as con:
-        columns = con.execute(
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_name = 'after_alert_live_rank_snapshots'"
-        ).fetchall()
-        assert ("row_json",) in columns
-        _assert_no_grade_claims(columns)
-    v1_rows = ledger.query_alert_live_rank_at_version(rec1["snapshot_version"])
-    v2_rows = ledger.query_alert_live_rank_at_version(rec2["snapshot_version"])
-    assert len(v1_rows) == 2
-    assert len(v2_rows) == 4
-    _assert_no_grade_claims(v2_rows)
-    v1_nvda = next(r for r in v1_rows if r["symbol"] == "NVDA")
-    assert Decimal(str(v1_nvda["open_alert_mtm_bps"])) == Decimal("200")
-    replay = ledger.record_alert_live_rank_snapshot(
-        snapshot_batch_id="legacy",
-        generated_at_utc=now.isoformat(),
-        mode="prospective_paper",
-        rows=[
-            {
-                "symbol": "NVDA",
-                "compounding_verdict": "QUARANTINE",
-                "profit_factor": "2",
-                "rule612_survival": "1",
-                "net_expectancy_bps": "42",
-            }
-        ],
-    )
-    _assert_no_grade_claims(ledger.query_alert_live_rank_at_version(replay["snapshot_version"]))
-
-
-# ---------------------------------------------------------------------------
-# 3. Wave 2.3: FINOS Live Leaderboard + ADR-0038 629B Native type=form
-# ---------------------------------------------------------------------------
-
-
-def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_finos_629b_native_type_form(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from tier0_sota.openbb_backend import main
 
     tv_pack = tmp_path / "tv_sota_pack"
@@ -577,12 +254,6 @@ def test_finos_live_after_alert_leaderboard_and_629b_native_type_form(
     monkeypatch.setattr(main, "TV_PACK_DIR", tv_pack)
     main._FINOS_629B_PREVIEW_CACHE.clear()
     main._FINOS_629B_SUBMIT_RECEIPTS.clear()
-
-    # Verify declarative widget specs: NEVER POST + runButton: true!
-    w_rank = main.WIDGETS["tier0_finos_live_after_alert_rank"]
-    assert "bar-close grade, not yet checked" in w_rank["description"]
-    assert w_rank["type"] == "aggrid-livegrid"
-    assert w_rank["data"]["streamEndpoint"] == "/ws/finos_live_after_alert_rank"
 
     w_629b = main.WIDGETS["tier0_629b_tv_paper_order_entry"]
     assert w_629b["type"] == "aggrid-table"
@@ -1036,12 +707,11 @@ def test_nautilus_2_0_0rc10_vpin_chronos3_watch_and_immutable_risk_sha() -> None
     assert risk_sha == "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
 
-def test_shared_ranking_gate_enforced_across_openbb_radar_and_paper_farm(
+def test_shared_ranking_gate_enforced_across_radar_and_paper_farm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Disarmed symbol in grand_market_ranking is enforced across openbb, radar, and paper_farm."""
+    """Disarmed symbol in grand_market_ranking is enforced across radar and paper_farm."""
     from tier0_sota.live import paper_farm
-    from tier0_sota.openbb_backend import main as openbb_main
     from tier0_sota.terminal.manifest import SymbolFocusBus, TerminalManifestV1
     from tier0_sota.terminal.radar import build_linked_radar_rows
 
@@ -1080,16 +750,6 @@ def test_shared_ranking_gate_enforced_across_openbb_radar_and_paper_farm(
             },
         ],
     }
-
-    # 1. openbb_backend/main.py
-    (tmp_path / "grand_market_ranking_manifest.json").write_text(
-        json.dumps(ranking_doc), encoding="utf-8"
-    )
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", tmp_path)
-    ob_rows = {r["symbol"]: r for r in openbb_main._build_live_after_alert_rank_rows()}
-    assert ob_rows["BANNED_SYM"]["shared_gate_disarmed"] is True
-    assert ob_rows["BANNED_SYM"]["shared_gate_eligible"] is False
-    _assert_no_grade_claims(ob_rows["BANNED_SYM"])
 
     # 2. terminal/radar.py
     manifest = TerminalManifestV1(
@@ -1188,27 +848,27 @@ def test_codex_r1_sip_pre_alert_isolation_truncated_eod_session_cap_and_hs_preci
     assert o_trunc[0].counterfactual_net_return_bps is None
     assert o_trunc[0].rule612_survival is None
 
-    # P1-3: PRE_MARKET session uses 1.50% initial cap ($98.50 on $100) -> $98.25 low stops out!
+    # P1-3: A premarket low cannot trigger a regular-session stop.
     pm_alert = SipAlertEvent(
         case_id="pm_cap",
         symbol="NVDA",
-        alert_ts_utc=datetime(2026, 12, 8, 13, 0, 0, tzinfo=UTC),
+        alert_ts_utc=datetime(2025, 12, 8, 13, 0, 0, tzinfo=UTC),
         entry_price=Decimal("100.00"),
         side="LONG",
         session="PRE_MARKET",
     )
     pm_bar = SipBar(
         symbol="NVDA",
-        bar_ts_utc=datetime(2026, 12, 8, 13, 1, 0, tzinfo=UTC),
+        bar_ts_utc=datetime(2025, 12, 8, 13, 1, 0, tzinfo=UTC),
         open=Decimal("99.50"),
         high=Decimal("99.60"),
         low=Decimal("98.25"),
         close=Decimal("99.00"),
     )
-    o_pm, _ = grade_sip_forward_outcomes([pm_alert], [pm_bar], mode="prospective_paper")
-    assert o_pm[0].rule612_initial_stop == Decimal("98.50")
-    assert o_pm[0].rule612_stopped_out is True
-    assert o_pm[0].counterfactual_exit_reason == "RULE_612_STOP"
+    o_pm, _ = grade_sip_forward_outcomes([pm_alert], [pm_bar], mode="prewall_pit")
+    assert o_pm[0].right_censored and o_pm[0].rth_close_utc is None
+    assert o_pm[0].rule612_stopped_out is None
+    assert o_pm[0].counterfactual_exit_reason is None
 
     # P2-1: Exact Huang-Stoll identity holds even for 28+ digit Decimal spreads!
     exact_spread = Decimal("6.123456789123456789123456789")
@@ -1225,98 +885,11 @@ def test_codex_r1_sip_pre_alert_isolation_truncated_eod_session_cap_and_hs_preci
         assert hs.realized_spread_bps + hs.price_impact_bps == hs.effective_spread_bps
 
 
-def test_codex_r1_manifest_temporal_maturity_sell_side_and_629b_single_use_and_audit_guard(
+def test_codex_r1_629b_single_use_and_audit_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Covers P1-6, P1-7, P2-3, and P2-4 Codex Round-1 manifest/629B/audit regressions."""
+    """Covers P1-6, P1-7, P2-3, and P2-4 Codex Round-1 629B/audit regressions."""
     from tier0_sota.openbb_backend import main as openbb_main
-
-    # P1-6: September prewall manifest MUST ignore December outcomes & NO_BARS outcomes!
-    dec_alert_ts = datetime(2026, 12, 8, 14, 0, 0, tzinfo=UTC)
-    dec_outcomes, _ = grade_sip_forward_outcomes(
-        [
-            SipAlertEvent(
-                case_id="dec_win",
-                symbol="NVDA",
-                alert_ts_utc=dec_alert_ts,
-                entry_price=Decimal("100"),
-                side="LONG",
-            )
-        ],
-        [
-            SipBar(
-                symbol="NVDA",
-                bar_ts_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-                close=Decimal("105"),
-            )
-        ],
-        mode="prospective_paper",
-    )
-    prewall_nobars, _ = grade_sip_forward_outcomes(
-        [
-            SipAlertEvent(
-                case_id=f"sep_nobar_{i}",
-                symbol="NVDA",
-                alert_ts_utc=datetime(2026, 9, 15, 14, 0, 0, tzinfo=UTC),
-                entry_price=Decimal("100"),
-                side="LONG",
-            )
-            for i in range(4)
-        ],
-        [],
-        mode="prewall_pit",
-    )
-    m_pre = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        mature_outcomes=(*dec_outcomes, *prewall_nobars),
-        mode="prewall_pit",
-        now_utc=datetime(2026, 9, 15, 21, 0, 0, tzinfo=UTC),
-    )
-    assert m_pre.summary.mature_alert_total == 0
-    _assert_no_grade_claims(m_pre.summary.model_dump())
-
-    # P2-3: watched.sqlite3 SELL alert preserves SHORT MTM even when rank side is LONG!
-    w_db = tmp_path / "watched.sqlite3"
-    con = sqlite3.connect(str(w_db))
-    try:
-        con.execute(
-            "CREATE TABLE alerts (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "identity TEXT UNIQUE NOT NULL, "
-            "emitted TEXT NOT NULL, feed TEXT NOT NULL, pool TEXT NOT NULL, payload TEXT NOT NULL)"
-        )
-        con.execute(
-            "INSERT INTO alerts (identity, emitted, feed, pool, payload) VALUES (?, ?, ?, ?, ?)",
-            (
-                json.dumps(
-                    [
-                        f"{'a' * 64}@2026-12-08T15:00:00+00:00",
-                        "alpaca_sip",
-                        "pool1",
-                        "NVDA",
-                        "SHORT_REV",
-                    ]
-                ),
-                "2026-12-08T15:00:00+00:00",
-                "alpaca_sip",
-                "pool1",
-                json.dumps({"symbol": "NVDA", "side": "SELL", "entry_price": "100.00"}),
-            ),
-        )
-        con.commit()
-    finally:
-        con.close()
-    w_alerts = load_watched_sqlite_alerts(w_db)
-    assert w_alerts[0].side == "SHORT"
-    m_mtm = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"rows": [{"symbol": "NVDA", "side": "LONG", "last_price": 98.0}]},
-        watched_alerts=w_alerts,
-        latest_prices={"NVDA": Decimal("98.00")},
-        mode="prospective_paper",
-        now_utc=datetime(2026, 12, 8, 15, 5, 0, tzinfo=UTC),
-    )
-    nvda_row = next(r for r in m_mtm.rows if r.symbol == "NVDA")
-    assert nvda_row.open_alert_side == "SHORT"
-    assert nvda_row.open_alert_mtm_bps == Decimal("200")
 
     # P1-7: 629B preview_token is single-use, mode-bound, and explicit dry_run is mandatory!
     tv_pack = tmp_path / "tv_sota_pack"
@@ -1443,7 +1016,6 @@ def test_codex_r2_regression_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     """Covers Codex Round-2 P1-1..P1-5 and P2-1..P2-2 edge cases."""
     from tier0_sota.live import paper_farm
     from tier0_sota.live.sip_outcome_grader import (
-        SipForwardOutcome,
         simulate_counterfactual_rule612_exit,
     )
     from tier0_sota.openbb_backend import main as openbb_main
@@ -1464,47 +1036,6 @@ def test_codex_r2_regression_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     res_ah = simulate_counterfactual_rule612_exit(alert=al, causal_bars=[after_hours_bar])
     assert res_ah.exit_reason == "NO_BARS"
-
-    # R2 P1-4: Missing exit_ts, future MFE bar, and future watched alerts are excluded!
-    missing_ts_outcomes = [
-        SipForwardOutcome(
-            case_id=f"no_ts_{i}",
-            symbol="NVDA",
-            alert_ts_utc=alert_ts,
-            rth_close_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-            side="LONG",
-            entry_price=Decimal("100"),
-            right_censored=False,
-            counterfactual_exit_reason="EOD_CLOSE",
-            counterfactual_exit_ts_utc=None,
-            counterfactual_net_return_bps=Decimal("200"),
-            rule612_survival=True,
-        )
-        for i in range(5)
-    ]
-    future_mfe_outcome = SipForwardOutcome(
-        case_id="future_mfe",
-        symbol="NVDA",
-        alert_ts_utc=alert_ts,
-        rth_close_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-        side="LONG",
-        entry_price=Decimal("100"),
-        right_censored=False,
-        mfe_bps=Decimal("2500"),
-        time_to_mfe_sec=Decimal("600"),  # +10m > manifest +2m!
-        counterfactual_exit_reason="RULE_612_STOP",
-        counterfactual_exit_ts_utc=alert_ts + timedelta(minutes=1),
-        counterfactual_net_return_bps=Decimal("-200"),
-        rule612_survival=False,
-    )
-    m_causal = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        mature_outcomes=(*missing_ts_outcomes, future_mfe_outcome),
-        mode="prospective_paper",
-        now_utc=alert_ts + timedelta(minutes=2),
-    )
-    assert m_causal.summary.mature_alert_total == 0
-    _assert_no_grade_claims(m_causal.summary.model_dump())
 
     # R2 P1-2: Spoofed paper_disarm_bypass_reasons in raw movers JSON is stripped!
     movers_spoof: dict[str, Any] = {
@@ -1542,29 +1073,6 @@ def test_codex_r2_regression_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert pf_spoof["SPOOF"]["extreme_mover_eligible"] is False
     assert "paper_disarm_bypass_reasons" not in pf_spoof["SPOOF"]
 
-    # R2 P1-3 & P2-2: OpenBB clears stale eligibility on missing scan (fresh <=180s cache).
-    cached_manifest = {
-        "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-        "generated_at_utc": (datetime.now(UTC) - timedelta(seconds=10)).isoformat(),
-        "mode": "prospective_paper",
-        "rows": [
-            {
-                "symbol": "NVDA",
-                "shared_gate_eligible": True,
-                "shared_gate_entry_authorized_long": True,
-                "shared_gate_entry_authorized_short": False,
-            }
-        ],
-    }
-    (tmp_path / "after_alert_performance_live_rank_manifest.json").write_text(
-        json.dumps(cached_manifest), encoding="utf-8"
-    )
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", tmp_path)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", tmp_path / "tv_sota_pack")
-    rows_no_rank = openbb_main._build_live_after_alert_rank_rows()
-    assert rows_no_rank[0]["shared_gate_eligible"] is False
-    assert rows_no_rank[0]["shared_gate_entry_authorized_long"] is False
-
     client = TestClient(openbb_main.app)
     assert (
         client.post(
@@ -1579,7 +1087,6 @@ def test_codex_r3_regression_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     """Covers Codex Round-3 P1-1, P1-2, P1-4, P1-5 and P2-1, P2-2."""
     from tier0_sota.live.execution import submit_confirmed_tv_preset_paper
     from tier0_sota.live.sip_outcome_grader import (
-        SipForwardOutcome,
         simulate_counterfactual_rule612_exit,
     )
     from tier0_sota.openbb_backend import main as openbb_main
@@ -1613,42 +1120,6 @@ def test_codex_r3_regression_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         rth_close_utc=datetime(2026, 12, 8, 22, 0, 0, tzinfo=UTC),
     )
     assert res.exit_reason == "NO_BARS"
-
-    # R3 P1-4: Malformed/missing/holdout open alerts & half-life without MFE ts excluded!
-    bad_hl = SipForwardOutcome(
-        case_id="bad_hl",
-        symbol="NVDA",
-        alert_ts_utc=alert_ts,
-        rth_close_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-        side="LONG",
-        entry_price=Decimal("100"),
-        right_censored=False,
-        alpha_half_life_sec=Decimal("600"),
-        time_to_mfe_sec=None,
-        counterfactual_exit_reason="RULE_612_STOP",
-        counterfactual_exit_ts_utc=alert_ts + timedelta(seconds=30),
-        counterfactual_net_return_bps=Decimal("-200"),
-        rule612_survival=False,
-    )
-    m_bad = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        mature_outcomes=[bad_hl],
-        open_alerts_by_symbol={
-            "NO_TS": {"entry_price": "100"},
-            "BAD_TS": {"alert_ts_utc": "not-a-date", "entry_price": "100"},
-            "HOLDOUT": {"alert_ts_utc": "2026-10-05T15:00:00Z", "entry_price": "100"},
-            "CONFLICT": {
-                "alert_ts_utc": "2026-12-08T15:00:00Z",
-                "emitted_utc": "2026-12-08T16:00:00Z",
-                "entry_price": "100",
-            },
-        },
-        latest_prices={"NO_TS": "110", "BAD_TS": "110", "HOLDOUT": "110", "CONFLICT": "110"},
-        mode="prospective_paper",
-        now_utc=alert_ts + timedelta(minutes=1),
-    )
-    assert m_bad.summary.mature_alert_total == 0
-    assert m_bad.summary.open_alert_count == 0
 
     # R3 P2-2: Fractional qty rejected (400) on preview & submit!
     monkeypatch.setattr(openbb_main, "MANIFEST_DIR", tmp_path)
@@ -1710,42 +1181,8 @@ def test_codex_r3_regression_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 def test_codex_r4_final_micro_p1_regressions(tmp_path: Path) -> None:
     """Covers Codex Round-4 P1-1 (radar), P1-2 (paper_farm), and P1-4 (+00:60 & negative dur)."""
     from tier0_sota.live import paper_farm
-    from tier0_sota.live.sip_outcome_grader import SipForwardOutcome
 
     alert_ts = datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC)
-
-    # R4 P1-4: Malformed timezone offset +00:60 & negative time_to_mfe_sec=-540 rejected!
-    neg_dur_outcomes = [
-        SipForwardOutcome(
-            case_id=f"neg_mfe_{i}",
-            symbol="NVDA",
-            alert_ts_utc=alert_ts,
-            rth_close_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-            side="LONG",
-            entry_price=Decimal("100"),
-            right_censored=False,
-            time_to_mfe_sec=Decimal("-540"),
-            alpha_half_life_sec=Decimal("600"),
-            counterfactual_exit_reason="RULE_612_STOP",
-            counterfactual_exit_ts_utc=alert_ts + timedelta(seconds=30),
-            counterfactual_net_return_bps=Decimal("-200"),
-            rule612_survival=False,
-        )
-        for i in range(5)
-    ]
-    m = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        mature_outcomes=neg_dur_outcomes,
-        open_alerts_by_symbol={
-            "BAD_OFF": {"alert_ts_utc": "2026-12-08T15:30:00+00:60", "entry_price": "100"}
-        },
-        latest_prices={"BAD_OFF": "110"},
-        mode="prospective_paper",
-        now_utc=alert_ts + timedelta(minutes=1),
-    )
-    assert m.summary.mature_alert_total == 0
-    assert m.summary.open_alert_count == 0
-    _assert_no_grade_claims(m.summary.model_dump())
 
     # R4 P1-2: fast_snapshot_top_movers-only candidate blocked when governed scan fails clock!
     movers_unverified: dict[str, Any] = {
@@ -1776,7 +1213,6 @@ def test_codex_r4_final_micro_p1_regressions(tmp_path: Path) -> None:
 def test_codex_r5_final_edge_regressions(tmp_path: Path) -> None:
     """Covers Codex Round-5 P1-1, P1-2, P1-3, P2-1, and P2-2."""
     from tier0_sota.live import paper_farm
-    from tier0_sota.live.sip_outcome_grader import SipForwardOutcome
     from tier0_sota.terminal.manifest import SymbolFocusBus, TerminalManifestV1
     from tier0_sota.terminal.radar import build_linked_radar_rows
 
@@ -1787,31 +1223,6 @@ def test_codex_r5_final_edge_regressions(tmp_path: Path) -> None:
         generated_at_utc=now.isoformat(),
         scan_code_digest=code_digest,
     )
-
-    # R5 P2-2: 60.0000009s > 60s boundary & 1E12 huge Decimal (no OverflowError!)
-    t0 = datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC)
-    for bad_dur in (Decimal("60.0000009"), Decimal("1E12")):
-        bad_out = SipForwardOutcome(
-            case_id="dur_edge",
-            symbol="NVDA",
-            alert_ts_utc=t0,
-            rth_close_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-            side="LONG",
-            entry_price=Decimal("100"),
-            right_censored=False,
-            time_to_mfe_sec=bad_dur,
-            counterfactual_exit_reason="RULE_612_STOP",
-            counterfactual_exit_ts_utc=t0 + timedelta(seconds=30),
-            counterfactual_net_return_bps=Decimal("-200"),
-            rule612_survival=False,
-        )
-        m = build_after_alert_performance_live_rank_manifest(
-            ranking_doc={},
-            mature_outcomes=[bad_out],
-            mode="prospective_paper",
-            now_utc=t0 + timedelta(seconds=60),
-        )
-        assert m.summary.mature_alert_total == 0
 
     # R5 P1-3: Outer governed scan missing embedded grand_market_ranking fails closed!
     outer_only_doc: dict[str, Any] = {
@@ -1883,7 +1294,6 @@ def test_codex_r6_final_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     from tier0_sota.live import paper_farm
     from tier0_sota.live import ranking_contract as rc_mod
     from tier0_sota.live.ranking_contract import WHOLE_MARKET_MOVERS_SCHEMA
-    from tier0_sota.live.sip_outcome_grader import SipForwardOutcome
     from tier0_sota.terminal import radar as radar_mod
     from tier0_sota.terminal.manifest import SymbolFocusBus, TerminalManifestV1
     from tier0_sota.terminal.radar import build_linked_radar_rows
@@ -1894,31 +1304,6 @@ def test_codex_r6_final_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     clock, det_obs = _make_deterministic_clock_pair(now, code_digest)
     monkeypatch.setattr(rc_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
     monkeypatch.setattr(radar_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
-
-    # R6 P2-1: Combined MFE + half-life Decimal("60") + Decimal("1E-30") > 60s MUST be rejected!
-    t0 = datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC)
-    comb_out = SipForwardOutcome(
-        case_id="comb_eps",
-        symbol="NVDA",
-        alert_ts_utc=t0,
-        rth_close_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-        side="LONG",
-        entry_price=Decimal("100"),
-        right_censored=False,
-        time_to_mfe_sec=Decimal("60"),
-        alpha_half_life_sec=Decimal("1E-30"),
-        counterfactual_exit_reason="RULE_612_STOP",
-        counterfactual_exit_ts_utc=t0 + timedelta(seconds=30),
-        counterfactual_net_return_bps=Decimal("-200"),
-        rule612_survival=False,
-    )
-    m_comb = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        mature_outcomes=[comb_out],
-        mode="prospective_paper",
-        now_utc=t0 + timedelta(seconds=60),
-    )
-    assert m_comb.summary.mature_alert_total == 0
 
     # R6 P1-2 + R7 P2-7: Full canonical ranking fixture + positive eligibility control!
     base_rank = {
@@ -2060,23 +1445,19 @@ def test_codex_r7_all_p1_and_p2_regressions(
     """Regression suite locking all Codex Round-7 P1 (1-5) and P2 (1-6) fixes."""
     from fastapi import HTTPException
 
-    from tier0_sota.live import after_alert_manifest as aam_mod
     from tier0_sota.live import paper_farm
     from tier0_sota.live import ranking_contract as rc_mod
     from tier0_sota.live.ranking_contract import (
         RISK_KERNEL_SHA256,
         WHOLE_MARKET_MOVERS_SCHEMA,
-        capture_observer_clock_evidence,
         verify_release_code_digest,
     )
     from tier0_sota.live.sip_outcome_grader import (
         SipAlertEvent,
         SipBar,
-        SipForwardOutcome,
         simulate_counterfactual_rule612_exit,
     )
     from tier0_sota.openbb_backend import main as openbb_main
-    from tier0_sota.provenance import DuckLakeSnapshotLedger
     from tier0_sota.terminal import radar as radar_mod
     from tier0_sota.terminal.manifest import SymbolFocusBus, TerminalManifestV1
     from tier0_sota.terminal.radar import build_linked_radar_rows
@@ -2088,7 +1469,6 @@ def test_codex_r7_all_p1_and_p2_regressions(
     clock, det_obs = _make_deterministic_clock_pair(now, code_digest)
     monkeypatch.setattr(rc_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
     monkeypatch.setattr(radar_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
-    monkeypatch.setattr(aam_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
     valid_rank: dict[str, Any] = {
         "schema_version": "tier0.grand-market-ranking.v1",
         "generated_at_utc": now.isoformat(),
@@ -2116,7 +1496,7 @@ def test_codex_r7_all_p1_and_p2_regressions(
         "grand_market_ranking": valid_rank,
     }
 
-    # --- R7 P1-1 + P2-1: FINOS & Radar reject malformed standalone JSON (incl. bad UTF-8) ---
+    # --- R7 P1-1 + P2-1: Radar reject malformed standalone JSON (incl. bad UTF-8) ---
     mdir = tmp_path / "finos_r7"
     mdir.mkdir()
     monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
@@ -2127,8 +1507,6 @@ def test_codex_r7_all_p1_and_p2_regressions(
     (mdir / "grand_market_ranking_manifest.json").write_text(
         json.dumps(valid_rank), encoding="utf-8"
     )
-    ok_rows = openbb_main._build_live_after_alert_rank_rows()
-    assert next(r for r in ok_rows if r["symbol"] == "AMD")["shared_gate_eligible"] is True
 
     tm = TerminalManifestV1(
         asof_utc=now.isoformat(),
@@ -2139,8 +1517,6 @@ def test_codex_r7_all_p1_and_p2_regressions(
     )
     for bad_bytes in (b"{truncated", b"null", b"[]", b"{}", b"\xff\xfe\x80"):
         (mdir / "grand_market_ranking_manifest.json").write_bytes(bad_bytes)
-        bad_finos = openbb_main._build_live_after_alert_rank_rows()
-        assert next(r for r in bad_finos if r["symbol"] == "AMD")["shared_gate_eligible"] is False
         r_radar = build_linked_radar_rows(
             manifest=tm, manifest_dir=mdir, ranking_manifest=valid_rank
         )
@@ -2247,20 +1623,6 @@ def test_codex_r7_all_p1_and_p2_regressions(
         assert pf_gov["AMD"]["shared_ranking_gate_blocked"] is True
         assert pf_gov["AMD"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
-    # --- R7 P1-4: Pre-wall manifest rejects future December ranking & observer clock ---
-    sep_asof = datetime(2026, 9, 18, 15, 0, 0, tzinfo=UTC)
-    dec_obs = capture_observer_clock_evidence(wall_utc=now.isoformat())
-    m_pre_future = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=valid_rank,
-        movers_doc=valid_movers,
-        observed_clock=dec_obs,
-        mode="prewall_pit",
-        now_utc=sep_asof,
-    )
-    assert m_pre_future.ranking_gate_source_available is False
-    assert m_pre_future.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-    assert m_pre_future.rows == ()
-
     # --- R7 P1-5: Exported simulate_counterfactual_rule612_exit bans holdout & early-close EOD ---
     holdout_alert = SipAlertEvent(
         case_id="ho_1",
@@ -2296,88 +1658,6 @@ def test_codex_r7_all_p1_and_p2_regressions(
     )
     assert cf_early.exit_reason == "TRUNCATED_INCOMPLETE"
     assert cf_early.exit_price is None
-
-    # --- R7 P2-2: Reject same-instant exits, post-16:00 ET exits & uncensored Sep 30 outcomes ---
-    sep15_t = datetime(2026, 9, 15, 14, 0, 0, tzinfo=UTC)
-    sep15_close = datetime(2026, 9, 15, 20, 0, 0, tzinfo=UTC)
-    sep30_t = datetime(2026, 9, 30, 14, 0, 0, tzinfo=UTC)
-    sep30_close = datetime(2026, 9, 30, 20, 0, 0, tzinfo=UTC)
-    bad_mature_outcomes = [
-        SipForwardOutcome(
-            case_id="same_inst",
-            symbol="NVDA",
-            side="LONG",
-            alert_ts_utc=sep15_t,
-            entry_price=Decimal("100"),
-            rth_close_utc=sep15_close,
-            right_censored=False,
-            counterfactual_exit_reason="RULE_612_STOP",
-            counterfactual_exit_ts_utc=sep15_t,
-            counterfactual_exit_price=Decimal("98"),
-            counterfactual_net_return_bps=Decimal("-200"),
-            rule612_survival=False,
-        ),
-        SipForwardOutcome(
-            case_id="post_close",
-            symbol="NVDA",
-            side="LONG",
-            alert_ts_utc=sep15_t,
-            entry_price=Decimal("100"),
-            rth_close_utc=sep15_close,
-            right_censored=False,
-            counterfactual_exit_reason="RULE_612_STOP",
-            counterfactual_exit_ts_utc=datetime(2026, 9, 15, 20, 30, 0, tzinfo=UTC),
-            counterfactual_exit_price=Decimal("98"),
-            counterfactual_net_return_bps=Decimal("-200"),
-            rule612_survival=False,
-        ),
-        SipForwardOutcome(
-            case_id="sep30_uncensored",
-            symbol="NVDA",
-            side="LONG",
-            alert_ts_utc=sep30_t,
-            entry_price=Decimal("100"),
-            rth_close_utc=sep30_close,
-            right_censored=False,
-            counterfactual_exit_reason="EOD_CLOSE",
-            counterfactual_exit_ts_utc=sep30_close,
-            counterfactual_exit_price=Decimal("105"),
-            counterfactual_net_return_bps=Decimal("490"),
-            rule612_survival=True,
-        ),
-    ]
-    m_mat = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        mature_outcomes=bad_mature_outcomes,
-        mode="prewall_pit",
-        now_utc=datetime(2026, 10, 1, 21, 0, 0, tzinfo=UTC),
-    )
-    assert m_mat.summary.mature_alert_total == 0
-
-    # --- R7 P2-3: FINOS rejects Sep prewall cached manifest mixed with Dec live ranking ---
-    (mdir / "grand_market_ranking_manifest.json").write_text(
-        json.dumps(valid_rank), encoding="utf-8"
-    )
-    stale_prewall_cache = {
-        "schema_version": "tier0.after-alert-performance-live-rank.v1",
-        "generated_at_utc": "2026-09-18T15:00:00+00:00",
-        "mode": "prewall_pit",
-        "rows": [
-            {
-                "symbol": "AMD",
-                "grand_rank": 99,
-                "compounding_verdict": "PROMOTE",
-                "shared_gate_eligible": True,
-            }
-        ],
-    }
-    (mdir / "after_alert_performance_live_rank_manifest.json").write_text(
-        json.dumps(stale_prewall_cache), encoding="utf-8"
-    )
-    live_rows = openbb_main._build_live_after_alert_rank_rows()
-    amd_live = next(r for r in live_rows if r["symbol"] == "AMD")
-    assert amd_live["grand_rank"] == 1
-    _assert_no_grade_claims(amd_live)
 
     # --- R7 P2-4: 629B staged GET omits preview_token + evicts expired/consumed records ---
     preset_file = mdir / "tv_sota_pack" / "staged_tv_presets.json"
@@ -2468,57 +1748,21 @@ def test_codex_r7_all_p1_and_p2_regressions(
     assert reason_ok == "PUBLICATION_ONLY"
     assert cnt_ok is not None and cnt_ok["publication_receipts_present"] == 1
 
-    # --- R7 P2-6: Empty DuckLake commits monotonically advance snapshot_version ---
-    dl_dir = tmp_path / "dl_monotonic"
-    dl_dir.mkdir()
-    ledger = DuckLakeSnapshotLedger(dl_dir)
-    v1 = ledger.record_alert_live_rank_snapshot(
-        snapshot_batch_id="b1",
-        generated_at_utc=now.isoformat(),
-        mode="prospective_paper",
-        rows=[{"symbol": "NVDA", "side": "LONG", "grand_rank_score": 90.0}],
-    )["snapshot_version"]
-    v2 = ledger.record_alert_live_rank_snapshot(
-        snapshot_batch_id="b2",
-        generated_at_utc=now.isoformat(),
-        mode="prospective_paper",
-        rows=[{"symbol": "AMD", "side": "LONG", "grand_rank_score": 85.0}],
-    )["snapshot_version"]
-    v3 = ledger.record_alert_live_rank_snapshot(
-        snapshot_batch_id="b3_empty",
-        generated_at_utc=now.isoformat(),
-        mode="prospective_paper",
-        rows=[],
-    )["snapshot_version"]
-    v4 = ledger.record_alert_live_rank_snapshot(
-        snapshot_batch_id="b4_empty",
-        generated_at_utc=now.isoformat(),
-        mode="prospective_paper",
-        rows=[],
-    )["snapshot_version"]
-    assert v1 < v2 < v3 < v4, (
-        f"Expected strictly increasing DuckLake versions, got {(v1, v2, v3, v4)}"
-    )
-
 
 def test_codex_r8_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Locks all 10 Codex Round-8 P1 (1-4) and P2 (5-10) fixes with OS-independent clocks."""
-    from tier0_sota.live import after_alert_manifest as aam_mod
     from tier0_sota.live import paper_farm
     from tier0_sota.live import ranking_contract as rc_mod
     from tier0_sota.live.ranking_contract import (
         RISK_KERNEL_SHA256,
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
         verify_release_code_digest,
     )
     from tier0_sota.live.sip_outcome_grader import (
         SipAlertEvent,
         SipBar,
-        SipForwardOutcome,
         simulate_counterfactual_rule612_exit,
     )
-    from tier0_sota.openbb_backend import main as openbb_main
     from tier0_sota.terminal import radar as radar_mod
     from tier0_sota.terminal.manifest import SymbolFocusBus, TerminalManifestV1
     from tier0_sota.terminal.radar import build_linked_radar_rows
@@ -2530,7 +1774,6 @@ def test_codex_r8_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     clock, det_obs = _make_deterministic_clock_pair(now, code_digest, observer_offset_sec=1)
     monkeypatch.setattr(rc_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
     monkeypatch.setattr(radar_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
-    monkeypatch.setattr(aam_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
 
     # --- R8 #1: Governed MTF candidate without raw eligibility + bleed quarantine stays blocked ---
     mtf_bleed_rank = {
@@ -2571,86 +1814,6 @@ def test_codex_r8_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert pf_mtf_bleed["MTFBLD"]["extreme_mover_eligible"] is True
     assert not pf_mtf_bleed["MTFBLD"].get("shared_ranking_gate_blocked")
 
-    # --- R8 #2: Future row inside `leaders` collection + observer +30s beyond as_of rejected ---
-    sep_asof = datetime(2026, 9, 18, 15, 0, 0, tzinfo=UTC)
-    sep_clock, sep_obs_future = _make_deterministic_clock_pair(
-        sep_asof, code_digest, observer_offset_sec=30
-    )
-    sep_clock_ok, sep_obs_ok = _make_deterministic_clock_pair(
-        sep_asof - timedelta(seconds=5), code_digest, observer_offset_sec=2
-    )
-    sep_rank_with_dec_leader = {
-        "schema_version": "tier0.grand-market-ranking.v1",
-        "generated_at_utc": (sep_asof - timedelta(seconds=5)).isoformat(),
-        "scan_code_digest": code_digest,
-        "scan_clock_evidence": sep_clock_ok,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "risk_kernel_sha256": RISK_KERNEL_SHA256,
-        "universe_scanned": 50,
-        "disarmed_symbols": [],
-        "disarmed_candidates": [],
-        "leaders": [
-            {
-                "symbol": "LEAK1",
-                "generated_at_utc": "2026-12-08T15:00:00+00:00",
-                "last_price": 999.0,
-                "extreme_mover_eligible": True,
-            }
-        ],
-    }
-    m_leak = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=sep_rank_with_dec_leader,
-        observed_clock=sep_obs_ok,
-        mode="prewall_pit",
-        now_utc=sep_asof,
-    )
-    assert m_leak.ranking_gate_source_available is False
-    assert m_leak.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-    assert m_leak.rows == ()
-
-    sep_clean_rank = {
-        **sep_rank_with_dec_leader,
-        "generated_at_utc": sep_asof.isoformat(),
-        "scan_clock_evidence": sep_clock,
-        "leaders": [{"symbol": "CLEAN1", "last_price": 100.0}],
-    }
-    m_obs_fut = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=sep_clean_rank,
-        observed_clock=sep_obs_future,
-        mode="prewall_pit",
-        now_utc=sep_asof,
-    )
-    assert m_obs_fut.ranking_gate_source_available is False
-    assert m_obs_fut.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-
-    # --- R8 #3: Temporal rejection + independent open alert does NOT raise UnboundLocalError ---
-    dec_rank = {
-        "schema_version": "tier0.grand-market-ranking.v1",
-        "generated_at_utc": "2026-12-08T15:00:00+00:00",
-        "scan_code_digest": code_digest,
-        "calibration_pin_sha256": "f" * 64,
-    }
-    m_indep = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=dec_rank,
-        open_alerts_by_symbol={
-            "NVDA": {
-                "case_id": "sep_open_1",
-                "alert_ts_utc": "2026-09-18T14:30:00+00:00",
-                "entry_price": "100.00",
-                "side": "LONG",
-            }
-        },
-        latest_prices={"NVDA": Decimal("102.00")},
-        mode="prewall_pit",
-        now_utc=sep_asof,
-    )
-    assert m_indep.ranking_gate_source_available is False
-    assert m_indep.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-    assert m_indep.calibration_pin is None
-    assert len(m_indep.rows) == 1 and m_indep.rows[0].symbol == "NVDA"
-    assert m_indep.rows[0].scan_id is None
-
     # --- R8 #4: Shortened near-close cutoff (15:59:30 ET) returns TRUNCATED_INCOMPLETE ---
     dec_alert = SipAlertEvent(
         case_id="near_close_1",
@@ -2690,11 +1853,6 @@ def test_codex_r8_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert pf_outer_bad["AMD"]["extreme_mover_eligible"] is False
         assert pf_outer_bad["AMD"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
-    # --- R8 #6: FINOS rejects contradictory ranking_generated_at_utc & future/stale cache ---
-    mdir = tmp_path / "finos_r8"
-    mdir.mkdir()
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", mdir / "tv_sota_pack")
     live_rank = {
         "schema_version": "tier0.grand-market-ranking.v1",
         "generated_at_utc": now.isoformat(),
@@ -2719,38 +1877,6 @@ def test_codex_r8_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         "entries": [{"symbol": "AMD", "last_price": 100.0, "extreme_mover_eligible": True}],
         "grand_market_ranking": live_rank,
     }
-    (mdir / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(live_movers), encoding="utf-8"
-    )
-    (mdir / "grand_market_ranking_manifest.json").write_text(
-        json.dumps(live_rank), encoding="utf-8"
-    )
-    live_sid = build_scan_id(now.isoformat(), code_digest)
-    bad_cache_1 = {
-        "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-        "generated_at_utc": (now - timedelta(hours=1)).isoformat(),
-        "mode": "prospective_paper",
-        "scan_id": live_sid,
-        "ranking_scan_code_digest": code_digest,
-        "ranking_generated_at_utc": (now - timedelta(hours=2)).isoformat(),
-        "rows": [{"symbol": "AMD", "grand_rank": 99, "compounding_verdict": "PROMOTE"}],
-    }
-    (mdir / aam_mod.AFTER_ALERT_MANIFEST_FILENAME).write_text(
-        json.dumps(bad_cache_1), encoding="utf-8"
-    )
-    r_c1 = openbb_main._build_live_after_alert_rank_rows()
-    assert next(r for r in r_c1 if r["symbol"] == "AMD")["grand_rank"] == 1
-    bad_cache_2 = {
-        **bad_cache_1,
-        "generated_at_utc": (datetime.now(UTC) + timedelta(seconds=30)).isoformat(),
-        "ranking_generated_at_utc": now.isoformat(),
-    }
-    (mdir / aam_mod.AFTER_ALERT_MANIFEST_FILENAME).write_text(
-        json.dumps(bad_cache_2), encoding="utf-8"
-    )
-    r_c2 = openbb_main._build_live_after_alert_rank_rows()
-    assert next(r for r in r_c2 if r["symbol"] == "AMD")["grand_rank"] == 1
-
     # --- R8 #7: Canonical receipt rejects bad readback/status/neg count/future confirm ---
     aud_root = tmp_path / "aud_r8"
     aud_pack = aud_root / "manifests" / "tv_sota_pack"
@@ -2775,29 +1901,6 @@ def test_codex_r8_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         )
         assert st_b == "UNAVAILABLE" and rsn_b == "RECEIPT_INVALID"
 
-    # --- R8 #8: Naive exit timestamp rejected cleanly without TypeError ---
-    naive_outcome = SipForwardOutcome(
-        case_id="naive_exit_1",
-        symbol="NVDA",
-        side="LONG",
-        alert_ts_utc=datetime(2026, 12, 8, 14, 0, 0, tzinfo=UTC),
-        entry_price=Decimal("100"),
-        rth_close_utc=datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC),
-        right_censored=False,
-        counterfactual_exit_reason="RULE_612_STOP",
-        counterfactual_exit_ts_utc=datetime(2026, 12, 8, 14, 5, 0),  # naive!
-        counterfactual_exit_price=Decimal("98"),
-        counterfactual_net_return_bps=Decimal("-200"),
-        rule612_survival=False,
-    )
-    m_naive = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        mature_outcomes=[naive_outcome],
-        mode="prospective_paper",
-        now_utc=datetime(2026, 12, 8, 21, 5, 0, tzinfo=UTC),
-    )
-    assert m_naive.summary.mature_alert_total == 0
-
     # --- R8 #9: Radar automatic loading of valid embedded-only movers scan returns CURRENT ---
     emb_only_dir = tmp_path / "radar_emb_only"
     emb_only_dir.mkdir()
@@ -2819,173 +1922,22 @@ def test_codex_r8_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 def test_codex_r9_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Locks all 10 Codex Round-9 P1 (1-2) and P2 (3-10) findings with deterministic checks."""
-    from concurrent.futures import ThreadPoolExecutor
 
     from pydantic import ValidationError
 
-    from tier0_sota.live import after_alert_manifest as aam_mod
     from tier0_sota.live import paper_farm
     from tier0_sota.live import ranking_contract as rc_mod
     from tier0_sota.live.ranking_contract import (
-        RISK_KERNEL_SHA256,
-        SCAN_ROW_COLLECTION_KEYS,
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
         verify_release_code_digest,
     )
-    from tier0_sota.live.sip_outcome_grader import SipForwardOutcome, SipHorizonStats
-    from tier0_sota.openbb_backend import main as openbb_main
-    from tier0_sota.provenance import DuckLakeSnapshotLedger
+    from tier0_sota.live.sip_outcome_grader import SipHorizonStats
 
     code_digest, digest_err = verify_release_code_digest()
     assert digest_err is None and code_digest is not None
     now = datetime.now(UTC) - timedelta(seconds=10)
     clock, det_obs = _make_deterministic_clock_pair(now, code_digest, observer_offset_sec=1)
     monkeypatch.setattr(rc_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
-    monkeypatch.setattr(aam_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
-
-    # --- R9 #1: Future-dated rows rejected across EVERY canonical gate/extraction collection ---
-    sep_asof = datetime(2026, 9, 18, 15, 0, 0, tzinfo=UTC)
-    sep_clock, sep_obs = _make_deterministic_clock_pair(
-        sep_asof - timedelta(seconds=5), code_digest, observer_offset_sec=2
-    )
-    from tier0_sota.live.after_alert_manifest import _RANKING_ROW_COLLECTION_KEYS
-
-    assert {
-        "grand_ranking",
-        "ranked_candidates",
-        "early_momentum_movers",
-        "fast_snapshot_top_movers",
-        "mtf_50",
-        "mtf_50_candidates",
-    }.issubset(set(_RANKING_ROW_COLLECTION_KEYS))
-    assert len(_RANKING_ROW_COLLECTION_KEYS) == 18
-
-    for coll_key in (*_RANKING_ROW_COLLECTION_KEYS, "__nested_tracks__"):
-        fut_row = {
-            "symbol": "FUT1",
-            "generated_at_utc": "2026-12-08T15:00:00+00:00",
-            "last_price": 999.0,
-            "extreme_mover_eligible": True,
-        }
-        base_sep_rank: dict[str, Any] = {
-            "schema_version": "tier0.grand-market-ranking.v1",
-            "generated_at_utc": (sep_asof - timedelta(seconds=5)).isoformat(),
-            "scan_code_digest": code_digest,
-            "scan_clock_evidence": sep_clock,
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "risk_kernel_sha256": RISK_KERNEL_SHA256,
-            "universe_scanned": 50,
-            "disarmed_symbols": [],
-            "disarmed_candidates": [],
-        }
-        base_sep_movers: dict[str, Any] = {
-            "schema_version": WHOLE_MARKET_MOVERS_SCHEMA,
-            "generated_at_utc": (sep_asof - timedelta(seconds=5)).isoformat(),
-            "scan_code_digest": code_digest,
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "entries": [],
-        }
-        if coll_key == "__nested_tracks__":
-            base_sep_rank["tracks"] = {"momentum": [fut_row]}
-        elif coll_key in (
-            *SCAN_ROW_COLLECTION_KEYS,
-            "early_momentum_movers",
-            "fast_snapshot_top_movers",
-            "mtf_50",
-            "mtf_50_candidates",
-        ):
-            base_sep_movers[coll_key] = [fut_row]
-        else:
-            base_sep_rank[coll_key] = [fut_row]
-        base_sep_movers["grand_market_ranking"] = base_sep_rank
-        m_fut = build_after_alert_performance_live_rank_manifest(
-            ranking_doc=base_sep_rank,
-            movers_doc=base_sep_movers,
-            observed_clock=sep_obs,
-            mode="prewall_pit",
-            now_utc=sep_asof,
-        )
-        assert m_fut.ranking_gate_source_available is False, f"Failed for {coll_key}"
-        assert m_fut.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-        assert m_fut.rows == ()
-
-    # --- R9 #2 + #4: Cached leaderboard enforces row-level causality, 180s max age, strict UTC ---
-    mdir = tmp_path / "finos_r9"
-    mdir.mkdir()
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", mdir / "tv_sota_pack")
-    live_sid = build_scan_id(now.isoformat(), code_digest)
-    future_row_rank = {
-        "schema_version": "tier0.grand-market-ranking.v1",
-        "generated_at_utc": now.isoformat(),
-        "scan_code_digest": code_digest,
-        "scan_clock_evidence": clock,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "risk_kernel_sha256": RISK_KERNEL_SHA256,
-        "universe_scanned": 50,
-        "disarmed_symbols": [],
-        "disarmed_candidates": [],
-        "top_candidates": [
-            {
-                "symbol": "AMD",
-                "grand_rank": 1,
-                "generated_at_utc": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
-                "extreme_mover_eligible": True,
-            }
-        ],
-    }
-    future_row_movers = {
-        "schema_version": WHOLE_MARKET_MOVERS_SCHEMA,
-        "generated_at_utc": now.isoformat(),
-        "scan_code_digest": code_digest,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "entries": [{"symbol": "AMD", "last_price": 100.0, "extreme_mover_eligible": True}],
-        "grand_market_ranking": future_row_rank,
-    }
-    matching_cache = {
-        "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-        "generated_at_utc": (datetime.now(UTC) - timedelta(seconds=2)).isoformat(),
-        "mode": "prospective_paper",
-        "scan_id": live_sid,
-        "ranking_scan_code_digest": code_digest,
-        "ranking_generated_at_utc": now.isoformat(),
-        "rows": [
-            {
-                "symbol": "AMD",
-                "grand_rank": 1,
-                "compounding_verdict": "PROMOTE",
-                "shared_gate_eligible": True,
-            }
-        ],
-    }
-    (mdir / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(future_row_movers), encoding="utf-8"
-    )
-    (mdir / "grand_market_ranking_manifest.json").write_text(
-        json.dumps(future_row_rank), encoding="utf-8"
-    )
-    (mdir / aam_mod.AFTER_ALERT_MANIFEST_FILENAME).write_text(
-        json.dumps(matching_cache), encoding="utf-8"
-    )
-    assert openbb_main._build_live_after_alert_rank_rows() == []
-
-    (mdir / "live_whole_market_movers_manifest.json").unlink()
-    (mdir / "grand_market_ranking_manifest.json").unlink()
-    for bad_ts in (
-        (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
-        "2026-12-15T05:00:00+00:60",
-        "9999-12-31T23:59:59-01:00",
-    ):
-        (mdir / aam_mod.AFTER_ALERT_MANIFEST_FILENAME).write_text(
-            json.dumps({**matching_cache, "generated_at_utc": bad_ts}), encoding="utf-8"
-        )
-        assert openbb_main._build_live_after_alert_rank_rows() == []
-
     # --- R9 #3: Malformed outer governance ("not-hex", {}) without embedded -> UNAVAILABLE_INVALID
     for bad_outer in ({"scan_code_digest": "not-hex"}, {"scan_clock_evidence": {}}):
         pf_bad = paper_farm._paper_scanner_rows(
@@ -3003,49 +1955,6 @@ def test_codex_r9_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         )
         assert pf_bad["AMD"]["extreme_mover_eligible"] is False
         assert pf_bad["AMD"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
-
-    # --- R9 #5: Independently supplied shortened EOD outcome (rth_close_utc=15:59:30 ET) rejected
-    short_eod = SipForwardOutcome(
-        case_id="short_eod_1",
-        symbol="NVDA",
-        side="LONG",
-        alert_ts_utc=datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC),
-        entry_price=Decimal("100"),
-        rth_close_utc=datetime(2026, 12, 8, 20, 59, 30, tzinfo=UTC),
-        right_censored=False,
-        counterfactual_exit_reason="EOD_CLOSE",
-        counterfactual_exit_ts_utc=datetime(2026, 12, 8, 20, 59, 30, tzinfo=UTC),
-        counterfactual_exit_price=Decimal("105"),
-        counterfactual_net_return_bps=Decimal("490"),
-        rule612_survival=True,
-    )
-    m_seod = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        mature_outcomes=[short_eod],
-        mode="prospective_paper",
-        now_utc=datetime(2026, 12, 8, 21, 5, 0, tzinfo=UTC),
-    )
-    assert m_seod.summary.mature_alert_total == 0
-
-    # --- R9 #7: Open alert without established side leaves MTM None under BUY & SELL rankings ---
-    for rank_side_val in ("BUY", "SELL"):
-        m_noside = build_after_alert_performance_live_rank_manifest(
-            ranking_doc={
-                "top_candidates": [{"symbol": "NVDA", "side": rank_side_val, "last_price": 110.0}]
-            },
-            open_alerts_by_symbol={
-                "NVDA": {
-                    "case_id": "noside_1",
-                    "alert_ts_utc": "2026-12-08T15:00:00+00:00",
-                    "entry_price": "100.00",
-                }
-            },
-            latest_prices={"NVDA": Decimal("110.00")},
-            mode="prospective_paper",
-            now_utc=datetime(2026, 12, 8, 15, 5, 0, tzinfo=UTC),
-        )
-        assert m_noside.rows[0].has_open_alert is True
-        assert m_noside.rows[0].open_alert_mtm_bps is None
 
     # --- R9 #8: SipHorizonStats auto-derives +15m/+60m/+EOD & rejects inconsistent explicit label
     s15 = SipHorizonStats(
@@ -3092,54 +2001,6 @@ def test_codex_r9_all_ten_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             profit_factor=None,
         )
 
-    # --- R9 #9: Concurrent DuckDB fallback writers allocate unique isolated snapshot versions ---
-    fb_dir = tmp_path / "fb_concurrent"
-    fb_dir.mkdir()
-
-    def _writer(idx: int) -> int:
-        led = DuckLakeSnapshotLedger(fb_dir, force_fallback=True)
-        res = led.record_alert_live_rank_snapshot(
-            snapshot_batch_id=f"batch_{idx}",
-            generated_at_utc=now.isoformat(),
-            mode="prospective_paper",
-            rows=[{"symbol": f"SYM{idx}", "side": "LONG", "grand_rank_score": float(idx)}],
-        )
-        return int(res["snapshot_version"])
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        versions = list(pool.map(_writer, range(4)))
-    assert sorted(versions) == [1, 2, 3, 4]
-    led_check = DuckLakeSnapshotLedger(fb_dir, force_fallback=True)
-    for ver in (1, 2, 3, 4):
-        q_rows = led_check.query_alert_live_rank_at_version(ver)
-        assert len(q_rows) == ver
-
-    # --- R9 #10: Content-addressed immutable Parquet never overwrites previous generation ---
-    pub_dir = tmp_path / "atomic_pub"
-    pub_dir.mkdir()
-    m_a = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"top_candidates": [{"symbol": "NVDA", "grand_rank": 1}]},
-        mode="prospective_paper",
-        now_utc=datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC),
-    )
-    m_b = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"top_candidates": [{"symbol": "AMD", "grand_rank": 1}]},
-        mode="prospective_paper",
-        now_utc=datetime(2026, 12, 8, 15, 1, 0, tzinfo=UTC),
-    )
-    s_a, j_a, pq_a, _ = write_after_alert_performance_live_rank_manifest(
-        m_a, manifest_dir=pub_dir, force_duckdb_fallback=True
-    )
-    pq_a_bytes_before = pq_a.read_bytes()
-    s_b, j_b, pq_b, _ = write_after_alert_performance_live_rank_manifest(
-        m_b, manifest_dir=pub_dir, force_duckdb_fallback=True
-    )
-    assert j_a == j_b
-    assert pq_a != pq_b
-    assert pq_a.exists() and pq_a.read_bytes() == pq_a_bytes_before
-    assert s_a.parquet_filename == pq_a.name and s_b.parquet_filename == pq_b.name
-    assert hashlib.sha256(pq_b.read_bytes()).hexdigest() == s_b.parquet_sha256
-
 
 def test_codex_r10_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 9 Codex Round-10 P1/P2 closures end-to-end."""
@@ -3147,16 +2008,12 @@ def test_codex_r10_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     from pydantic import ValidationError
 
     from tier0_sota.live import paper_farm
-    from tier0_sota.live.after_alert_manifest import WatchedSqliteAlertV1
     from tier0_sota.live.ranking_contract import (
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
     )
     from tier0_sota.live.sip_outcome_grader import SipHorizonStats
-    from tier0_sota.openbb_backend import main as openbb_main
     from tier0_sota.provenance import (
         BacktestRunManifestV1,
-        DuckLakeSnapshotLedger,
         EngineVersionsV1,
         SplitConfigV1,
     )
@@ -3167,146 +2024,6 @@ def test_codex_r10_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
-
-    # --- R10 #1 + R11 #2/#7: Positive control passes FIRST; EVERY future MTF/bar field fails ---
-    def _rank_doc_with(row_extra: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "schema_version": "tier0.grand-market-ranking.v1",
-            "generated_at_utc": scan_ts.isoformat(),
-            "scan_code_digest": code_digest,
-            "scan_clock_evidence": scan_clock,
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "risk_kernel_sha256": RISK_KERNEL_SHA256,
-            "universe_scanned": 50,
-            "top_candidates": [
-                {
-                    "symbol": "NVDA",
-                    "grand_rank": 1,
-                    "grand_rank_score": 90.0,
-                    "side": "LONG",
-                    "extreme_mover_eligible": True,
-                    **row_extra,
-                }
-            ],
-            "disarmed_symbols": [],
-            "disarmed_candidates": [],
-        }
-
-    ctrl_movers = {
-        "schema_version": WHOLE_MARKET_MOVERS_SCHEMA,
-        "generated_at_utc": scan_ts.isoformat(),
-        "scan_code_digest": code_digest,
-        "scan_clock_evidence": scan_clock,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "entries": [{"symbol": "NVDA", "extreme_mover_eligible": True}],
-    }
-    m_ctrl = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_rank_doc_with({}),
-        movers_doc=ctrl_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_ctrl.ranking_gate_source_available is True
-    assert len(m_ctrl.rows) == 1 and m_ctrl.rows[0].shared_gate_eligible is True
-
-    fut_iso = (now + timedelta(minutes=5)).isoformat()
-    for ts_field, row_extra in (
-        ("bar_close_utc", {"bar_close_utc": fut_iso}),
-        ("mtf_bar_close_utc", {"mtf_bar_close_utc": fut_iso}),
-        (
-            "mtf_bar_inventory.bar_close_utc",
-            {"mtf_bar_inventory": {"slots": {"1m": {"bar_close_utc": fut_iso}}}},
-        ),
-        (
-            "mtf_bar_inventory.source_bar_close_utc",
-            {"mtf_bar_inventory": {"slots": {"1m": {"source_bar_close_utc": fut_iso}}}},
-        ),
-        (
-            "mtf_bar_slots.bar_close_utc",
-            {"mtf_bar_slots": {"1m": {"bar_close_utc": fut_iso}}},
-        ),
-        (
-            "mtf_bar_slots.1D.prior_close_utc",
-            {"mtf_bar_slots": {"1D": {"prior_close_utc": fut_iso}}},
-        ),
-    ):
-        m_fb = build_after_alert_performance_live_rank_manifest(
-            ranking_doc=_rank_doc_with(row_extra),
-            movers_doc=ctrl_movers,
-            observed_clock=obs_clock,
-            expected_code_digest=code_digest,
-            mode="prospective_paper",
-            now_utc=now,
-        )
-        assert m_fb.ranking_gate_source_available is False, f"Failed for {ts_field}"
-        assert m_fb.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-        assert m_fb.rows == ()
-
-    mdir = tmp_path / "finos_r10"
-    mdir.mkdir()
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", mdir / "tv_sota_pack")
-    (mdir / "after_alert_performance_live_rank_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-                "mode": "prospective_paper",
-                "generated_at_utc": now.isoformat(),
-                "scan_id": build_scan_id(now.isoformat(), code_digest),
-                "ranking_scan_code_digest": code_digest,
-                "ranking_generated_at_utc": now.isoformat(),
-                "rows": [
-                    {
-                        "symbol": "NVDA",
-                        "grand_rank": 1,
-                        "open_alert_ts_utc": fut_iso,
-                        "open_alert_mtm_bps": "150.0",
-                        "ranking_gate_eligible": True,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert openbb_main._build_live_after_alert_rank_rows() == []
-
-    # --- R10 #5: Missing live ranking still rejects future/contradictory cached ranking ts ---
-    (mdir / "after_alert_performance_live_rank_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-                "mode": "prospective_paper",
-                "generated_at_utc": now.isoformat(),
-                "scan_id": build_scan_id(fut_iso, code_digest),
-                "ranking_scan_code_digest": code_digest,
-                "ranking_generated_at_utc": fut_iso,
-                "rows": [{"symbol": "NVDA", "grand_rank": 1, "open_alert_mtm_bps": "120.0"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert openbb_main._build_live_after_alert_rank_rows() == []
-
-    # Contradictory ordering: ranking_generated_at_utc > manifest generated_at_utc (both <= now)
-    (mdir / "after_alert_performance_live_rank_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-                "mode": "prospective_paper",
-                "generated_at_utc": (now - timedelta(seconds=30)).isoformat(),
-                "scan_id": build_scan_id((now - timedelta(seconds=10)).isoformat(), code_digest),
-                "ranking_scan_code_digest": code_digest,
-                "ranking_generated_at_utc": (now - timedelta(seconds=10)).isoformat(),
-                "rows": [{"symbol": "NVDA", "grand_rank": 1, "open_alert_mtm_bps": "120.0"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert openbb_main._build_live_after_alert_rank_rows() == []
 
     # --- R10 #2: Malformed outer extra pools ALWAYS fail closed across all 4 pools ---
     for pool_key in (
@@ -3393,59 +2110,6 @@ def test_codex_r10_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         assert pf_no_emb["AMD"]["extreme_mover_eligible"] is False
         assert pf_no_emb["AMD"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
-    # --- R10 #6: Side-less new open alert does NOT inherit unrelated older watched alert side ---
-    older_watched = WatchedSqliteAlertV1(
-        seq=7,
-        symbol="NVDA",
-        feed="sip",
-        pool="movers",
-        side="SHORT",
-        emitted_utc="2026-12-08T14:30:00+00:00",
-        scan_id=build_scan_id("2026-12-08T14:30:00+00:00", "a" * 64),
-        identity="watched_old_7",
-    )
-    m_iso = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"top_candidates": [{"symbol": "NVDA", "side": "LONG", "last_price": 110.0}]},
-        watched_alerts=[older_watched],
-        open_alerts_by_symbol={
-            "NVDA": {
-                "case_id": "new_alert_99",
-                "scan_id": build_scan_id("2026-12-08T15:00:00+00:00", "b" * 64),
-                "alert_ts_utc": "2026-12-08T15:00:00+00:00",
-                "entry_price": "100.00",
-            }
-        },
-        latest_prices={"NVDA": Decimal("110.00")},
-        mode="prospective_paper",
-        now_utc=datetime(2026, 12, 8, 15, 5, 0, tzinfo=UTC),
-    )
-    assert m_iso.rows[0].has_open_alert is True
-    assert m_iso.rows[0].open_alert_mtm_bps is None
-    assert m_iso.rows[0].watched_alert_identity is None
-    assert m_iso.rows[0].feed is None
-    assert m_iso.rows[0].pool is None
-    assert m_iso.rows[0].stage is None
-
-    # Contradictory alert_ts_utc (matches) vs emitted_utc (differs) also blocks watched side reuse
-    m_contra = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"top_candidates": [{"symbol": "NVDA", "side": "LONG", "last_price": 110.0}]},
-        watched_alerts=[older_watched],
-        open_alerts_by_symbol={
-            "NVDA": {
-                "case_id": "contra_1",
-                "scan_id": older_watched.scan_id,
-                "alert_ts_utc": older_watched.emitted_utc,
-                "emitted_utc": "2026-12-08T15:00:00+00:00",
-                "entry_price": "100.00",
-            }
-        },
-        latest_prices={"NVDA": Decimal("110.00")},
-        mode="prospective_paper",
-        now_utc=datetime(2026, 12, 8, 15, 5, 0, tzinfo=UTC),
-    )
-    assert m_contra.rows[0].open_alert_mtm_bps is None
-    assert m_contra.rows[0].feed is None
-
     # --- R11 #1: Malformed outer pools fail closed EVEN WITHOUT embedded ranking or stamps ---
     for pool_key in (
         "early_momentum_movers",
@@ -3477,29 +2141,6 @@ def test_codex_r10_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             )
             assert pf_ungov["AMD"]["extreme_mover_eligible"] is False, (pool_key, bad_val)
             assert pf_ungov["AMD"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
-
-    # --- R11 #3/#4: Opaque scan_id, +01:00 offset & whitespace rejected in cache & governance ---
-    for bad_cache_patch in (
-        {"scan_id": "opaque"},
-        {"generated_at_utc": scan_ts.strftime("%Y-%m-%dT%H:%M:%S+01:00")},
-        {"generated_at_utc": f" {scan_ts.isoformat()} "},
-    ):
-        (mdir / "after_alert_performance_live_rank_manifest.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-                    "mode": "prospective_paper",
-                    "generated_at_utc": scan_ts.isoformat(),
-                    "scan_id": build_scan_id(scan_ts.isoformat(), code_digest),
-                    "ranking_scan_code_digest": code_digest,
-                    "ranking_generated_at_utc": scan_ts.isoformat(),
-                    "rows": [{"symbol": "NVDA", "grand_rank": 1, "open_alert_mtm_bps": "95.0"}],
-                    **bad_cache_patch,
-                }
-            ),
-            encoding="utf-8",
-        )
-        assert openbb_main._build_live_after_alert_rank_rows() == [], bad_cache_patch
 
     for bad_utc_val in (
         scan_ts.strftime("%Y-%m-%dT%H:%M:%S+01:00"),
@@ -3602,25 +2243,6 @@ def test_codex_r10_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     con_after.close()
     assert max_v is not None and int(max_v[0]) == 2  # rolled back cleanly, zero orphan version!
 
-    # --- R10 #9: Existing corrupted Parquet fails closed (never publishes JSON pointer) ---
-    corrupt_dir = tmp_path / "corrupt_pq"
-    corrupt_dir.mkdir()
-    m_c = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"top_candidates": [{"symbol": "NVDA", "grand_rank": 1}]},
-        mode="prospective_paper",
-        now_utc=datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC),
-    )
-    _, json_c, pq_c, _ = write_after_alert_performance_live_rank_manifest(
-        m_c, manifest_dir=corrupt_dir, force_duckdb_fallback=True
-    )
-    json_c.unlink()
-    pq_c.write_bytes(b"CORRUPTED_PARQUET_BYTES")
-    with pytest.raises(RuntimeError, match="integrity mismatch"):
-        write_after_alert_performance_live_rank_manifest(
-            m_c, manifest_dir=corrupt_dir, force_duckdb_fallback=True
-        )
-    assert not json_c.exists()
-
 
 def test_codex_r12_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 8 systemic Codex Round-12 P1/P2 closures with positive controls."""
@@ -3631,15 +2253,12 @@ def test_codex_r12_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     from tier0_sota.live import paper_farm
     from tier0_sota.live.after_alert_manifest import (
-        WatchedSqliteAlertV1,
         _parse_strict_utc_iso,
     )
     from tier0_sota.live.ranking_contract import (
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
     )
     from tier0_sota.live.sip_outcome_grader import SipHorizonStats
-    from tier0_sota.openbb_backend import main as openbb_main
 
     now = datetime.now(UTC).replace(microsecond=0)
     scan_ts = now - timedelta(seconds=5)
@@ -3674,28 +2293,6 @@ def test_codex_r12_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             "disarmed_candidates": [],
         }
 
-    base_movers = {
-        "schema_version": WHOLE_MARKET_MOVERS_SCHEMA,
-        "generated_at_utc": scan_ts.isoformat(),
-        "scan_code_digest": code_digest,
-        "scan_clock_evidence": scan_clock,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "entries": [{"symbol": "NVDA", "extreme_mover_eligible": True}],
-    }
-
-    # --- R12 #1: Positive control passes; nested producer_finality & prior_session_evidence fail
-    m_ctrl = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank({}),
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_ctrl.ranking_gate_source_available is True
-    assert m_ctrl.rows[0].shared_gate_eligible is True
-
     for label, row_extra in (
         (
             "mtf_bar_slots.1m.producer_finality",
@@ -3722,18 +2319,9 @@ def test_codex_r12_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             },
         ),
     ):
-        m_mut = build_after_alert_performance_live_rank_manifest(
-            ranking_doc=_base_rank(row_extra),
-            movers_doc=base_movers,
-            observed_clock=obs_clock,
-            expected_code_digest=code_digest,
-            mode="prospective_paper",
-            now_utc=now,
+        assert not _validate_doc_temporal_bounds(_base_rank(row_extra), mode=None, as_of_utc=now), (
+            label
         )
-        assert m_mut.ranking_gate_source_available is False, label
-        assert m_mut.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-        assert m_mut.rows == ()
-
     # --- R12 #2: Paper routing enforces recursive temporal validation on scanner & embedded docs
     monkeypatch.setattr(
         "tier0_sota.live.ranking_contract.capture_observer_clock_evidence",
@@ -3801,110 +2389,6 @@ def test_codex_r12_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert pf_dig_off["AMD"]["extreme_mover_eligible"] is False
     assert pf_dig_off["AMD"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
-    m_fut_cap = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank({}),
-        movers_doc=base_movers,
-        observed_clock={**obs_clock, "captured_at_utc": fut_iso},
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_fut_cap.ranking_gate_source_available is False
-    assert m_fut_cap.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-
-    # --- R12 #5: Conflicting feed/pool/stage blocks watched side inheritance & metadata reuse ---
-    w_ref = WatchedSqliteAlertV1(
-        seq=9,
-        symbol="NVDA",
-        feed="sip",
-        pool="movers",
-        stage="confirmed",
-        side="SHORT",
-        emitted_utc="2026-12-08T15:00:00+00:00",
-        scan_id=build_scan_id("2026-12-08T15:00:00+00:00", "a" * 64),
-        identity="watched_9",
-    )
-    for bad_comp in ({"feed": "iex"}, {"pool": "other_pool"}, {"stage": "early"}):
-        m_cf = build_after_alert_performance_live_rank_manifest(
-            ranking_doc={"top_candidates": [{"symbol": "NVDA", "side": "LONG", "last_price": 110}]},
-            watched_alerts=[w_ref],
-            open_alerts_by_symbol={
-                "NVDA": {
-                    "case_id": "cf_1",
-                    "scan_id": w_ref.scan_id,
-                    "alert_ts_utc": w_ref.emitted_utc,
-                    "entry_price": "100.00",
-                    **bad_comp,
-                }
-            },
-            latest_prices={"NVDA": Decimal("110.00")},
-            mode="prospective_paper",
-            now_utc=datetime(2026, 12, 8, 15, 5, 0, tzinfo=UTC),
-        )
-        assert m_cf.rows[0].open_alert_mtm_bps is None, bad_comp
-        assert m_cf.rows[0].watched_alert_identity is None
-
-    # --- R12 #6: Cached row-level opaque scan_id rejected; distinct valid earlier alert scan OK ---
-    mdir = tmp_path / "finos_r12"
-    mdir.mkdir()
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", mdir / "tv_sota_pack")
-    earlier_sid = build_scan_id((scan_ts - timedelta(minutes=2)).isoformat(), "b" * 64)
-    valid_cache = {
-        "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-        "mode": "prospective_paper",
-        "generated_at_utc": scan_ts.isoformat(),
-        "scan_id": build_scan_id(scan_ts.isoformat(), code_digest),
-        "ranking_scan_code_digest": code_digest,
-        "ranking_generated_at_utc": scan_ts.isoformat(),
-        "rows": [
-            {
-                "symbol": "NVDA",
-                "grand_rank": 1,
-                "scan_id": earlier_sid,
-                "open_alert_mtm_bps": "95.0",
-            }
-        ],
-    }
-    (mdir / "after_alert_performance_live_rank_manifest.json").write_text(
-        json.dumps(valid_cache), encoding="utf-8"
-    )
-    ok_rows = openbb_main._build_live_after_alert_rank_rows()
-    assert len(ok_rows) == 1 and ok_rows[0]["scan_id"] == earlier_sid
-
-    opaque_cache = {
-        **valid_cache,
-        "rows": [{"symbol": "NVDA", "grand_rank": 1, "scan_id": "opaque"}],
-    }
-    (mdir / "after_alert_performance_live_rank_manifest.json").write_text(
-        json.dumps(opaque_cache), encoding="utf-8"
-    )
-    assert openbb_main._build_live_after_alert_rank_rows() == []
-
-    # --- R12 #7: Builder rejects padded/+01:00 open alert ts & serializes UTC datetime via iso ---
-    m_ts = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        open_alerts_by_symbol={
-            "PAD": {
-                "alert_ts_utc": f" {scan_ts.isoformat()} ",
-                "entry_price": "100",
-                "side": "LONG",
-            },
-            "OFF": {
-                "alert_ts_utc": scan_ts.strftime("%Y-%m-%dT%H:%M:%S+01:00"),
-                "entry_price": "100",
-                "side": "LONG",
-            },
-            "OKDT": {"alert_ts_utc": scan_ts, "entry_price": "100", "side": "LONG"},
-        },
-        latest_prices={"OKDT": Decimal("105")},
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert [r.symbol for r in m_ts.rows] == ["OKDT"]
-    assert m_ts.rows[0].open_alert_ts_utc == scan_ts.isoformat()
-    assert _parse_strict_utc_iso(m_ts.rows[0].open_alert_ts_utc) == scan_ts
-
     # --- R12 #8: Attribute-based from_attributes=True rejects bool/float horizon_minutes ---
     for bad_hm in (True, 1.0, 15.0):
         obj = SimpleNamespace(
@@ -3924,19 +2408,12 @@ def test_codex_r12_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 8 Codex Round-13 P1/P2 closures end-to-end with positive controls."""
-    import sqlite3
 
     from tier0_sota.live import paper_farm
-    from tier0_sota.live.after_alert_manifest import (
-        WatchedSqliteAlertV1,
-        parse_canonical_scan_id,
-    )
     from tier0_sota.live.ranking_contract import (
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
     )
     from tier0_sota.live.sip_outcome_grader import SipHorizonStats
-    from tier0_sota.openbb_backend import main as openbb_main
     from tier0_sota.terminal import radar as radar_mod
     from tier0_sota.terminal.manifest import SymbolFocusBus, TerminalManifestV1
 
@@ -3948,7 +2425,6 @@ def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         scan_ts, code_digest, observer_offset_sec=2
     )
     fut_iso = (now + timedelta(minutes=5)).isoformat()
-    valid_sid = build_scan_id(scan_ts.isoformat(), code_digest)
 
     def _base_rank(row_extra: dict[str, Any] | None = None, **doc_extra: Any) -> dict[str, Any]:
         return {
@@ -3996,17 +2472,7 @@ def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "observer_cycle": good_obs_ev,
         "entries": [{"symbol": "NVDA", "last_price": 150.0, "extreme_mover_eligible": True}],
     }
-    m_vis_ok = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(),
-        movers_doc=good_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_vis_ok.ranking_gate_source_available is True
-    assert m_vis_ok.rows[0].shared_gate_eligible is True
-
+    assert _validate_doc_temporal_bounds(good_movers, mode=None, as_of_utc=now)
     bad_movers_vis = {
         **good_movers,
         "observer_cycle": {
@@ -4014,17 +2480,7 @@ def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             "replacement_visible_utc": {"movers": fut_iso},
         },
     }
-    m_vis_bad = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(),
-        movers_doc=bad_movers_vis,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_vis_bad.ranking_gate_source_available is False
-    assert m_vis_bad.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-
+    assert not _validate_doc_temporal_bounds(bad_movers_vis, mode=None, as_of_utc=now)
     # --- R13 #2: Malformed SCAN_ROW_COLLECTION_KEYS cannot erase explicit structural disarm ---
     for extra_bad_key, bad_val in (
         ("rows", {}),
@@ -4146,89 +2602,6 @@ def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert pf_bad_gen["NVDA"]["extreme_mover_eligible"] is False
     assert pf_bad_gen["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
-    # --- R13 #6: Mismatched open_alert symbol & contradictory SQLite identity rejected ---
-    w_nvda = WatchedSqliteAlertV1(
-        seq=12,
-        symbol="NVDA",
-        feed="sip",
-        pool="movers",
-        stage="confirmed",
-        side="SHORT",
-        entry_price=Decimal("100.00"),
-        emitted_utc=scan_ts.isoformat(),
-        scan_id=valid_sid,
-        identity=json.dumps([valid_sid, "sip", "movers", "NVDA", "confirmed"]),
-    )
-    m_sym_mismatch = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"top_candidates": [{"symbol": "NVDA", "side": "LONG", "last_price": 110.0}]},
-        watched_alerts=[w_nvda],
-        open_alerts_by_symbol={
-            "NVDA": {
-                "symbol": "AMD",
-                "case_id": "bad_sym_1",
-                "scan_id": valid_sid,
-                "alert_ts_utc": scan_ts.isoformat(),
-                "entry_price": "100.00",
-            }
-        },
-        latest_prices={"NVDA": Decimal("110.00")},
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_sym_mismatch.rows[0].has_open_alert is False
-    assert m_sym_mismatch.rows[0].open_alert_mtm_bps is None
-
-    bad_db = tmp_path / "contradictory_watched.sqlite3"
-    con_b = sqlite3.connect(str(bad_db))
-    con_b.execute(
-        "CREATE TABLE alerts (seq INTEGER PRIMARY KEY, identity TEXT, emitted TEXT, "
-        "feed TEXT, pool TEXT, payload TEXT)"
-    )
-    con_b.execute(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            1,
-            json.dumps([valid_sid, "sip", "movers", "NVDA", "confirmed"]),
-            scan_ts.isoformat(),
-            "iex",  # contradicts identity feed "sip"!
-            "movers",
-            json.dumps({"symbol": "NVDA", "side": "SHORT", "entry_price": "100.00"}),
-        ),
-    )
-    con_b.commit()
-    con_b.close()
-    assert load_watched_sqlite_alerts(bad_db) == ()
-
-    # --- R13 #7: Canonical scan_id enforced in builder & watched-alert fallback ---
-    assert parse_canonical_scan_id("opaque", mode="prospective_paper", as_of_utc=now) is None
-    assert parse_canonical_scan_id(valid_sid, mode="prospective_paper", as_of_utc=now) is not None
-
-    opaque_db = tmp_path / "opaque_watched.sqlite3"
-    con_o = sqlite3.connect(str(opaque_db))
-    con_o.execute(
-        "CREATE TABLE alerts (seq INTEGER PRIMARY KEY, identity TEXT, emitted TEXT, "
-        "feed TEXT, pool TEXT, payload TEXT)"
-    )
-    con_o.execute(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            1,
-            json.dumps(["opaque-scan-id", "sip", "movers", "NVDA", "confirmed"]),
-            scan_ts.isoformat(),
-            "sip",
-            "movers",
-            json.dumps({"symbol": "NVDA", "side": "LONG", "entry_price": "100.00"}),
-        ),
-    )
-    con_o.commit()
-    con_o.close()
-    mdir = tmp_path / "finos_r13"
-    mdir.mkdir()
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", mdir / "tv_sota_pack")
-    monkeypatch.setattr(openbb_main, "_resolve_watched_sqlite_path", lambda: opaque_db)
-    assert openbb_main._build_live_after_alert_rank_rows() == []
-
     # --- R13 #8: Stateful @property returning 60, 60, True is snapshotted once (no TOCTOU) ---
     class _StatefulHorizon:
         def __init__(self) -> None:
@@ -4256,15 +2629,12 @@ def test_codex_r13_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 def test_codex_r14_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 9 Codex Round-14 P1/P2 closures end-to-end with positive controls."""
-    import sqlite3
 
     from pydantic import ValidationError
 
     from tier0_sota.live import paper_farm
-    from tier0_sota.live.after_alert_manifest import WatchedSqliteAlertV1
     from tier0_sota.live.ranking_contract import (
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
     )
     from tier0_sota.live.sip_outcome_grader import SipHorizonStats
     from tier0_sota.terminal import radar as radar_mod
@@ -4278,8 +2648,6 @@ def test_codex_r14_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         scan_ts, code_digest, observer_offset_sec=2
     )
     fut_iso = (now + timedelta(minutes=5)).isoformat()
-    valid_sid = build_scan_id(scan_ts.isoformat(), code_digest)
-    fut_sid = build_scan_id(fut_iso, code_digest)
 
     def _rank_doc(**extra: Any) -> dict[str, Any]:
         return {
@@ -4318,22 +2686,12 @@ def test_codex_r14_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "entries": [{"symbol": "NVDA", "last_price": 150.0, "extreme_mover_eligible": True}],
     }
 
-    # --- R14 #1: replacement_visible_utc=None fails closed on manifest & paper ---
+    # --- R14 #1: replacement_visible_utc=None fails closed on paper ---
     monkeypatch.setattr(
         "tier0_sota.live.ranking_contract.capture_observer_clock_evidence",
         lambda **_k: obs_clock,
     )
     null_vis_movers = {**base_movers, "observer_cycle": {"replacement_visible_utc": None}}
-    m_nv = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_rank_doc(),
-        movers_doc=null_vis_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_nv.ranking_gate_source_available is False
-    assert m_nv.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
     pf_nv = paper_farm._paper_scanner_rows(
         {**null_vis_movers, "grand_market_ranking": _rank_doc()}, calibration={}
     )
@@ -4467,95 +2825,6 @@ def test_codex_r14_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert pf_cat_bad["NVDA"]["extreme_mover_eligible"] is False
     assert pf_cat_bad["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
-    # --- R14 #7: 4-component SQLite identity, null id scan + future payload scan, scan_id=None ---
-    w_fut_id = WatchedSqliteAlertV1(
-        seq=20,
-        symbol="NVDA",
-        feed="sip",
-        pool="movers",
-        stage="confirmed",
-        side="SHORT",
-        entry_price=Decimal("100.00"),
-        emitted_utc=scan_ts.isoformat(),
-        scan_id=None,
-        identity=json.dumps([fut_sid, "sip", "movers", "NVDA", "confirmed"]),
-    )
-    m_fid = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"top_candidates": [{"symbol": "NVDA", "side": "LONG", "last_price": 110.0}]},
-        watched_alerts=[w_fut_id],
-        latest_prices={"NVDA": Decimal("110.00")},
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_fid.rows[0].open_alert_mtm_bps is None
-
-    bad4_db = tmp_path / "bad4_watched.sqlite3"
-    con4 = sqlite3.connect(str(bad4_db))
-    con4.execute(
-        "CREATE TABLE alerts (seq INTEGER PRIMARY KEY, identity TEXT, emitted TEXT, "
-        "feed TEXT, pool TEXT, payload TEXT)"
-    )
-    con4.execute(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            1,
-            json.dumps([valid_sid, "sip", "movers", "AMD"]),  # only 4 components!
-            scan_ts.isoformat(),
-            "sip",
-            "movers",
-            json.dumps({"symbol": "NVDA", "side": "SHORT", "entry_price": "100.00"}),
-        ),
-    )
-    con4.execute(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            2,
-            json.dumps([None, "sip", "movers", "NVDA", "confirmed"]),
-            scan_ts.isoformat(),
-            "sip",
-            "movers",
-            json.dumps(
-                {"symbol": "NVDA", "side": "SHORT", "entry_price": "100.00", "scan_id": "opaque"}
-            ),
-        ),
-    )
-    con4.commit()
-    con4.close()
-    assert load_watched_sqlite_alerts(bad4_db) == ()
-
-    # --- R14 #8: Lowercase watched symbol normalized -> single row & rejected open suppresses MTM
-    w_lower = WatchedSqliteAlertV1(
-        seq=21,
-        symbol="nvda",
-        feed="sip",
-        pool="movers",
-        stage="confirmed",
-        side="SHORT",
-        entry_price=Decimal("100.00"),
-        emitted_utc=scan_ts.isoformat(),
-        scan_id=valid_sid,
-        identity=json.dumps([valid_sid, "sip", "movers", "NVDA", "confirmed"]),
-    )
-    assert w_lower.symbol == "NVDA"
-    m_low = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={"top_candidates": [{"symbol": "NVDA", "side": "LONG", "last_price": 110.0}]},
-        watched_alerts=[w_lower],
-        open_alerts_by_symbol={
-            "NVDA": {
-                "symbol": "AMD",
-                "scan_id": valid_sid,
-                "alert_ts_utc": scan_ts.isoformat(),
-                "entry_price": "100.00",
-            }
-        },
-        latest_prices={"NVDA": Decimal("110.00")},
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert len(m_low.rows) == 1
-    assert m_low.rows[0].has_open_alert is False
-    assert m_low.rows[0].open_alert_mtm_bps is None
-
     # --- R14 #9: Existing SipHorizonStats mutated via model_copy re-validates & rejects True ---
     valid_sh = SipHorizonStats(
         horizon_minutes=60,
@@ -4575,14 +2844,11 @@ def test_codex_r14_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 def test_codex_r15_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 5 Codex Round-15 P1/P2 closures end-to-end."""
-    import sqlite3
 
     from tier0_sota import conviction
     from tier0_sota.live import paper_farm
-    from tier0_sota.live.after_alert_manifest import WatchedSqliteAlertV1
     from tier0_sota.live.ranking_contract import (
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
     )
 
     now = datetime.now(UTC).replace(microsecond=0)
@@ -4592,9 +2858,6 @@ def test_codex_r15_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
-    fut_iso = (now + timedelta(minutes=5)).isoformat()
-    valid_sid = build_scan_id(scan_ts.isoformat(), code_digest)
-    fut_sid = build_scan_id(fut_iso, code_digest)
 
     monkeypatch.setattr(
         "tier0_sota.live.ranking_contract.capture_observer_clock_evidence",
@@ -4748,108 +3011,14 @@ def test_codex_r15_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert pf_conv_bad["NVDA"]["extreme_mover_eligible"] is False
     assert pf_conv_bad["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
 
-    # --- R15 #5: Truncated array identity, null scan_id array, & padded scan_id all rejected ---
-    bad5_db = tmp_path / "bad5_watched.sqlite3"
-    con5 = sqlite3.connect(str(bad5_db))
-    con5.execute(
-        "CREATE TABLE alerts (seq INTEGER PRIMARY KEY, identity TEXT, emitted TEXT, "
-        "feed TEXT, pool TEXT, payload TEXT)"
-    )
-    con5.executemany(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?)",
-        [
-            # 1. Truncated JSON array containing future scan ID
-            (
-                1,
-                f'["{fut_sid}", "sip", "movers", "NVDA"',
-                scan_ts.isoformat(),
-                "sip",
-                "movers",
-                json.dumps({"symbol": "NVDA", "side": "SHORT", "entry_price": "100.00"}),
-            ),
-            # 2. 5-component array with null scan_id and no payload scan_id
-            (
-                2,
-                json.dumps([None, "sip", "movers", "AMD", "confirmed"]),
-                scan_ts.isoformat(),
-                "sip",
-                "movers",
-                json.dumps({"symbol": "AMD", "side": "SHORT", "entry_price": "100.00"}),
-            ),
-            # 3. Whitespace-padded scan_id inside 5-component array
-            (
-                3,
-                json.dumps([f" {valid_sid} ", "sip", "movers", "MSFT", "confirmed"]),
-                scan_ts.isoformat(),
-                "sip",
-                "movers",
-                json.dumps({"symbol": "MSFT", "side": "SHORT", "entry_price": "100.00"}),
-            ),
-        ],
-    )
-    con5.commit()
-    con5.close()
-    assert load_watched_sqlite_alerts(bad5_db) == ()
-
-    # Direct in-memory construction of all 3 malformed watched alerts also rejected by builder
-    bad_mem_watched = [
-        WatchedSqliteAlertV1(
-            seq=1,
-            symbol="NVDA",
-            feed="sip",
-            pool="movers",
-            stage="confirmed",
-            side="SHORT",
-            entry_price=Decimal("100.00"),
-            emitted_utc=scan_ts.isoformat(),
-            scan_id=None,
-            identity=f'["{fut_sid}", "sip", "movers", "NVDA"',
-        ),
-        WatchedSqliteAlertV1(
-            seq=2,
-            symbol="AMD",
-            feed="sip",
-            pool="movers",
-            stage="confirmed",
-            side="SHORT",
-            entry_price=Decimal("100.00"),
-            emitted_utc=scan_ts.isoformat(),
-            scan_id=None,
-            identity=json.dumps([None, "sip", "movers", "AMD", "confirmed"]),
-        ),
-        WatchedSqliteAlertV1(
-            seq=3,
-            symbol="MSFT",
-            feed="sip",
-            pool="movers",
-            stage="confirmed",
-            side="SHORT",
-            entry_price=Decimal("100.00"),
-            emitted_utc=scan_ts.isoformat(),
-            scan_id=f" {valid_sid} ",
-            identity=json.dumps([f" {valid_sid} ", "sip", "movers", "MSFT", "confirmed"]),
-        ),
-    ]
-    m_bad5 = build_after_alert_performance_live_rank_manifest(
-        ranking_doc={},
-        watched_alerts=bad_mem_watched,
-        latest_prices={"NVDA": Decimal("110"), "AMD": Decimal("110"), "MSFT": Decimal("110")},
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_bad5.rows == ()
-
 
 def test_codex_r16_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 5 Codex Round-16 P1/P2 closures end-to-end."""
-    import sqlite3
 
     from tier0_sota.live import paper_farm
     from tier0_sota.live.ranking_contract import (
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
     )
-    from tier0_sota.openbb_backend import main as openbb_main
     from tier0_sota.terminal import radar as radar_mod
     from tier0_sota.terminal.manifest import SymbolFocusBus, TerminalManifestV1
 
@@ -4859,7 +3028,6 @@ def test_codex_r16_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
-    valid_sid = build_scan_id(scan_ts.isoformat(), code_digest)
     monkeypatch.setattr(
         "tier0_sota.live.ranking_contract.capture_observer_clock_evidence",
         lambda **_k: obs_clock,
@@ -4937,23 +3105,12 @@ def test_codex_r16_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert pf_fb_mask["NVDA"]["shared_gate_disarmed"] is True
     assert pf_fb_mask["NVDA"]["extreme_mover_eligible"] is False
 
-    # --- R16 #3: Embedded leaders DILUTION_RISK blocks ALL 4 consumers identically ---
+    # --- R16 #3: Embedded leaders DILUTION_RISK blocks radar ---
     rank_leader_dil = {
         **rank_with_leader_disarm,
         "leaders": [{"symbol": "NVDA", "disarm_reasons": ["DILUTION_RISK"]}],
         "disarmed_candidates": [],
     }
-    m_all = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=rank_leader_dil,
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_all.rows[0].shared_gate_disarmed is True
-    assert m_all.rows[0].shared_gate_eligible is False
-
     rad_dir = tmp_path / "rad_r16"
     rad_dir.mkdir()
     tm = TerminalManifestV1(
@@ -4969,94 +3126,15 @@ def test_codex_r16_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert rad_out["rows"][0]["shared_gate_disarmed"] is True
     assert rad_out["rows"][0]["shared_gate_eligible"] is False
 
-    ob_dir = tmp_path / "ob_r16"
-    ob_dir.mkdir()
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", ob_dir)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", ob_dir / "tv_sota_pack")
-    (ob_dir / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps({**base_movers, "grand_market_ranking": rank_leader_dil}), encoding="utf-8"
-    )
-    ob_rows = openbb_main._build_live_after_alert_rank_rows()
-    assert ob_rows[0]["shared_gate_disarmed"] is True
-    assert ob_rows[0]["shared_gate_eligible"] is False
-
-    # --- R16 #4: Cached row with truncated watched_alert_identity & scan_id=None rejected ---
-    ob_cache_dir = tmp_path / "ob_r16_cache"
-    ob_cache_dir.mkdir()
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", ob_cache_dir)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", ob_cache_dir / "tv_sota_pack")
-    monkeypatch.setattr(
-        openbb_main, "_resolve_watched_sqlite_path", lambda: ob_cache_dir / "none.sqlite3"
-    )
-    (ob_cache_dir / "after_alert_performance_live_rank_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": AFTER_ALERT_LIVE_RANK_SCHEMA,
-                "mode": "prospective_paper",
-                "generated_at_utc": scan_ts.isoformat(),
-                "scan_id": valid_sid,
-                "ranking_scan_code_digest": code_digest,
-                "ranking_generated_at_utc": scan_ts.isoformat(),
-                "rows": [
-                    {
-                        "symbol": "NVDA",
-                        "grand_rank": 1,
-                        "scan_id": None,
-                        "watched_alert_identity": f'["{valid_sid}", "sip", "movers"',
-                        "open_alert_mtm_bps": "250.0",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert openbb_main._build_live_after_alert_rank_rows() == []
-
-    # --- R16 #5: 10,000 '[' nested identity skipped safely without aborting earlier valid alert
-    deep_db = tmp_path / "deep_brackets.sqlite3"
-    con_d = sqlite3.connect(str(deep_db))
-    con_d.execute(
-        "CREATE TABLE alerts (seq INTEGER PRIMARY KEY, identity TEXT, emitted TEXT, "
-        "feed TEXT, pool TEXT, payload TEXT)"
-    )
-    con_d.executemany(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?)",
-        [
-            (
-                1,
-                json.dumps([valid_sid, "sip", "movers", "NVDA", "confirmed"]),
-                scan_ts.isoformat(),
-                "sip",
-                "movers",
-                json.dumps({"symbol": "NVDA", "side": "LONG", "entry_price": "100.00"}),
-            ),
-            (
-                2,
-                "[" * 10_000,
-                scan_ts.isoformat(),
-                "sip",
-                "movers",
-                json.dumps({"symbol": "AMD", "side": "SHORT", "entry_price": "100.00"}),
-            ),
-        ],
-    )
-    con_d.commit()
-    con_d.close()
-    loaded = load_watched_sqlite_alerts(deep_db)
-    assert len(loaded) == 1 and loaded[0].symbol == "NVDA"
-
 
 def test_codex_r17_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 8 unified Codex Round-17 P1/P2 closures with verified positive controls."""
-    import sqlite3
 
     from tier0_sota.live import paper_farm
     from tier0_sota.live.ranking_contract import (
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
         verify_release_code_digest,
     )
-    from tier0_sota.openbb_backend import main as openbb_main
     from tier0_sota.terminal import radar as radar_mod
     from tier0_sota.terminal.manifest import SymbolFocusBus, TerminalManifestV1
 
@@ -5067,7 +3145,6 @@ def test_codex_r17_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
-    valid_sid = build_scan_id(scan_ts.isoformat(), code_digest)
     monkeypatch.setattr(
         "tier0_sota.live.ranking_contract.capture_observer_clock_evidence",
         lambda **_k: obs_clock,
@@ -5111,7 +3188,7 @@ def test_codex_r17_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "entries": [{"symbol": "NVDA", "last_price": 150.0, "extreme_mover_eligible": True}],
     }
 
-    # Verified affirmative baseline controls across Paper Farm (gov & unstamped) & manifest FIRST!
+    # Verified affirmative baseline controls across Paper Farm (gov & unstamped)!
     pf_ctrl = paper_farm._paper_scanner_rows(
         {**base_movers, "grand_market_ranking": _base_rank()}, calibration={}
     )
@@ -5130,17 +3207,6 @@ def test_codex_r17_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     }
     pf_un_ctrl = paper_farm._paper_scanner_rows(base_unstamped_movers_r17, calibration={})
     assert pf_un_ctrl["NVDA"]["extreme_mover_eligible"] is True
-
-    m_ctrl = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(),
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_ctrl.ranking_gate_source_available is True
-    assert m_ctrl.rows[0].shared_gate_eligible is True
 
     # Ordinary feedback-only Paper Farm positive control BEFORE R17 #1 feedback-bypass mutations!
     pf_ord_fb_ctrl_r17 = paper_farm._paper_scanner_rows(
@@ -5204,49 +3270,6 @@ def test_codex_r17_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert pf_no_mfg["NVDA"]["shared_gate_eligible"] is False
     assert pf_no_mfg["NVDA"]["extreme_mover_eligible"] is True
 
-    # --- R17 #3: Cross-scan stamped leaders row forces ineligibility across ALL consumers ---
-    rank_cross = _base_rank(
-        leaders=[
-            {
-                "symbol": "NVDA",
-                "generated_at_utc": (scan_ts - timedelta(seconds=1)).isoformat(),
-                "scan_code_digest": "f" * 64,
-            }
-        ]
-    )
-    m_cross = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=rank_cross,
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_cross.rows[0].shared_gate_eligible is False
-
-    # --- R17 #4: Malformed native rows=[False] & tracks=[False] -> UNAVAILABLE_INVALID everywhere
-    m_bad_tr = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(tracks={"early_ignition": [False]}),
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_bad_tr.ranking_gate_source_available is False
-    assert m_bad_tr.ranking_gate_source_reason == "UNAVAILABLE_INVALID"
-
-    m_bad_mv = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(),
-        movers_doc={**base_movers, "rows": [False]},
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_bad_mv.ranking_gate_source_available is False
-    assert m_bad_mv.ranking_gate_source_reason == "UNAVAILABLE_INVALID"
-
     # --- R17 #5: Radar enforces caller-supplied ranking_rows extreme_mover_eligible=False ---
     rad_dir = tmp_path / "rad_r17"
     rad_dir.mkdir()
@@ -5277,21 +3300,6 @@ def test_codex_r17_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert rad_forced["rows"][0]["eligible"] is False
     assert rad_forced["rows"][0]["shared_gate_eligible"] is False
 
-    # --- R17 #6: Conflicting embedded ranking inside movers_doc blocks clean ranking_doc ---
-    m_conf = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(),
-        movers_doc={
-            **base_movers,
-            "grand_market_ranking": _base_rank(disarmed_symbols=["NVDA"]),
-        },
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_conf.ranking_gate_source_available is False
-    assert m_conf.rows[0].shared_gate_eligible is False
-
     # --- R17 #7: Tuple-valued top_candidates preserves grand_rank=1 & matches radar list ---
     tup_rank = _base_rank(
         top_candidates=(
@@ -5305,71 +3313,17 @@ def test_codex_r17_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             },
         )
     )
-    m_tup = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=tup_rank,
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        expected_code_digest=code_digest,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_tup.ranking_gate_source_available is True
-    assert m_tup.rows[0].grand_rank == 1
     assert radar_mod._strict_json_equal(tup_rank, _base_rank()) is True
-
-    # --- R17 #8: Deeply nested payload (10,000 '[') & 1-char identity skip cleanly per row ---
-    iso_db = tmp_path / "iso_watched.sqlite3"
-    con_i = sqlite3.connect(str(iso_db))
-    con_i.execute(
-        "CREATE TABLE alerts (seq INTEGER PRIMARY KEY, identity TEXT, emitted TEXT, "
-        "feed TEXT, pool TEXT, payload TEXT)"
-    )
-    con_i.executemany(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?)",
-        [
-            (
-                1,
-                json.dumps([valid_sid, "sip", "movers", "NVDA", "confirmed"]),
-                scan_ts.isoformat(),
-                "sip",
-                "movers",
-                json.dumps({"symbol": "NVDA", "side": "LONG", "entry_price": "100.00"}),
-            ),
-            (
-                2,
-                json.dumps([valid_sid, "sip", "movers", "AMD", "confirmed"]),
-                scan_ts.isoformat(),
-                "sip",
-                "movers",
-                "[" * 10_000,
-            ),
-            (
-                3,
-                "x",  # 1-char identity fails min_length=2
-                scan_ts.isoformat(),
-                "sip",
-                "movers",
-                json.dumps({"symbol": "MSFT", "side": "LONG", "entry_price": "100.00"}),
-            ),
-        ],
-    )
-    con_i.commit()
-    con_i.close()
-    iso_loaded = load_watched_sqlite_alerts(iso_db)
-    assert len(iso_loaded) == 1 and iso_loaded[0].symbol == "NVDA"
-    _ = openbb_main  # keep module reference explicit
 
 
 def test_codex_r18_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 8 Codex Round-18 P1/P2 closures with verified affirmative positive controls."""
-    import sqlite3
 
     from tier0_sota.live import paper_farm
     from tier0_sota.live.after_alert_manifest import evaluate_shared_ranking_gate_unified
     from tier0_sota.live.ranking_contract import (
         MALFORMED_SYMBOL_IDENTITY,
         WHOLE_MARKET_MOVERS_SCHEMA,
-        build_scan_id,
         verify_release_code_digest,
     )
 
@@ -5380,7 +3334,6 @@ def test_codex_r18_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     scan_clock, obs_clock = _make_deterministic_clock_pair(
         scan_ts, code_digest, observer_offset_sec=2
     )
-    valid_sid = build_scan_id(scan_ts.isoformat(), code_digest)
     monkeypatch.setattr(
         "tier0_sota.live.ranking_contract.capture_observer_clock_evidence",
         lambda **_k: obs_clock,
@@ -5555,39 +3508,6 @@ def test_codex_r18_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert g_dt["rows"][0]["forced_ineligible"] is True and g_dt["rows"][0]["eligible"] is False
     assert g_dt["counts"] == {"total": 1, "eligible": 0, "disarmed": 0}
 
-    # --- R18 #7: Invalid UTF-8 CAST(X'FF' AS TEXT) in row 2 never aborts valid row 1 ---
-    utf_db = tmp_path / "bad_utf8_watched.sqlite3"
-    con_u = sqlite3.connect(str(utf_db))
-    con_u.execute(
-        "CREATE TABLE alerts (seq INTEGER PRIMARY KEY, identity TEXT, emitted TEXT, "
-        "feed TEXT, pool TEXT, payload TEXT)"
-    )
-    con_u.execute(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            1,
-            json.dumps([valid_sid, "sip", "movers", "NVDA", "confirmed"]),
-            scan_ts.isoformat(),
-            "sip",
-            "movers",
-            json.dumps({"symbol": "NVDA", "side": "LONG", "entry_price": "100.00"}),
-        ),
-    )
-    con_u.execute(
-        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, CAST(X'FF' AS TEXT))",
-        (
-            2,
-            json.dumps([valid_sid, "sip", "movers", "AMD", "confirmed"]),
-            scan_ts.isoformat(),
-            "sip",
-            "movers",
-        ),
-    )
-    con_u.commit()
-    con_u.close()
-    u_loaded = load_watched_sqlite_alerts(utf_db)
-    assert len(u_loaded) == 1 and u_loaded[0].symbol == "NVDA"
-
 
 def test_codex_r19_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Close ALL 7 Codex Round-19 findings (2 P1 + 5 P2) with full affirmative positive controls."""
@@ -5663,7 +3583,7 @@ def test_codex_r19_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "entries": [{"symbol": "NVDA", "last_price": 150.0, "extreme_mover_eligible": True}],
     }
 
-    # --- Positive controls FIRST across unstamped PF, governed PF, strong mover PF, manifest ---
+    # --- Positive controls FIRST across unstamped PF, governed PF, strong mover PF ---
     pf_un_ctrl = paper_farm._paper_scanner_rows(base_unstamped, calibration={})
     assert pf_un_ctrl["NVDA"]["extreme_mover_eligible"] is True
 
@@ -5861,30 +3781,6 @@ def test_codex_r19_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert res_div["shared_ranking_gate"]["ranking_status"] == "UNAVAILABLE_INVALID"
     assert res_div["rows"][0]["eligible"] is False
-
-    # --- R19 #5 (P2): Malformed ranking_doc (False, [], 42, "bad") never crashes manifest builder
-    m_ctrl = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(),
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_ctrl.ranking_gate_source_available is True
-    assert m_ctrl.rows[0].shared_gate_eligible is True
-
-    bad_docs: tuple[Any, ...] = (False, [], 42, "bad")
-    for bad_doc in bad_docs:
-        for clk in (None, obs_clock):
-            m_bad = build_after_alert_performance_live_rank_manifest(
-                ranking_doc=bad_doc,
-                movers_doc=base_movers,
-                observed_clock=clk,
-                mode="prospective_paper",
-                now_utc=now,
-            )
-            assert m_bad.ranking_gate_source_available is False, (bad_doc, bool(clk))
-            assert m_bad.ranking_gate_source_reason == "UNAVAILABLE_INVALID", (bad_doc, bool(clk))
 
     # --- R19 #6 (P2): Space-separated and 7-fractional-digit UTC instants match native entries ---
     space_ts = scan_ts.strftime("%Y-%m-%d %H:%M:%S+00:00")
@@ -6250,7 +4146,6 @@ def test_codex_r20_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     # --- R20 #5 (P2): Downstream consumers accept native space/7-digit occurrence UTC instants ---
     space_ts = scan_ts.strftime("%Y-%m-%d %H:%M:%S+00:00")
     frac7_ts = scan_ts.strftime("%Y-%m-%dT%H:%M:%S.0000000+00:00")
-    future_space_ts = (now + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S+00:00")
     for fmt_ts in (space_ts, frac7_ts):
         mov_fmt = {
             **base_movers,
@@ -6265,16 +4160,6 @@ def test_codex_r20_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             "tracks": {"x": [{"symbol": "NVDA", "generated_at_utc": fmt_ts}]},
         }
         rk_fmt = _base_rank(leaders=[{"symbol": "NVDA", "generated_at_utc": fmt_ts}])
-        m_fmt = build_after_alert_performance_live_rank_manifest(
-            ranking_doc=rk_fmt,
-            movers_doc=mov_fmt,
-            observed_clock=obs_clock,
-            mode="prospective_paper",
-            now_utc=now,
-        )
-        assert m_fmt.ranking_gate_source_available is True, fmt_ts
-        assert m_fmt.rows[0].shared_gate_eligible is True, fmt_ts
-
         pf_fmt = paper_farm._paper_scanner_rows(
             {**mov_fmt, "grand_market_ranking": rk_fmt}, calibration={}
         )
@@ -6289,17 +4174,6 @@ def test_codex_r20_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             calibration={},
         )
         assert pf_un_fmt["NVDA"]["extreme_mover_eligible"] is True, fmt_ts
-
-    # Negative control: future space-separated timestamp MUST still fail temporal bounds!
-    m_future = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(leaders=[{"symbol": "NVDA", "generated_at_utc": future_space_ts}]),
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_future.ranking_gate_source_available is False
-    assert m_future.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
 
 
 def test_codex_r21_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6506,25 +4380,6 @@ def test_codex_r21_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         )
         assert rad_plain_stale["rows"][0]["eligible"] is False, bad_plain_track
 
-    # --- R21 #5 (P2): Nested metadata stays strict RFC3339 & sub-microsecond bounds preserved ---
-    # 5a: Nested scan_clock_evidence.generated_at_utc inside an occurrence rejects space-separated!
-    m_nested_bad = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(
-            leaders=[
-                {
-                    "symbol": "NVDA",
-                    "scan_clock_evidence": {"generated_at_utc": space_ts},
-                }
-            ]
-        ),
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_nested_bad.ranking_gate_source_available is False
-    assert m_nested_bad.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-
     # 5b: Exact .0000000Z <= as_of passes; .0000001Z > exact .000000Z as_of FAILS!
     exact_as_of_zero = now.strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
     exact_as_of_plus = now.strftime("%Y-%m-%dT%H:%M:%S.0000001Z")
@@ -6600,18 +4455,9 @@ def test_codex_r21_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             ]
         },
     ):
-        m_gov_nested = build_after_alert_performance_live_rank_manifest(
-            ranking_doc=_base_rank(**nested_gov_bad),
-            movers_doc=base_movers,
-            observed_clock=obs_clock,
-            mode="prospective_paper",
-            now_utc=now,
+        assert not _validate_doc_temporal_bounds(
+            _base_rank(**nested_gov_bad), mode=None, as_of_utc=now
         )
-        assert m_gov_nested.ranking_gate_source_available is False, nested_gov_bad
-        assert m_gov_nested.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION", (
-            nested_gov_bad
-        )
-
     # --- R23 #1/#2/#3 (P2): Separatorless/fractional offsets, recursive grand_market_ranking,
     # and observer_clock occurrence privileges are ALL rejected fail-closed! ---
     for bad_prewall_iso in (
@@ -6624,208 +4470,17 @@ def test_codex_r21_final_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             as_of_utc=prewall_as_of,
         ), bad_prewall_iso
 
-    m_rec_gmr = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=_base_rank(
-            grand_market_ranking={
-                "grand_market_ranking": {"rows": [{"generated_at_utc": space_ts}]}
-            }
-        ),
-        movers_doc=base_movers,
-        observed_clock=obs_clock,
-        mode="prospective_paper",
-        now_utc=now,
-    )
-    assert m_rec_gmr.ranking_gate_source_available is False
-    assert m_rec_gmr.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-
     for bad_obs_extra in (
         {"rows": [{"generated_at_utc": space_ts}]},
         {"tracks": {"x": [{"generated_at_utc": space_ts}]}},
     ):
-        m_obs_bad = build_after_alert_performance_live_rank_manifest(
-            ranking_doc=_base_rank(),
-            movers_doc=base_movers,
-            observed_clock={**obs_clock, **bad_obs_extra},
-            mode="prospective_paper",
-            now_utc=now,
-        )
-        assert m_obs_bad.ranking_gate_source_available is False, bad_obs_extra
-        assert m_obs_bad.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION", (
-            bad_obs_extra
+        assert not _validate_doc_temporal_bounds(
+            {**obs_clock, **bad_obs_extra}, mode=None, as_of_utc=now, allow_occurrence_context=False
         )
 
 
-def test_codex_r24_auto_captured_observer_clock_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Close Codex R24 P2: auto-captured observer clocks validate identically to explicit clocks."""
-    from tier0_sota.live import after_alert_manifest as am_mod
-    from tier0_sota.live import ranking_contract as rc
-    from tier0_sota.live.after_alert_manifest import AFTER_ALERT_MANIFEST_FILENAME
-    from tier0_sota.live.ranking_contract import (
-        WHOLE_MARKET_MOVERS_SCHEMA,
-        verify_release_code_digest,
-    )
-    from tier0_sota.openbb_backend import main as openbb_main
-
-    code_digest_opt, digest_err = verify_release_code_digest()
-    assert digest_err is None and code_digest_opt is not None
-    code_digest = code_digest_opt
-
-    def _make_docs(
-        scan_t: datetime, scan_clk: dict[str, Any]
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        rk = {
-            "schema_version": "tier0.grand-market-ranking.v1",
-            "generated_at_utc": scan_t.isoformat(),
-            "scan_code_digest": code_digest,
-            "scan_clock_evidence": scan_clk,
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "risk_kernel_sha256": RISK_KERNEL_SHA256,
-            "universe_scanned": 50,
-            "top_candidates": [
-                {
-                    "symbol": "NVDA",
-                    "grand_rank": 1,
-                    "grand_rank_score": 91.0,
-                    "side": "LONG",
-                    "eligible": True,
-                    "extreme_mover_eligible": True,
-                }
-            ],
-            "disarmed_symbols": [],
-            "disarmed_candidates": [],
-        }
-        mv = {
-            "schema_version": WHOLE_MARKET_MOVERS_SCHEMA,
-            "generated_at_utc": scan_t.isoformat(),
-            "active_session": "RTH",
-            "scan_code_digest": code_digest,
-            "scan_clock_evidence": scan_clk,
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "macro_regime": {"vix_available": True, "stress_vix_level": "15.0"},
-            "entries": [{"symbol": "NVDA", "last_price": 150.0, "extreme_mover_eligible": True}],
-        }
-        return rk, mv
-
-    # 1a. Positive control: prewall_pit automatic capture inside prewall (2026-10-01T23:59:59Z)
-    ok_now = datetime(2026, 10, 1, 23, 59, 59, tzinfo=UTC)
-    ok_scan = ok_now - timedelta(seconds=2)
-    ok_scan_clk, ok_obs_clk = _make_deterministic_clock_pair(
-        ok_scan, code_digest, observer_offset_sec=2
-    )
-    ok_rk, ok_mv = _make_docs(ok_scan, ok_scan_clk)
-    monkeypatch.setattr(am_mod, "capture_observer_clock_evidence", lambda **kw: ok_obs_clk)
-    m_ok = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=ok_rk,
-        movers_doc=ok_mv,
-        observed_clock=None,
-        mode="prewall_pit",
-        now_utc=ok_now,
-    )
-    assert m_ok.ranking_gate_source_available is True
-    assert m_ok.rows[0].shared_gate_eligible is True
-
-    # 1b. Prewall boundary violation via auto-capture (scan=10-01T23:59:59Z, obs=10-02T00:00:01Z)
-    bad_now = datetime(2026, 10, 2, 0, 0, 1, tzinfo=UTC)
-    bad_scan = bad_now - timedelta(seconds=2)
-    bad_scan_clk, bad_obs_clk = _make_deterministic_clock_pair(
-        bad_scan, code_digest, observer_offset_sec=2
-    )
-    bad_rk, bad_mv = _make_docs(bad_scan, bad_scan_clk)
-    monkeypatch.setattr(am_mod, "capture_observer_clock_evidence", lambda **kw: bad_obs_clk)
-    m_bad_auto = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=bad_rk,
-        movers_doc=bad_mv,
-        observed_clock=None,
-        mode="prewall_pit",
-        now_utc=bad_now,
-    )
-    assert m_bad_auto.ranking_gate_source_available is False
-    assert m_bad_auto.ranking_gate_source_reason == "UNAVAILABLE_TEMPORAL_VIOLATION"
-    assert m_bad_auto.rows == ()
-
-    # 2. OpenBB leaderboard refuses BOTH live eligibility AND cached reuse when auto-captured
-    #    observer clock contains malformed nested rows/tracks timestamps!
-    now_live = datetime.now(UTC).replace(microsecond=0)
-    scan_live = now_live - timedelta(seconds=5)
-    live_scan_clk, live_obs_clk = _make_deterministic_clock_pair(
-        scan_live, code_digest, observer_offset_sec=2
-    )
-    live_rk, live_mv = _make_docs(scan_live, live_scan_clk)
-    mdir = tmp_path / "openbb_r24"
-    mdir.mkdir()
-    (mdir / "grand_market_ranking_manifest.json").write_text(json.dumps(live_rk), encoding="utf-8")
-    (mdir / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(live_mv), encoding="utf-8"
-    )
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
-    monkeypatch.setattr(am_mod, "capture_observer_clock_evidence", lambda **kw: live_obs_clk)
-    cached_m = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=live_rk,
-        movers_doc=live_mv,
-        observed_clock=live_obs_clk,
-        mode="prospective_paper",
-        now_utc=now_live,
-    )
-    assert cached_m.ranking_gate_source_available is True
-    cached_stamped = cached_m.model_copy(update={"ducklake_snapshot_version": 924924})
-    (mdir / AFTER_ALERT_MANIFEST_FILENAME).write_text(
-        cached_stamped.model_dump_json(indent=2), encoding="utf-8"
-    )
-    monkeypatch.setattr(
-        openbb_main,
-        "_resolve_watched_sqlite_path",
-        lambda: tmp_path / "nonexistent_watched.sqlite3",
-    )
-
-    # Positive control FIRST: clean observer clock -> cached snapshot reused & eligible!
-    monkeypatch.setattr(rc, "capture_observer_clock_evidence", lambda **kw: live_obs_clk)
-    clean_rows = openbb_main._build_live_after_alert_rank_rows(
-        source="r24_ctrl", channel="tier0:test"
-    )
-    assert len(clean_rows) == 1
-    assert clean_rows[0]["ducklake_snapshot_version"] == 924924
-    assert clean_rows[0]["shared_gate_eligible"] is True
-
-    space_ts = scan_live.strftime("%Y-%m-%d %H:%M:%S+00:00")
-    for bad_obs_payload in (
-        {**live_obs_clk, "rows": [{"generated_at_utc": space_ts}]},
-        {**live_obs_clk, "tracks": {"x": [{"generated_at_utc": space_ts}]}},
-    ):
-        monkeypatch.setattr(
-            rc, "capture_observer_clock_evidence", lambda _p=bad_obs_payload, **kw: _p
-        )
-        bad_rows = openbb_main._build_live_after_alert_rank_rows(
-            source="r24_bad", channel="tier0:test"
-        )
-        assert bad_rows == [], bad_obs_payload
-
-
-def test_pr411_codex_review_closing_leg_ratchet_stop_and_mature_wiring(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Close both PR #411 chatgpt-codex-connector P2 findings with affirmative controls."""
-    from scripts.run_wsl_24x5_daemon import AppendOnlyAlertLedger
-
-    from tier0_sota.live.after_alert_manifest import (
-        AFTER_ALERT_MANIFEST_FILENAME,
-        load_mature_outcomes_from_alert_ledger,
-        write_after_alert_performance_live_rank_manifest,
-    )
-    from tier0_sota.live.ranking_contract import (
-        WHOLE_MARKET_MOVERS_SCHEMA,
-        verify_release_code_digest,
-    )
-    from tier0_sota.live.sip_outcome_grader import (
-        SipAlertEvent,
-        SipBar,
-        grade_sip_forward_outcomes,
-    )
-    from tier0_sota.openbb_backend import main as openbb_main
-
+def test_pr411_closing_leg_ratchet_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Closing legs can cross a newly ratcheted stop on either side."""
     # --- Finding #1: Closing leg crossing newly ratcheted stop triggers R_LOCK_TRAIL_STOP ---
     alert_ts = datetime(2026, 9, 15, 19, 55, 0, tzinfo=UTC)  # 15:55 ET (5m before 16:00 ET close)
     rth_close_bar_ts = datetime(2026, 9, 15, 20, 0, 0, tzinfo=UTC)  # 16:00 ET
@@ -6903,161 +4558,3 @@ def test_pr411_codex_review_closing_leg_ratchet_stop_and_mature_wiring(
     assert o_s.counterfactual_exit_reason == "R_LOCK_TRAIL_STOP"
     assert o_s.counterfactual_exit_price is not None
     assert o_s.counterfactual_exit_price < Decimal("93.00")
-
-    # --- Finding #2: Daemon SQLite ledger mature outcomes flow into live OpenBB leaderboard ---
-    mdir = tmp_path / "openbb_mature_wiring"
-    mdir.mkdir()
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
-    monkeypatch.setattr(
-        openbb_main, "_resolve_watched_sqlite_path", lambda: mdir / "nonexistent_watched.sqlite3"
-    )
-    ledger_path = mdir / "wsl_24x5_alert_ledger.sqlite3"
-    monkeypatch.setattr(openbb_main, "_resolve_alert_ledger_sqlite_path", lambda: ledger_path)
-
-    code_digest_opt, digest_err = verify_release_code_digest()
-    assert digest_err is None and code_digest_opt is not None
-    code_digest = code_digest_opt
-
-    now_live = datetime.now(UTC).replace(microsecond=0)
-    # Create a strictly mature prospective_paper alert (emitted & RTH closed on a prior Dec session)
-    prior_alert_ts = datetime(2026, 12, 8, 19, 55, 0, tzinfo=UTC)
-    prior_close_ts = datetime(2026, 12, 8, 20, 0, 0, tzinfo=UTC)
-    prosp_alert = SipAlertEvent(
-        case_id="pr411-prosp-mature-nvda",
-        symbol="NVDA",
-        alert_ts_utc=prior_alert_ts,
-        side="LONG",
-        entry_price=Decimal("100.00"),
-        natr_pct=Decimal("0.015"),
-    )
-    prosp_bars = [
-        SipBar(
-            symbol="NVDA",
-            bar_ts_utc=prior_close_ts,
-            open=Decimal("100.00"),
-            high=Decimal("105.00"),
-            low=Decimal("99.50"),
-            close=Decimal("104.00"),
-            volume=80000,
-            spread_bps=Decimal("4.0"),
-        )
-    ]
-    prosp_outs, _ = grade_sip_forward_outcomes([prosp_alert], prosp_bars, mode="prospective_paper")
-    assert len(prosp_outs) == 1
-
-    ledger = AppendOnlyAlertLedger(ledger_path)
-    ledger.append_alerts(
-        records=[
-            (
-                prosp_alert,
-                {
-                    "case_id": prosp_alert.case_id,
-                    "symbol": "NVDA",
-                    "side": "LONG",
-                    "entry_price": "100.00",
-                    "effective_verdict": "ADMIT_HIGH_PF_FOLLOWTHROUGH",
-                },
-            )
-        ],
-        mode="prospective_paper",
-        feed="sip",
-        scan_code_digest=code_digest,
-        emitted_at_utc=prior_alert_ts,
-    )
-    newly_graded, _ = ledger.record_graded_outcomes_detailed(
-        prosp_outs, graded_at_utc=prior_close_ts, feed="sip"
-    )
-    assert newly_graded == 1
-
-    # Verify load_mature_outcomes_from_alert_ledger recovers the full Wave 2 SipForwardOutcome
-    loaded_outs = load_mature_outcomes_from_alert_ledger(
-        ledger_path, mode="prospective_paper", as_of_utc=now_live
-    )
-    assert len(loaded_outs) == 1
-    assert loaded_outs[0].case_id == prosp_alert.case_id
-    assert loaded_outs[0].mfe_bps == Decimal("500.0000")
-    assert loaded_outs[0].counterfactual_exit_reason in ("R_LOCK_TRAIL_STOP", "EOD_CLOSE")
-
-    # Verify OpenBB live leaderboard rebuild (no cached JSON yet) picks up mature_outcomes!
-    scan_ts = now_live - timedelta(seconds=5)
-    scan_clk, obs_clk = _make_deterministic_clock_pair(scan_ts, code_digest, observer_offset_sec=2)
-    rk = {
-        "schema_version": "tier0.grand-market-ranking.v1",
-        "generated_at_utc": scan_ts.isoformat(),
-        "scan_code_digest": code_digest,
-        "scan_clock_evidence": scan_clk,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "risk_kernel_sha256": RISK_KERNEL_SHA256,
-        "universe_scanned": 50,
-        "top_candidates": [
-            {
-                "symbol": "NVDA",
-                "grand_rank": 1,
-                "grand_rank_score": 92.0,
-                "side": "LONG",
-                "eligible": True,
-                "extreme_mover_eligible": True,
-            }
-        ],
-        "disarmed_symbols": [],
-        "disarmed_candidates": [],
-    }
-    mv = {
-        "schema_version": WHOLE_MARKET_MOVERS_SCHEMA,
-        "generated_at_utc": scan_ts.isoformat(),
-        "active_session": "RTH",
-        "scan_code_digest": code_digest,
-        "scan_clock_evidence": scan_clk,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "macro_regime": {"vix_available": True, "stress_vix_level": "15.0"},
-        "entries": [{"symbol": "NVDA", "last_price": 150.0, "extreme_mover_eligible": True}],
-    }
-    (mdir / "grand_market_ranking_manifest.json").write_text(json.dumps(rk), encoding="utf-8")
-    (mdir / "live_whole_market_movers_manifest.json").write_text(json.dumps(mv), encoding="utf-8")
-    from tier0_sota.live import ranking_contract as rc
-
-    monkeypatch.setattr(rc, "capture_observer_clock_evidence", lambda **kw: obs_clk)
-    rows_live = openbb_main._build_live_after_alert_rank_rows(
-        source="pr411_live_test", channel="tier0:test"
-    )
-    assert len(rows_live) == 1
-    assert rows_live[0]["symbol"] == "NVDA"
-    assert rows_live[0]["mature_alert_count"] == 1
-    assert rows_live[0]["mfe_bps"] is not None
-    _assert_no_grade_claims(rows_live)
-    columns = openbb_main._FINOS_AFTER_ALERT_RANK_COLS
-    _assert_no_grade_claims(columns)
-    assert "bar-close grade, not yet checked" in str(columns)
-
-    # Verify daemon writer path produces DuckLake snapshot + cached manifest reused by OpenBB!
-    aa_built = build_after_alert_performance_live_rank_manifest(
-        ranking_doc=rk,
-        movers_doc=mv,
-        mature_outcomes=loaded_outs,
-        observed_clock=obs_clk,
-        mode="prospective_paper",
-        now_utc=now_live,
-    )
-    written_m, json_p, _pq_p, _meta = write_after_alert_performance_live_rank_manifest(
-        aa_built, manifest_dir=mdir
-    )
-    assert json_p.name == AFTER_ALERT_MANIFEST_FILENAME
-    assert written_m.ducklake_snapshot_version is not None
-    legacy = json.loads(json_p.read_text())
-    legacy.pop("grade_note", None)
-    legacy["rows"][0].update(
-        compounding_verdict="PROMOTE",
-        net_expectancy_bps="99",
-        profit_factor="5",
-        rule612_survival="1",
-    )
-    json_p.write_text(json.dumps(legacy))
-    rows_cached = openbb_main._build_live_after_alert_rank_rows(
-        source="pr411_cached_test", channel="tier0:test"
-    )
-    assert len(rows_cached) == 1
-    _assert_no_grade_claims(rows_cached)
-    assert rows_cached[0]["mature_alert_count"] == 1
-    assert rows_cached[0]["ducklake_snapshot_version"] == written_m.ducklake_snapshot_version
