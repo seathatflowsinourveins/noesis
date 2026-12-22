@@ -559,6 +559,20 @@
             "output": 64000
           }
         },
+        "anthropic/claude-opus-5-6": {
+          "name": "OmniRoute Direct Claude Opus 5.6 (API Key)",
+          "limit": {
+            "context": 200000,
+            "output": 64000
+          }
+        },
+        "anthropic/claude-sonnet-5-6": {
+          "name": "OmniRoute Direct Claude Sonnet 5.6 (API Key)",
+          "limit": {
+            "context": 200000,
+            "output": 64000
+          }
+        },
         "anthropic/claude-opus-5-5": {
           "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
           "limit": {
