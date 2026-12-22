@@ -2679,15 +2679,25 @@ class _Wire:
         return response
 
 
-def _quote_answer(age: float, *, bid: float, ask: float) -> Any:
-    """A tape whose newest BIRK quote is ``age`` seconds old: served when the window reaches it."""
+def _quote_tape(*tape: tuple[float, float, float]) -> Any:
+    """BIRK quotes ``(age in seconds, bid, ask)``: the newest one inside the asked window."""
 
     def _answer(start: datetime, end: datetime) -> dict[str, Any]:
+        for age, bid, ask in sorted(tape):
+            if (at := end - timedelta(seconds=age)) >= start:
+                quote = {"t": at.isoformat(), "bp": bid, "ap": ask, "bs": 1, "as": 1}
+                return {"BIRK": [{**quote, "bx": "Q", "ax": "Q"}]}
+        return _Wire.NONE
+
+    return _answer
+
+
+def _trade_tape(age: float, price: float) -> Any:
+    def _answer(start: datetime, end: datetime) -> dict[str, Any]:
         at = end - timedelta(seconds=age)
-        if at < start:
-            return _Wire.NONE
-        quote = {"t": at.isoformat(), "bp": bid, "ap": ask, "bs": 1, "as": 1, "bx": "Q", "ax": "Q"}
-        return {"BIRK": [quote]}
+        return (
+            {"BIRK": [{"t": at.isoformat(), "p": price, "s": 1, "x": "Q"}]} if at >= start else {}
+        )
 
     return _answer
 
@@ -2704,6 +2714,13 @@ def _body_timeout() -> requests.ConnectionError:
 
 def _reset() -> requests.ConnectionError:
     return requests.ConnectionError("Connection aborted.", ConnectionResetError(104, "reset"))
+
+
+def _stopped_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """``time.monotonic`` stands still at the returned value, so no slice runs out by itself."""
+    now = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    return now
 
 
 def _birk_lane_entry_booked(tmp_path: Path) -> tuple[paper_farm.AlpacaPaperLane, _Broker]:
@@ -2815,37 +2832,33 @@ def test_item1616_an_unread_quote_changes_only_the_mark_of_the_booked_row(
 def test_item1616_a_slice_used_up_before_the_request_proves_nothing_and_waits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    lane, broker = _birk_lane_entry_booked(tmp_path)
+    lane, _broker = _birk_lane_entry_booked(tmp_path)
     db = lane.duckdb_path
     wire = _Wire(monkeypatch, _read_timeout())
-    tail = runner._RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS - 0.05
-
-    def _use_up(left: float) -> None:
-        wire.cycle.deadline = time.monotonic() + left
-
+    now = _stopped_clock(monkeypatch)
+    fair = runner._RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
+    asked = ["quotes"]
     if case == "short-tail-for-the-trade":
         # The quote is answered (nothing there) but took the slice: the trade gets the tail.
         def _slow_empty(_start: datetime, _end: datetime) -> dict[str, Any]:
-            _use_up(tail)
+            now[0] = wire.cycle.deadline - (fair - 0.01)
             return _Wire.NONE
 
         wire.answers = {"quotes": _slow_empty, "trades": _read_timeout()}
-        expected = ["quotes", "trades"]
+        asked = ["quotes", "trades"]
     else:
-        # The order lookup before the quote took the slice.
-        lookup = broker.get_order_by_id
-
-        def _slow_lookup(order_id: str, request: Any = None) -> SimpleNamespace:
-            _use_up(tail if case == "short-tail" else 0.0)
-            return lookup(order_id, request)
-
-        monkeypatch.setattr(broker, "get_order_by_id", _slow_lookup)
-        expected = ["quotes"] if case == "short-tail" else []
+        wire.cycle.deadline = now[0] + (fair - 0.01 if case == "short-tail" else 0.0)
     with pytest.raises(requests.Timeout):
         runner.reconcile_fills(lane, wire.data, now_utc=BIRK_REF_TS + _m(36))
-    assert wire.sent == expected
+    assert wire.sent == ([] if case == "deadline-passed" else asked)
     assert _tca_ids(db) == ["ex-birk-in"] and _parked(db) == {}
     assert lane.counters.get("reconcile_missing_causal_quote_fills", 0) == 0
+
+    # With exactly the headroom left the same request counts.
+    wire.fresh_cycle().deadline = now[0] + fair
+    wire.answers = {"quotes": _read_timeout(), "trades": _Wire.NONE}
+    assert runner.reconcile_fills(lane, wire.data, now_utc=BIRK_REF_TS + _m(36)) == 2
+    assert "ex-birk-out" in _tca_ids(db)
 
 
 def test_item1616_an_older_mark_is_neither_a_proof_nor_cleared(
@@ -2921,7 +2934,7 @@ def test_item1616_a_crossed_quote_keeps_the_old_mark(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     lane, _broker = _birk_lane_entry_booked(tmp_path)
-    wire = _Wire(monkeypatch, _quote_answer(0.5, bid=50.0, ask=49.0))
+    wire = _Wire(monkeypatch, _quote_tape((0.5, 50.0, 49.0)))
     assert runner.reconcile_fills(lane, wire.data, now_utc=BIRK_REF_TS + _m(36)) == 2
     exit_row = _tca(lane.duckdb_path)["ex-birk-out"]
     assert exit_row["causal_quote_status"] == paper_farm.MISSING_CAUSAL_QUOTE_AFTER_GRACE
@@ -2955,16 +2968,14 @@ def test_item1616_a_slice_spent_on_the_quote_still_moves_the_cursor_past_the_exi
 ) -> None:
     lane, _broker = _birk_lane_entry_booked(tmp_path)
     db = lane.duckdb_path
-    skew = [0.0]
-    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0], sleep=time.sleep)
-    monkeypatch.setattr(runner, "time", clock)
+    now = _stopped_clock(monkeypatch)
+    deadline = now[0] + 1.17
 
     def _slow(_start: datetime, _end: datetime) -> BaseException:
-        skew[0] = 100.0  # the read took the rest of the account's slice
+        now[0] = deadline - 0.2  # the read took nearly all of the account's slice
         return _read_timeout()
 
     wire = _Wire(monkeypatch, _slow)
-    deadline = clock.monotonic() + 60.0
     kw: dict[str, Any] = {"now_utc": BIRK_REF_TS + _m(36)}
     assert runner.reconcile_fills(lane, wire.data, deadline_mono=deadline, **kw) == 1
     assert _tca_ids(db) == ["ex-birk-in", "ex-birk-out"]
@@ -3140,3 +3151,141 @@ def test_item1616_a_lane_that_is_not_paper_keeps_its_exception_and_its_order_of_
     cursor = _cursor(lane.duckdb_path)
     assert cursor is not None and cursor[0] == "ex-birk-in"
     assert lane.counters.get("reconcile_missing_causal_quote_fills", 0) == 0
+
+
+# --- the last 5 s are asked first (PAPER, regular session) ---
+
+RTH_REF_TS = datetime(2026, 12, 11, 18, 0, 2, 601238, tzinfo=UTC)  # 13:00:02.60 ET, a Friday
+_FIRST, _LONG, _TRADE = ("quotes", 5.0), ("quotes", 60.0), ("trades", 300.0)
+
+
+def _birk_lane_rth_exit(tmp_path: Path) -> tuple[paper_farm.AlpacaPaperLane, _Broker]:
+    """The BIRK lane with its entry booked and its exit in the regular session."""
+    lane, broker = _birk_lane_entry_booked(tmp_path)
+    exit_order = broker.orders["ord-birk-exit"]
+    exit_order.submitted_at = RTH_REF_TS
+    exit_order.filled_at = RTH_REF_TS + timedelta(milliseconds=400)
+    broker.fills[1]["transaction_time"] = exit_order.filled_at.isoformat()
+    return lane, broker
+
+
+_TAPES: dict[str, tuple[Any, Any, str | None, list[tuple[str, float]]]] = {
+    "quote-2-s-old": (_quote_tape((2, 49.0, 49.4), (30, 40.0, 41.0)), {}, "49.2", [_FIRST]),
+    "quote-5-s-old": (_quote_tape((5, 49.0, 49.4)), {}, "49.2", [_FIRST]),
+    "quote-30-s-old": (
+        _quote_tape((30, 49.1, 49.3)),
+        _trade_tape(1, 48.0),  # never preferred to a quote the 60 s request finds
+        "49.2",
+        [_FIRST, _LONG],
+    ),
+    "newest-crossed": (
+        _quote_tape((2, 49.4, 49.0), (30, 40.0, 41.0)),
+        _trade_tape(100, 49.25),
+        "49.25",
+        [_FIRST, _LONG, _TRADE],
+    ),
+    "trade-only": ({}, _trade_tape(299, 49.3), "49.3", [_FIRST, _LONG, _TRADE]),
+    "nothing": ({}, {}, None, [_FIRST, _LONG, _TRADE]),
+}
+
+
+@pytest.mark.parametrize("tape", sorted(_TAPES))
+def test_item1616_asking_for_5_s_first_gives_the_arrival_of_the_60_s_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tape: str
+) -> None:
+    quotes, trades, arrival, asked = _TAPES[tape]
+    lane, _broker = _birk_lane_rth_exit(tmp_path)
+    wire = _Wire(monkeypatch, quotes, trades)
+    # The single call main makes, on the same tape.
+    on_main = runner.midpoint_asof(
+        wire.data, "BIRK", RTH_REF_TS, allow_rth_trade_fallback=True, rth_quote_lookback_secs=60
+    )
+    assert on_main == (None if arrival is None else Decimal(arrival))
+    assert _FIRST not in wire.log
+    wire.log.clear()
+    assert runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36)) == 2
+    exit_row = _tca(lane.duckdb_path)["ex-birk-out"]
+    assert exit_row["arrival_price"] == on_main
+    assert exit_row["causal_quote_status"] == (
+        paper_farm.MISSING_CAUSAL_QUOTE_AFTER_GRACE if arrival is None else None
+    )
+    assert wire.log == asked
+
+
+def test_item1616_a_timeout_of_the_5_s_request_is_the_one_that_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, _broker = _birk_lane_rth_exit(tmp_path)
+    db = lane.duckdb_path
+    wire = _Wire(monkeypatch, _read_timeout())
+    with pytest.raises(requests.ReadTimeout):
+        runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + timedelta(seconds=300))
+    assert wire.log == [_FIRST]  # the longer request is not sent in this run
+    assert _tca_ids(db) == ["ex-birk-in"]
+    # Asked with too little of the slice left it proves nothing.
+    now = _stopped_clock(monkeypatch)
+    wire.fresh_cycle().deadline = now[0] + 0.2
+    with pytest.raises(requests.Timeout):
+        runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36))
+    assert _tca_ids(db) == ["ex-birk-in"]
+    wire.fresh_cycle()
+    assert runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36)) == 2
+    assert wire.log[-1] == _FIRST and _LONG not in wire.log
+    exit_row = _tca(db)["ex-birk-out"]
+    assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
+
+
+def test_item1616_a_60_s_request_left_with_the_tail_of_the_slice_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, _broker = _birk_lane_rth_exit(tmp_path)
+    now = _stopped_clock(monkeypatch)
+
+    def _quotes(start: datetime, end: datetime) -> Any:
+        if end - start > timedelta(seconds=5):
+            return _read_timeout()
+        now[0] = wire.cycle.deadline - 0.2
+        return _Wire.NONE
+
+    wire = _Wire(monkeypatch, _quotes)
+    with pytest.raises(requests.Timeout):
+        runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36))
+    assert wire.log == [_FIRST, _LONG]
+    assert _tca_ids(lane.duckdb_path) == ["ex-birk-in"]
+
+
+@pytest.mark.parametrize("quoted", [True, False])
+def test_item1616_outside_the_regular_session_nothing_is_asked_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quoted: bool
+) -> None:
+    lane, _broker = _birk_lane_entry_booked(tmp_path)
+    wire = _Wire(monkeypatch, _quote_tape((30, 49.1, 49.3)) if quoted else _Wire.NONE)
+    assert runner.reconcile_fills(lane, wire.data, now_utc=BIRK_REF_TS + _m(36)) == 2
+    arrival = _tca(lane.duckdb_path)["ex-birk-out"]["arrival_price"]
+    assert arrival == (Decimal("49.2") if quoted else None)
+    assert wire.log == ([_LONG] if quoted else [_LONG, _TRADE])
+
+
+@pytest.mark.parametrize("case", ["quoted", "missing", "read-timeout"])
+def test_item1616_a_live_lane_sends_the_single_60_s_request_of_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Holds on main as well."""
+    lane, _broker = _birk_lane_rth_exit(tmp_path)
+    _as_live_lane(monkeypatch)
+    answer = {
+        "quoted": _quote_tape((2, 49.0, 49.4)),
+        "missing": {},
+        "read-timeout": _read_timeout(),
+    }
+    wire = _Wire(monkeypatch, answer[case])
+    now = RTH_REF_TS + _m(36)
+    if case == "quoted":
+        assert runner.reconcile_fills(lane, wire.data, now_utc=now) == 2
+        assert _tca(lane.duckdb_path)["ex-birk-out"]["arrival_price"] == Decimal("49.2")
+    else:
+        kind = ValueError if case == "missing" else requests.ReadTimeout
+        with pytest.raises(kind):
+            runner.reconcile_fills(lane, wire.data, now_utc=now)
+        assert _tca_ids(lane.duckdb_path) == ["ex-birk-in"]
+    assert wire.log == ([_LONG, _TRADE] if case == "missing" else [_LONG])

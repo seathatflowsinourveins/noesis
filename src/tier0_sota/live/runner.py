@@ -1179,15 +1179,21 @@ def _build_exit_context_tuple(
         )
 
     fair_reads: list[bool] = []
+    mid = None
     try:
-        mid = midpoint_asof(
-            data,
-            order.symbol,
-            ref_ts,
-            allow_rth_trade_fallback=True,
-            rth_quote_lookback_secs=60,
-            fair_reads_out=fair_reads,
-        )
+        if session == "RTH" and getattr(lane, "environment", None) == "PAPER":
+            # The newest quote of the last 5 s is also the newest of the last 60 s, and it is read
+            # much faster for a busy name. A fault here raises: the longer request is not sent.
+            mid = midpoint_asof(data, order.symbol, ref_ts, fair_reads_out=fair_reads)
+        if mid is None:
+            mid = midpoint_asof(
+                data,
+                order.symbol,
+                ref_ts,
+                allow_rth_trade_fallback=True,
+                rth_quote_lookback_secs=60,
+                fair_reads_out=fair_reads,
+            )
     except ObserverRequestException as exc:
         if (
             unread_quote_out is not None
