@@ -1015,3 +1015,388 @@ def test_our_failed_replacement_does_not_take_over(db: sqlite3.Connection) -> No
     (doc,) = documents(db)
     assert doc["status"] == "filled" and doc["takeover"] is None and doc["taken_over"] == []
     assert Decimal(doc["filled_delta"]) == 10
+
+
+def unresolved(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [
+        json.loads(r) for (r,) in db.execute("SELECT record FROM unresolved_orders ORDER BY root")
+    ]
+
+
+def group_leg(kind: str, event: str, ms: int, **kwargs: Any) -> TradeUpdate:
+    return update(
+        event,
+        ms,
+        STOP,
+        type="stop",
+        stop_price="48",
+        side="sell",
+        order_class=kind,
+        group_role="stop_loss",
+        group_id=CLOSE,
+        client_order_id=str(UUID(int=700)),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("kind", ["oco", "oto", "bracket"])
+@pytest.mark.parametrize("held", [True, False], ids=["held-fill", "fill-only"])
+@pytest.mark.parametrize("arrival", ["cancel", "reconcile", "lost"])
+@pytest.mark.parametrize("ours", [True, False], ids=["ours", "hand"])
+def test_unread_group_parent(
+    db: sqlite3.Connection, kind: str, held: bool, arrival: str, ours: bool
+) -> None:
+    if held:
+        journal.record(db, PAPER, group_leg(kind, "held", 0), received=NOW)
+        assert not documents(db)
+        assert unresolved(db)[0]["origin"] == "unknown"
+    fill = group_leg(kind, "fill", 1, units=10, ref=31, filled_qty="10")
+    journal.record(db, PAPER, fill, received=fill.timestamp)
+    assert not documents(db)
+    (pending,) = unresolved(db)
+    assert pending["origin"] == "unknown" and "unread_parent" in pending["history_reasons"]
+    assert pending["fill_count"] == 1
+    parent = update(
+        "canceled",
+        2,
+        order_class=kind,
+        group_id=CLOSE,
+        group_role="take_profit" if kind == "oco" else "entry",
+        client_order_id=(("oco-" if kind == "oco" else "noesis-") + "example")
+        if ours
+        else str(UUID(int=701)),
+    )
+    if arrival == "lost":
+        journal.record(db, PAPER, fill, received=parent.timestamp)
+        assert not documents(db) and unresolved(db) == [pending]
+        return
+    if arrival == "reconcile":
+        journal.record(db, PAPER, parent.order, received=parent.timestamp, observation="reconcile")
+    else:
+        journal.record(db, PAPER, parent, received=parent.timestamp)
+    assert not unresolved(db)
+    if ours:
+        assert not documents(db)
+    else:
+        (doc,) = documents(db)
+        assert doc["origin"] == "manual" and doc["root"] == str(ENTRY)
+        assert doc["fill_count"] == 1 and Decimal(doc["filled_delta"]) == -10
+        assert doc["moments"][int(held)]["execution"] == str(UUID(int=31))
+
+
+@pytest.mark.parametrize("when", [8, 20], ids=["before", "after"])
+@pytest.mark.parametrize(
+    ("action", "expected"), [("trade_bust", 0), ("trade_correct", -1), ("sibling", -4)]
+)
+def test_per_order_takeover(action: str, expected: int, when: int) -> None:
+    hand: dict[str, Any] = dict(type="stop", side="sell", stop_price="48")
+    owned: dict[str, Any] = hand | dict(replaces=STOP, client_order_id="stop-by-program")
+    if action == "sibling":
+        hand.update(order_class="oco", group_id=CLOSE, group_role="stop_loss")
+        owned.update(order_class="oco", group_id=CLOSE, group_role="stop_loss")
+        target: dict[str, Any] = dict(
+            order_class="oco", group_id=CLOSE, group_role="take_profit", side="sell"
+        )
+        events = [
+            update(**target),
+            update("held", 1, STOP, **hand),
+            update("partial_fill", when, units=4, ref=31, filled_qty="4", **target),
+        ]
+    else:
+        events = [
+            update("new", 0, STOP, **hand),
+            update("partial_fill", 5, STOP, units=3, ref=31, filled_qty="3", **hand),
+            update(action, when, STOP, units=1 if expected else None, ref=31, **hand),
+        ]
+    events.extend(
+        [update("replaced", 10, STOP, replaced_by=NEXT, **hand), update("new", 11, NEXT, **owned)]
+    )
+    baseline = None
+    for sequence in permutations(events):
+        with closing(journal.open_journal(Path(":memory:"))) as db:
+            for event in sequence:
+                journal.record(db, PAPER, event, received=event.timestamp)
+            assert not unresolved(db)
+            (doc,) = documents(db)
+            assert doc["status"] == "taken_over"
+            assert Decimal(doc["filled_delta"]) == expected and doc["fill_count"] == int(
+                bool(expected)
+            )
+            assert [e["id"] for e in doc["taken_over"]] == [str(NEXT)]
+            assert all(e["origin"] == "manual" for e in doc["moments"])
+            assert all(e["origin"] == "ours" for e in doc["taken_over"])
+            if baseline is None:
+                baseline = doc
+            assert doc == baseline
+
+
+def test_missing_first_replacement_cannot_shift_takeover(db: sqlite3.Connection) -> None:
+    ours: dict[str, Any] = dict(replaces=ENTRY, client_order_id="stop-first")
+    for event in [
+        update(),
+        update("new", 2, NEXT, **ours),
+        update("partial_fill", 3, NEXT, units=4, ref=10, filled_qty="4", **ours),
+        update("replaced", 4, NEXT, replaced_by=STOP, **ours),
+        update("fill", 5, STOP, replaces=NEXT, units=6, ref=11, client_order_id="stop-later"),
+    ]:
+        journal.record(db, PAPER, event, received=event.timestamp)
+    (doc,) = documents(db)
+    assert doc["takeover"] is None and doc["active"] is None and doc["status"] == "unknown"
+    assert doc["fill_count"] == 0 and "missing_replaced" in doc["history_reasons"]
+    assert [m["id"] for m in doc["moments"]] == [str(ENTRY)]
+    assert [m["id"] for m in doc["taken_over"]] == [str(NEXT)] * 3 + [str(STOP)]
+
+
+@pytest.mark.parametrize("cid", ["", str(UUID(int=420))], ids=["blank", "broker-uuid"])
+def test_unattributed_stop_replacement(db: sqlite3.Connection, cid: str) -> None:
+    fields: dict[str, Any] = dict(type="stop", stop_price="48", side="sell")
+    event = update("fill", 2, NEXT, units=7, ref=20, replaces=ENTRY, client_order_id=cid, **fields)
+    for item in [update(**fields), update("replaced", 1, replaced_by=NEXT, **fields), event]:
+        journal.record(db, PAPER, item, received=item.timestamp)
+    (doc,) = documents(db)
+    assert doc["takeover"] is None and doc["fill_count"] == 0
+    assert "unknown_replacement_author" in doc["history_reasons"]
+    (pending,) = unresolved(db)
+    assert pending["origin"] == "unknown" and pending["root"] == str(NEXT)
+    assert "unknown_replacement_author" in pending["history_reasons"]
+    journal.record(
+        db,
+        PAPER,
+        event.order,
+        received=NOW + timedelta(seconds=1),
+        observation="reconcile",
+        owned_ids=frozenset({cid or str(NEXT)}),
+    )
+    assert not unresolved(db)
+    (resolved,) = documents(db)
+    assert resolved["takeover"]["order"] == str(NEXT)
+    assert resolved["fill_count"] == 0 and resolved["taken_over"][0]["origin"] == "ours"
+
+
+def test_owned_fill_alone_without_confirmation(db: sqlite3.Connection) -> None:
+    journal.record(db, PAPER, update(), received=NOW)
+    event = update("fill", 3, NEXT, replaces=ENTRY, client_order_id="stop-mine", units=7, ref=20)
+    journal.record(db, PAPER, event, received=event.timestamp)
+    (doc,) = documents(db)
+    assert doc["fill_count"] == 0 and doc["takeover"] is None
+    assert "missing_replaced" in doc["history_reasons"]
+    assert [item["id"] for item in doc["taken_over"]] == [str(NEXT)]
+
+
+def test_manual_link_after_ours_is_not_ours(db: sqlite3.Connection) -> None:
+    for event in [
+        update("replaced", 1, replaced_by=NEXT),
+        update(
+            "replaced", 2, NEXT, replaces=ENTRY, replaced_by=CLOSE, client_order_id="stop-program"
+        ),
+        update("fill", 3, CLOSE, replaces=NEXT, client_order_id="by-hand", units=4, ref=12),
+    ]:
+        journal.record(db, PAPER, event, received=event.timestamp)
+    (doc,) = documents(db)
+    assert [item["id"] for item in doc["taken_over"]] == [str(NEXT)]
+    assert doc["moments"][-1]["origin"] == "manual" and Decimal(doc["filled_delta"]) == 4
+
+
+def test_invalid_cumulative_keeps_fill(db: sqlite3.Connection) -> None:
+    journal.record(db, PAPER, update("fill", units=5, ref=9, filled_qty="NaN"), received=NOW)
+    (doc,) = documents(db)
+    assert doc["fill_count"] == 1 and "invalid_cumulative" in doc["history_reasons"]
+
+
+def test_oco_nested_legs_without_group_id(db: sqlite3.Connection) -> None:
+    child = stop(order_class="oco", status="filled", filled_qty="10")
+    fill = TradeUpdate(event="fill", timestamp=NOW, order=child, qty=10, execution_id=UUID(int=999))
+    journal.record(db, PAPER, fill, received=NOW)
+    assert not documents(db) and unresolved(db)[0]["origin"] == "unknown"
+    journal.record(db, PAPER, update(order_class="oco", legs=[child], side="sell"), received=NOW)
+    (doc,) = documents(db)
+    assert doc["root"] == str(ENTRY) and doc["role"] == "exit"
+    assert doc["fill_count"] == 1 and not unresolved(db)
+
+
+def test_target_is_root_when_stop_seen_first(db: sqlite3.Connection) -> None:
+    journal.record(db, PAPER, group_leg("oco", "held", 0), received=NOW)
+    event = update(
+        "new", 1, order_class="oco", group_id=CLOSE, group_role="take_profit", side="sell"
+    )
+    journal.record(db, PAPER, event, received=event.timestamp)
+    (doc,) = documents(db)
+    assert doc["root"] == str(ENTRY) and len(doc["moments"]) == 2
+    assert not unresolved(db)
+
+
+def test_existing_journal_is_tightened(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    path.touch()
+    path.chmod(0o644)
+    with closing(journal.open_journal(path)):
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_journal_refuses_symlink(tmp_path: Path) -> None:
+    path = tmp_path / "link.db"
+    target = tmp_path / "target.db"
+    target.touch()
+    path.symlink_to(target)
+    with pytest.raises(OSError):
+        journal.open_journal(path).close()
+    assert not target.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        snapshot(at=NOW - timedelta(milliseconds=1)),
+        snapshot(complete=False),
+        snapshot(for_order=NEXT),
+    ],
+    ids=["old", "incomplete", "other"],
+)
+def test_inapplicable_read_has_no_links(db: sqlite3.Connection, read: journal.BrokerRead) -> None:
+    assert moment(db, read)["linked"] == []
+    journal.record(db, PAPER, TradeUpdate(event="new", order=stop(), timestamp=NOW), received=NOW)
+    assert documents(db)[1]["role"] == "order"
+
+
+@pytest.mark.parametrize("module", ["tier0_sota.live.execution", "tier0_sota.engine"])
+@pytest.mark.parametrize(
+    "failure", [ImportError, RuntimeError, OSError, AttributeError, ValueError]
+)
+def test_import_failure_keeps_event(
+    db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, module: str, failure: type[Exception]
+) -> None:
+    import builtins
+
+    original = builtins.__import__
+
+    def fail_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == module:
+            raise failure("private exception details")
+        return original(name, *args, **kwargs)
+
+    read = (
+        snapshot()
+        if module.endswith("execution")
+        else snapshot(
+            at=NIGHT,
+            orders=[stop(type="limit", limit_price="82", extended_hours=True)],
+            acting_limits={STOP},
+        )
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", fail_import)
+        journal.record(
+            db, PAPER, update("fill", units=10, ref=31), received=read.time, evidence=read
+        )
+    (doc,) = documents(db)
+    (event,) = doc["moments"]
+    assert doc["fill_count"] == 1 and event["protection"] == "unknown"
+    assert event["reason"] == f"import_failed:{failure.__name__}"
+
+
+def test_sparse_fill_retains_earlier_leg_identity(db: sqlite3.Connection) -> None:
+    journal.record(db, PAPER, group_leg("oco", "held", 0), received=NOW)
+    event = update("fill", 1, STOP, side="sell", units=5, ref=30)
+    journal.record(db, PAPER, event, received=event.timestamp)
+    assert not documents(db)
+    assert "unread_parent" in unresolved(db)[0]["history_reasons"]
+    parent = update(
+        "canceled",
+        2,
+        group_role="take_profit",
+        group_id=CLOSE,
+        order_class="oco",
+        client_order_id="oco-parent",
+    )
+    journal.record(db, PAPER, parent, received=parent.timestamp)
+    assert not documents(db) and not unresolved(db)
+
+
+def test_named_hand_replacement_of_program_order(db: sqlite3.Connection) -> None:
+    original = update(
+        "replaced", replaced_by=NEXT, client_order_id="stop-program", type="stop", side="sell"
+    )
+    later = update(
+        "fill",
+        3,
+        NEXT,
+        replaces=ENTRY,
+        client_order_id="hand-edited",
+        units=4,
+        ref=11,
+        side="sell",
+        type="stop",
+    )
+    for event in (later, original):
+        journal.record(db, PAPER, event, received=event.timestamp)
+    (doc,) = documents(db)
+    assert doc["origin"] == "manual" and doc["root"] == str(NEXT)
+    assert Decimal(doc["filled_delta"]) == -4 and not doc["taken_over"]
+
+
+def test_ownership_evidence_on_replay(db: sqlite3.Connection) -> None:
+    original = update("replaced", replaced_by=NEXT, type="stop", side="sell")
+    replacement = update("fill", 3, NEXT, replaces=ENTRY, units=6, ref=20, side="sell", type="stop")
+    for event in (original, replacement):
+        journal.record(db, PAPER, event, received=event.timestamp)
+    assert unresolved(db)[0]["origin"] == "unknown"
+    journal.record(
+        db,
+        PAPER,
+        replacement,
+        received=NOW + timedelta(seconds=1),
+        owned_ids=frozenset({str(NEXT)}),
+    )
+    assert not unresolved(db)
+    (doc,) = documents(db)
+    assert doc["takeover"]["order"] == str(NEXT) and doc["fill_count"] == 0
+    assert doc["taken_over"][0]["owned"] and doc["taken_over"][0]["origin"] == "ours"
+    assert doc["taken_over"][0]["received"] == replacement.timestamp.isoformat()
+
+
+def test_calendar_import_failure_is_unknown(
+    db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failed_calendar() -> None:
+        raise ImportError("not available")
+
+    monkeypatch.setattr(journal, "get_xnys_calendar", failed_calendar)
+    result = moment(db, snapshot())
+    assert result["protection"] == "unknown" and result["reason"] == "import_failed:ImportError"
+
+
+def test_replacement_missing_middle_read(db: sqlite3.Connection) -> None:
+    journal.record(db, PAPER, update("replaced", replaced_by=NEXT), received=NOW)
+    last = update("fill", 3, CLOSE, replaces=NEXT, units=2, ref=51)
+    journal.record(db, PAPER, last, received=last.timestamp)
+    (doc,) = documents(db)
+    assert "missing_replaced" in doc["history_reasons"] and doc["active"] is None
+    assert doc["fill_count"] == 1
+
+
+def test_only_later_replaced_event_cannot_start_takeover(db: sqlite3.Connection) -> None:
+    for event in [
+        update(),
+        update(
+            "replaced", 2, NEXT, replaces=ENTRY, replaced_by=CLOSE, client_order_id="stop-first"
+        ),
+        update("new", 3, CLOSE, replaces=NEXT, client_order_id="stop-next"),
+    ]:
+        journal.record(db, PAPER, event, received=event.timestamp)
+    (doc,) = documents(db)
+    assert len(doc["taken_over"]) == 2 and doc["takeover"] is None
+    assert "missing_replaced" in doc["history_reasons"] and doc["active"] is None
+
+
+def test_explicit_parent_settles_unmatched_group_leg(db: sqlite3.Connection) -> None:
+    leg = group_leg("oto", "fill", 1, units=7, ref=43)
+    journal.record(db, PAPER, leg, received=leg.timestamp, parent_id=ENTRY)
+    assert not documents(db) and "unread_parent" in unresolved(db)[0]["history_reasons"]
+    journal.record(db, PAPER, update(client_order_id="noesis-ours"), received=NOW)
+    assert not documents(db) and not unresolved(db)
+
+
+def test_stop_origin_survives_missing_type_on_replacement(db: sqlite3.Connection) -> None:
+    journal.record(db, PAPER, update("replaced", type="stop", replaced_by=NEXT), received=NOW)
+    journal.record(db, PAPER, update(oid=NEXT, replaces=ENTRY, type=None), received=NOW)
+    assert "unknown_replacement_author" in unresolved(db)[0]["history_reasons"]

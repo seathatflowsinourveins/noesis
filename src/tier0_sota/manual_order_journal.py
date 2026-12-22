@@ -1,4 +1,9 @@
-"""Offline manual order observations. Dedicated SQLite file, display and record only."""
+"""Offline manual order observations. Dedicated SQLite file, display and record only.
+
+Known limits
+- ID parity cannot see all dynamic builders or producers outside live/.
+- A stop placed by hand needs a reconcile on its entry for a protection verdict.
+"""
 
 from __future__ import annotations
 
@@ -75,6 +80,15 @@ def _protection(
     if not at <= read.time <= at + timedelta(seconds=2):
         return "unknown", "read_outside_window", None
     try:
+        calendar = get_xnys_calendar()
+        kinds = {o.type for o in read.open_orders if o.id in read.linked}
+        if kinds & _STOPS:
+            from tier0_sota.live.execution import classify_stop_order_protection
+        if "limit" in kinds:
+            from tier0_sota.engine import classify_us_equity_session_et
+    except Exception as exc:
+        return "unknown", f"import_failed:{type(exc).__name__}", None
+    try:
         pos = read.position
         qty = Decimal(0) if pos == "flat" else _number(pos.qty)
         if pos != "flat" and (pos.symbol != entry.symbol or (qty > 0) != (pos.side == "long")):
@@ -82,7 +96,7 @@ def _protection(
         if qty != read.expected_qty or (reported is not None and qty != _number(reported)):
             return "unknown", "position_disagrees", None
         minute = read.time.astimezone(UTC).replace(second=0, microsecond=0)
-        rth = get_xnys_calendar().is_open_on_minute(minute)
+        rth = calendar.is_open_on_minute(minute)
         price = None if pos == "flat" or pos.current_price is None else _number(pos.current_price)
         working: dict[UUID, Order] = {}
         covered = Decimal(0)
@@ -104,8 +118,6 @@ def _protection(
             if not 0 <= filled <= total:
                 return unknown
             if order.type in _STOPS:
-                from tier0_sota.live.execution import classify_stop_order_protection
-
                 result = classify_stop_order_protection(
                     order,
                     side="LONG" if qty >= 0 else "SHORT",
@@ -120,8 +132,6 @@ def _protection(
                 if order.type == "trailing_stop" and _number(trail) <= 0:
                     return unknown
             elif order.type == "limit":
-                from tier0_sota.engine import classify_us_equity_session_et
-
                 if order.status in {"pending_replace", "pending_cancel", "suspended"}:
                     return unknown
                 exit_side = "sell" if qty >= 0 else "buy"
@@ -192,7 +202,7 @@ def record(
     parent_id: UUID | None = None,
     owned_ids: frozenset[str] = frozenset(),
 ) -> None:
-    """Keep first receipt. Corrections cite the original execution ID."""
+    """Supply broker or client IDs in owned_ids to settle anonymous stop replacements as ours."""
     at = _CLOCK.validate_python(received).astimezone(UTC)
     if isinstance(update, TradeUpdate):
         if observation:
@@ -226,8 +236,12 @@ def record(
     if event == "gap" or ts > at:
         reason = "event_gap" if event == "gap" else "future_event"
         verdict, uncovered = "unknown", None
-    cid = order.client_order_id
-    oid = str(order.id)
+    cid, oid = order.client_order_id, str(order.id)
+    try:
+        UUID(cid)
+        named = False
+    except ValueError:
+        named = bool(cid.strip())
     identity = f"{oid}/{event}/{ts.isoformat()}/{execution or ''}"
     if event in {"partial_fill", "fill"}:
         identity = str(execution) if execution else f"{oid}/fill/{order.filled_qty or ts}"
@@ -249,7 +263,8 @@ def record(
     moment = dict(
         received=at.isoformat(),
         parent=str(parent_id or ""),
-        owned=cid.startswith(_OWN) or cid in owned_ids,
+        owned=cid.startswith(_OWN) or cid in owned_ids or oid in owned_ids,
+        named=named,
         legs=[str(o.id) for o in order.legs or []],
         context=captured,
         linked=sorted(map(str, matched.linked or ())) if matched else [],
@@ -274,12 +289,15 @@ def record(
         if previous:
             if previous[0] != raw:
                 raise ValueError("conflicting replay")
-            if json.loads(previous[1])["parent"] == moment["parent"]:
+            prior = json.loads(previous[1])
+            if prior["parent"] != moment["parent"]:
+                event = "parent_changed"
+            elif moment["owned"] and not prior["owned"]:
+                event = "ownership_confirmed"
+            else:
                 return
-            identity += f"/parent/{parent_id}"
-            raw = json.dumps(
-                fact | {"event": "parent_changed", "time": at.isoformat(), "signed": None}
-            )
+            identity += f"/{event}/{parent_id}"
+            raw = json.dumps(fact | dict(event=event, time=at.isoformat(), signed=None))
         db.execute(
             "INSERT INTO moments VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
             (account, order.symbol, identity, raw, json.dumps(moment, allow_nan=False)),
@@ -299,66 +317,78 @@ def _project(db: sqlite3.Connection, account: str, symbol: str) -> None:
         (account, symbol),
     )
     events = [json.loads(f) | json.loads(m) for f, m in rows]
-    parents = defaultdict(set)
-    children = set()
+    orders = {e["id"]: e for e in events}
     owned = {e["id"] for e in events if e["owned"]}
-    ids = {e["id"] for e in events}
     protections = {oid for e in events for oid in e["linked"]}
-    entries = {e["group_id"] for e in events if e["group_id"] and e["group_role"] == "entry"}
-    oco = {}
+    stops = {e["id"] for e in events if e["type"] in _STOPS}
+    predecessors = defaultdict(set)
+    groups, legs, members, unresolved = {}, {}, {}, {}
     confirmed = set()
     for e in events:
-        oid, group = e["id"], e["group_id"]
-        if e["order_class"] == "oco":
-            if group and not e["replaces"]:
-                oco.setdefault(group, oid)
-                if e["group_role"] == "take_profit":
-                    oco[group] = oid
-            oco.update(dict.fromkeys(e["legs"], oid))
-        else:
-            children.update(e["legs"])
-            if e["group_role"] in {"stop_loss", "take_profit"} or (
-                group in entries and not e["group_role"] and not e["replaces"]
-            ):
-                children.add(oid)
+        oid, group, role = e["id"], e["group_id"], e["group_role"]
         if e["replaces"]:
-            parents[oid].add(e["replaces"])
+            predecessors[oid].add(e["replaces"])
+        elif group and (role == "entry" or (e["order_class"] == "oco" and role == "take_profit")):
+            groups[group] = oid
+        elif role in {"stop_loss", "take_profit"} or (
+            e["order_class"] != "simple" and e["type"] in _STOPS
+        ):
+            members[oid] = group
+        legs.update(dict.fromkeys(e["legs"], oid))
         if e["event"] == e["status"] == "replaced" and e["replaced_by"]:
-            parents[e["replaced_by"]].add(oid)
+            predecessors[e["replaced_by"]].add(oid)
             confirmed.add(e["replaced_by"])
-    chains = defaultdict(list)
-    unresolved = {}
-    for e in events:
-        root = e["id"]
+    for oid, e in orders.items():
+        if oid in predecessors:
+            stop = oid in stops or not stops.isdisjoint(predecessors[oid])
+            if oid not in owned and not e["named"] and stop:
+                unresolved[oid] = "unknown_replacement_author"
+            continue
+        parent = legs.get(oid) or groups.get(members.get(oid) or e["group_id"])
+        if not parent and oid in members and e["parent"] in orders:
+            parent = e["parent"]
+        if parent and parent != oid:
+            predecessors[oid].add(parent)
+        elif oid in members and not parent:
+            unresolved[oid] = "unread_parent"
+    roots = {}
+    hand_links = {e["id"] for e in events if e["named"] and e["replaces"]} - owned
+    for oid in orders:
+        root, hand = oid, None
         seen = set()
-        while root in parents:
-            if root in seen or len(parents[root]) != 1:
+        while root in predecessors and root not in unresolved:
+            if root in seen or len(predecessors[root]) != 1:
                 unresolved[root] = "invalid_lineage"
                 break
+            if root in hand_links:
+                hand = root
             seen.add(root)
-            root = next(iter(parents[root]))
-        if root not in ids:
+            root = next(iter(predecessors[root]))
+        if root not in orders:
             unresolved[root] = "unread_predecessor"
-        if root not in unresolved:
-            root = oco.get(e["group_id"], oco.get(root, root))
+        roots[oid] = hand if root in owned and root not in unresolved else root
+    chains = defaultdict(list)
+    for e in events:
+        oid, root = e["id"], roots[e["id"]]
+        if root is None:
+            continue
+        e["owned"] = oid in owned
+        e["origin"] = "ours" if oid in owned else "unknown" if root in unresolved else "manual"
         chains[root].append(e)
     db.execute("DELETE FROM manual_orders WHERE account=? AND symbol=?", (account, symbol))
     db.execute("DELETE FROM unresolved_orders WHERE account=? AND symbol=?", (account, symbol))
     for root, history in chains.items():
-        if root in owned or root in children:
-            continue
-        active = root
-        states = {}
-        fills = {}
-        reasons = set()
-        takeover = None
+        active, takeover = root, None
+        states, fills, reasons = {}, {}, set()
         manual, taken = [], []
         for e in history:
             event, oid = e["event"], e["id"]
-            if e["replaces"] and oid not in confirmed and event in {"new", "fill", "partial_fill"}:
+            working = event in {"new", "replaced", "partial_fill", "fill"}
+            if e["replaces"] and oid not in confirmed and working:
                 reasons.add("missing_replaced")
-            if takeover or (oid in owned and (oid in confirmed or event in _FILLS)):
-                taken.append(e)
+            if e["origin"] == "ours":
+                if oid in confirmed or working or event in _FILLS:
+                    taken.append(e)
                 continue
             manual.append(e)
             if event in {"gap", "parent_changed"}:
@@ -374,11 +404,13 @@ def _project(db: sqlite3.Connection, account: str, symbol: str) -> None:
                     reasons.add("unmatched_fill")
                 else:
                     fills[ref or (oid, e["filled_qty"] or e["time"])] = Decimal(e["signed"])
-            if event not in {"reconcile", "trade_correct", "trade_bust"}:
+            if event not in {"reconcile", "trade_correct", "trade_bust", "ownership_confirmed"}:
                 states[oid] = e["status"]
             if event == e["status"] == "replaced" and e["replaced_by"]:
                 active = e["replaced_by"]
-                if active in owned:
+                if active in unresolved:
+                    reasons.add(unresolved[active])
+                elif active in owned and takeover is None:
                     takeover = {"time": e["time"], "order": active}
             if e["order_class"] == "oco" and event == "fill":
                 active = oid
@@ -389,7 +421,7 @@ def _project(db: sqlite3.Connection, account: str, symbol: str) -> None:
                 reasons.add("invalid_cumulative")
         if root in unresolved:
             reasons.add(unresolved[root])
-        if root in unresolved or "missing_replaced" in reasons:
+        if root in unresolved or active in unresolved or "missing_replaced" in reasons:
             active = None
         role = "exit" if any(e["order_class"] == "oco" for e in history) else "order"
         if any(e["id"] in protections or e["parent"] for e in history):

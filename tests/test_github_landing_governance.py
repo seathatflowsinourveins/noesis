@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T06:08:11Z",
+        "measured_at": "2026-12-22T06:49:16Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5194,6 +5194,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "ion[price]"
             ),
             "tests/test_manual_order_journal.py::test_boundary_catches_indirection_and_sql",
+            "tests/test_manual_order_journal.py::test_calendar_import_failure_is_unknown",
             "tests/test_manual_order_journal.py::test_case_sensitive_and_oco_ids",
             "tests/test_manual_order_journal.py::test_closed_limit",
             (
@@ -5215,7 +5216,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_manual_order_journal.py::test_context_rejects_future_or_unexplained_null",
             "tests/test_manual_order_journal.py::test_equal_time_confirmation[False]",
             "tests/test_manual_order_journal.py::test_equal_time_confirmation[True]",
+            "tests/test_manual_order_journal.py::test_existing_journal_is_tightened",
             "tests/test_manual_order_journal.py::test_explicit_negative_broker_proof",
+            "tests/test_manual_order_journal.py::test_explicit_parent_settles_unmatched_group_leg",
             "tests/test_manual_order_journal.py::test_future_event_and_bad_context_keep_fill",
             "tests/test_manual_order_journal.py::test_history_reasons",
             (
@@ -5244,6 +5247,51 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_manual_order_journal.py::test_id_producers",
             (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[Attribute"
+                "Error-tier0_sota.engine]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[Attribute"
+                "Error-tier0_sota.live.execution]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[ImportErr"
+                "or-tier0_sota.engine]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[ImportErr"
+                "or-tier0_sota.live.execution]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[OSError-t"
+                "ier0_sota.engine]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[OSError-t"
+                "ier0_sota.live.execution]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[RuntimeEr"
+                "ror-tier0_sota.engine]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[RuntimeEr"
+                "ror-tier0_sota.live.execution]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[ValueErro"
+                "r-tier0_sota.engine]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_import_failure_keeps_event[ValueErro"
+                "r-tier0_sota.live.execution]"
+            ),
+            "tests/test_manual_order_journal.py::test_inapplicable_read_has_no_links[incomplete]",
+            "tests/test_manual_order_journal.py::test_inapplicable_read_has_no_links[old]",
+            "tests/test_manual_order_journal.py::test_inapplicable_read_has_no_links[other]",
+            "tests/test_manual_order_journal.py::test_invalid_cumulative_keeps_fill",
+            "tests/test_manual_order_journal.py::test_journal_refuses_symlink",
+            (
                 "tests/test_manual_order_journal.py::test_local_floor_does_not_cover_and_unrea"
                 "d_is_not_empty"
             ),
@@ -5252,6 +5300,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "t-trail-]"
             ),
             "tests/test_manual_order_journal.py::test_manual_history_survives_takeover[stop-]",
+            "tests/test_manual_order_journal.py::test_manual_link_after_ours_is_not_ours",
             "tests/test_manual_order_journal.py::test_manual_oco[stop_loss]",
             "tests/test_manual_order_journal.py::test_manual_oco[take_profit]",
             "tests/test_manual_order_journal.py::test_manual_protection_from_read[stop]",
@@ -5259,6 +5308,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_manual_order_journal.py::test_missing_execution_id_uses_cumulative"
                 "_quantity"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_missing_first_replacement_cannot_shi"
+                "ft_takeover"
             ),
             (
                 "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event"
@@ -5272,6 +5325,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event"
                 "[rejected]"
             ),
+            "tests/test_manual_order_journal.py::test_named_hand_replacement_of_program_order",
             "tests/test_manual_order_journal.py::test_native_ibkr_ids[ENTRY]",
             "tests/test_manual_order_journal.py::test_native_ibkr_ids[EXIT]",
             "tests/test_manual_order_journal.py::test_native_ibkr_ids[LATE_FLATTEN]",
@@ -5285,8 +5339,21 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_manual_order_journal.py::test_native_stop_limit[within]",
             "tests/test_manual_order_journal.py::test_no_child_or_owned_chain_is_an_entry",
             "tests/test_manual_order_journal.py::test_no_production_importer",
+            "tests/test_manual_order_journal.py::test_oco_nested_legs_without_group_id",
+            (
+                "tests/test_manual_order_journal.py::test_only_later_replaced_event_cannot_sta"
+                "rt_takeover"
+            ),
             "tests/test_manual_order_journal.py::test_our_failed_replacement_does_not_take_over",
+            "tests/test_manual_order_journal.py::test_owned_fill_alone_without_confirmation",
+            "tests/test_manual_order_journal.py::test_ownership_evidence_on_replay",
             "tests/test_manual_order_journal.py::test_parent_changed_on_repeat",
+            "tests/test_manual_order_journal.py::test_per_order_takeover[sibling--4-after]",
+            "tests/test_manual_order_journal.py::test_per_order_takeover[sibling--4-before]",
+            "tests/test_manual_order_journal.py::test_per_order_takeover[trade_bust-0-after]",
+            "tests/test_manual_order_journal.py::test_per_order_takeover[trade_bust-0-before]",
+            "tests/test_manual_order_journal.py::test_per_order_takeover[trade_correct--1-after]",
+            "tests/test_manual_order_journal.py::test_per_order_takeover[trade_correct--1-before]",
             "tests/test_manual_order_journal.py::test_permutations_and_midstream_restart",
             "tests/test_manual_order_journal.py::test_position_update_disagreement",
             "tests/test_manual_order_journal.py::test_previous_protection[A]",
@@ -5307,12 +5374,21 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_manual_order_journal.py::test_read_as_of[50]",
             "tests/test_manual_order_journal.py::test_read_crosses_regular_close",
             "tests/test_manual_order_journal.py::test_reconciliation_does_not_change_previous_gap",
+            "tests/test_manual_order_journal.py::test_replacement_missing_middle_read",
             "tests/test_manual_order_journal.py::test_six_deliveries_flat_between_scans",
             "tests/test_manual_order_journal.py::test_snapshot_completeness_requires_a_boolean",
+            "tests/test_manual_order_journal.py::test_sparse_fill_retains_earlier_leg_identity",
+            (
+                "tests/test_manual_order_journal.py::test_stop_origin_survives_missing_type_on"
+                "_replacement"
+            ),
+            "tests/test_manual_order_journal.py::test_target_is_root_when_stop_seen_first",
             "tests/test_manual_order_journal.py::test_tied_broker_timestamps_do_not_reopen_a_fill",
             "tests/test_manual_order_journal.py::test_tied_final_status[canceled]",
             "tests/test_manual_order_journal.py::test_tied_final_status[expired]",
             "tests/test_manual_order_journal.py::test_tied_final_status[rejected]",
+            "tests/test_manual_order_journal.py::test_unattributed_stop_replacement[blank]",
+            "tests/test_manual_order_journal.py::test_unattributed_stop_replacement[broker-uuid]",
             (
                 "tests/test_manual_order_journal.py::test_unlabelled_child_from_group_cannot_b"
                 "e_an_entry"
@@ -5323,6 +5399,150 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_manual_order_journal.py::test_unproven_working_terms[no-trail]",
             "tests/test_manual_order_journal.py::test_unproven_working_terms[no-trigger]",
             "tests/test_manual_order_journal.py::test_unproven_working_terms[successor]",
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-cancel-fill"
+                "-only-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-cancel-fill"
+                "-only-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-cancel-fill"
+                "-only-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-cancel-held"
+                "-fill-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-cancel-held"
+                "-fill-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-cancel-held"
+                "-fill-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-lost-fill-o"
+                "nly-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-lost-fill-o"
+                "nly-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-lost-fill-o"
+                "nly-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-lost-held-f"
+                "ill-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-lost-held-f"
+                "ill-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-lost-held-f"
+                "ill-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-reconcile-f"
+                "ill-only-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-reconcile-f"
+                "ill-only-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-reconcile-f"
+                "ill-only-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-reconcile-h"
+                "eld-fill-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-reconcile-h"
+                "eld-fill-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[hand-reconcile-h"
+                "eld-fill-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-cancel-fill"
+                "-only-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-cancel-fill"
+                "-only-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-cancel-fill"
+                "-only-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-cancel-held"
+                "-fill-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-cancel-held"
+                "-fill-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-cancel-held"
+                "-fill-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-lost-fill-o"
+                "nly-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-lost-fill-o"
+                "nly-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-lost-fill-o"
+                "nly-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-lost-held-f"
+                "ill-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-lost-held-f"
+                "ill-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-lost-held-f"
+                "ill-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-reconcile-f"
+                "ill-only-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-reconcile-f"
+                "ill-only-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-reconcile-f"
+                "ill-only-oto]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-reconcile-h"
+                "eld-fill-bracket]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-reconcile-h"
+                "eld-fill-oco]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unread_group_parent[ours-reconcile-h"
+                "eld-fill-oto]"
+            ),
             "tests/test_manual_order_journal.py::test_unseen_predecessor_is_not_manual[False]",
             "tests/test_manual_order_journal.py::test_unseen_predecessor_is_not_manual[True]",
             "tests/test_manual_order_journal.py::test_working_residual[accepted]",
@@ -8776,12 +8996,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " } > .github/test-durations-delta.xml"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "cdfb9b439fda83395b8de6aae461e6ae6706f751fb2b604c58e1fc01696b8ff9",
-        "delta_pairs_sha256": "90b826865b08f786914c84ecafa6da275915b5465904da5505f9daf0d493e5ce",
+        "junit_xml_sha256": "a8a7d537658d80ddd6a82a138e17b4ca128ec8fffd79288741f0c105d01a10d4",
+        "delta_pairs_sha256": "e63c5e4da057c9539682650a39824377124c7c0cae571a457550ba9d7ad79442",
     },
-    "pair_count": 10862,
-    "pairs_sha256": "0fd2dd604089a51fe31c2f35e35fee0c9b4b376449dad5e25ae2c2254ac537ba",
-    "provenance_sha256": "bb7cdabc114221ea6204c287a72f8967d1be45c314772fc6ec9700e6f1264c7f",
+    "pair_count": 10935,
+    "pairs_sha256": "9cbeb35e60b8c02f5f169bdca2c895143b386357a3fe3ca4e287692c2d003ce0",
+    "provenance_sha256": "42a9616588f194ed7d8e7e214dbb2d1ab43172ce0c671ba81ccd3823af601147",
 }
 
 
