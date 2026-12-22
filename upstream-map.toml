@@ -447,6 +447,14 @@ secondary_upstreams = ["alpaca-py", "duckdb"]
 feature = "3-lane non-overlapping Alpaca Paper (ALPACA_PA1..PA3 1,000 rpm ALPACA_PAPER_1000 default via resolve_alpaca_paper_venue_profile(), explicit 200 rpm ALPACA_PAPER_200 opt-down via TIER0_ALPACA_RPM=200, and PaperFarmCoordinator backward-compatible 200 rpm fallback when both arg and env are unset) + IBKR :4002 (3000rpm) adapter, 4-session 24/5 lossless trailing presets (native TrailingStopOrderRequest vs collared STOP_LIMIT), NVDA->NVDS inverse hedge routing, isolated per-account DuckDB & ADR-0020 Stage-4 K3/K4/3-way restart reconciliation drills"
 why = "Delegates Paper Farm execution, native trailing order requests, NautilusTrader v2 RiskEngine/TradingState drills and isolated per-account telemetry to pinned upstreams"
 
+[files."src/tier0_sota/manual_order_journal.py"]
+how = "integrate"
+upstream = "alpaca-py"
+adr = "ADR-0038"
+secondary_upstreams = ["pydantic", "sqlite3"]
+feature = "Offline manual order journal with immutable display context and broker protection observations"
+why = "Uses native TradeUpdate, Order and Position models with isolated SQLite transactions so display evidence stays apart from execution and performance ledgers"
+
 [files."src/tier0_sota/live/runner.py"]
 how = "integrate"
 upstream = "alpaca-py"

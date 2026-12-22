@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-22T05:02:17Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5176,6 +5176,146 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
                 "opt_in_drives_guard_deterministically"
             ),
+            ("tests/test_manual_order_journal.py::test_accepted_successor_loses_to_original_fill"),
+            ("tests/test_manual_order_journal.py::test_account_keys_never_inferred"),
+            ("tests/test_manual_order_journal.py::test_after_hours[limit-False-True-gap]"),
+            ("tests/test_manual_order_journal.py::test_after_hours[limit-True-False-gap]"),
+            ("tests/test_manual_order_journal.py::test_after_hours[limit-True-None-unknown]"),
+            ("tests/test_manual_order_journal.py::test_after_hours[limit-True-True-covered]"),
+            ("tests/test_manual_order_journal.py::test_after_hours[stop-True-True-gap]"),
+            ("tests/test_manual_order_journal.py::test_after_hours[stop_limit-True-True-gap]"),
+            ("tests/test_manual_order_journal.py::test_after_hours[trailing_stop-True-True-gap]"),
+            (
+                "tests/test_manual_order_journal.py::test_conflict_rolls_back_and_unmatched_corr"
+                "ection_stays_unknown"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_conflicting_or_cyclic_links_do_not_rep"
+                "lace_the_record"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_context_frozen_through_replay_and_late"
+                "_correction"
+            ),
+            ("tests/test_manual_order_journal.py::test_context_rejects_future_or_unexplained_null"),
+            ("tests/test_manual_order_journal.py::test_explicit_negative_broker_proof"),
+            (
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[ALPA"
+                "CA_OPEN_ORDERS-True-unknown]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[CACH"
+                "E_OPEN_ORDERS-True-unknown]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IBKR"
+                "_BROKER-False-unknown]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IBKR"
+                "_BROKER-None-unknown]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[IBKR"
+                "_BROKER-True-covered]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_ibkr_requires_broker_verification[NAUT"
+                "ILUS_CACHE_ONLY-True-unknown]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_local_floor_does_not_cover_and_unread_"
+                "is_not_empty"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_missing_execution_id_uses_cumulative_q"
+                "uantity"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event[c"
+                "anceled]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event[e"
+                "xpired]"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_missing_reference_and_terminal_event[r"
+                "ejected]"
+            ),
+            ("tests/test_manual_order_journal.py::test_no_child_or_owned_chain_is_an_entry"),
+            ("tests/test_manual_order_journal.py::test_no_production_importer"),
+            ("tests/test_manual_order_journal.py::test_permutations_and_midstream_restart"),
+            ("tests/test_manual_order_journal.py::test_position_update_disagreement"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[A]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[B]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[C]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[D]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[E]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[F]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[G]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[H]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[I]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[J]"),
+            ("tests/test_manual_order_journal.py::test_previous_protection[K]"),
+            (
+                "tests/test_manual_order_journal.py::test_reconciliation_does_not_change_previou"
+                "s_gap"
+            ),
+            ("tests/test_manual_order_journal.py::test_six_deliveries_flat_between_scans"),
+            ("tests/test_manual_order_journal.py::test_snapshot_completeness_requires_a_boolean"),
+            (
+                "tests/test_manual_order_journal.py::test_tied_broker_timestamps_do_not_reopen_a"
+                "_fill"
+            ),
+            (
+                "tests/test_manual_order_journal.py::test_unlabelled_child_from_group_cannot_be_"
+                "an_entry"
+            ),
+            ("tests/test_manual_order_journal.py::test_unproven_working_terms[entry]"),
+            ("tests/test_manual_order_journal.py::test_unproven_working_terms[future]"),
+            ("tests/test_manual_order_journal.py::test_unproven_working_terms[no-limit]"),
+            ("tests/test_manual_order_journal.py::test_unproven_working_terms[no-trail]"),
+            ("tests/test_manual_order_journal.py::test_unproven_working_terms[no-trigger]"),
+            ("tests/test_manual_order_journal.py::test_unproven_working_terms[successor]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[accepted]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[canceled]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[conflict]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[disagreement]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[duplicate-fraction]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[excess-fill]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[exclusive]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[fractional-fill]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[halt]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[missing-certainty]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[missing-completeness]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[missing-expected]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[missing-filled]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[missing-leaves]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[missing-link]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[missing-side]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[negative]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[nonfinite]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[orphan]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[other-account]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[other-entry]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[other-symbol]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[overhang]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[overlap]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[partial-entry]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[partial]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[pending]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[rejected]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[replacing]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[residual]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[same-side-short]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[short]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[split]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[trail]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[unlinked]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[unread-position]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[wrong-side]"),
+            ("tests/test_manual_order_journal.py::test_working_residual[zero]"),
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -8852,14 +8992,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            ' && uv run --no-sync pytest -p no:xdist -p no:cacheprovider --basetemp="$TMPDIR'
+            '/base" -q --tb=short --junitxml=.github/test-durations-delta.xml tests/test_man'
+            "ual_order_journal.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "cb36432895b09f535349f4659d68ed658e408202fd61b33fc8fa4872c4b323ee",
+        "delta_pairs_sha256": "8eba51d44811ddb13bddefe5c5d1a35940560faeea1f32b59a81f4783e20d946",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10819,
+    "pairs_sha256": "4aa0221da5b59baba8d9294ee660ba8dad2a9e2570f853fad6ecee2105551667",
+    "provenance_sha256": "78b5ed3041b0e5bd7fc517b15060bc74f485777ca9c1cbd28cb04f9dbc16a1c2",
 }
 
 
