@@ -718,6 +718,41 @@ def test_live_running_reverse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
         assert status["tick_admission_skips"]["TRADING_STATUS_HALTED"] > 0
 
 
+def test_live_restart_opened_reverse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sim, status = _drive_position(tmp_path, monkeypatch, "reverse")
+    assert status["auto_reverses_dispatched_total"] == 1
+    assert tiers._position_qty(sim, "NVDA") == -1
+    (stop,) = tiers._resting_stops(sim, "NVDA")
+    farm, lane = tiers._live_farm(tmp_path / "live" / "manifests", sim)
+
+    def opening_record() -> str:
+        with ex.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            ((cid, raw, journal),) = db.execute(
+                "SELECT client_order_id,reconcile_reverse_state,reverse_queue_state "
+                "FROM paper_entry_decisions WHERE closed_at IS NULL"
+            ).fetchall()
+        assert cid.startswith("noesis-rev-") and journal is None
+        assert json.loads(raw)["reconcile_reverse_decision"]
+        return raw
+
+    original = opening_record()
+    sim.reset_call_log()
+    caplog.clear()
+    positions = ex.runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards = ex.restore_guards(farm, positions, now_utc=sim.now)
+    ex.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    guard = guards["NVDA"]
+    assert guard.reconcile_reverse_decision is None and guard.reverse_candidate is None
+    assert not lane.counters.get("reverse_restart_dropped")
+    assert not any("restart" in line and "reverse" in line for line in caplog.messages)
+    assert opening_record() == original
+    assert [o.id for o in tiers._resting_stops(sim, "NVDA")] == [stop.id]
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+    assert all(call.kind == "read" for call in sim.calls())
+
+
 @pytest.mark.parametrize("case", ["queue rebuild", "queue pass"])
 def test_live_queue_survives_rebuild(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str

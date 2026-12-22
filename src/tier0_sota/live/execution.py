@@ -20305,13 +20305,14 @@ def _retire_live_reverses(
         "(closed_at IS NULL AND reconcile_reverse_state IS NOT NULL)"
     ).fetchall()
     for cid, symbol, journalled, stamp, raw in rows:
-        state = json.loads(raw) if raw else None
+        try:
+            state = json.loads(raw) if raw else None
+        except ValueError:
+            state = None  # DuckDB also accepts JSON that Python cannot read.
         causes = ["journalled"] if journalled else []
         if isinstance(state, dict):
             if state.pop("reverse_candidate", None) is not None:
                 causes.append("candidate")
-            if state.pop("reconcile_reverse_decision", None) is not None:
-                causes.append("decision")
             if state.pop("peak_reverse_armed", False):
                 causes.append("peak arm")
             if (
@@ -20321,6 +20322,11 @@ def _retire_live_reverses(
             ):
                 causes.append("flatten")
                 state["restart_exit_only"] = True
+            # A later save may clear the opening decision here. The source row keeps its copy.
+            if not causes and str(cid).startswith("noesis-rev-"):
+                continue
+            if state.pop("reconcile_reverse_decision", None) is not None:
+                causes.append("decision")
         if not causes:
             continue
         db.execute(

@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T12:28:19Z",
+        "measured_at": "2026-12-22T13:08:35Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5183,6 +5183,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
                 "[peak-peak arm]"
             ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse",
             "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[boundary]",
             "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[crossed]",
             "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[expired]",
@@ -5280,12 +5281,33 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
                 "opt_in_drives_guard_deterministically"
             ),
+            "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[False]",
+            "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[True]",
+            "tests/test_item851_trim_close.py::test_funded_restart_closed_reverse[False]",
+            "tests/test_item851_trim_close.py::test_funded_restart_closed_reverse[True]",
+            "tests/test_item851_trim_close.py::test_funded_restart_new_flip",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[candidate]",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[decision]",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[flatten]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[climax]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[flip]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[peak]",
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[lowercase-nan-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[lowercase-nan-True]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[trailing-comma-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[trailing-comma-True]"
+            ),
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -8976,14 +8998,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
             " tests/test_item851_trim_close.py::test_funded_reverse_rebuild"
             " tests/test_item851_trim_close.py::test_funded_restart_rebuild"
+            " tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse"
+            " tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+            " tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger"
+            " tests/test_item851_trim_close.py::test_funded_restart_closed_reverse"
+            " tests/test_item851_trim_close.py::test_funded_restart_new_flip"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "a842e76e7b13e17a73c2b94dac5e4696c9de41d6e81ceaa447ce1777a74a19e9",
-        "delta_pairs_sha256": "02ff9d865acb5733d92ed9ee605cf99afa960feaf29c085632df40e7adc9f4e4",
+        "junit_xml_sha256": "881213d87b626dc13450798ab78e85c7bd6452db89f5364ebcc90bd5259354ee",
+        "delta_pairs_sha256": "5e2b98bc6bcf025077c53460508dbdd97ac278b2476fc10b42da3cd4a9bd6ea9",
     },
-    "pair_count": 10801,
-    "pairs_sha256": "bb57ad9c057da67cc1006977bd7700b9fd350fd61398c91dee4b9dafd6fbb287",
-    "provenance_sha256": "3ca7e14f24a614b4a4b49297b5b1314eaea7276aac8848ee836f3cbfad4f53b4",
+    "pair_count": 10811,
+    "pairs_sha256": "cb6462f4422dbf06513178baae0b8b40ba1080e51e6c3ca72cbaefdd0bfbf16c",
+    "provenance_sha256": "d6a088b001e3de236cddc63babf0caa311ddaf2ce00e498da08bca485924ce18",
 }
 
 
