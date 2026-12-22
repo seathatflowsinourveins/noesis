@@ -909,6 +909,58 @@ def _check_borrow_evidence_expires(tmp_path: pathlib.Path, now: datetime, live: 
     assert not guard.triggered and not sim.calls("submit_order")
 
 
+def _check_borrow_recovery(
+    root: pathlib.Path, now: datetime, live: bool, cold: bool, case: str
+) -> None:
+    first = now - timedelta(minutes=5)
+    farm, sim = _farm(root, first, live)
+    guard = _adopt(farm, first)
+    _scan(guard, first, {} if case == "upgrade" else _ETB, broken=False)
+    _trade(guard, first + timedelta(seconds=1))
+    assert not guard.triggered
+    row = {"symbol": guard.symbol, "side": guard.side, "last_price": 100}
+    if case == "no_level_not_etb":
+        row.update(_ETB, easy_to_borrow=False)
+    elif case in {"current", "upgrade"}:
+        row.update(_ETB)
+    generation = (now - timedelta(minutes=1)).isoformat()
+    doc = {
+        "generated_at_utc": generation,
+        "entries": [] if case == "row_gone" else [row],
+        "macro_regime": {"regime": 0},
+    }
+    rows = pf._paper_scanner_rows(doc, {})
+    execution._sync_guard_pyramid_metadata(
+        guard, scan_generation=generation, row_meta=rows.get(guard.symbol)
+    )
+    verified = case in {"current", "upgrade"}
+    saved = _state(guard)
+    positions = runner.refresh_accounts(farm, now, session_at(now), publish=False)
+    restored = execution.restore_guards(
+        farm, positions, existing_guards=None if cold else {guard.symbol: guard}, now_utc=now
+    )[guard.symbol]
+    # A coverage pass or startup can be followed by a trade before any further scan sync.
+    price = Decimal(99)
+    req = restored._build_extreme_volume_reconcile_input(price, session_at(now), now_utc=now)
+    _trade(restored, now, price)
+    if live:
+        assert not restored.triggered and not sim.calls("submit_order")
+        assert _state(restored) == saved
+        return
+    (order,) = sim.inspect_orders()
+    sim.fill(order.id)
+    assert sim.inspect_position(guard.symbol) is None
+    pending = _pending(farm, restored, now)
+    if verified and not cold:
+        assert req and req.etb_available
+        assert pending[guard.symbol].reverse_side == "SHORT"
+    else:
+        assert not pending
+        _plain(restored)
+        assert req and not req.etb_available
+    assert saved[0]["reconcile_context"]["etb_available"] is verified
+
+
 def _check_missing_scan_row(root: pathlib.Path, now: datetime, case: str, rebuild: bool) -> None:
     symbol = "NVDA" if case == "inverse" else "ZCLMX"
     short = case == "short"
@@ -1292,6 +1344,22 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     tmp_path: pathlib.Path,
 ) -> None:
     """Tick supervision triggers flatten-first climax reverse; state survives DuckDB restore."""
+    for instant in _climax_sessions():
+        session = session_at(instant)
+        if session == "OVERNIGHT":
+            continue
+        for live in (False, True):
+            for cold in (False, True):
+                for case in (
+                    "row_gone",
+                    "no_level_not_etb",
+                    "no_level_unknown",
+                    "current",
+                    "upgrade",
+                ):
+                    with subtests.test(session=session, live=live, cold=cold, borrow=case):
+                        root = tmp_path / session / str(live) / str(cold) / case
+                        _check_borrow_recovery(root, instant, live, cold, case)
     _age_cases(subtests, tmp_path / "age", "legacy", 3600)
     for instant in _climax_sessions():
         for rebuild in (False, True):
@@ -1812,6 +1880,7 @@ def decisive_climax_request() -> conv.ExtremeVolumeReconcileInput:
 def test_unfilled_parent_never_journals_a_climax_reverse(
     subtests: pytest.Subtests,
     tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
     decisive_climax_request: conv.ExtremeVolumeReconcileInput,
 ) -> None:
     for instant in _climax_sessions():
@@ -1843,11 +1912,16 @@ def test_unfilled_parent_never_journals_a_climax_reverse(
         db.execute(
             "INSERT INTO paper_entry_decisions (client_order_id) VALUES (?)", [guard.client_id]
         )
-    armed, decision, candidate = guard.maybe_trigger_extreme_volume_reconcile_reverse(
-        decisive_climax_request
+    monkeypatch.setattr(
+        execution.Guard, "on_price", lambda *_: pytest.fail("No whole share to exit")
     )
-    assert decision.should_reverse  # Market evidence qualifies; broker fill does not.
-    assert not armed and candidate is None and not guard.reverse_flatten
+    for filled in ("0", "0.25"):
+        guard.parent.filled_qty = filled
+        armed, decision, candidate = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+            decisive_climax_request
+        )
+        assert decision.should_reverse  # Market evidence qualifies; broker fill does not.
+        assert not armed and candidate is None and not guard.reverse_flatten
     with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
         assert db.execute("SELECT reverse_queue_state FROM paper_entry_decisions").fetchall() == [
             (None,)

@@ -4758,6 +4758,10 @@ class Guard:
         rev_ctx = parsed.get("reconcile_context")
         if self.reconcile_context is None and isinstance(rev_ctx, Mapping):
             self.reconcile_context = dict(rev_ctx)
+            if self.lane.environment == "PAPER":
+                # A saved scan cannot authorize a short in a new process. Only a warm
+                # merge or the next scan can supply the current borrow answer.
+                self.reconcile_context.pop("etb_available", None)
         if self.lane.environment == "PAPER":
             age = parsed.get("climax_evidence_age_seconds")
             if age == "unknown" or isinstance(age, (float, int)):
@@ -14805,6 +14809,16 @@ def _clear_guard_pyramid_metadata(guard: Guard) -> None:
     guard.auto_leverage_decision = None
 
 
+def _sync_borrow_without_level(guard: Guard, row: Mapping[str, Any] | None) -> None:
+    """Keep the earlier signal and its timestamp, but save changes to paper borrow."""
+    ctx = guard.reconcile_context
+    if guard.lane.environment == "PAPER" and ctx is not None:
+        verified = row is not None and _verified_etb(row)
+        if ctx.get("etb_available") is not verified:
+            ctx["etb_available"] = verified
+            guard.save()
+
+
 def _sync_guard_pyramid_metadata(
     guard: Guard,
     *,
@@ -14828,8 +14842,7 @@ def _sync_guard_pyramid_metadata(
         guard.legacy_pyramid_orders = ()
     if not isinstance(row_meta, Mapping):
         _clear_guard_pyramid_metadata(guard)
-        if guard.lane.environment == "PAPER" and guard.reconcile_context is not None:
-            guard.reconcile_context["etb_available"] = False
+        _sync_borrow_without_level(guard, None)
         return
     if scan_generation != guard.pyramid_scan_generation:
         _clear_guard_pyramid_metadata(guard)
@@ -15003,9 +15016,8 @@ def _sync_guard_pyramid_metadata(
         if changed:
             # The next trade can arrive after a restart, before any stop or exit write.
             guard.save()
-    elif guard.lane.environment == "PAPER" and guard.reconcile_context is not None:
-        # A missing level leaves the signal intact. Only current evidence permits a short.
-        guard.reconcile_context["etb_available"] = _verified_etb(row_meta)
+    else:
+        _sync_borrow_without_level(guard, row_meta)
     row_cf = getattr(sig, "catalyst_factor", None) if sig is not None else None
     if row_cf is None:
         row_cf = row_meta.get("catalyst_factor")
@@ -18261,8 +18273,11 @@ def _merge_guard_runtime_state(
         guard.climax_evidence_age_seconds = prev.climax_evidence_age_seconds
     if guard.reconcile_reverse_decision is None and prev.reconcile_reverse_decision is not None:
         guard.reconcile_reverse_decision = dict(prev.reconcile_reverse_decision)
-    if guard.reconcile_context is None and prev.reconcile_context is not None:
-        guard.reconcile_context = dict(prev.reconcile_context)
+    if prev.reconcile_context is not None:
+        if guard.reconcile_context is None:
+            guard.reconcile_context = dict(prev.reconcile_context)
+        elif guard.lane.environment == "PAPER" and "etb_available" in prev.reconcile_context:
+            guard.reconcile_context["etb_available"] = prev.reconcile_context["etb_available"]
     if guard.reentry_eligible_after_utc is None and prev.reentry_eligible_after_utc is not None:
         guard.reentry_eligible_after_utc = prev.reentry_eligible_after_utc
     guard.last_exit_check = max(guard.last_exit_check, prev.last_exit_check)
