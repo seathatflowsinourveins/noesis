@@ -1352,6 +1352,15 @@ def _check_session_regular_document(tmp_path, monkeypatch, clock):
     doc, _ = _session_document(tmp_path, monkeypatch, clock)
     assert _twin(doc)["prior_close"] == 112
     extra = {
+        "ssr_by_symbol",
+        "ssr_windows",
+        "ssr_status",
+        "ssr_source",
+        "ssr_symbol",
+        "ssr_as_of_utc",
+        "ssr_feed",
+        "best_bid",
+        "best_ask",
         "unknown_moves",
         "prior_close_date",
         "last_session_dollar_vol",
@@ -1364,10 +1373,18 @@ def _check_session_regular_document(tmp_path, monkeypatch, clock):
         if isinstance(value, list):
             return [original(x) for x in value]
         if isinstance(value, dict):
-            return {k: original(v) for k, v in value.items() if k not in extra}
+            return {
+                k: original(v)
+                for k, v in value.items()
+                if k not in extra
+                and not (k == "latest_quote_timestamp_utc" and "ssr_windows" in value)
+            }
         return value
 
     doc["full_market_sweep_summary"]["elapsed_secs"] = 0
+    # Restore the pre-SSR budget after one daily and two minute pages.
+    doc["market_data_budgeter"]["window_used"] -= 3
+    doc["market_data_budgeter"]["remaining"] += 3
     payload = json.dumps(original(doc), sort_keys=True).replace(str(tmp_path), "TMP")
     assert (
         hashlib.sha256(payload.encode()).hexdigest()
@@ -1741,7 +1758,9 @@ def _check_session_climax(tmp_path, monkeypatch, clock, side, symbol, ratio, z):
     )
     level = Decimal(str(row["reversal_convergence"]["reconcile_level_px"]))
     trade = level + Decimal("-0.01" if side == "LONG" else "0.01")
-    req = guard._build_extreme_volume_reconcile_input(trade, row["session"])
+    req = guard._build_extreme_volume_reconcile_input(
+        trade, row["session"], now_utc=datetime.fromisoformat(doc["generated_at_utc"])
+    )
     assert req is not None
     ok, decision, _ = guard.maybe_trigger_extreme_volume_reconcile_reverse(
         req, now_utc=datetime.fromisoformat(doc["generated_at_utc"])
@@ -1756,12 +1775,13 @@ def _check_session_climax(tmp_path, monkeypatch, clock, side, symbol, ratio, z):
         assert mapped == (symbol == "SOXX")
     if ratio < 3.5 or z < 3:
         assert decision.blocked_reason == "CLIMAX_VOLUME_SHOCK_NOT_MET"
-    elif side == "LONG" and not mapped:
+    elif side == "LONG" and not mapped and (req.session == "OVERNIGHT" or not req.etb_available):
         assert decision.blocked_reason in {
             "OVERNIGHT_SHORT_REQUIRES_VERIFIED_INVERSE_HEDGE",
             "SHORT_NOT_ETB_AND_NO_VERIFIED_INVERSE_HEDGE",
         }
-    expected = (side == "SHORT" or mapped) and ratio >= 3.5 and z >= 3
+        assert guard.is_climax_close_only
+    expected = ratio >= 3.5 and z >= 3
     assert ok == guard.reverse_flatten == guard.triggered == expected
 
 

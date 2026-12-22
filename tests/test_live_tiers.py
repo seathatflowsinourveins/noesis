@@ -1286,7 +1286,7 @@ def test_property_no_unauthorised_entry_reaches_submit_order(
     Supervisor level: ``run_execution`` with a scanner candidate on the live lane sends no order
     and latches no entry fault, whichever of its two hold sites the candidate reaches.
     """
-    now_s = 2_000_000.0
+    now_s = datetime(2025, 12, 1, 16, tzinfo=UTC).timestamp()
     intent = "OWNER_LINEAGE_ENTRY" if authority == "OWNER_LINEAGE" else "AUTONOMOUS_ENTRY"
 
     def tier_grants(entry_intent: Any) -> bool:
@@ -1345,6 +1345,10 @@ def test_property_no_unauthorised_entry_reaches_submit_order(
         }
         if poisoned_arguments and not authorised:
             entry |= {"annual_borrow_rate": Decimal("-1"), "rth_entry_collar_pct": Decimal("1")}
+        if side == "SHORT":
+            (lane.manifest_dir / _SCAN_MANIFEST).write_text(
+                json.dumps(_clear_ssr(datetime.fromtimestamp(now_s, UTC)))
+            )
         result = lane.submit_guarded_entry(**entry)
         event(
             f"entry {'granted' if authorised else 'refused'}, "
@@ -1612,6 +1616,37 @@ class _SupervisorDrive:
         pf._atomic_write_json(path, payload)
 
 
+def _clear_ssr(now: datetime, symbol: str = "NVDA") -> dict[str, Any]:
+    from tier0_sota.live.scanner import ssr_windows
+
+    windows = [
+        {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "prior_close": 100,
+            "minutes": int((end - start).total_seconds() / 60),
+            "low": 98 if end > start else None,
+            "prior_close_date": day.isoformat(),
+        }
+        for start, end, day in ssr_windows(now)
+    ]
+    return {
+        "generated_at_utc": now.isoformat(),
+        "ssr_active_symbols": {},
+        "ssr_by_symbol": {
+            symbol: {
+                "ssr_symbol": symbol,
+                "ssr_source": "estimate",
+                "ssr_as_of_utc": now.isoformat(),
+                "ssr_windows": windows,
+                "ssr_status": "clear",
+                "ssr_feed": "sip_1m",
+                "ssr_active": False,
+            }
+        },
+    }
+
+
 def _scan_with_one_mover(
     session: str, side: str, *, now_utc: datetime | None = None
 ) -> tuple[dict[str, Any], str, str]:
@@ -1640,6 +1675,7 @@ def _scan_with_one_mover(
     )
     assert route is not None
     doc = {
+        **(_clear_ssr(datetime.fromisoformat(now_iso)) if side == "SHORT" else {}),
         "generated_at_utc": now_iso,
         "macro_regime": {"regime": regime},
         "entries": [mover, hedge],
@@ -5203,6 +5239,8 @@ def test_supervisor_paper_oto_stop_out_with_its_fill_event_stays_the_broker_s(
     sim.set_price("NVDA", "100.00")
     cid = "noesis-oto-stop-out"
     entry_farm = pf.PaperFarmCoordinator(shared, alpaca_clients=sims)
+    if side == "SHORT":
+        (shared / _SCAN_MANIFEST).write_text(json.dumps(_clear_ssr(datetime.now(UTC))))
     entry = entry_farm.lanes[_PA1].submit_guarded_entry(
         symbol="NVDA", side=side, ref_price=Decimal("100.00"), session="RTH", client_order_id=cid
     )
@@ -7139,6 +7177,8 @@ def test_supervisor_r8_p1_7_pooled_managed_restore_keeps_journal_stop_over_parti
     sim.set_price("NVDA", "100.00")
     cid = f"noesis-pooled-partial-{side.lower()}-{rebuild}"
     entry_farm = pf.PaperFarmCoordinator(shared, alpaca_clients=sims)
+    if side == "SHORT":
+        (shared / _SCAN_MANIFEST).write_text(json.dumps(_clear_ssr(datetime.now(UTC))))
     entry = entry_farm.lanes[_PA1].submit_guarded_entry(
         symbol="NVDA",
         side=side,
@@ -15855,6 +15895,7 @@ def test_tier1_owner_lineage_auto_reverse_and_60s_reentry_on_live(tmp_path: Path
     assert sim.mutating_call_count == 0
 
     # Tier 1 owner-lineage flatten-first auto-reverse (SHORT) succeeds without Tier-3 opt-in.
+    (lane.manifest_dir / _SCAN_MANIFEST).write_text(json.dumps(_clear_ssr(datetime.now(UTC))))
     rev = lane.submit_guarded_entry(
         symbol="NVDA",
         side="SHORT",
@@ -17622,7 +17663,7 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
         == "OWNER_LINEAGE_INVERSE_HEDGE_SQQQ"
     )
 
-    sim = _live_sim(session="RTH")
+    sim = _live_sim(session="RTH", start=datetime(2025, 12, 1, 16, tzinfo=UTC))
     sim.set_asset("TQQQ", shortable=False, easy_to_borrow=False, attributes=["overnight_tradable"])
     sim.set_asset("SQQQ", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
     sim.set_asset("NVDA", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
@@ -17705,7 +17746,7 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
     (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
-                "generated_at_utc": sim.now.isoformat(),
+                **_clear_ssr(sim.now),
                 "market_indicator_mtf_sync": {
                     "block_countertrend_inverse": True,
                     "benchmark_daily_pct": {"SPY": 1.4, "QQQ": 2.9, "SOXX": 3.1},

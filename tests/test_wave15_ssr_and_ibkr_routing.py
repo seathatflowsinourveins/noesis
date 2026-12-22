@@ -21,7 +21,6 @@ from tier0_sota.live.execution import (
     PendingEntryRepeg,
     PendingReverseCandidate,
     _collect_manifest_ssr_active_symbols,
-    _lookup_mover_ssr_active,
     _merge_ssr_until_value,
     execute_house_money_pyramid_tranche,
     reconcile_pending_entry_repeg,
@@ -39,6 +38,7 @@ from tier0_sota.live.paper_farm import (
     IbkrPaperAdapter,
     evaluate_pretrade_ssr_short_entry,
     is_row_ssr_active,
+    resolve_ssr_status,
     select_short_or_inverse_fallback,
 )
 from tier0_sota.live.scanner import (
@@ -189,14 +189,16 @@ def test_ssr_persisted_state_survives_scanner_restart_across_t_to_t1_and_expires
     save_persisted_ssr_active_map(state_path, {"CRSH": t1}, as_of_date=t0)
     loaded_t1 = load_persisted_ssr_active_map(state_path, as_of_date=t1)
     assert loaded_t1 == {"CRSH": t1}
-    assert _lookup_mover_ssr_active(
-        tmp_path, "CRSH", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("CRSH", root=tmp_path, now=datetime(2026, 12, 8, 15, 0, tzinfo=UTC))
+        == "active"
     )
 
     loaded_t2 = load_persisted_ssr_active_map(state_path, as_of_date=t2)
     assert loaded_t2 == {}
-    assert not _lookup_mover_ssr_active(
-        tmp_path, "CRSH", now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("CRSH", root=tmp_path, now=datetime(2026, 12, 9, 15, 0, tzinfo=UTC))
+        == "unknown"
     )
 
     # Verify ExtremeMoverScanner accepts ssr_state_path and retains frozen dataclass immutability.
@@ -636,11 +638,13 @@ def test_r2_p1_corrupt_ssr_ledger_fails_closed_merge_preserves_and_manifest_name
         json.dumps({"ssr_active_symbols": {"CRSH": "2026-12-08"}, "entries": []}),
         encoding="utf-8",
     )
-    assert _lookup_mover_ssr_active(
-        tmp_path, "CRSH", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("CRSH", root=tmp_path, now=datetime(2026, 12, 8, 15, 0, tzinfo=UTC))
+        == "active"
     )
-    assert not _lookup_mover_ssr_active(
-        tmp_path, "CRSH", now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("CRSH", root=tmp_path, now=datetime(2026, 12, 9, 15, 0, tzinfo=UTC))
+        == "unknown"
     )
 
     # 2. Locked read-merge-write preserves sibling T+1 entries across separate writers.
@@ -652,12 +656,13 @@ def test_r2_p1_corrupt_ssr_ledger_fails_closed_merge_preserves_and_manifest_name
     merged = load_persisted_ssr_active_map(state_path, as_of_date=t1)
     assert merged == {"AAA": t1, "BBB": t1}
 
-    # 3. Corrupt JSON raises SsrStateCorruptError and fails closed in lookup (True).
+    # 3. Corrupt JSON cannot establish a restriction or clearance.
     state_path.write_text("{corrupt-json", encoding="utf-8")
     with pytest.raises(SsrStateCorruptError):
         load_persisted_ssr_active_map(state_path, as_of_date=t1)
-    assert _lookup_mover_ssr_active(
-        tmp_path, "ANY_SHORT", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("ANY_SHORT", root=tmp_path, now=datetime(2026, 12, 8, 15, 0, tzinfo=UTC))
+        == "unknown"
     )
     with pytest.raises(SsrStateCorruptError):
         save_persisted_ssr_active_map(state_path, {"CCC": t1}, as_of_date=t0)
@@ -839,8 +844,13 @@ def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_pat
         session="EARLY",
         now_utc=mon_2030_et,
         client_order_id="cid-early-entry-roll",
+        best_bid=Decimal("140"),
+        best_ask=Decimal("140.02"),
+        quote_time=mon_2030_et,
     )
     assert entry["admitted"] is True
+    assert entry["ssr_tag"] == "SSR_STATUS_UNKNOWN"
+    assert adapter.counters["SSR_STATUS_UNKNOWN"] == 1
     assert entry["session"] == "EARLY"
     assert entry["venue"] == "EARLY"
 
@@ -908,12 +918,11 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     assert st_exact["ssr_active"] is True
     assert st_exact["ssr_triggered_today"] is True
 
-    # 2. Malformed expiry fails closed unconditionally even without ssr_active bool;
-    #    2-hop _source_row cycle terminates; valid expired outer row skips stale _source_row.
-    assert is_row_ssr_active({"ssr_active_until_date": "bad-date"}, symbol="AAPL", now_utc=now_rth)
-    assert is_row_ssr_active(
-        {"ssr_active_until_date": "2026-12-16GARBAGE"}, symbol="AAPL", now_utc=now_rth
-    )
+    # 2. An unreadable expiry is unknown, never an affirmative active or clear.
+    for raw in ("bad-date", "2025-12-16GARBAGE"):
+        row = {"ssr_active_until_date": raw}
+        assert not is_row_ssr_active(row, symbol="AAPL", now_utc=now_rth)
+        assert resolve_ssr_status("AAPL", row=row, now=now_rth, root=None) == "unknown"
     row_a: dict[str, Any] = {"symbol": "AAPL"}
     row_b: dict[str, Any] = {"symbol": "AAPL", "_source_row": row_a}
     row_a["_source_row"] = row_b
@@ -1016,9 +1025,9 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
         now_utc=now_rth,
         evidence_dir=shared_ev_dir,
     )
-    assert outcome == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+    assert outcome == "SSR_NO_QUOTE"
     assert len(broker.replaced) == 0
-    assert lane.counters.get("ssr_short_entry_blocks") == 1
+    assert lane.counters.get("SSR_REPRICE_SKIPPED") == 1
 
     # 5. R4 P1 #1: Missing quote.timestamp under active SSR fails closed (even at $95 bid);
     #    fresh quote.timestamp with passive limit strictly above NBB ($95.80 > $95.01) admits!
@@ -1045,7 +1054,7 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
         now_utc=now_rth,
         evidence_dir=shared_ev_dir,
     )
-    assert outcome_missing_ts == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+    assert outcome_missing_ts == "SSR_NO_QUOTE"
     assert len(broker.replaced) == 0
 
     outcome_fresh_passive = reconcile_pending_entry_repeg(
@@ -1064,8 +1073,9 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     #    a malformed fail-closed entry; non-string values escalate to CORRUPT.
     merged_bad = _merge_ssr_until_value(None, "2026-12-01bad", treat_empty_as_corrupt=True)
     assert merged_bad == "2026-12-01bad"
-    assert is_row_ssr_active(
-        None, symbol="NVDA", ssr_active_until_by_symbol={"NVDA": merged_bad}, now_utc=now_rth
+    assert (
+        resolve_ssr_status("NVDA", symbols={"NVDA": merged_bad}, now=now_rth, root=None)
+        == "unknown"
     )
     assert (
         _merge_ssr_until_value(merged_bad, "2026-12-01", treat_empty_as_corrupt=True)
@@ -1079,7 +1089,7 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     assert _merge_ssr_until_value(None, "", treat_empty_as_corrupt=True) == "CORRUPT"
 
     # 7. R5 P1: Explicit "ssr_active_symbols": null / non-mapping fails closed in BOTH
-    #    run_execution manifest collection AND _lookup_mover_ssr_active, while absent key stays ok.
+    #    run_execution manifest collection and symbol lookup.
     assert _collect_manifest_ssr_active_symbols({"entries": []}, persisted_ssr_map={}) == (
         {},
         False,
@@ -1097,10 +1107,10 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     movers_dir = tmp_path / "r5_movers_check"
     movers_dir.mkdir()
     m_path = movers_dir / "live_whole_market_movers_manifest.json"
-    # Absent ssr_active_symbols key -> backward-compatible False.
+    # An absent active map cannot clear a short.
     m_path.write_text(json.dumps({"entries": []}), encoding="utf-8")
-    assert not _lookup_mover_ssr_active(movers_dir, "NVDA", now_utc=now_rth)
-    # Explicit null / non-mapping / per-symbol null -> fail closed True.
+    assert resolve_ssr_status("NVDA", root=movers_dir, now=now_rth) == "unknown"
+    # Malformed inputs also leave the status unknown.
     for bad_manifest in (
         {"ssr_active_symbols": None, "entries": []},
         {"ssr_active_symbols": ["NVDA"], "entries": []},
@@ -1108,4 +1118,4 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
         {"ssr_active_symbols": {"": "2026-12-08"}, "entries": []},
     ):
         m_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
-        assert _lookup_mover_ssr_active(movers_dir, "NVDA", now_utc=now_rth) is True
+        assert resolve_ssr_status("NVDA", root=movers_dir, now=now_rth) == "unknown"

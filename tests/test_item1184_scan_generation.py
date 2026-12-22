@@ -153,6 +153,8 @@ def test_reverse_scan(
     doc: dict[str, Any] = {
         "entries": [{"symbol": "NVDA", "bar_close_utc": now.isoformat()}] if real else []
     }
+    if live and isinstance(age, int):
+        doc.update(tiers._clear_ssr(now - timedelta(seconds=age)))
     if age is not None:
         doc["generated_at_utc"] = (
             (now - timedelta(seconds=age)).isoformat() if isinstance(age, int) else age
@@ -493,8 +495,8 @@ def test_reverse_crosses_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     sim = tiers._live_sim(session="RTH", start=datetime.now(UTC))
     args = _reverse(tmp_path, sim)
     del args["now_utc"]
-    stamp = (sim.now - timedelta(seconds=89)).isoformat()
-    (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps({"generated_at_utc": stamp}))
+    stamp = sim.now - timedelta(seconds=89)
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps(tiers._clear_ssr(stamp)))
     monkeypatch.setattr(ex, "datetime", strategy._anchored_datetime_cls(sim.now))
 
     def score(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -580,7 +582,7 @@ def _drive_position(root: Path, patch: pytest.MonkeyPatch, case: str, *, add: bo
         if case.startswith("reverse") and i >= 8:
             if i == 8:
                 doc.update(
-                    generated_at_utc=sim.now.isoformat(),
+                    tiers._clear_ssr(sim.now),
                     entries=[_short_row(sim.now) | {"last_price": 136.45}],
                 )
                 path.write_text(json.dumps(doc))
@@ -801,7 +803,7 @@ def test_live_reverse_evidence(tmp_path: Path, case: str) -> None:
     if case.endswith("mtf"):
         row.pop("setup_archetype")
     _fault_evidence(tmp_path, row, case)
-    scan: dict[str, Any] = dict(generated_at_utc=sim.now.isoformat(), entries=[row])
+    scan: dict[str, Any] = dict(tiers._clear_ssr(sim.now), entries=[row])
     if case == "untimed benchmark":
         scan["first_hint_unusual_volume_movers"] = [dict(symbol="QQQ", daily_change_pct=4)]
     (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps(scan))
@@ -823,7 +825,7 @@ def test_live_reverse_final_check(
     monkeypatch.setattr(ex, "datetime", strategy._anchored_datetime_cls(_START))
     args["data"] = tiers._FreshQuotes(_START - timedelta(seconds=4))
     path = tmp_path / tiers._SCAN_MANIFEST
-    scan = dict(generated_at_utc=_START.isoformat(), entries=[_short_row(_START)])
+    scan = dict(tiers._clear_ssr(_START), entries=[_short_row(_START)])
     path.write_text(json.dumps(scan))
     score = ex.evaluate_mtf_decisive_entry
 

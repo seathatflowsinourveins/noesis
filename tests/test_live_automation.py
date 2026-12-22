@@ -867,7 +867,14 @@ def test_extended_hours_stop_supervision_and_submit_vs_fill_separation(tmp_path:
         symbol="SOXL", side="LONG", ref_price=Decimal("40.00"), session="PRE_MARKET", now_s=1001.0
     )
     aft_res = lane.submit_guarded_entry(
-        symbol="SMCI", side="SHORT", ref_price=Decimal("50.00"), session="AFTER_HOURS", now_s=1002.0
+        symbol="SMCI",
+        side="SHORT",
+        ref_price=Decimal("50.00"),
+        session="AFTER_HOURS",
+        now_s=1002.0,
+        best_bid=Decimal("50"),
+        best_ask=Decimal("50.02"),
+        quote_time=datetime.fromtimestamp(1002, UTC),
     )
     assert rth_res is not None and pre_res is not None and aft_res is not None
 
@@ -1057,7 +1064,14 @@ def test_tca_duckdb_persistence_and_performance_manifest_aggregation(tmp_path: P
         symbol="SOXL", side="LONG", ref_price=Decimal("40.00"), session="PRE_MARKET", now_s=4001.0
     )
     s3 = pa3.submit_guarded_entry(
-        symbol="SMCI", side="SHORT", ref_price=Decimal("50.00"), session="AFTER_HOURS", now_s=4002.0
+        symbol="SMCI",
+        side="SHORT",
+        ref_price=Decimal("50.00"),
+        session="AFTER_HOURS",
+        now_s=4002.0,
+        best_bid=Decimal("50"),
+        best_ask=Decimal("50.02"),
+        quote_time=datetime.fromtimestamp(4002, UTC),
     )
     # Submit an additional order that remains unfilled to prove submitted_vs_filled_ratio < 1.0.
     s4 = pa1.submit_guarded_entry(
@@ -7003,6 +7017,9 @@ def test_reconcile_fills_accepts_etb_reentry_and_auto_reverse_and_fails_closed_u
         origin="DIRECT_SHORT_ETB_REENTRY",
         prior_close=Decimal("34.00"),
         client_order_id="cid-etb-reentry",
+        best_bid=Decimal("34.23"),
+        best_ask=Decimal("34.23") + Decimal("0.02"),
+        quote_time=datetime.now(UTC),
     )
     s2 = lane.submit_guarded_entry(
         symbol="SMCI",
@@ -7012,6 +7029,9 @@ def test_reconcile_fills_accepts_etb_reentry_and_auto_reverse_and_fails_closed_u
         origin="DIRECT_SHORT_ETB_AUTO_REVERSE",
         prior_close=Decimal("42.00"),
         client_order_id="cid-etb-autorev",
+        best_bid=Decimal("42.10"),
+        best_ask=Decimal("42.10") + Decimal("0.02"),
+        quote_time=datetime.now(UTC),
     )
     assert s1 is not None and s2 is not None
     client.confirmed["ord-1"] = SimpleNamespace(
@@ -7053,6 +7073,9 @@ def test_reconcile_fills_accepts_etb_reentry_and_auto_reverse_and_fails_closed_u
         origin="UNVERIFIED_SHORT",
         prior_close=Decimal("34.00"),
         client_order_id="cid-unverified-short",
+        best_bid=Decimal("34.20"),
+        best_ask=Decimal("34.20") + Decimal("0.02"),
+        quote_time=datetime.now(UTC),
     )
     assert s_bad is not None
     bad_client.confirmed["ord-1"] = SimpleNamespace(

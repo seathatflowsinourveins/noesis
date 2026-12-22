@@ -1829,6 +1829,7 @@
     "tests/test_quint_spec_parity.py",
     "tests/test_release_digest.py",
     "tests/test_restic_backup_writer.py",
+    "tests/test_rule201.py",
     "tests/test_scanner_feedback_policy_snapshot.py",
     "tests/test_scanner_regime_feeds.py",
     "tests/test_scoreboard_and_ledger_hardening.py",

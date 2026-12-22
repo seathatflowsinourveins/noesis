@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T05:05:25Z",
+        "measured_at": "2026-12-22T06:30:43Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5291,6 +5291,52 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_ap"
                 "pends"
             ),
+            "tests/test_rule201.py::test_add_explicit_false[False-False]",
+            "tests/test_rule201.py::test_add_explicit_false[False-True]",
+            "tests/test_rule201.py::test_add_explicit_false[True-False]",
+            "tests/test_rule201.py::test_add_explicit_false[True-True]",
+            "tests/test_rule201.py::test_budget_and_refusal_preserve_positive",
+            "tests/test_rule201.py::test_burst_routes",
+            "tests/test_rule201.py::test_clear_requires_fresh_complete_symbol_evidence",
+            "tests/test_rule201.py::test_confirmed_short[False]",
+            "tests/test_rule201.py::test_confirmed_short[True]",
+            "tests/test_rule201.py::test_ibkr_unknown",
+            "tests/test_rule201.py::test_missing_prior_close",
+            "tests/test_rule201.py::test_no_quote[0-96-1]",
+            "tests/test_rule201.py::test_no_quote[95-94-1]",
+            "tests/test_rule201.py::test_no_quote[95-96--1]",
+            "tests/test_rule201.py::test_no_quote[95-96-6]",
+            "tests/test_rule201.py::test_no_quote[95-None-1]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[cover-False]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[cover-True]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[exit-False]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[exit-True]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[long-False]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[long-True]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[stop-False]",
+            "tests/test_rule201.py::test_non_short_bypasses_ssr[stop-True]",
+            "tests/test_rule201.py::test_official_status_and_restart[A-3-False]",
+            "tests/test_rule201.py::test_official_status_and_restart[A-E-True]",
+            "tests/test_rule201.py::test_official_status_and_restart[B-E-True]",
+            "tests/test_rule201.py::test_official_status_and_restart[C-E-False]",
+            "tests/test_rule201.py::test_official_status_and_restart[O-E-False]",
+            "tests/test_rule201.py::test_partial_history_cannot_clear[error]",
+            "tests/test_rule201.py::test_partial_history_cannot_clear[gap]",
+            "tests/test_rule201.py::test_partial_history_cannot_clear[quota]",
+            "tests/test_rule201.py::test_partial_minute_and_rollover",
+            "tests/test_rule201.py::test_reader_rechecks_window",
+            "tests/test_rule201.py::test_reverse_without_scan_restriction",
+            "tests/test_rule201.py::test_unknown_entry[DIRECT_SHORT_ETB-False]",
+            "tests/test_rule201.py::test_unknown_entry[DIRECT_SHORT_ETB-True]",
+            "tests/test_rule201.py::test_unknown_entry[PEAK_CLIMAX_AUTO_REVERSE-False]",
+            "tests/test_rule201.py::test_unknown_entry[PEAK_CLIMAX_AUTO_REVERSE-True]",
+            "tests/test_rule201.py::test_unknown_entry[TREND_ALIGNED_SHORT_REENTRY-False]",
+            "tests/test_rule201.py::test_unknown_entry[TREND_ALIGNED_SHORT_REENTRY-True]",
+            "tests/test_rule201.py::test_window[drop0-active]",
+            "tests/test_rule201.py::test_window[drop1-active]",
+            "tests/test_rule201.py::test_window[drop2-clear]",
+            "tests/test_rule201.py::test_window[drop3-clear]",
+            "tests/test_rule201.py::test_window[drop4-active]",
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_m"
                 "ath_to_immutable_risk_kernel"
@@ -8931,14 +8977,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
             " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
             " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/mode4-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta.xml tests/test_rule201.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "d328304dddb157b262cbbc51e2230dc94373121bea71fb949dcf064c77ac6cb8",
-        "delta_pairs_sha256": "cbe331d6686bb64133f455d1f2829cbd76e7176fd47571dedc7bf111e2d478db",
+        "junit_xml_sha256": "9aad8a1ec6ef6831cda834c141e02de70845e94e2073663bee32f99d6120ce91",
+        "delta_pairs_sha256": "af5a1143bca2a468a5d6e60126481732984b053b9897b4de8748a7bebe3ecfdb",
     },
-    "pair_count": 10783,
-    "pairs_sha256": "c4059e625a06cc86a2507768ed6542a0a46d19d9aa8b982c19919514d129e0c7",
-    "provenance_sha256": "e26bbea0bb841f183acf1baeabe54575a1789deacfd687d92b9ba43650717f2e",
+    "pair_count": 10829,
+    "pairs_sha256": "25604117cbded1b0517b0ebdfe926d5ee75dd3c0419a1fcdfa04e3b6996b37a5",
+    "provenance_sha256": "e7b9f6239b697319b15e3053979d9ca4a5e6d51221be3f4dec902e898bf0d12b",
 }
 
 

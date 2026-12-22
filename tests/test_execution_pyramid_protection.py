@@ -21,6 +21,8 @@ from tests.test_live_tiers import (
     _FAKE_KEY_VALUE,
     _FAKE_LIVE_KEY_ID,
     _FAKE_PAPER_KEY_ID,
+    _SCAN_MANIFEST,
+    _clear_ssr,
     _position_qty,
     _resting_stops,
     _run_p3_supervisor,
@@ -80,6 +82,8 @@ def _covered(
 def _add(guard: ex.Guard) -> dict[str, Any]:
     guard.last_stop_replace_mono = guard.last_pyramid_mono = 0
     long = guard.side == "LONG"
+    if not long:
+        (guard.lane.manifest_dir / _SCAN_MANIFEST).write_text(json.dumps(_clear_ssr(_NOW)))
     return ex.execute_house_money_pyramid_tranche(
         guard.lane,
         guard,
