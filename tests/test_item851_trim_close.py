@@ -1,6 +1,6 @@
 """Item 851. Follow an owner-opened position from the trim to the flat rebuild."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -103,7 +103,9 @@ def test_full_trim_queues_no_reverse(tmp_path: Path, side: str, restart: bool) -
 
 @pytest.mark.parametrize("funded", [False, True], ids=["paper", "funded"])
 @pytest.mark.parametrize("restart", [False, True], ids=["warm", "restart"])
-def test_real_reverse_still_queues(tmp_path: Path, funded: bool, restart: bool) -> None:
+def test_real_reverse_still_queues(
+    tmp_path: Path, funded: bool, restart: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     farm, sim, guard = _position(tmp_path, "LONG", funded=funded)
     guard.flatten_first_climax_reverse(_PRICE, "RTH", now_utc=_NOW)
     if restart:
@@ -111,6 +113,9 @@ def test_real_reverse_still_queues(tmp_path: Path, funded: bool, restart: bool) 
     pending = _fill_and_close(farm, sim, guard)
     if funded and restart:
         assert pending == {}
+        assert guard.lane.counters["reverse_restart_dropped"] == 1
+        assert sum(_SYM in line and "candidate" in line for line in caplog.messages) == 1
+        assert guard.reverse_candidate is None and not guard.peak_reverse_armed
         return
     assert pending[_SYM].reverse_origin == "DIRECT_SHORT_ETB"
     if funded:
@@ -121,6 +126,77 @@ def test_funded_trim_live_execution_off(tmp_path: Path) -> None:
     farm, sim, guard = _position(tmp_path, "LONG", funded=True)
     _trim(farm, guard)
     assert _fill_and_close(farm, sim, _restart(farm, guard)) == {}
+    assert not guard.lane.counters.get("reverse_restart_dropped")
+
+
+@pytest.mark.parametrize("event", ["flip", "peak", "climax"])
+def test_funded_reverse_rebuild(tmp_path: Path, event: str) -> None:
+    farm, sim, guard = _position(tmp_path, "LONG", funded=True)
+    if event == "flip":
+        for seconds in (0, 90, 180):
+            execution.apply_regime_flip_policy(
+                {_SYM: guard},
+                market_regime=-1,
+                rows={},
+                session="RTH",
+                generation_utc=_NOW + timedelta(seconds=seconds),
+            )
+        assert guard.regime_flip_flatten
+        guard.on_price(_PRICE, "RTH")
+    elif event == "peak":
+        guard.on_price(Decimal("185"), "AFTER_HOURS")
+        assert guard.peak_reverse_armed
+        positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+        guard = execution.restore_guards(
+            farm, positions, existing_guards={_SYM: guard}, now_utc=_NOW
+        )[_SYM]
+        assert guard.peak_reverse_armed and guard.peak_favorable_px == Decimal("185")
+        guard.on_price(_PRICE, "AFTER_HOURS")
+    else:
+        guard.flatten_first_climax_reverse(_PRICE, "RTH", now_utc=_NOW)
+    assert guard.reverse_candidate and guard.reverse_armed_here
+    positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+    rebuilt = execution.restore_guards(
+        farm, positions, existing_guards={_SYM: guard}, now_utc=_NOW
+    )[_SYM]
+    assert rebuilt is not guard and rebuilt.reverse_candidate == guard.reverse_candidate
+    assert rebuilt._reconcile_state_payload() == guard._reconcile_state_payload()
+    assert rebuilt.reverse_armed_here and not guard.lane.counters.get("reverse_restart_dropped")
+    assert _fill_and_close(farm, sim, rebuilt)[_SYM].reverse_side == "SHORT"
+
+
+@pytest.mark.parametrize("form", ["decision", "flatten", "candidate"])
+def test_funded_restart_rebuild(
+    tmp_path: Path, form: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, _, guard = _position(tmp_path, "LONG", funded=True)
+    if form == "decision":
+        guard.reconcile_reverse_decision = {"flatten_first": True}
+    elif form == "candidate":
+        guard.reverse_candidate = {"reverse_symbol": _SYM}
+    else:
+        guard._set_reverse_flatten()
+    guard.save()
+    restored = _restart(farm, guard)
+    assert restored.lane.counters["reverse_restart_dropped"] == 1
+    assert restored.reconcile_reverse_decision is None
+    # Even a stale copy on a rebuild is not an authority. Only the running guard is.
+    guard.save()
+    positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+    for _ in range(2):
+        restored = execution.restore_guards(
+            farm, positions, existing_guards={_SYM: restored}, now_utc=_NOW
+        )[_SYM]
+        assert restored.reconcile_reverse_decision is None
+        assert restored.reverse_candidate is None
+        assert restored.reverse_flatten is (form == "flatten")
+        restored.save()
+    restored = _restart(farm, restored)
+    restored.on_price(Decimal("185") if form == "flatten" else _PRICE, "RTH")
+    assert not restored.peak_reverse_armed
+    assert not restored.reverse_candidate and not restored.reverse_armed_here
+    assert restored.lane.counters["reverse_restart_dropped"] == 1
+    assert sum(_SYM in line and form in line for line in caplog.messages) == 1
 
 
 @pytest.mark.parametrize("funded", [False, True], ids=["paper", "funded"])

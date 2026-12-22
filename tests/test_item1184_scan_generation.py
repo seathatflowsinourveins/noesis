@@ -566,17 +566,17 @@ def _drive_position(root: Path, patch: pytest.MonkeyPatch, case: str, *, add: bo
         _fault_evidence(shared, row, case)
     path.write_text(json.dumps(doc))
 
-    class Clock(datetime, metaclass=tiers._AnchoredDateTimeMeta):
-        @classmethod
-        def now(cls, tz: Any = None) -> Any:
-            return sim.now.astimezone(tz) if tz else sim.now.replace(tzinfo=None)
-
     def step(ctx: Any) -> None:
         i = ctx.drive.loop_ticks
         sim.set_time(
             _START
             + timedelta(seconds=i + (90 if case == "elapsed" and i >= 4 else 68 if i >= 8 else 0))
         )
+        if case == "queue rebuild" and i == 6:
+            _touch_a_ledger(ctx)
+        if case == "queue pass" and i == 10:
+            sim.set_price("AMD", "100")
+            sim.open_position("AMD", 1, "100")
         if case.startswith("reverse") and i >= 8:
             if i == 8:
                 doc.update(
@@ -622,8 +622,45 @@ def _drive_position(root: Path, patch: pytest.MonkeyPatch, case: str, *, add: bo
         sim.set_price("NVDA", price)
         ctx.sip.deliver("NVDA", price, sim.now)
 
-    ticks = 9 if case.startswith("reverse") else 7
+    ticks = 10 if case == "queue pass" else 9 if case.startswith("reverse") else 7
+    if case == "queue pass":
+        patch.setattr(ex, "STOP_COVERAGE_RECONCILE_SECS", 0)
     drive = tiers._P3Drive(dict.fromkeys(range(1, ticks + 1), step), ticks)
+    data = SimpleNamespace(
+        get_stock_latest_quote=lambda req: {"NVDA": _quote(case, sim.now, 105 if add else 136.46)}
+    )
+    if case.startswith("get_"):
+        sim.fail_next(case, "timeout")
+        with pytest.raises(TimeoutError):
+            _run_live(root, patch, sim, drive, data)
+        assert all(c.kind == "read" for c in sim.calls())
+        return sim, {}
+    status = _run_live(root, patch, sim, drive, data)
+    if case.startswith("queue"):
+        (lane,) = drive.ctx.farm.lanes.values()
+        if case == "queue pass":
+            assert lane.counters["pass_rebuild_unmanaged_total"] >= 1
+        with ex.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            assert db.execute(
+                "SELECT reverse_queue_state IS NOT NULL FROM paper_entry_decisions "
+                "WHERE symbol='NVDA'"
+            ).fetchall() == [(True,)]
+        assert not lane.counters.get("reverse_restart_dropped")
+    reads = [call.name for call in sim.calls()]
+    assert max(reads.index("get_all_positions"), reads.index("get_orders")) < reads.index(
+        "submit_order"
+    )
+    return sim, status
+
+
+def _run_live(
+    root: Path, patch: pytest.MonkeyPatch, sim: Any, drive: tiers._P3Drive, data: Any
+) -> dict[str, Any]:
+    class Clock(datetime, metaclass=tiers._AnchoredDateTimeMeta):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return sim.now.astimezone(tz) if tz else sim.now.replace(tzinfo=None)
+
     for stream in drive.streams.values():
         patch.setattr(
             stream,
@@ -646,39 +683,23 @@ def _drive_position(root: Path, patch: pytest.MonkeyPatch, case: str, *, add: bo
     patch.setattr(ex, "wait", drive.wait)
     patch.setattr(ex, "_measure_broker_clock_skew", lambda _: Decimal(0))
     patch.setattr(ex.runner, "verify_live_environment", lambda: False)
-    data = SimpleNamespace(
-        get_stock_latest_quote=lambda req: {"NVDA": _quote(case, sim.now, 105 if add else 136.46)}
-    )
     live = root / "live" / "manifests"
-    patch.setattr(
-        ex,
-        "build_live_venue_coordinator",
-        lambda directory, **kw: paper_farm.AlpacaLiveVenueCoordinator(
+
+    def build(directory: Path, **kw: Any) -> Any:
+        drive.ctx.farm = paper_farm.AlpacaLiveVenueCoordinator(
             directory, trading_client=sim, data_client=data, market_streams=drive.streams, **kw
-        ),
-    )
-
-    def start() -> None:
-        ex.run_execution(
-            live,
-            venue_profile=tiers.LIVE_TIERED_VENUE_ID,
-            shared_dir=shared,
-            valkey_publisher=ex.ValkeyExecutionPublisher(enabled=False),
         )
+        return drive.ctx.farm
 
-    if case.startswith("get_"):
-        sim.fail_next(case, "timeout")
-        with pytest.raises(TimeoutError):
-            start()
-        assert all(c.kind == "read" for c in sim.calls())
-        return sim, {}
-    start()
-    reads = [call.name for call in sim.calls()]
-    assert max(reads.index("get_all_positions"), reads.index("get_orders")) < reads.index(
-        "submit_order"
+    patch.setattr(ex, "build_live_venue_coordinator", build)
+    patch.setattr(ex, "_atomic_write_json", drive.write_json)
+    ex.run_execution(
+        live,
+        venue_profile=tiers.LIVE_TIERED_VENUE_ID,
+        shared_dir=root / "manifests",
+        valkey_publisher=ex.ValkeyExecutionPublisher(enabled=False),
     )
-    status = json.loads((live / tiers._EXECUTION_STATUS).read_text())
-    return sim, status
+    return json.loads((live / tiers._EXECUTION_STATUS).read_text())
 
 
 @pytest.mark.parametrize("case", ["get_all_positions", "get_orders"])
@@ -695,6 +716,27 @@ def test_live_running_reverse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     assert (tiers._position_qty(sim, "NVDA") < 0) is (case == "reverse")
     if case != "reverse":
         assert status["tick_admission_skips"]["TRADING_STATUS_HALTED"] > 0
+
+
+@pytest.mark.parametrize("case", ["queue rebuild", "queue pass"])
+def test_live_queue_survives_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _, status = _drive_position(tmp_path, monkeypatch, case)
+    assert status["pending_reverse_queue"]
+
+
+def test_live_cta_resume() -> None:
+    buffer = ex.LiveMTFSyncBuffer()
+    stamp = int(_START.timestamp() * 1e9)
+    for code in ("2", "3"):
+        buffer.on_trading_status({"S": "NVDA", "sc": code, "t": stamp}, live=True)
+    end = stamp + 60_000_000_000
+    assert buffer.is_symbol_halted_or_cooling("NVDA", now_ns=end - 1) == (
+        True,
+        "TRADING_STATUS_RESUME_COOLDOWN",
+    )
+    assert buffer.is_symbol_halted_or_cooling("NVDA", now_ns=end) == (False, None)
 
 
 @pytest.mark.parametrize(
@@ -793,6 +835,27 @@ def test_live_add_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case
         assert any(k.startswith("PYRAMID_") for k in status["tick_admission_skips"])
 
 
+@pytest.mark.parametrize("reason", ["SCAN_CHANGED", "MTF_STALE"])
+def test_live_add_final_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    save = ex.Guard.save
+    shared = tmp_path / "manifests"
+
+    def save_then_change(guard: ex.Guard, **kwargs: Any) -> None:
+        save(guard, **kwargs)
+        if guard.pyramid_pending_cid:
+            if reason == "SCAN_CHANGED":
+                path = shared / tiers._SCAN_MANIFEST
+                path.write_text(path.read_text() + " ")
+            else:
+                _fault_evidence(shared, {}, "old mtf")
+
+    monkeypatch.setattr(ex.Guard, "save", save_then_change)
+    sim, status = _drive_position(tmp_path, monkeypatch, "manual", add=True)
+    assert status["tick_admission_skips"][f"PYRAMID_{reason}"] >= 1
+    assert tiers._position_qty(sim, "NVDA") == tiers._stop_cover_qty(sim, "NVDA") == 1000
+    assert not any(c.payload["side"] == "buy" for c in sim.calls("submit_order"))
+
+
 @pytest.mark.parametrize("case", _FAULTS + _GOOD + ["untimed benchmark"])
 def test_live_reverse_evidence(tmp_path: Path, case: str) -> None:
     sim = tiers._live_sim(session="RTH", start=_START)
@@ -813,7 +876,7 @@ def test_live_reverse_evidence(tmp_path: Path, case: str) -> None:
     assert bool(sim.calls("submit_order")) is ok
 
 
-@pytest.mark.parametrize("reason", ["QUOTE_STALE", "REVERSE_SCAN_CHANGED"])
+@pytest.mark.parametrize("reason", ["QUOTE_STALE", "REVERSE_SCAN_CHANGED", "TRADING_STATUS_HALTED"])
 def test_live_reverse_final_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
@@ -822,6 +885,8 @@ def test_live_reverse_final_check(
     del args["now_utc"]
     monkeypatch.setattr(ex, "datetime", strategy._anchored_datetime_cls(_START))
     args["data"] = tiers._FreshQuotes(_START - timedelta(seconds=4))
+    buffer = ex.LiveMTFSyncBuffer()
+    args["status_buffer"] = buffer
     path = tmp_path / tiers._SCAN_MANIFEST
     scan = dict(generated_at_utc=_START.isoformat(), entries=[_short_row(_START)])
     path.write_text(json.dumps(scan))
@@ -834,6 +899,8 @@ def test_live_reverse_final_check(
             monkeypatch.setattr(
                 ex, "datetime", strategy._anchored_datetime_cls(_START + timedelta(seconds=2))
             )
+        elif reason == "TRADING_STATUS_HALTED":
+            buffer.on_trading_status({"S": "NVDA", "sc": "2", "t": _START}, live=True)
         else:
             path.write_text(json.dumps(dict(scan, entries=[])))
         return decision
@@ -843,8 +910,10 @@ def test_live_reverse_final_check(
     assert (result, len(sim.calls("submit_order"))) == ((False, reason), 0)
 
 
-@pytest.mark.parametrize("delay", [0, 7, 61])
-def test_live_restart_drops_reverse(tmp_path: Path, delay: int) -> None:
+@pytest.mark.parametrize("delay", [0, 7, 61, 301])
+def test_live_restart_drops_reverse(
+    tmp_path: Path, delay: int, caplog: pytest.LogCaptureFixture
+) -> None:
     sim = tiers._live_sim(session="RTH", start=_START)
     sim.set_price("NVDA", "136")
     sim.open_position("NVDA", 3, "100")
@@ -886,8 +955,154 @@ def test_live_restart_drops_reverse(tmp_path: Path, delay: int) -> None:
     else:
         assert not restored
     assert not pending
-    assert lane.counters["reverse_restart_dropped"] == 1
+    expired = delay > ex.PENDING_REVERSE_TTL_SECS
+    assert lane.counters.get("reverse_restart_dropped", 0) == int(not expired)
+    assert lane.counters.get("reverse_restart_expired", 0) == int(expired)
+    assert sum("NVDA" in line and "journalled" in line for line in caplog.messages) == 1
     with ex.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
-        assert db.execute("SELECT reverse_queue_state FROM paper_entry_decisions").fetchall() == [
-            (None,)
-        ]
+        ((journal, raw),) = db.execute(
+            "SELECT reverse_queue_state, reconcile_reverse_state FROM paper_entry_decisions"
+        ).fetchall()
+        assert journal is None
+        state = json.loads(raw or "{}")
+        assert not state.get("reconcile_reverse_decision")
+        assert not state.get("reverse_candidate")
+        assert not state.get("peak_reverse_armed")
+
+
+@pytest.mark.parametrize(
+    ("case", "cause"),
+    [
+        ("peak", "peak arm"),
+        ("fresh peak", "peak arm"),
+        ("peak exit", "candidate"),
+        ("flip", "candidate"),
+        ("flatten", "flatten"),
+    ],
+)
+def test_live_restart_in_supervisor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    cause: str,
+) -> None:
+    flip = case in {"flip", "flatten"}
+    working = flip or case == "peak exit"
+    start = _START if flip else _START + timedelta(hours=6, minutes=30)
+    session = "RTH" if flip else "AFTER_HOURS"
+    sim = tiers._live_sim(
+        session=session, start=start, wash_trade_protection=False, replace_pending="never"
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, shortable=True, easy_to_borrow=True)
+    sim.set_price("NVDA", "101" if flip else "100")
+    sim.open_position("NVDA", 3, "100")
+    shared = tmp_path / "manifests"
+    shared.mkdir()
+    (shared / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+
+    def quote(_request: Any) -> dict[str, SimpleNamespace]:
+        price = sim.price("NVDA")
+        assert price is not None
+        return {"NVDA": _quote("ok", sim.now, float(price))}
+
+    data = SimpleNamespace(get_stock_latest_quote=quote)
+
+    def publish(price: str | None = None) -> None:
+        entries = (
+            []
+            if price is None
+            else [_short_row(sim.now) | {"last_price": float(price), "session": session}]
+        )
+        (shared / tiers._SCAN_MANIFEST).write_text(
+            json.dumps(
+                dict(
+                    generated_at_utc=sim.now.isoformat(),
+                    entries=entries,
+                    macro_regime=dict(
+                        regime=-1 if flip else 0, crash_detected=False, stress_vix_level=16
+                    ),
+                )
+            )
+        )
+
+    def first(ctx: Any) -> None:
+        i = ctx.drive.loop_ticks
+        if flip:
+            sim.set_time(start + timedelta(seconds=30 * i))
+            price = "101"
+            publish(price)
+        elif working:
+            sim.set_time(start + timedelta(seconds=2 * i))
+            price = str(min(106, 100 + 2 * i)) if i < 5 else "103"
+        else:
+            sim.set_time(start + timedelta(seconds=i))
+            price = str(min(106, 100 + i))
+        sim.set_price("NVDA", price)
+        ctx.sip.deliver("NVDA", price, sim.now)
+
+    if working:
+        sim.defer_cancels()
+    publish()
+    ticks = 12 if flip else 9
+    drive = tiers._P3Drive(dict.fromkeys(range(1, ticks + 1), first), ticks)
+    before = _run_live(tmp_path, monkeypatch, sim, drive, data)
+    assert bool(before["reverse_candidates"]) is working
+    if not flip:
+        assert before["peak_reverse_armed_count"] == 1
+    if case == "flatten":
+        # The old process stopped between saving the flatten and recording a candidate.
+        (lane,) = drive.ctx.farm.lanes.values()
+        with ex.open_bounded_duckdb(lane.duckdb_path) as db:
+            db.execute("""UPDATE paper_entry_decisions SET reconcile_reverse_state=
+                json_merge_patch(reconcile_reverse_state, '{"reverse_candidate":null}')""")
+    if working:
+        assert sim.calls("cancel_order_by_id")
+    restart = sim.now + timedelta(seconds=40)
+    sim.set_time(restart)
+    low = "101" if flip else "103" if working else "100.5"
+    fresh = case == "fresh peak"
+    sim.set_price("NVDA", "106" if fresh else low)
+    sim.reset_call_log()
+    caplog.clear()
+    publish(low if flip else None)
+    counts = []
+
+    def second(ctx: Any) -> None:
+        i = ctx.drive.loop_ticks
+        (lane,) = ctx.farm.lanes.values()
+        counts.append(lane.counters.get("reverse_restart_dropped", 0))
+        sim.set_time(restart + timedelta(seconds=i if i < 8 else 70 + 5 * i))
+        if i == 1:
+            _touch_a_ledger(ctx)
+        if working and i == 3:
+            assert tiers._position_qty(sim, "NVDA") == 3
+            sim.clear_faults()
+            sim.complete_cancel()
+        if i >= 8:
+            publish(low)
+        price = "106" if fresh and i < 4 else low
+        sim.set_price("NVDA", price)
+        ctx.sip.deliver("NVDA", price, sim.now)
+
+    drive = tiers._P3Drive(dict.fromkeys(range(1, 15), second), 14)
+    after = _run_live(tmp_path, monkeypatch, sim, drive, data)
+    orders = [
+        (c.payload["side"], c.payload["type"], float(c.payload["qty"]))
+        for c in sim.calls("submit_order")
+    ]
+    assert orders[0] == ("sell", "market" if flip else "limit", 3)
+    assert tiers._position_qty(sim, "NVDA") == (-1 if fresh else 0)
+    assert after["auto_reverses_dispatched_total"] == int(fresh)
+    assert not after["pending_reverse_queue"]
+    assert set(counts) == {1}
+    (line,) = [line for line in caplog.messages if "restart" in line and "reverse" in line]
+    assert "NVDA" in line and cause in line
+    docs = drive.docs[tiers._EXECUTION_STATUS]
+    assert not docs[0]["reverse_candidates"] and not docs[0]["peak_reverse_armed_count"]
+    if not fresh:
+        assert len(orders) == 1
+        assert all(
+            not doc["reverse_candidates"] and not doc["peak_reverse_armed_count"] for doc in docs
+        )
