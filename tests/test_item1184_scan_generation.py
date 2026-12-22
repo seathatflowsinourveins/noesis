@@ -813,6 +813,36 @@ def test_live_reverse_evidence(tmp_path: Path, case: str) -> None:
     assert bool(sim.calls("submit_order")) is ok
 
 
+@pytest.mark.parametrize("reason", ["QUOTE_STALE", "REVERSE_SCAN_CHANGED"])
+def test_live_reverse_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    sim = tiers._live_sim(session="RTH", start=_START)
+    args = _reverse(tmp_path, sim)
+    del args["now_utc"]
+    monkeypatch.setattr(ex, "datetime", strategy._anchored_datetime_cls(_START))
+    args["data"] = tiers._FreshQuotes(_START - timedelta(seconds=4))
+    path = tmp_path / tiers._SCAN_MANIFEST
+    scan = dict(generated_at_utc=_START.isoformat(), entries=[_short_row(_START)])
+    path.write_text(json.dumps(scan))
+    score = ex.evaluate_mtf_decisive_entry
+
+    def score_then_change(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        decision = score(*args, **kwargs)
+        if reason == "QUOTE_STALE":
+            # The quote passed at four seconds but is six seconds old before submit.
+            monkeypatch.setattr(
+                ex, "datetime", strategy._anchored_datetime_cls(_START + timedelta(seconds=2))
+            )
+        else:
+            path.write_text(json.dumps(dict(scan, entries=[])))
+        return decision
+
+    monkeypatch.setattr(ex, "evaluate_mtf_decisive_entry", score_then_change)
+    result = ex.admit_pending_reverse_on_tick(**args)
+    assert (result, len(sim.calls("submit_order"))) == ((False, reason), 0)
+
+
 @pytest.mark.parametrize("delay", [0, 7, 61])
 def test_live_restart_drops_reverse(tmp_path: Path, delay: int) -> None:
     sim = tiers._live_sim(session="RTH", start=_START)
