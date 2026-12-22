@@ -559,7 +559,10 @@ def test_no_quote(
                 == "SSR_NO_QUOTE"
             )
             assert (
-                not spy.sent and repeg.current_limit_price == D("96.05") and repeg.repeg_count == 0
+                not spy.sent
+                and repeg.current_limit_price == D("96.05")
+                and repeg.repeg_count == 1
+                and repeg.completed
             )
         assert lane.counters["SSR_REPRICE_SKIPPED:2025-12-01"] == 2
 

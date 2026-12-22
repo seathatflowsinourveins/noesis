@@ -2348,21 +2348,6 @@ def _parse_iso_date_opt(raw: date | str | None) -> date | None:
     return _parse_ssr_strict_iso_date(raw)
 
 
-def _bar_et_date(bar: Any) -> date | None:
-    ts = _ga(bar, "timestamp")
-    if isinstance(ts, datetime):
-        dt = (
-            ts.astimezone(_NY_TZ)
-            if ts.tzinfo is not None
-            else ts.replace(tzinfo=UTC).astimezone(_NY_TZ)
-        )
-        return dt.date()
-    t_ns = _ga(bar, "t_ns")
-    if isinstance(t_ns, (int, float)) and not isinstance(t_ns, bool) and t_ns > 0:
-        return datetime.fromtimestamp(float(t_ns) / 1e9, tz=UTC).astimezone(_NY_TZ).date()
-    return None
-
-
 def _ssr_drop_breached(low_px: float, ref_close: float) -> bool:
     """Exact Decimal Rule 201 threshold check (low <= ref_close * 0.90), avoiding float drift."""
     if (
@@ -2514,155 +2499,6 @@ def official_ssr(event: Any, received: datetime) -> tuple[str, date] | None:
         return None
     until = next_xnys_trading_day(stamp.astimezone(_NY_TZ).date())
     return (sym, until) if until >= received.astimezone(_NY_TZ).date() else None
-
-
-def evaluate_ssr_rule201_state(
-    bars: Sequence[Any],
-    sess: str,
-    prior_close: float | None,
-    current_move_pct: float,
-    *,
-    now_utc: datetime | None = None,
-    active_until_date: date | str | None = None,
-    prior_session_low: float | None = None,
-    prior_session_ref_close: float | None = None,
-    current_price: float | None = None,
-) -> dict[str, Any]:
-    """Compute SEC Reg SHO Rule 201 SSR state with exact T -> T+1 XNYS carry-over parity.
-
-    Mirrors ``sim_modules.RegShoRule201SsrModule``: once triggered by a >= 10% drop below prior
-    close on session date ``D``, SSR remains active for the remainder of ``D`` plus the entire
-    next XNYS trading day ``D_next``.
-    """
-    bars_by_day: dict[date, list[Any]] = {}
-    for b in bars or ():
-        bd = _bar_et_date(b)
-        if bd is not None:
-            bars_by_day.setdefault(bd, []).append(b)
-    sorted_days = sorted(bars_by_day)
-    cur_day: date | None = (
-        now_utc.astimezone(_NY_TZ).date()
-        if now_utc is not None
-        else (sorted_days[-1] if sorted_days else None)
-    )
-
-    carried_over_t1 = False
-    triggered_today = False
-    trigger_date: date | None = None
-    until_day: date | None = None
-
-    persisted_until = _parse_iso_date_opt(active_until_date)
-    if persisted_until is not None and (cur_day is None or cur_day <= persisted_until):
-        carried_over_t1 = True
-        until_day = persisted_until
-
-    if (
-        prior_session_low is not None
-        and prior_session_ref_close is not None
-        and _ssr_drop_breached(float(prior_session_low), float(prior_session_ref_close))
-    ):
-        prev_day = previous_xnys_trading_day(cur_day) if cur_day is not None else None
-        prev_until = next_xnys_trading_day(prev_day) if prev_day is not None else None
-        if cur_day is None or prev_until is None or cur_day <= prev_until:
-            carried_over_t1 = True
-            if trigger_date is None and prev_day is not None:
-                trigger_date = prev_day
-            if prev_until is not None and (until_day is None or prev_until > until_day):
-                until_day = prev_until
-
-    if len(sorted_days) >= 2:
-        for idx in range(1, len(sorted_days)):
-            day = sorted_days[idx]
-            if cur_day is not None and day >= cur_day:
-                continue
-            prev_day_bars = bars_by_day[sorted_days[idx - 1]]
-            prev_rth_bars = [b for b in prev_day_bars if _bar_session(b) == "RTH"]
-            prev_closes_in_bars = [
-                c for b in (prev_rth_bars or prev_day_bars) if (c := _f(_ga(b, "close"), 0.0)) > 0.0
-            ]
-            # SEC Reg SHO Rule 201 triggers strictly on regular-trading-hours (RTH) trades.
-            day_rth_bars = [b for b in bars_by_day[day] if _bar_session(b) == "RTH"]
-            day_lows = [
-                lo
-                for b in day_rth_bars
-                if (lo := _f(_ga(b, "low"), _f(_ga(b, "close"), 0.0))) > 0.0
-            ]
-            if (
-                prev_closes_in_bars
-                and day_lows
-                and _ssr_drop_breached(min(day_lows), prev_closes_in_bars[-1])
-            ):
-                d_until = next_xnys_trading_day(day)
-                if cur_day is None or cur_day <= d_until:
-                    carried_over_t1 = True
-                    trigger_date = day
-                    if until_day is None or d_until > until_day:
-                        until_day = d_until
-
-    # SEC Reg SHO Rule 201(b)(1)(i) triggers only on an RTH trade <= prior_close * 0.90.
-    # Always inspect all earlier-today RTH bars even when now is AFTER_HOURS / OVERNIGHT so a
-    # same-day RTH breach is never dropped after 16:00 ET, while AH-only / PM-only drops do not
-    # falsely trigger Rule 201.
-    if sess == "RTH" and (
-        (
-            current_price is not None
-            and prior_close is not None
-            and _ssr_drop_breached(float(current_price), float(prior_close))
-        )
-        or (math.isfinite(current_move_pct) and Decimal(str(current_move_pct)) <= Decimal("-10.0"))
-    ):
-        triggered_today = True
-    elif prior_close is not None and prior_close > 0.0 and bars:
-        if cur_day is not None and bars_by_day:
-            cur_bars = bars_by_day.get(cur_day, [])
-            target = [b for b in cur_bars if _bar_session(b) == "RTH"]
-        else:
-            target = [b for b in bars if _bar_session(b) == "RTH"]
-            if not target and sess == "RTH" and all(_bar_et_date(b) is None for b in bars):
-                target = list(bars)
-        lows = [lo for b in target if (lo := _f(_ga(b, "low"), _f(_ga(b, "close"), 0.0))) > 0.0]
-        if lows and _ssr_drop_breached(min(lows), float(prior_close)):
-            triggered_today = True
-
-    if triggered_today and cur_day is not None:
-        trigger_date = cur_day
-        today_until = next_xnys_trading_day(cur_day)
-        if until_day is None or today_until > until_day:
-            until_day = today_until
-
-    return {
-        "ssr_active": bool(triggered_today or carried_over_t1),
-        "ssr_triggered_today": triggered_today,
-        "ssr_carried_over_t1": carried_over_t1,
-        "ssr_trigger_date": trigger_date.isoformat() if trigger_date is not None else None,
-        "ssr_active_until_date": until_day.isoformat() if until_day is not None else None,
-    }
-
-
-def _compute_ssr_active(
-    bars: Sequence[Any],
-    sess: str,
-    prior_close: float | None,
-    current_move_pct: float,
-    *,
-    now_utc: datetime | None = None,
-    active_until_date: date | str | None = None,
-    prior_session_low: float | None = None,
-    prior_session_ref_close: float | None = None,
-) -> bool:
-    """Compute live Reg SHO Rule 201 SSR flag (current-day trigger + T -> T+1 carry-over)."""
-    return bool(
-        evaluate_ssr_rule201_state(
-            bars,
-            sess,
-            prior_close,
-            current_move_pct,
-            now_utc=now_utc,
-            active_until_date=active_until_date,
-            prior_session_low=prior_session_low,
-            prior_session_ref_close=prior_session_ref_close,
-        )["ssr_active"]
-    )
 
 
 def _detect_technical_breakout_leader(
@@ -7669,13 +7505,16 @@ class ExtremeMoverScanner:
             _, until = indicator
             self._official_ssr[sym] = max(until, self._official_ssr.get(sym, until))
             if self.ssr_state_path:
-                save_persisted_ssr_active_map(
-                    self.ssr_state_path,
-                    self._official_ssr,
-                    as_of_date=received.astimezone(_NY_TZ).date(),
-                    generated_at_utc=received.isoformat(),
-                    official=self._official_ssr,
-                )
+                try:
+                    save_persisted_ssr_active_map(
+                        self.ssr_state_path,
+                        self._official_ssr,
+                        as_of_date=received.astimezone(_NY_TZ).date(),
+                        generated_at_utc=received.isoformat(),
+                        official=self._official_ssr,
+                    )
+                except (OSError, ValueError):
+                    LOG.exception("Could not persist official SSR for %s, retaining in memory", sym)
 
     def mark_status_gap(self, at: datetime) -> None:
         if _parse_utc_iso_opt(at) is None:
@@ -8068,20 +7907,18 @@ class ExtremeMoverScanner:
                 if (official := self._official_ssr.get(sym)) and official >= day:
                     until = max(official, until or official)
                 proof = []
+                trade_only = False
                 complete = not corrupt
                 for index, (start, end, ref_day) in enumerate(windows):
-                    reference = (
-                        closes.get(sym)
-                        if index and closes is not None
-                        else next(
-                            (
-                                _f(_ga(bar, "close"))
-                                for bar in refs.get(sym, ())
-                                if _daily_bar_date(bar) == ref_day
-                            ),
-                            None,
-                        )
+                    daily_close = next(
+                        (
+                            _safe_finite(_ga(bar, "close"))
+                            for bar in refs.get(sym, ())
+                            if _daily_bar_date(bar) == ref_day
+                        ),
+                        None,
                     )
+                    reference = closes.get(sym) if index and closes is not None else daily_close
                     history, window_complete = sessions[index]
                     if not index or closes is None:
                         window_complete &= refs_complete
@@ -8118,34 +7955,72 @@ class ExtremeMoverScanner:
                         or reference <= 0
                     ):
                         complete = False
-                    minimum = min(lows.values(), default=None)
+                    bar_low = min(lows.values(), default=None)
                     # Preserve positive evidence from the original enrichment even on quota refusal.
                     if index and recent:
                         for bar in recent.get(sym, ()):
                             stamp = _parse_utc_iso_opt(_ga(bar, "timestamp"))
-                            low = _f(_ga(bar, "low"), _f(_ga(bar, "close")))
+                            low = _f(_ga(bar, "low"))
                             if (
                                 stamp is not None
                                 and start <= stamp < end
                                 and low > 0
                                 and math.isfinite(low)
                             ):
-                                minimum = min(low, minimum or low)
+                                bar_low = min(low, bar_low or low)
+                    trade_price = None
                     if index and snapshots:
-                        # A current trade can trigger even before the next closed minute arrives.
+                        # A snapshot may arrive after the scan starts. New prints can trigger
+                        # but never extend the completed history used to establish clearance.
+                        received = _parse_utc_iso_opt(snapshot.get("received_at_utc")) or now
+                        latest_low = _safe_finite(snapshot.get("minute_bar_low"))
+                        if (
+                            newest
+                            and end <= newest <= received
+                            and start <= newest < session_close
+                            and not newest.second
+                            and not newest.microsecond
+                            and latest_low
+                            and latest_low > 0
+                        ):
+                            bar_low = min(latest_low, bar_low or latest_low)
                         trade_time = _parse_utc_iso_opt(snapshot.get("latest_trade_timestamp_utc"))
                         price = _f(snapshot.get("last_price"))
                         if (
                             trade_time
-                            and start <= trade_time <= now
+                            and start <= trade_time <= received
                             and trade_time < session_close
                             and math.isfinite(price)
                             and price > 0
                         ):
-                            minimum = min(price, minimum or price)
-                    if reference and minimum and _ssr_drop_breached(minimum, reference):
-                        expiry = next_xnys_trading_day(start.astimezone(_NY_TZ).date())
-                        until = max(expiry, until or expiry)
+                            trade_price = price
+                    minimum = min(trade_price, bar_low or trade_price) if trade_price else bar_low
+                    triggered = bool(
+                        reference and minimum and _ssr_drop_breached(minimum, reference)
+                    )
+                    if (
+                        index
+                        and reference
+                        and minimum
+                        and daily_close
+                        and daily_close > 0
+                        and triggered != _ssr_drop_breached(minimum, daily_close)
+                    ):
+                        # Conflicting reference prices cannot establish either outcome.
+                        complete = window_complete = False
+                    elif triggered and reference:
+                        # A print need not qualify for the minute low. Carry only if the
+                        # bar itself breached against every available reference.
+                        strict_close = (
+                            min(reference, daily_close)
+                            if index and daily_close and daily_close > 0
+                            else reference
+                        )
+                        if bar_low and _ssr_drop_breached(bar_low, strict_close):
+                            expiry = next_xnys_trading_day(start.astimezone(_NY_TZ).date())
+                            until = max(expiry, until or expiry)
+                        else:
+                            trade_only = True
                     proof.append(
                         {
                             "start": start.isoformat(),
@@ -8159,15 +8034,16 @@ class ExtremeMoverScanner:
                     )
                 if until:
                     active[sym] = until
+                active_now = bool(until) or trade_only
                 official_active = bool(until and self._official_ssr.get(sym) == until)
                 result[sym] = {
                     "ssr_symbol": sym,
-                    "ssr_status": "active" if until else "clear" if complete else "unknown",
+                    "ssr_status": "active" if active_now else "clear" if complete else "unknown",
                     "ssr_source": "official" if official_active else "estimate",
                     "ssr_feed": "cta_status" if official_active else "sip_1m",
                     "ssr_windows": proof,
                     "ssr_as_of_utc": now.isoformat(),
-                    "ssr_active": bool(until),
+                    "ssr_active": active_now,
                     "ssr_active_until_date": until.isoformat() if until else None,
                     "ssr_carried_over_t1": until == day,
                 }
@@ -10184,27 +10060,6 @@ class ExtremeMoverScanner:
         for symbol, until in self._official_ssr.copy().items():
             if until >= cur_et_day:
                 active_ssr_until[symbol] = max(until, active_ssr_until.get(symbol, until))
-        ssr_rows = self._ssr_evidence(
-            list(cands),
-            now,
-            prev_closes if base.prior == ssr_windows(now)[1][2] else None,
-            active_ssr_until,
-            ssr_state_corrupt,
-            bars_map,
-            admitted_snapshots,
-        )
-        for symbol, record in unknown.items():
-            record.update(
-                ssr_rows.get(
-                    symbol,
-                    {
-                        "ssr_symbol": symbol,
-                        "ssr_status": "unknown",
-                        "ssr_source": "estimate",
-                        "ssr_as_of_utc": now.isoformat(),
-                    },
-                )
-            )
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
         completed_hours = [f.result() if f is not None and f.done() else {} for f in hours.values()]
         feeds = [source.value for source in hours]
@@ -10269,7 +10124,6 @@ class ExtremeMoverScanner:
                 if sym not in unknown:
                     reason = "NO_VALID_PRIOR_SESSION_CLOSE" if not prior_close else "NO_PRICE"
                     unknown[sym] = _unknown_move(sym, reason, now, feed, bars=sb)
-                    unknown[sym].update(ssr_rows[sym])
                     if prior_close:
                         unknown[sym]["prior_close_date"] = base.prior.isoformat()
                 continue
@@ -10741,7 +10595,6 @@ class ExtremeMoverScanner:
                     if before_open
                     else sm.get("volume_source", "unknown"),
                     "volume_feeds": feeds,
-                    **ssr_rows[sym],
                     "best_bid": sm.get("best_bid"),
                     "best_ask": sm.get("best_ask"),
                     "latest_quote_timestamp_utc": sm.get("latest_quote_timestamp_utc"),
@@ -10875,6 +10728,30 @@ class ExtremeMoverScanner:
             lambda: lookup_alpaca_paper_borrow(selected_syms, self.trading_client, as_of=now),
             {},
         )
+        # Give published entries the first pages if the scan deadline cuts history short.
+        ssr_rows = self._ssr_evidence(
+            list(dict.fromkeys((*selected_syms, *cands))),
+            now,
+            prev_closes if base.prior == ssr_windows(now)[1][2] else None,
+            active_ssr_until,
+            ssr_state_corrupt,
+            bars_map,
+            admitted_snapshots,
+        )
+        for symbol, record in unknown.items():
+            record.update(
+                ssr_rows.get(
+                    symbol,
+                    {
+                        "ssr_symbol": symbol,
+                        "ssr_status": "unknown",
+                        "ssr_source": "estimate",
+                        "ssr_as_of_utc": now.isoformat(),
+                    },
+                )
+            )
+        for row in scored:
+            row.update(ssr_rows[row["symbol"]])
         selected_with_borrow = [row | b_map.get(row["symbol"], _UNVERIFIED) for row in selected]
 
         opra_map: dict[str, dict[str, Any]] = {}

@@ -4046,8 +4046,16 @@ def resolve_ssr_status(
     return "clear" if clear and not corrupt else "unknown"
 
 
-def count_ssr(lane: Any, reason: str, now: datetime) -> None:
-    for key in (reason, f"{reason}:{now.astimezone(_NY_TZ).date()}"):
+def count_ssr(lane: Any, reason: str, now: datetime, *, order_id: str | None = None) -> None:
+    daily = f"{reason}:{now.astimezone(_NY_TZ).date()}"
+    if reason == "SSR_NO_QUOTE" and order_id:
+        # Several prints can retry the same intent. Count it once, without blocking a retry.
+        if daily not in lane.counters:
+            lane._ssr_unpriced.clear()
+        if order_id in lane._ssr_unpriced:
+            return
+        lane._ssr_unpriced.add(order_id)
+    for key in (reason, daily):
         lane.counters[key] = lane.counters.get(key, 0) + 1
 
 
@@ -4078,16 +4086,21 @@ def ssr_short_limit(
     ask: Decimal | None,
     stamp: Any,
     now: datetime,
+    *,
+    order_id: str | None = None,
 ) -> SsrOrderEvaluation:
     """Use the shared Rule 612 uptick grid. Only unknown PAPER may move an aggressive limit."""
     if status == "clear":
         return SsrOrderEvaluation(True, None, "OK")
-    if status == "unknown":
-        if not isinstance(lane, IbkrPaperAdapter) and lane.environment != "PAPER":
-            return SsrOrderEvaluation(False, None, "SSR_STATUS_UNKNOWN")
-        if not ssr_quote_valid(bid, ask, stamp, now):
-            count_ssr(lane, "SSR_NO_QUOTE", now)
-            return SsrOrderEvaluation(False, None, "SSR_NO_QUOTE")
+    if (
+        status == "unknown"
+        and not isinstance(lane, IbkrPaperAdapter)
+        and lane.environment != "PAPER"
+    ):
+        return SsrOrderEvaluation(False, None, "SSR_STATUS_UNKNOWN")
+    if not ssr_quote_valid(bid, ask, stamp, now):
+        count_ssr(lane, "SSR_NO_QUOTE", now, order_id=order_id)
+        return SsrOrderEvaluation(False, None, "SSR_NO_QUOTE")
     decision = evaluate_pretrade_ssr_short_entry(
         symbol=symbol,
         side="SHORT",
@@ -7934,6 +7947,7 @@ class AlpacaPaperLane:
     start_equity: Decimal = Decimal("100000")
     rate_budget: rk.ProtectiveExitRateBudget = field(default_factory=_default_alpaca_rate_budget)
     breaker: rk.DailyDrawdownBreaker = field(init=False)
+    _ssr_unpriced: set[str] = field(default_factory=set, init=False, repr=False)
     _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _batch_conn: duckdb.DuckDBPyConnection | None = field(default=None, init=False, repr=False)
     _breaker_day_et: date | None = field(default=None, init=False)
@@ -9061,7 +9075,15 @@ class AlpacaPaperLane:
                 active=ssr_active,
             )
             ssr_eval = ssr_short_limit(
-                self, sym, status, lim_d, best_bid, best_ask, quote_time, ssr_now
+                self,
+                sym,
+                status,
+                lim_d,
+                best_bid,
+                best_ask,
+                quote_time,
+                ssr_now,
+                order_id=client_order_id,
             )
             if not ssr_eval.allowed:
                 if ssr_eval.reason != "SSR_NO_QUOTE":
@@ -10606,6 +10628,7 @@ class IbkrPaperAdapter:
     breaker: rk.DailyDrawdownBreaker = field(init=False)
     counters: dict[str, int] = field(init=False)
     runner_id: str = field(default_factory=lambda: _PAPER_FARM_RUNNER_ID, init=False)
+    _ssr_unpriced: set[str] = field(default_factory=set, init=False, repr=False)
     _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -11181,7 +11204,15 @@ class IbkrPaperAdapter:
                 active=ssr_active,
             )
             ssr_eval = ssr_short_limit(
-                self, sym, status, lim_d, best_bid, best_ask, quote_time, ssr_now
+                self,
+                sym,
+                status,
+                lim_d,
+                best_bid,
+                best_ask,
+                quote_time,
+                ssr_now,
+                order_id=client_order_id,
             )
             if status == "unknown" and ssr_eval.allowed:
                 ssr_tag = ssr_eval.reason
@@ -12872,6 +12903,7 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
                     else None
                 ),
                 ssr_active=target_ssr_live,
+                ssr_now_utc=now_utc if side == "SHORT" else None,
                 best_bid=target_bid_live,
                 best_ask=_parse_optional_decimal(target.get("best_ask", target.get("ask_price"))),
                 quote_time=target.get("latest_quote_timestamp_utc"),

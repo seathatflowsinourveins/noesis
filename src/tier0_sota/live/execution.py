@@ -162,7 +162,6 @@ from tier0_sota.live.scanner import (
     MTF_SYNC_INTERVALS,
     MTF_SYNC_SCHEMA,
     ExtremeMoverScanner,
-    SsrStateCorruptError,
     load_extreme_mover_calibration,
     load_persisted_ssr_active_map,
     lookup_alpaca_paper_borrow,
@@ -1734,10 +1733,18 @@ def reconcile_pending_entry_repeg(
                 bid = ask = None
         except Exception:
             bid = ask = None
-    if ssr_active_now and not ssr_quote_valid(bid, ask, q_ts, quote_now):
-        count_ssr(repeg.lane, "SSR_REPRICE_SKIPPED", repeg_now_utc)
+
+    def skip_step(reason: str) -> str:
+        if reason != "NOOP_UNCHANGED":
+            count_ssr(repeg.lane, "SSR_REPRICE_SKIPPED", repeg_now_utc)
+        repeg.repeg_count = next_step
         repeg.last_repeg_mono = now_m
-        return "SSR_NO_QUOTE"
+        if next_step >= repeg.max_repegs and not repeg.supervises_ttl:
+            repeg.completed = True
+        return reason
+
+    if ssr_active_now and not ssr_quote_valid(bid, ask, q_ts, quote_now):
+        return skip_step("SSR_NO_QUOTE")
     target_limit = repeg.hard_limit_price
     if next_step < repeg.max_repegs:
         frac = Decimal(next_step) / Decimal(repeg.max_repegs)
@@ -1769,17 +1776,9 @@ def reconcile_pending_entry_repeg(
             is_exit=False,
         )
         if not ssr_eval.allowed:
-            repeg.lane.counters["ssr_short_entry_blocks"] = (
-                repeg.lane.counters.get("ssr_short_entry_blocks", 0) + 1
-            )
-            repeg.last_repeg_mono = now_m
-            return ssr_eval.reason
+            return skip_step(ssr_eval.reason)
     if target_limit == repeg.current_limit_price:
-        repeg.repeg_count = next_step
-        repeg.last_repeg_mono = now_m
-        if repeg.repeg_count >= repeg.max_repegs and not repeg.supervises_ttl:
-            repeg.completed = True
-        return "NOOP_UNCHANGED"
+        return skip_step("NOOP_UNCHANGED")
     try:
         replaced = repeg.lane.broker_replace(
             repeg.broker_order_id, ReplaceOrderRequest(limit_price=float(target_limit))
@@ -2540,8 +2539,10 @@ def _entry_nbbo(
     lane: Any,
     root: Path,
     now_utc: datetime | None = None,
+    *,
+    order_id: str,
 ) -> Any:
-    """Count an unpriceable unknown short even when the quote filter runs before sizing."""
+    """Count an unpriceable short even when the quote filter runs before sizing."""
     try:
         quote = data.get_stock_latest_quote(
             StockLatestQuoteRequest(symbol_or_symbols=symbol, feed=feed)
@@ -2549,7 +2550,10 @@ def _entry_nbbo(
     except (KeyError, ValidationError, APIError, OSError, TypeError, AttributeError, RuntimeError):
         if (
             side != "SHORT"
-            or resolve_ssr_status(symbol, now=now_utc or datetime.now(UTC), root=root) != "unknown"
+            or resolve_ssr_status(
+                symbol, now=now_utc or datetime.now(UTC), root=root, secondary=lane.manifest_dir
+            )
+            == "clear"
         ):
             raise
         quote = None
@@ -2562,9 +2566,10 @@ def _entry_nbbo(
                 getattr(quote, "timestamp", None),
                 now,
             )
-            and resolve_ssr_status(symbol, now=now, root=root) == "unknown"
+            and resolve_ssr_status(symbol, now=now, root=root, secondary=lane.manifest_dir)
+            != "clear"
         ):
-            count_ssr(lane, "SSR_NO_QUOTE", now)
+            count_ssr(lane, "SSR_NO_QUOTE", now, order_id=order_id)
             return None
     return quote
 
@@ -17707,7 +17712,15 @@ def execute_house_money_pyramid_tranche(
             symbols=ssr_active_symbols,
         )
         ssr_eval = ssr_short_limit(
-            lane, sym, status, limit_px, best_bid, best_ask, quote_time, ssr_now
+            lane,
+            sym,
+            status,
+            limit_px,
+            best_bid,
+            best_ask,
+            quote_time,
+            ssr_now,
+            order_id=f"add:{guard.client_id}:{guard.pyramid_scan_generation}",
         )
         if not ssr_eval.allowed:
             if ssr_eval.reason != "SSR_NO_QUOTE":
@@ -21091,6 +21104,7 @@ def admit_pending_reverse_on_tick(
             src_sym,
             now=now,
             root=manifest_dir,
+            secondary=pref_lane.manifest_dir,
             row=pending_rev.to_dict(),
             symbols=ssr_active_symbols,
         )
@@ -21227,6 +21241,7 @@ def admit_pending_reverse_on_tick(
             eff_sym,
             now=now,
             root=manifest_dir,
+            secondary=lane.manifest_dir,
             row=pending_rev.to_dict(),
             symbols=ssr_active_symbols,
         )
@@ -21235,9 +21250,21 @@ def admit_pending_reverse_on_tick(
         if is_live_farm and rev_status == "unknown":
             return False, "SSR_STATUS_UNKNOWN"
 
+    digest = hashlib.sha256(
+        f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
+    ).hexdigest()
+    cid = "noesis-rev-" + digest[:28]
+    ibkr_cid = "noesis-ibkr-rev-" + digest[:24]
     try:
         quote = _entry_nbbo(
-            data, eff_sym, feed, eff_side, farm.ibkr if ibkr_short else lane, manifest_dir, now_utc
+            data,
+            eff_sym,
+            feed,
+            eff_side,
+            farm.ibkr if ibkr_short else lane,
+            manifest_dir,
+            now_utc,
+            order_id=ibkr_cid if ibkr_short else cid,
         )
         if quote is None:
             return False, "SSR_NO_QUOTE"
@@ -21256,12 +21283,6 @@ def admit_pending_reverse_on_tick(
     ):
         return False, "QUOTE_MICROSTRUCTURE_REJECTED"
 
-    cid = (
-        "noesis-rev-"
-        + hashlib.sha256(
-            f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
-        ).hexdigest()[:28]
-    )
     if pending_rev.journal_account and _reverse_entry_claimed(farm, pending_rev.source_client_id):
         _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
         pending_reverses.pop(sym, None)
@@ -21378,12 +21399,6 @@ def admit_pending_reverse_on_tick(
                     False,
                     farm.ibkr.submitter_block_reason(now_utc=now) or "IBKR_SUBMITTER_UNARMED",
                 )
-            ibkr_cid = (
-                "noesis-ibkr-rev-"
-                + hashlib.sha256(
-                    f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
-                ).hexdigest()[:24]
-            )
             reverse_scan_held()  # Record age on paper, never hold.
             ibkr_res = farm.ibkr.submit_guarded_entry(
                 symbol=eff_sym,
@@ -23514,14 +23529,14 @@ def run_execution(
         )
 
     def admissible_entry_quote(
-        sym: str, feed: DataFeed, session: str, side: str, lane: Any
+        sym: str, feed: DataFeed, session: str, side: str, lane: Any, order_id: str
     ) -> tuple[Decimal, Decimal, datetime] | None:
         """The latest quote of ``sym`` as ``(bid, ask, time)`` if an entry may go out on it.
 
         One request to the data service. The quote must be uncrossed, no older than five
         seconds and pass the session's microstructure test.
         """
-        quote = _entry_nbbo(data, sym, feed, side, lane, evidence_dir)
+        quote = _entry_nbbo(data, sym, feed, side, lane, evidence_dir, order_id=order_id)
         if quote is None:
             return None
         bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
@@ -24925,7 +24940,7 @@ def run_execution(
         note_reconcile_recovered()
 
     def refresh() -> None:
-        nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts
+        nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts, ssr_active_symbols
         nonlocal cached_tca_ok, cached_tca_sig, guards, scan_generation
         nonlocal ledger_rebuild_last_mono
         try:
@@ -25254,19 +25269,27 @@ def run_execution(
         # BEFORE routing candidates so select_short_or_inverse_fallback and farm.route_situations
         # immediately reroute SSR short candidates fail-closed.
         cur_et_day = now.astimezone(_NY_TZ).date()
-        ssr_active_symbols.clear()
+        # A stream observation remains authoritative even if its write failed. Refresh
+        # holds the same lock as the status handler and retires only expired evidence.
+        persisted_ssr_map = {
+            sym: expiry
+            for sym, raw in ssr_active_symbols.items()
+            if (expiry := _parse_ssr_iso_date_strict(raw)) and expiry >= cur_et_day
+        }
         ssr_ledger_corrupt = False
-        try:
-            persisted_ssr_map = load_persisted_ssr_active_map(
-                evidence_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
-            )
-        except SsrStateCorruptError:
-            LOG.error(
-                "Corrupt SSR state %s prevents clearance. Unconfirmed symbols are unknown.",
-                evidence_dir / DEFAULT_SSR_STATE_FILENAME,
-            )
-            ssr_ledger_corrupt = True
-            persisted_ssr_map = {}
+        for directory in dict.fromkeys((evidence_dir, manifest_dir)):
+            path = directory / DEFAULT_SSR_STATE_FILENAME
+            try:
+                for symbol, expiry in load_persisted_ssr_active_map(
+                    path, as_of_date=cur_et_day
+                ).items():
+                    persisted_ssr_map[symbol] = max(expiry, persisted_ssr_map.get(symbol, expiry))
+            except (OSError, ValueError):
+                LOG.error(
+                    "Corrupt SSR state %s prevents clearance. Unconfirmed symbols are unknown.",
+                    path,
+                )
+                ssr_ledger_corrupt = True
         merged_doc_ssr, doc_ssr_corrupt = _collect_manifest_ssr_active_symbols(
             doc, persisted_ssr_map=persisted_ssr_map
         )
@@ -25274,9 +25297,18 @@ def run_execution(
         ssr_ledger_state["corrupt"] = ssr_ledger_corrupt
         if not is_live and ssr_ledger_corrupt:
             paper_scan_status["rule_201_reason"] = "RULE_201_STATE_CORRUPT"
-        ssr_active_symbols.update(merged_doc_ssr)
+        ssr_active_symbols = merged_doc_ssr
+        for symbol, expiry in persisted_ssr_map.items():
+            if not _parse_ssr_iso_date_strict(ssr_active_symbols[symbol]):
+                ssr_active_symbols[symbol] = expiry.isoformat()
         for s_k, s_row in list(rows.items()):
-            if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
+            # Never turn a scan-only trade into an expiry that outlives this generation.
+            scan_only = (
+                s_row.get("ssr_status") == "active"
+                and s_row.get("ssr_source") == "estimate"
+                and s_row.get("ssr_active_until_date") is None
+            )
+            if not scan_only and is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
                 raw_row_until = s_row.get("ssr_active_until_date")
                 row_cand = (
                     cur_et_day.isoformat()
@@ -25286,11 +25318,16 @@ def run_execution(
                 merged_row_u = _merge_ssr_until_value(
                     ssr_active_symbols.get(s_k), row_cand, treat_empty_as_corrupt=False
                 )
-                if merged_row_u is not None:
+                if merged_row_u is not None and (
+                    s_k not in persisted_ssr_map or _parse_ssr_iso_date_strict(merged_row_u)
+                ):
                     ssr_active_symbols[s_k] = merged_row_u
             row_until = ssr_active_symbols.get(s_k)
-            if row_until is not None and is_row_ssr_active(
-                None, symbol=s_k, ssr_active_until_by_symbol=ssr_active_symbols, now_utc=now
+            if scan_only or (
+                row_until is not None
+                and is_row_ssr_active(
+                    None, symbol=s_k, ssr_active_until_by_symbol=ssr_active_symbols, now_utc=now
+                )
             ):
                 updated_row = dict(s_row)
                 updated_row["ssr_active"] = True
@@ -25998,11 +26035,20 @@ def run_execution(
                         if (
                             guard.side == "SHORT"
                             and resolve_ssr_status(
-                                sym, now=now_et_dt, root=evidence_dir, symbols=ssr_active_symbols
+                                sym,
+                                now=now_et_dt,
+                                root=evidence_dir,
+                                secondary=guard.lane.manifest_dir,
+                                symbols=ssr_active_symbols,
                             )
-                            == "unknown"
+                            != "clear"
                         ):
-                            count_ssr(guard.lane, "SSR_NO_QUOTE", now_et_dt)
+                            count_ssr(
+                                guard.lane,
+                                "SSR_NO_QUOTE",
+                                now_et_dt,
+                                order_id=f"add:{guard.client_id}:{guard.pyramid_scan_generation}",
+                            )
                         # Asked again no sooner than a blocked add is: the lookup runs under
                         # ``lock`` on the trade path.
                         guard.last_pyramid_mono = time.monotonic()
@@ -26177,16 +26223,16 @@ def run_execution(
                     else "EXTERNAL_FARM_ACTIVE"
                 )
                 return
-            ibkr_quote = admissible_entry_quote(sym, feed, session, ibkr_side, farm.ibkr)
+            ibkr_cid = (
+                "noesis-ibkr-"
+                + hashlib.sha256(f"{sym}:{ibkr_bar_close}:{ibkr_side}".encode()).hexdigest()[:24]
+            )
+            ibkr_quote = admissible_entry_quote(sym, feed, session, ibkr_side, farm.ibkr, ibkr_cid)
             if ibkr_quote is None:
                 _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE")
                 return
             bid, ask, ibkr_stamp = ibkr_quote
             attempts.add(sym)
-            ibkr_cid = (
-                "noesis-ibkr-"
-                + hashlib.sha256(f"{sym}:{ibkr_bar_close}:{ibkr_side}".encode()).hexdigest()[:24]
-            )
             ibkr_ssr_active = ibkr_side == "SHORT" and is_row_ssr_active(
                 ibkr_row,
                 symbol=sym,
@@ -26303,6 +26349,10 @@ def run_execution(
                 else "EXTERNAL_FARM_ACTIVE"
             )
             return  # A distinct live external farm owns execution; do not poison attempts.
+        cid = (
+            "noesis-"
+            + hashlib.sha256(f"{sym}:{effective_bar_close}:{side}".encode()).hexdigest()[:32]
+        )
         # Item 835, paper farm only: the quote is tested before the account refresh. It is a
         # request to the data service and needs no account read, so a candidate refused on its
         # quote print after print costs no read slot on any lane. On the funded path the print
@@ -26311,7 +26361,7 @@ def run_execution(
         # on this quote:
         # the admit path takes it again below, after the refresh. A refusal here has a reason
         # of its own, so that the count of the test after the refresh stays what it was.
-        if not is_live and admissible_entry_quote(sym, feed, session, side, lane) is None:
+        if not is_live and admissible_entry_quote(sym, feed, session, side, lane, cid) is None:
             _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE_BEFORE_READ")
             return
         # Recheck all three account inventories immediately before admission. The refresh
@@ -26389,15 +26439,11 @@ def run_execution(
             _record_tick_skip(asset_skip_reason or "ASSET_UNTRADABLE_OR_NOT_OVERNIGHT")
             return
         # The quote the entry is priced on is taken here, after the refresh, as before.
-        entry_quote = admissible_entry_quote(sym, feed, session, side, lane)
+        entry_quote = admissible_entry_quote(sym, feed, session, side, lane, cid)
         if entry_quote is None:
             _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE")
             return
         bid, ask, quote_ts = entry_quote
-        cid = (
-            "noesis-"
-            + hashlib.sha256(f"{sym}:{effective_bar_close}:{side}".encode()).hexdigest()[:32]
-        )
         effective_origin = origin
         prior_same_closed = False
         latest_closed_dt: datetime | None = None
@@ -27587,7 +27633,7 @@ def run_execution(
                     last_fault_log = time.monotonic()
                     LOG.exception("Paper broker or protection error")
 
-    # Item 736: the three handlers below and the trading-status one run on the stream's own
+    # Item 736: the three handlers below run on the stream's own
     # event loop, one message at a time, so they must not block: no supervisor ``lock``, no
     # file or network I/O. They only update the in-memory buffer.
     def process_bar(bar: Any, feed: DataFeed) -> None:
@@ -27618,19 +27664,20 @@ def run_execution(
             mtf_sync_buffer.on_quote(quote, feed=feed)
             note_guard_nbbo(quote)
 
-    def process_trading_status(status_ev: Any, feed: DataFeed) -> None:
-        received = datetime.now(UTC)
-        if indicator := official_ssr(status_ev, received):
-            sym, until = indicator
-            ssr_active_symbols[sym] = max(until.isoformat(), ssr_active_symbols.get(sym, ""))
+    def record_official_ssr(sym: str, until: date, received: datetime) -> None:
+        with lock:
+            previous = _parse_ssr_iso_date_strict(ssr_active_symbols.get(sym, ""))
+            ssr_active_symbols[sym] = max(until, previous or until).isoformat()
+        try:
             save_persisted_ssr_active_map(
-                evidence_dir / DEFAULT_SSR_STATE_FILENAME,
+                manifest_dir / DEFAULT_SSR_STATE_FILENAME,
                 {sym: until},
                 as_of_date=received.astimezone(_NY_TZ).date(),
                 generated_at_utc=received.isoformat(),
                 official={sym: until},
             )
-        mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=is_live)
+        except (OSError, ValueError):
+            LOG.exception("Could not persist official SSR for %s, retaining in memory", sym)
 
     def note_guard_nbbo(quote: Any) -> None:
         """Cache the stream NBBO on the symbol's guard for the early below-entry corroboration.
@@ -27690,7 +27737,11 @@ def run_execution(
 
     def status_callback(feed: DataFeed):
         async def on_status(status_ev):
-            process_trading_status(status_ev, feed)
+            received = datetime.now(UTC)
+            if indicator := official_ssr(status_ev, received):
+                # Only a restriction needs the supervisor lock and a file write.
+                await asyncio.to_thread(record_official_ssr, *indicator, received)
+            mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=is_live)
 
         return on_status
 
@@ -29090,7 +29141,9 @@ def submit_confirmed_tv_preset_paper(
             raise RuntimeError("Missing market data client")
         pre_quote_now = now_utc or datetime.now(UTC)
         feed = resolve_session_market_feed(session, int(pre_quote_now.timestamp() * 1_000_000_000))
-        quote = _entry_nbbo(data, sym, feed, route_side, lane, manifest_dir, now_utc)
+        quote = _entry_nbbo(
+            data, sym, feed, route_side, lane, manifest_dir, now_utc, order_id=alert_id
+        )
         if quote is None:
             raise ValueError(f"SSR_NO_QUOTE for {sym}")
         quote_now = now_utc or datetime.now(UTC)
@@ -29620,7 +29673,9 @@ def submit_confirmed_tv_preset_live(
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         entry_limit = engine.compute_collared_entry_limit_price(ref_price, route_side, entry_collar)
         if route_side == "SHORT":
-            status = resolve_ssr_status(sym, now=quote_now, root=evidence_dir, row=raw_preset)
+            status = resolve_ssr_status(
+                sym, now=quote_now, root=evidence_dir, secondary=live_dir, row=raw_preset
+            )
             ssr_eval_live = ssr_short_limit(
                 lane, sym, status, entry_limit, bid, ask, quote.timestamp, quote_now
             )
