@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T17:34:41Z",
+        "measured_at": "2026-12-22T18:05:53Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5159,6 +5159,42 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_entry_status[D]",
             "tests/test_item1184_scan_generation.py::test_live_entry_status[M]",
             "tests/test_item1184_scan_generation.py::test_live_entry_status[]",
+            "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild[queue pass]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
+                "[queue rebuild]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[accepted]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
+                "[before send]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[0]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[301]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[61]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[7]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[flatten-flatten]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[flip-candidate]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[fresh peak-peak arm]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[peak exit-candidate]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[peak-peak arm]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse",
             "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[boundary]",
             "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[crossed]",
             "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[embedded]",
@@ -5207,6 +5243,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_signal_print[unreadable]",
             "tests/test_item1184_scan_generation.py::test_live_signal_print[withdrawn]",
             (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+                "[get_all_positions]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+                "[get_orders]"
+            ),
+            (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
                 "odel_counts_one_request_and_skips_provider_receipt"
             ),
@@ -5248,6 +5292,60 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
                 "opt_in_drives_guard_deterministically"
             ),
+            "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[False]",
+            "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[True]",
+            "tests/test_item851_trim_close.py::test_funded_restart_closed_reverse[False]",
+            "tests/test_item851_trim_close.py::test_funded_restart_closed_reverse[True]",
+            "tests/test_item851_trim_close.py::test_funded_restart_new_flip",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[candidate]",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[decision]",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[flatten]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[climax]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[flip]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[peak]",
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[lowercase-nan-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[lowercase-nan-True]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[trailing-comma-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[trailing-comma-True]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault",
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[arm-False-peak arm]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[candidate-False-candidate]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[cleared-False-]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[climax-False-candidate, peak arm, flatten, decision]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[climax-True-journalled, candidate, peak arm, flatten, decision]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[decision-False-decision]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[flip-False-flatten]",
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[memory-False-]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[rerouted-True-journalled]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[withdrawn-False-]",
+            "tests/test_item851_trim_close.py::test_live_restart_print_after_recovery",
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -8934,14 +9032,29 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync"
             " tests/test_item1184_scan_generation.py::test_live_running_reverse"
             " tests/test_item1184_scan_generation.py::test_live_signal_print"
+            " tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
+            " tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+            " tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+            " tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger"
+            " tests/test_item851_trim_close.py::test_funded_restart_closed_reverse"
+            " tests/test_item851_trim_close.py::test_funded_restart_new_flip"
+            " tests/test_item851_trim_close.py::test_funded_restart_rebuild"
+            " tests/test_item851_trim_close.py::test_funded_reverse_rebuild"
+            " tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+            " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
+            " tests/test_item851_trim_close.py::test_live_restart_boundaries"
+            " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "a4cc9afa39deaedb22602cdc1a884356e53c991b2cc25b1cde29ec2448d95fb0",
-        "delta_pairs_sha256": "035c48223c2c101cb5efb991fdda0fe57616d804e6daac22687e76609a78bbdd",
+        "junit_xml_sha256": "6270a866a24d8fcfb9dadb96ba32768edae6df79f4a4247260d2035fb43f3e55",
+        "delta_pairs_sha256": "a76b49cf06d637d1cb061b324c42df70af3585915d6e13dd65a19fba14fc67e9",
     },
-    "pair_count": 10793,
-    "pairs_sha256": "f9eced236fc9bc39fc9d7855ae6a550878dd7e9c8c9872405567bd2651efb1d1",
-    "provenance_sha256": "44ece9aa04333720d4c07a49a9e31900e554867fdf9927ff791f4f1da7cc6b6d",
+    "pair_count": 10837,
+    "pairs_sha256": "d18f6d62c5801c107c7d6c0f5823ab3feca1bafa6b2e7c8b6353f2f6b646042a",
+    "provenance_sha256": "7cd07b25728963038c80b001578d5b5d9122d12e238477c7cb1a2ac7d961efbf",
 }
 
 

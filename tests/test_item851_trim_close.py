@@ -1,6 +1,7 @@
 """Item 851. Follow an owner-opened position from the trim to the flat rebuild."""
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -103,12 +104,20 @@ def test_full_trim_queues_no_reverse(tmp_path: Path, side: str, restart: bool) -
 
 @pytest.mark.parametrize("funded", [False, True], ids=["paper", "funded"])
 @pytest.mark.parametrize("restart", [False, True], ids=["warm", "restart"])
-def test_real_reverse_still_queues(tmp_path: Path, funded: bool, restart: bool) -> None:
+def test_real_reverse_still_queues(
+    tmp_path: Path, funded: bool, restart: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     farm, sim, guard = _position(tmp_path, "LONG", funded=funded)
     guard.flatten_first_climax_reverse(_PRICE, "RTH", now_utc=_NOW)
     if restart:
         guard = _restart(farm, guard)
     pending = _fill_and_close(farm, sim, guard)
+    if funded and restart:
+        assert pending == {}
+        assert guard.lane.counters["reverse_restart_dropped"] == 1
+        assert sum(_SYM in line and "candidate" in line for line in caplog.messages) == 1
+        assert guard.reverse_candidate is None and not guard.peak_reverse_armed
+        return
     assert pending[_SYM].reverse_origin == "DIRECT_SHORT_ETB"
     if funded:
         assert pending[_SYM].entry_authority == "OWNER_LINEAGE"
@@ -118,6 +127,308 @@ def test_funded_trim_live_execution_off(tmp_path: Path) -> None:
     farm, sim, guard = _position(tmp_path, "LONG", funded=True)
     _trim(farm, guard)
     assert _fill_and_close(farm, sim, _restart(farm, guard)) == {}
+    assert not guard.lane.counters.get("reverse_restart_dropped")
+
+
+@pytest.mark.parametrize("event", ["flip", "peak", "climax"])
+def test_funded_reverse_rebuild(tmp_path: Path, event: str) -> None:
+    farm, sim, guard = _position(tmp_path, "LONG", funded=True)
+    if event == "flip":
+        for seconds in (0, 90, 180):
+            execution.apply_regime_flip_policy(
+                {_SYM: guard},
+                market_regime=-1,
+                rows={},
+                session="RTH",
+                generation_utc=_NOW + timedelta(seconds=seconds),
+            )
+        assert guard.regime_flip_flatten
+        guard.on_price(_PRICE, "RTH")
+    elif event == "peak":
+        guard.on_price(Decimal("185"), "AFTER_HOURS")
+        assert guard.peak_reverse_armed
+        positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+        guard = execution.restore_guards(
+            farm, positions, existing_guards={_SYM: guard}, now_utc=_NOW
+        )[_SYM]
+        assert guard.peak_reverse_armed and guard.peak_favorable_px == Decimal("185")
+        guard.on_price(_PRICE, "AFTER_HOURS")
+    else:
+        guard.flatten_first_climax_reverse(_PRICE, "RTH", now_utc=_NOW)
+    assert guard.reverse_candidate and guard.reverse_armed_here
+    positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+    rebuilt = execution.restore_guards(
+        farm, positions, existing_guards={_SYM: guard}, now_utc=_NOW
+    )[_SYM]
+    assert rebuilt is not guard and rebuilt.reverse_candidate == guard.reverse_candidate
+    assert rebuilt._reconcile_state_payload() == guard._reconcile_state_payload()
+    assert rebuilt.reverse_armed_here and not guard.lane.counters.get("reverse_restart_dropped")
+    assert _fill_and_close(farm, sim, rebuilt)[_SYM].reverse_side == "SHORT"
+
+
+@pytest.mark.parametrize("form", ["decision", "flatten", "candidate"])
+def test_funded_restart_rebuild(
+    tmp_path: Path, form: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, _, guard = _position(tmp_path, "LONG", funded=True)
+    if form == "decision":
+        guard.reconcile_reverse_decision = {"flatten_first": True}
+    elif form == "candidate":
+        guard.reverse_candidate = {"reverse_symbol": _SYM}
+    else:
+        guard._set_reverse_flatten()
+    guard.save()
+    restored = _restart(farm, guard)
+    assert restored.lane.counters["reverse_restart_dropped"] == 1
+    assert restored.reconcile_reverse_decision is None
+    # Even a stale copy on a rebuild is not an authority. Only the running guard is.
+    guard.save()
+    positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+    for _ in range(2):
+        restored = execution.restore_guards(
+            farm, positions, existing_guards={_SYM: restored}, now_utc=_NOW
+        )[_SYM]
+        assert restored.reconcile_reverse_decision is None
+        assert restored.reverse_candidate is None
+        assert restored.reverse_flatten is (form == "flatten")
+        restored.save()
+    restored = _restart(farm, restored)
+    restored.on_price(Decimal("185") if form == "flatten" else _PRICE, "RTH")
+    assert not restored.peak_reverse_armed
+    assert not restored.reverse_candidate and not restored.reverse_armed_here
+    assert restored.lane.counters["reverse_restart_dropped"] == 1
+    assert sum(_SYM in line and form in line for line in caplog.messages) == 1
+
+
+@pytest.mark.parametrize("journalled", [False, True])
+@pytest.mark.parametrize(
+    "raw",
+    ['{"reverse_flatten":true,}', '{"peak_reverse_armed":true,"x":nan}'],
+    ids=["trailing-comma", "lowercase-nan"],
+)
+def test_funded_unreadable_reverse_state(
+    tmp_path: Path, raw: str, journalled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, sim, guard = _position(tmp_path, "LONG", funded=True, attach_stops=True)
+    (stop,) = sim.inspect_orders("open", _SYM)
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET reconcile_reverse_state=?,reverse_queue_state=?",
+            [raw, "{}" if journalled else None],
+        )
+    sim.reset_call_log()
+    restored = _restart(farm, guard)
+    assert restored.child is not None and str(restored.child.id) == str(stop.id)
+    assert restored.stop == guard.stop and not restored.reverse_flatten
+    assert not restored.peak_reverse_armed and restored.reverse_candidate is None
+    assert all(call.kind == "read" for call in sim.calls())
+    assert restored.lane.counters.get("reverse_restart_dropped", 0) == int(journalled)
+    assert sum(_SYM in line and "journalled" in line for line in caplog.messages) == int(journalled)
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT reconcile_reverse_state,reverse_queue_state FROM paper_entry_decisions"
+        ).fetchall() == [(raw, None)]
+
+
+@pytest.mark.parametrize("with_payload", [True, False])
+def test_funded_restart_above_peak_trigger(tmp_path: Path, with_payload: bool) -> None:
+    farm, _, guard = _position(tmp_path, "LONG", funded=True)
+    guard.on_price(Decimal("190"), "AFTER_HOURS")
+    guard.on_price(Decimal("187"), "AFTER_HOURS")
+    assert guard.triggered and guard.reverse_candidate and not guard.reverse_flatten
+    if not with_payload:
+        with pf.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+            db.execute("UPDATE paper_entry_decisions SET reconcile_reverse_state=NULL")
+    restored = _restart(farm, guard)
+    assert restored.triggered
+    restored.on_price(Decimal("187"), "AFTER_HOURS")
+    assert not restored.peak_reverse_armed and restored.reverse_candidate is None
+    assert not restored.reverse_armed_here
+
+
+@pytest.mark.parametrize("journalled", [False, True])
+def test_funded_restart_closed_reverse(
+    tmp_path: Path, journalled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, sim, guard = _position(tmp_path, "LONG", funded=True)
+    if journalled:
+        guard.reconcile_reverse_decision = {"flatten_first": True}
+    guard.flatten_first_climax_reverse(_PRICE, "RTH", now_utc=_NOW)
+    assert _SYM in _fill_and_close(farm, sim, guard)
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT closed_at IS NOT NULL,reverse_queue_state IS NOT NULL,"
+            "json_extract_string(reconcile_reverse_state,'$.reverse_candidate.reverse_symbol') "
+            "FROM paper_entry_decisions"
+        ).fetchall() == [(True, journalled, _SYM)]
+    caplog.clear()
+    for _ in range(2):
+        positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+        assert not execution.restore_guards(farm, positions, now_utc=_NOW)
+        assert guard.lane.counters.get("reverse_restart_dropped", 0) == int(journalled)
+    lines = [line for line in caplog.messages if "restart" in line and "reverse" in line]
+    assert len(lines) == int(journalled)
+    if journalled:
+        assert _SYM in lines[0] and "journalled" in lines[0]
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        assert db.execute("SELECT reverse_queue_state FROM paper_entry_decisions").fetchall() == [
+            (None,)
+        ]
+
+
+def test_live_restart_after_read_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, sim, guard = _position(tmp_path, "LONG", funded=True, attach_stops=True)
+    guard.peak_reverse_armed = True
+    guard.save()
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET client_order_id='noesis-entry-1',"
+            "origin='TREND_ALIGNED_LONG'"
+        )
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise TimeoutError("parent read failed")
+
+    sim.reset_call_log()
+    positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
+    with monkeypatch.context() as faults:
+        faults.setattr(sim, "get_order_by_client_id", fail)
+        with pytest.raises(TimeoutError, match="parent read failed"):
+            execution.restore_guards(farm, positions, now_utc=_NOW)
+    assert not guard.lane.counters.get("reverse_restart_dropped")
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        ((raw,),) = db.execute(
+            "SELECT reconcile_reverse_state FROM paper_entry_decisions"
+        ).fetchall()
+        assert json.loads(raw)["peak_reverse_armed"]
+    for expected in (1, 0):
+        fresh = pf.AlpacaLiveVenueCoordinator(tmp_path, trading_client=sim)
+        positions = runner.refresh_accounts(fresh, _NOW, "RTH", publish=False)
+        guards = execution.restore_guards(fresh, positions, now_utc=_NOW)
+        execution.adopt_unmanaged_broker_positions(
+            fresh, guards, positions=positions, session="RTH", now_utc=_NOW
+        )
+        assert not guards[_SYM].peak_reverse_armed
+        assert guards[_SYM].lane.counters.get("reverse_restart_dropped", 0) == expected
+    assert sum(_SYM in line and "peak arm" in line for line in caplog.messages) == 1
+    assert all(call.kind == "read" for call in sim.calls())
+
+
+def test_live_restart_print_after_recovery(tmp_path: Path) -> None:
+    farm, _, guard = _position(tmp_path, "LONG", funded=True, attach_stops=True)
+    guard.triggered = guard.deferred_residual_exit = True
+    guard.peak_reverse_armed = True
+    guard.save()
+    restored = _restart(farm, guard)
+    assert not restored.triggered and not restored.reverse_flatten
+    assert restored.restart_exit_only and not restored.peak_reverse_armed
+    assert restored.lane.counters["reverse_restart_dropped"] == 1
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        ((raw,),) = db.execute(
+            "SELECT reconcile_reverse_state FROM paper_entry_decisions"
+        ).fetchall()
+    assert not json.loads(raw or "{}").get("deferred_residual_exit")
+    restored.on_price(Decimal("190"), "RTH")
+    assert not restored.restart_exit_only and restored.peak_reverse_armed
+
+
+@pytest.mark.parametrize(
+    ("form", "journal", "expected"),
+    [
+        ("memory", False, ""),
+        ("withdrawn", False, ""),
+        ("arm", False, "peak arm"),
+        ("flip", False, "flatten"),
+        ("candidate", False, "candidate"),
+        ("decision", False, "decision"),
+        ("climax", False, "candidate, peak arm, flatten, decision"),
+        ("climax", True, "journalled, candidate, peak arm, flatten, decision"),
+        ("rerouted", True, "journalled"),
+        ("cleared", False, ""),
+    ],
+)
+def test_live_restart_boundaries(
+    tmp_path: Path, form: str, journal: bool, expected: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, sim, guard = _position(tmp_path, "LONG", funded=True, attach_stops=True)
+    (stop,) = sim.inspect_orders("open", _SYM)
+    guard.peak_reverse_armed = form in {"arm", "climax", "memory"}
+    if form in {"flip", "climax", "withdrawn"}:
+        guard._set_reverse_flatten()
+        guard.regime_flip_flatten = form != "climax"
+    if form in {"candidate", "climax"}:
+        guard.reverse_candidate = {"reverse_symbol": _SYM, "reverse_side": "SHORT"}
+    if form in {"decision", "climax"}:
+        guard.reconcile_reverse_decision = {"flatten_first": True}
+    if form != "memory":
+        guard.save()
+    if form == "withdrawn":
+        execution._withdraw_regime_flip_flatten(guard)
+    if journal or form == "cleared":
+        with pf.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+            db.execute(
+                "UPDATE paper_entry_decisions SET reverse_queue_state=?",
+                [
+                    json.dumps(
+                        {
+                            "reverse_symbol": "OTHER",
+                            "enqueued_at_utc": (_NOW - timedelta(seconds=400)).isoformat(),
+                        }
+                    )
+                ],
+            )
+            if form == "cleared":
+                db.execute("UPDATE paper_entry_decisions SET reverse_queue_state=NULL")
+    caplog.clear()
+    sim.reset_call_log()
+    for _ in range(2):
+        guard = _restart(farm, guard)
+        assert guard.child is not None and str(guard.child.id) == str(stop.id)
+        assert not guard.peak_reverse_armed and guard.reverse_candidate is None
+        assert guard.reconcile_reverse_decision is None
+        assert guard.reverse_flatten is (form in {"flip", "climax"})
+        assert guard.lane.counters.get("reverse_restart_dropped", 0) == int(bool(expected))
+    assert all(call.kind == "read" for call in sim.calls())
+    lines = [line for line in caplog.messages if "restart dropped" in line]
+    assert lines == ([f"LIVE restart dropped reverse for {_SYM} ({expected})"] if expected else [])
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        ((raw, queued),) = db.execute(
+            "SELECT reconcile_reverse_state,reverse_queue_state FROM paper_entry_decisions"
+        ).fetchall()
+    state = json.loads(raw or "{}")
+    assert queued is None and not state.get("peak_reverse_armed")
+    assert not state.get("reverse_candidate") and not state.get("reconcile_reverse_decision")
+    assert bool(state.get("restart_exit_only")) is guard.reverse_flatten
+
+
+def test_funded_restart_new_flip(tmp_path: Path) -> None:
+    farm, sim, guard = _position(tmp_path, "LONG", funded=True)
+
+    def generation(regime: int, seconds: int) -> None:
+        execution.apply_regime_flip_policy(
+            {_SYM: guard},
+            market_regime=regime,
+            rows={},
+            session="RTH",
+            generation_utc=_NOW + timedelta(seconds=seconds),
+        )
+
+    for seconds in (-270, -180, -90):
+        generation(-1, seconds)
+    assert guard.regime_flip_flatten
+    guard.save()
+    guard = _restart(farm, guard)
+    assert guard.restart_exit_only and guard.reverse_flatten
+    generation(0, 0)
+    assert not guard.reverse_flatten and not guard.regime_flip_flatten
+    for seconds in (90, 180, 270):
+        generation(-1, seconds)
+        assert guard.reverse_flatten is (seconds == 270)
+    guard.on_price(_PRICE, "RTH")
+    assert guard.reverse_armed_here and guard.reverse_candidate
+    assert _fill_and_close(farm, sim, guard)[_SYM].reverse_side == "SHORT"
 
 
 @pytest.mark.parametrize("funded", [False, True], ids=["paper", "funded"])
