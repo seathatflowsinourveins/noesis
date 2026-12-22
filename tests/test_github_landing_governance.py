@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T09:46:09Z",
+        "measured_at": "2026-12-22T10:15:00Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5297,6 +5297,26 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_natr_provenance.py::test_width_source[conviction_signal]",
             "tests/test_natr_provenance.py::test_width_source[fixed_0.015]",
             "tests/test_natr_provenance.py::test_width_source[row]",
+            "tests/test_natr_recording.py::test_default_early_signal_width",
+            "tests/test_natr_recording.py::test_ibkr_upgrade_and_restart",
+            "tests/test_natr_recording.py::test_invalid_burst_width[-0.03]",
+            "tests/test_natr_recording.py::test_invalid_burst_width[unreadable]",
+            "tests/test_natr_recording.py::test_legacy_adoption",
+            "tests/test_natr_recording.py::test_legacy_and_malformed_observations",
+            "tests/test_natr_recording.py::test_live_records_null[False]",
+            "tests/test_natr_recording.py::test_live_records_null[True]",
+            "tests/test_natr_recording.py::test_non_paper_plan_has_no_observation",
+            "tests/test_natr_recording.py::test_routed_width[inverse]",
+            "tests/test_natr_recording.py::test_routed_width[signal_default]",
+            "tests/test_natr_recording.py::test_routed_width[source_row]",
+            "tests/test_natr_recording.py::test_row_without_width_and_signed_lists[102-top_losers]",
+            (
+                "tests/test_natr_recording.py::test_row_without_width_and_signed_lists[118-top_"
+                "gainers]"
+            ),
+            "tests/test_natr_recording.py::test_signal_default_and_explicit_equal_width",
+            "tests/test_natr_recording.py::test_unknown_unrequested_and_ranking",
+            "tests/test_natr_recording.py::test_used_bar_bound_and_full_window_cause",
             (
                 "tests/test_prompt_cache_bank.py::test_dspy_gepa_bounded_sources_and_operational_"
                 "timestamps"
@@ -9081,14 +9101,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --tb=short --junitxml=$TMPDIR/delta-r2.xml tests/test_rule201_round2.py"
             "\npytest -p no:cacheprovider --basetemp=$TMPDIR/atr-mode-base -p no:xdist"
             " --tb=short --junitxml=$TMPDIR/delta-atr.xml tests/test_natr_provenance.py"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/a1-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-a1.xml tests/test_natr_recording.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "bad396768e51562e4057b316307c60423e0b6723d7a4709fbf835c48e5457f14",
-        "delta_pairs_sha256": "15c5a368c5ddb4371a562a3d9c9c560fbacdddee01125e4df8f5a42ffce08dc4",
+        "junit_xml_sha256": "19815401e2d444a7d5261084ef6dfe00e566287379e7950e4ca55aa3e774e1a0",
+        "delta_pairs_sha256": "86ceb796a6b73d8140e5236064c82982d2f78031e50e46b7c84fecb51c455ee1",
     },
-    "pair_count": 10916,
-    "pairs_sha256": "ed420b40dcfa57341e41cb9115174963c6017593fcf9b1117568c5590defb77f",
-    "provenance_sha256": "308feee43d7627ea38f5acea769f826b37d316a33838846889dd37f237e9757f",
+    "pair_count": 10933,
+    "pairs_sha256": "a63636bccf3e817a0d5ecea4d4f91a772126cffb3fa3a4664b350c006a6eb105",
+    "provenance_sha256": "0d0e4fcc7175dc97eaec6f002f616eafe96e4e1f5757c2ecd0a7dab9f0150124",
 }
 
 
