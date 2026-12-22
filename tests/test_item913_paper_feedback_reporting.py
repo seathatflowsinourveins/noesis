@@ -756,7 +756,11 @@ def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path, monke
         status = tiers._run_p3_supervisor(
             root, tiers._paper_sims(), session="RTH", ticks=2, scan_doc=short
         ).status
-        assert status["rule_201_short_blocks_total"] >= 1
+        if damaged:
+            # Corrupt evidence is unknown. The short needs passive pricing, not a gate.
+            assert status["rule_201_short_blocks_total"] == 0
+        else:
+            assert status["rule_201_short_blocks_total"] >= 1
         assert status["rule_201_state_corrupt"] is damaged
         registry, _ = export_prometheus_metrics(status)
         assert registry.get_sample_value("tier0_paper_rule_201_state_corrupt") == int(damaged)
@@ -767,9 +771,12 @@ def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path, monke
         assert status["rule_201_reason"] == (
             "RULE_201_STATE_CORRUPT" if damaged else "RULE_201_SSR"
         )
-        assert not any(
-            r.get("target_side") == "SHORT" and r.get("actionable_now")
-            for r in status["next_mover_rotation_queue"]
+        assert (
+            any(
+                r.get("target_side") == "SHORT" and r.get("actionable_now")
+                for r in status["next_mover_rotation_queue"]
+            )
+            is damaged
         )
 
     from tests.test_wave2_after_alert_live_rank_finos629b_mcp16906 import (

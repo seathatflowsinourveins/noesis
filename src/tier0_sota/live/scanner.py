@@ -10050,7 +10050,7 @@ class ExtremeMoverScanner:
             )
         except SsrStateCorruptError:
             LOG.error(
-                "Persisted SSR state %s is corrupt; failing closed for all symbols until repaired",
+                "Corrupt SSR state %s prevents clearance. Unconfirmed symbols are unknown.",
                 eff_ssr_state_path,
             )
             ssr_state_corrupt = True

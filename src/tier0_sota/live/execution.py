@@ -17363,6 +17363,7 @@ def execute_house_money_pyramid_tranche(
     best_bid: Decimal | None = None,
     best_ask: Decimal | None = None,
     quote_time: datetime | None = None,
+    ssr_now_utc: datetime | None = None,
     ssr_active: bool | None = None,
     ssr_active_symbols: Mapping[str, date | str] | None = None,
     live_evidence_hold: Callable[[], str | None] | None = None,
@@ -17694,16 +17695,17 @@ def execute_house_money_pyramid_tranche(
     )
     ssr_tag = None
     if guard.side == "SHORT":
+        ssr_now = ssr_now_utc or now_utc
         status = resolve_ssr_status(
             sym,
-            now=now_utc,
+            now=ssr_now,
             root=evidence_dir or manifest_dir or lane.manifest_dir,
             secondary=lane.manifest_dir,
             active=ssr_active,
             symbols=ssr_active_symbols,
         )
         ssr_eval = ssr_short_limit(
-            lane, sym, status, limit_px, best_bid, best_ask, quote_time, now_utc
+            lane, sym, status, limit_px, best_bid, best_ask, quote_time, ssr_now
         )
         if not ssr_eval.allowed:
             if ssr_eval.reason != "SSR_NO_QUOTE":
@@ -21378,7 +21380,8 @@ def admit_pending_reverse_on_tick(
                 origin=plan.origin or "PEAK_CLIMAX_AUTO_REVERSE",
                 entry_plan=plan,
                 client_order_id=ibkr_cid,
-                now_utc=(now_utc or datetime.now(UTC)) if eff_side == "SHORT" else now,
+                now_utc=now,
+                ssr_now_utc=(now_utc or datetime.now(UTC)) if eff_side == "SHORT" else None,
                 ssr_active=rev_ssr_active and eff_side == "SHORT",
                 best_ask=ask,
                 quote_time=quote.timestamp,
@@ -21615,9 +21618,8 @@ def admit_pending_reverse_on_tick(
             overnight_tradable=overnight,
             annual_borrow_rate=annual_borrow_rate,
             prior_close=prior_close,
-            now_s=(now_utc or datetime.now(UTC)).timestamp()
-            if eff_side == "SHORT"
-            else now.timestamp(),
+            now_s=now.timestamp(),
+            ssr_now_utc=(now_utc or datetime.now(UTC)) if eff_side == "SHORT" else None,
             entry_authority=pending_rev.entry_authority,
             max_qty=rev_max_qty,
             entry_plan=plan,
@@ -25246,7 +25248,7 @@ def run_execution(
             )
         except SsrStateCorruptError:
             LOG.error(
-                "Persisted SSR state %s is corrupt; failing closed for all short entries",
+                "Corrupt SSR state %s prevents clearance. Unconfirmed symbols are unknown.",
                 evidence_dir / DEFAULT_SSR_STATE_FILENAME,
             )
             ssr_ledger_corrupt = True
@@ -25995,7 +25997,8 @@ def run_execution(
                             guard.lane,
                             guard,
                             session=session,
-                            now_utc=datetime.now(UTC) if guard.side == "SHORT" else now_et_dt,
+                            now_utc=now_et_dt,
+                            ssr_now_utc=datetime.now(UTC) if guard.side == "SHORT" else None,
                             quote_price=pyr_price,
                             spread_bps=pyr_spread,
                             asset_cache=asset_policy_cache,
@@ -26185,7 +26188,8 @@ def run_execution(
                 origin=ibkr_origin,
                 entry_plan=ibkr_plan,
                 client_order_id=ibkr_cid,
-                now_utc=datetime.now(UTC) if ibkr_side == "SHORT" else now,
+                now_utc=now,
+                ssr_now_utc=datetime.now(UTC) if ibkr_side == "SHORT" else None,
                 ssr_active=ibkr_ssr_active,
                 best_ask=ask,
                 quote_time=ibkr_stamp,
@@ -26893,7 +26897,8 @@ def run_execution(
                 confidence_risk_pct=submit_conf_risk_pct,
                 confidence_notional_pct=submit_conf_notional_pct,
                 symbol_quality_tier=submit_quality_tier,
-                now_s=datetime.now(UTC).timestamp() if side == "SHORT" else now.timestamp(),
+                now_s=now.timestamp(),
+                ssr_now_utc=datetime.now(UTC) if side == "SHORT" else None,
                 best_ask=ask,
                 quote_time=quote_ts,
                 ssr_root=evidence_dir,

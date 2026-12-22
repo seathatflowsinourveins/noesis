@@ -8855,6 +8855,7 @@ class AlpacaPaperLane:
         best_ask: Decimal | None = None,
         quote_time: datetime | str | None = None,
         ssr_root: Path | None = None,
+        ssr_now_utc: datetime | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -8992,7 +8993,10 @@ class AlpacaPaperLane:
         if side == "SHORT":
             if now_s is not None and not math.isfinite(now_s):
                 raise ValueError(f"now_s must be finite, got {now_s!r}")
-            ssr_now = datetime.fromtimestamp(now_s, UTC) if now_s is not None else datetime.now(UTC)
+            # The quote can arrive after the entry clock used by routing and the ledger.
+            ssr_now = ssr_now_utc or (
+                datetime.fromtimestamp(now_s, UTC) if now_s is not None else datetime.now(UTC)
+            )
             status = resolve_ssr_status(
                 sym,
                 now=ssr_now,
@@ -11050,6 +11054,7 @@ class IbkrPaperAdapter:
         best_ask: Decimal | None = None,
         quote_time: datetime | str | None = None,
         ssr_root: Path | None = None,
+        ssr_now_utc: datetime | None = None,
         reverse_scan_decision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Submit a guarded paper order natively through the NautilusTrader IBKR submitter."""
@@ -11103,15 +11108,16 @@ class IbkrPaperAdapter:
         lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
         ssr_tag = None
         if side == "SHORT":
+            ssr_now = ssr_now_utc or ref_now
             status = resolve_ssr_status(
                 sym,
-                now=ref_now,
+                now=ssr_now,
                 root=ssr_root or self.manifest_dir,
                 secondary=self.manifest_dir,
                 active=ssr_active,
             )
             ssr_eval = ssr_short_limit(
-                self, sym, status, lim_d, best_bid, best_ask, quote_time, ref_now
+                self, sym, status, lim_d, best_bid, best_ask, quote_time, ssr_now
             )
             if status == "unknown" and ssr_eval.allowed:
                 ssr_tag = ssr_eval.reason
