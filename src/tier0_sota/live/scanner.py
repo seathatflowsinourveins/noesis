@@ -699,7 +699,65 @@ def _nautilus_session_vwap(
     return vwap if vwap > 0.0 else None
 
 
-def _nautilus_short_history_atr(bars: Sequence[Any]) -> float | None:
+def _valid_natr_bar(bar: Any) -> bool:
+    """Independent of the legacy indicator, which still receives the original window."""
+    op, hi, lo, close = (
+        _safe_finite(_ga(bar, key)) or 0.0 for key in ("open", "high", "low", "close")
+    )
+    volume = _safe_finite(_ga(bar, "volume"))
+    return 0 < lo <= op <= hi and lo <= close <= hi and volume is not None and volume >= 0
+
+
+def _natr_observation(
+    bars: Sequence[Any],
+    value: float | None,
+    *,
+    dropped: bool = False,
+    fallback: Sequence[Any] | None = None,
+    evaluated: bool = True,
+) -> dict[str, Any]:
+    """Count gaps, not elapsed minutes, between consecutive valid observations."""
+    valid = gaps = 0
+    previous = None
+    for bar in bars:
+        if _valid_natr_bar(bar):
+            valid += 1
+            stamp = _snapshot_time(_ga(bar, "timestamp"))
+            if previous and stamp and stamp - previous > timedelta(minutes=1):
+                gaps += 1
+            previous = stamp
+    invalid = len(bars) - valid
+    status, cause = "none", None
+    if not bars:
+        cause = "no_bars"
+    elif dropped:
+        cause = "snapshot_replaced_bars"
+    elif not evaluated:
+        cause = "not_evaluated"
+    elif invalid and (value is None or fallback is None or not all(map(_valid_natr_bar, fallback))):
+        cause = "invalid_bars"
+        if value is not None:
+            status = "invalid_bars"
+    elif len(fallback if fallback is not None else bars) < 14:
+        cause = "fewer_than_14"
+        if value is not None:
+            status = "short"
+    elif value is None:
+        cause = "no_positive_range"
+    else:
+        status = "measured"
+    return dict(
+        natr_status=status,
+        natr_valid_bars=valid,
+        natr_invalid_bars=invalid,
+        natr_gaps=gaps,
+        natr_cause=cause,
+    )
+
+
+def _nautilus_short_history_atr(
+    bars: Sequence[Any], *, included: list[Any] | None = None
+) -> float | None:
     """Compute short-history simple ATR via upstream NautilusTrader v2 `AverageTrueRange`."""
     valid_ohlc: list[tuple[float, float, float]] = []
     prev_c: float | None = None
@@ -710,6 +768,8 @@ def _nautilus_short_history_atr(bars: Sequence[Any]) -> float | None:
         if hi > 0.0 and lo > 0.0 and hi >= lo:
             eff_cl = cl if cl > 0.0 else (prev_c if prev_c is not None else lo)
             valid_ohlc.append((hi, lo, eff_cl))
+            if included is not None:
+                included.append(bar)
             if cl > 0.0:
                 prev_c = cl
     if len(valid_ohlc) < 2:
@@ -10193,8 +10253,9 @@ class ExtremeMoverScanner:
                 facts = sweep_snap_meta.get(row["symbol"], {})
                 row.update({k: facts[k] for k in _SESSION_FIELDS if k in facts})
         scored: list[dict[str, Any]] = []
+        natr_by_symbol: dict[str, dict[str, Any]] = {}
         for sym, meta in cands.items():
-            sb = bars_map.get(sym) or []
+            window = sb = bars_map.get(sym) or []
             observed = _ga(sb[-1], "timestamp") if sb else None
             bar_close = observed + timedelta(minutes=1) if observed is not None else None
             sm = admitted_snapshots.get(sym) or {}
@@ -10268,8 +10329,13 @@ class ExtremeMoverScanner:
             for bar in sb:
                 atr.update_raw(float(bar.high), float(bar.low), float(bar.close))
             atr_val = float(atr.value) if atr.initialized and atr.value > 0.0 else None
+            included: list[Any] | None = None
             if atr_val is None and len(sb) >= 2:
-                atr_val = _nautilus_short_history_atr(sb)
+                included = []
+                atr_val = _nautilus_short_history_atr(sb, included=included)
+            natr_by_symbol[sym] = _natr_observation(
+                window, atr_val, dropped=bool(window and not sb), fallback=included
+            )
             natr = Decimal(str(atr_val / px)) if atr_val is not None and px > 0 else None
             trf_rec = trf_stats.get(sym)
             trf_val = float(trf_rec["darkpool_trf_ratio"]) if trf_rec is not None else None
@@ -11253,6 +11319,21 @@ class ExtremeMoverScanner:
             *first_hint_movers,
             *unusual_vol_anomalies,
         ]
+        # Attach only after selection. A discovery row may have no indicator evaluation.
+        for symbol, bars in bars_map.items():
+            if symbol not in natr_by_symbol:
+                natr_by_symbol[symbol] = _natr_observation(bars, None, evaluated=False)
+        empty_natr = _natr_observation((), None)
+        for row in (
+            *combined_ranking_candidates,
+            *unknown.values(),
+            *signed.get("top_gainers", ()),
+            *signed.get("top_losers", ()),
+        ):
+            observation = natr_by_symbol.get(row["symbol"], empty_natr)
+            row.update(observation)
+            if isinstance(row.get("technicals"), dict):
+                row["technicals"].update(observation)
         slot_manifest_dir = (
             output_path.parent
             if output_path is not None
@@ -11321,6 +11402,7 @@ class ExtremeMoverScanner:
         )
         grand_market_ranking = build_grand_market_ranking(
             combined_ranking_candidates,
+            natr_by_symbol=natr_by_symbol,
             snap_meta=admitted_snapshots,
             bars_map=bars_map,
             historical_edge_by_symbol=hist_edge_by_sym,
@@ -12371,6 +12453,7 @@ def _validate_grand_ranking_input_stamps(
 def build_grand_market_ranking(
     candidates: Sequence[Mapping[str, Any]],
     *,
+    natr_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     snap_meta: Mapping[str, Mapping[str, Any]] | None = None,
     bars_map: Mapping[str, Sequence[Any]] | None = None,
     historical_edge_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
@@ -13006,6 +13089,8 @@ def build_grand_market_ranking(
 
     def _clean(rec: dict[str, Any], rank_idx: int | None) -> dict[str, Any]:
         out = {k: v for k, v in rec.items() if not k.startswith("_")}
+        if natr_by_symbol is not None:
+            out.update(natr_by_symbol.get(out["symbol"]) or _natr_observation((), None))
         out["grand_rank"] = rank_idx
         out[SCAN_CODE_DIGEST_FIELD] = eff_scan_code_digest
         return out

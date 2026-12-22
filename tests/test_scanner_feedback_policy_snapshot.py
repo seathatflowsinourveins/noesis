@@ -1352,6 +1352,11 @@ def _check_session_regular_document(tmp_path, monkeypatch, clock):
     doc, _ = _session_document(tmp_path, monkeypatch, clock)
     assert _twin(doc)["prior_close"] == 112
     extra = {
+        "natr_status",
+        "natr_valid_bars",
+        "natr_invalid_bars",
+        "natr_gaps",
+        "natr_cause",
         "ssr_by_symbol",
         "ssr_windows",
         "ssr_status",
