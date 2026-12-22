@@ -1716,9 +1716,15 @@ def _entry_natr(row: Mapping[str, Any] | None, source: str) -> dict[str, Any]:
         source = "fixed_0.015"
     status = row.get("natr_status")
     cause = row.get("natr_cause")
+    if (
+        status is None
+        and not row.get("_natr_defaulted")
+        and ((value := _parse_optional_decimal(row.get("natr_pct"))) is not None and value > 0)
+    ):
+        status = "unrecorded"
     return {
         "natr_status": status
-        if status in ("measured", "short", "invalid_bars", "none")
+        if status in ("measured", "short", "invalid_bars", "none", "unrecorded")
         else "none",
         **{
             k: v if type(v := row.get(k)) is int and 0 <= v < 2**31 else None
@@ -6822,6 +6828,8 @@ def resolve_lane_entry_plan(
             if isinstance(catalyst_factor, PrePlannedCatalystFactorV1)
             else PrePlannedCatalystFactorV1.model_validate(catalyst_factor)
         )
+    # Revalidation below makes model defaults appear explicitly supplied.
+    signal_has_width = signal is not None and "natr_pct" in signal.model_fields_set
     if signal is not None:
         if eff_cf is not None:
             assert_catalyst_pit_safe(
@@ -6999,9 +7007,15 @@ def resolve_lane_entry_plan(
         if target != source:
             return None  # Never apply the underlying NATR to a different instrument.
         raw_natr = eff_signal.natr_pct
-        if signal is not None:
+        if signal_has_width:
             width_source = "conviction_signal"
-        elif early_second_signal and "natr_pct" not in row and early_second_signal.natr_pct:
+        elif (
+            signal is None
+            and early_second_signal
+            and "natr_pct" in early_second_signal.model_fields_set
+            and "natr_pct" not in row
+            and early_second_signal.natr_pct
+        ):
             width_source = "early_second_signal"
     natr = _to_finite_decimal(raw_natr if raw_natr is not None else "0.015", "natr_pct")
     selected_lane: AlpacaPaperLane | None = None
@@ -12440,16 +12454,18 @@ class PaperFarmCoordinator:
             environment=self.environment,
         )
 
-        if (
-            plan
-            and raw is None
-            and signal
-            and plan._natr.get("natr_width_source") == "conviction_signal"
-        ):
-            # A conviction signal built here took the item's width or the fixed fallback.
-            plan._natr["natr_width_source"] = (
-                "row" if _first_optional_decimal(opp_row, "natr_pct") else "fixed_0.015"
-            )
+        if plan and plan._natr.get("natr_width_source") == "conviction_signal":
+            if raw is None:
+                # A synthesized signal can borrow the item's width only for that same symbol.
+                plan._natr["natr_width_source"] = (
+                    "source_row"
+                    if source == target
+                    and not item.get("_natr_defaulted")
+                    and _first_optional_decimal(item, "natr_pct")
+                    else "fixed_0.015"
+                )
+            elif "natr_pct" not in raw.model_fields_set:
+                plan._natr["natr_width_source"] = "fixed_0.015"
         if plan and self.environment == "PAPER" and grand_opportunity is not None:
             raw_volume = merged_row.get("volume_breakpoint")
             volume = raw_volume if isinstance(raw_volume, Mapping) else {}
