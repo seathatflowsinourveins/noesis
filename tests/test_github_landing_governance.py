@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T08:41:38Z",
+        "measured_at": "2026-12-22T09:46:09Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5391,6 +5391,13 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_rule201_round1.py::test_supervisor_status_isolation[writable]",
             "tests/test_rule201_round1.py::test_supervisor_status_isolation[write_failure]",
             "tests/test_rule201_round1.py::test_wrong_daily_session",
+            "tests/test_rule201_round2.py::test_live_preset_own_restriction",
+            "tests/test_rule201_round2.py::test_official_status_does_not_block_loop",
+            "tests/test_rule201_round2.py::test_selected_names_get_first_history_pages",
+            "tests/test_rule201_round2.py::test_trade_needs_bar_to_carry[closed]",
+            "tests/test_rule201_round2.py::test_trade_needs_bar_to_carry[none]",
+            "tests/test_rule201_round2.py::test_trade_needs_bar_to_carry[open]",
+            "tests/test_rule201_round2.py::test_trade_only_expires_on_refresh",
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_m"
                 "ath_to_immutable_risk_kernel"
@@ -9035,14 +9042,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --tb=short --junitxml=$TMPDIR/delta-sparse.xml tests/test_rule201.py"
             "\npytest -p no:cacheprovider --basetemp=$TMPDIR/r1-mode-base -p no:xdist"
             " --tb=short --junitxml=$TMPDIR/delta-r1.xml tests/test_rule201_round1.py"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/r2-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-r2.xml tests/test_rule201_round2.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "02dd901c7397c469eb84a887a6ab936520b6efae207311546a7a011aec3caaf6",
-        "delta_pairs_sha256": "039506db85f4acf5f3a6d808aeea216e91b364b4527f4c35c4b8374b2ed62956",
+        "junit_xml_sha256": "7c090aebf3bd5930dc9bf7daa7320c79d5b6cd90a0af30989482078e57013695",
+        "delta_pairs_sha256": "5fad9591064992082169030925c4ad5686ada01a988fcd59e4ebe6481c01ce79",
     },
-    "pair_count": 10883,
-    "pairs_sha256": "d2a9a8d98fe8f9c2b50d6cce0151b050fc4cc81f40d038ac8b3ce1f88fa37a48",
-    "provenance_sha256": "d85806ca4ad5271b19c8df46a3574a8242bf6d9472a47e5d87bdd2bbdc896289",
+    "pair_count": 10890,
+    "pairs_sha256": "6f31e401ce0ae4deffcbe7ec458985743cc483d6c17552d42230f95baa0259b2",
+    "provenance_sha256": "479550e0b872b7d3d0575247d133507f1df92e44870088887f683b77fcf06464",
 }
 
 

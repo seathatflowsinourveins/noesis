@@ -1831,6 +1831,7 @@
     "tests/test_restic_backup_writer.py",
     "tests/test_rule201.py",
     "tests/test_rule201_round1.py",
+    "tests/test_rule201_round2.py",
     "tests/test_scanner_feedback_policy_snapshot.py",
     "tests/test_scanner_regime_feeds.py",
     "tests/test_scoreboard_and_ledger_hardening.py",
