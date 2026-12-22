@@ -1012,7 +1012,7 @@ def test_opt_in_local_bridge_audit_reads_content_free_receipts_without_leaks(
 
 
 def test_nautilus_2_0_0rc10_vpin_chronos3_watch_and_immutable_risk_sha() -> None:
-    assert nautilus_trader.__version__ == "2.0.0rc10"
+    assert nautilus_trader.__version__ == "2.0.0rc11"
     from nautilus_trader.indicators import Vpin
 
     vpin = Vpin(bucket_volume=100.0, window=4)

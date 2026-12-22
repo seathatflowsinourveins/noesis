@@ -310,7 +310,7 @@
     "L3": {
       "name": "Single-Engine Sim == Paper == Live Execution",
       "winners": [
-        "nautechsystems/nautilus_trader (v2.0.0rc10, status: release-candidate, LGPL-3.0-only)",
+        "nautechsystems/nautilus_trader (v2.0.0rc11, status: release-candidate, LGPL-3.0-only)",
         "nkaz001/hftbacktest (v2.4.4, watch maintenance freshness)"
       ],
       "artifacts": [
@@ -1442,7 +1442,7 @@
         {
           "repo": "nautechsystems/nautilus_trader",
           "spdx": "LGPL-3.0-only",
-          "pinned": "2.0.0rc10",
+          "pinned": "2.0.0rc11",
           "status": "release_candidate",
           "ga_reverification_required": true,
           "license_evidence": "https://github.com/nautechsystems/nautilus_trader/blob/09d9233f940a52eeba235063367dc3338cd15313/LICENSE",
@@ -1591,7 +1591,7 @@
         "repos": [
           {
             "repo": "nautechsystems/nautilus_trader",
-            "version": "2.0.0rc10",
+            "version": "2.0.0rc11",
             "status": "release_candidate",
             "spdx": "LGPL-3.0-only",
             "license_evidence": "https://github.com/nautechsystems/nautilus_trader/blob/b4c86589876551b9f2422defbc42c61c156a0d76/LICENSE",
@@ -2084,14 +2084,14 @@
       "jesse-ai/jesse"
     ],
     "two_horse_l3_verdict": {
-      "sovereign_active_core": "The project lock selects NautilusTrader 2.0.0rc10 for simulation and hftbacktest 2.4.4 for queue analysis. See pyproject.toml, uv.lock and ADR-0016.",
+      "sovereign_active_core": "The project lock selects NautilusTrader 2.0.0rc11 for simulation and hftbacktest 2.4.4 for queue analysis. See pyproject.toml, uv.lock and ADR-0016.",
       "hybrid_dual_stratum_options_decision": "ADR-0016 keeps NautilusTrader as the local engine. External options research remains separate and requires local validation."
     },
     "paid_additive_us_options_sidecar": {
       "asset_scope": "US Equities, Stocks, and US Equity Options ONLY",
       "architecture": "Hybrid Dual-Stratum Option C (ADR-0016)",
       "local_sovereign_core": [
-        "nautechsystems/nautilus_trader==2.0.0rc10",
+        "nautechsystems/nautilus_trader==2.0.0rc11",
         "nkaz001/hftbacktest==2.4.4",
         "alpacahq/alpaca-py==0.45.0",
         "src/tier0_sota/risk.py"
