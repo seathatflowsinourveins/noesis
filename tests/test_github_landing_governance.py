@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T06:19:08Z",
+        "measured_at": "2026-12-22T06:39:38Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10512,
@@ -4933,7 +4933,31 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_dates_are_"
                 "observed_only"
             ),
-            ("tests/test_after_alert_grades.py::test_daemon_preserves_active_and_pending_ohlc"),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[0200]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[0400]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[0800]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[092959]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[0930]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[half-day-0800]"
+            ),
+            "tests/test_after_alert_grades.py::test_daemon_preserves_active_and_pending_ohlc",
             (
                 "tests/test_after_alert_grades.py::test_grades_page_distinguishes_open_empty_un"
                 "readable_and_gross_zero"
@@ -4965,8 +4989,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_after_alert_grades.py::test_no_session_has_no_close[2000-new-york]",
             "tests/test_after_alert_grades.py::test_no_session_has_no_close[at-close]",
-            "tests/test_after_alert_grades.py::test_no_session_has_no_close[before-open]",
             "tests/test_after_alert_grades.py::test_no_session_has_no_close[holiday]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[normal-close]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[weekend]",
             (
                 "tests/test_after_alert_grades.py::test_old_close_cannot_block_new_alerts_or_re"
                 "sume_grading[half-day]"
@@ -4974,6 +4999,42 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_after_alert_grades.py::test_old_close_cannot_block_new_alerts_or_re"
                 "sume_grading[premarket]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_old_premarket_receipt_counts_only_with_"
+                "matching_close[half-day]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_old_premarket_receipt_counts_only_with_"
+                "matching_close[holiday]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_old_premarket_receipt_counts_only_with_"
+                "matching_close[normal]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[after-close]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[half-day-close]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[holiday]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[premarket]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[regular-long]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[regular-short]"
             ),
             (
                 "tests/test_after_alert_grades.py::test_partial_costs_do_not_reprice_other_exit"
@@ -8956,12 +9017,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "osing_leg_ratchet_stop"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "5ec814ef1520fdfdcd6eac1b52cdd4622bd4a23081e93f9e3805a37a18a01995",
-        "delta_pairs_sha256": "183db6fbaf362f59a0cd0e2827653ac9d42276cd18ce2911630f99cbaea2dcd9",
+        "junit_xml_sha256": "513224b07fbeaacea276bad656ae1329b3e331c57749a0caddc48776ed56102f",
+        "delta_pairs_sha256": "671f619b31095c431ae2c63632ce08efab82bda0992617e89c1e02d464824f18",
     },
-    "pair_count": 10746,
-    "pairs_sha256": "0ee7e6e2284e2dfeb967bd86c818e66e27edaaa16186c0684ffe23cf064f14f8",
-    "provenance_sha256": "6b39de9bf3a0ec8fd8eaed0461ed8073b3a21ed8fd2d2133eb628842162bef1d",
+    "pair_count": 10762,
+    "pairs_sha256": "cf541ad7ccf04c5ca77390ab67aec018e1f766a3129896375a3aa8543d8b1382",
+    "provenance_sha256": "75e4f24a4b14c9a336b223b7fba648f79619d3cf0a049c9f944690e56c04c98d",
 }
 
 

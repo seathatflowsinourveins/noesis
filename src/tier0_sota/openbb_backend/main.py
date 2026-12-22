@@ -8160,20 +8160,27 @@ def _resolve_alert_ledger_sqlite_path() -> Path:
 
 def _alert_grade(row: sqlite3.Row) -> dict[str, Any]:
     """Read only the immutable five-minute observation. Never infer a net value."""
-    from tier0_sota.live.sip_outcome_grader import compute_et_rth_close_utc
+    from tier0_sota.live.sip_outcome_grader import is_fixed_close_receipt, xnys_alert_session
 
+    stamp = _parse_utc_iso(row["alert_ts_utc"])
+    session, close = xnys_alert_session(stamp) if stamp is not None else ("unknown", None)
+    side = row["side"] if row["side"] in ("LONG", "SHORT") else "unknown"
     result = {
         "symbol": row["symbol"],
+        "side": side,
+        "session": session,
         "alert_utc": row["alert_ts_utc"],
         "gross_bps": "unavailable",
         "net_bps": "unavailable",
         "status": "unavailable (inconsistent ledger)",
     }
+    if stamp is None:
+        return result
     if row["status"] is None:
         if not row["horizon_5m_graded"] and not row["right_censored"]:
             result["status"] = "open alert"
         return result
-    if row["horizon_5m_graded"] != 1 or not row["queue_json"]:
+    if side == "unknown" or row["horizon_5m_graded"] != 1 or not row["queue_json"]:
         return result
     queue = json.loads(row["queue_json"], object_pairs_hook=_unique_fields)
     if not isinstance(queue, dict) or not isinstance(queue.get("horizons"), dict):
@@ -8184,10 +8191,8 @@ def _alert_grade(row: sqlite3.Row) -> dict[str, Any]:
     for key in ("case_id", "symbol", "side", "entry_price"):
         if queue.get(key) != row[key] or outcome.get(key) != row[key]:
             return result
-    stamp = _parse_utc_iso(row["alert_ts_utc"])
     if (
-        stamp is None
-        or _parse_utc_iso(outcome.get("alert_ts_utc")) != stamp
+        _parse_utc_iso(outcome.get("alert_ts_utc")) != stamp
         or row["right_censored"] not in (0, 1)
         or outcome.get("right_censored") is not bool(row["right_censored"])
     ):
@@ -8205,21 +8210,28 @@ def _alert_grade(row: sqlite3.Row) -> dict[str, Any]:
         if row["status"] == "RIGHT_CENSORED" and row["fwd_bps"] is None:
             result["status"] = "unavailable (right censored)"
         return result
-    close = compute_et_rth_close_utc(stamp)
+    stored = _parse_utc_iso(outcome.get("rth_close_utc"))
     bar = _parse_utc_iso(observation.get("bar_ts_utc"))
     recorded = _parse_utc_iso(row["recorded_at_utc"])
-    if close is None or bar is None or recorded is None:
+    if stored is None or bar is None or recorded is None:
         return result
-    target = min(stamp + timedelta(minutes=5), close)
+    # Validate the observation against its original deadline before labelling an old grade.
+    horizon = stamp + timedelta(minutes=5)
+    target = min(horizon, stored)
     if (
         row["status"] == "GRADED"
-        and _parse_utc_iso(outcome.get("rth_close_utc")) == close
+        and observation.get("rth_clamped") is (horizon > stored)
         and stamp < bar <= target <= recorded <= datetime.now(UTC)
         and target - bar <= timedelta(minutes=1)
         and row["fwd_bps"] is not None
         and Decimal(row["fwd_bps"]).is_finite()
     ):
-        result.update(status="bar-close grade, not yet checked, not E56", gross_bps=row["fwd_bps"])
+        if stored == close:
+            result.update(
+                status="bar-close grade, not yet checked, not E56", gross_bps=row["fwd_bps"]
+            )
+        elif is_fixed_close_receipt(stamp, stored):
+            result["status"] = "old grade, fixed 16:00 close, not used"
     return result
 
 
@@ -8250,6 +8262,8 @@ def sip_alert_grades() -> dict[str, Any]:
         "columnDefs": [
             {"field": "symbol", "headerName": "Symbol"},
             {"field": "alert_utc", "headerName": "Alert (UTC)"},
+            {"field": "side", "headerName": "Side"},
+            {"field": "session", "headerName": "Session"},
             {"field": "status", "headerName": "Status", "width": 360},
             {"field": "gross_bps", "headerName": "Gross (bps)"},
             {"field": "net_bps", "headerName": "Net (bps)"},

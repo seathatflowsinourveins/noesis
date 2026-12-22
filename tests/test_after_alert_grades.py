@@ -81,12 +81,13 @@ def test_half_day_excludes_later_stop() -> None:
 @pytest.mark.parametrize(
     "stamp",
     [
-        datetime(2025, 7, 4, 15, tzinfo=UTC),
+        datetime(2025, 7, 4, 12, tzinfo=UTC),
         datetime(2025, 7, 2, 0, tzinfo=UTC),
-        datetime(2025, 7, 2, 13, 29, tzinfo=UTC),
+        datetime(2025, 7, 5, 12, tzinfo=UTC),
+        datetime(2025, 7, 2, 20, tzinfo=UTC),
         T + MINUTE,
     ],
-    ids=["holiday", "2000-new-york", "before-open", "at-close"],
+    ids=["holiday", "2000-new-york", "weekend", "normal-close", "at-close"],
 )
 def test_no_session_has_no_close(stamp: datetime) -> None:
     alert = _alert(stamp)
@@ -97,6 +98,39 @@ def test_no_session_has_no_close(stamp: datetime) -> None:
     assert (
         simulate_counterfactual_rule612_exit(alert=alert, causal_bars=bars).exit_reason == "NO_BARS"
     )
+
+
+@pytest.mark.parametrize(
+    ("day", "hour", "minute", "second", "end"),
+    [
+        (2, 2, 0, 0, 16),
+        (2, 4, 0, 0, 16),
+        (2, 8, 0, 0, 16),
+        (2, 9, 29, 59, 16),
+        (2, 9, 30, 0, 16),
+        (3, 8, 0, 0, 13),
+    ],
+    ids=["0200", "0400", "0800", "092959", "0930", "half-day-0800"],
+)
+def test_alert_before_close_gets_same_day_close_and_path(
+    day: int, hour: int, minute: int, second: int, end: int
+) -> None:
+    stamp = datetime(2025, 7, day, hour + 4, minute, second, tzinfo=UTC)
+    close = datetime(2025, 7, day, end + 4, tzinfo=UTC)
+    assert compute_et_rth_close_utc(stamp) == close
+    first_open = stamp.replace(second=0) + (MINUTE if second else timedelta())
+    bars = [
+        _bar(first_open, high=Decimal(120), low=Decimal(80)),
+        _bar(first_open + MINUTE, high=Decimal(101), low=Decimal(97)),
+        _bar(stamp.replace(second=0) + 5 * MINUTE),
+        _bar(close),
+    ]
+    (out,), _ = grade_sip_forward_outcomes([_alert(stamp)], bars, mode="prewall_pit")
+    assert out.rth_close_utc == close and not out.right_censored
+    assert out.fwd_5m_bps == out.fwd_eod_bps == 0
+    assert (out.mfe_bps, out.mae_bps) == (100, -300)
+    assert out.counterfactual_exit_reason == "RULE_612_STOP"
+    assert out.counterfactual_exit_ts_utc == first_open + MINUTE
 
 
 def test_straddling_bar_is_close_only_for_horizons_and_excluded_from_path() -> None:
@@ -161,7 +195,9 @@ def test_grades_page_distinguishes_open_empty_unreadable_and_gross_zero(
         response = client.get("/tier0/sip-alert-grades")
         assert response.status_code == 200
         data = response.json()
-        assert "Gross (bps)" in {col["headerName"] for col in data["columnDefs"]}
+        assert {"Gross (bps)", "Side", "Session"} <= {
+            col["headerName"] for col in data["columnDefs"]
+        }
         (single,) = data["rowData"]
         return single
 
@@ -182,6 +218,13 @@ def test_grades_page_distinguishes_open_empty_unreadable_and_gross_zero(
     )
     pending = row()
     assert pending["status"] == "open alert"
+    assert (pending["side"], pending["session"]) == ("LONG", "regular session")
+    with closing(sqlite3.connect(db)) as con, con:
+        for invalid in ("", "unexpected"):
+            con.execute("UPDATE alert_grading_queue SET side=?", (invalid,))
+            con.commit()
+            assert row()["side"] == "unknown"
+        con.execute("UPDATE alert_grading_queue SET side='LONG'")
     assert pending["gross_bps"] == pending["net_bps"] == "unavailable"
     outcomes, _ = grade_sip_forward_outcomes([alert], [_bar(T + MINUTE)], mode="prewall_pit")
     assert ledger.record_graded_outcomes(outcomes, graded_at_utc=T + MINUTE) == 1
@@ -190,6 +233,7 @@ def test_grades_page_distinguishes_open_empty_unreadable_and_gross_zero(
     assert Decimal(graded["gross_bps"]) == 0 and graded["net_bps"] == "unavailable"
     with closing(sqlite3.connect(db)) as con, con:
         for field, alternate in [
+            ("side", ""),
             ("side", "SHORT"),
             ("symbol", "BBB"),
             ("entry_price", "99"),
@@ -198,7 +242,10 @@ def test_grades_page_distinguishes_open_empty_unreadable_and_gross_zero(
         ]:
             con.execute(f"UPDATE alert_grading_queue SET {field}=?", (alternate,))  # noqa: S608
             con.commit()
-            assert row()["status"] == "unavailable (inconsistent ledger)"
+            damaged = row()
+            assert damaged["status"] == "unavailable (inconsistent ledger)"
+            if alternate == "":
+                assert damaged["side"] == "unknown" and damaged["gross_bps"] == "unavailable"
             con.execute(
                 "UPDATE alert_grading_queue SET side='LONG', symbol='AAA', entry_price='100', "
                 "right_censored=0, alert_ts_utc=?",
@@ -209,6 +256,99 @@ def test_grades_page_distinguishes_open_empty_unreadable_and_gross_zero(
     assert row()["status"] == "unavailable (inconsistent ledger)"
     db.unlink()
     assert row() == {"status": "unavailable (unreadable ledger)"}
+
+
+@pytest.mark.parametrize(
+    ("day", "hour", "side", "session", "gross"),
+    [
+        (2, 8, "LONG", "before open", 100),
+        (2, 10, "LONG", "regular session", 100),
+        (2, 10, "SHORT", "regular session", -100),
+        (2, 17, "LONG", "after close", None),
+        (3, 13, "SHORT", "after close", None),
+        (4, 8, "LONG", "no session", None),
+    ],
+    ids=["premarket", "regular-long", "regular-short", "after-close", "half-day-close", "holiday"],
+)
+def test_page_shows_side_session_and_signed_grade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    day: int,
+    hour: int,
+    side: str,
+    session: str,
+    gross: int | None,
+) -> None:
+    from tier0_sota.openbb_backend import main
+
+    stamp = datetime(2025, 7, day, hour + 4, tzinfo=UTC)
+    alert = _alert(stamp, side=side)
+    ledger = daemon.AppendOnlyAlertLedger(tmp_path / "alerts.sqlite3")
+    monkeypatch.setattr(main, "_resolve_alert_ledger_sqlite_path", lambda: ledger.db_path)
+    ledger.append_alerts(
+        records=[(alert, {})],
+        mode="prospective_paper",
+        feed="alpaca_sip",
+        scan_code_digest="a" * 64,
+        emitted_at_utc=stamp,
+    )
+    bars = [SipBar(symbol="AAA", bar_ts_utc=stamp + 5 * MINUTE, close=Decimal(101))]
+    outcomes, _ = grade_sip_forward_outcomes([alert], bars, mode="prewall_pit")
+    assert ledger.record_graded_outcomes(outcomes, graded_at_utc=stamp + 5 * MINUTE) == 1
+    (row,) = main.sip_alert_grades()["rowData"]
+    assert (row["side"], row["session"]) == (side, session)
+    if gross is None:
+        assert row["gross_bps"] == "unavailable"
+        assert row["status"] == "unavailable (right censored)"
+    else:
+        assert Decimal(row["gross_bps"]) == gross
+        assert row["status"] == "bar-close grade, not yet checked, not E56"
+
+
+@pytest.mark.parametrize("day", [2, 3, 4], ids=["normal", "half-day", "holiday"])
+def test_old_premarket_receipt_counts_only_with_matching_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, day: int
+) -> None:
+    from tier0_sota.live import sip_outcome_grader as grader
+    from tier0_sota.openbb_backend import main
+
+    stamp = datetime(2025, 7, day, 12, tzinfo=UTC)
+    at = stamp + 5 * MINUTE
+    alert = _alert(stamp)
+    ledger = daemon.AppendOnlyAlertLedger(tmp_path / "alerts.sqlite3")
+    monkeypatch.setattr(main, "_resolve_alert_ledger_sqlite_path", lambda: ledger.db_path)
+    with monkeypatch.context() as old:
+        for module in (grader, daemon):
+            old.setattr(module, "compute_et_rth_close_utc", lambda ts: ts.replace(hour=20))
+        ledger.append_alerts(
+            records=[(alert, {})],
+            emitted_at_utc=stamp,
+            mode="prospective_paper",
+            feed="alpaca_sip",
+            scan_code_digest="a" * 64,
+        )
+        outcomes, _ = grade_sip_forward_outcomes([alert], [_bar(at)], mode="prewall_pit")
+        assert ledger.record_graded_outcomes(outcomes, graded_at_utc=at) == 1
+
+    summary = ledger.summarize_committed_outcomes(mode="prospective_paper", feed="alpaca_sip")
+    (row,) = main.sip_alert_grades()["rowData"]
+    if day == 2:
+        assert summary.horizon_5m.n_graded == 1
+        assert ledger.list_pending_symbols_and_earliest_ts(mode="prospective_paper") == (
+            ("AAA",),
+            stamp,
+        )
+        assert row["status"] == "bar-close grade, not yet checked, not E56"
+        assert row["session"] == "before open" and Decimal(row["gross_bps"]) == 0
+    else:
+        assert summary.horizon_5m.n_graded == 0
+        assert row["status"] == "old grade, fixed 16:00 close, not used"
+        assert row["gross_bps"] == row["net_bps"] == "unavailable"
+
+    with closing(sqlite3.connect(ledger.db_path)) as db, db:
+        db.execute("UPDATE alert_horizon_outcomes SET fwd_bps='1' WHERE horizon='5m'")
+    (contradiction,) = main.sip_alert_grades()["rowData"]
+    assert contradiction["status"] == "unavailable (inconsistent ledger)"
 
 
 def test_shared_gate_matches_base_for_radar_and_paper_cases() -> None:

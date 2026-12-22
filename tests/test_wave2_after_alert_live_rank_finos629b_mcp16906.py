@@ -848,7 +848,7 @@ def test_codex_r1_sip_pre_alert_isolation_truncated_eod_session_cap_and_hs_preci
     assert o_trunc[0].counterfactual_net_return_bps is None
     assert o_trunc[0].rule612_survival is None
 
-    # P1-3: A premarket low cannot trigger a regular-session stop.
+    # P1-3: A full premarket minute uses the premarket stop before the XNYS open.
     pm_alert = SipAlertEvent(
         case_id="pm_cap",
         symbol="NVDA",
@@ -866,9 +866,11 @@ def test_codex_r1_sip_pre_alert_isolation_truncated_eod_session_cap_and_hs_preci
         close=Decimal("99.00"),
     )
     o_pm, _ = grade_sip_forward_outcomes([pm_alert], [pm_bar], mode="prewall_pit")
-    assert o_pm[0].right_censored and o_pm[0].rth_close_utc is None
-    assert o_pm[0].rule612_stopped_out is None
-    assert o_pm[0].counterfactual_exit_reason is None
+    assert not o_pm[0].right_censored
+    assert o_pm[0].rth_close_utc == datetime(2025, 12, 8, 21, tzinfo=UTC)
+    assert o_pm[0].rule612_initial_stop == Decimal("98.50")
+    assert o_pm[0].rule612_stopped_out is True
+    assert o_pm[0].counterfactual_exit_reason == "RULE_612_STOP"
 
     # P2-1: Exact Huang-Stoll identity holds even for 28+ digit Decimal spreads!
     exact_spread = Decimal("6.123456789123456789123456789")

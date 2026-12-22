@@ -83,6 +83,7 @@ from tier0_sota.live.sip_outcome_grader import (
     compute_decimal_profit_factor,
     compute_et_rth_close_utc,
     grade_sip_forward_outcomes,
+    is_fixed_close_receipt,
 )
 from tier0_sota.live.stage_manifest import (
     SCAN_CODE_DIGEST_FIELD,
@@ -2017,11 +2018,8 @@ def _superseded_close(raw: str | None, stamp: datetime) -> datetime | None:
         return None
     # Only the old writer's exact same-day receipt qualifies. Never invent a session,
     # repair a malformed grade, or use this timestamp to grade another horizon.
-    local = stored.astimezone(NY_TZ)
-    if (
-        local.date() != stamp.astimezone(NY_TZ).date()
-        or (local.hour, local.minute, local.second, local.microsecond) != (16, 0, 0, 0)
-        or _parse_ledger_ts_utc(outcome.get("alert_ts_utc"), field_name="alert_ts_utc") != stamp
+    if not is_fixed_close_receipt(stamp, stored) or (
+        _parse_ledger_ts_utc(outcome.get("alert_ts_utc"), field_name="alert_ts_utc") != stamp
     ):
         raise RuntimeError("Corrupt stored SIP session close")
     return stored

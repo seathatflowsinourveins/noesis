@@ -4,8 +4,8 @@ Enforces:
 - Strict causality: ONLY SIP bars with `bar_ts_utc > alert_ts_utc` (never `>=`) enter
   forward outcomes, MFE/MAE, counterfactual Rule-612 / 4-tier R-lock simulation, and
   alpha half-life; pre-alert bars in `[-5m, 0)` strictly feed the leakage baseline only.
-- Only an alert inside an XNYS regular session gets a close. Horizon returns use later
-  closes. Excursions and stops require the entire one-minute bar to follow the alert.
+- An alert before the XNYS close on a session day gets that close, even before the open.
+  Excursions and stops require the entire one-minute bar to follow the alert.
 - Full OHLCV + NBBO `spread_bps` bars (`open, high, low, close, volume, spread_bps`) with
   backward-compatible close-only construction.
 - Exact `Decimal` forward returns (`+1m/+5m/+15m/+60m/+EOD`), MFE/MAE bps & elapsed
@@ -121,17 +121,34 @@ def assert_sip_timestamp_allowed(
     return utc_dt
 
 
-def compute_et_rth_close_utc(alert_ts_utc: datetime) -> datetime | None:
-    """Return the containing regular session's close, with no roll to another session."""
+def xnys_alert_session(alert_ts_utc: datetime) -> tuple[str, datetime | None]:
+    """Classify the alert on its New York date and return any remaining regular close."""
     instant = _ensure_utc(alert_ts_utc, field_name="alert_ts_utc")
     day = instant.astimezone(NY_TZ).date().isoformat()
     calendar = get_xnys_calendar()
     if not calendar.is_session(day):
-        return None
+        return "no session", None
     start, end = calendar.session_open_close(day)
-    if start <= instant < end:
-        return end.to_pydatetime().astimezone(UTC)
-    return None
+    if instant < end:
+        phase = "before open" if instant < start else "regular session"
+        return phase, end.to_pydatetime().astimezone(UTC)
+    return "after close", None
+
+
+def compute_et_rth_close_utc(alert_ts_utc: datetime) -> datetime | None:
+    """Return today's XNYS close for any earlier alert, without rolling dates."""
+    return xnys_alert_session(alert_ts_utc)[1]
+
+
+def is_fixed_close_receipt(stamp: datetime, stored: datetime) -> bool:
+    """Recognize the former writer's same-day 16:00 marker for integrity checks only."""
+    local = stored.astimezone(NY_TZ)
+    return local.date() == stamp.astimezone(NY_TZ).date() and (
+        local.hour,
+        local.minute,
+        local.second,
+        local.microsecond,
+    ) == (16, 0, 0, 0)
 
 
 class SipAlertEvent(BaseModel):
@@ -933,7 +950,7 @@ def grade_sip_forward_outcomes(
         rth_close_utc = compute_et_rth_close_utc(alert.alert_ts_utc)
         alert_et_date = alert.alert_ts_utc.astimezone(NY_TZ).date()
 
-        # Censor out-of-session alerts and respect the earlier pre-wall cutoff.
+        # Censor alerts without a remaining close and respect the earlier pre-wall cutoff.
         if rth_close_utc is None or (
             mode == "prewall_pit" and alert_et_date > PREWALL_RIGHT_CENSOR_DATE
         ):
@@ -1251,5 +1268,7 @@ __all__ = [
     "compute_exact_decimal_return_bps",
     "compute_huang_stoll_decomposition",
     "grade_sip_forward_outcomes",
+    "is_fixed_close_receipt",
     "simulate_counterfactual_rule612_exit",
+    "xnys_alert_session",
 ]
