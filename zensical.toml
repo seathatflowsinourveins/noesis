@@ -65,6 +65,7 @@ nav = [
   { "ADR-0048: Full-Ecosystem Upstream Convergence" = "adr/ADR-0048.md" },
   { "ADR-0049: Noesis V1 Source Release Baseline (2026-12-06)" = "adr/ADR-0049.md" },
   { "ADR-0050: Offline TradingView display diagnostics and synthetic after-alert evidence" = "adr/ADR-0050.md" },
+  { "ADR-0051: After-Alert Grading of Display Alerts: Observational, Never Order-Eligible, Apart from Execution Promotion" = "adr/ADR-0051.md" },
   { "ADR-0052: All-Market Five-Pillar Ranking & Eleven-GICS Sector Rotation" = "adr/ADR-0052.md" },
   { "ADR-0053: Upstream TradingView Automation Convergence, Quote-Integrity Admission & Causal Scenario Compounding" = "adr/ADR-0053.md" },
   { "ADR-0054: Causal Decision Lineage, Metered Multi-Provider Compounding & Conformal/Sector Risk Governance" = "adr/ADR-0054.md" },
