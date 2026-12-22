@@ -171,7 +171,12 @@ def test_micro_404_restart_preserves_stage_through_late_parent_and_flat_close(
     assert pf.is_micro_live_origin(candidate.reverse_origin)
     # A tier-one score avoids the independent missing-score and tier-three clamps.
     (tmp_path / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps({"generated_at_utc": sim.now.isoformat(), "entries": [{"symbol": "NVDA"}]})
+        json.dumps(
+            {
+                "generated_at_utc": sim.now.isoformat(),
+                "entries": [{"symbol": "NVDA", "bar_close_utc": sim.now.isoformat()}],
+            }
+        )
     )
     monkeypatch.setattr(
         ex,
@@ -183,7 +188,9 @@ def test_micro_404_restart_preserves_stage_through_late_parent_and_flat_close(
         },
     )
     (tmp_path / _TCA_MANIFEST).write_text(json.dumps(_MEASURED_TCA_RECEIPT))
-    quote = SimpleNamespace(bid_price=104.99, ask_price=105.01, timestamp=sim.now)
+    quote = SimpleNamespace(
+        bid_price=104.99, ask_price=105.01, bid_size=1, ask_size=1, timestamp=sim.now
+    )
     ok, reason = ex.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=tmp_path,
