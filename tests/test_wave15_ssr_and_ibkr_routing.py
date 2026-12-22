@@ -12,6 +12,7 @@ from typing import Any, cast
 import pytest
 from alpaca.data.enums import DataFeed
 from nautilus_trader import model as nm
+from tests import test_rule201 as rule
 from tests.test_ibkr_paper_native_submitter import _du_test_account, _StubIbkrTransport
 
 from tier0_sota.conviction import BrokerMarginSnapshot
@@ -45,26 +46,11 @@ from tier0_sota.live.scanner import (
     DEFAULT_SSR_STATE_FILENAME,
     ExtremeMoverScanner,
     SsrStateCorruptError,
-    _compute_ssr_active,
-    evaluate_ssr_rule201_state,
     load_persisted_ssr_active_map,
     next_xnys_trading_day,
     save_persisted_ssr_active_map,
 )
 from tier0_sota.sim_modules import RegShoRule201SsrConfig, RegShoRule201SsrModule
-
-
-def _mk_bar(
-    ts_utc: datetime, open_px: float, high_px: float, low_px: float, close_px: float
-) -> Any:
-    return SimpleNamespace(
-        timestamp=ts_utc,
-        open=open_px,
-        high=high_px,
-        low=low_px,
-        close=close_px,
-        volume=100_000,
-    )
 
 
 def _nt_bar(sym: str, ts_utc: datetime, o: str, h: str, lo: str, c: str) -> nm.Bar:
@@ -85,96 +71,33 @@ def _nt_bar(sym: str, ts_utc: datetime, o: str, h: str, lo: str, c: str) -> nm.B
 
 def test_ssr_exact_decimal_10pct_boundary_and_sim_live_xnys_t1_parity() -> None:
     """Exact -10.0% drop (90 vs 100) triggers SSR and matches sim_modules across T -> T+1."""
-    # Monday Dec 7, 2026 10:00 ET = 15:00 UTC
-    mon_utc = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)
-    tue_utc = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
-    wed_utc = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
-
-    # Exact 90.0 / 100.0 (previously missed by IEEE-754 float -9.999999999999998 > -10.0).
-    mon_bar = _mk_bar(mon_utc, 95.0, 96.0, 90.0, 92.0)
-    st_mon = evaluate_ssr_rule201_state([mon_bar], "RTH", 100.0, -8.0, now_utc=mon_utc)
-    assert st_mon["ssr_active"] is True
-    assert st_mon["ssr_triggered_today"] is True
-    assert st_mon["ssr_trigger_date"] == "2026-12-07"
-    assert st_mon["ssr_active_until_date"] == "2026-12-08"
-
-    # Compare directly against sim_modules.RegShoRule201SsrModule across Mon -> Tue -> Wed.
+    mon = rule.OPEN + timedelta(minutes=30)
     sim = RegShoRule201SsrModule(
-        RegShoRule201SsrConfig(prior_close_by_symbol={"CRSH": Decimal("100.00")})
+        RegShoRule201SsrConfig(prior_close_by_symbol={"ABC": Decimal("100.00")})
     )
-    sim.pre_process(_nt_bar("CRSH", mon_utc, "95.00", "96.00", "90.00", "92.00"))
-
-    tue_rebound = _mk_bar(tue_utc, 94.0, 98.0, 93.5, 97.0)
-    st_tue = evaluate_ssr_rule201_state(
-        [tue_rebound],
-        "RTH",
-        92.0,
-        +5.43,
-        now_utc=tue_utc,
-        active_until_date=st_mon["ssr_active_until_date"],
-    )
-    assert sim.is_ssr_active("CRSH", int(tue_utc.timestamp() * 1e9)) is True
-    assert st_tue["ssr_active"] is True
-    assert st_tue["ssr_triggered_today"] is False
-    assert st_tue["ssr_carried_over_t1"] is True
-    assert st_tue["ssr_active_until_date"] == "2026-12-08"
-
-    wed_normal = _mk_bar(wed_utc, 97.5, 99.0, 97.0, 98.5)
-    st_wed = evaluate_ssr_rule201_state(
-        [wed_normal],
-        "RTH",
-        97.0,
-        +1.55,
-        now_utc=wed_utc,
-        active_until_date=st_mon["ssr_active_until_date"],
-    )
-    assert sim.is_ssr_active("CRSH", int(wed_utc.timestamp() * 1e9)) is False
-    assert st_wed["ssr_active"] is False
-    assert st_wed["ssr_carried_over_t1"] is False
+    sim.pre_process(_nt_bar("ABC", mon, "95.00", "96.00", "90.00", "92.00"))
+    row = rule.evidence(rule.Bars(mon))
+    assert row["ssr_active_until_date"] == "2025-12-02"
+    for offset in range(3):
+        now = rule.NOW + timedelta(days=offset)
+        active = resolve_ssr_status("ABC", root=None, now=now, row=row) == "active"
+        assert active == sim.is_ssr_active("ABC", int(now.timestamp() * 1e9)) == (offset < 2)
 
 
 def test_ssr_xnys_weekend_and_holiday_carryover_and_multiday_bars() -> None:
-    """Weekend (Fri -> Mon) and holiday (Thanksgiving Wed -> Fri) carry-over match XNYS."""
-    assert next_xnys_trading_day(date(2026, 12, 4)) == date(2026, 12, 7)  # Fri -> Mon
-    assert next_xnys_trading_day(date(2026, 11, 25)) == date(2026, 11, 27)  # Wed -> Fri (skips Thu)
-    assert next_xnys_trading_day(date(2026, 12, 24)) == date(2026, 12, 28)  # Thu -> Mon (skips Fri)
-
-    # Multi-day bars spanning T-2 (Thu Dec 3), T-1 (Fri Dec 4 crash), T (Mon Dec 7 rebound).
-    thu_close = _mk_bar(datetime(2026, 12, 3, 20, 59, tzinfo=UTC), 100.0, 101.0, 99.5, 100.0)
-    fri_crash = _mk_bar(datetime(2026, 12, 4, 15, 30, tzinfo=UTC), 96.0, 96.5, 89.5, 91.0)
-    mon_rebound = _mk_bar(datetime(2026, 12, 7, 15, 0, tzinfo=UTC), 93.0, 96.0, 92.5, 95.0)
-    st_mon = evaluate_ssr_rule201_state(
-        [thu_close, fri_crash, mon_rebound],
-        "RTH",
-        91.0,
-        +4.4,
-        now_utc=datetime(2026, 12, 7, 15, 1, tzinfo=UTC),
-    )
-    assert st_mon["ssr_active"] is True
-    assert st_mon["ssr_triggered_today"] is False
-    assert st_mon["ssr_carried_over_t1"] is True
-    assert st_mon["ssr_trigger_date"] == "2026-12-04"
-    assert st_mon["ssr_active_until_date"] == "2026-12-07"
-    assert _compute_ssr_active(
-        [thu_close, fri_crash, mon_rebound],
-        "RTH",
-        91.0,
-        +4.4,
-        now_utc=datetime(2026, 12, 7, 15, 1, tzinfo=UTC),
-    )
-
-    # Pre-market on Day T before any Day T bar prints: Day T-1 bars must NOT falsely trigger
-    # triggered_today=True against Day T's prior_close (and extend SSR to Day T+1).
-    t1_morning_low = _mk_bar(datetime(2026, 12, 7, 14, 35, tzinfo=UTC), 85.0, 92.0, 80.0, 91.0)
-    st_t2_pre = evaluate_ssr_rule201_state(
-        [t1_morning_low],
-        "PRE_MARKET",
-        91.0,
-        0.0,
-        now_utc=datetime(2026, 12, 8, 9, 1, tzinfo=UTC),  # Tue 04:01 ET (no Tue bars yet)
-    )
-    assert st_t2_pre["ssr_triggered_today"] is False
-    assert st_t2_pre["ssr_active"] is False
+    assert next_xnys_trading_day(date(2025, 11, 26)) == date(2025, 11, 28)
+    assert next_xnys_trading_day(date(2025, 11, 28)) == date(2025, 12, 1)
+    assert next_xnys_trading_day(date(2025, 12, 24)) == date(2025, 12, 26)
+    row = rule.evidence(rule.Bars(rule.FRIDAY))
+    assert row["ssr_carried_over_t1"] and row["ssr_active_until_date"] == "2025-12-01"
+    assert resolve_ssr_status("ABC", root=None, now=rule.NOW, row=row) == "active"
+    # A past low must not be tested against today's reference in the premarket.
+    premarket = rule.OPEN + timedelta(days=1, hours=-1)
+    scanner = ExtremeMoverScanner(data_client=rule.Bars())
+    recent = {"ABC": [SimpleNamespace(timestamp=rule.OPEN, low=80)]}
+    proof = scanner._ssr_evidence(["ABC"], premarket, {"ABC": 100}, {}, False, recent)["ABC"]
+    assert not proof["ssr_active"]
+    assert resolve_ssr_status("ABC", root=None, now=premarket, row=row) != "active"
 
 
 def test_ssr_persisted_state_survives_scanner_restart_across_t_to_t1_and_expires_t2(
@@ -540,32 +463,17 @@ def test_r2_p1_non_session_xnys_day_and_expired_ssr_date_precedence() -> None:
 
 def test_r2_p1_same_day_rth_preserved_in_after_hours_and_ext_hours_no_false_trigger() -> None:
     """P1 #2: RTH -11% breach survives into AFTER_HOURS; AH/PM-only drops do not trigger SSR."""
-    # Monday Dec 7, 2026: RTH 11:00 ET = 16:00 UTC, AH 17:00 ET = 22:00 UTC.
-    rth_crash = _mk_bar(datetime(2026, 12, 7, 16, 0, tzinfo=UTC), 95.0, 96.0, 89.0, 91.0)
-    ah_rebound = _mk_bar(datetime(2026, 12, 7, 22, 0, tzinfo=UTC), 94.0, 95.5, 93.5, 95.0)
-    st_ah_after_rth_crash = evaluate_ssr_rule201_state(
-        [rth_crash, ah_rebound],
-        "AFTER_HOURS",
-        100.0,
-        -5.0,
-        now_utc=datetime(2026, 12, 7, 22, 5, tzinfo=UTC),
-    )
-    assert st_ah_after_rth_crash["ssr_active"] is True
-    assert st_ah_after_rth_crash["ssr_triggered_today"] is True
-    assert st_ah_after_rth_crash["ssr_active_until_date"] == "2026-12-08"
-
-    # AH-only -12% drop when RTH never dropped -10% must NOT trigger SEC Rule 201.
-    rth_normal = _mk_bar(datetime(2026, 12, 7, 16, 0, tzinfo=UTC), 99.0, 100.0, 96.0, 98.0)
-    ah_plunge = _mk_bar(datetime(2026, 12, 7, 22, 0, tzinfo=UTC), 92.0, 92.0, 88.0, 88.0)
-    st_ah_only = evaluate_ssr_rule201_state(
-        [rth_normal, ah_plunge],
-        "AFTER_HOURS",
-        100.0,
-        -12.0,
-        now_utc=datetime(2026, 12, 7, 22, 5, tzinfo=UTC),
-    )
-    assert st_ah_only["ssr_triggered_today"] is False
-    assert st_ah_only["ssr_active"] is False
+    after = rule.NOW.replace(hour=22)
+    for drop, expected in (
+        (rule.OPEN, "active"),
+        (after, "clear"),
+        (rule.OPEN - timedelta(minutes=1), "clear"),
+    ):
+        scanner = ExtremeMoverScanner(data_client=rule.Bars(drop))
+        recent = {"ABC": [SimpleNamespace(timestamp=drop, low=89)]}
+        row = scanner._ssr_evidence(["ABC"], after, {"ABC": 100}, {}, False, recent)["ABC"]
+        assert row["ssr_status"] == expected
+        assert row["ssr_active_until_date"] == ("2025-12-02" if expected == "active" else None)
 
 
 def test_r2_p1_rule612_dollar_boundary_off_grid_and_untrusted_exempt_ignored() -> None:
@@ -912,11 +820,11 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     t1 = date(2025, 12, 9)
 
     # 1. Exact Decimal -10.0% check (90.0 / 100.0) without IEEE-754 drift when bars are empty.
-    st_exact = evaluate_ssr_rule201_state(
-        [], "RTH", 100.0, -9.999999999999998, now_utc=now_rth, current_price=90.0
-    )
-    assert st_exact["ssr_active"] is True
-    assert st_exact["ssr_triggered_today"] is True
+    snapshot = {"AAPL": {"latest_trade_timestamp_utc": now_rth.isoformat(), "last_price": 90}}
+    st_exact = ExtremeMoverScanner()._ssr_evidence(
+        ["AAPL"], now_rth, {"AAPL": 100}, {}, False, snapshots=snapshot
+    )["AAPL"]
+    assert resolve_ssr_status("AAPL", root=None, now=now_rth, row=st_exact) == "active"
 
     # 2. An unreadable expiry is unknown, never an affirmative active or clear.
     for raw in ("bad-date", "2025-12-16GARBAGE"):

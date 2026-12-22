@@ -161,7 +161,6 @@ from tier0_sota.live.scanner import (
     MTF_SYNC_INTERVALS,
     MTF_SYNC_SCHEMA,
     ExtremeMoverScanner,
-    SsrStateCorruptError,
     load_extreme_mover_calibration,
     load_persisted_ssr_active_map,
     lookup_alpaca_paper_borrow,
@@ -2547,7 +2546,10 @@ def _entry_nbbo(
     except (KeyError, ValidationError, APIError, OSError, TypeError, AttributeError, RuntimeError):
         if (
             side != "SHORT"
-            or resolve_ssr_status(symbol, now=now_utc or datetime.now(UTC), root=root) != "unknown"
+            or resolve_ssr_status(
+                symbol, now=now_utc or datetime.now(UTC), root=root, secondary=lane.manifest_dir
+            )
+            != "unknown"
         ):
             raise
         quote = None
@@ -2560,7 +2562,8 @@ def _entry_nbbo(
                 getattr(quote, "timestamp", None),
                 now,
             )
-            and resolve_ssr_status(symbol, now=now, root=root) == "unknown"
+            and resolve_ssr_status(symbol, now=now, root=root, secondary=lane.manifest_dir)
+            == "unknown"
         ):
             count_ssr(lane, "SSR_NO_QUOTE", now)
             return None
@@ -21080,6 +21083,7 @@ def admit_pending_reverse_on_tick(
             src_sym,
             now=now,
             root=manifest_dir,
+            secondary=pref_lane.manifest_dir,
             row=pending_rev.to_dict(),
             symbols=ssr_active_symbols,
         )
@@ -21216,6 +21220,7 @@ def admit_pending_reverse_on_tick(
             eff_sym,
             now=now,
             root=manifest_dir,
+            secondary=lane.manifest_dir,
             row=pending_rev.to_dict(),
             symbols=ssr_active_symbols,
         )
@@ -24911,7 +24916,7 @@ def run_execution(
         note_reconcile_recovered()
 
     def refresh() -> None:
-        nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts
+        nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts, ssr_active_symbols
         nonlocal cached_tca_ok, cached_tca_sig, guards, scan_generation
         nonlocal ledger_rebuild_last_mono
         try:
@@ -25240,19 +25245,27 @@ def run_execution(
         # BEFORE routing candidates so select_short_or_inverse_fallback and farm.route_situations
         # immediately reroute SSR short candidates fail-closed.
         cur_et_day = now.astimezone(_NY_TZ).date()
-        ssr_active_symbols.clear()
+        # A stream observation remains authoritative even if its write failed. Refresh
+        # holds the same lock as the status handler and retires only expired evidence.
+        persisted_ssr_map = {
+            sym: expiry
+            for sym, raw in ssr_active_symbols.items()
+            if (expiry := _parse_ssr_iso_date_strict(raw)) and expiry >= cur_et_day
+        }
         ssr_ledger_corrupt = False
-        try:
-            persisted_ssr_map = load_persisted_ssr_active_map(
-                evidence_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
-            )
-        except SsrStateCorruptError:
-            LOG.error(
-                "Corrupt SSR state %s prevents clearance. Unconfirmed symbols are unknown.",
-                evidence_dir / DEFAULT_SSR_STATE_FILENAME,
-            )
-            ssr_ledger_corrupt = True
-            persisted_ssr_map = {}
+        for directory in dict.fromkeys((evidence_dir, manifest_dir)):
+            path = directory / DEFAULT_SSR_STATE_FILENAME
+            try:
+                for symbol, expiry in load_persisted_ssr_active_map(
+                    path, as_of_date=cur_et_day
+                ).items():
+                    persisted_ssr_map[symbol] = max(expiry, persisted_ssr_map.get(symbol, expiry))
+            except (OSError, ValueError):
+                LOG.error(
+                    "Corrupt SSR state %s prevents clearance. Unconfirmed symbols are unknown.",
+                    path,
+                )
+                ssr_ledger_corrupt = True
         merged_doc_ssr, doc_ssr_corrupt = _collect_manifest_ssr_active_symbols(
             doc, persisted_ssr_map=persisted_ssr_map
         )
@@ -25260,7 +25273,10 @@ def run_execution(
         ssr_ledger_state["corrupt"] = ssr_ledger_corrupt
         if not is_live and ssr_ledger_corrupt:
             paper_scan_status["rule_201_reason"] = "RULE_201_STATE_CORRUPT"
-        ssr_active_symbols.update(merged_doc_ssr)
+        ssr_active_symbols = merged_doc_ssr
+        for symbol, expiry in persisted_ssr_map.items():
+            if not _parse_ssr_iso_date_strict(ssr_active_symbols[symbol]):
+                ssr_active_symbols[symbol] = expiry.isoformat()
         for s_k, s_row in list(rows.items()):
             if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
                 raw_row_until = s_row.get("ssr_active_until_date")
@@ -25272,7 +25288,9 @@ def run_execution(
                 merged_row_u = _merge_ssr_until_value(
                     ssr_active_symbols.get(s_k), row_cand, treat_empty_as_corrupt=False
                 )
-                if merged_row_u is not None:
+                if merged_row_u is not None and (
+                    s_k not in persisted_ssr_map or _parse_ssr_iso_date_strict(merged_row_u)
+                ):
                     ssr_active_symbols[s_k] = merged_row_u
             row_until = ssr_active_symbols.get(s_k)
             if row_until is not None and is_row_ssr_active(
@@ -25984,7 +26002,11 @@ def run_execution(
                         if (
                             guard.side == "SHORT"
                             and resolve_ssr_status(
-                                sym, now=now_et_dt, root=evidence_dir, symbols=ssr_active_symbols
+                                sym,
+                                now=now_et_dt,
+                                root=evidence_dir,
+                                secondary=guard.lane.manifest_dir,
+                                symbols=ssr_active_symbols,
                             )
                             == "unknown"
                         ):
@@ -27608,14 +27630,19 @@ def run_execution(
         received = datetime.now(UTC)
         if indicator := official_ssr(status_ev, received):
             sym, until = indicator
-            ssr_active_symbols[sym] = max(until.isoformat(), ssr_active_symbols.get(sym, ""))
-            save_persisted_ssr_active_map(
-                evidence_dir / DEFAULT_SSR_STATE_FILENAME,
-                {sym: until},
-                as_of_date=received.astimezone(_NY_TZ).date(),
-                generated_at_utc=received.isoformat(),
-                official={sym: until},
-            )
+            with lock:
+                previous = _parse_ssr_iso_date_strict(ssr_active_symbols.get(sym, ""))
+                ssr_active_symbols[sym] = max(until, previous or until).isoformat()
+            try:
+                save_persisted_ssr_active_map(
+                    manifest_dir / DEFAULT_SSR_STATE_FILENAME,
+                    {sym: until},
+                    as_of_date=received.astimezone(_NY_TZ).date(),
+                    generated_at_utc=received.isoformat(),
+                    official={sym: until},
+                )
+            except (OSError, ValueError):
+                LOG.exception("Could not persist official SSR for %s, retaining in memory", sym)
         mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=is_live)
 
     def note_guard_nbbo(quote: Any) -> None:
@@ -29602,7 +29629,9 @@ def submit_confirmed_tv_preset_live(
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         entry_limit = engine.compute_collared_entry_limit_price(ref_price, route_side, entry_collar)
         if route_side == "SHORT":
-            status = resolve_ssr_status(sym, now=quote_now, root=evidence_dir, row=raw_preset)
+            status = resolve_ssr_status(
+                sym, now=quote_now, root=evidence_dir, secondary=live_dir, row=raw_preset
+            )
             ssr_eval_live = ssr_short_limit(
                 lane, sym, status, entry_limit, bid, ask, quote.timestamp, quote_now
             )
