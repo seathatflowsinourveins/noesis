@@ -1030,8 +1030,8 @@ upstream = "pydantic"
 adr = "ADR-0057"
 secondary_upstreams = ["dagster", "decimal"]
 disposition = "frozen_self_invention_debt"
-feature = "Legacy 2,199-LOC custom banked-API workload catalog & admission planner (frozen in debt register)"
-why = "2,199-LOC custom workload catalog/admission planning engine duplicating Dagster asset/schedule declarations, Pydantic schema loading, and OmniRoute/Bifrost pool routing."
+feature = "Legacy custom banked-API workload catalog & admission planner (frozen in debt register)"
+why = "Custom workload catalog/admission planning engine duplicating Dagster asset/schedule declarations, Pydantic schema loading, and OmniRoute/Bifrost pool routing."
 
 [files."evals/catalyst_research_eval.py"]
 how = "integrate"
@@ -1087,7 +1087,7 @@ upstream = "mapie"
 adr = "ADR-0056"
 secondary_upstreams = ["pydantic", "numpy"]
 disposition = "frozen_self_invention_debt"
-feature = "Frozen 6,095-LOC JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
+feature = "Frozen JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
 why = "MAPIE 1.6.0 supplies absolute scores, corrected regression quantiles and interval bounds. SplitConformalRegressor confirms eligible samples. JEV retains Decimal precision, PIT checks and v1 receipt attestations."
 
 [files."evals/lane_upstream_wiring/verify_lane_wiring.py"]
@@ -1143,7 +1143,7 @@ adr = "ADR-0057"
 secondary_upstreams = ["codebase-memory-mcp"]
 disposition = "frozen_self_invention_debt"
 feature = "Hand-rolled stdlib-AST parent/sibling/callee diff context expander (frozen in debt register)"
-why = "Hand-built 927-LOC AST diff slicer written solely to patch single-shot diff-only PR review prompts (udiff-05 Defect-A); superseded by upstream reviewers with native read-only repo tools and codebase-memory-mcp."
+why = "Hand-built AST diff slicer written solely to patch single-shot diff-only PR review prompts (udiff-05 Defect-A); planned successor: upstream reviewers with native read-only repo tools and codebase-memory-mcp."
 
 [files."evals/pr_review_eval_v2/meter_and_grade.py"]
 how = "integrate"
@@ -1414,8 +1414,8 @@ upstream = "orca"
 adr = "ADR-0033"
 secondary_upstreams = ["omniroute", "bifrost"]
 disposition = "frozen_self_invention_debt"
-feature = "Legacy 5,034-LOC multi-account failover, gateway probe & opposite-family reviewer picker (frozen in debt register)"
-why = "5,034-LOC custom failover/rotation/reviewer-selection engine duplicating stablyai/orca native account pools, OmniRoute/Bifrost health endpoints, laude-institute/rev-engine reviewer seating, and colliding with agy-sota-convergence dispatch_route.py (2,308 LOC) + mac-sota-ecosystem mac_account_rotation_precheck.py (3,749 LOC) = 11,091 LOC cross-repo duplication."
+feature = "Legacy multi-account failover, gateway probe & opposite-family reviewer picker (frozen in debt register)"
+why = "Custom failover/rotation/reviewer-selection engine duplicating stablyai/orca native account pools and OmniRoute/Bifrost health endpoints, and colliding with agy-sota-convergence dispatch_route.py; alibaba/open-code-review is the planned replacement for its reviewer seating."
 
 [files."scripts/preflight_resume.sh"]
 how = "integrate"
@@ -1628,8 +1628,8 @@ upstream = "promptfoo"
 adr = "ADR-0048"
 secondary_upstreams = ["mlflow", "opentelemetry-sdk"]
 disposition = "frozen_self_invention_debt"
-feature = "Legacy 2,235-LOC bespoke Promptfoo live runner, preflight projector & OTel/MLflow emitter (frozen in debt register; Google path paused per DECISION.md)"
-why = "2,235-LOC bespoke Python orchestrator wrapping a single upstream CLI (`promptfoo eval`) with hand-rolled token projection and usage scraping, currently paused by evals/promptfoo_live/DECISION.md (GOOGLE_HTTP_STATUS_UNAVAILABLE)."
+feature = "Legacy bespoke Promptfoo live runner, preflight projector & OTel/MLflow emitter (frozen in debt register; Google path paused per DECISION.md)"
+why = "Bespoke Python orchestrator wrapping a single upstream CLI (`promptfoo eval`) with hand-rolled token projection and usage scraping, currently paused by evals/promptfoo_live/DECISION.md (GOOGLE_HTTP_STATUS_UNAVAILABLE)."
 
 [files."scripts/sample_protection_gap_history.py"]
 how = "integrate"
@@ -1674,15 +1674,16 @@ why = "Operator CLI wrapping tier0_sota.tv.tickets and admitted TradingView/pine
 [self_invention_debt_register]
 ratchet_cap = 6
 policy = "ratchet_only_delete_to_add"
-primary_upstream_replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "inspect-ai", "promptfoo"]
+primary_upstream_replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
-e2_held_pilot_target = "laude-institute/rev-engine@028dbfa442ae58b55d9299c8030c7dab30428b2e (Apache-2.0; held at E2 pilot pending BLOCKER-REV-1 MAX_OUTPUT_TOKENS cap & BLOCKER-REV-2 REVIEW.md discovery)"
-note = "Ratchet-only freeze of 6 remaining legacy custom runners scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
+dropped_pilot_target_note = "Wave 136 PR-5 dropped laude-institute/rev-engine (37 stars, 0 releases) in favor of alibaba/open-code-review (59.8k stars, Apache-2.0)."
+note = "Ratchet-only freeze of 6 remaining legacy custom runners (line counts only in max_loc) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count, ratchet_cap, and per-runner max_loc ceilings may only decrease, never increase, and no new unmapped runner may be admitted."
 
 [[self_invention_debt_register.runners]]
 path = "evals/banked_api_sota/planner.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
+max_loc = 2164
 replacement_targets = ["dagster", "pydantic", "cheaper-inference/OmniRoute"]
 retirement_plan = "Freeze in [self_invention_debt_register]; shrink into <=250-LOC Pydantic v2 schema loader over workloads.json delegating scheduling to Dagster 1.13.31 and spend guards strictly to evals/decimal_meter.py + evals/banked_api_pool_ledger.py."
 
@@ -1690,36 +1691,41 @@ retirement_plan = "Freeze in [self_invention_debt_register]; shrink into <=250-L
 path = "evals/jev_decision_engine.py"
 adr = "ADR-0056"
 status = "frozen_delete_to_add"
+max_loc = 6095
 replacement_targets = ["mapie", "inspect-ai", "pydantic"]
-retirement_plan = "Freeze at 6,095 LOC (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
+retirement_plan = "Freeze at max_loc (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
 
 [[self_invention_debt_register.runners]]
 path = "evals/pr_review_eval_v2/ast_diff_context.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
-replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "codebase-memory-mcp"]
-retirement_plan = "Keep frozen in [self_invention_debt_register]; alibaba/open-code-review@v1.14.11 is E3_VERIFIED on eval-03/eval-07, while laude-institute/rev-engine@028dbfa4 is held at E2 pilot pending BLOCKER-REV-1/2. Delete strictly after ocr passes udiff-05 parent-class Defect-A and rev-engine clears BLOCKER-REV-1/2."
+max_loc = 927
+replacement_targets = ["alibaba/open-code-review", "codebase-memory-mcp"]
+retirement_plan = "Keep frozen in [self_invention_debt_register]; alibaba/open-code-review (Apache-2.0, 59.8k stars) replaces retired rev-engine pilot target. Delete strictly after ocr passes udiff-05 parent-class Defect-A."
 
 [[self_invention_debt_register.runners]]
 path = "evals/pr_review_eval_v2/meter_and_grade.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
-replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo", "laude-institute/rev-engine"]
+max_loc = 823
+replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
 
 [[self_invention_debt_register.runners]]
 path = "scripts/orca_account_failover.py"
 adr = "ADR-0033"
 status = "frozen_delete_to_add"
-replacement_targets = ["stablyai/orca", "cheaper-inference/OmniRoute", "maximhq/bifrost", "laude-institute/rev-engine"]
-retirement_plan = "Freeze at 5,034 LOC in [self_invention_debt_register]; delegate account selection to native Orca CLI + single shared agy-sota-practice dispatch_route contract and reviewer routing to rev-engine, then retire module."
+max_loc = 5035
+replacement_targets = ["stablyai/orca", "cheaper-inference/OmniRoute", "maximhq/bifrost", "alibaba/open-code-review"]
+retirement_plan = "Freeze in [self_invention_debt_register]; delegate account selection to native Orca CLI + single shared agy-sota-convergence dispatch_route contract and reviewer routing to alibaba/open-code-review, then retire module."
 
 [[self_invention_debt_register.runners]]
 path = "scripts/run_promptfoo_live.py"
 adr = "ADR-0048"
 status = "frozen_delete_to_add"
+max_loc = 1621
 replacement_targets = ["promptfoo", "inspect-ai", "mlflow"]
-retirement_plan = "Freeze at 2,235 LOC in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.297 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
+retirement_plan = "Freeze in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.297 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
 
 [[self_invention_debt_register.retired_runners]]
 path = "evals/sota_frameworks_power_router.py"
@@ -1749,7 +1755,7 @@ retired_from_lane = "eval_and_durable_agent"
 retired_date = "2026-12-20"
 retired_loc = 572
 replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine"]
-retirement_note = "W120 Delete-to-Add retirement: deleted 572-LOC legacy opposite-family seat-planning engine (replaced by alibaba/open-code-review v1.14.11 + declarative REVIEW.md) and relocated only the tiny shared model-token floor and strict-bool helpers called by dspy_self_reflect.py and meter_and_grade.py into evals/decimal_meter.py; ratcheted ratchet_cap 7 -> 6."
+retirement_note = "W120 Delete-to-Add retirement: deleted 572-LOC legacy opposite-family seat-planning engine (declarative REVIEW.md holds the review policy; alibaba/open-code-review v1.14.11 is the planned replacement, not in use) and relocated only the tiny shared model-token floor and strict-bool helpers called by dspy_self_reflect.py and meter_and_grade.py into evals/decimal_meter.py; ratcheted ratchet_cap 7 -> 6."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
