@@ -860,7 +860,9 @@ def test_parallel_pytest_helper_dry_run_and_fail_closed_guards(tmp_path: Path) -
         assert ok_par.returncode == 0, ok_par.stderr
         par_plan = json.loads(ok_par.stdout)
         assert par_plan["mode"] == "parallel"
-        assert par_plan["renice_applied"] is True
+        # An unprivileged process cannot lower its niceness, so only a start below 5 must succeed.
+        niceness = os.getpriority(os.PRIO_PROCESS, 0)
+        assert par_plan["renice_applied"] is True or niceness >= 5, niceness
         assert 4 <= par_plan["workers"] <= 8
         assert "-n" in par_plan["argv"]
         assert str(par_plan["workers"]) in par_plan["argv"]

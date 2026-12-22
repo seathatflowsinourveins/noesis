@@ -36,16 +36,6 @@ OWN_LOGIC_ONLY_PATH = "src/tier0_sota/risk.py"
 ADR_ID_RE = re.compile(r"^ADR-\d{4}$")
 
 DEBT_REGISTER_HARD_CEILING = 6
-FROZEN_DEBT_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "evals/banked_api_sota/planner.py",
-        "evals/jev_decision_engine.py",
-        "evals/pr_review_eval_v2/ast_diff_context.py",
-        "evals/pr_review_eval_v2/meter_and_grade.py",
-        "scripts/orca_account_failover.py",
-        "scripts/run_promptfoo_live.py",
-    }
-)
 FROZEN_DEBT_MAX_LOC_CEILING: dict[str, int] = {
     "evals/banked_api_sota/planner.py": 2164,
     "evals/jev_decision_engine.py": 6095,
@@ -54,6 +44,7 @@ FROZEN_DEBT_MAX_LOC_CEILING: dict[str, int] = {
     "scripts/orca_account_failover.py": 5035,
     "scripts/run_promptfoo_live.py": 1621,
 }
+FROZEN_DEBT_ALLOWLIST: frozenset[str] = frozenset(FROZEN_DEBT_MAX_LOC_CEILING)
 REQUIRED_DEBT_REPLACEMENT_TARGETS: frozenset[str] = frozenset(
     {
         "alibaba/open-code-review",
@@ -61,6 +52,9 @@ REQUIRED_DEBT_REPLACEMENT_TARGETS: frozenset[str] = frozenset(
         "promptfoo",
     }
 )
+DROPPED_DEBT_TARGET = "laude-institute/rev-engine"
+# Only the retired history and the note on the drop itself may still name the dropped target.
+DROPPED_DEBT_TARGET_HISTORY = ("dropped_pilot_target_note", "retired_runners")
 
 # Canonical 9 rejected PR review frameworks from AI-Review-Evidence-2026-12-17.zip
 # mapped to their normalized PyPI/distribution package tokens and repo slugs.
@@ -472,44 +466,57 @@ def validate_provenance_coverage(
     return errors
 
 
+def _canonical_target(raw: str) -> str:
+    """Lower-case owner/repo without GitHub URL prefix, `@pin`, `.git` or closing punctuation."""
+    slug = raw.lower().removeprefix("https://github.com/").partition("@")[0]
+    return slug.rstrip("/.:").removesuffix(".git").rstrip("/")
+
+
 def _load_base_debt_register(repo_root: Path) -> dict[str, Any]:
-    """Read [self_invention_debt_register] from origin/main or main; fail closed on failure."""
+    """Read [self_invention_debt_register] at the merge base of HEAD and origin/main.
+
+    A HEAD that is already on main is compared with its first parent. Local main counts only
+    where origin/main does not exist. Every git or parse failure raises.
+    """
     git_exe = shutil.which("git")
     if git_exe is None:
         raise RuntimeError("base_debt_register_unavailable:git_executable_missing")
     safe_dir = f"safe.directory={repo_root.resolve().as_posix()}"
-    env = _clean_git_env()
-    failures: list[str] = []
-    for ref_spec in ("origin/main:upstream-map.toml", "main:upstream-map.toml"):
+
+    def git(*args: str) -> str:
         try:
             proc = subprocess.run(
-                [git_exe, "-c", safe_dir, "-C", str(repo_root), "show", ref_spec],
+                [git_exe, "-c", safe_dir, "-C", str(repo_root), *args],
                 capture_output=True,
                 text=True,
                 check=False,
-                env=env,
+                env=_clean_git_env(),
             )
         except OSError as exc:
             raise RuntimeError(f"base_debt_register_unavailable:git_exec_error:{exc}") from exc
         if proc.returncode != 0:
-            err_detail = proc.stderr.strip() or f"rc={proc.returncode}"
-            failures.append(f"{ref_spec}({err_detail})")
-            continue
-        if not proc.stdout.strip():
-            raise RuntimeError(f"base_debt_register_unavailable:{ref_spec}(empty_file)")
-        try:
-            base_doc = tomllib.loads(proc.stdout)
-        except tomllib.TOMLDecodeError as exc:
-            raise RuntimeError(
-                f"base_debt_register_unavailable:{ref_spec}(invalid_toml:{exc})"
-            ) from exc
-        reg = base_doc.get("self_invention_debt_register")
-        if not isinstance(reg, dict):
-            raise RuntimeError(
-                f"base_debt_register_unavailable:{ref_spec}(missing_self_invention_debt_register)"
-            )
-        return reg
-    raise RuntimeError(f"base_debt_register_unavailable:{'; '.join(failures)}")
+            detail = proc.stderr.strip() or f"rc={proc.returncode}"
+            raise RuntimeError(f"base_debt_register_unavailable:git {' '.join(args)}({detail})")
+        return proc.stdout.strip()
+
+    main_ref = "refs/remotes/origin/main"
+    if not git("for-each-ref", main_ref):
+        main_ref = "refs/heads/main"
+    base = git("merge-base", "HEAD", main_ref)
+    if base == git("rev-parse", "--verify", "HEAD"):
+        base = git("rev-parse", "--verify", "HEAD^1")
+    ref_spec = f"{base}:upstream-map.toml"
+    try:
+        reg = tomllib.loads(git("show", ref_spec)).get("self_invention_debt_register")
+    except tomllib.TOMLDecodeError as exc:
+        raise RuntimeError(
+            f"base_debt_register_unavailable:{ref_spec}(invalid_toml:{exc})"
+        ) from exc
+    if not isinstance(reg, dict):
+        raise RuntimeError(
+            f"base_debt_register_unavailable:{ref_spec}(missing_self_invention_debt_register)"
+        )
+    return reg
 
 
 def validate_self_invention_debt_register(
@@ -586,8 +593,18 @@ def validate_self_invention_debt_register(
                 errors.append(f"debt_runner_missing_files_disposition:{rel}")
         if rel not in FROZEN_DEBT_ALLOWLIST:
             errors.append(f"debt_register_admitted_new_runner:{rel}")
-        if not (repo_root / rel).is_file():
-            errors.append(f"debt_runner_missing_on_disk:{rel}")
+        runner_path = repo_root / rel
+        if runner_path.resolve() != repo_root.resolve() / rel:
+            errors.append(f"debt_runner_behind_symlink:{rel}")
+        actual_loc = 0
+        try:
+            if runner_path.is_file():
+                # Physical lines: LF, CRLF and CR endings, and a last line without one.
+                actual_loc = len(runner_path.read_bytes().splitlines())
+            else:
+                errors.append(f"debt_runner_missing_on_disk:{rel}")
+        except OSError as exc:
+            errors.append(f"debt_runner_unreadable:{rel}:{exc}")
 
         adr_val = entry.get("adr")
         if not isinstance(adr_val, str) or adr_val not in valid_adr_ids:
@@ -613,11 +630,8 @@ def validate_self_invention_debt_register(
         if isinstance(max_loc, bool) or not isinstance(max_loc, int) or max_loc <= 0:
             errors.append(f"debt_runner_invalid_max_loc:{rel}:{max_loc!r}")
         else:
-            runner_path = repo_root / rel
-            if runner_path.is_file():
-                actual_loc = runner_path.read_bytes().count(b"\n")
-                if actual_loc > max_loc:
-                    errors.append(f"debt_runner_exceeds_max_loc:{rel}:{actual_loc}>{max_loc}")
+            if actual_loc > max_loc:
+                errors.append(f"debt_runner_exceeds_max_loc:{rel}:{actual_loc}>{max_loc}")
             if rel in FROZEN_DEBT_MAX_LOC_CEILING and max_loc > FROZEN_DEBT_MAX_LOC_CEILING[rel]:
                 errors.append(
                     f"debt_runner_max_loc_exceeds_ceiling:{rel}:{max_loc}>{FROZEN_DEBT_MAX_LOC_CEILING[rel]}"
@@ -702,15 +716,16 @@ def validate_self_invention_debt_register(
                 ):
                     errors.append(f"invalid_base_debt_runner_entry:{base_idx}")
                     continue
-                base_paths.add(base_entry["path"])
-                if "max_loc" in base_entry:
-                    base_ml = base_entry.get("max_loc")
-                    if isinstance(base_ml, bool) or not isinstance(base_ml, int) or base_ml <= 0:
-                        errors.append(
-                            f"invalid_base_debt_runner_max_loc:{base_entry['path']}:{base_ml!r}"
-                        )
-                    else:
-                        base_max_loc_by_path[base_entry["path"]] = base_ml
+                base_path = base_entry["path"]
+                if base_path in base_paths:
+                    errors.append(f"duplicate_base_debt_runner:{base_path}")
+                    continue
+                base_paths.add(base_path)
+                base_ml = base_entry.get("max_loc")
+                if isinstance(base_ml, bool) or not isinstance(base_ml, int) or base_ml <= 0:
+                    errors.append(f"invalid_base_debt_runner_max_loc:{base_path}:{base_ml!r}")
+                else:
+                    base_max_loc_by_path[base_path] = base_ml
             reintroduced = sorted(seen_paths - base_paths)
             if reintroduced:
                 errors.append(f"debt_runner_reintroduced_vs_base:{reintroduced}")
@@ -758,10 +773,15 @@ def validate_self_invention_debt_register(
                         f"removed_active_runner_missing_retirement_record:{unrecorded_removed}"
                     )
 
-    if "laude-institute/rev-engine" in primary_targets:
-        errors.append("dropped_target_in_primary_replacement_targets:laude-institute/rev-engine")
-    if "laude-institute/rev-engine" in runner_targets:
-        errors.append("dropped_target_in_runner_replacement_targets:laude-institute/rev-engine")
+    active = {k: v for k, v in reg.items() if k not in ("runners", *DROPPED_DEBT_TARGET_HISTORY)}
+    for idx, entry in enumerate(runners):
+        if isinstance(entry, dict):
+            active |= {f"runners[{idx}].{k}": v for k, v in entry.items()}
+    for place, value in active.items():
+        text = " ".join(map(str, value)) if isinstance(value, list) else str(value)
+        words = re.split(r"[\s,;()\[\]{}'\"`]+", text)
+        if DROPPED_DEBT_TARGET in map(_canonical_target, words):
+            errors.append(f"dropped_target_in_active_field:{place}:{DROPPED_DEBT_TARGET}")
     if runners:
         missing_primary = sorted(REQUIRED_DEBT_REPLACEMENT_TARGETS - primary_targets)
         if missing_primary:
@@ -1637,38 +1657,159 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         str(errs_dropped),
     )
 
-    # 9. Wave 136 PR-5: fail closed on uncapped max_loc, malformed base max_loc, and rev-engine.
-    doc_hi = copy.deepcopy(base_doc)
-    doc_hi["self_invention_debt_register"]["runners"][0]["max_loc"] = 999999
-    errs_hi = validate_self_invention_debt_register(
-        doc_hi, REPO_ROOT, valid_adrs, require_base=False
-    )
-    _require(
-        any(e.startswith("debt_runner_max_loc_exceeds_ceiling:") for e in errs_hi),
-        str(errs_hi),
-    )
+    # 9. Item 1553: size gate, dropped target and comparison base. Collect every wrong case.
+    wrong: list[str] = []
 
-    bad_base = copy.deepcopy(base_doc["self_invention_debt_register"])
-    bad_base["runners"][0]["max_loc"] = True
-    errs_bb = validate_self_invention_debt_register(
-        base_doc, REPO_ROOT, valid_adrs, base_debt_register=bad_base
-    )
-    _require(
-        any(e.startswith("invalid_base_debt_runner_max_loc:") for e in errs_bb),
-        str(errs_bb),
-    )
+    def expect(case: str, got: object, want: object) -> None:
+        if got != want:
+            wrong.append(f"{case}: got {got!r}, want {want!r}")
 
-    doc_rev = copy.deepcopy(base_doc)
-    doc_rev["self_invention_debt_register"]["runners"][0]["replacement_targets"].append(
-        "laude-institute/rev-engine"
-    )
-    errs_rev = validate_self_invention_debt_register(
-        doc_rev, REPO_ROOT, valid_adrs, require_base=False
-    )
-    _require(
-        "dropped_target_in_runner_replacement_targets:laude-institute/rev-engine" in errs_rev,
-        str(errs_rev),
-    )
+    key = "self_invention_debt_register"
+    size_root = tmp_path / "size_gate"
+    for entry in base_doc[key]["runners"]:
+        path = size_root / entry["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"pass\n" * entry["max_loc"])
+    rel, cap = (base_doc[key]["runners"][0][k] for k in ("path", "max_loc"))
+    runner, full = size_root / rel, b"pass\n" * cap
+
+    def size_errors(max_loc: object = cap, base_loc: object = cap) -> list[str]:
+        doc = copy.deepcopy(base_doc)
+        base = copy.deepcopy(base_doc[key])
+        for register, value in ((doc[key], max_loc), (base, base_loc)):
+            register["runners"][0]["max_loc"] = value
+            if value is None:
+                del register["runners"][0]["max_loc"]
+        return validate_self_invention_debt_register(
+            doc, size_root, valid_adrs, base_debt_register=base
+        )
+
+    over = [f"debt_runner_exceeds_max_loc:{rel}:{cap + 1}>{cap}"]
+    above_ceiling = [f"debt_runner_max_loc_exceeds_ceiling:{rel}:{cap + 1}>{cap}"]
+    for case, content, max_loc, base_loc, want in (
+        ("exactly at the limit", full, cap, cap, []),
+        ("at the limit without a last line end", full[:-1], cap, cap, []),
+        ("at the limit with CRLF", b"pass\r\n" * cap, cap, cap, []),
+        ("below the limit", full[5:], cap, cap, []),
+        ("file and cap both lowered", full[5:], cap - 1, cap, []),
+        ("over the limit", full + b"pass\n", cap, cap, over),
+        ("over the limit without a last line end", full + b"pass", cap, cap, over),
+        ("over the limit with CR only", b"pass\r" * (cap + 1), cap, cap, over),
+        (
+            "over a lowered cap",
+            full,
+            cap - 1,
+            cap,
+            [f"{over[0].rsplit(':', 1)[0]}:{cap}>{cap - 1}"],
+        ),
+        ("cap above the ceiling", full, cap + 1, cap + 1, above_ceiling),
+        (
+            "cap above the base",
+            full,
+            cap,
+            cap - 1,
+            [f"debt_runner_max_loc_regressed_vs_base:{rel}:{cap}>{cap - 1}"],
+        ),
+    ):
+        runner.write_bytes(content)
+        expect(case, size_errors(max_loc, base_loc), want)
+    runner.write_bytes(full)
+    for bad in (None, True, False, str(cap), float(cap), 0, -1):
+        want = [f"debt_runner_invalid_max_loc:{rel}:{bad!r}"]
+        expect(f"current max_loc {bad!r}", size_errors(max_loc=bad), want)
+        want = [f"invalid_base_debt_runner_max_loc:{rel}:{bad!r}"]
+        expect(f"base max_loc {bad!r}", size_errors(base_loc=bad), want)
+    for position in (0, DEBT_REGISTER_HARD_CEILING):
+        base = copy.deepcopy(base_doc[key])
+        base["runners"].insert(position, copy.deepcopy(base["runners"][0]))
+        errs = validate_self_invention_debt_register(
+            base_doc, size_root, valid_adrs, base_debt_register=base
+        )
+        expect(f"duplicate base path {position}", errs, [f"duplicate_base_debt_runner:{rel}"])
+
+    outside = tmp_path / "outside"
+    linked = [f"debt_runner_behind_symlink:{rel}"]
+    for case, link in (("linked file", runner), ("linked directory", runner.parent)):
+        link.rename(outside)
+        link.symlink_to(outside)
+        expect(case, size_errors(), linked)
+        link.unlink()
+        expect(f"{case}, then removed", size_errors(), [f"debt_runner_missing_on_disk:{rel}"])
+        outside.rename(link)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "read_bytes", lambda _self: (_ for _ in ()).throw(PermissionError("no")))
+        unreadable = [f"debt_runner_unreadable:{e['path']}:no" for e in base_doc[key]["runners"]]
+        expect("unreadable files", size_errors(), unreadable)
+
+    slug = DROPPED_DEBT_TARGET
+    url = f"https://github.com/{slug}"
+    runner_lists = [f"runners[{i}].replacement_targets" for i in range(DEBT_REGISTER_HARD_CEILING)]
+    refused = (slug, f" {slug}\n", slug.upper(), f"{slug}@028dbfa4", url, f"{url}.git", f"{url}/")
+    target_cases = [
+        (place, target, target != f"{slug}-next")
+        for place in ("primary_upstream_replacement_targets", *runner_lists)
+        for target in (*refused, f"{url}.git@028dbfa4", f"{slug}-next")
+    ]
+    target_cases += [
+        ("e2_held_pilot_target", f"{slug}@028dbfa4", True),
+        ("runners[5].retirement_plan", f"Replace by {url}.", True),
+        ("dropped_pilot_target_note", f"Dropped {slug}.", False),
+        ("retired_runners[0].replacement_targets", slug, False),
+    ]
+    for place, target, is_refused in target_cases:
+        doc = copy.deepcopy(base_doc)
+        *parents, name = re.findall(r"\w+", place)
+        holder = doc[key][parents[0]][int(parents[1])] if parents else doc[key]
+        holder[name] = [*holder[name], target] if name.endswith("_targets") else target
+        errs = validate_self_invention_debt_register(
+            doc, REPO_ROOT, valid_adrs, base_debt_register=base_doc[key]
+        )
+        want = [f"dropped_target_in_active_field:{place}:{slug}"] if is_refused else []
+        expect(f"{place} {target!r}", errs, want)
+
+    repo = tmp_path / "base_repo"
+    repo.mkdir()
+    git_exe = _init_git_repo(repo)
+
+    def git(*args: str) -> str:
+        who = ("-c", "user.name=w1553-test", "-c", "user.email=w1553-test@example.invalid")
+        cmd = [git_exe, *who, "-C", str(repo), *args]
+        env = _clean_git_env()
+        return subprocess.run(cmd, check=True, capture_output=True, text=True, env=env).stdout
+
+    def commit(ratchet_cap: int, parent: str | None = None) -> str:
+        if parent:
+            git("checkout", "-q", "--detach", parent)
+        (repo / "upstream-map.toml").write_text(f"[{key}]\nratchet_cap = {ratchet_cap}\n")
+        git("add", ".")
+        git("commit", "-q", "-m", str(ratchet_cap))
+        return git("rev-parse", "HEAD").strip()
+
+    root = commit(1)
+    fork, feature = commit(2), commit(9)
+    tip = commit(3, fork)
+    git("merge", "-q", "-s", "ours", "-m", "pull request merge ref", feature)
+    merge_ref = git("rev-parse", "HEAD").strip()
+    newer = commit(4, tip)
+    for case, head, origin_main, local_main, want in (
+        ("pull request merge ref", merge_ref, tip, None, 3),
+        ("pull request merge ref, main moved on", merge_ref, newer, None, 3),
+        ("push to main", tip, tip, tip, 2),
+        ("push to main, main moved on", tip, newer, tip, 2),
+        ("local branch behind main, stale local main", feature, tip, root, 2),
+        ("local branch without origin/main", feature, None, tip, 2),
+        ("no main at all", feature, None, None, "base_debt_register_unavailable"),
+        ("first commit on main", root, tip, tip, "base_debt_register_unavailable"),
+    ):
+        git("checkout", "-q", "--detach", head)
+        for ref, sha in (("remotes/origin/main", origin_main), ("heads/main", local_main)):
+            git("update-ref", *(("-d", f"refs/{ref}") if sha is None else (f"refs/{ref}", sha)))
+        try:
+            got: object = _load_base_debt_register(repo)["ratchet_cap"]
+        except RuntimeError as exc:
+            got = str(exc).partition(":")[0]
+        expect(case, got, want)
+    _require(not wrong, "\n".join(wrong))
 
 
 @pytest.mark.parametrize(
@@ -2041,6 +2182,11 @@ def test_w7_r6_p2_5_base_debt_register_retrieval_failure_fails_closed(
     )
     subprocess.run(
         [git_exe, "-C", str(no_reg_repo), "commit", "-q", "-m", "init"], check=True, env=env
+    )
+    subprocess.run(
+        [git_exe, "-C", str(no_reg_repo), "commit", "-q", "--allow-empty", "-m", "head"],
+        check=True,
+        env=env,
     )
     with pytest.raises(RuntimeError, match="missing_self_invention_debt_register"):
         _load_base_debt_register(no_reg_repo)
