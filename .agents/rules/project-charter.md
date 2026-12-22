@@ -65,7 +65,7 @@ Verify supported versions before adoption or upgrade and record whether each cap
 | Observability | OTel | `opentelemetry-sdk 1.45.2`, `otel-collector-contrib 0.166.0` | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
 | Observability | MLflow | `mlflow 3.18.1` (`:5000`) | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
 | Observability | Inspect View | `inspect-ai 0.3.297` (`:7575`) | `exercised` | `docker/compose.sota.yml` |
-| Trading & Replay | NautilusTrader v2 | `nautilus-trader 2.0.0rc10` | `exercised` | `pyproject.toml`, `src/tier0_sota/engine.py` |
+| Trading & Replay | NautilusTrader v2 | `nautilus-trader 2.0.0rc11` | `exercised` | `pyproject.toml`, `src/tier0_sota/engine.py` |
 | Trading & Replay | hftbacktest | `hftbacktest 2.4.4` | `exercised` | `uv.lock`, `src/tier0_sota/engine.py` |
 | Data | DuckDB / Polars | `duckdb 2.0.1` (`mise 2.0`), `polars 2.2.0` | `exercised` | `uv.lock`, `mise.toml` |
 | Data | Dagster | `dagster 1.13.31` (`:3000`) | `exercised` | `pyproject.toml`, `src/tier0_sota/definitions.py` |

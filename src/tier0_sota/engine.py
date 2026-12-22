@@ -2210,7 +2210,7 @@ class SignalExecutionStrategy(Strategy):
             float(event.realized_pnl.as_double()) if event.realized_pnl is not None else 0.0
         )
         self._cur_trade_lock_tier = 0
-        notl = float(event.avg_px_open) * float(event.peak_qty.as_double())
+        notl = float(event.avg_px_open) * float(event.peak_quantity.as_double())
         if notl > 0.0 and event.realized_pnl is not None:
             self._trade_returns.append(closed_pnl / notl)
         self._fav_ext = self._stop_session = self._init_stop_px = self._rep_plan = None
