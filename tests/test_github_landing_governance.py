@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-22T17:22:54Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5149,6 +5149,138 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_promptfoo_p"
                 "reflight_refuses_unfunded_runs_and_offline_never_publishes"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_crossed_qu"
+                "ote_keeps_the_old_mark"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_lane_that_"
+                "is_not_paper_keeps_its_exception_and_its_order_of_events[LIVE-missing]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_lane_that_"
+                "is_not_paper_keeps_its_exception_and_its_order_of_events[LIVE-read-timeout]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_lane_that_"
+                "is_not_paper_keeps_its_exception_and_its_order_of_events[SHADOW-read-timeout]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_live_lane_"
+                "sends_the_single_60_s_request_of_main"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_refused_si"
+                "gn_in_or_a_permanent_4xx_stops_the_account_as_before[401]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_refused_si"
+                "gn_in_or_a_permanent_4xx_stops_the_account_as_before[403]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_refused_si"
+                "gn_in_or_a_permanent_4xx_stops_the_account_as_before[422]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slice_spen"
+                "t_on_the_quote_still_moves_the_cursor_past_the_exit"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slice_used"
+                "_up_before_the_quote_was_asked_proves_nothing_and_waits[deadline-passed]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slice_used"
+                "_up_before_the_quote_was_asked_proves_nothing_and_waits[short-tail]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slow_empty"
+                "_answer_to_the_exit_itself_does_not_make_it_wait_for_ever[5-s-request-0.2]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slow_empty"
+                "_answer_to_the_exit_itself_does_not_make_it_wait_for_ever[60-s-request-0.0]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_of"
+                "_any_other_request_still_waits[fills]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_of"
+                "_any_other_request_still_waits[order]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_of"
+                "_any_other_request_still_waits[parent]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_of"
+                "_the_5_s_request_is_the_one_that_counts"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_an_older_mar"
+                "k_is_neither_a_proof_nor_cleared"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_an_unread_qu"
+                "ote_changes_only_the_mark_of_the_booked_row"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_an_unread_qu"
+                "ote_waits_for_300_s_and_is_then_booked_with_its_own_mark[quote-connection-reset]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_an_unread_qu"
+                "ote_waits_for_300_s_and_is_then_booked_with_its_own_mark[quote-http-503]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_an_unread_qu"
+                "ote_waits_for_300_s_and_is_then_booked_with_its_own_mark[quote-read-timeout]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_an_unread_qu"
+                "ote_waits_for_300_s_and_is_then_booked_with_its_own_mark[trade-read-timeout]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_asking_for_5"
+                "_s_first_gives_the_arrival_of_the_60_s_request[newest-crossed]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_asking_for_5"
+                "_s_first_gives_the_arrival_of_the_60_s_request[quote-2-s-old]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_asking_for_5"
+                "_s_first_gives_the_arrival_of_the_60_s_request[quote-30-s-old]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_asking_for_5"
+                "_s_first_gives_the_arrival_of_the_60_s_request[trade-only]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_every_partia"
+                "l_fill_of_the_order_is_booked_with_its_own_warning"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_every_reader"
+                "_treats_the_new_mark_like_the_old_one"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_outside_the_"
+                "regular_session_nothing_is_asked_twice"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_observe_"
+                "run_is_clean_once_the_unread_exit_is_booked[accounts]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_observe_"
+                "run_is_clean_once_the_unread_exit_is_booked[supervisor-snapshot]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_parked_f"
+                "ill_adjudicator_is_unchanged"
             ),
             (
                 "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_refuses_before_t"
@@ -8852,14 +8984,20 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            " && git show 121cdb30fdc742bfe6471451bf17fce501fdb38c:.github/test-durations-del"
+            'ta.xml > "$TMPDIR/base.xml" && TZ=UTC python -m pytest -p no:xdist -p no:cachepr'
+            'ovider -q --junitxml="$TMPDIR/new.xml" -k item1616 tests/test_item799_flat_ancho'
+            "r_and_integrity_park.py && { sed 's|</testsuites>||' \"$TMPDIR/base.xml\" && sed -"
+            'E \'s/^.*<testsuite /<testsuite /;s/hostname="[^"]*"/hostname="sandbox"/\' "$TMPDI'
+            'R/new.xml"; } > .github/test-durations-delta.xml'
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "14bf8c63e36dc132a9c3c34198e3c76f6d277b530f5ee296c160adbd7fd37308",
+        "delta_pairs_sha256": "88460aa27afb1598ae79339917aec794d491384d52fa152f4cd1df43201bcb34",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10763,
+    "pairs_sha256": "82522e60cf4b39f6b8dc4c2381ab6589ca9741003b77d8993949be3592306c15",
+    "provenance_sha256": "d74de456ada439cb573314b40a41cec3c5f41484b32da1dcf48352afb8f2d57b",
 }
 
 
