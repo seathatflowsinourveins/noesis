@@ -17761,8 +17761,8 @@ def execute_house_money_pyramid_tranche(
     }
 
 
-def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool:
-    """True iff ``symbol`` has a prior closed owner-opened or lineage lifecycle on ``lane``."""
+def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool | None:
+    """Check for a closed owner lifecycle. A failed ledger read leaves this unknown."""
     if not lane.duckdb_path.is_file():
         return False
     sym = symbol.strip().upper()
@@ -17786,7 +17786,7 @@ def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool:
             ).fetchone()
             return row is not None
     except duckdb.Error:
-        return False
+        return None
 
 
 LIVE_PROMOTION_STATE_FILENAME = "live_promotion_state.json"
@@ -19384,7 +19384,6 @@ def restore_guards(
     guards: dict[str, Guard] = {}
     prev_map = existing_guards or {}
     legacy_orders: dict[tuple[str, str], tuple[str, ...]] = {}
-    live_reverses: dict[str, list[tuple[str, str, bool, str | None]]] = {}
     all_lanes_read, incomplete_read_reason = _broker_read_completeness(
         farm, positions, read_faults=read_faults
     )
@@ -19396,9 +19395,9 @@ def restore_guards(
                 continue
             _ensure_entry_decisions_table(db)  # a ledger older than the tier columns gains them
             if lane.environment == "LIVE" and existing_guards is None:
-                # Recovery can save or close a row. Remember what was open at startup,
-                # but leave it durable until all guards have completed their broker reads.
-                live_reverses[acct] = _live_reverse_rows(db)
+                # refresh_accounts has read positions and open orders. Retire before recovery
+                # can close or save a row, then build the guards from the cleaned state.
+                _retire_live_reverses(farm, lane, _live_reverse_rows(db), writer=db)
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
@@ -20084,8 +20083,6 @@ def restore_guards(
     for guard in guards.values():
         if ids := legacy_orders.get((guard.lane.account, guard.client_id)):
             guard.legacy_pyramid_orders = ids
-    for acct, intents in live_reverses.items():
-        _retire_live_reverses(farm, farm.lanes[acct], intents)
     return guards
 
 
@@ -20182,6 +20179,10 @@ class PendingReverseCandidate:
             "flatten_first": self.flatten_first,
             "entry_authority": self.entry_authority,
         }
+
+
+class _AwaitingOwnerLineage(PendingReverseCandidate):
+    """In-memory only. Admission must confirm the source after a failed ledger read."""
 
 
 @dataclass(frozen=True)
@@ -20313,6 +20314,8 @@ def _retire_live_reverses(
     farm: PaperFarmCoordinator,
     lane: AlpacaPaperLane,
     rows: list[tuple[str, str, bool, str | None]],
+    *,
+    writer: duckdb.DuckDBPyConnection | None = None,
 ) -> None:
     """Retire only unclaimed reverse intent, once per source lifecycle."""
     for cid, symbol, journalled, raw in rows:
@@ -20344,8 +20347,14 @@ def _retire_live_reverses(
                 patch["reconcile_reverse_decision"] = None
         if not causes:
             continue
-        claimed = _reverse_entry_claimed(farm, cid)
-        with open_bounded_duckdb(lane.duckdb_path) as db:
+        claimed = _reverse_entry_claimed(
+            farm, cid, writer=(lane, writer) if writer is not None else None
+        )
+        with (
+            contextlib.nullcontext(writer)
+            if writer is not None
+            else open_bounded_duckdb(lane.duckdb_path)
+        ) as db:
             if claimed or not patch:
                 db.execute(
                     "UPDATE paper_entry_decisions SET reverse_queue_state=NULL "
@@ -20353,7 +20362,6 @@ def _retire_live_reverses(
                     [cid],
                 )
             else:
-                # Preserve handoff and protection changes made since the startup read.
                 db.execute(
                     "UPDATE paper_entry_decisions SET reverse_queue_state=NULL,"
                     "reconcile_reverse_state=json_merge_patch(reconcile_reverse_state, ?) "
@@ -20363,9 +20371,9 @@ def _retire_live_reverses(
         if claimed:
             LOG.info("Reverse %s already belongs to the entry journal", cid)
             continue
+        LOG.warning("LIVE restart dropped reverse for %s (%s)", symbol, ", ".join(causes))
         key = "reverse_restart_dropped"
         lane.counters[key] = lane.counters.get(key, 0) + 1
-        LOG.warning("LIVE restart dropped reverse for %s (%s)", symbol, ", ".join(causes))
 
 
 def _restore_reverse_queue(
@@ -20432,11 +20440,21 @@ def _restore_reverse_queue(
             pending[item.reverse_symbol] = item
 
 
-def _reverse_entry_claimed(farm: PaperFarmCoordinator, source_id: str) -> bool:
+def _reverse_entry_claimed(
+    farm: PaperFarmCoordinator,
+    source_id: str,
+    *,
+    writer: tuple[AlpacaPaperLane, duckdb.DuckDBPyConnection] | None = None,
+) -> bool:
     for lane in farm.lanes.values():
         if not lane.duckdb_path.is_file():
             continue
-        with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        # DuckDB cannot open the same ledger read-only while it is open for writing.
+        with (
+            contextlib.nullcontext(writer[1])
+            if writer is not None and lane is writer[0]
+            else open_bounded_duckdb(lane.duckdb_path, read_only=True)
+        ) as db:
             if ("paper_entry_decisions",) in db.execute("SHOW TABLES").fetchall() and db.execute(
                 "SELECT 1 FROM paper_entry_decisions WHERE lineage_parent_id=? "
                 "AND starts_with(client_order_id,'noesis-rev-') LIMIT 1",
@@ -20612,14 +20630,19 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         is_live_lane = prev_guard.lane.environment == "LIVE"
         if is_live_lane and prev_guard.entry_origin == _UNRESOLVED_ADOPTION_ORIGIN:
             continue
-        has_owner_lineage = (
-            _symbol_has_owner_lineage(prev_guard.lane, sym) if is_live_lane else False
-        )
+        owner_route = _symbol_has_owner_lineage(prev_guard.lane, sym) if is_live_lane else False
+        candidate_type = PendingReverseCandidate
+        if owner_route is None and prev_guard.entry_authority == "OWNER_LINEAGE":
+            counters = prev_guard.lane.counters
+            key = "reverse_lineage_read_deferred"
+            counters[key] = counters.get(key, 0) + 1
+            candidate_type = _AwaitingOwnerLineage
+            owner_route = True  # Keep the owner route pending verification on a fresh tick.
         is_conf_scaled_guard = is_live_lane and (
             is_confidence_scaled_live_origin(prev_guard.entry_origin)
             or (
                 not is_micro_live_origin(prev_guard.entry_origin)
-                and not has_owner_lineage
+                and not owner_route
                 and is_live_dynamic_confidence_sizing_enabled()
             )
         )
@@ -20628,15 +20651,10 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             and not is_conf_scaled_guard
             and (
                 is_micro_live_origin(prev_guard.entry_origin)
-                or (not has_owner_lineage and is_live_micro_1share_enabled())
+                or (not owner_route and is_live_micro_1share_enabled())
             )
         )
-        if (
-            is_live_lane
-            and not has_owner_lineage
-            and not is_micro_guard
-            and not is_conf_scaled_guard
-        ):
+        if is_live_lane and not owner_route and not is_micro_guard and not is_conf_scaled_guard:
             continue
         if is_conf_scaled_guard and not is_live_dynamic_confidence_sizing_enabled():
             continue
@@ -20694,7 +20712,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         reconcile_rev_meta = (
             dict(raw_reconcile_meta) if isinstance(raw_reconcile_meta, Mapping) else None
         )
-        pending_reverses[rev_sym] = PendingReverseCandidate(
+        pending_reverses[rev_sym] = candidate_type(
             source_symbol=sym,
             source_side=prev_guard.side,
             source_client_id=prev_guard.client_id,
@@ -20742,7 +20760,8 @@ def reconcile_closed_guards_for_reverse_and_reentry(
                 else None
             ),
         )
-        _write_reverse_queue(prev_guard.lane, pending_reverses[rev_sym])
+        if candidate_type is PendingReverseCandidate:
+            _write_reverse_queue(prev_guard.lane, pending_reverses[rev_sym])
         enqueued_reverses.append(rev_sym)
 
     return {
@@ -20870,6 +20889,10 @@ def admit_pending_reverse_on_tick(
 
     # Strict flatten-first check: never permit simultaneous opposing legs.
     src_sym = pending_rev.source_symbol
+    if isinstance(pending_rev, _AwaitingOwnerLineage) and not _symbol_has_owner_lineage(
+        farm.lanes[pending_rev.source_account or pending_rev.preferred_account], src_sym
+    ):
+        return False, "HOLD_LIVE_LINEAGE_UNRESOLVED"
     lock_snap = farm.symbol_lock.snapshot()
     if sym in guards or src_sym in guards or sym in lock_snap or src_sym in lock_snap:
         return False, "NOT_CONFIRMED_FLAT"

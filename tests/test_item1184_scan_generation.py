@@ -605,14 +605,15 @@ def _drive_position(root: Path, patch: pytest.MonkeyPatch, case: str, *, add: bo
             elif case == "no level":
                 row.pop("reconcile_level_px")
                 path.write_text(json.dumps(doc))
-            elif case in {"aged", "missing", "unreadable"}:
+            elif case in {"aged", "missing", "unreadable", "future"}:
                 doc["generated_at_utc"] = {
                     "aged": "2020-01-01T00:00:00Z",
+                    "future": (sim.now + timedelta(seconds=60)).isoformat(),
                     "missing": None,
                     "unreadable": "bad",
                 }[case]
                 path.write_text(json.dumps(doc))
-        if add and case in {"H", "2", "P"}:
+        if add and case in {"H", "2", "P", "Q"}:
             asyncio.run(
                 ctx.sip.status_cb(
                     SimpleNamespace(symbol="NVDA", status_code=case, timestamp=sim.now)
@@ -719,7 +720,8 @@ def test_live_startup_needs_both_reads(
 
 
 @pytest.mark.parametrize(
-    "case", ["reverse", "reverse H", "reverse 2", "reverse M", "reverse D", "reverse missing"]
+    "case",
+    ["reverse", "reverse H", "reverse Q", "reverse 2", "reverse M", "reverse D", "reverse missing"],
 )
 def test_live_running_reverse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     sim, status = _drive_position(tmp_path, monkeypatch, case)
@@ -727,8 +729,33 @@ def test_live_running_reverse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     assert (tiers._position_qty(sim, "NVDA") < 0) is (case in {"reverse", "reverse M", "reverse D"})
     if case == "reverse missing":
         assert status["tick_admission_skips"]["QUOTE_UNAVAILABLE"] == 1
-    elif case in {"reverse H", "reverse 2"}:
+    elif case in {"reverse H", "reverse Q", "reverse 2"}:
         assert status["tick_admission_skips"]["TRADING_STATUS_HALTED"] > 0
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_live_reverse_lineage_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locked: bool
+) -> None:
+    lookup = ex._symbol_has_owner_lineage
+    attempts = []
+
+    def busy(*args: Any, **kwargs: Any) -> None:
+        raise ex.duckdb.IOException("ledger busy")
+
+    def read(lane: Any, symbol: str) -> bool | None:
+        attempts.append(lane)
+        with monkeypatch.context() as fault:
+            if locked or len(attempts) == 1:
+                fault.setattr(ex, "open_bounded_duckdb", busy)
+            return lookup(lane, symbol)
+
+    monkeypatch.setattr(ex, "_symbol_has_owner_lineage", read)
+    sim, status = _drive_position(tmp_path, monkeypatch, "reverse")
+    assert len(attempts) >= 2
+    assert attempts[0].counters["reverse_lineage_read_deferred"] == 1
+    assert bool(status["pending_reverse_queue"]) is locked
+    assert tiers._position_qty(sim, "NVDA") == (0 if locked else -1)
 
 
 @pytest.mark.parametrize("code", ["M", "D", "2", ""])
@@ -903,6 +930,7 @@ def test_live_cta_resume() -> None:
         "deleted",
         "missing",
         "unreadable",
+        "future",
         "elapsed",
         "no level",
         "race",
@@ -912,6 +940,9 @@ def test_live_cta_resume() -> None:
 )
 def test_live_signal_print(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     sim, status = _drive_position(tmp_path, monkeypatch, case)
+    if case == "future":
+        scan = json.loads((tmp_path / "manifests" / tiers._SCAN_MANIFEST).read_text())
+        assert ex._live_increase_hold(scan, "NVDA", {}, sim.now) == "SCAN_STALE"
     if case in {"current", "breach"}:
         assert sim.inspect_position("NVDA") is None
         if case == "current":
@@ -973,11 +1004,13 @@ def _fault_evidence(root: Path, row: dict[str, Any], case: str) -> None:
     elif case == "embedded":
         row["mtf_summary"] = {"generated_at_utc": old}
     elif case.endswith("mtf"):
+        published = {"old mtf": old, "inner mtf": _START.isoformat()}.get(case)
         (root / "multi_interval_sota_decision_manifest.json").write_text(
             json.dumps(
                 {
-                    "generated_at_utc": old if case == "old mtf" else None,
+                    "generated_at_utc": published,
                     "market_indicator_mtf_sync": {
+                        **({"generated_at_utc": old} if case == "inner mtf" else {}),
                         "mtf_sync_state": "STRONG_SHORT",
                         "index_daily_change_pct": 4,
                     },
@@ -998,17 +1031,20 @@ _FAULTS = [
     "old row",
     "untimed row",
     "old mtf",
+    "inner mtf",
     "untimed mtf",
     "embedded",
 ]
 _GOOD = ["manual", "boundary"]
 
 
-@pytest.mark.parametrize("case", _FAULTS + _GOOD + ["H", "P", "2"])
+@pytest.mark.parametrize("case", _FAULTS + _GOOD + ["H", "P", "2", "Q"])
 def test_live_add_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     sim, status = _drive_position(tmp_path, monkeypatch, case, add=True)
     assert (tiers._position_qty(sim, "NVDA") > 1000) is (case in _GOOD)
     assert tiers._stop_cover_qty(sim, "NVDA") >= 1000
+    if case == "inner mtf":
+        assert status["tick_admission_skips"]["PYRAMID_MTF_STALE"] > 0
     if case not in _GOOD:
         assert any(k.startswith("PYRAMID_") for k in status["tick_admission_skips"])
 
@@ -1050,6 +1086,8 @@ def test_live_reverse_evidence(tmp_path: Path, case: str) -> None:
         get_stock_latest_quote=lambda req: {"NVDA": _quote(case, sim.now)}
     )
     ok, reason = ex.admit_pending_reverse_on_tick(**args)
+    if case == "inner mtf":
+        assert reason == "REVERSE_MTF_STALE"
     assert ok is (case in _GOOD), reason
     assert bool(sim.calls("submit_order")) is ok
 

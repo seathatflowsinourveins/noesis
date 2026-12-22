@@ -276,43 +276,102 @@ def test_funded_restart_closed_reverse(
         ]
 
 
+@pytest.mark.parametrize("form", ["peak", "flip"])
+@pytest.mark.parametrize("fault", ["none", "parent", "close", "side", "save", "before"])
 def test_live_restart_after_read_fault(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    form: str,
+    fault: str,
 ) -> None:
-    farm, sim, guard = _position(tmp_path, "LONG", funded=True, attach_stops=True)
-    guard.peak_reverse_armed = True
+    _, sim, guard = _position(tmp_path, "LONG", funded=True, attach_stops=True)
+    guard.peak_reverse_armed = form == "peak"
+    if form == "flip":
+        guard._set_reverse_flatten()
+        guard.regime_flip_flatten = True
+    if fault == "save":
+        guard.triggered = guard.deferred_residual_exit = True
     guard.save()
-    with pf.open_bounded_duckdb(guard.lane.duckdb_path) as db:
-        db.execute(
-            "UPDATE paper_entry_decisions SET client_order_id='noesis-entry-1',"
-            "origin='TREND_ALIGNED_LONG'"
-        )
+    if fault in {"parent", "none"}:
+        sim.set_time(_NOW + timedelta(seconds=1))
+        sim.open_position("SECOND", 1, "100")
+        with pf.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+            db.execute(
+                "INSERT INTO paper_entry_decisions SELECT * REPLACE "
+                "('noesis-entry-2' AS client_order_id, 'SECOND' AS symbol,"
+                "'TREND_ALIGNED_LONG' AS origin, decided_at+INTERVAL 1 SECOND AS decided_at,"
+                "NULL AS reconcile_reverse_state) FROM paper_entry_decisions"
+            )
+    if fault != "save":
+        (stop,) = sim.inspect_orders("open", _SYM)
+        sim.fill(stop.id)
+        assert sim.inspect_position(_SYM) is None
+        if fault == "side":
+            sim.open_position(_SYM, -1, "100")
 
-    def fail(*args: object, **kwargs: object) -> None:
-        raise TimeoutError("parent read failed")
+    class Killed(BaseException):
+        pass
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        if fault == "parent":
+            with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+                assert db.execute(
+                    "SELECT closed_at IS NOT NULL FROM paper_entry_decisions WHERE symbol=?", [_SYM]
+                ).fetchone() == (True,)
+            raise TimeoutError("second parent")
+        raise Killed
+
+    def interrupt_after_write(faults: pytest.MonkeyPatch) -> None:
+        owner, method = {
+            "close": (execution, "_close_flat_entry_decision"),
+            "side": (execution, "_close_flipped_lifecycle"),
+            "save": (execution.Guard, "save"),
+        }[fault]
+        original = getattr(owner, method)
+
+        def after_write(*args: object, **kwargs: object) -> None:
+            original(*args, **kwargs)
+            interrupt()
+
+        faults.setattr(owner, method, after_write)
 
     sim.reset_call_log()
-    positions = runner.refresh_accounts(farm, _NOW, "RTH", publish=False)
-    with monkeypatch.context() as faults:
-        faults.setattr(sim, "get_order_by_client_id", fail)
-        with pytest.raises(TimeoutError, match="parent read failed"):
-            execution.restore_guards(farm, positions, now_utc=_NOW)
-    assert not guard.lane.counters.get("reverse_restart_dropped")
+    caplog.clear()
+    counts = []
+    for start in range(3):
+        fresh = pf.AlpacaLiveVenueCoordinator(tmp_path, trading_client=sim)
+        (lane,) = fresh.lanes.values()
+        positions = runner.refresh_accounts(fresh, sim.now, "RTH", publish=False)
+        if start == 0 and fault != "none":
+            with monkeypatch.context() as faults:
+                if fault == "parent":
+                    faults.setattr(sim, "get_order_by_client_id", interrupt)
+                elif fault == "before":
+                    faults.setattr(execution, "_retire_live_reverses", interrupt)
+                else:
+                    interrupt_after_write(faults)
+                with pytest.raises(TimeoutError if fault == "parent" else Killed):
+                    execution.restore_guards(fresh, positions, now_utc=sim.now)
+        else:
+            guards = execution.restore_guards(fresh, positions, now_utc=sim.now)
+            if _SYM in guards:
+                assert (
+                    guards[_SYM].reverse_candidate is None and not guards[_SYM].peak_reverse_armed
+                )
+        counts.append(lane.counters.get("reverse_restart_dropped", 0))
+    assert counts == ([0, 1, 0] if fault == "before" else [1, 0, 0])
+    cause = "peak arm" if form == "peak" else "flatten"
+    assert [m for m in caplog.messages if "restart dropped" in m] == [
+        f"LIVE restart dropped reverse for {_SYM} ({cause})"
+    ]
     with pf.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
         ((raw,),) = db.execute(
-            "SELECT reconcile_reverse_state FROM paper_entry_decisions"
+            "SELECT reconcile_reverse_state FROM paper_entry_decisions WHERE symbol=?", [_SYM]
         ).fetchall()
-        assert json.loads(raw)["peak_reverse_armed"]
-    for expected in (1, 0):
-        fresh = pf.AlpacaLiveVenueCoordinator(tmp_path, trading_client=sim)
-        positions = runner.refresh_accounts(fresh, _NOW, "RTH", publish=False)
-        guards = execution.restore_guards(fresh, positions, now_utc=_NOW)
-        execution.adopt_unmanaged_broker_positions(
-            fresh, guards, positions=positions, session="RTH", now_utc=_NOW
-        )
-        assert not guards[_SYM].peak_reverse_armed
-        assert guards[_SYM].lane.counters.get("reverse_restart_dropped", 0) == expected
-    assert sum(_SYM in line and "peak arm" in line for line in caplog.messages) == 1
+        assert not json.loads(raw or "{}").get("peak_reverse_armed")
+        if form == "flip":
+            assert json.loads(raw)["restart_exit_only"]
     assert all(call.kind == "read" for call in sim.calls())
 
 
