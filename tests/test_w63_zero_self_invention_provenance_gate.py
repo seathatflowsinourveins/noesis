@@ -470,7 +470,7 @@ def _canonical_target(raw: str) -> str:
     """Lower-case owner/repo of a target or GitHub link, without path, query, fragment or pin."""
     link = r"(?:(?:https?://)?(?:www\.)?github\.com/)?([\w.-]+/[\w.-]+)"
     match = re.search(link, raw.lower())
-    return match[1].rstrip("._-").removesuffix(".git") if match else ""
+    return match[1].rstrip(".").removesuffix(".git") if match else ""
 
 
 def _load_base_debt_register(repo_root: Path) -> dict[str, Any]:
@@ -484,7 +484,7 @@ def _load_base_debt_register(repo_root: Path) -> dict[str, Any]:
         raise RuntimeError("base_debt_register_unavailable:git_executable_missing")
     safe_dir = f"safe.directory={repo_root.resolve().as_posix()}"
 
-    def git(*args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
         try:
             proc = subprocess.run(
                 [git_exe, "-c", safe_dir, "-C", str(repo_root), *args],
@@ -495,14 +495,16 @@ def _load_base_debt_register(repo_root: Path) -> dict[str, Any]:
             )
         except OSError as exc:
             raise RuntimeError(f"base_debt_register_unavailable:git_exec_error:{exc}") from exc
-        if proc.returncode not in ok:
+        if proc.returncode != 0:
             detail = proc.stderr.strip() or f"rc={proc.returncode}"
             raise RuntimeError(f"base_debt_register_unavailable:git {' '.join(args)}({detail})")
         return proc
 
     main_ref = "refs/remotes/origin/main"
-    # Exit code 2 means that this exact ref is missing; a broken ref gives 1 and raises.
-    if git("show-ref", "--exists", main_ref, ok=(0, 2)).returncode:
+    refs = git("for-each-ref", "--format=%(refname)", main_ref)
+    if refs.stderr:  # a broken ref only warns, with exit code 0
+        raise RuntimeError(f"base_debt_register_unavailable:{refs.stderr.strip()}")
+    if main_ref not in refs.stdout.splitlines():
         main_ref = "refs/heads/main"
     base = git("merge-base", "HEAD", main_ref).stdout.strip()
     if base == git("rev-parse", "--verify", "HEAD").stdout.strip():
@@ -1644,7 +1646,9 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         f"retired_runner_missing_lane:{retired_router}" in errs_no_lane,
         str(errs_no_lane),
     )
-    retired = base_doc["self_invention_debt_register"]["retired_runners"]
+    retired = {e["path"] for e in base_doc["self_invention_debt_register"]["retired_runners"]}
+    original = {retired_router, "evals/banked_api_failover.py", "evals/tiers_review_policy.py"}
+    _require(original <= retired, f"Retirement history lost: {sorted(original - retired)}")
     doc_dropped = copy.deepcopy(base_doc)
     doc_dropped["self_invention_debt_register"]["retired_runners"] = []
     errs_dropped = validate_self_invention_debt_register(
@@ -1655,7 +1659,7 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         require_base=True,
     )
     _require(
-        f"retired_runner_history_dropped:{sorted(e['path'] for e in retired)}" in errs_dropped,
+        f"retired_runner_history_dropped:{sorted(retired)}" in errs_dropped,
         str(errs_dropped),
     )
 
@@ -1749,27 +1753,31 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     slug = DROPPED_DEBT_TARGET
     url = f"https://github.com/{slug}"
     refused = (slug, f" {slug}\n", slug.upper(), f"{slug}@028dbfa4", f"{slug}!", f"{url}.git@v1")
-    refused += (f"{url}/tree/main", f"{url}#readme", f"<http://www.github.com/{slug}/?tab=readme>")
-    rows = range(len(runners))
-    target_cases: list[tuple[int | None, str, str, bool]] = [
-        (row, "primary_upstream_replacement_targets" if row is None else "replacement_targets", *t)
+    refused += (url, f"{url}.git", f"{url}/", f"{url}/tree/main", f"{url}#readme")
+    refused += (f"<http://www.github.com/{slug}/?tab=readme>",)
+    allowed = ("rev-engine", f"{url}-next", f"{slug}_", f"{slug}-")
+    allowed += (f"{url}_/tree/main", f"{url}-/tree/main")
+    rows = [("runners", row) for row in range(len(runners))]
+    target_cases: list[tuple[tuple[str, int] | None, str, str, bool]] = [
+        (row, "replacement_targets" if row else "primary_upstream_replacement_targets", *t)
         for row in (None, *rows)
-        for t in (*((r, True) for r in refused), (f"{url}-next", False), ("rev-engine", False))
+        for t in (*((r, True) for r in refused), *((a, False) for a in allowed))
     ]
     target_cases += [(row, "retirement_plan", f"Replace by {url}.", True) for row in rows]
     target_cases += [
         (None, "e2_held_pilot_target", f"{slug}@028dbfa4", True),
         (None, "runners[0].replacement_targets", slug, True),  # a key that looks like a place
         (None, "dropped_pilot_target_note", f"Dropped {slug}.", False),
+        (("retired_runners", 0), "replacement_targets", slug, False),
     ]
     for row, name, target, is_refused in target_cases:
         doc = copy.deepcopy(base_doc)
-        holder = doc[key] if row is None else doc[key]["runners"][row]
+        holder = doc[key][row[0]][row[1]] if row else doc[key]
         holder[name] = [*holder.get(name, []), target] if name.endswith("_targets") else target
         errs = validate_self_invention_debt_register(
             doc, REPO_ROOT, valid_adrs, base_debt_register=base_doc[key]
         )
-        place = name if row is None else f"runners[{row}].{name}"
+        place = f"{row[0]}[{row[1]}].{name}" if row else name
         want = [f"dropped_target_in_active_field:{place}:{slug}"] if is_refused else []
         expect(f"{place} {target!r}", errs, want)
 
