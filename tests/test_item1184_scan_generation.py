@@ -136,7 +136,7 @@ def test_supervisor_generation(tmp_path: Path, state: str) -> None:
 def test_reverse_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool, age: int | str | None, real: bool
 ) -> None:
-    now = datetime.now(UTC)
+    now = datetime(2025, 12, 1, 15, 0, 45, tzinfo=UTC)
     if live:
         sim = tiers._live_sim(session="RTH", start=now)
         sim.set_price("NVDA", "100.00")
@@ -492,7 +492,7 @@ def test_stale_before_broker(tmp_path: Path) -> None:
 
 
 def test_reverse_crosses_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sim = tiers._live_sim(session="RTH", start=datetime.now(UTC))
+    sim = tiers._live_sim(session="RTH", start=datetime(2025, 12, 1, 15, 1, 29, tzinfo=UTC))
     args = _reverse(tmp_path, sim)
     del args["now_utc"]
     stamp = sim.now - timedelta(seconds=89)

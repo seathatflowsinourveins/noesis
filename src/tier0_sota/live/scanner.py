@@ -8046,7 +8046,10 @@ class ExtremeMoverScanner:
                     "ssr_source": "official" if official_active else "estimate",
                     "ssr_feed": "cta_status" if official_active else "sip_1m",
                     "ssr_windows": proof,
-                    "ssr_as_of_utc": now.isoformat(),
+                    # A negative estimate is only as current as the last completed minute.
+                    "ssr_as_of_utc": (
+                        now.replace(second=0, microsecond=0) if complete and not until else now
+                    ).isoformat(),
                     "ssr_active": bool(until),
                     "ssr_active_until_date": until.isoformat() if until else None,
                     "ssr_carried_over_t1": until == day,

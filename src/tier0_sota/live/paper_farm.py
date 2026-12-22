@@ -3995,10 +3995,12 @@ def resolve_ssr_status(
             ):
                 continue
             stamp = datetime.fromisoformat(doc["generated_at_utc"])
+            cutoff = stamp.replace(second=0, microsecond=0)
             clear = (
-                0 <= (now - stamp).total_seconds() < PAPER_SCANNER_BAR_FRESHNESS_SECS
+                stamp <= now
+                and 0 <= (now - cutoff).total_seconds() < PAPER_SCANNER_BAR_FRESHNESS_SECS
                 and stamp.astimezone(_NY_TZ).date() == day
-                and all(_ssr_clear(r, sym, stamp) for r in records)
+                and all(_ssr_clear(r, sym, cutoff) for r in records)
             )
         except (
             OSError,

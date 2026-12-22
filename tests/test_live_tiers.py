@@ -1637,7 +1637,7 @@ def _clear_ssr(now: datetime, symbol: str = "NVDA") -> dict[str, Any]:
             symbol: {
                 "ssr_symbol": symbol,
                 "ssr_source": "estimate",
-                "ssr_as_of_utc": now.isoformat(),
+                "ssr_as_of_utc": now.replace(second=0, microsecond=0).isoformat(),
                 "ssr_windows": windows,
                 "ssr_status": "clear",
                 "ssr_feed": "sip_1m",

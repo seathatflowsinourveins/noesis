@@ -168,6 +168,17 @@ def test_reader_rechecks_window(tmp_path: Path) -> None:
     assert (
         farm.resolve_ssr_status("ABC", root=tmp_path, now=NOW + timedelta(seconds=90)) == "unknown"
     )
+    # A late scan cannot make an earlier cutoff look fresh by redating the document.
+    late = NOW + timedelta(seconds=59)
+    scanner = scan.ExtremeMoverScanner(data_client=Bars())
+    record = scanner._ssr_evidence(["ABC"], late, {"ABC": 100}, {}, False)["ABC"]
+    assert record["ssr_as_of_utc"] == NOW.isoformat()
+    path.write_text(json.dumps(dict(doc, generated_at_utc=late.isoformat(), entries=[record])))
+    assert farm.resolve_ssr_status("ABC", root=tmp_path, now=late) == "clear"
+    assert (
+        farm.resolve_ssr_status("ABC", root=tmp_path, now=late + timedelta(seconds=31)) == "unknown"
+    )
+    path.write_text(json.dumps(doc))
     ledger = tmp_path / scan.DEFAULT_SSR_STATE_FILENAME
     ledger.mkdir()
     assert farm.resolve_ssr_status("ABC", root=tmp_path, now=NOW) == "unknown"
