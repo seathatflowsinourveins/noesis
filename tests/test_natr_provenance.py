@@ -1,5 +1,7 @@
 """Offline NATR observations. Nothing in these fields selects a price or an order."""
 
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from pathlib import Path
@@ -8,6 +10,7 @@ from typing import Any
 
 import pytest
 from tests import test_paper_lane_strategy_assignment as strategy
+from tests import test_rule201 as ssr
 from tests import test_scanner_feedback_policy_snapshot as fixtures
 
 from tier0_sota.live import execution as ex
@@ -81,6 +84,29 @@ def test_scan_window(tmp_path, monkeypatch, n, kind, status, valid, invalid, gap
     assert {k: row[k] for k in FIELDS} == expected
     assert {k: row["technicals"][k] for k in FIELDS} == expected
     assert (row["natr_pct"] is None) == (status == "none")
+
+    # Byte projections captured from 66bb722f5968 with identical fixture inputs.
+    def original(pairs):
+        return {k: v for k, v in pairs if k not in FIELDS}
+
+    old = json.loads(json.dumps(doc), object_pairs_hook=original)
+    old["full_market_sweep_summary"]["elapsed_secs"] = 0
+    payload = json.dumps(old, indent=2).replace(str(tmp_path), "TMP") + "\n"
+    steady = "c9b5c370b510ae668681a1c91742bb6ff71a9c0817a82e31087aaf98e422d377"
+    assert (
+        hashlib.sha256(payload.encode()).hexdigest()
+        == {
+            (0, "clean"): "f121d08d142eb84aea57447c6e6e66d0dbf2a03cf13f96bb34e7be5497a8d18a",
+            (1, "clean"): "34b5d2f6c7e6e9639fc211b476b69330ecfe17c01d159aff4c4d2ea70c9e33f6",
+            (2, "clean"): "8e7e3bf90ae5243281aa59d89851a94b30648cb744373a287f4e3a082e9dc075",
+            (13, "clean"): steady,
+            (14, "clean"): steady,
+            (14, "gap"): steady,
+            (13, "first"): "d5f6a59e4d1b772db4027a05f69500f1352d18997f33ea9341b064617f317208",
+            (14, "middle"): "521847d82bad11cddcba7b69df187ddeab706b98e34e53720e6eeb673a1ae934",
+            (15, "last"): "23f48ca22440ef571c33f30f91f44b4295a12412f55a40881f51eb358616434b",
+        }[n, kind]
+    )
     for key in (
         *fixtures._READ_LISTS,
         "full_market_top_movers",
@@ -126,6 +152,7 @@ def test_short_fallback_skipped_bar_and_unscored_discovery():
     bars[1].high = 0
     included = []
     atr = scanner._nautilus_short_history_atr(bars, included=included)
+    assert included == [bars[0], bars[2]]
     obs = scanner._natr_observation(bars, atr, fallback=included)
     assert obs["natr_status"] == "short" and obs["natr_invalid_bars"] == 1
     assert scanner._natr_observation(bars, None)["natr_cause"] == "invalid_bars"
@@ -216,3 +243,150 @@ def test_adoption(tmp_path, present):
     assert _journal(paper.lanes[account]) == obs | {
         "natr_width_source": "row" if present else "fixed_0.015"
     }
+
+
+@pytest.mark.parametrize("has_target", [True, False])
+def test_reverse_width(tmp_path, has_target):
+    from alpaca.data.enums import DataFeed
+
+    now = NOW.replace(hour=2)
+    paper, _ = strategy._make_farm(tmp_path)
+    guard = strategy._make_closed_or_open_guard(paper, symbol="NVDA", now_utc=now)
+    guard.natr = D("0.045")
+    pending, cooldowns, guards = {}, {}, {}
+    ex.reconcile_closed_guards_for_reverse_and_reentry(
+        paper,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions={a: {} for a in paper.lanes},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        now_utc=now,
+    )
+    obs = scanner._natr_observation(
+        _bars(14, "clean") if has_target else [], 0.3 if has_target else None
+    )
+    target = dict(obs, symbol="NVDS", natr_pct=0.012 if has_target else None, prior_close=25)
+    (tmp_path / ssr.tiers._SCAN_MANIFEST).write_text(json.dumps({"entries": [target]}))
+    for lane in paper.lanes.values():
+        lane.trading_client.overnight_symbols.add("NVDS")
+    data = strategy._FakeDataClient({"NVDS": (24.97, 25.03)})
+    data.now_override = now
+    ok, reason = ex.admit_pending_reverse_on_tick(
+        farm=paper,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="NVDS", price=25.0, timestamp=now),
+        feed=DataFeed.BOATS,
+        session="OVERNIGHT",
+        guards=guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok, reason
+    assert guards["NVDS"].natr == (D("0.012") if has_target else guard.natr)
+    assert _journal(guards["NVDS"].lane) == obs | {
+        "natr_width_source": "row" if has_target else "source_guard"
+    }
+
+
+def test_early_signal_width(tmp_path):
+    from tests.test_early_second_trailing_and_watchlist import _build_auto_lev_decision
+
+    paper, _ = strategy._make_farm(tmp_path)
+    early, opp, *_ = _build_auto_lev_decision(
+        symbol="IBM", side="LONG", session="RTH", margin_snapshot=None
+    )
+    obs = scanner._natr_observation([], None)
+    plan = farm.resolve_lane_entry_plan(
+        paper.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="RTH",
+        market_rows={"IBM": dict(obs, last_price=50)},
+        early_second_signal=early,
+        opportunity=opp,
+        now_s=NOW.timestamp(),
+    )
+    assert plan and plan.natr_pct == early.natr_pct
+    lane = paper.lanes[plan.account]
+    assert lane.submit_guarded_entry(
+        symbol="IBM",
+        side="LONG",
+        ref_price=plan.ref_price,
+        natr_pct=plan.natr_pct,
+        entry_plan=plan,
+        now_s=NOW.timestamp(),
+    )
+    assert _journal(lane) == obs | {"natr_width_source": "early_second_signal"}
+
+
+def test_preset_and_ibkr_receipts(tmp_path, monkeypatch):
+    from tests import test_live_automation as automation
+    from tests.test_ibkr_paper_native_submitter import _du_test_account, _StubIbkrTransport
+
+    obs = scanner._natr_observation(_bars(2, "clean"), 0.3)
+    row = dict(obs, symbol="NVDA", natr_pct=0.025, last_price=100)
+    (tmp_path / ssr.tiers._SCAN_MANIFEST).write_text(json.dumps({"entries": [row]}))
+    preset = automation._stage_sample_tv_preset(
+        tmp_path,
+        staged_at=NOW,
+        symbol="NVDA",
+        side="SELL",
+        session="RTH",
+        trigger_price=100,
+        stop_price=101.5,
+        natr_pct=0.015,
+        trailing_schedule="tight_near_lossless",
+        order_type="STOP_MARKET",
+        limit_collar_bps=0,
+        shortable=True,
+        easy_to_borrow=True,
+    )
+    quote = SimpleNamespace(
+        get_stock_latest_quote=lambda _: {
+            "NVDA": SimpleNamespace(bid_price=100, ask_price=100.02, timestamp=NOW)
+        }
+    )
+    brokers = {k: automation._TvConfirmBroker() for k in farm.ALPACA_LANE_PROFILES}
+    paper = farm.PaperFarmCoordinator(
+        tmp_path, alpaca_clients=brokers, auto_wire_ibkr_submitter=False
+    )
+    monkeypatch.setattr(ex, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(ex, "PaperFarmCoordinator", lambda _: paper)
+    monkeypatch.setattr(
+        scanner.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=quote)
+    )
+    result = ex.submit_confirmed_tv_preset_paper(
+        tmp_path, alert_id=str(preset["alert_id"]), now_utc=NOW
+    )
+    expected = obs | {"natr_width_source": "confirmed_preset"}
+    assert _journal(paper.lanes[result["lane_account"]]) == expected
+    assert {k: result[k] for k in expected} == expected
+    adapter = paper.ibkr
+    adapter.attach_native_submitter(account_id=_du_test_account(), transport=_StubIbkrTransport())
+    adapter.write_status(gateway_ready=True, equity=100000, tcp_reachable=True, now_utc=NOW)
+    sent = adapter.submit_guarded_entry(
+        symbol="IBM", side="LONG", ref_price=D(100), natr_pct=D("0.015"), session="RTH", now_utc=NOW
+    )
+    assert sent["admitted"] and sent["natr_width_source"] == "caller"
+
+
+def test_early_pool_default_never_claims_row_width(tmp_path):
+    obs = scanner._natr_observation([], None)
+    rows = ex._merge_scanner_candidate_rows(
+        {"early_stage_ignition_movers": [dict(obs, symbol="IBM", last_price=50)]}
+    )
+    assert rows["IBM"]["natr_pct"] == 0.015
+    paper, _ = strategy._make_farm(tmp_path)
+    plan = farm.resolve_lane_entry_plan(
+        paper.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="RTH",
+        market_rows=rows,
+        now_s=NOW.timestamp(),
+    )
+    assert plan and plan._natr == obs | {"natr_width_source": "fixed_0.015"}

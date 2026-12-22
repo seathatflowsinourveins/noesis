@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T07:22:52Z",
+        "measured_at": "2026-12-22T08:13:57Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5262,6 +5262,41 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_mcp_server.py::test_readonly_entry_registers_exactly_two_tools_and_ke"
                 "eps_eleven_stdio"
             ),
+            "tests/test_natr_provenance.py::test_adoption[False]",
+            "tests/test_natr_provenance.py::test_adoption[True]",
+            "tests/test_natr_provenance.py::test_burst_record[False-False]",
+            "tests/test_natr_provenance.py::test_burst_record[False-True]",
+            "tests/test_natr_provenance.py::test_burst_record[True-False]",
+            "tests/test_natr_provenance.py::test_burst_record[True-True]",
+            "tests/test_natr_provenance.py::test_count_gap_runs_between_valid_bars",
+            "tests/test_natr_provenance.py::test_early_pool_default_never_claims_row_width",
+            "tests/test_natr_provenance.py::test_early_signal_width",
+            "tests/test_natr_provenance.py::test_preset_and_ibkr_receipts",
+            "tests/test_natr_provenance.py::test_reverse_width[False]",
+            "tests/test_natr_provenance.py::test_reverse_width[True]",
+            "tests/test_natr_provenance.py::test_scan_window[0-clean-none-0-0-0-no_bars]",
+            "tests/test_natr_provenance.py::test_scan_window[1-clean-none-1-0-0-fewer_than_14]",
+            "tests/test_natr_provenance.py::test_scan_window[13-clean-short-13-0-0-fewer_than_14]",
+            (
+                "tests/test_natr_provenance.py::test_scan_window[13-first-invalid_bars-12-1-0-i"
+                "nvalid_bars]"
+            ),
+            "tests/test_natr_provenance.py::test_scan_window[14-clean-measured-14-0-0-None]",
+            "tests/test_natr_provenance.py::test_scan_window[14-gap-measured-14-0-1-None]",
+            (
+                "tests/test_natr_provenance.py::test_scan_window[14-middle-invalid_bars-13-1-1-"
+                "invalid_bars]"
+            ),
+            (
+                "tests/test_natr_provenance.py::test_scan_window[15-last-none-14-1-0-snapshot_r"
+                "eplaced_bars]"
+            ),
+            "tests/test_natr_provenance.py::test_scan_window[2-clean-short-2-0-0-fewer_than_14]",
+            "tests/test_natr_provenance.py::test_short_fallback_skipped_bar_and_unscored_discovery",
+            "tests/test_natr_provenance.py::test_valid_prices_and_volume",
+            "tests/test_natr_provenance.py::test_width_source[conviction_signal]",
+            "tests/test_natr_provenance.py::test_width_source[fixed_0.015]",
+            "tests/test_natr_provenance.py::test_width_source[row]",
             (
                 "tests/test_prompt_cache_bank.py::test_dspy_gepa_bounded_sources_and_operational_"
                 "timestamps"
@@ -8994,14 +9029,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
             "\npytest -p no:cacheprovider --basetemp=$TMPDIR/sparse-mode-base -p no:xdist"
             " --tb=short --junitxml=$TMPDIR/delta-sparse.xml tests/test_rule201.py"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/atr-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-atr.xml tests/test_natr_provenance.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "d26db55ef17838fc2331ef28b82d91b288e5c1329b5357a759dc95e629884856",
-        "delta_pairs_sha256": "52fe200eb810ebf7a8713afc62026d6dd06125b54ae24df18ce793c895b728cf",
+        "junit_xml_sha256": "3d7a10a03fa71075056bc992199dd9c50dbac88f5072bd7495b66e98424f8977",
+        "delta_pairs_sha256": "6c18d91e8b8498d581f0dd2c88548efc5590eecff0f55916cb6622d8efd1419b",
     },
-    "pair_count": 10844,
-    "pairs_sha256": "19e0956647959b2f1f46451bc3c54008ae67d6c28ee6691ad0657bff5830dd78",
-    "provenance_sha256": "970fd9d24030b61dc640ce2d3263c896f2cca74f503021b82854a860c0f7aae9",
+    "pair_count": 10870,
+    "pairs_sha256": "b0daf18a922fc5a6bde86a722c59f18da16a83be078abaf6a322688df5fb3f9a",
+    "provenance_sha256": "86a24e0be48d8c70e69f1a0dccd7104b5aa20a51c950898ed79d10c8403a96ba",
 }
 
 
