@@ -440,8 +440,9 @@ def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() 
         assert c_closed.admitted is False
 
 
-def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconciliation_and_354(
+def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_354(
     tmp_path: Path,
+    subtests: pytest.Subtests,
 ) -> None:
     acct = _du_test_account("1234567")
     sun_2030_et = datetime(2026, 12, 7, 1, 30, tzinfo=UTC)
@@ -560,6 +561,10 @@ def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconciliation_
         is True
     )
     assert adapter.submitter.entitlement_fault is False
+
+    for outage in (90, 181, "during_read"):
+        with subtests.test(outage=outage), pytest.MonkeyPatch.context() as patch:
+            _check_paper_cache_outage(tmp_path / str(outage), outage, patch)
 
 
 def test_trigger_synthetic_protective_exit_distinct_coverage_and_fail_closed_faults(
@@ -3240,6 +3245,9 @@ def test_r6_opt_in_auto_wire_default_off_execution_on_observe_suppressed(
 
     _check_paper_read_faults(tmp_path, subtests)
     _check_paper_stop_snapshots(tmp_path, subtests)
+    for boundary in ("same_side", "other_account", "fraction", "entry", "totals"):
+        with subtests.test(boundary), pytest.MonkeyPatch.context() as patch:
+            _check_paper_cache_boundary(tmp_path / boundary, boundary, patch)
 
 
 def _paper_read_entry(
@@ -4870,8 +4878,7 @@ def test_p1i_flat_retirement_preserves_partially_filled_working_sibling_leaves(
     assert str(last_order_b.side).rsplit(".", 1)[-1] == broker_exit_side
 
 
-@pytest.mark.parametrize("outage", [90, 181, "during_read"])
-def test_paper_cache_does_not_verify_a_missing_stop(
+def _check_paper_cache_outage(
     tmp_path: Path, outage: int | str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
@@ -4934,8 +4941,7 @@ def test_paper_cache_does_not_verify_a_missing_stop(
                 assert snapshot["counts_source"] == "NAUTILUS_CACHE"
 
 
-@pytest.mark.parametrize("case", ["same_side", "other_account", "fraction", "entry", "totals"])
-def test_paper_cache_boundaries(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def _check_paper_cache_boundary(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     tr = _StubIbkrTransport()

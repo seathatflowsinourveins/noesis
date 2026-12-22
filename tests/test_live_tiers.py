@@ -2023,7 +2023,14 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
 
     # 1. The shipped state (no tier-3 opt-in): the scanner candidate is held where candidates
     #    are built, so it is never subscribed and the broker is never asked about it.
-    shipped = _drive_live_supervisor(tmp_path / "shipped", opt_in=False)
+    with mock.patch.object(
+        execution, "ThreadPoolExecutor", wraps=execution.ThreadPoolExecutor
+    ) as pool:
+        shipped = _drive_live_supervisor(tmp_path / "shipped", opt_in=False)
+    # Every LIVE worker belongs to a stream. Only paper reserves a cache reader.
+    pool.assert_called_once_with(
+        max_workers=len(shipped.drive.streams) + len(shipped.farm.trade_update_streams())
+    )
     _assert_live_supervisor_held_quietly(shipped)
     assert shipped.hold_site == "candidate build"
     assert shipped.status["entry_holds"] == {"NVDA": "HOLD_TIER_NOT_GRANTED"}
@@ -17877,13 +17884,3 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
         unprotected_shares_count=1,
     )
     assert ok_unprot is False and reason_unprot == "UNPROTECTED_SHARES_PRESENT"
-
-
-def test_live_supervisor_has_no_paper_read_worker(tmp_path: Path) -> None:
-    with mock.patch.object(
-        execution, "ThreadPoolExecutor", wraps=execution.ThreadPoolExecutor
-    ) as pool:
-        run = _drive_live_supervisor(tmp_path, opt_in=False)
-    pool.assert_called_once_with(
-        max_workers=len(run.drive.streams) + len(run.farm.trade_update_streams())
-    )
