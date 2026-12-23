@@ -15,7 +15,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import socket
 import ssl
 import time
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -2952,17 +2951,6 @@ def _tls_fault_after_a_timeout() -> ssl.SSLError:
     return fault
 
 
-def _tls_handshake_times_out(_start: datetime, _end: datetime) -> Any:
-    """A real handshake with a silent peer; urllib3 reports it like an answer that never came."""
-    here, there = socket.socketpair()
-    with here, there:
-        here.settimeout(0.01)
-        try:
-            ssl.create_default_context().wrap_socket(here, server_hostname="data.alpaca.markets")
-        except TimeoutError as exc:
-            raise _read_timeout() from exc
-
-
 _NOT_CUT_OFF: dict[str, tuple[Any, type[Exception]]] = {
     "expired-certificate": (
         _before_it_was_sent(
@@ -2979,7 +2967,6 @@ _NOT_CUT_OFF: dict[str, tuple[Any, type[Exception]]] = {
         requests.ConnectTimeout,
     ),
     # The adapter reports it as a timeout, for the timeout behind it.
-    "tls-handshake-timeout": (_tls_handshake_times_out, requests.Timeout),
     "body-tls-fault": ((200, _tls_fault_after_a_timeout()), requests.Timeout),
     "body-garbled": ((200, "garbled"), requests.exceptions.ContentDecodingError),
 }

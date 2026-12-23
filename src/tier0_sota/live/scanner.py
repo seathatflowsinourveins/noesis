@@ -20,7 +20,6 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 import weakref
 from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
@@ -72,7 +71,7 @@ from nautilus_trader.indicators import (
     VolumeWeightedAveragePrice,
 )
 from requests import Response
-from requests.adapters import HTTPAdapter, MaxRetryError
+from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException, Timeout
 
 from tier0_sota import conviction as conv
@@ -826,22 +825,13 @@ class ObserverCycle:
 
 
 def _note_sent(fault: RequestException, origin: RequestException, response: Any) -> None:
-    """Note on ``fault`` that its request went out, with the HTTP status that had arrived (or 0).
+    """Note on ``fault`` that the transport had its request, with the HTTP status that came (or 0).
 
-    Read only by ``runner._quote_was_cut_off``. No note for what fails before the request is out:
-    without retries urllib3 raises ``MaxRetryError`` only for that (connect, TLS, proxy), except
-    that it reports a TLS handshake that timed out or was reset like a failed read.
+    Read only by ``runner._quote_was_cut_off``. Without retries urllib3 raises ``MaxRetryError``
+    only for what fails before that (no connection, proxy, certificate): no note then.
     """
-    if response is None:
-        cause: BaseException | None = origin
-        while cause is not None:
-            frames = traceback.walk_tb(cause.__traceback__)
-            if isinstance(cause, MaxRetryError) or any(
-                frame.f_code.co_name == "do_handshake" for frame, _ in frames
-            ):
-                return
-            cause = cause.__cause__ or cause.__context__
-    vars(fault)["observer_sent_status"] = getattr(response, "status_code", 0)
+    if response is not None or type(next(iter(origin.args), None)).__name__ != "MaxRetryError":
+        vars(fault)["observer_sent_status"] = getattr(response, "status_code", 0)
 
 
 class ObserverDeadlineHTTPAdapter(HTTPAdapter):

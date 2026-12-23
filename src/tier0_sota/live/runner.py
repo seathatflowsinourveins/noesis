@@ -39,14 +39,6 @@ from alpaca.data.enums import DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockQuotesRequest, StockTradesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
-from requests.exceptions import (
-    ChunkedEncodingError,
-    ProxyError,
-    RetryError,
-    SSLError,
-    Timeout,
-)
-from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from tier0_sota import conviction, engine, risk
 from tier0_sota.live.compounding_feedback import feedback_policy_fields
@@ -826,23 +818,24 @@ def _has_fair_read_time(data: Any, deadline_mono: float | None) -> bool:
 
 
 def _quote_was_cut_off(exc: ObserverRequestException) -> bool:
-    """Whether ``exc`` lets an exit be booked without its price: the request went out and the
-    line failed (a timeout, a broken connection, HTTP 429 or 5xx).
+    """Whether ``exc`` lets an exit be booked without its price: the transport had the request and
+    the line failed (a timeout, a broken connection, HTTP 429 or 5xx).
 
     Booking is final and putting off is not, so this is narrower than
-    ``_is_transient_reconcile_observer_error``: it needs the observer transport's own note that
-    the request was sent, and a refusal (4xx) whose body was cut off stays a refusal.
+    ``_is_transient_reconcile_observer_error``: it needs the observer adapter's own note that
+    it handed the request over, and a refusal (4xx) whose body was cut off stays a refusal.
     """
     status = getattr(exc, "observer_sent_status", None)
     if status is None or (400 <= status <= 499 and status != 429):
         return False
     origin = exc.__cause__ if isinstance(exc.__cause__, ObserverRequestException) else exc
-    if isinstance(origin, (SSLError, ProxyError, RetryError)):
+    names = {c.__name__ for c in type(origin).__mro__ if c.__module__.startswith("requests.")}
+    if names & {"SSLError", "ProxyError", "RetryError"}:
         return False
     return (
         status == 429
         or status >= 500
-        or isinstance(origin, (Timeout, RequestsConnectionError, ChunkedEncodingError))
+        or not names.isdisjoint({"Timeout", "ConnectionError", "ChunkedEncodingError"})
     )
 
 
