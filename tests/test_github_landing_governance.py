@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T02:05:10Z",
+        "measured_at": "2026-12-23T10:30:47Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5258,6 +5258,391 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
                 "[get_orders]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_position_the_refresh_finds_cos"
+                "ts_one_try[LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_position_the_refresh_finds_cos"
+                "ts_one_try[PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reason_is_counted_without_the_"
+                "text_of_a_broker"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_rebuild_forgets_a_reverse_that"
+                "_is_gone[ledger change]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_rebuild_forgets_a_reverse_that"
+                "_is_gone[position closed]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[LIVE-a foreign price]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[LIVE-a position still open]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[LIVE-an old price]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[LIVE-another farm]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[LIVE-no entry slot]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[LIVE-the pause]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[PAPER-a foreign price]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[PAPER-a position still open]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[PAPER-an old price]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[PAPER-another farm]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[PAPER-no entry slot]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[PAPER-no read slots]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_refusal_before_the_line_keeps_"
+                "no_rest[PAPER-the pause]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_expires_during_the_res"
+                "t[LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_expires_during_the_res"
+                "t[PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_that_becomes_possible_"
+                "goes_with_the_first_price_after_the_rest[LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_that_becomes_possible_"
+                "goes_with_the_first_price_after_the_rest[PAPER]"
+            ),
+            "tests/test_item1621_reverse_retry_wait.py::test_an_unarmed_ibkr_route_costs_one_try",
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-an account was not read]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-closed in the ledger]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-cost check]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-coverage unknown]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-daily stop]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-error before the line]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-error in the quote]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-error in the refresh]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-exit reserve]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-green tape]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-halt]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-lane hold]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-low confidence]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-market clock]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-no quote]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-no read slots]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-not sent]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-not to borrow]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-not tradable]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-old quote]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-old row]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-open in the ledger]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-opposite pair]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-outdated scan]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-quarantine]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-scan replaced]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-shares without a stop]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-short-sale rule]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-sparse evidence]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[LIVE-wide quote]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-IBKR refuses]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-an account was not read]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-closed in the ledger]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-cost check]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-daily stop]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-error before the line]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-error in the quote]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-error in the refresh]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-exit reserve]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-market clock]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-no assignment]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-no size left]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-not sent]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-not to borrow]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-not tradable]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-open in the ledger]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-opposite pair]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-pause on the IBKR route]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-quarantine]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-short-sale rule]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_every_refusal_rests_five_seconds"
+                "[PAPER-wide quote]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_nothing_is_kept_of_a_reverse_tha"
+                "t_left[already in the journal-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_nothing_is_kept_of_a_reverse_tha"
+                "t_left[already in the journal-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_nothing_is_kept_of_a_reverse_tha"
+                "t_left[replaced-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_nothing_is_kept_of_a_reverse_tha"
+                "t_left[replaced-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_nothing_is_kept_of_a_reverse_tha"
+                "t_left[source gone-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_nothing_is_kept_of_a_reverse_tha"
+                "t_left[source gone-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_nothing_is_kept_of_a_reverse_tha"
+                "t_left[withdrawn-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_nothing_is_kept_of_a_reverse_tha"
+                "t_left[withdrawn-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_only_the_first_change_of_name_go"
+                "es_on_without_a_rest[HTB_REROUTED-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_only_the_first_change_of_name_go"
+                "es_on_without_a_rest[HTB_REROUTED-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_only_the_first_change_of_name_go"
+                "es_on_without_a_rest[REROUTED-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_only_the_first_change_of_name_go"
+                "es_on_without_a_rest[REROUTED-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_name_of_a_skipped_price_is_n"
+                "o_admission_skip_of_live"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_rest_of_one_reverse_does_not"
+                "_touch_another[LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_rest_of_one_reverse_does_not"
+                "_touch_another[PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_rest_runs_from_the_end_of_th"
+                "e_try[error-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_rest_runs_from_the_end_of_th"
+                "e_try[error-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_rest_runs_from_the_end_of_th"
+                "e_try[refused-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_rest_runs_from_the_end_of_th"
+                "e_try[refused-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_supervisor_keeps_the_rest_ov"
+                "er_a_rebuild_and_counts_both[error-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_supervisor_keeps_the_rest_ov"
+                "er_a_rebuild_and_counts_both[error-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_supervisor_keeps_the_rest_ov"
+                "er_a_rebuild_and_counts_both[refused-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_supervisor_keeps_the_rest_ov"
+                "er_a_rebuild_and_counts_both[refused-PAPER]"
             ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
@@ -9076,14 +9461,15 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
             " tests/test_item851_trim_close.py::test_live_restart_boundaries"
             " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
+            " tests/test_item1621_reverse_retry_wait.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "b435f829e2449657866c290ba7e3ce34dbc3e5b82829df962dea49a5137de541",
-        "delta_pairs_sha256": "0ee1e23aa250d0d7dfdcf27261e359ef6207c8da519ffbf88efafe69347f981f",
+        "junit_xml_sha256": "3a08a67aed621385599556721467fe1b6eb3e6caf799d63aa065f269ae2df515",
+        "delta_pairs_sha256": "c1557015e7c9ef831a65350f550121e50e771cb4b045c01fbc96ca3bc686feea",
     },
-    "pair_count": 10864,
-    "pairs_sha256": "9ec522f39467592cefdd0366a5bccab3173846fee7d33e832584725776f62b43",
-    "provenance_sha256": "fc3b2250d5777d51f6e142c758c218e03e55d8358fed5d09aabdb0b03d868583",
+    "pair_count": 10961,
+    "pairs_sha256": "93c04e8cf27b37d6739316793d3b926c6c84459680a4ac08081f792b966f54c0",
+    "provenance_sha256": "75470d2d68119c89079153c2e5772b75f2e7dd182ca9f300bb5c0a031eda7140",
 }
 
 

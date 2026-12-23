@@ -780,6 +780,9 @@ RECONCILE_ERROR_TEXT_MAX_CHARS = 240
 # supervisor is stopped or blocked, never that its reconcile is failing quietly.
 STATUS_HEARTBEAT_SECS = 5.0
 OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS = 60.0
+# Item 1621: how long a queued reverse rests after a refused try, and the name of that rest.
+REVERSE_RETRY_WAIT_SECS = 5.0
+REVERSE_RETRY_WAITING = "WAITING_AFTER_REFUSED_REVERSE"
 STOP_ATTACH_BACKOFF_BASE_SECS = 2.0
 STOP_ATTACH_BACKOFF_MAX_SECS = 60.0
 # Off-hours, a native stop the broker refuses as at-or-through its validation price (HTTP 422)
@@ -20810,6 +20813,52 @@ def _select_reverse_lane(
     return None, ("EXIT_RESERVE_EXHAUSTED" if any_breaker_ok else "BREAKER_TRIPPED")
 
 
+class ReverseRetries:
+    """Item 1621: the rest between two tries of a queued reverse, in memory only.
+
+    A refusal counts from the point where a try gets expensive (``costly``): on LIVE the scan
+    file, on PAPER the account refresh. A try that ends in an error always counts.
+    """
+
+    def __init__(self) -> None:
+        # By ``source_client_id``: no try before this monotonic time, and "has changed its name".
+        self.waits: dict[str, tuple[float, bool]] = {}
+        self.costly = False
+        self.tries: dict[str, int] = {}
+        self.skipped_prices = 0
+
+    def attempt(
+        self, sym: str, pending_reverses: dict[str, PendingReverseCandidate], **admission: Any
+    ) -> tuple[bool, str]:
+        """One price for the queued reverse of ``sym``: its admission, or nothing in the rest."""
+        source, reason = pending_reverses[sym].source_client_id, "ERROR"
+        self.costly = False
+        try:
+            dispatched, reason = admit_pending_reverse_on_tick(
+                pending_reverses=pending_reverses, retries=self, **admission
+            )
+            return dispatched, reason
+        finally:
+            if reason == REVERSE_RETRY_WAITING:
+                self.skipped_prices += 1
+            else:
+                renamed = "REROUTED_TO_" in reason
+                # Without the new name and without the error text a broker adds after a colon.
+                key = reason.split("_TO_")[0].split(":")[0]
+                self.tries[key] = self.tries.get(key, 0) + 1
+                until, was_renamed = self.waits.get(source, (0.0, False))
+                # The first change of name is no refusal: the new name is tried at once.
+                if (self.costly or reason == "ERROR") and (was_renamed or not renamed):
+                    until = time.monotonic() + REVERSE_RETRY_WAIT_SECS
+                self.waits[source] = (until, was_renamed or renamed)
+                self.forget_left(pending_reverses)
+
+    def forget_left(self, pending_reverses: Mapping[str, PendingReverseCandidate]) -> None:
+        """Drop the rest of every reverse that has left the queue, whichever way it left."""
+        queued = {item.source_client_id for item in pending_reverses.values()}
+        self.waits = {source: wait for source, wait in self.waits.items() if source in queued}
+
+
 def admit_pending_reverse_on_tick(
     *,
     farm: PaperFarmCoordinator,
@@ -20826,6 +20875,7 @@ def admit_pending_reverse_on_tick(
     coverage_snapshot: Mapping[str, Any] | None = None,
     ssr_active_symbols: Mapping[str, str] | None = None,
     status_buffer: LiveMTFSyncBuffer | None = None,
+    retries: ReverseRetries | None = None,
 ) -> tuple[bool, str]:
     """Consume a queued flatten-first reverse on a fresh tick with full Tier-0 safety gates."""
     sym = str(getattr(trade, "symbol", "") or "").strip().upper()
@@ -20886,6 +20936,9 @@ def admit_pending_reverse_on_tick(
     lock_snap = farm.symbol_lock.snapshot()
     if sym in guards or src_sym in guards or sym in lock_snap or src_sym in lock_snap:
         return False, "NOT_CONFIRMED_FLAT"
+    retries = retries or ReverseRetries()
+    if time.monotonic() < retries.waits.get(pending_rev.source_client_id, (0.0, False))[0]:
+        return False, REVERSE_RETRY_WAITING
 
     # Respect distinct LIVE external farm ownership before touching broker APIs (never self-lock).
     ext_active, ext_owner = _has_live_external_farm_owner(farm, now)
@@ -20977,6 +21030,7 @@ def admit_pending_reverse_on_tick(
                 return False, early_reason
 
     # Read once per venue. Live must prove freshness before spending broker read slots.
+    retries.costly = is_live_farm
     scan_path = manifest_dir / "live_whole_market_movers_manifest.json"
     reverse_scan_sig = _scan_signature(scan_path) if is_live_farm else None
     scan_doc = (_read_json_mapping(scan_path) or {}) if is_live_farm else {}
@@ -21007,6 +21061,7 @@ def admit_pending_reverse_on_tick(
     # slots on every lane or is not made (Item 835); without it nothing is admitted.
     if not take_admission_refresh_slots(farm, now.timestamp(), f"the reverse into {sym}"):
         return False, "ADMISSION_REFRESH_DEFERRED"
+    retries.costly = True
     positions = refresh_accounts(farm, now, session, publish=False) or {}
     lock_snap_live = farm.symbol_lock.snapshot()
     if (
@@ -23162,6 +23217,7 @@ def run_execution(
     tick_admission_skips: dict[str, int] = {}
     tca_calibration_block_reason: str | None = None
     pending_reverses: dict[str, PendingReverseCandidate] = {}
+    reverse_retries = ReverseRetries()
     reentry_cooldowns: dict[str, RapidReentryCooldown] = {}
     attempts: set[str] = set()
     last_feed_trade: dict[DataFeed, datetime] = {}
@@ -23901,6 +23957,7 @@ def run_execution(
             )
             if not is_live:
                 _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
+            reverse_retries.forget_left(pending_reverses)
             for g_sym, guard in guards.items():
                 row_meta = rows_map.get(g_sym) if rows_map else None
                 if isinstance(row_meta, dict):
@@ -24379,6 +24436,7 @@ def run_execution(
                 )
                 if not is_live:
                     _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
+                reverse_retries.forget_left(pending_reverses)
             cached_ledger_sig = ledger_sig_before
             # What a rebuild could not resolve is looked at again after a pause, not on every
             # tick: a position that is not eligible after REBUILD_RETRY_HOLD_SECS, a fill
@@ -24655,6 +24713,8 @@ def run_execution(
             "reverse_candidates": reverse_candidates,
             "pending_reverse_queue": [p.to_dict() for _, p in sorted(pending_reverses.items())],
             "pending_reverse_count": len(pending_reverses),
+            "pending_reverse_tries_by_reason": dict(sorted(reverse_retries.tries.items())),
+            "pending_reverse_prices_skipped_in_wait": reverse_retries.skipped_prices,
             "reentry_cooldowns": {
                 s: c.to_dict(now_utc=now_report) for s, c in sorted(reentry_cooldowns.items())
             },
@@ -26022,7 +26082,9 @@ def run_execution(
                 _record_tick_skip(halt_reason or "TRADING_STATUS_HALTED")
             return
         if sym in pending_reverses:
-            dispatched, _rev_reason = admit_pending_reverse_on_tick(
+            dispatched, _rev_reason = reverse_retries.attempt(
+                sym,
+                pending_reverses,
                 farm=farm,
                 manifest_dir=evidence_dir,
                 data=data,
@@ -26030,7 +26092,6 @@ def run_execution(
                 feed=feed,
                 session=session,
                 guards=guards,
-                pending_reverses=pending_reverses,
                 reentry_cooldowns=reentry_cooldowns,
                 coverage_snapshot=coverage_summary,
                 ssr_active_symbols=ssr_active_symbols,
