@@ -4618,6 +4618,14 @@ def test_the_process_loads_the_source_tree_of_the_running_program(
 _SLEEPS = _program("print('up', file=sys.stderr, flush=True)\ntime.sleep(60)")
 
 
+def _is_gone(process: Path) -> bool:
+    """Whether a process under ``/proc`` has ended; it can vanish between two looks."""
+    try:
+        return "State:\tZ" in (process / "status").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
 def _scratch_dirs() -> set[Path]:
     return set(Path(tempfile.gettempdir()).glob("tier0-scan-merit-*"))
 
@@ -4665,7 +4673,7 @@ execution._evaluate_promotion_apart({{}}, pathlib.Path({str(tmp_path)!r}), prior
         assert child.is_dir()
         main.kill()
         main.wait()
-        assert _until(lambda: not child.is_dir() or "State:\tZ" in (child / "status").read_text())
+        assert _until(lambda: _is_gone(child))
     finally:
         main.kill()
 
