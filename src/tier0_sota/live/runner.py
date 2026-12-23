@@ -26,6 +26,7 @@ import uuid
 import weakref
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
@@ -1155,7 +1156,7 @@ def _build_exit_context_tuple(
     data: Any,
     synthetic: bool,
     lock_attempts: int | None = None,
-    unread_quote_out: list[_OwnedExitAwaitsCausalQuote] | None = None,
+    unread_quote_out: _UnreadQuote | None = None,
     deadline_mono: float | None = None,
 ) -> tuple:
     """Resolve decision benchmark and causal arrival midpoint for an owned exit order.
@@ -1211,10 +1212,10 @@ def _build_exit_context_tuple(
     mid = None
     answered: list[bool] = []
     try:
-        if session == "RTH" and getattr(lane, "environment", None) == "PAPER":
+        if unread_quote_out and not unread_quote_out.wait_over and session == "RTH":
             # The newest quote of the last 5 s is also the newest of the last 60 s, and it is read
             # much faster for a busy name. A fault here raises: the longer request is not sent.
-            mid = midpoint_asof(data, order.symbol, ref_ts, answered_out=answered)
+            mid = midpoint_asof(data, order.symbol, ref_ts)
         if mid is None:
             mid = midpoint_asof(
                 data,
@@ -1226,15 +1227,12 @@ def _build_exit_context_tuple(
             )
     except ObserverRequestException as exc:
         if (
-            unread_quote_out is not None
+            unread_quote_out
+            and unread_quote_out.wait_over
             and fair_read
             and _quote_was_cut_off(exc, answered=bool(answered))
         ):
-            unread_quote_out.append(
-                _OwnedExitAwaitsCausalQuote(
-                    str(exc), ref_ts=ref_ts, context_without_arrival=_context(None)
-                )
-            )
+            unread_quote_out.context = _OwnedExitMissingCausalQuoteContext(_context(None))
         raise
     if mid is None:
         oid = str(getattr(order, "id", "") or "")
@@ -1304,6 +1302,19 @@ class _OwnedExitMissingCausalQuoteContext(tuple):
         inst = super().__new__(cls, ctx)
         inst.owner_cid = owner_cid if owner_cid is not None else getattr(ctx, "owner_cid", None)
         return inst
+
+
+@dataclass
+class _UnreadQuote:
+    """What ``reconcile_fills`` hands down for an exit of a PAPER lane.
+
+    While its fill may still wait, the last 5 s of quotes are asked first. For a quiet name that
+    can use up the time the 60 s request needs, so only a run with ``wait_over``, which asks what
+    every other caller asks, leaves a ``context`` to book when the quote could not be read.
+    """
+
+    wait_over: bool
+    context: _OwnedExitMissingCausalQuoteContext | None = None
 
 
 # How long an owned exit may wait for its causal arrival quote before it is recorded without
@@ -1909,7 +1920,7 @@ def exit_context(
     duckdb_lock_attempts: int | None = None,
     return_deferred_sentinel: Literal[True],
     return_parent_404_sentinel: bool = False,
-    unread_quote_out: list[_OwnedExitAwaitsCausalQuote] | None = None,
+    unread_quote_out: _UnreadQuote | None = None,
 ) -> (
     tuple
     | _ExitContextDeferred
@@ -1941,7 +1952,7 @@ def exit_context(
     duckdb_lock_attempts: int | None = None,
     return_deferred_sentinel: bool = False,
     return_parent_404_sentinel: bool = False,
-    unread_quote_out: list[_OwnedExitAwaitsCausalQuote] | None = None,
+    unread_quote_out: _UnreadQuote | None = None,
 ) -> (
     tuple
     | _ExitContextDeferred
@@ -4456,8 +4467,8 @@ def reconcile_fills(
       After that it is recorded with a NULL arrival price, NULL IS figures and
       ``causal_quote_status`` as provenance: never with a later quote, and never dropped.
       ``now_utc`` is the clock of that window (the wall clock when omitted). On a PAPER lane a
-      quote request that was cut off, given a fair time to read, waits and is recorded the same
-      way under ``CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE`` (``_quote_was_cut_off``).
+      quote request that was cut off, given a fair time to read, waits as long from the fill on
+      and is then recorded under ``CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE`` (``_UnreadQuote``).
     * An owned fill whose ``paper_tca_fills`` insert raises a DuckDB integrity or data error
       (``duckdb.IntegrityError`` / ``duckdb.DataError``: a constraint conflict, a value the
       column cannot hold) is parked as an open ``integrity_error_parked`` fault with its full
@@ -4807,7 +4818,11 @@ def reconcile_fills(
                         cached_ctx = exit_ctx_cache[oid_cache_key]
                         exit_ctx_cache_hits += 1
                     else:
-                        unread_quote: list[_OwnedExitAwaitsCausalQuote] = []
+                        # From the fill on: before it, an exit may have rested for long.
+                        fill_at = _aware_utc_or_none(fill.get("transaction_time"))
+                        asked_at = _aware_utc_or_none(now_utc or datetime.now(UTC))
+                        age = (asked_at - fill_at).total_seconds() if asked_at and fill_at else 0.0
+                        unread_quote = _UnreadQuote(age > max(0.0, causal_quote_grace_secs))
                         try:
                             exit_ctx = exit_context(
                                 lane,
@@ -4836,13 +4851,9 @@ def reconcile_fills(
                             if exit_ctx is None:
                                 raise  # inside the grace window: keep waiting for the quote
                         except ObserverRequestException as read_exc:
-                            if not unread_quote:
-                                raise  # another request, not merely cut off, or no fair time
-                            exit_ctx = _missing_causal_quote_context(
-                                unread_quote[0], now_utc=now_utc, grace_secs=causal_quote_grace_secs
-                            )
+                            exit_ctx = unread_quote.context
                             if exit_ctx is None:
-                                raise  # inside the grace window: keep waiting for the quote
+                                raise  # may still wait, not merely cut off, or no fair time
                             exit_ctx.causal_quote_status = CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
                             # Only the mark this very fault left: an older one is another object.
                             _clear_handled_observer_failure(data, exc=read_exc)
