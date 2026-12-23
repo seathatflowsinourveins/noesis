@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T02:19:01Z",
+        "measured_at": "2026-12-23T02:41:18Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5175,6 +5175,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_is_not_a_cut_off_request_never_books_the_exit[proxy]"
             ),
             (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_first_requ"
+                "est_that_was_never_sent_waits"
+            ),
+            (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_lane_that_"
                 "is_not_paper_keeps_its_exception_and_its_order_of_events[LIVE-missing]"
             ),
@@ -5228,12 +5232,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_up_before_the_quote_was_asked_proves_nothing_and_waits[short-tail]"
             ),
             (
-                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slow_empty"
-                "_answer_to_the_exit_itself_leaves_the_tail_for_the_next_request[False]"
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_af"
+                "ter_the_exits_own_empty_answer_books_it[60-s-not-sent]"
             ),
             (
-                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slow_empty"
-                "_answer_to_the_exit_itself_leaves_the_tail_for_the_next_request[True]"
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_af"
+                "ter_the_exits_own_empty_answer_books_it[60-s-timed-out]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_af"
+                "ter_the_exits_own_empty_answer_books_it[trade-not-sent]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_of"
@@ -5254,6 +5262,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_zero_fill_"
                 "price_is_refused_and_never_replaced"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_after_an_emp"
+                "ty_answer_every_other_fault_still_waits[403-clock-out]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_after_an_emp"
+                "ty_answer_every_other_fault_still_waits[403]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_after_an_emp"
+                "ty_answer_every_other_fault_still_waits[certificate]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_after_an_emp"
+                "ty_answer_every_other_fault_still_waits[no-connection]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_an_older_mar"
@@ -9041,12 +9065,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             'R/new.xml"; } > .github/test-durations-delta.xml'
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "0404222c85afe0cc058003d88fa19c26411252a86840285bf1e603b2d4d6d893",
-        "delta_pairs_sha256": "a4a455a6c748d301fe3bebb9ee71998899b3b488c3d627bff7d013914bb1e749",
+        "junit_xml_sha256": "bb58d5b32b105bfeecbb6e0c75a43fdc1e27b3cd9d1433f20aab9834f43bfa59",
+        "delta_pairs_sha256": "f6a1d4a29606025c999395d729ce21139471f82af24d601601d0d0cdb025d35b",
     },
-    "pair_count": 10775,
-    "pairs_sha256": "40213ec6f0bbe4993859b8c13370ecee159b806805c07343675e9f1e758d7114",
-    "provenance_sha256": "56e37acc60334318dc2a4530e3e1ee4600481ef82fdfd9a23917e02246242e89",
+    "pair_count": 10781,
+    "pairs_sha256": "ec6820ce753b9135c9204300e9b730ec5b348706c795a79b0d5ebb5e6b303e58",
+    "provenance_sha256": "35f948b5d140b66e2a1ce4376a43204e6b0f22744edb7809aba55e0cbd44dfb9",
 }
 
 
