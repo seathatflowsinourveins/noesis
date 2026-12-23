@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T10:30:47Z",
+        "measured_at": "2026-12-23T11:28:43Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5260,6 +5260,30 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "[get_orders]"
             ),
             (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_change_of_name_alone_is_no_res"
+                "t[1-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_change_of_name_alone_is_no_res"
+                "t[1-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_change_of_name_alone_is_no_res"
+                "t[2-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_change_of_name_alone_is_no_res"
+                "t[2-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_cheap_refusal_before_the_send_"
+                "is_no_rest[LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_cheap_refusal_before_the_send_"
+                "is_no_rest[PAPER]"
+            ),
+            (
                 "tests/test_item1621_reverse_retry_wait.py::test_a_position_the_refresh_finds_cos"
                 "ts_one_try[LIVE]"
             ),
@@ -5340,12 +5364,52 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "t[PAPER]"
             ),
             (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_sent_after_a_rest_is_c"
+                "ounted_once[0-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_sent_after_a_rest_is_c"
+                "ounted_once[0-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_sent_after_a_rest_is_c"
+                "ounted_once[1-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_sent_after_a_rest_is_c"
+                "ounted_once[1-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_sent_after_a_rest_is_c"
+                "ounted_once[3-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_sent_after_a_rest_is_c"
+                "ounted_once[3-PAPER]"
+            ),
+            (
                 "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_that_becomes_possible_"
                 "goes_with_the_first_price_after_the_rest[LIVE]"
             ),
             (
                 "tests/test_item1621_reverse_retry_wait.py::test_a_reverse_that_becomes_possible_"
                 "goes_with_the_first_price_after_the_rest[PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_an_error_begins_a_rest_only_if_t"
+                "he_reverse_stays[after the send-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_an_error_begins_a_rest_only_if_t"
+                "he_reverse_stays[after the send-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_an_error_begins_a_rest_only_if_t"
+                "he_reverse_stays[before the send-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_an_error_begins_a_rest_only_if_t"
+                "he_reverse_stays[before the send-PAPER]"
             ),
             "tests/test_item1621_reverse_retry_wait.py::test_an_unarmed_ibkr_route_costs_one_try",
             (
@@ -5643,6 +5707,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1621_reverse_retry_wait.py::test_the_supervisor_keeps_the_rest_ov"
                 "er_a_rebuild_and_counts_both[refused-PAPER]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_supervisor_keeps_the_rest_ov"
+                "er_a_rebuild_and_counts_both[sent-LIVE]"
+            ),
+            (
+                "tests/test_item1621_reverse_retry_wait.py::test_the_supervisor_keeps_the_rest_ov"
+                "er_a_rebuild_and_counts_both[sent-PAPER]"
             ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
@@ -9464,12 +9536,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1621_reverse_retry_wait.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "3a08a67aed621385599556721467fe1b6eb3e6caf799d63aa065f269ae2df515",
-        "delta_pairs_sha256": "c1557015e7c9ef831a65350f550121e50e771cb4b045c01fbc96ca3bc686feea",
+        "junit_xml_sha256": "7614a9dc7e9fa58823f3146763a29961e2e8c441367867c23ab198b49f917471",
+        "delta_pairs_sha256": "f763dae2a1a87194a2fff4f79b5e5ca4250d91255b93fd031f630aebc081857c",
     },
-    "pair_count": 10961,
-    "pairs_sha256": "93c04e8cf27b37d6739316793d3b926c6c84459680a4ac08081f792b966f54c0",
-    "provenance_sha256": "75470d2d68119c89079153c2e5772b75f2e7dd182ca9f300bb5c0a031eda7140",
+    "pair_count": 10979,
+    "pairs_sha256": "b91fdd82995a271503e2fe0a62dbc94bc791c2f2433511e55866bad106b4e48e",
+    "provenance_sha256": "4568a900293ee5887cdf8bf477a0a91e0d849fe4a8be30a3745cfc4f3d903166",
 }
 
 

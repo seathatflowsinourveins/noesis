@@ -124,6 +124,11 @@ class _Book:
         session = "OVERNIGHT" if self.night else "RTH"
         return _reverse(self.lane.account, self.start, source, symbol, session=session, **changes)
 
+    @property
+    def waits(self) -> tuple[int, int]:
+        """The rests begun, and the reverses sent after at least one."""
+        return self.retries.waits_begun, self.retries.sent_after_wait
+
     def _count_calls(self) -> None:
         def counted(kind: str, real: Any) -> Any:
             def call(*args: Any, **kwargs: Any) -> Any:
@@ -527,6 +532,7 @@ def test_every_refusal_rests_five_seconds(
     key = "ERROR" if reason.endswith("Error") else reason
     assert book.retries.tries == {key: 1 + tries}
     assert book.retries.skipped_prices == 59 + tries
+    assert book.waits == (1 + tries, 0)
     assert not [call for sim in book.sims.values() for call in sim.calls("submit_order")]
 
 
@@ -596,6 +602,7 @@ def test_a_refusal_before_the_line_keeps_no_rest(
         assert book.price() == reason
         assert not book.cost["request"] and not book.cost["quote"] and not book.cost["ledger"]
     assert book.retries.tries == {reason: 12} and book.retries.skipped_prices == 0
+    assert book.waits == (0, 0)
 
 
 @pytest.mark.parametrize("side", _BOTH)
@@ -676,6 +683,73 @@ def test_a_reverse_expires_during_the_rest(
     assert not book.queue and not book.retries.waits
 
 
+# --- how many rests there were, and what came of them ---------------------------------------
+
+
+@pytest.mark.parametrize("side", _BOTH)
+@pytest.mark.parametrize("rests", [0, 1, 3])
+def test_a_reverse_sent_after_a_rest_is_counted_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, rests: int
+) -> None:
+    book = _Book(tmp_path, monkeypatch, side)
+    book.spread = 9.0
+    refused = book.prices([5.0 * i for i in range(rests)])
+    assert refused == ["QUOTE_MICROSTRUCTURE_REJECTED"] * rests and book.waits == (rests, 0)
+    book.spread = 0.01
+    assert book.prices([5.0 * rests]) == ["AUTO_REVERSE_DISPATCHED"]
+    # The send sets no rest of its own.
+    assert book.waits == (rests, int(rests > 0))
+
+
+@pytest.mark.parametrize("side", _BOTH)
+def test_a_cheap_refusal_before_the_send_is_no_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    book = _Book(tmp_path, monkeypatch, side)
+    _paused(book)
+    assert book.prices([1.0]) == ["OPPOSITE_SIDE_COOLDOWN_ACTIVE"]
+    assert book.prices([61.0]) == ["AUTO_REVERSE_DISPATCHED"] and book.waits == (0, 0)
+
+
+@pytest.mark.parametrize("side", _BOTH)
+@pytest.mark.parametrize("sent", [False, True], ids=["before the send", "after the send"])
+def test_an_error_begins_a_rest_only_if_the_reverse_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, sent: bool
+) -> None:
+    book = _Book(tmp_path, monkeypatch, side)
+    real = ex._submit_supervised_entry
+
+    def submit(*args: Any, **kwargs: Any) -> Any:
+        if sent:
+            real(*args, **kwargs)
+        return _raises()
+
+    monkeypatch.setattr(ex, "_submit_supervised_entry", submit)
+    assert book.price() == "RuntimeError" and book.retries.tries == {"ERROR": 1}
+    assert bool(book.queue) is not sent and book.waits == (int(not sent), 0)
+
+
+@pytest.mark.parametrize("side", _BOTH)
+@pytest.mark.parametrize("changes", [1, 2])
+def test_a_change_of_name_alone_is_no_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, changes: int
+) -> None:
+    book = _Book(tmp_path, monkeypatch, side)
+    path = {"NVDA": "NVDS", "NVDS": "SQQQ"} if changes == 2 else {"NVDA": "NVDS"}
+
+    def resolve(candidate: Any, **how: Any) -> tuple[str, str, str]:
+        name = candidate["reverse_symbol"]
+        return (path.get(name, name) if "ssr_active" in how else name), "SHORT", "DIRECT_SHORT_ETB"
+
+    monkeypatch.setattr(ex, "resolve_reverse_candidate_for_session", resolve)
+    assert book.prices([0.0]) == ["REROUTED_TO_NVDS"] and book.waits == (0, 0)
+    if changes == 2:
+        assert book.prices([0.0], "NVDS") == ["REROUTED_TO_SQQQ"] and book.waits == (1, 0)
+    (name,) = book.queue
+    assert book.prices([5.0], name) == ["AUTO_REVERSE_DISPATCHED"]
+    assert book.waits == (changes - 1, changes - 1)
+
+
 # --- a change of name -----------------------------------------------------------------------
 
 
@@ -743,6 +817,8 @@ def test_the_rest_of_one_reverse_does_not_touch_another(
     book.spread = 0.01
     assert book.prices([7.0], "AMD") == ["AUTO_REVERSE_DISPATCHED"]
     assert list(book.queue) == ["NVDA"] and set(book.retries.waits) == {"owner-1"}
+    # Two rests of NVDA and one of AMD, which alone was sent.
+    assert book.waits == (3, 1)
     assert book.prices([9.99]) == [_WAITING]
 
 
@@ -774,20 +850,24 @@ def test_nothing_is_kept_of_a_reverse_that_left(
         book.queue["NVDA"] = book.reverse("owner-2")
         # The new reverse is tried at once, and only its own rest is kept.
         assert book.prices([0.1]) == ["QUOTE_MICROSTRUCTURE_REJECTED"]
-        assert set(book.retries.waits) == {"owner-2"}
+        assert set(book.retries.waits) == {"owner-2"} and book.waits == (2, 0)
+        # What the reverse before it waited is no rest of this one's own.
+        book.queue["NVDA"], book.spread = book.reverse("owner-3"), 0.01
+        assert book.prices([0.2]) == ["AUTO_REVERSE_DISPATCHED"] and book.waits == (2, 0)
         return
-    assert not book.queue and not book.retries.waits
+    assert not book.queue and not book.retries.waits and book.waits == (1, 0)
 
 
 # --- the supervisor -------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("side", _BOTH)
-@pytest.mark.parametrize("fault", [False, True], ids=["refused", "error"])
+@pytest.mark.parametrize("then", ["refused", "error", "sent"])
 def test_the_supervisor_keeps_the_rest_over_a_rebuild_and_counts_both(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, fault: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, then: str
 ) -> None:
-    live = side == "LIVE"
+    """The rest of a refusal or an error outlasts a rebuild, and so does what a send counts."""
+    live, fault, sent = side == "LIVE", then == "error", then == "sent"
     now = _START
     asked: list[str] = []
     seen: dict[str, Any] = {}
@@ -799,11 +879,13 @@ def test_the_supervisor_keeps_the_rest_over_a_rebuild_and_counts_both(
             asked.append("AMD")
             if fault:
                 raise ConnectionError("made-up quote fault")
-        wide = SimpleNamespace(
-            bid_price=100.0, ask_price=109.0, bid_size=1, ask_size=1, timestamp=now
+        ask = 100.01 if sent and len(asked) > 1 else 109.0
+        answer = SimpleNamespace(
+            bid_price=100.0, ask_price=ask, bid_size=1, ask_size=1, timestamp=now
         )
-        return dict.fromkeys(wanted, wide)
+        return dict.fromkeys(wanted, answer)
 
+    good = {"admitted": True, "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID"}
     reconcile = ex.reconcile_closed_guards_for_reverse_and_reentry
 
     def rebuilt(farm: Any, **kwargs: Any) -> Any:
@@ -811,12 +893,12 @@ def test_the_supervisor_keeps_the_rest_over_a_rebuild_and_counts_both(
         return reconcile(farm, **kwargs)
 
     monkeypatch.setattr(ex, "reconcile_closed_guards_for_reverse_and_reentry", rebuilt)
-    monkeypatch.setattr(ex, "evaluate_mtf_decisive_entry", lambda *_a, **_k: {"admitted": True})
+    monkeypatch.setattr(ex, "evaluate_mtf_decisive_entry", lambda *_a, **_k: dict(good))
 
     def queue_and_price(ctx: Any) -> None:
         account = tiers._LIVE_ACCOUNT if live else "ALPACA_PA1"
         seen["queue"]["AMD"] = _reverse(account, now, "owner-9", "AMD")
-        for _ in range(4):
+        for _ in range(1 if sent else 4):
             ctx.sip.deliver("AMD", "100.00", now)
         seen["before"] = seen["rebuilds"]
         _touch_a_ledger(ctx)
@@ -844,9 +926,16 @@ def test_the_supervisor_keeps_the_rest_over_a_rebuild_and_counts_both(
             get_stock_latest_quote=quote, get_stock_latest_trade=lambda _request: {}
         ),
         scan_doc={"generated_at_utc": now.isoformat(), "entries": []},
-        constants={"LEDGER_REBUILD_MIN_INTERVAL_SECS": 0.0},
+        constants={"LEDGER_REBUILD_MIN_INTERVAL_SECS": 0.0}
+        | ({"REVERSE_RETRY_WAIT_SECS": 0.0} if sent else {}),
         now_utc=now,
     )
+    assert run.status["pending_reverse_waits_begun"] == 1
+    assert run.status["pending_reverses_sent_after_wait"] == int(sent)
+    if sent:
+        assert run.status["pending_reverse_tries_by_reason"]["AUTO_REVERSE_DISPATCHED"] == 1
+        assert run.status["pending_reverse_count"] == 0
+        return
     assert asked == ["AMD"]
     reason = "ERROR" if fault else "QUOTE_MICROSTRUCTURE_REJECTED"
     assert run.status["pending_reverse_tries_by_reason"] == {reason: 1}

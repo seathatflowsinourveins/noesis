@@ -20826,12 +20826,15 @@ class ReverseRetries:
         self.costly = False
         self.tries: dict[str, int] = {}
         self.skipped_prices = 0
+        self.waits_begun = 0
+        self.sent_after_wait = 0
 
     def attempt(
         self, sym: str, pending_reverses: dict[str, PendingReverseCandidate], **admission: Any
     ) -> tuple[bool, str]:
         """One price for the queued reverse of ``sym``: its admission, or nothing in the rest."""
         source, reason = pending_reverses[sym].source_client_id, "ERROR"
+        dispatched = False
         self.costly = False
         try:
             dispatched, reason = admit_pending_reverse_on_tick(
@@ -20847,11 +20850,15 @@ class ReverseRetries:
                 key = reason.split("_TO_")[0].split(":")[0]
                 self.tries[key] = self.tries.get(key, 0) + 1
                 until, was_renamed = self.waits.get(source, (0.0, False))
+                self.sent_after_wait += dispatched and until > 0.0
                 # The first change of name is no refusal: the new name is tried at once.
-                if (self.costly or reason == "ERROR") and (was_renamed or not renamed):
+                rests = (self.costly or reason == "ERROR") and (was_renamed or not renamed)
+                if rests:
                     until = time.monotonic() + REVERSE_RETRY_WAIT_SECS
                 self.waits[source] = (until, was_renamed or renamed)
                 self.forget_left(pending_reverses)
+                # A try that took the reverse out of the queue, a send above all, begins no rest.
+                self.waits_begun += rests and source in self.waits
 
     def forget_left(self, pending_reverses: Mapping[str, PendingReverseCandidate]) -> None:
         """Drop the rest of every reverse that has left the queue, whichever way it left."""
@@ -24715,6 +24722,8 @@ def run_execution(
             "pending_reverse_count": len(pending_reverses),
             "pending_reverse_tries_by_reason": dict(sorted(reverse_retries.tries.items())),
             "pending_reverse_prices_skipped_in_wait": reverse_retries.skipped_prices,
+            "pending_reverse_waits_begun": reverse_retries.waits_begun,
+            "pending_reverses_sent_after_wait": reverse_retries.sent_after_wait,
             "reentry_cooldowns": {
                 s: c.to_dict(now_utc=now_report) for s, c in sorted(reentry_cooldowns.items())
             },
