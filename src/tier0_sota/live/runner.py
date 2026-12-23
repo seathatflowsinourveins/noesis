@@ -817,26 +817,28 @@ def _has_fair_read_time(data: Any, deadline_mono: float | None) -> bool:
     )
 
 
-def _quote_was_cut_off(exc: ObserverRequestException) -> bool:
+def _quote_was_cut_off(exc: ObserverRequestException, *, answered: bool) -> bool:
     """Whether ``exc`` lets an exit be booked without its price: the transport had the request and
     the line failed (a timeout, a broken connection, HTTP 429 or 5xx).
 
     Booking is final and putting off is not, so this is narrower than
     ``_is_transient_reconcile_observer_error``: it needs the observer adapter's own note that
     it handed the request over, and a refusal (4xx) whose body was cut off stays a refusal.
+
+    ``answered``: the exit's own first request came back with nothing usable. A timeout of its
+    next one then counts without the note as well: every later run would end the same way.
     """
     status = getattr(exc, "observer_sent_status", None)
+    cut_off = {"Timeout", "ConnectionError", "ChunkedEncodingError"}
+    if status is None and answered:
+        status, cut_off = 0, {"Timeout"}
     if status is None or (400 <= status <= 499 and status != 429):
         return False
     origin = exc.__cause__ if isinstance(exc.__cause__, ObserverRequestException) else exc
     names = {c.__name__ for c in type(origin).__mro__ if c.__module__.startswith("requests.")}
     if names & {"SSLError", "ProxyError", "RetryError"}:
         return False
-    return (
-        status == 429
-        or status >= 500
-        or not names.isdisjoint({"Timeout", "ConnectionError", "ChunkedEncodingError"})
-    )
+    return status == 429 or status >= 500 or not names.isdisjoint(cut_off)
 
 
 def midpoint_asof(
@@ -1200,12 +1202,13 @@ def _build_exit_context_tuple(
     # Judged once, before the first request: what the exit's own requests then take of the slice
     # they would take in every later run too, and waiting for a better one would never end.
     fair_read = _has_fair_read_time(data, deadline_mono)
-    mid = None
+    mid, answered = None, False
     try:
         if session == "RTH" and getattr(lane, "environment", None) == "PAPER":
             # The newest quote of the last 5 s is also the newest of the last 60 s, and it is read
             # much faster for a busy name. A fault here raises: the longer request is not sent.
             mid = midpoint_asof(data, order.symbol, ref_ts)
+            answered = True
         if mid is None:
             mid = midpoint_asof(
                 data,
@@ -1215,7 +1218,11 @@ def _build_exit_context_tuple(
                 rth_quote_lookback_secs=60,
             )
     except ObserverRequestException as exc:
-        if unread_quote_out is not None and fair_read and _quote_was_cut_off(exc):
+        if (
+            unread_quote_out is not None
+            and fair_read
+            and _quote_was_cut_off(exc, answered=answered)
+        ):
             unread_quote_out.append(
                 _OwnedExitAwaitsCausalQuote(
                     str(exc), ref_ts=ref_ts, context_without_arrival=_context(None)

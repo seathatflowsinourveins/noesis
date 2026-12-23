@@ -3397,42 +3397,110 @@ def test_item1616_a_timeout_of_the_5_s_request_is_the_one_that_counts(
     assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
 
 
-@pytest.mark.parametrize("sent", [True, False])
-def test_item1616_a_slow_empty_answer_to_the_exit_itself_leaves_the_tail_for_the_next_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sent: bool
+@pytest.mark.parametrize("case", ["60-s-timed-out", "60-s-not-sent", "trade-not-sent"])
+def test_item1616_a_timeout_after_the_exits_own_empty_answer_books_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """The 5 s answer took the slice. A 60 s request cut off in the tail counts: it would get no
-    more in any later run. One that was never sent does not."""
+    """An empty answer took the slice. The next request, cut off or never sent, would get no more
+    in any later run: the exit does not wait for ever."""
     lane, _broker = _birk_lane_rth_exit(tmp_path)
     now = _stopped_clock(monkeypatch)
+    slow = timedelta(seconds=60 if case == "trade-not-sent" else 5)
 
     def _quotes(start: datetime, end: datetime) -> Any:
-        if end - start > timedelta(seconds=5):
+        if end - start > slow:
             return _read_timeout()
-        # The 5 s answer itself arrives in time; what is left is gone when the 60 s are asked.
-        now[0] = wire.cycle.deadline - 0.2
+        if end - start == slow:
+            now[0] = wire.cycle.deadline - 0.2
         return _Wire.NONE
 
-    wire = _Wire(monkeypatch, _quotes)
-    kw: dict[str, Any] = {"now_utc": RTH_REF_TS + _m(36)}
-    if sent:
-        assert runner.reconcile_fills(lane, wire.data, **kw) == 2
-        assert wire.log == [_FIRST, _LONG] and wire.cycle.failure is None
-        exit_row = _tca(lane.duckdb_path)["ex-birk-out"]
-        assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
-        return
-    ask = wire.data.get_stock_quotes
-
-    def _late(request: Any) -> Any:
-        if wire.log:  # preparing the second request takes the rest of the slice
-            now[0] = wire.cycle.deadline
-        return ask(request)
-
-    monkeypatch.setattr(wire.data, "get_stock_quotes", _late)
-    with pytest.raises(requests.Timeout, match="deadline expired"):
+    wire = _Wire(monkeypatch, _quotes, _read_timeout())
+    if case != "60-s-timed-out":
+        _run_out_before_the_next_request(monkeypatch, wire, now, after=slow)
+    kw: dict[str, Any] = {"now_utc": RTH_REF_TS + timedelta(seconds=300)}
+    with pytest.raises(requests.Timeout):  # inside the 300 s it waits like any other
         runner.reconcile_fills(lane, wire.data, **kw)
-    assert wire.log == [_FIRST]
+    asked = [_FIRST, _LONG][: 1 if case == "60-s-not-sent" else 2]
+    assert wire.log == asked and _tca_ids(lane.duckdb_path) == ["ex-birk-in"]
+
+    wire.fresh_cycle()
+    wire.log.clear()
+    kw["now_utc"] = RTH_REF_TS + _m(36)
+    assert runner.reconcile_fills(lane, wire.data, **kw) == 2
+    assert wire.log == asked and wire.cycle.failure is None
+    exit_row = _tca(lane.duckdb_path)["ex-birk-out"]
+    assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
+    assert exit_row["arrival_price"] is None
+
+
+def _run_out_before_the_next_request(
+    monkeypatch: pytest.MonkeyPatch, wire: _Wire, now: list[float], *, after: timedelta | None
+) -> None:
+    """The slice ends while the request after the ``after`` one (``None``: the first) is made."""
+    for name in ("get_stock_quotes", "get_stock_trades"):
+        ask = getattr(wire.data, name)
+
+        def _late(request: Any, _ask: Any = ask) -> Any:
+            asked = timedelta(seconds=wire.log[-1][1]) if wire.log else None
+            if asked == after:
+                now[0] = wire.cycle.deadline
+            return _ask(request)
+
+        monkeypatch.setattr(wire.data, name, _late)
+
+
+def _certificate_fault_after_a_timeout() -> Exception:
+    """The adapter reports it as a plain timeout, for the timeout behind it."""
+    reason = urllib3.exceptions.SSLError("certificate has expired")
+    reason.__cause__ = TimeoutError("timed out")
+    fault = _before_it_was_sent(reason)
+    fault.__cause__ = reason
+    return fault
+
+
+_AFTER_AN_EMPTY_ANSWER: dict[str, tuple[Any, type[Exception]]] = {
+    "403": (403, requests.HTTPError),
+    "403-clock-out": (403, requests.Timeout),
+    "certificate": (_certificate_fault_after_a_timeout(), requests.Timeout),
+    "no-connection": (
+        _before_it_was_sent(urllib3.exceptions.ProtocolError("connection refused")),
+        requests.ConnectionError,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_AFTER_AN_EMPTY_ANSWER))
+def test_item1616_after_an_empty_answer_every_other_fault_still_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    lane, _broker = _birk_lane_rth_exit(tmp_path)
+    now = _stopped_clock(monkeypatch)
+    answer, kind = _AFTER_AN_EMPTY_ANSWER[case]
+
+    def _quotes(start: datetime, end: datetime) -> Any:
+        if end - start == timedelta(seconds=5):
+            return _Wire.NONE
+        if case == "403-clock-out":
+            now[0] = wire.cycle.deadline
+        return answer
+
+    wire = _Wire(monkeypatch, _quotes)
+    with pytest.raises(kind) as excinfo:
+        runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36))
+    assert wire.log == [_FIRST, _LONG] and wire.cycle.failure is excinfo.value
     assert _tca_ids(lane.duckdb_path) == ["ex-birk-in"]
+
+
+def test_item1616_a_first_request_that_was_never_sent_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, _broker = _birk_lane_rth_exit(tmp_path)
+    now = _stopped_clock(monkeypatch)
+    wire = _Wire(monkeypatch, _Wire.NONE)
+    _run_out_before_the_next_request(monkeypatch, wire, now, after=None)
+    with pytest.raises(requests.Timeout, match="deadline expired"):
+        runner.reconcile_fills(lane, wire.data, now_utc=RTH_REF_TS + _m(36))
+    assert wire.log == [] and _tca_ids(lane.duckdb_path) == ["ex-birk-in"]
 
 
 def test_item1616_outside_the_regular_session_nothing_is_asked_twice(
