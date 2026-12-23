@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import weakref
 from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
@@ -831,7 +832,24 @@ def _note_sent(fault: RequestException, origin: RequestException, response: Any)
     only for what fails before that (no connection, proxy, certificate): no note then.
     """
     if response is not None or type(next(iter(origin.args), None)).__name__ != "MaxRetryError":
-        vars(fault)["observer_sent_status"] = getattr(response, "status_code", 0)
+        vars(fault)["observer_sent_status"] = (
+            _status_line_read(origin) if response is None else response.status_code
+        )
+
+
+def _status_line_read(fault: BaseException | None) -> int:
+    """The status of the last whole status line read before ``fault``, or 0.
+
+    A request cut off in its headers gives no response, but ``http.client`` has parsed the status
+    by then: it is on the reply whose ``HTTPResponse.begin`` the fault went through.
+    """
+    while fault is not None:
+        for frame, _line in traceback.walk_tb(fault.__traceback__):
+            if frame.f_code.co_qualname == "HTTPResponse.begin":
+                status = frame.f_locals["self"].status
+                return status if isinstance(status, int) else 0
+        fault = fault.__cause__ or fault.__context__
+    return 0
 
 
 class ObserverDeadlineHTTPAdapter(HTTPAdapter):

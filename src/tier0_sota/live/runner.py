@@ -823,7 +823,7 @@ def _quote_was_cut_off(exc: ObserverRequestException, *, answered: bool) -> bool
 
     Booking is final and putting off is not, so this is narrower than
     ``_is_transient_reconcile_observer_error``: it needs the observer adapter's own note that
-    it handed the request over, and a refusal (4xx) whose body was cut off stays a refusal.
+    it handed the request over, and a refusal (4xx) stays one, wherever its reply was cut off.
 
     ``answered``: one of the exit's own requests came back with nothing usable. A timeout of its
     next one then counts without the note as well: every later run would end the same way.
@@ -4835,18 +4835,6 @@ def reconcile_fills(
                             )
                             if exit_ctx is None:
                                 raise  # inside the grace window: keep waiting for the quote
-                            LOG.warning(
-                                "Lane %s owned exit order_id=%s execution_id=%s symbol=%s has no "
-                                "causal quote %.0f s after its reference time %s; recording the "
-                                "fill with a NULL arrival (%s)",
-                                lane.account,
-                                oid,
-                                fill.get("id"),
-                                getattr(order, "symbol", ""),
-                                causal_quote_grace_secs,
-                                quote_exc.ref_ts,
-                                MISSING_CAUSAL_QUOTE_AFTER_GRACE,
-                            )
                         except ObserverRequestException as read_exc:
                             if not unread_quote:
                                 raise  # another request, not merely cut off, or no fair time
@@ -5211,10 +5199,9 @@ def reconcile_fills(
                     lane.counters["reconcile_missing_causal_quote_fills"] = (
                         lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1
                     )
-                if quote_status == CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE:
                     LOG.warning(
-                        "Lane %s owned exit order_id=%s execution_id=%s symbol=%s: its causal "
-                        "quote could not be read %.0f s after its reference time %s; recorded the "
+                        "Lane %s owned exit order_id=%s execution_id=%s symbol=%s: no causal "
+                        "quote could be read %.0f s after its reference time %s; recorded the "
                         "fill with a NULL arrival (%s)",
                         lane.account,
                         oid,
