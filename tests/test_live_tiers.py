@@ -1431,9 +1431,11 @@ def test_property_no_unauthorised_entry_reaches_submit_order(
         # With the opt-in given the merit decides, and the rebuild that starts its calculation
         # does not have it yet (Item 1643). An inverse ETF belongs to no leg: no merit is asked.
         assert run.status["entry_holds"] == {
-            run.symbol: execution.HOLD_LIVE_MERIT_NOT_CALCULATED
-            if opt_in and run.symbol == "NVDA"
-            else "HOLD_TIER_NOT_GRANTED"
+            run.symbol: "HOLD_TIER_NOT_GRANTED"
+            if not opt_in or run.symbol != "NVDA"
+            else execution.HOLD_LIVE_MERIT_NOT_CALCULATED
+            if equity_verified
+            else "HOLD_LIVE_EQUITY_UNVERIFIED"
         }
     else:
         assert run.hold_site == "before submit"
@@ -2063,22 +2065,22 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
     assert handles["paper_only"] is False and handles["live_execution_enabled"] is False
     assert list(shipped.status["rate_budget_live_rpm"]["per_account"]) == [_LIVE_ACCOUNT]
 
-    # 2. Opt-in given and equity verified, or equity unverified: still held. The merit decides
-    #    then, and the rebuild that starts its calculation does not have it yet (Item 1643).
-    held_cases: tuple[tuple[str, dict[str, Any]], ...] = (
-        ("opted-in", {"opt_in": True, "lineage_enabled": True}),
-        ("unverified", {"opt_in": True, "equity_verified": False}),
-        ("short", {"opt_in": False, "side": "SHORT", "session": "AFTER_HOURS"}),
+    # 2. Opt-in given and equity verified, or equity unverified: still held. With both the merit
+    #    decides, and the rebuild that starts its calculation does not have it yet (Item 1643).
+    held_cases: tuple[tuple[str, str, dict[str, Any]], ...] = (
+        ("opted-in", "HOLD_LIVE_MERIT_NOT_CALCULATED", {"opt_in": True, "lineage_enabled": True}),
+        ("unverified", "HOLD_LIVE_EQUITY_UNVERIFIED", {"opt_in": True, "equity_verified": False}),
+        (
+            "short",
+            "HOLD_TIER_NOT_GRANTED",
+            {"opt_in": False, "side": "SHORT", "session": "AFTER_HOURS"},
+        ),
     )
-    for case, kwargs in held_cases:
+    for case, reason, kwargs in held_cases:
         held = _drive_live_supervisor(tmp_path / case, **kwargs)
         _assert_live_supervisor_held_quietly(held)
         assert held.hold_site == "candidate build"
-        assert held.status["entry_holds"] == {
-            "NVDA": execution.HOLD_LIVE_MERIT_NOT_CALCULATED
-            if kwargs["opt_in"]
-            else "HOLD_TIER_NOT_GRANTED"
-        }
+        assert held.status["entry_holds"] == {"NVDA": reason}
     #    An overnight SHORT goes to the inverse ETF, which belongs to no leg: the merit is not
     #    asked, so the reason is the old one, at the candidate build and before the submit.
     for grant in (False, True):

@@ -4516,8 +4516,9 @@ def test_only_a_sound_answer_to_the_question_is_taken_from_the_process(
     if case == "sound":
         assert _REAL_APART(running, tmp_path, **asked) == answer
     elif case == "exit_code":
-        with pytest.raises(RuntimeError, match="exit 1: no memory"):
+        with pytest.raises(RuntimeError, match="exit 1: no memory") as failed:
             _REAL_APART(running, tmp_path, **asked)
+        assert failed.type is RuntimeError  # only code 3 means memory or room
     else:
         with pytest.raises((RuntimeError, ValueError, TypeError, KeyError)):
             _REAL_APART(running, tmp_path, **asked)
@@ -4533,24 +4534,50 @@ def test_the_process_gives_the_answer_of_a_direct_call(passing_dir: Path) -> Non
         assert _REAL_APART({}, passing_dir, **asked) == direct
 
 
-def test_the_process_loads_only_what_the_calculation_needs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The list of what it loads, an empty environment, and none of the parent's descriptors."""
-    monkeypatch.setenv("APCA_API_SECRET_KEY", "synthetic-not-a-key")
-    look = """
-fds = sorted(os.readlink(f"/proc/self/fd/{fd}").partition(":")[0] for fd in range(1024)
-             if os.path.lexists(f"/proc/self/fd/{fd}"))
+_WATCHED = """
+import os, sys
+written = []
+def watch(event, args):
+    if event == "open" and isinstance(args[2], int):
+        if args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+            written.append(str(args[0]))
+    elif event in ("os.mkdir", "os.rename", "os.link", "os.symlink", "os.truncate"):
+        written.append(str(args[0]))
+    elif event in ("socket.connect", "socket.bind", "subprocess.Popen", "os.fork"):
+        written.append(event)
+sys.addaudithook(watch)
+"""
+_LOOKS_AFTERWARDS = """
+fds = []
+for fd in range(1024):
+    try:
+        opened = os.readlink(f"/proc/self/fd/{fd}").partition(":")[0]
+    except FileNotFoundError:
+        continue
+    if not opened.endswith("/statm"):  # the memory guard looks there all the time
+        fds.append(opened)
 tops = {name.partition(".")[0] for name in sys.modules if name[0] != "_"}
 print(json.dumps({"own": sorted(n for n in sys.modules if n.startswith("tier0_sota")),
-    "other": sorted(tops - sys.stdlib_module_names - {"tier0_sota"}),
-    "env": sorted(os.environ), "fds": fds, "nice": os.nice(0)}), file=sys.stderr)
-sys.exit(7)
+    "other": sorted(tops - sys.stdlib_module_names - {"tier0_sota"}), "written": written,
+    "env": dict(os.environ), "fds": fds, "nice": os.nice(0)}), file=sys.stderr)
 """
-    monkeypatch.setattr(
-        execution, "_PROMOTION_PROCESS", execution._PROMOTION_PROCESS.replace("asked = {", look, 1)
-    )
-    program = execution._PROMOTION_PROCESS.partition("sys.exit(7)")[0] + "sys.exit(7)\n"
+
+
+def test_the_process_loads_only_what_the_calculation_needs(
+    tmp_path: Path, passing_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a whole calculation with a dossier and a demoted leg, which import more on the way.
+
+    The list of what is loaded, an empty environment, none of the parent's descriptors, and no
+    attempt to write outside the scratch folder: a ``__pycache__`` in a release would make its
+    file check fail.
+    """
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "synthetic-not-a-key")
+    release = tmp_path / "release"
+    unbuilt = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(Path(execution.__file__).parents[1], release / "tier0_sota", ignore=unbuilt)
+    monkeypatch.setattr(merit, "__file__", str(release / "tier0_sota" / "live" / "merit.py"))
+    program = _WATCHED + execution._PROMOTION_PROCESS + _LOOKS_AFTERWARDS
     monkeypatch.setattr(execution, "_PROMOTION_PROCESS", program)
     errors: list[str] = []
     real = subprocess.Popen.communicate
@@ -4561,7 +4588,14 @@ sys.exit(7)
         return out, err
 
     monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
-    asked = {"prior_state": None, "live_evidence": None, "now_utc": NOW}
+    prior = merit.initial_promotion_state(now_utc=NOW - timedelta(days=30))
+    prior["legs"]["SHORT"] |= {
+        "status": "DEMOTED",
+        "latched": True,
+        "demoted_at": (NOW - timedelta(days=20)).isoformat(),
+    }
+    live = QUIET | {"as_of_utc": NOW.isoformat()}
+    asked: dict[str, Any] = {"prior_state": prior, "live_evidence": live, "now_utc": NOW}
     ledger = tmp_path / "writer.duckdb"
     with (
         duckdb.connect(str(ledger)),
@@ -4570,25 +4604,28 @@ sys.exit(7)
     ):
         os.set_inheritable(server.fileno(), True)  # the worst case: marked to be handed down
         os.set_inheritable(lock.fileno(), True)
-        with pytest.raises(RuntimeError, match="exit 7"):
-            _REAL_APART({}, tmp_path, **asked)
+        answer = _REAL_APART({}, passing_dir, **asked)
+    assert answer == merit.evaluate_promotion_state_with_freshness(passing_dir, **asked)
     seen = json.loads(errors[0].strip().splitlines()[-1])
     assert seen["own"] == [
         "tier0_sota",
         "tier0_sota.live",
         "tier0_sota.live.compounding_feedback",
         "tier0_sota.live.merit",
+        "tier0_sota.provenance",
     ]
-    assert seen["other"] == [
-        "annotated_types",
-        "duckdb",
-        "nautilus_trader",
-        "pydantic",
-        "pydantic_core",
-        "typing_extensions",
-        "typing_inspection",
-    ]
-    assert set(seen["env"]) <= {"TMPDIR", "LC_CTYPE"}  # the interpreter may set the latter itself
+    imported = {"duckdb", "exchange_calendars", "nautilus_trader", "polars", "pydantic"}
+    with_them = {
+        *("annotated_types", "pydantic_core", "typing_extensions", "typing_inspection"),
+        *("cloudpickle", "cython_runtime", "dateutil", "korean_lunar_calendar", "numpy"),
+        *("pandas", "pyarrow", "pyluach", "pytz", "six", "toolz"),
+    }
+    # No broker or data client is among them, and nothing that is not listed here.
+    assert imported <= set(seen["other"]) <= imported | with_them
+    scratch = seen["env"].pop("TMPDIR")
+    assert seen["written"] and all(path.startswith(scratch) for path in seen["written"])
+    assert not list(release.rglob("__pycache__"))
+    assert set(seen["env"]) <= {"LC_CTYPE", "_RJEM_MALLOC_CONF"}  # Python and polars set these
     assert seen["fds"] == ["pipe"] * 3
     assert seen["nice"] == 19 and "\nos.nice(19)\n" in execution._PROMOTION_PROCESS
 
@@ -4703,6 +4740,72 @@ def test_the_program_ends_at_once_while_the_calculation_runs(
     assert _until(lambda: child.poll() == -signal.SIGKILL, 2.0)
     assert _until(lambda: not _scratch_dirs(), 2.0)
     assert "Key A not" not in caplog.text  # the end of the program is not a failed calculation
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize("case", ["enough", "no_memory", "no_room", "no_room_for_live"])
+def test_a_process_short_of_memory_or_room_leaves_the_state_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """It ends with a code of its own, which is a refusal under a name of its own. merit.py would
+    answer that a ledger is missing, and the approved leg would be written down as demoted for
+    good. The rebuild's own check is answered "permitted", so that a trade reaches the submit."""
+    with monkeypatch.context() as earning:
+        _small_thresholds(earning)
+        evidence_dir, live_dir = _long_lapsed(tmp_path)
+    path, before = live_dir / _STATE_FILE, (live_dir / _STATE_FILE).read_bytes()
+    assert json.loads(before)["legs"]["LONG"]["status"] == "PROMOTED"
+    room = 2 * max(ledger.stat().st_size for ledger in evidence_dir.glob("paper_lane_*.duckdb"))
+    if case == "no_room":
+        room -= 1
+    elif case == "no_room_for_live":  # the live ledgers are copied too, from another folder
+        (live_dir / "paper_lane_synthetic.duckdb").write_bytes(b"0" * room)
+    program = execution._PROMOTION_PROCESS
+    if case == "no_memory":
+        assert program.count("< 1 << 30:") == 1
+        program = program.replace("< 1 << 30:", "< 1 << 26:")
+    elif case != "enough":
+        full = f"shutil.disk_usage = lambda at: {{os.environ['TMPDIR']: Disk({room})}}[at]\n"
+        disk = "from collections import namedtuple\nDisk = namedtuple('Disk', 'free')\n"
+        program = program.replace("sizes =", f"{disk}{full}sizes =")
+    monkeypatch.setattr(execution, "_PROMOTION_PROCESS", program)
+
+    def calculated(_ctx: Any) -> None:
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()), 30.0)
+
+    hold = execution._scan_merit_hold
+
+    def admit(lane: Any, scan_merit: Any, leg: str, now: datetime) -> Any:
+        return (None, False, None) if scan_merit is None else hold(lane, scan_merit, leg, now)
+
+    def trade(ctx: SimpleNamespace) -> None:
+        calculated(ctx)
+        ctx.farm.lanes[tiers._LIVE_ACCOUNT].margin_snapshot = SimpleNamespace()
+        ctx.sip.deliver("NVDA", "100.00")
+
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    run = _supervise(
+        tmp_path,
+        _REAL_APART,
+        {4: trade},
+        movers=("NVDA",),
+        opt_in=True,
+        sim=sim,
+        ticks=6,
+        deadline=60.0,
+        constants={"_scan_merit_hold": admit},
+    )
+    assert sim.mutating_call_count == 0
+    failed = [r.getMessage() for r in caplog.records if "Key A not" in r.getMessage()]
+    if case == "enough":  # the lapse is real, and with memory and room it is written
+        assert json.loads(path.read_text("utf-8"))["legs"]["LONG"]["status"] == "DEMOTED"
+        assert failed == [] and run.status["entry_holds"] == {"NVDA": "HOLD_TIER_NOT_GRANTED"}
+    else:
+        assert path.read_bytes() == before
+        assert run.status["entry_holds"] == {"NVDA": execution.HOLD_LIVE_MERIT_NO_MEMORY_OR_ROOM}
+        why = "exit 3: too much memory" if case == "no_memory" else "exit 3: no room for the copy"
+        assert len(failed) == 1 and why in failed[0]
 
 
 @pytest.mark.usefixtures("no_live_broker_access")
@@ -4882,6 +4985,13 @@ def test_the_submit_path_admits_only_on_the_result_of_its_own_scan(
     assert entry.payload["symbol"] == "NVDA" and int(entry.payload["qty"]) == 1  # the first step
 
 
+_ADDS_ARE_NOTED: dict[str, Any] = {  # a trade reaches the add, and nothing else asks for a price
+    "GUARD_REST_POLL_SECS": 3600.0,
+    "_minute_of_day_et": lambda _dt: 660,
+    "_pyramid_in_memory_preflight_reason": lambda *_a, **_k: (None, {}),
+}
+
+
 @pytest.mark.usefixtures("no_live_broker_access")
 def test_the_add_to_a_position_gets_only_the_result_of_the_scan_that_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4927,9 +5037,7 @@ def test_the_add_to_a_position_gets_only_the_result_of_the_scan_that_counts(
         sim=sim,
         cadence=3600.0,
         constants={
-            "GUARD_REST_POLL_SECS": 3600.0,
-            "_minute_of_day_et": lambda _dt: 660,
-            "_pyramid_in_memory_preflight_reason": lambda *_a, **_k: (None, {}),
+            **_ADDS_ARE_NOTED,
             "execute_house_money_pyramid_tranche": lambda *_a, **k: added.append(k["scan_merit"]),
         },
     )
@@ -5085,6 +5193,81 @@ def test_every_ledger_stays_open_to_its_writer_during_the_calculation(tmp_path: 
     assert opened >= 10
 
 
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize(
+    "case", ["unchanged", "other_leg", "demoted", "gone", "damaged", "not_text", "damaged_entry"]
+)
+def test_what_the_state_file_says_after_the_calculation_counts_for_each_leg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """LONG earns it. If somebody else demotes it meanwhile, or its state is gone, it gets no
+    approval from this calculation. A damaged entry of one leg costs only that leg its result:
+    the lapse of the other one is written all the same."""
+    _small_thresholds(monkeypatch)
+    if case == "damaged_entry":  # SHORT was approved once and does not earn it now
+        _, live_dir = _long_lapsed(tmp_path)
+        state = json.loads((live_dir / _STATE_FILE).read_text("utf-8"))
+        state["legs"] = {"LONG": 5, "SHORT": state["legs"]["LONG"]}
+        (live_dir / _STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+    else:
+        _, live_dir = _long_earned(tmp_path)
+    path = live_dir / _STATE_FILE
+
+    def answer(evidence: Path, **asked: Any) -> Any:
+        result = merit.evaluate_promotion_state_with_freshness(evidence, **asked)
+        if case in {"demoted", "other_leg"}:
+            disk = json.loads(path.read_text("utf-8"))
+            demoted_at = datetime.now(UTC).isoformat()
+            leg = "LONG" if case == "demoted" else "SHORT"
+            disk["legs"][leg] |= {"status": "DEMOTED", "demoted_at": demoted_at}
+            path.write_text(json.dumps(disk), encoding="utf-8")
+        elif case == "gone":
+            path.unlink()
+        elif case == "damaged":
+            path.write_text("{", encoding="utf-8")
+        elif case == "not_text":
+            path.write_bytes(b"\xff")
+        return result
+
+    added: list[Any] = []
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 10, "100")
+
+    def fire(ctx: SimpleNamespace) -> None:
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+        guard = ctx.guards["NVDA"]
+        guard.lock_tier, guard.lane.margin_snapshot = 1, SimpleNamespace()
+        guard.last_pyramid_mono = guard.last_stop_replace_mono = 0.0
+        ctx.sip.deliver("NVDA", "100.00")
+
+    _supervise(
+        tmp_path,
+        _KeyA(answer),
+        {4: fire},
+        movers=("NVDA",),
+        sim=sim,
+        cadence=3600.0,
+        constants=_ADDS_ARE_NOTED
+        | {"execute_house_money_pyramid_tranche": lambda *_a, **k: added.append(k["scan_merit"])},
+    )
+    (legs,) = added
+    approved = [leg for leg, (granted, _) in legs.items() if granted]
+    assert approved == (["LONG"] if case in {"unchanged", "other_leg"} else [])
+    failed = [r.getMessage() for r in caplog.records if "Key A not" in r.getMessage()]
+    if case == "damaged_entry":
+        assert set(legs) == {"SHORT"} and len(failed) == 1 and "'LONG'" in failed[0]
+        written = json.loads(path.read_text("utf-8"))["legs"]
+        assert {leg: entry["status"] for leg, entry in written.items()} == {
+            "LONG": "DEMOTED",
+            "SHORT": "DEMOTED",
+        }
+    elif case == "not_text":  # it cannot be read at all: no result is left
+        assert legs == {} and len(failed) == 1
+    else:
+        assert set(legs) == set(merit.LEGS) and failed == []
+
+
 def _today(lane: Any, answer: Any, leg: str | None) -> str | None:
     """The refusal rule of the three callers before Item 1643, each with its own calculation."""
     try:
@@ -5126,7 +5309,11 @@ def test_the_shared_rule_refuses_as_before_except_before_its_result_is_there(
         )
     # The one new reason, and only where the merit decides.
     reason, granted, _ = execution._scan_merit_hold(lane, None, leg, NOW)
-    assert reason == (_NOT_CALCULATED if opt_in else "HOLD_TIER_NOT_GRANTED")
+    assert reason == (_today(lane, True, leg) or _NOT_CALCULATED)
+    assert (reason == _NOT_CALCULATED) is (opt_in and verified)
+    short = {leg: (execution.HOLD_LIVE_MERIT_NO_MEMORY_OR_ROOM, None)}
+    refused = execution._scan_merit_hold(lane, short, leg, NOW)
+    assert refused == (_today(lane, True, leg) or short[leg][0], False, None)
     assert granted is False
     broken = mock.Mock(entry_hold_reason=mock.Mock(return_value=None), live_execution_enabled=False)
     assert execution._scan_merit_hold(broken, None, leg, NOW)[0] == _NOT_CALCULATED

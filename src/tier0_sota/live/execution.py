@@ -17652,12 +17652,21 @@ def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool:
 LIVE_PROMOTION_STATE_FILENAME = "live_promotion_state.json"
 LIVE_PROMOTION_EVIDENCE_FILENAME = "live_promotion_live_evidence.json"
 HOLD_LIVE_MERIT_NOT_CALCULATED = "HOLD_LIVE_MERIT_NOT_CALCULATED"
+HOLD_LIVE_MERIT_NO_MEMORY_OR_ROOM = "HOLD_LIVE_MERIT_NO_MEMORY_OR_ROOM"
 # Item 1643: the calculation process. The kernel ends it with its parent (PR_SET_PDEATHSIG), and
-# merit.py is loaded without the package's own imports, so no broker or data client is there.
+# merit.py is loaded without the package's own imports, so no broker or data client is there. It
+# ends itself with code 3 above 1 GiB resident, or without room for the copy merit.py makes of a
+# ledger: a limit or a full disk that merit.py met would read as a missing ledger, and demote.
 _PROMOTION_PROCESS = """
-import ctypes, datetime, importlib.util, json, os, pathlib, sys
+import ctypes, datetime, importlib.util, json, os, pathlib, shutil, sys, threading, time
 os.nice(19)
 ctypes.CDLL(None).prctl(1, 9)
+def guard():
+    while int(open("/proc/self/statm").read().split()[1]) * os.sysconf("SC_PAGESIZE") < 1 << 30:
+        time.sleep(0.05)
+    os.write(2, b"too much memory")
+    os._exit(3)
+threading.Thread(target=guard, daemon=True).start()
 parent, source, root, now, prior, live = json.load(sys.stdin)
 if os.getppid() != parent:
     sys.exit("the main program is gone")
@@ -17665,9 +17674,18 @@ sys.path.insert(0, source)
 package = importlib.util.find_spec("tier0_sota.live")
 sys.modules[package.name] = importlib.util.module_from_spec(package)
 from tier0_sota.live.merit import evaluate_promotion_state_with_freshness as evaluate
+folders = pathlib.Path(root), pathlib.Path(root).parent / "live" / "manifests"
+sizes = [ledger.stat().st_size for at in folders for ledger in at.glob("paper_lane_*.duckdb")]
+if shutil.disk_usage(os.environ["TMPDIR"]).free < 2 * max(sizes, default=0):
+    os.write(2, b"no room for the copy of a ledger")
+    os._exit(3)
 asked = {"now_utc": datetime.datetime.fromisoformat(now), "prior_state": prior}
 json.dump(evaluate(pathlib.Path(root), live_evidence=live, **asked), sys.stdout)
 """
+
+
+class _NoMemoryOrRoom(RuntimeError):
+    """The calculation process ended itself with code 3."""
 
 
 def _read_optional_json_object(path: Path) -> dict[str, Any] | None:
@@ -17689,7 +17707,7 @@ def _evaluate_promotion_apart(
     paths = [str(Path(live_merit.__file__).parents[2]), str(evidence_dir.absolute())]
     now, prior = asked["now_utc"], asked["prior_state"]
     question = json.dumps([os.getpid(), *paths, now.isoformat(), prior, asked["live_evidence"]])
-    pipe, command = subprocess.PIPE, [sys.executable, "-I", "-c", _PROMOTION_PROCESS]
+    pipe, command = subprocess.PIPE, [sys.executable, "-I", "-B", "-c", _PROMOTION_PROCESS]
     with (
         tempfile.TemporaryDirectory(prefix="tier0-scan-merit-") as tmp,
         subprocess.Popen(  # noqa: S603
@@ -17702,7 +17720,8 @@ def _evaluate_promotion_apart(
         finally:
             child.kill()
     if child.returncode != 0:
-        raise RuntimeError(f"exit {child.returncode}: {err.strip()[-200:]}")
+        failed = _NoMemoryOrRoom if child.returncode == 3 else RuntimeError
+        raise failed(f"exit {child.returncode}: {err.strip()[-200:]}")
     state, record = json.loads(out)
     prior_sha = None if prior is None else live_merit._canonical_sha256(prior)
     if (
@@ -17719,15 +17738,14 @@ def _scan_merit_hold(
 ) -> tuple[str | None, bool, dict[str, Any] | None]:
     """``(hold reason, merit, detail)`` of an autonomous entry by the scan's one Key A result.
 
-    None (not calculated) is refused under a name of its own, unless the lane refuses whatever
-    the merit is. An approval must still be in date at ``now_utc``."""
+    None (not calculated) and a text (why not) are refused under that name, unless the lane
+    refuses whatever the merit is. An approval must still be in date at ``now_utc``."""
     try:
-        if scan_merit is None:
-            reason = lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=False)
-            if not reason or (reason == "HOLD_TIER_NOT_GRANTED" and lane.live_execution_enabled):
-                reason = HOLD_LIVE_MERIT_NOT_CALCULATED
-            return reason, False, None
-        merit, detail = scan_merit[leg]
+        none: tuple[Any, Any] = (HOLD_LIVE_MERIT_NOT_CALCULATED, None)
+        merit, detail = none if scan_merit is None else scan_merit[leg]
+        if isinstance(merit, str):
+            reason = lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=True)
+            return reason or merit, False, None
         merit = merit is True and live_merit.live_entry_leg_merit(
             detail["state"], detail["record"], leg, now_utc=now_utc
         )
@@ -23311,19 +23329,34 @@ def run_execution(
     def run_scan_merit(generation: str) -> None:
         """Key A of both legs from one evaluation, each lapse persisted; ``lock`` is not held."""
         legs: dict[str, Any] = {}  # a leg without a result has failed its check
+        faults: dict[str, Exception] = {}
+        state_path = manifest_dir / LIVE_PROMOTION_STATE_FILENAME
         try:
             now = datetime.now(UTC)
             evaluate = functools.partial(_evaluate_promotion_apart, scan_merit)
-            prior = _read_optional_json_object(manifest_dir / LIVE_PROMOTION_STATE_FILENAME)
+            prior = _read_optional_json_object(state_path)
             live = _read_optional_json_object(manifest_dir / LIVE_PROMOTION_EVIDENCE_FILENAME)
             answer = evaluate(evidence_dir, prior_state=prior, live_evidence=live, now_utc=now)
             for leg in live_merit.LEGS:
-                legs[leg] = evaluate_live_tier3_leg_merit(
-                    evidence_dir, manifest_dir, leg, now_utc=now, shared=(evaluate, prior, *answer)
-                )
+                shared = (evaluate, prior, *answer)
+                try:
+                    legs[leg] = evaluate_live_tier3_leg_merit(
+                        evidence_dir, manifest_dir, leg, now_utc=now, shared=shared
+                    )
+                except Exception as exc:  # noqa: BLE001 - the other leg's lapse is still written
+                    faults[leg] = exc
+            on_disk = _read_optional_json_object(state_path)
+            for leg, (_, detail) in legs.items():
+                # Demoted by somebody else meanwhile, or a state that is gone or malformed.
+                if live_merit._prior_leg(on_disk, leg, datetime.now(UTC)).status == "DEMOTED":
+                    legs[leg] = (False, detail)
         except Exception as exc:  # noqa: BLE001
-            if not halt.is_set():
-                LOG.error("Key A not calculated, its scan admits no autonomous entry: %r", exc)
+            legs, faults = {}, dict.fromkeys(live_merit.LEGS, exc)
+        for leg, fault in faults.items():
+            if isinstance(fault, _NoMemoryOrRoom):
+                legs[leg] = (HOLD_LIVE_MERIT_NO_MEMORY_OR_ROOM, None)
+        if faults and not halt.is_set():
+            LOG.error("Key A not calculated, no autonomous entry from this scan for: %r", faults)
         scan_merit["done"] = (generation, legs)
 
     def start_scan_merit() -> None:
