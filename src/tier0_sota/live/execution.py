@@ -10310,12 +10310,19 @@ class Guard:
             self.lane.counters["reverses"] += 1
 
 
+def _regime_known(doc: Mapping[str, Any] | None) -> bool:
+    """False only for a scan document that says so, or whose field is no boolean (Item 1645)."""
+    macro = doc.get("macro_regime") if doc is not None else None
+    return not isinstance(macro, Mapping) or macro.get("regime_known", True) is True
+
+
 class _UnknownRegime(NamedTuple):
     """A guard's flip as the last confirmed scan left it (Item 1645)."""
 
     began: datetime  # the first scan with an unknown regime
     generations: int
     since: datetime | None
+    row_flips: bool = False  # the name's own row flipped in the last of them, counted or put off
     row_armed: bool = False  # the name's own row has armed the exit since then
 
 
@@ -10411,8 +10418,9 @@ def apply_regime_flip_policy(
     With ``regime_known`` false (Item 1645) the market neither counts nor ends a flip. The
     name's own row, read in a neutral market, still counts. When it stops flipping, the guard
     goes back to where the last known scan left it, or to zero if the market had no part in
-    that. After more than ``engine.REGIME_FLIP_MIN_SECONDS`` of unknown scans, a count the row
-    is not adding to begins again. An exit that was armed before stays armed.
+    that. In the first ``engine.REGIME_FLIP_MIN_SECONDS`` of unknown scans a row starts a flip
+    only if it would under the last known regime too. After them a count the row did not flip
+    for in the last scan begins again. An exit that was armed before stays armed.
 
     ``already_applied`` holds the client ids of the guards this generation was applied to
     (Item 835). The policy counts generations, so a generation that is applied on its first
@@ -10541,22 +10549,38 @@ def _apply_regime_flip_to_guard(
     flips = guard_should_flatten_for_flip(
         guard, market_regime=market_regime, rows=rows, session=session
     )
-    gap = guard.regime_flip_unknown
-    if (
+    gap, last = guard.regime_flip_unknown, guard.regime_flip_known
+    late = (
         gap is not None
-        and gap.generations == guard.regime_flip_generations
         and (generation_utc - gap.began).total_seconds() > engine.REGIME_FLIP_MIN_SECONDS
-    ):
+    )
+    if gap is not None and late and not gap.row_flips:
         guard.regime_flip_generations, guard.regime_flip_since = 0, None
         gap = gap._replace(generations=0, since=None)
     if known:
         guard.regime_flip_known, gap = int(market_regime), None
-    elif gap is None:
-        gap = _UnknownRegime(generation_utc, guard.regime_flip_generations, guard.regime_flip_since)
+    else:
+        gap = gap or _UnknownRegime(
+            generation_utc, guard.regime_flip_generations, guard.regime_flip_since
+        )
+        # For that long a row starts a flip only if it would under the last known regime too.
+        # This holds back a start and nothing else: no running count and no armed exit.
+        waits = (
+            flips
+            and not late
+            and last is not None
+            and guard.regime_flip_generations == 0
+            and not guard.reverse_flatten
+            and not guard_should_flatten_for_flip(
+                guard, market_regime=last, rows=rows, session=session
+            )
+        )
+        guard.regime_flip_unknown = gap = gap._replace(row_flips=flips and not waits)
+        if waits:
+            return False
     guard.regime_flip_unknown = gap
     if not flips:
         # With the regime unknown, a flip the last known regime would keep has not ended.
-        last = guard.regime_flip_known
         kept = gap
         if gap is not None and not (
             last is None
@@ -17096,6 +17120,7 @@ def _pyramid_in_memory_preflight_reason(
     entry_hold_held: bool = False,
     check_spread: bool = True,
     scan_generation: str | None = None,
+    regime_known: bool = True,
 ) -> tuple[str | None, dict[str, Any]]:
     """Cheap in-memory pyramid eligibility check run BEFORE any DuckDB or broker REST reads."""
     sym = guard.symbol.strip().upper()
@@ -17200,6 +17225,8 @@ def _pyramid_in_memory_preflight_reason(
         or (not auto_dec.arm_house_money_pyramid and not auto_dec.arm_rth_pyramid_on_open)
     ):
         return "AUTO_LEVERAGE_PYRAMID_DISARMED", {}
+    if not regime_known:
+        return "PYRAMID_REGIME_UNKNOWN", {}  # Item 1645: no add while a crash is suspected
     if (
         eff_crash
         or (guard.side == "LONG" and not long_aligned)
@@ -23823,7 +23850,7 @@ def run_execution(
             already_applied=flip_applied["guards"],
             defer_live_arming=deferred,
             lane_positions=lane_positions,
-            regime_known=doc["macro_regime"].get("regime_known", True) is True,
+            regime_known=_regime_known(doc),
         )
         for guard in guards.values():
             if (
@@ -25925,8 +25952,13 @@ def run_execution(
                     entry_hold_held=bool(entry_hold["held"]),
                     check_spread=False,
                     scan_generation=scan_generation,
+                    regime_known=_regime_known(cached_scan_doc),
                 )
                 if pre_reason is not None:
+                    if pre_reason == "PYRAMID_REGIME_UNKNOWN":
+                        tick_admission_skips[pre_reason] = (
+                            tick_admission_skips.get(pre_reason, 0) + 1
+                        )
                     if pre_reason != "PYRAMID_COOLDOWN_ACTIVE":
                         guard.last_pyramid_mono = time.monotonic()
                 else:

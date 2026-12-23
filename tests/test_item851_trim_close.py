@@ -629,7 +629,7 @@ _BOOKS = pytest.mark.parametrize(
 _LANES = pytest.mark.parametrize("funded", [False, True], ids=["paper", "funded"])
 
 
-def _row(side: str, **fields: object) -> dict[str, object]:
+def _row(side: str, /, **fields: object) -> dict[str, object]:
     """A row that flips a guard of ``side`` in a neutral market; ``fields`` replace the cause."""
     cause = fields or {"peak_confirmed" if side == "LONG" else "reversal_confirmed": True}
     return {"side": "BUY", "extreme_mover_eligible": True, "session": "RTH", **cause}
@@ -776,6 +776,200 @@ def test_restart_holds_an_exit_whose_cause_is_lost(tmp_path: Path, funded: bool)
     guard = _renew(farm, guard, restart=True)
     assert _scan(guard, 270, None) == "" and guard.regime_flip_flatten
     assert _scan(guard, 360, 0) == "FLIP_CLEARED" and not guard.reverse_flatten
+
+
+# A row that flips in a neutral market, but not in the regime that suits the position.
+_LEANS: dict[str, dict[str, object]] = {
+    "SHORT": {"mtf_sync_state": "STRONG_LONG"},
+    "LONG": {"side": "SELL", "mtf_sync_state": "STRONG_SHORT"},
+}
+# A row that flips the position in either.
+_BOTH: dict[str, dict[str, object]] = {
+    "SHORT": {"mtf_sync_state": "PULLBACK_LONG_DIP", "index_daily_change_pct": 4},
+    "LONG": {"peak_confirmed": True},
+}
+_SUITED = pytest.mark.parametrize(
+    ("side", "suits"), [("SHORT", -1), ("LONG", 1)], ids=["short-crash", "long-rise"]
+)
+
+
+@_LANES
+@_SUITED
+def test_one_unknown_scan_starts_no_flip(
+    tmp_path: Path, funded: bool, side: str, suits: int
+) -> None:
+    _, _, guard = _position(tmp_path, side, funded=funded)
+    row = _row(side, **_LEANS[side])
+    for second, regime in ((0, suits), (60, None), (120, suits), (180, None), (240, suits)):
+        assert _scan(guard, second, regime, row) == "" and _flip(guard) == (0, None, False)
+
+
+@_LANES
+@_SUITED
+def test_row_starts_a_flip_after_180_unknown_seconds(
+    tmp_path: Path, funded: bool, side: str, suits: int
+) -> None:
+    _, _, guard = _position(tmp_path, side, funded=funded)
+    row = _row(side, **_LEANS[side])
+    _scan(guard, 0, suits, row)
+    for second in (60, 120, 180, 240):  # 240 is 180 s after the first unknown scan
+        assert _scan(guard, second, None, row) == "" and _flip(guard) == (0, None, False)
+        assert guard.regime_flip_unknown is not None
+        assert not guard.regime_flip_unknown.row_flips
+    closed = [s for s in (241, 300, 360, 430) if _scan(guard, s, None, row) == "FLIP_FLATTEN"]
+    assert closed == [430 if funded else 241] and _flip(guard) == (4, 241, True)
+    # The regime is known again before the exit was sent.
+    assert _scan(guard, 490, suits, row) == "FLIP_CLEARED" and _flip(guard) == (0, None, False)
+
+
+@_LANES
+@_SUITED
+def test_row_that_changes_meanwhile_starts_by_the_same_rule(
+    tmp_path: Path, funded: bool, side: str, suits: int
+) -> None:
+    _, _, guard = _position(tmp_path, side, funded=funded)
+    row = _row(side, **_LEANS[side])
+    _scan(guard, 0, suits)
+    _scan(guard, 60, None)
+    _scan(guard, 120, None, row)
+    assert _flip(guard) == (0, None, False)
+    _scan(guard, 180, None, _row(side, **_BOTH[side]))
+    assert _flip(guard) == (1, 180, not funded)
+    # A running count and an armed exit are not held back when the row changes again.
+    _scan(guard, 230, None, row)
+    assert _flip(guard) == (2, 180, not funded)
+    _scan(guard, 360, None, row)
+    assert _flip(guard) == (3, 180, True)
+
+
+@_LANES
+@_SUITED
+def test_running_flip_goes_on_when_the_row_changes(
+    tmp_path: Path, funded: bool, side: str, suits: int
+) -> None:
+    _, _, guard = _position(tmp_path, side, funded=funded)
+    row = _row(side, **_LEANS[side])
+    for second in (0, 90):
+        _scan(guard, second, suits, _row(side, **_BOTH[side]))
+    _scan(guard, 120, None, row)
+    assert _flip(guard) == (3, 0, not funded)
+    _scan(guard, 180, None, row)
+    assert _flip(guard) == (4, 0, True)
+    # An exit stays also when its count began again: here none is running.
+    guard.regime_flip_generations, guard.regime_flip_since = 0, None
+    _scan(guard, 240, None, row)
+    assert _flip(guard) == (1, 240, True)
+
+
+@_LANES
+@_SUITED
+def test_row_starts_at_once_without_a_known_regime(
+    tmp_path: Path, funded: bool, side: str, suits: int
+) -> None:
+    _, _, guard = _position(tmp_path, side, funded=funded)
+    row = _row(side, **_LEANS[side])
+    seen = [_scan(guard, second, None, row) for second in (60, 120, 180, 240)]
+    assert seen.index("FLIP_FLATTEN") == (3 if funded else 0) and _flip(guard) == (4, 60, True)
+
+
+def test_held_back_row_then_put_off_scans(tmp_path: Path) -> None:
+    """The hold and the scans that are put off, together."""
+    _, _, guard = _position(tmp_path, "SHORT", funded=True)
+    row = _row("SHORT", **_LEANS["SHORT"])
+    _scan(guard, 0, -1, row)
+    for second in (60, 120, 240):  # held back: there is nothing to decide after the rebuild
+        assert _scan(guard, second, None, row, defer_live_arming=True) == ""
+        assert guard.regime_flip_unknown is not None
+        assert not guard.regime_flip_unknown.row_flips
+    _scan(guard, 250, None, row)
+    for second in (310, 370):
+        assert _scan(guard, second, None, row, defer_live_arming=True) == "FLIP_DEFERRED_TO_REBUILD"
+    assert _scan(guard, 400, None, row) == "FLIP_PENDING" and _flip(guard) == (2, 250, False)
+    assert _scan(guard, 430, None, row) == "FLIP_FLATTEN" and _flip(guard) == (3, 250, True)
+
+
+@pytest.mark.parametrize("cause", ["no read room", "unreadable pair list"])
+@pytest.mark.parametrize("last", [None, 0], ids=["unknown", "known"])
+def test_put_off_scans_do_not_end_the_row_count(
+    tmp_path: Path, cause: str, last: int | None
+) -> None:
+    symbol = "SOXL" if cause == "unreadable pair list" else _SYM
+    _, sim, guard = _position(tmp_path, "LONG", funded=True, symbol=symbol)
+    row, account = _row("LONG"), guard.lane.account
+    late: dict[str, Any] = (
+        {"lane_positions": {account: None}} if symbol == "SOXL" else {"defer_live_arming": True}
+    )
+    held = {account: sim.get_all_positions()}
+    for second in (0, 60):
+        _scan(guard, second, 0, row, lane_positions=held)
+    for second in (120, 180, 240):
+        assert _scan(guard, second, None, row, **late) == "FLIP_DEFERRED_TO_REBUILD"
+    if last is None:  # the scan that is decided is first put off too
+        _scan(guard, 310, None, row, **late)
+    assert _flip(guard) == (2, 0, False)
+    assert _scan(guard, 310, last, row, lane_positions=held) == "FLIP_FLATTEN"
+    assert _flip(guard) == (3, 0, True)
+
+
+def test_put_off_scans_under_the_supervisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row flips in five scans. The third and fourth find no read room for their rebuild."""
+    sim = tiers._live_sim(session="RTH", auto_fill=False)
+    sim.open_position("AMD", 10, "100.00")
+    path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+    start = datetime.now(UTC) - timedelta(seconds=12)
+    monkeypatch.setattr(execution.engine, "REGIME_FLIP_MIN_SECONDS", 4)
+    # Second of the scan, regime known, read room, and the count and exit it leaves.
+    steps = [
+        (1, True, True, (1, False)),
+        (3, True, True, (2, False)),
+        (5, False, False, (2, False)),
+        (8, False, False, (2, False)),
+        (11, False, True, (3, True)),
+    ]
+    seen = []
+
+    def document(second: int, known: bool, *rows: dict[str, object]) -> str:
+        return json.dumps(
+            {
+                "generated_at_utc": (start + timedelta(seconds=second)).isoformat(),
+                "macro_regime": {"regime": 0, "regime_known": known},
+                "entries": rows,
+            }
+        )
+
+    def play(index: int) -> Callable[[SimpleNamespace], None]:
+        def step(ctx: SimpleNamespace) -> None:
+            if index:
+                guard = ctx.guards["AMD"]
+                seen.append((guard.regime_flip_generations, guard.regime_flip_flatten))
+            if index < len(steps):
+                second, known, room, _ = steps[index]
+                (lane,) = ctx.farm.lanes.values()
+                old = lane.rate_budget
+                lane.rate_budget = type(old)(old.max_rpm, old.exit_reserve_fraction)
+                if not room:
+                    ladder._starve_to(lane, execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+                path.write_text(document(second, known, {"symbol": "AMD", **_row("LONG")}))
+
+        return step
+
+    tiers._run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=4 * len(steps) + 6,
+        script={4 + 4 * index: play(index) for index in range(len(steps) + 1)},
+        cadence=3600.0,
+        scan_doc=json.loads(document(0, True)),
+        constants={
+            "GUARD_REST_POLL_SECS": 0.0,
+            "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
+            "_minute_of_day_et": lambda _now: 11 * 60,
+        },
+    )
+    assert seen == [state for *_, state in steps]
 
 
 def test_row_count_goes_on_through_a_long_unknown_stretch(tmp_path: Path) -> None:
@@ -1011,6 +1205,104 @@ def test_unknown_regime_across_a_new_guard(tmp_path: Path, funded: bool, restart
     for second in (480, 700):
         assert _scan(guard, second, None) == "" and guard.regime_flip_flatten
     assert _scan(guard, 720, 0) == "FLIP_CLEARED" and not guard.reverse_flatten
+
+
+@_LANES
+@pytest.mark.parametrize("field", ["missing", True, False, None])
+def test_no_add_while_the_regime_is_unknown(
+    tmp_path: Path, funded: bool, field: str | bool | None
+) -> None:
+    """NVDA has earned an add. In the same scan the early cut sells AMD, above its stop."""
+    sims: Any = ladder._resting_sims("RTH")
+    sim = FaultInjectingAlpacaSim(
+        session="RTH", paper=not funded, wash_trade_protection=False, replace_pending="never"
+    )
+    sims = sim if funded else sims | {ladder._ACCOUNT: sim}
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    for symbol, held in (("NVDA", 500), ("AMD", 10)):
+        sim.set_asset(symbol, marginable=True, margin_requirement_long="25")
+        sim.set_price(symbol, "100")
+        sim.open_position(symbol, held, "100")
+    path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+
+    def document(field: str | bool | None) -> dict[str, Any]:
+        doc = tiers._scan_with_movers("NVDA")
+        # The scanner writes 0 with ``false``. The size check refuses every add at 0, so the
+        # other documents say 1 and leave it to the field.
+        regime = 0 if field is False else 1
+        macro: dict[str, object] = {
+            "regime": regime,
+            "crash_detected": False,
+            "stress_vix_level": 16,
+        }
+        doc["macro_regime"] = macro if field == "missing" else macro | {"regime_known": field}
+        doc["entries"][0].update(
+            research_conviction_score="90",
+            realized_vol_annual="0.15",
+            confidence_tier="DECISIVE_TIER_S",
+            mtf_sync_state="STRONG_LONG",
+            last_price=105,
+        )
+        return doc
+
+    seen: dict[str, Any] = {}
+
+    def prints(ctx: SimpleNamespace) -> None:
+        for symbol, price in (("NVDA", "105"), ("AMD", "99.10")):
+            if sim.inspect_position(symbol) is not None:
+                sim.set_price(symbol, price)
+                ctx.sip.deliver(symbol, price)
+        for guard in ctx.guards.values():
+            guard.last_pyramid_mono = guard.last_stop_replace_mono = guard.last_exit_check = 0.0
+            # The driver's own account refresh leaves this out on the live unit.
+            guard.lane.margin_snapshot = execution.conviction.extract_broker_margin_snapshot(
+                guard.lane.trading_client.get_account()
+            )
+
+    def known_again(ctx: SimpleNamespace) -> None:
+        seen["unknown"] = tiers._position_qty(sim, "NVDA")
+        seen["exit"] = [
+            (call.payload["type"], call.payload["side"], call.payload["qty"])
+            for call in sim.calls("submit_order")
+            if call.payload["symbol"] == "AMD" and call.payload["type"] != "stop"
+        ]
+        path.write_text(json.dumps(document(field=True)), encoding="utf-8")
+
+    def quote(request: Any) -> dict[str, Any]:
+        asked = request.symbol_or_symbols
+        return {
+            symbol: SimpleNamespace(
+                bid_price=price - 0.01,
+                ask_price=price,
+                bid_size=1,
+                ask_size=1,
+                timestamp=datetime.now(UTC),
+            )
+            for symbol, price in (("NVDA", 105.01), ("AMD", 99.10))
+            if symbol == asked or symbol in asked
+        }
+
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sims,
+        session="RTH",
+        ticks=22,
+        script=dict.fromkeys(range(2, 22), prints) | {12: known_again},
+        scan_doc=document(field),
+        data_client=SimpleNamespace(get_stock_latest_quote=quote),
+        constants={
+            "GUARD_REST_POLL_SECS": 0.0,
+            "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
+            "_minute_of_day_et": lambda _now: 11 * 60,
+        },
+    )
+    known = field in ("missing", True)
+    skips = run.status["tick_admission_skips"]
+    assert (seen["unknown"] > 500) is known
+    assert seen["exit"] == [("market", "sell", 10.0)] and sim.inspect_position("AMD") is None
+    assert (skips.get("PYRAMID_REGIME_UNKNOWN", 0) > 0) is not known
+    assert tiers._position_qty(sim, "NVDA") > 500  # the first known scan allows it again
+    assert tiers._stop_cover_qty(sim, "NVDA") == tiers._position_qty(sim, "NVDA")
 
 
 def test_regime_field_of_the_scan_document(tmp_path: Path) -> None:
