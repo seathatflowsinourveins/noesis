@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T15:43:49Z",
+        "measured_at": "2026-12-23T20:14:52Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5205,48 +5205,228 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads[get"
                 "_orders]"
             ),
+            (
+                "tests/test_item1606_last_close.py::test_background_pages_leave_the_last_calls[14"
+                "9-False-False]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_background_pages_leave_the_last_calls[14"
+                "9-False-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_background_pages_leave_the_last_calls[40"
+                "0-True-False]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_background_pages_leave_the_last_calls[40"
+                "0-True-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_background_pages_leave_the_last_calls[75"
+                "-False-False]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_background_pages_leave_the_last_calls[75"
+                "-False-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_broken_bar_does_not_end_the_scan[too lar"
+                "ge-boats]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_broken_bar_does_not_end_the_scan[too lar"
+                "ge-sip]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_broken_bar_does_not_end_the_scan[year on"
+                "e-boats]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_broken_bar_does_not_end_the_scan[year on"
+                "e-sip]"
+            ),
             "tests/test_item1606_last_close.py::test_calendar[2026-09-08-2026-09-04]",
             "tests/test_item1606_last_close.py::test_calendar[2026-12-21-2026-12-18]",
             "tests/test_item1606_last_close.py::test_calendar[2026-12-28-2026-12-24]",
+            (
+                "tests/test_item1606_last_close.py::test_crash_needs_the_daily_moves[-1-moves0-0-"
+                "SPY,QQQ,SOXX]"
+            ),
+            "tests/test_item1606_last_close.py::test_crash_needs_the_daily_moves[-1-moves1-0-QQQ]",
+            (
+                "tests/test_item1606_last_close.py::test_crash_needs_the_daily_moves[-1-moves2--1"
+                "-None]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_crash_needs_the_daily_moves[-1-moves3--1"
+                "-None]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_crash_needs_the_daily_moves[-1-moves4--1"
+                "-None]"
+            ),
+            "tests/test_item1606_last_close.py::test_crash_needs_the_daily_moves[-1-moves5-0-None]",
+            "tests/test_item1606_last_close.py::test_crash_needs_the_daily_moves[0-moves7-0-None]",
+            "tests/test_item1606_last_close.py::test_crash_needs_the_daily_moves[1-moves6-1-None]",
+            "tests/test_item1606_last_close.py::test_daily_archive_fills_the_sip_volume_only",
+            (
+                "tests/test_item1606_last_close.py::test_document_says_whether_the_regime_is_know"
+                "n[False-09:14]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_document_says_whether_the_regime_is_know"
+                "n[False-11:00]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_document_says_whether_the_regime_is_know"
+                "n[False-20:32]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_document_says_whether_the_regime_is_know"
+                "n[True-09:14]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_document_says_whether_the_regime_is_know"
+                "n[True-11:00]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_document_says_whether_the_regime_is_know"
+                "n[True-20:32]"
+            ),
             "tests/test_item1606_last_close.py::test_each_missing_name_is_asked_once_in_pages",
+            (
+                "tests/test_item1606_last_close.py::test_early_rocket_mark_reads_the_sip_volume[1"
+                "500000-800000-106-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_early_rocket_mark_reads_the_sip_volume[3"
+                "0000-5000000-106-False]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_early_rocket_mark_reads_the_sip_volume[3"
+                "0000-5000000-113-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_early_rocket_mark_reads_the_sip_volume[3"
+                "0000-800000-106-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_early_rocket_mark_reads_the_sip_volume[3"
+                "0000-None-106-False]"
+            ),
             "tests/test_item1606_last_close.py::test_move_side_and_plan[106-LONG]",
             "tests/test_item1606_last_close.py::test_move_side_and_plan[94-SHORT]",
             "tests/test_item1606_last_close.py::test_name_without_a_price_keeps_its_base_evidence",
             (
-                "tests/test_item1606_last_close.py::test_no_request_on_the_evening_before_a_hol"
-                "iday[2026-11-26]"
+                "tests/test_item1606_last_close.py::test_no_request_on_the_evening_before_a_holid"
+                "ay[2026-11-26]"
             ),
             (
-                "tests/test_item1606_last_close.py::test_no_request_on_the_evening_before_a_hol"
-                "iday[2026-12-25]"
+                "tests/test_item1606_last_close.py::test_no_request_on_the_evening_before_a_holid"
+                "ay[2026-12-25]"
             ),
             "tests/test_item1606_last_close.py::test_no_sip_bar_stays_unknown[106]",
             "tests/test_item1606_last_close.py::test_no_sip_bar_stays_unknown[94]",
             (
-                "tests/test_item1606_last_close.py::test_optional_failure_does_not_reach_a_requ"
-                "ired_stage"
+                "tests/test_item1606_last_close.py::test_no_sip_volume_gives_no_size_from_the_ove"
+                "rnight_one[3000-1]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_no_sip_volume_gives_no_size_from_the_ove"
+                "rnight_one[40000-94]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_one_cache_folder_from_the_evening_into_t"
+                "he_night[Sunday]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_one_cache_folder_from_the_evening_into_t"
+                "he_night[weekday]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_optional_failure_does_not_reach_a_requir"
+                "ed_stage"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_optional_refusal_pauses_optional_request"
+                "s_only"
             ),
             "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[09:14]",
             "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[09:30]",
             "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[11:00]",
             "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[21:00]",
             "tests/test_item1606_last_close.py::test_overnight_bar_is_never_the_base",
+            "tests/test_item1606_last_close.py::test_ratio_never_mixes_feeds",
+            (
+                "tests/test_item1606_last_close.py::test_refused_page_does_not_stop_the_required_"
+                "requests[20-day volume-False]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_refused_page_does_not_stop_the_required_"
+                "requests[20-day volume-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_refused_page_does_not_stop_the_required_"
+                "requests[all-False]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_refused_page_does_not_stop_the_required_"
+                "requests[all-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_refused_page_does_not_stop_the_required_"
+                "requests[one of three-False]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_refused_page_does_not_stop_the_required_"
+                "requests[one of three-True]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_refused_page_does_not_stop_the_required_"
+                "requests[only the second request-False]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_refused_page_does_not_stop_the_required_"
+                "requests[only the second request-True]"
+            ),
+            "tests/test_item1606_last_close.py::test_refused_volume_page_costs_its_own_names_only",
             "tests/test_item1606_last_close.py::test_request_respects_the_reserve",
+            "tests/test_item1606_last_close.py::test_scan_does_not_wait_for_the_sip_volume",
             "tests/test_item1606_last_close.py::test_snapshot_radar_uses_the_same_base",
             "tests/test_item1606_last_close.py::test_split_adjusts_once[False]",
             "tests/test_item1606_last_close.py::test_split_adjusts_once[True]",
             (
-                "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[a"
-                "fter the sweep]"
+                "tests/test_item1606_last_close.py::test_summary_counts_closes_that_came_after_th"
+                "e_sweep[after the sweep-6]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_summary_counts_closes_that_came_after_th"
+                "e_sweep[bar-0]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_summary_counts_closes_that_came_after_th"
+                "e_sweep[older-0]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_summary_counts_closes_that_came_after_th"
+                "e_sweep[refused-0]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[aft"
+                "er the sweep]"
             ),
             "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[empty]",
             "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[half]",
             "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[late]",
             (
-                "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[n"
-                "o close]"
+                "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[no "
+                "close]"
             ),
             "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[refused]",
+            (
+                "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[unr"
+                "eadable]"
+            ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
                 "odel_counts_one_request_and_skips_provider_receipt"
@@ -9149,12 +9329,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --tb=short --junitxml=$TMPDIR/delta-w1606.xml tests/test_item1606_last_close.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "4986b45e00ad8960417b9c43453417d3a9c49c393cd811bcd3b907e9ddb6876b",
-        "delta_pairs_sha256": "3d0b424b82a6c69126743f315c7e03d9909d82f8fe96ae0bc536ec7d5d9b4e07",
+        "junit_xml_sha256": "a4600774befc6553d713c643cc7a2b0ff9e65d1294853896f0c40dbe5f9fd9d2",
+        "delta_pairs_sha256": "48c1ce948b582fae5cadbfa4e04bc0d9ceaba2c3f113c74cc9495fa2f5c28987",
     },
-    "pair_count": 10960,
-    "pairs_sha256": "f369fad845179db1b55bf9f700fc017577b1ce757fe5447dab7aac3046ad2261",
-    "provenance_sha256": "dfaa80039911e257437030b4712c10142a033c8a60e7f768a71f4b809a5cc29c",
+    "pair_count": 11011,
+    "pairs_sha256": "d402a4788b2f2696467f81fbef2605d6b808d0e7cf1799b93ed44476b8401cf4",
+    "provenance_sha256": "89b04c2423cb3385df06e6f5b62d993aedf5aaa03f13f366835ea2e687aae6f7",
 }
 
 

@@ -493,7 +493,7 @@ def _f(val: Any, default: float = 0.0) -> float:
     try:
         out = float(val)
         return out if math.isfinite(out) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -548,7 +548,10 @@ def _session_day(now: datetime) -> date:
 def _daily_bar_date(bar: Any) -> date | None:
     raw = _ga(bar, "timestamp")
     stamp = _snapshot_time(raw)
-    return stamp.astimezone(_NY_TZ).date() if stamp else _parse_iso_date_opt(raw)
+    try:
+        return stamp.astimezone(_NY_TZ).date() if stamp else _parse_iso_date_opt(raw)
+    except OverflowError:  # The zero time of year 1 has no New York date.
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,6 +561,8 @@ class _SessionBase:
     splits: Mapping[str, Mapping[str, Any]]
     # SIP snapshots that arrived so far. None while the session's own feed is SIP.
     sip: Mapping[str, Any] | None = None
+    # SIP 20-day volumes that arrived so far. Unused while the session's own feed is SIP.
+    adv20: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def at(
@@ -908,6 +913,8 @@ def resolve_session_market_feed(session: str, ts_utc_ns: int) -> DataFeed:
 FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
 _optional_volume = ContextVar("optional_volume", default=False)
+# Calls a background page leaves to the required requests of the same scan.
+_BACKGROUND_RESERVE = 150
 
 
 class ObserverCycle:
@@ -1106,6 +1113,7 @@ class AlgoTraderPlusBudgeter:
         self._remaining = self._limit_rpm
         self._reset_epoch_s = 0.0
         self._rate_limited_until_s = 0.0
+        self._optional_limited_until_s = 0.0
         self._safety_floor = max(0, int(safety_floor))
         self._max_wait_cycles = max(1, int(max_wait_cycles))
         self._lock = threading.Lock()
@@ -1147,6 +1155,7 @@ class AlgoTraderPlusBudgeter:
         status_code: int | None = None,
         now_wall_s: float | None = None,
         url: str | None = None,
+        optional: bool = False,
     ) -> None:
         """Update quota & 429 reset epoch from Alpaca Market Data X-RateLimit-* response headers.
 
@@ -1165,6 +1174,13 @@ class AlgoTraderPlusBudgeter:
         raw_rem = hdr_lower.get("x-ratelimit-remaining")
         raw_rst = hdr_lower.get("x-ratelimit-reset")
         raw_retry = hdr_lower.get("retry-after")
+        if optional and status_code == 429:
+            # Pause optional requests only. A required one gets its own answer.
+            until_s = max(wall_now + max(0.05, _f(raw_retry, 1.0)), _f(raw_rst))
+            with self._lock:
+                self.rate_limit_429_count += 1
+                self._optional_limited_until_s = max(self._optional_limited_until_s, until_s)
+            return
 
         with self._lock:
             if raw_lim is not None:
@@ -1242,15 +1258,19 @@ class AlgoTraderPlusBudgeter:
                 headers if isinstance(headers, Mapping) else None,
                 status_code=int(status_code) if isinstance(status_code, int) else None,
                 url=str(resp_url) if resp_url is not None else None,
+                optional=_optional_volume.get(),
             )
 
         resp_hooks.append(_on_response)
         return client
 
     def acquire(
-        self, cost: int = 1, *, stop_event: threading.Event | None = None, optional: bool = False
+        self, cost: int = 1, *, stop_event: threading.Event | None = None, optional: int = False
     ) -> float:
-        """Reserve market data REST capacity, waiting cleanly if quota/429 backoff is active."""
+        """Reserve market data REST capacity, waiting cleanly if quota/429 backoff is active.
+
+        An optional request never waits. A number is the count of calls it must leave over.
+        """
         eff_cost = max(1, int(cost))
         total_waited = 0.0
         for _ in range(self._max_wait_cycles):
@@ -1263,8 +1283,9 @@ class AlgoTraderPlusBudgeter:
                 used = self._prune_window(now_mono)
                 eff_floor = min(self._safety_floor, max(0, self._limit_rpm // 10))
                 if optional and (
-                    now_wall < self._rate_limited_until_s
-                    or min(self._remaining, self._limit_rpm - used) < eff_cost + self._safety_floor
+                    now_wall < max(self._rate_limited_until_s, self._optional_limited_until_s)
+                    or min(self._remaining, self._limit_rpm - used)
+                    < eff_cost + max(self._safety_floor, optional)
                 ):
                     raise Timeout("No spare market data quota for optional bars")
                 if now_wall < self._rate_limited_until_s:
@@ -1495,7 +1516,7 @@ def fetch_stock_bars_paginated(
     budgeter: AlgoTraderPlusBudgeter | None = None,
     page_limit: int = 10_000,
     max_pages: int = 10_000,
-    optional: bool = False,
+    optional: int = False,
 ) -> dict[str, list[Any]]:
     """Fetch bars, keeping the original mapping API for enrichment callers."""
     bars, _ = _fetch_stock_bars_pages(
@@ -1516,7 +1537,7 @@ def _fetch_stock_bars_pages(
     budgeter: AlgoTraderPlusBudgeter | None,
     page_limit: int = 10_000,
     max_pages: int,
-    optional: bool,
+    optional: int,
     raw_fields: bool = False,
 ) -> tuple[dict[str, list[Any]], bool]:
     """Return the bars seen and whether the provider exhausted the requested range."""
@@ -2757,6 +2778,12 @@ def _reconcile_causal_macro_regime(
         and soxx_daily_mv > 0.0
         and mean_daily >= 0.25
     )
+    missing = [
+        bm for bm, v in zip(CORE_REGIME_BENCHMARKS, daily_core_vals, strict=True) if v is None
+    ]
+    if raw_intraday_regime == -1 and missing and all(v is None or v > 0 for v in daily_core_vals):
+        # The green tape rule below could still turn this into 0.
+        return 0, "CRASH_UNCONFIRMED", f"DAILY_MOVES_MISSING:{','.join(missing)}"
     core_intraday_vals = (spy_intraday_mv, qqq_intraday_mv, soxx_intraday_mv)
     mean_intraday = sum(core_intraday_vals) / 3.0
     intraday_nonfading = min(core_intraday_vals) >= -0.05 and mean_intraday > 0.0
@@ -8395,7 +8422,8 @@ class ExtremeMoverScanner:
         """Ask SIP for the last regular session's bars while an overnight feed is in use.
 
         Nobody waits. Answers land in `arrived`. A refused or late one leaves its names
-        without a base in this scan. The observer's I/O deadline bounds what is in flight.
+        without a base in this scan. With an observer its I/O deadline bounds what is in
+        flight. Without one nothing does, and a hanging request can hold the process at exit.
         """
         dc = self.data_client
         if arrived is None or dc is None or not hasattr(dc, "get_stock_snapshot"):
@@ -8406,7 +8434,7 @@ class ExtremeMoverScanner:
         def read(batch: list[str]) -> None:
             token = _optional_volume.set(True)
             try:
-                budget.acquire(optional=True)
+                budget.acquire(optional=_BACKGROUND_RESERVE)
                 req = StockSnapshotRequest(symbol_or_symbols=batch, feed=DataFeed.SIP)
                 if callable(getattr(dc, "get", None)):
                     # Building SDK objects here would take interpreter time from the sweep.
@@ -8417,7 +8445,7 @@ class ExtremeMoverScanner:
                     arrived[str(sym).strip().upper()] = (
                         _raw_snapshot_fields(snap) if isinstance(snap, dict) else snap
                     )
-            except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError) as exc:
+            except Exception as exc:  # Whatever an optional answer holds, its names stay unknown.
                 LOG.warning("Last closes unavailable for %d (%s)", len(batch), type(exc).__name__)
             finally:
                 _optional_volume.reset(token)
@@ -8432,8 +8460,13 @@ class ExtremeMoverScanner:
         syms: Sequence[str],
         now_utc: datetime,
         feed: DataFeed,
+        arrived: dict[str, float] | None = None,
     ) -> dict[str, float]:
-        """Load or batch-fetch split-adjusted 20-day median ADV cached per ET day."""
+        """Load or batch-fetch split-adjusted 20-day median ADV cached per ET day and feed.
+
+        With `arrived` the request is optional, and what is known lands there at once.
+        """
+        key = "adv20" if feed == DataFeed.SIP else f"adv20_{feed.value}"
         unique_syms = sorted({str(s).strip().upper() for s in syms if s and str(s).strip()})
         if not unique_syms:
             return {}
@@ -8441,22 +8474,21 @@ class ExtremeMoverScanner:
         ny_day = ny_date.isoformat()
         cache_p = self._resolve_daily_cache_path(self.adv20_cache_path, ".nms_adv20_cache.json")
         cached_map: dict[str, float] = {}
+        day_file: dict[str, Any] = {}
         if cache_p is not None and cache_p.is_file():
             try:
                 cached = json.loads(cache_p.read_text(encoding="utf-8"))
-                if (
-                    isinstance(cached, Mapping)
-                    and cached.get("ny_date") == ny_day
-                    and isinstance(cached.get("adv20"), Mapping)
-                ):
+                if isinstance(cached, Mapping) and cached.get("ny_date") == ny_day:
+                    day_file = dict(cached)
                     cached_map = {
                         str(k).strip().upper(): _f(v, 0.0)
-                        for k, v in cached["adv20"].items()
+                        for k, v in (cached.get(key) or {}).items()
                         if _f(v, 0.0) > 0.0
                     }
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, AttributeError):
                 cached_map = {}
-
+        if arrived is not None:
+            arrived.update(cached_map)
         missing = [s for s in unique_syms if s not in cached_map]
         dc = self.data_client
         budgeter = self._market_data_budgeter()
@@ -8467,6 +8499,7 @@ class ExtremeMoverScanner:
             chunks = [missing[i : i + 200] for i in range(0, len(missing), 200)]
 
             def _fetch_adv_chunk(batch: list[str]) -> dict[str, float]:
+                token = _optional_volume.set(arrived is not None)
                 try:
                     req = StockBarsRequest(
                         symbol_or_symbols=batch,
@@ -8476,11 +8509,16 @@ class ExtremeMoverScanner:
                         feed=feed,
                         adjustment=Adjustment.SPLIT,
                     )
-                    data_map = fetch_stock_bars_paginated(dc, req, budgeter=budgeter)
+                    spare = _BACKGROUND_RESERVE if arrived is not None else 0
+                    data_map = fetch_stock_bars_paginated(
+                        dc, req, budgeter=budgeter, optional=spare
+                    )
                 except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
-                    if self.observer:
+                    if self.observer and arrived is None:
                         raise
                     return {}
+                finally:
+                    _optional_volume.reset(token)
                 if not isinstance(data_map, Mapping):
                     return {}
                 chunk_out: dict[str, float] = {}
@@ -8524,16 +8562,18 @@ class ExtremeMoverScanner:
                 if cache_p is not None:
                     try:
                         cache_p.parent.mkdir(parents=True, exist_ok=True)
-                        tmp = cache_p.with_name(f".{cache_p.name}.{os.getpid()}.tmp")
+                        tmp = cache_p.with_name(f".{cache_p.name}.{key}.{os.getpid()}.tmp")
                         tmp.write_text(
-                            json.dumps({"ny_date": ny_day, "adv20": cached_map}) + "\n",
+                            json.dumps({**day_file, "ny_date": ny_day, key: cached_map}) + "\n",
                             encoding="utf-8",
                         )
                         tmp.replace(cache_p)
                     except OSError:
                         pass
 
-        if self.df10_baselines_path is not None or self.universe_cache_path is None:
+        if key == "adv20" and (
+            self.df10_baselines_path is not None or self.universe_cache_path is None
+        ):
             still_missing = [s for s in unique_syms if s not in cached_map]
             if still_missing:
                 reconciled = reconcile_adv20_with_df10(
@@ -8546,6 +8586,8 @@ class ExtremeMoverScanner:
                     if s in reconciled and reconciled[s] > 0.0:
                         cached_map[s] = reconciled[s]
 
+        if arrived is not None:
+            arrived.update(cached_map)
         return {s: cached_map[s] for s in unique_syms if s in cached_map and cached_map[s] > 0.0}
 
     def _sweep_full_market_movers(
@@ -8919,7 +8961,15 @@ class ExtremeMoverScanner:
                 chosen["quote_reject_reason"] = "NOT_NEWER_THAN_REJECTION"
                 record_rejection(sym, "NOT_NEWER_THAN_REJECTION")
 
-        adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
+        # Size needs the SIP volume at every hour. A ratio needs that of the session's own feed.
+        own_adv20 = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
+        adv20_map = own_adv20 if base.sip is None else {}
+        if base.sip is not None:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="last-close")
+            pool.submit(
+                self._load_or_fetch_adv20, list(adv_targets), now_utc, DataFeed.SIP, base.adv20
+            )
+            pool.shutdown(wait=False)
 
         qualifying: list[dict[str, Any]] = []
         early_candidates: list[dict[str, Any]] = []
@@ -8944,11 +8994,12 @@ class ExtremeMoverScanner:
             tv_ex = str(rec["tv_ex"])
 
             adv20_val = adv20_map.get(sym)
-            if adv20_val is not None and adv20_val > 0.0:
-                base_vol = adv20_val
+            if own_adv20.get(sym, 0.0) > 0.0:
+                base_vol = own_adv20[sym]
                 rvol_baseline_source = "adv_20_median_split_adj"
             else:
-                base_vol = pvol
+                # The last session's bar is SIP's, so it is no base for another feed's volume.
+                base_vol = pvol if base.sip is None else 0.0
                 rvol_baseline_source = "prev_daily_bar"
 
             daily_rvol = (dvol / base_vol) if use_daily and base_vol > 0.0 else 0.0
@@ -10167,6 +10218,9 @@ class ExtremeMoverScanner:
                         dollar_vol=round(total * meta_row["last_price"], 2) if known else None,
                     )
                 cands[symbol]["volume"] = total if known else 0.0
+            arrived_adv20 = dict(base.adv20)
+            for symbol in arrived_adv20.keys() & sweep_snap_meta.keys():
+                sweep_snap_meta[symbol]["adv_20"] = round(arrived_adv20[symbol], 0)
             for row in (*full_market_top, *early_stage_top, *full_qualifying_capture):
                 snap_row = admitted_snapshots.get(row["symbol"], {})
                 for key in (
@@ -10175,9 +10229,14 @@ class ExtremeMoverScanner:
                     "volume_feeds",
                     "daily_volume",
                     "dollar_vol",
+                    "adv_20",
                 ):
                     if key in snap_row:
                         row[key] = snap_row[key]
+            if base.sip is not None:
+                sweep_summary["adv20_covered_count"] = sum(
+                    bool(row.get("adv_20")) for row in full_qualifying_capture
+                )
         signed = sweep_summary.get("pure_signed_pct_movers", {})
         for group in ("top_gainers", "top_losers"):
             for row in signed.get(group, []):
@@ -11398,6 +11457,10 @@ class ExtremeMoverScanner:
         ssr_active_symbols_map = {
             k: v.isoformat() for k, v in sorted(self._ssr_active_until_date.items())
         }
+        sweep_summary["late_close_count"] = sum(
+            row["reason"] == "NO_VALID_PRIOR_SESSION_CLOSE" and bool(base.resolve(sym, None))
+            for sym, row in unknown.items()
+        )
         manifest = {
             **({"observer": observer.evidence()} if observer else {}),
             "schema_version": "tier0.whole-market-movers.v2",
@@ -11430,6 +11493,10 @@ class ExtremeMoverScanner:
                 "regime": macro_regime,
                 "crash_detected": macro_regime == -1,
                 "raw_intraday_regime": raw_intraday_regime,
+                "regime_known": regime_substate != "CRASH_UNCONFIRMED",
+                "regime_unknown_reason": (
+                    regime_reason if regime_substate == "CRASH_UNCONFIRMED" else None
+                ),
                 "regime_label": {-1: "CRASH", 0: "NEUTRAL", 1: "BULL"}[macro_regime],
                 "regime_substate": regime_substate,
                 "regime_reason": regime_reason,

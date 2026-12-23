@@ -12,6 +12,7 @@ import pytest
 from tests import test_paper_lane_strategy_assignment as strategy
 from tests import test_rule201 as ssr
 from tests import test_scanner_feedback_policy_snapshot as fixtures
+from tests.last_close_support import ADDED_FIELDS
 
 from tier0_sota.live import execution as ex
 from tier0_sota.live import paper_farm as farm
@@ -87,7 +88,7 @@ def test_scan_window(tmp_path, monkeypatch, n, kind, status, valid, invalid, gap
 
     # Byte projections captured from 7d5dd722cb68 with identical fixture inputs.
     def original(pairs):
-        return {k: v for k, v in pairs if k not in (*FIELDS, "prior_close_feed")}
+        return {k: v for k, v in pairs if k not in (*FIELDS, *ADDED_FIELDS)}
 
     old = json.loads(json.dumps(doc), object_pairs_hook=original)
     old["full_market_sweep_summary"]["elapsed_secs"] = 0

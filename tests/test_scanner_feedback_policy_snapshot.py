@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.last_close_support import ADDED_FIELDS
 
 from tier0_sota.live import compounding_feedback as cf
 from tier0_sota.live import scanner
@@ -1368,7 +1369,7 @@ def _check_session_regular_document(tmp_path, monkeypatch, clock):
         "best_ask",
         "unknown_moves",
         "prior_close_date",
-        "prior_close_feed",
+        *ADDED_FIELDS,
         "last_session_dollar_vol",
         "session_volume",
         "volume_source",
