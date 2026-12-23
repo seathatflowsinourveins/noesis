@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T02:41:18Z",
+        "measured_at": "2026-12-23T02:59:48Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5354,6 +5354,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_parked_f"
                 "ill_adjudicator_is_unchanged"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_same_hol"
+                "ds_for_the_trade_price_outside_the_regular_session[AFTER_HOURS]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_same_hol"
+                "ds_for_the_trade_price_outside_the_regular_session[OVERNIGHT]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_same_hol"
+                "ds_for_the_trade_price_outside_the_regular_session[PRE_MARKET]"
             ),
             (
                 "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_refuses_before_t"
@@ -9065,12 +9077,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             'R/new.xml"; } > .github/test-durations-delta.xml'
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "bb58d5b32b105bfeecbb6e0c75a43fdc1e27b3cd9d1433f20aab9834f43bfa59",
-        "delta_pairs_sha256": "f6a1d4a29606025c999395d729ce21139471f82af24d601601d0d0cdb025d35b",
+        "junit_xml_sha256": "2c84e0290f70bcecc395a9bf156f79c10d2bd5708bdb592cbc52760ed76c1f73",
+        "delta_pairs_sha256": "9041917eee1f2eab049b86f98ee502c963b826f2ae7d2e641163fb9974c16e2d",
     },
-    "pair_count": 10781,
-    "pairs_sha256": "ec6820ce753b9135c9204300e9b730ec5b348706c795a79b0d5ebb5e6b303e58",
-    "provenance_sha256": "35f948b5d140b66e2a1ce4376a43204e6b0f22744edb7809aba55e0cbd44dfb9",
+    "pair_count": 10784,
+    "pairs_sha256": "cbe96c7023ac4d1daa157bdf4863109e9751a1307700e754e1ed470e23d29c9e",
+    "provenance_sha256": "e9fefa7f21385788c964fee04f99bee4db9b7fda786440416430c2b9ff377663",
 }
 
 
