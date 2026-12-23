@@ -133,6 +133,8 @@ class TcaParityReconciliationManifestV1(BaseModel):
     # Fills recorded without a causal arrival quote (NULL shortfall or arrival, or a
     # ``causal_quote_status``): no sample of any cost statistic here, counted on their own.
     unmeasured_paper_fills_excluded: int = Field(default=0, ge=0)
+    # Item 1614: PAPER_OPEN_FILL_DELAY fills among ``total_paper_fills``, put back as measured.
+    paper_open_delay_fills_included: int = Field(default=0, ge=0)
     total_sim_fills: int = Field(ge=0)
     symbols_replayed: list[str] = Field(default_factory=list)
     fill_rate_drift: float
@@ -727,7 +729,8 @@ def restore_open_delay_fill(row: Mapping[str, Any]) -> dict[str, Any]:
     unused = dict.fromkeys(("account", "lane_id", "broker_order_id", "symbol"), "")
     record = compute_tca_record(**{n: row[n] for n in names}, **unused, arrival_price=arrival)
     costs = ("arrival_price", "delay_bps", "execution_bps", "implementation_shortfall_bps")
-    return {**row, **{n: getattr(record, n) for n in costs}, "causal_quote_status": None}
+    kept = {"markout_60s_bps": row.get("measured_markout_60s_bps"), "causal_quote_status": None}
+    return {**row, **{n: getattr(record, n) for n in costs}, **kept}
 
 
 def _split_measured_tca_rows(
@@ -1468,6 +1471,9 @@ def run_tca_parity_reconciliation(
         duckdb_errors=duckdb_errors,
         total_paper_fills=len(normalized_fills),
         unmeasured_paper_fills_excluded=unmeasured_fills,
+        paper_open_delay_fills_included=sum(
+            r.get("measured_arrival_price") is not None for r in raw_fills
+        ),
         total_sim_fills=sum(int(v.get("sim_fills_total", 0)) for v in sim_by_symbol.values()),
         symbols_replayed=sorted(sim_by_symbol),
         fill_rate_drift=agg_fill_drift,

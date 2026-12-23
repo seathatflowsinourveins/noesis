@@ -955,6 +955,7 @@ class TcaFillRecord(BaseModel):
     attribution_status: str | None = None
     owner_client_order_id: str | None = None
     measured_arrival_price: Decimal | None = None
+    measured_markout_60s_bps: Decimal | None = None
 
 
 def _to_finite_decimal(value: Decimal | float | int | str, name: str) -> Decimal:
@@ -1418,10 +1419,11 @@ def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(
         "ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS owner_client_order_id VARCHAR"
     )
-    # Item 1614: the arrival price of a PAPER_OPEN_FILL_DELAY fill, apart from the benchmark.
-    conn.execute(
-        "ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS measured_arrival_price DECIMAL(18, 6)"
-    )
+    # Item 1614: arrival price and markout of a PAPER_OPEN_FILL_DELAY fill, off the benchmark.
+    for column in ("measured_arrival_price", "measured_markout_60s_bps"):
+        conn.execute(
+            f"ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS {column} DECIMAL(18, 6)"
+        )
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS paper_fill_execution "
         "ON paper_tca_fills(account, execution_id)"
@@ -1621,10 +1623,11 @@ def persist_tca_record_duckdb(
             "commission_usd, commission_bps, borrow_fee_usd, borrow_bps, opportunity_bps, "
             "total_net_cost_bps, total_is_usd, borrow_tier, borrow_days, markout_60s_bps, "
             "execution_id, taken_under_paper_breaker_override, causal_quote_status, "
-            "attribution_status, owner_client_order_id, measured_arrival_price"
+            "attribution_status, owner_client_order_id, measured_arrival_price, "
+            "measured_markout_60s_bps"
             ") VALUES ("
             "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT (account, execution_id) DO NOTHING RETURNING broker_order_id",
             (
                 record.ts_utc,
@@ -1661,6 +1664,7 @@ def persist_tca_record_duckdb(
                 record.attribution_status,
                 record.owner_client_order_id,
                 record.measured_arrival_price,
+                record.measured_markout_60s_bps,
             ),
         )
         inserted = conn.fetchone() is not None
@@ -9590,7 +9594,7 @@ class AlpacaPaperLane:
             decision_price = arrival_price if decision_price is None else decision_price
             # Without a quote the order sync passes the fill price itself: that measured nothing.
             measured_arrival = None if arrival_price is fill_price else arrival_price
-            arrival_price = markout_60s_bps = None
+            arrival_price = None
             causal_quote_status = PAPER_OPEN_FILL_DELAY
         sup = self.supervised_stops.get(broker_order_id)
         resolved_mode = protective_stop_mode or (
@@ -9631,7 +9635,14 @@ class AlpacaPaperLane:
             causal_quote_status=causal_quote_status,
             attribution_status=attribution_status,
             owner_client_order_id=owner_client_order_id,
-        ).model_copy(update={"measured_arrival_price": measured_arrival})
+        )
+        if causal_quote_status == PAPER_OPEN_FILL_DELAY:
+            measured = {
+                "measured_arrival_price": measured_arrival,
+                "measured_markout_60s_bps": record.markout_60s_bps,
+                "markout_60s_bps": None,
+            }
+            record = record.model_copy(update=measured)
         if execution_id:
             record = record.model_copy(update={"execution_id": execution_id})
         if persist_tca_record_duckdb(self.duckdb_path, record, lock_attempts=lock_attempts):

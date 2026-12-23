@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T08:33:10Z",
+        "measured_at": "2026-12-23T09:24:05Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5296,78 +5296,114 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1614_paper_open_exits.py::test_fills_of_open_orders_carry_the_tag"
                 "_and_no_benchmark"
             ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_late_fills_with_a_bad_markout_alon"
+                "e_close_the_gate_of_live[every fill]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_late_fills_with_a_bad_markout_alon"
+                "e_close_the_gate_of_live[parity run]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_late_fills_with_a_bad_markout_alon"
+                "e_close_the_gate_of_live[scheduled job]"
+            ),
             "tests/test_item1614_paper_open_exits.py::test_no_reader_of_cost_takes_a_tagged_fill",
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[every fill-0-no price]"
+                "t_the_tag[every fill-bad markout-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[every fill-0-priced]"
+                "t_the_tag[every fill-bad markout-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[every fill-2-no price]"
+                "t_the_tag[every fill-dear-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[every fill-2-priced]"
+                "t_the_tag[every fill-dear-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[every fill-6-no price]"
+                "t_the_tag[every fill-mixed-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[every fill-6-priced]"
+                "t_the_tag[every fill-mixed-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[parity run-0-no price]"
+                "t_the_tag[every fill-none-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[parity run-0-priced]"
+                "t_the_tag[every fill-none-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[parity run-2-no price]"
+                "t_the_tag[parity run-bad markout-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[parity run-2-priced]"
+                "t_the_tag[parity run-bad markout-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[parity run-6-no price]"
+                "t_the_tag[parity run-dear-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[parity run-6-priced]"
+                "t_the_tag[parity run-dear-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[scheduled job-0-no price]"
+                "t_the_tag[parity run-mixed-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[scheduled job-0-priced]"
+                "t_the_tag[parity run-mixed-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[scheduled job-2-no price]"
+                "t_the_tag[parity run-none-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[scheduled job-2-priced]"
+                "t_the_tag[parity run-none-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[scheduled job-6-no price]"
+                "t_the_tag[scheduled job-bad markout-no price]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
-                "t_the_tag[scheduled job-6-priced]"
+                "t_the_tag[scheduled job-bad markout-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-dear-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-dear-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-mixed-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-mixed-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-none-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-none-priced]"
             ),
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[LIV"
@@ -5384,6 +5420,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[PAP"
                 "ER-True]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_markout_job_asks_as_without_th"
+                "e_tag[LIVE]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_markout_job_asks_as_without_th"
+                "e_tag[PAPER]"
             ),
             "tests/test_item1614_paper_open_exits.py::test_the_report_names_the_tagged_round_trips",
             (
@@ -9370,12 +9414,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1617_paper_halt_marks.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "4993fb6953b446dddaccdbc2f0a64ec2d175e07121d200f02eea5662974a9bcf",
-        "delta_pairs_sha256": "b0a0ffba1a81b6e979007800084efd359a99fc74b6f5c82ba3900f4f8e654999",
+        "junit_xml_sha256": "f128719d45fbe61f663446fbd061f52d26f10737625b2965af484b44ba467293",
+        "delta_pairs_sha256": "ada0bc826eac0384a00045b7f6b032f8503a9002910d4133cd17d19d64ef26c1",
     },
-    "pair_count": 10962,
-    "pairs_sha256": "47472a8d28fb1447b42307001bfb87194181694f03e29615a54c542b0b5872f8",
-    "provenance_sha256": "e97286c5ccdd9c9d5dfdc6a717a1e3174094dfb13182b6d1891d335c3fe78bef",
+    "pair_count": 10973,
+    "pairs_sha256": "ab970484e6063734996234263e844972bd456cd0af3aec01d66ba22054229caa",
+    "provenance_sha256": "f448130bc7c663c202d91ffbc1433745cb632943f590dcbf1b1084e5fbd9bb92",
 }
 
 

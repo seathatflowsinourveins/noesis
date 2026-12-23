@@ -368,21 +368,75 @@ def test_no_reader_of_cost_takes_a_tagged_fill(
     assert out["tca_null_is_fills_count"] == 1
     assert out["tca_missing_causal_quote_fills_count"] == 1
     assert out["tca_paper_open_delay_fills_count"] == 1
-    # The markout job asks no quote for it, so no reader finds a markout on it.
-    asked: list[str] = []
+    # The markout job keeps its markout apart, so no reader finds one on it.
+    monkeypatch.setattr(runner, "midpoint_asof", lambda *_args: Decimal("97.00"))
+    runner.refresh_markouts(lane, object())
+    query = "SELECT execution_id, markout_60s_bps, measured_markout_60s_bps FROM paper_tca_fills"
+    rows = {name: (usual_one, apart) for name, usual_one, apart in _sql(lane, query)}
+    assert rows["late"][0] is None and rows["late"][1] is not None
+    for name in ("usual", "unread"):
+        assert rows[name][0] is not None and rows[name][1] is None
 
-    def midpoint(_data: Any, symbol: str, _at: datetime) -> Decimal:
-        asked.append(symbol)
-        return Decimal("97.00")
+
+@pytest.mark.parametrize("live", [False, True], ids=["PAPER", "LIVE"])
+def test_the_markout_job_asks_as_without_the_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    """The same requests in the same order, run by run, and the same figure for LIVE's file."""
+    fills = [
+        ("9:31:00", "AAA", None),
+        ("9:32:00", "NOQUOTE", None),
+        ("9:33:00", "BBB", "-7.5"),
+        ("9:34:00", "CCC", None),
+        ("11:00:00", "DDD", None),
+        ("11:01:00", "EEE", "4"),
+        ("11:02:00", "FFF", None),
+    ]
+    asked: list[tuple[str, datetime]] = []
+
+    def midpoint(_data: Any, symbol: str, at: datetime) -> Decimal | None:
+        asked.append((symbol, at))
+        return None if symbol == "NOQUOTE" else Decimal("50.37")
 
     monkeypatch.setattr(runner, "midpoint_asof", midpoint)
-    runner.refresh_markouts(lane, object())
-    with duckdb.connect(str(lane.duckdb_path), read_only=True) as db:
-        rows = dict(
-            db.execute("SELECT execution_id, markout_60s_bps FROM paper_tca_fills").fetchall()
-        )
-    assert asked == ["NVDA", "NVDA"]
-    assert rows["late"] is None and None not in (rows["usual"], rows["unread"])
+
+    def book_and_ask(root: Path) -> tuple[list[Any], dict[str, Any], pf.AlpacaPaperLane]:
+        lane = (tiers._live_lane if live else tiers._paper_lane)(root)
+        for index, (clock, symbol, markout) in enumerate(fills):
+            lane.record_broker_fill(
+                broker_order_id=symbol,
+                execution_id=symbol,
+                symbol=symbol,
+                side=("BUY", "SELL")[index % 2],
+                order_qty=10,
+                arrival_price=Decimal("50"),
+                fill_price=Decimal("50.01"),
+                markout_60s_bps=None if markout is None else Decimal(markout),
+                ts_utc=_at(clock).isoformat(),
+                broker_order=SimpleNamespace(type="market", created_at=_at(clock)),
+            )
+        runs = []
+        # Three fills a run; the one without a quote waits, then is asked for again.
+        for cooldown in (900, 900, 900, 0):
+            asked.clear()
+            runner.refresh_markouts(lane, object(), max_fills=3, retry_cooldown_secs=cooldown)
+            runs.append(list(asked))
+        rows = tca_parity._read_paper_tca_rows_from_duckdb(root)[0]
+        restored = {
+            row["symbol"]: row["markout_60s_bps"]
+            for row in map(tca_parity.restore_open_delay_fill, rows)
+        }
+        return runs, restored, lane
+
+    runs, markouts, lane = book_and_ask(tmp_path / "tag")
+    with monkeypatch.context() as untagged:
+        untagged.setattr(pf, "is_paper_open_fill_delay", lambda *_args: False)
+        base_runs, base_markouts, _ = book_and_ask(tmp_path / "base")
+    assert runs == base_runs and [len(run) for run in runs] == [3, 2, 0, 1]
+    assert markouts == base_markouts and markouts["BBB"] == Decimal("-7.5")
+    assert [name for name, value in markouts.items() if value is None] == ["NOQUOTE"]
+    apart = _sql(lane, "SELECT symbol FROM paper_tca_fills WHERE measured_markout_60s_bps <> 0")
+    assert {symbol for (symbol,) in apart} == (set() if live else {"AAA", "BBB", "CCC"})
 
 
 def _cost_file(root: Path, writer: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -403,11 +457,11 @@ def _cost_file(root: Path, writer: str, monkeypatch: pytest.MonkeyPatch) -> dict
     return doc
 
 
-def _cost_ledger(root: Path, late: tuple[str, ...], priced: bool = True) -> None:
-    """Six usual fills at 2 bps and the ``late`` ones at the open, all with an arrival of 50."""
+def _cost_ledger(root: Path, late: tuple[tuple[str, str], ...], priced: bool = True) -> None:
+    """Six usual fills at 2 bps and the ``late`` ones (price, markout). Every arrival is 50."""
     lane = tiers._paper_lane(root / "manifests")
-    fills = [("11:00:00", "50.01")] * 6 + [("9:35:00", price) for price in late]
-    for index, (clock, price) in enumerate(fills):
+    fills = [("11:00:00", "50.01", "1")] * 6 + [("9:35:00", *fill) for fill in late]
+    for index, (clock, price, markout) in enumerate(fills):
         measured = priced or index < 6
         lane.record_broker_fill(
             broker_order_id=f"o{index}",
@@ -419,23 +473,30 @@ def _cost_ledger(root: Path, late: tuple[str, ...], priced: bool = True) -> None
             arrival_price=Decimal("50") if measured else None,
             fill_price=Decimal(price),
             causal_quote_status=None if measured else "MISSING_CAUSAL_QUOTE_AFTER_GRACE",
-            markout_60s_bps=Decimal("1") if index < 6 else None,
+            markout_60s_bps=Decimal(markout),
             ts_utc=_at(clock).isoformat(),
             broker_order=SimpleNamespace(type="market", created_at=_at(clock)),
         )
 
 
 _WRITERS = ["every fill", "parity run", "scheduled job"]
+_REPORT = "tca_parity_reconciliation_manifest.json"
+_DEAR = (("50.15", "3"),) * 6
+_BAD_MARKOUT = (("50.01", "-90"),) * 6
 
 
 @pytest.mark.parametrize("priced", [True, False], ids=["priced", "no price"])
-@pytest.mark.parametrize("late", [("50.15",) * 6, ("50.02", "49.98"), ()], ids=len)
+@pytest.mark.parametrize(
+    "late",
+    [_DEAR, (("50.02", "-41.5"), ("49.98", "12.25")), _BAD_MARKOUT, ()],
+    ids=["dear", "mixed", "bad markout", "none"],
+)
 @pytest.mark.parametrize("writer", _WRITERS)
 def test_the_cost_file_of_live_is_as_without_the_tag(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     writer: str,
-    late: tuple[str, ...],
+    late: tuple[tuple[str, str], ...],
     priced: bool,
 ) -> None:
     _cost_ledger(tmp_path / "tag", late, priced)
@@ -445,13 +506,25 @@ def test_the_cost_file_of_live_is_as_without_the_tag(
     tag, base = (_cost_file(tmp_path / name, writer, monkeypatch) for name in ("tag", "base"))
     assert tag == base
     assert tag["duckdb_tca_rows"] == 6 + len(late) * priced
+    if writer == "parity run":
+        # The parity report keeps them as well and says how many they are.
+        reports = [
+            json.loads((tmp_path / name / "manifests" / _REPORT).read_text())
+            for name in ("tag", "base")
+        ]
+        counts = [report.pop("paper_open_delay_fills_included") for report in reports]
+        for report in reports:
+            assert report.pop("generated_at_utc") and report.pop("manifest_path")
+        assert reports[0] == reports[1]
+        assert counts == [len(late) * priced, 0]
+        assert reports[0]["total_paper_fills"] == 6 + len(late) * priced
 
 
 @pytest.mark.parametrize("writer", _WRITERS)
 def test_expensive_late_fills_still_close_the_gate_of_live(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
 ) -> None:
-    for name, late, closed in (("late", ("50.15",) * 6, True), ("none", (), False)):
+    for name, late, closed in (("late", _DEAR, True), ("none", (), False)):
         _cost_ledger(tmp_path / name, late)
         doc = _cost_file(tmp_path / name, writer, monkeypatch)
         assert doc["liquid_ge10_within_2x_envelope"] is not closed
@@ -462,6 +535,25 @@ def test_expensive_late_fills_still_close_the_gate_of_live(
         assert verdict == (
             (False, "TCA_LIQUID_GE10_ADVERSE") if closed else (True, "OK_PARITY_WITHIN_2X")
         )
+
+
+@pytest.mark.parametrize("writer", _WRITERS)
+def test_late_fills_with_a_bad_markout_alone_close_the_gate_of_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    """Costs in order, markout far below -10 bps. The scheduled job never asks for a markout.
+
+    The writer at every fill asks for it in the answer on liquid names only, which LIVE reads too.
+    """
+    _cost_ledger(tmp_path, _BAD_MARKOUT)
+    doc = _cost_file(tmp_path, writer, monkeypatch)
+    closed = writer != "scheduled job"
+    assert doc["liquid_ge10_within_2x_envelope"] is not closed
+    assert doc["parity_within_2x_envelope"] is (writer != "parity run")
+    verdict = ex.evaluate_cost_calibration_detail(tmp_path / "manifests", environment="LIVE")
+    assert verdict == (
+        (False, "TCA_LIQUID_GE10_ADVERSE") if closed else (True, "OK_PARITY_WITHIN_2X")
+    )
 
 
 def test_the_report_names_the_tagged_round_trips(tmp_path: Path) -> None:
