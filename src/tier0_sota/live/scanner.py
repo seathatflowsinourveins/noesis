@@ -22,7 +22,7 @@ import threading
 import time
 import weakref
 from collections import Counter, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -556,16 +556,28 @@ class _SessionBase:
     day: date
     prior: date
     splits: Mapping[str, Mapping[str, Any]]
+    # SIP snapshots that arrived so far. None while the session's own feed is SIP.
+    sip: Mapping[str, Any] | None = None
 
     @classmethod
-    def at(cls, now: datetime, splits: Mapping[str, Mapping[str, Any]]) -> _SessionBase:
+    def at(
+        cls,
+        now: datetime,
+        splits: Mapping[str, Mapping[str, Any]],
+        sip: Mapping[str, Any] | None = None,
+    ) -> _SessionBase:
         day = _session_day(now)
         # Do not guess a weekday on calendar failure. Holidays are precisely the
         # cases in which that guess would admit the wrong close.
         prior = disc.get_xnys_calendar().date_to_session(
             (day - timedelta(days=1)).isoformat(), direction="previous"
         )
-        return cls(day, date(prior.year, prior.month, prior.day), splits)
+        return cls(day, date(prior.year, prior.month, prior.day), splits, sip)
+
+    @property
+    def evidence(self) -> dict[str, str]:
+        """Date and feed of a resolved close. `resolve` reads SIP bars in every session."""
+        return {"prior_close_date": self.prior.isoformat(), "prior_close_feed": DataFeed.SIP.value}
 
     def factor(self, symbol: str) -> float:
         split = self.splits.get(symbol, {})
@@ -574,6 +586,9 @@ class _SessionBase:
 
     def resolve(self, symbol: str, snapshot: Any) -> tuple[Any, float, float] | None:
         """Return the dated regular bar, adjusted close and applied split factor."""
+        if self.sip is not None:
+            # An overnight feed's daily bar holds its own trades, never the regular close.
+            snapshot = self.sip.get(symbol)
         matches = [
             bar
             for bar in (_ga(snapshot, "daily_bar"), _ga(snapshot, "previous_daily_bar"))
@@ -592,6 +607,7 @@ class _SessionBase:
 
 _SESSION_FIELDS = (
     "prior_close_date",
+    "prior_close_feed",
     "session_volume",
     "volume_source",
     "volume_feeds",
@@ -616,6 +632,7 @@ def _unknown_move(
         "symbol": symbol,
         "reason": reason,
         "prior_close_date": None,
+        "prior_close_feed": None,
         "last_price": None,
         "minute_bar": None,
         "feed": feed.value,
@@ -8374,6 +8391,42 @@ class ExtremeMoverScanner:
                 pass
         return out
 
+    def _request_last_closes(self, symbols: Iterable[str], arrived: dict[str, Any] | None) -> None:
+        """Ask SIP for the last regular session's bars while an overnight feed is in use.
+
+        Nobody waits. Answers land in `arrived`. A refused or late one leaves its names
+        without a base in this scan. The observer's I/O deadline bounds what is in flight.
+        """
+        dc = self.data_client
+        if arrived is None or dc is None or not hasattr(dc, "get_stock_snapshot"):
+            return
+        missing = sorted(s for s in symbols if s not in arrived)
+        budget = self._market_data_budgeter()
+
+        def read(batch: list[str]) -> None:
+            token = _optional_volume.set(True)
+            try:
+                budget.acquire(optional=True)
+                req = StockSnapshotRequest(symbol_or_symbols=batch, feed=DataFeed.SIP)
+                if callable(getattr(dc, "get", None)):
+                    # Building SDK objects here would take interpreter time from the sweep.
+                    answer = dc.get("/stocks/snapshots", data=req.to_request_fields())
+                else:
+                    answer = dc.get_stock_snapshot(req)
+                for sym, snap in answer.items():
+                    arrived[str(sym).strip().upper()] = (
+                        _raw_snapshot_fields(snap) if isinstance(snap, dict) else snap
+                    )
+            except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError) as exc:
+                LOG.warning("Last closes unavailable for %d (%s)", len(batch), type(exc).__name__)
+            finally:
+                _optional_volume.reset(token)
+
+        pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="last-close")
+        for i in range(0, len(missing), 1000):
+            pool.submit(read, missing[i : i + 1000])
+        pool.shutdown(wait=False)
+
     def _load_or_fetch_adv20(
         self,
         syms: Sequence[str],
@@ -8548,7 +8601,10 @@ class ExtremeMoverScanner:
         elapsed_frac = _estimate_session_elapsed_fraction(now_utc, sess)
         is_early_close_day = _xnys_rth_close_hm(ny_date) < 960
         before_open = sess in {"OVERNIGHT", "PRE_MARKET"}
-        base = base or _SessionBase.at(now_utc, self._load_recent_split_factors(now_utc))
+        if base is None:
+            closes: dict[str, Any] | None = None if feed == DataFeed.SIP else {}
+            self._request_last_closes(syms, closes)
+            base = _SessionBase.at(now_utc, self._load_recent_split_factors(now_utc), closes)
         chunks = [syms[i : i + 1000] for i in range(0, len(syms), 1000)]
         budgeter = self._market_data_budgeter()
         budgeter.attach_to_client(dc)
@@ -8664,7 +8720,7 @@ class ExtremeMoverScanner:
                         reason = "NO_VALID_PRIOR_SESSION_CLOSE" if resolved is None else "NO_PRICE"
                         unknown[sym] = _unknown_move(sym, reason, now_utc, feed, snap)
                         if resolved:
-                            unknown[sym]["prior_close_date"] = base.prior.isoformat()
+                            unknown[sym].update(base.evidence)
                     continue
                 pdb, prev_close, factor = resolved
                 pvol = _f(_ga(pdb, "volume")) / factor
@@ -8927,7 +8983,7 @@ class ExtremeMoverScanner:
                 "quote_reject_reason": rec["quote_reject_reason"],
                 "order_eligible": False,
                 "as_of_utc": now_utc.isoformat(),
-                "prior_close_date": base.prior.isoformat(),
+                **base.evidence,
                 "last_session_dollar_vol": round(prev_close * pvol, 2) if pvol > 0 else None,
                 "volume_source": "daily_bar" if use_daily and dvol > 0 else "unknown",
                 "volume_feeds": [feed.value],
@@ -9367,6 +9423,8 @@ class ExtremeMoverScanner:
         if dc is None or not syms or not hasattr(dc, "get_stock_snapshot"):
             return {}
         unique = list(dict.fromkeys(s.strip().upper() for s in syms if s and s.strip()))
+        if base.sip is not None:
+            return {s: found[1] for s in unique if (found := base.resolve(s, None))}
         out: dict[str, float] = {}
         budgeter = self._market_data_budgeter()
         budgeter.attach_to_client(dc)
@@ -9622,6 +9680,13 @@ class ExtremeMoverScanner:
             except (APIError, OSError, ValueError, RuntimeError):
                 return fallback
 
+        feed = resolve_session_market_feed(sess, now_ns)
+        sip_closes: dict[str, Any] | None = None if feed == DataFeed.SIP else {}
+        if sip_closes is not None and self.enable_full_market_sweep:
+            # Discovery gives these answers their head start on the sweep.
+            self._request_last_closes(
+                required("universe", lambda: self._load_nms_universe(now)), sip_closes
+            )
         raw_cands = required(
             "discover",
             lambda: self._discover_raw(
@@ -9629,9 +9694,8 @@ class ExtremeMoverScanner:
                 extra_symbols=overnight_seeds,
             ),
         )
-        feed = resolve_session_market_feed(sess, now_ns)
         base = _SessionBase.at(
-            now, self._load_recent_split_factors(now) if sess != "CLOSED" else {}
+            now, self._load_recent_split_factors(now) if sess != "CLOSED" else {}, sip_closes
         )
         unknown: dict[str, dict[str, Any]] = {}
         full_qualifying_capture: list[dict[str, Any]] = []
@@ -9788,6 +9852,7 @@ class ExtremeMoverScanner:
         if observer and sess != "CLOSED" and not sweep_snap_meta and not unknown:
             observer.status["sweep"] = "unavailable"
             raise RuntimeError(f"Required whole-market snapshots unavailable ({feed.name})")
+        self._request_last_closes({*cands, *pins, *EQUITY_BENCHMARKS, VIX_PROXY_SYMBOL}, sip_closes)
         bars_map, trf_stats = required(
             "sip",
             lambda: self._enrich_sip(
@@ -9856,9 +9921,8 @@ class ExtremeMoverScanner:
                 if bar_row["minute_bar"]:
                     evidence["minute_bar"] = bar_row["minute_bar"]
                     if evidence["last_price"] is None:
-                        evidence.update(
-                            bar_row | {"prior_close_date": evidence["prior_close_date"]}
-                        )
+                        known = {k: evidence[k] for k in ("prior_close_date", "prior_close_feed")}
+                        evidence.update(bar_row | known)
 
         def _causal_bm_bars(bm_sym: str) -> list[Any]:
             raw = bars_map.get(bm_sym) or ()
@@ -10137,7 +10201,7 @@ class ExtremeMoverScanner:
                     reason = "NO_VALID_PRIOR_SESSION_CLOSE" if not prior_close else "NO_PRICE"
                     unknown[sym] = _unknown_move(sym, reason, now, feed, bars=sb)
                     if prior_close:
-                        unknown[sym]["prior_close_date"] = base.prior.isoformat()
+                        unknown[sym].update(base.evidence)
                 continue
             if (
                 px < self.min_price
@@ -10598,7 +10662,7 @@ class ExtremeMoverScanner:
                     "score": round(sc, 2),
                     "last_price": round(px, 4),
                     "prior_close": prior_close,
-                    "prior_close_date": base.prior.isoformat(),
+                    **base.evidence,
                     "last_session_dollar_vol": sm.get("last_session_dollar_vol"),
                     "session_volume": (meta["volume"] or None)
                     if before_open

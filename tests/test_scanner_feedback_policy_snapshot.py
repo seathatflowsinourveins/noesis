@@ -1368,6 +1368,7 @@ def _check_session_regular_document(tmp_path, monkeypatch, clock):
         "best_ask",
         "unknown_moves",
         "prior_close_date",
+        "prior_close_feed",
         "last_session_dollar_vol",
         "session_volume",
         "volume_source",

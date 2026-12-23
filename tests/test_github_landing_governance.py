@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T10:15:00Z",
+        "measured_at": "2026-12-23T15:43:49Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5205,6 +5205,48 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads[get"
                 "_orders]"
             ),
+            "tests/test_item1606_last_close.py::test_calendar[2026-09-08-2026-09-04]",
+            "tests/test_item1606_last_close.py::test_calendar[2026-12-21-2026-12-18]",
+            "tests/test_item1606_last_close.py::test_calendar[2026-12-28-2026-12-24]",
+            "tests/test_item1606_last_close.py::test_each_missing_name_is_asked_once_in_pages",
+            "tests/test_item1606_last_close.py::test_move_side_and_plan[106-LONG]",
+            "tests/test_item1606_last_close.py::test_move_side_and_plan[94-SHORT]",
+            "tests/test_item1606_last_close.py::test_name_without_a_price_keeps_its_base_evidence",
+            (
+                "tests/test_item1606_last_close.py::test_no_request_on_the_evening_before_a_hol"
+                "iday[2026-11-26]"
+            ),
+            (
+                "tests/test_item1606_last_close.py::test_no_request_on_the_evening_before_a_hol"
+                "iday[2026-12-25]"
+            ),
+            "tests/test_item1606_last_close.py::test_no_sip_bar_stays_unknown[106]",
+            "tests/test_item1606_last_close.py::test_no_sip_bar_stays_unknown[94]",
+            (
+                "tests/test_item1606_last_close.py::test_optional_failure_does_not_reach_a_requ"
+                "ired_stage"
+            ),
+            "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[09:14]",
+            "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[09:30]",
+            "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[11:00]",
+            "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[21:00]",
+            "tests/test_item1606_last_close.py::test_overnight_bar_is_never_the_base",
+            "tests/test_item1606_last_close.py::test_request_respects_the_reserve",
+            "tests/test_item1606_last_close.py::test_snapshot_radar_uses_the_same_base",
+            "tests/test_item1606_last_close.py::test_split_adjusts_once[False]",
+            "tests/test_item1606_last_close.py::test_split_adjusts_once[True]",
+            (
+                "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[a"
+                "fter the sweep]"
+            ),
+            "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[empty]",
+            "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[half]",
+            "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[late]",
+            (
+                "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[n"
+                "o close]"
+            ),
+            "tests/test_item1606_last_close.py::test_unusable_answer_leaves_names_unknown[refused]",
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
                 "odel_counts_one_request_and_skips_provider_receipt"
@@ -9103,14 +9145,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --tb=short --junitxml=$TMPDIR/delta-atr.xml tests/test_natr_provenance.py"
             "\npytest -p no:cacheprovider --basetemp=$TMPDIR/a1-mode-base -p no:xdist"
             " --tb=short --junitxml=$TMPDIR/delta-a1.xml tests/test_natr_recording.py"
+            "\npytest -p no:cacheprovider --basetemp=$TMPDIR/w1606-mode-base -p no:xdist"
+            " --tb=short --junitxml=$TMPDIR/delta-w1606.xml tests/test_item1606_last_close.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "19815401e2d444a7d5261084ef6dfe00e566287379e7950e4ca55aa3e774e1a0",
-        "delta_pairs_sha256": "86ceb796a6b73d8140e5236064c82982d2f78031e50e46b7c84fecb51c455ee1",
+        "junit_xml_sha256": "4986b45e00ad8960417b9c43453417d3a9c49c393cd811bcd3b907e9ddb6876b",
+        "delta_pairs_sha256": "3d0b424b82a6c69126743f315c7e03d9909d82f8fe96ae0bc536ec7d5d9b4e07",
     },
-    "pair_count": 10933,
-    "pairs_sha256": "a63636bccf3e817a0d5ecea4d4f91a772126cffb3fa3a4664b350c006a6eb105",
-    "provenance_sha256": "0d0e4fcc7175dc97eaec6f002f616eafe96e4e1f5757c2ecd0a7dab9f0150124",
+    "pair_count": 10960,
+    "pairs_sha256": "f369fad845179db1b55bf9f700fc017577b1ce757fe5447dab7aac3046ad2261",
+    "provenance_sha256": "dfaa80039911e257437030b4712c10142a033c8a60e7f768a71f4b809a5cc29c",
 }
 
 
