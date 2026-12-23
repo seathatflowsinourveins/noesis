@@ -13,6 +13,9 @@ import asyncio
 import contextlib
 import itertools
 import json
+import logging
+import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -47,7 +50,7 @@ _BY_TAPE: dict[str, tuple[set[str], set[str]]] = {
 }
 _DOCUMENTED = {"A": "2356789ACDEF", "B": "2356789ACDEF", "C": "HQTP", "O": "HQTP"}
 _OWN_TAPE = dict.fromkeys("HPQT", "C") | dict.fromkeys("23MD", "A")
-_NOT_OBSERVED = "status not observed"
+_TAG = "halt mark ended without resumption"
 _EXCHANGE, _FINRA = "Q", "D"
 _SIP, _BOATS = "market:sip", "market:boats"
 
@@ -212,10 +215,16 @@ def _ns(at: float) -> int:
 
 
 def _hold(buffer: ex.LiveMTFSyncBuffer, at: float = 0) -> str | None:
-    """What holds NVDA ``at`` seconds from now, or the note that its status is not observed."""
+    """What holds NVDA ``at`` seconds from now, or the tag of a mark that was given up."""
     blocked, reason = buffer.is_symbol_halted_or_cooling("NVDA", now_ns=_ns(at))
     assert blocked is (reason in (_HALTED, _PAUSED))
     return reason
+
+
+def _refusal_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What the log says about first refusals: the kind of price, the name and what refused it."""
+    lines = [m for m in caplog.messages if m.startswith("First of ")]
+    return [m.removeprefix("First of ") for m in lines]
 
 
 def _entry_tags(out: SimpleNamespace) -> list[list[str]]:
@@ -334,7 +343,7 @@ def test_marks_and_the_entry(
         assert "trading_status_refusals" not in out.status
     else:
         by_name = out.status["trading_status_refusals"]["by_name"]
-        counts = {row["status_code"]: row["refused_entries"] for row in by_name.values()}
+        counts = {row["status_code"]: row["refused_entry_prices"] for row in by_name.values()}
         assert counts == ({paper_code: 3} if paper_code else {})
 
 
@@ -385,10 +394,10 @@ def test_paper_reverse_follows_the_same_marks(
 
     out = _drive(tmp_path, monkeypatch, False, step)
     assert asked == ([] if held else ["AMD"])
-    by_name = {s: (m["status_code"], m["refused_reverses"]) for s, m in recorded.items()}
+    by_name = {s: (m["status_code"], m["refused_reverse_prices"]) for s, m in recorded.items()}
     assert by_name == ({"AMD": ("2", 1)} if held else {})
     refusals = out.status["trading_status_refusals"]
-    assert (refusals["refused_reverses"], refusals["refused_entries"]) == (held, 0)
+    assert (refusals["refused_reverse_prices"], refusals["refused_entry_prices"]) == (held, 0)
 
 
 # ------------------------------------------------------------ item 1637: the rules of PAPER
@@ -451,7 +460,7 @@ def test_quotation_leaves_a_mark_standing_and_sets_one_if_there_is_none() -> Non
     buffer = ex.PaperMTFSyncBuffer()
     buffer.on_trading_status(_status("H", "C", 0, reason="T1"))
     buffer.on_trading_status(_status("Q", "C", 50, reason="T3"))
-    standing = buffer.status_marks["NVDA"]
+    standing = buffer.status_marks["NVDA"]["message"]
     # The mark is still that of the halt message, so the safety net counts from that one.
     assert (standing["status_code"], standing["reason_code"]) == ("H", "T1")
     assert standing["timestamp_utc"] == _NOW.isoformat()
@@ -540,7 +549,7 @@ def test_new_mark_starts_with_its_own_stream_only() -> None:
     buffer.on_trading_status(_status("H", "C", 2), feed=DataFeed.SIP)
     # Blue Ocean reported the halt before, not this one.
     buffer.on_stream_interrupted(_SIP)
-    assert _hold(buffer, 3) == _NOT_OBSERVED
+    assert _hold(buffer, 3) == _TAG
 
 
 @pytest.mark.parametrize("code", list("HPQT"))
@@ -560,7 +569,7 @@ def test_message_older_than_the_proving_trade_changes_nothing(code: str) -> None
     same.on_trading_status(_status("H", "C", 310), feed=DataFeed.SIP)
     assert _hold(same, 311) == _HALTED
     # The row of a price refused in that pause is still about the halt message.
-    buffer.count_refusal("NVDA", "refused_entries")
+    buffer.count_refusal("NVDA", "refused_entry_prices")
     row = buffer.status_refusals()["by_name"]["NVDA"]
     assert (row["status_code"], row["timestamp_utc"]) == ("H", _NOW.isoformat())
 
@@ -573,24 +582,24 @@ def test_a_later_halt_message_starts_the_minute_of_the_net_again() -> None:
     assert _hold(buffer, 70) == _HALTED
 
 
-def test_unfollowed_name_is_not_observed_until_its_next_status() -> None:
+def test_unfollowed_name_loses_its_mark_until_its_next_status() -> None:
     buffer = ex.PaperMTFSyncBuffer()
     # The pause of an earlier resumption must not run on: a mark that is given up starts none.
     buffer.on_trading_status(_status("T", "C", -5))
     buffer.on_trading_status(_status("H", "C"), feed=DataFeed.SIP)
-    buffer.count_refusal("NVDA", "refused_entries")
+    buffer.count_refusal("NVDA", "refused_entry_prices")
     buffer.keep_followed({_SIP: {"NVDA", "SPY"}, _BOATS: set()})
     assert _hold(buffer) == _HALTED
     assert buffer.status_refusals()["by_name"].keys() == {"NVDA"}
     buffer.keep_followed({_SIP: {"SPY"}, _BOATS: set()})
-    assert _hold(buffer) == _NOT_OBSERVED
+    assert _hold(buffer) == _TAG
     # The names in the status file are those followed; the totals stay.
     assert buffer.status_refusals()["by_name"] == {}
-    assert buffer.status_refusals()["refused_entries"] == 1
+    assert buffer.status_refusals()["refused_entry_prices"] == 1
     buffer.keep_followed({_SIP: {"NVDA", "SPY"}, _BOATS: set()})
-    assert _hold(buffer) == _NOT_OBSERVED
+    assert _hold(buffer) == _TAG
     buffer.on_trading_status(_status("D", "A", 1))
-    assert _hold(buffer, 2) == _NOT_OBSERVED
+    assert _hold(buffer, 2) == _TAG
     buffer.on_trading_status(_status("H", "C", 3), feed=DataFeed.SIP)
     assert _hold(buffer, 3) == _HALTED
     # A pause is no mark: it runs on while the name is not followed.
@@ -612,10 +621,10 @@ def test_mark_ends_when_no_stream_that_reported_it_follows_the_name() -> None:
         buffer = ex.PaperMTFSyncBuffer()
         for feed in reported:
             buffer.on_trading_status(_status("H", "C"), feed=feed)
-        buffer.count_refusal("NVDA", "refused_entries")
+        buffer.count_refusal("NVDA", "refused_entry_prices")
         for followed, holds in steps:
             buffer.keep_followed(followed)
-            assert _hold(buffer) == (_HALTED if holds else _NOT_OBSERVED), (reported, followed)
+            assert _hold(buffer) == (_HALTED if holds else _TAG), (reported, followed)
             # The row stays while any stream follows the name.
             assert buffer.status_refusals()["by_name"].keys() == {"NVDA"}
 
@@ -629,7 +638,7 @@ def test_only_the_marks_of_the_interrupted_stream_end() -> None:
     buffer.on_stream_interrupted("trade_updates:ALPACA_PA1")
     assert _hold(buffer) == _HALTED
     buffer.on_stream_interrupted("market:sip")
-    assert _hold(buffer) == _NOT_OBSERVED
+    assert _hold(buffer) == _TAG
     assert buffer.is_symbol_halted_or_cooling("AMD", now_ns=_ns(1)) == (True, _HALTED)
     assert buffer.is_symbol_halted_or_cooling("MU", now_ns=_ns(1)) == (True, _PAUSED)
 
@@ -719,7 +728,7 @@ def test_halted_dropped_resumed_unseen_and_followed_again(
 
     def follow(run: SimpleNamespace) -> None:
         assert "NVDA" not in run.followed[0]
-        assert {_hold(b) for b in run.buffers} == ({_HALTED} if live else {_NOT_OBSERVED})
+        assert {_hold(b) for b in run.buffers} == ({_HALTED} if live else {_TAG})
         run.scan("NVDA")
 
     def trade(run: SimpleNamespace) -> None:
@@ -729,7 +738,7 @@ def test_halted_dropped_resumed_unseen_and_followed_again(
     assert len(out.orders) == (not live)
     assert out.status["tick_admission_skips"][_HALTED] == 1 + live
     if not live:
-        assert _entry_tags(out) == [[_NOT_OBSERVED]]
+        assert _entry_tags(out) == [[_TAG]]
 
 
 @pytest.mark.parametrize("how", ["raise", "return"])
@@ -766,7 +775,7 @@ def test_stream_interrupted_in_the_middle_of_a_halt(
     out = _drive(tmp_path, monkeypatch, live, halt, ticks=5, script={4: trade})
     assert len(out.orders) == (not live)
     if not live:
-        assert _entry_tags(out) == [[_NOT_OBSERVED]]
+        assert _entry_tags(out) == [[_TAG]]
 
 
 @pytest.mark.parametrize(
@@ -798,7 +807,7 @@ def test_send_on_a_closed_socket_is_an_interruption(
         fail.append(error)
 
     def look(run: SimpleNamespace) -> None:
-        assert _hold(run.buffers[0]) == (_NOT_OBSERVED if ends else _HALTED)
+        assert _hold(run.buffers[0]) == (_TAG if ends else _HALTED)
 
     _drive(tmp_path, monkeypatch, False, halt, ticks=5, script={4: look})
 
@@ -861,7 +870,9 @@ def test_halt_holds_while_the_other_stream_refuses_the_name(
     assert log.count("accepted") == (sequence != "refused for good")
     assert out.orders == []
     refusals = out.status["trading_status_refusals"]
-    assert refusals["by_name"]["NVDA"]["refused_entries"] == refusals["refused_entries"] == 1
+    assert (
+        refusals["by_name"]["NVDA"]["refused_entry_prices"] == refusals["refused_entry_prices"] == 1
+    )
 
 
 @pytest.mark.parametrize("later", [0, 0.001, -0.001], ids=["same stamp", "later", "earlier"])
@@ -897,13 +908,13 @@ def test_halt_reported_by_both_streams_outlives_one_of_them(
         assert _hold(run.buffers[0]) == _HALTED
         run.trade(_trade())
         interrupt(run, other)
-        assert _hold(run.buffers[0]) == _NOT_OBSERVED
+        assert _hold(run.buffers[0]) == _TAG
         run.trade(_trade())
 
     out = _drive(tmp_path, monkeypatch, False, halt, ticks=6, script={5: look})
     assert out.status["tick_admission_skips"][_HALTED] == 1
     assert len(out.orders) == 1
-    assert _entry_tags(out) == [[_NOT_OBSERVED]]
+    assert _entry_tags(out) == [[_TAG]]
 
 
 def test_mark_stays_until_the_last_stream_has_let_the_name_go(
@@ -928,7 +939,7 @@ def test_mark_stays_until_the_last_stream_has_let_the_name_go(
         refuse[0] = False
 
     def gone(run: SimpleNamespace) -> None:
-        assert _hold(run.buffers[0]) == _NOT_OBSERVED
+        assert _hold(run.buffers[0]) == _TAG
 
     _drive(tmp_path, monkeypatch, False, halt, ticks=8, script={5: look, 8: gone})
 
@@ -982,13 +993,13 @@ def test_refusals_are_recorded_with_code_tape_reason_and_time(
     refusals = out.status["trading_status_refusals"]
     row = refusals.pop("by_name")
     assert refusals == {
-        "refused_entries": 3,
-        "refused_reverses": 0,
+        "refused_entry_prices": 3,
+        "refused_reverse_prices": 0,
         "no_known_tape": 1,
         "marks_ended_by_trade": 0,
     }
     assert row.keys() == {"NVDA"}
-    kept = ("refused_entries", "refused_reverses", "status_code", "tape", "reason_code")
+    kept = ("refused_entry_prices", "refused_reverse_prices", "status_code", "tape", "reason_code")
     assert [row["NVDA"][k] for k in kept] == [3, 0, "H", "C", "01"]
     assert row["NVDA"]["timestamp_utc"] == (_NOW - timedelta(seconds=2)).isoformat()
     # The same place as before still has the same count.
@@ -998,11 +1009,11 @@ def test_refusals_are_recorded_with_code_tape_reason_and_time(
 def test_refusal_keeps_the_message_that_refused() -> None:
     buffer = ex.PaperMTFSyncBuffer()
     buffer.on_trading_status(_status("H", "C", reason="MWC1"))
-    buffer.count_refusal("NVDA", "refused_entries")
-    buffer.count_refusal("NVDA", "refused_reverses")
+    buffer.count_refusal("NVDA", "refused_entry_prices")
+    buffer.count_refusal("NVDA", "refused_reverse_prices")
     refused = {
-        "refused_entries": 1,
-        "refused_reverses": 1,
+        "refused_entry_prices": 1,
+        "refused_reverse_prices": 1,
         "status_code": "H",
         "tape": "C",
         "reason_code": "MWC1",
@@ -1012,9 +1023,9 @@ def test_refusal_keeps_the_message_that_refused() -> None:
     # The resumption has refused nothing yet. When its pause does, the row is about that message.
     buffer.on_trading_status(_status("T", "C", 300, reason="MWCQ"))
     assert buffer.status_refusals()["by_name"] == {"NVDA": refused}
-    buffer.count_refusal("NVDA", "refused_entries")
+    buffer.count_refusal("NVDA", "refused_entry_prices")
     row = buffer.status_refusals()["by_name"]["NVDA"]
-    assert (row["refused_entries"], row["status_code"], row["reason_code"]) == (2, "T", "MWCQ")
+    assert (row["refused_entry_prices"], row["status_code"], row["reason_code"]) == (2, "T", "MWCQ")
 
 
 @pytest.mark.parametrize("tape", ["A", "C"])
@@ -1022,7 +1033,7 @@ def test_reason_code_stays_text(tape: str) -> None:
     for reason in ("1", "01", "MWC0"):
         buffer = ex.PaperMTFSyncBuffer()
         buffer.on_trading_status(_status(min(_BY_TAPE[tape][0]), tape, reason=reason))
-        assert buffer.status_marks["NVDA"]["reason_code"] == reason
+        assert buffer.status_marks["NVDA"]["message"]["reason_code"] == reason
         assert _hold(buffer) == _HALTED  # Recorded only: no reason holds longer or shorter.
 
 
@@ -1031,7 +1042,7 @@ def test_reason_code_stays_text(tape: str) -> None:
     [
         ("D", False, (0, 0), ()),  # a false halt before: the reverse is asked for
         ("2", False, (1, 0), None),  # a real one: refused, counted as a reverse and not an entry
-        ("2", True, (0, 0), (_NOT_OBSERVED,)),
+        ("2", True, (0, 0), (_TAG,)),
     ],
 )
 def test_waiting_reverse_of_a_candidate(
@@ -1069,10 +1080,10 @@ def test_waiting_reverse_of_a_candidate(
     out = _drive(tmp_path, monkeypatch, False, step)
     assert asked == ([] if tags is None else [tags])
     refusals = out.status["trading_status_refusals"]
-    assert (refusals["refused_reverses"], refusals["refused_entries"]) == counts
+    assert (refusals["refused_reverse_prices"], refusals["refused_entry_prices"]) == counts
 
 
-@pytest.mark.parametrize("tags", [(), (_NOT_OBSERVED,)], ids=["observed", "not observed"])
+@pytest.mark.parametrize("tags", [(), (_TAG,)], ids=["no tag", "tag"])
 def test_reverse_keeps_the_tag_in_the_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tags: tuple[str, ...]
 ) -> None:
@@ -1093,7 +1104,7 @@ def test_reverse_keeps_the_tag_in_the_ledger(
     assert [json.loads(row[0]) for row in stored] == [["scan age", *tags]]
 
 
-@pytest.mark.parametrize("ended", [False, True], ids=["observed", "not observed"])
+@pytest.mark.parametrize("ended", [False, True], ids=["no tag", "tag"])
 def test_ibkr_entry_keeps_the_tag_in_its_ledger(tmp_path: Path, ended: bool) -> None:
     now = tiers._PRE_CUTOVER_OVERNIGHT_BOATS_UTC
     doc, _, _ = tiers._scan_with_one_mover("OVERNIGHT", "SHORT", now_utc=now)
@@ -1141,9 +1152,7 @@ def test_ibkr_entry_keeps_the_tag_in_its_ledger(tmp_path: Path, ended: bool) -> 
         [(stored,)] = db.execute(
             "SELECT reverse_scan_decision FROM ibkr_paper_orders WHERE NOT is_exit"
         ).fetchall()
-    assert (json.loads(stored) if stored else None) == (
-        {"tags": [_NOT_OBSERVED]} if ended else None
-    )
+    assert (json.loads(stored) if stored else None) == ({"tags": [_TAG]} if ended else None)
 
 
 def test_live_does_not_read_the_tape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1185,3 +1194,231 @@ def test_protection_and_exits_run_the_same_with_and_without_a_mark(
         name in ("submit_order", "replace_order_by_id") for sim in calls[0] for name, _ in sim
     )
     assert calls[1] == calls[0] and calls[2] == calls[0]
+
+
+# ----------------------------------------------- item 1637: the counts, the log line, the tag
+
+
+@pytest.mark.parametrize("kind", ["entry", "reverse"])
+def test_500_prices_are_counted_and_logged_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    caplog.set_level(logging.INFO)
+    queue: dict[str, Any] = {}
+    reconcile = ex.reconcile_closed_guards_for_reverse_and_reentry
+
+    def queue_one(farm: Any, **kwargs: Any) -> Any:
+        queue.setdefault("pending", kwargs["pending_reverses"])
+        return reconcile(farm, **kwargs)
+
+    monkeypatch.setattr(ex, "reconcile_closed_guards_for_reverse_and_reentry", queue_one)
+    written: list[tuple[int, bool, bool]] = []
+    locks: list[Any] = []
+    supervisor: list[int] = []
+
+    class Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.getMessage().startswith("First of "):
+                free = [lock.acquire(blocking=False) for lock in locks]
+                for lock, taken in zip(locks, free, strict=True):
+                    if taken:
+                        lock.release()
+                written.append((threading.get_ident(), *free))
+
+    handler = Handler()
+
+    def prices(run: SimpleNamespace) -> None:
+        if kind == "reverse":
+            queue["pending"]["NVDA"] = SimpleNamespace(to_dict=dict)
+        for _ in range(500):
+            run.trade(_trade())
+        assert _refusal_lines(caplog) == before  # Nothing is written on the way of a price.
+        if kind == "reverse":
+            queue["pending"].pop("NVDA")
+
+    before: list[str] = []
+
+    def first(run: SimpleNamespace) -> None:
+        on_trade = run.ctx.sip.callback
+        process = dict(zip(on_trade.__code__.co_freevars, on_trade.__closure__, strict=True))
+        inner = process["process"].cell_contents
+        cells = dict(zip(inner.__code__.co_freevars, inner.__closure__, strict=True))
+        locks.extend([cells["lock"].cell_contents, run.buffers[0]._lock])
+        supervisor.append(threading.get_ident())
+        logging.getLogger().addHandler(handler)
+        run.mark("NVDA", "H", age=30, reason="T1")
+        prices(run)
+
+    def pause(run: SimpleNamespace) -> None:
+        before[:] = [f"refused_{kind}_prices: NVDA by the halt, {_message('H', 30, 'T1')}"]
+        assert _refusal_lines(caplog) == before
+        run.mark("NVDA", "T", age=20)
+        prices(run)
+
+    def again(run: SimpleNamespace) -> None:
+        assert _refusal_lines(caplog) == before
+        run.mark("NVDA", "P", age=10, reason="LUDP")
+        prices(run)
+
+    try:
+        out = _drive(tmp_path, monkeypatch, False, first, ticks=8, script={4: pause, 6: again})
+    finally:
+        logging.getLogger().removeHandler(handler)
+    second = f"refused_{kind}_prices: NVDA by the halt, {_message('P', 10, 'LUDP')}"
+    assert _refusal_lines(caplog) == [*before, second]
+    # Written by the supervisor's loop, with neither its lock nor the buffer's held.
+    assert written == [(supervisor[0], True, True)] * 2
+    refusals = out.status["trading_status_refusals"]
+    other = "reverse" if kind == "entry" else "entry"
+    for counts in (refusals, refusals["by_name"]["NVDA"]):
+        assert counts[f"refused_{kind}_prices"] == 1500
+        assert counts[f"refused_{other}_prices"] == 0
+    assert out.orders == []
+
+
+def _message(code: str, age: float, reason: str) -> str:
+    stamp = (_NOW - timedelta(seconds=age)).isoformat()
+    return f"code={code} tape={_OWN_TAPE[code]} reason={reason} message={stamp}"
+
+
+def test_which_refusal_is_the_first_of_a_mark(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    buffer = ex.PaperMTFSyncBuffer()
+    entry, reverse = "refused_entry_prices", "refused_reverse_prices"
+
+    def refuse(*kinds: str) -> list[str]:
+        caplog.clear()
+        for kind in kinds * 3:
+            buffer.count_refusal("NVDA", kind)
+        buffer.log_first_refusals()
+        return [line.split(",")[0] for line in _refusal_lines(caplog)]
+
+    def status(code: str, at: float, feed: DataFeed = DataFeed.SIP) -> None:
+        buffer.on_trading_status(_status(code, "C", at), feed=feed)
+
+    status("P", 0)
+    # One line for entries and one for reverses.
+    assert refuse(entry) == [f"{entry}: NVDA by the halt"]
+    assert refuse(entry, reverse) == [f"{reverse}: NVDA by the halt"]
+    # A later message, a copy, and the pause after the halt belong to the same mark.
+    for code, at, feed in (
+        ("H", 10, DataFeed.SIP),
+        ("H", 10.001, DataFeed.BOATS),
+        ("Q", 20, DataFeed.SIP),
+        ("T", 30, DataFeed.SIP),
+        ("T", 30.001, DataFeed.BOATS),
+    ):
+        status(code, at, feed)
+        assert refuse(entry, reverse) == []
+    # A halt inside the pause is a new mark. Here the pause is the first to refuse.
+    status("H", 40)
+    status("T", 50)
+    assert refuse(entry) == [f"{entry}: NVDA by the 60 s after the halt"]
+    # So is a resumption without a mark when the last pause is over.
+    status("T", 109)
+    assert refuse(entry) == []
+    status("T", 169)
+    assert refuse(entry) == [f"{entry}: NVDA by the 60 s after the halt"]
+    # The pause after a trade that ended the mark is still about the halt message.
+    status("H", 240)
+    buffer.end_mark_by_trade(_trade(301), DataFeed.SIP)
+    assert refuse(entry) == [f"{entry}: NVDA by the 60 s after the halt"]
+    assert _refusal_lines(caplog)[0].endswith((_NOW + timedelta(seconds=240)).isoformat())
+    # And a halt after a mark that was given up.
+    status("H", 400)
+    assert refuse(entry) == [f"{entry}: NVDA by the halt"]
+    buffer.on_stream_interrupted(_SIP)
+    assert refuse() == []
+    status("H", 400)
+    assert refuse(entry) == [f"{entry}: NVDA by the halt"]
+
+
+def test_refusal_in_the_last_tick_is_logged_and_the_stop_waits_for_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The line comes after the streams are stopped and the last status is on disk."""
+    caplog.set_level(logging.INFO)
+    status = tmp_path / "manifests" / "paper_farm_execution_status.json"
+    drives: list[Any] = []
+    stops: list[Any] = []
+    writes: list[tuple[int, str, int]] = []  # The tick, the status on disk, the streams stopped.
+    waits: list[str] = []
+    writing: list[int] = []  # The thread that writes the lines, while it does.
+    write = ex.PaperMTFSyncBuffer.log_first_refusals
+    sleep, wait = time.sleep, threading.Condition.wait
+
+    def watched_sleep(secs: float) -> None:
+        if threading.get_ident() in writing:
+            waits.append("sleep")
+        sleep(secs)
+
+    def watched_wait(self: Any, timeout: float | None = None) -> bool:
+        if threading.get_ident() in writing:
+            waits.append("wait")
+        return wait(self, timeout)
+
+    def watched_write(self: Any) -> None:
+        on_disk = json.loads(status.read_text("utf-8"))["status"] if status.is_file() else ""
+        writes.append((drives[0].loop_ticks if drives else 0, on_disk, len(stops)))
+        writing.append(threading.get_ident())
+        try:
+            write(self)
+        finally:
+            writing.clear()
+
+    def last(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "2", reason="1")
+        run.trade(_trade())
+        assert _refusal_lines(caplog) == []
+
+    monkeypatch.setattr(time, "sleep", watched_sleep)
+    monkeypatch.setattr(threading.Condition, "wait", watched_wait)
+    monkeypatch.setattr(ex.PaperMTFSyncBuffer, "log_first_refusals", watched_write)
+    stop = tiers._P3Stream.stop
+    monkeypatch.setattr(tiers._P3Stream, "stop", lambda self: (stops.append(self), stop(self))[1])
+    script = {2: lambda run: drives.append(run.ctx.drive), 4: last}
+    _drive(tmp_path, monkeypatch, False, lambda run: None, ticks=3, script=script)
+    line = f"refused_entry_prices: NVDA by the halt, {_message('2', 0, '1')}"
+    assert _refusal_lines(caplog) == [line]
+    log = (tmp_path / "manifests" / "paper_farm_execution.log").read_text("utf-8")
+    assert log.count(line) == 1
+    # The run makes no tick more for the line, and the write itself waits for nothing.
+    assert drives[0].loop_ticks == 4
+    assert writes[-1] == (4, "STOPPED", 2)
+    assert [w for w in writes[:-1] if w[1] == "STOPPED" or w[2]] == []
+    assert waits == []
+
+
+@pytest.mark.parametrize("before", ["nothing", "a code that does nothing", "a mark given up"])
+def test_accepted_entry_writes_no_line_and_is_tagged_only_after_a_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, before: str
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    def step(run: SimpleNamespace) -> None:
+        if before == "a code that does nothing":
+            run.mark("NVDA", "D")
+        if before == "a mark given up":
+            run.mark("NVDA", "H")
+            run.buffers[0].on_stream_interrupted(_SIP)
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, False, step)
+    assert len(out.orders) == 1
+    tags = ["halt mark ended without resumption"] if before == "a mark given up" else []
+    assert _entry_tags(out) == [tags]
+    assert _refusal_lines(caplog) == []
+
+
+def test_live_writes_no_refusal_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    def step(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "H")
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, True, step)
+    assert out.status["tick_admission_skips"][_HALTED] == 1
+    assert _refusal_lines(caplog) == []

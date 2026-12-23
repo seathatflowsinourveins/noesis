@@ -22515,15 +22515,18 @@ class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
 
     ``status_marks`` holds the last halt or resumption per name. A halt belongs to every stream
     that reported it. When none of them is up and follows the name any more, it holds nothing:
-    the status is "not observed" until the name's next halt or resumption.
+    until the next halt or resumption an entry in the name carries a tag that says so.
     """
+
+    REFUSED = ("refused_entry_prices", "refused_reverse_prices")
 
     def __init__(self) -> None:
         super().__init__()
+        self.first_refusals: list[tuple[str, ...]] = []
         self.status_marks: dict[str, dict[str, Any]] = {}
         self.refused: dict[str, dict[str, Any]] = {}
         self.status_totals = dict.fromkeys(
-            ("refused_entries", "refused_reverses", "no_known_tape", "marks_ended_by_trade"), 0
+            self.REFUSED + ("no_known_tape", "marks_ended_by_trade"), 0
         )
 
     def on_trading_status(
@@ -22554,9 +22557,12 @@ class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
                 or (mark["halted"] and action == "quotation")
             ):
                 return
+            if not mark["halted"] and (action != "resume" or ts_ns >= mark["wait_ns"]):
+                mark["logged"] = set()  # A new mark. A halt and the pause after it are one.
             mark["wait_ns"] = ts_ns + PAPER_STATUS_WAIT_NS if action == "resume" else 0
-            mark.update(halted=action != "resume", observed=True, status_code=code, tape=tape)
-            mark.update(reason_code=reason, timestamp_utc=stamp.isoformat(), ts_ns=ts_ns)
+            mark.update(halted=action != "resume", observed=True, ts_ns=ts_ns)
+            mark["message"] = {"status_code": code, "tape": tape, "reason_code": reason}
+            mark["message"]["timestamp_utc"] = stamp.isoformat()
             self.status_marks[sym] = mark
 
     def end_mark_by_trade(self, trade: Any, feed: DataFeed) -> None:
@@ -22588,7 +22594,7 @@ class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
                 return True, "TRADING_STATUS_HALTED"
             if (time.time_ns() if now_ns is None else now_ns) < mark["wait_ns"]:
                 return True, "TRADING_STATUS_RESUME_COOLDOWN"
-            return False, None if mark["observed"] else "status not observed"
+            return False, None if mark["observed"] else "halt mark ended without resumption"
 
     def keep_followed(self, followed: Mapping[str, AbstractSet[str]]) -> None:
         """Take from each mark the streams that have not confirmed its name (any more)."""
@@ -22608,13 +22614,25 @@ class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
                     mark["halted"] = mark["observed"] = bool(mark["streams"])
 
     def count_refusal(self, symbol: str, kind: str) -> None:
-        """Count a refused entry or reverse, with the message that refused it last."""
+        """Count a refused price with its message; note the first one of a mark for the log."""
         with self._lock:
             mark = self.status_marks[symbol]
-            row = self.refused.setdefault(symbol, {"refused_entries": 0, "refused_reverses": 0})
-            row |= {k: mark[k] for k in ("status_code", "tape", "reason_code", "timestamp_utc")}
+            row = self.refused.get(symbol) or dict.fromkeys(self.REFUSED, 0)
+            self.refused[symbol] = row
+            row |= mark["message"]
             row[kind] += 1
             self.status_totals[kind] += 1
+            if kind not in mark["logged"]:
+                mark["logged"].add(kind)
+                by = "the halt" if mark["halted"] else "the 60 s after the halt"
+                self.first_refusals.append((kind, symbol, by, *mark["message"].values()))
+
+    def log_first_refusals(self) -> None:
+        """Write what was noted, holding no lock: the supervisor loop does it once a tick."""
+        with self._lock:
+            noted, self.first_refusals = self.first_refusals, []
+        for line in noted:
+            LOG.info("First of %s: %s by %s, code=%s tape=%s reason=%s message=%s", *line)
 
     def status_refusals(self) -> dict[str, Any]:
         with self._lock:
@@ -26156,13 +26174,13 @@ def run_execution(
             halted_sym, halt_reason = legacy_entry_status.is_symbol_halted_or_cooling(sym)
         if halted_sym:
             if paper_statuses is not None and sym in pending_reverses:
-                paper_statuses.count_refusal(sym, "refused_reverses")
+                paper_statuses.count_refusal(sym, "refused_reverse_prices")
             elif paper_statuses is not None and (sym in candidates or sym in ibkr_candidates):
-                paper_statuses.count_refusal(sym, "refused_entries")
+                paper_statuses.count_refusal(sym, "refused_entry_prices")
             if sym in candidates or sym in ibkr_candidates or (is_live and sym in pending_reverses):
                 _record_tick_skip(halt_reason or "TRADING_STATUS_HALTED")
             return
-        status_tags = [halt_reason] if halt_reason else []  # PAPER only: "status not observed"
+        status_tags = [halt_reason] if halt_reason else []  # PAPER only: a mark was given up
         if sym in pending_reverses:
             dispatched, _rev_reason = admit_pending_reverse_on_tick(
                 farm=farm,
@@ -27810,6 +27828,7 @@ def run_execution(
             if legacy_entry_status is not None:
                 legacy_entry_status.evict_unsubscribed(keep_now)
         if paper_statuses is not None:
+            paper_statuses.log_first_refusals()
             paper_statuses.keep_followed({f"market:{f.value}": s for f, s in feed_watching.items()})
             for err in sync_errors:
                 if err["error_type"].startswith("ConnectionClosed"):
@@ -28611,6 +28630,8 @@ def run_execution(
                     except Exception:
                         LOG.exception("Stream stop failed")
                 report("STOPPED", force=True)
+                if paper_statuses is not None:
+                    paper_statuses.log_first_refusals()
                 # The terminal feed carries the last status too; nothing holds ``lock`` here.
                 publish_terminal_feed_if_changed(final=True)
                 if not is_live:

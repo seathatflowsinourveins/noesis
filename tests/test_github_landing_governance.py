@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T18:29:27Z",
+        "measured_at": "2026-12-23T19:15:25Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5532,8 +5532,28 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "elled[True-9:41:00-15]"
             ),
             (
+                "tests/test_item1617_paper_halt_marks.py::test_500_prices_are_counted_and_logged_"
+                "once[entry]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_500_prices_are_counted_and_logged_"
+                "once[reverse]"
+            ),
+            (
                 "tests/test_item1617_paper_halt_marks.py::test_a_later_halt_message_starts_the_mi"
                 "nute_of_the_net_again"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_accepted_entry_writes_no_line_and_"
+                "is_tagged_only_after_a_mark[a code that does nothing]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_accepted_entry_writes_no_line_and_"
+                "is_tagged_only_after_a_mark[a mark given up]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_accepted_entry_writes_no_line_and_"
+                "is_tagged_only_after_a_mark[nothing]"
             ),
             "tests/test_item1617_paper_halt_marks.py::test_change_of_feed_is_no_interruption",
             "tests/test_item1617_paper_halt_marks.py::test_every_documented_code_by_tape[A]",
@@ -5654,11 +5674,11 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_item1617_paper_halt_marks.py::test_ibkr_entry_keeps_the_tag_in_its_le"
-                "dger[not observed]"
+                "dger[no tag]"
             ),
             (
                 "tests/test_item1617_paper_halt_marks.py::test_ibkr_entry_keeps_the_tag_in_its_le"
-                "dger[observed]"
+                "dger[tag]"
             ),
             (
                 "tests/test_item1617_paper_halt_marks.py::test_imbalance_code_d_before_during_and"
@@ -5673,6 +5693,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "de_in_the_supervisor"
             ),
             "tests/test_item1617_paper_halt_marks.py::test_live_does_not_read_the_tape",
+            "tests/test_item1617_paper_halt_marks.py::test_live_writes_no_refusal_line",
             (
                 "tests/test_item1617_paper_halt_marks.py::test_mark_ends_when_no_stream_that_repo"
                 "rted_it_follows_the_name"
@@ -5786,6 +5807,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_item1617_paper_halt_marks.py::test_reason_code_stays_text[A]",
             "tests/test_item1617_paper_halt_marks.py::test_reason_code_stays_text[C]",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_refusal_in_the_last_tick_is_logged"
+                "_and_the_stop_waits_for_nothing"
+            ),
             "tests/test_item1617_paper_halt_marks.py::test_refusal_keeps_the_message_that_refused",
             (
                 "tests/test_item1617_paper_halt_marks.py::test_refusals_are_recorded_with_code_ta"
@@ -5793,11 +5818,11 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_item1617_paper_halt_marks.py::test_reverse_keeps_the_tag_in_the_ledge"
-                "r[not observed]"
+                "r[no tag]"
             ),
             (
                 "tests/test_item1617_paper_halt_marks.py::test_reverse_keeps_the_tag_in_the_ledge"
-                "r[observed]"
+                "r[tag]"
             ),
             "tests/test_item1617_paper_halt_marks.py::test_scanner_and_paper_read_one_table",
             (
@@ -5834,8 +5859,8 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_item1617_paper_halt_marks.py::test_trade_on_live_ends_no_mark",
             (
-                "tests/test_item1617_paper_halt_marks.py::test_unfollowed_name_is_not_observed_un"
-                "til_its_next_status"
+                "tests/test_item1617_paper_halt_marks.py::test_unfollowed_name_loses_its_mark_unt"
+                "il_its_next_status"
             ),
             (
                 "tests/test_item1617_paper_halt_marks.py::test_waiting_reverse_of_a_candidate[2-F"
@@ -5849,6 +5874,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1617_paper_halt_marks.py::test_waiting_reverse_of_a_candidate[D-F"
                 "alse-counts0-tags0]"
             ),
+            "tests/test_item1617_paper_halt_marks.py::test_which_refusal_is_the_first_of_a_mark",
             (
                 "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[-30-Q-@-si"
                 "p-False]"
@@ -9751,12 +9777,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1617_paper_halt_marks.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "f222242033ca4a1ef538dc830462a013e9e34341c0bee5a0a01b2f65180cf426",
-        "delta_pairs_sha256": "51fc9ebdd051910aa534d4fa758dff7c65690154bbc7eabe9aaeb58eb4e377de",
+        "junit_xml_sha256": "3451dabc3e58618c0f5e6aef5b13c944b2a9d9c99e500650b7a7c93d555a0ff2",
+        "delta_pairs_sha256": "3088d203bdab09f0d81cc16da0252094a661c88e7d666846a746d039422c4ed4",
     },
-    "pair_count": 11067,
-    "pairs_sha256": "59161b80bad0707dc6fc391b93e06273da7d63ca94c744bee3381f72ac78db9a",
-    "provenance_sha256": "ef6a4b98a06048b4183608df400bf823543b273a9195f2a263c9b9e40da727c1",
+    "pair_count": 11075,
+    "pairs_sha256": "548d986ace82d45d7b15813f3bcb0bf692abe6dc4bac3e12840655826bc828b5",
+    "provenance_sha256": "82cdd83fd41693d615422e38130b951bfb2bfaecdecdb4c300a0df44c57de243",
 }
 
 
