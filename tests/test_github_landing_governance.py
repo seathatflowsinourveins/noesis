@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T02:59:48Z",
+        "measured_at": "2026-12-23T04:49:40Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5151,6 +5151,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "reflight_refuses_unfunded_runs_and_offline_never_publishes"
             ),
             (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_client_wit"
+                "hout_an_observer_waits_after_an_empty_answer_as_well"
+            ),
+            (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_crossed_qu"
                 "ote_keeps_the_old_mark"
             ),
@@ -5169,6 +5173,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fault_that"
                 "_is_not_a_cut_off_request_never_books_the_exit[never-connected]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fault_that"
+                "_is_not_a_cut_off_request_never_books_the_exit[proxy-unwrapped]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fault_that"
@@ -5213,6 +5221,53 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_replay_tha"
                 "t_inserts_nothing_counts_and_warns_nothing"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[a-header-reset]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[a-header-timeout]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[all-headers-reset]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[all-headers-timeout]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[half-a-status-line-rese"
+                "t]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[half-a-status-line-time"
+                "out]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[nothing-reset]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[nothing-timeout]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[the-status-line-reset]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_reply_cut_"
+                "off_anywhere_waits_only_if_its_status_line_was_a_refusal[the-status-line-timeout"
+                "]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_retry_faul"
+                "t_is_no_cut_off_request_whatever_status_came"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slice_spen"
@@ -5329,6 +5384,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_asking_for_5"
+                "_s_first_gives_the_arrival_of_the_60_s_request[quote-5-s-old]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_asking_for_5"
+                "_s_first_gives_the_arrival_of_the_60_s_request[quote-60-s-old]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_asking_for_5"
                 "_s_first_gives_the_arrival_of_the_60_s_request[trade-only]"
             ),
             (
@@ -5342,6 +5405,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_outside_the_"
                 "regular_session_nothing_is_asked_twice"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_exit_is_"
+                "booked_the_same_way_however_its_owner_is_found[adopted-position]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_exit_is_"
+                "booked_the_same_way_however_its_owner_is_found[decision-in-the-stop-name]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_exit_is_"
+                "booked_the_same_way_however_its_owner_is_found[entry-order-in-the-stop-name]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_exit_is_"
+                "booked_the_same_way_however_its_owner_is_found[leg-of-the-entry-order]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_observe_"
@@ -9077,12 +9156,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             'R/new.xml"; } > .github/test-durations-delta.xml'
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "2c84e0290f70bcecc395a9bf156f79c10d2bd5708bdb592cbc52760ed76c1f73",
-        "delta_pairs_sha256": "9041917eee1f2eab049b86f98ee502c963b826f2ae7d2e641163fb9974c16e2d",
+        "junit_xml_sha256": "1f02ccc9ef3d02d7debe332cf7e44c5674fe41cc74e920f73f26378c7d5dc910",
+        "delta_pairs_sha256": "f8b6655bb128792c67d91f3a102f09661575857aeb9d56713a46f275cd3759bf",
     },
-    "pair_count": 10784,
-    "pairs_sha256": "cbe96c7023ac4d1daa157bdf4863109e9751a1307700e754e1ed470e23d29c9e",
-    "provenance_sha256": "e9fefa7f21385788c964fee04f99bee4db9b7fda786440416430c2b9ff377663",
+    "pair_count": 10803,
+    "pairs_sha256": "634b1f50bf7f1b1c9b38985042e11cae6278422c20c90b021bf071060676854d",
+    "provenance_sha256": "d6d2fd8bb27d2161d6777ab39ae2d11203797d67cd4d24d9f269348335befe79",
 }
 
 
