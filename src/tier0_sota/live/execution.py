@@ -21904,6 +21904,11 @@ class LiveMTFSyncBuffer:
             self._halted_symbols.pop(sym, None)
             return False, None
 
+    def halt_code(self, symbol: str) -> str:
+        """The status code behind the hold ``is_symbol_halted_or_cooling`` just reported."""
+        with self._lock:
+            return str(self._halted_symbols.get(symbol, {}).get("status_code") or "")
+
     def latest_closed_bar_close_utc(
         self, symbol: str, *, as_of_utc: datetime | None = None
     ) -> str | None:
@@ -23160,6 +23165,7 @@ def run_execution(
     ssr_active_symbols: dict[str, str] = {}
     ssr_ledger_state = {"corrupt": False}
     tick_admission_skips: dict[str, int] = {}
+    halt_skips_by_code: dict[str, int] = {}
     tca_calibration_block_reason: str | None = None
     pending_reverses: dict[str, PendingReverseCandidate] = {}
     reentry_cooldowns: dict[str, RapidReentryCooldown] = {}
@@ -24580,6 +24586,7 @@ def run_execution(
                         for ln in farm.lanes.values()
                     ),
                     "rule_201_state_corrupt": ssr_ledger_state["corrupt"],
+                    "halt_skips_by_code": dict(sorted(halt_skips_by_code.items())),
                 }
                 if not is_live
                 else {}
@@ -26018,6 +26025,11 @@ def run_execution(
         if not halted_sym and legacy_entry_status is not None and sym not in pending_reverses:
             halted_sym, halt_reason = legacy_entry_status.is_symbol_halted_or_cooling(sym)
         if halted_sym:
+            if not is_live and (
+                sym in candidates or sym in ibkr_candidates or sym in pending_reverses
+            ):
+                code = mtf_sync_buffer.halt_code(sym)
+                halt_skips_by_code[code] = halt_skips_by_code.get(code, 0) + 1
             if sym in candidates or sym in ibkr_candidates or (is_live and sym in pending_reverses):
                 _record_tick_skip(halt_reason or "TRADING_STATUS_HALTED")
             return
@@ -27542,7 +27554,8 @@ def run_execution(
     def process_trading_status(status_ev: Any, feed: DataFeed) -> None:
         if legacy_entry_status is not None:
             legacy_entry_status.on_trading_status(status_ev)
-        mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=is_live)
+        # Item 1617: PAPER holds on the same marks as a LIVE reverse. M and D hold nothing there.
+        mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=True)
 
     def note_guard_nbbo(quote: Any) -> None:
         """Cache the stream NBBO on the symbol's guard for the early below-entry corroboration.
