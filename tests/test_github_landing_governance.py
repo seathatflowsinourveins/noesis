@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T09:24:05Z",
+        "measured_at": "2026-12-23T16:41:37Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5532,18 +5532,52 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "elled[True-9:41:00-15]"
             ),
             (
+                "tests/test_item1617_paper_halt_marks.py::test_a_later_halt_message_starts_the_mi"
+                "nute_of_the_net_again"
+            ),
+            "tests/test_item1617_paper_halt_marks.py::test_change_of_feed_is_no_interruption",
+            "tests/test_item1617_paper_halt_marks.py::test_every_documented_code_by_tape[A]",
+            "tests/test_item1617_paper_halt_marks.py::test_every_documented_code_by_tape[B]",
+            "tests/test_item1617_paper_halt_marks.py::test_every_documented_code_by_tape[C]",
+            "tests/test_item1617_paper_halt_marks.py::test_every_documented_code_by_tape[O]",
+            (
                 "tests/test_item1617_paper_halt_marks.py::test_every_sequence_of_up_to_four_marks"
                 "[LIVE]"
             ),
             (
-                "tests/test_item1617_paper_halt_marks.py::test_every_sequence_of_up_to_four_marks"
-                "[PAPER]"
+                "tests/test_item1617_paper_halt_marks.py::test_first_trade_after_a_real_halt_befo"
+                "re_its_resumption"
             ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halted_dropped_resumed_unseen_and_"
+                "followed_again[LIVE]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halted_dropped_resumed_unseen_and_"
+                "followed_again[PAPER]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_ibkr_entry_keeps_the_tag_in_its_le"
+                "dger[not observed]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_ibkr_entry_keeps_the_tag_in_its_le"
+                "dger[observed]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_imbalance_code_d_before_during_and"
+                "_after_a_halt[A]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_imbalance_code_d_before_during_and"
+                "_after_a_halt[B]"
+            ),
+            "tests/test_item1617_paper_halt_marks.py::test_live_does_not_read_the_tape",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE--None-False]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-2-2-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-23-3-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-2T-T-True]",
-            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-3-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-3-3-False]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-D-None-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-D2-2-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-DH-H-True]",
@@ -5553,12 +5587,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-M-None-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-P-P-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-Q-Q-True]",
-            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-T-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-T-T-False]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER--None-False]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-2-2-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-23-3-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-2T-T-True]",
-            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-3-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-3-3-False]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-D-None-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-D2-2-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-DH-H-True]",
@@ -5568,7 +5602,20 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-M-None-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-P-P-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-Q-Q-True]",
-            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-T-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-T-T-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_older_and_repeated_statuses",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_one_status_and_one_mark_check_take"
+                "_the_lock_once"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_only_the_marks_of_the_interrupted_"
+                "stream_end"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_every_sequence_of_up_to_four"
+                "_marks"
+            ),
             (
                 "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[59"
                 "-True-23]"
@@ -5592,6 +5639,164 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1617_paper_halt_marks.py::test_paper_reverse_follows_the_same_mar"
                 "ks[D-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_protection_and_exits_run_the_same_"
+                "with_and_without_a_mark[LIVE]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_protection_and_exits_run_the_same_"
+                "with_and_without_a_mark[PAPER]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_quotation_leaves_a_mark_standing_a"
+                "nd_sets_one_if_there_is_none"
+            ),
+            "tests/test_item1617_paper_halt_marks.py::test_reason_code_stays_text[A]",
+            "tests/test_item1617_paper_halt_marks.py::test_reason_code_stays_text[C]",
+            "tests/test_item1617_paper_halt_marks.py::test_refusal_keeps_the_message_that_refused",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_refusals_are_recorded_with_code_ta"
+                "pe_reason_and_time"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_reverse_keeps_the_tag_in_the_ledge"
+                "r[not observed]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_reverse_keeps_the_tag_in_the_ledge"
+                "r[observed]"
+            ),
+            "tests/test_item1617_paper_halt_marks.py::test_scanner_and_paper_read_one_table",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_send_on_a_closed_socket_is_an_inte"
+                "rruption[ConnectionClosedError-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_send_on_a_closed_socket_is_an_inte"
+                "rruption[RuntimeError-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_status_without_a_known_tape_is_cou"
+                "nted_and_sets_nothing"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_stream_interrupted_in_the_middle_o"
+                "f_a_halt[LIVE-raise]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_stream_interrupted_in_the_middle_o"
+                "f_a_halt[LIVE-return]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_stream_interrupted_in_the_middle_o"
+                "f_a_halt[PAPER-raise]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_stream_interrupted_in_the_middle_o"
+                "f_a_halt[PAPER-return]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_trade_ends_a_false_mark_and_the_en"
+                "try_goes_out"
+            ),
+            "tests/test_item1617_paper_halt_marks.py::test_trade_on_live_ends_no_mark",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_unfollowed_name_is_not_observed_un"
+                "til_its_next_status"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_waiting_reverse_of_a_candidate[2-F"
+                "alse-counts1-None]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_waiting_reverse_of_a_candidate[2-T"
+                "rue-counts2-tags2]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_waiting_reverse_of_a_candidate[D-F"
+                "alse-counts0-tags0]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[-30-Q-@-si"
+                "p-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[59-Q-@-sip"
+                "-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[60-Q-@-sip"
+                "-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61--@-sip-"
+                "False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-D-@-sip"
+                "-False]"
+            ),
+            "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q--sip-True]",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@-boa"
+                "ts-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@-sip"
+                "-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@5-si"
+                "p-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@9-si"
+                "p-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@F-si"
+                "p-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@G-si"
+                "p-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@I-si"
+                "p-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@L-si"
+                "p-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@M-si"
+                "p-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@O-si"
+                "p-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@P-si"
+                "p-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@Q-si"
+                "p-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@T-si"
+                "p-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@U-si"
+                "p-False]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_which_trade_ends_a_mark[61-Q-@Z-si"
+                "p-False]"
             ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
@@ -9414,12 +9619,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1617_paper_halt_marks.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "f128719d45fbe61f663446fbd061f52d26f10737625b2965af484b44ba467293",
-        "delta_pairs_sha256": "ada0bc826eac0384a00045b7f6b032f8503a9002910d4133cd17d19d64ef26c1",
+        "junit_xml_sha256": "0237162117e97be668a7cd9cc0e0dc59ffcf49610c406261cb82242f2ff82c74",
+        "delta_pairs_sha256": "a695121abec987127d8be2c5f50b9fc7f9b224fadbbd17a1cb71a67e37831346",
     },
-    "pair_count": 10973,
-    "pairs_sha256": "ab970484e6063734996234263e844972bd456cd0af3aec01d66ba22054229caa",
-    "provenance_sha256": "f448130bc7c663c202d91ffbc1433745cb632943f590dcbf1b1084e5fbd9bb92",
+    "pair_count": 11034,
+    "pairs_sha256": "e2acfe4dd572b91427103f8b249b104a89fb1eba216fe2ffe5df6bc32f80052a",
+    "provenance_sha256": "cb4627a102bd7af47a86dbd91437505f6fe27cdef76978b99fa37852fd90189b",
 }
 
 

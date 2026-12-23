@@ -155,6 +155,7 @@ from tier0_sota.live.scanner import (
     MTF_SYNC_INTERVAL_NS,
     MTF_SYNC_INTERVALS,
     MTF_SYNC_SCHEMA,
+    TRADING_STATUS_ACTIONS,
     ExtremeMoverScanner,
     SsrStateCorruptError,
     load_extreme_mover_calibration,
@@ -984,6 +985,11 @@ FEED_PRINT_FUTURE_TOLERANCE_SECS = 1.0
 FEED_STATUSES = frozenset({"AWAITING_MARKET_DATA", "FEED_LAGGING", "SUPERVISING"})
 TERMINAL_FEED_EMIT_MIN_INTERVAL_SECS = 1.0
 TRADING_STATUS_RESUME_COOLDOWN_SECS = 60.0
+# PAPER (item 1637): the wait after a resumption, and how much later than the halt message a
+# trade must be to end the mark. A trade sold late or out of sequence (G, L, P, U, Z) or that is
+# no trade (M, Q, 9; condition table of Alpaca's market data FAQ) never ends one.
+PAPER_STATUS_WAIT_NS = int(TRADING_STATUS_RESUME_COOLDOWN_SECS * 1_000_000_000)
+PAPER_STATUS_NO_PROOF = frozenset("GLPUZMQ9")
 WS_BOUNDED_CHANNEL_MAX_SYMBOLS = 120
 ASSET_CACHE_TTL_SECS = 900.0
 ALLOWED_SHORT_BORROW_STATUSES: frozenset[str] = frozenset({"ETB", "EASY_TO_BORROW"})
@@ -20842,6 +20848,7 @@ def admit_pending_reverse_on_tick(
     coverage_snapshot: Mapping[str, Any] | None = None,
     ssr_active_symbols: Mapping[str, str] | None = None,
     status_buffer: LiveMTFSyncBuffer | None = None,
+    status_tags: Sequence[str] = (),
 ) -> tuple[bool, str]:
     """Consume a queued flatten-first reverse on a fresh tick with full Tier-0 safety gates."""
     sym = str(getattr(trade, "symbol", "") or "").strip().upper()
@@ -21008,7 +21015,7 @@ def admit_pending_reverse_on_tick(
         scan_decision.update(
             generated_at_utc=generation if isinstance(generation, str) else None,
             scan_age_seconds=age,
-            tags=["scan age"] if stale else [],
+            tags=[*(["scan age"] if stale else []), *status_tags],
         )
         if not (is_live_farm and stale):
             return False
@@ -21920,11 +21927,6 @@ class LiveMTFSyncBuffer:
             self._halted_symbols.pop(sym, None)
             return False, None
 
-    def halt_code(self, symbol: str) -> str:
-        """The status code behind the hold ``is_symbol_halted_or_cooling`` just reported."""
-        with self._lock:
-            return str(self._halted_symbols.get(symbol, {}).get("status_code") or "")
-
     def latest_closed_bar_close_utc(
         self, symbol: str, *, as_of_utc: datetime | None = None
     ) -> str | None:
@@ -22506,6 +22508,114 @@ class LiveMTFSyncBuffer:
             as_of_utc=as_of_utc,
             subscribed_symbols=subscribed_symbols,
         )
+
+
+class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
+    """The PAPER buffer: a trading status is read with its tape (item 1637).
+
+    ``status_marks`` holds the last halt or resumption per name. A mark that nobody watches any
+    more holds nothing: the status is "not observed" until the name's next halt or resumption.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.status_marks: dict[str, dict[str, Any]] = {}
+        self.refused: dict[str, dict[str, Any]] = {}
+        self.status_totals = dict.fromkeys(
+            ("refused_entries", "refused_reverses", "no_known_tape", "marks_ended_by_trade"), 0
+        )
+
+    def on_trading_status(
+        self, status: Any, *, feed: DataFeed | None = None, live: bool = False
+    ) -> None:
+        del live  # The parent's list of codes; here the tape decides.
+        sym, tape, code, reason = (
+            str(getattr(status, name, None) or "").strip().upper()
+            for name in ("symbol", "tape", "status_code", "reason_code")
+        )
+        ts_ns = _coerce_ws_ts_ns(getattr(status, "timestamp", None)) or time.time_ns()
+        stamp = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
+        action = TRADING_STATUS_ACTIONS.get(tape, {}).get(code)
+        with self._lock:
+            self._mutation_seq += 1
+            if feed is not None:
+                self._last_feed_event[feed] = max(self._last_feed_event.get(feed, stamp), stamp)
+            self.status_totals["no_known_tape"] += tape not in TRADING_STATUS_ACTIONS
+            mark: dict[str, Any] = self.status_marks.get(sym) or dict.fromkeys(
+                ("halted", "observed", "ts_ns", "wait_ns"), 0
+            )
+            if (
+                action is None
+                or ts_ns < mark["ts_ns"]
+                or (mark["halted"] and action == "quotation")
+                or (mark["observed"] and (ts_ns, code) == (mark["ts_ns"], mark["status_code"]))
+            ):
+                return
+            wait_ns = max(mark["wait_ns"], ts_ns + PAPER_STATUS_WAIT_NS)
+            mark["wait_ns"] = wait_ns if action == "resume" else 0
+            mark.update(halted=action != "resume", observed=True, status_code=code, tape=tape)
+            mark.update(reason_code=reason, timestamp_utc=stamp.isoformat(), ts_ns=ts_ns)
+            mark["stream"] = f"market:{feed.value}" if feed is not None else ""
+            self.status_marks[sym] = mark
+
+    def end_mark_by_trade(self, trade: Any, feed: DataFeed) -> None:
+        """Safety net: an exchange trade well after the halt message shows a lost resumption."""
+        exchange = getattr(trade, "exchange", None)
+        ts_ns = _coerce_ws_ts_ns(trade.timestamp) or 0
+        with self._lock:
+            mark = self.status_marks[trade.symbol]
+            # D is FINRA: reports of trades made elsewhere. Blue Ocean is no exchange either.
+            if (
+                mark["halted"]
+                and feed is DataFeed.SIP
+                and str(getattr(exchange, "value", exchange) or "D").strip().upper() != "D"
+                and ts_ns - mark["ts_ns"] > PAPER_STATUS_WAIT_NS
+                and not PAPER_STATUS_NO_PROOF & {*(getattr(trade, "conditions", None) or ())}
+            ):
+                mark.update(halted=False, wait_ns=ts_ns + PAPER_STATUS_WAIT_NS)
+                self.status_totals["marks_ended_by_trade"] += 1
+
+    def is_symbol_halted_or_cooling(
+        self, symbol: str, *, now_ns: int | None = None
+    ) -> tuple[bool, str | None]:
+        with self._lock:
+            mark = self.status_marks.get(str(symbol or "").strip().upper())
+            if mark is None:
+                return False, None
+            if mark["halted"]:
+                return True, "TRADING_STATUS_HALTED"
+            if (time.time_ns() if now_ns is None else now_ns) < mark["wait_ns"]:
+                return True, "TRADING_STATUS_RESUME_COOLDOWN"
+            return False, None if mark["observed"] else "status not observed"
+
+    def evict_unsubscribed(self, active_symbols: Iterable[str]) -> int:
+        keep = {str(s).strip().upper() for s in active_symbols}
+        with self._lock:
+            for sym in self.status_marks.keys() - keep:
+                mark = self.status_marks[sym]
+                mark.update(observed=mark["observed"] and not mark["halted"], halted=False)
+            self.refused = {s: row for s, row in self.refused.items() if s in keep}
+        return super().evict_unsubscribed(keep)
+
+    def on_stream_interrupted(self, label: str) -> None:
+        with self._lock:
+            for mark in self.status_marks.values():
+                if mark["halted"] and mark["stream"] == label:
+                    mark.update(halted=False, observed=False)
+
+    def count_refusal(self, symbol: str, kind: str) -> None:
+        """Count a refused entry or reverse, with the message that refused it last."""
+        with self._lock:
+            mark = self.status_marks[symbol]
+            row = self.refused.setdefault(symbol, {"refused_entries": 0, "refused_reverses": 0})
+            row |= {k: mark[k] for k in ("status_code", "tape", "reason_code", "timestamp_utc")}
+            row[kind] += 1
+            self.status_totals[kind] += 1
+
+    def status_refusals(self) -> dict[str, Any]:
+        with self._lock:
+            by_name = {s: dict(row) for s, row in sorted(self.refused.items())}
+            return {**self.status_totals, "by_name": by_name}
 
 
 _UNSUBSCRIBE_STREAM_CHANNELS: tuple[tuple[str, str], ...] = (
@@ -23168,7 +23278,8 @@ def run_execution(
     lock = threading.Lock()
     watching: set[str] = set()
     base_watch = {"SPY", "QQQ"}
-    mtf_sync_buffer = LiveMTFSyncBuffer()
+    paper_statuses = None if is_live else PaperMTFSyncBuffer()
+    mtf_sync_buffer = paper_statuses or LiveMTFSyncBuffer()
     # Ordinary entries must also respect the original M/D holds and T-only resume.
     # Keep that history separate so CTA 3 cannot release an unrelated halt.
     legacy_entry_status = LiveMTFSyncBuffer() if is_live else None
@@ -23181,7 +23292,6 @@ def run_execution(
     ssr_active_symbols: dict[str, str] = {}
     ssr_ledger_state = {"corrupt": False}
     tick_admission_skips: dict[str, int] = {}
-    halt_skips_by_code: dict[str, int] = {}
     tca_calibration_block_reason: str | None = None
     pending_reverses: dict[str, PendingReverseCandidate] = {}
     reentry_cooldowns: dict[str, RapidReentryCooldown] = {}
@@ -24602,7 +24712,7 @@ def run_execution(
                         for ln in farm.lanes.values()
                     ),
                     "rule_201_state_corrupt": ssr_ledger_state["corrupt"],
-                    "halt_skips_by_code": dict(sorted(halt_skips_by_code.items())),
+                    "trading_status_refusals": paper_statuses and paper_statuses.status_refusals(),
                 }
                 if not is_live
                 else {}
@@ -26041,14 +26151,14 @@ def run_execution(
         if not halted_sym and legacy_entry_status is not None and sym not in pending_reverses:
             halted_sym, halt_reason = legacy_entry_status.is_symbol_halted_or_cooling(sym)
         if halted_sym:
-            if not is_live and (
-                sym in candidates or sym in ibkr_candidates or sym in pending_reverses
-            ):
-                code = mtf_sync_buffer.halt_code(sym)
-                halt_skips_by_code[code] = halt_skips_by_code.get(code, 0) + 1
+            if paper_statuses is not None and sym in pending_reverses:
+                paper_statuses.count_refusal(sym, "refused_reverses")
+            elif paper_statuses is not None and (sym in candidates or sym in ibkr_candidates):
+                paper_statuses.count_refusal(sym, "refused_entries")
             if sym in candidates or sym in ibkr_candidates or (is_live and sym in pending_reverses):
                 _record_tick_skip(halt_reason or "TRADING_STATUS_HALTED")
             return
+        status_tags = [halt_reason] if halt_reason else []  # PAPER only: "status not observed"
         if sym in pending_reverses:
             dispatched, _rev_reason = admit_pending_reverse_on_tick(
                 farm=farm,
@@ -26063,6 +26173,7 @@ def run_execution(
                 coverage_snapshot=coverage_summary,
                 ssr_active_symbols=ssr_active_symbols,
                 status_buffer=mtf_sync_buffer if is_live else None,
+                status_tags=status_tags,
             )
             if (
                 is_live
@@ -26162,6 +26273,7 @@ def run_execution(
                 now_utc=now,
                 ssr_active=ibkr_ssr_active,
                 best_bid=bid,
+                reverse_scan_decision={"tags": status_tags} if status_tags else None,
             )
             if ibkr_res.get("admitted") is True:
                 entry_holds.pop(sym, None)
@@ -26791,6 +26903,9 @@ def run_execution(
             ):
                 _record_tick_skip("NO_ENTRY_PLAN" if entry_plan is None else "ENTRY_PLAN_MISMATCH")
                 return
+            if status_tags:
+                warnings = (*entry_plan.decisive_warnings, *status_tags)
+                entry_plan = entry_plan.model_copy(update={"decisive_warnings": warnings})
             if fb_gate.get("policy_present") and fb_gate.get("observational_only") is not True:
                 if not fb_gate.get("auto_leverage_allowed", True) and (
                     entry_plan.auto_leverage is not None
@@ -27527,6 +27642,8 @@ def run_execution(
                     and getattr(trade, "price", 0) > 0
                 ):
                     mtf_sync_buffer.on_trade(trade, feed=feed)
+                    if paper_statuses is not None and trade.symbol in paper_statuses.status_marks:
+                        paper_statuses.end_mark_by_trade(trade, feed)
                 handle(trade, feed, arrival)
             except Exception:
                 # R13: one failed entry attempt or print is that attempt's outcome. It is
@@ -27570,8 +27687,7 @@ def run_execution(
     def process_trading_status(status_ev: Any, feed: DataFeed) -> None:
         if legacy_entry_status is not None:
             legacy_entry_status.on_trading_status(status_ev)
-        # Item 1617: PAPER holds on the same marks as a LIVE reverse. M and D hold nothing there.
-        mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=True)
+        mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=is_live)
 
     def note_guard_nbbo(quote: Any) -> None:
         """Cache the stream NBBO on the symbol's guard for the early below-entry corroboration.
@@ -27689,6 +27805,10 @@ def run_execution(
             mtf_sync_buffer.evict_unsubscribed(keep_now)
             if legacy_entry_status is not None:
                 legacy_entry_status.evict_unsubscribed(keep_now)
+        if paper_statuses is not None:
+            for err in sync_errors:
+                if err["error_type"].startswith("ConnectionClosed"):
+                    paper_statuses.on_stream_interrupted(f"market:{err['feed']}")
         if sync_errors:
             first_err = sync_errors[0]
             now_iso = datetime.now(UTC).isoformat()
@@ -27869,7 +27989,11 @@ def run_execution(
         while not halt.is_set():
             started = time.monotonic()
             try:
-                stream.run()
+                try:
+                    stream.run()
+                finally:
+                    if paper_statuses is not None:
+                        paper_statuses.on_stream_interrupted(label)
                 return
             except Exception:
                 if halt.is_set():

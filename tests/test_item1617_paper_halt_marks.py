@@ -1,14 +1,19 @@
-"""Item 1617: which trading-status marks hold a PAPER entry or reverse. Synthetic marks only.
+"""Items 1617 and 1637: which trading-status marks hold an entry or a reverse. Made-up marks only.
 
-H, P, Q and 2 hold; T and 3 end a hold and start the 60 s pause; M and D do nothing. That is
-the list of the LIVE reverses. An ordinary LIVE entry keeps both tables, as before.
+PAPER reads a status with its tape. On A and B 2 holds and 3 resumes; on C and O H, P and Q hold
+and T resumes; every other code does nothing. A resumption starts the 60 s pause, also when no
+mark stands. A mark ends too when nobody watches it any more, or when a trade disproves it.
+LIVE is as before: its reverses hold on H, P, Q and 2 whatever the tape, and an ordinary entry on
+H, P, Q, M and D as well.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,11 +21,15 @@ from typing import Any
 
 import pytest
 from alpaca.data.enums import DataFeed
+from alpaca.data.models import Trade, TradingStatus
+from tests import test_item1184_scan_generation as scans
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.test_ibkr_paper_native_submitter import _du_test_account, _StubIbkrTransport
 
 from tier0_sota.live import execution as ex
 from tier0_sota.live import paper_farm as pf
+from tier0_sota.live import scanner
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 
@@ -29,6 +38,17 @@ _CODES = ("H", "P", "Q", "2", "T", "3", "M", "D")
 _HALTED, _PAUSED = "TRADING_STATUS_HALTED", "TRADING_STATUS_RESUME_COOLDOWN"
 _REVERSE = ({"H", "P", "Q", "2"}, {"T", "3"})
 _ORDINARY = ({"H", "P", "Q", "M", "D"}, {"T"})
+# Written out here from Alpaca's page, not read from the program: what holds and what resumes.
+_BY_TAPE: dict[str, tuple[set[str], set[str]]] = {
+    "A": ({"2"}, {"3"}),
+    "B": ({"2"}, {"3"}),
+    "C": ({"H", "P", "Q"}, {"T"}),
+    "O": ({"H", "P", "Q"}, {"T"}),
+}
+_DOCUMENTED = {"A": "2356789ACDEF", "B": "2356789ACDEF", "C": "HQTP", "O": "HQTP"}
+_OWN_TAPE = dict.fromkeys("HPQT", "C") | dict.fromkeys("23MD", "A")
+_NOT_OBSERVED = "status not observed"
+_EXCHANGE, _FINRA = "Q", "D"
 
 
 def _expected(codes: tuple[str, ...], table: tuple[set[str], set[str]]) -> str | None:
@@ -50,8 +70,13 @@ def _drive(
     step: Any,
     *,
     ticks: int = 3,
+    script: dict[int, Any] | None = None,
+    held_shares: int = 0,
 ) -> SimpleNamespace:
-    """``run_execution`` with one long mover; ``step`` gets the status callback of each tape."""
+    """``run_execution`` with one long mover; ``step`` gets the status callback of each stream.
+
+    ``script`` has further steps by tick. ``held_shares`` are open in NVDA at the start.
+    """
     shared, own = root / "manifests", root / ("live/manifests" if live else "manifests")
     own.mkdir(parents=True)
     shared.mkdir(parents=True, exist_ok=True)
@@ -63,13 +88,39 @@ def _drive(
     sims = {acct: FaultInjectingAlpacaSim(paper=not live, start=_NOW) for acct in accounts}
     for sim in sims.values():
         sim.set_price("NVDA", "100.00")
+    if held_shares:
+        next(iter(sims.values())).open_position("NVDA", held_shares, "100.00")
     buffers: list[ex.LiveMTFSyncBuffer] = []
     marks: dict[DataFeed, Any] = {}
+    followed: list[set[str]] = []  # the names kept at the last eviction
 
     class Buffer(ex.LiveMTFSyncBuffer):
         def __init__(self, **kwargs: Any) -> None:
             super().__init__(**kwargs)
             buffers.append(self)
+
+        def evict_unsubscribed(self, active_symbols: Any) -> int:
+            followed[:] = [set(active_symbols)]
+            return super().evict_unsubscribed(followed[0])
+
+    class PaperBuffer(ex.PaperMTFSyncBuffer):
+        def __init__(self) -> None:
+            super().__init__()
+            buffers.append(self)
+
+        def evict_unsubscribed(self, active_symbols: Any) -> int:
+            followed[:] = [set(active_symbols)]
+            return super().evict_unsubscribed(followed[0])
+
+    # A stream whose name is put here drops its socket ("raise") or ends ("return").
+    interrupt: dict[DataFeed, str] = {}
+
+    def run_stream(stream: Any) -> None:
+        while not stream.drive.finished.wait(0.001):
+            if (how := interrupt.pop(stream.feed, None)) == "raise":
+                raise ConnectionError("scripted socket drop")
+            if how == "return":
+                return
 
     def subscribe(stream: Any, callback: Any, *_symbols: str) -> None:
         marks[stream.feed] = callback
@@ -82,28 +133,99 @@ def _drive(
             stream.feed = feed
 
     monkeypatch.setattr(ex, "LiveMTFSyncBuffer", Buffer)
+    monkeypatch.setattr(ex, "PaperMTFSyncBuffer", PaperBuffer)
+    monkeypatch.setattr(tiers._P3Stream, "run", run_stream)
     monkeypatch.setattr(tiers._P3Drive, "__init__", init)
     monkeypatch.setattr(tiers._P3Stream, "subscribe_trading_statuses", subscribe, raising=False)
 
-    def mark(symbol: str, code: str, *, feed: DataFeed = DataFeed.SIP, age: float = 0) -> None:
-        stamp = _NOW - timedelta(seconds=age)
-        event = SimpleNamespace(symbol=symbol, status_code=code, timestamp=stamp)
+    def mark(
+        symbol: str,
+        code: str,
+        *,
+        feed: DataFeed = DataFeed.SIP,
+        age: float = 0,
+        tape: str | None = None,
+        reason: str = "",
+    ) -> None:
+        event = _status(
+            code, _OWN_TAPE[code] if tape is None else tape, -age, symbol=symbol, reason=reason
+        )
         asyncio.run(marks[feed](event))
 
+    def step_context(ctx: Any) -> SimpleNamespace:
+        def trade(event: Any) -> None:
+            asyncio.run(ctx.sip.callback(event))
+
+        def scan(*symbols: str) -> None:
+            stamp = _NOW - timedelta(seconds=1 + len(symbols))
+            entries = [doc["entries"][0] | {"symbol": s} for s in symbols]
+            text = json.dumps(doc | {"entries": entries, "generated_at_utc": stamp.isoformat()})
+            (shared / tiers._SCAN_MANIFEST).write_text(text)
+
+        return SimpleNamespace(
+            mark=mark,
+            buffers=buffers,
+            ctx=ctx,
+            trade=trade,
+            scan=scan,
+            interrupt=interrupt,
+            followed=followed,
+        )
+
+    steps = {2: step} | (script or {})
     run = tiers._run_p3_supervisor(
         root,
         sims["LIVE"] if live else sims,
         session="RTH",
         ticks=ticks,
-        script={2: lambda ctx: step(SimpleNamespace(mark=mark, buffers=buffers, ctx=ctx))},
+        script={n: lambda ctx, do=do: do(step_context(ctx)) for n, do in steps.items()},
         scan_doc=doc,
         now_utc=_NOW,
     )
     orders = [c for sim in sims.values() for c in sim.calls("submit_order")]
-    return SimpleNamespace(status=run.status, orders=orders, farm=run.farm)
+    calls = [[(c.name, c.payload, c.outcome) for c in sim.call_log] for sim in sims.values()]
+    return SimpleNamespace(status=run.status, orders=orders, farm=run.farm, calls=calls)
 
 
-@pytest.mark.parametrize("live", [False, True], ids=["PAPER", "LIVE"])
+def _status(
+    code: str, tape: str, at: float = 0, *, symbol: str = "NVDA", reason: str = ""
+) -> TradingStatus:
+    """A status as the client hands it over, ``at`` seconds from now."""
+    stamp = _NOW + timedelta(seconds=at)
+    raw = {"t": stamp, "sc": code, "sm": "", "rc": reason, "rm": "", "z": tape}
+    return TradingStatus(symbol, raw)
+
+
+def _trade(at: float = 0, *, exchange: str = _EXCHANGE, conditions: str = "@") -> Trade:
+    stamp = _NOW + timedelta(seconds=at)
+    raw = {"t": stamp, "p": 100.0, "s": 100, "x": exchange, "c": list(conditions), "i": 1, "z": "C"}
+    return Trade("NVDA", raw)
+
+
+def _ns(at: float) -> int:
+    return round((_NOW.timestamp() + at) * 10**9)
+
+
+def _hold(buffer: ex.LiveMTFSyncBuffer, at: float = 0) -> str | None:
+    """What holds NVDA ``at`` seconds from now, or the note that its status is not observed."""
+    blocked, reason = buffer.is_symbol_halted_or_cooling("NVDA", now_ns=_ns(at))
+    assert blocked is (reason in (_HALTED, _PAUSED))
+    return reason
+
+
+def _entry_tags(out: SimpleNamespace) -> list[list[str]]:
+    """The warnings in the ledger of every PAPER entry."""
+    rows: list[Any] = []
+    for lane in out.farm.lanes.values():
+        with ex.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            if ("paper_entry_decisions",) in db.execute("SHOW TABLES").fetchall():
+                rows += db.execute(
+                    "SELECT strategy_assignment FROM paper_entry_decisions"
+                ).fetchall()
+    return [json.loads(row[0]).get("decisive_warnings", []) for row in rows]
+
+
+@pytest.mark.parametrize("live", [True], ids=["LIVE"])
 def test_every_sequence_of_up_to_four_marks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
 ) -> None:
@@ -126,6 +248,40 @@ def test_every_sequence_of_up_to_four_marks(
     assert len(seen) == 8 + 8**2 + 8**3 + 8**4
 
 
+def test_paper_every_sequence_of_up_to_four_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same sequences on PAPER: each code on its own tape, and all of them on each tape."""
+    sequences = [s for n in range(1, 5) for s in itertools.product(_CODES, repeat=n)]
+    seen = []
+
+    def expected(codes: tuple[str, ...], tape: str | None) -> str | None:
+        state = None
+        for code in codes:
+            holds, ends = _BY_TAPE.get(tape or _OWN_TAPE[code], (set(), set()))
+            state = _HALTED if code in holds else _PAUSED if code in ends else state
+        return state
+
+    def step(run: SimpleNamespace) -> None:
+        [buffer] = run.buffers
+        assert isinstance(buffer, ex.PaperMTFSyncBuffer)
+        for i, codes in enumerate(sequences):
+            for n, code in enumerate(codes):
+                run.mark(f"S{i}", code, feed=(DataFeed.SIP, DataFeed.BOATS)[(i + n) % 2])
+            for tape in ("A", "B", "C", "O", "X"):
+                for code in codes:
+                    buffer.on_trading_status(_status(code, tape, symbol=f"S{i}{tape}"))
+        for i, codes in enumerate(sequences):
+            for tape in (None, "A", "B", "C", "O", "X"):
+                name = f"S{i}{tape or ''}"
+                got = buffer.is_symbol_halted_or_cooling(name, now_ns=_ns(0))[1]
+                seen.append(codes)
+                assert got == expected(codes, tape), (codes, tape)
+
+    _drive(tmp_path, monkeypatch, False, step)
+    assert len(seen) == 6 * (8 + 8**2 + 8**3 + 8**4)
+
+
 @pytest.mark.parametrize(
     ("codes", "paper_code", "live_held"),
     [
@@ -135,8 +291,9 @@ def test_every_sequence_of_up_to_four_marks(
         ("2", "2", True),
         ("M", None, True),
         ("D", None, True),
-        ("T", None, False),
-        ("3", None, False),
+        # Item 1637: on PAPER the pause runs after every resumption, also without a mark.
+        ("T", "T", False),
+        ("3", "3", False),
         ("DH", "H", True),
         ("D2", "2", True),
         ("HD", "H", True),
@@ -169,8 +326,11 @@ def test_marks_and_the_entry(
     assert skips.get(_HALTED, 0) + skips.get(_PAUSED, 0) == 3 * held
     if live:
         assert "halt_skips_by_code" not in out.status
+        assert "trading_status_refusals" not in out.status
     else:
-        assert out.status["halt_skips_by_code"] == ({paper_code: 3} if paper_code else {})
+        by_name = out.status["trading_status_refusals"]["by_name"]
+        counts = {row["status_code"]: row["refused_entries"] for row in by_name.values()}
+        assert counts == ({paper_code: 3} if paper_code else {})
 
 
 @pytest.mark.parametrize("codes", ["HT", "23"])
@@ -208,13 +368,606 @@ def test_paper_reverse_follows_the_same_marks(
 
     monkeypatch.setattr(ex, "reconcile_closed_guards_for_reverse_and_reentry", queue_one)
 
+    recorded: dict[str, Any] = {}
+
     def step(run: SimpleNamespace) -> None:
         # A name with nothing but its waiting reverse: no candidate counts the price for it.
         queue["pending"]["AMD"] = SimpleNamespace(to_dict=dict)
         run.mark("AMD", code)
         run.ctx.sip.deliver("AMD", "100.00", _NOW)
+        recorded.update(run.buffers[0].status_refusals()["by_name"])
         queue["pending"].pop("AMD")
 
     out = _drive(tmp_path, monkeypatch, False, step)
     assert asked == ([] if held else ["AMD"])
-    assert out.status["halt_skips_by_code"] == ({"2": 1} if held else {})
+    by_name = {s: (m["status_code"], m["refused_reverses"]) for s, m in recorded.items()}
+    assert by_name == ({"AMD": ("2", 1)} if held else {})
+    refusals = out.status["trading_status_refusals"]
+    assert (refusals["refused_reverses"], refusals["refused_entries"]) == (held, 0)
+
+
+# ------------------------------------------------------------ item 1637: the rules of PAPER
+
+
+@pytest.mark.parametrize("tape", ["A", "B", "C", "O"])
+def test_every_documented_code_by_tape(tape: str) -> None:
+    holds, ends = _BY_TAPE[tape]
+    for code in [*_DOCUMENTED[tape], "?", "", "M", *"HQTP23"]:
+        for before in (None, _HALTED, _PAUSED):
+            buffer = ex.PaperMTFSyncBuffer()
+            if before is not None:
+                first = min(holds) if before == _HALTED else min(ends)
+                buffer.on_trading_status(_status(first, tape, -30))
+            assert _hold(buffer) == before
+            buffer.on_trading_status(_status(code, tape))
+            after = _HALTED if code in holds else _PAUSED if code in ends else before
+            assert _hold(buffer) == after, (code, before)
+            assert buffer.status_totals["no_known_tape"] == 0
+
+
+def test_scanner_and_paper_read_one_table() -> None:
+    assert ex.TRADING_STATUS_ACTIONS is scanner.TRADING_STATUS_ACTIONS
+    names = {"2": "halt", "3": "resume", "H": "halt", "P": "pause", "Q": "quotation", "T": "resume"}
+    for tape in ("A", "B", "C", "O", "X", ""):
+        for code in (*"23HPQT", "D", "M", "?"):
+            known = code in set().union(*_BY_TAPE.get(tape, ()))
+            action = scanner._TradingState.action(_status(code, tape))
+            assert action == (names[code] if known else "unknown")
+
+
+def test_status_without_a_known_tape_is_counted_and_sets_nothing() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    stamp = _NOW - timedelta(seconds=1)
+    for tape in (None, "", "X"):
+        for code in "H2":
+            event = SimpleNamespace(symbol="NVDA", status_code=code, timestamp=stamp, tape=tape)
+            buffer.on_trading_status(event)
+    assert _hold(buffer) is None
+    # Nor does one end a mark.
+    buffer.on_trading_status(_status("H", "C"))
+    buffer.on_trading_status(_status("T", "", 1))
+    assert _hold(buffer, 2) == _HALTED
+    assert buffer.status_refusals()["no_known_tape"] == 7
+
+
+@pytest.mark.parametrize("tape", ["A", "B"])
+def test_imbalance_code_d_before_during_and_after_a_halt(tape: str) -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    seen = []
+    for at, code in enumerate("D2D3D"):
+        buffer.on_trading_status(_status(code, tape, at))
+        seen.append(_hold(buffer, at))
+    assert seen == [None, _HALTED, _HALTED, _PAUSED, _PAUSED]
+    # 60 s from the resumption (second 3), not from the D after it.
+    assert (_hold(buffer, 62.9), _hold(buffer, 63)) == (_PAUSED, None)
+
+
+def test_quotation_leaves_a_mark_standing_and_sets_one_if_there_is_none() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("H", "C", 0, reason="T1"))
+    buffer.on_trading_status(_status("Q", "C", 50, reason="T3"))
+    standing = buffer.status_marks["NVDA"]
+    # The mark is still that of the halt message, so the safety net counts from that one.
+    assert (standing["status_code"], standing["reason_code"]) == ("H", "T1")
+    assert standing["timestamp_utc"] == _NOW.isoformat()
+    buffer.on_trading_status(_status("T", "C", 55))
+    assert (_hold(buffer, 55), _hold(buffer, 114.9), _hold(buffer, 115)) == (_PAUSED, _PAUSED, None)
+    alone = ex.PaperMTFSyncBuffer()
+    alone.on_trading_status(_status("Q", "C"))
+    assert _hold(alone) == _HALTED
+
+
+def test_older_and_repeated_statuses() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("2", "A", 10), feed=DataFeed.SIP)
+    buffer.on_trading_status(_status("3", "A", 9))  # older than the halt: ends nothing
+    assert _hold(buffer, 11) == _HALTED
+    # The same message over the other stream changes nothing, the stream of the mark included.
+    buffer.on_trading_status(_status("2", "A", 10), feed=DataFeed.BOATS)
+    assert buffer.status_marks["NVDA"]["stream"] == "market:sip"
+    buffer.on_trading_status(_status("3", "A", 20))
+    buffer.on_trading_status(_status("3", "A", 20))
+    buffer.on_trading_status(_status("2", "A", 10))
+    assert (_hold(buffer, 79.9), _hold(buffer, 80)) == (_PAUSED, None)
+    # Also after the pause has passed and was asked for.
+    buffer.on_trading_status(_status("2", "A", 10))
+    assert _hold(buffer, 80) is None
+
+
+@pytest.mark.parametrize(
+    ("at", "exchange", "conditions", "feed", "ends"),
+    [
+        (61, _EXCHANGE, "@", DataFeed.SIP, True),
+        (59, _EXCHANGE, "@", DataFeed.SIP, False),
+        (60, _EXCHANGE, "@", DataFeed.SIP, False),
+        (61, _FINRA, "@", DataFeed.SIP, False),
+        (61, "", "@", DataFeed.SIP, False),
+        (61, _EXCHANGE, "@", DataFeed.BOATS, False),
+        *((61, _EXCHANGE, f"@{c}", DataFeed.SIP, False) for c in "GLPUZMQ9"),
+        # An odd lot, an extended-hours trade, a sweep and an auction are trades.
+        *((61, _EXCHANGE, f"@{c}", DataFeed.SIP, True) for c in "ITF5O"),
+        (61, _EXCHANGE, "", DataFeed.SIP, True),
+        (-30, _EXCHANGE, "@", DataFeed.SIP, False),
+    ],
+)
+def test_which_trade_ends_a_mark(
+    at: float, exchange: str, conditions: str, feed: DataFeed, ends: bool
+) -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("H", "C"))
+    buffer.end_mark_by_trade(_trade(at, exchange=exchange, conditions=conditions), feed)
+    assert buffer.status_totals["marks_ended_by_trade"] == ends
+    assert _hold(buffer, at) == (_PAUSED if ends else _HALTED)
+    if ends:
+        # The pause starts at that trade, and a second trade neither counts nor moves it.
+        buffer.end_mark_by_trade(_trade(at + 30), feed)
+        assert (_hold(buffer, at + 59.9), _hold(buffer, at + 60)) == (_PAUSED, None)
+        assert buffer.status_totals["marks_ended_by_trade"] == 1
+
+
+def test_first_trade_after_a_real_halt_before_its_resumption() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("H", "C"))
+    buffer.end_mark_by_trade(_trade(300.5), DataFeed.SIP)
+    # The resumption is stamped before the trade but comes after it: the longer pause stays.
+    buffer.on_trading_status(_status("T", "C", 300))
+    assert (_hold(buffer, 360.4), _hold(buffer, 360.5)) == (_PAUSED, None)
+    # The next halt holds at once, also inside the pause.
+    buffer.on_trading_status(_status("H", "C", 310))
+    assert _hold(buffer, 311) == _HALTED
+
+
+def test_a_later_halt_message_starts_the_minute_of_the_net_again() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("P", "C"))
+    buffer.on_trading_status(_status("H", "C", 50))
+    buffer.end_mark_by_trade(_trade(70), DataFeed.SIP)
+    assert _hold(buffer, 70) == _HALTED
+
+
+def test_unfollowed_name_is_not_observed_until_its_next_status() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    # The pause of an earlier resumption must not run on: a mark that is given up starts none.
+    buffer.on_trading_status(_status("T", "C", -5))
+    buffer.on_trading_status(_status("H", "C"))
+    buffer.count_refusal("NVDA", "refused_entries")
+    buffer.evict_unsubscribed(["NVDA", "SPY"])
+    assert _hold(buffer) == _HALTED
+    assert buffer.status_refusals()["by_name"].keys() == {"NVDA"}
+    buffer.evict_unsubscribed(["SPY"])
+    assert _hold(buffer) == _NOT_OBSERVED
+    # The names in the status file are those followed; the totals stay.
+    assert buffer.status_refusals()["by_name"] == {}
+    assert buffer.status_refusals()["refused_entries"] == 1
+    buffer.evict_unsubscribed(["NVDA", "SPY"])
+    assert _hold(buffer) == _NOT_OBSERVED
+    buffer.on_trading_status(_status("D", "A", 1))
+    assert _hold(buffer, 2) == _NOT_OBSERVED
+    buffer.on_trading_status(_status("H", "C", 3))
+    assert _hold(buffer, 3) == _HALTED
+    # A pause is no mark: it runs on while the name is not followed.
+    buffer.on_trading_status(_status("T", "C", 4))
+    buffer.evict_unsubscribed(["SPY"])
+    assert (_hold(buffer, 5), _hold(buffer, 64)) == (_PAUSED, None)
+
+
+def test_only_the_marks_of_the_interrupted_stream_end() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("T", "C", -5), feed=DataFeed.SIP)
+    buffer.on_trading_status(_status("H", "C"), feed=DataFeed.SIP)
+    buffer.on_trading_status(_status("H", "C", symbol="AMD"), feed=DataFeed.BOATS)
+    buffer.on_trading_status(_status("T", "C", symbol="MU"), feed=DataFeed.SIP)
+    buffer.on_stream_interrupted("trade_updates:ALPACA_PA1")
+    assert _hold(buffer) == _HALTED
+    buffer.on_stream_interrupted("market:sip")
+    assert _hold(buffer) == _NOT_OBSERVED
+    assert buffer.is_symbol_halted_or_cooling("AMD", now_ns=_ns(1)) == (True, _HALTED)
+    assert buffer.is_symbol_halted_or_cooling("MU", now_ns=_ns(1)) == (True, _PAUSED)
+
+
+def test_one_status_and_one_mark_check_take_the_lock_once() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    lock, taken = buffer._lock, []
+
+    @contextlib.contextmanager
+    def counting() -> Any:
+        taken.append(1)
+        with lock:
+            yield
+
+    class Lock:
+        def __enter__(self) -> None:
+            self.held = counting()
+            self.held.__enter__()
+
+        def __exit__(self, *exc: Any) -> None:
+            self.held.__exit__(*exc)
+
+    actions: list[Callable[[], Any]] = [
+        lambda: buffer.on_trading_status(_status("H", "C"), feed=DataFeed.SIP),
+        lambda: buffer.on_trading_status(_status("D", "A"), feed=DataFeed.SIP),
+        lambda: _hold(buffer),
+        lambda: buffer.end_mark_by_trade(_trade(61), DataFeed.SIP),
+    ]
+    vars(buffer)["_lock"] = Lock()
+    for action in actions:
+        taken.clear()
+        action()
+        assert len(taken) == 1
+
+
+# --------------------------------------------------------- item 1637: through the supervisor
+
+
+def test_trade_ends_a_false_mark_and_the_entry_goes_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    real = ex.PaperMTFSyncBuffer.end_mark_by_trade
+
+    def spy(self: Any, trade: Any, feed: DataFeed) -> None:
+        asked.append(trade.symbol)
+        real(self, trade, feed)
+
+    monkeypatch.setattr(ex.PaperMTFSyncBuffer, "end_mark_by_trade", spy)
+
+    def step(run: SimpleNamespace) -> None:
+        [buffer] = run.buffers
+        run.trade(_trade(-300))
+        assert asked == []  # A name without a mark: nothing is called.
+        run.mark("NVDA", "H", age=200)
+        run.trade(_trade(-61, exchange=_FINRA))
+        assert _hold(buffer) == _HALTED
+        run.trade(_trade(-61))
+        assert asked == ["NVDA", "NVDA"] and _hold(buffer, -2) == _PAUSED
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, False, step)
+    assert len(out.orders) == 1
+    assert _entry_tags(out) == [[]]  # The mark was watched to its end.
+    assert out.status["trading_status_refusals"]["marks_ended_by_trade"] == 1
+
+
+def test_trade_on_live_ends_no_mark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def step(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "H", age=200)
+        run.trade(_trade(-61))
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, True, step)
+    assert out.orders == []
+    assert out.status["tick_admission_skips"][_HALTED] == 1
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["PAPER", "LIVE"])
+def test_halted_dropped_resumed_unseen_and_followed_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    def halt(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "H")
+        run.trade(_trade())
+        run.scan()
+
+    def follow(run: SimpleNamespace) -> None:
+        assert "NVDA" not in run.followed[0]
+        assert {_hold(b) for b in run.buffers} == ({_HALTED} if live else {_NOT_OBSERVED})
+        run.scan("NVDA")
+
+    def trade(run: SimpleNamespace) -> None:
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, live, halt, ticks=9, script={5: follow, 8: trade})
+    assert len(out.orders) == (not live)
+    assert out.status["tick_admission_skips"][_HALTED] == 1 + live
+    if not live:
+        assert _entry_tags(out) == [[_NOT_OBSERVED]]
+
+
+@pytest.mark.parametrize("how", ["raise", "return"])
+@pytest.mark.parametrize("live", [False, True], ids=["PAPER", "LIVE"])
+def test_stream_interrupted_in_the_middle_of_a_halt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool, how: str
+) -> None:
+    seen: list[str] = []
+    real = ex.PaperMTFSyncBuffer.on_stream_interrupted
+
+    def spy(self: Any, label: str) -> None:
+        real(self, label)
+        seen.append(label)
+
+    monkeypatch.setattr(ex.PaperMTFSyncBuffer, "on_stream_interrupted", spy)
+
+    def interrupt(run: SimpleNamespace, feed: DataFeed, way: str) -> None:
+        """Interrupt one stream and wait until the supervisor's thread has dealt with it."""
+        run.interrupt[feed] = way
+        deadline = ex.time.monotonic() + 20
+        while run.interrupt or (not live and f"market:{feed.value}" not in seen):
+            assert ex.time.monotonic() < deadline
+            ex.time.sleep(0.001)
+
+    def halt(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "2")
+        interrupt(run, DataFeed.BOATS, "raise")
+        assert _hold(run.buffers[0]) == _HALTED  # The mark came over the other stream.
+        interrupt(run, DataFeed.SIP, how)
+
+    def trade(run: SimpleNamespace) -> None:
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, live, halt, ticks=5, script={4: trade})
+    assert len(out.orders) == (not live)
+    if not live:
+        assert _entry_tags(out) == [[_NOT_OBSERVED]]
+
+
+@pytest.mark.parametrize(
+    ("error", "ends"), [("ConnectionClosedError", True), ("RuntimeError", False)]
+)
+def test_send_on_a_closed_socket_is_an_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str, ends: bool
+) -> None:
+    fail: list[str] = []
+    real = ex.sync_market_data_streams
+
+    def sync(*args: Any, sync_errors: list[dict[str, Any]], **kwargs: Any) -> Any:
+        for name in fail:
+            sync_errors.append(
+                {
+                    "feed": "sip",
+                    "operation": "x",
+                    "symbol_count": 1,
+                    "error_type": name,
+                    "error": "",
+                }
+            )
+        return real(*args, sync_errors=sync_errors, **kwargs)
+
+    monkeypatch.setattr(ex, "sync_market_data_streams", sync)
+
+    def halt(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "H")
+        fail.append(error)
+
+    def look(run: SimpleNamespace) -> None:
+        assert _hold(run.buffers[0]) == (_NOT_OBSERVED if ends else _HALTED)
+
+    _drive(tmp_path, monkeypatch, False, halt, ticks=5, script={4: look})
+
+
+def test_change_of_feed_is_no_interruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    feed = [DataFeed.SIP]
+    monkeypatch.setattr(ex, "resolve_session_market_feed", lambda *_: feed[0])
+
+    def step(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "H", age=200)
+        feed[0] = DataFeed.BOATS
+        boats = run.ctx.drive.streams[DataFeed.BOATS]
+        asyncio.run(boats.callback(_trade()))
+
+    def look(run: SimpleNamespace) -> None:
+        assert _hold(run.buffers[0]) == _HALTED
+
+    out = _drive(tmp_path, monkeypatch, False, step, ticks=6, script={5: look})
+    assert out.orders == []
+    assert out.status["active_feed"] == "boats"
+    assert out.status["trading_status_refusals"]["marks_ended_by_trade"] == 0
+
+
+def test_refusals_are_recorded_with_code_tape_reason_and_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def step(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "2", tape="A", reason="1", age=3)
+        run.trade(_trade())
+        run.trade(_trade())
+        run.mark("NVDA", "H", tape="C", reason="01", age=2)
+        run.mark("NVDA", "H", tape="", age=1)
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, False, step)
+    refusals = out.status["trading_status_refusals"]
+    row = refusals.pop("by_name")
+    assert refusals == {
+        "refused_entries": 3,
+        "refused_reverses": 0,
+        "no_known_tape": 1,
+        "marks_ended_by_trade": 0,
+    }
+    assert row.keys() == {"NVDA"}
+    kept = ("refused_entries", "refused_reverses", "status_code", "tape", "reason_code")
+    assert [row["NVDA"][k] for k in kept] == [3, 0, "H", "C", "01"]
+    assert row["NVDA"]["timestamp_utc"] == (_NOW - timedelta(seconds=2)).isoformat()
+    # The same place as before still has the same count.
+    assert out.status["tick_admission_skips"][_HALTED] == 3
+
+
+def test_refusal_keeps_the_message_that_refused() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("H", "C", reason="MWC1"))
+    buffer.count_refusal("NVDA", "refused_entries")
+    buffer.count_refusal("NVDA", "refused_reverses")
+    refused = {
+        "refused_entries": 1,
+        "refused_reverses": 1,
+        "status_code": "H",
+        "tape": "C",
+        "reason_code": "MWC1",
+        "timestamp_utc": _NOW.isoformat(),
+    }
+    assert buffer.status_refusals()["by_name"] == {"NVDA": refused}
+    # The resumption has refused nothing yet. When its pause does, the row is about that message.
+    buffer.on_trading_status(_status("T", "C", 300, reason="MWCQ"))
+    assert buffer.status_refusals()["by_name"] == {"NVDA": refused}
+    buffer.count_refusal("NVDA", "refused_entries")
+    row = buffer.status_refusals()["by_name"]["NVDA"]
+    assert (row["refused_entries"], row["status_code"], row["reason_code"]) == (2, "T", "MWCQ")
+
+
+@pytest.mark.parametrize("tape", ["A", "C"])
+def test_reason_code_stays_text(tape: str) -> None:
+    for reason in ("1", "01", "MWC0"):
+        buffer = ex.PaperMTFSyncBuffer()
+        buffer.on_trading_status(_status(min(_BY_TAPE[tape][0]), tape, reason=reason))
+        assert buffer.status_marks["NVDA"]["reason_code"] == reason
+        assert _hold(buffer) == _HALTED  # Recorded only: no reason holds longer or shorter.
+
+
+@pytest.mark.parametrize(
+    ("code", "ended", "counts", "tags"),
+    [
+        ("D", False, (0, 0), ()),  # a false halt before: the reverse is asked for
+        ("2", False, (1, 0), None),  # a real one: refused, counted as a reverse and not an entry
+        ("2", True, (0, 0), (_NOT_OBSERVED,)),
+    ],
+)
+def test_waiting_reverse_of_a_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    ended: bool,
+    counts: tuple[int, int],
+    tags: tuple[str, ...] | None,
+) -> None:
+    asked: list[tuple[str, ...]] = []
+
+    def admit(**kwargs: Any) -> tuple[bool, str]:
+        asked.append(tuple(kwargs["status_tags"]))
+        return False, "SCRIPTED"
+
+    monkeypatch.setattr(ex, "admit_pending_reverse_on_tick", admit)
+    queue: dict[str, Any] = {}
+    reconcile = ex.reconcile_closed_guards_for_reverse_and_reentry
+
+    def queue_one(farm: Any, **kwargs: Any) -> Any:
+        queue.setdefault("pending", kwargs["pending_reverses"])
+        return reconcile(farm, **kwargs)
+
+    monkeypatch.setattr(ex, "reconcile_closed_guards_for_reverse_and_reentry", queue_one)
+
+    def step(run: SimpleNamespace) -> None:
+        queue["pending"]["NVDA"] = SimpleNamespace(to_dict=dict)
+        run.mark("NVDA", code)
+        if ended:
+            run.buffers[0].on_stream_interrupted("market:sip")
+        run.trade(_trade())
+        queue["pending"].pop("NVDA")
+
+    out = _drive(tmp_path, monkeypatch, False, step)
+    assert asked == ([] if tags is None else [tags])
+    refusals = out.status["trading_status_refusals"]
+    assert (refusals["refused_reverses"], refusals["refused_entries"]) == counts
+
+
+@pytest.mark.parametrize("tags", [(), (_NOT_OBSERVED,)], ids=["observed", "not observed"])
+def test_reverse_keeps_the_tag_in_the_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tags: tuple[str, ...]
+) -> None:
+    real = ex.admit_pending_reverse_on_tick
+    monkeypatch.setattr(
+        ex, "admit_pending_reverse_on_tick", lambda **kw: real(**kw, status_tags=tags)
+    )
+    # The assertions of that test hold with the tag too: it stands beside "scan age".
+    scans.test_reverse_scan(tmp_path, monkeypatch, False, 3600, True)
+    stored = []
+    for path in tmp_path.rglob("*.duckdb"):
+        with ex.open_bounded_duckdb(path, read_only=True) as db:
+            if ("paper_entry_decisions",) in db.execute("SHOW TABLES").fetchall():
+                stored += db.execute(
+                    "SELECT json_extract(reconcile_reverse_state, '$.reverse_scan_decision.tags') "
+                    "FROM paper_entry_decisions WHERE side='SHORT'"
+                ).fetchall()
+    assert [json.loads(row[0]) for row in stored] == [["scan age", *tags]]
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["observed", "not observed"])
+def test_ibkr_entry_keeps_the_tag_in_its_ledger(tmp_path: Path, ended: bool) -> None:
+    now = tiers._PRE_CUTOVER_OVERNIGHT_BOATS_UTC
+    doc, _, _ = tiers._scan_with_one_mover("OVERNIGHT", "SHORT", now_utc=now)
+    sims = {
+        acct: FaultInjectingAlpacaSim(start=now, session="OVERNIGHT")
+        for acct in pf.ALPACA_LANE_PROFILES
+    }
+    for sim in sims.values():
+        sim.set_price("NVDA", "100.00")
+    buffers: list[ex.PaperMTFSyncBuffer] = []
+    real = ex.PaperMTFSyncBuffer
+
+    def build() -> ex.PaperMTFSyncBuffer:
+        buffers.append(real())
+        return buffers[0]
+
+    def arm(ctx: Any) -> None:
+        ctx.farm.ibkr.attach_native_submitter(
+            account_id=_du_test_account("1234567"),
+            transport=_StubIbkrTransport(),
+            synthetic_supervisor_armed=True,
+            overnight_permission_verified=True,
+        )
+        ctx.farm.ibkr.write_status(gateway_ready=True, equity=100000.0, now_utc=now)
+
+    def trade(ctx: Any) -> None:
+        if ended:
+            buffers[0].on_trading_status(_status("H", "C"), feed=DataFeed.SIP)
+            buffers[0].on_stream_interrupted("market:sip")
+        event = SimpleNamespace(symbol="NVDA", price=100.0, timestamp=now)
+        asyncio.run(ctx.drive.streams[DataFeed.BOATS].callback(event))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ex, "PaperMTFSyncBuffer", build)
+        run = tiers._run_p3_supervisor(
+            tmp_path,
+            sims,
+            session="OVERNIGHT",
+            ticks=5,
+            script={1: arm, 4: trade},
+            scan_doc=doc,
+            now_utc=now,
+        )
+    with ex.open_bounded_duckdb(run.farm.ibkr.submitter.duckdb_path, read_only=True) as db:
+        [(stored,)] = db.execute(
+            "SELECT reverse_scan_decision FROM ibkr_paper_orders WHERE NOT is_exit"
+        ).fetchall()
+    assert (json.loads(stored) if stored else None) == (
+        {"tags": [_NOT_OBSERVED]} if ended else None
+    )
+
+
+def test_live_does_not_read_the_tape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every documented code on every tape does on LIVE what it did before, right or wrong."""
+    checked = []
+
+    def step(run: SimpleNamespace) -> None:
+        for tape in ("A", "B", "C", "O", ""):
+            for before, code in itertools.product(("", "H", "2"), sorted(set("2356789ACDEFHQTPM"))):
+                name = f"{tape or 'X'}{before}{code}"
+                for each in before + code:
+                    run.mark(name, each, tape=tape, reason="MWC1")
+                got = [b.is_symbol_halted_or_cooling(name, now_ns=_ns(0))[1] for b in run.buffers]
+                assert got == [_expected((*before, code), t) for t in (_REVERSE, _ORDINARY)]
+                checked.append(name)
+
+    _drive(tmp_path, monkeypatch, True, step)
+    assert len(checked) == 5 * 3 * 17
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["PAPER", "LIVE"])
+def test_protection_and_exits_run_the_same_with_and_without_a_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    calls = []
+    for codes in ("", "H", "2"):
+
+        def step(run: SimpleNamespace, codes: str = codes) -> None:
+            for code in codes:
+                run.mark("NVDA", code)
+            for price in ("101.00", "103.00", "99.00", "90.00"):
+                run.ctx.sip.deliver("NVDA", price, _NOW)
+
+        with monkeypatch.context() as patch:
+            out = _drive(tmp_path / f"run{codes}", patch, live, step, ticks=6, held_shares=10)
+        calls.append([[(name, outcome) for name, _, outcome in sim] for sim in out.calls])
+        assert out.status["tick_admission_skips"].get(_HALTED, 0) == 0
+    assert any(
+        name in ("submit_order", "replace_order_by_id") for sim in calls[0] for name, _ in sim
+    )
+    assert calls[1] == calls[0] and calls[2] == calls[0]
