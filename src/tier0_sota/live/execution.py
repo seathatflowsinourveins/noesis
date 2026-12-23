@@ -22513,8 +22513,9 @@ class LiveMTFSyncBuffer:
 class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
     """The PAPER buffer: a trading status is read with its tape (item 1637).
 
-    ``status_marks`` holds the last halt or resumption per name. A mark that nobody watches any
-    more holds nothing: the status is "not observed" until the name's next halt or resumption.
+    ``status_marks`` holds the last halt or resumption per name. A halt belongs to every stream
+    that reported it. When none of them is up and follows the name any more, it holds nothing:
+    the status is "not observed" until the name's next halt or resumption.
     """
 
     def __init__(self) -> None:
@@ -22544,18 +22545,18 @@ class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
             mark: dict[str, Any] = self.status_marks.get(sym) or dict.fromkeys(
                 ("halted", "observed", "ts_ns", "wait_ns"), 0
             )
+            if action in ("halt", "pause", "quotation"):
+                stream = f"market:{feed.value}" if feed is not None else ""
+                mark["streams"] = {stream} | (mark["streams"] if mark["halted"] else set())
             if (
                 action is None
                 or ts_ns < mark["ts_ns"]
                 or (mark["halted"] and action == "quotation")
-                or (mark["observed"] and (ts_ns, code) == (mark["ts_ns"], mark["status_code"]))
             ):
                 return
-            wait_ns = max(mark["wait_ns"], ts_ns + PAPER_STATUS_WAIT_NS)
-            mark["wait_ns"] = wait_ns if action == "resume" else 0
+            mark["wait_ns"] = ts_ns + PAPER_STATUS_WAIT_NS if action == "resume" else 0
             mark.update(halted=action != "resume", observed=True, status_code=code, tape=tape)
             mark.update(reason_code=reason, timestamp_utc=stamp.isoformat(), ts_ns=ts_ns)
-            mark["stream"] = f"market:{feed.value}" if feed is not None else ""
             self.status_marks[sym] = mark
 
     def end_mark_by_trade(self, trade: Any, feed: DataFeed) -> None:
@@ -22572,7 +22573,8 @@ class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
                 and ts_ns - mark["ts_ns"] > PAPER_STATUS_WAIT_NS
                 and not PAPER_STATUS_NO_PROOF & {*(getattr(trade, "conditions", None) or ())}
             ):
-                mark.update(halted=False, wait_ns=ts_ns + PAPER_STATUS_WAIT_NS)
+                # A status stamped before this trade comes too late to say anything.
+                mark.update(halted=False, ts_ns=ts_ns, wait_ns=ts_ns + PAPER_STATUS_WAIT_NS)
                 self.status_totals["marks_ended_by_trade"] += 1
 
     def is_symbol_halted_or_cooling(
@@ -22588,20 +22590,22 @@ class PaperMTFSyncBuffer(LiveMTFSyncBuffer):
                 return True, "TRADING_STATUS_RESUME_COOLDOWN"
             return False, None if mark["observed"] else "status not observed"
 
-    def evict_unsubscribed(self, active_symbols: Iterable[str]) -> int:
-        keep = {str(s).strip().upper() for s in active_symbols}
+    def keep_followed(self, followed: Mapping[str, AbstractSet[str]]) -> None:
+        """Take from each mark the streams that have not confirmed its name (any more)."""
         with self._lock:
-            for sym in self.status_marks.keys() - keep:
-                mark = self.status_marks[sym]
-                mark.update(observed=mark["observed"] and not mark["halted"], halted=False)
-            self.refused = {s: row for s, row in self.refused.items() if s in keep}
-        return super().evict_unsubscribed(keep)
+            for sym, mark in self.status_marks.items():
+                if mark["halted"]:
+                    mark["streams"] = {s for s in mark["streams"] if sym in followed.get(s, ())}
+                    mark["halted"] = mark["observed"] = bool(mark["streams"])
+            names = set().union(*followed.values())
+            self.refused = {s: row for s, row in self.refused.items() if s in names}
 
     def on_stream_interrupted(self, label: str) -> None:
         with self._lock:
             for mark in self.status_marks.values():
-                if mark["halted"] and mark["stream"] == label:
-                    mark.update(halted=False, observed=False)
+                if mark["halted"]:
+                    mark["streams"] = mark["streams"] - {label}
+                    mark["halted"] = mark["observed"] = bool(mark["streams"])
 
     def count_refusal(self, symbol: str, kind: str) -> None:
         """Count a refused entry or reverse, with the message that refused it last."""
@@ -27806,6 +27810,7 @@ def run_execution(
             if legacy_entry_status is not None:
                 legacy_entry_status.evict_unsubscribed(keep_now)
         if paper_statuses is not None:
+            paper_statuses.keep_followed({f"market:{f.value}": s for f, s in feed_watching.items()})
             for err in sync_errors:
                 if err["error_type"].startswith("ConnectionClosed"):
                     paper_statuses.on_stream_interrupted(f"market:{err['feed']}")

@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T16:41:37Z",
+        "measured_at": "2026-12-23T18:29:27Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5549,6 +5549,102 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "re_its_resumption"
             ),
             (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[closed-H, refused-boats]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[closed-H, refused-sip]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[closed-refused for good-boats]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[closed-refused for good-sip]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[closed-refused, H-boats]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[closed-refused, H-sip]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[runtime-H, refused-boats]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[runtime-H, refused-sip]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[runtime-refused for good-boats]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[runtime-refused for good-sip]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[runtime-refused, H-boats]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_holds_while_the_other_stream_"
+                "refuses_the_name[runtime-refused, H-sip]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[boats-boats-earlier]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[boats-boats-later]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[boats-boats-same stamp]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[boats-sip-earlier]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[boats-sip-later]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[boats-sip-same stamp]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[sip-boats-earlier]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[sip-boats-later]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[sip-boats-same stamp]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[sip-sip-earlier]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[sip-sip-later]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_halt_reported_by_both_streams_outl"
+                "ives_one_of_them[sip-sip-same stamp]"
+            ),
+            (
                 "tests/test_item1617_paper_halt_marks.py::test_halted_dropped_resumed_unseen_and_"
                 "followed_again[LIVE]"
             ),
@@ -5572,7 +5668,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1617_paper_halt_marks.py::test_imbalance_code_d_before_during_and"
                 "_after_a_halt[B]"
             ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_late_message_after_the_proving_tra"
+                "de_in_the_supervisor"
+            ),
             "tests/test_item1617_paper_halt_marks.py::test_live_does_not_read_the_tape",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_mark_ends_when_no_stream_that_repo"
+                "rted_it_follows_the_name"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_mark_stays_until_the_last_stream_h"
+                "as_let_the_name_go"
+            ),
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE--None-False]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-2-2-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-23-3-True]",
@@ -5603,6 +5711,26 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-P-P-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-Q-Q-True]",
             "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-T-T-False]",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_message_older_than_the_proving_tra"
+                "de_changes_nothing[H]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_message_older_than_the_proving_tra"
+                "de_changes_nothing[P]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_message_older_than_the_proving_tra"
+                "de_changes_nothing[Q]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_message_older_than_the_proving_tra"
+                "de_changes_nothing[T]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_new_mark_starts_with_its_own_strea"
+                "m_only"
+            ),
             "tests/test_item1617_paper_halt_marks.py::test_older_and_repeated_statuses",
             (
                 "tests/test_item1617_paper_halt_marks.py::test_one_status_and_one_mark_check_take"
@@ -5651,6 +5779,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1617_paper_halt_marks.py::test_quotation_leaves_a_mark_standing_a"
                 "nd_sets_one_if_there_is_none"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_quotation_over_the_other_stream_ad"
+                "ds_that_stream"
             ),
             "tests/test_item1617_paper_halt_marks.py::test_reason_code_stays_text[A]",
             "tests/test_item1617_paper_halt_marks.py::test_reason_code_stays_text[C]",
@@ -9619,12 +9751,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1617_paper_halt_marks.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "0237162117e97be668a7cd9cc0e0dc59ffcf49610c406261cb82242f2ff82c74",
-        "delta_pairs_sha256": "a695121abec987127d8be2c5f50b9fc7f9b224fadbbd17a1cb71a67e37831346",
+        "junit_xml_sha256": "f222242033ca4a1ef538dc830462a013e9e34341c0bee5a0a01b2f65180cf426",
+        "delta_pairs_sha256": "51fc9ebdd051910aa534d4fa758dff7c65690154bbc7eabe9aaeb58eb4e377de",
     },
-    "pair_count": 11034,
-    "pairs_sha256": "e2acfe4dd572b91427103f8b249b104a89fb1eba216fe2ffe5df6bc32f80052a",
-    "provenance_sha256": "cb4627a102bd7af47a86dbd91437505f6fe27cdef76978b99fa37852fd90189b",
+    "pair_count": 11067,
+    "pairs_sha256": "59161b80bad0707dc6fc391b93e06273da7d63ca94c744bee3381f72ac78db9a",
+    "provenance_sha256": "ef6a4b98a06048b4183608df400bf823543b273a9195f2a263c9b9e40da727c1",
 }
 
 

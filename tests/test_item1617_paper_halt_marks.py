@@ -49,6 +49,7 @@ _DOCUMENTED = {"A": "2356789ACDEF", "B": "2356789ACDEF", "C": "HQTP", "O": "HQTP
 _OWN_TAPE = dict.fromkeys("HPQT", "C") | dict.fromkeys("23MD", "A")
 _NOT_OBSERVED = "status not observed"
 _EXCHANGE, _FINRA = "Q", "D"
+_SIP, _BOATS = "market:sip", "market:boats"
 
 
 def _expected(codes: tuple[str, ...], table: tuple[set[str], set[str]]) -> str | None:
@@ -72,10 +73,12 @@ def _drive(
     ticks: int = 3,
     script: dict[int, Any] | None = None,
     held_shares: int = 0,
+    on_subscribe: Any = None,
 ) -> SimpleNamespace:
     """``run_execution`` with one long mover; ``step`` gets the status callback of each stream.
 
     ``script`` has further steps by tick. ``held_shares`` are open in NVDA at the start.
+    ``on_subscribe(feed, symbols, mark)`` runs when a stream takes names for their statuses.
     """
     shared, own = root / "manifests", root / ("live/manifests" if live else "manifests")
     own.mkdir(parents=True)
@@ -122,8 +125,10 @@ def _drive(
             if how == "return":
                 return
 
-    def subscribe(stream: Any, callback: Any, *_symbols: str) -> None:
+    def subscribe(stream: Any, callback: Any, *symbols: str) -> None:
         marks[stream.feed] = callback
+        if on_subscribe is not None:
+            on_subscribe(stream.feed, symbols, mark)
 
     real = tiers._P3Drive.__init__
 
@@ -462,9 +467,10 @@ def test_older_and_repeated_statuses() -> None:
     buffer.on_trading_status(_status("2", "A", 10), feed=DataFeed.SIP)
     buffer.on_trading_status(_status("3", "A", 9))  # older than the halt: ends nothing
     assert _hold(buffer, 11) == _HALTED
-    # The same message over the other stream changes nothing, the stream of the mark included.
+    # The same message over the other stream adds this stream to the mark and nothing else.
+    before = dict(buffer.status_marks["NVDA"])
     buffer.on_trading_status(_status("2", "A", 10), feed=DataFeed.BOATS)
-    assert buffer.status_marks["NVDA"]["stream"] == "market:sip"
+    assert buffer.status_marks["NVDA"] == before | {"streams": {_SIP, _BOATS}}
     buffer.on_trading_status(_status("3", "A", 20))
     buffer.on_trading_status(_status("3", "A", 20))
     buffer.on_trading_status(_status("2", "A", 10))
@@ -509,12 +515,54 @@ def test_first_trade_after_a_real_halt_before_its_resumption() -> None:
     buffer = ex.PaperMTFSyncBuffer()
     buffer.on_trading_status(_status("H", "C"))
     buffer.end_mark_by_trade(_trade(300.5), DataFeed.SIP)
-    # The resumption is stamped before the trade but comes after it: the longer pause stays.
+    # The resumption is stamped before the trade but comes after it: the pause of the trade stays.
     buffer.on_trading_status(_status("T", "C", 300))
     assert (_hold(buffer, 360.4), _hold(buffer, 360.5)) == (_PAUSED, None)
     # The next halt holds at once, also inside the pause.
     buffer.on_trading_status(_status("H", "C", 310))
     assert _hold(buffer, 311) == _HALTED
+
+
+def test_quotation_over_the_other_stream_adds_that_stream() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("H", "C"), feed=DataFeed.SIP)
+    before = dict(buffer.status_marks["NVDA"])
+    buffer.on_trading_status(_status("Q", "C", 5), feed=DataFeed.BOATS)
+    assert buffer.status_marks["NVDA"] == before | {"streams": {_SIP, _BOATS}}
+    buffer.on_stream_interrupted(_SIP)
+    assert _hold(buffer, 6) == _HALTED
+
+
+def test_new_mark_starts_with_its_own_stream_only() -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("H", "C"), feed=DataFeed.BOATS)
+    buffer.on_trading_status(_status("T", "C", 1), feed=DataFeed.SIP)
+    buffer.on_trading_status(_status("H", "C", 2), feed=DataFeed.SIP)
+    # Blue Ocean reported the halt before, not this one.
+    buffer.on_stream_interrupted(_SIP)
+    assert _hold(buffer, 3) == _NOT_OBSERVED
+
+
+@pytest.mark.parametrize("code", list("HPQT"))
+def test_message_older_than_the_proving_trade_changes_nothing(code: str) -> None:
+    buffer = ex.PaperMTFSyncBuffer()
+    buffer.on_trading_status(_status("H", "C"), feed=DataFeed.SIP)
+    buffer.end_mark_by_trade(_trade(310), DataFeed.SIP)
+    for feed in (DataFeed.SIP, DataFeed.BOATS):
+        buffer.on_trading_status(_status(code, "C", 300), feed=feed)
+        assert (_hold(buffer, 369.9), _hold(buffer, 370)) == (_PAUSED, None)
+    buffer.end_mark_by_trade(_trade(400), DataFeed.SIP)
+    assert buffer.status_totals["marks_ended_by_trade"] == 1
+    # A halt stamped with the very time of a proving trade is not older than it.
+    same = ex.PaperMTFSyncBuffer()
+    same.on_trading_status(_status("H", "C"), feed=DataFeed.SIP)
+    same.end_mark_by_trade(_trade(310), DataFeed.SIP)
+    same.on_trading_status(_status("H", "C", 310), feed=DataFeed.SIP)
+    assert _hold(same, 311) == _HALTED
+    # The row of a price refused in that pause is still about the halt message.
+    buffer.count_refusal("NVDA", "refused_entries")
+    row = buffer.status_refusals()["by_name"]["NVDA"]
+    assert (row["status_code"], row["timestamp_utc"]) == ("H", _NOW.isoformat())
 
 
 def test_a_later_halt_message_starts_the_minute_of_the_net_again() -> None:
@@ -529,26 +577,47 @@ def test_unfollowed_name_is_not_observed_until_its_next_status() -> None:
     buffer = ex.PaperMTFSyncBuffer()
     # The pause of an earlier resumption must not run on: a mark that is given up starts none.
     buffer.on_trading_status(_status("T", "C", -5))
-    buffer.on_trading_status(_status("H", "C"))
+    buffer.on_trading_status(_status("H", "C"), feed=DataFeed.SIP)
     buffer.count_refusal("NVDA", "refused_entries")
-    buffer.evict_unsubscribed(["NVDA", "SPY"])
+    buffer.keep_followed({_SIP: {"NVDA", "SPY"}, _BOATS: set()})
     assert _hold(buffer) == _HALTED
     assert buffer.status_refusals()["by_name"].keys() == {"NVDA"}
-    buffer.evict_unsubscribed(["SPY"])
+    buffer.keep_followed({_SIP: {"SPY"}, _BOATS: set()})
     assert _hold(buffer) == _NOT_OBSERVED
     # The names in the status file are those followed; the totals stay.
     assert buffer.status_refusals()["by_name"] == {}
     assert buffer.status_refusals()["refused_entries"] == 1
-    buffer.evict_unsubscribed(["NVDA", "SPY"])
+    buffer.keep_followed({_SIP: {"NVDA", "SPY"}, _BOATS: set()})
     assert _hold(buffer) == _NOT_OBSERVED
     buffer.on_trading_status(_status("D", "A", 1))
     assert _hold(buffer, 2) == _NOT_OBSERVED
-    buffer.on_trading_status(_status("H", "C", 3))
+    buffer.on_trading_status(_status("H", "C", 3), feed=DataFeed.SIP)
     assert _hold(buffer, 3) == _HALTED
     # A pause is no mark: it runs on while the name is not followed.
     buffer.on_trading_status(_status("T", "C", 4))
-    buffer.evict_unsubscribed(["SPY"])
+    buffer.keep_followed({_SIP: {"SPY"}, _BOATS: set()})
     assert (_hold(buffer, 5), _hold(buffer, 64)) == (_PAUSED, None)
+
+
+def test_mark_ends_when_no_stream_that_reported_it_follows_the_name() -> None:
+    both, tape, boats = (
+        {_SIP: {"NVDA"} if sip else set(), _BOATS: {"NVDA"} if other else set()}
+        for sip, other in ((True, True), (True, False), (False, True))
+    )
+    for reported, steps in (
+        ((DataFeed.SIP,), ((both, True), (tape, True), (boats, False))),
+        ((DataFeed.BOATS,), ((both, True), (boats, True), (tape, False))),
+        ((DataFeed.SIP, DataFeed.BOATS), ((tape, True), (both, True), (boats, False))),
+    ):
+        buffer = ex.PaperMTFSyncBuffer()
+        for feed in reported:
+            buffer.on_trading_status(_status("H", "C"), feed=feed)
+        buffer.count_refusal("NVDA", "refused_entries")
+        for followed, holds in steps:
+            buffer.keep_followed(followed)
+            assert _hold(buffer) == (_HALTED if holds else _NOT_OBSERVED), (reported, followed)
+            # The row stays while any stream follows the name.
+            assert buffer.status_refusals()["by_name"].keys() == {"NVDA"}
 
 
 def test_only_the_marks_of_the_interrupted_stream_end() -> None:
@@ -732,6 +801,151 @@ def test_send_on_a_closed_socket_is_an_interruption(
         assert _hold(run.buffers[0]) == (_NOT_OBSERVED if ends else _HALTED)
 
     _drive(tmp_path, monkeypatch, False, halt, ticks=5, script={4: look})
+
+
+@pytest.mark.parametrize("refusing", [DataFeed.BOATS, DataFeed.SIP])
+@pytest.mark.parametrize("sequence", ["refused, H", "H, refused", "refused for good"])
+@pytest.mark.parametrize("error", ["closed", "runtime"])
+def test_halt_holds_while_the_other_stream_refuses_the_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusing: DataFeed, sequence: str, error: str
+) -> None:
+    """One stream follows NVDA and reports its halt, the other refuses the subscription."""
+    reporting = DataFeed.SIP if refusing is DataFeed.BOATS else DataFeed.BOATS
+    log: list[str] = []
+    refuse = [True]
+    real = tiers._P3Stream.subscribe_trades
+
+    def subscribe_trades(stream: Any, callback: Any, *symbols: str) -> None:
+        if stream.feed is refusing and "NVDA" in symbols:
+            log.append("refused" if refuse[0] else "accepted")
+            if refuse[0] and error == "closed":
+                raise ex._alpaca_websockets.ConnectionClosedError(None, None)
+            if refuse[0]:
+                raise RuntimeError("send failed")
+        real(stream, callback, *symbols)
+
+    monkeypatch.setattr(tiers._P3Stream, "subscribe_trades", subscribe_trades)
+
+    def halt(mark: Any) -> None:
+        mark("NVDA", "H", feed=reporting)
+        log.append("H")
+
+    def at_once(feed: DataFeed, symbols: tuple[str, ...], mark: Any) -> None:
+        if sequence == "H, refused" and feed is reporting and "NVDA" in symbols:
+            halt(mark)
+
+    def later(run: SimpleNamespace) -> None:
+        if sequence != "H, refused":
+            assert log == ["refused"]
+            halt(run.mark)
+
+    def accept(run: SimpleNamespace) -> None:
+        assert "NVDA" not in run.followed[0]  # Not every stream has taken the name.
+        assert _hold(run.buffers[0]) == _HALTED
+        refuse[0] = sequence == "refused for good"
+
+    def trade(run: SimpleNamespace) -> None:
+        assert _hold(run.buffers[0]) == _HALTED
+        run.trade(_trade())
+
+    out = _drive(
+        tmp_path,
+        monkeypatch,
+        False,
+        later,
+        ticks=8,
+        script={4: accept, 7: trade},
+        on_subscribe=at_once,
+    )
+    assert log.index("H") < max(i for i, step in enumerate(log) if step == "refused")
+    assert log.count("accepted") == (sequence != "refused for good")
+    assert out.orders == []
+    refusals = out.status["trading_status_refusals"]
+    assert refusals["by_name"]["NVDA"]["refused_entries"] == refusals["refused_entries"] == 1
+
+
+@pytest.mark.parametrize("later", [0, 0.001, -0.001], ids=["same stamp", "later", "earlier"])
+@pytest.mark.parametrize("cut", [DataFeed.SIP, DataFeed.BOATS])
+@pytest.mark.parametrize("first", [DataFeed.SIP, DataFeed.BOATS])
+def test_halt_reported_by_both_streams_outlives_one_of_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: DataFeed, cut: DataFeed, later: float
+) -> None:
+    second = DataFeed.BOATS if first is DataFeed.SIP else DataFeed.SIP
+    other = DataFeed.BOATS if cut is DataFeed.SIP else DataFeed.SIP
+    seen: list[str] = []
+    real = ex.PaperMTFSyncBuffer.on_stream_interrupted
+
+    def spy(self: Any, label: str) -> None:
+        real(self, label)
+        seen.append(label)
+
+    monkeypatch.setattr(ex.PaperMTFSyncBuffer, "on_stream_interrupted", spy)
+
+    def interrupt(run: SimpleNamespace, feed: DataFeed) -> None:
+        run.interrupt[feed] = "raise"
+        deadline = ex.time.monotonic() + 20
+        while f"market:{feed.value}" not in seen:
+            assert ex.time.monotonic() < deadline
+            ex.time.sleep(0.001)
+
+    def halt(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "H", feed=first, age=1)
+        run.mark("NVDA", "H", feed=second, age=1 - later)
+        interrupt(run, cut)
+
+    def look(run: SimpleNamespace) -> None:
+        assert _hold(run.buffers[0]) == _HALTED
+        run.trade(_trade())
+        interrupt(run, other)
+        assert _hold(run.buffers[0]) == _NOT_OBSERVED
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, False, halt, ticks=6, script={5: look})
+    assert out.status["tick_admission_skips"][_HALTED] == 1
+    assert len(out.orders) == 1
+    assert _entry_tags(out) == [[_NOT_OBSERVED]]
+
+
+def test_mark_stays_until_the_last_stream_has_let_the_name_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refuse = [True]
+
+    def unsubscribe_trades(stream: Any, *symbols: str) -> None:
+        if refuse[0] and stream.feed is DataFeed.BOATS and "NVDA" in symbols:
+            raise RuntimeError("send failed")
+
+    monkeypatch.setattr(tiers._P3Stream, "unsubscribe_trades", unsubscribe_trades)
+
+    def halt(run: SimpleNamespace) -> None:
+        for feed in (DataFeed.SIP, DataFeed.BOATS):
+            run.mark("NVDA", "H", feed=feed)
+        run.scan()
+
+    def look(run: SimpleNamespace) -> None:
+        assert run.buffers[0].status_marks["NVDA"]["streams"] == {_BOATS}
+        assert _hold(run.buffers[0]) == _HALTED
+        refuse[0] = False
+
+    def gone(run: SimpleNamespace) -> None:
+        assert _hold(run.buffers[0]) == _NOT_OBSERVED
+
+    _drive(tmp_path, monkeypatch, False, halt, ticks=8, script={5: look, 8: gone})
+
+
+def test_late_message_after_the_proving_trade_in_the_supervisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def step(run: SimpleNamespace) -> None:
+        run.mark("NVDA", "H", age=400)
+        run.trade(_trade(-90))  # 310 s after the halt
+        run.mark("NVDA", "Q", age=100)  # stamped 300 s after it
+        run.trade(_trade())
+
+    out = _drive(tmp_path, monkeypatch, False, step)
+    assert len(out.orders) == 1
+    assert _entry_tags(out) == [[]]
+    assert out.status["trading_status_refusals"]["marks_ended_by_trade"] == 1
 
 
 def test_change_of_feed_is_no_interruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
