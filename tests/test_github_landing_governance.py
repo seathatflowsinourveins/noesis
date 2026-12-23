@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T02:05:10Z",
+        "measured_at": "2026-12-23T05:28:00Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5373,6 +5373,466 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_item851_trim_close.py::test_live_restart_boundaries[withdrawn-False-]",
             "tests/test_item851_trim_close.py::test_live_restart_print_after_recovery",
+            (
+                "tests/test_item862_paper_watch_records.py::test_contradictory_environment_is_ref"
+                "used[environment]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_contradictory_environment_is_ref"
+                "used[live enabled]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_contradictory_environment_is_ref"
+                "used[not paper only]"
+            ),
+            "tests/test_item862_paper_watch_records.py::test_figures_age_and_native_ibkr_terms",
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-AFTER_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-AFTER_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-OVERNIGHT-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-OVERNIGHT-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-PRE_MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-PRE_MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-RTH-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-RTH-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-AFTER_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-AFTER_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-OVERNIGHT-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-OVERNIGHT-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-PRE_MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-PRE_MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-RTH-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-RTH-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-AFTER_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-AFTER_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-OVERNIGHT-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-OVERNIGHT-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-PRE_MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-PRE_MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-RTH-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-RTH-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-AFTE"
+                "R_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-AFTE"
+                "R_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-OVER"
+                "NIGHT-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-OVER"
+                "NIGHT-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-PRE_"
+                "MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-PRE_"
+                "MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-RTH-"
+                "not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-RTH-"
+                "watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-AFT"
+                "ER_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-AFT"
+                "ER_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-PRE"
+                "_MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-PRE"
+                "_MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-RTH"
+                "-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-RTH"
+                "-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-AFTER_HOURS]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-OVERNIGHT]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-PRE_MARKET]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-RTH]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-AFTER_HOURS]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-OVERNIGHT]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-PRE_MARKET]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-RTH]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-AFTER_HOURS]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-OVERNIGHT]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-PRE_MARKET]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-RTH]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-AFTER_HOURS]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-OVERNIGHT]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-PRE_MARKET]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-RTH]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-AFTER_HOURS]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-PRE_MARKET]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-RTH]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_priority_fast_fill_stays_o"
+                "ff[False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_priority_fast_fill_stays_o"
+                "ff[True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_refusal_for_another_reason"
+                "_keeps_it"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-OVERNIGHT-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-OVERNIGHT-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-OVERNIGHT-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-OVERNIGHT-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-OVERNIGHT-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-OVERNIGHT-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-OVERNIGHT-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-OVERNIGHT-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_names_a_proxy_and_a_target_"
+                "key[AFTER_HOURS]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_names_a_proxy_and_a_target_"
+                "key[OVERNIGHT]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_names_a_proxy_and_a_target_"
+                "key[PRE_MARKET]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_names_a_proxy_and_a_target_"
+                "key[RTH]"
+            ),
+            "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[LIVE]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[PAPER]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[SIM]",
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[LON"
+                "G-LIVE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[LON"
+                "G-None]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[LON"
+                "G-PAPER]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[LON"
+                "G-SIM]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[SHO"
+                "RT-LIVE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[SHO"
+                "RT-None]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[SHO"
+                "RT-PAPER]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[SHO"
+                "RT-SIM]"
+            ),
+            "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[LIVE]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[PAPER]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[SIM]",
+            "tests/test_item862_paper_watch_records.py::test_tv_ticket_stays_disarmed",
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -9076,14 +9536,15 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
             " tests/test_item851_trim_close.py::test_live_restart_boundaries"
             " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
+            " tests/test_item862_paper_watch_records.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "b435f829e2449657866c290ba7e3ce34dbc3e5b82829df962dea49a5137de541",
-        "delta_pairs_sha256": "0ee1e23aa250d0d7dfdcf27261e359ef6207c8da519ffbf88efafe69347f981f",
+        "junit_xml_sha256": "857e50fc14159d88552db943b6dbf5707c6dfc9482c89331215a1937b176ebcc",
+        "delta_pairs_sha256": "9a104bd04aa1495d11d39062f15da51659e6332499f99f37f1332384289eede6",
     },
-    "pair_count": 10864,
-    "pairs_sha256": "9ec522f39467592cefdd0366a5bccab3173846fee7d33e832584725776f62b43",
-    "provenance_sha256": "fc3b2250d5777d51f6e142c758c218e03e55d8358fed5d09aabdb0b03d868583",
+    "pair_count": 10985,
+    "pairs_sha256": "0f9254bb62733a196adfa0bce3f7667505cb40d66eaf7ec1d7b6c32b4619f1bf",
+    "provenance_sha256": "d49a2001f7a9ddb1264716b10ebea7c4a36cff8606a2f9293dfcf4325d5face3",
 }
 
 

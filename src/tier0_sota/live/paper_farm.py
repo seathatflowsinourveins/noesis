@@ -97,6 +97,7 @@ _PAPER_FARM_RUNNER_ID = f"paper-farm-{os.getpid()}-{uuid4().hex[:8]}"
 
 __all__ = [
     "ADOPTED_EXTERNAL_RESIDUAL_STATUS",
+    "ADVERSE_WATCH_OBSERVED",
     "ALPACA_LANE_PROFILES",
     "ALPACA_LIVE_LANE_PROFILES",
     "ALPACA_PAPER_DEFAULT_MAX_RPM",
@@ -2123,7 +2124,28 @@ def load_adverse_selection_tca_map(manifest_dir: Path | str | None) -> dict[str,
             "mean_is_bps": mean_is_v,
         }
         out[sym] = entry | {"adverse_selection_watch": is_adverse_selection_watch(entry)}
+        if row.get("as_of_utc"):
+            out[sym]["as_of_utc"] = row["as_of_utc"]
     return out
+
+
+# Item 862: on PAPER the watch refuses nothing. The warnings of the plan name the watched leg
+# instead, SOURCE or TARGET after this prefix.
+ADVERSE_WATCH_OBSERVED = "ADVERSE_WATCH_OBSERVED_"
+
+
+def adverse_watch_refuses(environment: Any, row: Mapping[str, Any]) -> bool:
+    """Whether the watch may refuse this row: always, unless it is PAPER without contradiction."""
+    return _resolve_feedback_env(environment=environment, meta=row) != "PAPER"
+
+
+def _is_watched(
+    symbol: str, watch: Mapping[str, Mapping[str, Any]] | Collection[str] | None
+) -> bool:
+    if not isinstance(watch, Mapping):
+        return symbol in (watch or ())
+    stats = watch.get(symbol)
+    return bool(stats.get("adverse_selection_watch") if isinstance(stats, Mapping) else stats)
 
 
 def _extract_benchmark_daily_pct(node: Any, *, key: str | None = None) -> float | None:
@@ -3465,7 +3487,7 @@ def evaluate_mtf_decisive_entry(
         and not upstream_disarmed
         and (quality_tier == _QUALITY_TIER_3 or total_score < Decimal("70"))
         and not countertrend_blocked
-        and not disarm_reasons
+        and all(eff_env == "PAPER" and r == "ADVERSE_SELECTION_NO_TRIGGER" for r in disarm_reasons)
     ):
         total_score = max(total_score, Decimal("66"))
         conf_tier = "MICRO_WATCH"
@@ -3479,6 +3501,7 @@ def evaluate_mtf_decisive_entry(
             eff_env != "PAPER"
             or not (
                 reason in {"MTF_CONFLUENCE_WEAK", "LOW_VOLUME_CONVICTION", "NEGATIVE_PREWALL_EDGE"}
+                or reason == "ADVERSE_SELECTION_NO_TRIGGER"  # Item 862: recorded, not refused.
                 or (
                     reason == "WIDE_SPREAD"
                     and spread_bps is not None
@@ -11851,21 +11874,13 @@ class PaperFarmCoordinator:
         if route is None:
             return None
         target, side, origin = route
-        watch_hit = item.get("adverse_selection_watch") is True
-        if not watch_hit and adverse_watch_symbols:
-            if isinstance(adverse_watch_symbols, Mapping):
-                for check_sym in (source, target):
-                    st = adverse_watch_symbols.get(check_sym)
-                    if st is not None and (
-                        bool(st.get("adverse_selection_watch"))
-                        if isinstance(st, Mapping)
-                        else bool(st)
-                    ):
-                        watch_hit = True
-                        break
-            elif source in adverse_watch_symbols or target in adverse_watch_symbols:
-                watch_hit = True
-        if watch_hit and not has_causal_structural_trigger(item):
+        source_watched = item.get("adverse_selection_watch") is True or _is_watched(
+            source, adverse_watch_symbols
+        )
+        target_watched = target != source and _is_watched(target, adverse_watch_symbols)
+        watch_hit = source_watched or target_watched
+        untriggered = not has_causal_structural_trigger(item)
+        if watch_hit and untriggered and adverse_watch_refuses(self.environment, item):
             return None
         eff_collar_override = entry_collar_override
         if watch_hit:
@@ -12112,9 +12127,21 @@ class PaperFarmCoordinator:
             environment=self.environment,
         )
 
-        return (
-            plan.model_copy(update={"source_symbol": source}) if plan and target != source else plan
-        )
+        if plan is None:
+            return None
+        update: dict[str, Any] = {"source_symbol": source} if target != source else {}
+        # The set also names a proxy the plan chose, the row key also comes with the target's row.
+        proxy_watched = plan.symbol != source and _is_watched(plan.symbol, adverse_watch_symbols)
+        key_fired = "ADVERSE_SELECTION_NO_TRIGGER" in decisive["disarm_reasons"]
+        key_row = market_rows.get(target) if key_fired and target != source else None
+        target_key = (key_row or {}).get("adverse_selection_watch") is True
+        legs = {
+            "SOURCE": untriggered and source_watched,
+            "TARGET": untriggered and (target_watched or proxy_watched) or target_key,
+        }
+        if tags := tuple(ADVERSE_WATCH_OBSERVED + leg for leg, hit in legs.items() if hit):
+            update["decisive_warnings"] = plan.decisive_warnings + tags
+        return plan.model_copy(update=update) if update else plan
 
     def dispatch_movers(
         self,

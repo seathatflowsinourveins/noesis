@@ -89,7 +89,7 @@ def test_decisive_admission_requires_clear_structural_checks(
                 (
                     evidence | {"adverse_selection_watch": True},
                     ["WIDE_SPREAD", "ADVERSE_SELECTION_NO_TRIGGER"],
-                    False,
+                    True,  # Item 862: PAPER records the watch, LIVE and SIM refuse.
                 ),
                 (evidence | {"spread_bps": 35.01}, ["WIDE_SPREAD"], False),
                 (
@@ -124,7 +124,9 @@ def test_decisive_admission_requires_clear_structural_checks(
                 continue
             assert isinstance(plan, pf.PaperLaneEntryPlan)
             assert plan.decisive_confidence_score == decision["decisive_confidence_score"]
-            assert plan.model_dump(mode="json").get("decisive_warnings", []) == reasons
+            tags = [w for w in plan.decisive_warnings if w.startswith(pf.ADVERSE_WATCH_OBSERVED)]
+            assert len(tags) == ("ADVERSE_SELECTION_NO_TRIGGER" in reasons)
+            assert plan.model_dump(mode="json").get("decisive_warnings", []) == reasons + tags
             if reasons:
                 lane = coordinator.lanes[plan.account]
                 assert lane.submit_guarded_entry(
