@@ -8,7 +8,7 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -39,6 +39,7 @@ from tier0_sota.openbb_backend.observations import (
     number,
 )
 from tier0_sota.terminal.manifest import (
+    MAX_ALLOWED_STALENESS_SEC,
     build_terminal_generation_manifest,
     evaluate_feed_clock_freshness,
     parse_utc_instant_strict,
@@ -55,6 +56,9 @@ ALERT_SETS = (
 POOLS = ("full_market_top_movers", *ALERT_SETS, "entries")
 # Display policy fixed before the session. Never optimize against the observed rows.
 MIN_PRICE_USD = 1.0
+# The feed is judged as a whole, never by one quiet name. Two limits, so either can move alone.
+EVENT_MAX_LAG_S = MAX_ALLOWED_STALENESS_SEC  # newest event, before the terminal's publication
+PUBLICATION_MAX_AGE_S = MAX_ALLOWED_STALENESS_SEC  # that publication, when the screen reads
 LABELS = {"display_only": True, "order_eligible": False, "set": "WATCHED"}
 WATCHED_VIEW = {
     "ranking_scope": "WATCHED ONLY",
@@ -226,7 +230,14 @@ def validate_scan(scan: Row) -> str:
     return build_scan_id(scan["generated_at_utc"], digest)
 
 
-def prior_close(row: Row, scan_id: str, emitted: str) -> Row:
+def _last_regular_session(before: datetime) -> date:
+    day = before.astimezone(NY).date()
+    while not (bounds := us_equity_session_bounds_et(day)) or bounds.regular_close > before:
+        day -= timedelta(days=1)
+    return day
+
+
+def prior_close(row: Row, scan_id: str, emitted: str, session: date) -> Row:
     raw_slots = row.get("mtf_bar_slots")
     raw_daily = raw_slots.get("1D") if isinstance(raw_slots, dict) else None
     slot = raw_daily if isinstance(raw_daily, dict) else {}
@@ -238,6 +249,7 @@ def prior_close(row: Row, scan_id: str, emitted: str) -> Row:
     prior = number(proof.get("prior_close"))
     factor = number(proof.get("split_factor"))
     adjusted = proof.get("split_adjusted")
+    closed = _safe_parse_utc(daily["prior_close_utc"])
     if (
         daily["prior_bar_state"] != "CLOSED"
         or slot.get("producer_finality", {}).get("finality_source")
@@ -250,6 +262,10 @@ def prior_close(row: Row, scan_id: str, emitted: str) -> Row:
         or factor <= 0
         or type(adjusted) is not bool
         or adjusted != (factor != 1)
+        or closed is None
+        or closed.astimezone(NY).date() != session
+        # A newer scanner also dates the close on the row. Both dates must agree.
+        or row.get("prior_close_date", session.isoformat()) != session.isoformat()
     ):
         return {"prior_close": NA, "prior_close_utc": NA, "adjustment": NA}
     # The scanner has already applied the split factor to this value.
@@ -261,7 +277,7 @@ def prior_close(row: Row, scan_id: str, emitted: str) -> Row:
 
 
 def _rank(rows: list[Row], field: str, target: str, signed: str) -> None:
-    eligible = [r for r in rows if not r["drop_reason"] and r[field] != NA]
+    eligible = [r for r in rows if r["ranking_status"] == "CURRENT" and r[field] != NA]
     eligible.sort(key=lambda r: (-abs(r[field]), r["symbol"]))
     for index, row in enumerate(eligible, 1):
         row[target] = index
@@ -270,14 +286,19 @@ def _rank(rows: list[Row], field: str, target: str, signed: str) -> None:
         row[signed] = index
 
 
-def _window_clock(raw: Any, now: datetime, start: datetime | None) -> tuple[str, float | None]:
-    stamp = _safe_parse_utc(raw)
-    if stamp is None:
-        return "UNAVAILABLE", None
-    status, age = evaluate_feed_clock_freshness(stamp, now)
-    if status == "CURRENT" and start and stamp < start:
-        return "STALE", age
-    return status, age
+def _feed_state(terminal: Row, event: Any, now: datetime, start: datetime | None) -> str:
+    """CURRENT only while the newest event of any name and the publication are both recent."""
+    published = _safe_parse_utc(terminal.get("published_at_utc"))
+    stamp = _safe_parse_utc(event)
+    clocks = ((stamp, published, EVENT_MAX_LAG_S), (published, now, PUBLICATION_MAX_AGE_S))
+    states = {
+        evaluate_feed_clock_freshness(clock, at, max_allowed_staleness_sec=limit)[0]
+        for clock, at, limit in clocks
+    }
+    if "UNAVAILABLE" in states or stamp is None or start is None:
+        return NA
+    live = states == {"CURRENT"} and terminal.get("status") == "SUPERVISING" and stamp >= start
+    return "CURRENT" if live else "STALE"
 
 
 def _subscriptions(terminal: Row) -> set[str]:
@@ -331,14 +352,16 @@ def project(
                 "AFTER_HOURS": bounds.regular_close,
             }[session].astimezone(UTC)
             start = max(start, session_open)
-    event = terminal["feed_last_event_utc"].get(feed.value)
-    event_state, event_age = _window_clock(event, now, start)
-    published = terminal.get("published_at_utc")
-    publish_state, publish_age = _window_clock(published, now, start)
-    if publish_state != "CURRENT":
-        event_state = publish_state
-    elif terminal["status"] != "SUPERVISING":
-        event_state = "STALE" if event_age is not None else NA
+    events = terminal.get("feed_last_event_utc")
+    event = events.get(feed.value) if isinstance(events, dict) else None
+    live = _feed_state(terminal, event, now, start)
+    clocks = {
+        "terminal_published_utc": terminal.get("published_at_utc") or NA,
+        "terminal_age_s": _age(terminal.get("published_at_utc"), now),
+        "newest_event_utc": event or NA,
+        "event_age_s": _age(event, now),
+    }
+    base = _last_regular_session(stamp)
     candidates: dict[str, Row] = {}
     alerts: dict[str, set[str]] = {}
     for pool in POOLS:
@@ -359,27 +382,37 @@ def project(
             and not rec.get("delayed")
         )
         trade = rec.get("last_trade_utc") if match else None
-        status, age = _window_clock(trade, now, start)
-        if status == "CURRENT" and event_state != "CURRENT":
-            status = event_state
-        kind = types.get(symbol, "type unknown")
+        age = _age(trade, now)
+        executed = _safe_parse_utc(trade)
+        traded = bool(age != NA and executed and start and executed >= start)
+        kind = types.get(symbol, store.UNKNOWN)
         price = number(item.get("last_price"))
-        prior = prior_close(item, scan_id, emitted)
-        halted = rec.get("halted") is True or item.get("halted") is True
+        priced = _safe_parse_utc(item.get("latest_trade_timestamp_utc"))
+        prior = prior_close(item, scan_id, emitted, base)
+        halted = True in (rec.get("halted"), item.get("halted"), item.get("halt_latched"))
+        foreign = bool(priced and start and priced < start)
+        shown = age != NA and not halted and not foreign
+        gain = move(price, prior["prior_close"]) if shown else NA
+        status = NA if halted or age == NA else live if traded else "STALE"
+        # One reason, the first that fits.
         reason = ""
-        if halted:
-            reason = "halted"
-            status = NA
-        elif status != "CURRENT":
-            reason = "no current print"
-        elif price is None or price <= 0:
-            reason = "no price"
-        elif kind != "stock":
+        if kind != "stock":
             reason = kind
-        elif price < MIN_PRICE_USD:
-            reason = "below display floor"
+        elif halted:
+            reason = "halted"
+        elif price is None or price <= 0:
+            reason = "no valid price"
+        elif not traded:
+            reason = "no trade record in this session"
+        elif foreign:
+            reason = "no valid price"
+        rankable = not reason and price is not None and price >= MIN_PRICE_USD
+        if not reason and gain == NA:
+            reason = "missing prior regular close"
+        elif not reason and not rankable:
+            reason = "below the display floor"
         minutes = exact_minutes(
-            rec if regular and age is not None and not halted else {}, feed, now, start
+            rec if regular and age != NA and not halted else {}, feed, now, start
         )
         rows.append(
             {
@@ -402,49 +435,58 @@ def project(
                 "source_status": "AVAILABLE",
                 "listing": listing,
                 "feed_status": status,
-                "feed_age_s": age if age is not None else NA,
+                "feed_age_s": age,
                 "last_feed_trade_utc": trade or NA,
-                "terminal_published_utc": published if publish_age is not None else NA,
-                "terminal_age_s": publish_age if publish_age is not None else NA,
-                "newest_event_utc": event or NA,
-                "event_age_s": event_age if event_age is not None else NA,
-                "last_price": price if price and price > 0 and age is not None else NA,
-                "scan_price": price if price and price > 0 and age is not None else NA,
+                **clocks,
+                "last_price": price if price and price > 0 and age != NA else NA,
+                "scan_price": price if price and price > 0 and age != NA else NA,
+                "scan_price_utc": priced.isoformat() if priced else "price time not supplied",
                 "price_source": "scanner snapshot",
                 "coverage_source": "SIP consolidated" if feed == DataFeed.SIP else "BOATS ATS",
                 "prior_source": "Alpaca previous regular daily close",
-                "session_move_pct": move(price, prior["prior_close"])
-                if age is not None and not halted
-                else NA,
+                "session_move_pct": gain,
                 "price_floor_usd": MIN_PRICE_USD,
                 "drop_reason": reason,
+                "trading_status": "halted"
+                if halted
+                else "status observed"
+                if item.get("status_observed") is True
+                else "status not observed",
                 "alert_classes": ", ".join(sorted(alerts.get(symbol, ()))) or "NONE",
                 **NO_RANKS,
-                "ranking_status": "CURRENT" if not reason else NA,
+                "ranking_status": "CURRENT" if rankable else NA,
             }
         )
     # The terminal subscriptions define membership. Absence from a capped scanner
     # pool explains a gap, but cannot remove that name from the watched view.
     for symbol in watched - candidates.keys():
+        kind = types.get(symbol, store.UNKNOWN)
+        halted = terminal["symbols"].get(symbol, {}).get("halted") is True
         rows.append(
-            _unavailable(now, schedule, "absent from scanner", emitted)
+            _unavailable(now, schedule, "not loaded" if kind == "stock" else kind, emitted)
             | {
                 "symbol": symbol,
-                "instrument": types.get(symbol, "type unknown"),
+                "instrument": kind,
+                "trading_status": "halted" if halted else "status not observed",
                 "listing": listing,
                 "generated_at_utc": emitted,
-                "terminal_published_utc": published if publish_age is not None else NA,
-                "terminal_age_s": publish_age if publish_age is not None else NA,
-                "newest_event_utc": event or NA,
-                "event_age_s": event_age if event_age is not None else NA,
+                **clocks,
             }
         )
+    if live != "CURRENT":
+        lost = {
+            "drop_reason": "feed not live",
+            "ranking_status": NA,
+            "symbol_coverage": "UNCOVERED",
+        }
+        rows.sort(key=lambda row: (row["instrument"], row["symbol"]))
+        return [row | NO_TOTALS | lost for row in rows]
     _rank(rows, "session_move_pct", "rank", "rank_signed")
     _rank(rows, "move_1m_pct", "rank_1m", "rank_signed_1m")
-    eligible = sum(not row["drop_reason"] for row in rows)
+    # A name that lacks only its prior close stays eligible and keeps its one-minute rank.
+    eligible = sum(row["ranking_status"] == "CURRENT" for row in rows)
     for row in rows:
-        if not row["drop_reason"] and row["rank"] == NA:
-            row["drop_reason"] = "missing prior close"
+        if row["drop_reason"]:
             row["ranking_status"] = NA
     ranked = [row for row in rows if row["rank"] != NA]
     counts = denominators(len(watched), len(candidates), eligible, len(ranked))
@@ -488,6 +530,8 @@ def _unavailable(now: datetime, schedule: Row, reason: str, emitted: Any = None)
         "minute_reason": "unavailable source",
         "last_price": NA,
         "scan_price": NA,
+        "scan_price_utc": NA,
+        "trading_status": NA,
         "last_feed_trade_utc": NA,
         "ranking_status": NA,
         "feed_status": NA,
@@ -671,7 +715,7 @@ def _snapshot(
     schedule: Row,
 ) -> list[Row]:
     terminal = read(manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME)
-    types, listing = store.listings()
+    types, listing = store.listings(now)
     rows = project(scan, terminal, scan_id, now, schedule, types, listing)
     ranking = scan.get("grand_market_ranking")
     if ranking is None:
@@ -754,7 +798,7 @@ def display(
             if is_replay:
                 if history:
                     log = _history(db, before)
-                    if age >= SOURCE_FRESHNESS_CEILING_SECONDS:
+                    if age > SOURCE_FRESHNESS_CEILING_SECONDS:
                         return [_unavailable(now, schedule, "STALE_SCANNER", emitted), *log]
                     return log or [_unavailable(now, schedule, "NO_ALERTS", emitted)]
                 return [
@@ -764,7 +808,7 @@ def display(
             switches = _capture(db, scan, display_scan_id, emitted, schedule)
             if history:
                 log = _history(db, before)
-                if age >= SOURCE_FRESHNESS_CEILING_SECONDS:
+                if age > SOURCE_FRESHNESS_CEILING_SECONDS:
                     return [_unavailable(now, schedule, "STALE_SCANNER", emitted), *log]
                 return log or [_unavailable(now, schedule, "NO_ALERTS", emitted)]
             if failure:
@@ -776,7 +820,7 @@ def display(
                 retained = {row["symbol"] for row in prior}
                 prior.extend(row for row in rows if row["symbol"] not in retained)
                 return [error, *_stale(prior, now, "EMPTY_SCANNER")]
-            if age >= SOURCE_FRESHNESS_CEILING_SECONDS:
+            if age > SOURCE_FRESHNESS_CEILING_SECONDS:
                 return _stale(rows, now)
             if any(row["feed_status"] == "CURRENT" for row in rows) and stamp != previous_stamp:
                 db.execute(

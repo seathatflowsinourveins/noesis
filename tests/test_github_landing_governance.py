@@ -4924,10 +4924,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-23T16:51:21Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
-        "unchanged_pair_count": 10518,
+        "unchanged_pair_count": 10517,
         "added_node_ids": [
             (
                 "tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_dates_are_"
@@ -5058,10 +5058,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_catalyst_schedule.py::test_discovery_extensions_and_unreadable_filing"
                 "_counts"
             ),
-            (
-                "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-observation_"
-                "date]"
-            ),
+            "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-observation_date]",
             "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-vintage_date]",
             "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[bars-date]",
             (
@@ -5080,10 +5077,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-accepted"
                 "_at_utc]"
             ),
-            (
-                "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-known_at"
-                "_ns]"
-            ),
+            "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-known_at_ns]",
             "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[sec_symbols-cik]",
             "tests/test_catalyst_schedule.py::test_feed_caller_errors",
             "tests/test_catalyst_schedule.py::test_feed_count_contract[bad0]",
@@ -5163,15 +5157,15 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_output"
             ),
             "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[None]",
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage1]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage2]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage3]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage4]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage5]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"),
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage1]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage2]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage3]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage4]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage5]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]",
             (
                 "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
                 "opt_in_drives_guard_deterministically"
@@ -5179,10 +5173,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
-            (
-                "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side[defa"
-                "ult]"
-            ),
+            "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side[default]",
             (
                 "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side[read"
                 "-only]"
@@ -5195,10 +5186,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_prompt_cache_bank.py::test_dspy_gepa_bounded_sources_and_operational_"
                 "timestamps"
             ),
-            (
-                "tests/test_prompt_cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_re"
-                "fused"
-            ),
+            "tests/test_prompt_cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused",
             (
                 "tests/test_promptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_o"
                 "ffline_budget_and_mlflow"
@@ -5216,9 +5204,97 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_promptfoo_live.py::test_w45c_edgar_neon_5120_thinking_budget_and_prom"
                 "ptfoo_live_configs_hardened"
             ),
+            "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends",
             (
-                "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_ap"
-                "pends"
+                "tests/test_security_types.py::test_a_stopped_run_leaves_the_old_list_and_the_nex"
+                "t_one_cleans_up"
+            ),
+            "tests/test_security_types.py::test_command_ends_with_1_and_one_line",
+            "tests/test_security_types.py::test_full_night",
+            "tests/test_security_types.py::test_known_symbol_that_left_the_scanner_list_is_named",
+            "tests/test_security_types.py::test_one_percent_of_the_types_may_change",
+            "tests/test_security_types.py::test_prepare_asks_every_symbol_ten_a_request",
+            "tests/test_security_types.py::test_reader[broken-JSONDecodeError]",
+            "tests/test_security_types.py::test_reader[changed_type-SHA-256 does not match]",
+            "tests/test_security_types.py::test_reader[eight_days-None]",
+            "tests/test_security_types.py::test_reader[from_the_future-older than 8 days]",
+            "tests/test_security_types.py::test_reader[linked-OSError]",
+            "tests/test_security_types.py::test_reader[missing-no type list]",
+            "tests/test_security_types.py::test_reader[nine_days-older than 8 days]",
+            "tests/test_security_types.py::test_reader[no_date-KeyError]",
+            "tests/test_security_types.py::test_reader[not_an_object-TypeError]",
+            "tests/test_security_types.py::test_reader[wrong_sha256-SHA-256 does not match]",
+            "tests/test_security_types.py::test_real_curl_with_the_prepared_file[late]",
+            (
+                "tests/test_security_types.py::test_real_curl_with_the_prepared_file[one_429_is_r"
+                "epeated]"
+            ),
+            "tests/test_security_types.py::test_real_curl_with_the_prepared_file[refused]",
+            (
+                "tests/test_security_types.py::test_real_curl_with_the_prepared_file[second_429_e"
+                "nds_the_run]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[broken"
+                "_answer]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[empty_"
+                "answer]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[list_o"
+                "f_yesterday]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[missin"
+                "g_answer]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[missin"
+                "g_universe]"
+            ),
+            "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[no_data]",
+            "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[not_a_list]",
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[one_to"
+                "o_few]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[refuse"
+                "d_symbol]"
+            ),
+            "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[short_list]",
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[two_pe"
+                "rcent_changed]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[two_ty"
+                "pes_for_a_known]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[wrong_"
+                "known]"
+            ),
+            (
+                "tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[wrong_"
+                "share_class]"
+            ),
+            "tests/test_security_types.py::test_server_never_loads_the_nightly_run",
+            "tests/test_security_types.py::test_the_list_is_only_written_to_a_private_folder",
+            "tests/test_security_types.py::test_unit_and_timer",
+            (
+                "tests/test_security_types.py::test_without_a_usable_old_list_nothing_is_compared"
+                "[broken]"
+            ),
+            (
+                "tests/test_security_types.py::test_without_a_usable_old_list_nothing_is_compared"
+                "[expired]"
+            ),
+            (
+                "tests/test_security_types.py::test_without_a_usable_old_list_nothing_is_compared"
+                "[none]"
             ),
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_m"
@@ -5546,6 +5622,88 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "shold_parity_short_and_shifted"
             ),
             (
+                "tests/test_watched_movers.py::test_1634_blue_ocean_trade_is_no_record_for_the_ta"
+                "pe[boats]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_blue_ocean_trade_is_no_record_for_the_ta"
+                "pe[sip]"
+            ),
+            "tests/test_watched_movers.py::test_1634_event_of_another_session_is_not_live",
+            (
+                "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[event_5s_befor"
+                "e_publication]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[event_6s_befor"
+                "e_publication]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[event_after_pu"
+                "blication]"
+            ),
+            "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[lagging]",
+            "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[no_event]",
+            "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[no_publication]",
+            "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[no_status]",
+            "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[publication_5s_old]",
+            "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[publication_6s_old]",
+            (
+                "tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[publication_in"
+                "_the_future]"
+            ),
+            "tests/test_watched_movers.py::test_1634_known_halt_and_observed_status",
+            "tests/test_watched_movers.py::test_1634_missing_feed_clocks_read_not_live",
+            "tests/test_watched_movers.py::test_1634_new_fields_reach_the_grid",
+            "tests/test_watched_movers.py::test_1634_one_name_per_type",
+            "tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_terms[floor]",
+            "tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_terms[halted]",
+            (
+                "tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_terms[hal"
+                "ted_without_trade_record]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_terms[no_"
+                "price]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_terms[no_"
+                "prior]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_terms[no_"
+                "trade]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_terms[typ"
+                "e_first]"
+            ),
+            "tests/test_watched_movers.py::test_1634_only_trade_in_another_session",
+            "tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session[0929]",
+            "tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session[1559]",
+            "tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session[1601]",
+            "tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session[2030]",
+            "tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session[2105]",
+            (
+                "tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session["
+                "after_holiday]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session["
+                "half_day]"
+            ),
+            (
+                "tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session["
+                "sunday_2030]"
+            ),
+            "tests/test_watched_movers.py::test_1634_quiet_name_keeps_its_rank_and_shows_its_age",
+            "tests/test_watched_movers.py::test_1634_reverse_split_without_a_factor",
+            "tests/test_watched_movers.py::test_1634_scan_of_180_and_181_seconds",
+            "tests/test_watched_movers.py::test_1634_scan_of_the_session_before",
+            "tests/test_watched_movers.py::test_1634_signed_and_absolute_rank",
+            "tests/test_watched_movers.py::test_1634_time_of_the_scan_price",
+            "tests/test_watched_movers.py::test_e28745a_pinned_listing[THUD-fund]",
+            (
                 "tests/test_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuses_miss"
                 "ing_run_id"
             ),
@@ -5605,10 +5763,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave37_unified_diff_eval_corpus.py::test_w4_sentinel_standalone_carbo"
                 "n_pr_review_requires_8192_floor"
             ),
-            (
-                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_a"
-                "bsent"
-            ),
+            "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_absent",
             (
                 "tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_and_ris"
                 "k_kernel_digest"
@@ -5703,7 +5858,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_catalyst_multi_model_rag.py::test_xerj_768d_crud_staleness_and_384d_r"
                 "eindex_alias_migration"
             ),
-            ("tests/test_catalyst_schedule.py::test_discovery_extensions_and_macro_regime_adapter"),
+            "tests/test_catalyst_schedule.py::test_discovery_extensions_and_macro_regime_adapter",
             (
                 "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f5_mcp_stage_semi_aut"
                 "o_preset_forces_qty1_and_unconfirmed"
@@ -5828,10 +5983,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item827_promptfoo_google_pool.py::test_every_settle_is_written_before"
                 "_telemetry_can_fail"
             ),
-            (
-                "tests/test_item827_promptfoo_google_pool.py::test_exactly_one_result_row_is_requ"
-                "ired"
-            ),
+            "tests/test_item827_promptfoo_google_pool.py::test_exactly_one_result_row_is_required",
             (
                 "tests/test_item827_promptfoo_google_pool.py::test_exit_100_is_still_parsed_and_s"
                 "ettled"
@@ -5856,10 +6008,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item827_promptfoo_google_pool.py::test_provider_error_label_is_read_f"
                 "rom_the_http_status"
             ),
-            (
-                "tests/test_item827_promptfoo_google_pool.py::test_row_vars_are_matched_by_json_v"
-                "alue"
-            ),
+            "tests/test_item827_promptfoo_google_pool.py::test_row_vars_are_matched_by_json_value",
             (
                 "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_a_ledger_it_cannot"
                 "_vouch_for"
@@ -6079,10 +6228,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "leased"
             ),
             "tests/test_promptfoo_cold_cache.py::test_priced_snapshot_is_dispatched_once",
-            (
-                "tests/test_promptfoo_live.py::test_run_promptfoo_live_dry_run_budget_and_mlflow_"
-                "gates"
-            ),
+            "tests/test_promptfoo_live.py::test_run_promptfoo_live_dry_run_budget_and_mlflow_gates",
             (
                 "tests/test_sip_alert_outcome_capture.py::test_immutable_safety_locks_and_risk_ke"
                 "rnel_sha256"
@@ -7378,10 +7524,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_upstream_vs_custom_ab.py::test_verdict_coverage_gate_with_fresh_pendi"
                 "ng_and_historical_expired_unresolved"
             ),
-            (
-                "tests/test_upstream_vs_custom_ab.py::test_verdict_insufficient_sample_below_30_m"
-                "ature"
-            ),
+            "tests/test_upstream_vs_custom_ab.py::test_verdict_insufficient_sample_below_30_mature",
             (
                 "tests/test_upstream_vs_custom_ab.py::test_verdict_keep_custom_tracks_isolated_ca"
                 "nonical_decimals_and_context_independence"
@@ -7739,10 +7882,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w42_tiers_review_policy.py::test_three_family_author_and_same_family_"
                 "review_fail_closed"
             ),
-            (
-                "tests/test_w42_tiers_review_policy.py::test_tier_s_catalog_aa_scores_and_ast_hyg"
-                "iene"
-            ),
+            "tests/test_w42_tiers_review_policy.py::test_tier_s_catalog_aa_scores_and_ast_hygiene",
             (
                 "tests/test_w42_tiers_review_policy.py::test_tier_s_dspy_and_inspect_opposite_fam"
                 "ily_builders"
@@ -7804,6 +7944,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_google_omnirou"
                 "te_dspy_pre_call_worst_case_guard_blocks_burst_overshoot"
             ),
+            "tests/test_watched_movers.py::test_e28745a_pinned_listing[THUD-ETF]",
             (
                 "tests/test_wave16_native_cli_and_review_parity.py::test_wave16_three_family_ci_w"
                 "orkflow_contract"
@@ -8547,319 +8688,401 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
-            "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
-            "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
-            "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
-            "st_retired_pine_digest_cannot_supply_the_new_script tests/test_ast_grep_evals_up"
-            "stream_guard.py::test_evals_ast_grep_allows_pinned_upstreams_and_httpx2 'tests/t"
+            "uv run --frozen --group off-hot-path-llm python -m pytest -p no:xdist -p no:cach"
+            "eprovider -q --tb=short --junitxml=.github/test-durations-delta.xml tests/e2e_ca"
+            "talyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_dates_are_observed_onl"
+            "y tests/test_architecture_manifest.py::test_retired_pine_digest_cannot_supply_th"
+            "e_new_script tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_al"
+            "lows_pinned_upstreams_and_httpx2 'tests/test_ast_grep_evals_upstream_guard.py::t"
+            "est_evals_ast_grep_detects_forbidden_patterns[bad_aliased_eval.py]' 'tests/test_"
+            "ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns"
+            "[bad_backslash_import_litellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py:"
+            ":test_evals_ast_grep_detects_forbidden_patterns[bad_backslash_multi_import_litel"
+            "lm.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detect"
+            "s_forbidden_patterns[bad_getattr_alias_fstring.py]' 'tests/test_ast_grep_evals_u"
+            "pstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_ali"
+            "as_import_module.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_a"
+            "st_grep_detects_forbidden_patterns[bad_getattr_alias_join_list.py]' 'tests/test_"
+            "ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns"
+            "[bad_getattr_alias_join_suffix.py]' 'tests/test_ast_grep_evals_upstream_guard.py"
+            "::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_alias_split_imp.py]"
+            "' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forb"
+            "idden_patterns[bad_getattr_x_module_import_module.py]' 'tests/test_ast_grep_eval"
+            "s_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattri"
+            "bute_alias_split.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_a"
+            "st_grep_detects_forbidden_patterns[bad_import_module_litellm.py]' 'tests/test_as"
+            "t_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[b"
+            "ad_langchain_from_import.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test"
+            "_evals_ast_grep_detects_forbidden_patterns[bad_litellm_import.py]' 'tests/test_a"
+            "st_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns["
+            "bad_live_exec_true.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals"
+            "_ast_grep_detects_forbidden_patterns[bad_multi_import_litellm.py]' 'tests/test_a"
+            "st_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns["
+            "bad_nonliteral_exec.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eval"
+            "s_ast_grep_detects_forbidden_patterns[bad_nonliteral_import_module.py]' 'tests/t"
             "est_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patt"
-            "erns[bad_aliased_eval.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_ev"
-            "als_ast_grep_detects_forbidden_patterns[bad_backslash_import_litellm.py]' 'tests"
-            "/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pa"
-            "tterns[bad_backslash_multi_import_litellm.py]' 'tests/test_ast_grep_evals_upstre"
-            "am_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_alias_fs"
-            "tring.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_det"
-            "ects_forbidden_patterns[bad_getattr_alias_import_module.py]' 'tests/test_ast_gre"
-            "p_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_ge"
-            "tattr_alias_join_list.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_ev"
-            "als_ast_grep_detects_forbidden_patterns[bad_getattr_alias_join_suffix.py]' 'test"
-            "s/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_p"
-            "atterns[bad_getattr_alias_split_imp.py]' 'tests/test_ast_grep_evals_upstream_gua"
-            "rd.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_x_module_impor"
-            "t_module.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_"
-            "detects_forbidden_patterns[bad_getattribute_alias_split.py]' 'tests/test_ast_gre"
-            "p_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_im"
-            "port_module_litellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eval"
-            "s_ast_grep_detects_forbidden_patterns[bad_langchain_from_import.py]' 'tests/test"
-            "_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pattern"
-            "s[bad_litellm_import.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eva"
-            "ls_ast_grep_detects_forbidden_patterns[bad_live_exec_true.py]' 'tests/test_ast_g"
-            "rep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_"
-            "multi_import_litellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eva"
-            "ls_ast_grep_detects_forbidden_patterns[bad_nonliteral_exec.py]' 'tests/test_ast_"
-            "grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad"
-            "_nonliteral_import_module.py]' 'tests/test_ast_grep_evals_upstream_guard.py::tes"
-            "t_evals_ast_grep_detects_forbidden_patterns[bad_sys_modules_alias.py]' 'tests/te"
-            "st_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patte"
-            "rns[bad_yfinance_import.py]' tests/test_ast_grep_evals_upstream_guard.py::test_l"
-            "ive_evals_pass_ast_grep_scan tests/test_backtest_node_and_h110.py::test_lake_ref"
-            "lection_lock_refuses_second_run_and_releases_on_failure tests/test_backtest_node"
-            "_and_h110.py::test_offline_reflection_atomic_summary_ignores_precreated_tmp_syml"
-            "ink 'tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_share"
-            "d_state[inspect_log_dir]' 'tests/test_backtest_node_and_h110.py::test_offline_re"
-            "flection_refuses_shared_state[manifest_dir]' 'tests/test_backtest_node_and_h110."
-            "py::test_offline_reflection_refuses_shared_state[optuna_db]' tests/test_backtest"
-            "_node_and_h110.py::test_reflection_blank_ledger_lines_and_size_change tests/test"
-            "_catalyst_multi_model_rag.py::test_live_xerj_upsert_384d_refusal_http_404_vs_500"
-            "_and_bound_recall tests/test_catalyst_multi_model_rag.py::test_synthesis_adopts_"
-            "only_safe_positive_score_reflection_and_protects_checkpoint tests/test_catalyst_"
-            "multi_model_rag.py::test_xerj_768d_bound_recall_and_384d_reindex_alias_migration"
-            " tests/test_catalyst_schedule.py::test_discovery_extensions_and_unreadable_filin"
-            "g_counts 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-ob"
-            "servation_date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[a"
-            "lfred-vintage_date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_lo"
-            "ud[bars-date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[fda"
-            "_catalysts-known_at_ns]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_i"
-            "s_loud[fda_catalysts-target_date_utc]' 'tests/test_catalyst_schedule.py::test_fe"
-            "ed_bad_input_is_loud[incentive_calendar-known_at_ns]' 'tests/test_catalyst_sched"
-            "ule.py::test_feed_bad_input_is_loud[ipo_events-accepted_at_utc]' 'tests/test_cat"
-            "alyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-known_at_ns]' 'tests/t"
-            "est_catalyst_schedule.py::test_feed_bad_input_is_loud[sec_symbols-cik]' tests/te"
-            "st_catalyst_schedule.py::test_feed_caller_errors 'tests/test_catalyst_schedule.p"
-            "y::test_feed_count_contract[bad0]' 'tests/test_catalyst_schedule.py::test_feed_c"
-            "ount_contract[bad1]' 'tests/test_catalyst_schedule.py::test_feed_count_contract["
-            "bad2]' 'tests/test_catalyst_schedule.py::test_feed_count_contract[bad3]' 'tests/"
-            "test_catalyst_schedule.py::test_feed_count_contract[bad4]' tests/test_catalyst_s"
-            "chedule.py::test_feed_daily_bar_wall tests/test_catalyst_schedule.py::test_feed_"
-            "filing_clocks_and_items tests/test_catalyst_schedule.py::test_feed_optional_acce"
-            "ptance_and_vintage tests/test_catalyst_schedule.py::test_feed_plan_and_bar_insta"
-            "nts 'tests/test_catalyst_schedule.py::test_feed_seal_before_count[cols0-0]' 'tes"
-            "ts/test_catalyst_schedule.py::test_feed_seal_before_count[cols1-2]' 'tests/test_"
-            "catalyst_schedule.py::test_feed_seal_before_count[cols2-1]' 'tests/test_catalyst"
-            "_schedule.py::test_feed_seal_before_count[cols3-1]' 'tests/test_catalyst_schedul"
-            "e.py::test_feed_seal_before_count[cols4-1]' tests/test_catalyst_schedule.py::tes"
-            "t_schedule_seal_before_collect tests/test_dual_machine_remote.py::test_remote_pr"
-            "ofiles_exclude_openclaw_from_default_grants tests/test_e2e_1000rpm_ecosystem_res"
-            "olution.py::test_tier1_f6_mcp_smoke_cli_returns_11_tools_and_fail_closed tests/t"
-            "est_formal_and_evals.py::test_catalyst_structured_output 'tests/test_formal_and_"
-            "evals.py::test_deterministic_inspect_scores_require_literal_bound_pass[catalyst]"
-            "' 'tests/test_formal_and_evals.py::test_deterministic_inspect_scores_require_lit"
-            "eral_bound_pass[memory]' 'tests/test_formal_and_evals.py::test_deterministic_ins"
-            "pect_scores_require_literal_bound_pass[replay]' tests/test_hypothesis_stateful_i"
-            "nvariants.py::TestBankedApiPoolLedgerStateMachine::runTest tests/test_hypothesis"
-            "_stateful_invariants.py::TestDetPreGateAndTvAlertStateMachine::runTest tests/tes"
-            "t_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachine::runTes"
-            "t tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_tes"
-            "tmodel_counts_one_request_and_skips_provider_receipt tests/test_item425_option_a"
-            "_observability_and_clean_install.py::test_promptfoo_mixed_usage_round_trips_and_"
-            "goes_stale tests/test_item425_option_a_observability_and_clean_install.py::test_"
-            "promptfoo_mlflow_failure_reaches_journal_with_suite_counts tests/test_item425_op"
-            "tion_a_observability_and_clean_install.py::test_promptfoo_preflight_refuses_unfu"
-            "nded_runs_and_offline_never_publishes tests/test_item827_google_meter_and_jobs.p"
-            "y::test_promptfoo_job_refuses_before_the_google_provider_or_ledger tests/test_it"
-            "em827_promptfoo_google_pool.py::test_google_promptfoo_refuses_proxy_even_with_fa"
-            "llback_disabled tests/test_item827_promptfoo_google_pool.py::test_thinking_token"
-            "s_are_counted_as_output 'tests/test_item827_promptfoo_google_pool.py::test_unkno"
-            "wn_usage_is_not_zero[None]' 'tests/test_item827_promptfoo_google_pool.py::test_u"
-            "nknown_usage_is_not_zero[usage1]' 'tests/test_item827_promptfoo_google_pool.py::"
-            "test_unknown_usage_is_not_zero[usage2]' 'tests/test_item827_promptfoo_google_poo"
-            "l.py::test_unknown_usage_is_not_zero[usage3]' 'tests/test_item827_promptfoo_goog"
-            "le_pool.py::test_unknown_usage_is_not_zero[usage4]' 'tests/test_item827_promptfo"
-            "o_google_pool.py::test_unknown_usage_is_not_zero[usage5]' 'tests/test_item827_pr"
-            "omptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]' 'tests/test_item"
-            "827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]' 'tests/tes"
-            "t_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]' 'tes"
-            "ts/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"
-            "' tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallbac"
-            "k_opt_in_drives_guard_deterministically"
-            " tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch test"
-            "s/test_mcp_server.py::test_manifests_ranking tests/test_mcp_server.py::test_mcp_"
-            "watchlist_tv_sync 'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stag"
-            "er_server_side[default]' 'tests/test_mcp_server.py::test_read_only_stdio_omits_t"
-            "he_stager_server_side[read-only]' tests/test_mcp_server.py::test_readonly_entry_"
-            "registers_exactly_two_tools_and_keeps_eleven_stdio tests/test_prompt_cache_bank."
-            "py::test_dspy_gepa_bounded_sources_and_operational_timestamps tests/test_prompt_"
-            "cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused tests/test_p"
-            "romptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_offline_budge"
-            "t_and_mlflow tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero"
-            "_auto_slugs tests/test_promptfoo_live.py::test_w44b_neon_budget3072_and_anthropi"
-            "c_4096_and_flash38_retired tests/test_promptfoo_live.py::test_w44b_promptfoo_omn"
-            "iroute_direct_env_and_auto_fable_rejection tests/test_promptfoo_live.py::test_w4"
-            "5c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardened tests/tes"
-            "t_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends tes"
-            "ts/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_math"
-            "_to_immutable_risk_kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstrea"
-            "m_pine_v6_companion_contract_loc_plots_and_alerts 'tests/test_tv_publisher_contr"
-            "acts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[live_me"
-            "ta_trend_manifest.v1.schema.json-meta-rows-not-an-array]' 'tests/test_tv_publish"
-            "er_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema"
-            "[tv_alert_publication.v1.schema.json-alert-alerts-not-an-array]' 'tests/test_tv_"
-            "publisher_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jso"
-            "nschema[tv_publication_receipt.v1.schema.json-receipt-byte_length-not-an-integer"
-            "]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fai"
-            "l_closed_under_jsonschema[tv_watchlist_sync_payload.v2.schema.json-display-secti"
-            "ons-not-an-array]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_"
-            "are_valid_draft_2020_12_with_model_parity[live_meta_trend_manifest.v1.schema.jso"
-            "n-MetaManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_ar"
-            "e_valid_draft_2020_12_with_model_parity[tv_alert_publication.v1.schema.json-Aler"
-            "tManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_val"
-            "id_draft_2020_12_with_model_parity[tv_publication_receipt.v1.schema.json-Publica"
-            "tionReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_v"
-            "alid_draft_2020_12_with_model_parity[tv_subminute_alert_receipt.v1.schema.json-S"
-            "ubMinuteAlertReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_sche"
-            "mas_are_valid_draft_2020_12_with_model_parity[tv_watchlist_sync_payload.v2.schem"
-            "a.json-DisplayPayload]' tests/test_tv_publisher_contracts.py::test_nested_nullab"
-            "ility_drift_is_rejected_by_shape_parity tests/test_tv_publisher_integration.py::"
-            "test_publisher_has_no_decision11_intake tests/test_w38_omniroute_13key_framework"
-            "_wiring.py::test_dspy_direct_google_plan_enforces_key_and_endpoint_isolation 'te"
-            "sts/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_pl"
-            "an_validates_three_families[anthropic/claude-haiku-5-5-anthropic-anthropic/claud"
-            "e-haiku-5-5-openai/anthropic/claude-haiku-5-5]' 'tests/test_w38_omniroute_13key_"
-            "framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_families[a"
-            "nthropic/claude-opus-5-5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/cl"
-            "aude-opus-5-5]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_o"
-            "mniroute_offline_plan_validates_three_families[anthropic/claude-sonnet-5-5-anthr"
-            "opic-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]' 'tests/tes"
-            "t_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_vali"
-            "dates_three_families[gemini/gemini-4-carbon-google-gemini/gemini-4-carbon-openai"
-            "/gemini/gemini-4-carbon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::t"
-            "est_dspy_omniroute_offline_plan_validates_three_families[gemini/gemini-4-hydroge"
-            "n-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_"
-            "w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_valida"
-            "tes_three_families[gemini/gemini-4-neon-google-gemini/gemini-4-neon-openai/gemin"
-            "i/gemini-4-neon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy"
-            "_omniroute_offline_plan_validates_three_families[google/gemini-4-hydrogen-google"
-            "-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_w38_omni"
-            "route_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_thre"
-            "e_families[openai/gpt-6.3-astra-openai-openai/gpt-6.3-astra-openai/openai/gpt-6."
-            "3-astra]' tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_"
-            "live_endpoints_without_probing_any_port tests/test_w40_post429_catalyst_omnirout"
-            "e_and_neon8192.py::test_catalyst_refuses_live_reflection_and_reports_offline_evi"
-            "dence_for_three_families tests/test_w40_post429_catalyst_omniroute_and_neon8192."
-            "py::test_legacy_transport_refused_and_offline_iterable_models_keep_api_base test"
-            "s/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_catalog"
-            "_validates_plans_without_paid_lm_builders tests/test_w42_tiers_review_policy.py:"
-            ":test_dspy_cache_ttl_rejects_opaque_nested_and_cyclic_settings tests/test_w42_ti"
-            "ers_review_policy.py::test_dspy_review_limits_and_effort tests/test_w42_tiers_re"
-            "view_policy.py::test_retained_decimal_meter_token_guards_and_ast_hygiene tests/t"
-            "est_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_is_refused_w"
-            "ithout_a_paid_builder tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::t"
-            "est_google_dspy_has_no_live_builder_or_budget_callback tests/test_w61_pine_istic"
-            "ks_guard.py::test_display_alerts_require_confirmed_bars tests/test_w61_pine_isti"
-            "cks_guard.py::test_w61_pine_isticks_guards_request_volume_delta_and_request_secu"
-            "rity tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m"
-            "_1d_and_tick_htf_inputs tests/test_w63_zero_self_invention_provenance_gate.py::t"
-            "est_w63_constitutional_agents_md_and_review_md_codify_provenance_law tests/test_"
-            "w63_zero_self_invention_provenance_gate.py::test_w63_live_repo_zero_self_inventi"
-            "on_provenance_gate_passes tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate "
-            "'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewa"
-            "lled_pr_review_frameworks_blocked_in_deps[Agent-Field/pr-af-pr-af]' 'tests/test_"
-            "w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_revi"
-            "ew_frameworks_blocked_in_deps[LegoX/LegoReview-legoreview]' 'tests/test_w63_zero"
-            "_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frame"
-            "works_blocked_in_deps[The-PR-Agent/pr-agent-pr-agent]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks"
-            "_blocked_in_deps[block/review-block-review]' 'tests/test_w63_zero_self_invention"
-            "_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_i"
-            "n_deps[kodustech/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_provena"
-            "nce_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[m"
-            "iracodeai/mira-mira-reviewer]' 'tests/test_w63_zero_self_invention_provenance_ga"
-            "te.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[seoes/p"
-            "roval-proval]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_"
-            "negative_firewalled_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agen"
-            "ts-klaussy-agents]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[the-open-engine/ze"
-            "roshot-zeroshot]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w6"
-            "3_negative_invalid_how_own_logic_and_missing_adr_fail_gate 'tests/test_w63_zero_"
-            "self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fai"
-            "ls_gate[docker/unmapped_workbench.py]' 'tests/test_w63_zero_self_invention_prove"
-            "nance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapp"
-            "ed_custom_eval.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]' 'te"
-            "sts/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_"
-            "synthetic_file_fails_gate[evals/unmapped_harness.mjs]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_g"
-            "ate[ops/unmapped_service.py]' 'tests/test_w63_zero_self_invention_provenance_gat"
-            "e.py::test_w63_negative_unmapped_synthetic_file_fails_gate[pine/pure_upstream/un"
-            "mapped_indicator.pine]' 'tests/test_w63_zero_self_invention_provenance_gate.py::"
-            "test_w63_negative_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_run"
-            "ner.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negati"
-            "ve_unmapped_synthetic_file_fails_gate[scripts/unmapped_helper.sh]' 'tests/test_w"
-            "63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_"
-            "file_fails_gate[src/tier0_sota/unmapped_helper.py]' tests/test_w63_zero_self_inv"
-            "ention_provenance_gate.py::test_w7_r6_p1_5_executable_init_py_rhs_and_annotation"
-            "_cannot_bypass_provenance tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w7_r6_p1_6_non_ascii_and_quoted_tracked_paths_discovered_via_nul_delimited"
-            "_git tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_7_pr_r"
-            "eview_firewall_blocks_build_system_requires_and_workflow_run_steps tests/test_w6"
-            "3_zero_self_invention_provenance_gate.py::test_w7_r6_p2_5_base_debt_register_ret"
-            "rieval_failure_fails_closed tests/test_w63_zero_self_invention_provenance_gate.p"
-            "y::test_w7_r7_p1_d_boilerplate_init_blocks_arbitrary_subscripts_and_shadowed_typ"
-            "ing tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_e_workf"
-            "low_run_firewall_does_not_truncate_at_quoted_hash tests/test_w63_zero_self_inven"
-            "tion_provenance_gate.py::test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_"
-            "lf_paths tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r8_p1_03"
-            "_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent tests/test_w89_upstream_disc"
-            "overy_and_promotion_sota.py::TestLivePromotionStateMachine::runTest tests/test_w"
-            "89_upstream_discovery_and_promotion_sota.py::test_compute_causal_market_regime_p"
-            "refix_non_lookahead 'tests/test_w89_upstream_discovery_and_promotion_sota.py::te"
-            "st_detect_skchange_regime_anomalies_rejects_bad_inputs[empty]' 'tests/test_w89_u"
-            "pstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_r"
-            "ejects_bad_inputs[nan_value]' 'tests/test_w89_upstream_discovery_and_promotion_s"
-            "ota.py::test_detect_skchange_regime_anomalies_rejects_bad_inputs[neg_inf]' 'test"
+            "erns[bad_sys_modules_alias.py]' 'tests/test_ast_grep_evals_upstream_guard.py::te"
+            "st_evals_ast_grep_detects_forbidden_patterns[bad_yfinance_import.py]' tests/test"
+            "_ast_grep_evals_upstream_guard.py::test_live_evals_pass_ast_grep_scan tests/test"
+            "_backtest_node_and_h110.py::test_lake_reflection_lock_refuses_second_run_and_rel"
+            "eases_on_failure tests/test_backtest_node_and_h110.py::test_offline_reflection_a"
+            "tomic_summary_ignores_precreated_tmp_symlink 'tests/test_backtest_node_and_h110."
+            "py::test_offline_reflection_refuses_shared_state[inspect_log_dir]' 'tests/test_b"
+            "acktest_node_and_h110.py::test_offline_reflection_refuses_shared_state[manifest_"
+            "dir]' 'tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_sha"
+            "red_state[optuna_db]' tests/test_backtest_node_and_h110.py::test_reflection_blan"
+            "k_ledger_lines_and_size_change tests/test_catalyst_multi_model_rag.py::test_live"
+            "_xerj_upsert_384d_refusal_http_404_vs_500_and_bound_recall tests/test_catalyst_m"
+            "ulti_model_rag.py::test_synthesis_adopts_only_safe_positive_score_reflection_and"
+            "_protects_checkpoint tests/test_catalyst_multi_model_rag.py::test_xerj_768d_boun"
+            "d_recall_and_384d_reindex_alias_migration tests/test_catalyst_schedule.py::test_"
+            "discovery_extensions_and_unreadable_filing_counts 'tests/test_catalyst_schedule."
+            "py::test_feed_bad_input_is_loud[alfred-observation_date]' 'tests/test_catalyst_s"
+            "chedule.py::test_feed_bad_input_is_loud[alfred-vintage_date]' 'tests/test_cataly"
+            "st_schedule.py::test_feed_bad_input_is_loud[bars-date]' 'tests/test_catalyst_sch"
+            "edule.py::test_feed_bad_input_is_loud[fda_catalysts-known_at_ns]' 'tests/test_ca"
+            "talyst_schedule.py::test_feed_bad_input_is_loud[fda_catalysts-target_date_utc]' "
+            "'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[incentive_calendar"
+            "-known_at_ns]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[ipo"
+            "_events-accepted_at_utc]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_"
+            "is_loud[ipo_events-known_at_ns]' 'tests/test_catalyst_schedule.py::test_feed_bad"
+            "_input_is_loud[sec_symbols-cik]' tests/test_catalyst_schedule.py::test_feed_call"
+            "er_errors 'tests/test_catalyst_schedule.py::test_feed_count_contract[bad0]' 'tes"
+            "ts/test_catalyst_schedule.py::test_feed_count_contract[bad1]' 'tests/test_cataly"
+            "st_schedule.py::test_feed_count_contract[bad2]' 'tests/test_catalyst_schedule.py"
+            "::test_feed_count_contract[bad3]' 'tests/test_catalyst_schedule.py::test_feed_co"
+            "unt_contract[bad4]' tests/test_catalyst_schedule.py::test_feed_daily_bar_wall te"
+            "sts/test_catalyst_schedule.py::test_feed_filing_clocks_and_items tests/test_cata"
+            "lyst_schedule.py::test_feed_optional_acceptance_and_vintage tests/test_catalyst_"
+            "schedule.py::test_feed_plan_and_bar_instants 'tests/test_catalyst_schedule.py::t"
+            "est_feed_seal_before_count[cols0-0]' 'tests/test_catalyst_schedule.py::test_feed"
+            "_seal_before_count[cols1-2]' 'tests/test_catalyst_schedule.py::test_feed_seal_be"
+            "fore_count[cols2-1]' 'tests/test_catalyst_schedule.py::test_feed_seal_before_cou"
+            "nt[cols3-1]' 'tests/test_catalyst_schedule.py::test_feed_seal_before_count[cols4"
+            "-1]' tests/test_catalyst_schedule.py::test_schedule_seal_before_collect tests/te"
+            "st_dual_machine_remote.py::test_remote_profiles_exclude_openclaw_from_default_gr"
+            "ants tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f6_mcp_smoke_cli"
+            "_returns_11_tools_and_fail_closed tests/test_formal_and_evals.py::test_catalyst_"
+            "structured_output 'tests/test_formal_and_evals.py::test_deterministic_inspect_sc"
+            "ores_require_literal_bound_pass[catalyst]' 'tests/test_formal_and_evals.py::test"
+            "_deterministic_inspect_scores_require_literal_bound_pass[memory]' 'tests/test_fo"
+            "rmal_and_evals.py::test_deterministic_inspect_scores_require_literal_bound_pass["
+            "replay]' tests/test_hypothesis_stateful_invariants.py::TestBankedApiPoolLedgerSt"
+            "ateMachine::runTest tests/test_hypothesis_stateful_invariants.py::TestDetPreGate"
+            "AndTvAlertStateMachine::runTest tests/test_hypothesis_stateful_invariants.py::Te"
+            "stImmutableRiskKernelStateMachine::runTest tests/test_item425_option_a_observabi"
+            "lity_and_clean_install.py::test_edgar_testmodel_counts_one_request_and_skips_pro"
+            "vider_receipt tests/test_item425_option_a_observability_and_clean_install.py::te"
+            "st_promptfoo_mixed_usage_round_trips_and_goes_stale tests/test_item425_option_a_"
+            "observability_and_clean_install.py::test_promptfoo_mlflow_failure_reaches_journa"
+            "l_with_suite_counts tests/test_item425_option_a_observability_and_clean_install."
+            "py::test_promptfoo_preflight_refuses_unfunded_runs_and_offline_never_publishes t"
+            "ests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_refuses_before_th"
+            "e_google_provider_or_ledger tests/test_item827_promptfoo_google_pool.py::test_go"
+            "ogle_promptfoo_refuses_proxy_even_with_fallback_disabled tests/test_item827_prom"
+            "ptfoo_google_pool.py::test_thinking_tokens_are_counted_as_output 'tests/test_ite"
+            "m827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[None]' 'tests/test"
+            "_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage1]' 'test"
+            "s/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage2]'"
+            " 'tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[us"
+            "age3]' 'tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_z"
+            "ero[usage4]' 'tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is"
+            "_not_zero[usage5]' 'tests/test_item827_promptfoo_google_pool.py::test_unknown_us"
+            "age_is_not_zero[usage6]' 'tests/test_item827_promptfoo_google_pool.py::test_unkn"
+            "own_usage_is_not_zero[usage7]' 'tests/test_item827_promptfoo_google_pool.py::tes"
+            "t_unknown_usage_is_not_zero[usage8]' 'tests/test_item827_promptfoo_google_pool.p"
+            "y::test_unknown_usage_is_not_zero[usage9]' tests/test_item835_exit_ladder_reads."
+            "py::test_supervise_rest_keepalive_fallback_opt_in_drives_guard_deterministically"
+            " tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch tests"
+            "/test_mcp_server.py::test_manifests_ranking tests/test_mcp_server.py::test_mcp_w"
+            "atchlist_tv_sync 'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stage"
+            "r_server_side[default]' 'tests/test_mcp_server.py::test_read_only_stdio_omits_th"
+            "e_stager_server_side[read-only]' tests/test_mcp_server.py::test_readonly_entry_r"
+            "egisters_exactly_two_tools_and_keeps_eleven_stdio tests/test_prompt_cache_bank.p"
+            "y::test_dspy_gepa_bounded_sources_and_operational_timestamps tests/test_prompt_c"
+            "ache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused tests/test_pr"
+            "omptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_offline_budget"
+            "_and_mlflow tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero_"
+            "auto_slugs tests/test_promptfoo_live.py::test_w44b_neon_budget3072_and_anthropic"
+            "_4096_and_flash38_retired tests/test_promptfoo_live.py::test_w44b_promptfoo_omni"
+            "route_direct_env_and_auto_fable_rejection tests/test_promptfoo_live.py::test_w45"
+            "c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardened tests/test"
+            "_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends test"
+            "s/test_security_types.py::test_a_stopped_run_leaves_the_old_list_and_the_next_on"
+            "e_cleans_up tests/test_security_types.py::test_command_ends_with_1_and_one_line "
+            "tests/test_security_types.py::test_full_night tests/test_security_types.py::test"
+            "_known_symbol_that_left_the_scanner_list_is_named tests/test_security_types.py::"
+            "test_one_percent_of_the_types_may_change tests/test_security_types.py::test_prep"
+            "are_asks_every_symbol_ten_a_request 'tests/test_security_types.py::test_reader[b"
+            "roken-JSONDecodeError]' 'tests/test_security_types.py::test_reader[changed_type-"
+            "SHA-256 does not match]' 'tests/test_security_types.py::test_reader[eight_days-N"
+            "one]' 'tests/test_security_types.py::test_reader[from_the_future-older than 8 da"
+            "ys]' 'tests/test_security_types.py::test_reader[linked-OSError]' 'tests/test_sec"
+            "urity_types.py::test_reader[missing-no type list]' 'tests/test_security_types.py"
+            "::test_reader[nine_days-older than 8 days]' 'tests/test_security_types.py::test_"
+            "reader[no_date-KeyError]' 'tests/test_security_types.py::test_reader[not_an_obje"
+            "ct-TypeError]' 'tests/test_security_types.py::test_reader[wrong_sha256-SHA-256 d"
+            "oes not match]' 'tests/test_security_types.py::test_real_curl_with_the_prepared_"
+            "file[late]' 'tests/test_security_types.py::test_real_curl_with_the_prepared_file"
+            "[one_429_is_repeated]' 'tests/test_security_types.py::test_real_curl_with_the_pr"
+            "epared_file[refused]' 'tests/test_security_types.py::test_real_curl_with_the_pre"
+            "pared_file[second_429_ends_the_run]' 'tests/test_security_types.py::test_refusal"
+            "_keeps_the_old_list_and_exits_1[broken_answer]' 'tests/test_security_types.py::t"
+            "est_refusal_keeps_the_old_list_and_exits_1[empty_answer]' 'tests/test_security_t"
+            "ypes.py::test_refusal_keeps_the_old_list_and_exits_1[list_of_yesterday]' 'tests/"
+            "test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[missing_answ"
+            "er]' 'tests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1["
+            "missing_universe]' 'tests/test_security_types.py::test_refusal_keeps_the_old_lis"
+            "t_and_exits_1[no_data]' 'tests/test_security_types.py::test_refusal_keeps_the_ol"
+            "d_list_and_exits_1[not_a_list]' 'tests/test_security_types.py::test_refusal_keep"
+            "s_the_old_list_and_exits_1[one_too_few]' 'tests/test_security_types.py::test_ref"
+            "usal_keeps_the_old_list_and_exits_1[refused_symbol]' 'tests/test_security_types."
+            "py::test_refusal_keeps_the_old_list_and_exits_1[short_list]' 'tests/test_securit"
+            "y_types.py::test_refusal_keeps_the_old_list_and_exits_1[two_percent_changed]' 't"
+            "ests/test_security_types.py::test_refusal_keeps_the_old_list_and_exits_1[two_typ"
+            "es_for_a_known]' 'tests/test_security_types.py::test_refusal_keeps_the_old_list_"
+            "and_exits_1[wrong_known]' 'tests/test_security_types.py::test_refusal_keeps_the_"
+            "old_list_and_exits_1[wrong_share_class]' tests/test_security_types.py::test_serv"
+            "er_never_loads_the_nightly_run tests/test_security_types.py::test_the_list_is_on"
+            "ly_written_to_a_private_folder tests/test_security_types.py::test_unit_and_timer"
+            " 'tests/test_security_types.py::test_without_a_usable_old_list_nothing_is_compar"
+            "ed[broken]' 'tests/test_security_types.py::test_without_a_usable_old_list_nothin"
+            "g_is_compared[expired]' 'tests/test_security_types.py::test_without_a_usable_old"
+            "_list_nothing_is_compared[none]' tests/test_tv_pine_v6_and_bridge.py::test_pure_"
+            "upstream_pine_delegates_rule612_math_to_immutable_risk_kernel tests/test_tv_pine"
+            "_v6_and_bridge.py::test_pure_upstream_pine_v6_companion_contract_loc_plots_and_a"
+            "lerts 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_"
+            "fail_closed_under_jsonschema[live_meta_trend_manifest.v1.schema.json-meta-rows-n"
+            "ot-an-array]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_valid"
+            "ate_and_fail_closed_under_jsonschema[tv_alert_publication.v1.schema.json-alert-a"
+            "lerts-not-an-array]' 'tests/test_tv_publisher_contracts.py::test_fixture_payload"
+            "s_validate_and_fail_closed_under_jsonschema[tv_publication_receipt.v1.schema.jso"
+            "n-receipt-byte_length-not-an-integer]' 'tests/test_tv_publisher_contracts.py::te"
+            "st_fixture_payloads_validate_and_fail_closed_under_jsonschema[tv_watchlist_sync_"
+            "payload.v2.schema.json-display-sections-not-an-array]' 'tests/test_tv_publisher_"
+            "contracts.py::test_governed_schemas_are_valid_draft_2020_12_with_model_parity[li"
+            "ve_meta_trend_manifest.v1.schema.json-MetaManifest]' 'tests/test_tv_publisher_co"
+            "ntracts.py::test_governed_schemas_are_valid_draft_2020_12_with_model_parity[tv_a"
+            "lert_publication.v1.schema.json-AlertManifest]' 'tests/test_tv_publisher_contrac"
+            "ts.py::test_governed_schemas_are_valid_draft_2020_12_with_model_parity[tv_public"
+            "ation_receipt.v1.schema.json-PublicationReceipt]' 'tests/test_tv_publisher_contr"
+            "acts.py::test_governed_schemas_are_valid_draft_2020_12_with_model_parity[tv_subm"
+            "inute_alert_receipt.v1.schema.json-SubMinuteAlertReceipt]' 'tests/test_tv_publis"
+            "her_contracts.py::test_governed_schemas_are_valid_draft_2020_12_with_model_parit"
+            "y[tv_watchlist_sync_payload.v2.schema.json-DisplayPayload]' tests/test_tv_publis"
+            "her_contracts.py::test_nested_nullability_drift_is_rejected_by_shape_parity test"
+            "s/test_tv_publisher_integration.py::test_publisher_has_no_decision11_intake test"
+            "s/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan_enf"
+            "orces_key_and_endpoint_isolation 'tests/test_w38_omniroute_13key_framework_wirin"
+            "g.py::test_dspy_omniroute_offline_plan_validates_three_families[anthropic/claude"
+            "-haiku-5-5-anthropic-anthropic/claude-haiku-5-5-openai/anthropic/claude-haiku-5-"
+            "5]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_off"
+            "line_plan_validates_three_families[anthropic/claude-opus-5-5-anthropic-anthropic"
+            "/claude-opus-5-5-openai/anthropic/claude-opus-5-5]' 'tests/test_w38_omniroute_13"
+            "key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_famili"
+            "es[anthropic/claude-sonnet-5-5-anthropic-anthropic/claude-sonnet-5-5-openai/anth"
+            "ropic/claude-sonnet-5-5]' 'tests/test_w38_omniroute_13key_framework_wiring.py::t"
+            "est_dspy_omniroute_offline_plan_validates_three_families[gemini/gemini-4-carbon-"
+            "google-gemini/gemini-4-carbon-openai/gemini/gemini-4-carbon]' 'tests/test_w38_om"
+            "niroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_th"
+            "ree_families[gemini/gemini-4-hydrogen-google-gemini/gemini-4-hydrogen-openai/gem"
+            "ini/gemini-4-hydrogen]' 'tests/test_w38_omniroute_13key_framework_wiring.py::tes"
+            "t_dspy_omniroute_offline_plan_validates_three_families[gemini/gemini-4-neon-goog"
+            "le-gemini/gemini-4-neon-openai/gemini/gemini-4-neon]' 'tests/test_w38_omniroute_"
+            "13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_fami"
+            "lies[google/gemini-4-hydrogen-google-gemini/gemini-4-hydrogen-openai/gemini/gemi"
+            "ni-4-hydrogen]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_o"
+            "mniroute_offline_plan_validates_three_families[openai/gpt-6.3-astra-openai-opena"
+            "i/gpt-6.3-astra-openai/openai/gpt-6.3-astra]' tests/test_w38_omniroute_13key_fra"
+            "mework_wiring.py::test_dspy_refuses_live_endpoints_without_probing_any_port test"
+            "s/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_catalyst_refuses_liv"
+            "e_reflection_and_reports_offline_evidence_for_three_families tests/test_w40_post"
+            "429_catalyst_omniroute_and_neon8192.py::test_legacy_transport_refused_and_offlin"
+            "e_iterable_models_keep_api_base tests/test_w40_post429_catalyst_omniroute_and_ne"
+            "on8192.py::test_three_family_catalog_validates_plans_without_paid_lm_builders te"
+            "sts/test_w42_tiers_review_policy.py::test_dspy_cache_ttl_rejects_opaque_nested_a"
+            "nd_cyclic_settings tests/test_w42_tiers_review_policy.py::test_dspy_review_limit"
+            "s_and_effort tests/test_w42_tiers_review_policy.py::test_retained_decimal_meter_"
+            "token_guards_and_ast_hygiene tests/test_w50_p1_residuals_and_live_catalog.py::te"
+            "st_gap_omni_1_fable_max_is_refused_without_a_paid_builder tests/test_w58_cache_f"
+            "loor_promptfoo_and_dspy_guards.py::test_google_dspy_has_no_live_builder_or_budge"
+            "t_callback tests/test_w61_pine_isticks_guard.py::test_display_alerts_require_con"
+            "firmed_bars tests/test_w61_pine_isticks_guard.py::test_w61_pine_isticks_guards_r"
+            "equest_volume_delta_and_request_security tests/test_w61_pine_isticks_guard.py::t"
+            "est_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_htf_inputs tests/test_w63_zero_"
+            "self_invention_provenance_gate.py::test_w63_constitutional_agents_md_and_review_"
+            "md_codify_provenance_law tests/test_w63_zero_self_invention_provenance_gate.py::"
+            "test_w63_live_repo_zero_self_invention_provenance_gate_passes tests/test_w63_zer"
+            "o_self_invention_provenance_gate.py::test_w63_negative_debt_register_cap_overflo"
+            "w_and_new_unmapped_runner_fail_gate 'tests/test_w63_zero_self_invention_provenan"
+            "ce_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[Ag"
+            "ent-Field/pr-af-pr-af]' 'tests/test_w63_zero_self_invention_provenance_gate.py::"
+            "test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[LegoX/LegoRevi"
+            "ew-legoreview]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63"
+            "_negative_firewalled_pr_review_frameworks_blocked_in_deps[The-PR-Agent/pr-agent-"
+            "pr-agent]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
+            "tive_firewalled_pr_review_frameworks_blocked_in_deps[block/review-block-review]'"
+            " 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firew"
+            "alled_pr_review_frameworks_blocked_in_deps[kodustech/kodus-ai-kodus-ai]' 'tests/"
+            "test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr"
+            "_review_frameworks_blocked_in_deps[miracodeai/mira-mira-reviewer]' 'tests/test_w"
+            "63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_revie"
+            "w_frameworks_blocked_in_deps[seoes/proval-proval]' 'tests/test_w63_zero_self_inv"
+            "ention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blo"
+            "cked_in_deps[steph-dove/klaussy-agents-klaussy-agents]' 'tests/test_w63_zero_sel"
+            "f_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_framework"
+            "s_blocked_in_deps[the-open-engine/zeroshot-zeroshot]' tests/test_w63_zero_self_i"
+            "nvention_provenance_gate.py::test_w63_negative_invalid_how_own_logic_and_missing"
+            "_adr_fail_gate 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_"
+            "negative_unmapped_synthetic_file_fails_gate[docker/unmapped_workbench.py]' 'test"
+            "s/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_sy"
+            "nthetic_file_fails_gate[evals/unmapped_custom_eval.py]' 'tests/test_w63_zero_sel"
+            "f_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_"
+            "gate[evals/unmapped_grader.cjs]' 'tests/test_w63_zero_self_invention_provenance_"
+            "gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_har"
+            "ness.mjs]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
+            "tive_unmapped_synthetic_file_fails_gate[ops/unmapped_service.py]' 'tests/test_w6"
+            "3_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_f"
+            "ile_fails_gate[pine/pure_upstream/unmapped_indicator.pine]' 'tests/test_w63_zero"
+            "_self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fa"
+            "ils_gate[scripts/unmapped_custom_runner.py]' 'tests/test_w63_zero_self_invention"
+            "_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[script"
+            "s/unmapped_helper.sh]' 'tests/test_w63_zero_self_invention_provenance_gate.py::t"
+            "est_w63_negative_unmapped_synthetic_file_fails_gate[src/tier0_sota/unmapped_help"
+            "er.py]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_5_e"
+            "xecutable_init_py_rhs_and_annotation_cannot_bypass_provenance tests/test_w63_zer"
+            "o_self_invention_provenance_gate.py::test_w7_r6_p1_6_non_ascii_and_quoted_tracke"
+            "d_paths_discovered_via_nul_delimited_git tests/test_w63_zero_self_invention_prov"
+            "enance_gate.py::test_w7_r6_p1_7_pr_review_firewall_blocks_build_system_requires_"
+            "and_workflow_run_steps tests/test_w63_zero_self_invention_provenance_gate.py::te"
+            "st_w7_r6_p2_5_base_debt_register_retrieval_failure_fails_closed tests/test_w63_z"
+            "ero_self_invention_provenance_gate.py::test_w7_r7_p1_d_boilerplate_init_blocks_a"
+            "rbitrary_subscripts_and_shadowed_typing tests/test_w63_zero_self_invention_prove"
+            "nance_gate.py::test_w7_r7_p1_e_workflow_run_firewall_does_not_truncate_at_quoted"
+            "_hash tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p2_c_git"
+            "_ls_files_raw_bytes_preserves_cr_vs_lf_paths tests/test_w63_zero_self_invention_"
+            "provenance_gate.py::test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix_does_not_hide_p"
+            "r_agent tests/test_w89_upstream_discovery_and_promotion_sota.py::TestLivePromoti"
+            "onStateMachine::runTest tests/test_w89_upstream_discovery_and_promotion_sota.py:"
+            ":test_compute_causal_market_regime_prefix_non_lookahead 'tests/test_w89_upstream"
+            "_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_rejects_"
+            "bad_inputs[empty]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::tes"
+            "t_detect_skchange_regime_anomalies_rejects_bad_inputs[nan_value]' 'tests/test_w8"
+            "9_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalie"
+            "s_rejects_bad_inputs[neg_inf]' 'tests/test_w89_upstream_discovery_and_promotion_"
+            "sota.py::test_detect_skchange_regime_anomalies_rejects_bad_inputs[pos_inf]' test"
             "s/test_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime"
-            "_anomalies_rejects_bad_inputs[pos_inf]' tests/test_w89_upstream_discovery_and_pr"
-            "omotion_sota.py::test_detect_skchange_regime_anomalies_stationary_and_shift test"
-            "s/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_bar_schema_a"
-            "nd_causal_validation_pass 'tests/test_w89_upstream_discovery_and_promotion_sota."
-            "py::test_discovery_validate_causal_bars_rejects_invalid_frames[inverted_high_low"
-            "]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_vali"
-            "date_causal_bars_rejects_invalid_frames[nan_close]' 'tests/test_w89_upstream_dis"
-            "covery_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_invali"
-            "d_frames[negative_volume]' 'tests/test_w89_upstream_discovery_and_promotion_sota"
-            ".py::test_discovery_validate_causal_bars_rejects_invalid_frames[non_positive_ope"
-            "n]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_val"
-            "idate_causal_bars_rejects_invalid_frames[post_wall_timestamp]' tests/test_w89_up"
-            "stream_discovery_and_promotion_sota.py::test_live_promotion_paper_to_promoted_to"
-            "_demoted_liveness tests/test_w89_upstream_discovery_and_promotion_sota.py::test_"
-            "river_adwin_detects_step_shift_and_ignores_stationary tests/test_w89_upstream_di"
-            "scovery_and_promotion_sota.py::test_ruptures_pelt_threshold_parity_short_and_shi"
-            "fted tests/test_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuses"
-            "_missing_run_id tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_run"
-            "_prices_boundary_without_dispatch tests/test_wave24_frontier_metering_edgar_rag."
-            "py::test_edgar_daily_limit_and_promptfoo_http_guard_prevent_dispatch tests/test_"
-            "wave24_frontier_metering_edgar_rag.py::test_pinned_pricing_cannot_be_overridden "
-            "tests/test_wave24_frontier_metering_edgar_rag.py::test_projected_spend_rejects_i"
-            "nvalid_token_counts tests/test_wave27_banked_api_sota_workloads.py::test_fable_i"
-            "s_prohibited_regardless_of_utilization tests/test_wave27_banked_api_sota_workloa"
-            "ds.py::test_launch_template_must_bind_its_target_and_required_arguments tests/te"
-            "st_wave27_banked_api_sota_workloads.py::test_w115_p2_shared_credit_ceiling_fails"
-            "_closed_in_both_orders 'tests/test_wave27_lane_upstream_wiring.py::test_lane_ups"
-            "tream_contract_jsonschema_rejects_governance_drift[allow_admin_bypass]' 'tests/t"
-            "est_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejec"
-            "ts_governance_drift[bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py::t"
-            "est_lane_upstream_contract_jsonschema_rejects_governance_drift[missing_trading_l"
-            "ane]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_js"
-            "onschema_rejects_governance_drift[non_https_upstream_url]' 'tests/test_wave27_la"
-            "ne_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance"
-            "_drift[nonzero_p0_cap]' tests/test_wave27_lane_upstream_wiring.py::test_lane_ups"
-            "tream_contract_passes_draft_2020_12_jsonschema tests/test_wave37_unified_diff_ev"
-            "al_corpus.py::test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor t"
-            "ests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_ab"
-            "sent tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_an"
-            "d_risk_kernel_digest tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p"
-            "1_01_schedule_and_space_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_12_p1"
-            "_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedule_befor"
-            "e_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared"
-            "_accession_dilution_veto_is_order_invariant tests/test_wave6_sentinel_r1_12_p1_c"
-            "losure.py::test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypass "
-            "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_fractional_n"
-            "s_and_lowercase_t_reject_lookahead tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w6_r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_before_collect"
-            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_malfo"
-            "rmed_double_colon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_12_p"
-            "1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_p"
-            "olars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_01_load_sec_"
-            "catalyst_schedule_preserves_exact_ns_acceptance tests/test_wave6_sentinel_r1_12_"
-            "p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks t"
-            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precision_"
-            "iso_parses_in_python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polars tests/tes"
-            "t_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_polars_rejects_lea"
-            "p_second_and_ns_overflow_years tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
-            "st_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polar"
-            "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
-            "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
-            "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            "_anomalies_stationary_and_shift tests/test_w89_upstream_discovery_and_promotion_"
+            "sota.py::test_discovery_bar_schema_and_causal_validation_pass 'tests/test_w89_up"
+            "stream_discovery_and_promotion_sota.py::test_discovery_validate_causal_bars_reje"
+            "cts_invalid_frames[inverted_high_low]' 'tests/test_w89_upstream_discovery_and_pr"
+            "omotion_sota.py::test_discovery_validate_causal_bars_rejects_invalid_frames[nan_"
+            "close]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery"
+            "_validate_causal_bars_rejects_invalid_frames[negative_volume]' 'tests/test_w89_u"
+            "pstream_discovery_and_promotion_sota.py::test_discovery_validate_causal_bars_rej"
+            "ects_invalid_frames[non_positive_open]' 'tests/test_w89_upstream_discovery_and_p"
+            "romotion_sota.py::test_discovery_validate_causal_bars_rejects_invalid_frames[pos"
+            "t_wall_timestamp]' tests/test_w89_upstream_discovery_and_promotion_sota.py::test"
+            "_live_promotion_paper_to_promoted_to_demoted_liveness tests/test_w89_upstream_di"
+            "scovery_and_promotion_sota.py::test_river_adwin_detects_step_shift_and_ignores_s"
+            "tationary tests/test_w89_upstream_discovery_and_promotion_sota.py::test_ruptures"
+            "_pelt_threshold_parity_short_and_shifted 'tests/test_watched_movers.py::test_163"
+            "4_blue_ocean_trade_is_no_record_for_the_tape[boats]' 'tests/test_watched_movers."
+            "py::test_1634_blue_ocean_trade_is_no_record_for_the_tape[sip]' tests/test_watche"
+            "d_movers.py::test_1634_event_of_another_session_is_not_live 'tests/test_watched_"
+            "movers.py::test_1634_feed_is_judged_as_a_whole[event_5s_before_publication]' 'te"
+            "sts/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole[event_6s_before_"
+            "publication]' 'tests/test_watched_movers.py::test_1634_feed_is_judged_as_a_whole"
+            "[event_after_publication]' 'tests/test_watched_movers.py::test_1634_feed_is_judg"
+            "ed_as_a_whole[lagging]' 'tests/test_watched_movers.py::test_1634_feed_is_judged_"
+            "as_a_whole[no_event]' 'tests/test_watched_movers.py::test_1634_feed_is_judged_as"
+            "_a_whole[no_publication]' 'tests/test_watched_movers.py::test_1634_feed_is_judge"
+            "d_as_a_whole[no_status]' 'tests/test_watched_movers.py::test_1634_feed_is_judged"
+            "_as_a_whole[publication_5s_old]' 'tests/test_watched_movers.py::test_1634_feed_i"
+            "s_judged_as_a_whole[publication_6s_old]' 'tests/test_watched_movers.py::test_163"
+            "4_feed_is_judged_as_a_whole[publication_in_the_future]' tests/test_watched_mover"
+            "s.py::test_1634_known_halt_and_observed_status tests/test_watched_movers.py::tes"
+            "t_1634_missing_feed_clocks_read_not_live tests/test_watched_movers.py::test_1634"
+            "_new_fields_reach_the_grid tests/test_watched_movers.py::test_1634_one_name_per_"
+            "type 'tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_ter"
+            "ms[floor]' 'tests/test_watched_movers.py::test_1634_one_reason_in_the_order_of_t"
+            "he_terms[halted]' 'tests/test_watched_movers.py::test_1634_one_reason_in_the_ord"
+            "er_of_the_terms[halted_without_trade_record]' 'tests/test_watched_movers.py::tes"
+            "t_1634_one_reason_in_the_order_of_the_terms[no_price]' 'tests/test_watched_mover"
+            "s.py::test_1634_one_reason_in_the_order_of_the_terms[no_prior]' 'tests/test_watc"
+            "hed_movers.py::test_1634_one_reason_in_the_order_of_the_terms[no_trade]' 'tests/"
+            "test_watched_movers.py::test_1634_one_reason_in_the_order_of_the_terms[type_firs"
+            "t]' tests/test_watched_movers.py::test_1634_only_trade_in_another_session 'tests"
+            "/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_session[0929]"
+            "' 'tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regular_sessi"
+            "on[1559]' 'tests/test_watched_movers.py::test_1634_prior_close_of_the_last_regul"
+            "ar_session[1601]' 'tests/test_watched_movers.py::test_1634_prior_close_of_the_la"
+            "st_regular_session[2030]' 'tests/test_watched_movers.py::test_1634_prior_close_o"
+            "f_the_last_regular_session[2105]' 'tests/test_watched_movers.py::test_1634_prior"
+            "_close_of_the_last_regular_session[after_holiday]' 'tests/test_watched_movers.py"
+            "::test_1634_prior_close_of_the_last_regular_session[half_day]' 'tests/test_watch"
+            "ed_movers.py::test_1634_prior_close_of_the_last_regular_session[sunday_2030]' te"
+            "sts/test_watched_movers.py::test_1634_quiet_name_keeps_its_rank_and_shows_its_ag"
+            "e tests/test_watched_movers.py::test_1634_reverse_split_without_a_factor tests/t"
+            "est_watched_movers.py::test_1634_scan_of_180_and_181_seconds tests/test_watched_"
+            "movers.py::test_1634_scan_of_the_session_before tests/test_watched_movers.py::te"
+            "st_1634_signed_and_absolute_rank tests/test_watched_movers.py::test_1634_time_of"
+            "_the_scan_price 'tests/test_watched_movers.py::test_e28745a_pinned_listing[THUD-"
+            "fund]' tests/test_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refus"
+            "es_missing_run_id tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_r"
+            "un_prices_boundary_without_dispatch tests/test_wave24_frontier_metering_edgar_ra"
+            "g.py::test_edgar_daily_limit_and_promptfoo_http_guard_prevent_dispatch tests/tes"
+            "t_wave24_frontier_metering_edgar_rag.py::test_pinned_pricing_cannot_be_overridde"
+            "n tests/test_wave24_frontier_metering_edgar_rag.py::test_projected_spend_rejects"
+            "_invalid_token_counts tests/test_wave27_banked_api_sota_workloads.py::test_fable"
+            "_is_prohibited_regardless_of_utilization tests/test_wave27_banked_api_sota_workl"
+            "oads.py::test_launch_template_must_bind_its_target_and_required_arguments tests/"
+            "test_wave27_banked_api_sota_workloads.py::test_w115_p2_shared_credit_ceiling_fai"
+            "ls_closed_in_both_orders 'tests/test_wave27_lane_upstream_wiring.py::test_lane_u"
+            "pstream_contract_jsonschema_rejects_governance_drift[allow_admin_bypass]' 'tests"
+            "/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rej"
+            "ects_governance_drift[bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py:"
+            ":test_lane_upstream_contract_jsonschema_rejects_governance_drift[missing_trading"
+            "_lane]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_"
+            "jsonschema_rejects_governance_drift[non_https_upstream_url]' 'tests/test_wave27_"
+            "lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governan"
+            "ce_drift[nonzero_p0_cap]' tests/test_wave27_lane_upstream_wiring.py::test_lane_u"
+            "pstream_contract_passes_draft_2020_12_jsonschema tests/test_wave37_unified_diff_"
+            "eval_corpus.py::test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor"
+            " tests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_"
+            "absent tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_"
+            "and_risk_kernel_digest tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2"
+            "_p1_01_schedule_and_space_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_12_"
+            "p1_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedule_bef"
+            "ore_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shar"
+            "ed_accession_dilution_veto_is_order_invariant tests/test_wave6_sentinel_r1_12_p1"
+            "_closure.py::test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypas"
+            "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_fractional"
+            "_ns_and_lowercase_t_reject_lookahead tests/test_wave6_sentinel_r1_12_p1_closure."
+            "py::test_w6_r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_before_colle"
+            "ct tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_mal"
+            "formed_double_colon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_12"
+            "_p1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and"
+            "_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_01_load_se"
+            "c_catalyst_schedule_preserves_exact_ns_acceptance tests/test_wave6_sentinel_r1_1"
+            "2_p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks"
+            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precisio"
+            "n_iso_parses_in_python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_closure."
+            "py::test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polars tests/t"
+            "est_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_polars_rejects_l"
+            "eap_second_and_ns_overflow_years tests/test_wave6_sentinel_r1_12_p1_closure.py::"
+            "test_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_pol"
+            "ars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamp"
+            "s_typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_clo"
+            "sure.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "d569509862a2d127957502b7776a8a5e87ebd8bbf5de20f94e81142acb2d8e44",
+        "delta_pairs_sha256": "ea6cd6a2704ef96d7f24a9832e69a5e0573ea8784a1548a09bcdbb570fafae8f",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10809,
+    "pairs_sha256": "1d5c6a5ab234c766ddae25eaade781ec4feb7528daf77b5d8955e9486bae91a4",
+    "provenance_sha256": "8fbceac14af089c72c0a466096509b5470676022dba9dc30832c78ac662ba9db",
 }
 
 
