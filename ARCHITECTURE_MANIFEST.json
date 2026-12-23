@@ -1762,6 +1762,7 @@
     "tests/test_item1228_paper_ledger_missing_broker.py",
     "tests/test_item1231_paper_cancel_fill_race.py",
     "tests/test_item1242_edgar_fresh_filing_binding.py",
+    "tests/test_item1614_paper_open_exits.py",
     "tests/test_item1617_paper_halt_marks.py",
     "tests/test_item291_account_buckets_and_reviewer_pick.py",
     "tests/test_item425_option_a_observability_and_clean_install.py",

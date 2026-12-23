@@ -38,7 +38,7 @@ from tier0_sota.engine import (
     run_nautilus_signal_backtest,
 )
 from tier0_sota.live.compounding_feedback import atomic_write_json
-from tier0_sota.live.paper_farm import open_bounded_duckdb
+from tier0_sota.live.paper_farm import PAPER_OPEN_FILL_DELAY, open_bounded_duckdb
 
 if TYPE_CHECKING:
     from alpaca.trading.models import BaseActivity
@@ -129,6 +129,7 @@ class TcaParityReconciliationManifestV1(BaseModel):
     # Fills recorded without a causal arrival quote (NULL shortfall or arrival, or a
     # ``causal_quote_status``): no sample of any cost statistic here, counted on their own.
     unmeasured_paper_fills_excluded: int = Field(default=0, ge=0)
+    paper_open_delay_fills_excluded: int = Field(default=0, ge=0)
     total_sim_fills: int = Field(ge=0)
     symbols_replayed: list[str] = Field(default_factory=list)
     fill_rate_drift: float
@@ -716,15 +717,16 @@ def _is_unmeasured_tca_row(row: Mapping[str, Any]) -> bool:
 
 def _split_measured_tca_rows(
     rows: Sequence[Mapping[str, Any]],
-) -> tuple[list[dict[str, Any]], int]:
-    """``(measured rows, count of unmeasured rows)``; see ``_is_unmeasured_tca_row``."""
+) -> tuple[list[dict[str, Any]], tuple[int, int]]:
+    """``(measured rows, (unmeasured rows, PAPER_OPEN_FILL_DELAY rows))``."""
     measured = [dict(r) for r in rows if not _is_unmeasured_tca_row(r)]
-    return measured, len(rows) - len(measured)
+    delayed = sum(r.get("causal_quote_status") == PAPER_OPEN_FILL_DELAY for r in rows)
+    return measured, (len(rows) - len(measured) - delayed, delayed)
 
 
 def _load_measured_paper_fills_from_duckdb(
     manifests_dir: Path,
-) -> tuple[list[dict[str, Any]], list[str], list[str], int]:
+) -> tuple[list[dict[str, Any]], list[str], list[str], tuple[int, int]]:
     """The measured `paper_tca_fills` rows of every `paper_lane_*.duckdb` file (read-only).
 
     Returns ``(measured rows, lanes queried, errors, count of unmeasured rows)``. A fill recorded
@@ -937,7 +939,7 @@ def _build_calibration_manifest_payload(
     rec_2x: float,
     overall_within_2x: bool,
     be_fee_by_session: Mapping[SessionBucket, float],
-    unmeasured_fills_count: int = 0,
+    unmeasured_fills_count: tuple[int, int] = (0, 0),
 ) -> dict[str, Any]:
     """Build ``tier0.tca-calibration-manifest.v1`` payload from observed fills.
 
@@ -1032,7 +1034,8 @@ def _build_calibration_manifest_payload(
         "live_execution_enabled": False,
         "lanes_queried": list(lanes_queried),
         "duckdb_tca_rows": len(normalized_fills),
-        "unmeasured_tca_rows_excluded": int(unmeasured_fills_count),
+        "unmeasured_tca_rows_excluded": unmeasured_fills_count[0],
+        "paper_open_delay_tca_rows_excluded": unmeasured_fills_count[1],
         "duckdb_errors": list(duckdb_errors),
         "tca_aggregation_method": (
             "perold_order_and_notional_weighted"
@@ -1062,7 +1065,7 @@ def _build_calibration_manifest_payload(
         "recommended_sim_cost_bps_1x": rec_1x,
         "recommended_sim_cost_bps_2x": rec_2x,
         "parity_within_2x_envelope": bool(
-            overall_within_2x and (normalized_fills or not unmeasured_fills_count)
+            overall_within_2x and (normalized_fills or not any(unmeasured_fills_count))
         ),
         "be_plus_fee_bps_by_session": dict(be_fee_by_session),
     }
@@ -1325,7 +1328,7 @@ def run_tca_parity_reconciliation(
         agg_pnl_drift = 0.0
         # No measured fill: an empty ledger has nothing to calibrate against, but fills that
         # measured nothing are never "within the envelope".
-        overall_within_2x = unmeasured_fills == 0
+        overall_within_2x = not any(unmeasured_fills)
 
     by_session: dict[str, dict[str, Any]] = {}
     be_fee_by_session: dict[SessionBucket, float] = {}
@@ -1451,7 +1454,8 @@ def run_tca_parity_reconciliation(
         lanes_queried=lanes_queried,
         duckdb_errors=duckdb_errors,
         total_paper_fills=len(normalized_fills),
-        unmeasured_paper_fills_excluded=unmeasured_fills,
+        unmeasured_paper_fills_excluded=unmeasured_fills[0],
+        paper_open_delay_fills_excluded=unmeasured_fills[1],
         total_sim_fills=sum(int(v.get("sim_fills_total", 0)) for v in sim_by_symbol.values()),
         symbols_replayed=sorted(sim_by_symbol),
         fill_rate_drift=agg_fill_drift,

@@ -954,6 +954,7 @@ class TcaFillRecord(BaseModel):
     causal_quote_status: str | None = None
     attribution_status: str | None = None
     owner_client_order_id: str | None = None
+    measured_arrival_price: Decimal | None = None
 
 
 def _to_finite_decimal(value: Decimal | float | int | str, name: str) -> Decimal:
@@ -1417,6 +1418,10 @@ def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(
         "ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS owner_client_order_id VARCHAR"
     )
+    # Item 1614: the arrival price of a PAPER_OPEN_FILL_DELAY fill, apart from the benchmark.
+    conn.execute(
+        "ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS measured_arrival_price DECIMAL(18, 6)"
+    )
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS paper_fill_execution "
         "ON paper_tca_fills(account, execution_id)"
@@ -1488,6 +1493,22 @@ INTEGRITY_ERROR_PARK_REASON = "integrity_error_parked"
 # The ``paper_tca_fills.causal_quote_status`` of an owned fill recorded after the bounded wait for
 # a causal arrival quote ran out and the broker still holds none.
 MISSING_CAUSAL_QUOTE_AFTER_GRACE = "MISSING_CAUSAL_QUOTE_AFTER_GRACE"
+
+# Item 1614: right after the open the paper broker fills orders minutes late. Such a fill is a share
+# and P&L fact, but proves nothing about price or speed: it gets this status and no benchmark.
+PAPER_OPEN_FILL_DELAY = "PAPER_OPEN_FILL_DELAY"
+
+
+def is_paper_open_fill_delay(environment: str, order: Any, filled_at: Any = None) -> bool:
+    """Whether a PAPER order was sent, or a stop filled, from 09:30 to before 09:40 New York."""
+    at = getattr(order, "created_at", None) or getattr(order, "submitted_at", None)
+    if "stop" in str(getattr(order, "type", "")).lower():
+        at = datetime.fromisoformat(str(filled_at)) if filled_at else None
+    if environment != "PAPER" or not isinstance(at, datetime):
+        return False
+    ny = (at if at.tzinfo else at.replace(tzinfo=UTC)).astimezone(_NY_TZ)
+    return ny.hour == 9 and 30 <= ny.minute < 40
+
 
 # Item 1027: open fault reason when a broker fill remains unrecognized after attribution.
 UNRECOGNIZED_FILL_PARK_REASON = "unrecognized_fill"
@@ -1600,9 +1621,9 @@ def persist_tca_record_duckdb(
             "commission_usd, commission_bps, borrow_fee_usd, borrow_bps, opportunity_bps, "
             "total_net_cost_bps, total_is_usd, borrow_tier, borrow_days, markout_60s_bps, "
             "execution_id, taken_under_paper_breaker_override, causal_quote_status, "
-            "attribution_status, owner_client_order_id"
+            "attribution_status, owner_client_order_id, measured_arrival_price"
             ") VALUES ("
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
             "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT (account, execution_id) DO NOTHING RETURNING broker_order_id",
             (
@@ -1639,6 +1660,7 @@ def persist_tca_record_duckdb(
                 record.causal_quote_status,
                 record.attribution_status,
                 record.owner_client_order_id,
+                record.measured_arrival_price,
             ),
         )
         inserted = conn.fetchone() is not None
@@ -9551,6 +9573,7 @@ class AlpacaPaperLane:
         causal_quote_status: str | None = None,
         attribution_status: str | None = None,
         owner_client_order_id: str | None = None,
+        broker_order: Any = None,
     ) -> TcaFillRecord:
         """Confirm a broker fill, increment confirmed fill counter, and persist TCA to DuckDB.
 
@@ -9562,6 +9585,13 @@ class AlpacaPaperLane:
             if taken_under_paper_breaker_override is None
             else bool(taken_under_paper_breaker_override)
         )
+        measured_arrival = None
+        if is_paper_open_fill_delay(self.environment, broker_order, ts_utc):
+            decision_price = arrival_price if decision_price is None else decision_price
+            # Without a quote the order sync passes the fill price itself: that measured nothing.
+            measured_arrival = None if arrival_price is fill_price else arrival_price
+            arrival_price = markout_60s_bps = None
+            causal_quote_status = PAPER_OPEN_FILL_DELAY
         sup = self.supervised_stops.get(broker_order_id)
         resolved_mode = protective_stop_mode or (
             sup.protective_stop_mode if sup is not None else "NATIVE_OTO_STOP"
@@ -9601,7 +9631,7 @@ class AlpacaPaperLane:
             causal_quote_status=causal_quote_status,
             attribution_status=attribution_status,
             owner_client_order_id=owner_client_order_id,
-        )
+        ).model_copy(update={"measured_arrival_price": measured_arrival})
         if execution_id:
             record = record.model_copy(update={"execution_id": execution_id})
         if persist_tca_record_duckdb(self.duckdb_path, record, lock_attempts=lock_attempts):
@@ -10014,6 +10044,7 @@ class AlpacaPaperLane:
                 markout_60s_bps=markout_60s,
                 ts_utc=filled_at.isoformat(),
                 taken_under_paper_breaker_override=override_by_cid.get(order_cid, False),
+                broker_order=order,
             )
             existing_ids.add(oid)
             newly_recorded += 1

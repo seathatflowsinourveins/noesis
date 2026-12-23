@@ -133,6 +133,7 @@ from tier0_sota.live.paper_farm import (
     is_live_dynamic_confidence_sizing_enabled,
     is_live_micro_1share_enabled,
     is_micro_live_origin,
+    is_paper_open_fill_delay,
     is_prewall_paper_only_signal,
     is_row_ssr_active,
     load_adverse_selection_tca_map,
@@ -222,6 +223,8 @@ _UNRESOLVED_ADOPTION_ORIGIN = "ADOPTED_ORIGIN_UNRESOLVED"
 _OWNER_ADOPTED_AUTHORITY = "OWNER_ADOPTED"
 _FRESH_FILL_SETTLE_SECS = 10.0
 EXIT_REPEG_MIN_AGE_SECS = 15.0
+# Item 1614, PAPER only: a market exit sent right after the open and still ``pending_new``.
+PAPER_OPEN_EXIT_MIN_AGE_SECS = 180.0
 STEADY_STATE_REPORT_INTERVAL_SECS = 3.0
 DEFAULT_VALKEY_HOST = "127.0.0.1"
 DEFAULT_VALKEY_PORT = 6379
@@ -2479,6 +2482,17 @@ def _order_limit_decimal(order: Any) -> Decimal | None:
     return dec if dec.is_finite() and dec > Decimal("0") else None
 
 
+def _exit_repeg_min_age_secs(order: Any, environment: str) -> float:
+    """How old a supervised exit must be before the re-peg rule may call it stuck or stale."""
+    if (
+        _enum_text(getattr(order, "status", "")) == "pending_new"
+        and _order_type_text(order) == "market"
+        and is_paper_open_fill_delay(environment, order)
+    ):
+        return PAPER_OPEN_EXIT_MIN_AGE_SECS
+    return EXIT_REPEG_MIN_AGE_SECS
+
+
 def _should_cancel_stale_exit_for_repeg(
     existing: Any,
     *,
@@ -4115,6 +4129,7 @@ class Guard:
                 target_limit=target,
                 session=session,
                 now_utc=when,
+                min_age_secs=_exit_repeg_min_age_secs(order, self.lane.environment),
                 last_submit_mono=self.last_exit_submit_mono,
             )
             if due:
@@ -9830,6 +9845,9 @@ class Guard:
                     target_limit=limit,
                     session=session,
                     now_utc=now_utc,
+                    min_age_secs=(
+                        min_age := _exit_repeg_min_age_secs(existing, self.lane.environment)
+                    ),
                     last_submit_mono=self.last_exit_submit_mono,
                 )
                 if should_cancel and attempt + 1 >= max_orders:
@@ -9876,9 +9894,7 @@ class Guard:
                     # Not yet accepted. The ladder's own time for it (STUCK_PENDING_NEW) is a
                     # time at which it is due to act: the run then is an acting run.
                     rung_age = _order_age_secs(existing, now_utc, self.last_exit_submit_mono)
-                    self._arm_exit_act_at(
-                        time.monotonic() + max(0.0, EXIT_REPEG_MIN_AGE_SECS - (rung_age or 0.0))
-                    )
+                    self._arm_exit_act_at(time.monotonic() + max(0.0, min_age - (rung_age or 0.0)))
                 if preserve_working_stops:
                     rem = _order_remaining_qty(existing)
                     if rem is not None and rem > Decimal("0"):

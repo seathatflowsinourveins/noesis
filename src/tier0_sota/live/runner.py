@@ -50,6 +50,7 @@ from tier0_sota.live.paper_farm import (
     INTEGRITY_ERROR_PARK_REASON,
     MISSING_CAUSAL_QUOTE_AFTER_GRACE,
     PAPER_ALPACA_ENDPOINT,
+    PAPER_OPEN_FILL_DELAY,
     TEST_ORDER_CLIENT_ID_PREFIXES,
     TEST_ORDER_FILL_RESOLUTION_REASONS,
     UNATTRIBUTED_LEGACY_EXIT_QUOTE_STATUS,
@@ -67,6 +68,7 @@ from tier0_sota.live.paper_farm import (
     ensure_parked_fills_table,
     ensure_tca_table,
     ensure_wire_table,
+    is_paper_open_fill_delay,
     open_bounded_duckdb,
     resolve_alpaca_live_env_creds,
     resolve_alpaca_paper_venue_profile,
@@ -875,7 +877,7 @@ def refresh_markouts(
     pending fills, and a large NULL-markout backlog drains within the observer's lane deadline.
     """
     limit_sql = ""
-    params: list[Any] = [lane.account, max(0, int(retry_cooldown_secs))]
+    params: list[Any] = [lane.account, PAPER_OPEN_FILL_DELAY, max(0, int(retry_cooldown_secs))]
     if max_fills is not None:
         limit_sql = " LIMIT ?"
         params.append(max(0, int(max_fills)))
@@ -886,7 +888,7 @@ def refresh_markouts(
             "FROM paper_tca_fills f LEFT JOIN paper_markout_attempts a "
             "ON a.account = f.account AND a.execution_id = f.execution_id "
             "WHERE f.execution_id IS NOT NULL AND f.markout_60s_bps IS NULL "
-            "AND f.account = ? "
+            "AND f.account = ? AND COALESCE(f.causal_quote_status, '') <> ? "
             "AND CAST(f.ts_utc AS TIMESTAMPTZ) <= now()-INTERVAL '60 seconds' "
             "AND (a.last_attempt_utc IS NULL OR CAST(a.last_attempt_utc AS TIMESTAMPTZ) "
             "<= now() - to_seconds(CAST(? AS BIGINT))) "
@@ -4239,6 +4241,7 @@ def _owned_broker_fill_record_kwargs(
         ),
         trade_date=datetime.fromisoformat(fill["transaction_time"]).astimezone(NY).date(),
         taken_under_paper_breaker_override=taken_override,
+        broker_order=order,
     )
 
 
@@ -5103,7 +5106,11 @@ def reconcile_fills(
                     )
                     last_completed_fill = fill
                     continue
-                if getattr(context, "causal_quote_status", None) is not None:
+                if getattr(
+                    context, "causal_quote_status", None
+                ) is not None and not is_paper_open_fill_delay(
+                    lane.environment, order, fill["transaction_time"]
+                ):
                     lane.counters["reconcile_missing_causal_quote_fills"] = (
                         lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1
                     )

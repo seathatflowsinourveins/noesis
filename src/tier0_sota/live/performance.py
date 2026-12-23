@@ -56,6 +56,7 @@ from tier0_sota.live.paper_farm import (
     IBKR_PAPER_ACCOUNT,
     INTEGRITY_ERROR_PARK_REASON,
     NON_TCA_PARKED_RESOLUTION_REASONS,
+    PAPER_OPEN_FILL_DELAY,
     TEST_ORDER_FILL_RESOLUTION_REASONS,
     UNATTRIBUTABLE_FILL_RESOLUTION_REASONS,
     UNATTRIBUTED_LEGACY_EXIT_STATUS,
@@ -288,6 +289,7 @@ def compute_fifo_roundtrip_attribution(
     roundtrips = 0
     win_count = 0
     loss_count = 0
+    open_delay_roundtrips = 0  # Item 1614: a PAPER_OPEN_FILL_DELAY fill on either leg.
     total_pnl = _DEC_ZERO
     gross_win = _DEC_ZERO
     gross_loss = _DEC_ZERO
@@ -312,6 +314,7 @@ def compute_fifo_roundtrip_attribution(
         rem_qty = qty
         matched_qty = _DEC_ZERO
         matched_pnl = _DEC_ZERO
+        fill_delayed = open_delay = fill.get("causal_quote_status") == PAPER_OPEN_FILL_DELAY
 
         while rem_qty > _DEC_ZERO and dq and dq[0][0] != signed_side:
             lot = dq[0]
@@ -319,6 +322,7 @@ def compute_fifo_roundtrip_attribution(
             lot_qty: Decimal = lot[1]
             lot_price: Decimal = lot[2]
             lot_fee_per_unit: Decimal = lot[3]
+            open_delay = open_delay or lot[4]
             slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
             gross_slice = (
                 (price - lot_price) * slice_qty
@@ -336,6 +340,7 @@ def compute_fifo_roundtrip_attribution(
 
         if matched_qty > _DEC_ZERO:
             roundtrips += 1
+            open_delay_roundtrips += open_delay
             total_pnl += matched_pnl
             sym_rec = by_symbol.setdefault(
                 symbol,
@@ -359,7 +364,7 @@ def compute_fifo_roundtrip_attribution(
                 sym_rec["loss_count"] += 1
 
         if rem_qty > _DEC_ZERO:
-            dq.append([signed_side, rem_qty, price, fee_per_unit])
+            dq.append([signed_side, rem_qty, price, fee_per_unit, fill_delayed])
 
     per_symbol_pnl: dict[str, dict[str, Any]] = {}
     for sym in sorted(by_symbol):
@@ -386,6 +391,7 @@ def compute_fifo_roundtrip_attribution(
         "roundtrips": roundtrips,
         "win_count": win_count,
         "loss_count": loss_count,
+        "paper_open_delay_roundtrips": open_delay_roundtrips,
         "win_rate": win_rate,
         "profit_factor": profit_factor,
         "avg_win_usd": avg_win_usd,
@@ -574,6 +580,7 @@ def compute_anchored_lane_accounting(
         "anchored_roundtrips_count": 0,
         "anchored_wins_count": 0,
         "anchored_losses_count": 0,
+        "anchored_paper_open_delay_roundtrips": 0,
         "anchored_open_lots_count": 0,
         "anchored_fills_count": 0,
         "pre_anchor_fills_count": 0,
@@ -701,6 +708,7 @@ def compute_anchored_lane_accounting(
                 "fill_price": price,
                 "commission_usd": _opt_decimal(row.get("commission_usd")) or _DEC_ZERO,
                 "borrow_fee_usd": _opt_decimal(row.get("borrow_fee_usd")) or _DEC_ZERO,
+                "causal_quote_status": row.get("causal_quote_status"),
             }
         )
 
@@ -716,6 +724,7 @@ def compute_anchored_lane_accounting(
             "anchored_roundtrips_count": int(fifo["roundtrips"]),
             "anchored_wins_count": int(fifo["win_count"]),
             "anchored_losses_count": int(fifo["loss_count"]),
+            "anchored_paper_open_delay_roundtrips": fifo["paper_open_delay_roundtrips"],
             "anchored_open_lots_count": int(fifo["open_inventory_lots"]),
             "anchored_fills_count": len(included),
             "pre_anchor_fills_count": pre_anchor,
@@ -988,6 +997,7 @@ _ANCHOR_LEDGER_COLUMNS: tuple[str, ...] = (
     "borrow_fee_usd",
     "attribution_status",
     "owner_client_order_id",
+    "causal_quote_status",
 )
 
 
@@ -1303,6 +1313,7 @@ def _populate_duckdb_counts(
         override_fills_n = 0
         null_is_n = 0
         missing_quote_n = 0
+        open_delay_n = 0
 
         def _col(row: tuple[Any, ...], name: str, default: Any = None) -> Any:
             idx = col_idx.get(name)
@@ -1317,10 +1328,12 @@ def _populate_duckdb_counts(
             if is_d is not None:
                 is_vals.append(is_d)
                 net_vals.append(_to_dec(net_v) if net_v is not None else is_d)
+            quote_status = _col(row, "causal_quote_status")
+            if quote_status == PAPER_OPEN_FILL_DELAY:  # Its own number: no price is missing.
+                open_delay_n += 1
             else:
-                null_is_n += 1
-            if _col(row, "causal_quote_status") is not None:
-                missing_quote_n += 1
+                null_is_n += is_d is None
+                missing_quote_n += quote_status is not None
             borrow_v = _col(row, "borrow_fee_usd")
             borrow_sum += _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO
             borrow_bps_v = _col(row, "borrow_bps")
@@ -1368,6 +1381,7 @@ def _populate_duckdb_counts(
                         "is_bps": is_d,
                         "taken_under_paper_breaker_override": ovr_flag,
                         "attribution_status": attr_status,
+                        "causal_quote_status": quote_status,
                         "unattributed_legacy_exit": attr_status == UNATTRIBUTED_LEGACY_EXIT_STATUS,
                     }
                 )
@@ -1375,6 +1389,7 @@ def _populate_duckdb_counts(
         out["anchor_ledger_rows"] = anchor_rows
         out["tca_null_is_fills_count"] = null_is_n
         out["tca_missing_causal_quote_fills_count"] = missing_quote_n
+        out["tca_paper_open_delay_fills_count"] = open_delay_n
         out["tca_is_bps"] = is_vals
         out["tca_total_net_cost_bps"] = net_vals
         out["tca_borrow_fee_usd"] = borrow_sum
@@ -1454,6 +1469,7 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         "non_tca_resolved_parked_fills_by_reason": {},
         "tca_null_is_fills_count": 0,
         "tca_missing_causal_quote_fills_count": 0,
+        "tca_paper_open_delay_fills_count": 0,
         "anchor_ledger_rows": [],
         "test_fill_keys": {},
         "written_off_404_fills": {},
@@ -2864,6 +2880,7 @@ def build_combined_realized_pnl_completeness(
         "anchored_roundtrips_count": int(fifo["roundtrips"]),
         "anchored_wins_count": int(fifo["win_count"]),
         "anchored_losses_count": int(fifo["loss_count"]),
+        "anchored_paper_open_delay_roundtrips": fifo["paper_open_delay_roundtrips"],
         "anchored_open_lots_count": int(fifo["open_inventory_lots"]),
         "anchored_fills_count": sum(int(blocks[a]["anchored_fills_count"]) for a in anchored),
         "pre_anchor_fills_count": sum(int(blocks[a]["pre_anchor_fills_count"]) for a in anchored),
@@ -3310,6 +3327,7 @@ class PaperPerformanceAggregator:
             "tca_missing_causal_quote_fills_count": int(
                 duck.get("tca_missing_causal_quote_fills_count") or 0
             ),
+            "tca_paper_open_delay_fills_count": duck["tca_paper_open_delay_fills_count"],
             "unique_orders_count": lane_tca_detail["unique_orders_count"],
             "mean_is_bps": round(float(_mean_decimal(is_vals)), 6),
             "median_is_bps": round(float(_percentile_decimal(is_vals, Decimal("0.50"))), 6),
@@ -3376,6 +3394,7 @@ class PaperPerformanceAggregator:
             "realized_pnl_usd": round(pnl_usd, 2),
             "win_count": lane_win_count,
             "loss_count": lane_loss_count,
+            "paper_open_delay_roundtrips": lane_fifo["paper_open_delay_roundtrips"],
             "win_rate": lane_win_rate,
             "profit_factor": lane_fifo["profit_factor"],
             "avg_win_usd": lane_fifo["avg_win_usd"],
@@ -3541,6 +3560,9 @@ class PaperPerformanceAggregator:
             ),
             "tca_missing_causal_quote_fills_count": sum(
                 int(m["tca_missing_causal_quote_fills_count"]) for m in lanes.values()
+            ),
+            "tca_paper_open_delay_fills_count": sum(
+                int(m["tca_paper_open_delay_fills_count"]) for m in lanes.values()
             ),
             "unique_orders_count": combined_tca_detail["unique_orders_count"],
             "orders_submitted": total_submitted,
@@ -3827,6 +3849,7 @@ class PaperPerformanceAggregator:
         combined_fifo = compute_fifo_roundtrip_attribution(all_fill_details)
         combined["win_count"] = combined_fifo["win_count"]
         combined["loss_count"] = combined_fifo["loss_count"]
+        combined["paper_open_delay_roundtrips"] = combined_fifo["paper_open_delay_roundtrips"]
         combined["win_rate"] = combined_fifo["win_rate"]
         combined["profit_factor"] = combined_fifo["profit_factor"]
         combined["avg_win_usd"] = combined_fifo["avg_win_usd"]

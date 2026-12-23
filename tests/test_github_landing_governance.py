@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T02:05:10Z",
+        "measured_at": "2026-12-23T06:23:09Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5258,6 +5258,228 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
                 "[get_orders]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_a_stop_goes_by_the_time_of_its_fil"
+                "l[stop]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_a_stop_goes_by_the_time_of_its_fil"
+                "l[stop_limit]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_a_stop_goes_by_the_time_of_its_fil"
+                "l[trailing_stop]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_an_exit_waits_for_its_quote_as_bef"
+                "ore[11:00:00-False]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_an_exit_waits_for_its_quote_as_bef"
+                "ore[9:35:00-True]"
+            ),
+            "tests/test_item1614_paper_open_exits.py::test_every_other_reason_to_cancel_stays",
+            (
+                "tests/test_item1614_paper_open_exits.py::test_fills_of_open_orders_carry_the_tag"
+                "_and_no_benchmark"
+            ),
+            "tests/test_item1614_paper_open_exits.py::test_no_reader_of_cost_takes_a_tagged_fill",
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_calibration_document_alone_doe"
+                "s_not_pass_either[left_out0-True]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_calibration_document_alone_doe"
+                "s_not_pass_either[left_out1-False]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_calibration_document_alone_doe"
+                "s_not_pass_either[left_out2-False]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_calibration_never_passes_on_ta"
+                "gged_fills_alone"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[LIV"
+                "E-False]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[LIV"
+                "E-True]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[PAP"
+                "ER-False]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[PAP"
+                "ER-True]"
+            ),
+            "tests/test_item1614_paper_open_exits.py::test_the_report_names_the_tagged_round_trips",
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-0-pass-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-0-pass-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-0-pass-out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-1-missing-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-1-missing-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-1-missing-out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-0-pass-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-0-pass-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-0-pass-out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-1-missing-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-1-missing-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-1-missing-out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[3-0-missing-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[3-0-missing-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[3-0-missing-out]"
+            ),
+            "tests/test_item1614_paper_open_exits.py::test_the_tag_wins_over_a_missing_quote",
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-15:00:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:30:00-180]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:35:00-180]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:39:59-180]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:40:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:41:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[True-9:30:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[True-9:35:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[True-9:39:59-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[True-9:41:00-15]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_every_sequence_of_up_to_four_marks"
+                "[LIVE]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_every_sequence_of_up_to_four_marks"
+                "[PAPER]"
+            ),
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE--None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-2-2-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-23-3-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-2T-T-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-3-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-D-None-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-D2-2-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-DH-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-H-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-HD-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-HT-T-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-M-None-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-P-P-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-Q-Q-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-T-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER--None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-2-2-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-23-3-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-2T-T-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-3-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-D-None-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-D2-2-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-DH-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-H-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-HD-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-HT-T-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-M-None-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-P-P-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-Q-Q-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-T-None-False]",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[59"
+                "-True-23]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[59"
+                "-True-HT]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[60"
+                "-False-23]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[60"
+                "-False-HT]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_reverse_follows_the_same_mar"
+                "ks[2-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_reverse_follows_the_same_mar"
+                "ks[D-False]"
             ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
@@ -9076,14 +9298,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
             " tests/test_item851_trim_close.py::test_live_restart_boundaries"
             " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
+            " tests/test_item1614_paper_open_exits.py"
+            " tests/test_item1617_paper_halt_marks.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "b435f829e2449657866c290ba7e3ce34dbc3e5b82829df962dea49a5137de541",
-        "delta_pairs_sha256": "0ee1e23aa250d0d7dfdcf27261e359ef6207c8da519ffbf88efafe69347f981f",
+        "junit_xml_sha256": "c1f3abde70b9e49ef83e30d3fa9a0ecb33854a591e38c48db41036fede64529f",
+        "delta_pairs_sha256": "42c8378ab979aaa272f5eaac7f35c7a36b572c4fcb3ec2b988f591f2dce3c3c7",
     },
-    "pair_count": 10864,
-    "pairs_sha256": "9ec522f39467592cefdd0366a5bccab3173846fee7d33e832584725776f62b43",
-    "provenance_sha256": "fc3b2250d5777d51f6e142c758c218e03e55d8358fed5d09aabdb0b03d868583",
+    "pair_count": 10945,
+    "pairs_sha256": "4ebcf06e70c3e7b5503877b239e6c3aba17cdd373b2e816043c9e5d7ecb3ac21",
+    "provenance_sha256": "42d5c8432ebc6e0b08525f3f5b0acc433fb09a120e4aee6d8b3a3b532caae34c",
 }
 
 
