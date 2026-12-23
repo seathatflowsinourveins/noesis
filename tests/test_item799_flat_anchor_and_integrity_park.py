@@ -3317,12 +3317,14 @@ RTH_REF_TS = datetime(2026, 12, 11, 18, 0, 2, 601238, tzinfo=UTC)  # 13:00:02.60
 _FIRST, _LONG, _TRADE = ("quotes", 5.0), ("quotes", 60.0), ("trades", 300.0)
 
 
-def _birk_lane_rth_exit(tmp_path: Path) -> tuple[paper_farm.AlpacaPaperLane, _Broker]:
-    """The BIRK lane with its entry booked and its exit in the regular session."""
+def _birk_lane_rth_exit(
+    tmp_path: Path, at: datetime = RTH_REF_TS
+) -> tuple[paper_farm.AlpacaPaperLane, _Broker]:
+    """The BIRK lane with its entry booked and its exit in the regular session (or ``at``)."""
     lane, broker = _birk_lane_entry_booked(tmp_path)
     exit_order = broker.orders["ord-birk-exit"]
-    exit_order.submitted_at = RTH_REF_TS
-    exit_order.filled_at = RTH_REF_TS + timedelta(milliseconds=400)
+    exit_order.submitted_at = at
+    exit_order.filled_at = at + timedelta(milliseconds=400)
     broker.fills[1]["transaction_time"] = exit_order.filled_at.isoformat()
     return lane, broker
 
@@ -3431,6 +3433,46 @@ def test_item1616_a_timeout_after_the_exits_own_empty_answer_books_it(
     exit_row = _tca(lane.duckdb_path)["ex-birk-out"]
     assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
     assert exit_row["arrival_price"] is None
+
+
+_OTHER_SESSIONS = {
+    "OVERNIGHT": BIRK_REF_TS,
+    "PRE_MARKET": datetime(2026, 12, 11, 13, 0, 2, tzinfo=UTC),  # 08:00:02 ET
+    "AFTER_HOURS": datetime(2026, 12, 11, 22, 0, 2, tzinfo=UTC),  # 17:00:02 ET
+}
+
+
+@pytest.mark.parametrize("session", sorted(_OTHER_SESSIONS))
+def test_item1616_the_same_holds_for_the_trade_price_outside_the_regular_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session: str
+) -> None:
+    """There the 60 s request is the first one and the trade request the next."""
+    ref_ts = _OTHER_SESSIONS[session]
+    assert runner.engine.classify_us_equity_session_et(int(ref_ts.timestamp() * 1e9)) == session
+    now = _stopped_clock(monkeypatch)
+    for case in ("trade-not-sent", "trade-timed-out", "trade-403"):
+        (tmp_path / case).mkdir()
+        lane, _broker = _birk_lane_rth_exit(tmp_path / case, ref_ts)
+        wire = _Wire(monkeypatch, _Wire.NONE, 403 if case == "trade-403" else _read_timeout())
+        if case == "trade-not-sent":
+            _run_out_before_the_next_request(monkeypatch, wire, now, after=timedelta(seconds=60))
+        asked = [_LONG] if case == "trade-not-sent" else [_LONG, _TRADE]
+        kind = requests.HTTPError if case == "trade-403" else requests.Timeout
+        with pytest.raises(kind):
+            runner.reconcile_fills(lane, wire.data, now_utc=ref_ts + timedelta(seconds=300))
+        assert wire.log == asked and _tca_ids(lane.duckdb_path) == ["ex-birk-in"], case
+
+        wire.fresh_cycle()
+        wire.log.clear()
+        if case == "trade-403":
+            with pytest.raises(kind):
+                runner.reconcile_fills(lane, wire.data, now_utc=ref_ts + _m(36))
+            assert _tca_ids(lane.duckdb_path) == ["ex-birk-in"]
+        else:
+            assert runner.reconcile_fills(lane, wire.data, now_utc=ref_ts + _m(36)) == 2, case
+            exit_row = _tca(lane.duckdb_path)["ex-birk-out"]
+            assert exit_row["causal_quote_status"] == paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
+        assert wire.log == asked, case
 
 
 def _run_out_before_the_next_request(

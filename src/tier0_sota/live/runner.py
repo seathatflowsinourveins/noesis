@@ -825,7 +825,7 @@ def _quote_was_cut_off(exc: ObserverRequestException, *, answered: bool) -> bool
     ``_is_transient_reconcile_observer_error``: it needs the observer adapter's own note that
     it handed the request over, and a refusal (4xx) whose body was cut off stays a refusal.
 
-    ``answered``: the exit's own first request came back with nothing usable. A timeout of its
+    ``answered``: one of the exit's own requests came back with nothing usable. A timeout of its
     next one then counts without the note as well: every later run would end the same way.
     """
     status = getattr(exc, "observer_sent_status", None)
@@ -848,8 +848,12 @@ def midpoint_asof(
     *,
     allow_rth_trade_fallback: bool = False,
     rth_quote_lookback_secs: int = 5,
+    answered_out: list[bool] | None = None,
 ) -> Decimal | None:
-    """Return a strictly causal midpoint (or causal trade price fallback) at or before ``at``."""
+    """Return a strictly causal midpoint (or causal trade price fallback) at or before ``at``.
+
+    ``answered_out`` gets a ``True`` once the quote request has come back without a fault.
+    """
     session = engine.classify_us_equity_session_et(int(at.timestamp() * 1e9))
     feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
     quote_lookback = rth_quote_lookback_secs if session == "RTH" else 60
@@ -863,6 +867,8 @@ def midpoint_asof(
             feed=feed,
         )
     ).data.get(symbol, [])
+    if answered_out is not None:
+        answered_out.append(True)
     if quotes:
         quote = quotes[0]
         if (
@@ -1202,13 +1208,13 @@ def _build_exit_context_tuple(
     # Judged once, before the first request: what the exit's own requests then take of the slice
     # they would take in every later run too, and waiting for a better one would never end.
     fair_read = _has_fair_read_time(data, deadline_mono)
-    mid, answered = None, False
+    mid = None
+    answered: list[bool] = []
     try:
         if session == "RTH" and getattr(lane, "environment", None) == "PAPER":
             # The newest quote of the last 5 s is also the newest of the last 60 s, and it is read
             # much faster for a busy name. A fault here raises: the longer request is not sent.
-            mid = midpoint_asof(data, order.symbol, ref_ts)
-            answered = True
+            mid = midpoint_asof(data, order.symbol, ref_ts, answered_out=answered)
         if mid is None:
             mid = midpoint_asof(
                 data,
@@ -1216,12 +1222,13 @@ def _build_exit_context_tuple(
                 ref_ts,
                 allow_rth_trade_fallback=True,
                 rth_quote_lookback_secs=60,
+                answered_out=answered,
             )
     except ObserverRequestException as exc:
         if (
             unread_quote_out is not None
             and fair_read
-            and _quote_was_cut_off(exc, answered=answered)
+            and _quote_was_cut_off(exc, answered=bool(answered))
         ):
             unread_quote_out.append(
                 _OwnedExitAwaitsCausalQuote(
