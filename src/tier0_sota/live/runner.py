@@ -1162,7 +1162,8 @@ def _build_exit_context_tuple(
     """Resolve decision benchmark and causal arrival midpoint for an owned exit order.
 
     A quote (or fallback trade) request that was cut off (``_quote_was_cut_off``) although it had
-    a fair time to read is noted in ``unread_quote_out``. The fault is raised all the same.
+    a fair time to read, in a run whose wait is over, is noted in ``unread_quote_out``. The fault
+    is raised all the same.
     """
     if synthetic:
         with open_bounded_duckdb(
@@ -5212,8 +5213,8 @@ def reconcile_fills(
                     )
                     LOG.warning(
                         "Lane %s owned exit order_id=%s execution_id=%s symbol=%s: no causal "
-                        "quote could be read %.0f s after its reference time %s; recorded the "
-                        "fill with a NULL arrival (%s)",
+                        "quote could be read within the %.0f s wait; reference time %s; recorded "
+                        "the fill with a NULL arrival (%s)",
                         lane.account,
                         oid,
                         fill.get("id"),

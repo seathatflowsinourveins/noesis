@@ -932,7 +932,8 @@ class TcaFillRecord(BaseModel):
     filled_qty: Decimal
     decision_price: Decimal
     # ``None`` only together with ``causal_quote_status``: the broker holds no causal quote for
-    # the fill, so the arrival benchmark and every figure derived from it stay NULL (never 0).
+    # the fill, or it could not be read, so the arrival benchmark and every figure derived from
+    # it stay NULL (never 0).
     arrival_price: Decimal | None
     fill_price: Decimal
     horizon_price: Decimal
@@ -1488,7 +1489,8 @@ INTEGRITY_ERROR_PARK_REASON = "integrity_error_parked"
 # The ``paper_tca_fills.causal_quote_status`` of an owned fill recorded after the bounded wait for
 # a causal arrival quote ran out and the broker still holds none.
 MISSING_CAUSAL_QUOTE_AFTER_GRACE = "MISSING_CAUSAL_QUOTE_AFTER_GRACE"
-# The same wait ran out, but the quote request was cut off (PAPER): not known whether one exists.
+# A wait as long, counted from the fill, ran out and the quote request was cut off (PAPER): not
+# known whether one exists.
 CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE = "CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE"
 
 # Item 1027: open fault reason when a broker fill remains unrecognized after attribution.

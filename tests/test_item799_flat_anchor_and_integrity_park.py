@@ -3153,6 +3153,8 @@ def test_item1616_every_partial_fill_of_the_order_is_booked_with_its_own_warning
     first = broker.fills[1]
     first.update(qty="0.4", cum_qty="0.4")
     second = {**first, "id": "ex-birk-out-2", "qty": "0.3", "cum_qty": "0.7"}
+    # Only 10 s old in this run: it shares the answer, and so the mark, of the first one.
+    second["transaction_time"] = (BIRK_REF_TS + _m(36) - timedelta(seconds=10)).isoformat()
     # The rest is sold by another exit order of the same entry.
     broker.orders["ord-birk-exit-b"] = SimpleNamespace(
         **{
@@ -3169,6 +3171,9 @@ def test_item1616_every_partial_fill_of_the_order_is_booked_with_its_own_warning
     booked = ("ex-birk-out", "ex-birk-out-2", "ex-birk-out-3")
     rows = _tca(lane.duckdb_path)
     assert [str(rows[eid]["filled_qty"].normalize()) for eid in booked] == ["0.4", "0.3", "0.3"]
+    assert {rows[eid]["causal_quote_status"] for eid in booked} == {
+        paper_farm.CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
+    }
     warnings = _unread_warnings(caplog)
     assert len(warnings) == lane.counters["reconcile_missing_causal_quote_fills"] == 3
     for eid, warning in zip(booked, warnings, strict=True):
