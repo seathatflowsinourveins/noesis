@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T04:49:40Z",
+        "measured_at": "2026-12-23T06:13:51Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5151,6 +5151,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "reflight_refuses_unfunded_runs_and_offline_never_publishes"
             ),
             (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_busy_name_"
+                "is_priced_by_the_5_s_request_alone"
+            ),
+            (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_client_wit"
                 "hout_an_observer_waits_after_an_empty_answer_as_well"
             ),
@@ -5181,6 +5185,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fault_that"
                 "_is_not_a_cut_off_request_never_books_the_exit[proxy]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fill_witho"
+                "ut_a_readable_time_never_ends_the_wait[2026-12-11T18:00:03]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fill_witho"
+                "ut_a_readable_time_never_ends_the_wait[None]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fill_witho"
+                "ut_a_readable_time_never_ends_the_wait[]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fill_witho"
+                "ut_a_readable_time_never_ends_the_wait[soon]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_first_requ"
@@ -5270,6 +5290,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "t_is_no_cut_off_request_whatever_status_came"
             ),
             (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_run_that_a"
+                "sked_the_5_s_first_never_books_the_exit_as_unread[5-s]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_run_that_a"
+                "sked_the_5_s_first_never_books_the_exit_as_unread[60-s]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_run_that_a"
+                "sked_the_5_s_first_never_books_the_exit_as_unread[trade]"
+            ),
+            (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slice_spen"
                 "t_on_the_quote_still_moves_the_cursor_past_the_exit"
             ),
@@ -5287,16 +5319,28 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_up_before_the_quote_was_asked_proves_nothing_and_waits[short-tail]"
             ),
             (
-                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_af"
-                "ter_the_exits_own_empty_answer_books_it[60-s-not-sent]"
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slow_servi"
+                "ce_costs_the_exit_of_a_quiet_name_no_price[quote-10]"
             ),
             (
-                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_af"
-                "ter_the_exits_own_empty_answer_books_it[60-s-timed-out]"
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slow_servi"
+                "ce_costs_the_exit_of_a_quiet_name_no_price[quote-610]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slow_servi"
+                "ce_costs_the_exit_of_a_quiet_name_no_price[trade-10]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_slow_servi"
+                "ce_costs_the_exit_of_a_quiet_name_no_price[trade-610]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_af"
                 "ter_the_exits_own_empty_answer_books_it[trade-not-sent]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_af"
+                "ter_the_exits_own_empty_answer_books_it[trade-timed-out]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_of"
@@ -5311,12 +5355,20 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_any_other_request_still_waits[parent]"
             ),
             (
-                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_timeout_of"
-                "_the_5_s_request_is_the_one_that_counts"
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_tls_handsh"
+                "ake_without_an_end_is_booked_like_a_slow_line[reset]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_tls_handsh"
+                "ake_without_an_end_is_booked_like_a_slow_line[timeout]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_zero_fill_"
                 "price_is_refused_and_never_replaced"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_adjudicator_"
+                "and_backfill_ask_what_main_asks"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_after_an_emp"
@@ -5407,6 +5459,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "regular_session_nothing_is_asked_twice"
             ),
             (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_5_s_are_"
+                "asked_up_to_300_s_and_never_after"
+            ),
+            (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_exit_is_"
                 "booked_the_same_way_however_its_owner_is_found[adopted-position]"
             ),
@@ -5445,6 +5501,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_same_hol"
                 "ds_for_the_trade_price_outside_the_regular_session[PRE_MARKET]"
+            ),
+            (
+                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_the_wait_cou"
+                "nts_from_the_fill_and_not_from_the_order"
             ),
             (
                 "tests/test_item827_google_meter_and_jobs.py::test_promptfoo_job_refuses_before_t"
@@ -9156,12 +9216,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             'R/new.xml"; } > .github/test-durations-delta.xml'
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "1f02ccc9ef3d02d7debe332cf7e44c5674fe41cc74e920f73f26378c7d5dc910",
-        "delta_pairs_sha256": "f8b6655bb128792c67d91f3a102f09661575857aeb9d56713a46f275cd3759bf",
+        "junit_xml_sha256": "ede89536f346a1d8458e5b230901085f3ba8bd89e68aff0d6b02c291073af73f",
+        "delta_pairs_sha256": "64161e83e7e23a8a48ed8a2ff4a299893fde737a1e858835317f6143913ba908",
     },
-    "pair_count": 10803,
-    "pairs_sha256": "634b1f50bf7f1b1c9b38985042e11cae6278422c20c90b021bf071060676854d",
-    "provenance_sha256": "d6d2fd8bb27d2161d6777ab39ae2d11203797d67cd4d24d9f269348335befe79",
+    "pair_count": 10818,
+    "pairs_sha256": "899fd8d6fe945fdd80d5c849ed288c5c79154308cff19e4ac952d1eedf0dc165",
+    "provenance_sha256": "dcce7d83738f35f0c8a7b092ad0b16659990114012c485ace1adc73c82dae2b1",
 }
 
 
