@@ -2466,24 +2466,25 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
     def _write_movers_and_ranking(
         rows: list[dict[str, Any]], *, scan_ts: str, scan_id: str
     ) -> None:
-        (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
-            json.dumps(movers_support.scanner(rows, scan_ts)),
-            encoding="utf-8",
+        atomic_write_json(
+            manifest_dir / "live_whole_market_movers_manifest.json",
+            movers_support.scanner(rows, scan_ts),
+            allow_nan=False,
         )
-        (manifest_dir / "grand_market_ranking_manifest.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": "tier0.grand-market-ranking.v1",
-                    "scan_id": scan_id,
-                    "as_of_utc": scan_ts,
-                    "ranked_symbols": rows,
-                }
-            ),
-            encoding="utf-8",
+        atomic_write_json(
+            manifest_dir / "grand_market_ranking_manifest.json",
+            {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "scan_id": scan_id,
+                "as_of_utc": scan_ts,
+                "ranked_symbols": rows,
+            },
+            allow_nan=False,
         )
-        (manifest_dir / main.TERMINAL_FEED_MANIFEST_FILENAME).write_text(
-            json.dumps(movers_support.terminal([row["symbol"] for row in rows], scan_ts)),
-            encoding="utf-8",
+        atomic_write_json(
+            manifest_dir / main.TERMINAL_FEED_MANIFEST_FILENAME,
+            movers_support.terminal([row["symbol"] for row in rows], scan_ts),
+            allow_nan=False,
         )
 
     row_nvda_t1 = {
@@ -2758,24 +2759,25 @@ def test_p1_3_ws_movers_retains_partial_quote_across_idle_watcher_ticks(
                 "score": 85.0,
             },
         ]
-        (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
-            json.dumps(movers_support.scanner(rows, scan_ts)),
-            encoding="utf-8",
+        atomic_write_json(
+            manifest_dir / "live_whole_market_movers_manifest.json",
+            movers_support.scanner(rows, scan_ts),
+            allow_nan=False,
         )
-        (manifest_dir / "grand_market_ranking_manifest.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": "tier0.grand-market-ranking.v1",
-                    "scan_id": scan_id,
-                    "as_of_utc": scan_ts,
-                    "ranked_symbols": rows,
-                }
-            ),
-            encoding="utf-8",
+        atomic_write_json(
+            manifest_dir / "grand_market_ranking_manifest.json",
+            {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "scan_id": scan_id,
+                "as_of_utc": scan_ts,
+                "ranked_symbols": rows,
+            },
+            allow_nan=False,
         )
-        (manifest_dir / main.TERMINAL_FEED_MANIFEST_FILENAME).write_text(
-            json.dumps(movers_support.terminal(["NVDA", "AAPL"], scan_ts)),
-            encoding="utf-8",
+        atomic_write_json(
+            manifest_dir / main.TERMINAL_FEED_MANIFEST_FILENAME,
+            movers_support.terminal(["NVDA", "AAPL"], scan_ts),
+            allow_nan=False,
         )
 
     _write_disk(100.0, 200.0, scan_ts=t1, scan_id="scan-p1-3-t1")
@@ -2970,7 +2972,9 @@ def evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
 
 
 def _change(path: Path, **values: Any) -> None:
-    path.write_text(json.dumps({**json.loads(path.read_text()), **values}))
+    # Keep atomic_write_json's allow_nan=True default: test_629_observer_gap_invalid writes
+    # float("inf") through _change to exercise the fail-closed TELEMETRY_INVALID_JSON path.
+    atomic_write_json(path, {**json.loads(path.read_text(encoding="utf-8")), **values})
 
 
 def _display(route: str, account: str = _PA) -> dict[str, Any]:

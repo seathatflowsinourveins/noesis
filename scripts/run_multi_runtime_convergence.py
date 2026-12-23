@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -698,6 +699,24 @@ def probe_agy_cli_parity(
     }
 
 
+def resolve_unredirected_ruleset_snapshot(repo_root: Path) -> tuple[Path | None, str | None]:
+    """Return ``(path, None)`` iff ``.github/rulesets/protect-main.json`` is unredirected."""
+    github_dir = repo_root / ".github"
+    rulesets_dir = github_dir / "rulesets"
+    ruleset_path = rulesets_dir / "protect-main.json"
+    if github_dir.is_symlink() or rulesets_dir.is_symlink():
+        return None, "redirected_protect_main_ruleset_path"
+    try:
+        st = ruleset_path.lstat()
+    except FileNotFoundError:
+        return None, "missing_protect_main_ruleset_snapshot"
+    except OSError:
+        return None, "redirected_protect_main_ruleset_path"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "redirected_protect_main_ruleset_path"
+    return ruleset_path, None
+
+
 def run_repo_parity_audit(
     repo_root: Path = REPO_ROOT,
     *,
@@ -894,10 +913,10 @@ def run_repo_parity_audit(
         errors.append("cross_runtime_surfaces_incomplete")
 
     # 8. GitHub protect-main ruleset, PR/Orca/git-spice lifecycle recipes & orca.yaml contract
-    ruleset_path = repo_root / ".github" / "rulesets" / "protect-main.json"
+    ruleset_path, ruleset_err = resolve_unredirected_ruleset_snapshot(repo_root)
     ruleset_ok = False
     ruleset_errors: list[str] = []
-    if ruleset_path.is_file():
+    if ruleset_path is not None:
         try:
             rdoc = json.loads(ruleset_path.read_text(encoding="utf-8"))
             if not isinstance(rdoc, Mapping):
@@ -936,7 +955,11 @@ def run_repo_parity_audit(
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             ruleset_errors.append(f"ruleset_parse_error:{exc}")
     else:
-        ruleset_errors.append("missing_protect_main_ruleset")
+        ruleset_errors.append(
+            "missing_protect_main_ruleset"
+            if ruleset_err == "missing_protect_main_ruleset_snapshot"
+            else (ruleset_err or "missing_protect_main_ruleset")
+        )
 
     missing_recipes = [
         name

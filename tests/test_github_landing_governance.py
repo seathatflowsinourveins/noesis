@@ -102,7 +102,11 @@ def _triggers(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def test_ruleset_snapshot_states_the_landing_decision() -> None:
-    ruleset = json.loads(RULESET_SNAPSHOT.read_text(encoding="utf-8"))
+    from scripts.run_multi_runtime_convergence import resolve_unredirected_ruleset_snapshot
+
+    snap_path, snap_err = resolve_unredirected_ruleset_snapshot(REPO_ROOT)
+    assert snap_err is None and snap_path == RULESET_SNAPSHOT
+    ruleset = json.loads(snap_path.read_text(encoding="utf-8"))
     assert ruleset["name"] == "protect-main"
     assert ruleset["target"] == "branch"
     assert ruleset["enforcement"] == "active"
@@ -2726,8 +2730,18 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
 
     prod_body = _extract_just_os_recipe(just_text, "prod-sync", "unix")
     assert "set -euo pipefail" in prod_body
-    assert 'ss_out="$(ss -lntH)"' in prod_body
+    assert (
+        "if ! ss_out=\"$(ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 "
+        'or sport = :8796 or sport = :9223 )\' 2>&1)" || [[ -n "$ss_out" ]]; then'
+    ) in prod_body
     assert "ss -lntH | grep" not in prod_body
+    compound = _extract_just_os_recipe(just_text, "compounding-loop-once", "unix")
+    assert "compounding-loop-once FAIL: cannot exclude" in compound
+    assert (
+        "ss -lntH '( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 )'"
+        in compound
+    )
+    assert "9223" not in compound
     for port in ("4001", "7496", "8798", "8796", "9223"):
         assert port in prod_body, port
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in prod_body
@@ -3000,6 +3014,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         env = {
             **mount_env,
             "HOME": str(fake_home),
+            "TMPDIR": str(tmp_path),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
         }
@@ -3020,6 +3035,15 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     git(seed, "commit", "-m", "full update")
     git(seed, "push", "origin", "main")
 
+    for reply in ("exit 2", "echo 'permission denied' >&2", "echo 'LISTEN 0 1 127.0.0.1:7496'"):
+        write_shim("ss", reply)
+        blocked = run_sync("dry-run", pgrep_rc=0, docker_up_fails=0)
+        assert blocked.returncode != 0
+        assert "prod-sync FAIL: cannot exclude" in blocked.stderr
+        assert "PROD_SYNC_DRY_RUN_OK" not in blocked.stdout
+        assert log_file.read_text(encoding="utf-8") == ""
+
+    write_shim("ss", "exit 0")
     dry = run_sync("dry-run", pgrep_rc=0, docker_up_fails=0)
     assert dry.returncode == 0, dry.stderr
     assert "PROD_SYNC_DRY_RUN_OK=1" in dry.stdout
@@ -3163,6 +3187,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     env_e = {
         **mount_env,
         "HOME": str(fake_home),
+        "TMPDIR": str(tmp_path),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
     }
@@ -3518,6 +3543,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
         log_file.write_text("", encoding="utf-8")
         env = {
             "HOME": str(home_dir),
+            "TMPDIR": str(tmp_path),
             "CASE": label,
             "PARENT": parent,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -4646,6 +4672,7 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
         return subprocess.run(
             [bash_exe, str(script_file)],
             env={
+                "TMPDIR": str(tmp_path),
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "REPO": "seathatflowsinourveins/noesis",
                 "GH_TOKEN": auth_val,
@@ -4897,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T14:45:13Z",
+        "measured_at": "2026-12-20T20:31:28Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5145,6 +5172,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]"),
             ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]"),
             ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"),
+            (
+                "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
+                "opt_in_drives_guard_deterministically"
+            ),
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -8619,7 +8650,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]' 'tests/tes"
             "t_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]' 'tes"
             "ts/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"
-            "' tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch test"
+            "' tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallbac"
+            "k_opt_in_drives_guard_deterministically"
+            " tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch test"
             "s/test_mcp_server.py::test_manifests_ranking tests/test_mcp_server.py::test_mcp_"
             "watchlist_tv_sync 'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stag"
             "er_server_side[default]' 'tests/test_mcp_server.py::test_read_only_stdio_omits_t"
@@ -8821,12 +8854,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "8c17b75fede0a90f54321068ca15e7219993c724b7a7a83fe7d555bfa65c7349",
-        "delta_pairs_sha256": "9fa75f5961624ea25098cf31f0c9f3e3648038a8782afda0958aa84b054de456",
+        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
+        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
     },
-    "pair_count": 10729,
-    "pairs_sha256": "e3c51ace2f9fe877ba1f996a985f158d0afe50b0e1ad29cbccea57feb7e239ec",
-    "provenance_sha256": "e63f5fa46855464b92988271f15e4a53b06574e226ff75724e061cbf107bc5a7",
+    "pair_count": 10730,
+    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
+    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
 }
 
 

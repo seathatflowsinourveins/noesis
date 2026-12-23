@@ -20,14 +20,15 @@ LEGACY_PATTERN = re.compile(
     r"tier0-quant(?!-falsification)|CLEAN LIVE|sota-live-tv-harness|"
     r"sota_compounding_1000rpm_harness|RTX 4090"
 )
-NON_OSI_REPOS = {
-    "treeverse/lakeFS",
-    "restatedev/restate",
-    "Arize-ai/phoenix",
-    "NX-AI/tirex",
-    "semgrep/semgrep",
-    "peernagy/LOBS5",
-    "PriorLabs/TabPFN",
+# The exclusions include separate data, rule and model terms even when code is OSI.
+EXCLUDED_REPOS = {
+    "treeverse/lakeFS": "BUSL-1.1",
+    "restatedev/restate": "BUSL-1.1",
+    "Arize-ai/phoenix": "Elastic-2.0",
+    "NX-AI/tirex": "NOASSERTION",
+    "semgrep/semgrep": "NOASSERTION",
+    "peernagy/LOBS5": "MIT",
+    "PriorLabs/TabPFN": "Apache-2.0",
 }
 
 
@@ -122,9 +123,9 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
     man_fw_raw = manifest["spdx_license_firewall"]
     assert isinstance(man_fw_raw, list) and len(man_fw_raw) == 7
     man_fw = {entry["repo"] for entry in man_fw_raw}
-    assert len(NON_OSI_REPOS) == 7
-    assert up_fw == NON_OSI_REPOS
-    assert man_fw == NON_OSI_REPOS
+    assert len(EXCLUDED_REPOS) == 7
+    assert up_fw == EXCLUDED_REPOS.keys()
+    assert man_fw == EXCLUDED_REPOS.keys()
 
     for banned_loc_key in (
         "loc_enforcement",
@@ -354,7 +355,7 @@ def test_standalone_skills_zero_yfinance_and_zero_legacy_refs() -> None:
     assert starred["zero_self_invented_hooks"] is True
     assert list(starred["active_winners_by_layer"].keys()) == [f"L{idx}" for idx in range(11)]
     assert len(starred["spdx_license_firewall"]) == 7
-    assert {e["repo"] for e in starred["spdx_license_firewall"]} == NON_OSI_REPOS
+    assert {e["repo"] for e in starred["spdx_license_firewall"]} == EXCLUDED_REPOS.keys()
     assert list(starred["earned_trigger_frontier_l11_to_l15"].keys()) == [
         f"L{idx}" for idx in range(11, 16)
     ]
@@ -1121,7 +1122,7 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall() -> None:
     assert rep["intra_layer_duplicate_winners"] == []
     assert rep["cross_layer_duplicate_winners"] == []
     assert rep["zero_pre_commit_overlap"] is True
-    assert rep["spdx_firewall_count"] == len(NON_OSI_REPOS)
+    assert rep["spdx_firewall_count"] == len(EXCLUDED_REPOS)
     mapped_num, mapped_den = (int(x) for x in str(rep["src_files_mapped_ratio"]).split("/"))
     assert mapped_den >= 13 and mapped_num == mapped_den
     pw_audit = rep["zero_paper_winners_audit"]
@@ -1222,7 +1223,7 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
 
 
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
-    """Enforce 84/84 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
+    """Check package licenses separately from the hosted TradingView OAuth connector."""
     sota = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
@@ -1235,13 +1236,9 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         "ISC",
         "MPL-2.0",
         "NCSA",
-        # Single documented non-package hosted OAuth connector carve-out (tradingview/mcp-official)
-        "Platform-OAuth-2.1",
     }
     weak_copyleft_tokens = {
-        "LGPL-2.1",
         "LGPL-2.1-only",
-        "LGPL-3.0",
         "LGPL-3.0-only",
         "LGPL-3.0-or-later",
     }
@@ -1255,17 +1252,43 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         for layer_doc in sota["earned_trigger_frontier_l11_to_l15"].values()
         for cand in layer_doc.get("candidates", [])
     ]
-    assert len(sota["spdx_license_firewall"]) == 7
-    assert {e["repo"] for e in sota["spdx_license_firewall"]} == NON_OSI_REPOS
+    exclusions = sota["spdx_license_firewall"]
+    assert len(exclusions) == 7
+    assert {e["repo"]: e["spdx"] for e in exclusions} == EXCLUDED_REPOS
+    assert all(e["decision"] == "excluded" for e in exclusions)
     assert (
         sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
             "spdx_license_firewall_preserved_exact_7"
         ]
         is True
     )
-    assert len(frontier_cands) == 84, (
-        f"Expected exact 84 verified OSI frontier candidates: {len(frontier_cands)}"
-    )
+    assert len(frontier_cands) == len({cand["slug"] for cand in frontier_cands}) == 84
+    endpoint = "https://mcp.tradingview.com/mcp"
+    [hosted] = [c for c in frontier_cands if c["status"] == "admitted_user_oauth_connector"]
+    assert hosted["slug"] == hosted["endpoint"] == endpoint
+    assert hosted["license_category"] == "hosted_saas_oauth_service"
+    assert hosted["auth"] == "oauth-2.1"
+    assert hosted["license_evidence"] == "https://www.tradingview.com/mcp/docs/#terms"
+    assert "spdx" not in hosted
+    tv = sota["official_upstream_org_audit"]["tradingview_and_pinecoders"]
+    display_entries = tv["active_admitted"]
+    [service] = [e for e in display_entries if "endpoint" in e]
+    assert service["endpoint"] == endpoint
+    assert "repo" not in service and "alias" not in service
+    assert service["license_category"] == hosted["license_category"]
+    assert service["license_evidence"] == hosted["license_evidence"]
+    assert "spdx" not in service
+    [imports] = [e for e in display_entries if "alias" in e]
+    assert imports["layer"] == "L3_Pine_v6" and imports["verification_sources"]
+    assert "spdx" not in imports and "repo" not in imports
+    assert all("license_category" not in e for e in display_entries if e is not service)
+    repositories = [e for e in display_entries if "repo" in e]
+    assert len(display_entries) == len(repositories) + 2 == 5
+    assert {e["repo"]: e["spdx"] for e in repositories} == {
+        "tradingview/lightweight-charts": "Apache-2.0",
+        "tradingview/fancy-canvas": "MIT",
+        "paulieb89/pinescript-mcp": "MIT",
+    }
     assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
         "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
         "in OSI-verified frontier candidates"
@@ -1279,13 +1302,15 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert orca_skills_entry["decision"] == "deferred_missing_first_party_license"
     assert "change-handoff" in str(orca_skills_entry["reason"])
     assert "repository-review" in str(orca_skills_entry["reason"])
-    assert "84/84" in str(
+    assert "83 SPDX" in str(
         sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
             "frontier_candidates_spdx_backfilled"
         ]
     )
     policy_violations: list[tuple[str, str, str]] = []
     for cand in frontier_cands:
+        if cand is hosted:
+            continue
         slug = str(cand.get("slug", ""))
         status = str(cand.get("status", ""))
         spdx = str(cand.get("spdx", "")).strip()
@@ -1304,7 +1329,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         elif status.startswith("reference_only"):
             allowed = permissive_osi_tokens | weak_copyleft_tokens
             if slug in reference_only_gpl_slugs:
-                allowed = allowed | {"GPL-3.0"}
+                allowed = allowed | {"GPL-3.0-or-later"}
         else:
             allowed = permissive_osi_tokens
         if any(tok not in allowed for tok in tokens):
@@ -1339,7 +1364,6 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert not any("QuantLib" in item for item in sidecar["local_sovereign_core"]), (
         "QuantLib is earned-trigger (not in uv.lock) and must not be listed as active core"
     )
-    allowed_sidecar_spdx = permissive_osi_tokens | {"LicenseRef-Commercial-Data-Feed"}
     complements = sidecar["earned_trigger_local_options_pricing_complements"]
     assert any(
         c["repo"] == "lballabio/QuantLib" and c["installed_in_uv_lock"] is False
@@ -1347,7 +1371,8 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     )
     stratum1_rails = sidecar["paid_additive_stratum1_data_rails"]
     rails_by_name = {r["provider"]: r for r in stratum1_rails}
-    orats_rail = next((r for k, r in rails_by_name.items() if "ORATS" in k), None)
+    assert len(stratum1_rails) == len(rails_by_name) == 2
+    orats_rail = rails_by_name["ORATS"]
     db_rail = next((r for k, r in rails_by_name.items() if "Databento" in k), None)
     assert orats_rail is not None and str(orats_rail.get("phase", "")).startswith("Phase 1")
     assert db_rail is not None and str(db_rail.get("phase", "")).startswith("Phase 3")
@@ -1364,8 +1389,8 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert not any("ORATS" in p for p in stratum2_providers), (
         "ORATS belongs in paid_additive_stratum1_data_rails (L4 Phase-1 data rail), not Stratum 2"
     )
-    for entry in (*complements, *stratum1_rails, *stratum2_sidecars):
-        assert str(entry.get("spdx", "")).strip() in allowed_sidecar_spdx, (
+    for entry in (*complements, db_rail, *stratum2_sidecars):
+        assert str(entry.get("spdx", "")).strip() in permissive_osi_tokens, (
             f"Unexpected sidecar SPDX token: {entry}"
         )
 
@@ -1390,9 +1415,16 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
 
     runners_up = sidecar["evaluated_runners_up"]
     runner_names = {r["provider"] for r in runners_up}
-    assert {"ThetaData", "Cboe LiveVol"}.issubset(runner_names)
+    assert runner_names == {"ThetaData", "Cboe LiveVol"}
+    assert len(runner_names) == len(runners_up)
     assert all(r["installed_in_uv_lock"] is False for r in runners_up)
-    assert all(str(r.get("spdx", "")).strip() in allowed_sidecar_spdx for r in runners_up)
+    data_services = [orats_rail, *runners_up]
+    assert all("spdx" not in entry for entry in data_services)
+    assert {entry["provider"]: entry["license_evidence"] for entry in data_services} == {
+        "ORATS": "https://orats.com/data-api",
+        "ThetaData": "https://www.thetadata.net/subscriber-agreement",
+        "Cboe LiveVol": "https://datashop.cboe.com/livevol-pro",
+    }
 
     final_dec = sota["us_equities_options_sota_convergence_audit"][
         "final_llm_native_engine_dashboard_manifest_decision"
@@ -1414,7 +1446,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
             "accepted_adrs_verified_2026_11_28"
         ]
-        == "43/43 (100%)"
+        == "27 Accepted"
     )
     assert f"**{accepted_adr_count} Accepted**" in (
         REPO_ROOT / "docs" / "adr" / "CATALOG.md"
@@ -1437,8 +1469,11 @@ def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> N
     assert guardrails["zero_llm_on_execution_hot_path"] is True
 
     qc = res["quantconnect_cloud_primary_source_facts"]
-    assert qc["remote_mcp_tools_count"] == 48
-    assert qc["remote_mcp_tool_groups_count"] == 11
+    assert qc["remote_mcp_tools_count"] == 52
+    assert qc["remote_mcp_tool_groups_count"] == 12
+    assert qc["parked"] is True
+    assert qc["enabled"] is False
+    assert qc["current_annual_spend_usd"] == 0
     assert qc["native_asset_plots_and_2d_heatmaps"] is True
     assert qc["native_bar_replay_docs_hits"] == 0
     assert qc["native_24x5_boats_overnight_supported"] is False
@@ -1817,6 +1852,241 @@ def _audit_adr_pin_table_lines(
     return checked_specs, checked_versions, verified_pairs, mismatches
 
 
+_ADR0005_OSI_MATRIX_HEADER = (
+    "| OSI Upstream Candidate | Repo & License | Verified Version & Pin Status "
+    "| Role in `noesis` | Primary-Source Falsification vs. `src/tier0_sota/risk.py` |"
+)
+_ADR0005_PKG_EQ_RE = re.compile(r"`?([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9][0-9A-Za-z.\-]+)`?")
+_ADR0005_UNVERIFIED_LATEST_RE = re.compile(r"(?i)\bPyPI\s+latest\b|\blatest\s+[0-9]+\.[0-9]+")
+
+
+def _split_markdown_table_row(row_line: str) -> list[str]:
+    """Split a Markdown table row on unescaped `|` outside backtick spans."""
+    inner = row_line.strip().strip("|")
+    cells: list[str] = []
+    buf: list[str] = []
+    in_code = False
+    for ch in inner:
+        if ch == "`":
+            in_code = not in_code
+            buf.append(ch)
+        elif ch == "|" and not in_code:
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    cells.append("".join(buf).strip())
+    return cells
+
+
+_ADR0005_EXPECTED_MATRIX_DISTS: tuple[tuple[str, str | None], ...] = (
+    ("nautilus_trader", "nautilus-trader"),
+    ("skfolio", "skfolio"),
+    ("QuantLib", None),
+    ("PyrateLimiter", "pyrate-limiter"),
+    ("aiolimiter", None),
+    ("MAPIE", "mapie"),
+)
+_ADR0005_COMPANION_STACK_DISTS: tuple[tuple[str, str, str], ...] = (
+    ("Z3Prover/z3", "z3-solver", "uv.lock"),
+    ("pschanely/CrossHair", "crosshair-tool", "justfile"),
+    ("HypothesisWorks/hypothesis", "hypothesis", "uv.lock"),
+    ("boxed/mutmut", "mutmut", "justfile"),
+    ("ast-grep/ast-grep", "ast-grep-cli", "uv.lock+mise.lock"),
+)
+
+
+def _load_justfile_and_mise_companion_pins() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Load crosshair-tool/mutmut pins from justfile and ast-grep pin from mise.lock."""
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    just_vers: dict[str, set[str]] = {}
+    for pkg, ver in _ADR0005_PKG_EQ_RE.findall(just_text):
+        just_vers.setdefault(_normalize_lock_pkg_name(pkg), set()).add(ver)
+
+    mise_lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
+    mise_vers: dict[str, set[str]] = {}
+    for tool_name, entries in (mise_lock.get("tools") or {}).items():
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("version"):
+                    mise_vers.setdefault(_normalize_lock_pkg_name(tool_name), set()).add(
+                        str(entry["version"])
+                    )
+    return just_vers, mise_vers
+
+
+def _audit_adr0005_osi_risk_matrix(
+    lines: list[str],
+    lock_vers: dict[str, set[str]],
+    upstream_map_files_count: int,
+    quantlib_manifest_ver: str,
+    just_vers: dict[str, set[str]] | None = None,
+    mise_vers: dict[str, set[str]] | None = None,
+) -> list[str]:
+    """Validate ADR-0005 OSI risk matrix & companion stack pins bound by candidate distribution."""
+    if just_vers is None or mise_vers is None:
+        just_vers, mise_vers = _load_justfile_and_mise_companion_pins()
+
+    errors: list[str] = []
+    full_text = "\n".join(lines)
+    if f"`1/{upstream_map_files_count}` total `upstream-map.toml` entries" not in full_text:
+        errors.append(
+            f"ADR-0005.md: expected `1/{upstream_map_files_count}` total "
+            "`upstream-map.toml` entries"
+        )
+
+    header_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == _ADR0005_OSI_MATRIX_HEADER:
+            header_idx = idx
+            break
+    if header_idx is None:
+        return [*errors, "ADR-0005.md: missing OSI Risk Convergence Matrix header"]
+
+    rows: list[tuple[int, list[str]]] = []
+    for lineno, line in enumerate(lines[header_idx + 2 :], start=header_idx + 3):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            break
+        rows.append((lineno, _split_markdown_table_row(stripped)))
+    if len(rows) < len(_ADR0005_EXPECTED_MATRIX_DISTS):
+        errors.append(
+            f"ADR-0005.md: expected >= {len(_ADR0005_EXPECTED_MATRIX_DISTS)} OSI matrix rows, "
+            f"found {len(rows)}"
+        )
+
+    seen_candidates: set[str] = set()
+    for lineno, cells in rows:
+        if len(cells) != 5:
+            errors.append(f"ADR-0005.md:{lineno} malformed OSI matrix row")
+            continue
+        candidate_cell, _repo_cell, pin_cell = cells[0], cells[1], cells[2]
+        if _ADR0005_UNVERIFIED_LATEST_RE.search(pin_cell) is not None:
+            errors.append(f"ADR-0005.md:{lineno} unverified latest claim in {pin_cell!r}")
+
+        matched_spec = next(
+            (
+                (cand_key, expected_dist)
+                for cand_key, expected_dist in _ADR0005_EXPECTED_MATRIX_DISTS
+                if cand_key in candidate_cell
+            ),
+            None,
+        )
+        if matched_spec is None:
+            errors.append(f"ADR-0005.md:{lineno} unrecognized OSI candidate {candidate_cell!r}")
+            continue
+        cand_key, expected_dist = matched_spec
+        seen_candidates.add(cand_key)
+
+        is_absent = "absent from `uv.lock`" in pin_cell.lower()
+        pkg_pins = _ADR0005_PKG_EQ_RE.findall(pin_cell)
+        if expected_dist is None:
+            if not is_absent:
+                errors.append(f"ADR-0005.md:{lineno} {cand_key} must state absent from uv.lock")
+            if pkg_pins:
+                errors.append(
+                    f"ADR-0005.md:{lineno} uninstalled candidate asserts exact pin {pkg_pins}"
+                )
+            if cand_key == "QuantLib" and f"`{quantlib_manifest_ver}`" not in pin_cell:
+                errors.append(
+                    f"ADR-0005.md:{lineno} QuantLib pin mismatch vs "
+                    f"manifest={quantlib_manifest_ver}"
+                )
+        else:
+            if is_absent:
+                errors.append(
+                    f"ADR-0005.md:{lineno} locked candidate {cand_key} marked absent from uv.lock"
+                )
+            if not pkg_pins:
+                errors.append(f"ADR-0005.md:{lineno} missing `pkg==ver` pin in {pin_cell!r}")
+            found_expected = False
+            for raw_pkg, ver in pkg_pins:
+                norm_pkg = _normalize_lock_pkg_name(raw_pkg)
+                if norm_pkg != expected_dist:
+                    errors.append(
+                        f"ADR-0005.md:{lineno} {cand_key} wrong distribution {norm_pkg!r} "
+                        f"(expected {expected_dist!r})"
+                    )
+                    continue
+                found_expected = True
+                if norm_pkg not in lock_vers or ver not in lock_vers[norm_pkg]:
+                    errors.append(
+                        f"ADR-0005.md:{lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+            if pkg_pins and not found_expected:
+                errors.append(
+                    f"ADR-0005.md:{lineno} {cand_key} missing expected distribution "
+                    f"{expected_dist!r}"
+                )
+
+    for cand_key, _expected_dist in _ADR0005_EXPECTED_MATRIX_DISTS:
+        if cand_key not in seen_candidates:
+            errors.append(f"ADR-0005.md: missing expected OSI matrix row for {cand_key!r}")
+
+    # Validate companion formal verification & AST firewall bullets right below the OSI matrix.
+    for bullet_key, expected_dist, source_kind in _ADR0005_COMPANION_STACK_DISTS:
+        matched_line = next(
+            (
+                (idx + 1, line)
+                for idx, line in enumerate(lines[header_idx + 2 :], start=header_idx + 2)
+                if f"`{bullet_key}`" in line and line.lstrip().startswith("- ")
+            ),
+            None,
+        )
+        if matched_line is None:
+            errors.append(f"ADR-0005.md: missing companion stack bullet for {bullet_key!r}")
+            continue
+        b_lineno, b_line = matched_line
+        b_pins = _ADR0005_PKG_EQ_RE.findall(b_line)
+        if not b_pins:
+            errors.append(f"ADR-0005.md:{b_lineno} {bullet_key} missing `pkg==ver` pin")
+            continue
+        for raw_pkg, ver in b_pins:
+            norm_pkg = _normalize_lock_pkg_name(raw_pkg)
+            if norm_pkg != expected_dist:
+                errors.append(
+                    f"ADR-0005.md:{b_lineno} {bullet_key} wrong distribution {norm_pkg!r} "
+                    f"(expected {expected_dist!r})"
+                )
+                continue
+            if source_kind == "uv.lock":
+                if ver not in lock_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+            elif source_kind == "justfile":
+                if ver not in just_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in justfile={sorted(just_vers.get(norm_pkg, set()))}"
+                    )
+            elif source_kind == "uv.lock+mise.lock":
+                if ver not in lock_vers.get(norm_pkg, set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} {norm_pkg} adr={ver} "
+                        f"not in uv.lock={sorted(lock_vers.get(norm_pkg, set()))}"
+                    )
+                if ver not in mise_vers.get("ast-grep", set()):
+                    errors.append(
+                        f"ADR-0005.md:{b_lineno} ast-grep adr={ver} "
+                        f"not in mise.lock={sorted(mise_vers.get('ast-grep', set()))}"
+                    )
+    return errors
+
+
+def _load_quantlib_manifest_version() -> str:
+    sota_doc = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    complements = sota_doc["us_equities_options_sota_convergence_audit"][
+        "paid_additive_us_options_sidecar"
+    ]["earned_trigger_local_options_pricing_complements"]
+    entry = next(item for item in complements if item.get("repo") == "lballabio/QuantLib")
+    return str(entry["version_reference"])
+
+
 def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
     """ADR pin-table pyproject.toml specs & locked versions must match pyproject/uv.lock."""
     declared_specs, lock_vers = _load_pyproject_and_lock_pins()
@@ -1833,6 +2103,19 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
         checked_specs += specs_n
         checked_versions += vers_n
         mismatches.extend(row_mismatches)
+
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    adr0005_lines = (
+        (REPO_ROOT / "docs" / "adr" / "ADR-0005.md").read_text(encoding="utf-8").splitlines()
+    )
+    mismatches.extend(
+        _audit_adr0005_osi_risk_matrix(
+            adr0005_lines,
+            lock_vers,
+            len(upstream_map["files"]),
+            _load_quantlib_manifest_version(),
+        )
+    )
 
     assert checked_specs >= 15, f"Expected >= 15 ADR pyproject specs, checked {checked_specs}"
     assert checked_versions >= 15, f"Expected >= 15 ADR locked versions, checked {checked_versions}"
@@ -2015,6 +2298,64 @@ def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> Non
         ],
     )
     assert any("mcp adr=9.9.9" in m for m in bad_mcp), bad_mcp
+
+    # 5. ADR-0005 OSI risk matrix negative controls (A582 P2-E): bogus/unverified pins MUST fail.
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    ql_ver = _load_quantlib_manifest_version()
+    adr0005_text = (REPO_ROOT / "docs" / "adr" / "ADR-0005.md").read_text(encoding="utf-8")
+    assert (
+        _audit_adr0005_osi_risk_matrix(
+            adr0005_text.splitlines(), lock_vers, len(upstream_map["files"]), ql_ver
+        )
+        == []
+    )
+    for bad_text, expected_substr in (
+        (
+            adr0005_text.replace(
+                "Absent from `uv.lock` and `pyproject.toml` "
+                "(external rejected reference only; unverified offline)",
+                "`aiolimiter==99.99.99` (absent from `uv.lock`)",
+            ),
+            "uninstalled candidate asserts exact pin",
+        ),
+        (
+            adr0005_text.replace("`pyrate-limiter==4.5.1`", "`pyrate-limiter==99.99.99`"),
+            "pyrate-limiter adr=99.99.99",
+        ),
+        (
+            adr0005_text.replace(
+                f"`{ql_ver}` watch-gated in `SOTA_STARRED_AND_BEYOND_MANIFEST.json:2080-2085`",
+                "PyPI latest 99.99.99",
+            ),
+            "unverified latest claim",
+        ),
+        (
+            adr0005_text.replace("`nautilus-trader==2.0.0rc10`", "`nautilus-trader==9.9.9`"),
+            "nautilus-trader adr=9.9.9",
+        ),
+        # A582 P2-E distribution binding: substituting an unrelated locked package (mapie==1.6.0)
+        # into the PyrateLimiter, skfolio, or companion stack rows MUST fail closed!
+        (
+            adr0005_text.replace("`pyrate-limiter==4.5.1`", "`mapie==1.6.0`"),
+            "PyrateLimiter wrong distribution 'mapie' (expected 'pyrate-limiter')",
+        ),
+        (
+            adr0005_text.replace("`skfolio==1.15.6`", "`mapie==1.6.0`"),
+            "skfolio wrong distribution 'mapie' (expected 'skfolio')",
+        ),
+        (
+            adr0005_text.replace("`z3-solver==5.5.0.0`", "`mapie==1.6.0`"),
+            "Z3Prover/z3 wrong distribution 'mapie' (expected 'z3-solver')",
+        ),
+        (
+            adr0005_text.replace("`crosshair-tool==0.0.114`", "`crosshair-tool==99.99.99`"),
+            "crosshair-tool adr=99.99.99",
+        ),
+    ):
+        matrix_errs = _audit_adr0005_osi_risk_matrix(
+            bad_text.splitlines(), lock_vers, len(upstream_map["files"]), ql_ver
+        )
+        assert any(expected_substr in err for err in matrix_errs), (expected_substr, matrix_errs)
 
 
 def test_adr_pin_tables_do_not_truncate_on_leading_indentation(

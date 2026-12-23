@@ -1,4 +1,5 @@
 ---
+# Noesis changed the upstream name and description in this header. See ../NOTICE.
 name: finos-administer-via-cli
 description: 'Runs the FINOS Workspace admin CLI (`python -m scripts.workspace_admin`) inside the API container to manage organizations (entities), users (create, list, move, delete, one-time password-set/reset links), entity data backends, JSON bulk-provisioning, and widget plugins (rescan, approve, enable/disable, grant/ungrant, CSP/server-network overrides, stdin-only secrets, backend checks, events/reports, revoke, restore, forget). Covers every noun/verb, `local/`, root Compose, and Kubernetes invocations, `--json` mode, and idempotency rules. Use for requests such as "create an organization", "create/list/move/reset-password user", "add a data backend", "bulk provision an org from JSON", "rescan/approve/enable/grant/revoke/forget a plugin", "set a plugin secret", or "check a plugin backend".'
 ---

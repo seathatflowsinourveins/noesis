@@ -21,8 +21,17 @@ MANIFEST_DIR = Path(
 )
 TEARSHEETS_DIR = MANIFEST_DIR / "tearsheets"
 OUT_PATH = MANIFEST_DIR / "native_dashboard_manifest.json"
-OPENBB_PORT = int(os.environ.get("OPENBB_PORT", "6900"))
+FINOS_PORT = int(os.environ.get("TIER0_FINOS_PORT", "11420"))
+FINOS_API_PORT = int(os.environ.get("TIER0_FINOS_API_PORT", "8000"))
+OPENBB_PORT = int(os.environ.get("OPENBB_PORT", "16900"))
 OPENBB_BASE = os.environ.get("TIER0_OPENBB_BASE_URL", f"http://127.0.0.1:{OPENBB_PORT}")
+GRAFANA_PORT = int(os.environ.get("TIER0_GRAFANA_PORT", "13001"))
+CADDY_PACK_PORT = int(os.environ.get("TIER0_CADDY_PACK_PORT", "18793"))
+MLFLOW_PORT = int(os.environ.get("TIER0_MLFLOW_PORT", "15000"))
+OPTUNA_PORT = int(os.environ.get("TIER0_OPTUNA_PORT", "18080"))
+DAGSTER_PORT = int(os.environ.get("TIER0_DAGSTER_PORT", "13000"))
+DUCKDB_UI_PORT = int(os.environ.get("TIER0_DUCKDB_UI_PORT", "4213"))
+MARIMO_PORT = int(os.environ.get("TIER0_WSL_MARIMO_PORT", "12718"))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -65,7 +74,7 @@ def _http_probe(
 
 def _probe_mlflow() -> tuple[int, str, int, int]:
     code, st, raw = _http_probe(
-        "http://127.0.0.1:5000/api/2.0/mlflow/experiments/search",
+        f"http://127.0.0.1:{MLFLOW_PORT}/api/2.0/mlflow/experiments/search",
         method="POST",
         payload={"max_results": 100},
     )
@@ -82,7 +91,7 @@ def _probe_mlflow() -> tuple[int, str, int, int]:
         if page_token:
             body["page_token"] = page_token
         rc, _, rraw = _http_probe(
-            "http://127.0.0.1:5000/api/2.0/mlflow/runs/search",
+            f"http://127.0.0.1:{MLFLOW_PORT}/api/2.0/mlflow/runs/search",
             method="POST",
             payload=body,
         )
@@ -97,21 +106,21 @@ def _probe_mlflow() -> tuple[int, str, int, int]:
 
 
 def _probe_optuna() -> tuple[int, str, int, int]:
-    code, st, raw = _http_probe("http://127.0.0.1:8080/api/studies")
+    code, st, raw = _http_probe(f"http://127.0.0.1:{OPTUNA_PORT}/api/studies")
     if code != 200 or not raw:
         return code, st, 0, 0
     summaries = json.loads(raw.decode("utf-8")).get("study_summaries") or []
     total_trials = 0
     for s in summaries:
         sid = s.get("study_id")
-        dc, _, draw = _http_probe(f"http://127.0.0.1:8080/api/studies/{sid}")
+        dc, _, draw = _http_probe(f"http://127.0.0.1:{OPTUNA_PORT}/api/studies/{sid}")
         if dc == 200 and draw:
             total_trials += len(json.loads(draw.decode("utf-8")).get("trials") or [])
     return code, st, len(summaries), total_trials
 
 
 def _probe_grafana() -> tuple[int, str, int, int]:
-    code, st, raw = _http_probe("http://127.0.0.1:3001/api/search?type=dash-db")
+    code, st, raw = _http_probe(f"http://127.0.0.1:{GRAFANA_PORT}/api/search?type=dash-db")
     if code != 200 or not raw:
         return code, st, 0, 0
     dashes = json.loads(raw.decode("utf-8"))
@@ -120,7 +129,7 @@ def _probe_grafana() -> tuple[int, str, int, int]:
         uid = d.get("uid")
         if not uid:
             continue
-        dc, _, draw = _http_probe(f"http://127.0.0.1:3001/api/dashboards/uid/{uid}")
+        dc, _, draw = _http_probe(f"http://127.0.0.1:{GRAFANA_PORT}/api/dashboards/uid/{uid}")
         if dc == 200 and draw:
             ddoc = json.loads(draw.decode("utf-8")).get("dashboard") or {}
             for p in ddoc.get("panels") or []:
@@ -133,7 +142,7 @@ def _probe_grafana() -> tuple[int, str, int, int]:
 
 def _probe_dagster() -> tuple[int, str, int]:
     code, st, raw = _http_probe(
-        "http://127.0.0.1:3000/graphql",
+        f"http://127.0.0.1:{DAGSTER_PORT}/graphql",
         method="POST",
         payload={"query": "{ assetNodes { assetKey { path } } }"},
     )
@@ -144,8 +153,8 @@ def _probe_dagster() -> tuple[int, str, int]:
 
 
 def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]:
-    finos_code, finos_st, _ = _http_probe("http://127.0.0.1:1420/")
-    finos_api_code, _, _ = _http_probe("http://127.0.0.1:8000/health")
+    finos_code, finos_st, _ = _http_probe(f"http://127.0.0.1:{FINOS_PORT}/")
+    finos_api_code, _, _ = _http_probe(f"http://127.0.0.1:{FINOS_API_PORT}/health")
 
     if openbb_widgets_count is not None:
         obb_code, obb_st, obb_widgets = 200, "UP", int(openbb_widgets_count)
@@ -154,16 +163,16 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         obb_widgets = len(json.loads(obb_raw.decode("utf-8"))) if obb_code == 200 and obb_raw else 0
 
     graf_code, graf_st, graf_dashes, graf_panels = _probe_grafana()
-    ts_code, ts_st, _ = _http_probe("http://127.0.0.1:8793/tearsheets/")
+    ts_code, ts_st, _ = _http_probe(f"http://127.0.0.1:{CADDY_PACK_PORT}/tearsheets/")
     ts_files = sorted(TEARSHEETS_DIR.glob("*.html")) if TEARSHEETS_DIR.is_dir() else []
     ts_mb = round(sum(f.stat().st_size for f in ts_files) / (1024 * 1024), 2) if ts_files else 0.0
 
     mlf_code, mlf_st, mlf_exps, mlf_runs = _probe_mlflow()
     opt_code, opt_st, opt_studies, opt_trials = _probe_optuna()
     dag_code, dag_st, dag_assets = _probe_dagster()
-    ddb_code, ddb_st, _ = _http_probe("http://127.0.0.1:4213/")
+    ddb_code, ddb_st, _ = _http_probe(f"http://127.0.0.1:{DUCKDB_UI_PORT}/")
     mar_code, mar_st, _ = _http_probe(
-        "http://127.0.0.1:2718/",
+        f"http://127.0.0.1:{MARIMO_PORT}/",
         follow_redirects=False,
         accept_redirects_as_up=True,
     )
@@ -193,12 +202,12 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "finos_workspace",
             "name": "FINOS Workspace UI & API",
-            "port": 1420,
-            "url": "http://127.0.0.1:1420/",
+            "port": FINOS_PORT,
+            "url": f"http://127.0.0.1:{FINOS_PORT}/",
             "http_status": finos_code,
             "status": finos_st,
             "primary_role": "Institutional multi-tab terminal (ag-grid, plotly-charts, mermaid)",
-            "counts_summary": f"api_8000_http={finos_api_code} | openbb_widgets={obb_widgets}",
+            "counts_summary": f"api_{FINOS_API_PORT}_http={finos_api_code} | openbb_widgets={obb_widgets}",  # noqa: E501
             "upstream_engine": "openbq-org FINOS Workspace (Apache-2.0)",
             "zero_custom_html_js": True,
         },
@@ -217,20 +226,20 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "grafana",
             "name": "Grafana + Prometheus + OTel + Alertmanager",
-            "port": 3001,
-            "url": "http://127.0.0.1:3001/",
+            "port": GRAFANA_PORT,
+            "url": f"http://127.0.0.1:{GRAFANA_PORT}/",
             "http_status": graf_code,
             "status": graf_st,
             "primary_role": "24/5 live time-series telemetry, TCA envelope, regime & alerting",
             "counts_summary": f"dashboards={graf_dashes} | panels={graf_panels}",
-            "upstream_engine": "Grafana + Prometheus (:9090) + OTel (:9464) + Alertmanager (:9093)",
+            "upstream_engine": "Grafana + Prometheus (:19090) + OTel (:9464) + Alertmanager (:19093)",  # noqa: E501
             "zero_custom_html_js": True,
         },
         {
             "surface_id": "caddy_tearsheets",
             "name": "Caddy Unmodified HTML Tearsheets",
-            "port": 8793,
-            "url": "http://127.0.0.1:8793/tearsheets/",
+            "port": CADDY_PACK_PORT,
+            "url": f"http://127.0.0.1:{CADDY_PACK_PORT}/tearsheets/",
             "http_status": ts_code,
             "status": ts_st,
             "primary_role": "Immutable Nautilus bars_with_fills, ML4T, skfolio CPCV & SHAP forensics",  # noqa: E501
@@ -241,8 +250,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "mlflow",
             "name": "MLflow 3 Tracking Server",
-            "port": 5000,
-            "url": "http://127.0.0.1:5000/",
+            "port": MLFLOW_PORT,
+            "url": f"http://127.0.0.1:{MLFLOW_PORT}/",
             "http_status": mlf_code,
             "status": mlf_st,
             "primary_role": "Pre-wall experiment runs, parameters, metrics & artifact lineage",
@@ -253,8 +262,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "optuna",
             "name": "Optuna Unified Dashboard",
-            "port": 8080,
-            "url": "http://127.0.0.1:8080/dashboard",
+            "port": OPTUNA_PORT,
+            "url": f"http://127.0.0.1:{OPTUNA_PORT}/dashboard",
             "http_status": opt_code,
             "status": opt_st,
             "primary_role": "Unified SQLite HPO studies, trial timelines & Pareto fronts",
@@ -265,8 +274,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "dagster",
             "name": "Dagster Asset Orchestrator",
-            "port": 3000,
-            "url": "http://127.0.0.1:3000/",
+            "port": DAGSTER_PORT,
+            "url": f"http://127.0.0.1:{DAGSTER_PORT}/",
             "http_status": dag_code,
             "status": dag_st,
             "primary_role": "Governance, PIT audit, frontier watch triggers & parity assets",
@@ -277,20 +286,20 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "duckdb_ui",
             "name": "DuckDB SQL UI (Caddy CSRF Proxy)",
-            "port": 4213,
-            "url": "http://127.0.0.1:4213/",
+            "port": DUCKDB_UI_PORT,
+            "url": f"http://127.0.0.1:{DUCKDB_UI_PORT}/",
             "http_status": ddb_code,
             "status": ddb_st,
             "primary_role": "Interactive SQL queries over paper_lane_pa1..pa3.duckdb & Parquet lake",  # noqa: E501
             "counts_summary": "paper_lanes=3 (PA1..PA3) | prewall_lake=29.6_GiB",
-            "upstream_engine": "DuckDB UI (MIT) behind Caddy :4213 -> :4214",
+            "upstream_engine": f"DuckDB UI (MIT) behind Caddy :{DUCKDB_UI_PORT} -> :4214",
             "zero_custom_html_js": True,
         },
         {
             "surface_id": "marimo",
             "name": "marimo Reactive Quant Workbench",
-            "port": 2718,
-            "url": "http://127.0.0.1:2718/",
+            "port": MARIMO_PORT,
+            "url": f"http://127.0.0.1:{MARIMO_PORT}/",
             "http_status": mar_code,
             "status": mar_st,
             "token_protected": mar_token_protected,
