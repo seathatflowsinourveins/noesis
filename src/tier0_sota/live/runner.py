@@ -39,6 +39,14 @@ from alpaca.data.enums import DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockQuotesRequest, StockTradesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
+from requests.exceptions import (
+    ChunkedEncodingError,
+    ProxyError,
+    RetryError,
+    SSLError,
+    Timeout,
+)
+from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from tier0_sota import conviction, engine, risk
 from tier0_sota.live.compounding_feedback import feedback_policy_fields
@@ -800,16 +808,41 @@ def ibkr_health(
     return tcp_ok
 
 
-def _has_fair_read_time(data: Any) -> bool:
+def _has_fair_read_time(data: Any, deadline_mono: float | None) -> bool:
     """Whether a request asked on ``data`` now is really sent and has a fair time to read.
 
-    An observer cycle that carries a mark or is past its deadline raises before it sends. Below
-    ``_RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS`` no next fill and no markout quote is started either.
+    An observer cycle that carries a mark or is past its deadline raises before it sends, and
+    without a mounted cycle nothing vouches for the request. Below
+    ``_RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS`` on the earlier of the cycle's and the account's
+    own deadline no next fill and no markout quote is started either.
     """
-    now = time.monotonic()
-    return all(
-        cycle.failure is None and cycle.deadline - now >= _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
-        for cycle in _mounted_observer_cycles(data)
+    cycles = _mounted_observer_cycles(data)
+    ends = [c.deadline for c in cycles] + ([] if deadline_mono is None else [deadline_mono])
+    return (
+        bool(cycles)
+        and all(c.failure is None for c in cycles)
+        and min(ends) - time.monotonic() >= _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
+    )
+
+
+def _quote_was_cut_off(exc: ObserverRequestException) -> bool:
+    """Whether ``exc`` lets an exit be booked without its price: the request went out and the
+    line failed (a timeout, a broken connection, HTTP 429 or 5xx).
+
+    Booking is final and putting off is not, so this is narrower than
+    ``_is_transient_reconcile_observer_error``: it needs the observer transport's own note that
+    the request was sent, and a refusal (4xx) whose body was cut off stays a refusal.
+    """
+    status = getattr(exc, "observer_sent_status", None)
+    if status is None or (400 <= status <= 499 and status != 429):
+        return False
+    origin = exc.__cause__ if isinstance(exc.__cause__, ObserverRequestException) else exc
+    if isinstance(origin, (SSLError, ProxyError, RetryError)):
+        return False
+    return (
+        status == 429
+        or status >= 500
+        or isinstance(origin, (Timeout, RequestsConnectionError, ChunkedEncodingError))
     )
 
 
@@ -1122,11 +1155,12 @@ def _build_exit_context_tuple(
     synthetic: bool,
     lock_attempts: int | None = None,
     unread_quote_out: list[_OwnedExitAwaitsCausalQuote] | None = None,
+    deadline_mono: float | None = None,
 ) -> tuple:
     """Resolve decision benchmark and causal arrival midpoint for an owned exit order.
 
-    A transient fault of a quote (or fallback trade) request, asked with a fair time to read, is
-    noted in ``unread_quote_out``. The fault itself is raised all the same.
+    A quote (or fallback trade) request that was cut off (``_quote_was_cut_off``) although it had
+    a fair time to read is noted in ``unread_quote_out``. The fault is raised all the same.
     """
     if synthetic:
         with open_bounded_duckdb(
@@ -1172,7 +1206,7 @@ def _build_exit_context_tuple(
 
     # Judged once, before the first request: what the exit's own requests then take of the slice
     # they would take in every later run too, and waiting for a better one would never end.
-    fair_read = _has_fair_read_time(data)
+    fair_read = _has_fair_read_time(data, deadline_mono)
     mid = None
     try:
         if session == "RTH" and getattr(lane, "environment", None) == "PAPER":
@@ -1188,11 +1222,7 @@ def _build_exit_context_tuple(
                 rth_quote_lookback_secs=60,
             )
     except ObserverRequestException as exc:
-        if (
-            unread_quote_out is not None
-            and fair_read
-            and _is_transient_reconcile_observer_error(exc)
-        ):
+        if unread_quote_out is not None and fair_read and _quote_was_cut_off(exc):
             unread_quote_out.append(
                 _OwnedExitAwaitsCausalQuote(
                     str(exc), ref_ts=ref_ts, context_without_arrival=_context(None)
@@ -2239,6 +2269,7 @@ def exit_context(
                 synthetic=use_synthetic,
                 lock_attempts=duckdb_lock_attempts,
                 unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
         parent_ord = _fetch_nested_parent(str(ref_val))
         if parent_ord is _REPLACES_LOOKUP_DEFERRED:
@@ -2256,6 +2287,7 @@ def exit_context(
                 synthetic=use_synthetic,
                 lock_attempts=duckdb_lock_attempts,
                 unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
         if owner is not None:
             return owner
@@ -2292,6 +2324,7 @@ def exit_context(
                 synthetic=False,
                 lock_attempts=duckdb_lock_attempts,
                 unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
 
     order_cid = getattr(order, "client_order_id", None)
@@ -2431,6 +2464,7 @@ def exit_context(
                 synthetic=True,
                 lock_attempts=duckdb_lock_attempts,
                 unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
         if owner is not None:
             return owner
@@ -2456,6 +2490,7 @@ def exit_context(
                 synthetic=True,
                 lock_attempts=duckdb_lock_attempts,
                 unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
 
     ref_ts = _resolve_order_ref_ts(order, ancestor=ancestor, fallback_ts=order_ref_ts)
@@ -2656,6 +2691,7 @@ def exit_context(
             synthetic=link == "synthetic",
             lock_attempts=duckdb_lock_attempts,
             unread_quote_out=unread_quote_out,
+            deadline_mono=deadline_mono,
         )
     return _not_owned()
 
@@ -4413,8 +4449,8 @@ def reconcile_fills(
       After that it is recorded with a NULL arrival price, NULL IS figures and
       ``causal_quote_status`` as provenance: never with a later quote, and never dropped.
       ``now_utc`` is the clock of that window (the wall clock when omitted). On a PAPER lane a
-      quote that a transient fault kept from being read, given a fair time to read, waits and is
-      recorded the same way under ``CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE``.
+      quote request that was cut off, given a fair time to read, waits and is recorded the same
+      way under ``CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE`` (``_quote_was_cut_off``).
     * An owned fill whose ``paper_tca_fills`` insert raises a DuckDB integrity or data error
       (``duckdb.IntegrityError`` / ``duckdb.DataError``: a constraint conflict, a value the
       column cannot hold) is parked as an open ``integrity_error_parked`` fault with its full
@@ -4806,7 +4842,7 @@ def reconcile_fills(
                             )
                         except ObserverRequestException as read_exc:
                             if not unread_quote:
-                                raise  # another request, a lasting fault, or no fair time to read
+                                raise  # another request, not merely cut off, or no fair time
                             exit_ctx = _missing_causal_quote_context(
                                 unread_quote[0], now_utc=now_utc, grace_secs=causal_quote_grace_secs
                             )
@@ -5096,6 +5132,7 @@ def reconcile_fills(
                         last_completed_fill = fill
                         continue
                     context = cached_ctx
+                booked = lane.counters["fills"]
                 try:
                     _record_owned_broker_fill(lane, fill, order, context, override_by_cid)
                 except (duckdb.IntegrityError, duckdb.DataError) as integrity_exc:
@@ -5159,7 +5196,10 @@ def reconcile_fills(
                     )
                     last_completed_fill = fill
                     continue
+                # A replay of an execution the ledger holds books nothing: no count, no warning.
                 quote_status = getattr(context, "causal_quote_status", None)
+                if lane.counters["fills"] == booked:
+                    quote_status = None
                 if quote_status is not None:
                     lane.counters["reconcile_missing_causal_quote_fills"] = (
                         lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1

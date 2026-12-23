@@ -71,7 +71,7 @@ from nautilus_trader.indicators import (
     VolumeWeightedAveragePrice,
 )
 from requests import Response
-from requests.adapters import HTTPAdapter
+from requests.adapters import HTTPAdapter, MaxRetryError
 from requests.exceptions import RequestException, Timeout
 
 from tier0_sota import conviction as conv
@@ -819,8 +819,19 @@ class ObserverCycle:
             response.raise_for_status()
         except RequestException as exc:
             response.close()
+            _note_sent(exc, exc, response)
             self.failure = exc
             raise
+
+
+def _note_sent(fault: RequestException, origin: RequestException, response: Any) -> None:
+    """Note on ``fault`` that its request went out, with the HTTP status that had arrived (or 0).
+
+    Read only by ``runner._quote_was_cut_off``. Without retries urllib3 raises ``MaxRetryError``
+    only for what fails before the request is out (connect, TLS, proxy): no note then.
+    """
+    if response is not None or not isinstance(next(iter(origin.args), None), MaxRetryError):
+        vars(fault)["observer_sent_status"] = getattr(response, "status_code", 0)
 
 
 class ObserverDeadlineHTTPAdapter(HTTPAdapter):
@@ -852,6 +863,7 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
         connect = min(2.0, eff_remaining / 4, connect if connect is not None else eff_remaining)
         read = min(5.0, eff_remaining - connect, read if read is not None else eff_remaining)
+        response = None
         try:
             response = super().send(request, stream, (connect, read), verify, cert, proxies)
             if not stream:
@@ -869,9 +881,11 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                         else "Observer response body timed out"
                     )
                     self.cycle.failure = Timeout(msg)
+                    _note_sent(self.cycle.failure, exc, response)
                     raise self.cycle.failure from exc
                 cause = cause.__cause__ or cause.__context__
             self.cycle.failure = exc
+            _note_sent(exc, exc, response)
             raise
 
 
