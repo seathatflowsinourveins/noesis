@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T02:05:47Z",
+        "measured_at": "2026-12-23T02:19:01Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5173,10 +5173,6 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fault_that"
                 "_is_not_a_cut_off_request_never_books_the_exit[proxy]"
-            ),
-            (
-                "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_fault_that"
-                "_is_not_a_cut_off_request_never_books_the_exit[tls-handshake-timeout]"
             ),
             (
                 "tests/test_item799_flat_anchor_and_integrity_park.py::test_item1616_a_lane_that_"
@@ -9045,12 +9041,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             'R/new.xml"; } > .github/test-durations-delta.xml'
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "f57e0e85c19903e69e20b622ee64534e6b2896df793c967a6195604544b9fbdf",
-        "delta_pairs_sha256": "e326b920151e9756f6ef2febcc4771ff7a5c6ccdb1a0d56ef73e07a9f4afec8f",
+        "junit_xml_sha256": "0404222c85afe0cc058003d88fa19c26411252a86840285bf1e603b2d4d6d893",
+        "delta_pairs_sha256": "a4a455a6c748d301fe3bebb9ee71998899b3b488c3d627bff7d013914bb1e749",
     },
-    "pair_count": 10776,
-    "pairs_sha256": "feed347170a4817c242b4895b571dc707bd857a7f8155828eee8050b07e51cb1",
-    "provenance_sha256": "5a7b2e8366f4327f523c029a8997d01ce6f2f19fbb751acad5de0d94f4f84d9a",
+    "pair_count": 10775,
+    "pairs_sha256": "40213ec6f0bbe4993859b8c13370ecee159b806805c07343675e9f1e758d7114",
+    "provenance_sha256": "56e37acc60334318dc2a4530e3e1ee4600481ef82fdfd9a23917e02246242e89",
 }
 
 
