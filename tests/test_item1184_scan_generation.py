@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from alpaca.data.enums import DataFeed
@@ -733,29 +734,74 @@ def test_live_running_reverse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
         assert status["tick_admission_skips"]["TRADING_STATUS_HALTED"] > 0
 
 
-@pytest.mark.parametrize("locked", [False, True])
-def test_live_reverse_lineage_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locked: bool
+@pytest.mark.parametrize("case", ["owner", "other", "readable", "no history"])
+def test_live_reverse_lineage_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
-    lookup = ex._symbol_has_owner_lineage
-    attempts = []
+    reconcile = ex.reconcile_closed_guards_for_reverse_and_reentry
+    deliver = tiers._P3Stream.deliver
+    unread = case in {"owner", "other"}
+    eligible = case == "readable"
+    closed = []
+    opens = []
 
-    def busy(*args: Any, **kwargs: Any) -> None:
-        raise ex.duckdb.IOException("ledger busy")
+    def handoff(farm: Any, **kwargs: Any) -> Any:
+        guard = kwargs["prev_guards"].get("NVDA")
+        if guard is None or "NVDA" in kwargs["active_guards"]:
+            return reconcile(farm, **kwargs)
+        if case in {"other", "no history"}:
+            guard.entry_authority = "AUTONOMOUS"
+        if unread:
+            with patch.object(
+                ex, "open_bounded_duckdb", side_effect=ex.duckdb.IOException("ledger busy")
+            ) as failed:
+                result = reconcile(farm, **kwargs)
+            failed.assert_called_once_with(guard.lane.duckdb_path, read_only=True)
+        else:
+            if case == "no history":
+                with ex.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+                    db.execute("UPDATE paper_entry_decisions SET entry_authority='AUTONOMOUS'")
+            with patch.object(ex, "_write_reverse_queue", wraps=ex._write_reverse_queue) as write:
+                result = reconcile(farm, **kwargs)
+            assert write.call_count == int(eligible)
+        closed.append((guard.lane, result["enqueued_reverses"]))
+        return result
 
-    def read(lane: Any, symbol: str) -> bool | None:
-        attempts.append(lane)
-        with monkeypatch.context() as fault:
-            if locked or len(attempts) == 1:
-                fault.setattr(ex, "open_bounded_duckdb", busy)
-            return lookup(lane, symbol)
+    def burst(stream: Any, *args: Any) -> None:
+        if stream.drive.loop_ticks != 7:
+            return deliver(stream, *args)
+        assert closed
+        with patch.object(ex.duckdb, "connect", wraps=ex.duckdb.connect) as connect:
+            for _ in range(32):
+                deliver(stream, *args)
+            opens.append(connect.call_count)
 
-    monkeypatch.setattr(ex, "_symbol_has_owner_lineage", read)
+    monkeypatch.setattr(ex, "reconcile_closed_guards_for_reverse_and_reentry", handoff)
+    monkeypatch.setattr(tiers._P3Stream, "deliver", burst)
     sim, status = _drive_position(tmp_path, monkeypatch, "reverse")
-    assert len(attempts) >= 2
-    assert attempts[0].counters["reverse_lineage_read_deferred"] == 1
-    assert bool(status["pending_reverse_queue"]) is locked
-    assert tiers._position_qty(sim, "NVDA") == (0 if locked else -1)
+    ((lane, queued),) = closed
+    assert opens == [0]
+    assert queued == (["NVDA"] if eligible else [])
+    assert not status["pending_reverse_queue"]
+    assert tiers._position_qty(sim, "NVDA") == (-1 if eligible else 0)
+    assert lane.counters.get("reverse_lineage_unread", 0) == int(unread)
+    warnings = [line for line in caplog.messages if "reverse_lineage_unread" in line]
+    if not unread:
+        assert not warnings
+        if eligible:
+            assert status["reentry_cooldown_blocks_total"] >= 32
+        return
+    assert warnings == [f"reverse_lineage_unread {lane.account} NVDA, owner history unreadable"]
+    sim.reset_call_log()
+    for expected in (1, 0):
+        farm, fresh = tiers._live_farm(tmp_path / "live" / "manifests", sim)
+        positions = ex.runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+        assert not ex.restore_guards(farm, positions, now_utc=sim.now)
+        assert fresh.counters.get("reverse_restart_dropped", 0) == expected
+    assert (
+        sum("restart dropped reverse for NVDA (journalled" in line for line in caplog.messages) == 1
+    )
+    assert all(call.kind == "read" for call in sim.calls())
 
 
 @pytest.mark.parametrize("code", ["M", "D", "2", ""])

@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-22T22:05:50Z",
+        "measured_at": "2026-12-23T02:05:10Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5227,8 +5227,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
                 "[TRADING_STATUS_HALTED]"
             ),
-            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_retry[False]",
-            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_retry[True]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[no history]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[other]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[owner]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[readable]",
             "tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync",
             "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse 2]",
             "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse D]",
@@ -5307,6 +5309,13 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[candidate]",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[decision]",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[flatten]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-False]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-True-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[off-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-False]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-True-None]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[climax]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[flip]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[peak]",
@@ -9047,7 +9056,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item1184_scan_generation.py::test_live_entry_status"
             " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
             " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
-            " tests/test_item1184_scan_generation.py::test_live_reverse_lineage_retry"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff"
             " tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync"
             " tests/test_item1184_scan_generation.py::test_live_running_reverse"
             " tests/test_item1184_scan_generation.py::test_live_signal_print"
@@ -9061,6 +9070,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item851_trim_close.py::test_funded_restart_closed_reverse"
             " tests/test_item851_trim_close.py::test_funded_restart_new_flip"
             " tests/test_item851_trim_close.py::test_funded_restart_rebuild"
+            " tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff"
             " tests/test_item851_trim_close.py::test_funded_reverse_rebuild"
             " tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
             " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
@@ -9068,12 +9078,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "1c453a7752bbe5d4823fd32b31ffa9e5cc811d9270477e0126a051dd96257632",
-        "delta_pairs_sha256": "64ad69cad09a709f23727554d3968fe94c655cd09f8b55406dec6fc0d9702430",
+        "junit_xml_sha256": "b435f829e2449657866c290ba7e3ce34dbc3e5b82829df962dea49a5137de541",
+        "delta_pairs_sha256": "0ee1e23aa250d0d7dfdcf27261e359ef6207c8da519ffbf88efafe69347f981f",
     },
-    "pair_count": 10855,
-    "pairs_sha256": "8d5469f5db2a22584c519c069d86f17022fa77417334e4ce2f1985f1c255afc4",
-    "provenance_sha256": "2cd6feaab546eb481206760c298219bd68a68c3c53a153b9560aa7443821725f",
+    "pair_count": 10864,
+    "pairs_sha256": "9ec522f39467592cefdd0366a5bccab3173846fee7d33e832584725776f62b43",
+    "provenance_sha256": "fc3b2250d5777d51f6e142c758c218e03e55d8358fed5d09aabdb0b03d868583",
 }
 
 

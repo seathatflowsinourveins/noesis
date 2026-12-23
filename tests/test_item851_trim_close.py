@@ -123,6 +123,52 @@ def test_real_reverse_still_queues(
         assert pending[_SYM].entry_authority == "OWNER_LINEAGE"
 
 
+@pytest.mark.parametrize(
+    "switch, explicit, history",
+    [
+        ("off", False, None),
+        ("micro", False, None),
+        ("scaled", False, None),
+        ("micro", True, None),
+        ("scaled", True, None),
+        ("micro", False, False),
+        ("scaled", False, False),
+    ],
+)
+def test_funded_reverse_origin_on_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    switch: str,
+    explicit: bool,
+    history: bool | None,
+) -> None:
+    farm, sim, guard = _position(tmp_path, "LONG", funded=True)
+    guard.flatten_first_climax_reverse(_PRICE, "RTH", now_utc=_NOW)
+    assert guard.reconcile_reverse_decision is None
+    tag = (
+        execution._format_micro_live_origin
+        if switch == "micro"
+        else execution._format_confidence_scaled_live_origin
+    )
+    if explicit:
+        guard.entry_origin = tag("TREND_ALIGNED_LONG")
+        guard.entry_authority = "OPERATOR_CONFIRMED"
+    monkeypatch.setattr(execution, "is_live_micro_1share_enabled", lambda: switch == "micro")
+    monkeypatch.setattr(
+        execution, "is_live_dynamic_confidence_sizing_enabled", lambda: switch == "scaled"
+    )
+    monkeypatch.setattr(execution, "_symbol_has_owner_lineage", lambda lane, symbol: history)
+    pending = _fill_and_close(farm, sim, guard)
+    lost = history is None and not explicit
+    assert bool(pending) is not lost
+    assert guard.lane.counters.get("reverse_lineage_unread", 0) == int(lost)
+    assert sum("reverse_lineage_unread" in line for line in caplog.messages) == int(lost)
+    if pending:
+        assert pending[_SYM].entry_authority == "OPERATOR_CONFIRMED"
+        assert pending[_SYM].reverse_origin == tag("DIRECT_SHORT_ETB")
+
+
 def test_funded_trim_live_execution_off(tmp_path: Path) -> None:
     farm, sim, guard = _position(tmp_path, "LONG", funded=True)
     _trim(farm, guard)

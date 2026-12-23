@@ -20181,10 +20181,6 @@ class PendingReverseCandidate:
         }
 
 
-class _AwaitingOwnerLineage(PendingReverseCandidate):
-    """In-memory only. Admission must confirm the source after a failed ledger read."""
-
-
 @dataclass(frozen=True)
 class RapidReentryCooldown:
     """Per-symbol asymmetric rapid re-entry cooldown recorded on confirmed guard close."""
@@ -20631,18 +20627,12 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         if is_live_lane and prev_guard.entry_origin == _UNRESOLVED_ADOPTION_ORIGIN:
             continue
         owner_route = _symbol_has_owner_lineage(prev_guard.lane, sym) if is_live_lane else False
-        candidate_type = PendingReverseCandidate
-        if owner_route is None and prev_guard.entry_authority == "OWNER_LINEAGE":
-            counters = prev_guard.lane.counters
-            key = "reverse_lineage_read_deferred"
-            counters[key] = counters.get(key, 0) + 1
-            candidate_type = _AwaitingOwnerLineage
-            owner_route = True  # Keep the owner route pending verification on a fresh tick.
+        # A switch can supply a fallback only after a confirmed negative history read.
         is_conf_scaled_guard = is_live_lane and (
             is_confidence_scaled_live_origin(prev_guard.entry_origin)
             or (
                 not is_micro_live_origin(prev_guard.entry_origin)
-                and not owner_route
+                and owner_route is False
                 and is_live_dynamic_confidence_sizing_enabled()
             )
         )
@@ -20651,10 +20641,15 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             and not is_conf_scaled_guard
             and (
                 is_micro_live_origin(prev_guard.entry_origin)
-                or (not owner_route and is_live_micro_1share_enabled())
+                or (owner_route is False and is_live_micro_1share_enabled())
             )
         )
         if is_live_lane and not owner_route and not is_micro_guard and not is_conf_scaled_guard:
+            if owner_route is None:
+                counters = prev_guard.lane.counters
+                key = "reverse_lineage_unread"
+                counters[key] = counters.get(key, 0) + 1
+                LOG.warning("%s %s %s, owner history unreadable", key, prev_guard.lane.account, sym)
             continue
         if is_conf_scaled_guard and not is_live_dynamic_confidence_sizing_enabled():
             continue
@@ -20712,7 +20707,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         reconcile_rev_meta = (
             dict(raw_reconcile_meta) if isinstance(raw_reconcile_meta, Mapping) else None
         )
-        pending_reverses[rev_sym] = candidate_type(
+        pending_reverses[rev_sym] = PendingReverseCandidate(
             source_symbol=sym,
             source_side=prev_guard.side,
             source_client_id=prev_guard.client_id,
@@ -20760,8 +20755,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
                 else None
             ),
         )
-        if candidate_type is PendingReverseCandidate:
-            _write_reverse_queue(prev_guard.lane, pending_reverses[rev_sym])
+        _write_reverse_queue(prev_guard.lane, pending_reverses[rev_sym])
         enqueued_reverses.append(rev_sym)
 
     return {
@@ -20889,10 +20883,6 @@ def admit_pending_reverse_on_tick(
 
     # Strict flatten-first check: never permit simultaneous opposing legs.
     src_sym = pending_rev.source_symbol
-    if isinstance(pending_rev, _AwaitingOwnerLineage) and not _symbol_has_owner_lineage(
-        farm.lanes[pending_rev.source_account or pending_rev.preferred_account], src_sym
-    ):
-        return False, "HOLD_LIVE_LINEAGE_UNRESOLVED"
     lock_snap = farm.symbol_lock.snapshot()
     if sym in guards or src_sym in guards or sym in lock_snap or src_sym in lock_snap:
         return False, "NOT_CONFIRMED_FLAT"
