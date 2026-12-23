@@ -4749,7 +4749,14 @@ def test_a_calculation_that_fails_is_a_refusal_and_the_program_goes_on(
         ticks=14,
         constants={"_scan_merit_hold": spy},
     )
-    assert len(shared) == 15 and all(held[0] == _NOT_CALCULATED for _, held in shared)
+    rebuilt = [held for result, held in shared if result is None]
+    assert len(rebuilt) == 15 and all(held[0] == _NOT_CALCULATED for held in rebuilt)
+    # A name that waited is asked once more when the scan's result is there, and refused again.
+    assert all(
+        held[0] in {"HOLD_ENTRY_CHECK_FAILED", "HOLD_TIER_NOT_GRANTED"}
+        for result, held in shared
+        if result is not None
+    )
     assert sim.mutating_call_count == 0 and run.status["status"] == "STOPPED"
     assert run.status["supervision_faults"]["reconcile"] == 0
     failed = [r for r in caplog.records if "Key A not" in r.getMessage()]
@@ -4768,48 +4775,273 @@ def test_a_calculation_that_fails_is_a_refusal_and_the_program_goes_on(
         assert hold(lane, result, "LONG", NOW) == ("HOLD_ENTRY_CHECK_FAILED", False, None)
 
 
-@pytest.mark.usefixtures("no_live_broker_access")
-def test_a_granted_approval_admits_no_new_name_through_the_rebuild_yet(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The safe side of Item 1643, first part, held on purpose.
+def _settled(_ctx: Any = None) -> None:
+    assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
 
-    The rebuild that starts the calculation cannot have its result, so every name is refused as
-    not calculated for that scan, and nothing looks at it again when the approval arrives. The
-    part that lets the names wait must land before new live entries are ever switched on.
-    """
+
+def _ready_to_buy(ctx: SimpleNamespace) -> None:
+    lane = ctx.farm.lanes[tiers._LIVE_ACCOUNT]
+    account = lane.trading_client.get_account()
+    lane.margin_snapshot = execution.conviction.extract_broker_margin_snapshot(account)
+
+
+def _waiting_run(
+    root: Path, monkeypatch: pytest.MonkeyPatch, script: dict[int, Any], **kwargs: Any
+) -> tuple[SimpleNamespace, _KeyA, Any]:
+    """LONG is approved, the opt-in is given, and the scan's one name waits for the result."""
     _small_thresholds(monkeypatch)
-    _long_earned(tmp_path)
+    _long_earned(root)
     key_a = _KeyA()
-    granted: list[bool] = []
-    leg_merit = execution.evaluate_live_tier3_leg_merit
+    key_a.gate.clear()
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    steps: dict[int, Callable[[SimpleNamespace], Any]] = {
+        tick: functools.partial(step, key_a) for tick, step in script.items()
+    }
+    options: dict[str, Any] = {"movers": ("NVDA",), "opt_in": True, "sim": sim} | kwargs
+    try:
+        run = _supervise(root, key_a, steps, **options)
+    finally:
+        key_a.gate.set()  # no blocked calculation is left for the next test
+    _settled()
+    return run, key_a, sim
 
-    def spy(*args: Any, **kwargs: Any) -> Any:
-        result = leg_merit(*args, **kwargs)
-        granted.append(result[0])
-        return result
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize("new_scan", [False, True])
+def test_an_approval_after_the_rebuild_admits_its_name_in_the_same_scan_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_scan: bool
+) -> None:
+    """End to end through ``refresh()`` and ``handle()``: the name waits, is admitted, trades."""
+    orders: list[int] = []
 
     def trade(ctx: SimpleNamespace) -> None:
-        assert _until(lambda: len(granted) == 2 and not key_a.active)
-        for symbol in _MOVERS:
-            ctx.sip.deliver(symbol, "100.00")
+        _ready_to_buy(ctx)
+        ctx.sip.deliver("NVDA", "100.00")
+        orders.append(len(ctx.farm.lanes[tiers._LIVE_ACCOUNT].trading_client.calls("submit_order")))
 
-    sim = tiers._live_sim(session="RTH")
-    run = _supervise(
-        tmp_path,
-        key_a,
-        {4: trade, 6: trade},
-        opt_in=True,
-        sim=sim,
-        constants={"evaluate_live_tier3_leg_merit": spy},
+    def waits(key_a: _KeyA, ctx: SimpleNamespace) -> None:
+        assert _until(lambda: key_a.active == 1)
+        trade(ctx)  # not a candidate yet: its trade does nothing under the lock
+        if new_scan:
+            _new_scan(tmp_path, "NVDA")
+
+    def result(key_a: _KeyA, _ctx: Any) -> None:
+        # The result of the first scan. A second scan, if any, has been rebuilt by now.
+        key_a.gate.set()
+        if new_scan:
+            key_a.gate = threading.Event()  # and the second scan's own takes longer
+            assert _until(lambda: not key_a.active)
+        else:
+            _settled()
+
+    def after(key_a: _KeyA, ctx: SimpleNamespace) -> None:
+        trade(ctx)
+        key_a.gate.set()
+        _settled()
+
+    script = {3: waits, 6: result, 8: after, 10: lambda _key_a, ctx: trade(ctx)}
+    run, key_a, sim = _waiting_run(tmp_path, monkeypatch, script)
+    if new_scan:
+        assert len(key_a.threads) == 2
+        assert orders[:2] == [0, 0] and orders[2] >= 1  # only on the second scan's own result
+    else:
+        assert len(key_a.threads) == 1
+        assert orders[0] == 0 and orders[1] >= 1
+    (entry, *_) = sim.calls("submit_order")
+    assert entry.payload["symbol"] == "NVDA" and int(entry.payload["qty"]) == 1
+    assert "NVDA" not in run.status["entry_holds"]
+
+
+def _hold_symbol(ctx: SimpleNamespace) -> None:
+    ctx.farm.symbol_lock.reconcile({"NVDA": tiers._LIVE_ACCOUNT})
+
+
+def _trip_breaker(ctx: SimpleNamespace) -> None:
+    ctx.farm.lanes[tiers._LIVE_ACCOUNT].breaker.tripped = True
+
+
+def _unverify(ctx: SimpleNamespace) -> None:
+    ctx.farm.lanes[tiers._LIVE_ACCOUNT].equity_verified_at = None
+
+
+_CHANGED: dict[str, tuple[Callable[[SimpleNamespace], None], str]] = {
+    "nothing": (lambda _ctx: None, "NONE"),
+    "locked": (_hold_symbol, "SYMBOL_LOCKED"),
+    "breaker": (_trip_breaker, "NO_AVAILABLE_LANE"),
+    "equity": (_unverify, "HOLD_LIVE_EQUITY_UNVERIFIED"),
+    "guard": (
+        lambda ctx: ctx.guards.setdefault("NVDA", ctx.guards["HELD"]),
+        "ALREADY_OPEN_GUARD",
+    ),
+    "session": (lambda _ctx: None, "SESSION_MISMATCH"),
+    "opposing": (lambda _ctx: None, "OPPOSING_INVERSE_PAIR_CONFLICT"),
+    "feedback": (lambda _ctx: None, "COMPOUNDING_BLEED_QUARANTINE"),
+    "refused": (lambda _ctx: None, "HOLD_TIER_NOT_GRANTED"),
+    "failed": (lambda _ctx: None, "HOLD_ENTRY_CHECK_FAILED"),
+}
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize("case", list(_CHANGED))
+def test_a_waiting_name_is_settled_by_what_is_true_when_its_result_arrives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    change, expected = _CHANGED[case]
+    seen: dict[str, Any] = {}
+    armed, asked_again = False, 0
+    conflict = execution.find_opposing_inverse_pair_conflict
+    feedback = execution.evaluate_symbol_feedback_gate
+    session = {"now": "RTH"}
+
+    def arrive(key_a: _KeyA, ctx: SimpleNamespace) -> None:
+        nonlocal armed
+        assert _until(lambda: key_a.active == 1)
+        change(ctx)
+        armed = True
+        if case == "session":
+            session["now"] = "AFTER_HOURS"
+        if case == "refused":
+            real = merit.evaluate_promotion_state_with_freshness
+
+            def without_live(evidence_dir: Path, **asked: Any) -> Any:
+                asked["live_evidence"] = None
+                return real(evidence_dir, **asked)
+
+            key_a.answer = without_live
+        if case == "failed":
+            key_a.answer = mock.Mock(side_effect=OSError("synthetic"))
+        key_a.gate.set()
+        _settled()
+
+    def look(_key_a: _KeyA, ctx: SimpleNamespace) -> None:
+        seen["subscribed"] = "NVDA" in ctx.drive.ever_subscribed
+
+    def opposing(symbol: str, *args: Any, **kwargs: Any) -> Any:
+        hit = armed and case == "opposing" and symbol == "NVDA"
+        return "NVDS" if hit else conflict(symbol, *args, **kwargs)
+
+    def gate(*args: Any, **kwargs: Any) -> Any:
+        nonlocal asked_again
+        asked_again += armed and args[1] == "NVDA"
+        return feedback(*args, **kwargs) | (
+            {"allowed": False} if armed and case == "feedback" else {}
+        )
+
+    classifier = tiers._session_classifier
+    monkeypatch.setattr(
+        tiers, "_session_classifier", lambda _session: lambda ns: classifier(session["now"])(ns)
     )
-    assert granted == [True, False]  # LONG is approved, SHORT is not
-    assert _holds(run)[-1] == dict.fromkeys(sorted(_MOVERS), _NOT_CALCULATED)
-    rotation = run.status["next_mover_rotation_queue"]
-    assert {(row["hold_reason"], row["actionable_now"]) for row in rotation} == {
-        (_NOT_CALCULATED, False)
-    }
+    sim = tiers._live_sim(session="RTH")
+    if case == "guard":
+        sim.set_price("HELD", "100")
+        sim.open_position("HELD", 10, "100")
+    run, _, _ = _waiting_run(
+        tmp_path,
+        monkeypatch,
+        {4: arrive, 6: look},
+        sim=sim,
+        cadence=3600.0,
+        constants={
+            "find_opposing_inverse_pair_conflict": opposing,
+            "evaluate_symbol_feedback_gate": gate,
+        },
+    )
+    (queued,) = run.status["next_mover_rotation_queue"]
+    assert (queued["hold_reason"], queued["actionable_now"]) == (expected, expected == "NONE")
+    assert seen["subscribed"] is (case in {"nothing", "guard"})  # a held name needs its prices
+    if expected.startswith("HOLD_"):
+        assert run.status["entry_holds"] == {"NVDA": expected}
+    else:
+        assert run.status["entry_holds"] == {}
+    assert asked_again == 1  # a settled name does not come back by itself
+    detail = run.status["hold_reason_detail"]
+    assert (detail == {}) if expected == "NONE" else (detail["NVDA"]["reason"] == expected)
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize(
+    "case", ["too_old", "deferred", "replaced", "calibration", "pass_failed", "settling_fails"]
+)
+def test_a_name_does_not_wait_past_what_its_rebuild_was_worth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A stale, deferred or replaced scan, a lost calibration and a failed pass admit nobody."""
+    scan_file = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+    scan: list[bytes] = []
+    faults: list[Exception] = []
+    fresh = execution.PAPER_SCANNER_BAR_FRESHNESS_SECS
+    limits = {"allows": True}
+    deferred: list[str] = []
+
+    def lose(key_a: _KeyA, ctx: SimpleNamespace) -> None:
+        assert _until(lambda: key_a.active == 1)
+        if case == "too_old":
+            monkeypatch.setattr(execution, "PAPER_SCANNER_BAR_FRESHNESS_SECS", 0.0)
+        elif case == "calibration":
+            limits["allows"] = False
+            path = tmp_path / "manifests" / tiers._TCA_MANIFEST
+            path.write_text(path.read_text("utf-8") + " ", encoding="utf-8")
+        elif case == "deferred":
+            _new_scan(tmp_path, "NVDA")
+            limits["allows"] = False
+        elif case == "replaced":
+            _new_scan(tmp_path, "AMD")  # NVDA is no longer in it
+        elif case == "settling_fails":
+            faults.append(RuntimeError("synthetic"))  # once, when the name is settled
+        else:
+            scan.append(scan_file.read_bytes())
+            scan_file.unlink()
+
+    def back(key_a: _KeyA, _ctx: Any) -> None:
+        # Whatever it was is over (a deferred scan still waits), and then the result arrives.
+        monkeypatch.setattr(execution, "PAPER_SCANNER_BAR_FRESHNESS_SECS", fresh)
+        limits["allows"] = case != "deferred"
+        for content in scan:
+            scan_file.write_bytes(content)
+        key_a.gate.set()
+        _settled()
+
+    constants: dict[str, Any] = {}
+    if case == "calibration":
+        real = execution.evaluate_cost_calibration_detail
+        constants["evaluate_cost_calibration_detail"] = lambda *a, **k: (
+            real(*a, **k) if limits["allows"] else (False, "SYNTHETIC")
+        )
+    if case == "deferred":
+        slots = execution._take_last_class_rebuild_slots
+
+        def room(farm: Any, per_lane: int, what: str, *args: Any, **kwargs: Any) -> bool:
+            if limits["allows"]:
+                return slots(farm, per_lane, what, *args, **kwargs)
+            deferred.append(what)
+            return False
+
+        constants["_take_last_class_rebuild_slots"] = room
+    if case == "settling_fails":
+        feedback = execution.evaluate_symbol_feedback_gate
+
+        def gate(*args: Any, **kwargs: Any) -> Any:
+            if faults:
+                raise faults.pop()
+            return feedback(*args, **kwargs)
+
+        constants["evaluate_symbol_feedback_gate"] = gate
+    subscribed: list[bool] = []
+
+    def look(_key_a: _KeyA, ctx: SimpleNamespace) -> None:
+        subscribed.append("NVDA" in ctx.drive.ever_subscribed)
+
+    # A second scan's own calculation starts after the first and has ended by the tenth tick.
+    script = {4: lose, 6: back, 8: lambda *_: _settled(), 10: look}
+    run, _, sim = _waiting_run(tmp_path, monkeypatch, script, constants=constants)
+    assert subscribed == [False] and not faults
+    assert (deferred != []) is (case == "deferred")
+    assert run.status["supervision_faults"]["reconcile"] == (case == "settling_fails")
     assert sim.mutating_call_count == 0
+    rotation = run.status["next_mover_rotation_queue"]
+    assert not [row for row in rotation if row["symbol"] == "NVDA" and row["actionable_now"]]
 
 
 @pytest.mark.usefixtures("no_live_broker_access")

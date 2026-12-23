@@ -22991,8 +22991,11 @@ def run_execution(
     entry_hold_changes: dict[str, int] = {}
     entry_capital_steps: dict[str, dict[str, Any]] = {}
     # Item 1643: Key A, calculated once per scan generation on a thread of its own with ``lock``
-    # free. ``done`` is the last result and the scan it was calculated for.
+    # free. ``done`` is the last result and the scan it was calculated for. The names a scan's
+    # rebuild refused only because it was not there yet wait in ``merit_waiting``: the entry of
+    # the rotation queue, the symbol, and what ``candidates`` would hold.
     scan_merit: dict[str, Any] = {"thread": threading.Thread(), "started": "", "done": ("", None)}
+    merit_waiting: list[tuple[dict[str, Any], str, Any]] = []
     asset_policy_cache: dict[Any, conviction.AssetMarginPolicy] = {}
     asset_meta_cache: dict[tuple[str, str], tuple[float, Any]] = {}
     latest_ws_rows: dict[str, dict[str, Any]] = {}
@@ -23336,6 +23339,48 @@ def run_execution(
                 thread.start()
             except RuntimeError as exc:
                 LOG.error("Key A not started, its scan admits no autonomous entry: %r", exc)
+
+    def settle_waiting_names(now: datetime) -> None:
+        """Move the approved names into ``candidates``; give the others the reason they get.
+
+        Once a tick with ``lock`` held; nothing is read from a broker or a ledger.
+        """
+        if not merit_waiting or current_scan_merit() is None:
+            return
+        session, sides = current_session(), _collect_open_symbol_sides(farm, guards=guards)
+        for queued, sym, candidate in merit_waiting:
+            lane, row, side, origin = candidate
+            held, _, _ = _live_entry_hold(
+                lane, sym, "AUTONOMOUS_ENTRY", side=side, origin=origin, now_utc=now
+            )
+            opposing = find_opposing_inverse_pair_conflict(sym, side, sides) is not None
+            feedback = evaluate_symbol_feedback_gate(
+                evidence_dir,
+                sym,
+                lane_account=lane.account,
+                environment="LIVE",
+                **paper_side_kwargs(resolve_feedback_side_strict(side)),
+            )
+            changed = {  # what the rebuild tested and can have changed since
+                "SESSION_MISMATCH": row["session"] != session,
+                "ALREADY_OPEN_GUARD": sym in guards or sym in pending_reverses,
+                "SYMBOL_LOCKED": sym in farm.symbol_lock.snapshot(),
+                "OPPOSING_INVERSE_PAIR_CONFLICT": opposing,
+                "NO_AVAILABLE_LANE": not lane.daily_breaker_allows_entry(),
+                "COMPOUNDING_BLEED_QUARANTINE": feedback.get("allowed") is not True,
+            }
+            reason = next((why for why, hit in changed.items() if hit), "NONE")
+            if held:
+                reason = entry_holds[sym]
+            elif reason == "NONE":
+                candidates.setdefault(sym, candidate)
+                if not queued["reentry_eligible"]:
+                    reason = "REENTRY_COOLDOWN_ACTIVE"
+            queued.update(hold_reason=reason, actionable_now=reason == "NONE")
+            detail = hold_reason_detail.pop(sym, {})
+            if reason != "NONE":
+                hold_reason_detail[sym] = detail | {"reason": reason}
+        merit_waiting.clear()
 
     def _live_entry_hold(
         lane: AlpacaPaperLane,
@@ -24641,6 +24686,7 @@ def run_execution(
         candidates.clear()
         ibkr_candidates.clear()
         paper_candidates.clear()
+        merit_waiting.clear()
         entry_holds.clear()
         hold_reason_detail.clear()
         next_mover_rotation_queue.clear()
@@ -24747,6 +24793,7 @@ def run_execution(
             candidates.clear()
             ibkr_candidates.clear()
             paper_candidates.clear()
+            merit_waiting.clear()
             entry_holds.clear()
             hold_reason_detail.clear()
             next_mover_rotation_queue.clear()
@@ -24778,6 +24825,7 @@ def run_execution(
             if not calibration_ok:
                 candidates.clear()
                 paper_candidates.clear()
+                merit_waiting.clear()
                 report("TCA_RECALIBRATION_REQUIRED")
             if completed_generation == scan_generation:
                 # This generation's pass is done, so a tick that failed since (a lost race on
@@ -24828,6 +24876,7 @@ def run_execution(
         candidates.clear()
         ibkr_candidates.clear()
         paper_candidates.clear()
+        merit_waiting.clear()
         entry_holds.clear()
         hold_reason_detail.clear()
         next_mover_rotation_queue.clear()
@@ -25533,6 +25582,10 @@ def run_execution(
                         reason=entry_holds.get(sym, "HOLD_TIER_NOT_GRANTED"),
                         actionable=False,
                     )
+                    if entry_holds.get(sym) == HOLD_LIVE_MERIT_NOT_CALCULATED:
+                        meta = {"_decisive_decision": decisive_row, "_mtf_sync_doc": mtf_sync_doc}
+                        waits = (lane, target | meta, side, origin)
+                        merit_waiting.append((next_mover_rotation_queue[-1], sym, waits))
                     continue
                 _append_rotation(
                     row,
@@ -27977,6 +28030,12 @@ def run_execution(
                             LOG.exception("Paper reconciliation failed")
                             abandon_reconcile_pass(exc)
                         start_scan_merit()
+                        try:
+                            settle_waiting_names(datetime.now(UTC))
+                        except Exception:
+                            merit_waiting.clear()
+                            supervision_faults["reconcile"] += 1
+                            LOG.exception("Waiting names not settled; none of them is admitted")
                         if (
                             reconcile_health["status"] != reported_reconcile_status
                             or stream_sync_health["status"] != reported_stream_sync_status

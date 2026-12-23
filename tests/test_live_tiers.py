@@ -1428,13 +1428,7 @@ def test_property_no_unauthorised_entry_reaches_submit_order(
         assert run.hold_site == "no candidate" and run.status["entry_holds"] == {}
     elif not supervisor_grant_at_build:
         assert run.hold_site == "candidate build"
-        # With the opt-in given the merit decides, and the rebuild that starts its calculation
-        # does not have it yet (Item 1643). An inverse ETF belongs to no leg: no merit is asked.
-        assert run.status["entry_holds"] == {
-            run.symbol: execution.HOLD_LIVE_MERIT_NOT_CALCULATED
-            if opt_in and run.symbol == "NVDA"
-            else "HOLD_TIER_NOT_GRANTED"
-        }
+        assert run.status["entry_holds"] == {run.symbol: "HOLD_TIER_NOT_GRANTED"}
     else:
         assert run.hold_site == "before submit"
         assert run.status["entry_holds"] == {
@@ -1588,10 +1582,11 @@ class _SupervisorDrive:
     """Drives ``run_execution`` deterministically: prints go out after the candidate build.
 
     It stands in for the two market-data streams and for the supervisor loop's ``wait``. The
-    loop refreshes, and builds its candidates, between two ``wait`` calls, so the second call
-    means one refresh is complete. Only then, and once the scan's Key A calculation beside the
-    loop is done (Item 1643), does the active feed deliver the scripted prints; when its ``run``
-    returns, the supervisor stops.
+    loop refreshes, and builds its candidates, between two ``wait`` calls. On live the names
+    that need Key A wait for its calculation beside the loop (Item 1643) and are settled on the
+    tick after it, so a whole tick without a calculation means the candidates are complete. Only
+    then does the active feed deliver the scripted prints; when its ``run`` returns, the
+    supervisor stops.
     """
 
     def __init__(
@@ -1605,6 +1600,7 @@ class _SupervisorDrive:
         self.prints = prints
         self.now_utc = now_utc
         self.loop_ticks = 0
+        self.quiet_ticks = 0
         self.candidates_built = threading.Event()
         self.prints_delivered = threading.Event()
         self.ever_subscribed: set[str] = set()
@@ -1615,7 +1611,8 @@ class _SupervisorDrive:
         del timeout  # the supervisor's 1 s tick, shortened so that a drive takes milliseconds
         self.loop_ticks += 1
         calculating = any("run_scan_merit" in thread.name for thread in threading.enumerate())
-        if self.loop_ticks >= 2 and not calculating:
+        self.quiet_ticks = 0 if calculating or self.loop_ticks < 2 else self.quiet_ticks + 1
+        if self.quiet_ticks >= 2:
             self.candidates_built.set()
         return futures_wait(futures, timeout=0.005, return_when=return_when)
 
@@ -2063,8 +2060,8 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
     assert handles["paper_only"] is False and handles["live_execution_enabled"] is False
     assert list(shipped.status["rate_budget_live_rpm"]["per_account"]) == [_LIVE_ACCOUNT]
 
-    # 2. Opt-in given and equity verified, or equity unverified: still held. The merit decides
-    #    then, and the rebuild that starts its calculation does not have it yet (Item 1643).
+    # 2. Opt-in given and equity verified, or equity unverified: still held, since no leg has
+    #    merit yet. The opt-in shows in the stamps and nowhere else.
     held_cases: tuple[tuple[str, dict[str, Any]], ...] = (
         ("opted-in", {"opt_in": True, "lineage_enabled": True}),
         ("unverified", {"opt_in": True, "equity_verified": False}),
@@ -2074,11 +2071,7 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
         held = _drive_live_supervisor(tmp_path / case, **kwargs)
         _assert_live_supervisor_held_quietly(held)
         assert held.hold_site == "candidate build"
-        assert held.status["entry_holds"] == {
-            "NVDA": execution.HOLD_LIVE_MERIT_NOT_CALCULATED
-            if kwargs["opt_in"]
-            else "HOLD_TIER_NOT_GRANTED"
-        }
+        assert held.status["entry_holds"] == {"NVDA": "HOLD_TIER_NOT_GRANTED"}
     #    An overnight SHORT goes to the inverse ETF, which belongs to no leg: the merit is not
     #    asked, so the reason is the old one, at the candidate build and before the submit.
     for grant in (False, True):
