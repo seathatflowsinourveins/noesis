@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import tempfile
+import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -169,6 +170,32 @@ def no_live_broker_access(monkeypatch: pytest.MonkeyPatch) -> Iterator[LiveBroke
         pytest.fail(
             "non-loopback socket connect attempted: " + ", ".join(guard.blocked_connects),
         )
+
+
+def join_last_closes() -> None:
+    """Wait for the scanner's background SIP answers. A scan itself never does."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("last-close"):
+            thread.join(10)
+            assert not thread.is_alive()
+
+
+@pytest.fixture
+def last_closes_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt in for a scan between 20:00 and 21:00 New York whose fakes answer at once.
+
+    A real request gives the background answers a head start. An instant fake does not, so
+    without this the test would depend on which thread runs first.
+    """
+    from tier0_sota.live.scanner import ExtremeMoverScanner
+
+    request = ExtremeMoverScanner._request_last_closes
+
+    def answered(self: ExtremeMoverScanner, *args: Any) -> None:
+        request(self, *args)
+        join_last_closes()
+
+    monkeypatch.setattr(ExtremeMoverScanner, "_request_last_closes", answered)
 
 
 @pytest.fixture(autouse=True)

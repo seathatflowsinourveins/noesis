@@ -125,6 +125,7 @@ def test_wrong_daily_session():
     assert rule.evidence(OffDay())["ssr_status"] == "unknown"
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_overnight_reference(tmp_path, monkeypatch):
     received = []
     original = scan.ExtremeMoverScanner._ssr_evidence

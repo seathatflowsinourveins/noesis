@@ -2158,6 +2158,7 @@ def _make_ts_bar(ts: datetime, open_px: float, close_px: float, vol: float) -> S
     )
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_scanner_same_session_overnight_rvol_without_rth_dilution(tmp_path: Path) -> None:
     from datetime import timedelta
 
@@ -2228,6 +2229,7 @@ def test_scanner_same_session_overnight_rvol_without_rth_dilution(tmp_path: Path
     assert by_sym["TQQQ"]["annual_borrow_rate"] == 0.0
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_overnight_universe_seeding_discovers_boats_leaders() -> None:
     from datetime import timedelta
 
@@ -3244,6 +3246,7 @@ def test_confirmed_tv_preset_quote_freshness_uses_post_fetch_clock(
             )
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_scanner_trf_block_separation_exchange_and_overnight_core3_regime() -> None:
     from datetime import timedelta
 
@@ -8579,6 +8582,7 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
     assert bf_by_sym["SOXS"]["extreme_mover_eligible"] is True
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_proxy(
     tmp_path: Path,
     subtests: pytest.Subtests,
@@ -9470,6 +9474,7 @@ def test_execution_transition_flushes_and_nonblocking_valkey_pubsub() -> None:
         closed_pub.close()
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_overnight_scanner_backfills_96h_regime_warmup_without_polluting_session_bars() -> None:
     from datetime import timedelta
 
@@ -9557,6 +9562,7 @@ def test_overnight_scanner_backfills_96h_regime_warmup_without_polluting_session
     assert by_sym["NVDA"]["intraday_window_pct"] == pytest.approx(expected_nvda_bmv)
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_early_session_causal_mean_true_range_initializes_natr_under_14_bars() -> None:
     from datetime import timedelta
 
@@ -9891,6 +9897,7 @@ def test_overnight_scanner_core3_regime_tolerates_sparse_boats_spy_gap_up_to_10m
     assert doc_stale["macro_regime"]["regime_basis"] == "insufficient_benchmarks"
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_overnight_unanimous_green_tape_reconciles_to_bull_not_neutral(tmp_path: Path) -> None:
     """Unanimous green benchmarks + non-fading intraday + falling VIXY must resolve BULL (+1)."""
     from datetime import timedelta

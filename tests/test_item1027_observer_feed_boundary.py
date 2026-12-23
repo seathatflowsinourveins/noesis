@@ -293,6 +293,7 @@ def test_observer_boundary_is_missing_data_to_execution(
     assert all(not sim.calls("submit_order") for sim in sims)
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_boundary_writes_nothing_until_first_closed_bar(tmp_path: Path, monkeypatch):
     from tier0_sota.live import all_market_sector_ranker as ranker
 

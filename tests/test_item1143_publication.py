@@ -28,6 +28,7 @@ RANKED = ranker.LIVE_5PILLAR_PARQUET_FILENAME
 BOARD = ranker.LIVE_SECTOR_BOARD_PARQUET_FILENAME
 GET = "/tier0/finos-all-market-5pillar"
 NOW = datetime(2026, 12, 8, 1, 1, tzinfo=UTC)
+pytestmark = pytest.mark.usefixtures("last_closes_in_time")
 
 
 @pytest.fixture

@@ -16,19 +16,13 @@ import requests
 from tests import test_ibkr_paper_native_submitter as ibkr
 from tests import test_scanner_feedback_policy_snapshot as fixtures
 from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.conftest import join_last_closes
 
 from tier0_sota.live import paper_farm, scanner
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 BOATS, SIP = scanner.DataFeed.BOATS, scanner.DataFeed.SIP
 TUESDAY = {"day": "2026-12-22", "prior_day": "2026-12-21"}  # 20:32 is Monday evening.
-
-
-def _join() -> None:
-    for thread in threading.enumerate():
-        if thread.name.startswith("last-close"):
-            thread.join(10)
-            assert not thread.is_alive()
 
 
 def _bars(snapshot: Any, **changes: Any) -> None:
@@ -90,13 +84,14 @@ def _scan(
                     if not trade:
                         snap.latest_trade = None
                 if sip not in {"late", "after the sweep"}:
-                    _join()
+                    join_last_closes()
             return out
 
         def history(req):
             if sip == "after the sweep":
                 release.set()
-                _join()
+            if sip != "late":
+                join_last_closes()
             return minutes(req)
 
         data.get_stock_snapshot, data.get_stock_bars = snapshots, history
@@ -105,7 +100,7 @@ def _scan(
             return original(replace(self, observer=cycle) if observer else self, **scan_kwargs)
         finally:
             release.set()
-            _join()
+            join_last_closes()
 
     monkeypatch.setattr(scanner.ExtremeMoverScanner, "scan", scan)
     doc, bars = fixtures._session_document(tmp_path, monkeypatch, clock, **(TUESDAY | kwargs))
@@ -246,7 +241,7 @@ def test_optional_failure_does_not_reach_a_required_stage(monkeypatch):
 
         def required():
             sc._request_last_closes(["TWIN"], arrived)
-            _join()
+            join_last_closes()
 
         cycle.call("discover", 10, required)
     assert cycle.status == {"discover": "ok"} and not arrived
@@ -332,7 +327,7 @@ def test_each_missing_name_is_asked_once_in_pages():
     names = [f"S{i:04d}" for i in range(2500)]
     arrived: dict[str, Any] = {"S0000": None}
     sc._request_last_closes(names, arrived)
-    _join()
+    join_last_closes()
     assert sorted(map(len, pages)) == [499, 1000, 1000]
     assert sorted(sym for page in pages for sym in page) == names[1:]
     # The client's raw answers resolve like its typed ones.
@@ -341,7 +336,7 @@ def test_each_missing_name_is_asked_once_in_pages():
     assert found is not None and found[1:] == (7, 1)
     sc._request_last_closes(names, arrived)
     sc._request_last_closes(names, None)
-    _join()
+    join_last_closes()
     assert len(pages) == 3
 
 
@@ -360,7 +355,7 @@ def test_snapshot_radar_uses_the_same_base(tmp_path):
             )
             _bars(snap, close=100)
         if req.feed == BOATS:
-            _join()
+            join_last_closes()
         return out
 
     data.get_stock_snapshot = snapshots
