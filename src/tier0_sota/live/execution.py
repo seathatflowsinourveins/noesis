@@ -14,6 +14,9 @@ import math
 import os
 import queue
 import re
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -17086,6 +17089,7 @@ def execute_house_money_pyramid_tranche(
     evidence_dir: Path | None = None,
     manifest_dir: Path | None = None,
     entry_authority: EntryAuthority = "AUTONOMOUS",
+    scan_merit: Mapping[str, Any] | None = None,
     unprotected_shares_count: int = 0,
     entry_hold_held: bool = False,
     coverage_snapshot: Mapping[str, Any] | None = None,
@@ -17206,13 +17210,8 @@ def execute_house_money_pyramid_tranche(
     capital_step: dict[str, Any] | None = None
     if lane.environment == "LIVE":
         if authority == "AUTONOMOUS":
-            ev_dir = evidence_dir or lane.manifest_dir
-            mf_dir = manifest_dir or lane.manifest_dir
             leg = guard.side
-            leg_merit, merit_detail = evaluate_live_tier3_leg_merit(
-                ev_dir, mf_dir, leg, now_utc=now_utc
-            )
-            hold_reason = lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=leg_merit)
+            hold_reason, leg_merit, merit_detail = _scan_merit_hold(lane, scan_merit, leg, now_utc)
             if hold_reason is not None:
                 return _blocked(hold_reason)
             capital_step = _extract_valid_capital_step(merit_detail, leg)
@@ -17652,6 +17651,23 @@ def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool:
 
 LIVE_PROMOTION_STATE_FILENAME = "live_promotion_state.json"
 LIVE_PROMOTION_EVIDENCE_FILENAME = "live_promotion_live_evidence.json"
+HOLD_LIVE_MERIT_NOT_CALCULATED = "HOLD_LIVE_MERIT_NOT_CALCULATED"
+# Item 1643: the calculation process. The kernel ends it with its parent (PR_SET_PDEATHSIG), and
+# merit.py is loaded without the package's own imports, so no broker or data client is there.
+_PROMOTION_PROCESS = """
+import ctypes, datetime, importlib.util, json, os, pathlib, sys
+os.nice(19)
+ctypes.CDLL(None).prctl(1, 9)
+parent, source, root, now, prior, live = json.load(sys.stdin)
+if os.getppid() != parent:
+    sys.exit("the main program is gone")
+sys.path.insert(0, source)
+package = importlib.util.find_spec("tier0_sota.live")
+sys.modules[package.name] = importlib.util.module_from_spec(package)
+from tier0_sota.live.merit import evaluate_promotion_state_with_freshness as evaluate
+asked = {"now_utc": datetime.datetime.fromisoformat(now), "prior_state": prior}
+json.dump(evaluate(pathlib.Path(root), live_evidence=live, **asked), sys.stdout)
+"""
 
 
 def _read_optional_json_object(path: Path) -> dict[str, Any] | None:
@@ -17664,6 +17680,62 @@ def _read_optional_json_object(path: Path) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _evaluate_promotion_apart(
+    running: dict[str, Any], evidence_dir: Path, **asked: Any
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The evaluation in a process of its own (Item 1643): its Python work would hold up every
+    thread here, ``lock`` or not. It gets this source tree, no environment and no descriptor but
+    its pipes; ``running`` lets the supervisor kill it. Raises on anything but a sound answer."""
+    paths = [str(Path(live_merit.__file__).parents[2]), str(evidence_dir.absolute())]
+    now, prior = asked["now_utc"], asked["prior_state"]
+    question = json.dumps([os.getpid(), *paths, now.isoformat(), prior, asked["live_evidence"]])
+    pipe, command = subprocess.PIPE, [sys.executable, "-I", "-c", _PROMOTION_PROCESS]
+    with (
+        tempfile.TemporaryDirectory(prefix="tier0-scan-merit-") as tmp,
+        subprocess.Popen(  # noqa: S603
+            command, stdin=pipe, stdout=pipe, stderr=pipe, env={"TMPDIR": tmp}, text=True
+        ) as child,
+    ):
+        running["child"] = child
+        try:
+            out, err = child.communicate(question, timeout=PAPER_SCANNER_BAR_FRESHNESS_SECS)
+        finally:
+            child.kill()
+    if child.returncode != 0:
+        raise RuntimeError(f"exit {child.returncode}: {err.strip()[-200:]}")
+    state, record = json.loads(out)
+    prior_sha = None if prior is None else live_merit._canonical_sha256(prior)
+    if (
+        not record["record_sha256"] == state["record_sha256"] == live_merit._record_digest(record)
+        or (record["prior_state_sha256"], record["computed_at"]) != (prior_sha, now.isoformat())
+        or any(live_merit._prior_leg(state, leg, now).problem for leg in live_merit.LEGS)
+    ):
+        raise ValueError("malformed answer")
+    return state, record
+
+
+def _scan_merit_hold(
+    lane: AlpacaPaperLane, scan_merit: Mapping[str, Any] | None, leg: str, now_utc: datetime
+) -> tuple[str | None, bool, dict[str, Any] | None]:
+    """``(hold reason, merit, detail)`` of an autonomous entry by the scan's one Key A result.
+
+    None (not calculated) is refused under a name of its own, unless the lane refuses whatever
+    the merit is. An approval must still be in date at ``now_utc``."""
+    try:
+        if scan_merit is None:
+            reason = lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=False)
+            if not reason or (reason == "HOLD_TIER_NOT_GRANTED" and lane.live_execution_enabled):
+                reason = HOLD_LIVE_MERIT_NOT_CALCULATED
+            return reason, False, None
+        merit, detail = scan_merit[leg]
+        merit = merit is True and live_merit.live_entry_leg_merit(
+            detail["state"], detail["record"], leg, now_utc=now_utc
+        )
+        return lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=merit), merit, detail
+    except Exception:
+        return "HOLD_ENTRY_CHECK_FAILED", False, None
+
+
 def evaluate_live_tier3_leg_merit(
     evidence_dir: Path,
     live_manifest_dir: Path,
@@ -17672,25 +17744,24 @@ def evaluate_live_tier3_leg_merit(
     now_utc: datetime | None = None,
     thresholds: live_merit.LivePromotionThresholds | None = None,
     persist_demotion: bool = True,
+    shared: tuple[Callable[..., Any], dict[str, Any] | None, Any, Any] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Evaluate Key A per-leg paper merit & demotion latch via ``tier0_sota.live.merit``.
 
     Fail-closed on any missing, stale, or malformed evidence or promotion state. When a
     previously ``PROMOTED`` leg decays into ``DEMOTED``, the latched state is atomically
-    persisted to ``live_manifest_dir / live_promotion_state.json``.
+    persisted to ``live_promotion_state.json``. ``shared`` is one evaluation made for both legs.
     """
     now = now_utc or datetime.now(UTC)
     state_path = live_manifest_dir / LIVE_PROMOTION_STATE_FILENAME
     live_ev_path = live_manifest_dir / LIVE_PROMOTION_EVIDENCE_FILENAME
-    prior_state = _read_optional_json_object(state_path)
-    live_evidence = _read_optional_json_object(live_ev_path)
-    next_state, record = live_merit.evaluate_promotion_state_with_freshness(
-        evidence_dir,
-        prior_state=prior_state,
-        live_evidence=live_evidence,
-        now_utc=now,
-        thresholds=thresholds,
-    )
+    if shared is None:
+        evaluate = live_merit.evaluate_promotion_state_with_freshness
+        prior = _read_optional_json_object(state_path)
+        live = _read_optional_json_object(live_ev_path)
+        asked = {"prior_state": prior, "live_evidence": live, "now_utc": now}
+        shared = (evaluate, prior, *evaluate(evidence_dir, **asked, thresholds=thresholds))
+    evaluate, prior_state, next_state, record = shared
     has_merit = live_merit.live_entry_leg_merit(
         next_state, record, leg, now_utc=now, thresholds=thresholds
     )
@@ -17723,7 +17794,7 @@ def evaluate_live_tier3_leg_merit(
                 if current_disk == prior_state:
                     return next_state
                 cur_live_ev = _read_optional_json_object(live_ev_path)
-                cur_next, _ = live_merit.evaluate_promotion_state_with_freshness(
+                cur_next, _ = evaluate(
                     evidence_dir,
                     prior_state=current_disk,
                     live_evidence=cur_live_ev,
@@ -22919,6 +22990,9 @@ def run_execution(
     entry_holds: dict[str, str] = {}
     entry_hold_changes: dict[str, int] = {}
     entry_capital_steps: dict[str, dict[str, Any]] = {}
+    # Item 1643: Key A, calculated once per scan generation on a thread of its own with ``lock``
+    # free. ``done`` is the last result and the scan it was calculated for.
+    scan_merit: dict[str, Any] = {"thread": threading.Thread(), "started": "", "done": ("", None)}
     asset_policy_cache: dict[Any, conviction.AssetMarginPolicy] = {}
     asset_meta_cache: dict[tuple[str, str], tuple[float, Any]] = {}
     latest_ws_rows: dict[str, dict[str, Any]] = {}
@@ -23225,6 +23299,44 @@ def run_execution(
                 return None
         return None
 
+    def current_scan_merit() -> Mapping[str, Any] | None:
+        """Key A of both legs for the scan that counts now; None until it is calculated."""
+        generation, legs = scan_merit["done"]
+        newest = (cached_scan_doc or {}).get("generated_at_utc")
+        age = _scan_age_seconds(newest, datetime.now(UTC))
+        if age is None or not 0 <= age < PAPER_SCANNER_BAR_FRESHNESS_SECS:
+            return None
+        return legs if generation == scan_generation == newest else None
+
+    def run_scan_merit(generation: str) -> None:
+        """Key A of both legs from one evaluation, each lapse persisted; ``lock`` is not held."""
+        legs: dict[str, Any] = {}  # a leg without a result has failed its check
+        try:
+            now = datetime.now(UTC)
+            evaluate = functools.partial(_evaluate_promotion_apart, scan_merit)
+            prior = _read_optional_json_object(manifest_dir / LIVE_PROMOTION_STATE_FILENAME)
+            live = _read_optional_json_object(manifest_dir / LIVE_PROMOTION_EVIDENCE_FILENAME)
+            answer = evaluate(evidence_dir, prior_state=prior, live_evidence=live, now_utc=now)
+            for leg in live_merit.LEGS:
+                legs[leg] = evaluate_live_tier3_leg_merit(
+                    evidence_dir, manifest_dir, leg, now_utc=now, shared=(evaluate, prior, *answer)
+                )
+        except Exception as exc:  # noqa: BLE001
+            if not halt.is_set():
+                LOG.error("Key A not calculated, its scan admits no autonomous entry: %r", exc)
+        scan_merit["done"] = (generation, legs)
+
+    def start_scan_merit() -> None:
+        """Start Key A of the claimed scan: one at a time, once per scan. ``lock`` is held."""
+        wanted = is_live and scan_merit["started"] != scan_generation
+        if wanted and not scan_merit["thread"].is_alive():
+            thread = threading.Thread(target=run_scan_merit, args=(scan_generation,), daemon=True)
+            scan_merit.update(started=scan_generation, thread=thread)
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                LOG.error("Key A not started, its scan admits no autonomous entry: %r", exc)
+
     def _live_entry_hold(
         lane: AlpacaPaperLane,
         sym: str,
@@ -23238,7 +23350,7 @@ def run_execution(
 
         ``intent`` None is a reverse / re-entry candidate: on live it is checked against the
         DuckDB owner-lineage resolver (``entry_authority IN ('OWNER_ADOPTED', 'OWNER_LINEAGE')``).
-        ``AUTONOMOUS_ENTRY`` evaluates Key A via ``evaluate_live_tier3_leg_merit`` fail-closed.
+        ``AUTONOMOUS_ENTRY`` takes Key A from ``current_scan_merit`` fail-closed.
         A paper lane is never held here.
         """
         if lane.environment != "LIVE":
@@ -23278,11 +23390,12 @@ def run_execution(
                         if side is not None and origin is not None
                         else (side if side in live_merit.LEGS else None)
                     )
-                    if merit_leg is not None:
-                        resolved_merit, merit_detail = evaluate_live_tier3_leg_merit(
-                            evidence_dir, manifest_dir, merit_leg, now_utc=now_utc
-                        )
-                reason = lane.entry_hold_reason(intent, leg_merit=resolved_merit)
+                if merit_leg is not None:
+                    reason, resolved_merit, merit_detail = _scan_merit_hold(
+                        lane, current_scan_merit(), merit_leg, now_utc or datetime.now(UTC)
+                    )
+                else:
+                    reason = lane.entry_hold_reason(intent, leg_merit=False)
             except Exception:
                 reason = "HOLD_ENTRY_CHECK_FAILED"
             if reason is None and intent == "AUTONOMOUS_ENTRY" and resolved_merit:
@@ -25633,6 +25746,7 @@ def run_execution(
                             coverage_snapshot=coverage_summary,
                             entry_hold_held=bool(entry_hold["held"]),
                             entry_authority=guard.entry_authority,
+                            scan_merit=current_scan_merit(),
                             macro_regime=guard.macro_regime,
                             conviction_score=guard.conviction_score,
                             realized_vol_annual=guard.realized_vol_annual,
@@ -27862,6 +27976,7 @@ def run_execution(
                             supervision_faults["reconcile"] += 1
                             LOG.exception("Paper reconciliation failed")
                             abandon_reconcile_pass(exc)
+                        start_scan_merit()
                         if (
                             reconcile_health["status"] != reported_reconcile_status
                             or stream_sync_health["status"] != reported_stream_sync_status
@@ -28120,6 +28235,8 @@ def run_execution(
                         future.result()
             finally:
                 halt.set()
+                if "child" in scan_merit:
+                    scan_merit["child"].kill()
                 for stream in (*streams.values(), *update_streams.values()):
                     try:
                         stream.stop()

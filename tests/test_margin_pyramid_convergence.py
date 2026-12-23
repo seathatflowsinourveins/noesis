@@ -823,6 +823,7 @@ def test_capital_ladder_enforcement_and_exemptions(tmp_path: pathlib.Path) -> No
     from tests.test_live_tiers import (
         _MEASURED_TCA_RECEIPT,
         _FreshQuotes,
+        _key_a_here,
         _live_sim,
         _scan_with_one_mover,
         _seed_closed_round_trip,
@@ -893,19 +894,18 @@ def test_capital_ladder_enforcement_and_exemptions(tmp_path: pathlib.Path) -> No
                 inv[acct] = {p.symbol: p for p in ln.trading_client.get_all_positions()}
             return inv
 
-        def fake_merit(
-            _ev: pathlib.Path, _mf: pathlib.Path, leg: str, **_kw: Any
-        ) -> tuple[bool, dict[str, Any]]:
-            return True, {
-                "leg": leg,
-                "merit": True,
-                "state": {"legs": {leg: {"capital_step": step_obj}}},
-            }
+        def granted(
+            lane: pf.AlpacaPaperLane, _scan_merit: Any, leg: str, _now: datetime
+        ) -> tuple[str | None, bool, dict[str, Any]]:
+            # As if the scan's one Key A result were there and approved both legs (Item 1643).
+            hold = lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=True)
+            return hold, True, {"state": {"legs": {leg: {"capital_step": step_obj}}}}
 
         with (
             mock.patch.object(execution, "build_live_venue_coordinator", build_coord),
             mock.patch.object(execution, "refresh_accounts", refresh_accts),
-            mock.patch.object(execution, "evaluate_live_tier3_leg_merit", fake_merit),
+            mock.patch.object(execution, "_scan_merit_hold", granted),
+            mock.patch.object(execution, "_evaluate_promotion_apart", _key_a_here),
             mock.patch.object(execution, "wait", drive.wait),
             mock.patch.object(execution, "_atomic_write_json", drive.write_json),
             mock.patch.object(
@@ -1146,6 +1146,7 @@ def test_rth_house_money_pyramid_e2e_wash_safe_and_live_gated(tmp_path: pathlib.
     live_res_no_merit = execution.execute_house_money_pyramid_tranche(
         live_lane,
         lguard,
+        scan_merit={"LONG": (False, {}), "SHORT": (False, {})},
         session="RTH",
         now_utc=live_sim.now,
         quote_price=Decimal("103.00"),
