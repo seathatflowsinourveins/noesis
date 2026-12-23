@@ -36,7 +36,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -3726,6 +3726,10 @@ class Guard:
     regime_flip_generations: int = 0
     regime_flip_since: datetime | None = None
     regime_flip_flatten: bool = False
+    # Item 1645: the last regime the scanner could confirm (None: none in this process), and
+    # where the flip stood when the scans it cannot confirm began.
+    regime_flip_known: int | None = None
+    regime_flip_unknown: _UnknownRegime | None = None
     trigger_cause: str = ""
     gain_protect_counted: bool = False
     strategy_assignment: PaperLaneEntryPlan | None = None
@@ -10308,6 +10312,15 @@ class Guard:
             self.lane.counters["reverses"] += 1
 
 
+class _UnknownRegime(NamedTuple):
+    """A guard's flip as the last confirmed scan left it (Item 1645)."""
+
+    began: datetime  # the first scan with an unknown regime
+    generations: int
+    since: datetime | None
+    row_armed: bool = False  # the name's own row has armed the exit since then
+
+
 def guard_should_flatten_for_flip(
     guard: Guard,
     *,
@@ -10373,6 +10386,7 @@ def apply_regime_flip_policy(
     already_applied: set[str] | None = None,
     defer_live_arming: bool = False,
     lane_positions: Mapping[str, list[Any]] | None = None,
+    regime_known: bool = True,
 ) -> list[str]:
     """Regime-flip flatten for one scan generation (R7); returns ``"<symbol>:<ACTION>"`` tags.
 
@@ -10386,6 +10400,12 @@ def apply_regime_flip_policy(
     set is withdrawn, provided no exit order has been sent. A trigger that came from the
     flatten request alone is withdrawn with it, so the stop-coverage reconciler puts the
     resting stop back. A flatten set by the peak-climax reverse is never touched here.
+
+    With ``regime_known`` false (Item 1645) the market neither counts nor ends a flip. The
+    name's own row, read in a neutral market, still counts. When it stops flipping, the guard
+    goes back to where the last known scan left it, or to zero if the market had no part in
+    that. After more than ``engine.REGIME_FLIP_MIN_SECONDS`` of unknown scans, a count the row
+    is not adding to begins again. An exit that was armed before stays armed.
 
     ``already_applied`` holds the client ids of the guards this generation was applied to
     (Item 835). The policy counts generations, so a generation that is applied on its first
@@ -10412,6 +10432,7 @@ def apply_regime_flip_policy(
                 generation_utc=generation_utc,
                 defer_live_arming=defer_live_arming,
                 actions=actions,
+                regime_known=regime_known,
             ):
                 deferred.append(guard.client_id)
     finally:
@@ -10502,16 +10523,42 @@ def _apply_regime_flip_to_guard(
     generation_utc: datetime,
     defer_live_arming: bool,
     actions: list[str],
+    regime_known: bool,
 ) -> bool:
     """One guard's step of ``apply_regime_flip_policy``; True if its decision is deferred."""
+    if not regime_known:
+        market_regime = 0
+    known = regime_known or session == "CLOSED"  # a closed session ends any flip
     guard.adverse_macro_regime = int(market_regime)
     live = guard.lane.environment == "LIVE"
-    if not guard_should_flatten_for_flip(
+    flips = guard_should_flatten_for_flip(
         guard, market_regime=market_regime, rows=rows, session=session
+    )
+    gap = guard.regime_flip_unknown
+    if (
+        gap is not None
+        and gap.generations == guard.regime_flip_generations
+        and (generation_utc - gap.began).total_seconds() > engine.REGIME_FLIP_MIN_SECONDS
     ):
-        guard.regime_flip_generations = 0
-        guard.regime_flip_since = None
-        if not guard.regime_flip_flatten:
+        guard.regime_flip_generations, guard.regime_flip_since = 0, None
+        gap = gap._replace(generations=0, since=None)
+    if known:
+        guard.regime_flip_known, gap = int(market_regime), None
+    elif gap is None:
+        gap = _UnknownRegime(generation_utc, guard.regime_flip_generations, guard.regime_flip_since)
+    guard.regime_flip_unknown = gap
+    if not flips:
+        # With the regime unknown, a flip the last known regime would keep has not ended.
+        last = guard.regime_flip_known
+        kept = gap
+        if gap is not None and not (
+            last is None
+            or guard_should_flatten_for_flip(guard, market_regime=last, rows=rows, session=session)
+        ):
+            guard.regime_flip_unknown, kept = gap._replace(generations=0, since=None), None
+        guard.regime_flip_generations = kept.generations if kept is not None else 0
+        guard.regime_flip_since = kept.since if kept is not None else None
+        if not guard.regime_flip_flatten or (kept is not None and not kept.row_armed):
             return False
         if guard.last_exit_submit_mono > 0.0 or not guard.reverse_flatten:
             guard.regime_flip_flatten = False
@@ -10563,6 +10610,8 @@ def _apply_regime_flip_to_guard(
             return False
     guard._set_reverse_flatten()
     guard.regime_flip_flatten = True
+    if gap is not None:
+        guard.regime_flip_unknown = gap._replace(row_armed=True)
     actions.append(f"{sym}:REGIME_FLIP_FLATTEN")
     return False
 
@@ -18668,6 +18717,8 @@ def _merge_guard_runtime_state(
     guard.regime_flip_generations = int(prev.regime_flip_generations)
     guard.regime_flip_since = prev.regime_flip_since
     guard.regime_flip_flatten = bool(prev.regime_flip_flatten)
+    guard.regime_flip_known = prev.regime_flip_known
+    guard.regime_flip_unknown = prev.regime_flip_unknown
     guard.trigger_cause = prev.trigger_cause
     if not guard.entry_origin and prev.entry_origin:
         guard.entry_origin = prev.entry_origin
@@ -23765,6 +23816,7 @@ def run_execution(
             already_applied=flip_applied["guards"],
             defer_live_arming=deferred,
             lane_positions=lane_positions,
+            regime_known=doc["macro_regime"].get("regime_known", True) is True,
         )
         for guard in guards.values():
             if (
