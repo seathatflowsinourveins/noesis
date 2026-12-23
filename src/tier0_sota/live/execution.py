@@ -8141,9 +8141,7 @@ class Guard:
             self.adverse_below_entry_ticks = 0
             return False
         long = self.side == "LONG"
-        opposing_regime = self.adverse_macro_regime is not None and (
-            (long and self.adverse_macro_regime < 0) or (not long and self.adverse_macro_regime > 0)
-        )
+        opposing_regime = _market_against(self, self.adverse_macro_regime)
         if self._early_below_entry_v1_eligible():
             fill_px = self._filled_entry_price()
             if fill_px is None:
@@ -10321,6 +10319,21 @@ class _UnknownRegime(NamedTuple):
     row_armed: bool = False  # the name's own row has armed the exit since then
 
 
+def _market_against(guard: Guard, regime: int | None) -> bool:
+    """Whether a crash (-1) or a rise (1) is against the position; nothing else ever is.
+
+    A long in an inverse fund gains when the market falls, like a short in an ordinary name. A
+    short in one gains when it rises. A long whose plan asked for a short is an inverse fund
+    too, whatever its name.
+    """
+    long = guard.side == "LONG"
+    plan = guard.strategy_assignment.auto_leverage if guard.strategy_assignment else None
+    inverse = guard.symbol.strip().upper() in _INVERSE_HEDGE_SYMBOLS or (
+        long and plan is not None and plan.requested_side == "SHORT"
+    )
+    return regime == (-1 if long != inverse else 1)
+
+
 def guard_should_flatten_for_flip(
     guard: Guard,
     *,
@@ -10331,15 +10344,9 @@ def guard_should_flatten_for_flip(
     """Return True when live macro regime or scan route flips opposite an open managed guard."""
     if session == "CLOSED" or market_regime not in (-1, 0, 1):
         return False
+    if _market_against(guard, market_regime):
+        return True
     sym = guard.symbol.strip().upper()
-    auto_lev = guard.strategy_assignment.auto_leverage if guard.strategy_assignment else None
-    is_inverse = sym in _INVERSE_HEDGE_SYMBOLS or (
-        auto_lev is not None and auto_lev.requested_side == "SHORT" and guard.side == "LONG"
-    )
-    if market_regime == -1 and guard.side == "LONG" and not is_inverse:
-        return True
-    if market_regime == 1 and (guard.side == "SHORT" or (guard.side == "LONG" and is_inverse)):
-        return True
     row = rows.get(sym)
     if not row or not row.get("extreme_mover_eligible") or row.get("session") != session:
         return False

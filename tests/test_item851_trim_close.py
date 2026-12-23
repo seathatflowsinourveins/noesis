@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import pytest
@@ -849,6 +849,86 @@ def test_unknown_regime_ends_the_single_print_cut(
     assert prints == [True, False, True]
     _scan(guard, 180, None)
     assert guard.adverse_macro_regime == 0
+
+
+_HOLDINGS = pytest.mark.parametrize(
+    ("side", "symbol", "asked", "against"),
+    [
+        ("LONG", _SYM, None, -1),
+        ("SHORT", _SYM, None, 1),
+        ("LONG", "SQQQ", None, 1),
+        ("SHORT", "SQQQ", None, -1),
+        ("LONG", "TZA", None, 1),  # known only from the verified proxies
+        ("LONG", _SYM, "SHORT", 1),  # the plan asked for a short and got a fund
+        ("LONG", _SYM, "LONG", -1),
+        ("SHORT", _SYM, "SHORT", 1),
+    ],
+    ids=[
+        "long",
+        "short",
+        "inverse-long",
+        "inverse-short",
+        "proxy-long",
+        "long-for-short",
+        "plan-long",
+        "plan-short",
+    ],
+)
+
+
+def _ask(guard: execution.Guard, asked: str | None) -> None:
+    """Give the guard a plan whose opportunity asked for ``asked``."""
+    if asked is not None:
+        plan = SimpleNamespace(auto_leverage=SimpleNamespace(requested_side=asked))
+        guard.strategy_assignment = cast("pf.PaperLaneEntryPlan", plan)
+
+
+@_LANES
+@_HOLDINGS
+def test_market_against_the_position_flips_it(
+    tmp_path: Path, funded: bool, side: str, symbol: str, asked: str | None, against: int
+) -> None:
+    _, _, guard = _position(tmp_path, side, funded=funded, symbol=symbol)
+    _ask(guard, asked)
+    armed = {}
+    for block, regime in enumerate((-1, 0, 1, None)):
+        for second in (0, 90, 180):
+            _scan(guard, 1000 * block + second, regime)
+        armed[regime] = _flip(guard)[::2]
+        _scan(guard, 1000 * block + 270, 0)
+    assert armed == {r: (3, True) if r == against else (0, False) for r in (-1, 0, 1, None)}
+
+
+@_LANES
+@_HOLDINGS
+def test_prints_until_the_early_cut(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    funded: bool,
+    side: Literal["LONG", "SHORT"],
+    symbol: str,
+    asked: str | None,
+    against: int,
+) -> None:
+    monkeypatch.setenv(early._FLAG, "true")
+    lane = early._live_lane(tmp_path) if funded else early._paper_lane(tmp_path)
+    guard = early._guard(lane, side=side, symbol=symbol, non_noise_min_trail_pct=Decimal("0.001"))
+    _ask(guard, asked)
+    price, enough = early._mirror("99.88", side), 3 if funded else 2
+    prints = {}
+    for second, regime in enumerate((-1, 0, 1, None)):
+        _scan(guard, second, regime)
+        guard.adverse_below_entry_ticks = 0
+        prints[regime] = next(n for n in range(1, 9) if early._evaluate(guard, price))
+    assert prints == {r: 1 if r == against else enough for r in (-1, 0, 1, None)}
+
+
+def test_own_row_still_closes_an_inverse_short(tmp_path: Path) -> None:
+    """The row's route, not the market, still closes the short in a rise."""
+    _, _, guard = _position(tmp_path, "SHORT", symbol="SQQQ")
+    row = _row("SHORT", mtf_sync_state="")
+    assert _scan(guard, 0, 0, row) == "" and _scan(guard, 60, 1) == ""
+    assert _scan(guard, 120, 1, row) == "FLIP_FLATTEN"
 
 
 def _renew(

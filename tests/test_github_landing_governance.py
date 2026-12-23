@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T19:26:08Z",
+        "measured_at": "2026-12-23T20:24:24Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5387,8 +5387,73 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_item851_trim_close.py::test_live_restart_boundaries[withdrawn-False-]",
             "tests/test_item851_trim_close.py::test_live_restart_print_after_recovery",
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[inve"
+                "rse-long-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[inve"
+                "rse-long-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[inve"
+                "rse-short-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[inve"
+                "rse-short-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[long"
+                "-for-short-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[long"
+                "-for-short-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[long"
+                "-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[long"
+                "-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[plan"
+                "-long-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[plan"
+                "-long-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[plan"
+                "-short-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[plan"
+                "-short-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[prox"
+                "y-long-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[prox"
+                "y-long-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[shor"
+                "t-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[shor"
+                "t-paper]"
+            ),
             "tests/test_item851_trim_close.py::test_market_and_row_both_flip_and_one_ends[funded]",
             "tests/test_item851_trim_close.py::test_market_and_row_both_flip_and_one_ends[paper]",
+            "tests/test_item851_trim_close.py::test_own_row_still_closes_an_inverse_short",
             (
                 "tests/test_item851_trim_close.py::test_paper_row_flips_while_the_regime_is_unkno"
                 "wn[inverse]"
@@ -5401,6 +5466,37 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item851_trim_close.py::test_paper_row_flips_while_the_regime_is_unkno"
                 "wn[short]"
             ),
+            (
+                "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[inverse-long-f"
+                "unded]"
+            ),
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[inverse-long-paper]",
+            (
+                "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[inverse-short-"
+                "funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[inverse-short-"
+                "paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[long-for-short"
+                "-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[long-for-short"
+                "-paper]"
+            ),
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[long-funded]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[long-paper]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[plan-long-funded]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[plan-long-paper]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[plan-short-funded]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[plan-short-paper]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[proxy-long-funded]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[proxy-long-paper]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[short-funded]",
+            "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[short-paper]",
             "tests/test_item851_trim_close.py::test_rebuild_keeps_what_the_unknown_regime_needs",
             "tests/test_item851_trim_close.py::test_regime_field_of_the_scan_document",
             (
@@ -9212,14 +9308,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit"
             " tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out"
             " tests/test_item851_trim_close.py::test_unknown_regime_stretch_length"
+            " tests/test_item851_trim_close.py::test_market_against_the_position_flips_it"
+            " tests/test_item851_trim_close.py::test_own_row_still_closes_an_inverse_short"
+            " tests/test_item851_trim_close.py::test_prints_until_the_early_cut"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "81f9821b035b2d5bddbf4c7e380e7721b84d249ee75c797666707dc06b3007d8",
-        "delta_pairs_sha256": "e2ca491ecce5b537fbc97c8f2e43605a53a8792af12d39b3c7a5edf293b1b2a6",
+        "junit_xml_sha256": "9f77581a002e4707759344f428027a331c769061b748b930f2b7efab5953fab7",
+        "delta_pairs_sha256": "e018dc125dab13138d155755ab7d51add17dc797aea12c339ba5bff1ab6c8016",
     },
-    "pair_count": 10913,
-    "pairs_sha256": "da7e32b30a9a848bb420b4ec3bfb6c628da29a84f5a1d097f0b81c8f6489ccac",
-    "provenance_sha256": "808fa5dae6d6fc308fc736d6dd1de86b5fa957c3c2b4d04da86fd8626cf7202e",
+    "pair_count": 10946,
+    "pairs_sha256": "54eaf588e4ea2a3f52b66d3a2dd40ca81646c4b382a500e3687a0ff9404704a0",
+    "provenance_sha256": "123e0508e3c32391a6d82a3109dc9e99375562b76fe99ab9db10d14d25ffd15e",
 }
 
 
