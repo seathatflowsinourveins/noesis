@@ -8,6 +8,7 @@ ADDED_FIELDS = (
     "late_close_count",
     "regime_known",
     "regime_unknown_reason",
+    "adv20_not_arrived_capped_count",
 )
 
 

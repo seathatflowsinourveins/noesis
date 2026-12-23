@@ -2590,6 +2590,7 @@ def classify_symbol_liquidity_quality(
     raw_rpm_plan = row.get("lossless_1000rpm_plan")
     rpm_plan = raw_rpm_plan if isinstance(raw_rpm_plan, Mapping) else {}
     size_cap_pol = str(rpm_plan.get("size_cap_policy") or "").strip().upper()
+    adv20_not_arrived = "ADV20_NOT_ARRIVED" in size_cap_pol
     thin_prior_adv20 = bool(
         row.get("thin_prior_adv20") is True
         or (prior_adv20_shares is not None and prior_adv20_shares < Decimal("100000"))
@@ -2607,7 +2608,7 @@ def classify_symbol_liquidity_quality(
     if neg_edge:
         reasons.append("NEGATIVE_PREWALL_EDGE")
     if thin_prior_adv20:
-        reasons.append("THIN_PRIOR_ADV20")
+        reasons.append("ADV20_NOT_ARRIVED" if adv20_not_arrived else "THIN_PRIOR_ADV20")
     if spread_bps is not None and spread_bps > Decimal("18"):
         reasons.append("WIDE_SPREAD")
     if last_px is None or last_px < Decimal("10"):
@@ -2734,6 +2735,7 @@ def classify_symbol_liquidity_quality(
         "quality_scale": scale,
         "live_qty_cap_one": cap_one,
         "thin_prior_adv20": thin_prior_adv20,
+        "adv20_not_arrived": adv20_not_arrived,
         "last_price": last_px,
         "dollar_vol": dollar_vol,
         "spread_bps": spread_bps,
@@ -3196,7 +3198,15 @@ def evaluate_mtf_decisive_entry(
         environment=eff_env,
         **paper_side_kwargs(scoped_side),
     )
-    quality_tier = str(qual["symbol_quality_tier"])
+    points_tier = quality_tier = str(qual["symbol_quality_tier"])
+    if qual["adv20_not_arrived"]:  # This caps the size. It must not cost points and an entry.
+        points_tier = classify_symbol_liquidity_quality(
+            {**row, "lossless_1000rpm_plan": None},
+            manifest_dir=manifest_dir,
+            lane_account=eff_lane,
+            environment=eff_env,
+            **paper_side_kwargs(scoped_side),
+        )["symbol_quality_tier"]
 
     raw_upstream_disarm = row.get("disarm_reasons")
     upstream_disarm_all = [
@@ -3403,9 +3413,9 @@ def evaluate_mtf_decisive_entry(
     # 3. Symbol technical & liquidity quality (0..25; separate sizing weight from catalyst trigger)
     tech_pts = (
         Decimal("7")
-        if quality_tier == _QUALITY_TIER_1
+        if points_tier == _QUALITY_TIER_1
         else Decimal("5")
-        if quality_tier == _QUALITY_TIER_2
+        if points_tier == _QUALITY_TIER_2
         else Decimal("2")
     )
     spread_bps = qual["spread_bps"]
@@ -4978,6 +4988,26 @@ def _paper_entry_natr(
     )
 
 
+def paper_regime_view(doc: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return the scan as paper reads it. Only this function reads ``regime_known`` for paper.
+
+    An unconfirmed crash is regime 0, no crash and neutral labels. The suspicion limits size.
+    """
+    macro = doc.get("macro_regime")
+    if not isinstance(macro, Mapping) or macro.get("regime_known") is not False:
+        return doc
+    neutral = {"regime": 0, "crash_detected": False, "crash_suspected": True}
+    view = {**doc, "macro_regime": {**macro, **neutral}}
+    if isinstance(entries := doc.get("entries"), list):  # A malformed pool is refused later.
+        view["entries"] = [
+            {**row, **row["regime_neutral"]}
+            if isinstance(row, Mapping) and isinstance(row.get("regime_neutral"), Mapping)
+            else row
+            for row in entries
+        ]
+    return view
+
+
 def _paper_scanner_rows(
     doc: Mapping[str, Any],
     calibration: Mapping[str, float],
@@ -5003,6 +5033,7 @@ def _paper_scanner_rows(
         resolve_canonical_symbol_identity,
     )
 
+    doc = paper_regime_view(doc)
     _epoch_utc = datetime(1970, 1, 1, tzinfo=UTC)
     scan_time = _parse_strict_utc_iso(doc.get("generated_at_utc"))
     scan_time_invalid = scan_time is None
@@ -5880,6 +5911,8 @@ def _paper_scanner_rows(
             row["stress_vix_level"] = inferred_stress_vix
         if "crash_detected" in macro:
             row["crash_detected"] = macro["crash_detected"]
+        if "crash_suspected" in macro:
+            row["crash_suspected"] = macro["crash_suspected"]
 
     embedded_rank = doc.get("conviction_universe_rank")
     rank_raw: Any = embedded_rank
@@ -6766,6 +6799,7 @@ def resolve_lane_entry_plan(
     early_second_signal: conviction.EarlySecondBreakingPointSignal | None = None,
     rule612_boundary_observed: bool = False,
     leverage_ceiling: Decimal | None = None,
+    crash_suspected: bool = False,
     ibkr: IbkrPaperAdapter | None = None,
     ibkr_ready: bool = False,
     symbol_lock: CrossLaneSymbolLock | None = None,
@@ -6786,6 +6820,7 @@ def resolve_lane_entry_plan(
     Only a validated research signal authorizes leverage; ordinary entries keep lane sizing.
     ``rule612_boundary_observed`` can only restrict: it caps the plan like a Rule-612 crossing
     on ``early_second_signal`` does, for a crossing seen outside pre-wall evidence.
+    ``crash_suspected`` limits only the quantity, to what a crash would give the same leg.
     """
     if (
         os.environ.get("LIVE_EXECUTION_ENABLED", "false").lower() != "false"
@@ -7267,7 +7302,7 @@ def resolve_lane_entry_plan(
             return None
         trail = leverage.beta_scaled_trailing_pct
 
-    base_notional_cap = min(_DEC_ONE, notional)
+    base_risk_pct, base_notional_cap = risk_pct, min(_DEC_ONE, notional)
     if opportunity is not None and eff_signal is not None and fb_auto_lev_ok:
         raw_policy = row.get("asset_margin_policy")
         asset_pol = raw_policy if isinstance(raw_policy, conviction.AssetMarginPolicy) else None
@@ -7374,6 +7409,23 @@ def resolve_lane_entry_plan(
                 max_notional_pct=notional,
             )
         )
+    if crash_suspected and eff_signal is not None and fb_auto_lev_ok:
+        # A crash puts every opportunity in the scarce tier: half the risk and notional.
+        half = Decimal("0.50") if opportunity is not None else _DEC_ONE
+        crash = conviction.resolve_two_stage_auto_leverage(
+            eff_signal.model_copy(
+                update={
+                    "entry_price": limit,
+                    "equity_usd": equity,
+                    "desired_stop_price": stop,
+                    "crash_detected": True,
+                }
+            ),
+            prefer_etf_proxy=target != source,  # The leg is chosen. This only sizes it.
+            risk_per_trade_pct=base_risk_pct * half,
+            max_notional_pct=base_notional_cap * half,
+        )
+        qty = min(qty, max(1, crash.sized_shares))  # The suspicion alone refuses no entry.
     before_quality = qty
     qual_row = dict(row)
     if early_second_signal is not None:
@@ -7423,6 +7475,8 @@ def resolve_lane_entry_plan(
             dec_qual_tier = str(row_qual["symbol_quality_tier"])
         if row_qual["live_qty_cap_one"] and (
             (opportunity is not None and opportunity.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE")
+            or crash_suspected
+            or row_qual["adv20_not_arrived"]
             or row_qual["dilution_risk_flag"]
             or row_qual["rule612_boundary_crossed"]
             or (
@@ -12176,6 +12230,8 @@ class PaperFarmCoordinator:
         source = str(item.get("symbol") or "").strip().upper()
         if not source or item.get("extreme_mover_eligible") is False:
             return None
+        if item.get("crash_suspected") is True:
+            macro_regime = 0  # The row was read as neutral. Its caller may hold the scan's -1.
         eff_ibkr_ready = ibkr_ready and (session != "EARLY" or self.ibkr.submitter is not None)
         sig_session = "OVERNIGHT" if session == "EARLY" else session
         route_now_utc = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else None
@@ -12440,6 +12496,7 @@ class PaperFarmCoordinator:
             )
             if item.get("conviction_leverage_ceiling") is not None
             else None,
+            crash_suspected=item.get("crash_suspected") is True,
             ibkr=self.ibkr,
             ibkr_ready=eff_ibkr_ready,
             symbol_lock=self.symbol_lock,
@@ -12466,6 +12523,10 @@ class PaperFarmCoordinator:
                 )
             elif "natr_pct" not in raw.model_fields_set:
                 plan._natr["natr_width_source"] = "fixed_0.015"
+        if plan and item.get("crash_suspected") is True:  # Confirmed reads macro_regime -1.
+            plan = plan.model_copy(
+                update={"decisive_warnings": (*plan.decisive_warnings, "CRASH_SUSPECTED")}
+            )
         if plan and self.environment == "PAPER" and grand_opportunity is not None:
             raw_volume = merged_row.get("volume_breakpoint")
             volume = raw_volume if isinstance(raw_volume, Mapping) else {}

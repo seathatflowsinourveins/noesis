@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -28,6 +29,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, Literal
 from urllib.parse import urlparse
@@ -547,8 +549,8 @@ def _session_day(now: datetime) -> date:
 
 def _daily_bar_date(bar: Any) -> date | None:
     raw = _ga(bar, "timestamp")
-    stamp = _snapshot_time(raw)
     try:
+        stamp = _snapshot_time(raw)
         return stamp.astimezone(_NY_TZ).date() if stamp else _parse_iso_date_opt(raw)
     except OverflowError:  # The zero time of year 1 has no New York date.
         return None
@@ -561,8 +563,10 @@ class _SessionBase:
     splits: Mapping[str, Mapping[str, Any]]
     # SIP snapshots that arrived so far. None while the session's own feed is SIP.
     sip: Mapping[str, Any] | None = None
-    # SIP 20-day volumes that arrived so far. Unused while the session's own feed is SIP.
+    # SIP 20-day volumes that arrived so far, 0 where SIP has none. Unused in SIP hours.
     adv20: dict[str, float] = field(default_factory=dict)
+    # The names asked for one, and whether the sweep counts them as covered.
+    adv20_asked: dict[str, bool] = field(default_factory=dict)
 
     @classmethod
     def at(
@@ -2739,6 +2743,14 @@ def _compute_symbol_technicals(
     }
 
 
+def _crash_unconfirmed_reason(raw_intraday_regime: int, *daily: float | None) -> str | None:
+    """Name the daily moves without which the green tape rule could still turn a crash into 0."""
+    missing = [bm for bm, v in zip(CORE_REGIME_BENCHMARKS, daily, strict=True) if v is None]
+    if raw_intraday_regime != -1 or not missing or any(v is not None and v <= 0 for v in daily):
+        return None
+    return f"DAILY_MOVES_MISSING:{','.join(missing)}"
+
+
 def _reconcile_causal_macro_regime(
     *,
     raw_intraday_regime: int,
@@ -2778,12 +2790,6 @@ def _reconcile_causal_macro_regime(
         and soxx_daily_mv > 0.0
         and mean_daily >= 0.25
     )
-    missing = [
-        bm for bm, v in zip(CORE_REGIME_BENCHMARKS, daily_core_vals, strict=True) if v is None
-    ]
-    if raw_intraday_regime == -1 and missing and all(v is None or v > 0 for v in daily_core_vals):
-        # The green tape rule below could still turn this into 0.
-        return 0, "CRASH_UNCONFIRMED", f"DAILY_MOVES_MISSING:{','.join(missing)}"
     core_intraday_vals = (spy_intraday_mv, qqq_intraday_mv, soxx_intraday_mv)
     mean_intraday = sum(core_intraday_vals) / 3.0
     intraday_nonfading = min(core_intraday_vals) >= -0.05 and mean_intraday > 0.0
@@ -8464,7 +8470,8 @@ class ExtremeMoverScanner:
     ) -> dict[str, float]:
         """Load or batch-fetch split-adjusted 20-day median ADV cached per ET day and feed.
 
-        With `arrived` the request is optional, and what is known lands there at once.
+        With `arrived` the request is optional. What is known lands there at once, each page as
+        it comes, with 0 for a name that has no such volume. A failed page leaves its names out.
         """
         key = "adv20" if feed == DataFeed.SIP else f"adv20_{feed.value}"
         unique_syms = sorted({str(s).strip().upper() for s in syms if s and str(s).strip()})
@@ -8480,9 +8487,13 @@ class ExtremeMoverScanner:
                 cached = json.loads(cache_p.read_text(encoding="utf-8"))
                 if isinstance(cached, Mapping) and cached.get("ny_date") == ny_day:
                     day_file = dict(cached)
+                    late = now_utc.astimezone(_NY_TZ).hour >= 20
+                    if late and day_file.get("adv20_feed") != DataFeed.SIP.value:
+                        # An older program may have put the overnight feed's volumes there.
+                        day_file.pop("adv20", None)
                     cached_map = {
                         str(k).strip().upper(): _f(v, 0.0)
-                        for k, v in (cached.get(key) or {}).items()
+                        for k, v in (day_file.get(key) or {}).items()
                         if _f(v, 0.0) > 0.0
                     }
             except (OSError, ValueError, TypeError, AttributeError):
@@ -8514,7 +8525,7 @@ class ExtremeMoverScanner:
                         dc, req, budgeter=budgeter, optional=spare
                     )
                 except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
-                    if self.observer and arrived is None:
+                    if self.observer or arrived is not None:
                         raise
                     return {}
                 finally:
@@ -8529,14 +8540,7 @@ class ExtremeMoverScanner:
                     prior_vols: list[float] = []
                     prior_days: set[date] = set()
                     for bar in b_list:
-                        ts = _ga(bar, "timestamp")
-                        if ts is None:
-                            continue
-                        b_day = (
-                            ts.astimezone(_NY_TZ).date()
-                            if isinstance(ts, datetime)
-                            else (ts if isinstance(ts, date) else None)
-                        )
+                        b_day = _daily_bar_date(bar)
                         if b_day is None or b_day >= ny_date:
                             continue
                         v = _f(_ga(bar, "volume"), 0.0)
@@ -8550,11 +8554,25 @@ class ExtremeMoverScanner:
                             chunk_out[sym] = round(med, 2)
                 return chunk_out
 
+            def _fetch_page(batch: list[str]) -> dict[str, float]:
+                try:
+                    page = _fetch_adv_chunk(batch)
+                except Exception as exc:
+                    if arrived is None:
+                        raise
+                    LOG.warning(
+                        "20-day volumes unavailable for %d (%s)", len(batch), type(exc).__name__
+                    )
+                    return {}
+                if arrived is not None:
+                    arrived.update({sym: page.get(sym, 0.0) for sym in batch})
+                return page
+
             if len(chunks) == 1:
-                newly_fetched.update(_fetch_adv_chunk(chunks[0]))
+                newly_fetched.update(_fetch_page(chunks[0]))
             else:
                 with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
-                    for part in pool.map(_fetch_adv_chunk, chunks):
+                    for part in pool.map(_fetch_page, chunks):
                         newly_fetched.update(part)
 
             if newly_fetched:
@@ -8564,7 +8582,12 @@ class ExtremeMoverScanner:
                         cache_p.parent.mkdir(parents=True, exist_ok=True)
                         tmp = cache_p.with_name(f".{cache_p.name}.{key}.{os.getpid()}.tmp")
                         tmp.write_text(
-                            json.dumps({**day_file, "ny_date": ny_day, key: cached_map}) + "\n",
+                            json.dumps(
+                                day_file
+                                | {"ny_date": ny_day, key: cached_map}
+                                | ({"adv20_feed": feed.value} if key == "adv20" else {})
+                            )
+                            + "\n",
                             encoding="utf-8",
                         )
                         tmp.replace(cache_p)
@@ -8962,9 +8985,12 @@ class ExtremeMoverScanner:
                 record_rejection(sym, "NOT_NEWER_THAN_REJECTION")
 
         # Size needs the SIP volume at every hour. A ratio needs that of the session's own feed.
-        own_adv20 = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
+        own_adv20 = self._load_or_fetch_adv20(
+            sorted(adv_targets), now_utc, feed, None if base.sip is None else {}
+        )
         adv20_map = own_adv20 if base.sip is None else {}
         if base.sip is not None:
+            base.adv20_asked.update(dict.fromkeys(adv_targets, False))
             pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="last-close")
             pool.submit(
                 self._load_or_fetch_adv20, list(adv_targets), now_utc, DataFeed.SIP, base.adv20
@@ -9098,6 +9124,8 @@ class ExtremeMoverScanner:
                 continue
             if adv20_val is not None and adv20_val > 0.0:
                 adv20_covered_count += 1
+            if sym in base.adv20_asked:
+                base.adv20_asked[sym] = True
 
             stage = _classify_mover_stage(daily_pct, tod_rvol)
             is_large_cap_liquid = bool(rec.get("is_large_cap_liquid"))
@@ -10128,6 +10156,9 @@ class ExtremeMoverScanner:
             soxx_intraday_mv=soxx_intraday_mv,
             vix_proxy_daily_pct=vix_proxy_daily_pct,
         )
+        regime_unknown_reason = _crash_unconfirmed_reason(
+            raw_intraday_regime, spy_daily_mv, qqq_daily_mv, soxx_daily_mv
+        )
         market_indicator_mtf_sync = compute_market_indicator_mtf_sync(
             bars_map,
             cutoff_utc=last_open,
@@ -10219,8 +10250,14 @@ class ExtremeMoverScanner:
                     )
                 cands[symbol]["volume"] = total if known else 0.0
             arrived_adv20 = dict(base.adv20)
-            for symbol in arrived_adv20.keys() & sweep_snap_meta.keys():
-                sweep_snap_meta[symbol]["adv_20"] = round(arrived_adv20[symbol], 0)
+            for symbol in base.adv20_asked.keys() & sweep_snap_meta.keys():
+                adv20 = arrived_adv20.get(symbol)
+                sweep_snap_meta[symbol].update(
+                    adv_20=round(adv20, 0) if adv20 else None,
+                    adv_20_status="NOT_ARRIVED"
+                    if adv20 is None
+                    else ("ARRIVED" if adv20 else "NO_VOLUME"),
+                )
             for row in (*full_market_top, *early_stage_top, *full_qualifying_capture):
                 snap_row = admitted_snapshots.get(row["symbol"], {})
                 for key in (
@@ -10230,12 +10267,14 @@ class ExtremeMoverScanner:
                     "daily_volume",
                     "dollar_vol",
                     "adv_20",
+                    "adv_20_status",
                 ):
                     if key in snap_row:
                         row[key] = snap_row[key]
             if base.sip is not None:
                 sweep_summary["adv20_covered_count"] = sum(
-                    bool(row.get("adv_20")) for row in full_qualifying_capture
+                    counted and bool(arrived_adv20.get(symbol))
+                    for symbol, counted in base.adv20_asked.items()
                 )
         signed = sweep_summary.get("pure_signed_pct_movers", {})
         for group in ("top_gainers", "top_losers"):
@@ -10244,7 +10283,13 @@ class ExtremeMoverScanner:
                 row.update({k: facts[k] for k in _SESSION_FIELDS if k in facts})
         scored: list[dict[str, Any]] = []
         natr_by_symbol: dict[str, dict[str, Any]] = {}
-        for sym, meta in cands.items():
+        # An unknown regime keeps the crash labels, and a second pass writes the neutral ones.
+        neutral_rows: list[dict[str, Any]] = []
+        passes = itertools.chain(
+            ((macro_regime, *cand) for cand in cands.items()),
+            ((0, row["symbol"], cands[row["symbol"]]) for row in scored if regime_unknown_reason),
+        )
+        for label_regime, sym, meta in passes:
             window = sb = bars_map.get(sym) or []
             observed = _ga(sb[-1], "timestamp") if sb else None
             bar_close = observed + timedelta(minutes=1) if observed is not None else None
@@ -10500,7 +10545,7 @@ class ExtremeMoverScanner:
                 potential_category = (
                     "CRASH_INVERSE_HEDGE"
                     if (
-                        macro_regime == -1
+                        label_regime == -1
                         or (sym in INVERSE_ETF_ANNUAL_EXPENSE_RATES and mv >= 1.5)
                     )
                     else "EP_MOMENTUM_BURST"
@@ -10509,7 +10554,7 @@ class ExtremeMoverScanner:
             elif sym in INVERSE_ETF_ANNUAL_EXPENSE_RATES:
                 potential_category = (
                     "CRASH_INVERSE_HEDGE"
-                    if (macro_regime == -1 or mv >= 1.5)
+                    if (label_regime == -1 or mv >= 1.5)
                     else "CRASH_HEDGE_INVERSE"
                 )
                 side = "SHORT" if mv <= -self.min_move_pct else "LONG"
@@ -10608,7 +10653,7 @@ class ExtremeMoverScanner:
                 hidden_volume_ratio=hidden_volume_ratio,
                 uoa_active=False,
                 peak_confirmed=peak_confirmed,
-                macro_regime=macro_regime,
+                macro_regime=label_regime,
             )
             technicals = _compute_symbol_technicals(
                 sb,
@@ -10663,7 +10708,7 @@ class ExtremeMoverScanner:
             archetype = _infer_setup_archetype(
                 mv=mv,
                 rvol=rvol,
-                macro_regime=macro_regime,
+                macro_regime=label_regime,
                 trf_val=trf_val,
                 unusual_volume_buildup=unusual_volume_buildup,
                 hidden_volume_ratio=hidden_volume_ratio,
@@ -10715,7 +10760,7 @@ class ExtremeMoverScanner:
                     + (25.0 if is_ext else 0.0)
                     + (15.0 if sym in pins else 0.0)
                 )
-            scored.append(
+            (scored if label_regime == macro_regime else neutral_rows).append(
                 {
                     "symbol": sym,
                     "score": round(sc, 2),
@@ -10741,6 +10786,7 @@ class ExtremeMoverScanner:
                     "rvol_normalized": round(rvol, 2) if not before_open or rvol > 0 else None,
                     "rvol": round(rvol, 2) if not before_open or rvol > 0 else None,
                     "adv_20": sm.get("adv_20"),
+                    **({"adv_20_status": sm["adv_20_status"]} if "adv_20_status" in sm else {}),
                     "rvol_baseline_source": "same_session_minutes"
                     if before_open
                     else sm.get("rvol_baseline_source") or "prev_daily_bar",
@@ -10818,6 +10864,11 @@ class ExtremeMoverScanner:
                     "screen_buckets": list(meta["tags"]),
                 }
             )
+
+        crash_rows = {row["symbol"]: row for row in scored}
+        for row in neutral_rows:
+            crash_row = crash_rows[row["symbol"]]
+            crash_row["regime_neutral"] = {k: v for k, v in row.items() if v != crash_row[k]}
 
         if resolved_cat_factors or resolved_cat_schedule is not None:
             for row in scored:
@@ -11005,6 +11056,7 @@ class ExtremeMoverScanner:
                 },
             )
             enriched = row | opra | cat | sec_cat | {"rank": i}
+            neutral: dict[str, Any] | None = row.get("regime_neutral")
             mf_boost, mf_summary = _compute_multifeed_conviction_fusion(enriched)
             base_score = round(_f(row["score"], 0.0), 2)
             enriched["base_score"] = base_score
@@ -11012,7 +11064,8 @@ class ExtremeMoverScanner:
             enriched["multifeed_signals_summary"] = mf_summary
             enriched["score"] = round(base_score + mf_boost, 2)
             if bool(opra.get("uoa_active")) or int(cat.get("catalyst_news_24h_count") or 0) > 0:
-                enriched["calibrated_category"] = _classify_calibrated_category(
+                classify = partial(
+                    _classify_calibrated_category,
                     symbol=sym,
                     session=sess,
                     is_ext=bool(enriched["extreme_mover_eligible"]),
@@ -11025,9 +11078,11 @@ class ExtremeMoverScanner:
                     hidden_volume_ratio=_f(enriched["hidden_volume_ratio"], 0.0),
                     uoa_active=bool(opra.get("uoa_active")),
                     peak_confirmed=bool(enriched["peak_confirmed"]),
-                    macro_regime=macro_regime,
                     catalyst_news_count=int(cat.get("catalyst_news_24h_count") or 0),
                 )
+                enriched["calibrated_category"] = classify(macro_regime=macro_regime)
+                if neutral is not None:
+                    neutral["calibrated_category"] = classify(macro_regime=0)
             if bool(opra.get("uoa_active")) and enriched["potential_category"] in {
                 "EXTREME_MOVER_WATCH",
                 "PINNED_STANDBY",
@@ -11067,6 +11122,11 @@ class ExtremeMoverScanner:
             reason_parts.append(f"Macro:{regime_substate}")
             enriched["market_feed_reason"] = regime_reason
             enriched["ranking_reason"] = " | ".join(reason_parts)
+            if neutral is not None:
+                reason_parts[4] = neutral.get("potential_category", reason_parts[4])
+                reason_parts[-1] = f"Macro:{regime_unknown_reason}"
+                neutral["ranking_reason"] = " | ".join(reason_parts)
+                neutral["market_feed_reason"] = regime_unknown_reason
             sym_per_iv, mtf_sum = compute_causal_multi_interval_indicators(
                 bars_map.get(sym) or (),
                 cutoff_utc=last_open,
@@ -11457,6 +11517,14 @@ class ExtremeMoverScanner:
         ssr_active_symbols_map = {
             k: v.isoformat() for k, v in sorted(self._ssr_active_until_date.items())
         }
+        ranked = [r for rows in grand_market_ranking["tracks"].values() for r in rows]
+        sweep_summary["adv20_not_arrived_capped_count"] = len(
+            {
+                r["symbol"]
+                for r in ranked + grand_market_ranking["disarmed_candidates"]
+                if r["lossless_1000rpm_plan"]["size_cap_policy"] == "TIER_3_ADV20_NOT_ARRIVED"
+            }
+        )
         sweep_summary["late_close_count"] = sum(
             row["reason"] == "NO_VALID_PRIOR_SESSION_CLOSE" and bool(base.resolve(sym, None))
             for sym, row in unknown.items()
@@ -11493,10 +11561,9 @@ class ExtremeMoverScanner:
                 "regime": macro_regime,
                 "crash_detected": macro_regime == -1,
                 "raw_intraday_regime": raw_intraday_regime,
-                "regime_known": regime_substate != "CRASH_UNCONFIRMED",
-                "regime_unknown_reason": (
-                    regime_reason if regime_substate == "CRASH_UNCONFIRMED" else None
-                ),
+                # While this is false, only paper reads the regime as 0 (``paper_regime_view``).
+                "regime_known": regime_unknown_reason is None,
+                "regime_unknown_reason": regime_unknown_reason,
                 "regime_label": {-1: "CRASH", 0: "NEUTRAL", 1: "BULL"}[macro_regime],
                 "regime_substate": regime_substate,
                 "regime_reason": regime_reason,
@@ -12341,6 +12408,7 @@ def _build_lossless_1000rpm_plan(
     early_momentum_rocket: bool,
     rev_stage: str,
     qual_tier: str,
+    maybe_thin: bool = False,
 ) -> dict[str, Any]:
     """Build 1000 RPM Wave-12E dynamic lossless gain-protect policy metadata."""
     is_rocket_or_t3 = early_momentum_rocket or qual_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
@@ -12354,6 +12422,8 @@ def _build_lossless_1000rpm_plan(
 
     if is_rocket_or_t3:
         size_policy = "TIER_3_ROCKET_QTY1_OR_CAPPED"
+    elif maybe_thin:
+        size_policy = "TIER_3_ADV20_NOT_ARRIVED"
     elif qual_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID":
         size_policy = "TIER_1_SCALED_INSTITUTIONAL"
     else:
@@ -12779,15 +12849,18 @@ def build_grand_market_ranking(
             thresholds=cal_thr,
             bars_seq=(bars_map or {}).get(sym),
         )
-        is_rocket = _is_early_momentum_rocket(
-            row,
-            px=px,
-            dollar_vol=dollar_vol,
-            spread_bps=spread_bps,
-            chg=chg,
-            tod_rvol=float(vol_bp["tod_rvol"]),
-            bar_vol_ratio=float(vol_bp["bar_vol_ratio"]),
-            vol_buildup=float(vol_bp["vol_buildup_ratio"]),
+        is_rocket, is_rocket_if_thin = (
+            _is_early_momentum_rocket(
+                marked,
+                px=px,
+                dollar_vol=dollar_vol,
+                spread_bps=spread_bps,
+                chg=chg,
+                tod_rvol=float(vol_bp["tod_rvol"]),
+                bar_vol_ratio=float(vol_bp["bar_vol_ratio"]),
+                vol_buildup=float(vol_bp["vol_buildup_ratio"]),
+            )
+            for marked in (row, row | {"adv_20": 1.0})
         )
         rocket_mtf_ok = bool(
             is_rocket
@@ -12942,6 +13015,7 @@ def build_grand_market_ranking(
             early_momentum_rocket=is_rocket,
             rev_stage=rev_stage,
             qual_tier=qual_tier,
+            maybe_thin=is_rocket_if_thin and row.get("adv_20_status") == "NOT_ARRIVED",
         )
         in_landscape = (
             not is_disarmed
