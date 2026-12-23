@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T05:28:00Z",
+        "measured_at": "2026-12-23T08:11:44Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5387,6 +5387,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_item862_paper_watch_records.py::test_figures_age_and_native_ibkr_terms",
             (
+                "tests/test_item862_paper_watch_records.py::test_live_makes_no_record_of_a_trigge"
+                "red_entry"
+            ),
+            (
                 "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
                 "oth-AFTER_HOURS-not watched]"
             ),
@@ -5539,80 +5543,160 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "-watched]"
             ),
             (
-                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse both-AFTER_HOURS]"
+                "tests/test_item862_paper_watch_records.py::test_one_word_when_the_targets_own_ro"
+                "w_would_have_refused"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse both-OVERNIGHT]"
+                "cord[inverse both-AFTER_HOURS-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse both-PRE_MARKET]"
+                "cord[inverse both-AFTER_HOURS-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse both-RTH]"
+                "cord[inverse both-OVERNIGHT-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse source-AFTER_HOURS]"
+                "cord[inverse both-OVERNIGHT-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse source-OVERNIGHT]"
+                "cord[inverse both-PRE_MARKET-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse source-PRE_MARKET]"
+                "cord[inverse both-PRE_MARKET-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse source-RTH]"
+                "cord[inverse both-RTH-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse target-AFTER_HOURS]"
+                "cord[inverse both-RTH-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse target-OVERNIGHT]"
+                "cord[inverse source-AFTER_HOURS-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse target-PRE_MARKET]"
+                "cord[inverse source-AFTER_HOURS-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[inverse target-RTH]"
+                "cord[inverse source-OVERNIGHT-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[long-AFTER_HOURS]"
+                "cord[inverse source-OVERNIGHT-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[long-OVERNIGHT]"
+                "cord[inverse source-PRE_MARKET-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[long-PRE_MARKET]"
+                "cord[inverse source-PRE_MARKET-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[long-RTH]"
+                "cord[inverse source-RTH-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[short-AFTER_HOURS]"
+                "cord[inverse source-RTH-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[short-PRE_MARKET]"
+                "cord[inverse target-AFTER_HOURS-NONE]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
-                "cord[short-RTH]"
+                "cord[inverse target-AFTER_HOURS-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-OVERNIGHT-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-OVERNIGHT-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-PRE_MARKET-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-PRE_MARKET-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-RTH-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-RTH-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-AFTER_HOURS-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-AFTER_HOURS-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-OVERNIGHT-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-OVERNIGHT-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-PRE_MARKET-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-PRE_MARKET-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-RTH-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-RTH-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-AFTER_HOURS-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-AFTER_HOURS-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-PRE_MARKET-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-PRE_MARKET-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-RTH-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-RTH-avwap_reclaim]"
             ),
             (
                 "tests/test_item862_paper_watch_records.py::test_paper_priority_fast_fill_stays_o"
@@ -5795,6 +5879,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "key[RTH]"
             ),
             "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[LIVE]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[None]",
             "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[PAPER]",
             "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[SIM]",
             (
@@ -5832,6 +5917,27 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[LIVE]",
             "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[PAPER]",
             "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[SIM]",
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_points_of_the_row_key_alone_"
+                "refuse_nothing_on_paper[LIVE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_points_of_the_row_key_alone_"
+                "refuse_nothing_on_paper[None]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_points_of_the_row_key_alone_"
+                "refuse_nothing_on_paper[PAPER]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_points_of_the_row_key_alone_"
+                "refuse_nothing_on_paper[SIM]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_record_names_every_trigger_a"
+                "nd_counts_once"
+            ),
+            "tests/test_item862_paper_watch_records.py::test_the_row_key_alone_has_no_figures",
             "tests/test_item862_paper_watch_records.py::test_tv_ticket_stays_disarmed",
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
@@ -9539,12 +9645,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item862_paper_watch_records.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "857e50fc14159d88552db943b6dbf5707c6dfc9482c89331215a1937b176ebcc",
-        "delta_pairs_sha256": "9a104bd04aa1495d11d39062f15da51659e6332499f99f37f1332384289eede6",
+        "junit_xml_sha256": "08d742a584316533c4ac341043589c252f7e9344b586e3094157c2acc1b3c1a1",
+        "delta_pairs_sha256": "ecc90b7948351b90428a082d308d479629c6354799041538dba3caa9b9903b3f",
     },
-    "pair_count": 10985,
-    "pairs_sha256": "0f9254bb62733a196adfa0bce3f7667505cb40d66eaf7ec1d7b6c32b4619f1bf",
-    "provenance_sha256": "d49a2001f7a9ddb1264716b10ebea7c4a36cff8606a2f9293dfcf4325d5face3",
+    "pair_count": 11013,
+    "pairs_sha256": "f578ec7c76ad4cd3632dff09857af4ac93095d7853c1122c36430039214d85ae",
+    "provenance_sha256": "1608ec2c0907d3d4f0fabc477b7c941a7b3af3a215112493945d49fa32cae774",
 }
 
 

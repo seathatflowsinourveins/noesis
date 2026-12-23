@@ -98,6 +98,7 @@ _PAPER_FARM_RUNNER_ID = f"paper-farm-{os.getpid()}-{uuid4().hex[:8]}"
 __all__ = [
     "ADOPTED_EXTERNAL_RESIDUAL_STATUS",
     "ADVERSE_WATCH_OBSERVED",
+    "ADVERSE_WATCH_PRICED",
     "ALPACA_LANE_PROFILES",
     "ALPACA_LIVE_LANE_PROFILES",
     "ALPACA_PAPER_DEFAULT_MAX_RPM",
@@ -2052,14 +2053,13 @@ def _parse_finite_float(raw: Any) -> float | None:
 
 def has_causal_structural_trigger(meta: Mapping[str, Any] | None) -> bool:
     """Return True iff meta carries a verified causal structural trigger."""
-    if not meta:
-        return False
-    return bool(
-        meta.get("avwap_reclaim") is True
-        or meta.get("reversal_confirmed") is True
-        or meta.get("oversold_climax_confirmed") is True
-        or meta.get("peak_confirmed") is True
-    )
+    return causal_structural_trigger_names(meta) != "NONE"
+
+
+def causal_structural_trigger_names(meta: Mapping[str, Any] | None) -> str:
+    """The verified causal structural triggers of ``meta``, joined by ``+``; ``NONE`` without."""
+    names = ("avwap_reclaim", "reversal_confirmed", "oversold_climax_confirmed", "peak_confirmed")
+    return "+".join(name for name in names if (meta or {}).get(name) is True) or "NONE"
 
 
 def is_adverse_selection_watch(stats: Mapping[str, Any] | None) -> bool:
@@ -2130,8 +2130,10 @@ def load_adverse_selection_tca_map(manifest_dir: Path | str | None) -> dict[str,
 
 
 # Item 862: on PAPER the watch refuses nothing. The warnings of the plan name the watched leg
-# instead, SOURCE or TARGET after this prefix.
+# instead, SOURCE or TARGET after one of two prefixes: an entry the watch would have refused, or
+# one with a structural trigger that it only priced more tightly.
 ADVERSE_WATCH_OBSERVED = "ADVERSE_WATCH_OBSERVED_"
+ADVERSE_WATCH_PRICED = "ADVERSE_WATCH_PRICED_"
 
 
 def adverse_watch_refuses(environment: Any, row: Mapping[str, Any]) -> bool:
@@ -3425,7 +3427,8 @@ def evaluate_mtf_decisive_entry(
     ):
         tech_pts += Decimal("10")
     if row.get("adverse_selection_watch") is True and not has_causal_structural_trigger(row):
-        tech_pts = max(_DEC_ZERO, tech_pts - Decimal("15"))
+        if eff_env != "PAPER":  # Item 862: the points refused as well.
+            tech_pts = max(_DEC_ZERO, tech_pts - Decimal("15"))
         disarm_reasons.append("ADVERSE_SELECTION_NO_TRIGGER")
     if (
         qual["dilution_risk_flag"]
@@ -12136,10 +12139,12 @@ class PaperFarmCoordinator:
         key_row = market_rows.get(target) if key_fired and target != source else None
         target_key = (key_row or {}).get("adverse_selection_watch") is True
         legs = {
-            "SOURCE": untriggered and source_watched,
-            "TARGET": untriggered and (target_watched or proxy_watched) or target_key,
+            "SOURCE": source_watched,
+            "TARGET": target_watched or proxy_watched or target_key,
         }
-        if tags := tuple(ADVERSE_WATCH_OBSERVED + leg for leg, hit in legs.items() if hit):
+        word = ADVERSE_WATCH_OBSERVED if untriggered or key_fired else ADVERSE_WATCH_PRICED
+        tags = tuple(word + leg for leg, hit in legs.items() if hit)
+        if tags and not adverse_watch_refuses(self.environment, item):
             update["decisive_warnings"] = plan.decisive_warnings + tags
         return plan.model_copy(update=update) if update else plan
 

@@ -26,6 +26,8 @@ pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 _SKIP = "ADVERSE_SELECTION_WATCH_NO_STRUCTURAL_TRIGGER"
 _GATE = "ADVERSE_SELECTION_NO_TRIGGER"
 _SOURCE, _TARGET = (pf.ADVERSE_WATCH_OBSERVED + leg for leg in ("SOURCE", "TARGET"))
+_PRICED_SOURCE, _PRICED_TARGET = (pf.ADVERSE_WATCH_PRICED + leg for leg in ("SOURCE", "TARGET"))
+_TRIGGERS = ("avwap_reclaim", "reversal_confirmed", "oversold_climax_confirmed", "peak_confirmed")
 _NOW = {
     "RTH": datetime(2026, 12, 16, 15, 30, tzinfo=UTC),
     "PRE_MARKET": datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
@@ -105,7 +107,7 @@ def _terms(plan: Any) -> tuple[Any, ...]:
 
 
 def _strong(**extra: Any) -> dict[str, Any]:
-    """A row whose score stays at 65 or more after the points the row key takes off."""
+    """A row whose score stays at 65 or more after the points the row key takes off on LIVE."""
     return {
         **MOVER_ADMISSION_EVIDENCE,
         "symbol": "NVDA",
@@ -142,7 +144,10 @@ def test_plan_goes_on_and_names_the_legs(
     trigger = {"avwap_reclaim": True}
     triggered = _plan(farm, route, session, watch, target=trigger, **trigger)
     assert (triggered.limit_price, triggered.stop_price) == (plan.limit_price, plan.stop_price)
-    assert triggered.decisive_warnings == ()
+    # The watch would not have refused that one. It gets the other word.
+    assert list(triggered.decisive_warnings) == [
+        tag.replace(pf.ADVERSE_WATCH_OBSERVED, pf.ADVERSE_WATCH_PRICED) for tag in legs
+    ]
     # A name the watch does not hold leaves no trace.
     assert _plan(farm, route, session, {"AAPL"}).decisive_warnings == ()
 
@@ -154,12 +159,23 @@ def test_plan_names_a_proxy_and_a_target_key(tmp_path: Path, session: str) -> No
     plan = _plan(farm, "inverse", session, None, target=strong)
     assert isinstance(plan, pf.PaperLaneEntryPlan)
     assert plan.decisive_warnings == (_GATE, _TARGET)
-    # With a trigger on that row the gate is silent, and so is the tag.
+    # With a trigger on that row the gate is silent and prices nothing, so there is no tag.
     quiet = _plan(farm, "inverse", session, None, target=strong | {"avwap_reclaim": True})
     assert quiet.decisive_warnings == ()
-    if session == "RTH":
+    # The target's row counts for the gate. If it denies the trigger of the source, the watch
+    # would have refused the entry, whichever row carries the key: one word for all legs.
+    denied = strong | {"avwap_reclaim": False}
+    mixed = _plan(farm, "inverse", session, {"NVDA"}, target=denied, avwap_reclaim=True)
+    assert mixed.decisive_warnings == (_GATE, _SOURCE, _TARGET)
+    del denied["adverse_selection_watch"]
+    source = {"avwap_reclaim": True, "adverse_selection_watch": True}
+    mixed = _plan(farm, "inverse", session, None, target=denied, **source)
+    assert mixed.decisive_warnings == (_GATE, _SOURCE)
+    for trigger, tag in (({}, _TARGET), ({"avwap_reclaim": True}, _PRICED_TARGET)):
+        if session != "RTH":
+            break
         signal = strategy.signal("NVDA", entry_price="100").model_dump()
-        rows, regime = _rows("long", session, _NOW[session], conviction_signal=signal)
+        rows, regime = _rows("long", session, _NOW[session], conviction_signal=signal, **trigger)
         rows["NVDL"] = rows["NVDS"] | {"symbol": "NVDL"}
         proxy = farm.route_situations(
             rows["NVDA"],
@@ -170,7 +186,7 @@ def test_plan_names_a_proxy_and_a_target_key(tmp_path: Path, session: str) -> No
             adverse_watch_symbols={"NVDL"},
         )
         assert isinstance(proxy, pf.PaperLaneEntryPlan)
-        assert (proxy.symbol, proxy.decisive_warnings) == ("NVDL", (_TARGET,))
+        assert (proxy.symbol, proxy.decisive_warnings) == ("NVDL", (tag,))
 
 
 @pytest.mark.parametrize(
@@ -184,8 +200,13 @@ def test_contradictory_environment_is_refused(
     farm = _farm(tmp_path)
     assert isinstance(_plan(farm, "long", "RTH", None, **contradiction), pf.PaperLaneEntryPlan)
     assert _plan(farm, "long", "RTH", {"NVDA"}, **contradiction) is None
+    # With a trigger it goes on as before, and no PAPER record is made of it.
+    triggered = _plan(farm, "long", "RTH", {"NVDA"}, avwap_reclaim=True, **contradiction)
+    assert triggered.decisive_warnings == ()
     decision = pf.evaluate_mtf_decisive_entry(_strong(**contradiction), environment="PAPER")
     assert decision["admitted"] is False and decision["disarm_reasons"] == [_GATE]
+    live = pf.evaluate_mtf_decisive_entry(_strong(), environment="LIVE")
+    assert decision["decisive_confidence_score"] == live["decisive_confidence_score"]
 
 
 # --- the decisive gate ----------------------------------------------------------------------
@@ -199,25 +220,38 @@ def test_row_key_in_the_decisive_gate(environment: Any, side: Any) -> None:
     plain = pf.evaluate_mtf_decisive_entry(
         row | {"adverse_selection_watch": False}, side=side, environment=environment
     )
-    # Reason, points and tier are the same everywhere. Only PAPER lets the entry go on.
+    # Reason and tier are the same everywhere. Only PAPER keeps the points and lets it go on.
     assert decision["disarm_reasons"] == [_GATE] and plain["disarm_reasons"] == []
     assert decision["decisive_confidence_score"] >= 65
-    assert decision["breakdown"]["tech_liquidity_pts"] < plain["breakdown"]["tech_liquidity_pts"]
+    points = [d["breakdown"]["tech_liquidity_pts"] for d in (decision, plain)]
+    assert points[0] < points[1]  # Tier and bonus still cost points, on PAPER too.
+    live = pf.evaluate_mtf_decisive_entry(row, side=side, environment="LIVE")
+    assert points[0] - live["breakdown"]["tech_liquidity_pts"] == 15 * (environment == "PAPER")
     assert decision["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
     assert decision["admitted"] is (environment == "PAPER") and plain["admitted"] is True
 
 
-@pytest.mark.parametrize("environment", ["PAPER", "LIVE", "SIM"])
+@pytest.mark.parametrize("environment", ["PAPER", "LIVE", "SIM", None])
 def test_row_key_and_another_reason(environment: Any) -> None:
     for extra, reason in (
         ({"spread_bps": 36}, "WIDE_SPREAD"),
         ({"disarm_reasons": ["DILUTION_RISK"]}, "DILUTION_RISK"),
-        # The points of the row key stay applied, and so does the score they lead to.
-        ({"mtf_aligned_count": 3, "darkpool_trf_ratio": None}, "SCORE_BELOW_65"),
+        # What the scan itself lists stays a refusal, under the name of the gate too.
+        ({"disarm_reasons": [_GATE]}, _GATE),
+        ({"mtf_aligned_count": 1, "darkpool_trf_ratio": None}, "SCORE_BELOW_65"),
     ):
         decision = pf.evaluate_mtf_decisive_entry(_strong(**extra), environment=environment)
-        assert decision["admitted"] is False
+        assert decision["admitted"] is False, extra
         assert reason in decision["disarm_reasons"] and _GATE in decision["disarm_reasons"]
+
+
+@pytest.mark.parametrize("environment", ["PAPER", "LIVE", "SIM", None])
+def test_the_points_of_the_row_key_alone_refuse_nothing_on_paper(environment: Any) -> None:
+    row = _strong(mtf_aligned_count=3, darkpool_trf_ratio=None)
+    decision = pf.evaluate_mtf_decisive_entry(row, environment=environment)
+    paper = environment == "PAPER"
+    assert decision["admitted"] is paper
+    assert ("SCORE_BELOW_65" in decision["disarm_reasons"]) is not paper
 
 
 @pytest.mark.parametrize("environment", ["PAPER", "LIVE", "SIM"])
@@ -252,6 +286,12 @@ def test_tv_ticket_stays_disarmed() -> None:
 
 # --- the supervisor, PAPER and LIVE ---------------------------------------------------------
 
+_KEY_ROW: dict[str, Any] = {
+    "hidden_volume_ratio": 2.4,
+    "darkpool_trf_ratio": 0.44,
+    "first_hint_uv_ignition": True,
+}
+
 
 class _Quotes:
     def __init__(self, now: datetime) -> None:
@@ -278,11 +318,13 @@ def _supervise(
     regime: int | None = None,
     figures: dict[str, Any] | None = None,
     ibkr: bool = False,
+    target: dict[str, Any] | None = None,
     **source: Any,
 ) -> SimpleNamespace:
     """One scan with one mover, then ``prints`` prices for each name of the route."""
     now = _NOW[session]
     rows, route_regime = _rows(route, session, now, **source)
+    rows["NVDS"] |= target or {}
     shared, own = root / "manifests", root / ("live/manifests" if live else "manifests")
     own.mkdir(parents=True)
     shared.mkdir(parents=True, exist_ok=True)
@@ -347,26 +389,38 @@ def _supervise(
     return SimpleNamespace(run=run, status=status, orders=orders, decision=decision)
 
 
+def _ledger_warnings(lane: Any) -> list[str]:
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        ((plan,),) = db.execute("SELECT strategy_assignment FROM paper_entry_decisions").fetchall()
+    return json.loads(plan or "{}").get("decisive_warnings", [])
+
+
+@pytest.mark.parametrize("trigger", ["NONE", "avwap_reclaim"])
 @pytest.mark.parametrize(("case", "session"), _CASES)
 def test_paper_entry_goes_out_with_one_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, session: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, session: str, trigger: str
 ) -> None:
     route, watched = _ROUTES[case]
-    out = _supervise(tmp_path, monkeypatch, route, session, watched)
+    refused = trigger == "NONE"
+    source: dict[str, Any] = {} if refused else {trigger: True}
+    out = _supervise(tmp_path, monkeypatch, route, session, watched, **source)
     symbol = "NVDS" if route == "inverse" else "NVDA"
     legs = {"SOURCE": "NVDA"} if "NVDA" in watched else {}
     legs |= {"TARGET": "NVDS"} if "NVDS" in watched else {}
     assert out.decision["adverse_watch_observation"] == {
         "legs": legs,
-        "trigger": "NONE",
+        "trigger": trigger,
         "figures_age_secs": dict.fromkeys(legs.values(), "unknown"),
+        "figures_fills_count": dict.fromkeys(legs.values(), 50),
         "price_terms": {
             "collar_max_pct": "0.0005",
             "passive_first": True,
             "priority_fast_fill": False,
         },
     }
-    assert out.status["adverse_watch_observed_total"] == 1
+    # What the watch would have refused stays apart from what it only priced more tightly.
+    assert out.status["adverse_watch_observed_total"] == refused
+    assert out.status["adverse_watch_priced_total"] == (not refused)
     assert _SKIP not in out.status["tick_admission_skips"]
     (order,) = out.orders
     assert order["symbol"] == symbol
@@ -374,11 +428,81 @@ def test_paper_entry_goes_out_with_one_record(
     assert Decimal(str(order["limit_price"])) == Decimal("99.96" if route == "short" else "100.05")
     # The ledger keeps the tag in the plan made again just before the order.
     lane = out.run.farm.lanes[out.decision["target_account"]]
-    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
-        ((plan,),) = db.execute("SELECT strategy_assignment FROM paper_entry_decisions").fetchall()
-    assert json.loads(plan)["decisive_warnings"] == [
-        pf.ADVERSE_WATCH_OBSERVED + leg for leg in legs
-    ]
+    word = pf.ADVERSE_WATCH_OBSERVED if refused else pf.ADVERSE_WATCH_PRICED
+    assert _ledger_warnings(lane) == [word + leg for leg in legs]
+
+
+def test_the_record_names_every_trigger_and_counts_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in _TRIGGERS:
+        assert pf.causal_structural_trigger_names({name: True, "x": True}) == name
+        assert pf.has_causal_structural_trigger({name: True}) is True
+        assert pf.has_causal_structural_trigger({name: 1}) is False
+    assert pf.causal_structural_trigger_names(None) == "NONE"
+    # Refused at the order for its spread, on every print: still one decision.
+    triggers: dict[str, Any] = dict.fromkeys(_TRIGGERS, True)
+    out = _supervise(
+        tmp_path,
+        monkeypatch,
+        "long",
+        "RTH",
+        {"NVDA"},
+        prints=5,
+        quote=(90.0, 110.0),
+        **triggers,
+    )
+    assert out.orders == []
+    assert out.decision["adverse_watch_observation"]["trigger"] == "+".join(_TRIGGERS)
+    assert out.status["adverse_watch_priced_total"] == 1
+    assert out.status["adverse_watch_observed_total"] == 0
+    # Refused before the plan: the record stands beside the reason, without price terms.
+    wide = _supervise(
+        tmp_path / "wide", monkeypatch, "long", "RTH", {"NVDA"}, spread_bps=36, **triggers
+    )
+    assert wide.orders == [] and wide.decision["target_account"] is None
+    observed = wide.decision["adverse_watch_observation"]
+    assert observed["price_terms"] is None and observed["trigger"] == "+".join(_TRIGGERS)
+    assert wide.status["adverse_watch_priced_total"] == 1
+
+
+def test_the_row_key_alone_has_no_figures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = _supervise(
+        tmp_path, monkeypatch, "long", "RTH", set(), adverse_selection_watch=True, **_KEY_ROW
+    )
+    observed = out.decision["adverse_watch_observation"]
+    assert observed["legs"] == {"SOURCE": "NVDA"}
+    assert observed["figures_fills_count"] == observed["figures_age_secs"] == {"NVDA": "unknown"}
+    (order,) = out.orders
+    assert Decimal(str(order["limit_price"])) == Decimal("100.05")
+
+
+def test_one_word_when_the_targets_own_row_would_have_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = _supervise(
+        tmp_path,
+        monkeypatch,
+        "inverse",
+        "RTH",
+        {"NVDA"},
+        target={"adverse_selection_watch": True, "avwap_reclaim": False, **_KEY_ROW},
+        avwap_reclaim=True,
+    )
+    observed = out.decision["adverse_watch_observation"]
+    assert observed["legs"] == {"SOURCE": "NVDA", "TARGET": "NVDS"}
+    assert observed["trigger"] == "NONE"
+    counts = [out.status[f"adverse_watch_{word}_total"] for word in ("observed", "priced")]
+    assert counts == [1, 0]
+
+
+def test_live_makes_no_record_of_a_triggered_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = _supervise(tmp_path, monkeypatch, "long", "RTH", {"NVDA"}, live=True, avwap_reclaim=True)
+    assert out.orders and "adverse_watch_observation" not in out.decision
+    assert not any(key.startswith("adverse_watch_") for key in out.status)
+    assert _ledger_warnings(out.run.farm.lanes["ALPACA_LIVE1"]) == []
 
 
 @pytest.mark.parametrize("watch", [True, False], ids=["watched", "not watched"])

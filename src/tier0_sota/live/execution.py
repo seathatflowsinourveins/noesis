@@ -87,6 +87,7 @@ from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
     _PAPER_FARM_RUNNER_ID,
     ADVERSE_WATCH_OBSERVED,
+    ADVERSE_WATCH_PRICED,
     ALPACA_LANE_PROFILES,
     ALPACA_LIVE_LANE_PROFILES,
     CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
@@ -122,6 +123,7 @@ from tier0_sota.live.paper_farm import (
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
     cancel_paper_order_with_readback,
+    causal_structural_trigger_names,
     compute_dynamic_lossless_profit_stop,
     compute_fast_reverse_trigger,
     compute_symbol_min_trailing_pct,
@@ -23201,6 +23203,7 @@ def run_execution(
     next_mover_rotation_queue: list[dict[str, Any]] = []
     disarmed_false_alarms_total = 0
     adverse_watch_observed_total = 0
+    adverse_watch_priced_total = 0
     paper_scan_status: dict[str, Any] = {}
     gate_blocked_total = 0
     rule_201_short_blocks_total = 0
@@ -24578,6 +24581,7 @@ def run_execution(
                     **paper_scan_status,
                     "shared_ranking_gate_blocked_total": gate_blocked_total,
                     "adverse_watch_observed_total": adverse_watch_observed_total,
+                    "adverse_watch_priced_total": adverse_watch_priced_total,
                     "rule_201_short_blocks_total": rule_201_short_blocks_total
                     + sum(
                         int(ln.counters.get("ssr_short_entry_blocks", 0))
@@ -25278,21 +25282,26 @@ def run_execution(
             actionable: bool,
             has_lineage: bool = False,
         ) -> None:
-            nonlocal adverse_watch_observed_total
+            nonlocal adverse_watch_observed_total, adverse_watch_priced_total
             watch_observation: dict[str, Any] = {}
             if watched_legs:  # Item 862, PAPER: once per source and scan, never per print.
-                adverse_watch_observed_total += 1
+                adverse_watch_observed_total += watch_trigger == "NONE"
+                adverse_watch_priced_total += watch_trigger != "NONE"
                 ages: dict[str, int | str] = {}
+                fills: dict[str, int | str] = {}
                 for leg_sym in watched_legs.values():
+                    figures = adverse_watch_map.get(leg_sym, {})
+                    fills[leg_sym] = int(figures.get("fills_count") or 0) or "unknown"
                     # Only a date on the figures counts: the file is rewritten all the time.
-                    as_of = _parse_iso_utc_safe(adverse_watch_map.get(leg_sym, {}).get("as_of_utc"))
+                    as_of = _parse_iso_utc_safe(figures.get("as_of_utc"))
                     dated = as_of is not None and as_of <= now
                     ages[leg_sym] = int((now - as_of).total_seconds()) if dated else "unknown"
                 tightened = "SOURCE" in watched_legs or tgt_sym in adverse_watch_symbols
                 watch_observation["adverse_watch_observation"] = {
                     "legs": dict(watched_legs),
-                    "trigger": "NONE",
+                    "trigger": watch_trigger,
                     "figures_age_secs": ages,
+                    "figures_fills_count": fills,
                     # The terms of the plan, if there is one. Native IBKR has no passive peg.
                     "price_terms": {
                         "collar_max_pct": str(ADVERSE_WATCH_ENTRY_COLLAR_MAX_PCT),
@@ -25419,8 +25428,9 @@ def run_execution(
                 row.get("adverse_selection_watch") is True
             )
             watch_refuses = is_live or adverse_watch_refuses(farm.environment, row)
-            untriggered = not has_causal_structural_trigger(row)
-            if row_adverse_watch and untriggered and not watch_refuses:
+            watch_trigger = causal_structural_trigger_names(row)
+            untriggered = watch_trigger == "NONE"
+            if row_adverse_watch and not watch_refuses:
                 watched_legs = {"SOURCE": row_sym_u}
             elif row_adverse_watch and untriggered:
                 _append_rotation(
@@ -25531,8 +25541,12 @@ def run_execution(
                 watched_legs = {
                     leg: leg_sym
                     for leg, leg_sym in (("SOURCE", row_sym_u), ("TARGET", sym))
-                    if not watch_refuses and ADVERSE_WATCH_OBSERVED + leg in plan.decisive_warnings
+                    if not watch_refuses
+                    and {ADVERSE_WATCH_OBSERVED + leg, ADVERSE_WATCH_PRICED + leg}
+                    & set(plan.decisive_warnings)
                 }
+                if any(tag.startswith(ADVERSE_WATCH_OBSERVED) for tag in plan.decisive_warnings):
+                    watch_trigger = "NONE"  # The target's row says there is none: the gate refuses.
                 if watch_refuses and sym in adverse_watch_symbols and untriggered:
                     _append_rotation(
                         row,
