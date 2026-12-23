@@ -25,6 +25,7 @@ from tests import test_live_perf_early_entry_and_leverage as prints
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 
+from tier0_sota import definitions
 from tier0_sota.live import execution as ex
 from tier0_sota.live import paper_farm as pf
 from tier0_sota.live import performance, runner, tca_parity
@@ -350,10 +351,10 @@ def test_no_reader_of_cost_takes_a_tagged_fill(
     lane = tiers._paper_lane(tmp_path)
     late = _record(lane, _at("9:35:00"), "late")
     usual = _record(lane, _at("11:00:00"), "usual")
-    # The calibration and its parity report.
+    # LIVE's cost file is the one reader that keeps it, with the measured price put back.
     unread = _record(lane, _at("11:05:00"), "unread", arrival=None)
     measured, left_out = tca_parity._split_measured_tca_rows([late, usual, unread])
-    assert [row["execution_id"] for row in measured] == ["usual"] and left_out == (1, 1)
+    assert [row["execution_id"] for row in measured] == ["late", "usual"] and left_out == 1
     # The performance report: three fills, one sample, and each other fill under one number.
     out: dict[str, Any] = {}
     with duckdb.connect(str(lane.duckdb_path)) as db:
@@ -384,40 +385,83 @@ def test_no_reader_of_cost_takes_a_tagged_fill(
     assert rows["late"] is None and None not in (rows["usual"], rows["unread"])
 
 
-def test_the_calibration_never_passes_on_tagged_fills_alone(tmp_path: Path) -> None:
-    lane = tiers._paper_lane(tmp_path)
-    _record(lane, _at("9:35:00"), "late")
-    report = tca_parity.run_tca_parity_reconciliation(
-        tmp_path, enable_default_sim_modules=False, compounding_run_id="item-1614"
-    )
-    assert report["paper_open_delay_fills_excluded"] == 1
-    assert report["unmeasured_paper_fills_excluded"] == 0
-    assert report["parity_within_2x_envelope"] is False
-    doc = json.loads((tmp_path / "tca_calibration_manifest.json").read_text())
-    assert doc["paper_open_delay_tca_rows_excluded"] == 1
-    assert doc["unmeasured_tca_rows_excluded"] == 0
-    assert doc["parity_within_2x_envelope"] is False
-    assert ex.evaluate_cost_calibration_detail(tmp_path, environment="LIVE")[0] is False
+def _cost_file(root: Path, writer: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """The file of one of its three writers, without the time it was made at."""
+    path = root / "manifests" / "tca_calibration_manifest.json"
+    path.unlink(missing_ok=True)
+    if writer == "every fill":
+        ex.refresh_paper_tca_calibration_manifest(path.parent)
+    elif writer == "parity run":
+        tca_parity.run_tca_parity_reconciliation(
+            path.parent, enable_default_sim_modules=False, compounding_run_id="item-1614"
+        )
+    else:
+        monkeypatch.setenv("TIER0_DATA_ROOT", str(root))
+        definitions.sim_vs_paper_parity_reconciliation()
+    doc = json.loads(path.read_text())
+    assert doc.pop("generated_at_utc")
+    return doc
 
 
-@pytest.mark.parametrize(("left_out", "passes"), [((0, 0), True), ((1, 0), False), ((0, 1), False)])
-def test_the_calibration_document_alone_does_not_pass_either(
-    left_out: tuple[int, int], passes: bool
+def _cost_ledger(root: Path, late: tuple[str, ...], priced: bool = True) -> None:
+    """Six usual fills at 2 bps and the ``late`` ones at the open, all with an arrival of 50."""
+    lane = tiers._paper_lane(root / "manifests")
+    fills = [("11:00:00", "50.01")] * 6 + [("9:35:00", price) for price in late]
+    for index, (clock, price) in enumerate(fills):
+        measured = priced or index < 6
+        lane.record_broker_fill(
+            broker_order_id=f"o{index}",
+            execution_id=f"e{index}",
+            symbol="NVDA",
+            side=("BUY", "SELL")[index % 2 * (index < 6)],
+            order_qty=100,
+            decision_price=Decimal("49.99"),
+            arrival_price=Decimal("50") if measured else None,
+            fill_price=Decimal(price),
+            causal_quote_status=None if measured else "MISSING_CAUSAL_QUOTE_AFTER_GRACE",
+            markout_60s_bps=Decimal("1") if index < 6 else None,
+            ts_utc=_at(clock).isoformat(),
+            broker_order=SimpleNamespace(type="market", created_at=_at(clock)),
+        )
+
+
+_WRITERS = ["every fill", "parity run", "scheduled job"]
+
+
+@pytest.mark.parametrize("priced", [True, False], ids=["priced", "no price"])
+@pytest.mark.parametrize("late", [("50.15",) * 6, ("50.02", "49.98"), ()], ids=len)
+@pytest.mark.parametrize("writer", _WRITERS)
+def test_the_cost_file_of_live_is_as_without_the_tag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    writer: str,
+    late: tuple[str, ...],
+    priced: bool,
 ) -> None:
-    doc = tca_parity._build_calibration_manifest_payload(
-        raw_fills=[],
-        normalized_fills=[],
-        lanes_queried=[],
-        duckdb_errors=[],
-        sim_base_1x=5.0,
-        sim_base_2x=10.0,
-        rec_1x=5.0,
-        rec_2x=10.0,
-        overall_within_2x=True,
-        be_fee_by_session={},
-        unmeasured_fills_count=left_out,
-    )
-    assert doc["parity_within_2x_envelope"] is passes
+    _cost_ledger(tmp_path / "tag", late, priced)
+    with monkeypatch.context() as untagged:
+        untagged.setattr(pf, "is_paper_open_fill_delay", lambda *_args: False)
+        _cost_ledger(tmp_path / "base", late, priced)
+    tag, base = (_cost_file(tmp_path / name, writer, monkeypatch) for name in ("tag", "base"))
+    assert tag == base
+    assert tag["duckdb_tca_rows"] == 6 + len(late) * priced
+
+
+@pytest.mark.parametrize("writer", _WRITERS)
+def test_expensive_late_fills_still_close_the_gate_of_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    for name, late, closed in (("late", ("50.15",) * 6, True), ("none", (), False)):
+        _cost_ledger(tmp_path / name, late)
+        doc = _cost_file(tmp_path / name, writer, monkeypatch)
+        assert doc["liquid_ge10_within_2x_envelope"] is not closed
+        assert doc["parity_within_2x_envelope"] is not closed
+        verdict = ex.evaluate_cost_calibration_detail(
+            tmp_path / name / "manifests", environment="LIVE"
+        )
+        assert verdict == (
+            (False, "TCA_LIQUID_GE10_ADVERSE") if closed else (True, "OK_PARITY_WITHIN_2X")
+        )
 
 
 def test_the_report_names_the_tagged_round_trips(tmp_path: Path) -> None:
