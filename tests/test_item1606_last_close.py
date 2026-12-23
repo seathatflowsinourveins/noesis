@@ -16,7 +16,7 @@ import requests
 from tests import test_ibkr_paper_native_submitter as ibkr
 from tests import test_scanner_feedback_policy_snapshot as fixtures
 from tests.alpaca_sim import FaultInjectingAlpacaSim
-from tests.conftest import join_last_closes
+from tests.last_close_support import join_last_closes
 
 from tier0_sota.live import paper_farm, scanner
 

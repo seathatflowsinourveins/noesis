@@ -1679,6 +1679,7 @@
     "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P18.json",
     "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P19.json",
     "tests/item827_support.py",
+    "tests/last_close_support.py",
     "tests/live_launch_flags.py",
     "tests/movers_support.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
