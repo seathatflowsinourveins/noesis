@@ -1,6 +1,7 @@
 # User-scope systemd unit: the nightly list of security types for the display (ADR-0048).
 # Install path: ~/.config/systemd/user/tier0-openfigi-types.service
 # Enable:       systemctl --user daemon-reload && systemctl --user enable --now tier0-openfigi-types.timer
+# No scan runs on weekend nights, so the timer skips them. On a holiday it may fail once.
 # An error in any step leaves the old list in use and ends the unit as failed, reason in one line.
 [Unit]
 Description=Tier-0 SOTA Nightly OpenFIGI Security Types (display only)

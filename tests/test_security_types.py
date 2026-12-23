@@ -41,9 +41,17 @@ def raw_type(symbol: str) -> str:
     return (funds | STOCKS).get(symbol, default)
 
 
+NOTHING = {"warning": "No identifier found."}
+
+
 def found(symbol: str, *kinds: str | None) -> dict[str, Any]:
     entries = [
-        {"figi": f"BBG{i}{symbol}", "ticker": symbol, "exchCode": "US", "securityType": kind}
+        {
+            "figi": f"BBG{i}{symbol}",
+            "ticker": symbol.replace(".", "/"),
+            "exchCode": "US",
+            "securityType": kind,
+        }
         for i, kind in enumerate(kinds)
     ]
     return {"data": entries}
@@ -118,15 +126,16 @@ def test_prepare_asks_every_symbol_ten_a_request(folders: Path) -> None:
 
 def test_full_night(folders: Path) -> None:
     changes = {
-        "N0001": {"warning": "No identifier found."},
+        "N0001": NOTHING,
         "N0002": found("N0002", "Common Stock", "Common Stock"),
         "N0003": found("N0003", "Common Stock", "ADR"),
         "N0004": found("N0004", "MLP"),
         "N0005": found("N0005", None),
-        "BRK.B": {"warning": "No identifier found."},
+        "BRK.B": NOTHING,
     }
     message = night(folders, changes)
-    assert message.endswith("known but not listed: none")
+    count = len({*PLAIN, *nightly.KNOWN, *STOCKS})
+    assert message == f"{count} types in use, 0 before, known but not listed: none"
     doc = listed()
     assert doc["source"] == nightly.URL and doc["scanner_date"] == "2026-12-23"
     assert doc["started_utc"] == NOW.isoformat()
@@ -134,7 +143,8 @@ def test_full_night(folders: Path) -> None:
     assert doc["answers"]["N0002"] == {"figi": ["BBG0N0002", "BBG1N0002"], "type": "Common Stock"}
     assert doc["answers"]["N0001"] == {"figi": [], "type": "type unknown"}
     types, label = store.listings(NOW + timedelta(hours=1))
-    assert label == f"OpenFIGI 2026-12-23 sha256:{doc['answers_sha256'][:12]}"
+    digest = doc["answers_sha256"][:12]
+    assert label == f"OpenFIGI 2026-12-23 sha256:{digest}, 4 of {len(types)} unknown"
     assert [types[f"N000{i}"] for i in range(6)] == [
         "stock",
         "type unknown",
@@ -171,6 +181,12 @@ def refuse(case: str, manifests: Path) -> str:
     first = parts() / "0000.json"
     if case == "wrong_known":
         answer({"GLD": found("GLD", "Common Stock")})
+    elif case == "known_without_an_answer":
+        answer({"GLD": NOTHING})
+    elif case == "nothing_but_warnings":
+        answer(dict.fromkeys(symbols, NOTHING))
+    elif case == "two_percent_unanswered":
+        answer(dict.fromkeys(PLAIN[: len(symbols) // 50], NOTHING))
     elif case == "wrong_share_class":
         answer({"BRK.B": found("BRK.B", "ETP")})
     elif case == "two_types_for_a_known":
@@ -220,6 +236,9 @@ REFUSALS = {
     "refused_symbol": "a symbol was not answered",
     "no_data": "a symbol was not answered",
     "wrong_known": "known symbols read wrong: GLD is Common Stock",
+    "known_without_an_answer": "known symbols read wrong: GLD is type unknown",
+    "nothing_but_warnings": "AAPL is type unknown",
+    "two_percent_unanswered": "types changed, more than 1 percent",
     "wrong_share_class": "known symbols read wrong: BRK.B is ETP",
     "two_types_for_a_known": "known symbols read wrong: AAPL is type unknown",
     "two_percent_changed": "types changed, more than 1 percent",
@@ -240,6 +259,42 @@ def test_refusal_keeps_the_old_list_and_exits_1(
     assert said.out == "" and said.err.count("\n") == 1
     assert said.err.startswith(f"type list refused at {step}: ") and REFUSALS[case] in said.err
     assert old.read_bytes() == before
+
+
+def test_first_night_of_nothing_but_warnings_writes_no_list(folders: Path) -> None:
+    universe(folders)
+    nightly.prepare(folders, NOW)
+    answer(dict.fromkeys(json.loads((parts() / "asked.json").read_text())["symbols"], NOTHING))
+    with pytest.raises(ValueError, match="known symbols read wrong") as refusal:
+        nightly.take_over(NOW)
+    for symbol in nightly.KNOWN.keys() - {nightly.SHARE_CLASS}:  # every one is named
+        assert f"{symbol} is type unknown" in str(refusal.value)
+    assert not (store.DISPLAY_ROOT / store.LISTING).exists()
+
+
+def test_a_first_type_is_no_change(folders: Path) -> None:
+    unanswered = dict.fromkeys(PLAIN[:22], NOTHING)  # 2 percent
+    night(folders, unanswered)
+    assert listed()["answers"]["N0000"]["type"] == "type unknown"
+    message = night(folders)
+    count = len(listed()["answers"])
+    assert message.startswith(f"{count} types in use, {count} before, ")
+    assert listed()["answers"]["N0000"]["type"] == "Common Stock"
+    before = listed()
+    with pytest.raises(ValueError, match="22 of .* types changed"):
+        night(folders, unanswered)
+    assert listed() == before
+
+
+def test_an_answer_for_another_ticker_costs_one_name(folders: Path) -> None:
+    night(folders, {"N0001": found("N0002", "Common Stock"), "N0002": found("N0001", "ETP")})
+    answers = listed()["answers"]
+    assert answers["N0001"] == answers["N0002"] == {"figi": [], "type": "type unknown"}
+    assert answers["N0003"]["type"] == "Common Stock"
+    assert answers["BRK.B"]["type"] == "Common Stock"  # asked and answered as BRK/B
+    mixed = found("N0004", "Common Stock")["data"] + found("N0005", "Common Stock")["data"]
+    night(folders, {"N0004": {"data": mixed}})
+    assert listed()["answers"]["N0004"]["type"] == "type unknown"
 
 
 def test_one_percent_of_the_types_may_change(folders: Path) -> None:
@@ -341,7 +396,7 @@ def test_unit_and_timer() -> None:
     assert "# Install path: ~/.config/systemd/user/tier0-openfigi-types.service" in unit
     assert "Restart=" not in unit and "ExecStart=-" not in unit
     timer = UNIT.with_suffix(".timer").read_text()
-    assert "OnCalendar=*-*-* 00:20:00 America/New_York" in timer
+    assert "OnCalendar=Mon..Fri *-*-* 00:20:00 America/New_York" in timer
     assert "Persistent=false" in timer and "Unit=tier0-openfigi-types.service" in timer
     analyze = shutil.which("systemd-analyze")
     if analyze:

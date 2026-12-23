@@ -71,11 +71,13 @@ def prepare(manifests: Path, now: datetime) -> str:
     return f"{len(symbols)} symbols to ask in {len(blocks)} requests"
 
 
-def _read(reply: Any) -> dict[str, Any]:
+def _read(symbol: str, reply: Any) -> dict[str, Any]:
     if reply == NO_ANSWER:
         return {"figi": [], "type": store.UNKNOWN}
     if not isinstance(reply, dict) or not reply.get("data"):
         raise ValueError("a symbol was not answered")
+    if {found["ticker"] for found in reply["data"]} != {symbol.replace(".", "/")}:
+        return {"figi": [], "type": store.UNKNOWN}  # an answer for another name
     kinds = {found["securityType"] for found in reply["data"]}
     kind = kinds.pop() if len(kinds) == 1 else None
     return {"figi": [found["figi"] for found in reply["data"]], "type": kind or store.UNKNOWN}
@@ -85,12 +87,14 @@ def _check(answers: dict[str, dict[str, Any]], old: dict[str, dict[str, Any]]) -
     wrong = [
         f"{symbol} is {answers[symbol]['type']}"
         for symbol in sorted(KNOWN.keys() & answers.keys())
-        if answers[symbol]["figi"] and store.READS_AS.get(answers[symbol]["type"]) != KNOWN[symbol]
+        if store.READS_AS.get(answers[symbol]["type"]) != KNOWN[symbol]
+        and (answers[symbol]["figi"] or symbol != SHARE_CLASS)
     ]
     if wrong:
         raise ValueError(f"known symbols read wrong: {', '.join(wrong)}")
     both = answers.keys() & old.keys()
-    changed = sum(answers[symbol]["type"] != old[symbol]["type"] for symbol in both)
+    # A name that gets its first type is no change. A name that loses its type is one.
+    changed = sum(old[s]["type"] not in (answers[s]["type"], store.UNKNOWN) for s in both)
     if changed * 100 > len(both):
         raise ValueError(f"{changed} of {len(both)} types changed, more than 1 percent")
 
@@ -105,7 +109,7 @@ def take_over(now: datetime) -> str:
             replies = json.loads((parts / f"{index:04d}.json").read_bytes())
             if not isinstance(replies, list) or len(replies) != len(batch):
                 raise ValueError(f"answer {index:04d} does not match its request")
-            answers |= zip(batch, map(_read, replies), strict=True)
+            answers |= zip(batch, map(_read, batch, replies), strict=True)
         try:
             old = store.read_listing(now)[0]["answers"]
         except (OSError, *store.INVALID):
@@ -121,7 +125,8 @@ def take_over(now: datetime) -> str:
         }
         atomic_write_text(store.DISPLAY_ROOT / store.LISTING, json.dumps(doc), fsync=True)
         shutil.rmtree(parts)
-    return f"{len(answers)} types in use, known but not listed: {' '.join(left) or 'none'}"
+    names = " ".join(left) or "none"
+    return f"{len(answers)} types in use, {len(old)} before, known but not listed: {names}"
 
 
 def main(step: str) -> int:

@@ -1,8 +1,8 @@
 [Unit]
-Description=Nightly 00:20 New York OpenFIGI Security Types
+Description=Weekday 00:20 New York OpenFIGI Security Types
 
 [Timer]
-OnCalendar=*-*-* 00:20:00 America/New_York
+OnCalendar=Mon..Fri *-*-* 00:20:00 America/New_York
 Persistent=false
 AccuracySec=30s
 Unit=tier0-openfigi-types.service

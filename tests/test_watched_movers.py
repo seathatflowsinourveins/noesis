@@ -25,7 +25,7 @@ from tier0_sota.live.terminal_feed_store import (
 )
 from tier0_sota.openbb_backend import display_store as store
 from tier0_sota.openbb_backend import main, movers
-from tier0_sota.openbb_backend.observations import NA, denominators
+from tier0_sota.openbb_backend.observations import NA, denominators, move
 
 GRID = "/tier0/finos-live-movers"
 HISTORY = "/tier0/first-hint-unusual-volume"
@@ -262,7 +262,7 @@ def test_e28745a_pinned_listing(source: Source, symbol: str, kind: str) -> None:
     row = source.rows()[0]
     path = store.DISPLAY_ROOT / store.LISTING
     digest = json.loads(path.read_text())["answers_sha256"]
-    assert row["listing"] == f"OpenFIGI 2026-12-13 sha256:{digest[:12]}"
+    assert row["listing"] == f"OpenFIGI 2026-12-13 sha256:{digest[:12]}, 1 of 4 unknown"
     assert row["instrument"] == kind
     assert row["rank"] == (1 if kind == "stock" else NA)
     assert row["eligible"] == int(kind == "stock")
@@ -846,7 +846,9 @@ def test_e28886_quote_cannot_reprice_rank_or_alert(source: Source) -> None:
     assert update is not None
     changed = update[0]
     assert changed["last_price"] == 99 and changed["scan_price"] == before["last_price"]
-    assert changed["price_source"] == "Valkey quote only"
+    assert changed["price_source"] == before["price_source"] == "scanner snapshot"
+    assert before["last_price_source"] == "scanner snapshot"
+    assert changed["last_price_source"] == "Valkey quote"
     assert changed["session_move_pct"] == before["session_move_pct"]
     assert changed["rank_5s"] == NA and changed["order_eligible"] is False
     assert "injected" not in changed.values()
@@ -1414,6 +1416,7 @@ def test_1634_scan_of_the_session_before(source: Source) -> None:
     source.feed = terminal(["RAYZ"], source.clock.isoformat(), "sip", "AFTER_HOURS")
     for row in source.rows():
         assert row["rank"] == row["ranked"] == row["queried"] == NA
+        assert row["drop_reason"] == "scan from another session"
 
 
 def test_1634_signed_and_absolute_rank(source: Source) -> None:
@@ -1463,6 +1466,7 @@ def test_1634_one_reason_in_the_order_of_the_terms(
 
 def test_1634_known_halt_and_observed_status(source: Source) -> None:
     item = source.scan["full_market_top_movers"][0]
+    item["status_timestamp_utc"] = "2026-12-14T01:00:00+00:00"  # 20:00 New York
     for facts, label in (
         ({"halt_latched": True, "status_observed": True}, "halted"),
         ({"halt_latched": False, "status_observed": False}, "status not observed"),
@@ -1475,6 +1479,9 @@ def test_1634_known_halt_and_observed_status(source: Source) -> None:
         row = source.rows()[0]
         assert row["trading_status"] == label
         assert row["rank"] == (NA if label == "halted" else 1)
+    for stamp in ("2026-12-14T00:59:59+00:00", "2026-12-14T02:03:06+00:00", None):
+        item["status_timestamp_utc"] = stamp  # before the session, in the future, missing
+        assert source.rows()[0]["trading_status"] == "status not observed"
     source.feed["subscribed_symbols"].append("GLIM")
     source.feed["symbols"]["GLIM"] = {"symbol": "GLIM", "halted": True}
     gap = source.rows()[1]
@@ -1493,6 +1500,77 @@ def test_1634_time_of_the_scan_price(source: Source) -> None:
     row = source.rows()[0]
     assert row["drop_reason"] == "no valid price"
     assert row["rank"] == row["session_move_pct"] == NA
+
+
+def test_1634_price_of_the_same_night_before_the_tape(source: Source) -> None:
+    source.publish(datetime(2026, 12, 15, 2, 5, tzinfo=UTC))  # 21:05 New York
+    item = source.scan["full_market_top_movers"][0]
+    for minute_utc, rank in (("01:45", 1), ("01:00", 1), ("00:59", NA)):  # the night opens at 01:00
+        item["latest_trade_timestamp_utc"] = f"2026-12-15T{minute_utc}:00+00:00"
+        assert source.rows()[0]["rank"] == rank, minute_utc
+
+
+def test_1634_terminal_publishes_while_the_files_are_read(
+    source: Source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = store.read_bytes
+
+    def slow(path: Path) -> bytes:
+        raw = read(path)
+        if path.name == movers.MOVERS:
+            source.clock += timedelta(milliseconds=60)
+            source.feed = terminal(["RAYZ"], ago(source, 0.01), "sip", "OVERNIGHT")
+            source.write()
+        return raw
+
+    monkeypatch.setattr(store, "read_bytes", slow)
+    row = main.finos_live_movers()["rowData"][0]
+    assert row["drop_reason"] == "" and row["rank"] == 1
+    assert row["terminal_age_s"] == 0.01
+
+
+def test_1634_file_replaced_while_it_is_opened(
+    source: Source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened, replaced = os.open, []
+
+    def racing(path: Any, *args: Any, **kwargs: Any) -> int:
+        fd = opened(path, *args, **kwargs)
+        if path == movers.MOVERS and len(replaced) < times:
+            replaced.append(path)
+            fresh = source.movers_path.with_suffix(".fresh")
+            fresh.write_bytes(source.movers_path.read_bytes())
+            fresh.replace(source.movers_path)
+        return fd
+
+    for times, rank in ((1, 1), (2, NA)):
+        replaced.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(store.os, "open", racing)
+            assert main.finos_live_movers()["rowData"][0]["rank"] == rank
+        assert len(replaced) == times
+
+
+@pytest.mark.parametrize("damaged", [None, [], "text", 7])
+def test_1634_damaged_record_costs_one_name(source: Source, damaged: Any) -> None:
+    source.publish(NOW, symbols=("RAYZ", "GLIM"))
+    source.feed["subscribed_symbols"].append("MISSING")
+    source.feed["symbols"].update(GLIM=damaged, MISSING=damaged)
+    rows = {row["symbol"]: row for row in source.rows()}
+    assert rows["RAYZ"]["rank"] == 1 and rows["RAYZ"]["queried"] == 3
+    assert rows["GLIM"]["drop_reason"] == "no trade record in this session"
+    assert rows["MISSING"]["drop_reason"] == "type unknown"
+
+
+def test_1634_gain_is_rounded_as_a_decimal(source: Source) -> None:
+    source.publish(NOW, symbols=("RAYZ", "GLIM"))
+    pool = source.scan["full_market_top_movers"]
+    pool[0] = candidate("RAYZ", NOW.isoformat(), price=19.23, prior=19.20)
+    pool[1] = candidate("GLIM", NOW.isoformat(), price=6.41, prior=6.40)
+    first, second = source.rows()
+    assert first["session_move_pct"] == second["session_move_pct"] == 0.1562  # exactly 0.15625
+    assert (first["symbol"], second["symbol"]) == ("GLIM", "RAYZ")
+    assert move(1e300, 1e-300) == NA
 
 
 FRIDAY, MONDAY = "2026-12-11T21:00:00+00:00", "2026-12-14T21:00:00+00:00"
@@ -1537,6 +1615,45 @@ def test_1634_prior_close_of_the_last_regular_session(
         assert row["rank"] == (1 if ranked else NA), (close, dated, row["drop_reason"])
         assert row["prior_close"] == (10 if ranked else NA)
         assert row["drop_reason"] == ("" if ranked else "missing prior regular close")
+    # The date beside the close has to name the same session, in both places.
+    proof.update(prior_close_utc=right, prior_session_date=right[:10])
+    daily["producer_finality"]["prior_close_utc"] = right
+    del item["prior_close_date"]
+    assert source.rows()[0]["rank"] == 1
+    for place in (proof, daily):
+        kept = place.get("prior_session_date")
+        place["prior_session_date"] = wrong[:10]
+        assert source.rows()[0]["drop_reason"] == "missing prior regular close"
+        place["prior_session_date"] = kept or right[:10]
+    # A close stamped a day after its session. After a Friday that is a Saturday.
+    late = (datetime.fromisoformat(right) + timedelta(days=1)).isoformat()
+    proof["prior_close_utc"] = daily["producer_finality"]["prior_close_utc"] = late
+    assert source.rows()[0]["drop_reason"] == "missing prior regular close"
+
+
+@pytest.mark.parametrize("clock", ["17:30", "20:30"])
+@pytest.mark.parametrize("scanned", ["16:59", "now"])
+def test_1634_no_session_after_the_half_day(source: Source, clock: str, scanned: str) -> None:
+    def at(hour: str) -> datetime:
+        return datetime.fromisoformat(f"2026-12-24 {hour}").replace(tzinfo=movers.NY)
+
+    last = at("16:59").astimezone(UTC)
+    type_list(store.DISPLAY_ROOT, TYPES, last)
+    source.publish(last, session="AFTER_HOURS")
+    for row in source.scan["full_market_top_movers"]:
+        daily = row["mtf_bar_slots"]["1D"]
+        daily["prior_session_evidence"].update(
+            prior_close_utc=HALF_DAY, prior_session_date=HALF_DAY[:10]
+        )
+        daily["producer_finality"]["prior_close_utc"] = HALF_DAY
+    assert source.rows()[0]["rank"] == 1
+    source.clock = at(clock).astimezone(UTC)
+    if scanned == "now":
+        source.publish(source.clock, session="CLOSED")
+    for row in source.rows():
+        assert row["drop_reason"] == "no session is running"
+        assert row["rank"] == row["rank_signed"] == NA and row["ranking_status"] != "CURRENT"
+        assert [row[k] for k in ("ranked", "eligible", "loaded", "queried")] == [NA] * 4
 
 
 def test_1634_reverse_split_without_a_factor(source: Source) -> None:
@@ -1573,4 +1690,6 @@ def test_1634_one_name_per_type(source: Source) -> None:
 def test_1634_new_fields_reach_the_grid(source: Source) -> None:
     response = main.finos_live_movers()
     fields = {column["field"] for column in response["columnDefs"]}
-    assert {"trading_status", "scan_price_utc"} <= fields & response["rowData"][0].keys()
+    assert {"trading_status", "scan_price_utc", "last_price_source"} <= fields & response[
+        "rowData"
+    ][0].keys()

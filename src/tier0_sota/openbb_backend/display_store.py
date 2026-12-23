@@ -49,11 +49,13 @@ def directory(path: Path, *, create: bool = False) -> Generator[int]:
         os.close(fd)
 
 
-def read_bytes(path: Path) -> bytes:
+def read_bytes(path: Path, *, again: bool = True) -> bytes:
     with directory(path.parent) as parent:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as file:
             info = os.fstat(file.fileno())
+            if info.st_nlink == 0 and again:  # replaced between open and here
+                return read_bytes(path, again=False)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & 0o444:
                 raise PermissionError("unreadable or aliased file")
             return file.read()
@@ -96,7 +98,8 @@ def listings(now: datetime) -> tuple[dict[str, str], str]:
     """Types for the screen. Only reads: the nightly unit asks OpenFIGI, never the server."""
     try:
         doc, types = read_listing(now)
-        return types, f"OpenFIGI {doc['scanner_date']} sha256:{doc['answers_sha256'][:12]}"
+        label = f"OpenFIGI {doc['scanner_date']} sha256:{doc['answers_sha256'][:12]}"
+        return types, f"{label}, {list(types.values()).count(UNKNOWN)} of {len(types)} unknown"
     except FileNotFoundError:
         return {}, f"{UNKNOWN} (no type list)"
     except (OSError, *INVALID) as exc:

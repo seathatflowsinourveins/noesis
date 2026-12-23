@@ -10,6 +10,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from alpaca.data.enums import DataFeed
@@ -31,8 +32,10 @@ def move(last: Any, reference: Any) -> float | str:
     price, base = number(last), number(reference)
     if price is None or base is None or price <= 0 or base <= 0:
         return NA
-    result = (price / base - 1) * 100
-    return round(result, 4) if math.isfinite(result) else NA
+    try:  # Four decimals of the exact gain, half to even. A binary float breaks such ties.
+        return float(round((Decimal(str(price)) / Decimal(str(base)) - 1) * 100, 4))
+    except InvalidOperation:
+        return NA
 
 
 @dataclass(frozen=True)

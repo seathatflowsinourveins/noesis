@@ -59,6 +59,7 @@ MIN_PRICE_USD = 1.0
 # The feed is judged as a whole, never by one quiet name. Two limits, so either can move alone.
 EVENT_MAX_LAG_S = MAX_ALLOWED_STALENESS_SEC  # newest event, before the terminal's publication
 PUBLICATION_MAX_AGE_S = MAX_ALLOWED_STALENESS_SEC  # that publication, when the screen reads
+OTHER_SESSION = "scan from another session"
 LABELS = {"display_only": True, "order_eligible": False, "set": "WATCHED"}
 WATCHED_VIEW = {
     "ranking_scope": "WATCHED ONLY",
@@ -250,6 +251,7 @@ def prior_close(row: Row, scan_id: str, emitted: str, session: date) -> Row:
     factor = number(proof.get("split_factor"))
     adjusted = proof.get("split_adjusted")
     closed = _safe_parse_utc(daily["prior_close_utc"])
+    dates = {daily["prior_session_date"], proof.get("prior_session_date")}
     if (
         daily["prior_bar_state"] != "CLOSED"
         or slot.get("producer_finality", {}).get("finality_source")
@@ -264,7 +266,8 @@ def prior_close(row: Row, scan_id: str, emitted: str, session: date) -> Row:
         or adjusted != (factor != 1)
         or closed is None
         or closed.astimezone(NY).date() != session
-        # A newer scanner also dates the close on the row. Both dates must agree.
+        or dates != {session.isoformat()}
+        # A newer scanner also dates the close on the row. All dates must agree.
         or row.get("prior_close_date", session.isoformat()) != session.isoformat()
     ):
         return {"prior_close": NA, "prior_close_utc": NA, "adjustment": NA}
@@ -331,9 +334,19 @@ def project(
     emitted = scan["generated_at_utc"]
     start = parse_utc_instant_strict(schedule.get(f"{feed.value}_start_utc"))
     stamp = parse_utc_instant_strict(emitted)
+    session = schedule["session"]
+    opened = parse_utc_instant_strict(schedule.get("boats_start_utc"))  # 20:00 New York
+    bounds = us_equity_session_bounds_et(now.astimezone(NY).date())
+    if bounds and session in {"PRE_MARKET", "RTH", "AFTER_HOURS"}:
+        opened = {
+            "PRE_MARKET": bounds.pre_open,
+            "RTH": bounds.regular_open,
+            "AFTER_HOURS": bounds.regular_close,
+        }[session].astimezone(UTC)
+    if stamp and (current_feed(stamp)["session"] != session or (opened and stamp < opened)):
+        raise ValueError(OTHER_SESSION)
     if (
         not stamp
-        or current_feed(stamp)["session"] != schedule["session"]
         or (start and stamp < start)
         or schedule["feed_source"] != f"alpaca_{feed.value}"
         or terminal.get("session") != schedule["session"]
@@ -341,17 +354,10 @@ def project(
     ):
         raise ValueError("feed transition or invalid terminal source")
     watched = _subscriptions(terminal)
-    session = schedule["session"]
+    records = {name: rec for name, rec in terminal["symbols"].items() if isinstance(rec, dict)}
     regular = session == "RTH"
-    if session in {"PRE_MARKET", "RTH", "AFTER_HOURS"} and start:
-        bounds = us_equity_session_bounds_et(now.astimezone(NY).date())
-        if bounds:
-            session_open = {
-                "PRE_MARKET": bounds.pre_open,
-                "RTH": bounds.regular_open,
-                "AFTER_HOURS": bounds.regular_close,
-            }[session].astimezone(UTC)
-            start = max(start, session_open)
+    if start and opened:
+        start = max(start, opened)
     events = terminal.get("feed_last_event_utc")
     event = events.get(feed.value) if isinstance(events, dict) else None
     live = _feed_state(terminal, event, now, start)
@@ -373,7 +379,7 @@ def project(
                     alerts.setdefault(symbol, set()).add(item["stage"])
     rows: list[Row] = []
     for symbol, item in candidates.items():
-        rec = terminal["symbols"].get(symbol, {})
+        rec = records.get(symbol, {})
         match = (
             rec.get("symbol") == symbol
             and rec.get("subscribed") is True
@@ -390,7 +396,9 @@ def project(
         priced = _safe_parse_utc(item.get("latest_trade_timestamp_utc"))
         prior = prior_close(item, scan_id, emitted, base)
         halted = True in (rec.get("halted"), item.get("halted"), item.get("halt_latched"))
-        foreign = bool(priced and start and priced < start)
+        foreign = bool(priced and opened and priced < opened)
+        told = _safe_parse_utc(item.get("status_timestamp_utc"))
+        observed = bool(told and opened and opened <= told <= now) and item.get("status_observed")
         shown = age != NA and not halted and not foreign
         gain = move(price, prior["prior_close"]) if shown else NA
         status = NA if halted or age == NA else live if traded else "STALE"
@@ -402,7 +410,7 @@ def project(
             reason = "halted"
         elif price is None or price <= 0:
             reason = "no valid price"
-        elif not traded:
+        elif not traded:  # section 10 of the terms wants this before a price of another session
             reason = "no trade record in this session"
         elif foreign:
             reason = "no valid price"
@@ -442,6 +450,7 @@ def project(
                 "scan_price": price if price and price > 0 and age != NA else NA,
                 "scan_price_utc": priced.isoformat() if priced else "price time not supplied",
                 "price_source": "scanner snapshot",
+                "last_price_source": "scanner snapshot",
                 "coverage_source": "SIP consolidated" if feed == DataFeed.SIP else "BOATS ATS",
                 "prior_source": "Alpaca previous regular daily close",
                 "session_move_pct": gain,
@@ -450,7 +459,7 @@ def project(
                 "trading_status": "halted"
                 if halted
                 else "status observed"
-                if item.get("status_observed") is True
+                if observed is True
                 else "status not observed",
                 "alert_classes": ", ".join(sorted(alerts.get(symbol, ()))) or "NONE",
                 **NO_RANKS,
@@ -461,7 +470,7 @@ def project(
     # pool explains a gap, but cannot remove that name from the watched view.
     for symbol in watched - candidates.keys():
         kind = types.get(symbol, store.UNKNOWN)
-        halted = terminal["symbols"].get(symbol, {}).get("halted") is True
+        halted = records.get(symbol, {}).get("halted") is True
         rows.append(
             _unavailable(now, schedule, "not loaded" if kind == "stock" else kind, emitted)
             | {
@@ -507,6 +516,12 @@ def project(
     }
     rows.sort(key=lambda row: (row["rank"] == NA, row["rank"], row["instrument"], row["symbol"]))
     return [row | summary for row in rows]
+
+
+def _fault(schedule: Row, source: str, exc: Exception) -> str:
+    if schedule["session"] == "CLOSED":
+        return "no session is running"
+    return OTHER_SESSION if str(exc) == OTHER_SESSION else f"{source}_{type(exc).__name__}"
 
 
 def _age(raw: Any, now: datetime) -> float | str:
@@ -711,18 +726,19 @@ def _snapshot(
     scan: Row,
     scan_id: str,
     display_scan_id: str,
-    now: datetime,
-    schedule: Row,
+    clock: Callable[[], datetime],
 ) -> list[Row]:
     terminal = read(manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME)
-    types, listing = store.listings(now)
-    rows = project(scan, terminal, scan_id, now, schedule, types, listing)
     ranking = scan.get("grand_market_ranking")
     if ranking is None:
         try:
             ranking = read(manifest_dir / RANKING)
         except FileNotFoundError:
             ranking = scan
+    # Read first, then look at the clock: the terminal publishes while the files are read.
+    now = clock()
+    types, listing = store.listings(now)
+    rows = project(scan, terminal, scan_id, now, current_feed(now), types, listing)
     manifest = build_terminal_generation_manifest(
         manifest_dir=manifest_dir,
         ranking_manifest=ranking,
@@ -738,12 +754,13 @@ def display(
     manifest_dir: Path,
     protected: Sequence[Path],
     read: Reader,
-    now: datetime,
+    clock: Callable[[], datetime],
     *,
     history: bool = False,
     before: int | None = None,
 ) -> list[Row]:
     """All delivery paths use the same projection and private append-only alert table."""
+    now = clock()
     schedule = current_feed(now)
     emitted: str | None = None
     try:
@@ -760,7 +777,7 @@ def display(
         if isinstance(age, str):
             raise ValueError("invalid generation clock")
     except (OSError, *_INVALID) as exc:
-        error = _unavailable(now, schedule, f"SCANNER_{type(exc).__name__}", emitted)
+        error = _unavailable(now, schedule, _fault(schedule, "SCANNER", exc), emitted)
         try:
             with store.database(create=False) as db:
                 prior = _history(db, before) if history else _stale(store.previous(db), now)
@@ -777,9 +794,9 @@ def display(
     rows: list[Row] = []
     if not history:
         try:
-            rows = _snapshot(manifest_dir, read, scan, scan_id, display_scan_id, now, schedule)
+            rows = _snapshot(manifest_dir, read, scan, scan_id, display_scan_id, clock)
         except (OSError, *_INVALID) as exc:
-            failure = _unavailable(now, schedule, f"SNAPSHOT_{type(exc).__name__}", emitted)
+            failure = _unavailable(now, schedule, _fault(schedule, "SNAPSHOT", exc), emitted)
 
     try:
         with store.database(create=True) as db:

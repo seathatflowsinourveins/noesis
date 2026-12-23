@@ -1005,7 +1005,7 @@ _FINOS_POS_COLS: list[dict[str, Any]] = [
 
 _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "symbol", "headerName": "Symbol", "pinned": "left"},
-    {"field": "feed_status", "headerName": "Print status", "pinned": "left"},
+    {"field": "feed_status", "headerName": "Feed status", "pinned": "left"},
     {"field": "ranking_scope", "headerName": "Ranking scope"},
     {"field": "source_status", "headerName": "Source status"},
     {"field": "feed_age_s", "headerName": "Print age (s)"},
@@ -1041,6 +1041,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "minute_end_utc", "headerName": "Minute ending UTC"},
     {"field": "seconds_status", "headerName": "5s availability"},
     {"field": "last_price", "headerName": "Price ($)"},
+    {"field": "last_price_source", "headerName": "Source of that price"},
     {"field": "prior_close", "headerName": "Prior close ($)"},
     {"field": "prior_close_utc", "headerName": "Prior close UTC"},
     {"field": "adjustment", "headerName": "Adjustment"},
@@ -1057,7 +1058,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "queried", "headerName": "Watched in session (queried)"},
     {"field": "loaded", "headerName": "Loaded"},
     {"field": "eligible", "headerName": "Eligible for session and 1m"},
-    {"field": "observed", "headerName": "With a trade record"},
+    {"field": "observed", "headerName": "In the scan, with price and trade record"},
     {"field": "ranked", "headerName": "Session ranked"},
     {"field": "observed_1m", "headerName": "1m observed"},
     {"field": "ranked_1m", "headerName": "1m ranked"},
@@ -6541,7 +6542,7 @@ def _watched_display(*, history: bool = False, before: int | None = None) -> lis
             ),
         ],
         _read_display_source,
-        datetime.now(UTC),
+        lambda: datetime.now(UTC),
         history=history,
         before=before,
     )
@@ -6606,7 +6607,7 @@ def _with_quote(row: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
     if row.get("feed_status") != "CURRENT" or row.get("drop_reason") == "halted":
         return row
     quote = _extract_movers_partial_fields(fields)
-    return row | quote | {"price_source": "Valkey quote only"} if quote else row
+    return row | quote | {"last_price_source": "Valkey quote"} if quote else row
 
 
 def _normalize_auth_sig(sig: tuple[str, ...] | None) -> tuple[str, ...] | None:
