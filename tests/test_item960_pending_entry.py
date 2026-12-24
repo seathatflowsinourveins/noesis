@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -23,7 +24,7 @@ from tests import test_item835_exit_ladder_reads as reads
 from tests import test_item851_trim_close as trim
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim as Sim
-from tests.alpaca_sim import _api_error
+from tests.alpaca_sim import _api_error, session_at
 from tests.test_item960_coverage_admission import _flat
 
 from tier0_sota.live import execution as ex
@@ -893,13 +894,20 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return _Clock(monkeypatch)
 
 
+def _start() -> datetime:
+    """Now. Two hours later if the regular session ends before that: a test needs its time."""
+    now = datetime.now(UTC)
+    later = now + timedelta(hours=2)
+    return now if session_at(later) == "RTH" else later
+
+
 def _holding(
     root: Path, live: bool, *, side: str = "LONG", session: Any = "RTH", script: Any = None
 ) -> tuple[Any, Sim, dict[str, Any]]:
     """Ten shares under supervision. ``script`` sets the broker up ahead of the first stop."""
     kwargs: dict[str, Any] = {
         "session": session,
-        "start": datetime.now(UTC),
+        "start": _start(),
         "replace_pending": "never",
     }
     if live:
@@ -1643,7 +1651,7 @@ def test_one_broken_lane_ends_only_its_own_step(tmp_path: Path, clock: _Clock, f
 
 def _one_entry(root: Path, live: bool) -> tuple[dict[str, Any], Sim]:
     """The arguments of one supervised entry, a short that follows a long, and its broker."""
-    start = datetime.now(UTC)
+    start = _start()
     args = _reverse(root, tiers._live_sim(session="RTH", start=start))
     if live:
         return args, args["farm"].lanes["ALPACA_LIVE1"].trading_client
@@ -2079,3 +2087,998 @@ def test_answers_in_time_change_nothing(
     assert ", ".join(_trace(sim)) == _IN_TIME[case][live]
     sent = sim.calls("submit_order") + sim.calls("replace_order_by_id")
     assert sent and all(call.payload["client_order_id"] for call in sent)
+
+
+# ------------------------------------------------ W-1650: an own id outlives its position
+
+
+def _lose(sim: Sim, order: Any, lane: Any) -> Any:
+    """Send ``order`` into a broken connection. It has not arrived, for now."""
+    sim.fail_next("submit_order", "timeout")
+    sim.fail_next("get_order_by_client_id", 503)
+    with pytest.raises(pf.OrderUnconfirmed):
+        lane.broker_submit(order, intent="PROTECTIVE")
+    return sim.calls("submit_order")[-1]
+
+
+def _late(side: str, kind: str, qty: int = 10) -> Any:
+    closing = ex.OrderSide.SELL if side == "LONG" else ex.OrderSide.BUY
+    if kind == "sale":
+        return _sale("exit-regt-late", qty).model_copy(update={"side": closing})
+    return ex.StopOrderRequest(
+        symbol="NVDA",
+        qty=qty,
+        side=closing,
+        stop_price=95 if side == "LONG" else 105,
+        time_in_force=ex.TimeInForce.GTC,
+        client_order_id="stop-late",
+    )
+
+
+def _rows(lane: Any, what: str) -> list[Any]:
+    sql = f"SELECT {what} FROM paper_entry_decisions ORDER BY decided_at"  # noqa: S608
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        return [row[0] for row in db.execute(sql).fetchall()]
+
+
+def _in_ledger(lane: Any) -> set[str]:
+    states = [json.loads(raw) for raw in _rows(lane, "reconcile_reverse_state") if raw]
+    return {cid for state in states for cid in state.get("lost_orders") or {}}
+
+
+def _held(farm: Any) -> dict[str, dict[str, Any]]:
+    return {
+        acct: {p.symbol: p for p in lane.trading_client.get_all_positions()}
+        for acct, lane in farm.lanes.items()
+    }
+
+
+def _restart(root: Path, farm: Any, sim: Sim, live: bool) -> tuple[Any, dict[str, Any], Any]:
+    """A new process on the same ledger. The first thing it does is to restore its guards."""
+    sims = {acct: lane.trading_client for acct, lane in farm.lanes.items()}
+    farm = (
+        tiers._live_farm(root, sim)[0]
+        if live
+        else pf.PaperFarmCoordinator(root, alpaca_clients=sims)
+    )
+    lane = farm.lanes["ALPACA_LIVE1" if live else "ALPACA_PA1"]
+    return farm, ex.restore_guards(farm, _held(farm)), lane
+
+
+def _pass(
+    farm: Any, sim: Sim, guards: dict[str, Any], clock: _Clock, seconds: float, rebuild: bool = True
+) -> list[str]:
+    """One coverage pass, and then the rebuild of the guards that its findings ask for."""
+    clock.tick(sim, seconds=seconds)
+    now = datetime.fromtimestamp(ex.time.time(), UTC)
+    actions = ex.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=now)
+    if rebuild and any(
+        a.endswith((":UNMANAGED", ":FLAT", ":SIDE_FLIP", ":LIFECYCLE_ENDED")) for a in actions
+    ):
+        held = _held(farm)
+        rebuilt = ex.restore_guards(farm, held, existing_guards=guards, now_utc=now)
+        guards.clear()
+        guards.update(rebuilt)
+        ex.adopt_unmanaged_broker_positions(farm, guards, positions=held, session="RTH")
+    return actions
+
+
+def _flat_after_a_loss(
+    root: Path, live: bool, side: str, kind: str
+) -> tuple[Any, Sim, dict[str, Any], Any, Any]:
+    """The answer to a stop or a sale is lost, and the position ends by another order."""
+    farm, sim, guards = _holding(root, live, side=side)
+    lane = guards["NVDA"].lane
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    lost = _lose(sim, _late(side, kind), lane)
+    assert _in_ledger(lane) == {lost.payload["client_order_id"]}
+    sim.close_position("NVDA")
+    ex._close_flat_entry_decision(lane, sym="NVDA", cid=guards["NVDA"].client_id, prev_map={})
+    farm.symbol_lock.release("NVDA", lane.account)
+    guards.clear()
+    return farm, sim, guards, lost, lane
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("kind", ["stop", "sale"])
+@pytest.mark.parametrize("fills", [False, True])
+@pytest.mark.parametrize("after", [5, 65, 130, "restart"])
+def test_closing_order_that_arrives_after_the_position(
+    tmp_path: Path, clock: _Clock, live: bool, side: str, kind: str, fills: bool, after: Any
+) -> None:
+    """Open it is cancelled. Filled, PAPER closes what it did and LIVE says so."""
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, live, side, kind)
+    if after == "restart":
+        farm, guards, lane = _restart(tmp_path, farm, sim, live)
+        assert set(lane.lost_orders) == {lost.payload["client_order_id"]} and not guards
+    for _ in range((130 if after == "restart" else after) // 5):
+        _pass(farm, sim, guards, clock, 5)
+    sim.auto_fill = fills
+    sim.reset_call_log()
+    _arrive(sim, lost)
+    if fills and kind == "stop":
+        sim.set_price("NVDA", "94" if side == "LONG" else "106")
+    assert abs(tiers._position_qty(sim, "NVDA")) == (10 if fills else 0)
+    for _ in range(12):
+        _pass(farm, sim, guards, clock, 2)
+        for guard in guards.values():
+            if tiers._position_qty(sim, "NVDA"):
+                tiers._tick(guard, str(sim.get_open_position("NVDA").current_price), "RTH")
+    left = abs(tiers._position_qty(sim, "NVDA"))
+    assert left == (10 if fills and live else 0)
+    assert tiers._stop_cover_qty(sim, "NVDA") == left
+    assert fills or len(sim.calls("cancel_order_by_id")) == 1
+    assert lane.counters.get("late_fills", 0) == fills
+    assert not lane.lost_orders and not _in_ledger(lane)
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("fills", [False, True])
+@pytest.mark.parametrize("behind", [None, "flat", "held"])
+def test_sale_that_arrives_as_the_stop_ends_the_position(
+    tmp_path: Path, clock: _Clock, live: bool, side: str, fills: bool, behind: str | None
+) -> None:
+    """Its guard is still there, and the list of positions can be one step behind."""
+    farm, sim, guards = _holding(tmp_path, live, side=side)
+    clock.passed = sim.now.timestamp() - ex.time.time()
+    lane = guards["NVDA"].lane
+    lost = _lose(sim, _late(side, "sale"), lane)
+    held = sim.get_all_positions()
+    sim.set_price("NVDA", "90" if side == "LONG" else "110")
+    assert not tiers._position_qty(sim, "NVDA")
+    sim.auto_fill = fills
+    _arrive(sim, lost)
+    read = {"flat": lambda: [], "held": lambda: held}.get(behind or "", sim.get_all_positions)
+    with mock.patch.object(sim, "get_all_positions", read):
+        _pass(farm, sim, guards, clock, 1)
+    for _ in range(12):
+        _pass(farm, sim, guards, clock, 2)
+        for guard in guards.values():
+            if tiers._position_qty(sim, "NVDA"):
+                tiers._tick(guard, str(sim.get_open_position("NVDA").current_price), "RTH")
+    left = abs(tiers._position_qty(sim, "NVDA"))
+    assert left == (10 if fills and live else 0) == tiers._stop_cover_qty(sim, "NVDA")
+    assert len(sim.inspect_orders("open", "NVDA")) == (1 if left else 0)
+    assert lane.counters.get("late_fills", 0) == fills and not lane.lost_orders
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("late", ["list", "rebuild"])
+def test_late_fill_seen_long_before_its_shares_have_a_guard(
+    tmp_path: Path, clock: _Clock, live: bool, side: str, late: str
+) -> None:
+    """The next pass, or the rebuild after it, comes only 11 s later: no reads were left."""
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, live, side, "sale")
+    sim.auto_fill = True
+    clock.tick(sim, seconds=11)
+    _arrive(sim, lost)
+    behind = mock.patch.object(sim, "get_all_positions", lambda: [])
+    with behind if late == "list" else nullcontext():
+        _pass(farm, sim, guards, clock, 1, rebuild=False)
+    _pass(farm, sim, guards, clock, 11, rebuild=late == "list")
+    sim.reset_call_log()
+    for _ in range(10):
+        _pass(farm, sim, guards, clock, 2)
+        for guard in guards.values():
+            if tiers._position_qty(sim, "NVDA"):
+                tiers._tick(guard, "100", "RTH")
+    assert lane.counters["late_fills"] == 1 and not lane.lost_orders
+    assert abs(tiers._position_qty(sim, "NVDA")) == (10 if live else 0)
+
+
+def test_late_fill_whose_shares_never_get_a_guard(tmp_path: Path, clock: _Clock) -> None:
+    """Nobody can take it in. It is looked up about once a minute, and not for ever."""
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, False, "LONG", "sale")
+    sim.auto_fill = True
+    _arrive(sim, lost)
+    for _ in range(8):
+        _pass(farm, sim, guards, clock, 2, rebuild=False)
+    sim.reset_call_log()
+    for _ in range(100):
+        _pass(farm, sim, guards, clock, 2, rebuild=False)
+    assert len(sim.calls("get_order_by_client_id")) in (2, 3) and lane.lost_orders
+    _pass(farm, sim, guards, clock, 4 * 86400, rebuild=False)
+    assert not lane.lost_orders and lane.counters["late_fills"] == 1
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("first", ["position", "order"])
+@pytest.mark.parametrize("after", [5, 65])
+def test_late_fill_that_one_read_shows_before_the_other(
+    tmp_path: Path, clock: _Clock, live: bool, after: int, first: str
+) -> None:
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, live, "LONG", "sale")
+    clock.passed = sim.now.timestamp() - ex.time.time()
+    lane.lost_orders["exit-regt-late"]["since"] = ex.time.time()
+    for _ in range(after // 5):
+        _pass(farm, sim, guards, clock, 5)
+    sim.auto_fill = True
+    _arrive(sim, lost)
+    sim.reset_call_log()
+    positions = sim.get_all_positions
+    for second in range(0, 90, 3):
+        late = second < 8
+        if late and first == "position":
+            sim.fail_next("get_order_by_client_id", 404)
+        with mock.patch.object(
+            sim,
+            "get_all_positions",
+            (lambda: []) if late and first == "order" else positions,
+        ):
+            _pass(farm, sim, guards, clock, 3)
+        sim.clear_faults()
+        assert not late or not lane.counters.get("late_fills")
+        if late and first == "order" and sim.calls("get_order_by_client_id"):
+            assert lane.lost_order_blocks("NVDA")  # found, and not yet in the list of positions
+        for guard in guards.values():
+            if tiers._position_qty(sim, "NVDA"):
+                tiers._tick(guard, "100", "RTH")
+    assert lane.counters["late_fills"] == 1 and not lane.lost_orders
+    assert tiers._position_qty(sim, "NVDA") == (-10 if live else 0)
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("after", [2, 200])
+def test_late_orders_in_a_name_that_is_held_again(
+    tmp_path: Path, clock: _Clock, live: bool, after: int
+) -> None:
+    """Now short: a late sale adds to it. Open it goes, filled it is said and not undone."""
+    farm, sim, guards, stop, lane = _flat_after_a_loss(tmp_path, live, "LONG", "stop")
+    for seconds in (11, 65):
+        _pass(farm, sim, guards, clock, seconds)
+    sale = _lose(sim, _late("LONG", "sale", 4), lane)
+    sim.open_position("NVDA", -10, "100")
+    _pass(farm, sim, guards, clock, 1)
+    guard = guards["NVDA"]
+    guard.client_id, guard.adopted_external = "noesis-again", False  # an entry of its own
+    # The broker refuses a late sale while a buy stop rests. It gets in before that stop does.
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    sim.auto_fill = False
+    _arrive(sim, stop)
+    assert sim.get_order_by_client_id("stop-late").status.value == "new"
+    for _ in range(2):
+        _pass(farm, sim, guards, clock, 2)
+    assert sim.get_order_by_client_id("stop-late").status.value == "canceled"
+    assert set(lane.lost_orders) == {"exit-regt-late"} and not lane.counters.get("late_fills")
+    for _ in range(after // 2):
+        _pass(farm, sim, guards, clock, 2)
+    for order in tiers._resting_stops(sim, "NVDA"):
+        lane.broker_cancel(order.id)
+    sim.auto_fill = True
+    _arrive(sim, sale)
+    for _ in range(40):
+        _pass(farm, sim, guards, clock, 2)
+    assert lane.counters["late_fills"] == 1 and not lane.lost_orders
+    assert tiers._stop_cover_qty(sim, "NVDA") == 14 == -tiers._position_qty(sim, "NVDA")
+
+
+@_PROGRAMS
+def test_name_is_blocked_until_the_first_clear_answer(
+    tmp_path: Path, clock: _Clock, live: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    farm, sim, guards, _lost, lane = _flat_after_a_loss(tmp_path, live, "LONG", "stop")
+    entry = ex.LimitOrderRequest(
+        symbol="NVDA",
+        qty=1,
+        side=ex.OrderSide.BUY,
+        limit_price=100,
+        time_in_force=ex.TimeInForce.DAY,
+        client_order_id="noesis-again",
+    )
+    params: dict[str, Any] = {
+        "symbol": "NVDA",
+        "side": "LONG",
+        "ref_price": Decimal(100),
+        "session": "RTH",
+        "client_order_id": "noesis-new",
+        "entry_authority": "OWNER_LINEAGE" if live else "AUTONOMOUS",
+    }
+    intent: Any = "OWNER_LINEAGE_ENTRY" if live else "AUTONOMOUS_ENTRY"
+    sent = lane.broker_mutation_attempts
+    monkeypatch.setattr(lane, "_authorize_broker_mutation", mock.Mock())
+    for seconds in (1, 8, 2):
+        if seconds == 2:  # the look-up at 11 s gets no answer, and that is not "not found"
+            sim.fail_next("get_order_by_client_id", 429)
+        _pass(farm, sim, guards, clock, seconds)
+        assert lane.submit_guarded_entry(**params) is None
+        with pytest.raises(PermissionError, match="unknown outcome"):
+            lane.broker_submit(entry, intent=intent)
+    assert lane.broker_mutation_attempts == sent and not farm.symbol_lock.snapshot()
+    _pass(farm, sim, guards, clock, 2)
+    assert lane.broker_submit(entry, intent=intent) if live else lane.submit_guarded_entry(**params)
+
+
+def test_position_of_another_account_is_left_alone(tmp_path: Path, clock: _Clock) -> None:
+    """The late fill is on one account. The guard of that name belongs to another one."""
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, False, "LONG", "sale")
+    other = farm.lanes["ALPACA_PA2"]
+    other.trading_client.open_position("NVDA", -10, "100")
+    ex.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    guard = guards["NVDA"]
+    assert guard.lane is other and guard.adopted_external
+    sim.auto_fill = True
+    _arrive(sim, lost)
+    for _ in range(12):
+        clock.tick(sim, other.trading_client, seconds=2)
+        now = datetime.fromtimestamp(ex.time.time(), UTC)
+        ex.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=now)
+    assert not guard.triggered and tiers._position_qty(other.trading_client, "NVDA") == -10
+    assert lane.counters["late_fills"] == 1 and not lane.lost_orders
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("odd", [{"qty": "?"}, {"symbol": ""}, {"symbol": "AMD", "qty": "?"}])
+def test_position_that_cannot_be_read_is_not_a_flat_one(
+    tmp_path: Path, clock: _Clock, live: bool, odd: dict[str, str]
+) -> None:
+    """One without a name could be this one. That of another name changes nothing here."""
+    farm, sim, guards = _holding(tmp_path, live)
+    lane = guards["NVDA"].lane
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    sale = _lose(sim, _late("LONG", "sale"), lane)
+    sim.auto_fill = False
+    _arrive(sim, sale)
+    (listed,) = sim.get_all_positions()
+    lane.lost_order_writes["exit-regt-late"] = lane.lost_orders["exit-regt-late"]
+    with mock.patch.object(sim, "get_all_positions", lambda: [listed.model_copy(update=odd)]):
+        clock.tick(sim)
+        now = datetime.fromtimestamp(ex.time.time(), UTC)
+        ex.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=now)
+    assert len(sim.inspect_orders("open", "NVDA")) == (0 if odd.get("symbol") else 1)
+    assert set(lane.lost_orders) == {"exit-regt-late"} and not lane.lost_order_writes
+
+
+def test_late_fill_waits_for_a_position_that_can_be_read(tmp_path: Path, clock: _Clock) -> None:
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, False, "LONG", "sale")
+    sim.auto_fill = True
+    _arrive(sim, lost)
+    ex.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    odd = [p.model_copy(update={"qty": "?"}) for p in sim.get_all_positions()]
+    for unreadable in [True] * 8 + [False]:
+        clock.tick(sim, seconds=2)
+        ex._settle_lost_orders(lane, guards, odd if unreadable else sim.get_all_positions(), [])
+        assert guards["NVDA"].triggered is not unreadable
+    assert lane.counters["late_fills"] == 1 and not lane.lost_orders
+
+
+def test_closed_guard_explains_nothing(tmp_path: Path, clock: _Clock) -> None:
+    """The rebuild that removes it is late, and somebody else holds the name by then."""
+    _farm, sim, guards = _holding(tmp_path, False)
+    lane = guards["NVDA"].lane
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    stop = _lose(sim, _late("LONG", "stop"), lane)
+    sim.close_position("NVDA")
+    guards["NVDA"].lifecycle_closed = True
+    _arrive(sim, stop)
+    sim.open_position("NVDA", 5, "100")
+    ex._settle_lost_orders(lane, guards, sim.get_all_positions(), sim.get_orders())
+    assert not tiers._resting_stops(sim, "NVDA") and set(lane.lost_orders) == {"stop-late"}
+
+
+def test_look_ups_of_a_lost_order(tmp_path: Path, clock: _Clock) -> None:
+    """At 10 s, a minute later, and once more when its time in force has ended."""
+    farm, sim, guards, _lost, lane = _flat_after_a_loss(tmp_path, False, "LONG", "stop")
+    sim.reset_call_log()
+    when = []
+    for second in range(2, 400, 2):
+        _pass(farm, sim, guards, clock, 2)
+        if len(sim.calls("get_order_by_client_id")) > len(when):
+            when.append(second)
+    assert when == [10, 70] and _in_ledger(lane) == {"stop-late"}
+    _pass(farm, sim, guards, clock, 90 * 86400)
+    assert len(sim.calls("get_order_by_client_id")) == 3
+    assert not lane.lost_orders and not _in_ledger(lane)
+
+
+@_PROGRAMS
+def test_start_with_a_lost_order_of_last_year(tmp_path: Path, clock: _Clock, live: bool) -> None:
+    """It is looked up like any other, and then it leaves the ledger."""
+    farm, sim, _guards, _lost, _lane = _flat_after_a_loss(tmp_path, live, "LONG", "stop")
+    clock.tick(sim, seconds=200 * 86400)
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)
+    assert _in_ledger(lane) == {"stop-late"}
+    sim.reset_call_log()
+    for _ in range(4):
+        _pass(farm, sim, guards, clock, 2)
+    assert len(sim.calls("get_order_by_client_id")) == 3
+    assert not lane.lost_orders and not _in_ledger(lane)
+
+
+@_PROGRAMS
+def test_start_looks_up_what_the_last_process_gave_up(
+    tmp_path: Path, clock: _Clock, live: bool
+) -> None:
+    """Three clear answers are in the ledger. It can have arrived since then."""
+    farm, sim, guards = _holding(tmp_path, live)
+    lane = guards["NVDA"].lane
+    _lose(sim, _late("LONG", "sale", 4), lane)
+    for _ in range(8):
+        _pass(farm, sim, guards, clock, 10)
+    guards["NVDA"].save()
+    assert lane.lost_orders["exit-regt-late"]["looks"] == 3 and not lane.lost_order_blocks("NVDA")
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)
+    assert lane.lost_order_blocks("NVDA")
+    _pass(farm, sim, guards, clock, 1)
+    assert not lane.lost_order_blocks("NVDA")
+
+
+def test_look_ups_for_a_position_of_somebody_else(tmp_path: Path, clock: _Clock) -> None:
+    """It could be the late order's fill, so that is looked up again. Twice, and not for ever."""
+    farm, sim, guards, _lost, lane = _flat_after_a_loss(tmp_path, False, "LONG", "stop")
+    for _ in range(20):
+        _pass(farm, sim, guards, clock, 5)
+    sim.open_position("NVDA", -10, "100")
+    sim.reset_call_log()
+    for _ in range(60):
+        _pass(farm, sim, guards, clock, 5)
+    assert len(sim.calls("get_order_by_client_id")) == 2 and guards["NVDA"].adopted_external
+    assert not guards["NVDA"].triggered and tiers._stop_cover_qty(sim, "NVDA") == 10
+    assert not lane.counters.get("late_fills")
+
+
+def test_late_write_goes_to_the_row_of_the_order(tmp_path: Path, clock: _Clock) -> None:
+    """The ledger was closed. Before the id is written, the name is held under another row."""
+    farm, sim, guards = _holding(tmp_path, False)
+    guard = guards["NVDA"]
+    lane, bounded = guard.lane, pf.open_bounded_duckdb
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+
+    def held(path: Any, **kwargs: Any) -> Any:
+        if "lock_attempts" in kwargs:
+            raise pf.duckdb.IOException("Could not set lock on file: Conflicting lock is held")
+        return bounded(path, **kwargs)
+
+    with mock.patch.object(pf, "open_bounded_duckdb", held):
+        _lose(sim, _late("LONG", "sale"), lane)
+        _pass(farm, sim, guards, clock, 1)
+        for order in tiers._resting_stops(sim, "NVDA"):
+            sim.external_cancel(order.id)
+        sim.close_position("NVDA")
+        _pass(farm, sim, guards, clock, 5)
+        sim.open_position("NVDA", 5, "100")
+        for _ in range(2):
+            _pass(farm, sim, guards, clock, 1)
+    assert not _in_ledger(lane) and guards["NVDA"].client_id != guard.client_id
+    _pass(farm, sim, guards, clock, 1)
+    states = zip(
+        _rows(lane, "client_order_id"), _rows(lane, "reconcile_reverse_state"), strict=True
+    )
+    assert [cid for cid, raw in states if "exit-regt-late" in (raw or "")] == [guard.client_id]
+
+
+def test_ledger_error_ends_nothing_else(tmp_path: Path, clock: _Clock) -> None:
+    """The close of a late fill can't be saved. The other names and accounts go on."""
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, False, "LONG", "sale")
+    sim.auto_fill = True
+    _arrive(sim, lost)
+    ex.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    other = farm.lanes["ALPACA_PA2"].trading_client
+    other.open_position("AMD", 5, "100")
+    broken = mock.Mock(side_effect=pf.duckdb.IOException("Conflicting lock is held"))
+    clock.tick(sim, other, seconds=2)
+    now = datetime.fromtimestamp(ex.time.time(), UTC)
+    with mock.patch.object(ex.Guard, "save", broken):
+        actions = ex.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=now)
+    assert "ALPACA_PA2:AMD:UNMANAGED" in actions and broken.called and guards["NVDA"].triggered
+
+
+def test_ledger_that_is_held_for_a_minute(tmp_path: Path, clock: _Clock) -> None:
+    """No wait under the lock, the name stays blocked, and the write comes later."""
+    farm, sim, guards = _holding(tmp_path, False)
+    lane = guards["NVDA"].lane
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    connect = pf.duckdb.connect
+    tries = []
+
+    def held(path: str, *args: Any, **kwargs: Any) -> Any:
+        if path == str(lane.duckdb_path):
+            tries.append(clock.passed)
+            raise pf.duckdb.IOException("Could not set lock on file: Conflicting lock is held")
+        return connect(path, *args, **kwargs)
+
+    def settle() -> None:
+        ex._settle_lost_orders(lane, {}, sim.get_all_positions(), sim.get_orders())
+
+    with mock.patch.object(pf.duckdb, "connect", held):
+        _lose(sim, _late("LONG", "stop"), lane)
+        assert len(tries) == 1 and lane.lost_order_blocks("NVDA")
+        for _ in range(30):
+            sim.fail_next("get_order_by_client_id", 503)
+            clock.tick(sim, seconds=2)
+            before = len(tries)
+            settle()
+            assert len(tries) == before + 1 and lane.counters["lost_orders_unwritten"] == 1
+            assert set(lane.lost_orders) == {"stop-late"} and lane.lost_order_blocks("NVDA")
+            sim.clear_faults()
+    assert not _in_ledger(lane)
+    sim.fail_next("get_order_by_client_id", 503)
+    settle()
+    assert _in_ledger(lane) == {"stop-late"} and lane.counters["lost_orders_unwritten"] == 0
+
+
+@_PROGRAMS
+def test_every_way_to_save_a_row_keeps_its_lost_orders(
+    tmp_path: Path, clock: _Clock, live: bool
+) -> None:
+    farm, sim, guards = _holding(tmp_path, live)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    _lose(sim, _late("LONG", "stop"), lane)
+
+    def kept() -> bool:
+        return _in_ledger(lane) == {"stop-late"}
+
+    guard.save()
+    assert kept()
+    guard.pyramid_protective_cid = "stop-tranche"
+    guard._save_pyramid_protective_intent()
+    assert kept()
+    guard.pyramid_protective_cid = None
+    guard._set_reverse_flatten()
+    guard._set_triggered()
+    guard.save()
+    assert kept()
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)  # an open row, taken over
+    assert kept() and set(lane.lost_orders) == {"stop-late"}
+    guards["NVDA"].save()
+    guards = ex.restore_guards(
+        farm, {lane.account: {"NVDA": sim.get_open_position("NVDA")}}, existing_guards=guards
+    )
+    guards["NVDA"].save()
+    assert kept()
+    ex._close_flat_entry_decision(lane, sym="NVDA", cid=guards["NVDA"].client_id, prev_map={})
+    assert kept()
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)  # and a closed one
+    assert kept() and set(lane.lost_orders) == {"stop-late"}
+
+
+@_PROGRAMS
+def test_exit_after_a_restart_waits_for_a_lost_partial_sale(
+    tmp_path: Path, clock: _Clock, live: bool
+) -> None:
+    farm, sim, guards = _holding(tmp_path, live)
+    sale = _lose(sim, _late("LONG", "sale", 4), guards["NVDA"].lane)
+    clock.tick(sim, seconds=3)
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)
+    guard = guards["NVDA"]
+    guard._set_triggered()
+    sim.reset_call_log()
+    for _ in range(6):
+        clock.tick(sim)
+        tiers._tick(guard, "100", "RTH")
+        assert not _sales(sim)
+    sim.auto_fill = True
+    _arrive(sim, sale)
+    for _ in range(5):
+        clock.tick(sim)
+        tiers._tick(guard, "100", "RTH")
+        _sound(sim)
+    assert tiers._position_qty(sim, "NVDA") == 0
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("arrives", ["at once", "late", "never"])
+def test_process_that_ends_while_it_waits_for_a_first_stop(
+    tmp_path: Path, clock: _Clock, live: bool, arrives: str
+) -> None:
+    """Nothing of it is in the ledger. The new process sends the stop under the same id."""
+    farm, sim, guards = _holding(
+        tmp_path,
+        live,
+        script=lambda sim: sim.fail_next("submit_order", 503, times=9),
+    )
+    sim.clear_faults()
+    submit = sim.submit_order
+
+    def killed(request: Any) -> Any:
+        if arrives == "at once":
+            submit(request)
+        raise KeyboardInterrupt
+
+    first = sim.calls("submit_order")[0] if arrives != "at once" else None
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)
+    clock.tick(sim, seconds=120)
+    with mock.patch.object(sim, "submit_order", killed), pytest.raises(KeyboardInterrupt):
+        tiers._cover(farm, guards, "RTH")
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)
+    if arrives == "late":
+        assert first is not None
+        _arrive(sim, first)
+    for _ in range(3):
+        _pass(farm, sim, guards, clock, 2)
+        assert tiers._stop_cover_qty(sim, "NVDA") == 10
+    assert len(_ids(sim.calls("submit_order"))) == 1
+
+
+@_PROGRAMS
+def test_first_stop_after_a_restart_when_the_id_is_taken(
+    tmp_path: Path, clock: _Clock, live: bool
+) -> None:
+    """The first stop of the row has ended. The next one gets an id of its own, one pass later."""
+    farm, sim, guards = _holding(tmp_path, live)
+    (first,) = tiers._resting_stops(sim, "NVDA")
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)
+    sim.external_cancel(first.id)
+    actions = _pass(farm, sim, guards, clock, 2)
+    assert any(a.endswith(":STOP_UNCONFIRMED") for a in actions)
+    assert not tiers._stop_cover_qty(sim, "NVDA") and not lane.lost_orders
+    _pass(farm, sim, guards, clock, 2)
+    (second,) = tiers._resting_stops(sim, "NVDA")
+    assert second.client_order_id != first.client_order_id
+
+
+@_PROGRAMS
+def test_stop_that_fills_just_after_the_position_ended(
+    tmp_path: Path, clock: _Clock, live: bool
+) -> None:
+    """The pass that finds the name flat still has its guard. The late stop goes off after it."""
+    farm, sim, guards = _holding(tmp_path, live)
+    lane = guards["NVDA"].lane
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    stop = _lose(sim, _late("LONG", "stop"), lane)
+    sim.close_position("NVDA")
+    _arrive(sim, stop)
+    _pass(farm, sim, guards, clock, 1)
+    sim.set_price("NVDA", "94")
+    for _ in range(12):
+        _pass(farm, sim, guards, clock, 2)
+        for guard in guards.values():
+            if tiers._position_qty(sim, "NVDA"):
+                tiers._tick(guard, "94", "RTH")
+    assert lane.counters["late_fills"] == 1 and not lane.lost_orders
+    assert tiers._position_qty(sim, "NVDA") == (-10 if live else 0)
+
+
+def test_cancel_of_a_late_order_takes_a_slot(tmp_path: Path, clock: _Clock) -> None:
+    _farm, sim, _guards, lost, lane = _flat_after_a_loss(tmp_path, False, "LONG", "sale")
+    sim.auto_fill = False
+    _arrive(sim, lost)
+    for room in (False, True):
+        with mock.patch.object(type(lane.rate_budget), "try_consume", return_value=room):
+            ex._settle_lost_orders(lane, {}, [], sim.get_orders())
+        assert len(sim.calls("cancel_order_by_id")) == 1 + room  # the first one was the stop's
+
+
+def test_cancel_that_fails_ends_nothing_else(tmp_path: Path, clock: _Clock) -> None:
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, False, "LONG", "sale")
+    sim.auto_fill = False
+    _arrive(sim, lost)
+    sim.open_position("AMD", 5, "100")
+    sim.fail_next("cancel_order_by_id", 503, times=3)
+    sim.fail_next("get_order_by_id", 503, times=3)
+    _pass(farm, sim, guards, clock, 2)
+    assert set(lane.lost_orders) == {"exit-regt-late"} and "AMD" in guards
+    for _ in range(6):
+        _pass(farm, sim, guards, clock, 2)
+    assert tiers._stop_cover_qty(sim, "AMD") == 5
+    assert not lane.lost_orders and not sim.inspect_orders("open", "NVDA")
+
+
+def _lost_entry(root: Path, live: bool) -> tuple[Any, Sim, dict[str, Any], Any, Any]:
+    args, sim = _one_entry(root, live)
+    sim.fail_next("submit_order", "timeout")
+    with pytest.raises(pf.OrderUnconfirmed):
+        _dispatch(args)
+    (entry,) = sim.calls("submit_order")
+    return args["farm"], sim, args["guards"], entry, args["guards"]["NVDA"].lane
+
+
+@_PROGRAMS
+def test_entry_that_the_broker_does_not_have(tmp_path: Path, clock: _Clock, live: bool) -> None:
+    """Four clear answers in a minute. Then PAPER frees the name, and LIVE keeps it blocked."""
+    farm, sim, guards, entry, lane = _lost_entry(tmp_path, live)
+    cid = entry.payload["client_order_id"]
+    sim.reset_call_log()
+    when = []
+    for second in range(2, 200, 2):
+        if second == 30:
+            sim.fail_next("get_order_by_client_id", 503)  # that is no answer
+        _pass(farm, sim, guards, clock, 2)
+        if len(sim.calls("get_order_by_client_id")) > len(when):
+            when.append(second)
+    if live:
+        assert guards["NVDA"].client_id == cid and farm.symbol_lock.snapshot()
+        assert len(when) < 10
+        return
+    assert not guards and not farm.symbol_lock.snapshot() and when == [10, 30, 32, 60]
+    assert _rows(lane, "close_cause") == [pf.ENTRY_NEVER_ARRIVED] and _in_ledger(lane) == {cid}
+    # It is watched for as long as a GTC order can live.
+    assert lane.lost_orders[cid]["until"] > ex.time.time() + 89 * 86400
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize(
+    "fills",
+    [None, "position first", "order first", "in part", "seen open before", "slow", "sold"],
+)
+def test_entry_that_turns_up_after_all(
+    tmp_path: Path, clock: _Clock, restart: bool, fills: str | None
+) -> None:
+    """Unfilled it is cancelled. Filled, its own row comes back, with a stop in the same pass."""
+    farm, sim, guards, entry, lane = _lost_entry(tmp_path, False)
+    clock.passed = sim.now.timestamp() - ex.time.time()  # one clock for broker and program
+    for _ in range(40):
+        _pass(farm, sim, guards, clock, 2)
+    assert not guards
+    if restart:
+        farm, guards, lane = _restart(tmp_path, farm, sim, False)
+    assert set(lane.lost_orders) == {cid := entry.payload["client_order_id"]}
+    assert not lane.unsettled_orders and not lane.absent_entries  # it holds no exit back
+    sim.auto_fill = False
+    _arrive(sim, entry)
+    order = sim.get_order_by_client_id(cid)
+    if fills is None:
+        for _ in range(4):
+            _pass(farm, sim, guards, clock, 2)
+        assert not sim.inspect_orders("open", "NVDA") and not guards and not lane.lost_orders
+        assert _rows(lane, "close_cause") == [pf.ENTRY_NEVER_ARRIVED] and not _in_ledger(lane)
+        return
+    if fills in ("seen open before", "slow", "sold"):
+        sim.fail_next("cancel_order_by_id", 503)
+        sim.fail_next("get_order_by_id", 503)
+        _pass(farm, sim, guards, clock, 2)
+    qty = 1 if fills == "in part" else int(entry.payload["qty"])
+    (sim.fill_partial(order.id, qty) if fills == "in part" else sim.fill(order.id))
+    positions = sim.get_all_positions
+    if fills == "position first":
+        sim.fail_next("get_order_by_client_id", 404, times=3)
+    if fills in ("order first", "seen open before", "slow"):
+        with mock.patch.object(sim, "get_all_positions", lambda: []):
+            _pass(farm, sim, guards, clock, 2)
+        assert positions() and not guards
+    if fills == "sold":  # by somebody else, before a pass saw the shares: nothing is left
+        for leg in tiers._resting_stops(sim, "NVDA"):
+            sim.external_cancel(leg.id)
+        sim.auto_fill = True
+        sim.close_position("NVDA")
+        for _ in range(45):
+            _pass(farm, sim, guards, clock, 2)
+        sign = 1 if entry.payload["side"] == "buy" else -1
+        sim.open_position("NVDA", sign, "100")
+        _pass(farm, sim, guards, clock, 2)
+        assert guards["NVDA"].adopted_external and not lane.lost_orders
+        return
+    if fills == "slow":  # the pass that sees the shares, and the rebuild after it, are late
+        _pass(farm, sim, guards, clock, 11, rebuild=False)
+        assert set(lane.lost_orders) == {cid}
+    _pass(farm, sim, guards, clock, 11 if fills == "slow" else 2)
+    assert guards["NVDA"].client_id == cid and not guards["NVDA"].adopted_external
+    assert tiers._stop_cover_qty(sim, "NVDA") == qty
+    for _ in range(20):
+        _pass(farm, sim, guards, clock, 2)
+    assert _rows(lane, "client_order_id") == [cid] and not lane.lost_orders
+    assert _rows(lane, "close_cause") == [None] and not _in_ledger(lane)
+    assert guards["NVDA"].pending_entry_qty is None
+    assert tiers._stop_cover_qty(sim, "NVDA") == abs(tiers._position_qty(sim, "NVDA")) == qty
+
+
+def test_lost_entry_that_fills_into_a_later_position(tmp_path: Path, clock: _Clock) -> None:
+    """The name was free and is held again. The fill is said, and the stop covers both."""
+    farm, sim, guards, entry, lane = _lost_entry(tmp_path, False)
+    clock.passed = sim.now.timestamp() - ex.time.time()  # one clock for broker and program
+    for _ in range(40):
+        _pass(farm, sim, guards, clock, 2)
+    more = int(entry.payload["qty"]) + 1
+    sim.open_position("NVDA", more if entry.payload["side"] == "buy" else -more, "100")
+    _pass(farm, sim, guards, clock, 2)
+    guards["NVDA"].adopted_external = False  # an entry of its own
+    for _ in range(60):
+        _pass(farm, sim, guards, clock, 2)
+    assert set(lane.lost_orders) == {entry.payload["client_order_id"]}
+    assert not lane.lost_order_blocks("NVDA")
+    # The broker takes no entry against a resting stop. It gets in just before that stop.
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    sim.auto_fill = True
+    _arrive(sim, entry)
+    for _ in range(20):
+        _pass(farm, sim, guards, clock, 2)
+    assert lane.counters["late_fills"] == 1 and not lane.lost_orders
+    assert not guards["NVDA"].triggered
+    assert (
+        tiers._stop_cover_qty(sim, "NVDA") == 2 * more - 1 == abs(tiers._position_qty(sim, "NVDA"))
+    )
+
+
+def test_position_of_somebody_else_is_not_the_lost_entry(tmp_path: Path, clock: _Clock) -> None:
+    farm, sim, guards, entry, lane = _lost_entry(tmp_path, False)
+    for _ in range(40):
+        _pass(farm, sim, guards, clock, 2)
+    sign = 1 if entry.payload["side"] == "buy" else -1
+    sim.open_position("NVDA", sign * (int(entry.payload["qty"]) + 1), "100")
+    _pass(farm, sim, guards, clock, 2)
+    assert guards["NVDA"].adopted_external
+    assert tiers._stop_cover_qty(sim, "NVDA") == int(entry.payload["qty"]) + 1
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("passes", [0, 2])
+@pytest.mark.parametrize("kind", ["stop", "exit"])
+def test_settled_order_does_not_hold_back_the_next_position(
+    tmp_path: Path, clock: _Clock, live: bool, passes: int, kind: str
+) -> None:
+    """Its answer and the look-up are lost. It works, fills, and an hour later the name is held."""
+
+    def lose(sim: Sim) -> None:
+        sim.fail_next("submit_order", "timeout", applied=True)
+        sim.fail_next("get_order_by_client_id", 503)
+
+    farm, sim, guards = _holding(tmp_path, live, script=lose if kind == "stop" else None)
+    clock.passed = sim.now.timestamp() - ex.time.time()  # one clock for broker and program
+    guard = guards["NVDA"]
+    lane = guard.lane
+    if kind == "exit":
+        price, submit = _breach(sim, guard), sim.submit_order
+
+        def lost(request: Any) -> Any:
+            lose(sim)  # only now: the exit has looked for its id before
+            return submit(request)
+
+        clock.tick(sim)
+        with mock.patch.object(sim, "submit_order", lost):
+            tiers._tick(guard, price, "RTH")
+    sim.set_price("NVDA", "90")
+    assert tiers._position_qty(sim, "NVDA") == 0 and len(lane.unsettled_orders) == 1
+    for _ in range(passes):
+        _pass(farm, sim, guards, clock, 11)
+    assert len(lane.unsettled_orders) == len(lane.lost_orders) == (0 if passes else 1)
+    clock.tick(sim, seconds=3600)
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 10, "100")
+    guards = {}
+    ex.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    assert tiers._stop_cover_qty(sim, "NVDA") == 10
+    sim.reset_call_log()
+    price = _breach(sim, guards["NVDA"])
+    clock.tick(sim)
+    tiers._tick(guards["NVDA"], price, "RTH")
+    assert tiers._position_qty(sim, "NVDA") == 0
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("arrives", ["filled", "ended"])
+def test_old_fill_is_not_said_of_the_next_position(
+    tmp_path: Path, clock: _Clock, live: bool, arrives: str
+) -> None:
+    """The lost stop did its work while nobody looked. An hour later somebody buys again."""
+    farm, sim, guards = _holding(
+        tmp_path,
+        live,
+        script=lambda sim: (
+            sim.fail_next("submit_order", "timeout", applied=True),
+            sim.fail_next("get_order_by_client_id", 503),
+        ),
+    )
+    clock.passed = sim.now.timestamp() - ex.time.time()
+    lane = guards["NVDA"].lane
+    ((cid, lost),) = lane.lost_orders.items()
+    lost["since"] = ex.time.time()
+    if arrives == "ended":
+        sim.external_cancel(sim.get_order_by_client_id(cid).id)
+        sim.close_position("NVDA")
+    else:
+        sim.set_price("NVDA", "90")
+    ex._close_flat_entry_decision(lane, sym="NVDA", cid=guards["NVDA"].client_id, prev_map={})
+    clock.tick(sim, seconds=3600)
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 10, "100")
+    farm, guards, lane = _restart(tmp_path, farm, sim, live)
+    sim.reset_call_log()
+    for _ in range(15):
+        _pass(farm, sim, guards, clock, 2)
+    assert len(sim.calls("get_order_by_client_id")) <= 4 and not lane.lost_orders
+    assert not lane.counters.get("late_fills") and not guards["NVDA"].triggered
+    assert tiers._stop_cover_qty(sim, "NVDA") == 10
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("asked", [{"qty": 6}, {"qty": 4}, {"qty": 6, "stop_price": 97}])
+def test_earlier_replacement_does_not_answer_another_request(
+    tmp_path: Path, clock: _Clock, live: bool, asked: dict[str, Any]
+) -> None:
+    """The first request made it 6 shares, and nobody knows. Another request has to read again."""
+    _farm, sim, guards = _holding(tmp_path, live)
+    lane = guards["NVDA"].lane
+    (stop,) = tiers._resting_stops(sim, "NVDA")
+    sim.fail_next("replace_order_by_id", "timeout", applied=True)
+    sim.fail_next("get_order_by_client_id", 503)
+    with pytest.raises(pf.OrderUnconfirmed):
+        lane.broker_replace(stop.id, ex.ReplaceOrderRequest(qty=6))
+    if asked != {"qty": 6}:
+        with pytest.raises(pf.OrderUnconfirmed, match="with other terms"):
+            lane.broker_replace(stop.id, ex.ReplaceOrderRequest(**asked))
+        assert len(sim.calls("replace_order_by_id")) == 1
+        (stop,) = tiers._resting_stops(sim, "NVDA")  # what the caller reads now
+    answer = lane.broker_replace(stop.id, ex.ReplaceOrderRequest(**asked))
+    (rests,) = tiers._resting_stops(sim, "NVDA")
+    assert answer.id == rests.id and float(rests.qty) == asked["qty"]
+    assert float(rests.stop_price) == asked.get("stop_price", float(stop.stop_price))
+    assert len(sim.calls("replace_order_by_id")) == (1 if asked == {"qty": 6} else 2)
+
+
+@_PROGRAMS
+def test_trim_after_a_lost_smaller_stop(tmp_path: Path, clock: _Clock, live: bool) -> None:
+    """The next pass wants it smaller still, and its list of orders shows the old stop."""
+    farm, sim, guard = trim._position(tmp_path, "LONG", funded=live, attach_stops=True)
+    old_list = sim.get_orders()
+    sim.fail_next("replace_order_by_id", "timeout", applied=True)
+    sim.fail_next("get_order_by_client_id", 503)
+    for equity, orders in [("400", None), ("200", old_list)] + [("200", None)] * 3:
+        sim.set_account(equity=equity, last_equity=equity, multiplier="1")
+        trim.runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+        with mock.patch.object(sim, "get_orders", return_value=orders) if orders else nullcontext():
+            _trim_pass(farm, sim, {trim._SYM: guard})
+        clock.tick(sim, seconds=2)
+        promised = sum(int(call.payload["qty"]) for call in _sales(sim))
+        assert promised + tiers._stop_cover_qty(sim, trim._SYM) <= 3
+    assert promised and tiers._stop_cover_qty(sim, trim._SYM) == 3 - promised
+
+
+@_PROGRAMS
+def test_rebuild_keeps_the_id_of_the_first_stop_used(
+    tmp_path: Path, clock: _Clock, live: bool
+) -> None:
+    """The guards are built anew while the program runs. The next stop has another id at once."""
+    farm, sim, guards = _holding(tmp_path, live)
+    lane = guards["NVDA"].lane
+    (first,) = tiers._resting_stops(sim, "NVDA")
+    held = {acct: {} for acct in farm.lanes} | {
+        lane.account: {"NVDA": sim.get_open_position("NVDA")}
+    }
+    guards = ex.restore_guards(farm, held, existing_guards=guards)
+    sim.external_cancel(first.id)
+    for _ in range(2):  # the first pass finds it gone
+        _pass(farm, sim, guards, clock, 2)
+    (second,) = tiers._resting_stops(sim, "NVDA")
+    assert second.client_order_id != first.client_order_id
+    assert [c.outcome for c in sim.calls("submit_order")] == ["ok", "ok"]
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("stale", [False, True])
+def test_waiting_entry_does_not_step_back(
+    tmp_path: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch, live: bool, stale: bool
+) -> None:
+    """A lost step brought it to 99.30. Then the upper limit falls to 99.31."""
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    args, sim = _one_entry(tmp_path, live)
+    entry = ex.LimitOrderRequest(
+        symbol="NVDA",
+        qty=1,
+        side=ex.OrderSide.BUY,
+        limit_price=99,
+        time_in_force=ex.TimeInForce.DAY,
+        client_order_id="noesis-waits",
+    )
+    order = sim.submit_order(entry)
+    repeg = ex.PendingEntryRepeg(
+        lane=next(iter(args["farm"].lanes.values())),
+        symbol="NVDA",
+        side="LONG",
+        session="RTH",
+        client_order_id="noesis-waits",
+        broker_order_id=str(order.id),
+        initial_limit_price=Decimal(99),
+        current_limit_price=Decimal(99),
+        hard_limit_price=Decimal("99.90"),
+        submitted_mono=ex.time.monotonic(),
+        ttl_secs=60.0,
+    )
+    sim.fail_next("replace_order_by_id", "timeout", applied=True)
+    sim.fail_next("get_order_by_client_id", 503)
+    prices = []
+    for step in range(8):
+        clock.tick(sim, seconds=3)
+        # The read of the old order can be behind the step that nobody heard of.
+        behind = mock.patch.object(sim, "get_order_by_id", return_value=order)
+        with behind if stale and step == 1 else nullcontext():
+            ex.reconcile_pending_entry_repeg(repeg, data=args["data"], feed=DataFeed.SIP)
+        sim.complete_replace()
+        (working,) = sim.inspect_orders("open", "NVDA")
+        prices.append(Decimal(str(working.limit_price)))
+        repeg.hard_limit_price = Decimal("99.31")
+    assert prices[0] == Decimal("99.30") and prices == sorted(prices)
+    assert prices[-1] == Decimal("99.31") == repeg.current_limit_price
