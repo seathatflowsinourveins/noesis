@@ -1063,7 +1063,7 @@ def test_closed_session_ends_a_flip_with_the_regime_unknown(tmp_path: Path, rest
     farm, _, guard = _position(tmp_path, "LONG")
     _scan(guard, 0, -1)
     guard = _renew(farm, guard, restart=restart)
-    assert guard.regime_flip_flatten
+    assert _scan(guard, 30, None) == "" and guard.regime_flip_flatten
     assert _scan(guard, 60, None, session="CLOSED") == "FLIP_CLEARED"
     assert _flip(guard) == (0, None, False)
     execution.apply_regime_flip_policy(
@@ -1074,7 +1074,130 @@ def test_closed_session_ends_a_flip_with_the_regime_unknown(tmp_path: Path, rest
         generation_utc=_NOW + timedelta(seconds=120),
         regime_known=False,
     )
-    assert guard.adverse_macro_regime == guard.regime_flip_known == 0
+    assert guard.adverse_macro_regime == 0 and guard.regime_flip_known is None
+
+
+@_LANES
+@_SUITED
+@pytest.mark.parametrize("closed", ["unknown", "confirmed", "no-scan"])
+def test_regime_known_before_a_closed_session_holds_nothing_back(
+    tmp_path: Path, funded: bool, side: str, suits: int, closed: str
+) -> None:
+    _, _, guard = _position(tmp_path, side, funded=funded)
+    row = _row(side, **_LEANS[side], session="OVERNIGHT")
+    if closed == "no-scan":  # nothing was read for two days
+        _scan(guard, -172_800, suits, row)
+    else:
+        _scan(guard, -60, suits, row)
+        regime = suits if closed == "confirmed" else None
+        assert _scan(guard, 0, regime, row, session="CLOSED") == ""
+    seen = [_scan(guard, s, None, row, session="OVERNIGHT") for s in (60, 160, 260)]
+    assert seen.index("FLIP_FLATTEN") == (2 if funded else 0) and _flip(guard) == (3, 60, True)
+
+
+@_LANES
+@_SUITED
+def test_open_session_confirms_the_regime_again(
+    tmp_path: Path, funded: bool, side: str, suits: int
+) -> None:
+    _, _, guard = _position(tmp_path, side, funded=funded)
+    row = _row(side, **_LEANS[side], session="OVERNIGHT")
+    _scan(guard, 0, None, row, session="CLOSED")
+    _scan(guard, 60, None, row, session="OVERNIGHT")
+    assert _flip(guard) == (1, 60, not funded)
+    for second, regime in ((120, suits), (180, None)):  # it withdraws, then holds back again
+        _scan(guard, second, regime, row, session="OVERNIGHT")
+        assert _flip(guard) == (0, None, False)
+
+
+@_LANES
+@_SUITED
+@pytest.mark.parametrize(("first", "start"), [(180, 361), (181, 181)])
+def test_age_of_the_last_known_regime(
+    tmp_path: Path, funded: bool, side: str, suits: int, first: int, start: int
+) -> None:
+    """The regime was known at 0 s, and ``first`` is the first scan that does not know it."""
+    _, _, guard = _position(tmp_path, side, funded=funded)
+    row = _row(side, **_LEANS[side])
+    _scan(guard, 0, suits, row)
+    for second in (first, 240, 360, 361):
+        _scan(guard, second, None, row)
+        assert (guard.regime_flip_generations > 0) is (second >= start)
+    assert guard.regime_flip_since == _NOW + timedelta(seconds=start)
+
+
+@_LANES
+def test_old_known_regime_still_tells_the_row_from_the_market(tmp_path: Path, funded: bool) -> None:
+    _, _, guard = _position(tmp_path, "LONG", funded=funded)
+    for second in (0, 90, 180):
+        _scan(guard, second, 0, _row("LONG"))
+    assert guard.regime_flip_flatten
+    # The first unknown scan comes 420 s later. The row alone had armed the exit, and it ended.
+    assert _scan(guard, 600, None) == "FLIP_CLEARED" and _flip(guard) == (0, None, False)
+
+
+@_LANES
+@_SUITED
+@pytest.mark.parametrize("known", [False, True], ids=["closed-unknown", "closed-confirmed"])
+def test_closed_session_opens_again_under_the_supervisor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    funded: bool,
+    side: str,
+    suits: int,
+    known: bool,
+) -> None:
+    sims: Any = ladder._resting_sims("RTH")
+    sim = tiers._live_sim(session="RTH", auto_fill=False) if funded else sims[ladder._ACCOUNT]
+    sim.open_position("AMD", 10 if side == "LONG" else -10, "100.00")
+    path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+    start = datetime.now(UTC) - timedelta(seconds=50)
+    monkeypatch.setattr(execution.engine, "REGIME_FLIP_MIN_SECONDS", 20)
+    clock = {"session": "OVERNIGHT"}
+    monkeypatch.setattr(
+        tiers, "_session_classifier", lambda _session: lambda *_a, **_k: clock["session"]
+    )
+    # Second of the scan, session, regime known, and the count and exit it leaves.
+    steps = [
+        (5, "OVERNIGHT", False, (0, False)),  # held back
+        (10, "CLOSED", known, (0, False)),
+        (15, "OVERNIGHT", False, (1, not funded)),
+        (25, "OVERNIGHT", False, (2, False)),
+        (36, "OVERNIGHT", False, (3, True)),
+    ][: 5 if funded else 3]
+    seen = []
+
+    def document(second: int, known: bool) -> dict[str, Any]:
+        row = _row(side, **_LEANS[side], session="OVERNIGHT")
+        macro = {"regime": suits, "crash_detected": suits == -1, "regime_known": known}
+        return {
+            "generated_at_utc": (start + timedelta(seconds=second)).isoformat(),
+            "macro_regime": macro,
+            "entries": [{"symbol": "AMD", **row}],
+        }
+
+    def play(index: int) -> Callable[[SimpleNamespace], None]:
+        def step(ctx: SimpleNamespace) -> None:
+            if index:
+                guard = ctx.guards["AMD"]
+                seen.append((guard.regime_flip_generations, guard.regime_flip_flatten))
+            if index < len(steps):
+                second, clock["session"], regime_known, _ = steps[index]
+                path.write_text(json.dumps(document(second, regime_known)))
+
+        return step
+
+    tiers._run_p3_supervisor(
+        tmp_path,
+        sim if funded else sims,
+        session="RTH",
+        ticks=4 * len(steps) + 6,
+        script={4 + 4 * index: play(index) for index in range(len(steps) + 1)},
+        cadence=3600.0,
+        scan_doc=document(0, known=True),
+        constants={"GUARD_REST_POLL_SECS": 0.0, "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0},
+    )
+    assert seen == [state for *_, state in steps]
 
 
 def test_rebuild_keeps_what_the_unknown_regime_needs(tmp_path: Path) -> None:
