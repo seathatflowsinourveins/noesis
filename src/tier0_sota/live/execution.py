@@ -10409,7 +10409,8 @@ def apply_regime_flip_policy(
     flatten request alone is withdrawn with it, so the stop-coverage reconciler puts the
     resting stop back. A flatten set by the peak-climax reverse is never touched here.
 
-    With ``regime_known`` false (Item 1645) the market neither counts nor ends a flip. The
+    With ``regime_known`` false (Item 1645) the market neither counts nor ends a flip on paper.
+    A live lane ignores the argument and takes ``market_regime`` as it stands. On paper the
     name's own row, read in a neutral market, still counts. When it stops flipping, the guard
     goes back to where the last known scan left it, or to zero if the market had no part in
     that. In the first ``engine.REGIME_FLIP_MIN_SECONDS`` of unknown scans a row starts a flip
@@ -10536,10 +10537,11 @@ def _apply_regime_flip_to_guard(
     regime_known: bool,
 ) -> bool:
     """One guard's step of ``apply_regime_flip_policy``; True if its decision is deferred."""
+    live = guard.lane.environment == "LIVE"
+    regime_known = regime_known or live  # only paper asks; LIVE takes the number as it stands
     if not regime_known:
         market_regime = 0
     guard.adverse_macro_regime = int(market_regime)
-    live = guard.lane.environment == "LIVE"
     flips = guard_should_flatten_for_flip(
         guard, market_regime=market_regime, rows=rows, session=session
     )
@@ -17225,8 +17227,8 @@ def _pyramid_in_memory_preflight_reason(
         or (not auto_dec.arm_house_money_pyramid and not auto_dec.arm_rth_pyramid_on_open)
     ):
         return "AUTO_LEVERAGE_PYRAMID_DISARMED", {}
-    if not regime_known:
-        return "PYRAMID_REGIME_UNKNOWN", {}  # Item 1645: no add while a crash is suspected
+    if not regime_known and lane.environment != "LIVE":
+        return "PYRAMID_REGIME_UNKNOWN", {}  # Item 1645: no paper add while a crash is suspected
     if (
         eff_crash
         or (guard.side == "LONG" and not long_aligned)

@@ -619,7 +619,7 @@ def test_paper_trim_records_cause_at_handoff(tmp_path: Path) -> None:
         ).fetchone() == ("REGT_EOD_TRIM",)
 
 
-# Item 1645: scans whose market regime the scanner could not confirm.
+# Item 1645: scans whose market regime the scanner could not confirm. Only paper asks for it.
 
 _BOOKS = pytest.mark.parametrize(
     ("side", "symbol", "against"),
@@ -645,13 +645,13 @@ def _scan(
     **options: Any,
 ) -> str:
     """One scan generation (``regime`` None: unknown), and what it did to the guard."""
+    options.setdefault("regime_known", regime is not None)
     tags = execution.apply_regime_flip_policy(
         {guard.symbol: guard},
         market_regime=regime or 0,
         rows={guard.symbol: row} if row else {},
         session=session,
         generation_utc=_NOW + timedelta(seconds=second),
-        regime_known=regime is not None,
         **options,
     )
     return ",".join(tag.rpartition(":")[2].removeprefix("REGIME_") for tag in tags)
@@ -668,32 +668,29 @@ def _flip(guard: execution.Guard) -> tuple[int, int | None, bool]:
     )
 
 
-@_LANES
 @_BOOKS
 def test_unknown_regime_scan_is_left_out(
-    tmp_path: Path, funded: bool, side: str, symbol: str, against: int
+    tmp_path: Path, side: str, symbol: str, against: int
 ) -> None:
-    _, _, guard = _position(tmp_path, side, funded=funded, symbol=symbol)
+    _, _, guard = _position(tmp_path, side, symbol=symbol)
     ends = []
     for start, unknown in ((0, False), (1000, True)):
         for second in (0, 90):
             _scan(guard, start + second, against)
         before = _flip(guard)
-        assert before == (2, start, not funded)
+        assert before == (2, start, True)
         if unknown:
             assert _scan(guard, start + 135, None) == "" and _flip(guard) == before
         ends.append((_scan(guard, start + 180, against), *_flip(guard)))
         _scan(guard, start + 270, 0)
-    armed = "FLIP_FLATTEN" if funded else ""
-    assert ends == [(armed, 3, 0, True), (armed, 3, 1000, True)]
+    assert ends == [("", 3, 0, True), ("", 3, 1000, True)]
 
 
-@_LANES
 @_BOOKS
 def test_unknown_regime_keeps_an_armed_exit(
-    tmp_path: Path, funded: bool, side: str, symbol: str, against: int
+    tmp_path: Path, side: str, symbol: str, against: int
 ) -> None:
-    _, _, guard = _position(tmp_path, side, funded=funded, symbol=symbol)
+    _, _, guard = _position(tmp_path, side, symbol=symbol)
     for second in (0, 90, 180):
         _scan(guard, second, against)
     for second in (270, 360, 900):  # far more than 180 s
@@ -714,49 +711,29 @@ def test_unknown_regime_keeps_a_sent_exit(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("length", "end"), [(179, (3, 0, True)), (180, (3, 0, True)), (181, (1, 281, False))]
+    ("length", "end"), [(179, (3, 0, True)), (180, (3, 0, True)), (181, (1, 281, True))]
 )
 def test_unknown_regime_stretch_length(
     tmp_path: Path, length: int, end: tuple[int, int, bool]
 ) -> None:
-    _, _, guard = _position(tmp_path, "LONG", funded=True)
+    _, _, guard = _position(tmp_path, "LONG")
     for second, regime in ((0, -1), (90, -1), (100, None), (170, None)):
         _scan(guard, second, regime)
-    assert _flip(guard) == (2, 0, False)
+    assert _flip(guard) == (2, 0, True)
     _scan(guard, 100 + length, -1)
     assert _flip(guard) == end
 
 
 def test_row_does_not_build_on_an_old_market_count(tmp_path: Path) -> None:
-    _, _, guard = _position(tmp_path, "LONG", funded=True)
+    _, _, guard = _position(tmp_path, "LONG")
     for second, regime in ((0, -1), (60, -1), (90, None)):
         _scan(guard, second, regime)
-    assert _scan(guard, 300, None, _row("LONG")) == "FLIP_PENDING"
-    assert _flip(guard) == (1, 300, False)
+    assert _scan(guard, 300, None, _row("LONG")) == ""
+    assert _flip(guard) == (1, 300, True)
 
 
 @_BOOKS
 def test_row_flips_while_the_regime_is_unknown(
-    tmp_path: Path, side: str, symbol: str, against: int
-) -> None:
-    _, _, guard = _position(tmp_path, side, funded=True, symbol=symbol)
-    row = _row(side)
-    # The row alone, from nothing: it counts, arms after three scans and 180 s, and withdraws.
-    _scan(guard, 0, 0)
-    ends = [_scan(guard, second, None, row) for second in (90, 180, 280)]
-    assert ends == ["FLIP_PENDING", "FLIP_PENDING", "FLIP_FLATTEN"]
-    assert _flip(guard) == (3, 90, True)
-    assert _scan(guard, 370, None) == "FLIP_CLEARED" and _flip(guard) == (0, None, False)
-    # The market began the count and the row armed the exit. The row takes back its own part.
-    for second in (400, 490):
-        _scan(guard, second, against)
-    assert _scan(guard, 580, None, row) == "FLIP_FLATTEN"
-    assert _scan(guard, 600, None) == "FLIP_CLEARED" and _flip(guard) == (2, 400, False)
-    assert _scan(guard, 620, against) == "FLIP_FLATTEN" and _flip(guard) == (3, 400, True)
-
-
-@_BOOKS
-def test_paper_row_flips_while_the_regime_is_unknown(
     tmp_path: Path, side: str, symbol: str, against: int
 ) -> None:
     _, _, guard = _position(tmp_path, side, symbol=symbol)
@@ -768,9 +745,8 @@ def test_paper_row_flips_while_the_regime_is_unknown(
     assert _scan(guard, 300, None) == "" and _flip(guard) == (1, 180, True)
 
 
-@_LANES
-def test_restart_holds_an_exit_whose_cause_is_lost(tmp_path: Path, funded: bool) -> None:
-    farm, _, guard = _position(tmp_path, "LONG", funded=funded)
+def test_restart_holds_an_exit_whose_cause_is_lost(tmp_path: Path) -> None:
+    farm, _, guard = _position(tmp_path, "LONG")
     for second in (0, 90, 180):
         _scan(guard, second, 0, _row("LONG"))
     guard = _renew(farm, guard, restart=True)
@@ -793,23 +769,17 @@ _SUITED = pytest.mark.parametrize(
 )
 
 
-@_LANES
 @_SUITED
-def test_one_unknown_scan_starts_no_flip(
-    tmp_path: Path, funded: bool, side: str, suits: int
-) -> None:
-    _, _, guard = _position(tmp_path, side, funded=funded)
+def test_one_unknown_scan_starts_no_flip(tmp_path: Path, side: str, suits: int) -> None:
+    _, _, guard = _position(tmp_path, side)
     row = _row(side, **_LEANS[side])
     for second, regime in ((0, suits), (60, None), (120, suits), (180, None), (240, suits)):
         assert _scan(guard, second, regime, row) == "" and _flip(guard) == (0, None, False)
 
 
-@_LANES
 @_SUITED
-def test_row_starts_a_flip_after_180_unknown_seconds(
-    tmp_path: Path, funded: bool, side: str, suits: int
-) -> None:
-    _, _, guard = _position(tmp_path, side, funded=funded)
+def test_row_starts_a_flip_after_180_unknown_seconds(tmp_path: Path, side: str, suits: int) -> None:
+    _, _, guard = _position(tmp_path, side)
     row = _row(side, **_LEANS[side])
     _scan(guard, 0, suits, row)
     for second in (60, 120, 180, 240):  # 240 is 180 s after the first unknown scan
@@ -817,27 +787,26 @@ def test_row_starts_a_flip_after_180_unknown_seconds(
         assert guard.regime_flip_unknown is not None
         assert not guard.regime_flip_unknown.row_flips
     closed = [s for s in (241, 300, 360, 430) if _scan(guard, s, None, row) == "FLIP_FLATTEN"]
-    assert closed == [430 if funded else 241] and _flip(guard) == (4, 241, True)
+    assert closed == [241] and _flip(guard) == (4, 241, True)
     # The regime is known again before the exit was sent.
     assert _scan(guard, 490, suits, row) == "FLIP_CLEARED" and _flip(guard) == (0, None, False)
 
 
-@_LANES
 @_SUITED
 def test_row_that_changes_meanwhile_starts_by_the_same_rule(
-    tmp_path: Path, funded: bool, side: str, suits: int
+    tmp_path: Path, side: str, suits: int
 ) -> None:
-    _, _, guard = _position(tmp_path, side, funded=funded)
+    _, _, guard = _position(tmp_path, side)
     row = _row(side, **_LEANS[side])
     _scan(guard, 0, suits)
     _scan(guard, 60, None)
     _scan(guard, 120, None, row)
     assert _flip(guard) == (0, None, False)
     _scan(guard, 180, None, _row(side, **_BOTH[side]))
-    assert _flip(guard) == (1, 180, not funded)
+    assert _flip(guard) == (1, 180, True)
     # A running count and an armed exit are not held back when the row changes again.
     _scan(guard, 230, None, row)
-    assert _flip(guard) == (2, 180, not funded)
+    assert _flip(guard) == (2, 180, True)
     _scan(guard, 360, None, row)
     assert _flip(guard) == (3, 180, True)
 
@@ -874,18 +843,51 @@ def test_row_starts_at_once_without_a_known_regime(
 
 def test_held_back_row_then_put_off_scans(tmp_path: Path) -> None:
     """The hold and the scans that are put off, together."""
-    _, _, guard = _position(tmp_path, "SHORT", funded=True)
-    row = _row("SHORT", **_LEANS["SHORT"])
-    _scan(guard, 0, -1, row)
+    _, sim, guard = _position(tmp_path, "LONG", symbol="SOXL")
+    row, account = _row("LONG", **_LEANS["LONG"]), guard.lane.account
+    _scan(guard, 0, 1, row)
     for second in (60, 120, 240):  # held back: there is nothing to decide after the rebuild
-        assert _scan(guard, second, None, row, defer_live_arming=True) == ""
+        assert _scan(guard, second, None, row, lane_positions={account: None}) == ""
         assert guard.regime_flip_unknown is not None
         assert not guard.regime_flip_unknown.row_flips
-    _scan(guard, 250, None, row)
-    for second in (310, 370):
-        assert _scan(guard, second, None, row, defer_live_arming=True) == "FLIP_DEFERRED_TO_REBUILD"
-    assert _scan(guard, 400, None, row) == "FLIP_PENDING" and _flip(guard) == (2, 250, False)
-    assert _scan(guard, 430, None, row) == "FLIP_FLATTEN" and _flip(guard) == (3, 250, True)
+    for second in (250, 310):
+        tag = _scan(guard, second, None, row, lane_positions={account: None})
+        assert tag == "FLIP_DEFERRED_TO_REBUILD" and _flip(guard) == (0, None, False)
+    held = {account: sim.get_all_positions()}
+    assert _scan(guard, 400, None, row, lane_positions=held) == "FLIP_FLATTEN"
+    assert _flip(guard) == (1, 400, True)
+
+
+def test_hold_leaves_a_count_under_a_held_pair_alone(tmp_path: Path) -> None:
+    _, sim, guard = _position(tmp_path, "LONG", symbol="SOXL")
+    sim.open_position("SOXS", 3, "30.00")
+    held = {guard.lane.account: sim.get_all_positions()}
+    _scan(guard, 0, 1)
+    # The first row flips the position in either market, the second only in a neutral one.
+    for second, cause in ((60, _BOTH["LONG"]), (120, _LEANS["LONG"])):
+        tag = _scan(guard, second, None, _row("LONG", **cause), lane_positions=held)
+        assert tag == "FLIP_HELD_OPPOSING_PAIR"
+    assert _flip(guard) == (2, 60, False)
+
+
+@pytest.mark.parametrize("last", [None, 0], ids=["unknown", "known"])
+def test_unreadable_pair_list_does_not_end_the_row_count(tmp_path: Path, last: int | None) -> None:
+    """The other leg is held at first, so the row counts and no exit is armed."""
+    _, sim, guard = _position(tmp_path, "LONG", symbol="SOXL")
+    row, account = _row("LONG"), guard.lane.account
+    alone = {account: sim.get_all_positions()}
+    sim.open_position("SOXS", 3, "30.00")
+    held = {account: sim.get_all_positions()}
+    for second in (0, 60):
+        assert _scan(guard, second, 0, row, lane_positions=held) == "FLIP_HELD_OPPOSING_PAIR"
+    for second in (120, 180, 240):
+        tag = _scan(guard, second, None, row, lane_positions={account: None})
+        assert tag == "FLIP_DEFERRED_TO_REBUILD"
+    if last is None:  # the scan that is decided is first put off too
+        _scan(guard, 310, None, row, lane_positions={account: None})
+    assert _flip(guard) == (2, 0, False)
+    assert _scan(guard, 310, last, row, lane_positions=alone) == "FLIP_FLATTEN"
+    assert _flip(guard) == (3, 0, True)
 
 
 @pytest.mark.parametrize("cause", ["no read room", "unreadable pair list"])
@@ -972,38 +974,38 @@ def test_put_off_scans_under_the_supervisor(
     assert seen == [state for *_, state in steps]
 
 
-def test_row_count_goes_on_through_a_long_unknown_stretch(tmp_path: Path) -> None:
-    _, _, guard = _position(tmp_path, "LONG", funded=True)
+@_LANES
+def test_row_count_goes_on_through_a_long_unknown_stretch(tmp_path: Path, funded: bool) -> None:
+    _, _, guard = _position(tmp_path, "LONG", funded=funded)
     row = _row("LONG")
     _scan(guard, 0, 0, row)
     _scan(guard, 10, None, row)
     # 185 s of unknown scans, but the row counted in each of them: nothing is out of date.
-    assert _scan(guard, 195, 0, row) == "FLIP_FLATTEN" and _flip(guard) == (3, 0, True)
+    assert _scan(guard, 195, 0, row) == ("FLIP_FLATTEN" if funded else "")
+    assert _flip(guard) == (3, 0, True)
 
 
-@_LANES
-def test_market_and_row_both_flip_and_one_ends(tmp_path: Path, funded: bool) -> None:
-    _, _, guard = _position(tmp_path, "LONG", funded=funded)
+def test_market_and_row_both_flip_and_one_ends(tmp_path: Path) -> None:
+    _, _, guard = _position(tmp_path, "LONG")
     row = _row("LONG")
     # The row ends while the market is unknown: what the last known scan left stays.
     for second in (0, 90):
         _scan(guard, second, -1, row)
     before = _flip(guard)
-    assert _scan(guard, 120, None) == "" and _flip(guard) == before == (2, 0, not funded)
+    assert _scan(guard, 120, None) == "" and _flip(guard) == before == (2, 0, True)
     # The market ends in a known scan and the row goes on. Then the row ends too.
     _scan(guard, 180, 0, row)
     assert _flip(guard) == (3, 0, True)
     assert _scan(guard, 200, None) == "FLIP_CLEARED" and _flip(guard) == (0, None, False)
 
 
-@_LANES
-def test_unchanged_row_does_not_end_with_the_regime(tmp_path: Path, funded: bool) -> None:
+def test_unchanged_row_does_not_end_with_the_regime(tmp_path: Path) -> None:
     """On a green tape this row flips the short in a falling market, but not in a neutral one."""
-    _, _, guard = _position(tmp_path, "SHORT", funded=funded)
+    _, _, guard = _position(tmp_path, "SHORT")
     row = _row("SHORT", mtf_sync_state="INTRADAY_GAP_FADE_IN_GREEN_TAPE", index_daily_change_pct=4)
     _scan(guard, 0, -1, row)
-    assert _flip(guard) == (1, 0, not funded)
-    assert _scan(guard, 60, None, row) == "" and _flip(guard) == (1, 0, not funded)
+    assert _flip(guard) == (1, 0, True)
+    assert _scan(guard, 60, None, row) == "" and _flip(guard) == (1, 0, True)
     # Without the row there is nothing left that asked for it.
     _scan(guard, 90, None)
     assert _flip(guard) == (0, None, False)
@@ -1011,9 +1013,8 @@ def test_unchanged_row_does_not_end_with_the_regime(tmp_path: Path, funded: bool
     assert _flip(guard) == (0, None, False)
 
 
-@_LANES
-def test_unknown_regime_holds_an_opposing_pair(tmp_path: Path, funded: bool) -> None:
-    _, sim, guard = _position(tmp_path, "LONG", funded=funded, symbol="SOXL")
+def test_unknown_regime_holds_an_opposing_pair(tmp_path: Path) -> None:
+    _, sim, guard = _position(tmp_path, "LONG", symbol="SOXL")
     sim.open_position("SOXS", 3, "30.00")
     held = {guard.lane.account: sim.get_all_positions()}
     sim.reset_call_log()
@@ -1026,6 +1027,10 @@ def test_unknown_regime_holds_an_opposing_pair(tmp_path: Path, funded: bool) -> 
     assert _scan(guard, 200, None) == "" and sim.calls() == []  # no read for an unknown scan
     # The owner sells the other leg: the count that stood is used, as without unknown scans.
     alone = {guard.lane.account: [p for p in sim.get_all_positions() if p.symbol == "SOXL"]}
+    row = _row("LONG")
+    assert _scan(guard, 210, None, row, lane_positions=alone) == "FLIP_FLATTEN"
+    # The market began the count and the row armed the exit. The row takes back its own part.
+    assert _scan(guard, 220, None) == "FLIP_CLEARED" and _flip(guard) == (3, 0, False)
     assert _scan(guard, 240, -1, lane_positions=alone) == "FLIP_FLATTEN"
 
 
@@ -1095,29 +1100,25 @@ def test_regime_known_before_a_closed_session_holds_nothing_back(
     assert seen.index("FLIP_FLATTEN") == (2 if funded else 0) and _flip(guard) == (3, 60, True)
 
 
-@_LANES
 @_SUITED
-def test_open_session_confirms_the_regime_again(
-    tmp_path: Path, funded: bool, side: str, suits: int
-) -> None:
-    _, _, guard = _position(tmp_path, side, funded=funded)
+def test_open_session_confirms_the_regime_again(tmp_path: Path, side: str, suits: int) -> None:
+    _, _, guard = _position(tmp_path, side)
     row = _row(side, **_LEANS[side], session="OVERNIGHT")
     _scan(guard, 0, None, row, session="CLOSED")
     _scan(guard, 60, None, row, session="OVERNIGHT")
-    assert _flip(guard) == (1, 60, not funded)
+    assert _flip(guard) == (1, 60, True)
     for second, regime in ((120, suits), (180, None)):  # it withdraws, then holds back again
         _scan(guard, second, regime, row, session="OVERNIGHT")
         assert _flip(guard) == (0, None, False)
 
 
-@_LANES
 @_SUITED
 @pytest.mark.parametrize(("first", "start"), [(180, 361), (181, 181)])
 def test_age_of_the_last_known_regime(
-    tmp_path: Path, funded: bool, side: str, suits: int, first: int, start: int
+    tmp_path: Path, side: str, suits: int, first: int, start: int
 ) -> None:
     """The regime was known at 0 s, and ``first`` is the first scan that does not know it."""
-    _, _, guard = _position(tmp_path, side, funded=funded)
+    _, _, guard = _position(tmp_path, side)
     row = _row(side, **_LEANS[side])
     _scan(guard, 0, suits, row)
     for second in (first, 240, 360, 361):
@@ -1161,10 +1162,8 @@ def test_closed_session_opens_again_under_the_supervisor(
     steps = [
         (5, "OVERNIGHT", False, (0, False)),  # held back
         (10, "CLOSED", known, (0, False)),
-        (15, "OVERNIGHT", False, (1, not funded)),
-        (25, "OVERNIGHT", False, (2, False)),
-        (36, "OVERNIGHT", False, (3, True)),
-    ][: 5 if funded else 3]
+        (15, "OVERNIGHT", False, (0, False) if funded else (1, True)),
+    ]
     seen = []
 
     def document(second: int, known: bool) -> dict[str, Any]:
@@ -1201,14 +1200,14 @@ def test_closed_session_opens_again_under_the_supervisor(
 
 
 def test_rebuild_keeps_what_the_unknown_regime_needs(tmp_path: Path) -> None:
-    farm, _, guard = _position(tmp_path, "LONG", funded=True)
+    farm, _, guard = _position(tmp_path, "LONG")
     # The length of the unknown stretch: 190 s with a rebuild in the middle.
     for second, regime in ((0, -1), (60, -1), (90, None)):
         _scan(guard, second, regime)
     guard = _renew(farm, guard, restart=False)
     _scan(guard, 200, None)
     _scan(guard, 280, -1)
-    assert _flip(guard) == (1, 280, False)
+    assert _flip(guard) == (1, 280, True)
     # The cause: this exit is the row's, and the row ends after the rebuild.
     for second in (300, 390, 480):
         _scan(guard, second, 0, _row("LONG"))
@@ -1227,19 +1226,9 @@ def test_scan_repeated_after_its_rebuild_counts_once(tmp_path: Path) -> None:
     assert _flip(guard) == (1, 300, False)
 
 
-@_LANES
 @pytest.mark.parametrize("restart", [False, True], ids=["rebuild", "restart"])
-def test_unknown_regime_across_a_new_guard(tmp_path: Path, funded: bool, restart: bool) -> None:
-    farm, _, guard = _position(tmp_path, "LONG", funded=funded)
-
-    if funded:
-        for second, regime in ((0, -1), (60, -1), (90, None)):
-            _scan(guard, second, regime)
-        guard = _renew(farm, guard, restart=restart)
-        # The count is not in the ledger, so a restart loses it with or without this rule.
-        assert _flip(guard) == ((0, None, False) if restart else (2, 0, False))
-        assert _scan(guard, 120, None) == "" and not guard.reverse_flatten
-        assert _scan(guard, 180, -1) == ("FLIP_PENDING" if restart else "FLIP_FLATTEN")
+def test_unknown_regime_across_a_new_guard(tmp_path: Path, restart: bool) -> None:
+    farm, _, guard = _position(tmp_path, "LONG")
     for second in (270, 360, 450):
         _scan(guard, second, -1)
     _scan(guard, 460, None)
@@ -1270,12 +1259,11 @@ def test_no_add_while_the_regime_is_unknown(
 
     def document(field: str | bool | None) -> dict[str, Any]:
         doc = tiers._scan_with_movers("NVDA")
-        # The scanner writes 0 with ``false``. The size check refuses every add at 0, so the
-        # other documents say 1 and leave it to the field.
-        regime = 0 if field is False else 1
+        # With ``false`` the scanner writes the crash it cannot confirm. That refuses the add by
+        # itself, so the other documents say 1 and leave it to the field.
         macro: dict[str, object] = {
-            "regime": regime,
-            "crash_detected": False,
+            "regime": -1 if field is False else 1,
+            "crash_detected": field is False,
             "stress_vix_level": 16,
         }
         doc["macro_regime"] = macro if field == "missing" else macro | {"regime_known": field}
@@ -1289,6 +1277,13 @@ def test_no_add_while_the_regime_is_unknown(
         return doc
 
     seen: dict[str, Any] = {}
+    reasons: set[str | None] = set()
+    check = execution._pyramid_in_memory_preflight_reason
+
+    def checked(*args: Any, **kwargs: Any) -> tuple[str | None, dict[str, Any]]:
+        reason, details = check(*args, **kwargs)
+        reasons.add(reason)
+        return reason, details
 
     def prints(ctx: SimpleNamespace) -> None:
         for symbol, price in (("NVDA", "105"), ("AMD", "99.10")):
@@ -1337,13 +1332,16 @@ def test_no_add_while_the_regime_is_unknown(
             "GUARD_REST_POLL_SECS": 0.0,
             "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
             "_minute_of_day_et": lambda _now: 11 * 60,
+            "_pyramid_in_memory_preflight_reason": checked,
         },
     )
-    known = field in ("missing", True)
+    # The live unit does not ask for the field: the number and the crash decide, as before.
+    refused = not funded and field not in ("missing", True)
     skips = run.status["tick_admission_skips"]
-    assert (seen["unknown"] > 500) is known
+    assert (seen["unknown"] > 500) is not (refused or field is False)
+    assert ("REGIME_OR_STRESS_VETO" in reasons) is (funded and field is False)
     assert seen["exit"] == [("market", "sell", 10.0)] and sim.inspect_position("AMD") is None
-    assert (skips.get("PYRAMID_REGIME_UNKNOWN", 0) > 0) is not known
+    assert (skips.get("PYRAMID_REGIME_UNKNOWN", 0) > 0) is refused
     assert tiers._position_qty(sim, "NVDA") > 500  # the first known scan allows it again
     assert tiers._stop_cover_qty(sim, "NVDA") == tiers._position_qty(sim, "NVDA")
 
@@ -1410,7 +1408,11 @@ _KNOWN_ROWS: tuple[dict[str, object], ...] = (
 )
 
 
-@_LANES
+@pytest.mark.parametrize(
+    ("funded", "known"),
+    [(False, True), (True, True), (True, False)],
+    ids=["paper", "funded", "funded-field-false"],
+)
 @pytest.mark.parametrize(
     ("side", "symbol", "counts"),
     [
@@ -1436,7 +1438,7 @@ _KNOWN_ROWS: tuple[dict[str, object], ...] = (
     ids=["long", "short", "inverse"],
 )
 def test_known_regime_decides_as_before(
-    tmp_path: Path, funded: bool, side: str, symbol: str, counts: str
+    tmp_path: Path, funded: bool, known: bool, side: str, symbol: str, counts: str
 ) -> None:
     """The counts after each scan, one group a row, as 8e0ed04b decided them."""
     _, _, guard = _position(tmp_path, side, funded=funded, symbol=symbol)
@@ -1444,8 +1446,144 @@ def test_known_regime_decides_as_before(
         for index, (regime, count) in enumerate(zip(_KNOWN_SCANS, expected, strict=True)):
             # The row is missing in every sixth scan.
             row = _row(side, **fields) if fields and index % 6 != 5 else None
-            _scan(guard, 5000 * block + 95 * index, regime, row)
+            _scan(guard, 5000 * block + 95 * index, regime, row, regime_known=known)
             armed = int(count) >= (3 if funded else 1)
             assert _flip(guard)[::2] == (int(count), armed), (fields, index)
             assert guard.adverse_macro_regime == regime
         _scan(guard, 5000 * block + 4000, 0)
+
+
+@_LANES
+def test_only_paper_waits_for_an_unconfirmed_crash(tmp_path: Path, funded: bool) -> None:
+    """Three scans over three minutes whose crash the scanner cannot confirm."""
+    sims: Any = ladder._resting_sims("RTH")
+    sim = tiers._live_sim(session="RTH", auto_fill=False) if funded else sims[ladder._ACCOUNT]
+    sim.open_position("AMD", 10, "100.00")
+    path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+    start = datetime.now(UTC) - timedelta(seconds=200)
+    unconfirmed = {"regime": -1, "crash_detected": True, "regime_known": False}
+    seen = []
+
+    def document(second: int, macro: dict[str, Any]) -> dict[str, Any]:
+        at = (start + timedelta(seconds=second)).isoformat()
+        return {"generated_at_utc": at, "macro_regime": macro, "entries": []}
+
+    def play(index: int) -> Callable[[SimpleNamespace], None]:
+        def step(ctx: SimpleNamespace) -> None:
+            if index:
+                guard = ctx.guards["AMD"]
+                flip = (guard.regime_flip_generations, guard.regime_flip_flatten)
+                seen.append((*flip, guard.adverse_macro_regime))
+            if index < 3:
+                path.write_text(json.dumps(document(10 + 90 * index, unconfirmed)))
+
+        return step
+
+    tiers._run_p3_supervisor(
+        tmp_path,
+        sim if funded else sims,
+        session="RTH",
+        ticks=18,
+        script={4 + 4 * index: play(index) for index in range(4)},
+        cadence=3600.0,
+        scan_doc=document(0, {"regime": 0, "crash_detected": False, "regime_known": True}),
+        constants={
+            "PAPER_SCANNER_BAR_FRESHNESS_SECS": 600.0,  # the scans are written in quick succession
+            "GUARD_REST_POLL_SECS": 0.0,
+            "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
+            "_minute_of_day_et": lambda _now: 11 * 60,
+        },
+    )
+    live = [(1, False, -1), (2, False, -1), (3, True, -1)]
+    assert seen == (live if funded else [(0, False, 0)] * 3)
+
+
+# The scans of the paper tests above on the live unit, with the counts 8e0ed04b gives ("!": the
+# exit is armed). A scan is its second, the regime (A against the position, S suits it, N neutral,
+# ? a crash that is not confirmed) and what else it has: the row r, l (leans), b (both) or g (gap
+# fade), d put off, c closed, o overnight, B after a rebuild, R after a restart.
+_LIVE_SCANS = {
+    "scan_is_left_out": "0A 90A 135? 180A 270N",
+    "keeps_an_armed_exit": "0A 90A 180A 270? 360? 900? 950?r 960? 990N",
+    "stretch_length": "0A 90A 100? 170? 281A",
+    "row_flips": "0N 90?r 180?r 280?r 370? 400A 490A 580?r 600? 620A",
+    "restart_cause_lost": "0Nr 90Nr 180Nr 270?R 360N",
+    "one_unknown_scan": "0Sl 60?l 120Sl 180?l 240Sl",
+    "row_after_180": "0Sl 60?l 120?l 180?l 240?l 241?l 300?l 360?l 430?l 490Sl",
+    "row_changes_meanwhile": "0S 60? 120?l 180?b 230?l 360?l",
+    "held_back_then_put_off": "0Sl 60?ld 120?ld 240?ld 250?l 310?ld 370?ld 400?l 430?l",
+    "market_and_row": "0Ar 90Ar 120? 180Nr 200?",
+    "unchanged_row": "0?g 60?g 90? 100?g",
+    "opposing_pair": "0A 60A 90? 180A 200? 240A",
+    "open_session_confirms": "0?lc 60?lo 120Slo 180?lo",
+    "age_of_known_regime": "0Sl 180?l 240?l 360?l 361?l",
+    "rebuild": "0A 60A 90? 120?B 180A 270A 360A 450A 460? 480?B 700? 720N",
+    "restart": "0A 60A 90? 120?R 180A 270A 360A 450A 460? 480?R 700? 720N",
+}
+
+
+_LIVE_COUNTS = {
+    ("scan_is_left_out", "long"): "1 2 3 4! 0",
+    ("scan_is_left_out", "short"): "1 2 0 1 0",
+    ("scan_is_left_out", "inverse"): "1 2 0 1 0",
+    ("keeps_an_armed_exit", "long"): "1 2 3! 4! 5! 6! 7! 8! 0",
+    ("keeps_an_armed_exit", "short"): "1 2 3! 0 0 0 0 0 0",
+    ("keeps_an_armed_exit", "inverse"): "1 2 3! 0 0 0 0 0 0",
+    ("row_flips", "long"): "0 1 2 3! 4! 5! 6! 7! 8! 9!",
+    ("row_flips", "short"): "0 0 0 0 0 1 2 0 0 1",
+    ("row_flips", "inverse"): "0 0 0 0 0 1 2 0 0 1",
+    ("one_unknown_scan", "long"): "0 1 0 1 0",
+    ("one_unknown_scan", "short"): "0 0 0 0 0",
+    ("row_after_180", "long"): "0 1 2 3 4! 5! 6! 7! 8! 0",
+    ("row_after_180", "short"): "0 0 0 0 0 0 0 0 0 0",
+    ("row_changes_meanwhile", "long"): "0 1 2 3 4 5!",
+    ("row_changes_meanwhile", "short"): "0 0 0 1 0 0",
+    ("open_session_confirms", "long"): "0 1 0 1",
+    ("open_session_confirms", "short"): "0 0 0 0",
+    ("age_of_known_regime", "long"): "0 1 2 3! 4!",
+    ("age_of_known_regime", "short"): "0 0 0 0 0",
+    ("stretch_length", "long"): "1 2 3 4 5!",
+    ("restart_cause_lost", "long"): "1 2 3! 1! 0",
+    ("held_back_then_put_off", "short"): "0 0 0 0 0 0 0 0 0",
+    ("market_and_row", "long"): "1 2 3 4! 5!",
+    ("unchanged_row", "short"): "1 2 0 1",
+    ("opposing_pair", "pair"): "1 2 3 4 5 6",
+    ("rebuild", "long"): "1 2 3 4 5! 6! 7! 8! 9! 10! 11! 0",
+    ("restart", "long"): "1 2 3 1 2 3 4! 5! 6! 1! 2! 0",
+}
+
+
+@pytest.mark.parametrize(("scans", "book"), list(_LIVE_COUNTS))
+def test_unknown_regime_changes_nothing_on_the_live_unit(
+    tmp_path: Path, scans: str, book: str
+) -> None:
+    side = "SHORT" if book == "short" else "LONG"
+    symbol = {"inverse": "SQQQ", "pair": "SOXL"}.get(book, _SYM)
+    farm, sim, guard = _position(tmp_path, side, funded=True, symbol=symbol)
+    if book == "pair":
+        sim.open_position("SOXS", 3, "30.00")
+    held = {guard.lane.account: sim.get_all_positions()}
+    against = -1 if book in ("long", "pair") else 1
+    fade = {"mtf_sync_state": "INTRADAY_GAP_FADE_IN_GREEN_TAPE", "index_daily_change_pct": 4}
+    fields = {"r": {}, "l": _LEANS[side], "b": _BOTH[side], "g": fade}
+    seen = []
+    for scan in _LIVE_SCANS[scans].split():
+        digits = scan.rstrip("ANS?rlbgdcoBR")
+        letter, *flags = scan[len(digits) :]
+        if "B" in flags or "R" in flags:
+            guard = _renew(farm, guard, restart="R" in flags)
+        session = "CLOSED" if "c" in flags else "OVERNIGHT" if "o" in flags else "RTH"
+        cause = next((fields[flag] for flag in flags if flag in fields), None)
+        _scan(
+            guard,
+            int(digits),
+            {"A": against, "S": -against, "N": 0, "?": -1}[letter],
+            None if cause is None else _row(side, **cause) | {"session": session},
+            session=session,
+            regime_known=letter != "?",
+            defer_live_arming="d" in flags,
+            lane_positions=held,
+        )
+        count, _, armed = _flip(guard)
+        seen.append(f"{count}{'!' if armed else ''}")
+    assert " ".join(seen) == _LIVE_COUNTS[scans, book]
