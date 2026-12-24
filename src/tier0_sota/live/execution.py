@@ -142,6 +142,7 @@ from tier0_sota.live.paper_farm import (
     load_adverse_selection_tca_map,
     load_armed_supervised_stops_duckdb,
     open_bounded_duckdb,
+    paper_regime_view,
     persist_supervised_stop_duckdb,
     resolve_dynamic_confidence_sizing,
     resolve_effective_rpm_governor,
@@ -21322,7 +21323,7 @@ def admit_pending_reverse_on_tick(
     )
 
     if not is_live_farm:
-        scan_doc = _read_json_mapping(scan_path) or {}
+        scan_doc = paper_regime_view(_read_json_mapping(scan_path) or {})
         scan_decision.update(
             source_account=pending_rev.source_account
             or pending_rev.journal_account
@@ -23271,7 +23272,7 @@ def run_execution(
     last_report = 0.0
     scan_generation = ""
     cached_scan_sig: tuple[int, int, int] | None = None
-    cached_scan_doc: dict[str, Any] | None = None
+    cached_scan_doc: Mapping[str, Any] | None = None
     paper_scan_evidence: dict[str, Any] = {}
     cached_scan_ts: datetime | None = None
     cached_cal_sig: tuple[int, int, int] | None = None
@@ -24970,6 +24971,8 @@ def run_execution(
                     _clear_guard_pyramid_metadata(guard)
             cached_scan_sig = scan_sig
             paper_scan_evidence.clear()
+            if not is_live:
+                doc = paper_regime_view(doc)
             cached_scan_doc = doc
             cached_scan_ts = scan_ts
         else:
@@ -29355,7 +29358,8 @@ def submit_confirmed_tv_preset_paper(
             )
 
         annual_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)))
-        mover = _lookup_mover_entry(manifest_dir, sym)
+        movers = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json") or {}
+        mover = _lookup_mover_entry(manifest_dir, sym, paper_regime_view(movers))
         observation = _entry_natr(mover, "confirmed_preset")
         lineage = _verified_preset_lineage(validated.get("momentum_trigger_reason") or {}, mover)
         prior_close = _mover_prior_close(mover)

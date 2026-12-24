@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T22:39:09Z",
+        "measured_at": "2026-12-24T02:41:30Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5461,6 +5461,8 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[11:00]",
             "tests/test_item1606_last_close.py::test_other_hours_keep_their_document[21:00]",
             "tests/test_item1606_last_close.py::test_overnight_bar_is_never_the_base",
+            "tests/test_item1606_last_close.py::test_paper_ticket_reads_the_same_labels[known]",
+            "tests/test_item1606_last_close.py::test_paper_ticket_reads_the_same_labels[unknown]",
             "tests/test_item1606_last_close.py::test_paper_view_copies_only_what_it_changes",
             (
                 "tests/test_item1606_last_close.py::test_paper_view_of_a_known_regime_is_the_docu"
@@ -5545,6 +5547,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1606_last_close.py::test_summary_counts_closes_that_came_after_th"
                 "e_sweep[refused-0]"
             ),
+            "tests/test_item1606_last_close.py::test_supervisor_reads_one_regime[live-known]",
+            "tests/test_item1606_last_close.py::test_supervisor_reads_one_regime[live-unknown]",
+            "tests/test_item1606_last_close.py::test_supervisor_reads_one_regime[paper-known]",
+            "tests/test_item1606_last_close.py::test_supervisor_reads_one_regime[paper-unknown]",
             "tests/test_item1606_last_close.py::test_suspicion_keeps_the_last_share",
             (
                 "tests/test_item1606_last_close.py::test_suspicion_never_gives_more_or_another_le"
@@ -9590,12 +9596,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --tb=short --junitxml=$TMPDIR/delta-w1606.xml tests/test_item1606_last_close.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "bfb35ff8abedf19e843acc6b6857c65146a84fd42258dda81a6b86e063799984",
-        "delta_pairs_sha256": "619dfb9ffe6ca61853329689c1dc4d99e0de5120fc15f39ca36f2b2ea78d7fb0",
+        "junit_xml_sha256": "ea77c305c09cd65ca778d0b1cfb2d619d4dfc39c2056459ef6d9bfe37c23ccf9",
+        "delta_pairs_sha256": "f1ba4c27f2b6fa6a992d3363935fd9f3245a78ade25b5df29510eaa19e2f1e94",
     },
-    "pair_count": 11095,
-    "pairs_sha256": "665b1f4d922cd490d65cd7138b2b56cd66af4c014d80ee27d2c419716c34c0fc",
-    "provenance_sha256": "4c9a6b1b23ae4b9a830c02cbadf98807908935fe9540eebc8d8da4d601cfa59f",
+    "pair_count": 11101,
+    "pairs_sha256": "1538c3bb0bf71ee891c694235a1814c4a53f30075d5680138d9c91020508d8ff",
+    "provenance_sha256": "2530bf42f7804a79d79f105e2b7ab2c85cf2e38680eb31b177ec7f1cc36b8147",
 }
 
 

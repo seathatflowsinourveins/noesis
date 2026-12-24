@@ -1281,6 +1281,198 @@ def test_live_position_does_the_same_without_the_unknown_state(tmp_path, monkeyp
     assert seen[0][1:] == (qty > 0, -1)
 
 
+def _crash_document(known):
+    """NVDA is held long and its row says SELL. TSLA is held short with a gain. AMD is not held."""
+    doc = tiers._scan_with_movers("NVDA", "AMD", "TSLA")
+    doc |= tiers._clear_ssr(datetime.fromisoformat(doc["generated_at_utc"]))
+    doc["macro_regime"] = {
+        "regime": -1,
+        "crash_detected": True,
+        "stress_vix_level": 16,
+        "regime_known": known,
+        "regime_unknown_reason": None if known else REASON,
+    }
+    for row in doc["entries"]:
+        side, state = ("BUY", "STRONG_LONG") if row["symbol"] == "AMD" else ("SELL", "STRONG_SHORT")
+        row |= {
+            "side": side,
+            "mtf_sync_state": state,
+            "mtf_summary": {"mtf_sync_state": state},
+            "research_conviction_score": "90",
+            "realized_vol_annual": "0.15",
+            "confidence_tier": "DECISIVE_TIER_S",
+            "setup_archetype": "CRASH_ALIGNMENT",
+        }
+        if not known:
+            row["regime_neutral"] = {"setup_archetype": "HIDDEN_VOL_ACCUM"}
+    return doc
+
+
+def _seen(found, name, monkeypatch, note, *targets):
+    """Note what a function is called with, and call it."""
+    for target in targets or (execution,):
+        real = getattr(target, name)
+
+        def call(*args, real=real, **kwargs):
+            note(found, *args, **kwargs)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, call)
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["unknown", "known"])
+@pytest.mark.parametrize("live", [False, True], ids=["paper", "live"])
+def test_supervisor_reads_one_regime(tmp_path, monkeypatch, live, known):
+    """Entry, reverse, add and flip rule of both programs, from one scan."""
+    neutral = not live and not known
+    regime, crash = (0, False) if neutral else (-1, True)
+    label = "HIDDEN_VOL_ACCUM" if neutral else "CRASH_ALIGNMENT"
+    suspected = True if neutral else None
+    found: dict[str, set[Any]] = {
+        name: set() for name in ("entry", "crash flag", "flip", "add", "reverse", "same document")
+    }
+
+    def entry(found, symbol, *, market_regime, borrow_meta, mtf_sync=None, **_):
+        if symbol == "AMD" and mtf_sync is None:
+            found["entry"].add((market_regime, borrow_meta["setup_archetype"]))
+            if not live:  # The rows of LIVE carry no crash flag.
+                flags = borrow_meta["crash_detected"], borrow_meta.get("crash_suspected")
+                found["entry"].add(flags)
+
+    def crash_flag(found, _guard, *, macro_regime, crash_detected=None, **_):
+        found["crash flag"].add((macro_regime, crash_detected))
+
+    def flip(found, _guards, *, market_regime, rows, **_):
+        found["flip"].add((market_regime, rows["NVDA"]["setup_archetype"]))
+
+    def add(found, _lane, guard, **_):
+        found["add"].add((guard.symbol, guard.macro_regime, guard.crash_detected))
+
+    def reverse(found, _folder, *args):
+        named: tuple[Any, ...] = ("NVDA", *args)  # LIVE asks for the regime, without a name.
+        symbol, doc = named[-2:]
+        macro = doc["macro_regime"]
+        flags = macro["regime"], macro["crash_detected"], macro.get("crash_suspected")
+        found["reverse"].add((symbol, *flags, *{r["setup_archetype"] for r in doc["entries"]}))
+
+    _seen(found, "select_short_or_inverse_fallback", monkeypatch, entry, execution, paper_farm)
+    _seen(found, "_sync_guard_pyramid_metadata", monkeypatch, crash_flag)
+    _seen(found, "apply_regime_flip_policy", monkeypatch, flip)
+    _seen(found, "_pyramid_in_memory_preflight_reason", monkeypatch, add)
+    # Paper reads the row of its reverse from the file, LIVE the regime.
+    _seen(found, "_lookup_mover_context", monkeypatch, reverse)
+    _seen(found, "_load_mtf_sync_from_dir", monkeypatch, reverse)
+
+    read, loaded = execution.read_json_retry, []
+
+    def load(path):
+        doc = read(path)
+        if path.name == tiers._SCAN_MANIFEST:
+            loaded.append((doc, copy.deepcopy(doc)))
+        return doc
+
+    monkeypatch.setattr(execution, "read_json_retry", load)
+    _seen(
+        found,
+        "_merge_scanner_candidate_rows",
+        monkeypatch,
+        lambda found, doc, **_: found["same document"].add(any(doc is d for d, _ in loaded)),
+    )
+    # One scan is enough for LIVE to close, and the reverse follows at once.
+    monkeypatch.setattr(execution.engine, "REGIME_FLIP_MIN_GENERATIONS", 1)
+    monkeypatch.setattr(execution.engine, "REGIME_FLIP_MIN_SECONDS", 0)
+    prices = {"NVDA": "100", "AMD": "100", "NVDS": "100", "TSLA": "95"}
+    sims: Any = tiers._live_sim(session="RTH") if live else tiers._paper_sims("RTH")
+    for sim in [sims] if live else sims.values():
+        for symbol, price in prices.items():
+            sim.set_price(symbol, price)
+    held = sims if live else sims["ALPACA_PA1"]
+    held.open_position("NVDA", 10, "100")
+    held.open_position("TSLA", -10, "100")
+
+    def prints(ctx):
+        for symbol in ("NVDA", "AMD", "TSLA"):
+            ctx.sip.deliver(symbol, prices[symbol])
+        for guard in ctx.guards.values():
+            guard.last_exit_check = guard.last_pyramid_mono = guard.last_stop_replace_mono = 0.0
+            guard.lane.margin_snapshot = conviction.extract_broker_margin_snapshot(
+                guard.lane.trading_client.get_account()
+            )
+
+    (tmp_path / "manifests").mkdir()
+    receipt = json.dumps(tiers._MEASURED_TCA_RECEIPT)
+    (tmp_path / "manifests" / tiers._TCA_MANIFEST).write_text(receipt)
+    tiers._run_p3_supervisor(
+        tmp_path,
+        sims,
+        session="RTH",
+        ticks=20,
+        script=dict.fromkeys(range(2, 20), prints),
+        scan_doc=_crash_document(known),
+        constants={
+            "GUARD_REST_POLL_SECS": 0.0,
+            "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
+            "OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS": 0.0,
+            "_minute_of_day_et": lambda _now: 11 * 60,
+        },
+    )
+    assert found["entry"] == {(regime, label)} | (set() if live else {(crash, suspected)})
+    assert (regime, crash) in found["crash flag"]
+    assert {seen[0] for seen in found["crash flag"]} == {regime}
+    assert found["flip"] == {(regime, label)}
+    assert ("TSLA", regime, crash) in found["add"]
+    assert {seen[1:] for seen in found["add"]} == {(regime, crash)}
+    assert ("NVDA", regime, crash, suspected, label) in found["reverse"]
+    assert {seen[1:] for seen in found["reverse"]} == {(regime, crash, suspected, label)}
+    assert (True in found["same document"]) is not neutral
+    assert loaded and all(doc == before for doc, before in loaded)
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["unknown", "known"])
+def test_paper_ticket_reads_the_same_labels(tmp_path, monkeypatch, known):
+    from tests import test_live_automation as automation
+
+    now = datetime(2026, 12, 21, 16, tzinfo=UTC)
+    doc = _crash_document(known)
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps(doc))
+    preset = automation._stage_sample_tv_preset(
+        tmp_path,
+        staged_at=now,
+        symbol="AMD",
+        side="BUY",
+        session="RTH",
+        trigger_price=100,
+        stop_price=98.5,
+        natr_pct=0.015,
+        trailing_schedule="tight_near_lossless",
+        order_type="STOP_MARKET",
+        limit_collar_bps=0,
+    )
+    quote = SimpleNamespace(bid_price=100, ask_price=100.02, timestamp=now)
+    data = SimpleNamespace(get_stock_latest_quote=lambda _: {"AMD": quote})
+    brokers = {k: automation._TvConfirmBroker() for k in paper_farm.ALPACA_LANE_PROFILES}
+    farm = paper_farm.PaperFarmCoordinator(
+        tmp_path, alpaca_clients=brokers, auto_wire_ibkr_submitter=False
+    )
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(
+        scanner.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=data)
+    )
+    found: dict[str, Any] = {}
+    _seen(
+        found,
+        "_verified_preset_lineage",
+        monkeypatch,
+        lambda found, _reason, row: found.update(row),
+    )
+    execution.submit_confirmed_tv_preset_paper(
+        tmp_path, alert_id=str(preset["alert_id"]), now_utc=now
+    )
+    assert found["symbol"] == "AMD"
+    assert found["setup_archetype"] == ("CRASH_ALIGNMENT" if known else "HIDDEN_VOL_ACCUM")
+
+
 def _left_behind(sc, folder):
     """What a scan keeps for the next one: its fields, its request budget and its files."""
     clients = {"screener_client", "data_client", "trading_client", "market_data_budgeter"}
