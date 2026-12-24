@@ -794,6 +794,9 @@ _ENTRY_REJECT_CAUSE_PREFIX = "ENTRY_REJECTED_HTTP_"
 ENTRY_NEVER_ARRIVED = f"{_ENTRY_REJECT_CAUSE_PREFIX}404"
 LEDGER_ENTRY_ORDER_NOT_AT_BROKER = "LEDGER_ENTRY_ORDER_NOT_AT_BROKER"
 ORPHAN_STOP_LEG_RELEASED_CAUSE = "ORPHAN_STOP_LEG_RELEASED"
+LATE_ORDER_FILLED = "LATE_ORDER_FILLED"
+# Ends the id of a position's first stop. The bookkeeping job wants eight hex digits there.
+FIRST_STOP_SUFFIX = "-00000000"
 
 
 def _entry_refusal_http(exc: APIError) -> int | None:
@@ -811,7 +814,11 @@ ORDER_ARRIVAL_SECS = 10.0
 def lost_order_record(
     symbol: str, side: str, stop: bool, since: float, gtc: bool, looks: int = 1, **more: Any
 ) -> dict[str, Any]:
-    """An order of unknown outcome, as memory and ledger keep it. ``looks`` were clear."""
+    """An order of unknown outcome, as memory and ledger keep it. ``looks`` were clear.
+
+    An entry also has ``entry_qty`` ("0": its row never opens again), its ``limit``, and ``had``,
+    the most shares its row was seen to hold.
+    """
     # The broker ends a GTC order after 90 days, and a day order after a long weekend at most.
     until = since + (90 if gtc else 4) * 86400
     kept = {"symbol": symbol, "side": OrderSide(side).value, "stop": stop, "looks": looks}
@@ -7792,10 +7799,15 @@ class AlpacaPaperLane:
     unsettled_orders: dict[Any, tuple[str, float]] = field(default_factory=dict, init=False)
     # Each of them by own id, until it is settled or its time in force has ended. The ledger has
     # them too, so they outlive their position and the process. Then what is still to be written,
-    # and when the broker said that it doesn't have an entry (the first time, how often).
+    # and the entries that the broker says it doesn't have.
     lost_orders: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
     lost_order_writes: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
-    absent_entries: dict[str, tuple[float, int]] = field(default_factory=dict, init=False)
+    # By own id: whether shares are held, since when, how often it said so, and the next look-up.
+    absent_entries: dict[str, tuple[bool, float, int, float]] = field(
+        default_factory=dict, init=False
+    )
+    # By name: when a late fill was reported, and the row of the position it is in.
+    late_fill_alerts: dict[str, tuple[float, str]] = field(default_factory=dict, init=False)
     _last_response: _TradingResponse | None = field(default=None, init=False)
     _order_response: _TradingResponse | None = field(default=None, init=False)
     _last_limit_mismatch: _TradingResponse | None = field(default=None, init=False)
@@ -8272,13 +8284,16 @@ class AlpacaPaperLane:
         finally:
             self.symbol_lock.release(symbol, self.account)
 
-    def _look_up(self, name: str, key: Any, is_exit: bool = True) -> Any:
-        """One order read that takes a slot. ``None`` is the broker's clear "no such order"."""
+    def _take_slot(self, is_exit: bool) -> bool:
         with self._budget_lock:
             # Never behind the last slot: the caller's clock can be ahead of the host's.
             now_s = max([time.time(), *self.rate_budget._timestamps])
-            if not self.rate_budget.try_consume(now_s, is_exit=is_exit):
-                raise OrderUnconfirmed(f"No read slot to look up {key}")
+            return self.rate_budget.try_consume(now_s, is_exit=is_exit)
+
+    def _look_up(self, name: str, key: Any, is_exit: bool = True) -> Any:
+        """One order read that takes a slot. ``None`` is the broker's clear "no such order"."""
+        if not self._take_slot(is_exit):
+            raise OrderUnconfirmed(f"No read slot to look up {key}")
         try:
             return getattr(self.trading_client, name)(key)
         except (APIError, OSError) as exc:
@@ -8393,6 +8408,7 @@ class AlpacaPaperLane:
         if "ConnectTimeoutError" not in kinds:
             if key is not None:
                 self.unsettled_orders[key] = lost[:2]
+            if lost:
                 self.keep_lost_order(lost[0], *lost[2:])
             with suppress(OrderUnconfirmed):
                 if (found := find()) is not None:
@@ -8485,11 +8501,27 @@ class AlpacaPaperLane:
                     )
             find = partial(self._look_up, "get_order_by_client_id", cid, slot is not None)
             since = time.time() - time.monotonic() + sent
-            keep = slot and lost_order_record(*slot, since, request.time_in_force == "gtc")
+            keep, gtc = None, request.time_in_force == "gtc"
+            if slot:
+                keep = lost_order_record(*slot, since, gtc)
+            elif journaled_entry:
+                limit = getattr(request, "limit_price", None)
+                keep = lost_order_record(request.symbol, request.side, False, since, gtc)
+                keep |= {"row": cid, "entry_qty": str(request.qty), "had": "0"}
+                keep |= {"limit": str(limit) if limit else None}
             order = self._settle(exc, find, slot, (cid, sent, keep))
-            ended = _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES | {"filled", "replaced"}
-            if slot and slot[2] and order.status.value in ended:
+            unfilled = order.status.value in _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES
+            if slot and slot[2] and (unfilled or order.status.value in ("filled", "replaced")):
                 self.keep_lost_order(cid)
+                if (
+                    unfilled
+                    and not float(order.filled_qty or 0)
+                    and cid.endswith(FIRST_STOP_SUFFIX)
+                    and self._take_slot(is_exit=True)
+                ):
+                    # The first one of an earlier process. This id is random, so it goes once.
+                    request.client_order_id = f"{cid[:-8]}{uuid4().hex[:8]}"
+                    return self.broker_submit(request, intent=intent)
                 raise OrderUnconfirmed(f"{cid} is the id of a stop that has ended") from exc
         self.unsettled_orders.pop(slot, None)
         self.keep_lost_order(cid)

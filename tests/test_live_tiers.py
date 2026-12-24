@@ -2979,7 +2979,7 @@ def test_partial_oto_fill_gets_standalone_stop(tmp_path: Path) -> None:
     (standalone,) = _resting_stops(sim, "NVDA")
     assert standalone.type is OrderType.STOP and standalone.side is OrderSide.SELL
     assert Decimal(str(standalone.qty)) == 4 and Decimal(str(standalone.stop_price)) == guard.stop
-    assert standalone.client_order_id.startswith(f"stop-{guard.parent.id}-")
+    assert standalone.client_order_id.startswith(f"stop-{guard.client_id}-")
     assert _cover(farm, guards, "RTH") == [] and lane.counters["stop_attaches"] == 1
 
     # When the parent fills completely its own stop leg arms for the full size. The standalone

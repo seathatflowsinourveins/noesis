@@ -523,7 +523,11 @@ def test_owner_controlled_stop_replacement_and_cancellation_preserve_protection(
         T._cover(farm, guards, "RTH")
         settled = sample_active()
     else:
-        settled = after_first
+        # Both are needed, and behind the guard's price. One of them is replaced in this pass.
+        assert after_first["native"] == 50
+        assert len(sim.calls("replace_order_by_id")) == 1
+        sim.complete_replace()
+        settled = sample_active()
 
     assert settled["native"] == 50
     assert settled["unprotected"] == 0
