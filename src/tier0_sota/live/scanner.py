@@ -24,6 +24,7 @@ import weakref
 from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -823,6 +824,13 @@ class ObserverCycle:
             raise
 
 
+# Scoped to callers that need the status even if reading the body raises.
+ObserverRequestNote = list[tuple[float, float, Response | None, RequestException | None]]
+observer_request_note: ContextVar[ObserverRequestNote | None] = ContextVar(
+    "observer_request_note", default=None
+)
+
+
 class ObserverDeadlineHTTPAdapter(HTTPAdapter):
     def __init__(self, cycle: ObserverCycle) -> None:
         super().__init__(max_retries=0)
@@ -852,13 +860,20 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
         connect = min(2.0, eff_remaining / 4, connect if connect is not None else eff_remaining)
         read = min(5.0, eff_remaining - connect, read if read is not None else eff_remaining)
+        note = observer_request_note.get()
+        if note is not None:
+            note.append((time.monotonic(), self.cycle.deadline, None, None))
         try:
             response = super().send(request, stream, (connect, read), verify, cert, proxies)
+            if note is not None:
+                note[-1] = (*note[-1][:2], response, None)
             if not stream:
                 _ = response.content
             self.cycle.remaining()
             return response
         except RequestException as exc:
+            if note is not None:
+                note[-1] = (*note[-1][:3], exc)
             # Requests wraps a body socket timeout in ConnectionError after headers.
             cause: BaseException | None = exc
             while cause is not None:
