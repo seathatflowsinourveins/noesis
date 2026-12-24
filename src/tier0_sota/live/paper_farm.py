@@ -7826,6 +7826,12 @@ class AlpacaPaperLane:
     )
     # By own id: since when a position is there that can't be of that entry.
     foreign_seen: dict[str, float] = field(default_factory=dict, init=False)
+    # By own id of an entry that filled late with no shares on its side: its stop leg.
+    late_legs: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
+    # By name: the stop of a position is refused, or a stop leg has no position.
+    stop_faults: dict[str, str] = field(default_factory=dict, init=False)
+    # Until then no lost order is asked for, because the request for this one got no answer.
+    look_ups_from: tuple[float, str] = field(default=(0.0, ""), init=False)
     # By name: when a late fill was reported, and the row of the position it is in.
     late_fill_alerts: dict[str, tuple[float, str]] = field(default_factory=dict, init=False)
     _last_response: _TradingResponse | None = field(default=None, init=False)
@@ -8310,12 +8316,12 @@ class AlpacaPaperLane:
             now_s = max([time.time(), *self.rate_budget._timestamps])
             return self.rate_budget.try_consume(now_s, is_exit=is_exit)
 
-    def _look_up(self, name: str, key: Any, is_exit: bool = True) -> Any:
+    def _look_up(self, name: str, key: Any, is_exit: bool = True, *more: Any) -> Any:
         """One order read that takes a slot. ``None`` is the broker's clear "no such order"."""
         if not self._take_slot(is_exit):
             raise OrderUnconfirmed(f"No read slot to look up {key}")
         try:
-            return getattr(self.trading_client, name)(key)
+            return getattr(self.trading_client, name)(key, *more)
         except (APIError, OSError) as exc:
             if getattr(exc, "status_code", None) == 404:
                 return None
@@ -8370,6 +8376,7 @@ class AlpacaPaperLane:
             self.lost_orders[cid] = self.lost_order_writes[cid] = order
         elif cid in self.lost_orders:
             self.lost_order_writes[cid] = self.lost_orders.pop(cid) | {"settled": True}
+            self.late_legs.pop(cid, None)
             for slot in [k for k, lost in self.unsettled_orders.items() if lost[0] == cid]:
                 del self.unsettled_orders[slot]
         else:
@@ -8631,8 +8638,10 @@ class AlpacaPaperLane:
                 self._count_order_call_refusal("replace", exc)
             return self._settle(exc, partial(self._find_replacement, cid, order_id), key, (cid, 0))
 
-    def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
-        """Choke point: the only place this lane cancels one order."""
+    def broker_cancel(
+        self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE", ask: bool = True
+    ) -> Any:
+        """Choke point: the only place this lane cancels one order. Without an answer it asks."""
         self._authorize_broker_mutation(intent)
         self.broker_mutation_attempts += 1
 
@@ -8650,7 +8659,7 @@ class AlpacaPaperLane:
                 and _DEFER_CANCEL_422_REFUSAL_COUNT.get()
             ):
                 self._count_order_call_refusal("cancel", exc)
-            self._settle(exc, ended)
+            self._settle(exc, ended if ask else lambda: None)
 
     def _record_paper_cancel_outcome(self, outcome: PaperCancelOutcome) -> PaperCancelOutcome:
         self.cancel_outcomes.pop(outcome.order_id, None)

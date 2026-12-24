@@ -44,6 +44,7 @@ def _fake_paper_lane(tmp_path: Path, *, max_rpm: int = 200) -> Any:
         duckdb_path=tmp_path / "alpaca_pa1.duckdb",
         profile=dict(pf.ALPACA_LANE_PROFILES["ALPACA_PA1"]),
         counters={},
+        stop_faults={},
         _paper_pacing_headers=(None, None),
         order_remaining_low=False,
         start_equity=Decimal("100000"),

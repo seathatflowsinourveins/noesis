@@ -229,6 +229,9 @@ _UNRESOLVED_ADOPTION_ORIGIN = "ADOPTED_ORIGIN_UNRESOLVED"
 # Ledger authority of a position the owner opened and the harness adopted.
 _OWNER_ADOPTED_AUTHORITY = "OWNER_ADOPTED"
 _FRESH_FILL_SETTLE_SECS = 10.0
+# A stop leg without a position goes after so many seconds of readings that show none.
+STOP_LEG_FLAT_SECS = 60.0
+STOP_LEG_WITHOUT_POSITION = "STOP_LEG_WITHOUT_POSITION"
 EXIT_REPEG_MIN_AGE_SECS = 15.0
 STEADY_STATE_REPORT_INTERVAL_SECS = 3.0
 DEFAULT_VALKEY_HOST = "127.0.0.1"
@@ -4515,6 +4518,7 @@ class Guard:
             self.lane.keep_lost_order(self.client_id, lost | {"had": str(held)})
 
     def _reset_stop_attach_backoff(self) -> None:
+        self.lane.stop_faults.pop(self.symbol, None)
         self.stop_attach_fault_count = 0
         self.next_stop_attach_mono = 0.0
         self.native_stop_crossed_price_backoff = False
@@ -12401,6 +12405,7 @@ def _note_stop_fault(
     )
     guard.next_stop_attach_mono = time.monotonic() + delay
     if opposite_side:
+        lane.stop_faults[guard.symbol] = "BLOCKED_BY_OPPOSITE_SIDE_ORDER"
         lane.counters["stop_attach_blocked_opposite_side"] = (
             lane.counters.get("stop_attach_blocked_opposite_side", 0) + 1
         )
@@ -13350,20 +13355,45 @@ def _paper_orphan_cancel_confirmed(
     return False
 
 
-def _release_stop_leg(lane: AlpacaPaperLane, entry_id: Any, guard: Guard | None) -> None:
-    """The stop leg of a late entry that has no shares on its side. It would open new ones, and it
-    holds back the stop of a position on the other side."""
-    nested, no_slot = GetOrderByIdRequest(nested=True), f"No slot for the stop leg of {entry_id}"
-    if not lane._take_slot(True):
-        raise OrderUnconfirmed(no_slot)
-    for leg in lane.trading_client.get_order_by_id(entry_id, nested).legs or ():
-        if _order_status_text(leg) in TERMINAL:
-            continue
-        if not lane._take_slot(True):
-            raise OrderUnconfirmed(no_slot)
-        lane.broker_cancel(leg.id)
-        if guard:
-            guard._reset_stop_attach_backoff()
+def _leg_has_ended(
+    lane: AlpacaPaperLane, cid: str, entry: Any, held: bool, open_ids: set[Any], asks: Any
+) -> bool:
+    """Cancel the stop leg of a late entry that has no shares on its side, until it has ended.
+
+    It would open new shares, and it holds back the stop of a position on the other side. With
+    nothing held the positions can be behind, and then it is the stop of its shares. So it goes
+    after 60 s of readings without a position, and if the single read says so too.
+    """
+    now, lost = time.monotonic(), lane.lost_orders[cid]
+    leg = lane.late_legs.setdefault(cid, {"flat": now, "seen": now, "ids": (), "due": now})
+    if lost.get("number") != str(entry.id):  # The read by its number has the legs too.
+        lost["number"] = str(entry.id)
+        return False
+    legs = [
+        (x.id, status)
+        for x in entry.legs or ()
+        if (status := _order_status_text(x)) not in _RESERVATION_ENDED_STATUSES
+    ]
+    leg["ids"] = open_ids.intersection(number for number, _ in legs)
+    if not legs:
+        return True
+    if not held:
+        lane.stop_faults[entry.symbol] = STOP_LEG_WITHOUT_POSITION
+        if now < leg["flat"] + STOP_LEG_FLAT_SECS:
+            leg["due"] = leg["flat"] + STOP_LEG_FLAT_SECS
+            return False
+        if not next(asks, 0):
+            return False
+        if lane._look_up("get_open_position", entry.symbol, False):
+            leg["flat"] = now
+            return False
+    number, status = legs[0]
+    if status == "pending_cancel":
+        leg["due"] = now + ORDER_ARRIVAL_SECS
+    elif next(asks, 0) and lane._take_slot(True):
+        leg["due"] = now + ORDER_ARRIVAL_SECS
+        lane.broker_cancel(number, ask=False)
+    return False
 
 
 def _settle_lost_orders(
@@ -13372,8 +13402,19 @@ def _settle_lost_orders(
     """Look again for the orders whose answer was lost, also after the end of their position."""
     held = {str(getattr(p, "symbol", "")).strip().upper(): _position_identity(p) for p in positions}
     listed = {getattr(o, "client_order_id", None): o for o in open_orders}
-    now, slots, asked = time.time(), lane.rate_budget, 0
-    for cid, lost in list(lane.lost_orders.items()):
+    now, now_m, slots = time.time(), time.monotonic(), lane.rate_budget
+    open_ids = {getattr(o, "id", None) for o in open_orders}
+    asks = iter((1, 2, 3))  # The next pass asks for the rest, because this one holds the lock.
+
+    def turn(item: tuple[str, dict[str, Any]]) -> tuple[bool, bool, float]:
+        """Sales and stops of shares without cover first. The last one without an answer last."""
+        shares = held.get(item[1]["symbol"])
+        sym, side, qty = shares if isinstance(shares, tuple) else ("", "", 0)
+        cover = _working_stop_cover_qty(open_orders, sym, "sell" if side == "LONG" else "buy")
+        bare = "entry_qty" not in item[1] and cover < qty
+        return item[0] == lane.look_ups_from[1], not bare, item[1].get("asked", 0)
+
+    for cid, lost in sorted(lane.lost_orders.items(), key=turn):
         sym, since = lost["symbol"], lost["since"]
         order, shares = listed.get(cid), held.get(sym)
         if "" in held or shares == "unknown":
@@ -13386,6 +13427,10 @@ def _settle_lost_orders(
         ends = lane.lost_entry_blocks({cid: lost}).get(sym, 0.0)  # of its block on LIVE
         if entry and own and guard and guard.pending_entry_qty is not None:
             continue  # the handoff of that entry looks it up
+        if leg := lane.late_legs.get(cid):
+            if shares or now_m - leg["seen"] > ORDER_ARRIVAL_SECS:  # a failed read is no reading
+                leg["flat"] = now_m
+            leg["seen"] = now_m
         if guard and not own and shares and lost.get("held") != str(shares):
             # Another position of that name began or changed. This order can have done it.
             lost |= {"held": str(shares), "since": now - ORDER_ARRIVAL_SECS, "looks": 1}
@@ -13395,14 +13440,24 @@ def _settle_lost_orders(
             every = 60 if lost["looks"] < 13 else 600
             last = min(lost["until"], since + every) if entry else lost["until"]
             last = min(last, ends or last)
-            if now < (since, since + 10, since + 70, last)[min(lost["looks"], 3)]:
+            due = (since, since + 10, since + 70, last)[min(lost["looks"], 3)]
+            if entry and shares and sym in lane.stop_faults:  # that position waits for its stop
+                due = min(due, lost.get("asked", 0) + ORDER_ARRIVAL_SECS)
+            if leg:  # at its time, and when it has left the open orders
+                left = leg["ids"] and open_ids.isdisjoint(leg["ids"])
+                due = now if left or now_m >= leg["due"] else now + 1
+            if now < due:
                 continue
-        if not order and (asked := asked + 1) > 3:
-            continue  # the next pass asks for it, because this one holds the lock
+        if not order and (now_m < lane.look_ups_from[0] or not next(asks, 0)):
+            continue
         try:
-            by = ("get_order_by_id", lost["number"]) if "number" in lost else None
-            by = by or ("get_order_by_client_id", cid)
-            if not (order := order or lane._look_up(*by, False)):
+            lost["asked"] = now
+            if "number" in lost and not order:
+                nested = GetOrderByIdRequest(nested=True)
+                order = lane._look_up("get_order_by_id", lost["number"], False, nested)
+            elif not order:
+                order = lane._look_up("get_order_by_client_id", cid, False)
+            if not order:
                 lost["looks"] += 1
                 if 0 < ends <= now:
                     lost["free"] = True
@@ -13438,32 +13493,39 @@ def _settle_lost_orders(
                 # A late rebuild still gives them a guard, or the row of the entry they are of.
                 lost |= {"since": now, "looks": 2}
             else:
-                if entry and filled and (closes or not shares):
-                    _release_stop_leg(lane, order.id, guard)
-                if entry and filled:
+                if entry and filled and not leg:
                     with open_bounded_duckdb(lane.duckdb_path, lock_attempts=1) as db:
                         db.execute(
                             "UPDATE paper_entry_decisions SET close_cause=? "
                             "WHERE client_order_id=? AND close_cause IN (?, ?)",
                             [LATE_ORDER_FILLED, cid, ENTRY_NEVER_ARRIVED, ENTRY_OUTCOME_UNKNOWN],
                         )
-                lane.keep_lost_order(cid)
                 if guard and guard.adopted_external and closes and not entry:
                     # Somebody can have taken a position of the other side after this fill.
                     age = now - order.updated_at.timestamp()
                     own |= age > time.monotonic() - guard.supervised_since_mono
-                if filled and (shares or entry) and not own:
+                late = filled and (shares or entry) and not own
+                if late and not leg:
                     LOG.error("Order %s filled %s %s after its position", cid, filled, sym)
                     lane.counters["late_fills"] = lane.counters.get("late_fills", 0) + 1
                     lane.late_fill_alerts[sym] = now, guard.client_id if guard else ""
-                    if guard and exact and lane.environment == "PAPER":
-                        guard._set_triggered()
-                        guard.trigger_cause = LATE_ORDER_FILLED
-                        guard.save()
+                if late and guard and exact and lane.environment == "PAPER":
+                    guard._set_triggered()
+                    guard.trigger_cause = LATE_ORDER_FILLED
+                    guard.save()
+                if entry and filled and (closes or not shares):
+                    if not _leg_has_ended(lane, cid, order, bool(shares), open_ids, asks):
+                        continue
+                    if guard:
+                        guard.next_stop_attach_mono = 0.0
+                lane.keep_lost_order(cid)
         except (APIError, OSError, duckdb.Error) as exc:
             LOG.warning("Order %s of %s is still unknown: %s", cid, sym, exc)
-            if cid in lane.lost_orders:
-                lane.lost_orders[cid] = lane.lost_orders.pop(cid)  # the others come first now
+            # An error of the broker is an answer, and without a slot nothing was sent.
+            root, wait = exc.__cause__ or exc, ORDER_ARRIVAL_SECS
+            if getattr(root, "status_code", 0) or isinstance(root, OrderUnconfirmed | duckdb.Error):
+                wait = 0
+            lane.look_ups_from = now_m + wait, cid
             break
     lane.write_lost_orders()
 
@@ -13471,8 +13533,11 @@ def _settle_lost_orders(
 def _late_fill_faults(
     farm: PaperFarmCoordinator, guards: Mapping[str, Guard]
 ) -> dict[str, dict[str, Any]]:
-    """The alert of a late fill: while its position is held, and for an hour in any case."""
-    return {
+    """The alert of a late fill: while its position is held, and for an hour in any case.
+
+    With it the faults of a stop that is refused and of a stop leg without a position."""
+    faults = [fault for lane in farm.lanes.values() for fault in lane.stop_faults.items()]
+    return {f"{s}:{c}": {"code": c, "consecutive": 1, "alert": True} for s, c in faults} | {
         f"{sym}:{LATE_ORDER_FILLED}": {"code": LATE_ORDER_FILLED, "consecutive": 1, "alert": True}
         for lane in farm.lanes.values()
         for sym, (since, cid) in lane.late_fill_alerts.items()
@@ -13509,6 +13574,7 @@ def ensure_native_protective_stops(
     """
     actions: list[str] = []
     heartbeat_mono = time.monotonic()
+    read: list[tuple[AlpacaPaperLane, list[Any], list[Any]]] = []
     for acct, lane in farm.lanes.items():
         lane.assert_integrity()
         broker = lane.trading_client
@@ -13661,7 +13727,11 @@ def ensure_native_protective_stops(
                     now_utc=now_utc,
                 )
             )
-        _settle_lost_orders(lane, guards, positions, open_orders)
+        read.append((lane, positions, open_orders))
+        for sym, code in list(lane.stop_faults.items()):
+            names = {o.symbol for o in open_orders} - held_symbols
+            if sym not in (names if code == STOP_LEG_WITHOUT_POSITION else held_symbols):
+                del lane.stop_faults[sym]
         for sym, guard in guards.items():
             if guard.lane is not lane or sym in held_symbols or "" in listed_symbols:
                 continue
@@ -13737,6 +13807,8 @@ def ensure_native_protective_stops(
                     continue
             lane.counters["stop_orphan_releases"] = lane.counters.get("stop_orphan_releases", 0) + 1
             actions.append(f"{acct}:{orphan_sym}:STOP_ORPHAN_RELEASED")
+    for lane, positions, open_orders in read:  # after the stops of every account
+        _settle_lost_orders(lane, guards, positions, open_orders)
     return actions
 
 
@@ -19625,6 +19697,10 @@ def _reconcile_entry_handoff(
         else:
             if pos is None:
                 if any(o.symbol == symbol for o in orders):
+                    # Its stop leg. The positions can be behind, so it stays and is reported.
+                    at = _as_utc(getattr(parent, "filled_at", None))
+                    if at and (now - at).total_seconds() >= _FRESH_FILL_SETTLE_SECS:
+                        lane.stop_faults[symbol] = STOP_LEG_WITHOUT_POSITION
                     return
                 if filled > 0 and not _pending_fill_settled(parent, now):
                     return
