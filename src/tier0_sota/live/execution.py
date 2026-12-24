@@ -111,6 +111,7 @@ from tier0_sota.live.paper_farm import (
     PaperCancelOutcome,
     PaperFarmCoordinator,
     PaperLaneEntryPlan,
+    RequestLimits,
     RouteHold,
     _atomic_write_json,
     _decision_lineage,
@@ -13525,7 +13526,7 @@ def _settle_lost_orders(
             root, wait = exc.__cause__ or exc, ORDER_ARRIVAL_SECS
             if getattr(root, "status_code", 0) or isinstance(root, OrderUnconfirmed | duckdb.Error):
                 wait = 0
-            lane.look_ups_from = now_m + wait, cid
+            lane.look_ups_from = time.monotonic() + wait, cid  # the request took its time
             break
     lane.write_lost_orders()
 
@@ -23649,6 +23650,7 @@ def run_execution(
         data = ExtremeMoverScanner.from_env().data_client
         if data is None:
             raise RuntimeError("Missing market data client")
+        RequestLimits.install(data)
         farm = PaperFarmCoordinator(manifest_dir)
         if farm.environment != "PAPER":
             raise PermissionError("Refused non-paper coordinator on the paper supervision path")
@@ -29583,6 +29585,7 @@ def submit_confirmed_tv_preset_paper(
         data = ExtremeMoverScanner.from_env().data_client
         if data is None:
             raise RuntimeError("Missing market data client")
+        RequestLimits.install(data)
         pre_quote_now = now_utc or datetime.now(UTC)
         feed = resolve_session_market_feed(session, int(pre_quote_now.timestamp() * 1_000_000_000))
         quote = data.get_stock_latest_quote(

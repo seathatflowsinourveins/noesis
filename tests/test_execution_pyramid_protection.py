@@ -706,26 +706,16 @@ def test_adapter_trading_client_retry_defaults(tmp_path: Path, live: bool) -> No
             assert constructor.call_args_list == [
                 call(_FAKE_PAPER_KEY_ID, _FAKE_KEY_VALUE, paper=True)
             ] * len(pf.ALPACA_LANE_PROFILES)
-    assert (client._retry, client._retry_wait, client._retry_codes) == (
-        3 if live else 0,
-        3,
-        [429, 504],
-    )
+    assert (client._retry, client._retry_wait, client._retry_codes) == (0, 3, [429, 504])
 
 
 @pytest.mark.parametrize(
-    ("outcome", "wires", "waits"),
-    [
-        ("rejected", 1, 0),
-        ("accepted_504", 4, 3),
-        ("late_fill_504", 4, 3),
-        ("before_send", 0, 0),
-        ("lost_response", 1, 0),
-        ("throttled", 4, 3),
-    ],
+    "outcome",
+    ["rejected", "accepted_504", "late_fill_504", "before_send", "lost_response", "throttled"],
 )
-def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, waits: int) -> None:
-    """One application submit, with the real SDK retry loop above an offline transport."""
+def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str) -> None:
+    """One application submit is one request. The real SDK above an offline transport."""
+    wires = 0 if outcome == "before_send" else 1
     farm, guard, sim = _covered(tmp_path)
     client = pf.build_alpaca_live_clients(_FAKE_LIVE_KEY_ID, _FAKE_KEY_VALUE).trading
     guard.pyramid_pending_cid = ""
@@ -752,7 +742,7 @@ def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, w
     def wire(prepared: Any, **kwargs: Any) -> Response:
         assert prepared.method == "POST" and prepared.url.endswith("/v2/orders")
         wire_ids.append(json.loads(prepared.body)["client_order_id"])
-        if (outcome == "accepted_504" and len(wire_ids) == 3) or outcome == "lost_response":
+        if outcome in ("accepted_504", "lost_response"):
             submit(exit_requests[0])
         if outcome == "late_fill_504" and len(wire_ids) == 1:
             submit(exit_requests[0])
@@ -782,7 +772,7 @@ def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, w
         assert prepare.call_count == max(wires, 1)
         assert transport.call_count == wires
         assert wire_ids == [request.client_order_id] * wires
-        assert sdk_clock.sleep.call_args_list == [call(3)] * waits
+        assert not sdk_clock.sleep.called
         assert bool(guard.lane.counters.get("order_call_rate_refused_submit")) == (
             outcome == "throttled"
         )
@@ -830,7 +820,7 @@ def test_sdk_zero_or_empty_retry_arguments_keep_defaults() -> None:
 @pytest.mark.parametrize("verb", ["PATCH", "DELETE"])
 @pytest.mark.parametrize("outcome", ["accepted_504", "late_fill_504", "throttled", "before_send"])
 def test_stop_sdk_transport_outcomes(tmp_path: Path, verb: str, outcome: str) -> None:
-    """Observe SDK retries below the request loop, including a separate caller's cancel."""
+    """The SDK repeats nothing below the request loop, nor for a separate caller's cancel."""
     farm, guard, sim = _covered(tmp_path)
     client = pf.build_alpaca_live_clients(_FAKE_LIVE_KEY_ID, _FAKE_KEY_VALUE).trading
     (prior,) = _resting_stops(sim, _SYM)
@@ -845,7 +835,7 @@ def test_stop_sdk_transport_outcomes(tmp_path: Path, verb: str, outcome: str) ->
     venue = getattr(sim, method)
     requests = []
     wire_targets = []
-    wires = 0 if outcome == "before_send" else 4
+    wires = 0 if outcome == "before_send" else 1
 
     def route(*args: Any) -> Any:
         requests.append(args)
@@ -911,7 +901,7 @@ def test_stop_sdk_transport_outcomes(tmp_path: Path, verb: str, outcome: str) ->
         assert len(requests) == 1 and requests[0][0] == prior.id
         assert prepare.call_count == max(wires, 1)
         assert transport.call_count == wires and len(set(wire_targets)) == int(wires > 0)
-        assert sdk_clock.sleep.call_args_list == [call(3)] * (3 if wires else 0)
+        assert not sdk_clock.sleep.called
         counter = (
             "order_call_rate_refused_replace" if patching else "order_call_rate_refused_cancel"
         )

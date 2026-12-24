@@ -6,7 +6,7 @@ import asyncio
 import json
 import math
 import threading
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -28,9 +28,10 @@ from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim as Sim
 from tests.alpaca_sim import _api_error, session_at
 from tests.test_item960_coverage_admission import _flat
+from tests.test_item960_tv_protection import _confirmed
 
 from tier0_sota.live import execution as ex
-from tier0_sota.live import merit, performance
+from tier0_sota.live import merit, performance, scanner
 from tier0_sota.live import paper_farm as pf
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
@@ -5358,3 +5359,460 @@ def test_nothing_is_asked_in_normal_running(tmp_path: Path, clock: _Clock, live:
     assert len(sent) == 60 * accounts and not any(sent)
     assert last == [accounts * number for number in range(60)]  # stops first, in every account
     assert guards["NVDA"].lane.stop_faults
+
+
+# ------------------------------------------------ W-1650: every request has a time limit
+
+
+class _Wire:
+    """In place of the network. A silent one lets a request run into its limit."""
+
+    def __init__(self, clock: _Clock, *sims: Sim) -> None:
+        self.clock, self.sims = clock, sims
+        self.sent: list[tuple[str, Any]] = []
+        self.silent: tuple[str, ...] = ()
+        self.silent_at, self.arrives = 0, False
+        self.error: type[Exception] = scanner.Timeout
+
+    def send(self, request: Any, *, timeout: Any) -> Any:
+        self.sent.append((request.method, timeout))
+        if request.method in self.silent or len(self.sent) == self.silent_at:
+            if self.arrives:
+                request.answer()  # it did its work, and the answer is lost
+            self.clock.tick(
+                *self.sims, seconds=timeout if isinstance(timeout, float) else timeout[1]
+            )
+            raise self.error("no answer")
+        return request.answer()
+
+    def close(self) -> None:
+        pass
+
+
+def _call(method: str) -> Any:
+    return SimpleNamespace(method=method, answer=lambda: method)
+
+
+def _limited(monkeypatch: pytest.MonkeyPatch, sim: Sim, clock: _Clock) -> _Wire:
+    """The simulated broker behind the limits that the program's own clients have."""
+    wire = _Wire(clock, sim)
+    limits, request = pf.RequestLimits(wire), sim._request
+
+    def through(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
+        def answer() -> Any:
+            try:
+                return request(method, path, *args, **kwargs), None
+            except ex.APIError as exc:  # an answer too: the library reads it after the adapter
+                return None, exc
+
+        call = _call(method.upper())
+        call.answer = answer
+        result, refusal = limits.send(call)
+        if refusal is not None:
+            raise refusal
+        return result
+
+    monkeypatch.setattr(sim, "_request", through)
+    return wire
+
+
+def test_request_that_sets_no_limit_gets_one(clock: _Clock) -> None:
+    wire = _Wire(clock)
+    limits = pf.RequestLimits(wire)
+    for method in ("GET", "POST", "PATCH", "DELETE"):
+        assert limits.send(_call(method), timeout=None) == method
+    assert [timeout for _, timeout in wire.sent] == [(2.0, 3.0)] + [(2.0, 5.0)] * 3
+
+
+def test_request_with_its_own_limit_is_left_alone(clock: _Clock) -> None:
+    """It keeps the limit and the error it had, starts no pause and is not left out in one."""
+    wire = _Wire(clock)
+    limits = pf.RequestLimits(wire)
+    wire.silent = ("GET",)
+    for error, own in ((scanner.Timeout, {"timeout": 0.5}), (pf.ReadUnanswered, {})) * 2:
+        with pytest.raises(error):
+            limits.send(_call("GET"), **own)
+    assert [timeout for _, timeout in wire.sent] == [0.5, (2.0, 3.0), 0.5]
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_every_client_has_the_limits(tmp_path: Path, live: bool) -> None:
+    if live:
+        built = pf.build_alpaca_live_clients("AK" + "X" * 18, "made-up")
+        clients = [built.trading, built.data]
+    else:
+        with mock.patch(
+            "tier0_sota.live.scanner.resolve_alpaca_env_creds",
+            return_value=("PK" + "X" * 18, "made-up"),
+        ):
+            farm = pf.PaperFarmCoordinator(tmp_path)
+        clients = [lane.trading_client for lane in farm.lanes.values()] + [farm.data_client]
+        assert len(clients) == 4
+    for client in clients:
+        assert client._retry == 0
+        for url in ("https://x.invalid", "http://x.invalid"):
+            assert isinstance(client._session.get_adapter(url), pf.RequestLimits)
+
+
+@pytest.mark.parametrize("what", ["supervisor", "ticket"])
+def test_quote_client_of_the_scanner_gets_the_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """The scanner builds it, so the limits come where the supervisor and a ticket take it."""
+    limited: list[Any] = []
+    monkeypatch.setattr(pf.RequestLimits, "install", limited.append)
+    if what == "supervisor":
+        tiers._drive_paper_supervisor(tmp_path)
+    else:
+        _confirmed(tmp_path, "scan", live=False, preview=True)
+    assert [client for client in limited if hasattr(client, "get_stock_latest_quote")]
+
+
+@pytest.mark.parametrize("status", [429, 504])
+def test_quote_client_of_the_scanner_sends_a_request_once(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """The client as the scanner builds it. By itself it asks four times, 3 s apart."""
+    with mock.patch(
+        "tier0_sota.live.scanner.resolve_alpaca_env_creds",
+        return_value=("PK" + "X" * 18, "made-up"),
+    ):
+        client: Any = scanner.ExtremeMoverScanner.from_env().data_client
+    sent: list[Any] = []
+
+    def send(_adapter: Any, _request: Any, *, timeout: Any, **_kwargs: Any) -> Any:
+        sent.append(timeout)
+        answer = scanner.Response()
+        answer.status_code, answer._content = status, b"{}"
+        return answer
+
+    monkeypatch.setattr(scanner.HTTPAdapter, "send", send)
+    pf.RequestLimits.install(client)
+    with pytest.raises(ex.APIError) as refused:
+        client.get_stock_latest_quote(ex.StockLatestQuoteRequest(symbol_or_symbols="NVDA"))
+    assert refused.value.status_code == status and sent == [(2.0, 3.0)]
+
+
+def test_job_with_its_own_limits_keeps_them(clock: _Clock) -> None:
+    """The bookkeeping job puts its own adapter in the place of this one."""
+    client = pf.at.TradingClient("made-up", "made-up", paper=True)
+    pf.RequestLimits.install(client)
+    scanner.ObserverCycle(datetime.now(UTC), ex.time.monotonic(), []).mount(client)
+    adapters = set(map(type, client._session.adapters.values()))
+    assert adapters == {scanner.ObserverDeadlineHTTPAdapter}
+
+
+@pytest.mark.parametrize("silent", [(), ("POST",)])
+def test_reads_after_a_silent_one_fail_at_once(clock: _Clock, silent: tuple[str, ...]) -> None:
+    wire = _Wire(clock)
+    limits = pf.RequestLimits(wire)
+    wire.silent = ("GET",)
+    for _ in range(4):
+        with pytest.raises(pf.ReadUnanswered):
+            limits.send(_call("GET"))
+    assert len(wire.sent) == 1 and clock.passed == 3.0
+    wire.silent = ()
+    clock.tick(seconds=0.9)
+    with pytest.raises(pf.ReadUnanswered, match="Not sent"):
+        limits.send(_call("GET"))
+    clock.tick(seconds=0.1)
+    assert limits.send(_call("GET")) == "GET"
+    wire.silent, wire.error = ("GET",), scanner.RequestException  # broken off: no pause
+    for _ in range(2):
+        with pytest.raises(pf.ReadUnanswered, match="No answer"):
+            limits.send(_call("GET"))
+    assert len(wire.sent) == 4
+    wire.error = scanner.Timeout
+    # An order is always sent, and whatever becomes of it ends the pause.
+    wire.silent = ("GET",)
+    with pytest.raises(pf.ReadUnanswered):
+        limits.send(_call("GET"))
+    wire.silent = silent
+    with pytest.raises(scanner.Timeout) if silent else nullcontext():
+        limits.send(_call("POST"))
+    assert limits.send(_call("GET")) == "GET"
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("lost", ["timeout", 504])
+def test_look_up_after_a_lost_order_is_always_sent(
+    tmp_path: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch, live: bool, lost: Any
+) -> None:
+    """A read ran into its limit just before. The order does too, and it has arrived."""
+    _farm, sim, guards = _holding(tmp_path, live)
+    lane = guards["NVDA"].lane
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    wire = _limited(monkeypatch, sim, clock)
+    wire.silent = ("GET",)
+    with pytest.raises(pf.ReadUnanswered):
+        sim.get_all_positions()
+    wire.silent = ()
+    sim.fail_next("submit_order", lost, applied=True)
+    order = lane.broker_submit(_late("LONG", "stop"), intent="PROTECTIVE")
+    assert order.client_order_id == "stop-late" and not lane.unsettled_orders
+    assert [method for method, _ in wire.sent] == ["GET", "POST", "GET"]
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_exit_waits_a_second_at_most_for_a_read_that_was_not_sent(
+    tmp_path: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch, live: bool, side: str
+) -> None:
+    """A read of another name ran into its limit. That costs this exit one price."""
+    _farm, sim, guards = _holding(tmp_path, live, side=side)
+    guard = guards["NVDA"]
+    price = _breach(sim, guard)
+    clock.tick(sim)
+    wire = _limited(monkeypatch, sim, clock)
+    wire.silent = ("GET",)
+    with pytest.raises(pf.ReadUnanswered):
+        sim.get_all_positions()
+    wire.silent = ()
+    before = clock.passed
+    while tiers._position_qty(sim, "NVDA") and clock.passed < before + 5:
+        tiers._tick(guard, price, "RTH")
+        clock.tick(sim, seconds=0.25)
+    assert not tiers._position_qty(sim, "NVDA") and clock.passed - before <= 1.5
+
+
+class _Silent(ThreadingHTTPServer):
+    """A server on 127.0.0.1 that takes every connection and never answers."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _SilentHandler)
+        self.done, self.taken = threading.Event(), threading.Semaphore(0)
+
+
+class _SilentHandler(BaseHTTPRequestHandler):
+    def handle(self) -> None:
+        assert isinstance(self.server, _Silent)
+        self.server.taken.release()
+        self.server.done.wait(20)
+
+
+@pytest.mark.parametrize(
+    ("what", "sent"), [("read", 1), ("quote", 1), ("order", 2), ("four reads", 1)]
+)
+def test_price_of_another_name_waits_for_one_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str, sent: int
+) -> None:
+    """Over real sockets, with a tenth of the limits: 0.8 s at most, and not the server's 20.
+
+    An order is followed by its look-up. Of four reads one is sent.
+    """
+    for name in ("CONNECT_SECS", "READ_SECS", "ORDER_SECS"):
+        monkeypatch.setattr(pf.RequestLimits, name, getattr(pf.RequestLimits, name) / 10)
+    venue = _Silent()
+    base = f"http://127.0.0.1:{venue.server_address[1]}"
+    client = pf.at.TradingClient("made-up", "made-up", paper=True, url_override=base)
+    data = pf.ad.StockHistoricalDataClient("made-up", "made-up", url_override=base)
+    lane = tiers._paper_lane(tmp_path)
+    lane.trading_client = client
+    for each in (client, data):
+        pf.RequestLimits.install(each)
+    lock, held = threading.Lock(), threading.Event()
+
+    def quote() -> None:
+        data.get_stock_latest_quote(ex.StockLatestQuoteRequest(symbol_or_symbols="NVDA"))
+
+    def reads() -> None:
+        for _ in range(3):
+            with pytest.raises(pf.ReadUnanswered):
+                client.get_all_positions()
+        client.get_all_positions()
+
+    calls: dict[str, Any] = {
+        "read": client.get_all_positions,
+        "quote": quote,
+        "order": lambda: lane.broker_submit(_late("LONG", "stop"), intent="PROTECTIVE"),
+        "four reads": reads,
+    }
+
+    def first_name() -> None:
+        with lock:
+            held.set()
+            with pytest.raises((pf.ReadUnanswered, pf.OrderUnconfirmed)):
+                calls[what]()
+
+    server = threading.Thread(target=venue.serve_forever, kwargs={"poll_interval": 0.01})
+    price = threading.Thread(target=first_name)
+    server.start()
+    try:
+        price.start()
+        assert held.wait(5)
+        began = ex.time.monotonic()
+        with lock:  # the price of the second name
+            waited = ex.time.monotonic() - began
+        price.join()
+        assert all(venue.taken.acquire(timeout=5) for _ in range(sent))
+        assert not venue.taken.acquire(timeout=0.2)
+    finally:
+        venue.done.set()
+        venue.shutdown()
+        server.join()
+        venue.server_close()
+        client._session.close()
+        data._session.close()
+    assert waited < 8  # the rest is a slow computer
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("arrives", [False, True])
+@pytest.mark.parametrize(
+    "what", ["first stop", "stop moves", "exit", "end of day, a part", "end of day, all"]
+)
+def test_any_single_request_may_run_into_its_limit(
+    tmp_path: Path, clock: _Clock, live: bool, what: str, arrives: bool
+) -> None:
+    """Each of the first ten in turn. Then the broker answers again, and all is in order."""
+    for nth in range(1, 11):
+        with pytest.MonkeyPatch.context() as patch:
+            _one_silent(tmp_path / str(nth), clock, patch, live, what, nth, arrives)
+
+
+def _one_silent(
+    root: Path,
+    clock: _Clock,
+    patch: pytest.MonkeyPatch,
+    live: bool,
+    what: str,
+    nth: int,
+    arrives: bool,
+) -> None:
+    root.mkdir()
+    sym = "NVDA"
+    if what.startswith("end of day"):
+        sym = trim._SYM
+        patch.setattr(ex.time, "monotonic", ex.time.time)  # so it stays above zero in the past
+        clock.passed += trim._NOW.timestamp() - ex.time.time()
+        farm, sim, guard = trim._position(root, "LONG", funded=live, attach_stops=True)
+        equity = "400" if what.endswith("part") else "71"
+        sim.set_account(equity=equity, last_equity=equity, multiplier="1")
+        trim.runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+        guards = {sym: guard}
+    else:
+        farm, sim, guards = _holding(root, live)
+        guard = guards[sym]
+        clock.passed += sim.now.timestamp() - ex.time.time()
+    price = Decimal(str(sim.get_open_position(sym).current_price))
+    if what == "first stop":
+        guard.lane.broker_cancel(tiers._resting_stops(sim, sym)[0].id)
+    elif what == "stop moves":
+        price = Decimal(104)
+        sim.set_price(sym, price)
+    elif what == "exit":
+        price = _breach(sim, guard)
+    held = abs(tiers._position_qty(sim, sym))
+    sim.reset_call_log()
+    wire = _limited(patch, sim, clock)
+    wire.silent_at, wire.arrives = nth, arrives
+
+    def step() -> None:
+        clock.tick(sim, seconds=2)
+        with suppress(Exception):  # the supervisor ends the step, too
+            if what.startswith("end of day"):
+                _trim_pass(farm, sim, guards)
+        with suppress(Exception):
+            tiers._tick(guard, price, "RTH")
+        with suppress(Exception):
+            now = datetime.fromtimestamp(ex.time.time(), UTC)
+            ex.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=now)
+
+    for _ in range(4):
+        step()
+    sim.auto_fill = True
+    for _ in range(3):
+        step()
+    assert len(wire.sent) >= nth
+    left = abs(tiers._position_qty(sim, sym))
+    assert tiers._position_qty(sim, sym) >= 0 and tiers._stop_cover_qty(sim, sym) == left
+    assert left == (0 if what in ("exit", "end of day, all") else held) or what.endswith("part")
+
+
+def _three_accounts(root: Path, clock: _Clock, patch: pytest.MonkeyPatch) -> tuple[Any, list[Sim]]:
+    """One name in each paper account, minutes before the close, and none may stay overnight."""
+    patch.setattr(ex.time, "monotonic", ex.time.time)  # so it stays above zero in the past
+    clock.passed += trim._NOW.timestamp() - ex.time.time()
+    sims = [Sim(start=trim._NOW, session="RTH", auto_fill=False) for _ in pf.ALPACA_LANE_PROFILES]
+    for sim, name in zip(sims, _THREE, strict=True):
+        sim.set_account(equity="71", last_equity="71", multiplier="1")
+        sim.set_asset(name, marginable=False)
+        sim.open_position(name, 3, trim._PRICE)
+    clients = dict(zip(pf.ALPACA_LANE_PROFILES, sims, strict=True))
+    farm = pf.PaperFarmCoordinator(root, alpaca_clients=clients)
+    trim.runner.refresh_accounts(farm, trim._NOW, "RTH", publish=False)
+    return farm, sims
+
+
+_THREE = ("ZTRMA", "ZTRMB", "ZTRMC")
+
+
+@pytest.mark.parametrize("what", ["end of day", "rebuild", "pass"])
+@pytest.mark.parametrize("error", [scanner.Timeout, scanner.RequestException])
+def test_silent_request_of_one_account_ends_only_its_own_step(
+    tmp_path: Path, clock: _Clock, what: str, error: type[Exception]
+) -> None:
+    """Each request of the first account in turn, and nothing catches what leaves the step."""
+    nth = sent = 0
+    while sent >= nth:
+        nth += 1
+        with pytest.MonkeyPatch.context() as patch:
+            root = tmp_path / str(nth)
+            root.mkdir()
+            farm, sims = _three_accounts(root, clock, patch)
+            now = trim._NOW
+            guards: dict[str, Any] = {}
+            ex.adopt_unmanaged_broker_positions(
+                farm, guards, session="RTH", now_utc=now, attach_stops=what == "end of day"
+            )
+            assert set(guards) == set(_THREE)
+            held = _held(farm)
+            wire = _limited(patch, sims[0], clock)
+            wire.silent_at, wire.error = nth, error
+            if what == "end of day":
+                _trim_pass(farm, sims[0], guards)
+                assert [len(_sales(sim)) for sim in sims[1:]] == [1, 1], nth
+            elif what == "pass":
+                ex.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=now)
+                covers = [tiers._stop_cover_qty(s, n) for s, n in zip(sims, _THREE, strict=True)]
+                assert covers[1:] == [3, 3], nth
+            else:
+                again = ex.restore_guards(farm, held, now_utc=now)
+                assert {"ZTRMB", "ZTRMC"} <= set(again), nth
+            sent = len(wire.sent)
+    assert nth > 1
+
+
+@_PROGRAMS
+@pytest.mark.parametrize(("silent", "limit"), [("get_order_by_id", 3), ("cancel_order_by_id", 5)])
+def test_ten_seconds_begin_when_the_request_has_run_into_its_limit(
+    tmp_path: Path,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    live: bool,
+    silent: str,
+    limit: int,
+) -> None:
+    farm, sim, guards, _lane, broker, _leg = _beside(
+        tmp_path, clock, monkeypatch, live, "LONG", 404
+    )
+    for _ in range(12):
+        _pass(farm, sim, guards, clock, 2)
+    broker.says = None
+    ends: list[float] = []
+
+    def no_answer(*_args: Any) -> None:
+        clock.tick(sim, seconds=limit)
+        ends.append(ex.time.monotonic())
+        raise scanner.Timeout("no answer")
+
+    monkeypatch.setattr(sim, silent, no_answer)
+    kinds = {"get_order_by_client_id", "get_order_by_id", "cancel_order_by_id", "get_open_position"}
+    quiet = []
+    for _ in range(40):
+        before, began = list(ends), ex.time.monotonic() + 2
+        sim.reset_call_log()
+        _pass(farm, sim, guards, clock, 2)
+        if before and (len(ends) > len(before) or kinds & {c.name for c in sim.call_log}):
+            quiet.append(began - before[-1])
+    assert len(ends) > 3 and 10 <= min(quiet) <= max(quiet) < 13

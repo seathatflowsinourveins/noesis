@@ -683,6 +683,52 @@ def resolve_alpaca_live_env_creds(env: Mapping[str, str] | None = None) -> tuple
     return key, secret
 
 
+class ReadUnanswered(APIError, TimeoutError):  # noqa: N818 - like a 504, and never a 404
+    """A read without an answer: too late, broken off, or not sent because of the one before."""
+
+
+class RequestLimits:
+    """How long a request may take that sets no limit itself, in front of a session's adapter.
+
+    After a read that ran into its limit the client's other reads fail at once for a second, so
+    one price waits for one of them. An order is always sent, and whatever it gets ends that.
+    """
+
+    CONNECT_SECS, READ_SECS, ORDER_SECS, PAUSE_SECS = 2.0, 3.0, 5.0, 1.0
+
+    def __init__(self, adapter: Any) -> None:
+        self.adapter, self.close = adapter, adapter.close
+        self.silent_until = 0.0
+
+    @classmethod
+    def install(cls, client: Any) -> None:
+        """Also ends the library's own repeats: three with 3 s between them, unasked."""
+        if (session := getattr(client, "_session", None)) is not None:
+            client._retry = 0
+            limits = cls(session.get_adapter("https://"))
+            for prefix in ("https://", "http://"):
+                session.mount(prefix, limits)
+
+    def send(self, request: Any, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") is not None:
+            return self.adapter.send(request, **kwargs)  # it has a limit of its own
+        read = request.method == "GET"
+        if read and time.monotonic() < self.silent_until:
+            raise ReadUnanswered("Not sent: the read before this one got no answer in time")
+        kwargs["timeout"] = self.CONNECT_SECS, self.READ_SECS if read else self.ORDER_SECS
+        until = 0.0
+        try:
+            return self.adapter.send(request, **kwargs)
+        except OSError as exc:
+            if not read:
+                raise
+            if "Timeout" in type(exc).__name__:
+                until = time.monotonic() + self.PAUSE_SECS
+            raise ReadUnanswered(f"No answer: {exc}") from exc
+        finally:
+            self.silent_until = until
+
+
 @dataclass(frozen=True)
 class AlpacaLiveClients:
     """Every Alpaca client of the live process, all built from the one live credential."""
@@ -712,9 +758,12 @@ def build_alpaca_live_clients(key: str, secret: str) -> AlpacaLiveClients:
         )
     trading = at.TradingClient(key, secret, paper=False)
     _assert_live_trading_client(trading)
+    data = ad.StockHistoricalDataClient(key, secret)
+    RequestLimits.install(trading)
+    RequestLimits.install(data)
     return AlpacaLiveClients(
         trading=trading,
-        data=ad.StockHistoricalDataClient(key, secret),
+        data=data,
         market_streams={
             feed: StockDataStream(key, secret, feed=feed) for feed in (DataFeed.SIP, DataFeed.BOATS)
         },
@@ -11896,9 +11945,10 @@ class PaperFarmCoordinator:
                     client = at.TradingClient(k, s, paper=True)
                     # alpaca-py 0.45.0 TradingClient omits retry options, and RESTClient
                     # ignores retry_attempts=0. Only the budgeted supervisor may retry.
-                    client._retry = 0
+                    RequestLimits.install(client)
                     if self.data_client is None:
                         self.data_client = ad.StockHistoricalDataClient(k, s)
+                        RequestLimits.install(self.data_client)
             if client is not None:
                 _assert_paper_trading_client(client)
                 self.lanes[acct] = AlpacaPaperLane(
