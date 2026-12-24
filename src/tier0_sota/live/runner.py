@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 import weakref
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
@@ -1108,33 +1109,33 @@ class _PaperQuoteWindow(NamedTuple):
 
 
 def _unreadable_quote_fault(note: ObserverRequestNote, exc: ObserverRequestException) -> bool:
-    # A stall/reset in the status line can hide a refusal. Without headers require
-    # positive evidence that the connection failed before any reply.
     _, _, response, fault = note[-1]
-    if fault is None:
-        if response is None or exc.response is not response:
-            return False
-    elif exc is not fault and exc.__cause__ is not fault:
+    if fault is None and (response is None or exc.response is not response):
         return False
-    disconnected = type(exc).__name__ == "ConnectTimeout"
+    if fault is not None and exc is not fault and exc.__cause__ is not fault:
+        return False
+    silent = type(fault).__name__ == "ReadTimeout"
+    status = getattr(response, "status_code", None)
     cause: BaseException | None = exc
-    blocked = {"SSLError", "ProxyError", "RetryError"}
+    blocked = {"SSLError", "ProxyError", "RetryError", "ConnectTimeout", "ConnectionRefusedError"}
     while cause is not None:
         if any(cls.__name__ in blocked for cls in type(cause).__mro__):
             return False
         code = _http_status_code(cause)
         if code is not None and code != 429 and not 500 <= code <= 599:
             return False
-        kind = f"{type(cause).__module__}.{type(cause).__name__}"
-        disconnected |= kind == "http.client.RemoteDisconnected"
-        disconnected |= isinstance(cause, ConnectionRefusedError)
+        kind = type(cause)
+        silent |= kind.__module__ == "http.client" and kind.__name__ == "RemoteDisconnected"
+        # CPython has parsed the status before headers, but Requests has no Response yet.
+        for frame, _ in traceback.walk_tb(cause.__traceback__):
+            if status is None and frame.f_code.co_qualname == "HTTPResponse.begin":
+                status = frame.f_locals.get("status")
         cause = cause.__cause__ or cause.__context__
     if not _is_transient_reconcile_observer_error(exc):
         return False
-    if response is None:
-        return disconnected
-    code = response.status_code
-    return 200 <= code < 300 or code == 429 or 500 <= code <= 599
+    if status is None:
+        return silent
+    return 200 <= status < 300 or status == 429 or 500 <= status <= 599
 
 
 def _build_exit_context_tuple(
@@ -1186,10 +1187,8 @@ def _build_exit_context_tuple(
         if not any(c.failure is exc for c in _mounted_observer_cycles(data)):
             raise
         started, deadline, _, _ = note[0]
-        if (
-            not window.progress
-            and min(deadline, window.deadline) - started < _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
-        ):
+        remaining = min(deadline, window.deadline) - started
+        if not window.progress and remaining < _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS:
             raise
         _clear_handled_observer_failure(data, exc=exc)
         if window.progress:
@@ -4790,21 +4789,21 @@ def reconcile_fills(
                     last_completed_fill = fill
                     continue
                 if context is None:
+                    tx = _aware_utc_or_none(fill.get("transaction_time")) if run_time else None
+                    grace = _OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS
+                    old = run_time and tx and (run_time - tx).total_seconds() > grace
                     exit_ctx_cache_hit = oid_cache_key in exit_ctx_cache
                     if exit_ctx_cache_hit:
                         cached_ctx = exit_ctx_cache[oid_cache_key]
-                        if isinstance(cached_ctx, _UnreadableQuote):
+                        if isinstance(cached_ctx, _UnreadableQuote) and not old:
                             stopped_early = True
                             break
                         exit_ctx_cache_hits += 1
                     else:
+                        progress = last_completed_fill is not None or pages_processed > 0
                         window = None
-                        if run_time:
-                            progress = last_completed_fill is not None or pages_processed > 0
-                            tx = _aware_utc_or_none(fill.get("transaction_time"))
-                            grace = _OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS
-                            if progress or (tx and (run_time - tx).total_seconds() > grace):
-                                window = _PaperQuoteWindow(progress, limit)
+                        if run_time and (progress or old):
+                            window = _PaperQuoteWindow(progress, limit)
                         try:
                             exit_ctx = exit_context(
                                 lane,
@@ -5125,6 +5124,7 @@ def reconcile_fills(
                         last_completed_fill = fill
                         continue
                     context = cached_ctx
+                before = lane.counters["fills"]
                 try:
                     _record_owned_broker_fill(lane, fill, order, context, override_by_cid)
                 except (duckdb.IntegrityError, duckdb.DataError) as integrity_exc:
@@ -5189,7 +5189,7 @@ def reconcile_fills(
                     last_completed_fill = fill
                     continue
                 if getattr(context, "causal_quote_status", None) is not None and (
-                    not isinstance(context, _UnreadableQuote) or lane.counters["fills"] > initial
+                    not isinstance(context, _UnreadableQuote) or lane.counters["fills"] > before
                 ):
                     lane.counters["reconcile_missing_causal_quote_fills"] = (
                         lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1

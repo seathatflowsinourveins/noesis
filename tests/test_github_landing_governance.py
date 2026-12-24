@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-24T14:27:37Z",
+        "measured_at": "2026-12-24T14:57:30Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5135,7 +5135,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "e::runTest"
             ),
             "tests/test_item1616_unread_quote.py::test_bad_time_and_preflight_wait",
-            "tests/test_item1616_unread_quote.py::test_confirmed_disconnect_and_connect_timeout",
+            "tests/test_item1616_unread_quote.py::test_confirmed_disconnect",
+            "tests/test_item1616_unread_quote.py::test_connect_failures_wait[False]",
+            "tests/test_item1616_unread_quote.py::test_connect_failures_wait[True]",
             "tests/test_item1616_unread_quote.py::test_drain_once_and_replay",
             "tests/test_item1616_unread_quote.py::test_fault_window[429-False-False]",
             "tests/test_item1616_unread_quote.py::test_fault_window[429-False-True]",
@@ -5161,13 +5163,23 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1616_unread_quote.py::test_fault_window[broken-False-True]",
             "tests/test_item1616_unread_quote.py::test_fault_window[broken-True-False]",
             "tests/test_item1616_unread_quote.py::test_fault_window[broken-True-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[silence-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[silence-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[silence-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[silence-True-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[status-stall-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[status-stall-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[status-stall-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[status-stall-True-True]",
             "tests/test_item1616_unread_quote.py::test_fault_window[timeout-False-False]",
             "tests/test_item1616_unread_quote.py::test_fault_window[timeout-False-True]",
             "tests/test_item1616_unread_quote.py::test_fault_window[timeout-True-False]",
             "tests/test_item1616_unread_quote.py::test_fault_window[timeout-True-True]",
             "tests/test_item1616_unread_quote.py::test_first_handoff_budget[account]",
             "tests/test_item1616_unread_quote.py::test_first_handoff_budget[cycle]",
-            "tests/test_item1616_unread_quote.py::test_no_cached_null_for_second_execution",
+            "tests/test_item1616_unread_quote.py::test_interleaved_partial_reuses_only_its_order",
+            "tests/test_item1616_unread_quote.py::test_one_answer_per_order[318.5-19]",
+            "tests/test_item1616_unread_quote.py::test_one_answer_per_order[340-20]",
             "tests/test_item1616_unread_quote.py::test_one_clock_and_next_price[299.5]",
             "tests/test_item1616_unread_quote.py::test_one_clock_and_next_price[340]",
             "tests/test_item1616_unread_quote.py::test_only_book_where_main_stops[False-False]",
@@ -5180,6 +5192,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1616_unread_quote.py::test_refusals_even_cut_off[False-True]",
             "tests/test_item1616_unread_quote.py::test_refusals_even_cut_off[True-False]",
             "tests/test_item1616_unread_quote.py::test_refusals_even_cut_off[True-True]",
+            "tests/test_item1616_unread_quote.py::test_replayed_partial_does_not_count_twice",
+            "tests/test_item1616_unread_quote.py::test_status_before_headers",
+            "tests/test_item1616_unread_quote.py::test_younger_partial_waits_for_new_quote",
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
                 "odel_counts_one_request_and_skips_provider_receipt"
@@ -8902,12 +8917,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             'hort --junitxml="$D/item1616.xml" tests/test_item1616_unread_quote.py'
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "85d69356158fb420191fa3f32428444e474893ea5de364ccba62bffede3bf5a0",
-        "delta_pairs_sha256": "ee927746a79f0d370133ccd30cf570cddb168b4cf47524d61dcccd8e5e4d0a68",
+        "junit_xml_sha256": "4d2ace41c891a22e16ccc44a150a00b1ac9649450fdedc870926190a475f8f1f",
+        "delta_pairs_sha256": "35eb4a7d35bb9f7315e1d475cb2d283df31d6359b484e21d8776799416cffa73",
     },
-    "pair_count": 10776,
-    "pairs_sha256": "859659eaf83b9639b9c6408eec1d43c0d5f8cb18d3b5d21c6c3c755dd924c4ef",
-    "provenance_sha256": "24395ad568c53d2def77a96c6247cccd01f3b950210793e70a05aeb5c5c97a03",
+    "pair_count": 10791,
+    "pairs_sha256": "997ec4fec6524bd14e3ab3174fc8d5c2f0dca7e36c4bf76649e936257b008b56",
+    "provenance_sha256": "4d3703740e91f3bbd876bc282a2f07b2692a6b7609509379ba0c9819950f0aab",
 }
 
 

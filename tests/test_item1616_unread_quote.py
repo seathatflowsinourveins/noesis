@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import shutil
 import socket
 import subprocess
@@ -11,6 +12,7 @@ import time
 import zipimport
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from http.client import RemoteDisconnected
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,7 +31,7 @@ from tier0_sota.live.scanner import ObserverCycle
 MARK = "CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE"
 STAMP = ledger.BIRK_REF_TS
 NOW = STAMP + timedelta(seconds=340)
-FAULTS = ("timeout", "broken", 429, 500, 503, 599, 600)
+FAULTS = ("silence", "status-stall", "timeout", "broken", 429, 500, 503, 599, 600)
 
 
 def _exits(root: Path, count: int = 1) -> tuple[Any, Any]:
@@ -94,6 +96,20 @@ class _Data:
             raise answer
         if isinstance(answer, tuple):
             _socket_get(self._session, *answer)
+        elif answer in ("silence", "status-stall"):
+            reply = b"" if answer == "silence" else b"HTTP/1.1 403 Forbidden"
+            _socket_get(self._session, reply, "stall")
+        elif answer in ("refused", "connect-timeout"):
+            # Keep the ephemeral loopback port bound. On Linux a full accept queue
+            # leaves the second connect pending until the client's connect deadline.
+            with socket.socket() as listener, socket.socket() as filler:
+                listener.bind(("127.0.0.1", 0))
+                address = listener.getsockname()
+                if answer == "connect-timeout":
+                    listener.listen(0)
+                    filler.settimeout(1)
+                    filler.connect(address)
+                self._session.get(f"http://127.0.0.1:{address[1]}/", timeout=0.04)
         elif answer in ("timeout", "broken", 600):
             code = 600 if answer == 600 else 200
             _socket_get(
@@ -137,14 +153,20 @@ def test_refusals_even_cut_off(
     lane, _ = _exits(tmp_path)
     for code in (401, 403, 422):
         assert isinstance(_wait(lane, _Data(code, trade=trade)), requests.HTTPError)
+        line = f"HTTP/1.1 {code} Refused\r\n".encode()
+        _wait(lane, _Data((line, "stall"), trade=trade))
         for cut, end in product(("status", "headers", "body"), ("close", "reset", "stall")):
-            status = f"HTTP/1.1 {code} Refused".encode()
             reply = {
-                "status": status[:10],
-                "headers": status + b"\r\nContent-Len",
-                "body": status + b"\r\nContent-Length: 8\r\n\r\nx",
+                "status": line[:10],
+                "headers": line + b"Content-Len",
+                "body": line + b"Content-Length: 8\r\n\r\nx",
             }[cut]
             data = _Data((reply, end), trade=trade)
+            if not live and cut == "status" and end == "stall":
+                partial, _ = _exits(tmp_path / f"partial-{code}")
+                assert runner.reconcile_fills(partial, data, now_utc=NOW) == 1
+                assert ledger._tca(partial.duckdb_path)["exec-0"]["causal_quote_status"] == MARK
+                continue
             fault = _wait(lane, data)
             assert len(data.calls) == 1 + trade
             if live:
@@ -165,6 +187,8 @@ def test_fault_window(
     lane, _ = _exits(tmp_path)
     young = _Data(fault, trade=trade)
     before = _wait(lane, young, STAMP + timedelta(seconds=300))
+    if fault in ("silence", "status-stall"):
+        assert isinstance(before.__cause__, requests.ReadTimeout)
     old = _Data(fault, trade=trade)
     if live or fault == 600:
         after = _wait(lane, old)
@@ -210,7 +234,7 @@ def test_one_clock_and_next_price(
     monkeypatch.setattr(runner, "datetime", Clock)
     tick = [time.monotonic()]
     monkeypatch.setattr(time, "monotonic", lambda: tick[0])
-    first = _Data("timeout")
+    first = _Data("silence")
     quote = first.get_stock_quotes
 
     def slow(request: Any) -> Any:
@@ -228,7 +252,7 @@ def test_one_clock_and_next_price(
         assert runner.reconcile_fills(lane, first, deadline_mono=tick[0] + 1) == 1
     clock[0] += timedelta(seconds=45)
     tick[0] += 45
-    second = _Data("timeout", 200) if age < 300 else _Data(200)
+    second = _Data("silence", 200) if age < 300 else _Data(200)
     assert runner.reconcile_fills(lane, second) == (2 if age < 300 else 1)
     rows = ledger._tca(lane.duckdb_path)
     assert rows["exec-0"]["causal_quote_status"] == MARK
@@ -254,12 +278,68 @@ def test_drain_once_and_replay(tmp_path: Path, caplog: pytest.LogCaptureFixture)
     assert caplog.text.count(MARK) == 5
 
 
-def test_no_cached_null_for_second_execution(tmp_path: Path) -> None:
-    lane, broker = _exits(tmp_path, 2)
-    broker.fills[1].update(order_id="order-0", cum_qty="2")
-    assert runner.reconcile_fills(lane, _Data(503), now_utc=NOW) == 1
-    assert runner.reconcile_fills(lane, _Data(200), now_utc=NOW) == 1
+def _partials(root: Path, count: int) -> tuple[Any, Any]:
+    lane, broker = _exits(root, count)
+    for i, fill in enumerate(broker.fills):
+        fill.update(order_id="order-0", cum_qty=str(i + 1))
+    return lane, broker
+
+
+@pytest.mark.parametrize("age,booked", [(340, 20), (318.5, 19)])
+def test_one_answer_per_order(
+    tmp_path: Path, main: Any, caplog: pytest.LogCaptureFixture, age: float, booked: int
+) -> None:
+    base = _trial(tmp_path / "base", main, ("silence",), False, False, age, partials=20)
+    assert base.error and base.marked and not base.rows and base.cursor is None
+    priced = _trial(tmp_path / "priced", main, (200,), False, False, age, partials=20)
+    lane, _ = _partials(tmp_path, 20)
+    now = STAMP + timedelta(seconds=age)
+    data = _Data("silence")
+    assert runner.reconcile_fills(lane, data, now_utc=now) == booked
+    assert len(data.calls) == 1 and data.calls == base.reads == priced.reads
+    cursor = ledger._cursor(lane.duckdb_path)
+    assert cursor and cursor[0] == f"exec-{booked - 1}"
+    assert lane.counters["reconcile_unreadable_causal_quote_fills"] == booked
+    assert lane.counters["reconcile_missing_causal_quote_fills"] == booked
+    assert caplog.text.count(MARK) == booked
+    if booked == 19:
+        assert runner.reconcile_fills(lane, _Data(200), now_utc=now + timedelta(seconds=45)) == 1
+    missing = dict.fromkeys(ledger._QUOTE_DEPENDENT_COLUMNS) | {"causal_quote_status": MARK}
+    assert ledger._whole_table(lane.duckdb_path, "paper_tca_fills") == [
+        row if booked == 19 and row["execution_id"] == "exec-19" else row | missing
+        for row in priced.rows
+    ]
+
+
+def test_interleaved_partial_reuses_only_its_order(tmp_path: Path) -> None:
+    lane, broker = _exits(tmp_path, 3)
+    broker.fills[2].update(order_id="order-0", cum_qty="2")
+    data = _Data("silence", 200)
+    assert runner.reconcile_fills(lane, data, now_utc=NOW) == 3
+    assert len(data.calls) == 2
+    rows = ledger._tca(lane.duckdb_path)
+    assert rows["exec-0"]["causal_quote_status"] == rows["exec-2"]["causal_quote_status"] == MARK
+    assert rows["exec-1"]["arrival_price"] == 100
+
+
+def test_younger_partial_waits_for_new_quote(tmp_path: Path) -> None:
+    lane, broker = _partials(tmp_path, 2)
+    broker.fills[1]["transaction_time"] = (STAMP + timedelta(seconds=20)).isoformat()
+    now = STAMP + timedelta(seconds=310)
+    assert runner.reconcile_fills(lane, _Data(503), now_utc=now) == 1
+    assert runner.reconcile_fills(lane, _Data(200), now_utc=now + timedelta(seconds=45)) == 1
     assert ledger._tca(lane.duckdb_path)["exec-1"]["arrival_price"] == 100
+
+
+def test_replayed_partial_does_not_count_twice(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    lane, broker = _partials(tmp_path, 2)
+    broker.fills.insert(1, dict(broker.fills[0]))
+    assert runner.reconcile_fills(lane, _Data(503), now_utc=NOW) == 2
+    assert lane.counters["reconcile_missing_causal_quote_fills"] == 2
+    assert lane.counters["reconcile_unreadable_causal_quote_fills"] == 2
+    assert caplog.text.count(MARK) == 2
 
 
 @pytest.mark.parametrize("short", ["cycle", "account"])
@@ -319,28 +399,48 @@ def test_other_transport_faults_wait(tmp_path: Path) -> None:
         requests.exceptions.InvalidURL,
     ):
         failure = error()
-        failure.__cause__ = ConnectionRefusedError()
+        failure.__cause__ = RemoteDisconnected("closed")
         with patch.object(HTTPAdapter, "send", side_effect=failure):
             assert isinstance(_wait(lane, _Data(200)), error)
     for refusal in (401, 403, 422, 600):
         response = requests.Response()
         response.status_code = refusal
-        failed = requests.ConnectTimeout()
+        failed = requests.ReadTimeout()
         failed.__cause__ = requests.HTTPError(response=response)
         with patch.object(HTTPAdapter, "send", side_effect=failed):
             assert _wait(lane, _Data(200)) is failed
-    for end in ("stall", "reset"):
-        _wait(lane, _Data((b"", end)))
+    _wait(lane, _Data((b"", "reset")))
 
 
-def test_confirmed_disconnect_and_connect_timeout(tmp_path: Path) -> None:
+def test_status_before_headers(tmp_path: Path) -> None:
+    for code in (200, 429, 503, 600):
+        lane, _ = _exits(tmp_path / str(code))
+        data = _Data((f"HTTP/1.1 {code} test\r\n".encode(), "stall"))
+        if code == 600:
+            _wait(lane, data)
+        else:
+            assert runner.reconcile_fills(lane, data, now_utc=NOW) == 1
+            assert ledger._tca(lane.duckdb_path)["exec-0"]["causal_quote_status"] == MARK
+
+
+def test_confirmed_disconnect(tmp_path: Path) -> None:
     for trade in (False, True):
         lane, _ = _exits(tmp_path / str(trade))
         data = _Data((b"", "close"), trade=trade)
         assert runner.reconcile_fills(lane, data, now_utc=NOW) == 1
-    lane, _ = _exits(tmp_path / "connect")
-    with patch.object(HTTPAdapter, "send", side_effect=requests.ConnectTimeout()):
-        assert runner.reconcile_fills(lane, _Data(200), now_utc=NOW) == 1
+
+
+@pytest.mark.parametrize("trade", [False, True])
+def test_connect_failures_wait(tmp_path: Path, trade: bool) -> None:
+    lane, _ = _exits(tmp_path)
+    for fault, expected in (
+        ("refused", ConnectionRefusedError),
+        ("connect-timeout", requests.ConnectTimeout),
+    ):
+        error: BaseException | None = _wait(lane, _Data(fault, trade=trade))
+        while error and not isinstance(error, expected):
+            error = error.__cause__ or error.__context__
+        assert isinstance(error, expected)
 
 
 def test_orders_and_bad_prices_still_fail(tmp_path: Path) -> None:
@@ -401,7 +501,14 @@ def main(tmp_path_factory: pytest.TempPathFactory) -> Any:
 
 
 def _trial(
-    root: Path, code: Any, answers: tuple[Any, ...], trade: bool, live: bool, age: float
+    root: Path,
+    code: Any,
+    answers: tuple[Any, ...],
+    trade: bool,
+    live: bool,
+    age: float,
+    *,
+    partials: int = 0,
 ) -> Any:
     env = "LIVE" if live else "PAPER"
     with (
@@ -409,14 +516,15 @@ def _trial(
         patch.object(code.paper_farm.AlpacaPaperLane, "environment", property(lambda _: env)),
         patch.object(sys.modules[__name__], "ObserverCycle", code.scanner.ObserverCycle),
     ):
-        lane, broker = _exits(root, len(answers))
+        lane, broker = _partials(root, partials) if partials else _exits(root, len(answers))
         data = _Data(*answers, trade=trade)
         error = None
         try:
             code.runner.reconcile_fills(lane, data, now_utc=STAMP + timedelta(seconds=age))
         except requests.RequestException as exc:
             assert data.cycle.failure is exc
-            error = (type(exc), str(exc))
+            # Connection attempts bind fresh ephemeral loopback ports in each trial.
+            error = (type(exc), re.sub(r"port=\d+", "port=<bound>", str(exc)))
         rows = ledger._whole_table(lane.duckdb_path, "paper_tca_fills")
         cursor = ledger._cursor(lane.duckdb_path)
         return SimpleNamespace(
@@ -437,7 +545,13 @@ def test_only_book_where_main_stops(tmp_path: Path, main: Any, trade: bool, live
     cases: list[tuple[float, tuple[Any, ...]]] = [
         (340, (fault,)) for fault in (*FAULTS, 401, 403, 422, 200)
     ]
-    cases += [(299.5, ("timeout",)), (340, (200, "timeout")), (340, (200, 503))]
+    cases += [
+        (299.5, ("silence",)),
+        (340, ("refused",)),
+        (340, ("connect-timeout",)),
+        (340, (200, "timeout")),
+        (340, (200, 503)),
+    ]
     priced = _trial(tmp_path / "priced", main, (200,), trade, live, 340).rows[0]
     if live:
         cases += [(340, ("timeout", 200)), (340, (503,) * 5)]
@@ -445,8 +559,7 @@ def test_only_book_where_main_stops(tmp_path: Path, main: Any, trade: bool, live
         base = _trial(tmp_path / f"base-{i}", main, answers, trade, live, age)
         new = _trial(tmp_path / f"new-{i}", head, answers, trade, live, age)
         assert new.reads == base.reads
-        if new.rows and new.rows[0]["causal_quote_status"] == MARK:
-            assert not live and age > 300 and answers[0] in FAULTS[:-1]
+        if not live and age > 300 and answers[0] in FAULTS[:-1]:
             assert base.error and base.marked and not base.rows and base.cursor is None
             assert new.cursor == "exec-0" and not new.error and not new.marked
             assert new.broker == [*base.broker, ("get_account", "")]
