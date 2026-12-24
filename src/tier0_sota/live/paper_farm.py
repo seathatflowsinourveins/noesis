@@ -792,6 +792,8 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
 _ENTRY_REJECT_CAUSE_PREFIX = "ENTRY_REJECTED_HTTP_"
 # Like a refused entry it counts neither as a trade nor as a missing fill.
 ENTRY_NEVER_ARRIVED = f"{_ENTRY_REJECT_CAUSE_PREFIX}404"
+# The same for one that no clear answer was got about.
+ENTRY_OUTCOME_UNKNOWN = f"{_ENTRY_REJECT_CAUSE_PREFIX}UNKNOWN"
 LEDGER_ENTRY_ORDER_NOT_AT_BROKER = "LEDGER_ENTRY_ORDER_NOT_AT_BROKER"
 ORPHAN_STOP_LEG_RELEASED_CAUSE = "ORPHAN_STOP_LEG_RELEASED"
 LATE_ORDER_FILLED = "LATE_ORDER_FILLED"
@@ -809,6 +811,8 @@ def _entry_refusal_http(exc: APIError) -> int | None:
 
 # An order that the broker does not have this long after it was sent does not arrive any more.
 ORDER_ARRIVAL_SECS = 10.0
+# For this long after sending a lost entry, LIVE sends no other one in its name.
+LOST_ENTRY_BLOCK_SECS = 86400
 
 
 def lost_order_record(
@@ -822,7 +826,21 @@ def lost_order_record(
     # The broker ends a GTC order after 90 days, and a day order after a long weekend at most.
     until = since + (90 if gtc else 4) * 86400
     kept = {"symbol": symbol, "side": OrderSide(side).value, "stop": stop, "looks": looks}
-    return kept | {"since": since, "until": until, "row": None} | more
+    return kept | {"since": since, "sent": since, "until": until, "row": None} | more
+
+
+def lost_orders_in(db: duckdb.DuckDBPyConnection) -> dict[str, dict[str, Any]]:
+    """The orders of unknown outcome that the ledger has, by own id."""
+    rows = db.execute(
+        "SELECT client_order_id, json_extract(try_cast(reconcile_reverse_state AS JSON), "
+        "'$.lost_orders') AS lost FROM paper_entry_decisions WHERE lost IS NOT NULL "
+        "ORDER BY decided_at"
+    ).fetchall()
+    return {
+        cid: {"sent": order["since"]} | order | {"row": row}
+        for row, raw in rows
+        for cid, order in json.loads(raw).items()
+    }
 
 
 class OrderUnconfirmed(APIError, TimeoutError):  # noqa: N818 - neither done nor refused
@@ -7806,6 +7824,8 @@ class AlpacaPaperLane:
     absent_entries: dict[str, tuple[bool, float, int, float]] = field(
         default_factory=dict, init=False
     )
+    # By own id: since when a position is there that can't be of that entry.
+    foreign_seen: dict[str, float] = field(default_factory=dict, init=False)
     # By name: when a late fill was reported, and the row of the position it is in.
     late_fill_alerts: dict[str, tuple[float, str]] = field(default_factory=dict, init=False)
     _last_response: _TradingResponse | None = field(default=None, init=False)
@@ -8382,21 +8402,26 @@ class AlpacaPaperLane:
 
     def load_lost_orders(self, db: duckdb.DuckDBPyConnection) -> None:
         """At the start. The first pass looks each one up, also one whose time has ended."""
-        for row, raw in db.execute(
-            "SELECT client_order_id, json_extract(try_cast(reconcile_reverse_state AS JSON), "
-            "'$.lost_orders') AS lost FROM paper_entry_decisions WHERE lost IS NOT NULL "
-            "ORDER BY decided_at"
-        ).fetchall():
-            for cid, order in json.loads(raw).items():
-                self.lost_orders[cid] = order | {"row": row, "looks": 1}
-                if "entry_qty" not in order:  # it holds no exit back
-                    slot = (order["symbol"], OrderSide(order["side"]), order["stop"])
-                    sent = time.monotonic() - time.time() + order["since"]
-                    self.unsettled_orders[slot] = cid, sent
+        for cid, order in lost_orders_in(db).items():
+            self.lost_orders[cid] = order | {"looks": 1}
+            if "entry_qty" not in order:  # it holds no exit back
+                slot = (order["symbol"], OrderSide(order["side"]), order["stop"])
+                sent = time.monotonic() - time.time() + order["since"]
+                self.unsettled_orders[slot] = cid, sent
+
+    def lost_entry_blocks(self, orders: Mapping[str, Any] | None = None) -> dict[str, float]:
+        """The names a lost entry blocks on LIVE, and until when. Then a look-up has to free it."""
+        return {
+            order["symbol"]: order["sent"] + LOST_ENTRY_BLOCK_SECS
+            for order in (self.lost_orders if orders is None else orders).values()
+            if self.environment == "LIVE" and "entry_qty" in order and not order.get("free")
+        }
 
     def lost_order_blocks(self, symbol: str) -> bool:
         """Until a clear "not found" 10 s or more after sending, no entry goes out in that name."""
-        return any(o["symbol"] == symbol and o["looks"] < 2 for o in self.lost_orders.values())
+        return symbol in self.lost_entry_blocks() or any(
+            o["symbol"] == symbol and o["looks"] < 2 for o in self.lost_orders.values()
+        )
 
     def _settle(self, exc: Any, find: Callable[[], Any], key: Any = None, lost: Any = None) -> Any:
         """The order behind a call that got no clear answer. A refusal is raised as it came."""

@@ -90,6 +90,7 @@ from tier0_sota.live.paper_farm import (
     ALPACA_LIVE_LANE_PROFILES,
     CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
     ENTRY_NEVER_ARRIVED,
+    ENTRY_OUTCOME_UNKNOWN,
     FIRST_STOP_SUFFIX,
     IBKR_PAPER_ACCOUNT,
     INVERSE_HEDGE_SYMBOLS,
@@ -143,6 +144,7 @@ from tier0_sota.live.paper_farm import (
     load_adverse_selection_tca_map,
     load_armed_supervised_stops_duckdb,
     lost_order_record,
+    lost_orders_in,
     open_bounded_duckdb,
     persist_supervised_stop_duckdb,
     resolve_dynamic_confidence_sizing,
@@ -4489,6 +4491,17 @@ class Guard:
         """Whether the broker has shown the entry order. Until then its own id stands for it."""
         return self.pending_entry_qty is None or self.parent.id != self.client_id
 
+    def _shares_are_foreign(self, position: Any) -> bool:
+        """Whether a position can't be of this entry, for as long as the broker doesn't show it."""
+        held = _position_identity(position)
+        if self._entry_has_number() or held is None or held == "unknown":
+            return False
+        limit = self.lane.lost_orders.get(self.client_id, {}).get("limit")
+        price, ordered = getattr(position, "avg_entry_price", None), self.pending_entry_qty
+        return held[1] != self.side or not _fits_entry(
+            self.side, held[2], price, ordered, limit, self.initial
+        )
+
     def _pin_exit_base(self) -> None:
         """An exit that begins before the entry has a number keeps its ids to its end."""
         if not self._entry_has_number():
@@ -7893,7 +7906,7 @@ class Guard:
                 )
             if staged_child and getattr(staged_child, "id", None) and staged_visited:
                 staged_visited.append(str(staged_child.id))
-            self.parent.filled_qty = str(raw_qty)
+            self.parent.filled_qty = "0" if self._shares_are_foreign(pos) else str(raw_qty)
             self.observed_position_qty = None
             self.position_grew_since_fetch = False
             if avg_px not in (None, "", "0", 0):
@@ -9529,6 +9542,30 @@ class Guard:
             reason_counter="exit_preempted_opposite_side_cancels",
         )
 
+    def _cancel_lost_order_in_the_way(self, broker: Any, refusal: APIError) -> bool:
+        """A refusal can name the order that is in the way. One of unknown outcome is cancelled."""
+        lane = self.lane
+        if all(lost["symbol"] != self.symbol for lost in lane.lost_orders.values()):
+            return False
+        try:
+            order = broker.get_order_by_id(json.loads(str(refusal))["existing_order_id"])
+        except (APIError, OSError, ValueError, KeyError, TypeError):
+            return False
+        cid, status = order.client_order_id, _order_status_text(order)
+        if cid not in lane.lost_orders or status in TERMINAL:
+            return False
+        lane.keep_lost_order(cid, lane.lost_orders[cid] | {"number": str(order.id)})
+        if cid == self.client_id and not self._entry_has_number():
+            self.entry_number = self.parent.id = str(order.id)
+            lane.absent_entries.pop(cid, None)  # the next pass reads it by that number
+            self.save()
+        self._note_exit_act()
+        if status != "pending_cancel" and not self._exit_cancel_is_held(order):
+            self._take_exit_order_slot("the cancel of the order in its way")
+            lane.broker_cancel(order.id)
+            self._note_exit_cancel_accepted(order.id)
+        return True
+
     def _run_exit_ladder(
         self,
         price: Decimal,
@@ -9678,6 +9715,11 @@ class Guard:
         return orders
 
     def _exit_sizing_position(self, broker: Any) -> Any | None:
+        """What this row can sell: nothing of a position that can't be of its entry."""
+        position = self._read_exit_position(broker)
+        return None if self._shares_are_foreign(position) else position
+
+    def _read_exit_position(self, broker: Any) -> Any | None:
         """Read last, even when the release page was empty or a cancel is pending."""
         if self._needs_regime_pair_check():
             return self._verified_regime_position(broker)
@@ -9755,6 +9797,8 @@ class Guard:
                 self.fetch()
             finally:
                 self._in_ladder_fetch = False
+            if not self._entry_has_number() and self.parent.filled_qty == "0":
+                return  # the stop stays: what is held now is not of this entry
         broker = self._ladder_reads
         # Wait for the broker to release reserved shares and settle late partial fills.
         for order in (self.parent, self.child):
@@ -10304,6 +10348,8 @@ class Guard:
                 if stated_available is None:
                     self.exit_fallback_size_refused = True
                     self._note_exit_act()
+                if self._cancel_lost_order_in_the_way(broker, exc):
+                    return
                 if self._release_opposite_side_orders(broker):
                     return
             # Refused outright: no order exists, so this client id is still free. A definitive
@@ -13304,6 +13350,22 @@ def _paper_orphan_cancel_confirmed(
     return False
 
 
+def _release_stop_leg(lane: AlpacaPaperLane, entry_id: Any, guard: Guard | None) -> None:
+    """The stop leg of a late entry that has no shares on its side. It would open new ones, and it
+    holds back the stop of a position on the other side."""
+    nested, no_slot = GetOrderByIdRequest(nested=True), f"No slot for the stop leg of {entry_id}"
+    if not lane._take_slot(True):
+        raise OrderUnconfirmed(no_slot)
+    for leg in lane.trading_client.get_order_by_id(entry_id, nested).legs or ():
+        if _order_status_text(leg) in TERMINAL:
+            continue
+        if not lane._take_slot(True):
+            raise OrderUnconfirmed(no_slot)
+        lane.broker_cancel(leg.id)
+        if guard:
+            guard._reset_stop_attach_backoff()
+
+
 def _settle_lost_orders(
     lane: AlpacaPaperLane, guards: dict[str, Guard], positions: list[Any], open_orders: list[Any]
 ) -> None:
@@ -13321,6 +13383,7 @@ def _settle_lost_orders(
         lost["row"] = lost["row"] or (guard.client_id if guard else None)
         own = guard is not None and guard.client_id == lost["row"]
         entry = "entry_qty" in lost
+        ends = lane.lost_entry_blocks({cid: lost}).get(sym, 0.0)  # of its block on LIVE
         if entry and own and guard and guard.pending_entry_qty is not None:
             continue  # the handoff of that entry looks it up
         if guard and not own and shares and lost.get("held") != str(shares):
@@ -13331,13 +13394,19 @@ def _settle_lost_orders(
             # every minute for ten minutes, and then every ten.
             every = 60 if lost["looks"] < 13 else 600
             last = min(lost["until"], since + every) if entry else lost["until"]
+            last = min(last, ends or last)
             if now < (since, since + 10, since + 70, last)[min(lost["looks"], 3)]:
                 continue
         if not order and (asked := asked + 1) > 3:
             continue  # the next pass asks for it, because this one holds the lock
         try:
-            if not (order := order or lane._look_up("get_order_by_client_id", cid, False)):
+            by = ("get_order_by_id", lost["number"]) if "number" in lost else None
+            by = by or ("get_order_by_client_id", cid)
+            if not (order := order or lane._look_up(*by, False)):
                 lost["looks"] += 1
+                if 0 < ends <= now:
+                    lost["free"] = True
+                    lane.keep_lost_order(cid, lost)
                 if lost["looks"] > 3 and entry and now < lost["until"]:
                     lost["since"] = now
                 elif lost["looks"] > 3:
@@ -13369,15 +13438,17 @@ def _settle_lost_orders(
                 # A late rebuild still gives them a guard, or the row of the entry they are of.
                 lost |= {"since": now, "looks": 2}
             else:
+                if entry and filled and (closes or not shares):
+                    _release_stop_leg(lane, order.id, guard)
                 if entry and filled:
                     with open_bounded_duckdb(lane.duckdb_path, lock_attempts=1) as db:
                         db.execute(
                             "UPDATE paper_entry_decisions SET close_cause=? "
-                            "WHERE client_order_id=? AND close_cause=?",
-                            [LATE_ORDER_FILLED, cid, ENTRY_NEVER_ARRIVED],
+                            "WHERE client_order_id=? AND close_cause IN (?, ?)",
+                            [LATE_ORDER_FILLED, cid, ENTRY_NEVER_ARRIVED, ENTRY_OUTCOME_UNKNOWN],
                         )
                 lane.keep_lost_order(cid)
-                if guard and guard.adopted_external and closes:
+                if guard and guard.adopted_external and closes and not entry:
                     # Somebody can have taken a position of the other side after this fill.
                     age = now - order.updated_at.timestamp()
                     own |= age > time.monotonic() - guard.supervised_since_mono
@@ -16160,6 +16231,7 @@ def reconcile_eod_regt_trims(
                 or guard.lane is not lane
                 or guard.lifecycle_closed
                 or guard.side != side
+                or guard._shares_are_foreign(pos)
             ):
                 account_inputs.append(
                     conviction.AccountRegTPositionInput(
@@ -17268,6 +17340,8 @@ def _pyramid_in_memory_preflight_reason(
             return "HOLD_LIVE_MICRO_STAGE_CAP", {}
         if guard.pyramid_pending_cid is not None:
             return "PYRAMID_PROTECTION_PENDING", {}
+    if lane.lost_order_blocks(sym):
+        return "LOST_ENTRY_BLOCKS_NAME", {}
     if entry_hold_held:
         return "ENTRY_HOLD_ACTIVE", {}
     if unprotected_shares_count != 0:
@@ -18160,20 +18234,20 @@ def _reopen_missing_entry(
 ) -> bool:
     """The shares can be of an entry the broker "didn't have": its row opens again for a minute.
 
-    Not for a price that its limit rules out, and not if the name has a later row.
+    Only on PAPER, not without a known limit, and not if the name has a later row.
     """
     symbol, side, qty, price = held[:4]
     want = (symbol, "buy" if side == "LONG" else "sell")
-    for cid, lost in list(lane.lost_orders.items()):
-        limit = runner._positive_decimal(lost.get("limit"))
-        if (
-            (lost["symbol"], lost["side"]) != want
-            or limit is None
-            or (price > limit if side == "LONG" else price < limit)
-            or qty > Decimal(lost["entry_qty"])
-        ):
+    for cid, lost in list(lane.lost_orders.items()) if lane.environment == "PAPER" else ():
+        limit, ordered = lost.get("limit"), Decimal(lost.get("entry_qty", 0))
+        if (lost["symbol"], lost["side"]) != want or not limit or qty > ordered:
             continue
         with open_bounded_duckdb(lane.duckdb_path) as db:
+            row = db.execute(
+                "SELECT initial_stop FROM paper_entry_decisions WHERE client_order_id=?", [cid]
+            ).fetchone()
+            if not row or not _fits_entry(side, qty, price, ordered, limit, row[0]):
+                continue
             opened = db.execute(
                 "UPDATE paper_entry_decisions SET closed_at=NULL, close_cause=NULL, "
                 "reconcile_reverse_state=json_merge_patch(coalesce(reconcile_reverse_state, "
@@ -19217,6 +19291,18 @@ def _recover_guard_corrective_exit_state(
         guard.save()
 
 
+def _fits_entry(
+    side: risk.Side, qty: Decimal, price: Any, ordered: Decimal | None, limit: Any, stop: Any
+) -> bool:
+    """Not more shares than ordered, at a price between the entry's limit and its row's stop."""
+    sign = 1 if side == "LONG" else -1
+    at, best, worst = (runner._positive_decimal(value) for value in (price, limit, stop))
+    return qty <= (ordered or 0) and (
+        at is None
+        or ((best is None or sign * (best - at) >= 0) and (not worst or sign * (at - worst) > 0))
+    )
+
+
 def _pending_entry_guard(
     lane: AlpacaPaperLane,
     cid: str,
@@ -19253,7 +19339,7 @@ def _pending_entry_guard(
         legs=[],
         submitted_at=None,
     )
-    return Guard(
+    guard = Guard(
         lane,
         cid,
         symbol,
@@ -19271,6 +19357,44 @@ def _pending_entry_guard(
         entry_origin=origin,
         entry_authority=_normalize_guard_entry_authority(authority),
     )
+    if guard._shares_are_foreign(pos):
+        parent.filled_qty = "0"
+    return guard
+
+
+def _give_up_entry(guard: Guard, looks: int, on_its_side: bool, now_s: float) -> None:
+    """Close the row of an entry the broker doesn't show. Its id stays in the list."""
+    lane, symbol, cid = guard.lane, guard.symbol, guard.client_id
+    lost = _lost_entry(guard, Decimal(0), now_s)
+    # Shares on its side now are somebody else's. If it had some and they are gone, they were
+    # sold, so they were the entry's: no 404 for it.
+    sold = not on_its_side and Decimal(lost["had"]) > 0
+    cause = ENTRY_NEVER_ARRIVED if looks else ENTRY_OUTCOME_UNKNOWN
+    _close_flat_entry_decision(
+        lane,
+        sym=symbol,
+        cid=cid,
+        prev_map={symbol: guard} if sold else {},
+        **({} if sold else {"default_cause": cause}),
+    )
+    again = {"entry_qty": "0"} if sold else {"entry_qty": "0", "had": "0"} if on_its_side else {}
+    lane.keep_lost_order(cid, lost | {"looks": looks, "since": now_s} | again)
+    for seen in (lane.absent_entries, lane.foreign_seen):
+        seen.pop(cid, None)
+    guard.lifecycle_closed, guard.pending_entry_qty = True, None
+    lane.symbol_lock.settle_entry(symbol, lane.account, cid)
+    lane.symbol_lock.release(symbol, lane.account)
+
+
+def _lost_entry(guard: Guard, held: Decimal, now_s: float) -> dict[str, Any]:
+    """Its record in the list. After a restart it can be missing, and its limit is not known."""
+    lane, cid = guard.lane, guard.client_id
+    if (lost := lane.lost_orders.get(cid)) is None:
+        side = "buy" if guard.side == "LONG" else "sell"
+        lost = lost_order_record(guard.symbol, side, False, now_s, True)
+        lost |= {"row": cid, "entry_qty": str(guard.pending_entry_qty), "had": str(held)}
+        lane.keep_lost_order(cid, lost)
+    return lost
 
 
 def _finish_entry_handoff(guard: Guard) -> None:
@@ -19289,6 +19413,7 @@ def _finish_entry_handoff(guard: Guard) -> None:
         guard.pending_entry_qty = None
         lane.symbol_lock.settle_entry(guard.symbol, lane.account, guard.client_id)
         lane.absent_entries.pop(guard.client_id, None)
+        lane.foreign_seen.pop(guard.client_id, None)
         lane.keep_lost_order(guard.client_id)
 
 
@@ -19328,11 +19453,15 @@ def _reconcile_entry_handoff(
     if identity == "unknown":
         LOG.warning("Entry handoff deferred for %s/%s, position unknown", lane.account, symbol)
         return
-    if identity and identity[:2] == (symbol, guard.side):
-        guard.parent.filled_qty = str(identity[2])
+    on_its_side = bool(identity and identity[:2] == (symbol, guard.side))
+    held = Decimal(0)
+    if foreign := guard._shares_are_foreign(pos):
+        guard.parent.filled_qty = "0"
+    elif identity and on_its_side:
+        held = identity[2]
+        guard.parent.filled_qty = str(held)
         guard.parent.filled_avg_price = getattr(pos, "avg_entry_price", None)
     entry_side = "buy" if guard.side == "LONG" else "sell"
-    held = identity[2] if identity and identity[:2] == (symbol, guard.side) else Decimal(0)
     guard._note_entry_shares(held)
     now_m = time.monotonic()
     had, first, looks, ask_at = lane.absent_entries.get(cid, (None, now_m, 0, now_m))
@@ -19340,7 +19469,13 @@ def _reconcile_entry_handoff(
         first, looks, ask_at = now_m, 0, now_m
     lane.absent_entries[cid] = bool(held), first, looks, ask_at
     listed = [o for o in orders or () if getattr(o, "client_order_id", None) == cid]
-    if now_m < ask_at and not listed:
+    if not foreign:
+        lane.foreign_seen.pop(cid, None)
+    elif now_m - lane.foreign_seen.setdefault(cid, now_m) >= ORDER_ARRIVAL_SECS and not listed:
+        # This clock runs with and without answers, and in a new guard of the same row.
+        _give_up_entry(guard, looks, on_its_side, now.timestamp())
+        return
+    if now_m < ask_at and not listed and original is None:
         return
     # Restore already has the client-id read and needs the open book instead.
     # Reserve the sequence before I/O. A triggered exit can use two floored
@@ -19393,33 +19528,12 @@ def _reconcile_entry_handoff(
             # At 0, 10, 30 and 60 s, counted from one clear answer to the next.
             ask_at = now_m + (10, 20, 30, 60)[min(looks, 3)]
             lane.absent_entries[cid] = bool(held), first, looks + 1, ask_at
-            if (lost := lane.lost_orders.get(cid)) is None:
-                lost = lost_order_record(symbol, entry_side, False, now_s, True)
-                lost |= {"row": cid, "entry_qty": str(guard.pending_entry_qty), "had": str(held)}
-                lane.keep_lost_order(cid, lost)
+            lost = _lost_entry(guard, held, now_s)
             exiting = guard.triggered or guard.reverse_flatten
-            if (
-                looks < 3
-                or lane.environment != "PAPER"
-                or (held and (exiting or not lost.get("reopened")))
-            ):
+            if looks < 3 or (held and (exiting or not lost.get("reopened"))):
                 return
-            # The fourth clear "not found", 60 s or more after the first. Shares that are held
-            # now are somebody else's. If they are sold, they were the entry's: no 404 for it.
-            sold = not held and Decimal(lost["had"]) > 0
-            _close_flat_entry_decision(
-                lane,
-                sym=symbol,
-                cid=cid,
-                prev_map={symbol: guard} if sold else {},
-                **({} if sold else {"default_cause": ENTRY_NEVER_ARRIVED}),
-            )
-            again = {"entry_qty": "0"} if sold else {"entry_qty": "0", "had": "0"} if held else {}
-            lane.keep_lost_order(cid, lost | {"looks": 3, "since": now_s} | again)
-            del lane.absent_entries[cid]
-            guard.lifecycle_closed, guard.pending_entry_qty = True, None
-            lane.symbol_lock.settle_entry(symbol, lane.account, cid)
-            lane.symbol_lock.release(symbol, lane.account)
+            # The fourth clear "not found", 60 s or more after the first.
+            _give_up_entry(guard, looks, on_its_side, now_s)
             return
         first, looks = now_m, 0
         lane.absent_entries[cid] = bool(held), first, looks, now_m
@@ -19444,6 +19558,9 @@ def _reconcile_entry_handoff(
         ):
             return
         guard.parent.id = parent.id
+        if foreign and identity and on_its_side:  # The broker shows it now, so its row has them.
+            guard.parent.filled_qty = str(identity[2])
+            guard.parent.filled_avg_price = getattr(pos, "avg_entry_price", None)
         if from_list and not guard.entry_number:
             guard.entry_number = str(parent.id)
             with contextlib.suppress(duckdb.Error):  # else the next save has it
@@ -19533,6 +19650,7 @@ def _reconcile_entry_handoff(
         guard.pending_entry_qty = None
         guard.parent.filled_qty = "0"
         lane.absent_entries.pop(cid, None)
+        lane.foreign_seen.pop(cid, None)
         lane.keep_lost_order(cid)
         lane.symbol_lock.settle_entry(symbol, lane.account, cid)
         lane.symbol_lock.release(symbol, lane.account)
@@ -21211,6 +21329,8 @@ def admit_pending_reverse_on_tick(
     lock_snap = farm.symbol_lock.snapshot()
     if sym in guards or src_sym in guards or sym in lock_snap or src_sym in lock_snap:
         return False, "NOT_CONFIRMED_FLAT"
+    if any(sym in lane.lost_entry_blocks() for lane in farm.lanes.values()):
+        return False, "LOST_ENTRY_BLOCKS_NAME"
 
     # Respect distinct LIVE external farm ownership before touching broker APIs (never self-lock).
     ext_active, ext_owner = _has_live_external_farm_owner(farm, now)
@@ -25085,6 +25205,12 @@ def run_execution(
                 if guard.protection_fault_code
             }
             | _late_fill_faults(farm, guards),
+            # Where a lost entry can still arrive, LIVE sends no other one until then.
+            "lost_entry_blocks": {
+                f"{acct}:{sym}": datetime.fromtimestamp(until, UTC).isoformat()
+                for acct, acct_lane in farm.lanes.items()
+                for sym, until in acct_lane.lost_entry_blocks().items()
+            },
             "clock_skew": dict(clock_state),
             "data_plane": {
                 "rest_fallback_after_secs": GUARD_PRICE_REST_FALLBACK_SECS,
@@ -26493,7 +26619,7 @@ def run_execution(
         ):
             _record_tick_skip("SESSION_MISMATCH_OR_TRADE_STALE")
             return
-        if sym in farm.symbol_lock.snapshot():
+        if sym in farm.symbol_lock.snapshot() or lane.lost_order_blocks(sym):
             _record_tick_skip("SYMBOL_LOCKED")
             return
         if (
@@ -30102,13 +30228,14 @@ def submit_confirmed_tv_preset_live(
         cid = f"noesis-tv-live-{validated['alert_id']}"
         if lane.duckdb_path.is_file():
             with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
-                if ("paper_entry_decisions",) in db.execute(
-                    "SHOW TABLES"
-                ).fetchall() and db.execute(
-                    "SELECT 1 FROM paper_entry_decisions WHERE client_order_id=? OR "
-                    "(symbol=? AND (closed_at IS NULL OR closed_at>now()-INTERVAL '60 seconds'))",
-                    [cid, sym],
-                ).fetchone():
+                if ("paper_entry_decisions",) in db.execute("SHOW TABLES").fetchall() and (
+                    db.execute(
+                        "SELECT 1 FROM paper_entry_decisions WHERE client_order_id=? OR (symbol=? "
+                        "AND (closed_at IS NULL OR closed_at>now()-INTERVAL '60 seconds'))",
+                        [cid, sym],
+                    ).fetchone()
+                    or sym in lane.lost_entry_blocks(lost_orders_in(db))
+                ):
                     raise PermissionError(
                         f"Duplicate or cooldown-blocked TV live entry for {sym} ({cid})"
                     )
