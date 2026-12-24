@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T02:05:10Z",
+        "measured_at": "2026-12-23T22:01:15Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5058,10 +5058,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_catalyst_schedule.py::test_discovery_extensions_and_unreadable_filing"
                 "_counts"
             ),
-            (
-                "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-observation_"
-                "date]"
-            ),
+            "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-observation_date]",
             "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-vintage_date]",
             "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[bars-date]",
             (
@@ -5080,10 +5077,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-accepted"
                 "_at_utc]"
             ),
-            (
-                "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-known_at"
-                "_ns]"
-            ),
+            "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-known_at_ns]",
             "tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[sec_symbols-cik]",
             "tests/test_catalyst_schedule.py::test_feed_caller_errors",
             "tests/test_catalyst_schedule.py::test_feed_count_contract[bad0]",
@@ -5108,6 +5102,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f6_mcp_smoke_cli_retu"
                 "rns_11_tools_and_fail_closed"
+            ),
+            (
+                "tests/test_execution_pyramid_protection.py::test_partial_ioc_double_refusal_exit"
+                "s_only_free_inventory[False-False-throttled]"
+            ),
+            (
+                "tests/test_execution_pyramid_protection.py::test_partial_ioc_double_refusal_exit"
+                "s_only_free_inventory[False-True-throttled]"
+            ),
+            (
+                "tests/test_execution_pyramid_protection.py::test_partial_ioc_double_refusal_exit"
+                "s_only_free_inventory[True-False-throttled]"
+            ),
+            (
+                "tests/test_execution_pyramid_protection.py::test_partial_ioc_double_refusal_exit"
+                "s_only_free_inventory[True-True-throttled]"
             ),
             "tests/test_formal_and_evals.py::test_catalyst_structured_output",
             (
@@ -5163,13 +5173,13 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_entry_status[]",
             "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild[queue pass]",
             (
-                "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
-                "[queue rebuild]"
+                "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild[queue r"
+                "ebuild]"
             ),
             "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[accepted]",
             (
-                "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
-                "[before send]"
+                "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[before"
+                " send]"
             ),
             "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[locked]",
             "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[0]",
@@ -5177,24 +5187,24 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[61]",
             "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[7]",
             (
-                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
-                "[flatten-flatten]"
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor[flatten-"
+                "flatten]"
             ),
             (
-                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
-                "[flip-candidate]"
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor[flip-can"
+                "didate]"
             ),
             (
-                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
-                "[fresh peak-peak arm]"
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor[fresh pe"
+                "ak-peak arm]"
             ),
             (
-                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
-                "[peak exit-candidate]"
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor[peak exi"
+                "t-candidate]"
             ),
             (
-                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
-                "[peak-peak arm]"
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor[peak-pea"
+                "k arm]"
             ),
             "tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse",
             "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[boundary]",
@@ -5216,16 +5226,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero bid_size]",
             "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[QUOTE_STALE]",
             (
-                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
-                "[REVERSE_ROW_STALE]"
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[REVERSE_RO"
+                "W_STALE]"
             ),
             (
-                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
-                "[REVERSE_SCAN_CHANGED]"
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[REVERSE_SC"
+                "AN_CHANGED]"
             ),
             (
-                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
-                "[TRADING_STATUS_HALTED]"
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[TRADING_ST"
+                "ATUS_HALTED]"
             ),
             "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[no history]",
             "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[other]",
@@ -5252,12 +5262,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_signal_print[unreadable]",
             "tests/test_item1184_scan_generation.py::test_live_signal_print[withdrawn]",
             (
-                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
-                "[get_all_positions]"
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads[get_a"
+                "ll_positions]"
             ),
             (
-                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
-                "[get_orders]"
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads[get_o"
+                "rders]"
             ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
@@ -5288,15 +5298,15 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_output"
             ),
             "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[None]",
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage1]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage2]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage3]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage4]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage5]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]"),
-            ("tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"),
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage1]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage2]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage3]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage4]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage5]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]",
+            "tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]",
             (
                 "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
                 "opt_in_drives_guard_deterministically"
@@ -5309,31 +5319,52 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[candidate]",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[decision]",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[flatten]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-False]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-None]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-True-None]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[off-False-None]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-False]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-None]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-True-None]",
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-Fa"
+                "lse-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-Fa"
+                "lse-None]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-Tr"
+                "ue-None]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[off-Fals"
+                "e-None]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-F"
+                "alse-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-F"
+                "alse-None]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-T"
+                "rue-None]"
+            ),
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[climax]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[flip]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[peak]",
             (
-                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
-                "[lowercase-nan-False]"
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state[lowercase"
+                "-nan-False]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
-                "[lowercase-nan-True]"
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state[lowercase"
+                "-nan-True]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
-                "[trailing-comma-False]"
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state[trailing-"
+                "comma-False]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
-                "[trailing-comma-True]"
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state[trailing-"
+                "comma-True]"
             ),
             "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-flip]",
             "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-peak]",
@@ -5349,37 +5380,1027 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[side-peak]",
             "tests/test_item851_trim_close.py::test_live_restart_boundaries[arm-False-peak arm]",
             (
-                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
-                "[candidate-False-candidate]"
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries[candidate-False-c"
+                "andidate]"
             ),
             "tests/test_item851_trim_close.py::test_live_restart_boundaries[cleared-False-]",
             (
-                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
-                "[climax-False-candidate, peak arm, flatten, decision]"
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries[climax-False-cand"
+                "idate, peak arm, flatten, decision]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
-                "[climax-True-journalled, candidate, peak arm, flatten, decision]"
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries[climax-True-journ"
+                "alled, candidate, peak arm, flatten, decision]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
-                "[decision-False-decision]"
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries[decision-False-de"
+                "cision]"
             ),
             "tests/test_item851_trim_close.py::test_live_restart_boundaries[flip-False-flatten]",
             "tests/test_item851_trim_close.py::test_live_restart_boundaries[memory-False-]",
             (
-                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
-                "[rerouted-True-journalled]"
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries[rerouted-True-jou"
+                "rnalled]"
             ),
             "tests/test_item851_trim_close.py::test_live_restart_boundaries[withdrawn-False-]",
             "tests/test_item851_trim_close.py::test_live_restart_print_after_recovery",
+            (
+                "tests/test_item960_pending_entry.py::test_another_sale_waits_for_the_lost_one[ca"
+                "nceled in part-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_another_sale_waits_for_the_lost_one[ca"
+                "nceled in part-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_another_sale_waits_for_the_lost_one[no"
+                "thing-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_another_sale_waits_for_the_lost_one[no"
+                "thing-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_another_sale_waits_for_the_lost_one[wo"
+                "rking-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_another_sale_waits_for_the_lost_one[wo"
+                "rking-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[end of "
+                "day, a part-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[end of "
+                "day, a part-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[end of "
+                "day, all-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[end of "
+                "day, all-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[entry-live]",
+            "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[entry-paper]",
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[exit af"
+                "ter hours-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[exit af"
+                "ter hours-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[exit-live]",
+            "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[exit-paper]",
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[first s"
+                "top-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[first s"
+                "top-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[raised "
+                "stop-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_answers_in_time_change_nothing[raised "
+                "stop-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_every_order_has_an_id_of_our_own[live]",
+            "tests/test_item960_pending_entry.py::test_every_order_has_an_id_of_our_own[paper]",
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[cancele"
+                "d-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[cancele"
+                "d-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[cancele"
+                "d-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[cancele"
+                "d-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[filled-"
+                "LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[filled-"
+                "LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[filled-"
+                "SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[filled-"
+                "SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[never-L"
+                "ONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[never-L"
+                "ONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[never-S"
+                "HORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_after_a_lost_partial_sale[never-S"
+                "HORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_does_not_wait_for_a_lost_stop[bef"
+                "ore-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_does_not_wait_for_a_lost_stop[bef"
+                "ore-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_does_not_wait_for_a_lost_stop[bef"
+                "ore-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_does_not_wait_for_a_lost_stop[bef"
+                "ore-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_does_not_wait_for_a_lost_stop[dur"
+                "ing-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_does_not_wait_for_a_lost_stop[dur"
+                "ing-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_does_not_wait_for_a_lost_stop[dur"
+                "ing-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_does_not_wait_for_a_lost_stop[dur"
+                "ing-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[50"
+                "4-0-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[50"
+                "4-0-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[50"
+                "4-0-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[50"
+                "4-0-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[50"
+                "4-3-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[50"
+                "4-3-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[50"
+                "4-3-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[50"
+                "4-3-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[br"
+                "oken-0-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[br"
+                "oken-0-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[br"
+                "oken-0-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[br"
+                "oken-0-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[ti"
+                "meout-1-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[ti"
+                "meout-1-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[ti"
+                "meout-1-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[ti"
+                "meout-1-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[ti"
+                "meout-60-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[ti"
+                "meout-60-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[ti"
+                "meout-60-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_arrived_is_not_sent_again[ti"
+                "meout-60-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[after it-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[after it-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[after it-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[after it-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[before the next try-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[before the next try-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[before the next try-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[before the next try-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[never-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[never-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[never-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_exit_that_did_not_arrive_goes_again_un"
+                "der_its_id[never-SHORT-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_full_sale_after_a_lost_partial_one[live]",
+            "tests/test_item960_pending_entry.py::test_full_sale_after_a_lost_partial_one[paper]",
+            "tests/test_item960_pending_entry.py::test_look_up_without_a_slot_is_no_answer[live]",
+            "tests/test_item960_pending_entry.py::test_look_up_without_a_slot_is_no_answer[paper]",
+            "tests/test_item960_pending_entry.py::test_lost_cancel_is_read_back[504-live]",
+            "tests/test_item960_pending_entry.py::test_lost_cancel_is_read_back[504-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_cancel_is_read_back[broken-live]",
+            "tests/test_item960_pending_entry.py::test_lost_cancel_is_read_back[broken-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_cancel_is_read_back[timeout-live]",
+            "tests/test_item960_pending_entry.py::test_lost_cancel_is_read_back[timeout-paper]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[False-504-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[False-504-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[False-broken-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[False-broken-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[False-timeout-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[False-timeout-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[True-504-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[True-504-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[True-broken-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[True-broken-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[True-timeout-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_cancel_of_the_stop_before_an_exit"
+                "[True-timeout-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_entry[at once-504-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[at once-504-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[at once-broken-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[at once-broken-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[at once-timeout-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[at once-timeout-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[late-504-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[late-504-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[late-broken-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[late-broken-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[late-timeout-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[late-timeout-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[never-504-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[never-504-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[never-broken-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[never-broken-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[never-timeout-live]",
+            "tests/test_item960_pending_entry.py::test_lost_entry[never-timeout-paper]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-504"
+                "-0-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-504"
+                "-0-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-504"
+                "-0-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-504"
+                "-0-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-504"
+                "-3-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-504"
+                "-3-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-504"
+                "-3-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-504"
+                "-3-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-bro"
+                "ken-0-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-bro"
+                "ken-0-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-bro"
+                "ken-0-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-bro"
+                "ken-0-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-tim"
+                "eout-1-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-tim"
+                "eout-1-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-tim"
+                "eout-1-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-tim"
+                "eout-1-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-tim"
+                "eout-60-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-tim"
+                "eout-60-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-tim"
+                "eout-60-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[after the next try-tim"
+                "eout-60-SHORT-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-504-0-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-504-0-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-504-0-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-504-0-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-504-3-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-504-3-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-504-3-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-504-3-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-broken-0-LONG-live]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-broken-0-LONG-"
+                "paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-broken-0-SHORT"
+                "-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-broken-0-SHORT"
+                "-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-timeout-1-LONG"
+                "-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-timeout-1-LONG"
+                "-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-timeout-1-SHOR"
+                "T-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-timeout-1-SHOR"
+                "T-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-timeout-60-LON"
+                "G-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-timeout-60-LON"
+                "G-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-timeout-60-SHO"
+                "RT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[at once-timeout-60-SHO"
+                "RT-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-504-0-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-504-0-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-504-0-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-504-0-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-504-3-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-504-3-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-504-3-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-504-3-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-broken-0-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-broken-0-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-broken-0-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-broken-0-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-timeout-1-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-timeout-1-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-timeout-1-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-timeout-1-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-timeout-60-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-timeout-60-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[late-timeout-60-SHORT-live]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[late-timeout-60-SHORT-"
+                "paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-504-0-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-504-0-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-504-0-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-504-0-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-504-3-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-504-3-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-504-3-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-504-3-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-broken-0-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-broken-0-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-broken-0-SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-broken-0-SHORT-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-timeout-1-LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-timeout-1-LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-timeout-1-SHORT-live]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[never-timeout-1-SHORT-"
+                "paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_first_stop[never-timeout-60-LONG-live]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[never-timeout-60-LONG-"
+                "paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[never-timeout-60-SHORT"
+                "-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_first_stop[never-timeout-60-SHORT"
+                "-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "after the next try-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "after the next try-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "after the next try-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "after the next try-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "at once-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "at once-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "at once-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "at once-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "late-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "late-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "late-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "late-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "never-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "never-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "never-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[504-"
+                "never-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-after the next try-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-after the next try-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-after the next try-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-after the next try-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-at once-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-at once-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-at once-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-at once-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-late-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-late-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-late-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-late-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-never-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-never-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-never-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price[brok"
+                "en-never-SHORT-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_full_sale_at_the_close[LONG-live]",
+            "tests/test_item960_pending_entry.py::test_lost_full_sale_at_the_close[LONG-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_full_sale_at_the_close[SHORT-live]",
+            "tests/test_item960_pending_entry.py::test_lost_full_sale_at_the_close[SHORT-paper]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_"
+                "still_held[0-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_"
+                "still_held[0-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_"
+                "still_held[0-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_"
+                "still_held[0-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_"
+                "still_held[1-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_"
+                "still_held[1-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_"
+                "still_held[1-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_"
+                "still_held[1-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_partial_sale_and_the_next_passes["
+                "False-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_partial_sale_and_the_next_passes["
+                "False-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_partial_sale_and_the_next_passes["
+                "True-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_partial_sale_and_the_next_passes["
+                "True-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-504-0-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-504-0-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-504-3-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-504-3-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-broken-0-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-broken-0-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-timeout-1-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-timeout-1-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-timeout-60-live]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[False-timeout-60-"
+                "paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-504-0-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-504-0-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-504-3-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-504-3-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-broken-0-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-broken-0-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-timeout-1-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-timeout-1-paper]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-timeout-60-live]",
+            "tests/test_item960_pending_entry.py::test_lost_raise_of_a_stop[True-timeout-60-paper]",
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_is_looked_up_under_bo"
+                "th_ids[False-new id-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_is_looked_up_under_bo"
+                "th_ids[False-new id-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_is_looked_up_under_bo"
+                "th_ids[False-old id-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_is_looked_up_under_bo"
+                "th_ids[False-old id-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_is_looked_up_under_bo"
+                "th_ids[True-new id-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_is_looked_up_under_bo"
+                "th_ids[True-new id-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_is_looked_up_under_bo"
+                "th_ids[True-old id-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_is_looked_up_under_bo"
+                "th_ids[True-old id-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_of_a_waiting_entry[0-"
+                "False-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_of_a_waiting_entry[0-"
+                "False-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_of_a_waiting_entry[0-"
+                "True-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_of_a_waiting_entry[0-"
+                "True-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_of_a_waiting_entry[1-"
+                "False-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_of_a_waiting_entry[1-"
+                "False-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_of_a_waiting_entry[1-"
+                "True-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_lost_replacement_of_a_waiting_entry[1-"
+                "True-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_lost_resize_of_a_trailing_stop[live]",
+            "tests/test_item960_pending_entry.py::test_lost_resize_of_a_trailing_stop[paper]",
+            (
+                "tests/test_item960_pending_entry.py::test_next_try_of_an_exit_has_the_current_pr"
+                "ice[429-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_next_try_of_an_exit_has_the_current_pr"
+                "ice[429-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_next_try_of_an_exit_has_the_current_pr"
+                "ice[504-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_next_try_of_an_exit_has_the_current_pr"
+                "ice[504-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[429-False-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[429-False-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[429-False-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[429-False-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[429-True-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[429-True-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[429-True-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[429-True-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[503-False-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[503-False-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[503-False-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[503-False-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[503-True-LONG-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[503-True-LONG-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[503-True-SHORT-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_no_other_sale_while_a_full_one_gets_no"
+                "_answer[503-True-SHORT-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_one_broken_lane_ends_only_its_own_step"
+                "[reused]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_one_broken_lane_ends_only_its_own_step"
+                "[timeout]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_only_a_failed_connect_is_a_clear_not_s"
+                "ent[new]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_only_a_failed_connect_is_a_clear_not_s"
+                "ent[refused]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_only_a_failed_connect_is_a_clear_not_s"
+                "ent[reused]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_refused_duplicate_is_the_order_itself["
+                "entry-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_refused_duplicate_is_the_order_itself["
+                "entry-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_refused_duplicate_is_the_order_itself["
+                "exit-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_refused_duplicate_is_the_order_itself["
+                "exit-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_refused_duplicate_is_the_order_itself["
+                "stop-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_refused_duplicate_is_the_order_itself["
+                "stop-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_restart_while_an_exit_is_unknown[False"
+                "-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_restart_while_an_exit_is_unknown[False"
+                "-paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_restart_while_an_exit_is_unknown[True-live]",
+            (
+                "tests/test_item960_pending_entry.py::test_restart_while_an_exit_is_unknown[True-"
+                "paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_silence_about_a_partial_sale_ends_afte"
+                "r_ten_seconds[live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_silence_about_a_partial_sale_ends_afte"
+                "r_ten_seconds[paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_stop_fills_while_its_replacement_is_un"
+                "known[live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_stop_fills_while_its_replacement_is_un"
+                "known[paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_throttled_entry_frees_its_name[live]",
+            "tests/test_item960_pending_entry.py::test_throttled_entry_frees_its_name[paper]",
+            "tests/test_item960_pending_entry.py::test_throttled_entry_waits_for_the_next_scan",
+            (
+                "tests/test_item960_pending_entry.py::test_throttled_stop_is_not_sent_again_in_th"
+                "e_same_pass[replace_order_by_id-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_throttled_stop_is_not_sent_again_in_th"
+                "e_same_pass[replace_order_by_id-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_throttled_stop_is_not_sent_again_in_th"
+                "e_same_pass[submit_order-live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_throttled_stop_is_not_sent_again_in_th"
+                "e_same_pass[submit_order-paper]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_time_counts_from_the_last_try_of_the_l"
+                "ibrary[live]"
+            ),
+            (
+                "tests/test_item960_pending_entry.py::test_time_counts_from_the_last_try_of_the_l"
+                "ibrary[paper]"
+            ),
+            "tests/test_item960_pending_entry.py::test_two_lost_legs_of_a_reverse[live]",
+            "tests/test_item960_pending_entry.py::test_two_lost_legs_of_a_reverse[paper]",
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
-            (
-                "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side[defa"
-                "ult]"
-            ),
+            "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side[default]",
             (
                 "tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side[read"
                 "-only]"
@@ -5392,10 +6413,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_prompt_cache_bank.py::test_dspy_gepa_bounded_sources_and_operational_"
                 "timestamps"
             ),
-            (
-                "tests/test_prompt_cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_re"
-                "fused"
-            ),
+            "tests/test_prompt_cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused",
             (
                 "tests/test_promptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_o"
                 "ffline_budget_and_mlflow"
@@ -5413,10 +6431,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_promptfoo_live.py::test_w45c_edgar_neon_5120_thinking_budget_and_prom"
                 "ptfoo_live_configs_hardened"
             ),
-            (
-                "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_ap"
-                "pends"
-            ),
+            "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends",
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_m"
                 "ath_to_immutable_risk_kernel"
@@ -5802,10 +6817,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave37_unified_diff_eval_corpus.py::test_w4_sentinel_standalone_carbo"
                 "n_pr_review_requires_8192_floor"
             ),
-            (
-                "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_a"
-                "bsent"
-            ),
+            "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_absent",
             (
                 "tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_and_ris"
                 "k_kernel_digest"
@@ -5900,7 +6912,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_catalyst_multi_model_rag.py::test_xerj_768d_crud_staleness_and_384d_r"
                 "eindex_alias_migration"
             ),
-            ("tests/test_catalyst_schedule.py::test_discovery_extensions_and_macro_regime_adapter"),
+            "tests/test_catalyst_schedule.py::test_discovery_extensions_and_macro_regime_adapter",
             (
                 "tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f5_mcp_stage_semi_aut"
                 "o_preset_forces_qty1_and_unconfirmed"
@@ -6025,10 +7037,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item827_promptfoo_google_pool.py::test_every_settle_is_written_before"
                 "_telemetry_can_fail"
             ),
-            (
-                "tests/test_item827_promptfoo_google_pool.py::test_exactly_one_result_row_is_requ"
-                "ired"
-            ),
+            "tests/test_item827_promptfoo_google_pool.py::test_exactly_one_result_row_is_required",
             (
                 "tests/test_item827_promptfoo_google_pool.py::test_exit_100_is_still_parsed_and_s"
                 "ettled"
@@ -6053,10 +7062,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item827_promptfoo_google_pool.py::test_provider_error_label_is_read_f"
                 "rom_the_http_status"
             ),
-            (
-                "tests/test_item827_promptfoo_google_pool.py::test_row_vars_are_matched_by_json_v"
-                "alue"
-            ),
+            "tests/test_item827_promptfoo_google_pool.py::test_row_vars_are_matched_by_json_value",
             (
                 "tests/test_item827_promptfoo_google_pool.py::test_run_refuses_a_ledger_it_cannot"
                 "_vouch_for"
@@ -6276,10 +7282,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "leased"
             ),
             "tests/test_promptfoo_cold_cache.py::test_priced_snapshot_is_dispatched_once",
-            (
-                "tests/test_promptfoo_live.py::test_run_promptfoo_live_dry_run_budget_and_mlflow_"
-                "gates"
-            ),
+            "tests/test_promptfoo_live.py::test_run_promptfoo_live_dry_run_budget_and_mlflow_gates",
             (
                 "tests/test_sip_alert_outcome_capture.py::test_immutable_safety_locks_and_risk_ke"
                 "rnel_sha256"
@@ -7575,10 +8578,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_upstream_vs_custom_ab.py::test_verdict_coverage_gate_with_fresh_pendi"
                 "ng_and_historical_expired_unresolved"
             ),
-            (
-                "tests/test_upstream_vs_custom_ab.py::test_verdict_insufficient_sample_below_30_m"
-                "ature"
-            ),
+            "tests/test_upstream_vs_custom_ab.py::test_verdict_insufficient_sample_below_30_mature",
             (
                 "tests/test_upstream_vs_custom_ab.py::test_verdict_keep_custom_tracks_isolated_ca"
                 "nonical_decimals_and_context_independence"
@@ -7936,10 +8936,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w42_tiers_review_policy.py::test_three_family_author_and_same_family_"
                 "review_fail_closed"
             ),
-            (
-                "tests/test_w42_tiers_review_policy.py::test_tier_s_catalog_aa_scores_and_ast_hyg"
-                "iene"
-            ),
+            "tests/test_w42_tiers_review_policy.py::test_tier_s_catalog_aa_scores_and_ast_hygiene",
             (
                 "tests/test_w42_tiers_review_policy.py::test_tier_s_dspy_and_inspect_opposite_fam"
                 "ily_builders"
@@ -8744,346 +9741,237 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
-            "uv run --frozen --group off-hot-path-llm "
-            "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
-            "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
-            "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
-            "st_retired_pine_digest_cannot_supply_the_new_script tests/test_ast_grep_evals_up"
-            "stream_guard.py::test_evals_ast_grep_allows_pinned_upstreams_and_httpx2 'tests/t"
-            "est_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patt"
-            "erns[bad_aliased_eval.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_ev"
-            "als_ast_grep_detects_forbidden_patterns[bad_backslash_import_litellm.py]' 'tests"
-            "/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pa"
-            "tterns[bad_backslash_multi_import_litellm.py]' 'tests/test_ast_grep_evals_upstre"
-            "am_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_alias_fs"
-            "tring.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_det"
-            "ects_forbidden_patterns[bad_getattr_alias_import_module.py]' 'tests/test_ast_gre"
-            "p_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_ge"
-            "tattr_alias_join_list.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_ev"
-            "als_ast_grep_detects_forbidden_patterns[bad_getattr_alias_join_suffix.py]' 'test"
-            "s/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_p"
-            "atterns[bad_getattr_alias_split_imp.py]' 'tests/test_ast_grep_evals_upstream_gua"
-            "rd.py::test_evals_ast_grep_detects_forbidden_patterns[bad_getattr_x_module_impor"
-            "t_module.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_"
-            "detects_forbidden_patterns[bad_getattribute_alias_split.py]' 'tests/test_ast_gre"
-            "p_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_im"
-            "port_module_litellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eval"
-            "s_ast_grep_detects_forbidden_patterns[bad_langchain_from_import.py]' 'tests/test"
-            "_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_pattern"
-            "s[bad_litellm_import.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eva"
-            "ls_ast_grep_detects_forbidden_patterns[bad_live_exec_true.py]' 'tests/test_ast_g"
-            "rep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad_"
-            "multi_import_litellm.py]' 'tests/test_ast_grep_evals_upstream_guard.py::test_eva"
-            "ls_ast_grep_detects_forbidden_patterns[bad_nonliteral_exec.py]' 'tests/test_ast_"
-            "grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patterns[bad"
-            "_nonliteral_import_module.py]' 'tests/test_ast_grep_evals_upstream_guard.py::tes"
-            "t_evals_ast_grep_detects_forbidden_patterns[bad_sys_modules_alias.py]' 'tests/te"
-            "st_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_detects_forbidden_patte"
-            "rns[bad_yfinance_import.py]' tests/test_ast_grep_evals_upstream_guard.py::test_l"
-            "ive_evals_pass_ast_grep_scan tests/test_backtest_node_and_h110.py::test_lake_ref"
-            "lection_lock_refuses_second_run_and_releases_on_failure tests/test_backtest_node"
-            "_and_h110.py::test_offline_reflection_atomic_summary_ignores_precreated_tmp_syml"
-            "ink 'tests/test_backtest_node_and_h110.py::test_offline_reflection_refuses_share"
-            "d_state[inspect_log_dir]' 'tests/test_backtest_node_and_h110.py::test_offline_re"
-            "flection_refuses_shared_state[manifest_dir]' 'tests/test_backtest_node_and_h110."
-            "py::test_offline_reflection_refuses_shared_state[optuna_db]' tests/test_backtest"
-            "_node_and_h110.py::test_reflection_blank_ledger_lines_and_size_change tests/test"
-            "_catalyst_multi_model_rag.py::test_live_xerj_upsert_384d_refusal_http_404_vs_500"
-            "_and_bound_recall tests/test_catalyst_multi_model_rag.py::test_synthesis_adopts_"
-            "only_safe_positive_score_reflection_and_protects_checkpoint tests/test_catalyst_"
-            "multi_model_rag.py::test_xerj_768d_bound_recall_and_384d_reindex_alias_migration"
-            " tests/test_catalyst_schedule.py::test_discovery_extensions_and_unreadable_filin"
-            "g_counts 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[alfred-ob"
-            "servation_date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[a"
-            "lfred-vintage_date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_lo"
-            "ud[bars-date]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_is_loud[fda"
-            "_catalysts-known_at_ns]' 'tests/test_catalyst_schedule.py::test_feed_bad_input_i"
-            "s_loud[fda_catalysts-target_date_utc]' 'tests/test_catalyst_schedule.py::test_fe"
-            "ed_bad_input_is_loud[incentive_calendar-known_at_ns]' 'tests/test_catalyst_sched"
-            "ule.py::test_feed_bad_input_is_loud[ipo_events-accepted_at_utc]' 'tests/test_cat"
-            "alyst_schedule.py::test_feed_bad_input_is_loud[ipo_events-known_at_ns]' 'tests/t"
-            "est_catalyst_schedule.py::test_feed_bad_input_is_loud[sec_symbols-cik]' tests/te"
-            "st_catalyst_schedule.py::test_feed_caller_errors 'tests/test_catalyst_schedule.p"
-            "y::test_feed_count_contract[bad0]' 'tests/test_catalyst_schedule.py::test_feed_c"
-            "ount_contract[bad1]' 'tests/test_catalyst_schedule.py::test_feed_count_contract["
-            "bad2]' 'tests/test_catalyst_schedule.py::test_feed_count_contract[bad3]' 'tests/"
-            "test_catalyst_schedule.py::test_feed_count_contract[bad4]' tests/test_catalyst_s"
-            "chedule.py::test_feed_daily_bar_wall tests/test_catalyst_schedule.py::test_feed_"
-            "filing_clocks_and_items tests/test_catalyst_schedule.py::test_feed_optional_acce"
-            "ptance_and_vintage tests/test_catalyst_schedule.py::test_feed_plan_and_bar_insta"
-            "nts 'tests/test_catalyst_schedule.py::test_feed_seal_before_count[cols0-0]' 'tes"
-            "ts/test_catalyst_schedule.py::test_feed_seal_before_count[cols1-2]' 'tests/test_"
-            "catalyst_schedule.py::test_feed_seal_before_count[cols2-1]' 'tests/test_catalyst"
-            "_schedule.py::test_feed_seal_before_count[cols3-1]' 'tests/test_catalyst_schedul"
-            "e.py::test_feed_seal_before_count[cols4-1]' tests/test_catalyst_schedule.py::tes"
-            "t_schedule_seal_before_collect tests/test_dual_machine_remote.py::test_remote_pr"
-            "ofiles_exclude_openclaw_from_default_grants tests/test_e2e_1000rpm_ecosystem_res"
-            "olution.py::test_tier1_f6_mcp_smoke_cli_returns_11_tools_and_fail_closed tests/t"
-            "est_formal_and_evals.py::test_catalyst_structured_output 'tests/test_formal_and_"
-            "evals.py::test_deterministic_inspect_scores_require_literal_bound_pass[catalyst]"
-            "' 'tests/test_formal_and_evals.py::test_deterministic_inspect_scores_require_lit"
-            "eral_bound_pass[memory]' 'tests/test_formal_and_evals.py::test_deterministic_ins"
-            "pect_scores_require_literal_bound_pass[replay]' tests/test_hypothesis_stateful_i"
-            "nvariants.py::TestBankedApiPoolLedgerStateMachine::runTest tests/test_hypothesis"
-            "_stateful_invariants.py::TestDetPreGateAndTvAlertStateMachine::runTest tests/tes"
-            "t_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachine::runTes"
-            "t tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_tes"
-            "tmodel_counts_one_request_and_skips_provider_receipt tests/test_item425_option_a"
-            "_observability_and_clean_install.py::test_promptfoo_mixed_usage_round_trips_and_"
-            "goes_stale tests/test_item425_option_a_observability_and_clean_install.py::test_"
-            "promptfoo_mlflow_failure_reaches_journal_with_suite_counts tests/test_item425_op"
-            "tion_a_observability_and_clean_install.py::test_promptfoo_preflight_refuses_unfu"
-            "nded_runs_and_offline_never_publishes tests/test_item827_google_meter_and_jobs.p"
-            "y::test_promptfoo_job_refuses_before_the_google_provider_or_ledger tests/test_it"
-            "em827_promptfoo_google_pool.py::test_google_promptfoo_refuses_proxy_even_with_fa"
-            "llback_disabled tests/test_item827_promptfoo_google_pool.py::test_thinking_token"
-            "s_are_counted_as_output 'tests/test_item827_promptfoo_google_pool.py::test_unkno"
-            "wn_usage_is_not_zero[None]' 'tests/test_item827_promptfoo_google_pool.py::test_u"
-            "nknown_usage_is_not_zero[usage1]' 'tests/test_item827_promptfoo_google_pool.py::"
-            "test_unknown_usage_is_not_zero[usage2]' 'tests/test_item827_promptfoo_google_poo"
-            "l.py::test_unknown_usage_is_not_zero[usage3]' 'tests/test_item827_promptfoo_goog"
-            "le_pool.py::test_unknown_usage_is_not_zero[usage4]' 'tests/test_item827_promptfo"
-            "o_google_pool.py::test_unknown_usage_is_not_zero[usage5]' 'tests/test_item827_pr"
-            "omptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]' 'tests/test_item"
-            "827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]' 'tests/tes"
-            "t_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]' 'tes"
-            "ts/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"
-            "' tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallbac"
-            "k_opt_in_drives_guard_deterministically"
-            " tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch test"
-            "s/test_mcp_server.py::test_manifests_ranking tests/test_mcp_server.py::test_mcp_"
-            "watchlist_tv_sync 'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stag"
-            "er_server_side[default]' 'tests/test_mcp_server.py::test_read_only_stdio_omits_t"
-            "he_stager_server_side[read-only]' tests/test_mcp_server.py::test_readonly_entry_"
-            "registers_exactly_two_tools_and_keeps_eleven_stdio tests/test_prompt_cache_bank."
-            "py::test_dspy_gepa_bounded_sources_and_operational_timestamps tests/test_prompt_"
-            "cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused tests/test_p"
-            "romptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_offline_budge"
-            "t_and_mlflow tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero"
-            "_auto_slugs tests/test_promptfoo_live.py::test_w44b_neon_budget3072_and_anthropi"
-            "c_4096_and_flash38_retired tests/test_promptfoo_live.py::test_w44b_promptfoo_omn"
-            "iroute_direct_env_and_auto_fable_rejection tests/test_promptfoo_live.py::test_w4"
-            "5c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardened tests/tes"
-            "t_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends tes"
-            "ts/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_math"
-            "_to_immutable_risk_kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstrea"
-            "m_pine_v6_companion_contract_loc_plots_and_alerts 'tests/test_tv_publisher_contr"
-            "acts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[live_me"
-            "ta_trend_manifest.v1.schema.json-meta-rows-not-an-array]' 'tests/test_tv_publish"
-            "er_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema"
-            "[tv_alert_publication.v1.schema.json-alert-alerts-not-an-array]' 'tests/test_tv_"
-            "publisher_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jso"
-            "nschema[tv_publication_receipt.v1.schema.json-receipt-byte_length-not-an-integer"
-            "]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fai"
-            "l_closed_under_jsonschema[tv_watchlist_sync_payload.v2.schema.json-display-secti"
-            "ons-not-an-array]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_"
-            "are_valid_draft_2020_12_with_model_parity[live_meta_trend_manifest.v1.schema.jso"
-            "n-MetaManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_ar"
-            "e_valid_draft_2020_12_with_model_parity[tv_alert_publication.v1.schema.json-Aler"
-            "tManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_val"
-            "id_draft_2020_12_with_model_parity[tv_publication_receipt.v1.schema.json-Publica"
-            "tionReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_v"
-            "alid_draft_2020_12_with_model_parity[tv_subminute_alert_receipt.v1.schema.json-S"
-            "ubMinuteAlertReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_sche"
-            "mas_are_valid_draft_2020_12_with_model_parity[tv_watchlist_sync_payload.v2.schem"
-            "a.json-DisplayPayload]' tests/test_tv_publisher_contracts.py::test_nested_nullab"
-            "ility_drift_is_rejected_by_shape_parity tests/test_tv_publisher_integration.py::"
-            "test_publisher_has_no_decision11_intake tests/test_w38_omniroute_13key_framework"
-            "_wiring.py::test_dspy_direct_google_plan_enforces_key_and_endpoint_isolation 'te"
-            "sts/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_pl"
-            "an_validates_three_families[anthropic/claude-haiku-5-5-anthropic-anthropic/claud"
-            "e-haiku-5-5-openai/anthropic/claude-haiku-5-5]' 'tests/test_w38_omniroute_13key_"
-            "framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_families[a"
-            "nthropic/claude-opus-5-5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/cl"
-            "aude-opus-5-5]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_o"
-            "mniroute_offline_plan_validates_three_families[anthropic/claude-sonnet-5-5-anthr"
-            "opic-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]' 'tests/tes"
-            "t_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_vali"
-            "dates_three_families[gemini/gemini-4-carbon-google-gemini/gemini-4-carbon-openai"
-            "/gemini/gemini-4-carbon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::t"
-            "est_dspy_omniroute_offline_plan_validates_three_families[gemini/gemini-4-hydroge"
-            "n-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_"
-            "w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_valida"
-            "tes_three_families[gemini/gemini-4-neon-google-gemini/gemini-4-neon-openai/gemin"
-            "i/gemini-4-neon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy"
-            "_omniroute_offline_plan_validates_three_families[google/gemini-4-hydrogen-google"
-            "-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_w38_omni"
-            "route_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_thre"
-            "e_families[openai/gpt-6.3-astra-openai-openai/gpt-6.3-astra-openai/openai/gpt-6."
-            "3-astra]' tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_"
-            "live_endpoints_without_probing_any_port tests/test_w40_post429_catalyst_omnirout"
-            "e_and_neon8192.py::test_catalyst_refuses_live_reflection_and_reports_offline_evi"
-            "dence_for_three_families tests/test_w40_post429_catalyst_omniroute_and_neon8192."
-            "py::test_legacy_transport_refused_and_offline_iterable_models_keep_api_base test"
-            "s/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_catalog"
-            "_validates_plans_without_paid_lm_builders tests/test_w42_tiers_review_policy.py:"
-            ":test_dspy_cache_ttl_rejects_opaque_nested_and_cyclic_settings tests/test_w42_ti"
-            "ers_review_policy.py::test_dspy_review_limits_and_effort tests/test_w42_tiers_re"
-            "view_policy.py::test_retained_decimal_meter_token_guards_and_ast_hygiene tests/t"
-            "est_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_is_refused_w"
-            "ithout_a_paid_builder tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::t"
-            "est_google_dspy_has_no_live_builder_or_budget_callback tests/test_w61_pine_istic"
-            "ks_guard.py::test_display_alerts_require_confirmed_bars tests/test_w61_pine_isti"
-            "cks_guard.py::test_w61_pine_isticks_guards_request_volume_delta_and_request_secu"
-            "rity tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m"
-            "_1d_and_tick_htf_inputs tests/test_w63_zero_self_invention_provenance_gate.py::t"
-            "est_w63_constitutional_agents_md_and_review_md_codify_provenance_law tests/test_"
-            "w63_zero_self_invention_provenance_gate.py::test_w63_live_repo_zero_self_inventi"
-            "on_provenance_gate_passes tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate "
-            "'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewa"
-            "lled_pr_review_frameworks_blocked_in_deps[Agent-Field/pr-af-pr-af]' 'tests/test_"
-            "w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_revi"
-            "ew_frameworks_blocked_in_deps[LegoX/LegoReview-legoreview]' 'tests/test_w63_zero"
-            "_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frame"
-            "works_blocked_in_deps[The-PR-Agent/pr-agent-pr-agent]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks"
-            "_blocked_in_deps[block/review-block-review]' 'tests/test_w63_zero_self_invention"
-            "_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_i"
-            "n_deps[kodustech/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_provena"
-            "nce_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[m"
-            "iracodeai/mira-mira-reviewer]' 'tests/test_w63_zero_self_invention_provenance_ga"
-            "te.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[seoes/p"
-            "roval-proval]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_"
-            "negative_firewalled_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agen"
-            "ts-klaussy-agents]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[the-open-engine/ze"
-            "roshot-zeroshot]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w6"
-            "3_negative_invalid_how_own_logic_and_missing_adr_fail_gate 'tests/test_w63_zero_"
-            "self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fai"
-            "ls_gate[docker/unmapped_workbench.py]' 'tests/test_w63_zero_self_invention_prove"
-            "nance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapp"
-            "ed_custom_eval.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]' 'te"
-            "sts/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_"
-            "synthetic_file_fails_gate[evals/unmapped_harness.mjs]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_g"
-            "ate[ops/unmapped_service.py]' 'tests/test_w63_zero_self_invention_provenance_gat"
-            "e.py::test_w63_negative_unmapped_synthetic_file_fails_gate[pine/pure_upstream/un"
-            "mapped_indicator.pine]' 'tests/test_w63_zero_self_invention_provenance_gate.py::"
-            "test_w63_negative_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_run"
-            "ner.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negati"
-            "ve_unmapped_synthetic_file_fails_gate[scripts/unmapped_helper.sh]' 'tests/test_w"
-            "63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_"
-            "file_fails_gate[src/tier0_sota/unmapped_helper.py]' tests/test_w63_zero_self_inv"
-            "ention_provenance_gate.py::test_w7_r6_p1_5_executable_init_py_rhs_and_annotation"
-            "_cannot_bypass_provenance tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w7_r6_p1_6_non_ascii_and_quoted_tracked_paths_discovered_via_nul_delimited"
-            "_git tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_7_pr_r"
-            "eview_firewall_blocks_build_system_requires_and_workflow_run_steps tests/test_w6"
-            "3_zero_self_invention_provenance_gate.py::test_w7_r6_p2_5_base_debt_register_ret"
-            "rieval_failure_fails_closed tests/test_w63_zero_self_invention_provenance_gate.p"
-            "y::test_w7_r7_p1_d_boilerplate_init_blocks_arbitrary_subscripts_and_shadowed_typ"
-            "ing tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_e_workf"
-            "low_run_firewall_does_not_truncate_at_quoted_hash tests/test_w63_zero_self_inven"
-            "tion_provenance_gate.py::test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_"
-            "lf_paths tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r8_p1_03"
-            "_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent tests/test_w89_upstream_disc"
-            "overy_and_promotion_sota.py::TestLivePromotionStateMachine::runTest tests/test_w"
-            "89_upstream_discovery_and_promotion_sota.py::test_compute_causal_market_regime_p"
-            "refix_non_lookahead 'tests/test_w89_upstream_discovery_and_promotion_sota.py::te"
-            "st_detect_skchange_regime_anomalies_rejects_bad_inputs[empty]' 'tests/test_w89_u"
-            "pstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_r"
-            "ejects_bad_inputs[nan_value]' 'tests/test_w89_upstream_discovery_and_promotion_s"
-            "ota.py::test_detect_skchange_regime_anomalies_rejects_bad_inputs[neg_inf]' 'test"
-            "s/test_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime"
-            "_anomalies_rejects_bad_inputs[pos_inf]' tests/test_w89_upstream_discovery_and_pr"
-            "omotion_sota.py::test_detect_skchange_regime_anomalies_stationary_and_shift test"
-            "s/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_bar_schema_a"
-            "nd_causal_validation_pass 'tests/test_w89_upstream_discovery_and_promotion_sota."
-            "py::test_discovery_validate_causal_bars_rejects_invalid_frames[inverted_high_low"
-            "]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_vali"
-            "date_causal_bars_rejects_invalid_frames[nan_close]' 'tests/test_w89_upstream_dis"
-            "covery_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_invali"
-            "d_frames[negative_volume]' 'tests/test_w89_upstream_discovery_and_promotion_sota"
-            ".py::test_discovery_validate_causal_bars_rejects_invalid_frames[non_positive_ope"
-            "n]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_val"
-            "idate_causal_bars_rejects_invalid_frames[post_wall_timestamp]' tests/test_w89_up"
-            "stream_discovery_and_promotion_sota.py::test_live_promotion_paper_to_promoted_to"
-            "_demoted_liveness tests/test_w89_upstream_discovery_and_promotion_sota.py::test_"
-            "river_adwin_detects_step_shift_and_ignores_stationary tests/test_w89_upstream_di"
-            "scovery_and_promotion_sota.py::test_ruptures_pelt_threshold_parity_short_and_shi"
-            "fted tests/test_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuses"
-            "_missing_run_id tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_run"
-            "_prices_boundary_without_dispatch tests/test_wave24_frontier_metering_edgar_rag."
-            "py::test_edgar_daily_limit_and_promptfoo_http_guard_prevent_dispatch tests/test_"
-            "wave24_frontier_metering_edgar_rag.py::test_pinned_pricing_cannot_be_overridden "
-            "tests/test_wave24_frontier_metering_edgar_rag.py::test_projected_spend_rejects_i"
-            "nvalid_token_counts tests/test_wave27_banked_api_sota_workloads.py::test_fable_i"
-            "s_prohibited_regardless_of_utilization tests/test_wave27_banked_api_sota_workloa"
-            "ds.py::test_launch_template_must_bind_its_target_and_required_arguments tests/te"
-            "st_wave27_banked_api_sota_workloads.py::test_w115_p2_shared_credit_ceiling_fails"
-            "_closed_in_both_orders 'tests/test_wave27_lane_upstream_wiring.py::test_lane_ups"
-            "tream_contract_jsonschema_rejects_governance_drift[allow_admin_bypass]' 'tests/t"
-            "est_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejec"
-            "ts_governance_drift[bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py::t"
-            "est_lane_upstream_contract_jsonschema_rejects_governance_drift[missing_trading_l"
-            "ane]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_js"
-            "onschema_rejects_governance_drift[non_https_upstream_url]' 'tests/test_wave27_la"
-            "ne_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance"
-            "_drift[nonzero_p0_cap]' tests/test_wave27_lane_upstream_wiring.py::test_lane_ups"
-            "tream_contract_passes_draft_2020_12_jsonschema tests/test_wave37_unified_diff_ev"
-            "al_corpus.py::test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor t"
-            "ests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_ab"
-            "sent tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_an"
-            "d_risk_kernel_digest tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p"
-            "1_01_schedule_and_space_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_12_p1"
-            "_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedule_befor"
-            "e_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared"
-            "_accession_dilution_veto_is_order_invariant tests/test_wave6_sentinel_r1_12_p1_c"
-            "losure.py::test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypass "
-            "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_fractional_n"
-            "s_and_lowercase_t_reject_lookahead tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w6_r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_before_collect"
-            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_malfo"
-            "rmed_double_colon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_12_p"
-            "1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_p"
-            "olars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_01_load_sec_"
-            "catalyst_schedule_preserves_exact_ns_acceptance tests/test_wave6_sentinel_r1_12_"
-            "p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks t"
-            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precision_"
-            "iso_parses_in_python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polars tests/tes"
-            "t_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_polars_rejects_lea"
-            "p_second_and_ns_overflow_years tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
-            "st_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polar"
-            "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
-            "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
-            "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
-            " tests/test_item1184_scan_generation.py::test_live_add_evidence"
-            " tests/test_item1184_scan_generation.py::test_live_add_final_check"
-            " tests/test_item1184_scan_generation.py::test_live_cta_resume"
-            " tests/test_item1184_scan_generation.py::test_live_entry_status"
-            " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
-            " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
-            " tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff"
-            " tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync"
-            " tests/test_item1184_scan_generation.py::test_live_running_reverse"
-            " tests/test_item1184_scan_generation.py::test_live_signal_print"
-            " tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
-            " tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
-            " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
-            " tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
-            " tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse"
-            " tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
-            " tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger"
-            " tests/test_item851_trim_close.py::test_funded_restart_closed_reverse"
-            " tests/test_item851_trim_close.py::test_funded_restart_new_flip"
-            " tests/test_item851_trim_close.py::test_funded_restart_rebuild"
-            " tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff"
-            " tests/test_item851_trim_close.py::test_funded_reverse_rebuild"
-            " tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
-            " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
-            " tests/test_item851_trim_close.py::test_live_restart_boundaries"
-            " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
+            "uv run --frozen --group off-hot-path-llm python -m pytest -p no:xdist -p no:cach"
+            "eprovider -q --tb=short --junitxml=.github/test-durations-delta.xml tests/e2e_ca"
+            "talyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_dates_are_observed_onl"
+            "y tests/test_architecture_manifest.py::test_retired_pine_digest_cannot_supply_th"
+            "e_new_script tests/test_ast_grep_evals_upstream_guard.py::test_evals_ast_grep_al"
+            "lows_pinned_upstreams_and_httpx2 tests/test_ast_grep_evals_upstream_guard.py::te"
+            "st_evals_ast_grep_detects_forbidden_patterns tests/test_ast_grep_evals_upstream_"
+            "guard.py::test_live_evals_pass_ast_grep_scan tests/test_backtest_node_and_h110.p"
+            "y::test_lake_reflection_lock_refuses_second_run_and_releases_on_failure tests/te"
+            "st_backtest_node_and_h110.py::test_offline_reflection_atomic_summary_ignores_pre"
+            "created_tmp_symlink tests/test_backtest_node_and_h110.py::test_offline_reflectio"
+            "n_refuses_shared_state tests/test_backtest_node_and_h110.py::test_reflection_bla"
+            "nk_ledger_lines_and_size_change tests/test_catalyst_multi_model_rag.py::test_liv"
+            "e_xerj_upsert_384d_refusal_http_404_vs_500_and_bound_recall tests/test_catalyst_"
+            "multi_model_rag.py::test_synthesis_adopts_only_safe_positive_score_reflection_an"
+            "d_protects_checkpoint tests/test_catalyst_multi_model_rag.py::test_xerj_768d_bou"
+            "nd_recall_and_384d_reindex_alias_migration tests/test_catalyst_schedule.py::test"
+            "_discovery_extensions_and_unreadable_filing_counts tests/test_catalyst_schedule."
+            "py::test_feed_bad_input_is_loud tests/test_catalyst_schedule.py::test_feed_calle"
+            "r_errors tests/test_catalyst_schedule.py::test_feed_count_contract tests/test_ca"
+            "talyst_schedule.py::test_feed_daily_bar_wall tests/test_catalyst_schedule.py::te"
+            "st_feed_filing_clocks_and_items tests/test_catalyst_schedule.py::test_feed_optio"
+            "nal_acceptance_and_vintage tests/test_catalyst_schedule.py::test_feed_plan_and_b"
+            "ar_instants tests/test_catalyst_schedule.py::test_feed_seal_before_count tests/t"
+            "est_catalyst_schedule.py::test_schedule_seal_before_collect tests/test_dual_mach"
+            "ine_remote.py::test_remote_profiles_exclude_openclaw_from_default_grants tests/t"
+            "est_e2e_1000rpm_ecosystem_resolution.py::test_tier1_f6_mcp_smoke_cli_returns_11_"
+            "tools_and_fail_closed 'tests/test_execution_pyramid_protection.py::test_partial_"
+            "ioc_double_refusal_exits_only_free_inventory[False-False-throttled]' 'tests/test"
+            "_execution_pyramid_protection.py::test_partial_ioc_double_refusal_exits_only_fre"
+            "e_inventory[False-True-throttled]' 'tests/test_execution_pyramid_protection.py::"
+            "test_partial_ioc_double_refusal_exits_only_free_inventory[True-False-throttled]'"
+            " 'tests/test_execution_pyramid_protection.py::test_partial_ioc_double_refusal_ex"
+            "its_only_free_inventory[True-True-throttled]' tests/test_formal_and_evals.py::te"
+            "st_catalyst_structured_output tests/test_formal_and_evals.py::test_deterministic"
+            "_inspect_scores_require_literal_bound_pass tests/test_hypothesis_stateful_invari"
+            "ants.py::TestBankedApiPoolLedgerStateMachine::runTest tests/test_hypothesis_stat"
+            "eful_invariants.py::TestDetPreGateAndTvAlertStateMachine::runTest tests/test_hyp"
+            "othesis_stateful_invariants.py::TestImmutableRiskKernelStateMachine::runTest tes"
+            "ts/test_item1184_scan_generation.py::test_live_add_evidence tests/test_item1184_"
+            "scan_generation.py::test_live_add_final_check tests/test_item1184_scan_generatio"
+            "n.py::test_live_cta_resume tests/test_item1184_scan_generation.py::test_live_ent"
+            "ry_status tests/test_item1184_scan_generation.py::test_live_queue_survives_rebui"
+            "ld tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse tes"
+            "ts/test_item1184_scan_generation.py::test_live_restart_drops_reverse tests/test_"
+            "item1184_scan_generation.py::test_live_restart_in_supervisor tests/test_item1184"
+            "_scan_generation.py::test_live_restart_opened_reverse tests/test_item1184_scan_g"
+            "eneration.py::test_live_reverse_evidence tests/test_item1184_scan_generation.py:"
+            ":test_live_reverse_final_check tests/test_item1184_scan_generation.py::test_live"
+            "_reverse_lineage_handoff tests/test_item1184_scan_generation.py::test_live_row_r"
+            "eplaced_during_sync tests/test_item1184_scan_generation.py::test_live_running_re"
+            "verse tests/test_item1184_scan_generation.py::test_live_signal_print tests/test_"
+            "item1184_scan_generation.py::test_live_startup_needs_both_reads tests/test_item4"
+            "25_option_a_observability_and_clean_install.py::test_edgar_testmodel_counts_one_"
+            "request_and_skips_provider_receipt tests/test_item425_option_a_observability_and"
+            "_clean_install.py::test_promptfoo_mixed_usage_round_trips_and_goes_stale tests/t"
+            "est_item425_option_a_observability_and_clean_install.py::test_promptfoo_mlflow_f"
+            "ailure_reaches_journal_with_suite_counts tests/test_item425_option_a_observabili"
+            "ty_and_clean_install.py::test_promptfoo_preflight_refuses_unfunded_runs_and_offl"
+            "ine_never_publishes tests/test_item827_google_meter_and_jobs.py::test_promptfoo_"
+            "job_refuses_before_the_google_provider_or_ledger tests/test_item827_promptfoo_go"
+            "ogle_pool.py::test_google_promptfoo_refuses_proxy_even_with_fallback_disabled te"
+            "sts/test_item827_promptfoo_google_pool.py::test_thinking_tokens_are_counted_as_o"
+            "utput tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zer"
+            "o tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallbac"
+            "k_opt_in_drives_guard_deterministically tests/test_item851_trim_close.py::test_f"
+            "unded_restart_above_peak_trigger tests/test_item851_trim_close.py::test_funded_r"
+            "estart_closed_reverse tests/test_item851_trim_close.py::test_funded_restart_new_"
+            "flip tests/test_item851_trim_close.py::test_funded_restart_rebuild tests/test_it"
+            "em851_trim_close.py::test_funded_reverse_origin_on_handoff tests/test_item851_tr"
+            "im_close.py::test_funded_reverse_rebuild tests/test_item851_trim_close.py::test_"
+            "funded_unreadable_reverse_state tests/test_item851_trim_close.py::test_live_rest"
+            "art_after_read_fault tests/test_item851_trim_close.py::test_live_restart_boundar"
+            "ies tests/test_item851_trim_close.py::test_live_restart_print_after_recovery tes"
+            "ts/test_item960_pending_entry.py::test_another_sale_waits_for_the_lost_one tests"
+            "/test_item960_pending_entry.py::test_answers_in_time_change_nothing tests/test_i"
+            "tem960_pending_entry.py::test_every_order_has_an_id_of_our_own tests/test_item96"
+            "0_pending_entry.py::test_exit_after_a_lost_partial_sale tests/test_item960_pendi"
+            "ng_entry.py::test_exit_does_not_wait_for_a_lost_stop tests/test_item960_pending_"
+            "entry.py::test_exit_that_arrived_is_not_sent_again tests/test_item960_pending_en"
+            "try.py::test_exit_that_did_not_arrive_goes_again_under_its_id tests/test_item960"
+            "_pending_entry.py::test_full_sale_after_a_lost_partial_one tests/test_item960_pe"
+            "nding_entry.py::test_look_up_without_a_slot_is_no_answer tests/test_item960_pend"
+            "ing_entry.py::test_lost_cancel_is_read_back tests/test_item960_pending_entry.py:"
+            ":test_lost_cancel_of_the_stop_before_an_exit tests/test_item960_pending_entry.py"
+            "::test_lost_entry tests/test_item960_pending_entry.py::test_lost_first_stop test"
+            "s/test_item960_pending_entry.py::test_lost_full_sale_and_the_next_price tests/te"
+            "st_item960_pending_entry.py::test_lost_full_sale_at_the_close tests/test_item960"
+            "_pending_entry.py::test_lost_full_sale_goes_again_for_what_is_still_held tests/t"
+            "est_item960_pending_entry.py::test_lost_partial_sale_and_the_next_passes tests/t"
+            "est_item960_pending_entry.py::test_lost_raise_of_a_stop tests/test_item960_pendi"
+            "ng_entry.py::test_lost_replacement_is_looked_up_under_both_ids tests/test_item96"
+            "0_pending_entry.py::test_lost_replacement_of_a_waiting_entry tests/test_item960_"
+            "pending_entry.py::test_lost_resize_of_a_trailing_stop tests/test_item960_pending"
+            "_entry.py::test_next_try_of_an_exit_has_the_current_price tests/test_item960_pen"
+            "ding_entry.py::test_no_other_sale_while_a_full_one_gets_no_answer tests/test_ite"
+            "m960_pending_entry.py::test_one_broken_lane_ends_only_its_own_step tests/test_it"
+            "em960_pending_entry.py::test_only_a_failed_connect_is_a_clear_not_sent tests/tes"
+            "t_item960_pending_entry.py::test_refused_duplicate_is_the_order_itself tests/tes"
+            "t_item960_pending_entry.py::test_restart_while_an_exit_is_unknown tests/test_ite"
+            "m960_pending_entry.py::test_silence_about_a_partial_sale_ends_after_ten_seconds "
+            "tests/test_item960_pending_entry.py::test_stop_fills_while_its_replacement_is_un"
+            "known tests/test_item960_pending_entry.py::test_throttled_entry_frees_its_name t"
+            "ests/test_item960_pending_entry.py::test_throttled_entry_waits_for_the_next_scan"
+            " tests/test_item960_pending_entry.py::test_throttled_stop_is_not_sent_again_in_t"
+            "he_same_pass tests/test_item960_pending_entry.py::test_time_counts_from_the_last"
+            "_try_of_the_library tests/test_item960_pending_entry.py::test_two_lost_legs_of_a"
+            "_reverse tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispat"
+            "ch tests/test_mcp_server.py::test_manifests_ranking tests/test_mcp_server.py::te"
+            "st_mcp_watchlist_tv_sync tests/test_mcp_server.py::test_read_only_stdio_omits_th"
+            "e_stager_server_side tests/test_mcp_server.py::test_readonly_entry_registers_exa"
+            "ctly_two_tools_and_keeps_eleven_stdio tests/test_prompt_cache_bank.py::test_dspy"
+            "_gepa_bounded_sources_and_operational_timestamps tests/test_prompt_cache_bank.py"
+            "::test_paid_dspy_builder_absent_and_fable_plan_refused tests/test_promptfoo_live"
+            ".py::test_promptfoo_refuses_live_anthropic_and_checks_offline_budget_and_mlflow "
+            "tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero_auto_slugs t"
+            "ests/test_promptfoo_live.py::test_w44b_neon_budget3072_and_anthropic_4096_and_fl"
+            "ash38_retired tests/test_promptfoo_live.py::test_w44b_promptfoo_omniroute_direct"
+            "_env_and_auto_fable_rejection tests/test_promptfoo_live.py::test_w45c_edgar_neon"
+            "_5120_thinking_budget_and_promptfoo_live_configs_hardened tests/test_provenance_"
+            "and_ducklake.py::test_lake_rescores_after_another_study_appends tests/test_tv_pi"
+            "ne_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_math_to_immutable"
+            "_risk_kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_v6_com"
+            "panion_contract_loc_plots_and_alerts tests/test_tv_publisher_contracts.py::test_"
+            "fixture_payloads_validate_and_fail_closed_under_jsonschema tests/test_tv_publish"
+            "er_contracts.py::test_governed_schemas_are_valid_draft_2020_12_with_model_parity"
+            " tests/test_tv_publisher_contracts.py::test_nested_nullability_drift_is_rejected"
+            "_by_shape_parity tests/test_tv_publisher_integration.py::test_publisher_has_no_d"
+            "ecision11_intake tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_d"
+            "irect_google_plan_enforces_key_and_endpoint_isolation tests/test_w38_omniroute_1"
+            "3key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_famil"
+            "ies tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_live_e"
+            "ndpoints_without_probing_any_port tests/test_w40_post429_catalyst_omniroute_and_"
+            "neon8192.py::test_catalyst_refuses_live_reflection_and_reports_offline_evidence_"
+            "for_three_families tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::te"
+            "st_legacy_transport_refused_and_offline_iterable_models_keep_api_base tests/test"
+            "_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_catalog_valid"
+            "ates_plans_without_paid_lm_builders tests/test_w42_tiers_review_policy.py::test_"
+            "dspy_cache_ttl_rejects_opaque_nested_and_cyclic_settings tests/test_w42_tiers_re"
+            "view_policy.py::test_dspy_review_limits_and_effort tests/test_w42_tiers_review_p"
+            "olicy.py::test_retained_decimal_meter_token_guards_and_ast_hygiene tests/test_w5"
+            "0_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_is_refused_without"
+            "_a_paid_builder tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_go"
+            "ogle_dspy_has_no_live_builder_or_budget_callback tests/test_w61_pine_isticks_gua"
+            "rd.py::test_display_alerts_require_confirmed_bars tests/test_w61_pine_isticks_gu"
+            "ard.py::test_w61_pine_isticks_guards_request_volume_delta_and_request_security t"
+            "ests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m_1d_an"
+            "d_tick_htf_inputs tests/test_w63_zero_self_invention_provenance_gate.py::test_w6"
+            "3_constitutional_agents_md_and_review_md_codify_provenance_law tests/test_w63_ze"
+            "ro_self_invention_provenance_gate.py::test_w63_live_repo_zero_self_invention_pro"
+            "venance_gate_passes tests/test_w63_zero_self_invention_provenance_gate.py::test_"
+            "w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate tests/"
+            "test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr"
+            "_review_frameworks_blocked_in_deps tests/test_w63_zero_self_invention_provenance"
+            "_gate.py::test_w63_negative_invalid_how_own_logic_and_missing_adr_fail_gate test"
+            "s/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_sy"
+            "nthetic_file_fails_gate tests/test_w63_zero_self_invention_provenance_gate.py::t"
+            "est_w7_r6_p1_5_executable_init_py_rhs_and_annotation_cannot_bypass_provenance te"
+            "sts/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_6_non_ascii_a"
+            "nd_quoted_tracked_paths_discovered_via_nul_delimited_git tests/test_w63_zero_sel"
+            "f_invention_provenance_gate.py::test_w7_r6_p1_7_pr_review_firewall_blocks_build_"
+            "system_requires_and_workflow_run_steps tests/test_w63_zero_self_invention_proven"
+            "ance_gate.py::test_w7_r6_p2_5_base_debt_register_retrieval_failure_fails_closed "
+            "tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_d_boilerpla"
+            "te_init_blocks_arbitrary_subscripts_and_shadowed_typing tests/test_w63_zero_self"
+            "_invention_provenance_gate.py::test_w7_r7_p1_e_workflow_run_firewall_does_not_tr"
+            "uncate_at_quoted_hash tests/test_w63_zero_self_invention_provenance_gate.py::tes"
+            "t_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_lf_paths tests/test_w63_zero"
+            "_self_invention_provenance_gate.py::test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix"
+            "_does_not_hide_pr_agent tests/test_w89_upstream_discovery_and_promotion_sota.py:"
+            ":TestLivePromotionStateMachine::runTest tests/test_w89_upstream_discovery_and_pr"
+            "omotion_sota.py::test_compute_causal_market_regime_prefix_non_lookahead tests/te"
+            "st_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_ano"
+            "malies_rejects_bad_inputs tests/test_w89_upstream_discovery_and_promotion_sota.p"
+            "y::test_detect_skchange_regime_anomalies_stationary_and_shift tests/test_w89_ups"
+            "tream_discovery_and_promotion_sota.py::test_discovery_bar_schema_and_causal_vali"
+            "dation_pass tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discov"
+            "ery_validate_causal_bars_rejects_invalid_frames tests/test_w89_upstream_discover"
+            "y_and_promotion_sota.py::test_live_promotion_paper_to_promoted_to_demoted_livene"
+            "ss tests/test_w89_upstream_discovery_and_promotion_sota.py::test_river_adwin_det"
+            "ects_step_shift_and_ignores_stationary tests/test_w89_upstream_discovery_and_pro"
+            "motion_sota.py::test_ruptures_pelt_threshold_parity_short_and_shifted tests/test"
+            "_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuses_missing_run_id"
+            " tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_run_prices_boundar"
+            "y_without_dispatch tests/test_wave24_frontier_metering_edgar_rag.py::test_edgar_"
+            "daily_limit_and_promptfoo_http_guard_prevent_dispatch tests/test_wave24_frontier"
+            "_metering_edgar_rag.py::test_pinned_pricing_cannot_be_overridden tests/test_wave"
+            "24_frontier_metering_edgar_rag.py::test_projected_spend_rejects_invalid_token_co"
+            "unts tests/test_wave27_banked_api_sota_workloads.py::test_fable_is_prohibited_re"
+            "gardless_of_utilization tests/test_wave27_banked_api_sota_workloads.py::test_lau"
+            "nch_template_must_bind_its_target_and_required_arguments tests/test_wave27_banke"
+            "d_api_sota_workloads.py::test_w115_p2_shared_credit_ceiling_fails_closed_in_both"
+            "_orders tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_j"
+            "sonschema_rejects_governance_drift tests/test_wave27_lane_upstream_wiring.py::te"
+            "st_lane_upstream_contract_passes_draft_2020_12_jsonschema tests/test_wave37_unif"
+            "ied_diff_eval_corpus.py::test_w4_sentinel_standalone_carbon_pr_review_requires_8"
+            "192_floor tests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surf"
+            "aces_are_absent tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_6"
+            "12_stops_and_risk_kernel_digest tests/test_wave6_sentinel_r1_12_p1_closure.py::t"
+            "est_w6_r2_p1_01_schedule_and_space_iso_preserve_exact_ns tests/test_wave6_sentin"
+            "el_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_sch"
+            "edule_before_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p"
+            "1_04_shared_accession_dilution_veto_is_order_invariant tests/test_wave6_sentinel"
+            "_r1_12_p1_closure.py::test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotat"
+            "ion_bypass tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_f"
+            "ractional_ns_and_lowercase_t_reject_lookahead tests/test_wave6_sentinel_r1_12_p1"
+            "_closure.py::test_w6_r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_bef"
+            "ore_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_"
+            "p2_01_malformed_double_colon_and_whitespace_never_collect tests/test_wave6_senti"
+            "nel_r1_12_p1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_p"
+            "ython_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_0"
+            "1_load_sec_catalyst_schedule_preserves_exact_ns_acceptance tests/test_wave6_sent"
+            "inel_r1_12_p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_sti"
+            "ll_blocks tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute"
+            "_precision_iso_parses_in_python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1"
+            "_closure.py::test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polar"
+            "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_polars_"
+            "rejects_leap_second_and_ns_overflow_years tests/test_wave6_sentinel_r1_12_p1_clo"
+            "sure.py::test_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_pytho"
+            "n_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_pol"
+            "ars_clamps_typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_"
+            "12_p1_closure.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not"
+            "_crash"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "b435f829e2449657866c290ba7e3ce34dbc3e5b82829df962dea49a5137de541",
-        "delta_pairs_sha256": "0ee1e23aa250d0d7dfdcf27261e359ef6207c8da519ffbf88efafe69347f981f",
+        "junit_xml_sha256": "26e4ca1758be9b0fa150dc97a7f176e4dc3ce1674a2c29de6d3108dfda248c3f",
+        "delta_pairs_sha256": "c29129e3e1780b6d6496edc188da85a1063172b31568ee996fc1564b4a5ed170",
     },
-    "pair_count": 10864,
-    "pairs_sha256": "9ec522f39467592cefdd0366a5bccab3173846fee7d33e832584725776f62b43",
-    "provenance_sha256": "fc3b2250d5777d51f6e142c758c218e03e55d8358fed5d09aabdb0b03d868583",
+    "pair_count": 11198,
+    "pairs_sha256": "2c0eaa124a5c4419cd2e30274124d3362b74669da4da1c0715598849279c4faf",
+    "provenance_sha256": "5a3ea81dad560695413457871e2b4f189ae2686f94c4ad9eace5c67abd6b3bd2",
 }
 
 

@@ -102,6 +102,7 @@ from tier0_sota.live.paper_farm import (
     AlpacaPaperLane,
     EntryAuthority,
     ExtendedHoursStopSupervision,
+    OrderUnconfirmed,
     PaperCancelOutcome,
     PaperFarmCoordinator,
     PaperLaneEntryPlan,
@@ -1513,6 +1514,11 @@ def reconcile_pending_entry_repeg(
             return "ORDER_MISSING"
         raise
     status = _enum_text(getattr(order, "status", ""))
+    if status == "replaced" and (successor := getattr(order, "replaced_by", None)):
+        # The answer to a re-peg was lost, but the broker made it: that was one of the steps.
+        repeg.broker_order_id, repeg.last_repeg_mono = str(successor), now_m
+        repeg.repeg_count += 1
+        return "REPEGGED"
     if repeg.supervises_ttl and str(getattr(order, "id", "")) != str(repeg.broker_order_id):
         return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch, "ORDER_UNCONFIRMED")
     if repeg.supervises_ttl and status in TERMINAL:
@@ -1775,6 +1781,8 @@ def reconcile_pending_entry_repeg(
         replaced = repeg.lane.broker_replace(
             repeg.broker_order_id, ReplaceOrderRequest(limit_price=float(target_limit))
         )
+    except OrderUnconfirmed:
+        return "ORDER_UNCONFIRMED"
     except APIError as exc:
         if repeg.lane.environment == "PAPER" and exc.status_code == 422:
             # A refused PATCH does not retire a resting entry or advance the price ladder.
@@ -9663,6 +9671,18 @@ class Guard:
         preserve_working_stops = bool(
             self.deferred_residual_exit and not force_exit and not self.adverse_below_entry_cut
         )
+        base_id = f"{_HARNESS_EXIT_PREFIX}{self._order_id_stem()}"
+        # A full end-of-day sale is this exit, and its stops are gone: it goes again at once.
+        whole = session == "RTH" and self.regt_trim_target_qty == 0
+        try:
+            lost_key = (self.symbol, OrderSide(exit_side), False)
+            if (lost_id := self.lane.lost_order(lost_key, base_id, whole)) and not whole:
+                raise OrderUnconfirmed(f"{lost_id} can still arrive")
+        except OrderUnconfirmed as exc:
+            # No exit can go yet, so its first step, the cancel of the stop, does not go either.
+            self._note_exit_act()
+            self._note_protection_fault("EXIT_WAITS_FOR_LOST_SALE", exc)
+            return
         if self.ended_reads_session != session:
             # Item 835: the session changed since the last run (or this is the first run): what
             # was read as ended is read once more before it is relied on again.
@@ -9766,7 +9786,6 @@ class Guard:
         if not self._synthetic_parent and self.child and self.child.status.value == "filled":
             return  # The stop leg of this entry sold it.
         collar_base = profile.limit_collar_pct if session != "RTH" else RTH_ENTRY_COLLAR_PCT
-        base_id = f"{_HARNESS_EXIT_PREFIX}{self._order_id_stem()}"
         max_orders = MAX_SUPERVISED_EXIT_ATTEMPTS + CLOSE_RUNG_MAX_ATTEMPTS
         attempt = 0
         rejected = 0
@@ -10190,6 +10209,7 @@ class Guard:
                 "EXIT_ESCALATED_CLOSE_POSITION",
                 f"{exit_client_id}: {attempt} spent exit orders, {refusals} refusals",
             )
+        exit_client_id = lost_id or exit_client_id
         exit_req: LimitOrderRequest | MarketOrderRequest
         exit_order_type: str
         exit_record_price: float
@@ -10237,7 +10257,8 @@ class Guard:
                         EXIT_REFUSAL_BACKOFF_MAX_SECS,
                         float(2 ** min(self.exit_refusal_count, 6)),
                     )
-            self._note_protection_fault(f"EXIT_REFUSED_HTTP_{status_code}", exc)
+            code = f"EXIT_REFUSED_HTTP_{status_code}" if status_code else "EXIT_UNCONFIRMED"
+            self._note_protection_fault(code, exc)
             return
         self.last_exit_submit_mono = time.monotonic()
         # A partial acknowledgement says nothing about the remaining reservation.
@@ -12229,6 +12250,8 @@ def _note_stop_fault(
     opposite_side_resting: bool = False,
 ) -> str:
     """Count a refused stop order, back the guard off and return the action tag."""
+    if isinstance(exc, OrderUnconfirmed):
+        return "STOP_UNCONFIRMED"  # Nobody refused it: the next pass looks it up, without a wait.
     guard.stop_attach_fault_count += 1
     lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
     msg = str(exc).lower()
@@ -15462,7 +15485,8 @@ def _reconcile_regt_split_cover(
             except NotImplementedError:
                 pass
             except APIError as exc:
-                if lane.environment == "PAPER" and exc.status_code != 404:
+                lost = isinstance(exc, OrderUnconfirmed)
+                if lost or (lane.environment == "PAPER" and exc.status_code != 404):
                     _stop_patch_current(guard, trail_stop, now_s=now_s)
                     _clear_regt_trim_target(guard)
                     return f"REGT_TRIM_REPLACE_DEFERRED_{exc.status_code}", False
@@ -16004,6 +16028,8 @@ def reconcile_eod_regt_trims(
                     )
                 )
                 continue
+            if not guard.triggered and lane.sale_open(sym, OrderSide(exit_side)):
+                has_harness_exit = True  # no other sale can go yet, so no stop is touched for one
             if has_harness_exit:
                 account_inputs.append(
                     conviction.AccountRegTPositionInput(
@@ -16235,6 +16261,11 @@ def reconcile_eod_regt_trims(
                 )
                 try:
                     submitted_flat = lane.broker_submit(flat_req, intent="PROTECTIVE")
+                except OrderUnconfirmed as exc:
+                    # It can be at the broker: the exit stays on and repeats it under its id.
+                    guard._note_protection_fault("REGT_TRIM_SALE_UNCONFIRMED", exc)
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_SALE_UNCONFIRMED")
+                    continue
                 except APIError as exc:
                     guard.reverse_flatten = False
                     guard.triggered = False
@@ -17005,6 +17036,9 @@ def _pyramid_reconcile(
                 sym,
                 type(exc).__name__ if lane.environment == "PAPER" else exc,
             )
+            if isinstance(exc, OrderUnconfirmed) or getattr(exc, "status_code", None) == 429:
+                # Neither is a refused stop, so neither leads to the sale on the third try.
+                return book, fault
         else:
             if _order_status_text(response) == "rejected":
                 guard.pyramid_protective_cid = None

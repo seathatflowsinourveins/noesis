@@ -19,13 +19,13 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, TypedDict
@@ -800,6 +800,14 @@ def _entry_refusal_http(exc: APIError) -> int | None:
     if exc.status_code in (403, 422) and "client_order_id must be unique" not in str(exc).lower():
         return exc.status_code
     return None
+
+
+# An order that the broker does not have this long after it was sent does not arrive any more.
+ORDER_ARRIVAL_SECS = 10.0
+
+
+class OrderUnconfirmed(APIError, TimeoutError):  # noqa: N818 - neither done nor refused
+    """What became of an order call is not known, or an earlier one has to be settled first."""
 
 
 EntryAuthority = Literal["AUTONOMOUS", "OWNER_LINEAGE", "OPERATOR_CONFIRMED"]
@@ -7767,6 +7775,9 @@ class AlpacaPaperLane:
     margin_snapshot_at: datetime | None = None
     # Advance before dispatch: a lost or rejected reply also invalidates an earlier snapshot.
     broker_mutation_attempts: int = field(default=0, init=False, repr=False, compare=False)
+    # Orders of unknown outcome, by (symbol, side, is a stop) or the id of the order to replace:
+    # the own id each was sent under, and when.
+    unsettled_orders: dict[Any, tuple[str, float]] = field(default_factory=dict, init=False)
     _last_response: _TradingResponse | None = field(default=None, init=False)
     _order_response: _TradingResponse | None = field(default=None, init=False)
     _last_limit_mismatch: _TradingResponse | None = field(default=None, init=False)
@@ -8243,6 +8254,78 @@ class AlpacaPaperLane:
         finally:
             self.symbol_lock.release(symbol, self.account)
 
+    def _look_up(self, name: str, key: Any, is_exit: bool = True) -> Any:
+        """One order read that takes a slot. ``None`` is the broker's clear "no such order"."""
+        with self._budget_lock:
+            # Never behind the last slot: the caller's clock can be ahead of the host's.
+            now_s = max([time.time(), *self.rate_budget._timestamps])
+            if not self.rate_budget.try_consume(now_s, is_exit=is_exit):
+                raise OrderUnconfirmed(f"No read slot to look up {key}")
+        try:
+            return getattr(self.trading_client, name)(key)
+        except (APIError, OSError) as exc:
+            if getattr(exc, "status_code", None) == 404:
+                return None
+            raise OrderUnconfirmed(f"No answer to the look-up of {key}: {exc}") from exc
+
+    def _find_replacement(self, cid: str, old_id: Any) -> Any | None:
+        if (found := self._look_up("get_order_by_client_id", cid)) is not None:
+            return found
+        successor = getattr(self._look_up("get_order_by_id", old_id), "replaced_by", None)
+        return self._look_up("get_order_by_id", successor) if successor else None
+
+    def lost_order(self, key: Any, own_id: str = "", whole: bool = False) -> str:
+        """The own id of an order of unknown outcome that can still arrive, else ``""``.
+
+        Raises without an answer, and once for an order that was found: position and open orders
+        have to be read again. After 10 s of silence a stop goes under its lost id and a sale
+        goes, but a ``whole`` one waits. Ids that start with ``own_id`` the caller looks up.
+        """
+        lost, sent = self.unsettled_orders.get(key, ("", 0.0))
+        if not lost or (own_id and lost.startswith(own_id)):
+            return ""
+        late = time.monotonic() - sent >= ORDER_ARRIVAL_SECS
+        try:
+            found = self._look_up("get_order_by_client_id", lost)
+        except OrderUnconfirmed:
+            if whole or not late:
+                raise
+            return lost if key[2] else ""
+        if found is None and (whole or not late):
+            return lost
+        del self.unsettled_orders[key]
+        if found is not None and (
+            found.status.value not in _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES
+            or float(found.filled_qty)
+        ):
+            raise OrderUnconfirmed(f"{lost} is at the broker")
+        return ""
+
+    def sale_open(self, symbol: str, side: OrderSide) -> bool:
+        """Whether a sale (a cover of a short) of unknown outcome can still arrive."""
+        try:
+            return bool(self.lost_order((symbol, side, False)))
+        except OrderUnconfirmed:
+            return True
+
+    def _settle(self, exc: Any, find: Callable[[], Any], key: Any = None, lost: Any = None) -> Any:
+        """The order behind a call that got no clear answer. A refusal is raised as it came."""
+        refused = isinstance(exc, APIError) and (exc.status_code or 0) < 500
+        if refused and "client_order_id must be unique" not in str(exc).lower():
+            raise exc
+        # Only a connection that was never made (urllib3 names it so) is a clear "not sent".
+        kinds = {c.__name__ for arg in exc.args for c in type(getattr(arg, "reason", 0)).__mro__}
+        if "ConnectTimeoutError" not in kinds:
+            if key is not None:
+                self.unsettled_orders[key] = lost
+            with suppress(OrderUnconfirmed):
+                if (found := find()) is not None:
+                    self.unsettled_orders.pop(key, None)
+                    return found
+        raise OrderUnconfirmed(
+            str(exc), None if refused else getattr(exc, "_http_error", None)
+        ) from exc
+
     def broker_submit(
         self,
         request: Any,
@@ -8274,12 +8357,27 @@ class AlpacaPaperLane:
             live_max_notional_pct=live_max_notional_pct,
             symbol_quality_tier=symbol_quality_tier,
         )
+        request.client_order_id = cid = request.client_order_id or str(uuid4())
+        slot = None
+        if intent == "PROTECTIVE":
+            stop = getattr(request, "stop_price", None) or getattr(request, "stop_loss", None)
+            slot = (request.symbol, request.side, bool(stop))
+            if (lost_id := self.lost_order(slot, cid)) and not stop:
+                raise OrderUnconfirmed(f"{lost_id} can still arrive")
+            # A stop goes under the lost one's id: the broker takes an own id only once.
+            request.client_order_id = cid = lost_id or cid
+        sent = time.monotonic()
         try:
             self.broker_mutation_attempts += 1
             order = self.trading_client.submit_order(request)
-        except APIError as exc:
-            self._count_order_call_refusal("submit", exc)
-            if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
+        except (APIError, OSError) as exc:
+            code = None
+            if isinstance(exc, APIError):
+                self._count_order_call_refusal("submit", exc)
+                code = 429 if exc.status_code == 429 else _entry_refusal_http(exc)
+                if exc.status_code == 504:
+                    sent = time.monotonic()  # the answer to the last of the library's own tries
+            if journaled_entry and intent in _ENTRY_INTENTS and code:
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
                 with (
@@ -8307,7 +8405,9 @@ class AlpacaPaperLane:
                         self.account,
                         code,
                     )
-            raise
+            find = partial(self._look_up, "get_order_by_client_id", cid, slot is not None)
+            order = self._settle(exc, find, slot, (cid, sent))
+        self.unsettled_orders.pop(slot, None)
         self._remember_entry_group_id(
             request, order, intent=intent, journaled_entry=journaled_entry
         )
@@ -8371,27 +8471,40 @@ class AlpacaPaperLane:
     ) -> Any:
         """Choke point: the only place this lane replaces a working order."""
         self._authorize_broker_mutation(intent)
+        key = str(order_id)
+        if (lost := self.unsettled_orders.get(key)) and (
+            found := self._find_replacement(lost[0], order_id)
+        ):
+            return found
+        request.client_order_id = cid = request.client_order_id or str(uuid4())
         self.broker_mutation_attempts += 1
         try:
             return self.trading_client.replace_order_by_id(order_id, request)
-        except APIError as exc:
-            self._count_order_call_refusal("replace", exc)
-            raise
+        except (APIError, OSError) as exc:
+            if isinstance(exc, APIError):
+                self._count_order_call_refusal("replace", exc)
+            return self._settle(exc, partial(self._find_replacement, cid, order_id), key, (cid, 0))
 
     def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
         """Choke point: the only place this lane cancels one order."""
         self._authorize_broker_mutation(intent)
         self.broker_mutation_attempts += 1
+
+        def ended() -> Any | None:
+            order = self._look_up("get_order_by_id", order_id)
+            done = _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES | {"filled", "pending_cancel"}
+            return order if order is not None and order.status.value in done else None
+
         try:
             return self.trading_client.cancel_order_by_id(order_id)
-        except APIError as exc:
-            if not (
+        except (APIError, OSError) as exc:
+            if isinstance(exc, APIError) and not (
                 self.environment == "PAPER"
                 and exc.status_code == 422
                 and _DEFER_CANCEL_422_REFUSAL_COUNT.get()
             ):
                 self._count_order_call_refusal("cancel", exc)
-            raise
+            self._settle(exc, ended)
 
     def _record_paper_cancel_outcome(self, outcome: PaperCancelOutcome) -> PaperCancelOutcome:
         self.cancel_outcomes.pop(outcome.order_id, None)

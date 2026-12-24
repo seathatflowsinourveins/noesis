@@ -15140,8 +15140,8 @@ def test_existing_native_cover_clears_stop_attach_backoff(tmp_path: Path, client
     farm, _lane = _live_farm(tmp_path, sim)
     guards: dict[str, execution.Guard] = {}
     (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
-    sim.fail_next("submit_order", 500)
-    assert _cover(farm, guards, "OVERNIGHT") == [f"{_LIVE_ACCOUNT}:AMD:FAULT_HTTP_500"]
+    sim.fail_next("submit_order", 403)  # W-1650: a 500 is no refusal, so it sets no back-off
+    assert _cover(farm, guards, "OVERNIGHT") == [f"{_LIVE_ACCOUNT}:AMD:FAULT_HTTP_403"]
     assert guard.stop_attach_fault_count == 1 and guard.next_stop_attach_mono > 0
 
     # Coverage appeared at the broker while the guard was backing off.
@@ -15249,14 +15249,16 @@ def test_duplicate_client_id_is_not_a_flat_or_rejected_lifecycle(tmp_path: Path)
         limit_price=55,
         client_order_id="already-at-broker",
     )
-    sim.submit_order(request)
-    with pytest.raises(APIError, match="client_order_id must be unique"):
-        lane.submit_guarded_entry(
-            symbol="SOXS",
-            side="LONG",
-            ref_price=Decimal("55"),
-            client_order_id="already-at-broker",
-        )
+    there = sim.submit_order(request)
+    # W-1650: the broker refuses only the id. The order behind it is looked up and is the entry.
+    result = lane.submit_guarded_entry(
+        symbol="SOXS",
+        side="LONG",
+        ref_price=Decimal("55"),
+        client_order_id="already-at-broker",
+    )
+    assert result is not None and result["broker_order_id"] == str(there.id)
+    assert len(sim.inspect_orders("open", "SOXS")) == 1
     assert _open_ledger_rows(lane) == 1
     assert lane.symbol_lock.snapshot() == {"SOXS": lane.account}
 
@@ -15456,8 +15458,9 @@ def test_single_guard_fault_does_not_stop_other_symbols(tmp_path: Path) -> None:
         scan_doc=_scan_with_movers("MU"),
         script={2: nvda_replace_fails_twice, 3: others_carry_on, 4: broker_answers_again},
     )
-    assert seen["faults"] == [("SUPERVISION_ERROR_APIERROR", 1), ("SUPERVISION_ERROR_APIERROR", 2)]
-    assert seen["nvda_fault_while_others_ran"] == "SUPERVISION_ERROR_APIERROR"
+    unknown = "SUPERVISION_ERROR_ORDERUNCONFIRMED"
+    assert seen["faults"] == [(unknown, 1), (unknown, 2)]
+    assert seen["nvda_fault_while_others_ran"] == unknown
     assert run.ctx.guards["AMD"].stop > seen["amd_stop"]
     assert _entry_submits(sims, "MU") == ["ok"]
     assert seen["after"][:2] == (None, 0) and seen["after"][2] > seen["nvda_stop"]
@@ -15501,7 +15504,7 @@ def test_single_guard_fault_does_not_stop_other_symbols(tmp_path: Path) -> None:
     live_guards["AMD"].fetch()
     assert live_guards["AMD"].protection_fault_code is None
     snapshot = live_guards["NVDA"].to_position_snapshot("RTH")
-    assert snapshot["protection_fault_code"] == "SUPERVISION_ERROR_APIERROR"
+    assert snapshot["protection_fault_code"] == unknown
     assert snapshot["protection_fault_count"] == 3
     # Three in a row alert; a spent exit ladder alerts at once (nothing is left to try).
     assert execution.protection_fault_alerts("SUPERVISION_ERROR_APIERROR", 2) is False
@@ -17011,7 +17014,7 @@ def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
         symbol="NVDA",
         side="LONG",
         client_order_id="cid-low",
-        broker_order_id=res["broker_order_id"],
+        broker_order_id=repeg.broker_order_id,  # the one that works, after three steps
         session="OVERNIGHT",
         initial_limit_price=Decimal("100.30"),
         current_limit_price=Decimal("100.30"),

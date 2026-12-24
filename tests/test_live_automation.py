@@ -7159,7 +7159,9 @@ def test_rth_stop_replace_http_422_and_404_reconcile_without_entry_fault(
             )
 
         def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
-            assert cid == "noesis-tv-soxl-race"
+            if cid != "noesis-tv-soxl-race":  # W-1650: the look-up of the replacement
+                response = SimpleNamespace(status_code=404)
+                raise APIError("not found", http_error=SimpleNamespace(response=response))
             return self._make_parent(self.child_terminal if self.child_filled else "new")
 
         def get_order_by_id(self, order_id: str, filter: Any = None) -> SimpleNamespace:
