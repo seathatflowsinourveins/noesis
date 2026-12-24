@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-24T14:27:37Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5134,6 +5134,52 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachin"
                 "e::runTest"
             ),
+            "tests/test_item1616_unread_quote.py::test_bad_time_and_preflight_wait",
+            "tests/test_item1616_unread_quote.py::test_confirmed_disconnect_and_connect_timeout",
+            "tests/test_item1616_unread_quote.py::test_drain_once_and_replay",
+            "tests/test_item1616_unread_quote.py::test_fault_window[429-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[429-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[429-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[429-True-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[500-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[500-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[500-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[500-True-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[503-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[503-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[503-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[503-True-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[599-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[599-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[599-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[599-True-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[600-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[600-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[600-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[600-True-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[broken-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[broken-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[broken-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[broken-True-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[timeout-False-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[timeout-False-True]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[timeout-True-False]",
+            "tests/test_item1616_unread_quote.py::test_fault_window[timeout-True-True]",
+            "tests/test_item1616_unread_quote.py::test_first_handoff_budget[account]",
+            "tests/test_item1616_unread_quote.py::test_first_handoff_budget[cycle]",
+            "tests/test_item1616_unread_quote.py::test_no_cached_null_for_second_execution",
+            "tests/test_item1616_unread_quote.py::test_one_clock_and_next_price[299.5]",
+            "tests/test_item1616_unread_quote.py::test_one_clock_and_next_price[340]",
+            "tests/test_item1616_unread_quote.py::test_only_book_where_main_stops[False-False]",
+            "tests/test_item1616_unread_quote.py::test_only_book_where_main_stops[False-True]",
+            "tests/test_item1616_unread_quote.py::test_only_book_where_main_stops[True-False]",
+            "tests/test_item1616_unread_quote.py::test_only_book_where_main_stops[True-True]",
+            "tests/test_item1616_unread_quote.py::test_orders_and_bad_prices_still_fail",
+            "tests/test_item1616_unread_quote.py::test_other_transport_faults_wait",
+            "tests/test_item1616_unread_quote.py::test_refusals_even_cut_off[False-False]",
+            "tests/test_item1616_unread_quote.py::test_refusals_even_cut_off[False-True]",
+            "tests/test_item1616_unread_quote.py::test_refusals_even_cut_off[True-False]",
+            "tests/test_item1616_unread_quote.py::test_refusals_even_cut_off[True-True]",
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
                 "odel_counts_one_request_and_skips_provider_receipt"
@@ -8852,14 +8898,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            ' && python -m pytest -p no:xdist -p no:cacheprovider --basetemp="$t" -q --tb=s'
+            'hort --junitxml="$D/item1616.xml" tests/test_item1616_unread_quote.py'
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "85d69356158fb420191fa3f32428444e474893ea5de364ccba62bffede3bf5a0",
+        "delta_pairs_sha256": "ee927746a79f0d370133ccd30cf570cddb168b4cf47524d61dcccd8e5e4d0a68",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10776,
+    "pairs_sha256": "859659eaf83b9639b9c6408eec1d43c0d5f8cb18d3b5d21c6c3c755dd924c4ef",
+    "provenance_sha256": "24395ad568c53d2def77a96c6247cccd01f3b950210793e70a05aeb5c5c97a03",
 }
 
 

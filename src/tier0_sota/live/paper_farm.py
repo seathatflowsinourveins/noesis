@@ -1488,6 +1488,7 @@ INTEGRITY_ERROR_PARK_REASON = "integrity_error_parked"
 # The ``paper_tca_fills.causal_quote_status`` of an owned fill recorded after the bounded wait for
 # a causal arrival quote ran out and the broker still holds none.
 MISSING_CAUSAL_QUOTE_AFTER_GRACE = "MISSING_CAUSAL_QUOTE_AFTER_GRACE"
+CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE = "CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE"
 
 # Item 1027: open fault reason when a broker fill remains unrecognized after attribution.
 UNRECOGNIZED_FILL_PARK_REASON = "unrecognized_fill"
@@ -9606,6 +9607,12 @@ class AlpacaPaperLane:
             record = record.model_copy(update={"execution_id": execution_id})
         if persist_tca_record_duckdb(self.duckdb_path, record, lock_attempts=lock_attempts):
             self.counters["fills"] += 1
+            if causal_quote_status == CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE:
+                key = "reconcile_unreadable_causal_quote_fills"
+                self.counters[key] = self.counters.get(key, 0) + 1
+                logging.getLogger(__name__).warning(
+                    "Recorded execution_id=%s (%s)", execution_id, causal_quote_status
+                )
         return record
 
     def _existing_tca_order_ids(self) -> set[str]:

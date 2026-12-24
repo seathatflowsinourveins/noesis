@@ -46,6 +46,7 @@ from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
     ADOPTED_EXTERNAL_RESIDUAL_STATUS,
     ALPACA_LANE_PROFILES,
+    CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE,
     IBKR_PAPER_ACCOUNT,
     INTEGRITY_ERROR_PARK_REASON,
     MISSING_CAUSAL_QUOTE_AFTER_GRACE,
@@ -90,7 +91,9 @@ from tier0_sota.live.scanner import (
     ExtremeMoverScanner,
     ObserverCycle,
     ObserverRequestException,
+    ObserverRequestNote,
     build_live_lane_preset_bundle,
+    observer_request_note,
 )
 from tier0_sota.tv.tickets import (
     _atomic_write_text,
@@ -1099,6 +1102,41 @@ def _unowned_verdict(
     return "foreign"
 
 
+class _PaperQuoteWindow(NamedTuple):
+    progress: bool
+    deadline: float
+
+
+def _unreadable_quote_fault(note: ObserverRequestNote, exc: ObserverRequestException) -> bool:
+    # A stall/reset in the status line can hide a refusal. Without headers require
+    # positive evidence that the connection failed before any reply.
+    _, _, response, fault = note[-1]
+    if fault is None:
+        if response is None or exc.response is not response:
+            return False
+    elif exc is not fault and exc.__cause__ is not fault:
+        return False
+    disconnected = type(exc).__name__ == "ConnectTimeout"
+    cause: BaseException | None = exc
+    blocked = {"SSLError", "ProxyError", "RetryError"}
+    while cause is not None:
+        if any(cls.__name__ in blocked for cls in type(cause).__mro__):
+            return False
+        code = _http_status_code(cause)
+        if code is not None and code != 429 and not 500 <= code <= 599:
+            return False
+        kind = f"{type(cause).__module__}.{type(cause).__name__}"
+        disconnected |= kind == "http.client.RemoteDisconnected"
+        disconnected |= isinstance(cause, ConnectionRefusedError)
+        cause = cause.__cause__ or cause.__context__
+    if not _is_transient_reconcile_observer_error(exc):
+        return False
+    if response is None:
+        return disconnected
+    code = response.status_code
+    return 200 <= code < 300 or code == 429 or 500 <= code <= 599
+
+
 def _build_exit_context_tuple(
     *,
     lane: AlpacaPaperLane,
@@ -1107,7 +1145,8 @@ def _build_exit_context_tuple(
     data: Any,
     synthetic: bool,
     lock_attempts: int | None = None,
-) -> tuple:
+    window: _PaperQuoteWindow | None = None,
+) -> tuple | _ExitContextDeferred:
     """Resolve decision benchmark and causal arrival midpoint for an owned exit order."""
     if synthetic:
         with open_bounded_duckdb(
@@ -1134,15 +1173,33 @@ def _build_exit_context_tuple(
     if decision is None or ref_ts is None or data is None:
         raise ValueError("Owned exit lacks a decision or arrival benchmark")
     session = engine.classify_us_equity_session_et(int(ref_ts.timestamp() * 1e9))
-    mid = midpoint_asof(
-        data,
-        order.symbol,
-        ref_ts,
-        allow_rth_trade_fallback=True,
-        rth_quote_lookback_secs=60,
-    )
+    note: ObserverRequestNote = []
+    token = observer_request_note.set(note) if window else None
+    unreadable = False
+    try:
+        mid = midpoint_asof(
+            data, order.symbol, ref_ts, allow_rth_trade_fallback=True, rth_quote_lookback_secs=60
+        )
+    except ObserverRequestException as exc:
+        if not window or not note or not _unreadable_quote_fault(note, exc):
+            raise
+        if not any(c.failure is exc for c in _mounted_observer_cycles(data)):
+            raise
+        started, deadline, _, _ = note[0]
+        if (
+            not window.progress
+            and min(deadline, window.deadline) - started < _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
+        ):
+            raise
+        _clear_handled_observer_failure(data, exc=exc)
+        if window.progress:
+            return _EXIT_CONTEXT_DEFERRED
+        unreadable, mid = True, None
+    finally:
+        if token is not None:
+            observer_request_note.reset(token)
     side = "LONG" if order.side.value == "buy" else "SHORT"
-    if mid is None:
+    if mid is None and not unreadable:
         oid = str(getattr(order, "id", "") or "")
         ref_iso = ref_ts.isoformat() if isinstance(ref_ts, datetime) else str(ref_ts)
         LOG.warning(
@@ -1173,7 +1230,7 @@ def _build_exit_context_tuple(
                 owner_cid=cid,
             ),
         )
-    return _OwnedExitContext(
+    return (_UnreadableQuote if unreadable else _OwnedExitContext)(
         (
             order.symbol,
             side,
@@ -1216,6 +1273,10 @@ class _OwnedExitContext(tuple):
         inst = super().__new__(cls, ctx)
         inst.owner_cid = owner_cid
         return inst
+
+
+class _UnreadableQuote(_OwnedExitContext):
+    causal_quote_status = CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
 
 
 class _OwnedExitMissingCausalQuoteContext(tuple):
@@ -1815,6 +1876,7 @@ def exit_context(
     mutate_counters: bool = True,
     group_owners: Mapping[str, str] | None = None,
     duckdb_lock_attempts: int | None = None,
+    window: _PaperQuoteWindow | None = None,
     return_deferred_sentinel: Literal[False] = False,
     return_parent_404_sentinel: Literal[False] = False,
 ) -> tuple | None: ...
@@ -1838,6 +1900,7 @@ def exit_context(
     mutate_counters: bool = True,
     group_owners: Mapping[str, str] | None = None,
     duckdb_lock_attempts: int | None = None,
+    window: _PaperQuoteWindow | None = None,
     return_deferred_sentinel: Literal[True],
     return_parent_404_sentinel: bool = False,
 ) -> (
@@ -1869,6 +1932,7 @@ def exit_context(
     mutate_counters: bool = True,
     group_owners: Mapping[str, str] | None = None,
     duckdb_lock_attempts: int | None = None,
+    window: _PaperQuoteWindow | None = None,
     return_deferred_sentinel: bool = False,
     return_parent_404_sentinel: bool = False,
 ) -> (
@@ -2203,6 +2267,7 @@ def exit_context(
                 data=data,
                 synthetic=use_synthetic,
                 lock_attempts=duckdb_lock_attempts,
+                window=window,
             )
         parent_ord = _fetch_nested_parent(str(ref_val))
         if parent_ord is _REPLACES_LOOKUP_DEFERRED:
@@ -2219,6 +2284,7 @@ def exit_context(
                 data=data,
                 synthetic=use_synthetic,
                 lock_attempts=duckdb_lock_attempts,
+                window=window,
             )
         if owner is not None:
             return owner
@@ -2254,6 +2320,7 @@ def exit_context(
                 data=data,
                 synthetic=False,
                 lock_attempts=duckdb_lock_attempts,
+                window=window,
             )
 
     order_cid = getattr(order, "client_order_id", None)
@@ -2392,6 +2459,7 @@ def exit_context(
                 data=data,
                 synthetic=True,
                 lock_attempts=duckdb_lock_attempts,
+                window=window,
             )
         if owner is not None:
             return owner
@@ -2416,6 +2484,7 @@ def exit_context(
                 data=data,
                 synthetic=True,
                 lock_attempts=duckdb_lock_attempts,
+                window=window,
             )
 
     ref_ts = _resolve_order_ref_ts(order, ancestor=ancestor, fallback_ts=order_ref_ts)
@@ -2615,6 +2684,7 @@ def exit_context(
             data=data,
             synthetic=link == "synthetic",
             lock_attempts=duckdb_lock_attempts,
+            window=window,
         )
     return _not_owned()
 
@@ -4563,6 +4633,10 @@ def reconcile_fills(
     cycle_causal_dropped = [0]
     unresolved_parked = unresolved_parked_initial
     prior_observer_failures = _snapshot_observer_failures(lane.trading_client, data)
+    run_time = _aware_utc_or_none(now_utc or datetime.now(UTC)) if paper_lane else None
+    limit = deadline_mono if deadline_mono is not None else float("inf")
+    if any(prior is not None for _, prior in prior_observer_failures.values()):
+        run_time = None
     # Fills of purged broker orders (404) seen since the last checkpoint. Every checkpoint writes
     # them as terminal rows in the transaction that moves the cursor past them; a pass that
     # raises before its next checkpoint leaves the cursor behind them, so they are seen again.
@@ -4719,14 +4793,25 @@ def reconcile_fills(
                     exit_ctx_cache_hit = oid_cache_key in exit_ctx_cache
                     if exit_ctx_cache_hit:
                         cached_ctx = exit_ctx_cache[oid_cache_key]
+                        if isinstance(cached_ctx, _UnreadableQuote):
+                            stopped_early = True
+                            break
                         exit_ctx_cache_hits += 1
                     else:
+                        window = None
+                        if run_time:
+                            progress = last_completed_fill is not None or pages_processed > 0
+                            tx = _aware_utc_or_none(fill.get("transaction_time"))
+                            grace = _OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS
+                            if progress or (tx and (run_time - tx).total_seconds() > grace):
+                                window = _PaperQuoteWindow(progress, limit)
                         try:
                             exit_ctx = exit_context(
                                 lane,
                                 order,
                                 decisions,
                                 data,
+                                window=window,
                                 parent_cache=parent_cache,
                                 max_lookups=None,
                                 max_candidate_lookups=per_order_candidate_cap,
@@ -5103,7 +5188,9 @@ def reconcile_fills(
                     )
                     last_completed_fill = fill
                     continue
-                if getattr(context, "causal_quote_status", None) is not None:
+                if getattr(context, "causal_quote_status", None) is not None and (
+                    not isinstance(context, _UnreadableQuote) or lane.counters["fills"] > initial
+                ):
                     lane.counters["reconcile_missing_causal_quote_fills"] = (
                         lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1
                     )
