@@ -3726,9 +3726,10 @@ class Guard:
     regime_flip_generations: int = 0
     regime_flip_since: datetime | None = None
     regime_flip_flatten: bool = False
-    # Item 1645: the last regime the scanner could confirm (None: none in this process), and
-    # where the flip stood when the scans it cannot confirm began.
-    regime_flip_known: int | None = None
+    # Item 1645: the last regime the scanner could confirm and the time of that scan (None: none
+    # in this process or since the session was closed), and where the flip stood when the scans
+    # it cannot confirm began.
+    regime_flip_known: tuple[int, datetime] | None = None
     regime_flip_unknown: _UnknownRegime | None = None
     trigger_cause: str = ""
     gain_protect_counted: bool = False
@@ -10415,12 +10416,14 @@ def apply_regime_flip_policy(
     flatten request alone is withdrawn with it, so the stop-coverage reconciler puts the
     resting stop back. A flatten set by the peak-climax reverse is never touched here.
 
-    With ``regime_known`` false (Item 1645) the market neither counts nor ends a flip. The
+    With ``regime_known`` false (Item 1645) the market neither counts nor ends a flip on paper.
+    A live lane ignores the argument and takes ``market_regime`` as it stands. On paper the
     name's own row, read in a neutral market, still counts. When it stops flipping, the guard
     goes back to where the last known scan left it, or to zero if the market had no part in
     that. In the first ``engine.REGIME_FLIP_MIN_SECONDS`` of unknown scans a row starts a flip
-    only if it would under the last known regime too. After them a count the row did not flip
-    for in the last scan begins again. An exit that was armed before stays armed.
+    only if it would under the last known regime too, unless a closed session or more than that
+    time lay between the two. After them a count the row did not flip for in the last scan
+    begins again. An exit that was armed before stays armed.
 
     ``already_applied`` holds the client ids of the guards this generation was applied to
     (Item 835). The policy counts generations, so a generation that is applied on its first
@@ -10541,11 +10544,11 @@ def _apply_regime_flip_to_guard(
     regime_known: bool,
 ) -> bool:
     """One guard's step of ``apply_regime_flip_policy``; True if its decision is deferred."""
+    live = guard.lane.environment == "LIVE"
+    regime_known = regime_known or live  # only paper asks; LIVE takes the number as it stands
     if not regime_known:
         market_regime = 0
-    known = regime_known or session == "CLOSED"  # a closed session ends any flip
     guard.adverse_macro_regime = int(market_regime)
-    live = guard.lane.environment == "LIVE"
     flips = guard_should_flatten_for_flip(
         guard, market_regime=market_regime, rows=rows, session=session
     )
@@ -10557,22 +10560,26 @@ def _apply_regime_flip_to_guard(
     if gap is not None and late and not gap.row_flips:
         guard.regime_flip_generations, guard.regime_flip_since = 0, None
         gap = gap._replace(generations=0, since=None)
-    if known:
-        guard.regime_flip_known, gap = int(market_regime), None
+    if session == "CLOSED":  # ends any flip, and nothing known before or in it counts after it
+        guard.regime_flip_known = gap = None
+    elif regime_known:
+        guard.regime_flip_known, gap = (int(market_regime), generation_utc), None
     else:
         gap = gap or _UnknownRegime(
             generation_utc, guard.regime_flip_generations, guard.regime_flip_since
         )
-        # For that long a row starts a flip only if it would under the last known regime too.
+        # For that long a row starts a flip only if it would under the last known regime too,
+        # if that was known up to as long before the first unknown scan.
         # This holds back a start and nothing else: no running count and no armed exit.
         waits = (
             flips
             and not late
             and last is not None
+            and (gap.began - last[1]).total_seconds() <= engine.REGIME_FLIP_MIN_SECONDS
             and guard.regime_flip_generations == 0
             and not guard.reverse_flatten
             and not guard_should_flatten_for_flip(
-                guard, market_regime=last, rows=rows, session=session
+                guard, market_regime=last[0], rows=rows, session=session
             )
         )
         guard.regime_flip_unknown = gap = gap._replace(row_flips=flips and not waits)
@@ -10584,7 +10591,9 @@ def _apply_regime_flip_to_guard(
         kept = gap
         if gap is not None and not (
             last is None
-            or guard_should_flatten_for_flip(guard, market_regime=last, rows=rows, session=session)
+            or guard_should_flatten_for_flip(
+                guard, market_regime=last[0], rows=rows, session=session
+            )
         ):
             guard.regime_flip_unknown, kept = gap._replace(generations=0, since=None), None
         guard.regime_flip_generations = kept.generations if kept is not None else 0
@@ -17225,8 +17234,8 @@ def _pyramid_in_memory_preflight_reason(
         or (not auto_dec.arm_house_money_pyramid and not auto_dec.arm_rth_pyramid_on_open)
     ):
         return "AUTO_LEVERAGE_PYRAMID_DISARMED", {}
-    if not regime_known:
-        return "PYRAMID_REGIME_UNKNOWN", {}  # Item 1645: no add while a crash is suspected
+    if not regime_known and lane.environment != "LIVE":
+        return "PYRAMID_REGIME_UNKNOWN", {}  # Item 1645: no paper add while a crash is suspected
     if (
         eff_crash
         or (guard.side == "LONG" and not long_aligned)

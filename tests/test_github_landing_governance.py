@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-23T22:05:18Z",
+        "measured_at": "2026-12-24T03:30:21Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5302,12 +5302,60 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "opt_in_drives_guard_deterministically"
             ),
             (
+                "tests/test_item851_trim_close.py::test_age_of_the_last_known_regime[180-361-long"
+                "-rise]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_age_of_the_last_known_regime[180-361-shor"
+                "t-crash]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_age_of_the_last_known_regime[181-181-long"
+                "-rise]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_age_of_the_last_known_regime[181-181-shor"
+                "t-crash]"
+            ),
+            (
                 "tests/test_item851_trim_close.py::test_closed_session_ends_a_flip_with_the_regim"
                 "e_unknown[rebuild]"
             ),
             (
                 "tests/test_item851_trim_close.py::test_closed_session_ends_a_flip_with_the_regim"
                 "e_unknown[restart]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_closed_session_opens_again_under_the_supe"
+                "rvisor[closed-confirmed-long-rise-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_closed_session_opens_again_under_the_supe"
+                "rvisor[closed-confirmed-long-rise-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_closed_session_opens_again_under_the_supe"
+                "rvisor[closed-confirmed-short-crash-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_closed_session_opens_again_under_the_supe"
+                "rvisor[closed-confirmed-short-crash-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_closed_session_opens_again_under_the_supe"
+                "rvisor[closed-unknown-long-rise-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_closed_session_opens_again_under_the_supe"
+                "rvisor[closed-unknown-long-rise-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_closed_session_opens_again_under_the_supe"
+                "rvisor[closed-unknown-short-crash-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_closed_session_opens_again_under_the_supe"
+                "rvisor[closed-unknown-short-crash-paper]"
             ),
             "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[False]",
             "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[True]",
@@ -5344,10 +5392,23 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "[trailing-comma-True]"
             ),
             "tests/test_item851_trim_close.py::test_held_back_row_then_put_off_scans",
+            "tests/test_item851_trim_close.py::test_hold_leaves_a_count_under_a_held_pair_alone",
+            (
+                "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[inverse-fu"
+                "nded-field-false]"
+            ),
             "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[inverse-funded]",
             "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[inverse-paper]",
+            (
+                "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[long-funde"
+                "d-field-false]"
+            ),
             "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[long-funded]",
             "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[long-paper]",
+            (
+                "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[short-fund"
+                "ed-field-false]"
+            ),
             "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[short-funded]",
             "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[short-paper]",
             "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-flip]",
@@ -5452,8 +5513,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item851_trim_close.py::test_market_against_the_position_flips_it[shor"
                 "t-paper]"
             ),
-            "tests/test_item851_trim_close.py::test_market_and_row_both_flip_and_one_ends[funded]",
-            "tests/test_item851_trim_close.py::test_market_and_row_both_flip_and_one_ends[paper]",
+            "tests/test_item851_trim_close.py::test_market_and_row_both_flip_and_one_ends",
             (
                 "tests/test_item851_trim_close.py::test_no_add_while_the_regime_is_unknown[False-"
                 "funded]"
@@ -5481,34 +5541,32 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "g-paper]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_one_unknown_scan_starts_no_flip[long-rise"
-                "-funded]"
+                "tests/test_item851_trim_close.py::test_old_known_regime_still_tells_the_row_from"
+                "_the_market[funded]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_one_unknown_scan_starts_no_flip[long-rise"
-                "-paper]"
+                "tests/test_item851_trim_close.py::test_old_known_regime_still_tells_the_row_from"
+                "_the_market[paper]"
+            ),
+            "tests/test_item851_trim_close.py::test_one_unknown_scan_starts_no_flip[long-rise]",
+            "tests/test_item851_trim_close.py::test_one_unknown_scan_starts_no_flip[short-crash]",
+            (
+                "tests/test_item851_trim_close.py::test_only_paper_waits_for_an_unconfirmed_crash"
+                "[funded]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_one_unknown_scan_starts_no_flip[short-cra"
-                "sh-funded]"
+                "tests/test_item851_trim_close.py::test_only_paper_waits_for_an_unconfirmed_crash"
+                "[paper]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_one_unknown_scan_starts_no_flip[short-cra"
-                "sh-paper]"
+                "tests/test_item851_trim_close.py::test_open_session_confirms_the_regime_again[lo"
+                "ng-rise]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_open_session_confirms_the_regime_again[sh"
+                "ort-crash]"
             ),
             "tests/test_item851_trim_close.py::test_own_row_still_closes_an_inverse_short",
-            (
-                "tests/test_item851_trim_close.py::test_paper_row_flips_while_the_regime_is_unkno"
-                "wn[inverse]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_paper_row_flips_while_the_regime_is_unkno"
-                "wn[long]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_paper_row_flips_while_the_regime_is_unkno"
-                "wn[short]"
-            ),
             (
                 "tests/test_item851_trim_close.py::test_prints_until_the_early_cut[inverse-long-f"
                 "unded]"
@@ -5560,16 +5618,61 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item851_trim_close.py::test_rebuild_keeps_what_the_unknown_regime_needs",
             "tests/test_item851_trim_close.py::test_regime_field_of_the_scan_document",
             (
-                "tests/test_item851_trim_close.py::test_restart_holds_an_exit_whose_cause_is_lost"
-                "[funded]"
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[confirmed-long-rise-funded]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_restart_holds_an_exit_whose_cause_is_lost"
-                "[paper]"
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[confirmed-long-rise-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[confirmed-short-crash-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[confirmed-short-crash-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[no-scan-long-rise-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[no-scan-long-rise-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[no-scan-short-crash-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[no-scan-short-crash-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[unknown-long-rise-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[unknown-long-rise-paper]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[unknown-short-crash-funded]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_regime_known_before_a_closed_session_hold"
+                "s_nothing_back[unknown-short-crash-paper]"
+            ),
+            "tests/test_item851_trim_close.py::test_restart_holds_an_exit_whose_cause_is_lost",
+            (
+                "tests/test_item851_trim_close.py::test_row_count_goes_on_through_a_long_unknown_"
+                "stretch[funded]"
             ),
             (
                 "tests/test_item851_trim_close.py::test_row_count_goes_on_through_a_long_unknown_"
-                "stretch"
+                "stretch[paper]"
             ),
             "tests/test_item851_trim_close.py::test_row_does_not_build_on_an_old_market_count",
             "tests/test_item851_trim_close.py::test_row_flips_while_the_regime_is_unknown[inverse]",
@@ -5577,19 +5680,11 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item851_trim_close.py::test_row_flips_while_the_regime_is_unknown[short]",
             (
                 "tests/test_item851_trim_close.py::test_row_starts_a_flip_after_180_unknown_secon"
-                "ds[long-rise-funded]"
+                "ds[long-rise]"
             ),
             (
                 "tests/test_item851_trim_close.py::test_row_starts_a_flip_after_180_unknown_secon"
-                "ds[long-rise-paper]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_row_starts_a_flip_after_180_unknown_secon"
-                "ds[short-crash-funded]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_row_starts_a_flip_after_180_unknown_secon"
-                "ds[short-crash-paper]"
+                "ds[short-crash]"
             ),
             (
                 "tests/test_item851_trim_close.py::test_row_starts_at_once_without_a_known_regime"
@@ -5609,19 +5704,11 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_item851_trim_close.py::test_row_that_changes_meanwhile_starts_by_the_"
-                "same_rule[long-rise-funded]"
+                "same_rule[long-rise]"
             ),
             (
                 "tests/test_item851_trim_close.py::test_row_that_changes_meanwhile_starts_by_the_"
-                "same_rule[long-rise-paper]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_row_that_changes_meanwhile_starts_by_the_"
-                "same_rule[short-crash-funded]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_row_that_changes_meanwhile_starts_by_the_"
-                "same_rule[short-crash-paper]"
+                "same_rule[short-crash]"
             ),
             (
                 "tests/test_item851_trim_close.py::test_running_flip_goes_on_when_the_row_changes"
@@ -5640,29 +5727,116 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "[short-crash-paper]"
             ),
             "tests/test_item851_trim_close.py::test_scan_repeated_after_its_rebuild_counts_once",
+            "tests/test_item851_trim_close.py::test_unchanged_row_does_not_end_with_the_regime",
+            "tests/test_item851_trim_close.py::test_unknown_regime_across_a_new_guard[rebuild]",
+            "tests/test_item851_trim_close.py::test_unknown_regime_across_a_new_guard[restart]",
             (
-                "tests/test_item851_trim_close.py::test_unchanged_row_does_not_end_with_the_regim"
-                "e[funded]"
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[age_of_known_regime-long]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_unchanged_row_does_not_end_with_the_regim"
-                "e[paper]"
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[age_of_known_regime-short]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_unknown_regime_across_a_new_guard[rebuild"
-                "-funded]"
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[held_back_then_put_off-short]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_unknown_regime_across_a_new_guard[rebuild"
-                "-paper]"
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[keeps_an_armed_exit-inverse]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_unknown_regime_across_a_new_guard[restart"
-                "-funded]"
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[keeps_an_armed_exit-long]"
             ),
             (
-                "tests/test_item851_trim_close.py::test_unknown_regime_across_a_new_guard[restart"
-                "-paper]"
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[keeps_an_armed_exit-short]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[market_and_row-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[one_unknown_scan-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[one_unknown_scan-short]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[open_session_confirms-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[open_session_confirms-short]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[opposing_pair-pair]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[rebuild-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[restart-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[restart_cause_lost-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[row_after_180-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[row_after_180-short]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[row_changes_meanwhile-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[row_changes_meanwhile-short]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[row_flips-inverse]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[row_flips-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[row_flips-short]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[scan_is_left_out-inverse]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[scan_is_left_out-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[scan_is_left_out-short]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[stretch_length-long]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_on_the_liv"
+                "e_unit[unchanged_row-short]"
             ),
             (
                 "tests/test_item851_trim_close.py::test_unknown_regime_ends_the_single_print_cut["
@@ -5672,42 +5846,25 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item851_trim_close.py::test_unknown_regime_ends_the_single_print_cut["
                 "SHORT-1]"
             ),
-            "tests/test_item851_trim_close.py::test_unknown_regime_holds_an_opposing_pair[funded]",
-            "tests/test_item851_trim_close.py::test_unknown_regime_holds_an_opposing_pair[paper]",
+            "tests/test_item851_trim_close.py::test_unknown_regime_holds_an_opposing_pair",
             "tests/test_item851_trim_close.py::test_unknown_regime_keeps_a_sent_exit",
-            (
-                "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[invers"
-                "e-funded]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[invers"
-                "e-paper]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[long-f"
-                "unded]"
-            ),
-            "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[long-paper]",
-            (
-                "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[short-"
-                "funded]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[short-"
-                "paper]"
-            ),
-            (
-                "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[inverse-f"
-                "unded]"
-            ),
-            "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[inverse-paper]",
-            "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[long-funded]",
-            "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[long-paper]",
-            "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[short-funded]",
-            "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[short-paper]",
+            "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[inverse]",
+            "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[long]",
+            "tests/test_item851_trim_close.py::test_unknown_regime_keeps_an_armed_exit[short]",
+            "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[inverse]",
+            "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[long]",
+            "tests/test_item851_trim_close.py::test_unknown_regime_scan_is_left_out[short]",
             "tests/test_item851_trim_close.py::test_unknown_regime_stretch_length[179-end0]",
             "tests/test_item851_trim_close.py::test_unknown_regime_stretch_length[180-end1]",
             "tests/test_item851_trim_close.py::test_unknown_regime_stretch_length[181-end2]",
+            (
+                "tests/test_item851_trim_close.py::test_unreadable_pair_list_does_not_end_the_row"
+                "_count[known]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_unreadable_pair_list_does_not_end_the_row"
+                "_count[unknown]"
+            ),
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -9415,7 +9572,6 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "_the_regime_unknown"
             " tests/test_item851_trim_close.py::test_known_regime_decides_as_before"
             " tests/test_item851_trim_close.py::test_market_and_row_both_flip_and_one_ends"
-            " tests/test_item851_trim_close.py::test_paper_row_flips_while_the_regime_is_unknown"
             " tests/test_item851_trim_close.py::test_rebuild_keeps_what_the_unknown_regime_needs"
             " tests/test_item851_trim_close.py::test_regime_field_of_the_scan_document"
             " tests/test_item851_trim_close.py::test_restart_holds_an_exit_whose_cause_is_lost"
@@ -9442,17 +9598,31 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_item851_trim_close.py::test_row_that_changes_meanwhile_star"
             "ts_by_the_same_rule"
             " tests/test_item851_trim_close.py::test_running_flip_goes_on_when_the_row_changes"
+            " tests/test_item851_trim_close.py::test_age_of_the_last_known_regime"
+            " tests/test_item851_trim_close.py::test_closed_session_opens_again_unde"
+            "r_the_supervisor"
+            " tests/test_item851_trim_close.py::test_old_known_regime_still_tells_th"
+            "e_row_from_the_market"
+            " tests/test_item851_trim_close.py::test_open_session_confirms_the_regime_again"
+            " tests/test_item851_trim_close.py::test_regime_known_before_a_closed_se"
+            "ssion_holds_nothing_back"
+            " tests/test_item851_trim_close.py::test_hold_leaves_a_count_under_a_held_pair_alone"
+            " tests/test_item851_trim_close.py::test_only_paper_waits_for_an_unconfirmed_crash"
+            " tests/test_item851_trim_close.py::test_unknown_regime_changes_nothing_"
+            "on_the_live_unit"
+            " tests/test_item851_trim_close.py::test_unreadable_pair_list_does_not_e"
+            "nd_the_row_count"
             " tests/test_item851_trim_close.py::test_market_against_the_position_flips_it"
             " tests/test_item851_trim_close.py::test_own_row_still_closes_an_inverse_short"
             " tests/test_item851_trim_close.py::test_prints_until_the_early_cut"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "15df7e6723612c914ad37dff60fcf60ceac832b9fb7de2131520c221641fbf87",
-        "delta_pairs_sha256": "2db53d8669bb12507d75a2daa4102dd816f9c29d9632e213f49f499f08200cbe",
+        "junit_xml_sha256": "dd859dc6ecbe65560210dcf5f664bec339acf578c0b2c237a6af757e56e07df9",
+        "delta_pairs_sha256": "74e9723ec9215330124357a59afe01384194dba7e3d5864f83e0bade31264c82",
     },
-    "pair_count": 10980,
-    "pairs_sha256": "d461c0404aab3b782e62362274ddd56eca5a9b9a0e371bf25327fbdda39292e3",
-    "provenance_sha256": "27445258c1579d50e28fcbd81498ae6796c268cd08adbbe8057da0c8a5a34be2",
+    "pair_count": 11023,
+    "pairs_sha256": "2a2b992db4c17929a4483040a1ec0ddb8e1feaad601c958b824766ce196708d1",
+    "provenance_sha256": "184ca7bf2fb35e8fc1daa63d35376daa5ca43db118273b3db1fe82b68ac0e444",
 }
 
 
