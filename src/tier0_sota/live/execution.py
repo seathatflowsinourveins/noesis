@@ -13251,7 +13251,7 @@ def _settle_lost_orders(
     """Look again for the orders whose answer was lost, also after the end of their position."""
     held = {str(getattr(p, "symbol", "")).strip().upper(): _position_identity(p) for p in positions}
     listed = {getattr(o, "client_order_id", None): o for o in open_orders}
-    now, slots = time.time(), lane.rate_budget
+    now, slots, asked = time.time(), lane.rate_budget, 0
     for cid, lost in list(lane.lost_orders.items()):
         sym, since = lost["symbol"], lost["since"]
         order, shares = listed.get(cid), held.get(sym)
@@ -13266,6 +13266,8 @@ def _settle_lost_orders(
             lost |= {"held": str(shares), "since": now - ORDER_ARRIVAL_SECS, "looks": 1}
         elif not order and now < (since, since + 10, since + 70, lost["until"])[lost["looks"]]:
             continue
+        if not order and (asked := asked + 1) > 3:
+            continue  # the next pass asks for it, because this one holds the lock
         try:
             if not (order := order or lane._look_up("get_order_by_client_id", cid, False)):
                 lost["looks"] += 1
@@ -13275,13 +13277,20 @@ def _settle_lost_orders(
             filled = _parse_finite_decimal(getattr(order, "filled_qty", None)) or Decimal(0)
             made = (sym, "LONG" if lost["side"] == "buy" else "SHORT", filled)
             exact = guard is not None and guard.adopted_external and not own and shares == made
-            if _order_status_text(order) not in TERMINAL | {"replaced"}:
+            closes = shares is not None and shares[1] != made[1]
+            if (status := _order_status_text(order)) not in TERMINAL | {"replaced"}:
                 lost |= {"since": now, "looks": 0}  # once more when it has left the list
-                if own and shares:
-                    if lost["stop"]:
-                        lane.keep_lost_order(cid)  # it looks after the position it is for
+                if closes and lost["stop"]:
+                    lane.keep_lost_order(cid)  # the coverage pass counts it for these shares
                 # A stop in a name without a position is released with the other orphans.
-                elif (shares or not lost["stop"]) and slots.try_consume(now, is_exit=True):
+                elif (
+                    not (own and closes)
+                    and (shares or not lost["stop"])
+                    and status != "pending_cancel"
+                    and now >= lost.get("again", 0)
+                    and slots.try_consume(now, is_exit=True)
+                ):
+                    lost["again"] = now + ORDER_ARRIVAL_SECS
                     lane.broker_cancel(order.id)
             elif filled and not exact and now < (seen := lost.setdefault("filled", now) + 10):
                 # The list of positions can be behind, and a new one gets its guard after it.
@@ -13291,7 +13300,7 @@ def _settle_lost_orders(
                 lost |= {"since": now, "looks": 2}
             else:
                 lane.keep_lost_order(cid)
-                if guard and guard.adopted_external and shares and shares[1] != made[1]:
+                if guard and guard.adopted_external and closes:
                     # Somebody can have taken a position of the other side after this fill.
                     age = now - order.updated_at.timestamp()
                     own |= age > time.monotonic() - guard.supervised_since_mono
@@ -13304,6 +13313,9 @@ def _settle_lost_orders(
                         guard.save()
         except (APIError, OSError, duckdb.Error) as exc:
             LOG.warning("Order %s of %s is still unknown: %s", cid, sym, exc)
+            if cid in lane.lost_orders:
+                lane.lost_orders[cid] = lane.lost_orders.pop(cid)  # the others come first now
+            break
     lane.write_lost_orders()
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
@@ -871,7 +872,8 @@ class _Clock:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.passed = 0.0
-        wall, mono = ex.time.time(), ex.time.monotonic()
+        # Whole seconds: with a fraction, start + 10 - start can come out below 10.
+        wall, mono = map(math.ceil, (ex.time.time(), ex.time.monotonic()))
         monkeypatch.setattr(ex.time, "time", lambda: wall + self.passed)
         monkeypatch.setattr(ex.time, "monotonic", lambda: mono + self.passed)
 
@@ -2449,13 +2451,101 @@ def test_closed_guard_explains_nothing(tmp_path: Path, clock: _Clock) -> None:
     _farm, sim, guards = _holding(tmp_path, False)
     lane = guards["NVDA"].lane
     lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
-    stop = _lose(sim, _late("LONG", "stop"), lane)
+    sale = _lose(sim, _late("LONG", "sale"), lane)
     sim.close_position("NVDA")
     guards["NVDA"].lifecycle_closed = True
-    _arrive(sim, stop)
+    sim.auto_fill = False
+    _arrive(sim, sale)
     sim.open_position("NVDA", 5, "100")
     ex._settle_lost_orders(lane, guards, sim.get_all_positions(), sim.get_orders())
-    assert not tiers._resting_stops(sim, "NVDA") and set(lane.lost_orders) == {"stop-late"}
+    assert sim.get_order_by_client_id("exit-regt-late").status.value == "canceled"
+    assert set(lane.lost_orders) == {"exit-regt-late"}
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_late_stop_of_held_shares_stays_without_a_guard(
+    tmp_path: Path, clock: _Clock, live: bool, side: str, rebuild: bool
+) -> None:
+    """The guard is missing for a pass, or for longer. The stop is all that these shares have."""
+    farm, sim, guards = _holding(tmp_path, live, side=side)
+    lane = guards["NVDA"].lane
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    lost = _lose(sim, _late(side, "stop"), lane)
+    _arrive(sim, lost)
+    guards.clear()
+    for _ in range(6):
+        _pass(farm, sim, guards, clock, 2, rebuild=rebuild)
+        assert tiers._stop_cover_qty(sim, "NVDA") == 10
+    assert not lane.lost_orders and bool(guards) is rebuild
+
+
+@_PROGRAMS
+def test_late_sale_that_works_for_its_own_position(
+    tmp_path: Path, clock: _Clock, live: bool
+) -> None:
+    """It is not cancelled, and it is not a late fill when it is done."""
+    farm, sim, guards = _holding(tmp_path, live)
+    lane = guards["NVDA"].lane
+    sale = _lose(sim, _late("LONG", "sale", 4), lane)
+    lane.broker_replace(tiers._resting_stops(sim, "NVDA")[0].id, ex.ReplaceOrderRequest(qty=6))
+    sim.auto_fill = False
+    _arrive(sim, sale)
+    for _ in range(4):
+        _pass(farm, sim, guards, clock, 4)
+    order = sim.get_order_by_client_id("exit-regt-late")
+    assert order.status.value == "new" and set(lane.lost_orders) == {"exit-regt-late"}
+    sim.fill(order.id)
+    for _ in range(8):
+        _pass(farm, sim, guards, clock, 2)
+    assert not lane.lost_orders and not lane.counters.get("late_fills")
+    assert tiers._stop_cover_qty(sim, "NVDA") == 6 == tiers._position_qty(sim, "NVDA")
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("answers", [False, True])
+def test_look_ups_of_one_pass_have_a_limit(
+    tmp_path: Path, clock: _Clock, live: bool, answers: bool
+) -> None:
+    """Ten lost orders. Without an answer one is asked in a pass, and each time another one."""
+    farm, sim, guards = _holding(tmp_path, live)
+    lane = guards["NVDA"].lane
+    for name in "ABCDEFGHIJ":
+        sale = _sale(f"exit-regt-{name}", 1).model_copy(update={"symbol": f"AB{name}"})
+        _lose(sim, sale, lane)
+    clock.tick(sim, seconds=11)
+    asked = []
+    for _ in range(6):
+        if not answers:
+            sim.fail_next("get_order_by_client_id", 503, times=99)
+        sim.reset_call_log()
+        _pass(farm, sim, guards, clock, 2)
+        sim.clear_faults()
+        asked.append(
+            sorted(c.payload["client_order_id"] for c in sim.calls("get_order_by_client_id"))
+        )
+    assert [len(ids) for ids in asked] == ([3, 3, 3, 1, 0, 0] if answers else [1] * 6)
+    assert len({cid for ids in asked for cid in ids}) == (10 if answers else 6)
+    assert len(lane.lost_orders) == 10 and tiers._stop_cover_qty(sim, "NVDA") == 10
+
+
+@_PROGRAMS
+@pytest.mark.parametrize("pending", [False, True])
+def test_cancel_that_is_not_carried_out_yet(
+    tmp_path: Path, clock: _Clock, live: bool, pending: bool
+) -> None:
+    """The broker has taken it. Still open it is sent again after 10 s, on its way out never."""
+    farm, sim, guards, lost, lane = _flat_after_a_loss(tmp_path, live, "LONG", "sale")
+    sim.auto_fill = False
+    _arrive(sim, lost)
+    sim.defer_cancels(show_pending_cancel=pending)
+    sent = []
+    for _ in range(8):
+        sim.reset_call_log()
+        _pass(farm, sim, guards, clock, 2)
+        sent.append(len(sim.calls("cancel_order_by_id")))
+    assert sent == [1, 0, 0, 0, 0, 0 if pending else 1, 0, 0] and lane.lost_orders
 
 
 def test_look_ups_of_a_lost_order(tmp_path: Path, clock: _Clock) -> None:
@@ -2748,11 +2838,11 @@ def test_cancel_that_fails_ends_nothing_else(tmp_path: Path, clock: _Clock) -> N
     sim.auto_fill = False
     _arrive(sim, lost)
     sim.open_position("AMD", 5, "100")
-    sim.fail_next("cancel_order_by_id", 503, times=3)
-    sim.fail_next("get_order_by_id", 503, times=3)
+    sim.fail_next("cancel_order_by_id", 503)
+    sim.fail_next("get_order_by_id", 503)
     _pass(farm, sim, guards, clock, 2)
     assert set(lane.lost_orders) == {"exit-regt-late"} and "AMD" in guards
-    for _ in range(6):
+    for _ in range(8):
         _pass(farm, sim, guards, clock, 2)
     assert tiers._stop_cover_qty(sim, "AMD") == 5
     assert not lane.lost_orders and not sim.inspect_orders("open", "NVDA")
@@ -3082,3 +3172,14 @@ def test_waiting_entry_does_not_step_back(
         repeg.hard_limit_price = Decimal("99.31")
     assert prices[0] == Decimal("99.30") and prices == sorted(prices)
     assert prices[-1] == Decimal("99.31") == repeg.current_limit_price
+
+
+def test_ten_seconds_of_the_test_clock_are_ten_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Just below a power of two, start + 10 - start can come out below 10."""
+    start = 507.0 + 2**-44
+    assert (start + 10.0) - start < 10.0
+    monkeypatch.setattr(ex.time, "monotonic", lambda: start)
+    clock = _Clock(monkeypatch)
+    sent = ex.time.monotonic()
+    clock.tick(seconds=pf.ORDER_ARRIVAL_SECS)
+    assert ex.time.monotonic() - sent >= pf.ORDER_ARRIVAL_SECS
