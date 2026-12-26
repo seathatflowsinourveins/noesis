@@ -615,10 +615,12 @@ def test_mlflow_mount_preflight(
 
     def mounts(path: Path, *, encoding: str | None = None, errors: str | None = None) -> str:
         if path == Path("/proc/self/mountinfo"):
-            mount = str(foreign).replace(" ", r"\040")
+            mount = str(foreign.resolve()).replace(" ", r"\040")
             return f"1 0 0:0 / / rw - ext4 dev rw\n2 1 0:1 / {mount} rw - 9p drvfs rw\n"
         return read(path, encoding=encoding, errors=errors)
 
+    # Explicit mountinfo selects this Linux fixture on Darwin as well.
+    monkeypatch.setenv("TIER0_MOUNTINFO_PATH", "/proc/self/mountinfo")
     monkeypatch.setattr(Path, "read_text", mounts)
     with pytest.raises(ValueError, match="native"):
         tca.log_adr0045_mlflow_evidence(

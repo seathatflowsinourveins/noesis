@@ -1,5 +1,6 @@
-# Deterministic Zero-Network Offline Promptfoo 0.126.0 Config (CI --network none compatible)
-description: "Noesis Wave 13 Offline Promptfoo Pre-Wall SEC, Reflection & Harness Regression"
+# Promptfoo 0.127.0 offline fixtures. The local provider returns synthetic usage.
+# https://www.promptfoo.dev/docs/providers/custom-api/
+description: "Offline checks of filing dates, reflection vetoes and harness policy"
 providers:
   - file://offline_provider.cjs
 prompts:

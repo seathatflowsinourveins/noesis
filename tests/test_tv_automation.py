@@ -1013,7 +1013,9 @@ def test_tickets_strict_extreme_filter_rungs_and_short_routing() -> None:
     assert built["active_session"] == "RTH"
 
 
-def test_tv_console_ps1_parses_cleanly_with_zero_cdp() -> None:
+def test_tv_console_ps1_parses_cleanly_with_zero_cdp(tmp_path: Path) -> None:
+    import sys
+
     ps1 = REPO_ROOT / "scripts" / "tv_console.ps1"
     src = ps1.read_text(encoding="utf-8")
     assert "9223" not in src
@@ -1053,6 +1055,46 @@ def test_tv_console_ps1_parses_cleanly_with_zero_cdp() -> None:
             check=True,
         )
         assert proc.stdout.strip() == "0"
+
+        if os.name == "nt" or shutil.which("uv"):
+            manifests = tmp_path / "manifests"
+            manifests.mkdir()
+            (manifests / "live_whole_market_movers_manifest.json").write_text(
+                scan_json({"generated_at_utc": datetime.now(UTC).isoformat(), "entries": []}),
+                encoding="utf-8",
+            )
+            skipped = subprocess.run(
+                [
+                    pwsh_exe,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    ". ./scripts/tv_console.ps1; "
+                    "tv-e2e -VenueProfile ALPACA_PAPER_200 -SkipLiveScan -SkipTests",
+                ],
+                cwd=REPO_ROOT,
+                env=os.environ
+                | {
+                    "TIER0_DATA_ROOT": str(tmp_path),
+                    "UV_PROJECT_ENVIRONMENT": sys.prefix,
+                    "UV_OFFLINE": "true",
+                },
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            assert "[VERDICT: PASS]" not in skipped.stdout
+            assert "[VERDICT: INCOMPLETE]" in skipped.stderr
+            assert skipped.returncode != 0
+            guide = (manifests / "tv_sota_pack" / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(
+                encoding="utf-8"
+            )
+            assert "0/0 verified" not in guide
+            assert "Cloud compile unverified" in guide
+            assert "Combined Alpaca and IBKR" in guide
+            assert "ALPACA_PAPER_200" in guide and "ALPACA_PAPER_1000" not in guide
+            assert "No focus symbol" in guide
+            assert "Ineligible as an Alpaca extended-hours order" in guide
 
 
 def test_live_scan_stages_only_fresh_completed_mover_bars(tmp_path: Path) -> None:
@@ -2317,7 +2359,7 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
     # FINOS / OpenBB / Lightweight-Charts v5 declarative cockpit JSON (ADR-0021, zero Plotly specs).
     cockpit = json.loads((out_dir / "finos_tv_cockpit.json").read_text(encoding="utf-8"))
     assert cockpit["schema_version"] == "tier0.finos-openbb-tv-cockpit.v1"
-    assert cockpit["plugin"] == "@finos-workspace/ag-grid@2.3.0"
+    assert cockpit["plugin"] is None
     assert "data" not in cockpit and "layout" not in cockpit
     assert cockpit["semi_auto_confirmed"] is False and cockpit["live_execution_enabled"] is False
     lwc = cockpit["lightweight_charts_v5"]
@@ -3368,14 +3410,27 @@ def test_engine_coordination_manifest_active_positions_and_1000rpm_pack_sync(
     assert len(layout_bp["tradingview_layouts"]) == 3
     assert len(layout_bp["native_tv_order_panel_presets"]) == 3
     assert layout_bp["finos_openbb_command_center"]["app_catalog_url"].endswith("/apps.json")
-    assert layout_bp["finos_openbb_command_center"]["plugins"] == ["@finos-workspace/ag-grid@2.3.0"]
+    assert layout_bp["finos_openbb_command_center"]["plugins"] == []
     assert layout_bp["mcp_ecosystem"]["user_official_tradingview_mcp"]["zero_cdp"] is True
 
     quick_md = (out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(encoding="utf-8")
-    assert "Tier-0 Real TradingView Layouts" in quick_md
+    assert "TradingView layout review" in quick_md
+    assert "Local paper presets" in quick_md
+    assert "Rule-612 SL Cap" not in quick_md
+    assert "24/5 Lossless Self-Handling" not in quick_md
     assert "https://mcp.tradingview.com/mcp" in quick_md
     assert "pinescript-mcp" in quick_md
     assert "Zero CDP" in quick_md
+    guide = (REPO_ROOT / "src/tier0_sota/tv/REVIEW.md").read_text(encoding="utf-8")
+    assert re.search(r"(?im)^- \*\*P0 / P1\b.*\brepainting\b", guide)
+    htf = guide.split("### 2.", 1)[1].split("### 3.", 1)[0]
+    assert re.search(r"(?i)reject [^.\n]*`expr\[1\]`[^.\n]*`barmerge\.lookahead_off`", htf)
+    for text in (quick_md, guide):
+        assert "lane-tv" in text and "tv.mcp.json" in text
+        assert "delete_alert" in text and "delete_watchlist" in text
+        assert "remove_from_watchlist" in text
+        assert "no webhook" in text.lower()
+        assert "Do not launch shared profiles that include it" not in text
 
     tv_sh = (Path(__file__).resolve().parents[1] / "scripts" / "tv_console.sh").read_text(
         encoding="utf-8"
@@ -3589,15 +3644,16 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
         "PRE_MARKET",
         "RTH",
     ]
-    assert nvda["tv_technicals_rating"] == "STRONG_BUY"
-    assert nvda["tv_technicals_score"] == pytest.approx(0.86)
+    assert nvda["technical_alignment_score"] == pytest.approx(0.91)
+    assert nvda["tv_technicals_rating"] is None
+    assert nvda["tv_technicals_score"] is None
     assert nvda["auto_adopted_by_engine"] is True
     assert nvda["engine_adoption_status"] == "AUTO_ADOPTED_EXTERNAL"
     assert wl_payload["schema_version"] == "tier0.tv-watchlist-sync-payload.v1"
     assert wl_payload["zero_cdp"] is True and wl_payload["paper_only"] is True
     assert wl_payload["semi_auto_confirmed"] is False
     assert wl_payload["live_execution_enabled"] is False and wl_payload["qty"] == 1
-    assert wl_payload["mcp_optional_user_ide_oauth_only"] is True
+    assert "mcp_optional_user_ide_oauth_only" not in wl_payload
     assert wl_payload["mcp_live_runtime_dependency"] is False
     assert wl_payload["watchlists"]["active"]["watchlist_id"] == "357504680"
     assert wl_payload["watchlists"]["active"]["name"] == "tier0_sota_tv_movers_first_live"
@@ -3614,7 +3670,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
     ]
     assert wl_payload["tv_cloud_mcp_sync"]["present"] is True
     assert wl_payload["tv_cloud_mcp_sync"]["cloud_watchlist_id"] == "357504680"
-    assert wl_payload["tv_cloud_mcp_sync"]["technicals_ratings_count"] == 1
+    assert "technicals_ratings_count" not in wl_payload["tv_cloud_mcp_sync"]
     assert wl_payload["calibration_metadata"]["early_weights_calibration"]["rvol_w"] == 0.35
 
     comp = json.loads((out_dir / "tv_compounding_manifest.json").read_text(encoding="utf-8"))
@@ -3912,19 +3968,25 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
         ),
         encoding="utf-8",
     )
+    # Use the field names emitted by scripts/generate_l15_audit.py.
+    audit = {
+        "schema_version": "tier0.l15-formal-supply-chain-audit.v1",
+        "generated_at_utc": "2026-11-25T13:04:45Z",
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "risk_kernel_sha256": hashlib.sha256(
+            (REPO_ROOT / "src/tier0_sota/risk.py").read_bytes()
+        ).hexdigest(),
+        "risk_kernel_sha256_match": True,
+        "z3_formal_proofs": {"all_unsat": True, "proofs_count": 5},
+        "crosshair": {"ok": True, "symbolic_verified": True, "counterexamples": 0},
+        "inspect_ai": {"ok": True, "samples_count": 7},
+        "alertmanager": {"healthy_9093": True},
+        "alertmanager_9093_healthy": True,
+        "skills_lock": {"parity_ok": True, "skills_count": 46, "disk_skills_count": 46},
+    }
     (manifest_dir / "l15_supply_chain_and_formal_audit.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "tier0.l15-formal-supply-chain-audit.v1",
-                "generated_at_utc": "2026-11-25T13:04:45Z",
-                "z3": {"ok": True, "unsat_count": 5, "total": 5},
-                "crosshair": {"ok": True, "symbolic_verified": True, "counterexamples": 0},
-                "inspect_ai": {"ok": True, "passed": 7, "total": 7},
-                "alertmanager": {"healthy": True, "rules_count": 12},
-                "skills": {"ok": True, "locked_skills_count": 46},
-            }
-        ),
-        encoding="utf-8",
+        json.dumps(audit), encoding="utf-8"
     )
 
     doc = refresh_tickets_from_paths(
@@ -3947,14 +4009,14 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert nvda["technical_alignment_score"] == pytest.approx(91.5)
     assert nvda["premarket_ignition"] is True
     assert nvda["sudden_volume_surge"] is True
-    assert nvda["tv_technicals_rating"] == "STRONG_BUY"
+    assert nvda["tv_technicals_rating"] is None
 
     presets = json.loads((out_dir / "tv_order_presets.json").read_text(encoding="utf-8"))
     card0 = presets["symbol_order_cards"][0]
     assert card0["execution_mechanism"] == "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
     assert card0["auto_adopted_by_engine"] is True
     assert card0["potential_category"] == "PREMARKET_EARLY_IGNITION"
-    assert card0["tv_technicals_rating"] == "STRONG_BUY"
+    assert card0["tv_technicals_rating"] is None
     assert card0["rapid_reentry_rpm"] == 1000
 
     comp = json.loads((out_dir / "tv_compounding_manifest.json").read_text(encoding="utf-8"))
@@ -3966,7 +4028,8 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert comp["historical_early_mover_audit_summary"]["nvda_peak_px"] == pytest.approx(171.50)
     assert comp["tv_cloud_mcp_sync_summary"]["present"] is True
     assert comp["tv_cloud_mcp_sync_summary"]["compiled_pass_count"] == 0
-    assert comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] == 3
+    assert comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] is None
+    assert "cloud_backtests_count" not in comp["tv_cloud_mcp_sync_summary"]
     assert comp["starred_frontier_landscape_summary"]["present"] is True
     assert comp["starred_frontier_landscape_summary"]["mapie_empirical_coverage"] == pytest.approx(
         0.91
@@ -3978,8 +4041,8 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert comp["l15_formal_audit_summary"]["z3_ok"] is True
     assert comp["l15_formal_audit_summary"]["crosshair_ok"] is True
     assert comp["l15_formal_audit_summary"]["alertmanager_healthy"] is True
-    assert comp["finos_command_center_summary"]["plugins"] == ["@finos-workspace/ag-grid@2.3.0"]
-    assert comp["artifacts"]["cloud_mcp_sync_json"] == "tv_cloud_mcp_sync_manifest.json"
+    assert comp["finos_command_center_summary"]["plugins"] == []
+    assert "cloud_mcp_sync_json" not in comp["artifacts"]
     assert (
         comp["artifacts"]["starred_frontier_landscape_json"]
         == "../starred_frontier_landscape_manifest.json"
@@ -3988,7 +4051,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
 
     layout_bp = json.loads((out_dir / "tv_layout_blueprints.json").read_text(encoding="utf-8"))
     assert layout_bp["finos_openbb_command_center"]["app_catalog_url"].endswith("/apps.json")
-    assert layout_bp["finos_openbb_command_center"]["plugins"] == ["@finos-workspace/ag-grid@2.3.0"]
+    assert layout_bp["finos_openbb_command_center"]["plugins"] == []
     assert layout_bp["early_mover_tuning_summary"]["present"] is True
     assert layout_bp["historical_early_mover_audit_summary"]["present"] is True
     assert layout_bp["tv_cloud_mcp_sync_summary"]["present"] is True
@@ -3999,11 +4062,45 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     cards_md = (out_dir / "TV_ORDER_PRESET_CARDS.md").read_text(encoding="utf-8")
     tickets_md = (out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md").read_text(encoding="utf-8")
     assert "85.0%" in quick_md and "0/1 verified" in quick_md
+    assert "supplied receipt only" in quick_md
     assert "http://127.0.0.1:16900/widgets.json" in quick_md
     assert "Dagster Asset Lineage" in quick_md
     assert "starred_frontier_landscape_manifest.json" in quick_md
     assert "l15_supply_chain_and_formal_audit.json" in quick_md
-    assert "PREMARKET_EARLY_IGNITION" in cards_md and "STRONG_BUY" in cards_md
+    assert "Reported locked skills `46`" in quick_md
+    assert "Alertmanager `:9093`" not in quick_md
+    from tier0_sota.tv import tickets as tv
+
+    invalid = tv._summarize_l15_formal_audit(
+        audit
+        | {
+            "skills_lock": {"parity_ok": False, "skills_count": 46},
+            "z3_formal_proofs": {"all_unsat": "false"},
+            "inspect_ai": {"ok": "false"},
+            "crosshair": {"ok": True, "symbolic_verified": True},
+            "alertmanager_9093_healthy": "false",
+        }
+    )
+    assert invalid["locked_skills_count"] is None
+    assert invalid["crosshair_counterexamples"] is None
+    assert not any(
+        invalid[k] for k in ("z3_ok", "inspect_ai_ok", "crosshair_ok", "alertmanager_healthy")
+    )
+    partial = tv.render_tv_layout_quickstart_markdown(
+        layout_bp
+        | {
+            "l15_formal_audit_summary": invalid,
+            "venue_order_handles_summary": {
+                "combined_paper_farm_max_rpm": None,
+                "combined_paper_farm_exit_reserve_rpm": 0,
+            },
+        }
+    )
+    assert "Reported locked skills `unverified`" in partial and "`None` CE" not in partial
+    assert "`unverified rpm`" in partial and "`0 rpm`" in partial
+    assert not tv._summarize_l15_formal_audit(audit | {"schema_version": "unknown"})["present"]
+    assert not tv._summarize_l15_formal_audit(audit | {"risk_kernel_sha256": "0" * 64})["present"]
+    assert "PREMARKET_EARLY_IGNITION" in cards_md and "STRONG_BUY" not in cards_md
     assert "AUTO_ADOPTED_EXTERNAL" in tickets_md and "1000 rpm" in tickets_md
 
     for artifact in out_dir.iterdir():
@@ -4016,8 +4113,11 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
 
 def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_refresh(
     tmp_path: Path,
+    subtests: pytest.Subtests,
 ) -> None:
     """Verify zero 0.0 R-lock/stop-limit blanks, extended-hours staging, sorting & receipt sync."""
+    from tier0_sota.tv.tickets import render_order_preset_cards_markdown
+
     manifest_dir = tmp_path / "manifests"
     out_dir = manifest_dir / "tv_sota_pack"
     out_dir.mkdir(parents=True)
@@ -4027,6 +4127,51 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     pre_now = datetime(2026, 11, 27, 10, 58, 40, tzinfo=UTC)
     pre_bar_ms = int(datetime(2026, 11, 27, 10, 58, 0, tzinfo=UTC).timestamp() * 1000)
     on_bar_ms = int(datetime(2026, 11, 27, 4, 58, 0, tzinfo=UTC).timestamp() * 1000)
+    from tier0_sota.tv.tickets import _is_session_early_ignition_candidate, _scanner_technicals
+
+    # live/scanner.py emits bools for comparisons and numbers for prices and ratios.
+    assert _scanner_technicals(
+        {"technicals": {"above_vwap": 1, "vwap": False, "above_avwap": False, "atr_14": 0}}
+    ) == (None, {"above_avwap": False, "atr_14": 0})
+
+    candidate = {
+        "symbol": "DRAM",
+        "last_price": 37.41,
+        "session_move_pct": 3.6,
+        "sudden_volume_surge": True,
+        "bar_close_utc": pre_bar,
+    }
+    score = {"technical_alignment_score": 0.91}
+    tagged = {**score, "ta_rating_source": "TV_MCP"}
+    for mover, bundle, allowed in (
+        (score, {}, True),
+        ({}, score, True),
+        (tagged, {}, False),
+        ({}, tagged, False),
+        (tagged, score, False),
+        (
+            {"technicals": {"above_vwap": True}},
+            {**score, "technicals": {"ta_rating_source": "TV_MCP"}},
+            False,
+        ),
+        (
+            {**score, "technicals": {"ta_rating_source": "TV_MCP"}},
+            {"technicals": {"above_vwap": True}},
+            False,
+        ),
+        (score, {"technicals": {"tv_technicals_rating": "STRONG_BUY"}}, False),
+    ):
+        with subtests.test(mover=mover, bundle=bundle):
+            ok, _, _ = _is_session_early_ignition_candidate(
+                {**candidate, **mover},
+                ts_ms=int(pre_now.timestamp() * 1000),
+                active_sess="PRE_MARKET",
+                regime_int=0,
+                vu="ALPACA",
+                b_row=bundle,
+                adoption_by_sym={},
+            )
+            assert ok is allowed
 
     # Seed prior-session OVERNIGHT and active-session PRE_MARKET raw PINE_STAGED alerts
     # (note: raw staged JSON intentionally omits R-lock/stop-limit/rating/lane fields).
@@ -4169,9 +4314,11 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
                 "semi_auto_confirmed": False,
                 "live_execution_enabled": False,
                 "post_fix_replay_status": "DEFERRED_DAILY_QUOTA_RESET",
+                "unknown_mcp_data": {"ohlc": "REPLAY_MCP_CANARY"},
                 "official_tv_mcp": {
                     "status": "AUTHENTICATED_DAILY_QUOTA_EXHAUSTED",
                     "verbatim_error": verbatim_quota,
+                    "technicals": {"symbol": "REPLAY_MCP_CANARY"},
                 },
                 "pinescript_reference_mcp": {"status": "VERIFIED_PASS"},
                 "pine_cloud_validations": {
@@ -4181,6 +4328,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
                         "ok": True,
                         "status": "PASS",
                         "error_count": 0,
+                        "ratings": ["REPLAY_MCP_CANARY"],
                     }
                 },
                 "technicals_ratings": {
@@ -4195,12 +4343,17 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
             {
                 "schema_version": "tier0.tv-cloud-mcp-sync.v1",
                 "generated_at_utc": "2026-11-27T06:17:04+00:00",
+                "cloud_watchlist": {"symbols": ["NASDAQ:CLOUD_MCP_CANARY"]},
+                "watchlist_sync_payload": {"symbols": ["NASDAQ:CLOUD_MCP_CANARY"]},
+                "backtest_sync_queue": {"indicator_runs": [{"close": "CLOUD_MCP_CANARY"}]},
+                "deferred_post_fix_replay_queue": [{"symbol": "CLOUD_MCP_CANARY"}],
                 "pinescript_reference_mcp": {
                     "package": "pinescript-mcp==0.7.7",
                     "status": "VERIFIED_PASS",
                     "valid_count": 48,
                     "validated_functions_count": 48,
                     "invalid_count": 0,
+                    "technicals": {"price": "CLOUD_MCP_CANARY"},
                 },
             }
         ),
@@ -4239,7 +4392,10 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
                         "premarket_ignition": True,
                         "early_ignition_detected": True,
                         "sudden_volume_surge": True,
-                        "technicals": {"above_vwap": True},
+                        "technicals": {
+                            "above_vwap": True,
+                            "technicals_ratings": {"close": "NESTED_MCP_CANARY"},
+                        },
                         "natr_pct": 0.001,
                         "extreme_mover_eligible": False,
                         "shortable": True,
@@ -4347,14 +4503,12 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
         TvAlertV1.model_validate(p)
 
     # 3. Direct build_tv_order_presets on BOTH active PRE_MARKET and prior OVERNIGHT PINE_STAGED
-    # cards guarantees ZERO 0.0 R-lock/stop-limit blanks, non-empty rating/lane & clean sorting.
+    # cards guarantees ZERO 0.0 R-lock/stop-limit blanks, explicit evidence gaps & clean sorting.
     presets_doc = build_tv_order_presets(
         doc,
         manual_staged_presets=raw_staged["presets"],
         paper_coordination=doc["paper_farm_coordination"],
-        tv_cloud_sync=json.loads(
-            (out_dir / "tv_mcp_sync_receipt.json").read_text(encoding="utf-8")
-        ),
+        tv_cloud_sync={"technicals_ratings": {"BATS:DRAM": {"rating": "STRONG_SELL"}}},
         movers_entries=json.loads(movers_path.read_text(encoding="utf-8"))["entries"],
     )
     cards = presets_doc["symbol_order_cards"]
@@ -4384,15 +4538,9 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
         assert c["fast_sell_rev_trigger"] > 0.0
         assert c["non_noise_min_trail_pct"] > 0.0
         assert c["peak_climax_reverse_trigger_pct"] > 0.0
-        assert c["technical_alignment_score"] > 0.0
-        assert c["tv_technicals_rating"] in {
-            "STRONG_BUY",
-            "BUY",
-            "NEUTRAL",
-            "SELL",
-            "STRONG_SELL",
-        }
-        assert c["ta_rating_source"] in {"tv_cloud_mcp", "local_ta_composite"}
+        assert c["tv_technicals_rating"] is None
+        assert c["tv_technicals_score"] is None
+        assert c["ta_rating_source"] is None
         assert c["lane_account"] and c["paper_lane_account"] == c["lane_account"]
         assert c["lane_id"] and c["paper_lane_id"] == c["lane_id"]
         if c["side"] == "BUY":
@@ -4407,22 +4555,26 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
             )
 
     dram_card = next(c for c in cards if c["symbol"] == "DRAM")
-    assert dram_card["tv_technicals_rating"] == "STRONG_BUY"
-    assert dram_card["ta_rating_source"] == "tv_cloud_mcp"
+    assert dram_card["technical_alignment_score"] == pytest.approx(65.66)
+    assert dram_card["tv_technicals_rating"] is None
     mstr_card = next(c for c in cards if c["symbol"] == "MSTR")
     assert mstr_card["card_kind"] == "PINE_STAGED"
-    assert mstr_card["ta_rating_source"] == "local_ta_composite"
+    assert mstr_card["technical_alignment_score"] is None
     assert mstr_card["stop_limit_price"] < mstr_card["stop_trigger_price"]
 
-    # 4. Markdown consoles render real presets, 4-session panel table & valid TvAlertV1 webhooks.
+    # 4. Preserve scenario coverage without inventing alerts, routed orders or market data.
     tickets_md = (out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md").read_text(encoding="utf-8")
     assert "No extreme movers" not in tickets_md
     assert "SESSION_EARLY_IGNITION_PRESET" in tickets_md
     assert f"`{doc['schema_validated_count']}/{len(doc['tickets'])}`" in tickets_md
 
     cards_md = (out_dir / "TV_ORDER_PRESET_CARDS.md").read_text(encoding="utf-8")
-    assert "## 1-Click Native TradingView Order Panel Field Table (All 4 Sessions)" in cards_md
-    assert "## Copy-Paste TradingView Pine v6 TvAlertV1 JSON Webhook Snippets" in cards_md
+    assert "## Session eligibility for paper review" in cards_md
+    assert "https://www.tradingview.com/mcp/docs/" in cards_md
+    assert "https://docs.alpaca.markets/us/docs/orders-at-alpaca" in cards_md
+    assert "extended-hours limit orders" in cards_md
+    assert "`day` or `gtc`" in cards_md
+    assert "order_eligible=false" in cards_md
     for omni_id in (
         "AUTO_REGIME_ADAPTIVE",
         "LOSSLESS_TIGHT_SCALP",
@@ -4434,23 +4586,36 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
         "OVERNIGHT_24X5_IBKR",
     ):
         assert omni_id in cards_md
-    # Parse and validate embedded webhook JSON snippets against strict TvAlertV1.
-    json_snippets = re.findall(r'\{"schema_version":"tier0\.tv-alert\.v1"[^\n`]+\}', cards_md)
-    assert len(json_snippets) >= 9  # 1 active top card + 8 Omni situations
-    for raw_snip in json_snippets:
-        parsed = json.loads(raw_snip)
-        assert parsed["qty"] == 1 and parsed["semi_auto_confirmed"] is False
-        TvAlertV1.model_validate(parsed)
+    for rendered in (cards_md, render_order_preset_cards_markdown({})):
+        assert "1-Click" not in rendered
+        assert "Copy-Paste" not in rendered
+        assert "tier0.tv-alert.v1" not in rendered
+        assert "bar_confirmed" not in rendered
+    empty_review = render_order_preset_cards_markdown({})
+    assert "NVDA" not in empty_review
+    assert "SOXS" not in empty_review
+    assert "100.00" not in empty_review
 
     # 5. tv_mcp_sync_receipt.json refreshes timestamp & local parity without fabricating cloud IDs.
     receipt = json.loads((out_dir / "tv_mcp_sync_receipt.json").read_text(encoding="utf-8"))
     assert receipt["generated_at_utc"] == pre_now.isoformat()
-    assert receipt["official_tv_mcp"]["status"] == "AUTHENTICATED_DAILY_QUOTA_EXHAUSTED"
-    assert receipt["official_tv_mcp"]["verbatim_error"] == verbatim_quota
+    assert "technicals_ratings" not in receipt
+    for generated in out_dir.rglob("*"):
+        if generated.is_file() and generated.name != "tv_cloud_mcp_sync_manifest.json":
+            with subtests.test(file=generated.name):
+                assert b"_MCP_CANARY" not in generated.read_bytes()
+    assert "watchlist_sync_payload" not in receipt
+    assert "backtest_sync_queue" not in receipt
+    assert "deferred_post_fix_replay_queue" not in receipt
+    assert "STRONG_BUY" not in cards_md
+    assert "STRONG_SELL" not in cards_md
+    assert receipt["official_tv_mcp"]["authenticated"] is False
+    assert "status" not in receipt["official_tv_mcp"]
+    assert receipt["official_tv_mcp"]["verbatim_error"] == "TOOL_QUOTA_EXCEEDED"
     omni = receipt["pine_cloud_validations"][
         "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"
     ]
-    assert omni["script_id"] == "USER;real_existing_id"
+    assert "script_id" not in omni
     assert omni["sha256"] == hashlib.sha256(b"previous cloud source").hexdigest()
     assert (
         omni["local_sha256"]
@@ -4496,16 +4661,101 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     }
     delta = receipt["watchlist_delta"]
     assert delta["desired_count"] >= 3
-    assert delta["cloud_synced_count"] == 0
+    assert delta["cloud_synced_count"] is None
     assert isinstance(delta["pending_append_symbols"], list)
-    assert delta["pending_append_symbols_count"] == delta["desired_count"]
+    assert delta["pending_append_symbols"] == []
+    assert delta["pending_append_symbols_count"] is None
+
+
+def _check_dashboard_watchlist_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tier0_sota.openbb_backend import build_native_dashboard_manifest as dashboard
+    from tier0_sota.tv.tickets import build_tv_upstream_sota_convergence_manifest
+
+    pack = tmp_path / "tv_sota_pack"
+    complete_pack(pack)
+    monkeypatch.setattr(dashboard, "MANIFEST_DIR", tmp_path)
+    monkeypatch.setattr(dashboard, "TEARSHEETS_DIR", tmp_path / "absent")
+    monkeypatch.setattr(dashboard, "_http_probe", lambda *a, **kw: (503, "DOWN", b""))
+    for name in ("_probe_grafana", "_probe_mlflow", "_probe_optuna"):
+        monkeypatch.setattr(dashboard, name, lambda: (503, "DOWN", 0, 0))
+    monkeypatch.setattr(dashboard, "_probe_dagster", lambda: (503, "DOWN", 0))
+    comp = build_tv_compounding_manifest({}, tv_cloud_sync={"display_only": True})
+    assert comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] is None
+    (pack / "tv_compounding_manifest.json").write_text(json.dumps(comp))
+    surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
+    assert surface["reason"] == "MISSING_WATCHLIST_COUNT"
+    for count in (3, 0):
+        convergence = build_tv_upstream_sota_convergence_manifest(
+            {}, watchlist_payload={"watchlists": {"active": {"symbol_count": count}}}
+        )
+        (pack / "tv_upstream_sota_convergence_manifest.json").write_text(json.dumps(convergence))
+        surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
+        assert surface["reason"] is None
+        assert surface["status"] == "UNKNOWN"
+        assert surface["counts_summary"] == f"local watchlist symbols={count}"
+    comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] = 7
+    (pack / "tv_compounding_manifest.json").write_text(json.dumps(comp))
+    surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
+    assert surface["counts_summary"] == "cloud watchlist symbols=7"
+
+
+def _check_pine_refresh_replaces_prior_count(tmp_path: Path) -> None:
+    from tier0_sota.tv import tickets
+
+    shas = tickets.sync_pine_scripts_to_pack(tmp_path)
+    for count in (48, 49, 49):
+        evidence = {"ok": True, "valid_count": count, "invalid_count": 0}
+        (tmp_path / "tv_cloud_mcp_sync_manifest.json").write_text(
+            json.dumps({"pinescript_reference_mcp": evidence})
+        )
+        receipt = tickets.refresh_tv_mcp_sync_receipt(
+            out_dir=tmp_path,
+            manifest_dir=tmp_path,
+            doc={},
+            order_presets={},
+            watchlist_payload={},
+            pine_shas=shas,
+        )
+        assert receipt["local_mcp_parity"]["pinescript_mcp"]["status"] == "VERIFIED_PASS"
+        assert receipt["pinescript_reference_mcp"]["valid_count"] == count
+        assert receipt["pinescript_reference_mcp"]["ok"] is True
+
+
+def _check_token_expiry_in_openbb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tier0_sota.openbb_backend import main
+
+    pack = tmp_path / "tv_sota_pack"
+    pack.mkdir(parents=True)
+    (pack / "tv_cloud_mcp_sync_manifest.json").write_text(
+        json.dumps({"official_tv_mcp": {"authenticated": False, "status": "TOKEN_EXPIRED"}})
+    )
+    movers = tmp_path / "movers.json"
+    now = datetime.now(UTC)
+    movers.write_text(scan_json({"generated_at_utc": now.isoformat(), "entries": []}))
+    refresh_tickets_from_paths(movers_path=movers, out_dir=pack, now_utc=now)
+    monkeypatch.setattr(main, "TV_PACK_DIR", pack)
+    monkeypatch.setattr(main, "MANIFEST_DIR", tmp_path)
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", tmp_path)
+    rows = {row["component"]: row for row in main.tv_ecosystem_convergence()}
+    assert rows["OFFICIAL_TV_MCP"]["status"] == "TOKEN_EXPIRED"
+    receipt = json.loads((pack / "tv_mcp_sync_receipt.json").read_bytes())
+    assert receipt["official_tv_mcp"] == {"authenticated": False, "status": "TOKEN_EXPIRED"}
+    comp = json.loads((pack / "tv_compounding_manifest.json").read_bytes())
+    assert comp["tv_cloud_mcp_sync_summary"]["official_tv_mcp_status"] == "TOKEN_EXPIRED"
 
 
 def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
     tmp_path: Path, subtests: pytest.Subtests
 ) -> None:
-    """Quota errors never flip to SYNCED; CBOE/BATS equivalence is scoped to cloud delta."""
+    """Quota errors stay visible. The local pack never derives actions from cloud symbols."""
     from tier0_sota.tv.tickets import EXCHANGE_PREFIX_ALIASES, refresh_tv_mcp_sync_receipt
+
+    with subtests.test("local and cloud watchlist counts"), pytest.MonkeyPatch.context() as patch:
+        _check_dashboard_watchlist_counts(tmp_path / "dashboard", patch)
+    with subtests.test("expired login in OpenBB"), pytest.MonkeyPatch.context() as patch:
+        _check_token_expiry_in_openbb(tmp_path / "expired", patch)
+    with subtests.test("a refresh supersedes its own earlier Pine count"):
+        _check_pine_refresh_replaces_prior_count(tmp_path / "catalog")
 
     out_dir = tmp_path / "pack"
     manifest_dir = tmp_path / "manifests"
@@ -4551,10 +4801,29 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
     )
     expected_quota_status = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
     assert refreshed["quota_deferred"] is True
-    assert refreshed["official_tv_mcp"]["status"] == expected_quota_status
-    assert refreshed["cloud_watchlist"]["status"] == expected_quota_status
-    assert refreshed["watchlist_delta"]["pending_append_symbols"] == ["NASDAQ:TSLA"]
-    assert refreshed["watchlist_delta"]["pending_append_symbols_count"] == 1
+    assert refreshed["official_tv_mcp"]["authenticated"] is False
+    assert "status" not in refreshed["official_tv_mcp"]
+    assert refreshed["cloud_watchlist"] == {"watchlist_id": "357504680", "quota_deferred": True}
+    assert refreshed["watchlist_delta"]["cloud_synced_count"] is None
+    assert refreshed["watchlist_delta"]["pending_append_symbols"] == []
+    assert refreshed["watchlist_delta"]["desired_count"] == 3
+    assert refreshed["watchlist_delta"]["pending_append_symbols_count"] is None
+    assert "symbols" not in refreshed["cloud_watchlist"]
+    for wanted, pending in ((0, 0), (3, None)):
+        with subtests.test(local_symbol_count=wanted):
+            delta = refresh_tv_mcp_sync_receipt(
+                out_dir=out_dir,
+                manifest_dir=manifest_dir,
+                doc={},
+                order_presets={},
+                watchlist_payload={"watchlists": {"active": {"symbol_count": wanted}}},
+                pine_shas=synced_shas,
+                write=False,
+            )["watchlist_delta"]
+            assert delta["desired_count"] == wanted
+            assert delta["cloud_synced_count"] is None
+            assert delta["pending_append_symbols_count"] == pending
+            assert delta["pending_append_symbols"] == []
     assert EXCHANGE_PREFIX_ALIASES["BATS"] == "BATS"
     from tier0_sota.tv import tickets
 
@@ -4573,6 +4842,83 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
             {"dollar_vol": 357054653, "note": "357054653", "retired_watchlist_ids": ["357054653"]}
         )
 
+    # Evidence belongs to one observation. Never combine counts and success across files.
+    valid = {"ok": True, "valid_count": 2, "invalid_count": 0, "package": "pinescript-mcp==0.7.7"}
+    for receipt, cloud, expected in (
+        (valid, None, "VERIFIED_PASS"),
+        (None, valid, "VERIFIED_PASS"),
+        (valid, valid, "VERIFIED_PASS"),
+        ({**valid, "validated_functions": []}, None, "FAILED"),
+        (None, {**valid, "validated_functions": ["MCP_CANARY"]}, "FAILED"),
+        ({"ok": True}, {**valid, "ok": False}, "FAILED"),
+        ({"ok": True}, {"valid_count": 2, "invalid_count": 0}, "UNVERIFIED"),
+        (valid, {**valid, "valid_count": 1}, "FAILED"),
+        ({**valid, "status": "MCP_CANARY"}, None, "FAILED"),
+        ({**valid, "package": "MCP_CANARY"}, None, "FAILED"),
+        ({**valid, "status": False}, None, "FAILED"),
+        ({**valid, "status": []}, None, "FAILED"),
+        ({**valid, "status": None}, None, "FAILED"),
+        ({**valid, "valid_count": "9" * 5000}, None, "FAILED"),
+        ({**valid, "validated_functions": "MCP_CANARY"}, None, "FAILED"),
+        ({"ok": True, "valid_count": 2}, None, "UNVERIFIED"),
+        ({"ok": True, "valid_count": 2, "invalid_count": None}, None, "UNVERIFIED"),
+    ):
+        with subtests.test(receipt=receipt, cloud=cloud):
+            for filename, evidence in (
+                ("tv_mcp_sync_receipt.json", receipt),
+                ("tv_cloud_mcp_sync_manifest.json", cloud),
+            ):
+                record = {"pinescript_reference_mcp": evidence} if evidence is not None else {}
+                (out_dir / filename).write_text(json.dumps(record), encoding="utf-8")
+            checked = refresh_tv_mcp_sync_receipt(
+                out_dir=out_dir,
+                manifest_dir=manifest_dir,
+                doc={},
+                order_presets={},
+                watchlist_payload={},
+                pine_shas=synced_shas,
+                write=False,
+            )
+            assert "MCP_CANARY" not in json.dumps(checked)
+            assert checked["local_mcp_parity"]["pinescript_mcp"]["status"] == expected
+            assert "validated_functions" not in checked.get("pinescript_reference_mcp", {})
+            assert (checked.get("pinescript_reference_mcp", {}).get("ok") is True) == (
+                expected == "VERIFIED_PASS"
+            )
+
+    bad_label = {"status": "MCP_CANARY", "environment": "MCP_CANARY"}
+    summary = tickets._summarize_tv_cloud_mcp_sync(
+        {
+            "schema_version": "MCP_CANARY",
+            "generated_at_utc": "MCP_CANARY",
+            "post_fix_replay_status": "MCP_CANARY",
+            "pinescript_reference_mcp": bad_label,
+            "watchlist_name": "MCP_CANARY",
+            "watchlist_symbols": ["MCP_CANARY"],
+        }
+    )
+    assert "MCP_CANARY" not in json.dumps(summary)
+    assert summary["cloud_watchlist_symbol_count"] is None
+    assert summary["pinescript_reference_mcp_status"] == "FAILED"
+    for invalid_ref in ("corrupt", False, []):
+        with subtests.test(invalid_ref=invalid_ref):
+            malformed = {"pinescript_reference_mcp": invalid_ref}
+            reported = tickets._summarize_tv_cloud_mcp_sync(malformed)
+            assert reported["pinescript_reference_mcp_status"] == "FAILED"
+            convergence = tickets.build_tv_upstream_sota_convergence_manifest(
+                {}, tv_cloud_sync=malformed, pine_shas=synced_shas
+            )
+            assert (
+                convergence["mcp_parity"]["local_mcp_parity"]["pinescript_mcp"]["status"]
+                == "FAILED"
+            )
+    assert summary["live_execution_enabled"] is None
+    assert summary["paper_only"] is None
+    local = tickets._detect_local_mcp_parity(
+        bad_label, nautilus_smoke=bad_label, edgartools_receipt=bad_label
+    )
+    assert "MCP_CANARY" not in json.dumps(local)
+
     now = datetime.now(UTC)
     ((name, digest),) = synced_shas.items()
     passed = {
@@ -4583,12 +4929,62 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
         "runtime_verified_today": True,
         "verified_at_utc": now.isoformat(),
     }
-    ok = {"authenticated": True, "status": "OK", "checked_at_utc": "2026-12-09T15:00:00Z"}
+    ok = {
+        "endpoint": "https://mcp.tradingview.com/mcp",
+        "authenticated": True,
+        "status": "OK",
+        "checked_at_utc": "2026-12-09T15:00:00Z",
+    }
     baseline = {
         "official_tv_mcp": ok,
         "pine_cloud_validations": {name: passed},
+        "nautilus_mcp_smoke_receipt": {
+            "ok": True,
+            "tools_count": 11,
+            "environment": "SANDBOX",
+            "live_execution_enabled": False,
+        },
+        "edgartools_smoke_receipt": {"ok": True, "pit_safe": True},
         "pine_destination_parity_ok": True,
     }
+    assert tickets._summarize_tv_cloud_mcp_sync(baseline)["compiled_pass_count"] == 1
+    valid = tickets.build_tv_upstream_sota_convergence_manifest(
+        {}, tv_cloud_sync=baseline, pine_shas=synced_shas
+    )
+    attested = valid["official_tradingview_upstreams"]["tradingview_official_mcp"]
+    for component in ("nautilus_engine", "edgartools"):
+        assert valid["mcp_parity"]["local_mcp_parity"][component]["status"] != "VERIFIED_PASS"
+    assert attested["cloud_pine_all_sha256_matched"] is True
+    assert attested["cloud_pine_compiles"][name]["sha256_matches_cloud"] is True
+    assert attested["cloud_pine_compiles"][name]["status"] == "PASS"
+    synced = "VERIFIED_LIVE_CLOUD_SYNC"
+    login = dict(ok, cloud_compiler_status=synced)
+    for extreme in ("0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-12:00"):
+        with subtests.test(instant=extreme):
+            assert not tickets._cloud_verification_is_from_today(extreme, now_utc=now)
+            bad_time = {"official_tv_mcp": dict(login, checked_at_utc=extreme)}
+            state, authenticated, _ = tickets._cloud_evidence(baseline, now=now, other=bad_time)
+            assert not authenticated
+            assert state["cloud_compiler_status"] == "FAILED"
+    for change, expected in (
+        ({}, synced),
+        ({"official_tv_mcp": dict(login, authenticated=False)}, "FAILED"),
+        ({"official_tv_mcp": dict(login, status="FAILED")}, "FAILED"),
+        ({"official_tv_mcp": dict(login, endpoint=None)}, "FAILED"),
+        ({"pine_cloud_validations": {}}, "FAILED"),
+        ({"pine_cloud_validations": {name: dict(passed, error_count=1)}}, "FAILED"),
+        ({"scripts": {name: {"status": "FAILED"}}}, "FAILED"),
+    ):
+        with subtests.test(compiler=change):
+            cloud = baseline | {"official_tv_mcp": login} | change
+            conv = tickets.build_tv_upstream_sota_convergence_manifest(
+                {}, pine_shas=synced_shas, tv_cloud_sync=cloud, now_utc=now
+            )
+            official = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
+            assert official["cloud_compiler_status"] == expected
+            assert official["cloud_pine_all_sha256_matched"] is (expected == synced)
+            for row in official["cloud_pine_compiles"].values():
+                assert row["status"] == ("PASS" if expected == synced else "FAILED")
     for change in (
         {"status": "FAILED"},
         {"errors": ["failed"]},
@@ -4616,8 +5012,12 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
                 and official["cloud_pine_sha256_matches_count"] == 0
             )
             assert tickets._summarize_tv_cloud_mcp_sync(cloud)["compiled_pass_count"] == 0
+            assert official["cloud_pine_compiles"][name]["status"] == "FAILED"
     for check in (
         {"scripts": {name: {"status": "FAILED"}}},
+        {"official_tv_mcp": {"authenticated": True, "status": "OK"}},
+        {"official_tv_mcp": dict(ok, endpoint=None)},
+        {"official_tv_mcp": dict(ok, endpoint="https://example.invalid/mcp")},
         {"official_tv_mcp": dict(ok, status="ok")},
         {"official_tv_mcp": dict(ok, cloud_compiler_status="FAILED")},
         {"official_tv_mcp": "FAILED", "authenticated": True},
@@ -4645,6 +5045,7 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
                             "authenticated": False,
                             "status": "FAILED",
                             "checked_at_utc": stamp,
+                            "cloud_compiler_status": synced,
                         }
                     }
                 )
@@ -4659,6 +5060,7 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
                 write=False,
             )
             assert updated["official_tv_mcp"]["authenticated"] is False
+            assert updated["official_tv_mcp"]["cloud_compiler_status"] == "FAILED"
             assert tickets._summarize_tv_cloud_mcp_sync(updated)["compiled_pass_count"] == 0
 
     for nested in (
@@ -5364,9 +5766,11 @@ def test_movers_first_watchlist_zero_bare_tickers_and_market_feed_reasons() -> N
         "standby_presets": ranked,
     }
     payload = build_tv_watchlist_sync_payload(doc, movers={"entries": ranked})
-    assert (
-        payload["watchlists"]["active"]["mcp_symbol_sync_tool"] == "mcp-watchlist-add-to-watchlist"
-    )
+    assert payload["mcp_url"] == "https://mcp.tradingview.com/mcp"
+    assert payload["mcp_live_runtime_dependency"] is False
+    for list_name in ("active", "alert_bound"):
+        assert payload["watchlists"][list_name]["mcp_tool"] == "get_watchlist"
+        assert payload["watchlists"][list_name]["mcp_symbol_sync_tool"] is None
     assert payload["macro_regime"]["regime_reason"] == macro["regime_reason"]
     xp_row = next(r for r in payload["categorized_symbols"] if r["symbol"] == "XP")
     assert xp_row["daily_change_pct"] == pytest.approx(18.42)
@@ -5798,7 +6202,7 @@ def test_refuse_live_endpoints_allows_market_decimals_and_hex_ids_while_blocking
 
 
 def test_finos_ag_grid_plugin_pin() -> None:
-    """Both FINOS command-center payloads pin the official ag-grid widget plugin version."""
+    """Neither local display payload may recommend an unverified grid package."""
     payloads = {
         "tv_compounding_manifest": build_tv_compounding_manifest({})[
             "finos_command_center_summary"
@@ -5808,11 +6212,7 @@ def test_finos_ag_grid_plugin_pin() -> None:
         ],
     }
     for name, plugins in payloads.items():
-        ag_grid = [plugin for plugin in plugins if plugin.startswith("@finos-workspace/ag-grid")]
-        assert ag_grid == ["@finos-workspace/ag-grid@2.3.0"], name
-        for plugin in plugins:
-            # Exact released versions of the official @finos-workspace plugins only.
-            assert re.fullmatch(r"@finos-workspace/[a-z0-9-]+@\d+\.\d+\.\d+", plugin), plugin
+        assert plugins == [], name
 
 
 def test_bridge_clamps_min_trailing_pct_and_propagates_archetype_across_4_sessions() -> None:
@@ -6208,7 +6608,24 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
     quickstart = (out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(encoding="utf-8")
     assert "5/5" not in quickstart
     assert "(`10` tools" not in quickstart
-    assert "`6/6` runtime config parity" in quickstart
+    assert "`6/6` runtime config parity" not in quickstart
+    assert "`UNVERIFIED` runtime config parity" in quickstart
+    assert "https://www.tradingview.com/mcp/docs/" in quickstart
+    assert "Deep Backtest" not in quickstart
+    assert "(`12` zero-CDP" not in quickstart
+    assert bp["mcp_ecosystem"]["local_mit_pine_mcp"]["tools_count"] is None
+    assert bp["mcp_ecosystem"]["local_mit_pine_mcp"]["command"] is None
+    assert "Avoid `just pine-ci`" in quickstart
+    assert "uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py" in quickstart
+    assert "can download" in quickstart
+    assert bp["mcp_ecosystem"]["user_official_tradingview_mcp"]["capabilities"] == [
+        "list_watchlists",
+        "get_watchlist",
+        "list_alerts",
+        "get_alerts",
+        "get_alerts_log",
+        "validate_pine_script",
+    ]
 
     abp = json.loads(
         (out_dir / "tv_alert_and_screener_blueprints.json").read_text(encoding="utf-8")
@@ -6247,7 +6664,14 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
     assert conv["guardrails"]["risk_kernel_sha256_ok"] is True
     assert conv["guardrails"]["semi_auto_confirmed"] is False
     assert conv["guardrails"]["qty"] == 1
-    assert conv["mcp_parity"]["runtime_configs_parity"] == "6/6"
+    assert conv["mcp_parity"]["runtime_configs_parity"] == "UNVERIFIED"
+    assert conv["mcp_parity"]["pinescript_mcp"]["command"] is None
+    assert (
+        conv["official_tradingview_upstreams"]["official_pine_v6_libraries_and_standards"][
+            "official_imports_verified"
+        ]
+        == []
+    )
     assert (
         conv["official_tradingview_upstreams"]["official_pine_v6_libraries_and_standards"][
             "pinecoders_non_repainting_standards"
@@ -6379,7 +6803,7 @@ def test_tv_order_presets_dual_qty1_and_quality_scaled_cards() -> None:
 
     # Verify exact 15-column GFM table alignment across header, separator, and rows (plus empty).
     card_sec = cards_md.split("## Per-Symbol TradingView Order Panel Cards", 1)[1].split(
-        "## 1-Click Native TradingView", 1
+        "## Session eligibility for paper review", 1
     )[0]
     table_lines = [ln for ln in card_sec.splitlines() if ln.startswith("|")]
     assert len(table_lines) >= 3
@@ -6389,7 +6813,7 @@ def test_tv_order_presets_dual_qty1_and_quality_scaled_cards() -> None:
         assert ln.count("|") - 1 == 15, f"Expected 15 GFM columns, got: {ln}"
     empty_md = render_order_preset_cards_markdown({"symbol_order_cards": []})
     empty_sec = empty_md.split("## Per-Symbol TradingView Order Panel Cards", 1)[1].split(
-        "## 1-Click Native TradingView", 1
+        "## Session eligibility for paper review", 1
     )[0]
     for ln in [row for row in empty_sec.splitlines() if row.startswith("|")]:
         assert ln.count("|") - 1 == 15
@@ -6720,7 +7144,8 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
             {
                 "schema_version": "tier0.tv-mcp-sync-receipt.v1",
                 "official_tv_mcp": {
-                    "server_name": "tradingview-sota-mcp_official",
+                    "server_name": "TradingView MCP Server",
+                    "endpoint": "https://mcp.tradingview.com/mcp",
                     "authenticated": True,
                     "status": "AUTHENTICATED_VERIFIED_LIVE",
                     "checked_at_utc": "2026-10-15T14:25:00+00:00",
@@ -6828,12 +7253,10 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
         tv_mcp["cloud_pine_compiles"]["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"][
             "sha256_matches_cloud"
         ]
-        is True
-    )
-    assert (
-        tv_mcp["cloud_pine_compiles"]["pine/retired_stale_shadow.pine"]["sha256_matches_cloud"]
         is False
     )
+    assert "pine/retired_stale_shadow.pine" not in tv_mcp["cloud_pine_compiles"]
+    assert tv_mcp["cloud_pine_all_sha256_matched"] is False
     assert conv["mcp_parity"]["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 49
 
 
@@ -8302,7 +8725,7 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         sync_receipt=None,
     )
     assert wl["mcp_url"] == "https://mcp.tradingview.com/mcp"
-    assert wl["mcp_optional_user_ide_oauth_only"] is True
+    assert "mcp_optional_user_ide_oauth_only" not in wl
     assert wl["mcp_live_runtime_dependency"] is False
     assert wl["watchlists"]["active"]["watchlist_id"] is None
     assert wl["watchlists"]["alert_bound"]["watchlist_id"] is None
@@ -8314,7 +8737,8 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
     )
     tv_mcp = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
     assert tv_mcp["endpoint"] == "https://mcp.tradingview.com/mcp"
-    assert tv_mcp["optional_user_ide_oauth_only"] is True
+    assert "optional_user_ide_oauth_only" not in tv_mcp
+    assert tv_mcp["transport"] == "streamable_http_oauth_2_1"
     assert tv_mcp["live_runtime_dependency"] is False
     assert tv_mcp["verified_cloud_watchlists"] == {}
 
@@ -8347,8 +8771,28 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         ({"authenticated": "true"}, False),
         ({"authenticated": True, "ok": False}, False),
         ({"authenticated": True, "official_tv_mcp": {"status": "FAILED"}}, False),
+        (
+            {
+                "official_tv_mcp": {
+                    "endpoint": "https://example.invalid/mcp",
+                    "authenticated": True,
+                    "status": "OK",
+                }
+            },
+            False,
+        ),
         ({"authenticated": True}, False),
-        ({"official_tv_mcp": {"authenticated": True, "status": "OK"}}, True),
+        ({"official_tv_mcp": {"authenticated": True, "status": "OK"}}, False),
+        (
+            {
+                "official_tv_mcp": {
+                    "endpoint": "https://mcp.tradingview.com/mcp",
+                    "authenticated": True,
+                    "status": "OK",
+                }
+            },
+            True,
+        ),
     ):
         cloud = dict(
             login,
@@ -8357,10 +8801,15 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         )
         conv = tv_tickets.build_tv_upstream_sota_convergence_manifest({}, tv_cloud_sync=cloud)
         official = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
+        assert official["endpoint"] == "https://mcp.tradingview.com/mcp"
         assert official["authenticated"] is verified
-        assert official["verified_cloud_watchlists"] == (
-            {"active": "357504680"} if verified else {}
+        assert official["verified_cloud_watchlists"] == {}
+        # A local import target is never proof of a watchlist on the server.
+        local_only = tv_tickets.build_tv_upstream_sota_convergence_manifest(
+            {}, watchlist_payload=wl_nested, tv_cloud_sync=login
         )
+        recorded = local_only["official_tradingview_upstreams"]["tradingview_official_mcp"]
+        assert recorded["verified_cloud_watchlists"] == {}
 
     # Both modes expose the same eleven tools.
     all_tools = asyncio.run(mcp_srv.mcp.list_tools())
@@ -8816,6 +9265,17 @@ def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     assert verified["nautilus_engine"]["tools_verified"] == 11
     assert verified["nautilus_engine"]["environment"] == "SANDBOX"
     assert verified["nautilus_engine"]["live_execution_enabled"] is False
+    for bad_smoke in (
+        {**live_smoke, "environment": "LIVE"},
+        {**live_smoke, "live_execution_enabled": True},
+        {**live_smoke, "tools_verified": 1},
+        {"ok": True, "tools_count": 11},
+    ):
+        withheld = tv_tickets._detect_local_mcp_parity(
+            {}, nautilus_smoke=bad_smoke, edgartools_receipt={"ok": True, "pit_safe": False}
+        )
+        assert withheld["nautilus_engine"]["status"] != "VERIFIED_PASS"
+        assert withheld["edgartools"]["status"] != "VERIFIED_PASS"
     if verified["edgartools"]["version"] != "not_installed":
         assert verified["edgartools"]["status"] == "VERIFIED_PASS"
         assert verified["edgartools"]["pit_safe"] is True
@@ -8922,13 +9382,14 @@ def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
         }
     )
     # The server's tool set changes. An unmeasured layout has no count to advertise.
-    assert "`nautilus-engine` (`ALPACA_PAPER_1000`" in qs_legacy
+    assert "ALPACA_PAPER_1000" not in qs_legacy
+    assert "`nautilus-engine` (local server)" in qs_legacy
     for count in (None, 0, 7):
         rendered = tickets_mod.render_tv_layout_quickstart_markdown(
             {"mcp_ecosystem": {"nautilus_engine_tools_count": count}}
         )
         prefix = f"`{count}` tools, " if count else ""
-        assert f"`nautilus-engine` ({prefix}`ALPACA_PAPER_1000`" in rendered
+        assert f"`nautilus-engine` ({prefix}local server)" in rendered
     assert "Held back" in qs_legacy
     assert "99.0%" not in qs_legacy and "88.0%" not in qs_legacy
 
@@ -9305,6 +9766,8 @@ def test_console_verifies_four_current_scripts_before_sync(
         "PATH": os.defpath,
         "HOME": str(tmp_path),
         "UV_PROJECT_ENVIRONMENT": sys.prefix,
+        # Resolve the same checkout as tv_sync_pine, even without an editable install.
+        "PYTHONPATH": str(REPO_ROOT / "src"),
         "TIER0_PACK_DIR": str(pack),
         "TIER0_DATA_ROOT": str(tmp_path / "empty"),
     }
@@ -9452,6 +9915,14 @@ def test_console_paper_rpm_and_scan_failure(tmp_path: Path) -> None:
     fake.write_text('#!/bin/sh\nprintf "%s" "$TIER0_ALPACA_RPM" > "$HOME/rpm"\nexit 7\n')
     fake.chmod(0o700)
     env["FNOX_AGE_KEY_FILE"] = str(fake)
+    rejected = subprocess.run(
+        [*cmd, "e2e", "--skip-tests", "--venue-profile", "UNRECOGNIZED"],
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert rejected.returncode == 2
+    assert not (tmp_path / "rpm").exists()
     for args, rpm in (([], "1000"), (["--venue-profile", "ALPACA_PAPER_200"], "200")):
         failed = subprocess.run(
             [*cmd, "e2e", "--skip-tests", *args], text=True, capture_output=True, env=env

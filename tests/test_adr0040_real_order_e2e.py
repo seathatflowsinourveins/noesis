@@ -103,6 +103,18 @@ def _write_playback_manifest(
     return path
 
 
+@pytest.fixture()
+def simulated_tcp_table(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> pathlib.Path:
+    """A successful offline simulation still has to inspect a real table fixture."""
+    table = tmp_path_factory.mktemp("isolated_table") / "tcp"
+    table.write_text("sl local_address rem_address st\n")
+    monkeypatch.setattr(pf, "DEFAULT_PROC_NET_PATHS", (table,))
+    return table
+
+
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_adr0040_sim_e2e_manifest_schema_and_lifecycle_invariants(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -412,6 +424,7 @@ def test_guard_evaluate_live_climax_reconcile_from_row_and_snapshot_telemetry(
     assert cand["reconcile_reverse_decision"]["reverse_route"] == "DIRECT_SHORT_ETB"
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_workflow_manifest_optional_adr0040_real_order_e2e_block(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -469,27 +482,42 @@ def test_workflow_manifest_optional_adr0040_real_order_e2e_block(
     assert summary["climax_reconcile_reverse_triggered"] is True
 
 
-def test_adr0040_e2e_fail_closed_refusals(tmp_path: pathlib.Path) -> None:
+def test_adr0040_e2e_fail_closed_refusals(
+    tmp_path: pathlib.Path, simulated_tcp_table: pathlib.Path
+) -> None:
     """Fail-closed refusals on live endpoint, AK key, live_execution_enabled & bad schema."""
+    # ADR-0040 retains its more conservative check of every TCP state.
+    header = simulated_tcp_table.read_text()
+    simulated_tcp_table.write_text(header + "0: 0100007F:C350 0100007F:0FA1 06\n")
+    with pytest.raises(PermissionError, match="4001"):
+        e2e.verify_paper_safety_invariants(env={})
+    out = tmp_path / "refused-receipt.json"
+    unsafe: dict[str, Any] = {"check_ports": False}
+    with pytest.raises(TypeError, match="check_ports"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA",), output_path=out, lake_root=tmp_path / "absent", **unsafe
+        )
+    with pytest.raises(PermissionError, match="4001"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA",), output_path=out, lake_root=tmp_path / "absent"
+        )
+    assert not out.exists() and not out.with_name(f"{out.name}.sha256").exists()
+    simulated_tcp_table.write_text(header)
     with pytest.raises(PermissionError, match="endpoint"):
         e2e.verify_paper_safety_invariants(
             endpoint="https://api.alpaca.markets",
-            check_ports=False,
         )
     with pytest.raises(PermissionError, match="AK"):
         e2e.verify_paper_safety_invariants(
             api_key="AK_TEST_REFUSE",
-            check_ports=False,
         )
     with pytest.raises(PermissionError, match="live_execution_enabled"):
         e2e.verify_paper_safety_invariants(
             live_execution_enabled=True,
-            check_ports=False,
         )
     with pytest.raises(PermissionError, match="paper_only"):
         e2e.verify_paper_safety_invariants(
             paper_only=False,
-            check_ports=False,
         )
 
     playback_path = _write_playback_manifest(tmp_path / "manifests")
@@ -533,6 +561,7 @@ class _StubSipDataClient:
         }
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_select_paper_lane_account_auto_skips_latched_and_sanitizes_ids(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
@@ -902,7 +931,9 @@ def test_replay_receipt(tmp_path: pathlib.Path, change: str) -> None:
 @pytest.fixture(scope="module")
 def offline_sim_files(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     path = tmp_path_factory.mktemp("sim")
-    with patch.object(e2e, "scan_forbidden_live_ports_ss_and_proc", return_value=[]):
+    table = path / "tcp"
+    table.write_text("sl local_address rem_address st\n")
+    with patch.object(pf, "DEFAULT_PROC_NET_PATHS", (table,)):
         e2e.run_adr0040_e2e(
             mode="sim",
             output_path=path / "manifest",
@@ -1004,6 +1035,7 @@ def _check_sim(
         assert (tmp_path / "started").exists()
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_dagster_mcp_and_compounding_loop_stage4_telemetry_convergence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
@@ -1087,6 +1119,7 @@ def test_dagster_mcp_and_compounding_loop_stage4_telemetry_convergence(
     assert stage4["persymbol_mtf_playback_quality"]["zero_postwall_data"] is True
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1105,13 +1138,11 @@ def test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism(
         symbols=("NVDA", "AAPL"),
         output_path=out1,
         lake_root=missing_lake,
-        check_ports=False,
     )
     r2, sha2 = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
         symbols=("NVDA", "AAPL"),
         output_path=out2,
         lake_root=missing_lake,
-        check_ports=False,
     )
 
     assert r1.schema_version == "tier0.sim-e2e-prewall-live-receipt.v1"
@@ -1188,6 +1219,7 @@ def test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism(
     assert ev.sha256 == sha1
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_sim_e2e_live_fails_closed_on_postwall_bars_and_live_flags(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1223,7 +1255,6 @@ def test_sim_e2e_live_fails_closed_on_postwall_bars_and_live_flags(
             symbols=("NVDA",),
             output_path=tmp_path / "postwall.json",
             fixture_bars=bad,
-            check_ports=False,
         )
 
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "true")
@@ -1232,10 +1263,10 @@ def test_sim_e2e_live_fails_closed_on_postwall_bars_and_live_flags(
             symbols=("NVDA",),
             output_path=tmp_path / "live_flag.json",
             fixture_bars=good,
-            check_ports=False,
         )
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_p1_1_suppressed_patch_422_fails_checkpoint_and_receipt(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1252,7 +1283,6 @@ def test_p1_1_suppressed_patch_422_fails_checkpoint_and_receipt(
             symbols=("NVDA", "AAPL"),
             output_path=tmp_path / "suppressed_raise.json",
             lake_root=missing_lake,
-            check_ports=False,
             before_replace_fault_hook=lambda sim: sim.clear_faults(),
         )
 
@@ -1260,7 +1290,6 @@ def test_p1_1_suppressed_patch_422_fails_checkpoint_and_receipt(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "suppressed_fail.json",
         lake_root=missing_lake,
-        check_ports=False,
         before_replace_fault_hook=lambda sim: sim.clear_faults(),
         allow_fail_receipt=True,
     )
@@ -1277,6 +1306,7 @@ def test_p1_1_suppressed_patch_422_fails_checkpoint_and_receipt(
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(forged)
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_p1_2_surviving_gtc_buy_fails_clean_flatten_and_verdict(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1304,7 +1334,6 @@ def test_p1_2_surviving_gtc_buy_fails_clean_flatten_and_verdict(
             symbols=("NVDA", "AAPL"),
             output_path=tmp_path / "gtc_raise.json",
             lake_root=missing_lake,
-            check_ports=False,
             post_flatten_hook=_leave_working_gtc_buy,
         )
 
@@ -1312,7 +1341,6 @@ def test_p1_2_surviving_gtc_buy_fails_clean_flatten_and_verdict(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "gtc_fail.json",
         lake_root=missing_lake,
-        check_ports=False,
         post_flatten_hook=_leave_working_gtc_buy,
         allow_fail_receipt=True,
     )
@@ -1330,6 +1358,7 @@ def test_p1_2_surviving_gtc_buy_fails_clean_flatten_and_verdict(
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(forged)
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_p1_3_honest_coverage_gap_and_receipt_cross_validation(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1344,7 +1373,6 @@ def test_p1_3_honest_coverage_gap_and_receipt_cross_validation(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "honest_cov.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
     )
     cps = receipt.live_branch_lifecycle["coverage_checkpoints"]
     fault_cps = [c for c in cps if c["is_intentional_fault_window"]]
@@ -1366,6 +1394,7 @@ def test_p1_3_honest_coverage_gap_and_receipt_cross_validation(
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(raw | {"peak_unprotected_shares_count": 0})
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_p1_4_pre_entry_coverage_audit_blocks_missing_truncated_or_gap(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1386,7 +1415,6 @@ def test_p1_4_pre_entry_coverage_audit_blocks_missing_truncated_or_gap(
             symbols=("NVDA", "AAPL"),
             output_path=tmp_path / "missing_orders.json",
             lake_root=missing_lake,
-            check_ports=False,
             pre_entry_hook=_break_orders,
         )
 
@@ -1399,7 +1427,6 @@ def test_p1_4_pre_entry_coverage_audit_blocks_missing_truncated_or_gap(
             symbols=("NVDA", "AAPL"),
             output_path=tmp_path / "truncated_orders.json",
             lake_root=missing_lake,
-            check_ports=False,
             pre_entry_hook=_truncate_orders,
         )
 
@@ -1413,7 +1440,6 @@ def test_p1_4_pre_entry_coverage_audit_blocks_missing_truncated_or_gap(
             symbols=("NVDA", "AAPL"),
             output_path=tmp_path / "uncovered_gap.json",
             lake_root=missing_lake,
-            check_ports=False,
             pre_entry_hook=_inject_uncovered_position,
         )
 
@@ -1436,7 +1462,6 @@ def test_p1_4_pre_entry_coverage_audit_blocks_missing_truncated_or_gap(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "r5_hook_ok.json",
         lake_root=missing_lake,
-        check_ports=False,
     )
     assert receipt.verdict == "PASS"
     assert (
@@ -1458,6 +1483,7 @@ def test_p1_4_pre_entry_coverage_audit_blocks_missing_truncated_or_gap(
     assert audit_doc["audit_generation"]
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_wave7_receipt_readback_rejects_predecessor_loss_and_omitted_fault_window(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1472,7 +1498,6 @@ def test_wave7_receipt_readback_rejects_predecessor_loss_and_omitted_fault_windo
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "baseline.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
     )
     assert receipt.verdict == "PASS"
 
@@ -1560,6 +1585,7 @@ def test_wave7_p1_4_full_open_order_snapshot_and_unidentified_position_fail_clos
         )
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_wave7_p1_2_reopened_protected_position_on_final_coverage_read_fails_verdict(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1602,7 +1628,6 @@ def test_wave7_p1_2_reopened_protected_position_on_final_coverage_read_fails_ver
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "reopen_fail.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
         post_flatten_hook=_reopen_on_second_read,
         allow_fail_receipt=True,
     )
@@ -1617,6 +1642,7 @@ def test_wave7_p1_2_reopened_protected_position_on_final_coverage_read_fails_ver
     assert lc["clean_flatten_readback"]["open_orders_count"] == 1
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r4_p1_1_hidden_uncovered_shares_outside_selected_symbols_fail_verdict(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1642,7 +1668,6 @@ def test_r4_p1_1_hidden_uncovered_shares_outside_selected_symbols_fail_verdict(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "hidden_orcl.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
         before_replace_fault_hook=_open_hidden_orcl,
         post_flatten_hook=_close_hidden_orcl,
         allow_fail_receipt=True,
@@ -1659,6 +1684,7 @@ def test_r4_p1_1_hidden_uncovered_shares_outside_selected_symbols_fail_verdict(
     assert any(err.startswith("NON_FAULT_UNPROTECTED_SHARES:") for err in fail_receipt.errors)
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r4_p1_2_post_flatten_unreadable_qty_none_fails_verdict(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1676,7 +1702,6 @@ def test_r4_p1_2_post_flatten_unreadable_qty_none_fails_verdict(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "qty_none.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
         post_flatten_hook=_return_unreadable_qty,
         allow_fail_receipt=True,
     )
@@ -1689,6 +1714,7 @@ def test_r4_p1_2_post_flatten_unreadable_qty_none_fails_verdict(
     assert clean["remaining_positions_count"] == 1
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r4_p1_3_overlapping_imported_calls_never_leak_micro_live_env(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1721,7 +1747,6 @@ def test_r4_p1_3_overlapping_imported_calls_never_leak_micro_live_env(
                 symbols=("NVDA", "AAPL"),
                 output_path=tmp_path / "a.json",
                 lake_root=tmp_path / "no-lake",
-                check_ports=False,
                 pre_entry_hook=_hook_a,
             )
             results["a"] = rec.verdict
@@ -1742,7 +1767,6 @@ def test_r4_p1_3_overlapping_imported_calls_never_leak_micro_live_env(
                 symbols=("NVDA", "AAPL"),
                 output_path=tmp_path / "b.json",
                 lake_root=tmp_path / "no-lake",
-                check_ports=False,
                 pre_entry_hook=_hook_b,
             )
             results["b"] = rec.verdict
@@ -1763,6 +1787,7 @@ def test_r4_p1_3_overlapping_imported_calls_never_leak_micro_live_env(
     assert pf.is_live_micro_1share_enabled() is False
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r4_p1_4_cli_rejects_incompatible_account_and_max_qty_before_sim(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1795,10 +1820,10 @@ def test_r4_p1_4_cli_rejects_incompatible_account_and_max_qty_before_sim(
             output_path=tmp_path / "api_cap0.json",
             lake_root=tmp_path / "no-lake",
             max_qty=0,
-            check_ports=False,
         )
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r4_p1_5_receipt_readback_rejects_nested_contradictions_and_stale_digest(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1813,7 +1838,6 @@ def test_r4_p1_5_receipt_readback_rejects_nested_contradictions_and_stale_digest
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "p1_5_base.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
     )
     assert receipt.verdict == "PASS"
 
@@ -1848,6 +1872,7 @@ def test_r4_p1_5_receipt_readback_rejects_nested_contradictions_and_stale_digest
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(bad_cands))
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r4_p1_9_short_setup_executes_short_entry_stop_ratchet_and_flatten(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1869,7 +1894,6 @@ def test_r4_p1_9_short_setup_executes_short_entry_stop_ratchet_and_flatten(
         symbols=("AMD",),
         output_path=tmp_path / "short_e2e.json",
         fixture_bars=mirrored,
-        check_ports=False,
     )
     assert receipt.verdict == "PASS"
     lead = receipt.lake_bar_replay["sized_candidates"][0]
@@ -1881,6 +1905,7 @@ def test_r4_p1_9_short_setup_executes_short_entry_stop_ratchet_and_flatten(
     assert lc["flattened_cleanly"] is True
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r5_f1_malformed_non_list_final_responses_fail_clean_flatten(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1903,7 +1928,6 @@ def test_r5_f1_malformed_non_list_final_responses_fail_clean_flatten(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "f1_pos.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
         post_flatten_hook=_bad_positions_response,
         allow_fail_receipt=True,
     )
@@ -1934,7 +1958,6 @@ def test_r5_f1_malformed_non_list_final_responses_fail_clean_flatten(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "f1_ord.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
         post_flatten_hook=_bad_orders_response,
         allow_fail_receipt=True,
     )
@@ -1944,6 +1967,7 @@ def test_r5_f1_malformed_non_list_final_responses_fail_clean_flatten(
     assert r_ord.live_branch_lifecycle["clean_flatten_readback"]["orders_response_valid"] is False
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r5_f2_and_f3_readback_rejects_fake_fault_window_blank_lead_and_contrary_stops(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1958,7 +1982,6 @@ def test_r5_f2_and_f3_readback_rejects_fake_fault_window_blank_lead_and_contrary
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "f23_base.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
     )
     assert receipt.verdict == "PASS"
 
@@ -1996,6 +2019,7 @@ def test_r5_f2_and_f3_readback_rejects_fake_fault_window_blank_lead_and_contrary
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(f3b_doc))
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r6_codex_r3_findings_1_to_4_receipt_readback_hardening(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2010,7 +2034,6 @@ def test_r6_codex_r3_findings_1_to_4_receipt_readback_hardening(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "r6_base.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
     )
     assert receipt.verdict == "PASS"
 
@@ -2084,6 +2107,7 @@ def test_r6_codex_r3_findings_1_to_4_receipt_readback_hardening(
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d4b))
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r7_codex_r4_f1_lead_open_outside_recorded_bar_span_rejected(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2098,7 +2122,6 @@ def test_r7_codex_r4_f1_lead_open_outside_recorded_bar_span_rejected(
         symbols=("NVDA", "AAPL"),
         output_path=tmp_path / "r7_f1_base.json",
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
     )
     assert receipt.verdict == "PASS"
     bar_prov = receipt.lake_bar_replay["bar_provenance"]
@@ -2208,7 +2231,6 @@ def _r8_certified_lake_receipt(
         lake_root=lake_root,
         trading_date="2026-10-15",
         require_real_lake=True,
-        check_ports=False,
     )
     assert receipt.verdict == "PASS"
     assert receipt.lake_replay_certified is True
@@ -2239,6 +2261,7 @@ def _r8_forge_reviewer_tamper(doc: dict[str, Any], lead_sym: str) -> dict[str, A
     return doc
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r8_codex_r5_f1_contradictory_observed_times_never_certify_a_replay(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2319,6 +2342,7 @@ def test_r8_codex_r5_f1_contradictory_observed_times_never_certify_a_replay(
     assert "replay_sha256 is required" in str(exc_info.value.errors()[0]["msg"])
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r8_codex_r5_f1_single_form_time_disagreements_each_refuse_certification(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2405,6 +2429,7 @@ def test_r8_codex_r5_f1_single_form_time_disagreements_each_refuse_certification
         _r8_assert_time_rejection(only_dropped, "last_bar_open_ns_by_symbol disagrees with symbols")
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r8_codex_r5_f1_per_symbol_only_disagreement_refuses_certification(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2466,6 +2491,7 @@ def test_r8_codex_r5_f1_per_symbol_only_disagreement_refuses_certification(
     _r8_assert_time_rejection(skew_utc, "sized candidate clock disagrees with per-symbol last open")
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r8_codex_r5_f1_staggered_last_bars_still_certify(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2522,11 +2548,13 @@ def r9_receipts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
     root = tmp_path_factory.mktemp("r9_receipts")
     with pytest.MonkeyPatch.context() as mp:
         _r9_offline_env(mp)
+        table = root / "tcp"
+        table.write_text("sl local_address rem_address st\n")
+        mp.setattr(pf, "DEFAULT_PROC_NET_PATHS", (table,))
         fixture, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
             symbols=("NVDA", "AAPL"),
             output_path=root / "fixture.json",
             lake_root=root / "no-lake",
-            check_ports=False,
         )
         certified = _r8_certified_lake_receipt(root, mp, ("AMD",), "r9_certified")
     assert fixture.verdict == "PASS"
@@ -2976,6 +3004,7 @@ def test_r9_control_code_digest_readback_controls(r9_receipts: dict[str, str]) -
 @pytest.mark.parametrize("allow_fail_receipt", [False, True])
 @pytest.mark.parametrize("bars", ["fixture", "lake"])
 @pytest.mark.parametrize("exc_type", [OSError, ValueError, FileNotFoundError])
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r9_p1b_unmeasurable_source_digest_aborts_the_run(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3011,7 +3040,6 @@ def test_r9_p1b_unmeasurable_source_digest_aborts_the_run(
     ):
         e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
             output_path=out,
-            check_ports=False,
             allow_fail_receipt=allow_fail_receipt,
             **kwargs,
         )
@@ -3022,6 +3050,7 @@ def test_r9_p1b_unmeasurable_source_digest_aborts_the_run(
     assert _r9_published_files(out_dir) == []
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r9_p1b_unresolvable_code_root_aborts_the_run(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3040,13 +3069,13 @@ def test_r9_p1b_unresolvable_code_root_aborts_the_run(
             symbols=("NVDA", "AAPL"),
             output_path=tmp_path / "receipt.json",
             lake_root=tmp_path / "no-lake",
-            check_ports=False,
         )
     assert "code root resolution failed" in str(exc_info.value)
     assert "FileNotFoundError" in str(exc_info.value)
     assert _r9_published_files(tmp_path) == []
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r9_p1b_script_outside_the_measured_root_aborts_the_run(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3059,7 +3088,6 @@ def test_r9_p1b_script_outside_the_measured_root_aborts_the_run(
             symbols=("NVDA", "AAPL"),
             output_path=tmp_path / "receipt.json",
             lake_root=tmp_path / "no-lake",
-            check_ports=False,
         )
     assert "script root check failed" in str(exc_info.value)
     assert str(tmp_path / "another-checkout") in str(exc_info.value)
@@ -3080,6 +3108,7 @@ _R9_ABORTS: tuple[str, ...] = (
 
 
 @pytest.mark.parametrize("abort", _R9_ABORTS)
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r9_aborted_run_leaves_no_receipt_from_an_earlier_run(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3093,7 +3122,6 @@ def test_r9_aborted_run_leaves_no_receipt_from_an_earlier_run(
         "symbols": ("NVDA", "AAPL"),
         "output_path": out,
         "lake_root": tmp_path / "no-lake",
-        "check_ports": False,
     }
     earlier, earlier_sha = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(**base)
     assert earlier.verdict == "PASS"
@@ -3140,6 +3168,7 @@ def test_r9_aborted_run_leaves_no_receipt_from_an_earlier_run(
     assert _r9_published_files(tmp_path) == []
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r9_control_cli_argument_rejection_never_reaches_the_output_path(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3152,7 +3181,6 @@ def test_r9_control_cli_argument_rejection_never_reaches_the_output_path(
         symbols=("NVDA", "AAPL"),
         output_path=out,
         lake_root=tmp_path / "no-lake",
-        check_ports=False,
     )
     before = out.read_bytes()
     with pytest.raises(SystemExit) as exc_info:
@@ -3243,15 +3271,36 @@ def test_r9_p1b_child_that_imports_another_checkout_writes_no_receipt(
     assert not out.with_name(f"{out.name}.sha256").exists()
 
 
+@pytest.mark.usefixtures("simulated_tcp_table")
 def test_r9_control_child_that_imports_this_worktree_writes_an_uncertified_fixture_receipt(
     tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """R9 control: the same child bound to this worktree writes a PASS, uncertified receipt."""
+    """The real child requires host inspection. A fixture can only prove the offline path."""
     proc, out = _r9_run_harness_child(
         tmp_path, pythonpath=[e2e.REPO_ROOT / "src"], label="control-receipt"
     )
-    assert proc.returncode == 0, proc.stderr
-    summary = json.loads(proc.stdout)
+    if sys.platform == "darwin":
+        assert proc.returncode != 0
+        assert "PermissionError: socket inspection unavailable" in proc.stderr
+        assert not out.exists() and not out.with_name(f"{out.name}.sha256").exists()
+        assert (
+            e2e.main(
+                [
+                    "--mode",
+                    "sim-e2e-live",
+                    "--lake-root",
+                    str(tmp_path / "absent-lake"),
+                    "--output",
+                    str(out),
+                ]
+            )
+            == 0
+        )
+        summary = json.loads(capsys.readouterr().out)
+    else:
+        assert proc.returncode == 0, proc.stderr
+        summary = json.loads(proc.stdout)
     assert summary["verdict"] == "PASS"
     assert summary["provenance_tier"] == _R9_FIXTURE
     assert summary["lake_replay_certified"] is False

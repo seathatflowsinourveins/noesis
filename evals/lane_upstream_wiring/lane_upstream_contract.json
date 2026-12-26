@@ -449,7 +449,7 @@
         {
           "name": "xerj",
           "package": "xerj",
-          "pinned_version": "1.0.0-rc.105",
+          "pinned_version": "1.0.0-rc.107",
           "upstream_repo_url": "https://github.com/xerj-org/xerj",
           "upstream_map_layer": "L9",
           "parity_source": "sota_manifest",
