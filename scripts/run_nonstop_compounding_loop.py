@@ -8,9 +8,9 @@ Python infinite sleep loops.
 Fail-closed invariants enforced before every tick:
 - Immutable `src/tier0_sota/risk.py` SHA-256 verification.
 - Paper-only environment (`LIVE_EXECUTION_ENABLED != true`, zero `AK*` live keys).
-- Passive kernel socket inspection (`/proc/net/tcp`, `/proc/net/tcp6`, fallback `ss -lntH`)
-  confirming zero listening/established live broker ports (`4001`, `7496`, `8798`, `8796`)
-  without initiating TCP handshakes.
+- Passive kernel socket inspection (`/proc/net/tcp`, `/proc/net/tcp6`, or iproute2 `ss`)
+  for listeners and established or pending connections on 4001, 7496, 8798 and 8796.
+  No TCP handshakes are initiated.
 - Atomic exclusive lockfile with stale-PID detection.
 - Zero live orders, zero CDP `:9223`, zero custom HTTP servers.
 """
@@ -22,7 +22,6 @@ import hashlib
 import http.client
 import json
 import os
-import re
 import socket
 import sqlite3
 import subprocess
@@ -69,7 +68,6 @@ DEFAULT_PLAYBACK_TIME_BUDGET_SECS = 1200
 PLAYBACK_PARTIAL_RETURNCODE = 75
 DEFAULT_HEARTBEAT_MAX_AGE_SECS = 600.0
 STALE_CORRUPT_LOCK_AGE_SECS = 60.0
-DEFAULT_PROC_NET_PATHS: tuple[Path, ...] = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
 LOCAL_SERVICE_ENDPOINTS: dict[str, str] = {
     "openbb_6900": "http://127.0.0.1:16900/widgets.json",
     "mlflow_5000": "http://127.0.0.1:15000/health",
@@ -154,82 +152,20 @@ def verify_paper_only_env(env: Mapping[str, str] | None = None) -> None:
             raise PermissionError(f"Refused compounding loop: non-paper Alpaca URL in {var_name}.")
 
 
-def _parse_proc_net_tcp_active_ports(text: str, target_ports: set[int]) -> set[int]:
-    """Passively parse `/proc/net/tcp*` for LISTEN (0A) or ESTABLISHED (01) target ports."""
-    found: set[int] = set()
-    for line in text.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        local_addr, rem_addr, state_hex = parts[1], parts[2], parts[3].upper()
-        if state_hex not in {"0A", "01"}:
-            continue
-        if ":" in local_addr:
-            try:
-                local_port = int(local_addr.rsplit(":", 1)[1], 16)
-                if local_port in target_ports:
-                    found.add(local_port)
-            except ValueError:
-                pass
-        if state_hex == "01" and ":" in rem_addr:
-            try:
-                rem_port = int(rem_addr.rsplit(":", 1)[1], 16)
-                if rem_port in target_ports:
-                    found.add(rem_port)
-            except ValueError:
-                pass
-    return found
-
-
-def _scan_ss_listening_ports(target_ports: set[int]) -> set[int]:
-    """Passive fallback via `ss -lntH` if `/proc/net/tcp*` is unavailable."""
-    found: set[int] = set()
-    try:
-        proc = subprocess.run(  # noqa: S603
-            ["/usr/bin/ss", "-lntH"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-    except OSError:
-        return found
-    for line in (proc.stdout or "").splitlines():
-        for match in re.finditer(r":(\d+)\b", line):
-            port_val = int(match.group(1))
-            if port_val in target_ports:
-                found.add(port_val)
-    return found
-
-
 def verify_zero_live_broker_ports(
     ports: Sequence[int] = FORBIDDEN_LIVE_PORTS,
     *,
     proc_net_paths: Sequence[Path] | None = None,
 ) -> list[int]:
-    """Passively verify zero live broker ports are listening or established (no TCP connect)."""
-    target_ports = {int(p) for p in ports}
-    paths = tuple(DEFAULT_PROC_NET_PATHS if proc_net_paths is None else proc_net_paths)
-    found: set[int] = set()
-    any_proc_read = False
-    for proc_path in paths:
-        if proc_path.is_file():
-            try:
-                found |= _parse_proc_net_tcp_active_ports(
-                    proc_path.read_text(encoding="utf-8", errors="ignore"),
-                    target_ports,
-                )
-                any_proc_read = True
-            except OSError:
-                continue
-    if not any_proc_read and proc_net_paths is None:
-        found |= _scan_ss_listening_ports(target_ports)
-    open_ports = sorted(found)
-    if open_ports:
+    """Refuse a match or an incomplete TCP inspection. No connect or broker request."""
+    from tier0_sota.live.paper_farm import _scan_forbidden_live_ports
+
+    found = _scan_forbidden_live_ports(ports, proc_net_paths=proc_net_paths)
+    if found:
         raise PermissionError(
-            f"Refused compounding loop: forbidden live broker port(s) active: {open_ports}"
+            f"Refused compounding loop: forbidden live broker port(s) active: {sorted(found)}"
         )
-    return open_ports
+    return []
 
 
 def _pid_is_alive(pid: int) -> bool:

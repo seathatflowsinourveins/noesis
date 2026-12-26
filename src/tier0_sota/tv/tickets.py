@@ -62,7 +62,6 @@ HARD_SAFETY_HOLD_MARKERS: tuple[str, ...] = (
     "BEARISH_UNCONFIRMED_REGIME",
     "MACRO_REGIME_NEUTRAL",
 )
-VALID_TV_TECHNICAL_RATINGS = frozenset({"STRONG_BUY", "BUY", "NEUTRAL", "SELL", "STRONG_SELL"})
 INVERSE_HEDGE_SYMBOLS = frozenset(
     {
         "SOXS",
@@ -688,7 +687,7 @@ def _json_safe_value(val: Any) -> Any:
 def _ticket_timestamp(doc: Mapping[str, Any]) -> datetime | None:
     raw = doc.get("generated_at_et") or doc.get("generated_at_utc")
     if isinstance(raw, str):
-        with contextlib.suppress(ValueError):
+        with contextlib.suppress(ValueError, OverflowError):
             dt = datetime.fromisoformat(raw)
             if dt.tzinfo is not None:
                 return dt.astimezone(UTC)
@@ -957,70 +956,6 @@ def _resolve_potential_category(entry: Mapping[str, Any], archetype: str) -> str
     return ARCHETYPE_TO_POTENTIAL_CATEGORY.get(archetype, "EXTREME_MOVER_WATCH")
 
 
-def _extract_tv_technicals_ratings(
-    cloud_sync: Mapping[str, Any] | None,
-) -> dict[str, dict[str, Any]]:
-    if not isinstance(cloud_sync, Mapping) or not cloud_sync:
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-
-    def _record(raw_sym: Any, item: Any) -> None:
-        sym_tok = str(raw_sym or "").strip().upper()
-        if ":" in sym_tok:
-            sym_tok = sym_tok.split(":", 1)[1]
-        if not sym_tok:
-            return
-        if isinstance(item, str):
-            out[sym_tok] = {"rating": item.strip().upper(), "score": None}
-            return
-        if not isinstance(item, Mapping):
-            return
-        rating = (
-            item.get("rating")
-            or item.get("summary_rating")
-            or item.get("recommendation")
-            or item.get("overall_rating")
-            or item.get("rating_1d")
-            or item.get("rating_15m")
-            or item.get("rating_5m")
-        )
-        score = _opt_float(
-            item.get("rating_score")
-            if item.get("rating_score") is not None
-            else item.get("recommend_all")
-            if item.get("recommend_all") is not None
-            else item.get("score")
-        )
-        if rating is not None or score is not None:
-            out[sym_tok] = {
-                "rating": str(rating).strip().upper() if rating is not None else None,
-                "score": round(score, 4) if score is not None else None,
-            }
-
-    for key in (
-        "technicals_ratings",
-        "symbol_technicals",
-        "technicals",
-        "symbol_ratings",
-        "symbols",
-    ):
-        bucket = cloud_sync.get(key)
-        if isinstance(bucket, Mapping):
-            for k, v in bucket.items():
-                _record(k, v)
-        elif isinstance(bucket, Sequence) and not isinstance(bucket, (str, bytes)):
-            for row in bucket:
-                if isinstance(row, Mapping):
-                    _record(row.get("symbol") or row.get("ticker") or row.get("tv_symbol"), row)
-    tq = cloud_sync.get("technicals_and_screener_queue")
-    if isinstance(tq, Mapping):
-        nested = tq.get("tv_technicals_ratings")
-        if isinstance(nested, Mapping):
-            for k, v in nested.items():
-                _record(k, v)
-    return out
-
-
 def _extract_adoption_by_symbol(
     paper_coordination: Mapping[str, Any] | None,
 ) -> dict[str, dict[str, Any]]:
@@ -1244,140 +1179,6 @@ def _compute_rule612_r_lock_levels(
     }
 
 
-def _rating_to_score(rating: str) -> float:
-    return {
-        "STRONG_BUY": 0.75,
-        "BUY": 0.35,
-        "NEUTRAL": 0.0,
-        "SELL": -0.35,
-        "STRONG_SELL": -0.75,
-    }.get(rating.strip().upper(), 0.0)
-
-
-def _resolve_ta_composite(
-    row: Mapping[str, Any],
-    *,
-    sym: str,
-    side: str,
-    regime_int: int,
-    sess_chg: float,
-    rvol: float,
-    darkpool_trf_ratio: float | None,
-    unusual_volume_buildup: bool,
-    premarket_ignition: bool,
-    early_ignition_detected: bool,
-    peak_confirmed: bool | None,
-    tv_tech_info: Mapping[str, Any] | None = None,
-) -> tuple[float, str, float, str]:
-    """Resolve non-empty causal TA alignment score, TV technicals rating, score & source."""
-    raw_tech = row.get("technicals")
-    tech_map: Mapping[str, Any] = raw_tech if isinstance(raw_tech, Mapping) else {}
-    above_vwap = tech_map.get("above_vwap")
-    raw_ta = _opt_float(row.get("technical_alignment_score"), min_val=0.0)
-    if raw_ta is not None and raw_ta > 0.0:
-        ta_score = round(raw_ta, 2)
-        ta_100 = raw_ta * 100.0 if raw_ta <= 1.0 else raw_ta
-    else:
-        signed_chg = sess_chg if side == "BUY" else -sess_chg
-        ta_100 = 50.0 + max(-12.0, min(20.0, signed_chg * 3.5))
-        if rvol >= 2.5:
-            ta_100 += 12.0
-        elif rvol >= 1.5:
-            ta_100 += 8.0
-        elif rvol >= 0.7:
-            ta_100 += 4.0
-        if isinstance(above_vwap, bool):
-            aligned_vwap = (above_vwap and side == "BUY") or (not above_vwap and side == "SELL")
-            ta_100 += 8.0 if aligned_vwap else -6.0
-        if (darkpool_trf_ratio or 0.0) >= 0.35 or unusual_volume_buildup:
-            ta_100 += 6.0
-        if premarket_ignition or early_ignition_detected:
-            ta_100 += 8.0
-        if (regime_int == 1 and side == "BUY") or (
-            regime_int == -1 and (side == "SELL" or sym in INVERSE_HEDGE_SYMBOLS)
-        ):
-            ta_100 += 6.0
-        elif (regime_int == -1 and side == "BUY" and sym not in INVERSE_HEDGE_SYMBOLS) or (
-            regime_int == 1 and side == "SELL" and peak_confirmed is not True
-        ):
-            ta_100 -= 6.0
-        ta_100 = max(15.0, min(95.0, ta_100))
-        ta_score = round(ta_100, 2)
-
-    cloud_rating = str((tv_tech_info or {}).get("rating") or "").strip().upper()
-    cloud_score = _opt_float((tv_tech_info or {}).get("score"))
-    if cloud_rating:
-        return (
-            ta_score,
-            cloud_rating,
-            round(cloud_score, 4) if cloud_score is not None else _rating_to_score(cloud_rating),
-            "tv_cloud_mcp",
-        )
-
-    explicit_rating = str(row.get("tv_technicals_rating") or "").strip().upper()
-    if explicit_rating in VALID_TV_TECHNICAL_RATINGS:
-        explicit_score = _opt_float(row.get("tv_technicals_score"))
-        explicit_src = str(row.get("ta_rating_source") or "").strip() or "local_ta_composite"
-        return (
-            ta_score,
-            explicit_rating,
-            round(explicit_score, 4)
-            if explicit_score is not None
-            else _rating_to_score(explicit_rating),
-            explicit_src,
-        )
-
-    ta_component = ((ta_100 - 50.0) / 50.0) * 0.45
-    if side == "SELL" and ta_100 >= 50.0:
-        ta_component = -abs(ta_component)
-    chg_component = max(-0.35, min(0.35, sess_chg * 0.08))
-    vwap_component = (
-        (0.15 if above_vwap else -0.15)
-        if isinstance(above_vwap, bool)
-        else (0.08 if side == "BUY" else -0.08)
-    )
-    if regime_int == -1:
-        regime_component = 0.15 if sym in INVERSE_HEDGE_SYMBOLS else -0.20
-    elif regime_int == 1:
-        regime_component = 0.15
-    else:
-        regime_component = 0.0
-    flow_sign = -1.0 if side == "SELL" else 1.0
-    if premarket_ignition or early_ignition_detected:
-        ignition_component = flow_sign * 0.15
-    elif unusual_volume_buildup or (darkpool_trf_ratio or 0.0) >= 0.35:
-        ignition_component = flow_sign * 0.08
-    else:
-        ignition_component = 0.0
-    peak_component = -0.35 if (peak_confirmed is True and side == "SELL") else 0.0
-    comp = max(
-        -1.0,
-        min(
-            1.0,
-            round(
-                ta_component
-                + chg_component
-                + vwap_component
-                + regime_component
-                + ignition_component
-                + peak_component,
-                4,
-            ),
-        ),
-    )
-    if comp >= 0.50:
-        rating = "STRONG_BUY"
-    elif comp >= 0.15:
-        rating = "BUY"
-    elif comp > -0.15:
-        rating = "NEUTRAL"
-    elif comp > -0.50:
-        rating = "SELL"
-    else:
-        rating = "STRONG_SELL"
-    return ta_score, rating, comp, "local_ta_composite"
-
-
 def _is_hard_safety_hold(reason: Any) -> bool:
     txt = str(reason or "").strip().upper()
     if not txt:
@@ -1489,11 +1290,59 @@ def _opt_float(val: Any, *, min_val: float | None = None) -> float | None:
         return None
     try:
         out = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(out) or (min_val is not None and out < min_val):
         return None
     return out
+
+
+def _scanner_technicals(
+    row: Mapping[str, Any],
+    context: Mapping[str, Any] | None = None,
+) -> tuple[float | None, dict[str, Any]]:
+    """Read only the scalar scanner fields from live/scanner.py::_compute_symbol_technicals."""
+    fallback = context or {}
+    row_metrics = row.get("technicals")
+    context_metrics = fallback.get("technicals")
+    # https://www.tradingview.com/mcp/docs/ permits personal display only.
+    if any(
+        source.get(field) is not None
+        for source in (row, fallback, row_metrics, context_metrics)
+        if isinstance(source, Mapping)
+        for field in ("ta_rating_source", "tv_technicals_score", "tv_technicals_rating")
+    ):
+        return None, {}
+    raw = row_metrics or context_metrics
+    metrics = raw if isinstance(raw, Mapping) else {}
+    score = row.get("technical_alignment_score")
+    if score is None:
+        score = fallback.get("technical_alignment_score")
+    flags = ("above_vwap", "above_avwap", "is_true_anchored_vwap")
+    return _opt_float(score, min_val=0.0), {
+        field: value
+        for field, value in metrics.items()
+        if (field in flags and isinstance(value, bool))
+        or (
+            field
+            in (
+                "vwap",
+                "vwap_dist_pct",
+                "avwap",
+                "avwap_dist_pct",
+                "atr_14",
+                "natr_pct",
+                "session_high",
+                "session_low",
+                "prior_bar_high",
+                "prior_bar_low",
+                "lower_wick_ratio",
+                "range_expansion_ratio",
+            )
+            and isinstance(value, (int, float))
+            and _opt_float(value) is not None
+        )
+    }
 
 
 def _opt_int(val: Any, *, min_val: int | None = None) -> int | None:
@@ -1879,7 +1728,6 @@ def _build_order_level_row(
     action_gate_override: str | None = None,
     now_utc: datetime | None = None,
     adoption_by_sym: Mapping[str, Mapping[str, Any]] | None = None,
-    tv_technicals_by_sym: Mapping[str, Mapping[str, Any]] | None = None,
     coord_by_sym: Mapping[str, Mapping[str, Any]] | None = None,
     preset_tier: str | None = None,
     extreme_mover_eligible: bool | None = None,
@@ -2049,42 +1897,13 @@ def _build_order_level_row(
     lock_at_1r, lock_at_2r, lock_at_3r = levels["lock_1r"], levels["lock_2r"], levels["lock_3r"]
     fast_sell_rev = levels["fast_sell_rev"]
 
-    tv_tech_info = (tv_technicals_by_sym or {}).get(sym) or {}
     potential_category = _resolve_potential_category(e, arch)
     early_ignition_detected = bool(
         e.get("early_ignition_detected") is True or e.get("premarket_ignition") is True
     )
     premarket_ignition = bool(e.get("premarket_ignition") is True)
     sudden_volume_surge = bool(e.get("sudden_volume_surge") is True)
-    raw_tech_map = e.get("technicals") or b_row.get("technicals")
-    technicals_dict: dict[str, Any] = (
-        dict(raw_tech_map) if isinstance(raw_tech_map, Mapping) else {}
-    )
-    ta_seed: dict[str, Any] = {
-        "technical_alignment_score": (
-            e.get("technical_alignment_score")
-            if e.get("technical_alignment_score") is not None
-            else b_row.get("technical_alignment_score")
-        ),
-        "tv_technicals_rating": e.get("tv_technicals_rating"),
-        "tv_technicals_score": e.get("tv_technicals_score"),
-        "ta_rating_source": e.get("ta_rating_source"),
-        "technicals": technicals_dict,
-    }
-    tech_align_score, tv_rating, tv_score, ta_rating_src = _resolve_ta_composite(
-        ta_seed,
-        sym=sym,
-        side=side,
-        regime_int=regime_int,
-        sess_chg=sess_chg,
-        rvol=rvol,
-        darkpool_trf_ratio=darkpool_trf_ratio,
-        unusual_volume_buildup=unusual_volume_buildup,
-        premarket_ignition=premarket_ignition,
-        early_ignition_detected=early_ignition_detected,
-        peak_confirmed=peak_confirmed,
-        tv_tech_info=tv_tech_info,
-    )
+    tech_align_score, technicals_dict = _scanner_technicals(e, b_row)
     tuning_run_id = str(e.get("tuning_run_id") or "").strip() or None
     raw_reentry = trail_spec.get("rapid_reentry_policy")
     reentry_pol: dict[str, Any] = dict(raw_reentry) if isinstance(raw_reentry, Mapping) else {}
@@ -2423,9 +2242,9 @@ def _build_order_level_row(
         "premarket_ignition": premarket_ignition,
         "sudden_volume_surge": sudden_volume_surge,
         "tuning_run_id": tuning_run_id,
-        "tv_technicals_rating": tv_rating,
-        "tv_technicals_score": tv_score,
-        "ta_rating_source": ta_rating_src,
+        "tv_technicals_rating": None,
+        "tv_technicals_score": None,
+        "ta_rating_source": None,
         "reentry_cooldown_secs": reentry_cd_secs,
         "reverse_short_mode": rev_short_mode,
         "shares_25k_defensive": sh_25k,
@@ -2537,10 +2356,9 @@ def _build_validated_alert_preset(
         alert_in["calibrated_category"] = str(row["calibrated_category"])[:64]
     if row.get("min_trailing_pct") is not None and 0.0 < float(row["min_trailing_pct"]) <= 0.20:
         alert_in["min_trailing_pct"] = round(float(row["min_trailing_pct"]), 6)
-    if row.get("technical_alignment_score") is not None:
-        ta_v = float(row["technical_alignment_score"])
-        if 0.0 <= ta_v <= 100.0:
-            alert_in["technical_alignment_score"] = round(ta_v, 2)
+    ta_v, _ = _scanner_technicals(row)
+    if ta_v is not None and ta_v <= 100.0:
+        alert_in["technical_alignment_score"] = round(ta_v, 2)
     if isinstance(row.get("momentum_trigger_reason"), Mapping):
         alert_in["momentum_trigger_reason"] = dict(row["momentum_trigger_reason"])
     if row["side"] == "SELL":
@@ -2680,12 +2498,7 @@ def _is_session_early_ignition_candidate(
 
     watch_tier = str(e.get("watch_tier") or b_row.get("watch_tier") or "").strip().upper()
     hold_reason = str(e.get("extreme_mover_hold_reason") or "").strip()
-    ta_val = _opt_float(
-        e.get("technical_alignment_score")
-        if e.get("technical_alignment_score") is not None
-        else b_row.get("technical_alignment_score"),
-        min_val=0.0,
-    )
+    ta_val, _ = _scanner_technicals(e, b_row)
     ta_100 = (ta_val * 100.0 if ta_val <= 1.0 else ta_val) if ta_val is not None else 0.0
     trf_val = _opt_float(
         e.get("darkpool_trf_ratio")
@@ -2767,7 +2580,7 @@ def build_half_auto_tickets(
     tv_cloud_sync: Mapping[str, Any] | None = None,
     allow_track2_smallcap_shadow: bool = False,
 ) -> dict[str, Any]:
-    """Build schema-validated Half-Auto extreme-mover & session early-ignition tickets."""
+    """Build paper tickets. The legacy tv_cloud_sync argument is ignored."""
     from tier0_sota.live.paper_farm import _decision_lineage
 
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)
@@ -2793,7 +2606,6 @@ def build_half_auto_tickets(
     regime_int = int(macro.get("regime", 0))
     adoption_by_sym = _extract_adoption_by_symbol(paper_coordination)
     _, coord_by_sym = _extract_coordination_maps(paper_coordination)
-    tv_technicals_by_sym = _extract_tv_technicals_ratings(tv_cloud_sync)
     b_map = {
         str(x["symbol"]).upper(): x
         for x in (bundle or {}).get("top_potential_symbols", [])
@@ -2842,7 +2654,6 @@ def build_half_auto_tickets(
             live_eligible=live_eligible,
             now_utc=ts_utc,
             adoption_by_sym=adoption_by_sym,
-            tv_technicals_by_sym=tv_technicals_by_sym,
             coord_by_sym=coord_by_sym,
             preset_tier="EXTREME_MOVER_CONFIRMED",
             extreme_mover_eligible=True if live_eligible else bool(e.get("extreme_mover_eligible")),
@@ -2927,7 +2738,6 @@ def build_half_auto_tickets(
                     ),
                     now_utc=ts_utc,
                     adoption_by_sym=adoption_by_sym,
-                    tv_technicals_by_sym=tv_technicals_by_sym,
                     coord_by_sym=coord_by_sym,
                     preset_tier="SESSION_EARLY_IGNITION_PRESET",
                     extreme_mover_eligible=False,
@@ -2996,7 +2806,6 @@ def build_half_auto_tickets(
                 action_gate_override="MONITOR_ONLY (<EXTREME GATE)",
                 now_utc=ts_utc,
                 adoption_by_sym=adoption_by_sym,
-                tv_technicals_by_sym=tv_technicals_by_sym,
                 coord_by_sym=coord_by_sym,
                 preset_tier="STANDBY_REFERENCE",
                 extreme_mover_eligible=False,
@@ -3121,13 +2930,10 @@ def _render_ticket_row(t: Mapping[str, Any]) -> str:
     min_trail_tag = f"{min_trail_f * 100.0:.2f}%" if min_trail_f is not None else "—"
     mech_lbl = str(t.get("execution_mechanism_label") or t.get("execution_mechanism") or "—")
     cat_lbl = str(t.get("potential_category") or t.get("archetype") or "—")
-    tech_sc = _opt_float(t.get("technical_alignment_score"), min_val=0.0)
-    tv_rat = str(t.get("tv_technicals_rating") or "").strip()
+    tech_sc = _scanner_technicals(t)[0]
     cat_bits = [f"`{cat_lbl}`"]
     if tech_sc is not None:
         cat_bits.append(f"TA `{tech_sc:.0f}`")
-    if tv_rat:
-        cat_bits.append(f"TV `{tv_rat}`")
     adopt_lbl = str(t.get("engine_adoption_status") or "AUTO_ADOPT_ON_FILL")
     rpm_val = int(t.get("rapid_reentry_rpm") or 1000)
     gate = t["action_gate"]
@@ -4568,7 +4374,6 @@ def _build_symbol_order_card(
     venue: str,
     venue_profile: str | None = None,
     adoption_by_sym: Mapping[str, Mapping[str, Any]] | None = None,
-    tv_technicals_by_sym: Mapping[str, Mapping[str, Any]] | None = None,
     symbol_context_by_sym: Mapping[str, Mapping[str, Any]] | None = None,
     coord_by_alert_id: Mapping[str, Mapping[str, Any]] | None = None,
     coord_by_sym: Mapping[str, Mapping[str, Any]] | None = None,
@@ -4729,9 +4534,6 @@ def _build_symbol_order_card(
             min_val=0.0,
         )
     )
-    sess_chg_val = _opt_float(row.get("session_move_pct"))
-    if sess_chg_val is None:
-        sess_chg_val = _opt_float(sym_ctx.get("session_move_pct")) or 0.0
     dp_trf = (
         _opt_float(row.get("darkpool_trf_ratio"), min_val=0.0)
         if row.get("darkpool_trf_ratio") is not None
@@ -4778,58 +4580,15 @@ def _build_symbol_order_card(
     sudden_vol = bool(
         row.get("sudden_volume_surge") is True or sym_ctx.get("sudden_volume_surge") is True
     )
-    raw_card_tech = row.get("technicals") or sym_ctx.get("technicals")
-    card_technicals: dict[str, Any] = (
-        dict(raw_card_tech) if isinstance(raw_card_tech, Mapping) else {}
-    )
+    ta_score, card_technicals = _scanner_technicals(row, sym_ctx)
     raw_card_ed = row.get("early_detection") or sym_ctx.get("early_detection")
     card_early_det: dict[str, Any] = dict(raw_card_ed) if isinstance(raw_card_ed, Mapping) else {}
     raw_card_sop = row.get("session_order_presets") or sym_ctx.get("session_order_presets")
     card_sop: dict[str, Any] = dict(raw_card_sop) if isinstance(raw_card_sop, Mapping) else {}
-    peak_conf = (
-        row.get("peak_confirmed")
-        if isinstance(row.get("peak_confirmed"), bool)
-        else (
-            sym_ctx.get("peak_confirmed")
-            if isinstance(sym_ctx.get("peak_confirmed"), bool)
-            else None
-        )
-    )
     eff_regime = _opt_int(row.get("macro_regime"))
     if eff_regime is None:
         eff_regime = regime_int
 
-    tv_tech_info = (tv_technicals_by_sym or {}).get(sym) or {}
-    ta_seed: dict[str, Any] = {
-        "technical_alignment_score": (
-            row.get("technical_alignment_score")
-            if row.get("technical_alignment_score") is not None
-            else sym_ctx.get("technical_alignment_score")
-        ),
-        "tv_technicals_rating": row.get("tv_technicals_rating")
-        or sym_ctx.get("tv_technicals_rating"),
-        "tv_technicals_score": (
-            row.get("tv_technicals_score")
-            if row.get("tv_technicals_score") is not None
-            else sym_ctx.get("tv_technicals_score")
-        ),
-        "ta_rating_source": row.get("ta_rating_source") or sym_ctx.get("ta_rating_source"),
-        "technicals": card_technicals,
-    }
-    ta_score, tv_rating, tv_score, ta_rating_src = _resolve_ta_composite(
-        ta_seed,
-        sym=sym,
-        side="SELL" if r_side == "SHORT" else "BUY",
-        regime_int=eff_regime,
-        sess_chg=sess_chg_val,
-        rvol=rvol_val if rvol_val is not None else 1.0,
-        darkpool_trf_ratio=dp_trf,
-        unusual_volume_buildup=uv_flag,
-        premarket_ignition=premarket_ign,
-        early_ignition_detected=early_ign,
-        peak_confirmed=peak_conf,
-        tv_tech_info=tv_tech_info,
-    )
     potential_cat = str(
         row.get("potential_category")
         or sym_ctx.get("potential_category")
@@ -5101,9 +4860,9 @@ def _build_symbol_order_card(
         "premarket_ignition": premarket_ign,
         "sudden_volume_surge": sudden_vol,
         "tuning_run_id": row.get("tuning_run_id") or sym_ctx.get("tuning_run_id"),
-        "tv_technicals_rating": tv_rating,
-        "tv_technicals_score": tv_score,
-        "ta_rating_source": ta_rating_src,
+        "tv_technicals_rating": None,
+        "tv_technicals_score": None,
+        "ta_rating_source": None,
         "recommended_omni_preset": str(
             row.get("recommended_omni_preset") or playbook["recommended_omni_preset"]
         ),
@@ -5338,7 +5097,7 @@ def build_tv_order_presets(
     full_market_top_movers: Sequence[Mapping[str, Any]] = (),
     early_stage_ignition_movers: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Build declarative `tv_order_presets.json` (3x4 NATR matrix, 8 Omni modes, symbol cards)."""
+    """Build display-only paper cards. The legacy tv_cloud_sync argument is ignored."""
     active_sess = str(doc.get("active_session") or "CLOSED")
     raw_vp = str(doc.get("venue_profile") or "").strip().upper() or None
     vp, venue = resolve_venue_profile(str(doc.get("venue") or "IBKR"), venue_profile=raw_vp)
@@ -5348,7 +5107,6 @@ def build_tv_order_presets(
     coord: dict[str, Any] = dict(raw_coord) if isinstance(raw_coord, Mapping) else {}
     adoption_by_sym = _extract_adoption_by_symbol(coord)
     coord_by_alert_id, coord_by_sym = _extract_coordination_maps(coord)
-    tv_technicals_by_sym = _extract_tv_technicals_ratings(tv_cloud_sync)
     macro_regime = dict(doc.get("macro_regime") or {})
     regime_int = int(macro_regime.get("regime", 0))
 
@@ -5409,7 +5167,6 @@ def build_tv_order_presets(
                     venue=venue,
                     venue_profile=vp,
                     adoption_by_sym=adoption_by_sym,
-                    tv_technicals_by_sym=tv_technicals_by_sym,
                     symbol_context_by_sym=symbol_context_by_sym,
                     coord_by_alert_id=coord_by_alert_id,
                     coord_by_sym=coord_by_sym,
@@ -5427,7 +5184,6 @@ def build_tv_order_presets(
                     venue=venue,
                     venue_profile=vp,
                     adoption_by_sym=adoption_by_sym,
-                    tv_technicals_by_sym=tv_technicals_by_sym,
                     symbol_context_by_sym=symbol_context_by_sym,
                     coord_by_alert_id=coord_by_alert_id,
                     coord_by_sym=coord_by_sym,
@@ -5445,7 +5201,6 @@ def build_tv_order_presets(
                     venue=venue,
                     venue_profile=vp,
                     adoption_by_sym=adoption_by_sym,
-                    tv_technicals_by_sym=tv_technicals_by_sym,
                     symbol_context_by_sym=symbol_context_by_sym,
                     coord_by_alert_id=coord_by_alert_id,
                     coord_by_sym=coord_by_sym,
@@ -5554,154 +5309,22 @@ def build_tv_order_presets(
     }
 
 
-_OMNI_SITUATION_WEBHOOK_SPECS: tuple[tuple[str, str, str, str, str, float, str], ...] = (
-    (
-        "AUTO_REGIME_ADAPTIVE",
-        "EXTREME_REVERSAL",
-        "PRE_MARKET",
-        "BUY",
-        "STOP_LIMIT",
-        35.0,
-        "ALPACA_PAPER_1000",
-    ),
-    (
-        "LOSSLESS_TIGHT_SCALP",
-        "EXTREME_REVERSAL",
-        "RTH",
-        "BUY",
-        "STOP_MARKET",
-        0.0,
-        "ALPACA_PAPER_1000",
-    ),
-    (
-        "CRASH_DEFENSIVE_INVERSE",
-        "CRASH_ALIGNMENT",
-        "RTH",
-        "BUY",
-        "STOP_MARKET",
-        0.0,
-        "ALPACA_PAPER_1000",
-    ),
-    (
-        "MINERVINI_VCP_BREAKOUT",
-        "VCP_BREAKOUT",
-        "RTH",
-        "BUY",
-        "STOP_MARKET",
-        0.0,
-        "ALPACA_PAPER_1000",
-    ),
-    (
-        "STOCKBEE_EP_MOMENTUM_BURST",
-        "EARLY_EP_MOMENTUM_BURST",
-        "PRE_MARKET",
-        "BUY",
-        "STOP_LIMIT",
-        35.0,
-        "ALPACA_PAPER_1000",
-    ),
-    (
-        "STOCKBEE_EXHAUSTION_HAMMER",
-        "EXHAUSTION_HAMMER",
-        "AFTER_HOURS",
-        "BUY",
-        "STOP_LIMIT",
-        35.0,
-        "ALPACA_PAPER_1000",
-    ),
-    (
-        "PARABOLIC_EXHAUSTION_SHORT",
-        "PARABOLIC_TOP",
-        "RTH",
-        "SELL",
-        "STOP_MARKET",
-        0.0,
-        "IBKR_PAPER_4002",
-    ),
-    (
-        "OVERNIGHT_24X5_IBKR",
-        "EXTREME_REVERSAL",
-        "OVERNIGHT",
-        "BUY",
-        "STOP_LIMIT",
-        50.0,
-        "IBKR_PAPER_4002",
-    ),
-)
-
-
-def _render_card_webhook_snippet(card: Mapping[str, Any], *, regime_int: int) -> str:
-    sym = str(card.get("symbol") or "NVDA").strip().upper()
-    side = str(card.get("side") or "BUY").strip().upper()
-    sess = str(card.get("session") or "PRE_MARKET").strip().upper()
-    if sess not in SESSION_EXECUTION_MECHANISMS:
-        sess = "PRE_MARKET"
-    order_type = "STOP_MARKET" if sess == "RTH" else "STOP_LIMIT"
-    collar_bps = (
-        0.0
-        if sess == "RTH"
-        else float(card.get("limit_collar_bps") or (50.0 if sess == "OVERNIGHT" else 35.0))
-    )
-    px = _opt_float(card.get("entry_ref_price"), min_val=0.01) or 100.0
-    stop = _opt_float(card.get("stop_trigger_price"), min_val=0.01) or (
-        round(px * 0.9875, 2) if side == "BUY" else round(px * 1.0125, 2)
-    )
-    stop_dist = round(abs(px - stop) / px, 6)
-    sched = str(card.get("trailing_schedule") or "tight_near_lossless")
-    natr_val = (
-        0.012 if sched == "tight_near_lossless" else (0.022 if sched == "baseline" else 0.036)
-    )
-    vp = str(card.get("venue_profile") or "ALPACA_PAPER_1000")
-    venue = "IBKR" if vp.startswith("IBKR") else "ALPACA"
-    ts_ms = _opt_int(card.get("ts_utc_ms"), min_val=1) or 1_795_776_300_000
-    payload: dict[str, Any] = {
-        "schema_version": "tier0.tv-alert.v1",
-        "symbol": sym,
-        "ts_utc_ms": ts_ms,
-        "bar_confirmed": True,
-        "side": side,
-        "qty": 1,
-        "venue": venue,
-        "venue_profile": vp,
-        "session": sess,
-        "order_type": order_type,
-        "trigger_price": round(px, 4),
-        "stop_price": round(stop, 4),
-        "stop_distance_pct": stop_dist,
-        "limit_collar_bps": collar_bps,
-        "trailing_schedule": sched,
-        "natr_pct": natr_val,
-        "auto_reverse": True,
-        "auto_reentry": True,
-        "reentry_cooldown_secs": 60,
-        "strategy_id": "SignalExecutionStrategy",
-        "semi_auto_confirmed": False,
-        "setup_archetype": str(card.get("archetype") or "EXTREME_REVERSAL"),
-        "macro_regime": regime_int if regime_int in (-1, 0, 1) else 0,
-        "script_kind": "indicator",
-        "order_preset_id": str(card.get("order_preset_id") or f"{sched}:{sess}:EXTREME_REVERSAL")[
-            :64
-        ],
-        "data_source": "tradingview_pine_v6",
-    }
-    return json.dumps(payload, separators=(",", ":"))
-
-
 def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
-    """Render copy-ready TradingView Order Panel preset cards Markdown."""
-    overnight_label = (
-        (presets_doc.get("lossless_24x5_mechanisms") or {}).get("OVERNIGHT") or {}
-    ).get("label", "schedule unknown")
+    """Describe recorded paper scenarios without emitting order or alert payloads."""
     sess = presets_doc.get("active_session", "CLOSED")
     macro = presets_doc.get("macro_regime") or {}
-    regime_int = int(macro.get("regime", 0))
+    regime = macro.get("regime")
     cards = [c for c in presets_doc.get("symbol_order_cards", []) if isinstance(c, Mapping)]
     carry_notice = _format_trf_carryover_notice(cards).rstrip("\n")
     lines = [
-        "# Tier-0 TradingView SOTA Order Preset Cards",
+        "# TradingView paper scenario review",
         "",
-        f"- **Generated (ET):** `{presets_doc.get('generated_at_et')}` | **Session:** `{sess}` "
-        f"| **Regime:** `{macro.get('regime_label', 'NEUTRAL')} ({regime_int})`",
+        "Display only. `order_eligible=false`. Do not send these scenarios to a broker or webhook.",
+        "",
+        f"- **Generated (ET):** `{presets_doc.get('generated_at_et') or 'unknown'}` "
+        f"| **Session:** `{sess}` "
+        f"| **Regime:** `{macro.get('regime_label') or 'unknown'} "
+        f"({regime if regime is not None else 'unknown'})`",
         *(
             [f"- **Market Feed Indicator Reason:** {macro['regime_reason']}"]
             if str(macro.get("regime_reason") or "").strip()
@@ -5833,8 +5456,8 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
             (
                 "| Kind | TV Symbol | Side | Gate | Entry / Limit | Stop / Stop-Limit "
                 "| BE+10bp | +1R / +2R / +3R Lock | Fast-Sell / Climax Rev "
-                "| Non-Noise Min-Trail | Decisive / Quality / Scaled Size | Category / TV Rating "
-                "| TRF / Source | 24/5 Order Mechanism | Engine Adopt / Lane |"
+                "| Non-Noise Min-Trail | Decisive / Quality / Scaled Size | Category / Recorded TA "
+                "| TRF / Source | Paper simulation mechanism | Engine Adopt / Lane |"
             ),
             "|---|---|---|---|---:|---:|---:|---:|---|---|---|---|---:|---|---|",
         ]
@@ -5876,15 +5499,10 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
                 else f"— · `{rpm_val} rpm` (`{cd_val}s`)"
             )
             cat_lbl = str(c.get("potential_category") or c.get("archetype") or "—")
-            ta_sc = _opt_float(c.get("technical_alignment_score"), min_val=0.0)
-            tv_rat = str(c.get("tv_technicals_rating") or "").strip()
-            ta_src = str(c.get("ta_rating_source") or "").strip()
+            ta_sc = _scanner_technicals(c)[0]
             cat_bits = [f"`{cat_lbl}`"]
             if ta_sc is not None:
                 cat_bits.append(f"TA `{ta_sc:.0f}`")
-            if tv_rat:
-                src_badge = "MCP" if ta_src == "tv_cloud_mcp" else "TA"
-                cat_bits.append(f"TV `{tv_rat}` ({src_badge})")
             cat_cell = " · ".join(cat_bits)
             trf_val = _opt_float(c.get("darkpool_trf_ratio"), min_val=0.0)
             trf_src = str(c.get("darkpool_trf_source") or "").strip()
@@ -5937,121 +5555,25 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 1-Click Native TradingView Order Panel Field Table (All 4 Sessions)",
+            "## Session eligibility for paper review",
             "",
-            (
-                "| Session | ET Window (XNYS) | Order Type | Collar | Ext Hours | Qty "
-                "| Rule-612 Hard SL Cap (Tight/Base/Wide) | 4-Tier Monotonic R-Lock Ladder "
-                "| Broker Exit Mechanism | Short Routing Guard |"
-            ),
-            "|---|---|---|---:|---|---:|---|---|---|---|",
-            (
-                "| `PRE_MARKET` | `04:00–09:30 ET` | `STOP_LIMIT` | `35 bps` | `ON` | `1` "
-                "| `1.25% / 1.50% / 1.50%` | `BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R` "
-                "| `SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT` | `ETB or INVERSE_HEDGE_SOXS_SQQQ` |"
-            ),
-            (
-                "| `RTH` | `09:30–16:00 ET` (13:00 early) | `STOP_MARKET` | `0 bps` | `OFF` | `1` "
-                "| `1.50% / 2.00% / 2.00%` | `BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R` "
-                "| `NATIVE_BROKER_STOP_MARKET_RATCHET` | `DIRECT_SHORT_ETB or SOXS/SQQQ` |"
-            ),
-            (
-                "| `AFTER_HOURS` | `16:00–20:00 ET` (13:00 early) | `STOP_LIMIT` | `35 bps` "
-                "| `ON` | `1` | `1.25% / 1.50% / 1.50%` "
-                "| `BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R` "
-                "| `SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT` | `ETB or INVERSE_HEDGE_SOXS_SQQQ` |"
-            ),
-            (
-                "| `OVERNIGHT` | `20:00–04:00 ET` | `STOP_LIMIT` | `50 bps` | `ON` | `1` "
-                "| `1.00% / 1.00% / 1.00%` | `BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R` "
-                f"| `{overnight_label}` "
-                "| `IBKR_PAPER_4002 or SOXS/SQQQ (Alpaca SHORT blocked)` |"
-            ),
+            "The [TradingView MCP rules](https://www.tradingview.com/mcp/docs/) limit use to "
+            "personal viewing. Keep this data out of trading decisions, datasets and webhooks.",
             "",
-            (
-                "## Copy-Paste TradingView Pine v6 TvAlertV1 JSON Webhook Snippets "
-                "(4 Sessions & 8 Omni Situations)"
-            ),
+            "[Alpaca](https://docs.alpaca.markets/us/docs/orders-at-alpaca) accepts only "
+            "extended-hours limit orders with `extended_hours=true` and `day` or `gtc` "
+            "time in force. Synthetic stops below or above a reference price are local scenarios. "
+            "They provide no broker protection.",
+            "",
+            "| Session | Alpaca equities |",
+            "|---|---|",
+            "| `PRE_MARKET` | Extended-hours restrictions apply |",
+            "| `RTH` | Check the exchange calendar and order eligibility |",
+            "| `AFTER_HOURS` | Extended-hours restrictions apply |",
+            "| `OVERNIGHT` | Extended-hours restrictions and symbol eligibility apply |",
             "",
         ]
     )
-    if cards:
-        top_card = cards[0]
-        lines.extend(
-            [
-                (
-                    f"### Active Session Top Card (`{top_card['tv_symbol']}` · "
-                    f"`{top_card['card_kind']}` · `{top_card['session']}`)"
-                ),
-                "",
-                "```json",
-                _render_card_webhook_snippet(top_card, regime_int=regime_int),
-                "```",
-                "",
-            ]
-        )
-    lines.extend(
-        [
-            (
-                "### 8 Omni Situation Webhook Preset Matrix "
-                "(`qty=1`, `semi_auto_confirmed=false`, `tier0.tv-alert.v1`)"
-            ),
-            "",
-            (
-                "| Omni Preset | Archetype | Session | Side | Order | Collar "
-                "| Venue Profile | Copy-Paste `TvAlertV1` JSON |"
-            ),
-            "|---|---|---|---|---|---:|---|---|",
-        ]
-    )
-    for (
-        omni_id,
-        omni_arch,
-        omni_sess,
-        omni_side,
-        omni_ord,
-        omni_col,
-        omni_vp,
-    ) in _OMNI_SITUATION_WEBHOOK_SPECS:
-        ref_sym = (
-            "SOXS"
-            if omni_id == "CRASH_DEFENSIVE_INVERSE"
-            else (
-                str(cards[0]["symbol"])
-                if cards and omni_side == "BUY" and omni_sess == str(sess)
-                else "NVDA"
-            )
-        )
-        ref_px = Decimal("100.00")
-        r_side_tpl: _risk.Side = "SHORT" if omni_side == "SELL" else "LONG"
-        tpl_levels = _compute_rule612_r_lock_levels(
-            entry_price=ref_px,
-            stop_price=None,
-            side=r_side_tpl,
-            session=omni_sess,
-            natr_pct=Decimal("0.012"),
-            limit_collar_bps=Decimal(str(omni_col)),
-        )
-        tpl_card = {
-            "symbol": ref_sym,
-            "side": omni_side,
-            "session": omni_sess,
-            "order_type": omni_ord,
-            "limit_collar_bps": omni_col,
-            "entry_ref_price": float(ref_px),
-            "stop_trigger_price": float(tpl_levels["stop_px"]),
-            "trailing_schedule": "tight_near_lossless",
-            "venue_profile": omni_vp,
-            "archetype": omni_arch,
-            "order_preset_id": omni_id,
-        }
-        snippet = _render_card_webhook_snippet(
-            tpl_card, regime_int=-1 if omni_id == "CRASH_DEFENSIVE_INVERSE" else regime_int
-        )
-        lines.append(
-            f"| `{omni_id}` | `{omni_arch}` | `{omni_sess}` | `{omni_side}` "
-            f"| `{omni_ord}` | `{omni_col:.0f}bp` | `{omni_vp}` | `{snippet}` |"
-        )
 
     raw_handles = presets_doc.get("venue_order_handles")
     if isinstance(raw_handles, Mapping):
@@ -6162,7 +5684,7 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 8 Canonical TradingView Omni Presets",
+            "## Local paper presets",
             "",
             "| Preset Mode | TF | Min RVOL | Regime Alignment | Short Routing |",
             "|---|---|---:|---|---|",
@@ -6257,13 +5779,13 @@ def build_finos_tv_cockpit(
                     "auto_adopted_by_engine": bool(r.get("auto_adopted_by_engine") is True),
                     "engine_adoption_status": r.get("engine_adoption_status"),
                     "potential_category": r.get("potential_category"),
-                    "technical_alignment_score": r.get("technical_alignment_score"),
+                    "technical_alignment_score": _scanner_technicals(r)[0],
                     "early_ignition_detected": bool(r.get("early_ignition_detected") is True),
                     "premarket_ignition": bool(r.get("premarket_ignition") is True),
                     "sudden_volume_surge": bool(r.get("sudden_volume_surge") is True),
-                    "tv_technicals_rating": r.get("tv_technicals_rating"),
-                    "tv_technicals_score": r.get("tv_technicals_score"),
-                    "ta_rating_source": r.get("ta_rating_source"),
+                    "tv_technicals_rating": None,
+                    "tv_technicals_score": None,
+                    "ta_rating_source": None,
                     "reverse_short_mode": r.get("reverse_short_mode"),
                     "pair_symbol": r.get("pair_symbol"),
                     "paper_lane_account": eff_lane,
@@ -6436,7 +5958,7 @@ def build_finos_tv_cockpit(
     return {
         "schema_version": "tier0.finos-openbb-tv-cockpit.v1",
         "generated_at_et": doc.get("generated_at_et"),
-        "plugin": "@finos-workspace/ag-grid@2.3.0",
+        "plugin": None,
         "venue_profile": vp,
         "paper_only": True,
         "semi_auto_confirmed": False,
@@ -7460,7 +6982,6 @@ def _collect_watchlist_pair_candidates(
     seen: set[tuple[int, str | None]],
     *,
     role: str | None = None,
-    active_records: list[Mapping[str, Any]] | None = None,
 ) -> None:
     """Recursively collect active/alert_bound IDs across payloads, roles & sync subtrees."""
     if not isinstance(doc, Mapping):
@@ -7475,49 +6996,27 @@ def _collect_watchlist_pair_candidates(
     elif role == "active":
         active_out.extend(_wl_aliases(doc))
         alert_out.append(doc.get("alert_bound_watchlist_id"))
-        if active_records is not None and doc:
-            active_records.append(doc)
     else:
         active_out.append(doc.get("cloud_watchlist_id"))
         active_out.append(doc.get("watchlist_id"))
         alert_out.append(doc.get("alert_bound_watchlist_id"))
-        if (
-            active_records is not None
-            and doc
-            and any(doc.get(a) is not None for a in ("cloud_watchlist_id", "watchlist_id", "id"))
-            or (
-                active_records is not None
-                and doc
-                and any(
-                    k in doc
-                    for k in ("watchlist_name", "name", "symbols", "symbol_count", "symbols_count")
-                )
-            )
-        ):
-            active_records.append(doc)
     for k in ("cloud_watchlist", "watchlist"):
         sub = doc.get(k)
         if isinstance(sub, Mapping):
             child_role = role if role is not None else "active"
-            _collect_watchlist_pair_candidates(
-                sub, active_out, alert_out, seen, role=child_role, active_records=active_records
-            )
+            _collect_watchlist_pair_candidates(sub, active_out, alert_out, seen, role=child_role)
     wls = doc.get("watchlists")
     if isinstance(wls, Mapping):
         for rname in ("active", "alert_bound"):
             sub = wls.get(rname)
             if isinstance(sub, Mapping):
-                _collect_watchlist_pair_candidates(
-                    sub, active_out, alert_out, seen, role=rname, active_records=active_records
-                )
+                _collect_watchlist_pair_candidates(sub, active_out, alert_out, seen, role=rname)
     for nk in ("watchlist_sync_payload", "tv_cloud_mcp_sync", "tv_cloud_sync"):
         sub = doc.get(nk)
         if isinstance(sub, Mapping):
             if nk == "watchlist_sync_payload":
                 (alert_out if role == "alert_bound" else active_out).append(sub.get("id"))
-            _collect_watchlist_pair_candidates(
-                sub, active_out, alert_out, seen, role=role, active_records=active_records
-            )
+            _collect_watchlist_pair_candidates(sub, active_out, alert_out, seen, role=role)
 
 
 def _reject_retired_watchlists(
@@ -7553,6 +7052,7 @@ def _reject_retired_watchlists(
                 raise ValueError(f"Retired watchlist ID in {field}")
 
 
+_TV_MCP_URL = "https://mcp.tradingview.com/mcp"
 _LOGIN_WORDS = (
     "OK",
     "SYNCED",
@@ -7581,13 +7081,12 @@ def _cloud_evidence(
             login = dict(raw) if isinstance(raw, Mapping) else {"authenticated": False}
             status = login.get("status")
             error = login.get("verbatim_error")
-            if status == "SYNCED" and str(error).startswith("TOOL_QUOTA_EXCEEDED"):
-                status = login["status"] = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
             quota = status in _LOGIN_WORDS[-2:]
-            if quota:
+            if quota or str(error).startswith("TOOL_QUOTA_EXCEEDED"):
                 login["quota_deferred"] = True
             success = (
                 login.get("authenticated") is True
+                and login.get("endpoint") == _TV_MCP_URL
                 and status in _LOGIN_WORDS
                 and not login.get("error")
                 and not login.get("errors")
@@ -7598,7 +7097,8 @@ def _cloud_evidence(
                 stamp = datetime.fromisoformat(str(login.get("checked_at_utc")))
                 if stamp.tzinfo is None:
                     raise ValueError("naive login time")
-            except ValueError:
+                stamp = stamp.astimezone(UTC)
+            except (ValueError, OverflowError):
                 if login.get("checked_at_utc") is not None:
                     success = False
                 stamp = (datetime.min if success else datetime.max).replace(tzinfo=UTC)
@@ -7609,15 +7109,34 @@ def _cloud_evidence(
                 malformed = True
                 continue
             for key, entry in entries.items():
+                if key not in PINE_SHA256 and key not in {
+                    f"pine/{path}" for path in CANONICAL_PINE_REL_PATHS.values()
+                }:
+                    malformed = True
+                    continue
                 checks.setdefault(str(key), []).append(
                     dict(entry) if isinstance(entry, Mapping) else {}
                 )
     official: dict[str, Any] = {}
     authenticated = False
     if logins:
-        _, authenticated, official = max(logins, key=lambda item: (item[0], not item[1]))
-        if not authenticated:
-            official["authenticated"] = False
+        checked_at, authenticated, login = max(logins, key=lambda item: (item[0], not item[1]))
+        official = {"authenticated": authenticated}
+        if login.get("endpoint") == _TV_MCP_URL:
+            official["endpoint"] = _TV_MCP_URL
+        if authenticated or login.get("status") in ("FAILED", "TOKEN_EXPIRED"):
+            official["status"] = login["status"]
+        if checked_at.year not in (1, 9999):
+            official["checked_at_utc"] = checked_at.isoformat()
+        if "cloud_compiler_status" in login:
+            verified_status = "VERIFIED_LIVE_CLOUD_SYNC"
+            official["cloud_compiler_status"] = (
+                verified_status if login["cloud_compiler_status"] == verified_status else "FAILED"
+            )
+        if str(login.get("verbatim_error")).startswith("TOOL_QUOTA_EXCEEDED"):
+            official["verbatim_error"] = "TOOL_QUOTA_EXCEEDED"
+        if login.get("quota_deferred") is True:
+            official["quota_deferred"] = True
     verified: dict[str, dict[str, Any]] = {}
     failed: set[str] = set()
     for key, entries in checks.items():
@@ -7666,21 +7185,39 @@ def _cloud_evidence(
             )
             if not valid:
                 failed.add(name)
-        verified[key] = entries[0]
+        first = entries[0]
+        hash_text = str(first.get("sha256"))
+        local_hash = local.get(name) if local is not None else first.get("local_sha256")
+        verified[key] = {
+            "status": first["status"]
+            if first.get("status") in ("PASS", "VERIFIED_PASS")
+            else "FAILED",
+            "sha256": hash_text if re.fullmatch(r"[0-9a-f]{64}", hash_text) else None,
+            "local_sha256": expected if local_hash == expected else None,
+        }
+        if type(first.get("error_count")) is int:
+            verified[key]["error_count"] = first["error_count"]
+        if isinstance(first.get("verified_at_utc"), str):
+            with contextlib.suppress(ValueError):
+                datetime.fromisoformat(first["verified_at_utc"])
+                verified[key]["verified_at_utc"] = first["verified_at_utc"]
+        if "runtime_verified_today" in first:
+            verified[key]["runtime_verified_today"] = first["runtime_verified_today"] is True
     for key, entry in verified.items():
         name = Path(key).name
-        if local is not None:
-            entry["local_sha256"] = local.get(name)
         entry["sha256_matches_cloud"] = name not in failed
-        if "runtime_verified_today" in entry and name in failed:
-            entry["runtime_verified_today"] = False
+        if name in failed:
+            entry["status"] = "FAILED"
+            if "runtime_verified_today" in entry:
+                entry["runtime_verified_today"] = False
+    if "cloud_compiler_status" in official and (not authenticated or not verified or failed):
+        official["cloud_compiler_status"] = "FAILED"
     return official, authenticated, verified
 
 
 def _resolve_watchlist_pair_from_docs(
     *docs: Any,
     label_prefix: str,
-    active_records: list[Mapping[str, Any]] | None = None,
 ) -> tuple[str | None, str | None]:
     """Collect and validate active and alert_bound watchlist IDs from one or more docs."""
     active_cands: list[Any] = []
@@ -7688,9 +7225,7 @@ def _resolve_watchlist_pair_from_docs(
     seen: set[tuple[int, str | None]] = set()
     for doc in docs:
         _reject_retired_watchlists(doc)
-        _collect_watchlist_pair_candidates(
-            doc, active_cands, alert_cands, seen, active_records=active_records
-        )
+        _collect_watchlist_pair_candidates(doc, active_cands, alert_cands, seen)
     return _resolve_watchlist_pair(active_cands, alert_cands, label_prefix=label_prefix)
 
 
@@ -7700,102 +7235,40 @@ def _summarize_tv_cloud_mcp_sync(
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
     raw_pine_ref = doc.get("pinescript_reference_mcp")
-    pine_ref: Mapping[str, Any] = raw_pine_ref if isinstance(raw_pine_ref, Mapping) else {}
     official, _, compiles = _cloud_evidence(doc, now=now_utc or datetime.now(UTC))
     compiled_total = len(compiles)
     compiled_pass = sum(row["sha256_matches_cloud"] is True for row in compiles.values())
-    wl_records: list[Mapping[str, Any]] = []
     active_id, _ = _resolve_watchlist_pair_from_docs(
-        doc, label_prefix="tv_mcp_sync_receipt.watchlists", active_records=wl_records
+        doc, label_prefix="tv_mcp_sync_receipt.watchlists"
     )
-    matching_wl_records = (
-        [
-            m
-            for m in wl_records
-            if active_id in {str(a).strip() for a in _wl_aliases(m) if a is not None}
-        ]
-        if active_id is not None
-        else wl_records
-    )
-    meta_records = matching_wl_records or wl_records
-    wl_name = next(
-        (
-            v
-            for m in meta_records
-            for v in (m.get("watchlist_name"), m.get("name"))
-            if v is not None and str(v).strip()
-        ),
-        None,
-    )
-    if wl_name is None:
-        wl_name = doc.get("watchlist_name")
-    wl_cnt: int | None = None
-    for m in meta_records:
-        raw_cnt = (
-            m.get("symbol_count") if m.get("symbol_count") is not None else m.get("symbols_count")
-        )
-        if raw_cnt is not None:
-            parsed_cnt = _opt_int(raw_cnt, min_val=0)
-            if parsed_cnt is not None:
-                wl_cnt = parsed_cnt
-                break
-        if (
-            "symbols" in m
-            and isinstance(m["symbols"], Sequence)
-            and not isinstance(m["symbols"], (str, bytes))
-        ):
-            wl_cnt = len(m["symbols"])
-            break
-    if wl_cnt is None:
-        doc_syms = doc.get("watchlist_symbols")
-        wl_cnt = (
-            len(doc_syms)
-            if isinstance(doc_syms, Sequence) and not isinstance(doc_syms, (str, bytes))
-            else 0
-        )
-    backtests = (
-        doc.get("cloud_backtests") or doc.get("backtests") or doc.get("backtest_sync_queue") or {}
-    )
-    if isinstance(backtests, Mapping) and (
-        "strategy_backtests" in backtests or "indicator_runs" in backtests
-    ):
-        sb = backtests.get("strategy_backtests")
-        ir = backtests.get("indicator_runs")
-        bt_count = (len(sb) if isinstance(sb, Sequence) else 0) + (
-            len(ir) if isinstance(ir, Sequence) else 0
-        )
-    else:
-        bt_count = len(backtests) if isinstance(backtests, (Mapping, Sequence)) else 0
-    tech_map = _extract_tv_technicals_ratings(doc)
+    generated = _ticket_timestamp(doc)
+    schema = doc.get("schema_version")
+    pine = _detect_local_mcp_parity(raw_pine_ref)["pinescript_mcp"]
     official_status = str(official.get("status") or "").strip()
-    pine_ref_status = str(pine_ref.get("status") or "").strip()
     return {
         "present": True,
-        "schema_version": doc.get("schema_version"),
-        "generated_at_utc": doc.get("generated_at_utc"),
+        "schema_version": schema
+        if schema in ("tier0.tv-mcp-sync-receipt.v1", "tier0.tv-cloud-mcp-sync.v1")
+        else None,
+        "generated_at_utc": generated.isoformat() if generated else None,
         "official_tv_mcp_status": official_status or None,
-        "official_tv_mcp_error": (
-            official.get("verbatim_error") or official.get("error") or official.get("message")
-        ),
-        "post_fix_replay_status": doc.get("post_fix_replay_status"),
-        "pinescript_reference_mcp_status": pine_ref_status or None,
-        "pinescript_valid_functions_count": _opt_int(
-            pine_ref.get("valid_count")
-            if pine_ref.get("valid_count") is not None
-            else pine_ref.get("validated_functions_count"),
-            min_val=0,
-        ),
+        "official_tv_mcp_error": official.get("verbatim_error"),
+        "post_fix_replay_status": "DEFERRED_DAILY_QUOTA_RESET"
+        if doc.get("post_fix_replay_status") == "DEFERRED_DAILY_QUOTA_RESET"
+        else None,
+        "pinescript_reference_mcp_status": pine["status"] if raw_pine_ref is not None else None,
+        "pinescript_valid_functions_count": pine["valid_functions"]
+        if raw_pine_ref is not None
+        else None,
         "compiled_pass_count": compiled_pass,
         "compiled_total_count": compiled_total,
         "cloud_watchlist_id": active_id,
-        "cloud_watchlist_name": wl_name,
-        "cloud_watchlist_symbol_count": wl_cnt,
-        "cloud_backtests_count": bt_count,
-        "technicals_ratings_count": len(tech_map),
-        "zero_cdp": bool(doc.get("zero_cdp", True)),
-        "paper_only": bool(doc.get("paper_only", True)),
-        "semi_auto_confirmed": bool(doc.get("semi_auto_confirmed", False)),
-        "live_execution_enabled": bool(doc.get("live_execution_enabled", False)),
+        "cloud_watchlist_name": None,
+        "cloud_watchlist_symbol_count": None,
+        **{
+            k: doc.get(k) if isinstance(doc.get(k), bool) else None
+            for k in ("zero_cdp", "paper_only", "semi_auto_confirmed", "live_execution_enabled")
+        },
     }
 
 
@@ -7881,53 +7354,40 @@ def _summarize_starred_frontier_landscape(doc: Mapping[str, Any] | None) -> dict
 
 
 def _summarize_l15_formal_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Display the paper receipt written by scripts/generate_l15_audit.py."""
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
-    raw_checks = doc.get("checks")
-    checks: Mapping[str, Any] = raw_checks if isinstance(raw_checks, Mapping) else {}
-
-    def _pick(*keys: str) -> Mapping[str, Any]:
-        for k in keys:
-            v = doc.get(k)
-            if isinstance(v, Mapping):
-                return v
-            cv = checks.get(k)
-            if isinstance(cv, Mapping):
-                return cv
-        return {}
-
-    z3_blk = _pick("z3_formal_proofs", "z3", "z3_formal_risk", "formal_risk_z3")
-    ch_blk = _pick("crosshair", "crosshair_symbolic", "symbolic_risk_crosshair")
-    ins_blk = _pick("inspect_ai", "inspect", "inspect_safety_suite")
-    am_blk = _pick("alertmanager", "alerting", "prometheus_alertmanager")
-    sk_blk = _pick("skills_lock", "skills", "skill_evaluator", "upstream_skills")
-    am_healthy = bool(
-        doc.get("alertmanager_9093_healthy")
-        if doc.get("alertmanager_9093_healthy") is not None
-        else am_blk.get("healthy_9093", am_blk.get("healthy", am_blk.get("ok", False)))
-    )
-    ch_ok = bool(ch_blk.get("ok", False)) and (ch_blk.get("symbolic_verified") is True)
-    ch_ce = _opt_int(ch_blk.get("counterexamples"), min_val=0)
-    if not ch_ok:
-        ch_ce = None
-    elif ch_ce is None:
-        ch_ce = 0
+    if (
+        doc.get("schema_version") != "tier0.l15-formal-supply-chain-audit.v1"
+        or doc.get("paper_only") is not True
+        or doc.get("live_execution_enabled") is not False
+        or doc.get("risk_kernel_sha256_match") is not True
+        or doc.get("risk_kernel_sha256") != _EXPECTED_RISK_SHA256
+    ):
+        return {"present": False, "crosshair_ok": False, "crosshair_counterexamples": None}
+    blocks = {k: v for k, v in doc.items() if isinstance(v, Mapping)}
+    ch = blocks.get("crosshair", {})
+    skills = blocks.get("skills_lock", {})
+    count = _strict_nonneg_int(skills.get("skills_count"))
+    counterexamples = _strict_nonneg_int(ch.get("counterexamples"))
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
-        "z3_ok": bool(z3_blk.get("all_unsat", z3_blk.get("ok", False))),
-        "crosshair_ok": ch_ok,
-        "crosshair_counterexamples": ch_ce,
-        "inspect_ai_ok": bool(ins_blk.get("ok", False)),
-        "alertmanager_healthy": am_healthy,
-        "locked_skills_count": _opt_int(
-            sk_blk.get("disk_skills_count")
-            or sk_blk.get("locked_skills_count")
-            or sk_blk.get("skills_count"),
-            min_val=0,
-        )
-        or 46,
+        "z3_ok": blocks.get("z3_formal_proofs", {}).get("all_unsat") is True,
+        "crosshair_ok": ch.get("ok") is True
+        and ch.get("symbolic_verified") is True
+        and counterexamples == 0,
+        "crosshair_counterexamples": counterexamples
+        if ch.get("symbolic_verified") is True
+        else None,
+        "inspect_ai_ok": blocks.get("inspect_ai", {}).get("ok") is True,
+        "alertmanager_healthy": doc.get("alertmanager_9093_healthy") is True
+        and blocks.get("alertmanager", {}).get("healthy_9093") is True,
+        "locked_skills_count": count
+        if skills.get("parity_ok") is True
+        and count == _strict_nonneg_int(skills.get("disk_skills_count"))
+        else None,
     }
 
 
@@ -8084,7 +7544,7 @@ def build_tv_compounding_manifest(
         "l15_formal_audit_summary": l15_sum,
         "finos_command_center_summary": {
             "widget_catalog_url": "http://127.0.0.1:16900/widgets.json",
-            "plugins": ["@finos-workspace/ag-grid@2.3.0"],
+            "plugins": [],
         },
         "active_engine_positions_count": int(lanes_sum.get("active_positions_count") or 0),
         "coordinated_presets_count": int(lanes_sum.get("coordinated_presets_count") or 0),
@@ -8116,8 +7576,8 @@ def build_tv_compounding_manifest(
                 "side": t["side"],
                 "archetype": t["archetype"],
                 "potential_category": t.get("potential_category"),
-                "technical_alignment_score": t.get("technical_alignment_score"),
-                "tv_technicals_rating": t.get("tv_technicals_rating"),
+                "technical_alignment_score": _scanner_technicals(t)[0],
+                "tv_technicals_rating": None,
                 "execution_mechanism": t.get("execution_mechanism"),
                 "non_noise_min_trail_pct": t.get("non_noise_min_trail_pct"),
                 "auto_adopted_by_engine": bool(t.get("auto_adopted_by_engine") is True),
@@ -8148,8 +7608,8 @@ def build_tv_compounding_manifest(
                 "side": s["side"],
                 "archetype": s["archetype"],
                 "potential_category": s.get("potential_category"),
-                "technical_alignment_score": s.get("technical_alignment_score"),
-                "tv_technicals_rating": s.get("tv_technicals_rating"),
+                "technical_alignment_score": _scanner_technicals(s)[0],
+                "tv_technicals_rating": None,
                 "execution_mechanism": s.get("execution_mechanism"),
                 "non_noise_min_trail_pct": s.get("non_noise_min_trail_pct"),
                 "auto_adopted_by_engine": bool(s.get("auto_adopted_by_engine") is True),
@@ -8397,7 +7857,7 @@ def build_tv_watchlist_sync_payload(
             cal_cat = str(r.get("calibrated_category") or cat)
             category_counts[cat] = category_counts.get(cat, 0) + 1
             calibrated_category_counts[cal_cat] = calibrated_category_counts.get(cal_cat, 0) + 1
-            raw_r_tech = r.get("technicals")
+            local_alignment, local_technicals = _scanner_technicals(r)
             raw_r_ed = r.get("early_detection")
             raw_r_sop = r.get("session_order_presets")
             conv_row = conviction_by_sym.get(sym)
@@ -8444,13 +7904,13 @@ def build_tv_watchlist_sync_payload(
                     if isinstance(r.get("historical_context"), Mapping)
                     else {}
                 ),
-                "technical_alignment_score": r.get("technical_alignment_score"),
-                "tv_technicals_rating": r.get("tv_technicals_rating"),
-                "tv_technicals_score": r.get("tv_technicals_score"),
+                "technical_alignment_score": local_alignment,
+                "tv_technicals_rating": None,
+                "tv_technicals_score": None,
                 "min_trailing_pct": r.get("min_trailing_pct") or r.get("non_noise_min_trail_pct"),
                 "non_noise_min_trail_pct": r.get("non_noise_min_trail_pct"),
                 "execution_mechanism": r.get("execution_mechanism"),
-                "technicals": dict(raw_r_tech) if isinstance(raw_r_tech, Mapping) else {},
+                "technicals": local_technicals,
                 "early_detection": dict(raw_r_ed) if isinstance(raw_r_ed, Mapping) else {},
                 "session_order_presets_sessions": (
                     sorted(str(k) for k in raw_r_sop) if isinstance(raw_r_sop, Mapping) else []
@@ -8692,9 +8152,8 @@ def build_tv_watchlist_sync_payload(
             }
             for c in categorized
         ],
-        "mcp_server": "tradingview-sota-mcp_official",
-        "mcp_url": "https://mcp.tradingview.com/mcp",
-        "mcp_optional_user_ide_oauth_only": True,
+        "mcp_server": "TradingView MCP Server",
+        "mcp_url": _TV_MCP_URL,
         "mcp_live_runtime_dependency": False,
         "top10_membership_symbols": top10_syms,
         "top10_membership_sha256": top10_membership_sha256,
@@ -8709,16 +8168,16 @@ def build_tv_watchlist_sync_payload(
             "active": {
                 "watchlist_id": active_cloud_wl_id,
                 "name": "tier0_sota_tv_movers_first_live",
-                "mcp_tool": "mcp-watchlist-update-watchlist",
-                "mcp_symbol_sync_tool": "mcp-watchlist-add-to-watchlist",
+                "mcp_tool": "get_watchlist",
+                "mcp_symbol_sync_tool": None,
                 "symbols": active_syms,
                 "symbol_count": len(active_syms),
             },
             "alert_bound": {
                 "watchlist_id": alert_cloud_wl_id,
                 "name": "Tier-0 Alert-Bound Half-Auto Presets",
-                "mcp_tool": "mcp-watchlist-update-watchlist",
-                "mcp_symbol_sync_tool": "mcp-watchlist-add-to-watchlist",
+                "mcp_tool": "get_watchlist",
+                "mcp_symbol_sync_tool": None,
                 "symbols": alert_syms,
                 "symbol_count": len(alert_syms),
             },
@@ -8794,12 +8253,13 @@ def _strict_nonneg_int(value: Any) -> int | None:
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.isascii() and stripped.isdigit():
-            return int(stripped)
+            with contextlib.suppress(ValueError):
+                return int(stripped)
     return None
 
 
 def _detect_local_mcp_parity(
-    pine_ref: Mapping[str, Any],
+    pine_ref: object,
     *,
     nautilus_smoke: Mapping[str, Any] | None = None,
     edgartools_receipt: Mapping[str, Any] | None = None,
@@ -8820,7 +8280,9 @@ def _detect_local_mcp_parity(
             if found > 0:
                 nautilus_tools_n = found
 
-    pine_malformed = False
+    pine_malformed = pine_ref is not None and not isinstance(pine_ref, Mapping)
+    if not isinstance(pine_ref, Mapping):
+        pine_ref = {}
     pine_valid_candidates: list[int] = []
     for key in ("valid_count", "validated_functions_count"):
         if key in pine_ref and pine_ref.get(key) is not None:
@@ -8848,23 +8310,27 @@ def _detect_local_mcp_parity(
             pine_invalid = parsed_inv
 
     pine_ok = pine_ref.get("ok")
-    pine_status_raw = str(pine_ref.get("status") or "").strip()
-    pine_status_upper = pine_status_raw.upper()
-    if pine_ok is False or pine_malformed:
-        pine_status = (
-            pine_status_raw
-            if pine_status_raw and pine_status_upper not in pass_status_tokens
-            else "FAILED"
-        )
-    elif pine_status_raw and pine_status_upper not in pass_status_tokens:
-        pine_status = pine_status_raw
-    elif pine_ok is True and pine_valid > 0 and pine_invalid == 0:
-        pine_status = "VERIFIED_PASS"
-    elif pine_invalid > 0:
+    pine_status_raw = str(pine_ref.get("status", "")).strip().upper()
+    pine_pkg = pine_ref.get("package")
+    if pine_pkg is not None and pine_pkg != "pinescript-mcp==0.7.7":
+        pine_malformed = True
+        pine_pkg = None
+    if (
+        pine_malformed
+        or pine_invalid > 0
+        or (pine_ok is not None and pine_ok is not True)
+        or (pine_status_raw not in {"", "UNVERIFIED"} and pine_status_raw not in pass_status_tokens)
+    ):
         pine_status = "FAILED"
+    elif (
+        pine_ok is True
+        and pine_valid > 0
+        and pine_ref.get("invalid_count") is not None
+        and pine_status_raw != "UNVERIFIED"
+    ):
+        pine_status = "VERIFIED_PASS"
     else:
         pine_status = "UNVERIFIED"
-    pine_pkg = str(pine_ref.get("package") or "").strip() or None
 
     smoke_map: Mapping[str, Any] = nautilus_smoke if isinstance(nautilus_smoke, Mapping) else {}
     smoke_ok = smoke_map.get("ok")
@@ -8924,19 +8390,22 @@ def _detect_local_mcp_parity(
     ):
         nautilus_malformed = True
 
-    smoke_status_raw = str(smoke_map.get("status") or "").strip()
-    smoke_status_upper = smoke_status_raw.upper()
-    if smoke_ok is False or nautilus_malformed:
+    smoke_status_upper = str(smoke_map.get("status", "")).strip().upper()
+    if (
+        smoke_ok is False
+        or nautilus_malformed
+        or (smoke_status_upper and smoke_status_upper not in pass_status_tokens)
+        or smoke_map.get("live_execution_enabled") is True
+    ):
         nautilus_verified = 0
-        nautilus_status = (
-            smoke_status_raw
-            if smoke_status_raw and smoke_status_upper not in pass_status_tokens
-            else "FAILED"
-        )
-    elif smoke_status_raw and smoke_status_upper not in pass_status_tokens:
-        nautilus_verified = 0
-        nautilus_status = smoke_status_raw
-    elif smoke_ok is True and candidate_verified is not None and candidate_verified > 0:
+        nautilus_status = "SMOKE_FAIL" if smoke_status_upper == "SMOKE_FAIL" else "FAILED"
+    elif (
+        smoke_ok is True
+        and candidate_verified == nautilus_tools_n > 0
+        and declared_total == nautilus_tools_n
+        and smoke_map.get("environment") == "SANDBOX"
+        and smoke_map.get("live_execution_enabled") is False
+    ):
         nautilus_verified = candidate_verified
         nautilus_status = "VERIFIED_PASS"
     elif not nautilus_script_exists:
@@ -8945,7 +8414,9 @@ def _detect_local_mcp_parity(
     else:
         nautilus_verified = 0
         nautilus_status = "UNVERIFIED"
-    smoke_env = str(smoke_map.get("environment") or "").strip() or "UNVERIFIED"
+    smoke_env = smoke_map.get("environment")
+    if smoke_env not in ("SANDBOX", "LIVE"):
+        smoke_env = "UNVERIFIED"
     smoke_live = smoke_map.get("live_execution_enabled")
     nautilus_live_enabled: bool | None = smoke_live if isinstance(smoke_live, bool) else None
 
@@ -8953,19 +8424,12 @@ def _detect_local_mcp_parity(
         edgartools_receipt if isinstance(edgartools_receipt, Mapping) else {}
     )
     edgar_ok = edgar_map.get("ok")
-    edgar_status_raw = str(edgar_map.get("status") or "").strip()
-    edgar_status_upper = edgar_status_raw.upper()
+    edgar_status_upper = str(edgar_map.get("status", "")).strip().upper()
     if edgar_ver == "not_installed":
         edgar_status = "UNAVAILABLE"
-    elif edgar_ok is False:
-        edgar_status = (
-            edgar_status_raw
-            if edgar_status_raw and edgar_status_upper not in pass_status_tokens
-            else "FAILED"
-        )
-    elif edgar_status_raw and edgar_status_upper not in pass_status_tokens:
-        edgar_status = edgar_status_raw
-    elif edgar_ok is True:
+    elif edgar_ok is False or (edgar_status_upper and edgar_status_upper not in pass_status_tokens):
+        edgar_status = "FAILED"
+    elif edgar_ok is True and edgar_map.get("pit_safe") is True:
         edgar_status = "VERIFIED_PASS"
     else:
         edgar_status = "UNVERIFIED"
@@ -8995,53 +8459,6 @@ def _detect_local_mcp_parity(
     }
 
 
-def _norm_tv_cloud_symbol(raw_symbol: Any) -> str:
-    """Normalize EXCHANGE:TICKER strictly for TradingView cloud watchlist delta checks."""
-    text = str(raw_symbol or "").strip().upper()
-    if not text:
-        return ""
-    if ":" in text:
-        prefix, ticker = text.split(":", 1)
-        if prefix in {"BATS", "BZX", "BYX", "EDGX", "EDGA"}:
-            return f"CBOE:{ticker}"
-        return f"{prefix}:{ticker}"
-    return text
-
-
-def _compute_tv_cloud_watchlist_delta(
-    watchlist_payload: Mapping[str, Any],
-    cloud_watchlist: Mapping[str, Any] | None,
-    existing_receipt: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Compute missing cloud watchlist symbols (CBOE/BATS alias normalized, zero fabrication)."""
-    wl_section = watchlist_payload.get("watchlists")
-    wl_map: Mapping[str, Any] = wl_section if isinstance(wl_section, Mapping) else {}
-    raw_active = wl_map.get("active")
-    active_wl: Mapping[str, Any] = raw_active if isinstance(raw_active, Mapping) else {}
-    desired_raw = active_wl.get("symbols") or ()
-    desired_symbols = [str(s).strip().upper() for s in desired_raw if str(s).strip()]
-
-    cloud_wl: Mapping[str, Any] = cloud_watchlist if isinstance(cloud_watchlist, Mapping) else {}
-    cloud_raw = cloud_wl.get("symbols")
-    if cloud_raw is None and isinstance(existing_receipt, Mapping):
-        fallback_payload = existing_receipt.get("watchlist_sync_payload")
-        if isinstance(fallback_payload, Mapping):
-            cloud_raw = fallback_payload.get("symbols")
-    cloud_symbols_list = [str(s).strip().upper() for s in (cloud_raw or ()) if str(s).strip()]
-    cloud_norm_set = {_norm_tv_cloud_symbol(s) for s in cloud_symbols_list if s}
-    pending = [s for s in desired_symbols if _norm_tv_cloud_symbol(s) not in cloud_norm_set]
-    return {
-        "desired_count": len(desired_symbols),
-        "cloud_synced_count": (
-            len(cloud_symbols_list)
-            if cloud_symbols_list
-            else int(cloud_wl.get("symbol_count") or cloud_wl.get("synced_symbol_count") or 0)
-        ),
-        "pending_append_symbols": pending,
-        "pending_append_symbols_count": len(pending),
-    }
-
-
 _CLOUD_VERIFICATION_FUTURE_SKEW_S: float = 60.0
 
 
@@ -9058,14 +8475,15 @@ def _cloud_verification_is_from_today(raw_verified_at: Any, *, now_utc: datetime
         verified_at = datetime.fromisoformat(
             f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
         )
-    except ValueError:
+        if verified_at.tzinfo is None or now_utc.tzinfo is None:
+            return False
+        verified_at = verified_at.astimezone(UTC)
+        age_s = (now_utc - verified_at).total_seconds()
+        if age_s < -_CLOUD_VERIFICATION_FUTURE_SKEW_S or age_s > 86400.0:
+            return False
+        return verified_at.astimezone(NY_TZ).date() == now_utc.astimezone(NY_TZ).date()
+    except (ValueError, OverflowError):
         return False
-    if verified_at.tzinfo is None or verified_at.utcoffset() is None:
-        return False
-    age_s = (now_utc - verified_at).total_seconds()
-    if age_s < -_CLOUD_VERIFICATION_FUTURE_SKEW_S or age_s > 86400.0:
-        return False
-    return verified_at.astimezone(NY_TZ).date() == now_utc.astimezone(NY_TZ).date()
 
 
 def refresh_tv_mcp_sync_receipt(
@@ -9081,7 +8499,7 @@ def refresh_tv_mcp_sync_receipt(
     write: bool = True,
     require_complete_pine_pack: bool = False,
 ) -> dict[str, Any]:
-    """Refresh tv_mcp_sync_receipt.json timestamp & local counts while preserving Cloud MCP."""
+    """Record local counts, status and Pine hashes without republishing TradingView data."""
     fault = _inspect_pine(out_dir, bootstrap=True)
     if fault:
         if write:
@@ -9093,26 +8511,15 @@ def refresh_tv_mcp_sync_receipt(
     cloud_path = out_dir / "tv_cloud_mcp_sync_manifest.json"
     existing_receipt = _read_json_optional(receipt_path)
     cloud_manifest = _read_json_optional(cloud_path)
-    for key in (
-        "ok",
-        "error",
-        "complete",
-        "reason",
-        "pack_id",
-        "unsafe_paths",
-        "missing_pine_files",
-        "unexpected_pine_files",
-        "mismatched_pine_files",
-        "coordination_written",
-    ):
-        existing_receipt.pop(key, None)
-    _reject_retired_watchlists((existing_receipt, cloud_manifest, watchlist_payload))
+    active_id, alert_id = _resolve_watchlist_pair_from_docs(
+        existing_receipt, cloud_manifest, label_prefix="receipt.watchlists"
+    )
+    _resolve_watchlist_pair_from_docs(
+        existing_receipt, cloud_manifest, watchlist_payload, label_prefix="receipt.destinations"
+    )
 
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
-    refreshed: dict[str, Any] = dict(existing_receipt)
-    refreshed["schema_version"] = str(
-        existing_receipt.get("schema_version") or "tier0.tv-mcp-sync-receipt.v1"
-    )
+    refreshed: dict[str, Any] = {"schema_version": "tier0.tv-mcp-sync-receipt.v1"}
     refreshed["generated_at_utc"] = ts_utc.isoformat()
     refreshed["refreshed_by"] = "tier0_sota.tv.tickets.refresh_tv_mcp_sync_receipt"
     refreshed["zero_cdp"] = True
@@ -9125,16 +8532,42 @@ def refresh_tv_mcp_sync_receipt(
     refreshed["display_only"] = True
     refreshed["order_eligible"] = False
 
-    raw_rec_pine = existing_receipt.get("pinescript_reference_mcp")
-    raw_cld_pine = cloud_manifest.get("pinescript_reference_mcp")
-    rec_pine: dict[str, Any] = dict(raw_rec_pine) if isinstance(raw_rec_pine, Mapping) else {}
-    cld_pine: dict[str, Any] = dict(raw_cld_pine) if isinstance(raw_cld_pine, Mapping) else {}
-    merged_pine: dict[str, Any] = {**cld_pine, **rec_pine}
-    for k in ("validated_functions_count", "valid_count", "invalid_count", "verified_at_utc"):
-        if merged_pine.get(k) is None and cld_pine.get(k) is not None:
-            merged_pine[k] = cld_pine[k]
-    if merged_pine:
-        refreshed["pinescript_reference_mcp"] = merged_pine
+    # A prior refresh is a summary, not an independent observation of the new catalog.
+    sources = (existing_receipt, cloud_manifest)
+    pine_sources = sources
+    if (
+        existing_receipt.get("refreshed_by") == refreshed["refreshed_by"]
+        and cloud_manifest.get("pinescript_reference_mcp") is not None
+    ):
+        pine_sources = (cloud_manifest,)
+    # Check each observation before discarding function names. Never borrow a success
+    # flag from one observation to authenticate counts reported by another.
+    reports = [
+        _detect_local_mcp_parity(ref)
+        for source in pine_sources
+        if (ref := source.get("pinescript_reference_mcp")) is not None
+    ]
+    parity = reports[0] if reports else _detect_local_mcp_parity({})
+    if reports:
+        checks = [report["pinescript_mcp"] for report in reports]
+        pine = next((check for check in checks if check["total_functions"]), checks[0])
+        counts = {
+            (check["valid_functions"], check["invalid_functions"])
+            for check in checks
+            if check["total_functions"]
+        }
+        if len(counts) > 1 or any(check["status"] == "FAILED" for check in checks):
+            pine = {**pine, "status": "FAILED"}
+        elif any(check != pine for check in checks):
+            pine = {**pine, "status": "UNVERIFIED"}
+        parity["pinescript_mcp"] = pine
+        refreshed["pinescript_reference_mcp"] = {
+            "package": pine["package"],
+            "status": pine["status"],
+            "ok": True if pine["status"] == "VERIFIED_PASS" else None,
+            "valid_count": pine["valid_functions"],
+            "invalid_count": pine["invalid_functions"],
+        }
 
     disk_pine_shas = read_destination_pine_shas(out_dir)
     effective_pine_shas: dict[str, str] = {}
@@ -9167,28 +8600,18 @@ def refresh_tv_mcp_sync_receipt(
             f"mismatched_or_missing={sorted(set(pine_hash_mismatches))}"
         )
 
-    for unsupported in (
-        "authenticated",
-        "official_tv_mcp_status",
-        "compile_results",
-        "pine_scripts",
-        "validated_scripts",
-        "cloud_pine_compiles",
-        "pine_compiles",
-    ):
-        refreshed.pop(unsupported, None)
     official, _, checks = _cloud_evidence(
         existing_receipt, other=cloud_manifest, now=ts_utc, local=verified_parity_shas
     )
     if official:
         refreshed["official_tv_mcp"] = official
     for field in _SCRIPT_FIELDS:
-        refreshed.pop(field, None)
         entries = {
             str(key): checks[str(key)]
-            for source in (existing_receipt, cloud_manifest)
+            for source in sources
             if isinstance(source.get(field), Mapping)
             for key in source[field]
+            if str(key) in checks
         }
         if entries:
             refreshed[field] = entries
@@ -9197,68 +8620,52 @@ def refresh_tv_mcp_sync_receipt(
         len(verified_parity_shas) == len(CANONICAL_PINE_SCRIPTS) and not pine_hash_mismatches
     )
 
-    for carry_key in (
-        "cloud_watchlist",
-        "cloud_watchlists",
-        "watchlist_sync_payload",
-        "backtest_sync_queue",
-        "technicals_ratings",
-        "post_fix_replay_status",
-        "deferred_post_fix_replay_queue",
-    ):
-        if carry_key not in refreshed and cloud_manifest.get(carry_key) is not None:
-            refreshed[carry_key] = cloud_manifest[carry_key]
-
-    raw_cw = refreshed.get("cloud_watchlist")
-    cw_map: dict[str, Any] = dict(raw_cw) if isinstance(raw_cw, Mapping) else {}
-    raw_off_final = refreshed.get("official_tv_mcp")
-    off_final: Mapping[str, Any] = raw_off_final if isinstance(raw_off_final, Mapping) else {}
-    quota_deferred = bool(
-        off_final.get("quota_deferred")
-        or "QUOTA_EXCEEDED" in str(off_final.get("status") or "").upper()
-        or "QUOTA_EXHAUSTED" in str(off_final.get("status") or "").upper()
-        or "TOOL_QUOTA_EXCEEDED" in str(off_final.get("verbatim_error") or "").upper()
-        or "QUOTA_EXCEEDED" in str(cw_map.get("status") or "").upper()
-        or "TOOL_QUOTA_EXCEEDED" in str(cw_map.get("append_error_code") or "").upper()
-    )
-    if cw_map and (
-        "QUOTA_EXCEEDED" in str(cw_map.get("status") or "").upper()
-        or "TOOL_QUOTA_EXCEEDED" in str(cw_map.get("append_error_code") or "").upper()
-    ):
-        cw_map["quota_deferred"] = True
-        if str(cw_map.get("status") or "").upper() in {"SYNCED", "SYNCED_LIVE_VERIFIED"}:
-            cw_map["status"] = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
+    # A desired destination is never evidence of a read on TradingView.
+    quota_deferred = official.get("quota_deferred") is True or "verbatim_error" in official
+    cw_map: dict[str, Any] = {}
+    if active_id:
+        cw_map["watchlist_id"] = active_id
+    if alert_id:
+        refreshed["alert_bound_watchlist_id"] = alert_id
+    for supplied in sources:
+        watchlist = supplied.get("cloud_watchlist")
+        if isinstance(watchlist, Mapping) and (
+            "QUOTA_EXCEEDED" in str(watchlist.get("status"))
+            or watchlist.get("append_error_code") == "TOOL_QUOTA_EXCEEDED"
+            or watchlist.get("quota_deferred") is True
+        ):
+            quota_deferred = True
+            cw_map["quota_deferred"] = True
+        if supplied.get("post_fix_replay_status") == "DEFERRED_DAILY_QUOTA_RESET":
+            refreshed["post_fix_replay_status"] = "DEFERRED_DAILY_QUOTA_RESET"
+    if cw_map:
         refreshed["cloud_watchlist"] = cw_map
     refreshed["quota_deferred"] = quota_deferred
-    refreshed["watchlist_delta"] = _compute_tv_cloud_watchlist_delta(
-        watchlist_payload,
-        cw_map,
-        existing_receipt=refreshed,
-    )
     refreshed["primary_signout_proof_cockpit"] = {
         "finos_workspace": "http://127.0.0.1:11420",
         "openbb_backend": "http://127.0.0.1:16900",
         "chart_engine": "tradingview/lightweight-charts@5",
         "tv_role": "secondary_overlay_and_screener_alerts",
     }
-
-    raw_naut_smoke = existing_receipt.get("nautilus_mcp_smoke_receipt") or cloud_manifest.get(
-        "nautilus_mcp_smoke_receipt"
-    )
-    raw_edgar_rec = existing_receipt.get("edgartools_smoke_receipt") or cloud_manifest.get(
-        "edgartools_smoke_receipt"
-    )
-    refreshed["local_mcp_parity"] = _detect_local_mcp_parity(
-        merged_pine,
-        nautilus_smoke=raw_naut_smoke if isinstance(raw_naut_smoke, Mapping) else None,
-        edgartools_receipt=raw_edgar_rec if isinstance(raw_edgar_rec, Mapping) else None,
-    )
     wl_section = watchlist_payload.get("watchlists")
     wl_map: Mapping[str, Any] = wl_section if isinstance(wl_section, Mapping) else {}
     raw_active_wl = wl_map.get("active")
     active_wl: Mapping[str, Any] = raw_active_wl if isinstance(raw_active_wl, Mapping) else {}
     raw_alert_wl = wl_map.get("alert_bound")
     alert_wl: Mapping[str, Any] = raw_alert_wl if isinstance(raw_alert_wl, Mapping) else {}
+    refreshed["local_mcp_parity"] = parity
+    desired_symbols = active_wl.get("symbols")
+    desired_count = (
+        len(desired_symbols)
+        if desired_symbols is not None
+        else _strict_nonneg_int(active_wl.get("symbol_count")) or 0
+    )
+    refreshed["watchlist_delta"] = {
+        "desired_count": desired_count,
+        "cloud_synced_count": None,
+        "pending_append_symbols": [],
+        "pending_append_symbols_count": None if desired_count else 0,
+    }
     refreshed["live_pack_counts"] = {
         "active_session": str(doc.get("active_session") or "CLOSED"),
         "venue_profile": str(doc.get("venue_profile") or ""),
@@ -9404,7 +8811,6 @@ def _publish_tickets(
         venue_profile=vp,
         now_utc=now_utc,
         paper_coordination=paper_coord,
-        tv_cloud_sync=tv_cloud_sync,
     )
     doc["offline_diagnostics"] = diagnostics
     doc["paper_farm_coordination"] = paper_coord
@@ -9481,7 +8887,6 @@ def _publish_tickets(
         doc,
         manual_staged_presets=manual_staged,
         paper_coordination=paper_coord,
-        tv_cloud_sync=tv_cloud_sync,
         movers_entries=movers.get("entries") or (),
         exchange_map=ex_map,
         full_market_sweep_summary=movers.get("full_market_sweep_summary"),
@@ -9639,8 +9044,6 @@ def _publish_tickets(
     }
     if (out_dir / "tv_mcp_sync_receipt.json").is_file():
         artifacts_map["mcp_sync_receipt_json"] = "tv_mcp_sync_receipt.json"
-    if (out_dir / "tv_cloud_mcp_sync_manifest.json").is_file():
-        artifacts_map["cloud_mcp_sync_json"] = "tv_cloud_mcp_sync_manifest.json"
     if (manifest_dir / "starred_frontier_landscape_manifest.json").is_file():
         artifacts_map["starred_frontier_landscape_json"] = (
             "../starred_frontier_landscape_manifest.json"
@@ -10163,28 +9566,32 @@ def build_tv_layout_blueprints(
             "alertmanager_url": "http://127.0.0.1:19093/",
             "app_catalog_url": "http://127.0.0.1:16900/apps.json",
             "widget_catalog_url": "http://127.0.0.1:16900/widgets.json",
-            "plugins": ["@finos-workspace/ag-grid@2.3.0"],
+            "plugins": [],
         },
         "mcp_ecosystem": {
-            "repo_4_stdio_parity": ["codebase-memory", "xerj", "nautilus-engine", "edgartools"],
-            "runtime_configs_parity": "6/6",
+            "repo_4_stdio_parity": [],
+            "runtime_configs_parity": "UNVERIFIED",
             "nautilus_engine_tools_count": naut_tools_n,
             "user_official_tradingview_mcp": {
-                "url": "https://mcp.tradingview.com/mcp",
+                "url": _TV_MCP_URL,
                 "transport": "streamable-http",
-                "auth": "OAuth 2.1 (user/IDE connector only; never inside 5 repo configs)",
+                "auth": "OAuth 2.1 (personal, interactive use only)",
+                # Read-only subset of https://www.tradingview.com/mcp/docs/
                 "capabilities": [
-                    "watchlists_crud",
-                    "alerts_crud",
-                    "pine_v6_validate_and_deep_backtest",
+                    "list_watchlists",
+                    "get_watchlist",
+                    "list_alerts",
+                    "get_alerts",
+                    "get_alerts_log",
+                    "validate_pine_script",
                 ],
                 "zero_cdp": True,
             },
             "local_mit_pine_mcp": {
                 "package": "pinescript-mcp==0.7.7",
                 "license": "MIT",
-                "command": "uvx --from pinescript-mcp==0.7.7 pinescript-mcp",
-                "tools_count": 12,
+                "command": None,
+                "tools_count": None,
                 "zero_cdp": True,
             },
         },
@@ -10219,16 +9626,21 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     preset_rows = "\n".join(
         f"| `{p['preset_name']}` | `{p['session']}` | `{p['order_type']}` "
         f"| `{p.get('execution_mechanism_label') or p.get('execution_mechanism', '—')}` "
-        f"| `{p['limit_collar_bps']} bps` | `{'ON' if p['extended_hours'] else 'OFF'}` "
-        f"| `{p['stop_loss_cap_pct']}` |"
+        f"| `{p['limit_collar_bps']} bps` | "
+        + (
+            "Ineligible as an Alpaca extended-hours order"
+            if p["extended_hours"] and p["order_type"] == "STOP_LIMIT"
+            else "Not assessed"
+        )
+        + f" | `{p['stop_loss_cap_pct']}` |"
         for p in (bp.get("native_tv_order_panel_presets") or [])
         if isinstance(p, Mapping)
     )
     vh = bp.get("venue_order_handles_summary") or {}
-    sym = bp.get("primary_focus_symbol")
-    alp_prof = vh.get("active_alpaca_profile", "ALPACA_PAPER_1000")
-    max_rpm = vh.get("combined_paper_farm_max_rpm", 6000)
-    exit_rpm = vh.get("combined_paper_farm_exit_reserve_rpm", 600)
+    sym = bp.get("primary_focus_symbol") or "No focus symbol"
+    alp_prof = vh.get("active_alpaca_profile") or "unverified"
+    max_rpm = _strict_nonneg_int(vh.get("combined_paper_farm_max_rpm"))
+    exit_rpm = _strict_nonneg_int(vh.get("combined_paper_farm_exit_reserve_rpm"))
     tune = bp.get("early_mover_tuning_summary") or {}
     audit = bp.get("historical_early_mover_audit_summary") or {}
     cloud = bp.get("tv_cloud_mcp_sync_summary") or {}
@@ -10238,7 +9650,6 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     naut_tools_n = _strict_nonneg_int((mcp_eco or {}).get("nautilus_engine_tools_count"))
     # The local detector also returns zero when the script is unavailable.
     tool_count = f"`{naut_tools_n}` tools, " if naut_tools_n else ""
-    mcp_parity = str((mcp_eco or {}).get("runtime_configs_parity") or "6/6")
 
     def _is_accepted_fit_summary(summary: Any) -> bool:
         if not isinstance(summary, Mapping):
@@ -10338,23 +9749,13 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
             "`historical_early_mover_audit_manifest.json`.\n"
         )
     )
-    c_pass = cloud.get("compiled_pass_count", 0)
-    c_tot = cloud.get("compiled_total_count", len(CANONICAL_PINE_SCRIPTS))
-    c_wl_name = cloud.get("cloud_watchlist_name") or "Tier-0 SOTA 24x5 Movers & Darkpool"
-    c_wl_id = cloud.get("cloud_watchlist_id") or "n/a"
-    c_wl_cnt = cloud.get("cloud_watchlist_symbol_count", 0)
-    c_bt_cnt = cloud.get("cloud_backtests_count", 0)
-    c_tr_cnt = cloud.get("technicals_ratings_count", 0)
+    c_pass = _strict_nonneg_int(cloud.get("compiled_pass_count"))
+    c_tot = _strict_nonneg_int(cloud.get("compiled_total_count"))
     cloud_line = (
-        "- **TradingView Cloud MCP Sync Receipt:** "
-        f"Pine v6 Cloud Compile `{c_pass}/{c_tot} verified` · "
-        f"Cloud Watchlist `{c_wl_name}` (`id={c_wl_id}`, `{c_wl_cnt}` syms) · "
-        f"Cloud Backtests `{c_bt_cnt}` · Technicals Ratings `{c_tr_cnt}`\n"
-        if cloud.get("present")
-        else (
-            "- **TradingView Cloud MCP Sync Receipt:** "
-            "Awaiting `tv_cloud_mcp_sync_manifest.json`.\n"
-        )
+        "- **TradingView history (supplied receipt only)** · "
+        f"Pine v6 compile `{c_pass}/{c_tot} verified` in that record.\n"
+        if cloud.get("present") is True and c_tot and c_pass is not None and c_pass <= c_tot
+        else "- **TradingView history** · Cloud compile unverified.\n"
     )
     f_cov = _opt_float(frontier.get("mapie_empirical_coverage"), min_val=0.0)
     f_cov_str = (
@@ -10372,28 +9773,35 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         if frontier.get("present")
         else "- **Starred Frontier Alpha:** Awaiting `starred_frontier_landscape_manifest.json`.\n"
     )
+    locked = _strict_nonneg_int(l15.get("locked_skills_count"))
+    examples = _strict_nonneg_int(l15.get("crosshair_counterexamples"))
     l15_line = (
-        "- **L14-L15 Formal & Alerting Audit (`l15_supply_chain_and_formal_audit.json`):** "
-        f"Z3 `{bool(l15.get('z3_ok', False))}` · "
-        f"CrossHair `{bool(l15.get('crosshair_ok', False))}` "
-        f"(`{l15.get('crosshair_counterexamples', 0)}` CE) · "
-        f"Inspect AI `{bool(l15.get('inspect_ai_ok', False))}` · "
-        f"Alertmanager `:9093` `{'UP' if l15.get('alertmanager_healthy') else 'OFF'}` · "
-        f"Skills `{l15.get('locked_skills_count', 46)}/46`\n"
-        if l15.get("present")
+        "- **Reported in `l15_supply_chain_and_formal_audit.json`** · "
+        f"Z3 `{l15.get('z3_ok') is True}` · "
+        f"CrossHair `{l15.get('crosshair_ok') is True}` "
+        f"(`{examples if examples is not None else 'unverified'}` counterexamples) · "
+        f"Inspect AI `{l15.get('inspect_ai_ok') is True}` · "
+        f"Alertmanager health check `{l15.get('alertmanager_healthy') is True}` · "
+        f"Reported locked skills `{locked if locked is not None else 'unverified'}`\n"
+        if l15.get("present") is True
         else (
             "- **L14-L15 Formal & Alerting Audit:** "
             "Awaiting `l15_supply_chain_and_formal_audit.json`.\n"
         )
     )
     return (
-        "# Tier-0 Real TradingView Layouts, Native Order Presets & MCP Ecosystem\n\n"
+        "# TradingView layout review\n\n"
+        "Local paper presets and chart suggestions only. This export does not check "
+        "the current account, saved charts, order eligibility or alert delivery.\n\n"
         f"- **Generated (ET):** `{bp.get('generated_at_et')}` "
         f"| **Session:** `{bp.get('active_session')}` "
         f"| **Recommended Layout Now:** `{bp.get('recommended_layout_now')}` "
         f"| **Primary Focus:** `{sym}`\n"
-        f"- **Venue Handles:** `{alp_prof}` (`{max_rpm} rpm` Paper Farm · "
-        f"`{exit_rpm} rpm` exit reserve) | `paper_only=true` "
+        f"- **Alpaca profile** · `{alp_prof}`. Combined Alpaca and IBKR paper budgets "
+        f"total `{max_rpm if max_rpm is not None else 'unverified'} rpm`, including "
+        f"`{exit_rpm if exit_rpm is not None else 'unverified'} rpm` reserved for exits. "
+        "These totals cannot be used as a per-account limit.\n"
+        "- `paper_only=true` | `order_eligible=false` "
         "| `semi_auto_confirmed=false` | `live_execution_enabled=false` "
         "| `qty=1` | `zero_cdp=true`\n"
         f"{early_mover_line}"
@@ -10401,13 +9809,17 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         f"{frontier_line}"
         f"{l15_line}\n"
         "## 1. FINOS Workspace and OpenBB\n\n"
-        "Open FINOS Workspace at `http://localhost:11420/` for native data grids. "
-        "The backend publishes its current layout at `http://127.0.0.1:16900/apps.json` "
-        "and its widget catalog at `http://127.0.0.1:16900/widgets.json`. "
+        "Suggested forwarded addresses are `http://127.0.0.1:11420/`, "
+        "`http://127.0.0.1:16900/apps.json` and `http://127.0.0.1:16900/widgets.json`. "
+        "The grid plugin version and service availability are unverified. "
         "Use TradingView Supercharts for price charts and Dagster Asset Lineage "
         "for asset dependencies.\n\n"
-        "## 2. Native TradingView Multi-Pane Layouts (Zero CDP)\n"
-        "- **Layout A (Default 4-Pane Active):** Top-Left `AMEX:SPY` `5m` "
+        "## 2. Supercharts layouts (Zero CDP)\n\n"
+        "Each 1s or 1m focus chart has two panes. Keep at least 65% of the height for price, "
+        "one native VWAP, volume overlaid at 15% (20% maximum) and the profile at right "
+        "(20% maximum width). Use only `STD;Volume%1Delta` below (35% maximum height). "
+        "Leave the Pine card and duplicate VWAP off. Verify the saved layout visually.\n\n"
+        "- **Layout A (four charts)** · Top-Left `AMEX:SPY` `5m` "
         "(`STD;VWAP` + `STD;Volume%1Delta`) · "
         f"Top-Right `{sym}` `1m` (Institutional 2-Pane: Pane 0 `>=65%` `STD;VWAP`, "
         "Right `SVP<=20%`, overlay `STD;Volume`, `tier0_pure_upstream_sota_24x5.pine` "
@@ -10415,33 +9827,43 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         "`STD;Volume%1Delta`; `Technicals`/`Rel vol` Data Window/Screener only) · "
         f"Bottom-Left `{sym}` `15m` (`tier0_pure_upstream_sota_24x5.pine` + `STD;VWAP`) · "
         "Bottom-Right `AMEX:SOXS` `1m` (`CRASH_DEFENSIVE_INVERSE`).\n"
-        "- **Layout B (6-Pane Crash-Defensive `regime == -1` / `VIX >= 25`):** "
+        "- **Layout B (six charts, local `regime == -1` / `VIX >= 25`)** · "
         "`SPY`/`QQQ`/`SOXX` `5m` + `SOXS`/`SQQQ`/ETB Short `1m`.\n"
-        f"- **Layout C (2-Pane 24/5 Overnight IBKR):** Left `65%` `{sym}` `1m` "
-        "(`OVERNIGHT_24X5_IBKR`, `<=1.00%` SL, `50 bps` `STOP_LIMIT`) + "
+        f"- **Layout C (two charts, overnight review)** · Left `65%` `{sym}` `1m` + "
         "Right `35%` `AMEX:SPY` `5m`.\n\n"
-        "## 3. Native TradingView Order Panel Presets (`qty=1`, 24/5 Lossless Self-Handling)\n\n"
-        "| Preset Name | Session | Order Type | 24/5 Mechanism | Collar | Ext Hours "
-        "| Rule-612 SL Cap |\n"
+        "## 3. Local paper presets (`qty=1`)\n\n"
+        "The stop cap is desk policy. Protection and fills are unverified. "
+        "[Alpaca extended hours](https://docs.alpaca.markets/us/docs/orders-at-alpaca) "
+        "require limit orders with DAY or GTC. A stop-limit is ineligible there.\n\n"
+        "| Preset | Session | Local type | Local mechanism | Collar | Alpaca eligibility "
+        "| Local stop cap |\n"
         "|---|---|---|---|---:|---|---|\n"
         f"{preset_rows}\n\n"
-        "## 4. Synced Pure-Upstream Pine v6 Companion (3-Way SHA-256 Parity)\n\n"
-        "| Pine v6 Script | SHA-256 | Synced Pack Path |\n"
+        "## 4. Local Pine v6 files\n\n"
+        "| Pine v6 Script | SHA-256 prefix | Expected pack path |\n"
         "|---|---|---|\n"
-        f"{pine_rows or '| — | — | Run `just tv-land` |'}\n\n"
+        f"{pine_rows or '| — | — | Unverified |'}\n\n"
         "## 5. MCP Ecosystem (Zero CDP)\n"
-        f"- **Repo 4-Stdio Core (`{mcp_parity}` runtime config parity):** `codebase-memory`, "
-        "`xerj` (`:9200`), "
-        f"`nautilus-engine` ({tool_count}`ALPACA_PAPER_1000` + TV manifests), "
-        "`edgartools`.\n"
-        "- **User Official TradingView MCP:** `https://mcp.tradingview.com/mcp` "
-        "(Streamable HTTP + OAuth 2.1 — Watchlists CRUD, Alerts CRUD, Pine v6 Validate "
-        "& Deep Backtest; user/IDE scope only).\n"
-        "- **User Local MIT Pine v6 MCP:** `uvx --from pinescript-mcp==0.7.7 pinescript-mcp` "
-        "(`12` zero-CDP Pine v6 docs/validation tools).\n"
-        "- **One-Command Daily Ops:** `just tv-land` · `bash scripts/tv_console.sh layout` "
-        "· `bash scripts/tv_console.sh mcp-status` · DuckDB UI `http://127.0.0.1:4213/` "
-        "(`tv_audit.tv_staged_presets`).\n"
+        "- **Root declarations (`UNVERIFIED` runtime config parity)** · `codebase-memory`, "
+        f"`xerj`, `nautilus-engine` ({tool_count}local server), `edgartools`. "
+        "Check the active lane separately.\n"
+        f"- [TradingView MCP Server](https://www.tradingview.com/mcp/docs/) at `{_TV_MCP_URL}` "
+        "uses Streamable HTTP and personal OAuth 2.1. The owner may use `lane-tv` "
+        "with `.claude/mcp-lanes/tv.mcp.json` for display and alerts only. "
+        "Check that the session denies `delete_alert`, `delete_watchlist`, "
+        "`remove_from_watchlist` and all paper-account and order mutations. "
+        "Keep the governed layouts and alert unchanged. Use the `[T0-LIVE]` prefix "
+        "on new agent alerts and no webhook on any agent-created or edited alert. "
+        "No multi-user bots, work research, trading decisions or order routing. "
+        "Compare watchlists with `get_watchlist`. Use `validate_pine_script` to check "
+        "the exact Pine source. Only simple price alerts are supported by `create_alert`. "
+        "Review study alerts in Supercharts. Check state with `get_alerts` and events "
+        "with `get_alerts_log`.\n"
+        "- For an offline check against the pinned MIT reference, run "
+        "`uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py`. "
+        "Avoid `just pine-ci` in an offline session. Its fallback "
+        "`uvx --from pinescript-mcp==0.7.7 python` can download code. "
+        "A catalog match cannot certify a cloud compile or a saved chart.\n"
     )
 
 
@@ -11009,7 +10431,7 @@ def build_tv_alert_and_screener_blueprints(
             ),
             _build_validated_alert_template(
                 template_id="DARKPOOL_BULL_BEAR_ABSORPTION",
-                title="Darkpool Bull / Bear Absorption (TRF >= 45% + Hidden Vol >= 1.8x)",
+                title="Reported volume proxy (local thresholds, venue unverified)",
                 symbol=focus_sym,
                 side="BUY",
                 session=template_sess,
@@ -11457,15 +10879,9 @@ def build_tv_upstream_sota_convergence_manifest(
     )
 
     cloud_doc = dict(tv_cloud_sync or {})
-    raw_pine_ref = cloud_doc.get("pinescript_reference_mcp") or cloud_doc.get("pinescript_mcp_ref")
-    pine_ref_src: dict[str, Any] = dict(raw_pine_ref) if isinstance(raw_pine_ref, Mapping) else {}
-    raw_naut_smoke = cloud_doc.get("nautilus_mcp_smoke_receipt")
-    raw_edgar_rec = cloud_doc.get("edgartools_smoke_receipt")
-    local_mcp = _detect_local_mcp_parity(
-        pine_ref_src,
-        nautilus_smoke=raw_naut_smoke if isinstance(raw_naut_smoke, Mapping) else None,
-        edgartools_receipt=raw_edgar_rec if isinstance(raw_edgar_rec, Mapping) else None,
-    )
+    raw_pine_ref = cloud_doc.get("pinescript_reference_mcp")
+    # Cloud records cannot attest local Nautilus or EDGAR checks.
+    local_mcp = _detect_local_mcp_parity(raw_pine_ref)
     official_mcp, cloud_auth, cloud_compiles = _cloud_evidence(
         cloud_doc, now=ts_utc, local=shas_map if repo_shas == PINE_SHA256 else {}
     )
@@ -11521,11 +10937,9 @@ def build_tv_upstream_sota_convergence_manifest(
             "+ ###02_EARLY_STAGE_IGNITION_TOP"
         )
 
-    _cloud_sync_sum = _summarize_tv_cloud_mcp_sync(cloud_doc, now_utc=ts_utc) if cloud_doc else {}
-    _conv_active_wl, _conv_alert_wl = _resolve_watchlist_pair_from_docs(
-        watchlist_payload,
-        cloud_doc,
-        label_prefix="convergence.verified_cloud_watchlists",
+    # Check for conflicts even when no read of a remote watchlist is attested.
+    _resolve_watchlist_pair_from_docs(
+        watchlist_payload, cloud_doc, label_prefix="convergence.watchlists"
     )
     return {
         "schema_version": "tier0.tv-upstream-sota-convergence.v1",
@@ -11546,30 +10960,16 @@ def build_tv_upstream_sota_convergence_manifest(
         },
         "official_tradingview_upstreams": {
             "tradingview_official_mcp": {
-                "server_name": str(
-                    official_mcp.get("server_name") or "tradingview-sota-mcp_official"
-                ),
-                "endpoint": str(official_mcp.get("endpoint") or "https://mcp.tradingview.com/mcp"),
-                "transport": str(official_mcp.get("transport") or "streamable_http_oauth_2_1"),
-                "optional_user_ide_oauth_only": True,
+                "server_name": "TradingView MCP Server",
+                "endpoint": _TV_MCP_URL,
+                "transport": "streamable_http_oauth_2_1",
                 "live_runtime_dependency": False,
                 "authenticated": cloud_auth,
                 "status": cloud_status,
                 "checked_at_utc": official_mcp.get("checked_at_utc"),
                 "verbatim_error": official_mcp.get("verbatim_error"),
                 "cloud_compiler_status": official_mcp.get("cloud_compiler_status"),
-                "verified_cloud_watchlists": (
-                    {
-                        k: str(v)
-                        for k, v in (
-                            ("active", _conv_active_wl),
-                            ("alert_bound", _conv_alert_wl),
-                        )
-                        if v
-                    }
-                    if cloud_auth
-                    else {}
-                ),
+                "verified_cloud_watchlists": {},
                 "cloud_pine_compiles": cloud_compiles,
                 "cloud_pine_sha256_matches_count": cloud_sha_matches,
                 "cloud_pine_sha256_mismatches": cloud_sha_mismatches,
@@ -11577,19 +10977,14 @@ def build_tv_upstream_sota_convergence_manifest(
                     cloud_auth and cloud_compiles and cloud_sha_matches == len(cloud_compiles)
                 ),
                 "execution_boundary": (
-                    "Display/watchlists/alerts/Pine compile & deep backtesting only — "
-                    "zero direct broker order execution via TradingView MCP."
+                    "Personal viewing only. No bots, work research, trading decisions, "
+                    "orders or webhook automation. Authentication reflects supplied records only."
                 ),
             },
             "official_pine_v6_libraries_and_standards": {
                 "pine_version": 6,
-                "official_imports_verified": [
-                    "TradingView/ta/14",
-                    "TradingView/TechnicalRating/3",
-                    "TradingView/RelativeValue/3",
-                    "PineCoders/Time/5",
-                    "ta.vwap (STD;VWAP)",
-                ],
+                # Source declarations do not establish upstream ownership or compilation.
+                "official_imports_verified": [],
                 "pinecoders_non_repainting_standards": {
                     "barstate_isconfirmed_enforced": True,
                     "request_security_gaps_off": True,
@@ -11610,11 +11005,11 @@ def build_tv_upstream_sota_convergence_manifest(
         },
         "mcp_parity": {
             "repo_stdio_servers": ["codebase-memory", "xerj", "nautilus-engine", "edgartools"],
-            "runtime_configs_parity": "6/6",
+            "runtime_configs_parity": "UNVERIFIED",
             "local_mcp_parity": local_mcp,
             "pinescript_mcp": {
                 "package": "pinescript-mcp==0.7.7",
-                "command": "uvx --from pinescript-mcp==0.7.7 pinescript-mcp",
+                "command": None,
                 "license": "MIT",
                 "zero_cdp": True,
                 "validation": local_mcp["pinescript_mcp"],
@@ -12010,7 +11405,7 @@ def _setup_locked(
             cal_c = str(e.get("calibrated_category") or e.get("potential_category") or "").strip()
             if cal_c:
                 payload["calibrated_category"] = cal_c[:64]
-            ta_f = _opt_float(e.get("technical_alignment_score"), min_val=0.0)
+            ta_f, _ = _scanner_technicals(e)
             if ta_f is not None and ta_f <= 100.0:
                 payload["technical_alignment_score"] = round(ta_f, 2)
             min_tr_f = _opt_float(e.get("min_trailing_pct"), min_val=0.0001)

@@ -225,6 +225,8 @@ def test_paper_only_env_refuses_live_keys_and_live_flag() -> None:
 
 def test_zero_live_ports_guard_passively_detects_listening_and_ignores_time_wait(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subtests: pytest.Subtests,
 ) -> None:
     mod = _load_loop_module()
     # 1. Real bound loopback socket detected passively via /proc/net/tcp (zero connect_ex)
@@ -232,7 +234,12 @@ def test_zero_live_ports_guard_passively_detects_listening_and_ignores_time_wait
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
         bound_port = srv.getsockname()[1]
-        with pytest.raises(PermissionError, match="forbidden live broker port"):
+        expected = (
+            f"forbidden live broker port.*{bound_port}"
+            if sys.platform == "linux"
+            else "socket inspection unavailable"
+        )
+        with pytest.raises(PermissionError, match=expected):
             mod.verify_zero_live_broker_ports((bound_port,))
 
     # 2. Deterministic /proc/net/tcp fixture: TIME_WAIT (06) passes; LISTEN (0A) & ESTAB (01) fail
@@ -260,6 +267,63 @@ def test_zero_live_ports_guard_passively_detects_listening_and_ignores_time_wait
     with pytest.raises(PermissionError, match="7496"):
         mod.verify_zero_live_broker_ports((7496,), proc_net_paths=(proc_fixture,))
 
+    proc_fixture.write_text(
+        "sl local_address rem_address st\n0: 0100007F:C350 0A000002:1D48 02\n", encoding="utf-8"
+    )
+    with pytest.raises(PermissionError, match="7496"):
+        mod.verify_zero_live_broker_ports((7496,), proc_net_paths=(proc_fixture,))
+    from unittest.mock import patch
+
+    missing = tmp_path / "missing"
+    for paths in ((), (missing,), (proc_fixture, missing)):
+        with subtests.test(paths=paths), pytest.raises(PermissionError):
+            mod.verify_zero_live_broker_ports((4001,), proc_net_paths=paths)
+    for content in ("", "incomplete", "sl local_address rem_address st\nmalformed\n"):
+        with subtests.test(content=content), pytest.raises(PermissionError):
+            proc_fixture.write_text(content)
+            mod.verify_zero_live_broker_ports((4001,), proc_net_paths=(proc_fixture,))
+
+    from tier0_sota.live import paper_farm as pf
+
+    # One-shot iterables must not skip every check.
+    proc_fixture.write_text("sl local_address rem_address st\n0: 0100007F:0FA1 00000000:0000 0A\n")
+    with subtests.test("one shot"):
+        assert pf._scan_forbidden_live_ports(iter((4001,)), proc_net_paths=(proc_fixture,)) == [
+            4001
+        ]
+
+    # No usable kernel views. Only Linux can use iproute2 as a fallback.
+    monkeypatch.setattr("tier0_sota.live.paper_farm.DEFAULT_PROC_NET_PATHS", (missing,))
+    with (
+        subtests.test("unsupported"),
+        patch.object(sys, "platform", "darwin"),
+        patch.object(mod.subprocess, "run") as non_linux,
+    ):
+        non_linux.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with pytest.raises(PermissionError, match="socket inspection unavailable"):
+            mod.verify_zero_live_broker_ports((4001,))
+        non_linux.assert_not_called()
+    with patch.object(sys, "platform", "linux"), patch.object(mod.subprocess, "run") as run:
+        run.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        assert mod.verify_zero_live_broker_ports((4001,)) == []
+        command = run.call_args.args[0]
+        assert "listening" in command and "established" in command
+        assert "syn-sent" in command
+        assert run.call_args.kwargs["env"] == {"LC_ALL": "C"}
+        assert "sport = :4001" in command[-1] and "dport = :4001" in command[-1]
+        for code, out, err in (
+            (0, "ESTAB 0 0 127.0.0.1:50874 127.0.0.1:4001", ""),
+            (1, "", ""),
+            (0, "", "permission denied"),
+        ):
+            with subtests.test(code=code, out=out, err=err), pytest.raises(PermissionError):
+                run.return_value = subprocess.CompletedProcess([], code, stdout=out, stderr=err)
+                mod.verify_zero_live_broker_ports((4001,))
+        for failure in (FileNotFoundError(), subprocess.TimeoutExpired(command, 3)):
+            with subtests.test(error=failure), pytest.raises(PermissionError):
+                run.side_effect = failure
+                mod.verify_zero_live_broker_ports((4001,))
+
 
 def test_lockfile_exclusivity_and_stale_pid_recovery(tmp_path: Path) -> None:
     mod = _load_loop_module()
@@ -285,6 +349,9 @@ def test_dry_run_once_emits_atomic_heartbeat_and_increments_iteration(
     from tier0_sota.tv.tickets import _pack_lock
 
     mod = _load_loop_module()
+    tcp = tmp_path / "tcp"
+    tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue\n", encoding="utf-8")
+    monkeypatch.setattr("tier0_sota.live.paper_farm.DEFAULT_PROC_NET_PATHS", (tcp,))
     monkeypatch.setattr(mod, "_check_systemd_timer_active", lambda _: "fixture")
     _seed_paper_manifests(tmp_path)
     pack = tmp_path / "tv_sota_pack"
@@ -411,6 +478,9 @@ def test_heartbeat_fails_closed_if_manifest_enables_live_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mod = _load_loop_module()
+    tcp = tmp_path / "tcp"
+    tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue\n", encoding="utf-8")
+    monkeypatch.setattr("tier0_sota.live.paper_farm.DEFAULT_PROC_NET_PATHS", (tcp,))
     monkeypatch.setattr(mod, "_check_systemd_timer_active", lambda _: "fixture")
     _seed_paper_manifests(tmp_path, live_execution_enabled=True, paper_only=False)
 
@@ -505,6 +575,9 @@ def test_dagster_nonstop_compounding_loop_job_and_manifest_summary(
     monkeypatch.setenv("TIER0_DAGSTER_ACTIVE_REFLECT", "0")
     monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
     monkeypatch.setenv("TIER0_DAGSTER_NONSTOP_LOOP", "1")
+    tcp = tmp_path / "tcp"
+    tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue\n", encoding="utf-8")
+    monkeypatch.setattr("tier0_sota.live.paper_farm.DEFAULT_PROC_NET_PATHS", (tcp,))
 
     rep = compounding_self_reflection_snapshot()
     assert isinstance(rep, dict)
@@ -1008,7 +1081,11 @@ def test_playback_refresh_runs_on_its_own_budget_and_partial_progress_is_not_a_f
     _seed_paper_manifests(tmp_path)
     monkeypatch.setattr(mod, "_check_systemd_timer_active", lambda _: "fixture")
     monkeypatch.setattr(mod, "_run_stage_4_parity_and_workflow_refresh", lambda **_kw: s4)
-    mod.run_compounding_iteration(manifest_dir=tmp_path, dry_run=True, live_ports=(), env={})
+    tcp = tmp_path / "tcp"
+    tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue\n", encoding="utf-8")
+    mod.run_compounding_iteration(
+        manifest_dir=tmp_path, dry_run=True, proc_net_paths=(tcp,), env={}
+    )
     heartbeat = json.loads((tmp_path / mod.STATUS_FILENAME).read_text(encoding="utf-8"))
     assert (
         heartbeat["overall_verdict"]
