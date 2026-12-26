@@ -1532,7 +1532,9 @@ class _FreshQuotes:
 
     def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
         ts = self.now_utc if self.now_utc is not None else datetime.now(UTC)
-        quote = SimpleNamespace(bid_price=100.0, ask_price=100.01, timestamp=ts)
+        quote = SimpleNamespace(
+            bid_price=100.0, ask_price=100.01, bid_size=1, ask_size=1, timestamp=ts
+        )
         symbols = request.symbol_or_symbols
         wanted = [symbols] if isinstance(symbols, str) else list(symbols)
         return dict.fromkeys(wanted, quote)
@@ -16548,11 +16550,13 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
         rev_quotes = SimpleNamespace(
             get_stock_latest_quote=lambda req: {
                 str(req.symbol_or_symbols): SimpleNamespace(
-                    bid_price=99.98, ask_price=100.02, timestamp=sim.now
+                    bid_price=99.98, ask_price=100.02, bid_size=1, ask_size=1, timestamp=sim.now
                 )
             }
         )
         scan_doc["generated_at_utc"] = sim.now.isoformat()
+        for mover in scan_doc["entries"]:
+            mover["bar_close_utc"] = sim.now.isoformat()
         (shared_dir / _SCAN_MANIFEST).write_text(json.dumps(scan_doc))
         ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
             farm=farm,
@@ -17641,6 +17645,8 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
     quotes = SimpleNamespace(
         get_stock_latest_quote=lambda req: {
             str(req.symbol_or_symbols): SimpleNamespace(
+                bid_size=1,
+                ask_size=1,
                 bid_price=43.99
                 if str(req.symbol_or_symbols) == "SQQQ"
                 else (139.98 if str(req.symbol_or_symbols) == "NVDA" else 21.99),
@@ -17707,6 +17713,7 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
                 "entries": [
                     {
                         "symbol": "SQQQ",
+                        "bar_close_utc": sim.now.isoformat(),
                         "side": "BUY",
                         "last_price": 44.00,
                         "dollar_vol": 200_000_000,
@@ -17721,6 +17728,7 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
                     },
                     {
                         "symbol": "NVDA",
+                        "bar_close_utc": sim.now.isoformat(),
                         "side": "SELL",
                         "last_price": 140.00,
                         "dollar_vol": 500_000_000,

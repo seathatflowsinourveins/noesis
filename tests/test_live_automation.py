@@ -10660,6 +10660,7 @@ def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path)
     rows = {
         "BADMK": {
             "symbol": "BADMK",
+            **MOVER_ADMISSION_EVIDENCE,
             "side": "BUY",
             "last_price": 100.0,
             "natr_pct": "0.015",
@@ -10683,17 +10684,16 @@ def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path)
             "extreme_mover_eligible": True,
         },
     }
-    # BADMK lacks structural trigger -> blocked!
-    assert (
-        coord.route_situations(
-            rows["BADMK"],
-            rows,
-            macro_regime=1,
-            session="OVERNIGHT",
-            adverse_watch_symbols=watch_map,
-        )
-        is None
+    # BADMK lacks structural trigger -> recorded on PAPER (Item 862), with the <= 5 bps collar.
+    bad_plan = coord.route_situations(
+        rows["BADMK"],
+        rows,
+        macro_regime=1,
+        session="OVERNIGHT",
+        adverse_watch_symbols=watch_map,
     )
+    assert isinstance(bad_plan, pf.PaperLaneEntryPlan) and bad_plan.limit_price == Decimal("100.05")
+    assert bad_plan.decisive_warnings == ("ADVERSE_WATCH_OBSERVED_SOURCE",)
     # HIGHIS has avwap_reclaim -> admitted, capped strictly to <= 5 bps passive collar!
     hi_plan = coord.route_situations(
         rows["HIGHIS"],

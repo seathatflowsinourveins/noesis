@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-23T08:11:44Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5134,6 +5134,131 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachin"
                 "e::runTest"
             ),
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[2]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[H]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[P]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[Q]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[boundary]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[crossed]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[embedded]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[expired]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[inner mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[manual]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[missing ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[missing bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[no resume]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[old mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[old row]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[untimed mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[untimed row]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_final_check[MTF_STALE]",
+            "tests/test_item1184_scan_generation.py::test_live_add_final_check[SCAN_CHANGED]",
+            "tests/test_item1184_scan_generation.py::test_live_cta_resume",
+            "tests/test_item1184_scan_generation.py::test_live_entry_status[2]",
+            "tests/test_item1184_scan_generation.py::test_live_entry_status[D]",
+            "tests/test_item1184_scan_generation.py::test_live_entry_status[M]",
+            "tests/test_item1184_scan_generation.py::test_live_entry_status[]",
+            "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild[queue pass]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
+                "[queue rebuild]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[accepted]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
+                "[before send]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[0]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[301]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[61]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[7]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[flatten-flatten]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[flip-candidate]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[fresh peak-peak arm]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[peak exit-candidate]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[peak-peak arm]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[boundary]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[crossed]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[embedded]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[expired]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[inner mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[manual]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[missing ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[missing bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[no resume]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[old mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[old row]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed benchmark]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed row]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[QUOTE_STALE]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+                "[REVERSE_ROW_STALE]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+                "[REVERSE_SCAN_CHANGED]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+                "[TRADING_STATUS_HALTED]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[no history]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[other]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[owner]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[readable]",
+            "tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse 2]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse D]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse H]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse M]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse Q]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse missing]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[aged]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[breach]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[current]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[deleted]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[elapsed]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[future]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[missing]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[no level]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[race]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[torn]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[unreadable]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[withdrawn]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+                "[get_all_positions]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+                "[get_orders]"
+            ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
                 "odel_counts_one_request_and_skips_provider_receipt"
@@ -5176,6 +5301,644 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
                 "opt_in_drives_guard_deterministically"
             ),
+            "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[False]",
+            "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[True]",
+            "tests/test_item851_trim_close.py::test_funded_restart_closed_reverse[False]",
+            "tests/test_item851_trim_close.py::test_funded_restart_closed_reverse[True]",
+            "tests/test_item851_trim_close.py::test_funded_restart_new_flip",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[candidate]",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[decision]",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[flatten]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-False]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-True-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[off-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-False]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-True-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[climax]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[flip]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[peak]",
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[lowercase-nan-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[lowercase-nan-True]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[trailing-comma-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[trailing-comma-True]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[close-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[close-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[none-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[none-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[parent-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[parent-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[save-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[save-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[side-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[side-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[arm-False-peak arm]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[candidate-False-candidate]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[cleared-False-]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[climax-False-candidate, peak arm, flatten, decision]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[climax-True-journalled, candidate, peak arm, flatten, decision]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[decision-False-decision]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[flip-False-flatten]",
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[memory-False-]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[rerouted-True-journalled]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[withdrawn-False-]",
+            "tests/test_item851_trim_close.py::test_live_restart_print_after_recovery",
+            (
+                "tests/test_item862_paper_watch_records.py::test_contradictory_environment_is_ref"
+                "used[environment]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_contradictory_environment_is_ref"
+                "used[live enabled]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_contradictory_environment_is_ref"
+                "used[not paper only]"
+            ),
+            "tests/test_item862_paper_watch_records.py::test_figures_age_and_native_ibkr_terms",
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_makes_no_record_of_a_trigge"
+                "red_entry"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-AFTER_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-AFTER_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-OVERNIGHT-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-OVERNIGHT-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-PRE_MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-PRE_MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-RTH-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse b"
+                "oth-RTH-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-AFTER_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-AFTER_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-OVERNIGHT-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-OVERNIGHT-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-PRE_MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-PRE_MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-RTH-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse s"
+                "ource-RTH-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-AFTER_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-AFTER_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-OVERNIGHT-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-OVERNIGHT-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-PRE_MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-PRE_MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-RTH-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[inverse t"
+                "arget-RTH-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-AFTE"
+                "R_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-AFTE"
+                "R_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-OVER"
+                "NIGHT-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-OVER"
+                "NIGHT-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-PRE_"
+                "MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-PRE_"
+                "MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-RTH-"
+                "not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[long-RTH-"
+                "watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-AFT"
+                "ER_HOURS-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-AFT"
+                "ER_HOURS-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-PRE"
+                "_MARKET-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-PRE"
+                "_MARKET-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-RTH"
+                "-not watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_live_refuses_as_before[short-RTH"
+                "-watched]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_one_word_when_the_targets_own_ro"
+                "w_would_have_refused"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-AFTER_HOURS-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-AFTER_HOURS-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-OVERNIGHT-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-OVERNIGHT-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-PRE_MARKET-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-PRE_MARKET-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-RTH-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse both-RTH-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-AFTER_HOURS-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-AFTER_HOURS-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-OVERNIGHT-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-OVERNIGHT-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-PRE_MARKET-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-PRE_MARKET-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-RTH-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse source-RTH-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-AFTER_HOURS-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-AFTER_HOURS-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-OVERNIGHT-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-OVERNIGHT-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-PRE_MARKET-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-PRE_MARKET-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-RTH-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[inverse target-RTH-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-AFTER_HOURS-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-AFTER_HOURS-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-OVERNIGHT-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-OVERNIGHT-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-PRE_MARKET-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-PRE_MARKET-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-RTH-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[long-RTH-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-AFTER_HOURS-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-AFTER_HOURS-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-PRE_MARKET-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-PRE_MARKET-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-RTH-NONE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_entry_goes_out_with_one_re"
+                "cord[short-RTH-avwap_reclaim]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_priority_fast_fill_stays_o"
+                "ff[False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_priority_fast_fill_stays_o"
+                "ff[True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_paper_refusal_for_another_reason"
+                "_keeps_it"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-OVERNIGHT-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-OVERNIGHT-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse both-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-OVERNIGHT-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-OVERNIGHT-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse source-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-OVERNIGHT-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-OVERNIGHT-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "inverse target-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-OVERNIGHT-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-OVERNIGHT-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "long-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-AFTER_HOURS-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-AFTER_HOURS-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-PRE_MARKET-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-PRE_MARKET-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-RTH-False]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_goes_on_and_names_the_legs["
+                "short-RTH-True]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_names_a_proxy_and_a_target_"
+                "key[AFTER_HOURS]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_names_a_proxy_and_a_target_"
+                "key[OVERNIGHT]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_names_a_proxy_and_a_target_"
+                "key[PRE_MARKET]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_plan_names_a_proxy_and_a_target_"
+                "key[RTH]"
+            ),
+            "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[LIVE]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[None]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[PAPER]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_and_another_reason[SIM]",
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[LON"
+                "G-LIVE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[LON"
+                "G-None]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[LON"
+                "G-PAPER]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[LON"
+                "G-SIM]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[SHO"
+                "RT-LIVE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[SHO"
+                "RT-None]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[SHO"
+                "RT-PAPER]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_row_key_in_the_decisive_gate[SHO"
+                "RT-SIM]"
+            ),
+            "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[LIVE]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[PAPER]",
+            "tests/test_item862_paper_watch_records.py::test_row_key_on_an_early_runner[SIM]",
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_points_of_the_row_key_alone_"
+                "refuse_nothing_on_paper[LIVE]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_points_of_the_row_key_alone_"
+                "refuse_nothing_on_paper[None]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_points_of_the_row_key_alone_"
+                "refuse_nothing_on_paper[PAPER]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_points_of_the_row_key_alone_"
+                "refuse_nothing_on_paper[SIM]"
+            ),
+            (
+                "tests/test_item862_paper_watch_records.py::test_the_record_names_every_trigger_a"
+                "nd_counts_once"
+            ),
+            "tests/test_item862_paper_watch_records.py::test_the_row_key_alone_has_no_figures",
+            "tests/test_item862_paper_watch_records.py::test_tv_ticket_stays_disarmed",
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -8547,6 +9310,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
+            "uv run --frozen --group off-hot-path-llm "
             "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
             "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
             "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
@@ -8852,14 +9616,41 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            " tests/test_item1184_scan_generation.py::test_live_add_evidence"
+            " tests/test_item1184_scan_generation.py::test_live_add_final_check"
+            " tests/test_item1184_scan_generation.py::test_live_cta_resume"
+            " tests/test_item1184_scan_generation.py::test_live_entry_status"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff"
+            " tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync"
+            " tests/test_item1184_scan_generation.py::test_live_running_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_signal_print"
+            " tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
+            " tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+            " tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+            " tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger"
+            " tests/test_item851_trim_close.py::test_funded_restart_closed_reverse"
+            " tests/test_item851_trim_close.py::test_funded_restart_new_flip"
+            " tests/test_item851_trim_close.py::test_funded_restart_rebuild"
+            " tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff"
+            " tests/test_item851_trim_close.py::test_funded_reverse_rebuild"
+            " tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+            " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
+            " tests/test_item851_trim_close.py::test_live_restart_boundaries"
+            " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
+            " tests/test_item862_paper_watch_records.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "08d742a584316533c4ac341043589c252f7e9344b586e3094157c2acc1b3c1a1",
+        "delta_pairs_sha256": "ecc90b7948351b90428a082d308d479629c6354799041538dba3caa9b9903b3f",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 11013,
+    "pairs_sha256": "f578ec7c76ad4cd3632dff09857af4ac93095d7853c1122c36430039214d85ae",
+    "provenance_sha256": "1608ec2c0907d3d4f0fabc477b7c941a7b3af3a215112493945d49fa32cae774",
 }
 
 
