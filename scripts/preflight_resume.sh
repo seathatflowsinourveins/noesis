@@ -131,10 +131,15 @@ FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796)
 
 wsl_tcp_sockets_on_ports() {
   local filter="" port
+  local -a query=(ss -Htan)
+  if [[ ${1:-} == --listeners ]]; then
+    shift
+    query=(timeout -k 1s 3s ss -Hltn)
+  fi
   for port in "$@"; do
     filter+="${filter:+ or }sport = :$port or dport = :$port"
   done
-  ss -Htan "( $filter )"
+  "${query[@]}" "( $filter )"
 }
 
 # Audit the selected checkout and passive WSL TCP state without opening a broker socket.
@@ -149,8 +154,77 @@ check_wsl_audit_safety() {
 }
 
 probe_omniroute() {
-  curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:20128/api/health |
-    jq -es 'length == 1 and .[0].status == "ok"' >/dev/null
+  local -a units=(tier0-sota-pydantic-dbos-edgar.{timer,service} tier0-sota-promptfoo-regression.{timer,service})
+  local unit props field load active file needed=false listeners row
+  local -a fields
+  local url=http://127.0.0.1:20128/api/health
+  # Masking does not stop a running job. Check every unit even after finding demand.
+  for unit in "${units[@]}"; do
+    if ! props=$(timeout -k 1s 3s systemctl --user show --all -p LoadState,ActiveState,UnitFileState "$unit"); then
+      echo "cannot read user unit $unit"
+      return 1
+    fi
+    mapfile -t fields <<<"$props"
+    if (( ${#fields[@]} != 3 )); then
+      echo "cannot read user unit $unit"
+      return 1
+    fi
+    load='' active='' file=unset
+    for field in "${fields[@]}"; do
+      case "$field" in
+        LoadState=*) load=${field#*=} ;;
+        ActiveState=*) active=${field#*=} ;;
+        UnitFileState=*) file=${field#*=} ;;
+      esac
+    done
+    case "$load:$file" in
+      loaded:enabled|loaded:enabled-runtime) needed=true ;;
+      loaded:disabled|loaded:static|masked:masked|masked:masked-runtime|not-found:) ;;
+      *) echo "cannot read load or enablement state of $unit"; return 1 ;;
+    esac
+    case "$active" in
+      active|activating|reloading|refreshing|deactivating) needed=true ;;
+      inactive|failed) ;;
+      *) echo "cannot read active state of $unit"; return 1 ;;
+    esac
+  done
+  if ! listeners=$(wsl_tcp_sockets_on_ports --listeners 20128 2>&1); then
+    echo "cannot read TCP listeners on :20128"
+    return 1
+  fi
+  # Some ss failures print diagnostics alongside a partial listing and exit zero.
+  while IFS= read -r row; do
+    if [[ -n $row && $row != *":20128 "* ]]; then
+      echo "cannot read TCP listeners on :20128"
+      return 1
+    fi
+  done <<<"$listeners"
+  # Mirrored WSL can time out on a closed port and reach a Windows listener absent from ss.
+  # Check both addresses together without writing data. Only an open connection is an answer.
+  local host i answered=''
+  local -a hosts=(127.0.0.1 ::1) probes=()
+  for host in "${hosts[@]}"; do
+    timeout -k 1s 2s bash -c "exec 3<>/dev/tcp/$host/20128" 2>/dev/null &
+    probes+=("$!")
+  done
+  for i in "${!probes[@]}"; do
+    if wait "${probes[i]}"; then answered=${hosts[i]}; fi
+  done
+  if [[ -n $answered && -z $listeners ]]; then
+    echo "$answered answers on :20128 but no WSL listener (possibly Windows)"
+    return 1
+  elif [[ -n $listeners && $needed == false ]]; then
+    echo "unexpected listener on :20128"
+    return 1
+  elif [[ $needed == false ]]; then
+    echo "off, no enabled job needs it (checked ${units[*]})"
+  elif [[ -n $answered ]] && curl --noproxy '*' -fsS --max-time 3 "$url" |
+      jq -es 'length == 1 and .[0].status == "ok"' >/dev/null; then
+    echo "health=ok url=$url"
+  else
+    echo "$url unreachable or unhealthy"
+    return 1
+  fi
 }
 
 paper_farm_preflight() {
@@ -208,12 +282,15 @@ except (OSError, ValueError) as exc:
 if not isinstance(doc, dict) or not (
     doc.get("schema_version") == "tier0.lossless-coverage.v1" and doc.get("environment") == lane
     and doc.get("live_execution_enabled") is False and doc.get("complete") is True
-    and doc.get("all_shares_protected") is True
 ):
     unsafe("wrong schema, lane, execution flag or protection status")
 count = doc.get("unprotected_shares_count")
-if type(count) not in (int, float) or count != 0:
+if type(count) not in (int, float):
     unsafe("unprotected_shares_count must be zero")
+if count != 0:
+    unsafe(f"{lane} unprotected_shares_count={count} (must be zero)")
+if doc.get("all_shares_protected") is not True:
+    unsafe("wrong protection status")
 if doc.get("orders_unreadable_accounts") not in (None, []):
     unsafe("orders_unreadable_accounts must be empty")
 stamp = doc.get("generated_at_utc")
@@ -1482,10 +1559,8 @@ record_gate paper_farm_preflight "$paper_ok" "preflight=$PF_OK reconcile=$health
 
 # 12. OmniRoute local router (:20128)
 OMNI_OK=false
-OMNI_DETAIL="http://127.0.0.1:20128/api/health unreachable"
-if probe_omniroute; then
+if OMNI_DETAIL=$(probe_omniroute); then
   OMNI_OK=true
-  OMNI_DETAIL="health=ok url=http://127.0.0.1:20128/api/health"
 fi
 record_gate "omniroute_local_router" "$OMNI_OK" "$OMNI_DETAIL"
 
