@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -149,7 +150,9 @@ def test_reverse_scan(
         for broker in brokers.values():
             broker.etb_symbols.add("NVDA")
         lane = farm.lanes["ALPACA_PA1"]
-    doc: dict[str, Any] = {"entries": [{"symbol": "NVDA"}] if real else []}
+    doc: dict[str, Any] = {
+        "entries": [{"symbol": "NVDA", "bar_close_utc": now.isoformat()}] if real else []
+    }
     if age is not None:
         doc["generated_at_utc"] = (
             (now - timedelta(seconds=age)).isoformat() if isinstance(age, int) else age
@@ -504,3 +507,438 @@ def test_reverse_crosses_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert ex.admit_pending_reverse_on_tick(**args) == (False, "REVERSE_SCAN_STALE")
     assert args["pending_reverses"]["NVDA"].reverse_scan_decision["scan_age_seconds"] == 91
     assert not sim.calls("submit_order")
+
+
+_START = datetime(2026, 11, 30, 15, tzinfo=UTC)
+_CLIMAX = dict(
+    symbol="NVDA",
+    last_price=136.60,
+    climax_bar_vol_ratio=5.5,
+    rejection_wick_ratio=0.45,
+    vwap_price=129,
+    reconcile_level_px=136.5,
+    favorable_r_multiple=3,
+    vwap_extension_natr=2.4,
+    tod_rvol=4.2,
+    climax_vol_zscore=3.8,
+    failed_continuation=True,
+    n_reconcile_events=25,
+    reconcile_reversal_hit_rate=0.68,
+    etb_available=True,
+    bar_close_utc=_START.isoformat(),
+)
+
+
+def _short_row(now: datetime) -> dict[str, Any]:
+    return dict(
+        symbol="NVDA",
+        side="SHORT",
+        decisive_confidence_score=90,
+        rvol=5,
+        mtf_aligned_count=5,
+        setup_archetype="EXHAUSTION_HAMMER",
+        last_price=100,
+        bar_close_utc=now.isoformat(),
+    )
+
+
+def _drive_position(root: Path, patch: pytest.MonkeyPatch, case: str, *, add: bool = False) -> Any:
+    sim = tiers._live_sim(
+        session="RTH", start=_START, wash_trade_protection=False, replace_pending="never"
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset(
+        "NVDA", marginable=True, shortable=True, easy_to_borrow=True, margin_requirement_long="25"
+    )
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 1000 if add else 3, "100")
+    row = dict(_ROW, last_price=105, bar_close_utc=_START.isoformat()) if add else dict(_CLIMAX)
+    doc: dict[str, Any] = dict(
+        generated_at_utc=_START.isoformat(),
+        entries=[row],
+        macro_regime=dict(regime=int(add), crash_detected=False, stress_vix_level=16),
+    )
+    shared = root / "manifests"
+    shared.mkdir()
+    path = shared / tiers._SCAN_MANIFEST
+    (shared / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+    if add:
+        _fault_evidence(shared, row, case)
+    path.write_text(json.dumps(doc))
+
+    def step(ctx: Any) -> None:
+        i = ctx.drive.loop_ticks
+        sim.set_time(
+            _START
+            + timedelta(seconds=i + (90 if case == "elapsed" and i >= 4 else 68 if i >= 8 else 0))
+        )
+        if case.startswith("reverse") and i >= 8:
+            if i == 8:
+                doc.update(
+                    generated_at_utc=sim.now.isoformat(),
+                    entries=[_short_row(sim.now) | {"last_price": 136.45}],
+                )
+                path.write_text(json.dumps(doc))
+                return
+            if case not in {"reverse", "reverse missing"}:
+                asyncio.run(
+                    ctx.sip.status_cb(
+                        SimpleNamespace(symbol="NVDA", status_code=case[-1], timestamp=sim.now)
+                    )
+                )
+        if i == 2 and not add:
+            if case == "deleted":
+                path.unlink()
+            elif case == "torn":
+                path.write_text("{")
+            elif case in {"withdrawn", "breach", "race"}:
+                path.write_text(
+                    json.dumps(dict(doc, entries=[], generated_at_utc=sim.now.isoformat()))
+                )
+            elif case == "no level":
+                row.pop("reconcile_level_px")
+                path.write_text(json.dumps(doc))
+            elif case in {"aged", "missing", "unreadable"}:
+                doc["generated_at_utc"] = {
+                    "aged": "2020-01-01T00:00:00Z",
+                    "missing": None,
+                    "unreadable": "bad",
+                }[case]
+                path.write_text(json.dumps(doc))
+        if add and case in {"H", "2", "P"}:
+            asyncio.run(
+                ctx.sip.status_cb(
+                    SimpleNamespace(symbol="NVDA", status_code=case, timestamp=sim.now)
+                )
+            )
+        price = "105" if add else "136.60" if i < (2 if case == "race" else 4) else "136.45"
+        if case == "breach" and i >= 4:
+            price = "135"
+        sim.set_price("NVDA", price)
+        ctx.sip.deliver("NVDA", price, sim.now)
+
+    ticks = 9 if case.startswith("reverse") else 7
+    drive = tiers._P3Drive(dict.fromkeys(range(1, ticks + 1), step), ticks)
+    data = SimpleNamespace(
+        get_stock_latest_quote=lambda req: (
+            {}
+            if case == "reverse missing" and sim.now >= _START + timedelta(seconds=77)
+            else {"NVDA": _quote(case, sim.now, 105 if add else 136.46)}
+        )
+    )
+    status = _run_live(root, patch, sim, drive, data)
+    if case == "withdrawn":
+        (lane,) = drive.ctx.farm.lanes.values()
+        assert lane.counters["reconcile_context_cleared"] == 1
+    reads = [call.name for call in sim.calls()]
+    assert max(reads.index("get_all_positions"), reads.index("get_orders")) < reads.index(
+        "submit_order"
+    )
+    return sim, status
+
+
+def _run_live(
+    root: Path, patch: pytest.MonkeyPatch, sim: Any, drive: tiers._P3Drive, data: Any
+) -> dict[str, Any]:
+    class Clock(datetime, metaclass=tiers._AnchoredDateTimeMeta):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return sim.now.astimezone(tz) if tz else sim.now.replace(tzinfo=None)
+
+    for stream in drive.streams.values():
+        patch.setattr(
+            stream,
+            "subscribe_trading_statuses",
+            lambda cb, *syms, s=stream: setattr(s, "status_cb", cb),
+            raising=False,
+        )
+    for module in (ex, ex.runner, paper_farm):
+        patch.setattr(module, "datetime", Clock)
+    patch.setattr(
+        ex,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: sim.now.timestamp(),
+            time=lambda: sim.now.timestamp(),
+            time_ns=lambda: int(sim.now.timestamp() * 1e9),
+            sleep=ex.time.sleep,
+        ),
+    )
+    patch.setattr(ex, "wait", drive.wait)
+    patch.setattr(ex, "_measure_broker_clock_skew", lambda _: Decimal(0))
+    patch.setattr(ex.runner, "verify_live_environment", lambda: False)
+    live = root / "live" / "manifests"
+
+    def build(directory: Path, **kw: Any) -> Any:
+        drive.ctx.farm = paper_farm.AlpacaLiveVenueCoordinator(
+            directory, trading_client=sim, data_client=data, market_streams=drive.streams, **kw
+        )
+        return drive.ctx.farm
+
+    patch.setattr(ex, "build_live_venue_coordinator", build)
+    patch.setattr(ex, "_atomic_write_json", drive.write_json)
+    ex.run_execution(
+        live,
+        venue_profile=tiers.LIVE_TIERED_VENUE_ID,
+        shared_dir=root / "manifests",
+        valkey_publisher=ex.ValkeyExecutionPublisher(enabled=False),
+    )
+    return json.loads((live / tiers._EXECUTION_STATUS).read_text())
+
+
+@pytest.mark.parametrize(
+    "case", ["reverse", "reverse H", "reverse 2", "reverse M", "reverse D", "reverse missing"]
+)
+def test_live_running_reverse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    sim, status = _drive_position(tmp_path, monkeypatch, case)
+    assert status["reentry_cooldown_blocks_total"] > 0
+    assert (tiers._position_qty(sim, "NVDA") < 0) is (case in {"reverse", "reverse M", "reverse D"})
+    if case == "reverse missing":
+        assert status["tick_admission_skips"]["QUOTE_UNAVAILABLE"] == 1
+    elif case in {"reverse H", "reverse 2"}:
+        assert status["tick_admission_skips"]["TRADING_STATUS_HALTED"] > 0
+
+
+@pytest.mark.parametrize("code", ["M", "D", "2", ""])
+def test_live_entry_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+    for module in (ex, paper_farm):
+        monkeypatch.setattr(module, "is_live_micro_1share_enabled", lambda: True)
+    sim = tiers._live_sim(session="RTH", start=_START)
+    for symbol in ("NVDA", "NVDS"):
+        sim.set_price(symbol, "100")
+        sim.set_asset(symbol, marginable=True, shortable=True, easy_to_borrow=True)
+    shared = tmp_path / "manifests"
+    shared.mkdir()
+    doc, _, _ = tiers._scan_with_one_mover("RTH", "LONG", now_utc=_START)
+    (shared / tiers._SCAN_MANIFEST).write_text(json.dumps(doc))
+    (shared / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+
+    def step(ctx: Any) -> None:
+        sim.set_time(sim.now + timedelta(seconds=1))
+        if code:
+            asyncio.run(
+                ctx.sip.status_cb(
+                    SimpleNamespace(symbol="NVDA", status_code=code, timestamp=sim.now)
+                )
+            )
+        if ctx.drive.loop_ticks >= 2:
+            ctx.sip.deliver("NVDA", "100", sim.now)
+
+    drive = tiers._P3Drive(dict.fromkeys(range(1, 6), step), 5)
+    data = SimpleNamespace(get_stock_latest_quote=lambda req: {"NVDA": _quote("", sim.now)})
+    status = _run_live(tmp_path, monkeypatch, sim, drive, data)
+    assert bool(sim.calls("submit_order")) is (not code)
+    if code:
+        assert status["tick_admission_skips"]["TRADING_STATUS_HALTED"] > 0
+
+
+def test_live_cta_resume() -> None:
+    buffer = ex.LiveMTFSyncBuffer()
+    stamp = int(_START.timestamp() * 1e9)
+    for code in ("2", "3"):
+        buffer.on_trading_status({"S": "NVDA", "sc": code, "t": stamp}, live=True)
+    end = stamp + 60_000_000_000
+    assert buffer.is_symbol_halted_or_cooling("NVDA", now_ns=end - 1) == (
+        True,
+        "TRADING_STATUS_RESUME_COOLDOWN",
+    )
+    assert buffer.is_symbol_halted_or_cooling("NVDA", now_ns=end) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "withdrawn",
+        "torn",
+        "aged",
+        "deleted",
+        "missing",
+        "unreadable",
+        "elapsed",
+        "no level",
+        "race",
+        "current",
+        "breach",
+    ],
+)
+def test_live_signal_print(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    sim, status = _drive_position(tmp_path, monkeypatch, case)
+    if case in {"current", "breach"}:
+        assert sim.inspect_position("NVDA") is None
+        if case == "current":
+            assert status["pending_reverse_queue"]
+            (cancel,) = sim.calls("cancel_order_by_id")
+            (sale,) = (c for c in sim.calls("submit_order") if c.payload["type"] == "market")
+            assert sale.at - cancel.at == timedelta(seconds=1)
+        return
+    assert tiers._position_qty(sim, "NVDA") == 3
+    assert tiers._stop_cover_qty(sim, "NVDA") == 3
+    assert not sim.calls("cancel_order_by_id")
+    assert not status["pending_reverse_queue"]
+
+
+def test_live_row_replaced_during_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sync = ex._sync_guard_pyramid_metadata
+    path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+
+    def replace(guard: ex.Guard, **kwargs: Any) -> None:
+        sync(guard, **kwargs)
+        if guard.reconcile_context:
+            path.write_text(json.dumps(dict(entries=[], generated_at_utc=_START.isoformat())))
+
+    monkeypatch.setattr(ex, "_sync_guard_pyramid_metadata", replace)
+    monkeypatch.setattr(
+        ex.Guard,
+        "evaluate_live_climax_reconcile_from_row",
+        lambda *a, **kw: pytest.fail("withdrawn row reached scoring"),
+    )
+    sim, _ = _drive_position(tmp_path, monkeypatch, "current")
+    assert tiers._position_qty(sim, "NVDA") == tiers._stop_cover_qty(sim, "NVDA") == 3
+    assert not json.loads(path.read_text())["entries"]
+
+
+def _quote(case: str, now: datetime, ask: float = 100.01) -> SimpleNamespace:
+    quote = SimpleNamespace(
+        bid_price=ask - 0.01,
+        ask_price=ask,
+        bid_size=10,
+        ask_size=10,
+        timestamp=now,
+        conditions=["H"] if case == "manual" else ["Z"] if case == "no resume" else [],
+    )
+    if case.startswith("missing "):
+        delattr(quote, case.split()[1])
+    elif case.startswith("zero "):
+        setattr(quote, case.split()[1], 0)
+    elif case in {"locked", "crossed"}:
+        quote.bid_price = ask + int(case == "crossed")
+    elif case in {"expired", "boundary"}:
+        quote.timestamp -= timedelta(seconds=6 if case == "expired" else 5)
+    return quote
+
+
+def _fault_evidence(root: Path, row: dict[str, Any], case: str) -> None:
+    old = "2020-01-01T00:00:00Z"
+    if case.endswith("row"):
+        row["bar_close_utc"] = old if case == "old row" else None
+    elif case == "embedded":
+        row["mtf_summary"] = {"generated_at_utc": old}
+    elif case.endswith("mtf"):
+        (root / "multi_interval_sota_decision_manifest.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": old if case == "old mtf" else None,
+                    "market_indicator_mtf_sync": {
+                        "mtf_sync_state": "STRONG_SHORT",
+                        "index_daily_change_pct": 4,
+                    },
+                }
+            )
+        )
+
+
+_FAULTS = [
+    "missing bid_size",
+    "missing ask_size",
+    "zero bid_size",
+    "zero ask_size",
+    "no resume",
+    "locked",
+    "crossed",
+    "expired",
+    "old row",
+    "untimed row",
+    "old mtf",
+    "untimed mtf",
+    "embedded",
+]
+_GOOD = ["manual", "boundary"]
+
+
+@pytest.mark.parametrize("case", _FAULTS + _GOOD + ["H", "P", "2"])
+def test_live_add_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    sim, status = _drive_position(tmp_path, monkeypatch, case, add=True)
+    assert (tiers._position_qty(sim, "NVDA") > 1000) is (case in _GOOD)
+    assert tiers._stop_cover_qty(sim, "NVDA") >= 1000
+    if case not in _GOOD:
+        assert any(k.startswith("PYRAMID_") for k in status["tick_admission_skips"])
+
+
+@pytest.mark.parametrize("reason", ["SCAN_CHANGED", "MTF_STALE"])
+def test_live_add_final_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    save = ex.Guard.save
+    shared = tmp_path / "manifests"
+
+    def save_then_change(guard: ex.Guard, **kwargs: Any) -> None:
+        save(guard, **kwargs)
+        if guard.pyramid_pending_cid:
+            if reason == "SCAN_CHANGED":
+                path = shared / tiers._SCAN_MANIFEST
+                path.write_text(path.read_text() + " ")
+            else:
+                _fault_evidence(shared, {}, "old mtf")
+
+    monkeypatch.setattr(ex.Guard, "save", save_then_change)
+    sim, status = _drive_position(tmp_path, monkeypatch, "manual", add=True)
+    assert status["tick_admission_skips"][f"PYRAMID_{reason}"] >= 1
+    assert tiers._position_qty(sim, "NVDA") == tiers._stop_cover_qty(sim, "NVDA") == 1000
+    assert not any(c.payload["side"] == "buy" for c in sim.calls("submit_order"))
+
+
+@pytest.mark.parametrize("case", _FAULTS + _GOOD + ["untimed benchmark"])
+def test_live_reverse_evidence(tmp_path: Path, case: str) -> None:
+    sim = tiers._live_sim(session="RTH", start=_START)
+    args = _reverse(tmp_path, sim)
+    row = _short_row(sim.now)
+    if case.endswith("mtf"):
+        row.pop("setup_archetype")
+    _fault_evidence(tmp_path, row, case)
+    scan: dict[str, Any] = dict(generated_at_utc=sim.now.isoformat(), entries=[row])
+    if case == "untimed benchmark":
+        scan["first_hint_unusual_volume_movers"] = [dict(symbol="QQQ", daily_change_pct=4)]
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps(scan))
+    args["data"] = SimpleNamespace(
+        get_stock_latest_quote=lambda req: {"NVDA": _quote(case, sim.now)}
+    )
+    ok, reason = ex.admit_pending_reverse_on_tick(**args)
+    assert ok is (case in _GOOD), reason
+    assert bool(sim.calls("submit_order")) is ok
+
+
+@pytest.mark.parametrize(
+    "reason", ["QUOTE_STALE", "REVERSE_SCAN_CHANGED", "TRADING_STATUS_HALTED", "REVERSE_ROW_STALE"]
+)
+def test_live_reverse_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    sim = tiers._live_sim(session="RTH", start=_START)
+    args = _reverse(tmp_path, sim)
+    del args["now_utc"]
+    monkeypatch.setattr(ex, "datetime", strategy._anchored_datetime_cls(_START))
+    args["data"] = tiers._FreshQuotes(
+        _START - timedelta(seconds=4 if reason == "QUOTE_STALE" else 0)
+    )
+    buffer = ex.LiveMTFSyncBuffer()
+    args["status_buffer"] = buffer
+    path = tmp_path / tiers._SCAN_MANIFEST
+    row_time = _START - timedelta(seconds=89 if reason == "REVERSE_ROW_STALE" else 0)
+    scan = dict(generated_at_utc=_START.isoformat(), entries=[_short_row(row_time)])
+    path.write_text(json.dumps(scan))
+    score = ex.evaluate_mtf_decisive_entry
+
+    def score_then_change(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        decision = score(*args, **kwargs)
+        if reason in {"QUOTE_STALE", "REVERSE_ROW_STALE"}:
+            # Only the selected evidence ages out while scoring.
+            monkeypatch.setattr(
+                ex, "datetime", strategy._anchored_datetime_cls(_START + timedelta(seconds=2))
+            )
+        elif reason == "TRADING_STATUS_HALTED":
+            buffer.on_trading_status({"S": "NVDA", "sc": "2", "t": _START}, live=True)
+        else:
+            path.write_text(json.dumps(dict(scan, entries=[])))
+        return decision
+
+    monkeypatch.setattr(ex, "evaluate_mtf_decisive_entry", score_then_change)
+    result = ex.admit_pending_reverse_on_tick(**args)
+    assert (result, len(sim.calls("submit_order"))) == ((False, reason), 0)
