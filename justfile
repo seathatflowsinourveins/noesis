@@ -113,6 +113,7 @@ spec $serial="false":
     }
     sample live_promotion promotion_as_wired 20
     sample entry_hold entry_hold_pr200 40
+    sample execution_parity execution_parity 25
     if [[ $serial == true ]] || (( cores > 2 )); then
         sample live_promotion promotion_pure 1
         sample entry_hold entry_hold_pr200_slow 40

@@ -38,7 +38,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar, cast
@@ -438,31 +438,49 @@ class IbkrSessionRouteContract:
 
 
 def _classify_active_ibkr_session_at_et(now_utc: datetime) -> IbkrSessionKind:
-    """Return the active IBKR US equity session at ``now_utc`` per IBKR FAQ 377201135."""
+    """Return the active IBKR US equity session at ``now_utc`` per FAQ 377201135 & XNYS calendar.
+
+    Uses locked ``exchange_calendars.get_calendar("XNYS")`` + ``pandas_market_calendars`` ``NYSE``
+    session bounds via ``eng.us_equity_session_bounds_et`` so US market holidays (Christmas,
+    Thanksgiving, MLK Day, etc.), holiday-eve Sunday/weekday evenings, and early-close days
+    (13:00 ET RTH / 17:00 ET post-market close on Black Friday & Dec 24) fail closed cleanly
+    while preserving the daily 03:50-04:00 ET transition pause and EARLY/OVERNIGHT cutovers.
+    """
     et_dt = now_utc.astimezone(_NY_TZ)
+    ny_day = et_dt.date()
     minute_et = et_dt.hour * 60 + et_dt.minute
     weekday = et_dt.weekday()  # Mon=0 .. Sun=6
     # Daily 03:50-04:00 ET transition pause: closed for IBKR trading.
     if _OVERNIGHT_END_MIN_ET <= minute_et < _PRE_MARKET_START_MIN_ET:
         return "CLOSED"
-    # Sun 18:00-21:00 ET and Mon-Thu 20:00-21:00 ET -> EARLY (NO Friday EARLY).
-    if weekday == 6 and _EARLY_SUN_START_MIN_ET <= minute_et < _EARLY_END_MIN_ET:
-        return "EARLY"
-    if weekday in (0, 1, 2, 3) and _EARLY_WEEKDAY_START_MIN_ET <= minute_et < _EARLY_END_MIN_ET:
-        return "EARLY"
-    # Sun & Mon-Thu 21:00-24:00 ET; Mon-Fri 00:00-03:50 ET -> OVERNIGHT (IBEOS).
-    if weekday in (6, 0, 1, 2, 3) and minute_et >= _EARLY_END_MIN_ET:
-        return "OVERNIGHT"
-    if weekday in (0, 1, 2, 3, 4) and minute_et < _OVERNIGHT_END_MIN_ET:
-        return "OVERNIGHT"
-    # Mon-Fri extended & regular equity sessions.
-    if weekday in (0, 1, 2, 3, 4):
-        if _PRE_MARKET_START_MIN_ET <= minute_et < _RTH_START_MIN_ET:
-            return "PRE_MARKET"
-        if _RTH_START_MIN_ET <= minute_et < _RTH_END_MIN_ET:
-            return "RTH"
-        if _RTH_END_MIN_ET <= minute_et < _AFTER_HOURS_END_MIN_ET:
-            return "AFTER_HOURS"
+    # Post-midnight 00:00-03:50 ET OVERNIGHT belongs to today's XNYS session.
+    if minute_et < _OVERNIGHT_END_MIN_ET:
+        if weekday in (0, 1, 2, 3, 4) and eng.us_equity_session_bounds_et(ny_day) is not None:
+            return "OVERNIGHT"
+        return "CLOSED"
+    # Evening EARLY / OVERNIGHT belongs to the immediately following civil day's XNYS session.
+    if weekday == 6 and minute_et >= _EARLY_SUN_START_MIN_ET:
+        if eng.us_equity_session_bounds_et(ny_day + timedelta(days=1)) is None:
+            return "CLOSED"
+        return "EARLY" if minute_et < _EARLY_END_MIN_ET else "OVERNIGHT"
+    if weekday in (0, 1, 2, 3) and minute_et >= _EARLY_WEEKDAY_START_MIN_ET:
+        if eng.us_equity_session_bounds_et(ny_day + timedelta(days=1)) is None:
+            return "CLOSED"
+        return "EARLY" if minute_et < _EARLY_END_MIN_ET else "OVERNIGHT"
+    # Daytime extended & regular equity sessions governed by XNYS/NYSE upstream bounds.
+    today_bounds = eng.us_equity_session_bounds_et(ny_day)
+    if today_bounds is None:
+        return "CLOSED"
+    pre_open_min = today_bounds.pre_open.hour * 60 + today_bounds.pre_open.minute
+    rth_open_min = today_bounds.regular_open.hour * 60 + today_bounds.regular_open.minute
+    rth_close_min = today_bounds.regular_close.hour * 60 + today_bounds.regular_close.minute
+    post_close_min = today_bounds.post_close.hour * 60 + today_bounds.post_close.minute
+    if pre_open_min <= minute_et < rth_open_min:
+        return "PRE_MARKET"
+    if rth_open_min <= minute_et < rth_close_min:
+        return "RTH"
+    if rth_close_min <= minute_et < post_close_min:
+        return "AFTER_HOURS"
     return "CLOSED"
 
 

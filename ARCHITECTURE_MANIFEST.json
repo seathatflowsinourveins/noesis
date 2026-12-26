@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 59,
+    "total_adrs": 60,
     "counts_by_status": {
-      "accepted": 55,
+      "accepted": 56,
       "superseded": 4
     },
     "supersession_edges": [
@@ -255,7 +255,8 @@
         "ADR-0056",
         "ADR-0058",
         "ADR-0060",
-        "ADR-0061"
+        "ADR-0061",
+        "ADR-0063"
       ],
       "L10": [
         "ADR-0001",
@@ -325,7 +326,9 @@
         "ADR-0028",
         "ADR-0038",
         "ADR-0039",
-        "ADR-0047"
+        "ADR-0047",
+        "ADR-0061",
+        "ADR-0063"
       ],
       "L2": [
         "ADR-0001",
@@ -364,7 +367,8 @@
         "ADR-0048",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0063"
       ],
       "L4": [
         "ADR-0001",
@@ -399,7 +403,8 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0063"
       ],
       "L5": [
         "ADR-0001",
@@ -487,7 +492,8 @@
         "ADR-0058",
         "ADR-0059",
         "ADR-0060",
-        "ADR-0061"
+        "ADR-0061",
+        "ADR-0063"
       ],
       "L8": [
         "ADR-0001",
@@ -535,9 +541,9 @@
         "ADR-0061"
       ]
     },
-    "fitness_bound_accepted_ratio": "55/55",
+    "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "d7906574bb376b762b4b25fd4dcb0125af920b85de08f333ea831c4d76e00f27"
+    "corpus_sha256": "b4db0c9d1c0c543e11e242dc9ad06f7188be6a33848e9eeb727a5b19348e504d"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -853,7 +859,8 @@
         "docs/adr/ADR-0058.md",
         "docs/adr/ADR-0059.md",
         "docs/adr/ADR-0060.md",
-        "docs/adr/ADR-0061.md"
+        "docs/adr/ADR-0061.md",
+        "docs/adr/ADR-0063.md"
       ]
     },
     "L7": {
@@ -1337,6 +1344,7 @@
     "docs/adr/ADR-0059.md",
     "docs/adr/ADR-0060.md",
     "docs/adr/ADR-0061.md",
+    "docs/adr/ADR-0063.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/dec26_l11_3topic_convergence_manifest.v1.json",
@@ -1362,6 +1370,7 @@
     "evals/dspy_self_reflect.py",
     "evals/edgar_catalyst_workflow.py",
     "evals/entry_hold.qnt",
+    "evals/execution_parity.qnt",
     "evals/formal_risk_z3.py",
     "evals/genai_meter_receipt.py",
     "evals/jev_decision_engine.py",
@@ -1760,6 +1769,7 @@
     "tests/test_h124_h126_study.py",
     "tests/test_hypothesis_stateful_invariants.py",
     "tests/test_ibkr_paper_native_submitter.py",
+    "tests/test_ibkr_session_calendar_parity.py",
     "tests/test_item1027_observer_feed_boundary.py",
     "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py",
     "tests/test_item1030_paper_sizing.py",
