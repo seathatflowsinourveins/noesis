@@ -2525,9 +2525,10 @@ def pydantic_dbos_edgar_catalyst_op(
 @job(
     name="pydantic_dbos_edgar_catalyst_job",
     description=(
-        "Off-hot-path weekday Pydantic AI 2.79.0 + DBOS 3.7.0 SEC catalyst triage job "
-        "(FIT <= 2026-10-01, explicit daily USD budget cap, $25 pool floor, $0 card liability, "
-        "MLflow :15000 + OTel :4318 gen_ai.* telemetry, atomic receipt)."
+        "Weekday SEC filing triage with Pydantic AI and DBOS outside the trading loop. "
+        "See uv.lock for versions. Require FIT through 2026-10-01 or earlier, an explicit "
+        "daily USD budget, a $25 pool floor and zero card exposure. Verify settlement "
+        "against the provider ledger."
     ),
 )
 def pydantic_dbos_edgar_catalyst_job() -> None:

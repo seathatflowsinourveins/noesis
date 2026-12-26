@@ -354,7 +354,9 @@ def _seed_full_disk_z_fixture(root: Path, now: datetime) -> None:
     )
 
 
-def test_workflow_manifest_happy_path_and_wave7_fields(tmp_path: Path) -> None:
+def test_workflow_manifest_happy_path_and_wave7_fields(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     now = datetime(2026, 11, 30, 3, 25, 0, tzinfo=UTC)
     _seed_full_disk_z_fixture(tmp_path, now)
 
@@ -404,7 +406,23 @@ def test_workflow_manifest_happy_path_and_wave7_fields(tmp_path: Path) -> None:
     assert validated.decision_quality_scarcity.live_rpm_headroom_per_active_slot == 845.0
     assert validated.decision_quality_scarcity.mtf_manifest_present is False
     assert validated.decision_quality_scarcity.mtf_intervals == ["1m", "5m", "15m", "1h", "1D"]
-    receipt = tmp_path / "manifests" / "tv_sota_pack" / "tv_mcp_sync_receipt.json"
+    pack = tmp_path / "manifests" / "tv_sota_pack"
+    path = pack / "tv_compounding_manifest.json"
+    comp = json.loads(path.read_bytes())
+    with subtests.test("local figures complete without a cloud count"):
+        comp["tv_cloud_mcp_sync_summary"] = {"present": True, "cloud_watchlist_symbol_count": None}
+        _write_json(path, comp)
+        doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+        tv = doc["tiers"]["tier2_tv_half_auto"]
+        assert tv["ready_tickets_count"] == 0
+        assert tv["cloud_watchlist_symbol_count"] is None
+        assert tv["reason"] is None
+    with subtests.test("missing local count"):
+        del comp["ready_tickets_count"]
+        _write_json(path, comp)
+        doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+        assert doc["tiers"]["tier2_tv_half_auto"]["reason"] == "MISSING_TV_FIGURES"
+    receipt = pack / "tv_mcp_sync_receipt.json"
     _write_json(receipt, {"error": "REFRESH_FAILED"})
     failed = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
     tv = failed["tiers"]["tier2_tv_half_auto"]
