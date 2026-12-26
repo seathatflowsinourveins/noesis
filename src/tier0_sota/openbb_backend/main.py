@@ -981,7 +981,9 @@ _FINOS_POS_COLS: list[dict[str, Any]] = [
     {"field": "account", "headerName": "Account"},
     {"field": "lane_id", "headerName": "Lane"},
     {"field": "active_session", "headerName": "Session"},
-    {"field": "feed_source", "headerName": "Feed"},
+    {"field": "feed_source", "headerName": "Scheduled feed"},
+    {"field": "boats_last_trade_utc", "headerName": "BOATS trade UTC"},
+    {"field": "sip_last_trade_utc", "headerName": "SIP trade UTC"},
     {"field": "side", "headerName": "Side"},
     {"field": "qty", "headerName": "Qty", "type": "numericColumn"},
     {"field": "entry_price", "headerName": "Entry ($)", "type": "numericColumn"},
@@ -1003,7 +1005,7 @@ _FINOS_POS_COLS: list[dict[str, Any]] = [
 
 _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "symbol", "headerName": "Symbol", "pinned": "left"},
-    {"field": "feed_status", "headerName": "Print status", "pinned": "left"},
+    {"field": "feed_status", "headerName": "Feed status", "pinned": "left"},
     {"field": "ranking_scope", "headerName": "Ranking scope"},
     {"field": "source_status", "headerName": "Source status"},
     {"field": "feed_age_s", "headerName": "Print age (s)"},
@@ -1028,6 +1030,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "rank", "headerName": "Session rank by absolute move", "sort": "asc"},
     {"field": "rank_signed", "headerName": "Session gainers by signed %", "sort": "asc"},
     {"field": "scan_price", "headerName": "Rank price ($)"},
+    {"field": "scan_price_utc", "headerName": "Rank price time UTC"},
     {"field": "price_source", "headerName": "Price source"},
     {"field": "session_move_pct", "headerName": "Session Δ (%)"},
     {"field": "rank_1m", "headerName": "1m rank by absolute move"},
@@ -1038,6 +1041,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "minute_end_utc", "headerName": "Minute ending UTC"},
     {"field": "seconds_status", "headerName": "5s availability"},
     {"field": "last_price", "headerName": "Price ($)"},
+    {"field": "last_price_source", "headerName": "Source of that price"},
     {"field": "prior_close", "headerName": "Prior close ($)"},
     {"field": "prior_close_utc", "headerName": "Prior close UTC"},
     {"field": "adjustment", "headerName": "Adjustment"},
@@ -1045,6 +1049,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "ranking_status", "headerName": "Scan status"},
     {"field": "source_age_s", "headerName": "Scan age (s)"},
     {"field": "drop_reason", "headerName": "Excluded because"},
+    {"field": "trading_status", "headerName": "Trading status"},
     {"field": "set", "headerName": "Set"},
     {"field": "display_only", "headerName": "Display only"},
     {"field": "order_eligible", "headerName": "Order eligible"},
@@ -1053,7 +1058,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "queried", "headerName": "Watched in session (queried)"},
     {"field": "loaded", "headerName": "Loaded"},
     {"field": "eligible", "headerName": "Eligible for session and 1m"},
-    {"field": "observed", "headerName": "Observed current prints"},
+    {"field": "observed", "headerName": "In the scan, with price and trade record"},
     {"field": "ranked", "headerName": "Session ranked"},
     {"field": "observed_1m", "headerName": "1m observed"},
     {"field": "ranked_1m", "headerName": "1m ranked"},
@@ -1071,7 +1076,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "boats_start_utc", "headerName": "Scheduled BOATS UTC"},
     {"field": "sip_start_utc", "headerName": "Scheduled SIP UTC"},
     {"field": "generated_at_utc", "headerName": "Scan UTC"},
-    {"field": "listing", "headerName": "Listing pin"},
+    {"field": "listing", "headerName": "Type list"},
     {"field": "source", "headerName": "Source"},
     {"field": "generation_hash", "headerName": "Generation"},
     {"field": "stream_source", "headerName": "Transport"},
@@ -1089,7 +1094,9 @@ _FINOS_TIER1_COLS: list[dict[str, Any]] = [
     {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Symbol", "pinned": "left"},
     {"field": "active_session", "headerName": "Session"},
-    {"field": "feed_source", "headerName": "Feed"},
+    {"field": "feed_source", "headerName": "Scheduled feed"},
+    {"field": "boats_last_trade_utc", "headerName": "BOATS trade UTC"},
+    {"field": "sip_last_trade_utc", "headerName": "SIP trade UTC"},
     {"field": "side", "headerName": "Side"},
     {"field": "supervision_mode", "headerName": "Supervision"},
     {"field": "qty", "headerName": "Qty", "type": "numericColumn"},
@@ -1748,13 +1755,15 @@ def _staged_preset_rows(
     return [row | state for row in combined]
 
 
+_IBKR_FEED = {"feed_source": "ibkr_smart_24x5", "last_feed_trade_utc": ""}
+
+
 def _resolve_feed_telemetry(
     active_session: str,
     exe: dict[str, Any] | None = None,
     cov: dict[str, Any] | None = None,
-    mv_feeds: list[str] | None = None,
 ) -> dict[str, str]:
-    """Resolve active market feed (alpaca_boats vs alpaca_sip) and latest trade timestamps."""
+    """Keep the scanner's choice separate from each feed's observed clock."""
     exe_doc = exe if isinstance(exe, dict) else {}
     cov_doc = cov if isinstance(cov, dict) else {}
     raw_trades = exe_doc.get("last_trade_utc")
@@ -1763,30 +1772,17 @@ def _resolve_feed_telemetry(
     trades = raw_trades if isinstance(raw_trades, dict) else {}
     boats_ts = str(trades.get("boats") or "")
     sip_ts = str(trades.get("sip") or "")
-    sess_up = str(active_session or "").upper()
-    feeds_up = [str(f).lower() for f in (mv_feeds or []) if f]
-    if sess_up == "OVERNIGHT":
-        feed_source = "alpaca_boats"
-        last_ts = boats_ts or sip_ts
-    elif sess_up in {"RTH", "PRE_MARKET", "AFTER_HOURS"}:
-        feed_source = (
-            "alpaca_sip" if (sip_ts or "alpaca_sip" in feeds_up or not boats_ts) else "alpaca_boats"
-        )
-        last_ts = sip_ts or boats_ts
-    elif "alpaca_boats" in feeds_up or (boats_ts and not sip_ts):
-        feed_source = "alpaca_boats"
-        last_ts = boats_ts
-    elif "alpaca_sip" in feeds_up or sip_ts:
-        feed_source = "alpaca_sip"
-        last_ts = sip_ts
-    else:
-        feed_source = ""
-        last_ts = ""
+    schedule = movers.current_feed(datetime.now(UTC))
+    feed_source = (
+        schedule["feed_source"] if active_session.upper() == schedule["session"] else movers.NA
+    )
     return {
         "feed_source": feed_source,
         "boats_last_trade_utc": boats_ts,
         "sip_last_trade_utc": sip_ts,
-        "last_feed_trade_utc": last_ts,
+        "last_feed_trade_utc": {"alpaca_boats": boats_ts, "alpaca_sip": sip_ts}.get(
+            feed_source, ""
+        ),
     }
 
 
@@ -2823,10 +2819,7 @@ def live_positions() -> list[dict[str, Any]]:
                     pos.get("venue_profile") or handle.get("venue_profile") or "ALPACA_PAPER_1000"
                 ),
                 "active_session": active_session,
-                "feed_source": "ibkr_smart_24x5"
-                if acct == "IBKR_DU_4002"
-                else feed_info["feed_source"],
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                **(_IBKR_FEED if acct == "IBKR_DU_4002" else feed_info),
                 "side": str(pos.get("side") or "LONG"),
                 "qty": _num(pos.get("qty"), 4, 1.0),
                 "entry_price": _num(pos.get("entry_price"), 2, 0.0),
@@ -2963,8 +2956,7 @@ def live_positions() -> list[dict[str, Any]]:
                 ),
                 "venue_profile": v_prof,
                 "active_session": active_session,
-                "feed_source": "ibkr_smart_24x5" if is_ibkr else feed_info["feed_source"],
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                **(_IBKR_FEED if is_ibkr else feed_info),
                 "side": "ACTIVE" if acct_syms else "FLAT",
                 "qty": float(sum(_num(p.get("qty"), 4, 0.0) for p in acct_pos_list)),
                 "entry_price": _num(acct_pos_list[0].get("entry_price"), 2, 0.0)
@@ -3048,8 +3040,7 @@ def live_positions() -> list[dict[str, Any]]:
                 "lane_id": str(rpm_info.get("lane_id") or ""),
                 "venue_profile": str(rpm_info.get("venue_profile") or "ALPACA_PAPER_1000"),
                 "active_session": active_session,
-                "feed_source": feed_info["feed_source"],
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                **(_IBKR_FEED if acct == "IBKR_DU_4002" else feed_info),
                 "side": str(cd.get("closed_side") or "FLAT"),
                 "qty": 0.0,
                 "entry_price": 0.0,
@@ -3087,8 +3078,7 @@ def live_positions() -> list[dict[str, Any]]:
                 "lane_id": str(rpm_info.get("lane_id") or ""),
                 "venue_profile": str(rpm_info.get("venue_profile") or "ALPACA_PAPER_1000"),
                 "active_session": active_session,
-                "feed_source": feed_info["feed_source"],
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                **(_IBKR_FEED if acct == "IBKR_DU_4002" else feed_info),
                 "side": str(rev.get("reverse_side") or rev.get("side") or "SHORT"),
                 "qty": _num(rev.get("qty"), 4, 0.0),
                 "entry_price": 0.0,
@@ -3275,8 +3265,7 @@ def paper_farm() -> list[dict[str, Any]]:
                 ),
                 "profile": str(info.get("venue_profile") or metrics.get("lane_id") or ""),
                 "active_session": active_session,
-                "feed_source": "ibkr_smart_24x5" if is_ibkr else feed_info["feed_source"],
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                **(_IBKR_FEED if is_ibkr else feed_info),
                 "max_rpm": max_rpm,
                 "exit_reserve_rpm": exit_reserve,
                 "used_rpm_60s": used_rpm,
@@ -3600,6 +3589,7 @@ def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
             "mtf_sync_state": mtf_sync_state,
             "conviction_regime": conviction_summary,
             "multi_feed_delta_status": str(feeds.get("delta_status") or "UNKNOWN"),
+            **(_IBKR_FEED if acct == "IBKR_DU_4002" else rt_src["feed"]),
             "sip_active": bool(sip_doc.get("active_in_session")),
             "boats_active": bool(boats_doc.get("active_in_session")),
             "feed_delta_bps": (
@@ -6552,7 +6542,7 @@ def _watched_display(*, history: bool = False, before: int | None = None) -> lis
             ),
         ],
         _read_display_source,
-        datetime.now(UTC),
+        lambda: datetime.now(UTC),
         history=history,
         before=before,
     )
@@ -6617,7 +6607,7 @@ def _with_quote(row: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
     if row.get("feed_status") != "CURRENT" or row.get("drop_reason") == "halted":
         return row
     quote = _extract_movers_partial_fields(fields)
-    return row | quote | {"price_source": "Valkey quote only"} if quote else row
+    return row | quote | {"last_price_source": "Valkey quote"} if quote else row
 
 
 def _normalize_auth_sig(sig: tuple[str, ...] | None) -> tuple[str, ...] | None:
@@ -7080,10 +7070,7 @@ def _build_live_tier1_stream_rows(
                 **assessment,
                 "symbol": sym,
                 "active_session": active_session,
-                "feed_source": feed_info["feed_source"],
-                "boats_last_trade_utc": feed_info["boats_last_trade_utc"],
-                "sip_last_trade_utc": feed_info["sip_last_trade_utc"],
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                **feed_info,
                 "open_orders_count": open_orders_count,
                 "side": side,
                 "supervision_mode": supervision_mode or adv_status,
@@ -7137,10 +7124,7 @@ def _build_live_tier1_stream_rows(
                 **assessment,
                 "symbol": "LIVE_TIER1_UNAVAILABLE" if reason else "PORTFOLIO_SUMMARY",
                 "active_session": active_session,
-                "feed_source": feed_info["feed_source"],
-                "boats_last_trade_utc": feed_info["boats_last_trade_utc"],
-                "sip_last_trade_utc": feed_info["sip_last_trade_utc"],
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                **feed_info,
                 "open_orders_count": open_orders_count,
                 "side": "UNAVAILABLE" if reason else "FLAT",
                 "supervision_mode": "UNAVAILABLE" if reason else "FLAT_READ_ONLY",
@@ -7244,10 +7228,7 @@ def _expand_execution_status_valkey_rows(parsed: dict[str, Any]) -> list[dict[st
         item["account"] = acct
         item["symbol"] = sym
         item["active_session"] = active_session
-        item["feed_source"] = (
-            "ibkr_smart_24x5" if acct == "IBKR_DU_4002" else feed_info["feed_source"]
-        )
-        item["last_feed_trade_utc"] = feed_info["last_feed_trade_utc"]
+        item.update(_IBKR_FEED if acct == "IBKR_DU_4002" else feed_info)
         item["qty"] = _num(pos.get("qty"), 4, 0.0)
         item["entry_price"] = _num(pos.get("entry_price"), 2, 0.0)
         item["initial_stop"] = _num(pos.get("initial_stop"), 2, 0.0)
@@ -7279,10 +7260,7 @@ def _expand_execution_status_valkey_rows(parsed: dict[str, Any]) -> list[dict[st
                     "account": acct,
                     "lane_id": str(info.get("lane_id") or ""),
                     "active_session": active_session,
-                    "feed_source": "ibkr_smart_24x5"
-                    if acct == "IBKR_DU_4002"
-                    else feed_info["feed_source"],
-                    "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                    **(_IBKR_FEED if acct == "IBKR_DU_4002" else feed_info),
                     "side": "FLAT",
                     "qty": 0.0,
                     "lock_tier": 0,
@@ -7312,8 +7290,7 @@ def _expand_execution_status_valkey_rows(parsed: dict[str, Any]) -> list[dict[st
                 "account": acct,
                 "lane_id": str(rpm_info.get("lane_id") or ""),
                 "active_session": active_session,
-                "feed_source": feed_info["feed_source"],
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                **(_IBKR_FEED if acct == "IBKR_DU_4002" else feed_info),
                 "side": str(cd.get("closed_side") or "FLAT"),
                 "qty": 0.0,
                 "lock_tier": 0,

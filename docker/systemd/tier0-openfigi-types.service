@@ -1,0 +1,23 @@
+# User-scope systemd unit: the nightly list of security types for the display (ADR-0048).
+# Install path: ~/.config/systemd/user/tier0-openfigi-types.service
+# Enable:       systemctl --user daemon-reload && systemctl --user enable --now tier0-openfigi-types.timer
+# No scan runs on weekend nights, so the timer skips them. On a holiday it may fail once.
+# An error in any step leaves the old list in use and ends the unit as failed, reason in one line.
+[Unit]
+Description=Tier-0 SOTA Nightly OpenFIGI Security Types (display only)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+UMask=0077
+Environment=TIER0_DATA_ROOT=%h/sota-data
+Environment=PYTHONPATH=%h/noesis/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LIVE_EXECUTION_ENABLED=false
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 POLARS_MAX_THREADS=1 TOKIO_WORKER_THREADS=1
+ExecStart=/usr/bin/env %h/noesis/.venv/bin/python -B -m tier0_sota.openbb_backend.security_types prepare
+ExecStart=/usr/bin/curl -q --fail-early --rate 24/m -K %h/.local/state/noesis-openbb/security_types.parts/request.conf
+ExecStart=/usr/bin/env %h/noesis/.venv/bin/python -B -m tier0_sota.openbb_backend.security_types take-over
+TimeoutStartSec=90min

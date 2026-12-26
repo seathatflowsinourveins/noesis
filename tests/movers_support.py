@@ -1,7 +1,10 @@
 """Invented inputs matching the scanner and terminal publishers. No host data."""
 
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -18,10 +21,33 @@ type Row = dict[str, Any]
 def isolate(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     """Keep legacy WebSocket race tests independent of the host's trading session."""
     monkeypatch.setattr(display_store, "DISPLAY_ROOT", root / "noesis-openbb")
-    monkeypatch.delenv("NOESIS_OPENBB_NASDAQTRADED_SHA256", raising=False)
-    monkeypatch.setattr(
-        movers, "current_feed", lambda _: {"session": "RTH", "feed_source": "alpaca_sip"}
-    )
+    past = datetime(2026, 1, 2, 21, tzinfo=UTC)
+    schedule = {
+        "session": "RTH",
+        "feed_source": "alpaca_sip",
+        "sip_start_utc": past.isoformat(),
+    }
+    bounds = SimpleNamespace(pre_open=past, regular_open=past, regular_close=past)
+    monkeypatch.setattr(movers, "current_feed", lambda _: schedule)
+    monkeypatch.setattr(movers, "us_equity_session_bounds_et", lambda _: bounds)
+
+
+def type_list(root: Path, types: dict[str, str], ended: datetime, **changes: Any) -> Path:
+    """Write the nightly file as its format says, without the code that writes it."""
+    answers = {symbol: {"figi": ["BBG" + symbol], "type": kind} for symbol, kind in types.items()}
+    digest = hashlib.sha256(json.dumps(answers, sort_keys=True).encode()).hexdigest()
+    doc = {
+        "source": "invented",
+        "started_utc": (ended - timedelta(minutes=50)).isoformat(),
+        "ended_utc": ended.isoformat(),
+        "scanner_date": ended.date().isoformat(),
+        "known_not_listed": [],
+        "answers": answers,
+        "answers_sha256": digest,
+    }
+    path = root / display_store.LISTING
+    path.write_text(json.dumps(doc | changes))
+    return path
 
 
 def scanner(rows: list[Row], stamp: str, feed: str = "sip") -> Row:
@@ -63,7 +89,8 @@ def terminal(symbols: list[str], stamp: str, feed: str = "sip", session: str = "
 
 
 def candidate(symbol: str, stamp: str, price: float = 11.0, prior: float = 10.0) -> Row:
-    close = "2026-12-11T21:00:00+00:00"
+    monday = "2026-12-14T21:00:00+00:00"
+    close = monday if stamp >= monday else "2026-12-11T21:00:00+00:00"
     return {
         "symbol": symbol,
         "last_price": price,
@@ -76,7 +103,7 @@ def candidate(symbol: str, stamp: str, price: float = 11.0, prior: float = 10.0)
                     "prior_bar_state": "CLOSED",
                     "prior_close_utc": close,
                     "prior_close": prior,
-                    "prior_session_date": "2026-12-11",
+                    "prior_session_date": close[:10],
                     "split_factor": 1.0,
                     "split_adjusted": False,
                     "prior_close_fallback_used": False,

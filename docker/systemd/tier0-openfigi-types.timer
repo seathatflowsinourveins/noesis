@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekday 00:20 New York OpenFIGI Security Types
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 00:20:00 America/New_York
+Persistent=false
+AccuracySec=30s
+Unit=tier0-openfigi-types.service
+
+[Install]
+WantedBy=timers.target

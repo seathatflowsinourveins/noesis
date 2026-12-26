@@ -531,7 +531,7 @@
     },
     "fitness_bound_accepted_ratio": "54/54",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "658957e7890f357c2f360a3b9d123a470bf8ef093f67c86520fd6de1d4bd5f8e"
+    "corpus_sha256": "4b2f36029c15c57d484a3113acb8855e89da9e90a3c8870a670db9108d5f179a"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -541,7 +541,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "63/63",
+    "src_files_mapped_ratio": "64/64",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 58,
@@ -1244,6 +1244,8 @@
     "docker/systemd/tier0-multi-runtime-convergence.timer",
     "docker/systemd/tier0-node-pilot-sandbox.service",
     "docker/systemd/tier0-node-pilot-sandbox.timer",
+    "docker/systemd/tier0-openfigi-types.service",
+    "docker/systemd/tier0-openfigi-types.timer",
     "docker/systemd/tier0-paper-farm-execution.service",
     "docker/systemd/tier0-paper-farm-observe.service",
     "docker/systemd/tier0-paper-farm-observe.timer",
@@ -1570,6 +1572,7 @@
     "src/tier0_sota/openbb_backend/main.py",
     "src/tier0_sota/openbb_backend/movers.py",
     "src/tier0_sota/openbb_backend/observations.py",
+    "src/tier0_sota/openbb_backend/security_types.py",
     "src/tier0_sota/paper_jev_shadow_advisor.py",
     "src/tier0_sota/provenance.py",
     "src/tier0_sota/release_digest.py",
@@ -1837,6 +1840,7 @@
     "tests/test_scanner_feedback_policy_snapshot.py",
     "tests/test_scanner_regime_feeds.py",
     "tests/test_scoreboard_and_ledger_hardening.py",
+    "tests/test_security_types.py",
     "tests/test_session_calendar.py",
     "tests/test_shared_fixture_workstation_roots.py",
     "tests/test_shared_sizer.py",

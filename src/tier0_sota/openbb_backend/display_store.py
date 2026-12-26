@@ -2,27 +2,31 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import stat
 import threading
 from collections.abc import Generator, Sequence
 from contextlib import closing, contextmanager, suppress
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from tier0_sota.live.stage_manifest import is_valid_sha256_hex
-
 DISPLAY_ROOT = Path.home() / ".local/state/noesis-openbb"
 DATABASE = "watched.sqlite3"
 _DATABASE_LOCK = threading.Lock()
-LISTING = "nasdaqtraded.txt"
+LISTING = "security_types.json"
+LISTING_MAX_AGE = timedelta(days=8)
+UNKNOWN = "type unknown"
+INVALID = (ValueError, KeyError, TypeError, AttributeError, RecursionError)
+# The trading lead's reading of OpenFIGI's securityType. Any other type reads as itself.
+READS_AS = dict.fromkeys(("Common Stock", "ADR", "NY Reg Shrs", "REIT"), "stock") | dict.fromkeys(
+    ("ETP", "Closed-End Fund"), "fund"
+)
 
 
 @contextmanager
@@ -45,11 +49,13 @@ def directory(path: Path, *, create: bool = False) -> Generator[int]:
         os.close(fd)
 
 
-def read_bytes(path: Path) -> bytes:
+def read_bytes(path: Path, *, again: bool = True) -> bytes:
     with directory(path.parent) as parent:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as file:
             info = os.fstat(file.fileno())
+            if info.st_nlink == 0 and again:  # replaced between open and here
+                return read_bytes(path, again=False)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & 0o444:
                 raise PermissionError("unreadable or aliased file")
             return file.read()
@@ -67,48 +73,53 @@ def validate_root(protected: Sequence[Path]) -> None:
             raise PermissionError("display root overlaps a protected root")
 
 
-def listings() -> tuple[dict[str, str], str]:
-    """Only an explicitly pinned local Nasdaq Trader Symbol Directory types a stock."""
-    digest = os.environ.get("NOESIS_OPENBB_NASDAQTRADED_SHA256")
-    if not digest:
-        return {}, "type unknown (no listing pin)"
-    if not is_valid_sha256_hex(digest):
-        raise ValueError("invalid listing pin")
-    raw = read_bytes(DISPLAY_ROOT / LISTING)
-    if hashlib.sha256(raw).hexdigest() != digest:
-        raise ValueError("listing pin mismatch")
-    lines = raw.decode("utf-8-sig").splitlines()
-    if not lines or not lines[-1].startswith("File Creation Time:"):
-        raise ValueError("undated listing")
-    created = lines[-1].split("|")[0].removeprefix("File Creation Time:").strip()
-    stamp = datetime.strptime(created.replace(":", ""), "%m%d%Y%H%M")
-    types = {}
-    for row in csv.DictReader(lines[:-1], delimiter="|"):
-        if row["Test Issue"] != "N" or row["Nasdaq Traded"] != "Y":
-            continue
-        symbol = row["Symbol"]
-        if not symbol or symbol in types:
-            raise ValueError("ambiguous listing")
-        kind = "type unknown"
-        if row["ETF"] == "Y":
-            kind = "ETF"
-        elif row["ETF"] == "N" and re.search(
-            r"\bCommon Stock$", row["Security Name"].strip(), re.IGNORECASE
-        ):
-            kind = "stock"
-        types[symbol] = kind
-    if not types:
-        raise ValueError("empty listing")
-    return types, f"Nasdaq Trader {LISTING} {stamp.date()} sha256:{digest}"
+def answers_sha256(answers: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(answers, sort_keys=True).encode()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _parse_listing(raw: bytes) -> tuple[dict[str, Any], dict[str, str]]:
+    doc = json.loads(raw)
+    if answers_sha256(doc["answers"]) != doc["answers_sha256"]:
+        raise ValueError("SHA-256 does not match")
+    types = {symbol: answer["type"] for symbol, answer in doc["answers"].items()}
+    return doc, {symbol: READS_AS.get(kind, kind) for symbol, kind in types.items()}
+
+
+def read_listing(now: datetime) -> tuple[dict[str, Any], dict[str, str]]:
+    """The nightly list and its types as displayed. Raises when it counts as no list."""
+    doc, types = _parse_listing(read_bytes(DISPLAY_ROOT / LISTING))
+    if not timedelta(0) <= now - datetime.fromisoformat(doc["ended_utc"]) <= LISTING_MAX_AGE:
+        raise ValueError("older than 8 days")
+    return doc, types
+
+
+def listings(now: datetime) -> tuple[dict[str, str], str]:
+    """Types for the screen. Only reads: the nightly unit asks OpenFIGI, never the server."""
+    try:
+        doc, types = read_listing(now)
+        label = f"OpenFIGI {doc['scanner_date']} sha256:{doc['answers_sha256'][:12]}"
+        return types, f"{label}, {list(types.values()).count(UNKNOWN)} of {len(types)} unknown"
+    except FileNotFoundError:
+        return {}, f"{UNKNOWN} (no type list)"
+    except (OSError, *INVALID) as exc:
+        reason = exc if type(exc) is ValueError else type(exc).__name__
+        return {}, f"{UNKNOWN} (type list refused: {reason})"
+
+
+@contextmanager
+def private_directory(*, create: bool) -> Generator[int]:
+    with directory(DISPLAY_ROOT, create=create) as parent:
+        info = os.fstat(parent)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("display directory must be private")
+        yield parent
 
 
 @contextmanager
 def database(*, create: bool) -> Generator[sqlite3.Connection]:
     """One SQLite transaction per refresh. Publish a first database only after commit."""
-    with _DATABASE_LOCK, directory(DISPLAY_ROOT, create=create) as parent:
-        info = os.fstat(parent)
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise PermissionError("display directory must be private")
+    with _DATABASE_LOCK, private_directory(create=create) as parent:
         new = False
         for name in (DATABASE, DATABASE + "-journal", DATABASE + "-wal", DATABASE + "-shm"):
             try:

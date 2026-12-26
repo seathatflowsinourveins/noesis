@@ -719,6 +719,21 @@ adr = "ADR-0027"
 feature = "WSL2 native persistent 2h systemd timer driving tier0-compounding-loop.service"
 why = "Replaces ad-hoc Python infinite sleep loops with native OS systemd timer scheduling"
 
+[files."docker/systemd/tier0-openfigi-types.service"]
+how = "integrate"
+upstream = "systemd"
+adr = "ADR-0048"
+secondary_upstreams = ["curl", "openfigi"]
+feature = "User-scope oneshot unit: prepare, curl at 24 requests a minute, check and take over the type list"
+why = "systemd orders the steps, limits the time and reports a refused list as a failed unit"
+
+[files."docker/systemd/tier0-openfigi-types.timer"]
+how = "integrate"
+upstream = "systemd"
+adr = "ADR-0048"
+feature = "Weekday 00:20 New York timer driving tier0-openfigi-types.service"
+why = "Native timer with the time zone of the scanner's daily list"
+
 [files."docker/systemd/tier0-live-supervisor.service"]
 how = "integrate"
 upstream = "systemd"
@@ -994,8 +1009,16 @@ how = "integrate"
 upstream = "openbb-workspace"
 adr = "ADR-0052"
 secondary_upstreams = ["sqlite3"]
-feature = "Display-owned scanner emission history, feed windows and last usable snapshot"
+feature = "Display-owned scanner emission history, feed windows, last usable snapshot and reader of the nightly type list"
 why = "SQLite transactions isolate replay-safe alert capture from all trading state"
+
+[files."src/tier0_sota/openbb_backend/security_types.py"]
+how = "integrate"
+upstream = "openfigi"
+adr = "ADR-0048"
+secondary_upstreams = ["curl", "systemd"]
+feature = "Request file for curl and checked takeover of the nightly OpenFIGI securityType list"
+why = "curl sends every request from the unit, so no repository code calls out and the server only reads the file"
 
 [files."src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py"]
 how = "integrate"

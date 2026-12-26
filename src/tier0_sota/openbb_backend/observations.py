@@ -7,17 +7,17 @@ contains closed bars and trade clocks, but no individual executions or sale cond
 from __future__ import annotations
 
 import math
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from alpaca.data.enums import DataFeed
-from alpaca.data.models import Bar, Quote, Trade, TradeCancel, TradeCorrection, TradingStatus
+from alpaca.data.models import Bar, Quote, Trade
 
 from tier0_sota.live.terminal_feed_store import ALLOWED_INTRADAY_FINALITY_SOURCES
-from tier0_sota.terminal.manifest import evaluate_feed_clock_freshness, parse_utc_instant_strict
+from tier0_sota.terminal.manifest import parse_utc_instant_strict
 
 NA = "UNAVAILABLE"
 
@@ -32,19 +32,20 @@ def move(last: Any, reference: Any) -> float | str:
     price, base = number(last), number(reference)
     if price is None or base is None or price <= 0 or base <= 0:
         return NA
-    result = (price / base - 1) * 100
-    return round(result, 4) if math.isfinite(result) else NA
+    try:  # Four decimals of the exact gain, half to even. A binary float breaks such ties.
+        return float(round((Decimal(str(price)) / Decimal(str(base)) - 1) * 100, 4))
+    except InvalidOperation:
+        return NA
 
 
 @dataclass(frozen=True)
 class Observation:
-    """Preserve independent clocks, feed and original/revised outcomes in receipt order."""
+    """Keep execution and receipt clocks separate for print and quote evidence."""
 
-    event: Trade | TradeCancel | TradeCorrection | TradingStatus | Bar | Quote
+    event: Trade | Quote
     feed: DataFeed
     received: datetime
     executed: datetime | None = None
-    revision: int = 0
     quote_quality: str = "UNKNOWN"
 
     @property
@@ -52,18 +53,6 @@ class Observation:
         if self.executed is None:
             return None
         return (self.received - self.executed).total_seconds()
-
-    @property
-    def lineage(self) -> tuple[Any, ...]:
-        event = self.event
-        match event:
-            case TradeCorrection():
-                key = event.original_id
-            case Trade() | TradeCancel():
-                key = event.id
-            case _:
-                key = event.timestamp
-        return event.symbol, getattr(event, "exchange", None), key
 
     def price_eligible(self, *, daily: bool = False) -> bool:
         """Conservative subset of Alpaca's stock bar conditions. U contributes volume only."""
@@ -116,62 +105,6 @@ def first_observations(events: Sequence[Observation]) -> dict[str, str]:
                 record("valid_quote", obs)
                 fields["quote_quality"] = "EXECUTION_QUALITY"
     return fields
-
-
-def outcomes(events: Sequence[Observation]) -> list[Observation]:
-    """Deduplicate identical receipts without collapsing IDs at datetime precision."""
-    result: list[Observation] = []
-    seen: set[tuple[Any, ...]] = set()
-    for obs in events:
-        event = obs.event
-        identity = (obs.feed, obs.revision, type(event), event.model_dump_json())
-        if identity not in seen:
-            result.append(obs)
-            seen.add(identity)
-    return result
-
-
-def seconds_moves(events: Sequence[Observation], feed: DataFeed, now: datetime) -> dict[str, float]:
-    """Five-second velocity requires two distinct executions on the same current feed.
-
-    The manifest has no trade tape. Never infer these from scan or publication times.
-    A correction, cancel or ambiguous cross-feed match withdraws the original.
-    """
-    if feed not in (DataFeed.SIP, DataFeed.BOATS):
-        return {}
-    unique = outcomes(events)
-    counts = Counter(
-        obs.lineage
-        for obs in unique
-        if isinstance(obs.event, (Trade, TradeCancel, TradeCorrection))
-    )
-    prices: dict[str, dict[datetime, float]] = {}
-    halted: set[str] = set()
-    for obs in unique:
-        event = obs.event
-        if isinstance(event, TradingStatus) and event.status_code in {"H", "P", "Q", "M", "D"}:
-            halted.add(event.symbol)
-        if (
-            obs.feed != feed
-            or not isinstance(event, Trade)
-            or event.id is None
-            or event.exchange is None
-            or obs.executed is None
-            or obs.revision
-            or counts[obs.lineage] != 1
-            or not obs.price_eligible()
-            or not obs.executed <= obs.received <= now
-            or evaluate_feed_clock_freshness(obs.executed, now)[0] != "CURRENT"
-        ):
-            continue
-        prices.setdefault(event.symbol, {})[obs.executed] = event.price
-    start = now - timedelta(seconds=5)
-    return {
-        symbol: delta
-        for symbol, series in prices.items()
-        if symbol not in halted
-        and isinstance(delta := move(series.get(now), series.get(start)), float)
-    }
 
 
 def exact_minutes(
