@@ -1077,6 +1077,7 @@
         "pine/**",
         "scripts/configure_paper_farm_ui.sh",
         "scripts/tv_console.*",
+        "src/tier0_sota/manual_order_journal.py",
         "src/tier0_sota/openbb_backend/**",
         "src/tier0_sota/terminal/**",
         "src/tier0_sota/tv/**"

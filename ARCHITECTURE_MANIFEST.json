@@ -531,7 +531,7 @@
     },
     "fitness_bound_accepted_ratio": "54/54",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "658957e7890f357c2f360a3b9d123a470bf8ef093f67c86520fd6de1d4bd5f8e"
+    "corpus_sha256": "cee7a12581cda0457145d8833e332b1ae2d03a56a2d07dfd0ffb7aabd6842bd2"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -541,7 +541,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "63/63",
+    "src_files_mapped_ratio": "64/64",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 58,
@@ -1563,6 +1563,7 @@
     "src/tier0_sota/live/terminal_feed_store.py",
     "src/tier0_sota/live/workflow_manifest.py",
     "src/tier0_sota/live/xs_ranker.py",
+    "src/tier0_sota/manual_order_journal.py",
     "src/tier0_sota/openbb_backend/__init__.py",
     "src/tier0_sota/openbb_backend/apps.json",
     "src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py",
@@ -1805,6 +1806,7 @@
     "tests/test_live_tier1_telemetry_reconciliation.py",
     "tests/test_live_tiers.py",
     "tests/test_live_unit_flags.py",
+    "tests/test_manual_order_journal.py",
     "tests/test_margin_pyramid_convergence.py",
     "tests/test_marimo_live_movers_panel.py",
     "tests/test_master1150.py",
