@@ -17,6 +17,7 @@
     "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
     "freeze_scope_note": "noesis#622 carries two unedited COMMENTED PullRequestReview entries (2026-12-25T01:17:58Z, 2026-12-25T16:24:58Z) stating FREEZE LIFTED: seathatflowsinourveins/noesis#622. Per sota-harness ADR-0010, owner out-of-band confirmation covers SOTA-Harness-VM, SOTA-Internal, 15 ACL deny rules, 3 Defender Firewall blocks, key-only internal-switch SSH, and WSL bot retirement only — NOT blanket L11 code/lockfile mutations. Accordingly, ADR-0061 touches zero #622-frozen paths (mise.*, uv.lock, pyproject.toml, fnox.toml, .python-version, pine/, src/, scripts/, ops/, docker/systemd/, docker/marimo/).",
     "gitleaks_hygiene": "Zero edits to .gitleaks.toml and zero .gitleaksignore entries. All Git commit references use 12-char lowercase hex prefixes and all artifact digests use 64-char SHA-256 hex strings (zero raw 40-hex commit SHAs).",
+    "custody_scope": "Repository custody covers the three archive filenames, byte sizes, SHA-256 digests, independent review SHA-256 digests, verdicts, aggregate P0/P1/P2 counts, and P1 revision summaries (6/7/8 matching p1 counts). Underlying .zip archives and full review transcripts reside outside noesis (matching ADR-0060 custody limits), and the 9 aggregate P2 findings (3/4/2) are recorded as counts only rather than itemized text.",
     "review_policy": "REVIEW.md holds the whole review contract. This manifest grants no review waiver or live-trading authorization."
   },
   "dec26_l11_topic_packages_and_independent_reviews": [
@@ -78,7 +79,7 @@
       "findings_counts": { "p0": 0, "p1": 8, "p2": 2 },
       "verified_static_catalog_match": {
         "upstream_file": "paulieb89/pinescript-mcp/src/pinescript_mcp/docs/reference/pine_v6_functions.json",
-        "repo_anchor": "tests/tv_pack_fixtures.py",
+        "repo_anchor": "tests/tv_pack_fixtures.py:105 (PINE_V6_FUNCTIONS_JSON)",
         "bytes": 10508,
         "function_count": 413,
         "sha256": "8173b7b961274e9d5393f7fced16a08b0e81e5f0d4e1d30423c8530dba85ecf9"
@@ -90,7 +91,8 @@
         "Fix sip_outcome_grader.py hardcoded 16:00 ET close (Dec 24, 2026 NYSE early close is 18:00Z).",
         "Use exact official TradingView Cloud MCP tool names (12 Paper Trading tools) instead of invented classes.",
         "Merge any firewall entries into existing `rules.tv_ecosystem_firewall` rather than a separate inert TOML key.",
-        "Preserve separate research (mcp 1.30.0) vs readonly-mcp (mcp 2.3.0) environments in pyproject.toml/uv.lock."
+        "Preserve separate research (mcp 1.30.0) vs readonly-mcp (mcp 2.3.0) environments in pyproject.toml/uv.lock.",
+        "Withdraw overstated publisher.py DuckDB lockdown (DuckDB 2.0.1 defaults enable_external_access=true; lockdown lives in audit_status.py) and note bridge.py persists pasted display payloads; restrict offline evidence to the synthetic contract and keep derived SIP entitlement unresolved per ADR-0051."
       ]
     }
   ],
@@ -104,15 +106,15 @@
       "ADR-0050 / ADR-0051 TradingView display-only boundary and tests/tv_pack_fixtures.py static catalog (10,508 B, 413 functions, SHA-256 8173b7b961274e9d5393f7fced16a08b0e81e5f0d4e1d30423c8530dba85ecf9)"
     ],
     "recent_merged_prs_at_143ee1a6f4ba": [
-      { "pr": 629, "commit_prefix_12": "5788fa29", "summary": "Restore opa 1.23.3 in mise.lock after Dec 22 paper switch" },
-      { "pr": 639, "commit_prefix_12": "9ae2773c", "summary": "Require current LIVE signals, quotes, and rows for reverses and adds" },
-      { "pr": 590, "commit_prefix_12": "271d3d30", "summary": "Clear stale ranking totals and show scheduled feed in OpenBB" },
-      { "pr": 626, "commit_prefix_12": "ca79f81f", "summary": "Bump quint 0.34.0 -> 0.35.0 in mise.lock" },
-      { "pr": 640, "commit_prefix_12": "9cf6be7c", "summary": "Retire only unclaimed LIVE reverses after restart reads" },
-      { "pr": 603, "commit_prefix_12": "5fa717ed", "summary": "Distinguish local TV evidence from cloud state and refuse unknown socket checks" },
-      { "pr": 625, "commit_prefix_12": "763e1117", "summary": "Bump xerj 1.0.0-rc.105 -> 1.0.0-rc.107 in docker/Dockerfile.xerj" },
-      { "pr": 628, "commit_prefix_12": "329ef8cd", "summary": "Verify source IDs in Restic copy receipts" },
-      { "pr": 613, "commit_prefix_12": "143ee1a6", "summary": "Allow idle OmniRoute shutdown and report both PAPER/LIVE premarket coverage checks" }
+      { "pr": 629, "commit_prefix_12": "5788fa29e89a", "summary": "Restore opa 1.23.3 in mise.lock after Dec 22 paper switch" },
+      { "pr": 639, "commit_prefix_12": "9ae2773c9369", "summary": "Require current LIVE signals, quotes, and rows for reverses and adds" },
+      { "pr": 590, "commit_prefix_12": "271d3d302437", "summary": "Clear stale ranking totals and show scheduled feed in OpenBB" },
+      { "pr": 626, "commit_prefix_12": "ca79f81f7599", "summary": "Bump quint 0.34.0 -> 0.35.0 in mise.lock" },
+      { "pr": 640, "commit_prefix_12": "9cf6be7cecdf", "summary": "Retire only unclaimed LIVE reverses after restart reads" },
+      { "pr": 603, "commit_prefix_12": "5fa717ed387a", "summary": "Distinguish local TV evidence from cloud state and refuse unknown socket checks" },
+      { "pr": 625, "commit_prefix_12": "763e1117057c", "summary": "Bump xerj 1.0.0-rc.105 -> 1.0.0-rc.107 in docker/Dockerfile.xerj" },
+      { "pr": 628, "commit_prefix_12": "329ef8cd8189", "summary": "Verify source IDs in Restic copy receipts" },
+      { "pr": 613, "commit_prefix_12": "143ee1a6f4ba", "summary": "Allow idle OmniRoute shutdown and report both PAPER/LIVE premarket coverage checks" }
     ],
     "current_locked_pins": {
       "alpaca-py": "0.45.0",
