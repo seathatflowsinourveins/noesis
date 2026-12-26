@@ -4,7 +4,7 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 
 ## Severity & Merge Policy
 
-- **P0 / P1 (block before merge).** Block duplicated indicator math, lookahead, a risk kernel change, SSR bypass, any relaxation of the paper-only flags, absent quote or borrow evidence, unmodelled non-fills, significance claims below the local sample floor, or violation of section 8.
+- **P0 / P1 (block before merge).** Block duplicated indicator math, Pine repainting, lookahead, a risk kernel change, SSR bypass, any relaxation of the paper-only flags, absent quote or borrow evidence, unmodelled non-fills, significance claims below the local sample floor, or violation of section 8.
 - **P2 (Fix or Explicitly Track):** Missing negative-control boundary tests, schema pin documentation lag, or non-blocking telemetry wording drift.
 
 ## Fail-Closed Review Checklist
@@ -39,7 +39,7 @@ Verify that the specialist denies these ten tools by exact name. Recheck new cat
 
 ### 2. Confirmed bars and higher timeframes
 
-- For a strictly higher timeframe, TradingView [documents](https://www.tradingview.com/pine-script-docs/concepts/repainting/) a one-bar history offset on each requested series with `barmerge.lookahead_on`. Reject unshifted lookahead. Check equal-timeframe and tick-chart paths separately.
+- For a strictly higher timeframe, TradingView [documents](https://www.tradingview.com/pine-script-docs/concepts/repainting/) a one-bar history offset on each requested series with `barmerge.lookahead_on`. Reject unshifted lookahead. Reject unconditional `expr[1]` with `barmerge.lookahead_off` in higher-timeframe `request.security()` calls. Check equal-timeframe and tick-chart paths separately.
 - The frozen companion uses two local realtime-dependent offsets with `lookahead_off`. The higher-timeframe values inform agreement and sizing telemetry only. Keep `mtf_delays_ignition=false`. Require historical, realtime and reload comparisons at timeframe transitions before claiming equivalent behavior. Static source tests do not establish this.
 - Respect the [lower-timeframe API](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/). Gate chart alerts on `barstate.isconfirmed`.
 - The companion declares an `indicator`. Its three `alertcondition` entries are display signals. Review bar-close gating, cooldown and alert frequency together. Keep strategies and orders out of the companion.

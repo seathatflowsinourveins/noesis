@@ -7124,7 +7124,7 @@ def _cloud_evidence(
         official = {"authenticated": authenticated}
         if login.get("endpoint") == _TV_MCP_URL:
             official["endpoint"] = _TV_MCP_URL
-        if authenticated or login.get("status") == "FAILED":
+        if authenticated or login.get("status") in ("FAILED", "TOKEN_EXPIRED"):
             official["status"] = login["status"]
         if checked_at.year not in (1, 9999):
             official["checked_at_utc"] = checked_at.isoformat()
@@ -8532,11 +8532,19 @@ def refresh_tv_mcp_sync_receipt(
     refreshed["display_only"] = True
     refreshed["order_eligible"] = False
 
+    # A prior refresh is a summary, not an independent observation of the new catalog.
+    sources = (existing_receipt, cloud_manifest)
+    pine_sources = sources
+    if (
+        existing_receipt.get("refreshed_by") == refreshed["refreshed_by"]
+        and cloud_manifest.get("pinescript_reference_mcp") is not None
+    ):
+        pine_sources = (cloud_manifest,)
     # Check each observation before discarding function names. Never borrow a success
     # flag from one observation to authenticate counts reported by another.
     reports = [
         _detect_local_mcp_parity(ref)
-        for source in (existing_receipt, cloud_manifest)
+        for source in pine_sources
         if (ref := source.get("pinescript_reference_mcp")) is not None
     ]
     parity = reports[0] if reports else _detect_local_mcp_parity({})
@@ -8600,7 +8608,7 @@ def refresh_tv_mcp_sync_receipt(
     for field in _SCRIPT_FIELDS:
         entries = {
             str(key): checks[str(key)]
-            for source in (existing_receipt, cloud_manifest)
+            for source in sources
             if isinstance(source.get(field), Mapping)
             for key in source[field]
             if str(key) in checks
@@ -8613,7 +8621,6 @@ def refresh_tv_mcp_sync_receipt(
     )
 
     # A desired destination is never evidence of a read on TradingView.
-    sources = (existing_receipt, cloud_manifest)
     quota_deferred = official.get("quota_deferred") is True or "verbatim_error" in official
     cw_map: dict[str, Any] = {}
     if active_id:
@@ -8647,11 +8654,17 @@ def refresh_tv_mcp_sync_receipt(
     raw_alert_wl = wl_map.get("alert_bound")
     alert_wl: Mapping[str, Any] = raw_alert_wl if isinstance(raw_alert_wl, Mapping) else {}
     refreshed["local_mcp_parity"] = parity
+    desired_symbols = active_wl.get("symbols")
+    desired_count = (
+        len(desired_symbols)
+        if desired_symbols is not None
+        else _strict_nonneg_int(active_wl.get("symbol_count")) or 0
+    )
     refreshed["watchlist_delta"] = {
-        "desired_count": len(active_wl.get("symbols") or ()),
+        "desired_count": desired_count,
         "cloud_synced_count": None,
         "pending_append_symbols": [],
-        "pending_append_symbols_count": 0,
+        "pending_append_symbols_count": None if desired_count else 0,
     }
     refreshed["live_pack_counts"] = {
         "active_session": str(doc.get("active_session") or "CLOSED"),

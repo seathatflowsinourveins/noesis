@@ -3422,6 +3422,9 @@ def test_engine_coordination_manifest_active_positions_and_1000rpm_pack_sync(
     assert "pinescript-mcp" in quick_md
     assert "Zero CDP" in quick_md
     guide = (REPO_ROOT / "src/tier0_sota/tv/REVIEW.md").read_text(encoding="utf-8")
+    assert re.search(r"(?im)^- \*\*P0 / P1\b.*\brepainting\b", guide)
+    htf = guide.split("### 2.", 1)[1].split("### 3.", 1)[0]
+    assert re.search(r"(?i)reject [^.\n]*`expr\[1\]`[^.\n]*`barmerge\.lookahead_off`", htf)
     for text in (quick_md, guide):
         assert "lane-tv" in text and "tv.mcp.json" in text
         assert "delete_alert" in text and "delete_watchlist" in text
@@ -4661,7 +4664,84 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     assert delta["cloud_synced_count"] is None
     assert isinstance(delta["pending_append_symbols"], list)
     assert delta["pending_append_symbols"] == []
-    assert delta["pending_append_symbols_count"] == 0
+    assert delta["pending_append_symbols_count"] is None
+
+
+def _check_dashboard_watchlist_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tier0_sota.openbb_backend import build_native_dashboard_manifest as dashboard
+    from tier0_sota.tv.tickets import build_tv_upstream_sota_convergence_manifest
+
+    pack = tmp_path / "tv_sota_pack"
+    complete_pack(pack)
+    monkeypatch.setattr(dashboard, "MANIFEST_DIR", tmp_path)
+    monkeypatch.setattr(dashboard, "TEARSHEETS_DIR", tmp_path / "absent")
+    monkeypatch.setattr(dashboard, "_http_probe", lambda *a, **kw: (503, "DOWN", b""))
+    for name in ("_probe_grafana", "_probe_mlflow", "_probe_optuna"):
+        monkeypatch.setattr(dashboard, name, lambda: (503, "DOWN", 0, 0))
+    monkeypatch.setattr(dashboard, "_probe_dagster", lambda: (503, "DOWN", 0))
+    comp = build_tv_compounding_manifest({}, tv_cloud_sync={"display_only": True})
+    assert comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] is None
+    (pack / "tv_compounding_manifest.json").write_text(json.dumps(comp))
+    surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
+    assert surface["reason"] == "MISSING_WATCHLIST_COUNT"
+    for count in (3, 0):
+        convergence = build_tv_upstream_sota_convergence_manifest(
+            {}, watchlist_payload={"watchlists": {"active": {"symbol_count": count}}}
+        )
+        (pack / "tv_upstream_sota_convergence_manifest.json").write_text(json.dumps(convergence))
+        surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
+        assert surface["reason"] is None
+        assert surface["status"] == "UNKNOWN"
+        assert surface["counts_summary"] == f"local watchlist symbols={count}"
+    comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] = 7
+    (pack / "tv_compounding_manifest.json").write_text(json.dumps(comp))
+    surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
+    assert surface["counts_summary"] == "cloud watchlist symbols=7"
+
+
+def _check_pine_refresh_replaces_prior_count(tmp_path: Path) -> None:
+    from tier0_sota.tv import tickets
+
+    shas = tickets.sync_pine_scripts_to_pack(tmp_path)
+    for count in (48, 49, 49):
+        evidence = {"ok": True, "valid_count": count, "invalid_count": 0}
+        (tmp_path / "tv_cloud_mcp_sync_manifest.json").write_text(
+            json.dumps({"pinescript_reference_mcp": evidence})
+        )
+        receipt = tickets.refresh_tv_mcp_sync_receipt(
+            out_dir=tmp_path,
+            manifest_dir=tmp_path,
+            doc={},
+            order_presets={},
+            watchlist_payload={},
+            pine_shas=shas,
+        )
+        assert receipt["local_mcp_parity"]["pinescript_mcp"]["status"] == "VERIFIED_PASS"
+        assert receipt["pinescript_reference_mcp"]["valid_count"] == count
+        assert receipt["pinescript_reference_mcp"]["ok"] is True
+
+
+def _check_token_expiry_in_openbb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tier0_sota.openbb_backend import main
+
+    pack = tmp_path / "tv_sota_pack"
+    pack.mkdir(parents=True)
+    (pack / "tv_cloud_mcp_sync_manifest.json").write_text(
+        json.dumps({"official_tv_mcp": {"authenticated": False, "status": "TOKEN_EXPIRED"}})
+    )
+    movers = tmp_path / "movers.json"
+    now = datetime.now(UTC)
+    movers.write_text(scan_json({"generated_at_utc": now.isoformat(), "entries": []}))
+    refresh_tickets_from_paths(movers_path=movers, out_dir=pack, now_utc=now)
+    monkeypatch.setattr(main, "TV_PACK_DIR", pack)
+    monkeypatch.setattr(main, "MANIFEST_DIR", tmp_path)
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", tmp_path)
+    rows = {row["component"]: row for row in main.tv_ecosystem_convergence()}
+    assert rows["OFFICIAL_TV_MCP"]["status"] == "TOKEN_EXPIRED"
+    receipt = json.loads((pack / "tv_mcp_sync_receipt.json").read_bytes())
+    assert receipt["official_tv_mcp"] == {"authenticated": False, "status": "TOKEN_EXPIRED"}
+    comp = json.loads((pack / "tv_compounding_manifest.json").read_bytes())
+    assert comp["tv_cloud_mcp_sync_summary"]["official_tv_mcp_status"] == "TOKEN_EXPIRED"
 
 
 def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
@@ -4669,6 +4749,13 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
 ) -> None:
     """Quota errors stay visible. The local pack never derives actions from cloud symbols."""
     from tier0_sota.tv.tickets import EXCHANGE_PREFIX_ALIASES, refresh_tv_mcp_sync_receipt
+
+    with subtests.test("local and cloud watchlist counts"), pytest.MonkeyPatch.context() as patch:
+        _check_dashboard_watchlist_counts(tmp_path / "dashboard", patch)
+    with subtests.test("expired login in OpenBB"), pytest.MonkeyPatch.context() as patch:
+        _check_token_expiry_in_openbb(tmp_path / "expired", patch)
+    with subtests.test("a refresh supersedes its own earlier Pine count"):
+        _check_pine_refresh_replaces_prior_count(tmp_path / "catalog")
 
     out_dir = tmp_path / "pack"
     manifest_dir = tmp_path / "manifests"
@@ -4719,8 +4806,24 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
     assert refreshed["cloud_watchlist"] == {"watchlist_id": "357504680", "quota_deferred": True}
     assert refreshed["watchlist_delta"]["cloud_synced_count"] is None
     assert refreshed["watchlist_delta"]["pending_append_symbols"] == []
-    assert refreshed["watchlist_delta"]["pending_append_symbols_count"] == 0
+    assert refreshed["watchlist_delta"]["desired_count"] == 3
+    assert refreshed["watchlist_delta"]["pending_append_symbols_count"] is None
     assert "symbols" not in refreshed["cloud_watchlist"]
+    for wanted, pending in ((0, 0), (3, None)):
+        with subtests.test(local_symbol_count=wanted):
+            delta = refresh_tv_mcp_sync_receipt(
+                out_dir=out_dir,
+                manifest_dir=manifest_dir,
+                doc={},
+                order_presets={},
+                watchlist_payload={"watchlists": {"active": {"symbol_count": wanted}}},
+                pine_shas=synced_shas,
+                write=False,
+            )["watchlist_delta"]
+            assert delta["desired_count"] == wanted
+            assert delta["cloud_synced_count"] is None
+            assert delta["pending_append_symbols_count"] == pending
+            assert delta["pending_append_symbols"] == []
     assert EXCHANGE_PREFIX_ALIASES["BATS"] == "BATS"
     from tier0_sota.tv import tickets
 
