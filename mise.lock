@@ -236,51 +236,51 @@ url = "https://github.com/abhinav/git-spice/releases/download/v0.33.0/git-spice.
 url_api = "https://api.github.com/repos/abhinav/git-spice/releases/assets/676998862"
 
 [[tools."github:quint-co/quint"]]
-version = "0.34.0"
+version = "0.35.0"
 backend = "github:quint-co/quint"
-specifiers = ["0.34"]
+specifiers = ["0.35"]
 
 [tools."github:quint-co/quint"."platforms.linux-arm64"]
-checksum = "sha256:a077b08bd912a9e44566b322ffce138aa5f60fe1d944a92d61a5dd98f7cdfd61"
+checksum = "sha256:2f0cb3f6715303114b2a36f8c1fbe99bf7163929fd4caea754f5518249bd8ee4"
 checksum_source = "mise-versions"
-url = "https://github.com/quint-co/quint/releases/download/v0.34.0/quint-linux-arm64"
-url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/780531459"
+url = "https://github.com/quint-co/quint/releases/download/v0.35.0/quint-linux-arm64"
+url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/800656658"
 
 [tools."github:quint-co/quint"."platforms.linux-arm64-musl"]
-checksum = "sha256:a077b08bd912a9e44566b322ffce138aa5f60fe1d944a92d61a5dd98f7cdfd61"
+checksum = "sha256:2f0cb3f6715303114b2a36f8c1fbe99bf7163929fd4caea754f5518249bd8ee4"
 checksum_source = "mise-versions"
-url = "https://github.com/quint-co/quint/releases/download/v0.34.0/quint-linux-arm64"
-url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/780531459"
+url = "https://github.com/quint-co/quint/releases/download/v0.35.0/quint-linux-arm64"
+url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/800656658"
 
 [tools."github:quint-co/quint"."platforms.linux-x64"]
-checksum = "sha256:5091d7d1ea944e794d9106c7e62e3b844d70f77ddbbcbb4feb5ee5a6025b5ac7"
+checksum = "sha256:97168714b661bda7383383f1104e1482d2fc5bda245ac8f49d292c17464c0b39"
 checksum_source = "mise-versions"
-url = "https://github.com/quint-co/quint/releases/download/v0.34.0/quint-linux-amd64"
-url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/780531248"
+url = "https://github.com/quint-co/quint/releases/download/v0.35.0/quint-linux-amd64"
+url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/800656238"
 
 [tools."github:quint-co/quint"."platforms.linux-x64-musl"]
-checksum = "sha256:5091d7d1ea944e794d9106c7e62e3b844d70f77ddbbcbb4feb5ee5a6025b5ac7"
+checksum = "sha256:97168714b661bda7383383f1104e1482d2fc5bda245ac8f49d292c17464c0b39"
 checksum_source = "mise-versions"
-url = "https://github.com/quint-co/quint/releases/download/v0.34.0/quint-linux-amd64"
-url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/780531248"
+url = "https://github.com/quint-co/quint/releases/download/v0.35.0/quint-linux-amd64"
+url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/800656238"
 
 [tools."github:quint-co/quint"."platforms.macos-arm64"]
-checksum = "sha256:8cfcb43b8ebfaa91e931ead55b93bd4fc7dbcbbd10aa99c05184fd9d7a2e4e35"
+checksum = "sha256:1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa"
 checksum_source = "mise-versions"
-url = "https://github.com/quint-co/quint/releases/download/v0.34.0/quint-macos-arm64"
-url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/780531719"
+url = "https://github.com/quint-co/quint/releases/download/v0.35.0/quint-macos-arm64"
+url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/800657009"
 
 [tools."github:quint-co/quint"."platforms.macos-x64"]
-checksum = "sha256:eed4c1552409ae1fd41778ed111f5b467b83646721d3a32ffb613cafb87f208a"
+checksum = "sha256:9c3ad51ef9f7baead8653bfde24d2d14bb8eaef3fd4ca819d462a3d041004bd2"
 checksum_source = "mise-versions"
-url = "https://github.com/quint-co/quint/releases/download/v0.34.0/quint-macos-amd64"
-url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/780531934"
+url = "https://github.com/quint-co/quint/releases/download/v0.35.0/quint-macos-amd64"
+url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/800657346"
 
 [tools."github:quint-co/quint"."platforms.windows-x64"]
-checksum = "sha256:27134177a514b7bcf0d05bc73154ad8c1c05a0e3ececaf80978823337fdb1c59"
+checksum = "sha256:e1421791311676bfd3f1d9ed819111cdbee42062abedeef79012ed9d8f7ff6a1"
 checksum_source = "mise-versions"
-url = "https://github.com/quint-co/quint/releases/download/v0.34.0/quint-pc-amd64.exe"
-url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/780532147"
+url = "https://github.com/quint-co/quint/releases/download/v0.35.0/quint-pc-amd64.exe"
+url_api = "https://api.github.com/repos/quint-co/quint/releases/assets/800657898"
 
 [[tools.gitleaks]]
 version = "8.30.1"
