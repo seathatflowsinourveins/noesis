@@ -42,11 +42,11 @@ def bars(monkeypatch):
     monkeypatch.setattr(
         scanner.ExtremeMoverScanner,
         "_sweep_full_market_movers",
-        lambda *a, qualifying_out, persist_all_market_parquets: (
+        lambda *a, qualifying_out, persist_all_market_parquets, **kw: (
             [],
             [],
             {},
-            {"ZZTEST": {"last_price": 20}},
+            {"ZZTEST": {"last_price": 20, "prev_close": 19}},
         ),
     )
     return Mock(return_value={"ZZTEST": []})
@@ -141,7 +141,7 @@ def test_missing_snapshots_still_raise(tmp_path, monkeypatch, bars, local, feed)
     monkeypatch.setattr(
         scanner.ExtremeMoverScanner,
         "_sweep_full_market_movers",
-        lambda *a, qualifying_out, persist_all_market_parquets: ([], [], {}, {}),
+        lambda *a, qualifying_out, persist_all_market_parquets, **kw: ([], [], {}, {}),
     )
     if scanner.eng.classify_us_equity_session_et(int(now.timestamp() * 1e9)) == "CLOSED":
         _check_closed_publication(tmp_path, now, bars)
@@ -293,6 +293,7 @@ def test_observer_boundary_is_missing_data_to_execution(
     assert all(not sim.calls("submit_order") for sim in sims)
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_boundary_writes_nothing_until_first_closed_bar(tmp_path: Path, monkeypatch):
     from tier0_sota.live import all_market_sector_ranker as ranker
 
@@ -306,8 +307,12 @@ def test_boundary_writes_nothing_until_first_closed_bar(tmp_path: Path, monkeypa
     )
     snapshot = SimpleNamespace(
         latest_trade=SimpleNamespace(price=21.0, timestamp=now),
-        daily_bar=SimpleNamespace(close=21.0, open=20.0, volume=1_500_000, timestamp=now),
-        previous_daily_bar=SimpleNamespace(close=20.0, volume=300_000),
+        daily_bar=SimpleNamespace(
+            close=21.0, open=20.0, volume=1_500_000, timestamp=_utc("2026-12-08 00:00")
+        ),
+        previous_daily_bar=SimpleNamespace(
+            timestamp=_utc("2026-12-07 00:00"), close=20.0, volume=300_000
+        ),
     )
     bars = []
     client = SimpleNamespace(

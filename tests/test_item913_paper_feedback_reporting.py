@@ -756,7 +756,11 @@ def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path, monke
         status = tiers._run_p3_supervisor(
             root, tiers._paper_sims(), session="RTH", ticks=2, scan_doc=short
         ).status
-        assert status["rule_201_short_blocks_total"] >= 1
+        if damaged:
+            # Corrupt evidence is unknown. The short needs passive pricing, not a gate.
+            assert status["rule_201_short_blocks_total"] == 0
+        else:
+            assert status["rule_201_short_blocks_total"] >= 1
         assert status["rule_201_state_corrupt"] is damaged
         registry, _ = export_prometheus_metrics(status)
         assert registry.get_sample_value("tier0_paper_rule_201_state_corrupt") == int(damaged)
@@ -767,9 +771,12 @@ def test_pre_gate_rotation_hold_never_borrows_a_previous_verdict(tmp_path, monke
         assert status["rule_201_reason"] == (
             "RULE_201_STATE_CORRUPT" if damaged else "RULE_201_SSR"
         )
-        assert not any(
-            r.get("target_side") == "SHORT" and r.get("actionable_now")
-            for r in status["next_mover_rotation_queue"]
+        assert (
+            any(
+                r.get("target_side") == "SHORT" and r.get("actionable_now")
+                for r in status["next_mover_rotation_queue"]
+            )
+            is damaged
         )
 
     from tests.test_wave2_after_alert_live_rank_finos629b_mcp16906 import (
@@ -1028,7 +1035,7 @@ def test_merit_ledger_columns_and_record_fields_match_main(tmp_path):
     with farm.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
         columns = {name: sorted(db.table(name).columns) for name, _ in merit._LEDGER_QUERIES}
     record = merit.compute_live_promotion_merit(tmp_path, now_utc=sim.now)
-    # Frozen from 0bcef80b, plus Wave 24's two nullable decision lineage columns.
+    # Frozen from 0bcef80b, plus two nullable lineage and six NATR observation columns.
     assert columns == {
         "paper_entry_decisions": [
             "active_stop",
@@ -1064,7 +1071,13 @@ def test_merit_ledger_columns_and_record_fields_match_main(tmp_path):
             "lineage_root_id",
             "macro_regime",
             "mode4_subpattern",
+            "natr_cause",
+            "natr_gaps",
+            "natr_invalid_bars",
             "natr_pct",
+            "natr_status",
+            "natr_valid_bars",
+            "natr_width_source",
             "observational_postwall_paper",
             "origin",
             "oto_group_id",

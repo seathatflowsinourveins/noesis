@@ -1858,8 +1858,23 @@ def test_r4_p1_9_short_setup_executes_short_entry_stop_ratchet_and_flatten(
     monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
     monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
 
+    from tests.test_live_tiers import _SCAN_MANIFEST, _clear_ssr
+
+    # Align the simulated clock and the mirrored bars three weeks earlier for the clear scan.
+    start = datetime(2026, 9, 24, 14, tzinfo=UTC)
+    monkeypatch.setattr(e2e.tempfile, "tempdir", str(tmp_path))
+    make_sim = FaultInjectingAlpacaSim.for_live_branch
+    monkeypatch.setattr(
+        FaultInjectingAlpacaSim, "for_live_branch", lambda **kw: make_sim(**(kw | {"start": start}))
+    )
+
+    def supply_scan(sim: FaultInjectingAlpacaSim) -> None:
+        (directory,) = tmp_path.glob("sim_e2e_live_branch_*/live/manifests")
+        (directory / _SCAN_MANIFEST).write_text(json.dumps(_clear_ssr(sim.now, "AMD")))
+
     base = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
     mirrored = base.with_columns(
+        (pl.col("t_ns") - 21 * 86400 * 1_000_000_000).alias("t_ns"),
         (300.0 - pl.col("o")).alias("o"),
         (300.0 - pl.col("l")).alias("h"),
         (300.0 - pl.col("h")).alias("l"),
@@ -1869,6 +1884,7 @@ def test_r4_p1_9_short_setup_executes_short_entry_stop_ratchet_and_flatten(
         symbols=("AMD",),
         output_path=tmp_path / "short_e2e.json",
         fixture_bars=mirrored,
+        pre_entry_hook=supply_scan,
         check_ports=False,
     )
     assert receipt.verdict == "PASS"

@@ -12,6 +12,7 @@ from typing import Any, cast
 import pytest
 from alpaca.data.enums import DataFeed
 from nautilus_trader import model as nm
+from tests import test_rule201 as rule
 from tests.test_ibkr_paper_native_submitter import _du_test_account, _StubIbkrTransport
 
 from tier0_sota.conviction import BrokerMarginSnapshot
@@ -21,7 +22,6 @@ from tier0_sota.live.execution import (
     PendingEntryRepeg,
     PendingReverseCandidate,
     _collect_manifest_ssr_active_symbols,
-    _lookup_mover_ssr_active,
     _merge_ssr_until_value,
     execute_house_money_pyramid_tranche,
     reconcile_pending_entry_repeg,
@@ -39,32 +39,18 @@ from tier0_sota.live.paper_farm import (
     IbkrPaperAdapter,
     evaluate_pretrade_ssr_short_entry,
     is_row_ssr_active,
+    resolve_ssr_status,
     select_short_or_inverse_fallback,
 )
 from tier0_sota.live.scanner import (
     DEFAULT_SSR_STATE_FILENAME,
     ExtremeMoverScanner,
     SsrStateCorruptError,
-    _compute_ssr_active,
-    evaluate_ssr_rule201_state,
     load_persisted_ssr_active_map,
     next_xnys_trading_day,
     save_persisted_ssr_active_map,
 )
 from tier0_sota.sim_modules import RegShoRule201SsrConfig, RegShoRule201SsrModule
-
-
-def _mk_bar(
-    ts_utc: datetime, open_px: float, high_px: float, low_px: float, close_px: float
-) -> Any:
-    return SimpleNamespace(
-        timestamp=ts_utc,
-        open=open_px,
-        high=high_px,
-        low=low_px,
-        close=close_px,
-        volume=100_000,
-    )
 
 
 def _nt_bar(sym: str, ts_utc: datetime, o: str, h: str, lo: str, c: str) -> nm.Bar:
@@ -85,96 +71,33 @@ def _nt_bar(sym: str, ts_utc: datetime, o: str, h: str, lo: str, c: str) -> nm.B
 
 def test_ssr_exact_decimal_10pct_boundary_and_sim_live_xnys_t1_parity() -> None:
     """Exact -10.0% drop (90 vs 100) triggers SSR and matches sim_modules across T -> T+1."""
-    # Monday Dec 7, 2026 10:00 ET = 15:00 UTC
-    mon_utc = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)
-    tue_utc = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
-    wed_utc = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
-
-    # Exact 90.0 / 100.0 (previously missed by IEEE-754 float -9.999999999999998 > -10.0).
-    mon_bar = _mk_bar(mon_utc, 95.0, 96.0, 90.0, 92.0)
-    st_mon = evaluate_ssr_rule201_state([mon_bar], "RTH", 100.0, -8.0, now_utc=mon_utc)
-    assert st_mon["ssr_active"] is True
-    assert st_mon["ssr_triggered_today"] is True
-    assert st_mon["ssr_trigger_date"] == "2026-12-07"
-    assert st_mon["ssr_active_until_date"] == "2026-12-08"
-
-    # Compare directly against sim_modules.RegShoRule201SsrModule across Mon -> Tue -> Wed.
+    mon = rule.OPEN + timedelta(minutes=30)
     sim = RegShoRule201SsrModule(
-        RegShoRule201SsrConfig(prior_close_by_symbol={"CRSH": Decimal("100.00")})
+        RegShoRule201SsrConfig(prior_close_by_symbol={"ABC": Decimal("100.00")})
     )
-    sim.pre_process(_nt_bar("CRSH", mon_utc, "95.00", "96.00", "90.00", "92.00"))
-
-    tue_rebound = _mk_bar(tue_utc, 94.0, 98.0, 93.5, 97.0)
-    st_tue = evaluate_ssr_rule201_state(
-        [tue_rebound],
-        "RTH",
-        92.0,
-        +5.43,
-        now_utc=tue_utc,
-        active_until_date=st_mon["ssr_active_until_date"],
-    )
-    assert sim.is_ssr_active("CRSH", int(tue_utc.timestamp() * 1e9)) is True
-    assert st_tue["ssr_active"] is True
-    assert st_tue["ssr_triggered_today"] is False
-    assert st_tue["ssr_carried_over_t1"] is True
-    assert st_tue["ssr_active_until_date"] == "2026-12-08"
-
-    wed_normal = _mk_bar(wed_utc, 97.5, 99.0, 97.0, 98.5)
-    st_wed = evaluate_ssr_rule201_state(
-        [wed_normal],
-        "RTH",
-        97.0,
-        +1.55,
-        now_utc=wed_utc,
-        active_until_date=st_mon["ssr_active_until_date"],
-    )
-    assert sim.is_ssr_active("CRSH", int(wed_utc.timestamp() * 1e9)) is False
-    assert st_wed["ssr_active"] is False
-    assert st_wed["ssr_carried_over_t1"] is False
+    sim.pre_process(_nt_bar("ABC", mon, "95.00", "96.00", "90.00", "92.00"))
+    row = rule.evidence(rule.Bars(mon))
+    assert row["ssr_active_until_date"] == "2025-12-02"
+    for offset in range(3):
+        now = rule.NOW + timedelta(days=offset)
+        active = resolve_ssr_status("ABC", root=None, now=now, row=row) == "active"
+        assert active == sim.is_ssr_active("ABC", int(now.timestamp() * 1e9)) == (offset < 2)
 
 
 def test_ssr_xnys_weekend_and_holiday_carryover_and_multiday_bars() -> None:
-    """Weekend (Fri -> Mon) and holiday (Thanksgiving Wed -> Fri) carry-over match XNYS."""
-    assert next_xnys_trading_day(date(2026, 12, 4)) == date(2026, 12, 7)  # Fri -> Mon
-    assert next_xnys_trading_day(date(2026, 11, 25)) == date(2026, 11, 27)  # Wed -> Fri (skips Thu)
-    assert next_xnys_trading_day(date(2026, 12, 24)) == date(2026, 12, 28)  # Thu -> Mon (skips Fri)
-
-    # Multi-day bars spanning T-2 (Thu Dec 3), T-1 (Fri Dec 4 crash), T (Mon Dec 7 rebound).
-    thu_close = _mk_bar(datetime(2026, 12, 3, 20, 59, tzinfo=UTC), 100.0, 101.0, 99.5, 100.0)
-    fri_crash = _mk_bar(datetime(2026, 12, 4, 15, 30, tzinfo=UTC), 96.0, 96.5, 89.5, 91.0)
-    mon_rebound = _mk_bar(datetime(2026, 12, 7, 15, 0, tzinfo=UTC), 93.0, 96.0, 92.5, 95.0)
-    st_mon = evaluate_ssr_rule201_state(
-        [thu_close, fri_crash, mon_rebound],
-        "RTH",
-        91.0,
-        +4.4,
-        now_utc=datetime(2026, 12, 7, 15, 1, tzinfo=UTC),
-    )
-    assert st_mon["ssr_active"] is True
-    assert st_mon["ssr_triggered_today"] is False
-    assert st_mon["ssr_carried_over_t1"] is True
-    assert st_mon["ssr_trigger_date"] == "2026-12-04"
-    assert st_mon["ssr_active_until_date"] == "2026-12-07"
-    assert _compute_ssr_active(
-        [thu_close, fri_crash, mon_rebound],
-        "RTH",
-        91.0,
-        +4.4,
-        now_utc=datetime(2026, 12, 7, 15, 1, tzinfo=UTC),
-    )
-
-    # Pre-market on Day T before any Day T bar prints: Day T-1 bars must NOT falsely trigger
-    # triggered_today=True against Day T's prior_close (and extend SSR to Day T+1).
-    t1_morning_low = _mk_bar(datetime(2026, 12, 7, 14, 35, tzinfo=UTC), 85.0, 92.0, 80.0, 91.0)
-    st_t2_pre = evaluate_ssr_rule201_state(
-        [t1_morning_low],
-        "PRE_MARKET",
-        91.0,
-        0.0,
-        now_utc=datetime(2026, 12, 8, 9, 1, tzinfo=UTC),  # Tue 04:01 ET (no Tue bars yet)
-    )
-    assert st_t2_pre["ssr_triggered_today"] is False
-    assert st_t2_pre["ssr_active"] is False
+    assert next_xnys_trading_day(date(2025, 11, 26)) == date(2025, 11, 28)
+    assert next_xnys_trading_day(date(2025, 11, 28)) == date(2025, 12, 1)
+    assert next_xnys_trading_day(date(2025, 12, 24)) == date(2025, 12, 26)
+    row = rule.evidence(rule.Bars(rule.FRIDAY))
+    assert row["ssr_carried_over_t1"] and row["ssr_active_until_date"] == "2025-12-01"
+    assert resolve_ssr_status("ABC", root=None, now=rule.NOW, row=row) == "active"
+    # A past low must not be tested against today's reference in the premarket.
+    premarket = rule.OPEN + timedelta(days=1, hours=-1)
+    scanner = ExtremeMoverScanner(data_client=rule.Bars())
+    recent = {"ABC": [SimpleNamespace(timestamp=rule.OPEN, low=80)]}
+    proof = scanner._ssr_evidence(["ABC"], premarket, {"ABC": 100}, {}, False, recent)["ABC"]
+    assert not proof["ssr_active"]
+    assert resolve_ssr_status("ABC", root=None, now=premarket, row=row) != "active"
 
 
 def test_ssr_persisted_state_survives_scanner_restart_across_t_to_t1_and_expires_t2(
@@ -182,21 +105,23 @@ def test_ssr_persisted_state_survives_scanner_restart_across_t_to_t1_and_expires
 ) -> None:
     """Persisted ssr_rule201_state.json carries SSR from T -> T+1 across restarts and prunes T+2."""
     state_path = tmp_path / DEFAULT_SSR_STATE_FILENAME
-    t0 = date(2026, 12, 7)
-    t1 = date(2026, 12, 8)
-    t2 = date(2026, 12, 9)
+    t0 = date(2025, 12, 8)
+    t1 = date(2025, 12, 9)
+    t2 = date(2025, 12, 10)
 
     save_persisted_ssr_active_map(state_path, {"CRSH": t1}, as_of_date=t0)
     loaded_t1 = load_persisted_ssr_active_map(state_path, as_of_date=t1)
     assert loaded_t1 == {"CRSH": t1}
-    assert _lookup_mover_ssr_active(
-        tmp_path, "CRSH", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("CRSH", root=tmp_path, now=datetime(2025, 12, 9, 15, 0, tzinfo=UTC))
+        == "active"
     )
 
     loaded_t2 = load_persisted_ssr_active_map(state_path, as_of_date=t2)
     assert loaded_t2 == {}
-    assert not _lookup_mover_ssr_active(
-        tmp_path, "CRSH", now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("CRSH", root=tmp_path, now=datetime(2025, 12, 10, 15, 0, tzinfo=UTC))
+        == "unknown"
     )
 
     # Verify ExtremeMoverScanner accepts ssr_state_path and retains frozen dataclass immutability.
@@ -389,6 +314,9 @@ def test_pretrade_ssr_short_gate_sim_parity_and_inverse_hedge_routing(tmp_path: 
         origin="DIRECT_SHORT_ETB",
         ssr_active=True,
         best_bid=Decimal("90.00"),
+        best_ask=Decimal("90.02"),
+        now_s=rule.NOW.timestamp(),
+        quote_time=rule.NOW,
     )
     assert blocked is None
     assert lane.counters.get("ssr_short_entry_blocks") == 1
@@ -405,6 +333,9 @@ def test_pretrade_ssr_short_gate_sim_parity_and_inverse_hedge_routing(tmp_path: 
         entry_limit_override=Decimal("90.01"),
         ssr_active=True,
         best_bid=Decimal("90.00"),
+        best_ask=Decimal("90.02"),
+        now_s=rule.NOW.timestamp(),
+        quote_time=rule.NOW,
     )
     assert admitted is not None
     assert Decimal(str(admitted["limit_price"])) == Decimal("90.01")
@@ -419,9 +350,11 @@ def test_pretrade_ssr_short_gate_sim_parity_and_inverse_hedge_routing(tmp_path: 
         ref_price=Decimal("90.00"),
         session="RTH",
         origin="DIRECT_SHORT_ETB",
-        now_utc=datetime(2026, 12, 7, 15, 0, tzinfo=UTC),
+        now_utc=rule.NOW,
         ssr_active=True,
         best_bid=Decimal("90.00"),
+        best_ask=Decimal("90.02"),
+        quote_time=rule.NOW,
     )
     assert ibkr_refused["admitted"] is False
     assert ibkr_refused["reason"] == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
@@ -538,32 +471,17 @@ def test_r2_p1_non_session_xnys_day_and_expired_ssr_date_precedence() -> None:
 
 def test_r2_p1_same_day_rth_preserved_in_after_hours_and_ext_hours_no_false_trigger() -> None:
     """P1 #2: RTH -11% breach survives into AFTER_HOURS; AH/PM-only drops do not trigger SSR."""
-    # Monday Dec 7, 2026: RTH 11:00 ET = 16:00 UTC, AH 17:00 ET = 22:00 UTC.
-    rth_crash = _mk_bar(datetime(2026, 12, 7, 16, 0, tzinfo=UTC), 95.0, 96.0, 89.0, 91.0)
-    ah_rebound = _mk_bar(datetime(2026, 12, 7, 22, 0, tzinfo=UTC), 94.0, 95.5, 93.5, 95.0)
-    st_ah_after_rth_crash = evaluate_ssr_rule201_state(
-        [rth_crash, ah_rebound],
-        "AFTER_HOURS",
-        100.0,
-        -5.0,
-        now_utc=datetime(2026, 12, 7, 22, 5, tzinfo=UTC),
-    )
-    assert st_ah_after_rth_crash["ssr_active"] is True
-    assert st_ah_after_rth_crash["ssr_triggered_today"] is True
-    assert st_ah_after_rth_crash["ssr_active_until_date"] == "2026-12-08"
-
-    # AH-only -12% drop when RTH never dropped -10% must NOT trigger SEC Rule 201.
-    rth_normal = _mk_bar(datetime(2026, 12, 7, 16, 0, tzinfo=UTC), 99.0, 100.0, 96.0, 98.0)
-    ah_plunge = _mk_bar(datetime(2026, 12, 7, 22, 0, tzinfo=UTC), 92.0, 92.0, 88.0, 88.0)
-    st_ah_only = evaluate_ssr_rule201_state(
-        [rth_normal, ah_plunge],
-        "AFTER_HOURS",
-        100.0,
-        -12.0,
-        now_utc=datetime(2026, 12, 7, 22, 5, tzinfo=UTC),
-    )
-    assert st_ah_only["ssr_triggered_today"] is False
-    assert st_ah_only["ssr_active"] is False
+    after = rule.NOW.replace(hour=22)
+    for drop, expected in (
+        (rule.OPEN, "active"),
+        (after, "clear"),
+        (rule.OPEN - timedelta(minutes=1), "clear"),
+    ):
+        scanner = ExtremeMoverScanner(data_client=rule.Bars(drop))
+        recent = {"ABC": [SimpleNamespace(timestamp=drop, low=89)]}
+        row = scanner._ssr_evidence(["ABC"], after, {"ABC": 100}, {}, False, recent)["ABC"]
+        assert row["ssr_status"] == expected
+        assert row["ssr_active_until_date"] == ("2025-12-02" if expected == "active" else None)
 
 
 def test_r2_p1_rule612_dollar_boundary_off_grid_and_untrusted_exempt_ignored() -> None:
@@ -633,31 +551,34 @@ def test_r2_p1_corrupt_ssr_ledger_fails_closed_merge_preserves_and_manifest_name
     # 1. Exact movers manifest filename: live_whole_market_movers_manifest.json
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
-        json.dumps({"ssr_active_symbols": {"CRSH": "2026-12-08"}, "entries": []}),
+        json.dumps({"ssr_active_symbols": {"CRSH": "2025-12-09"}, "entries": []}),
         encoding="utf-8",
     )
-    assert _lookup_mover_ssr_active(
-        tmp_path, "CRSH", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("CRSH", root=tmp_path, now=datetime(2025, 12, 9, 15, 0, tzinfo=UTC))
+        == "active"
     )
-    assert not _lookup_mover_ssr_active(
-        tmp_path, "CRSH", now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("CRSH", root=tmp_path, now=datetime(2025, 12, 10, 15, 0, tzinfo=UTC))
+        == "unknown"
     )
 
     # 2. Locked read-merge-write preserves sibling T+1 entries across separate writers.
     state_path = tmp_path / DEFAULT_SSR_STATE_FILENAME
-    t0 = date(2026, 12, 7)
-    t1 = date(2026, 12, 8)
+    t0 = date(2025, 12, 8)
+    t1 = date(2025, 12, 9)
     save_persisted_ssr_active_map(state_path, {"AAA": t1}, as_of_date=t0)
     save_persisted_ssr_active_map(state_path, {"BBB": t1}, as_of_date=t0)
     merged = load_persisted_ssr_active_map(state_path, as_of_date=t1)
     assert merged == {"AAA": t1, "BBB": t1}
 
-    # 3. Corrupt JSON raises SsrStateCorruptError and fails closed in lookup (True).
+    # 3. Corrupt JSON cannot establish a restriction or clearance.
     state_path.write_text("{corrupt-json", encoding="utf-8")
     with pytest.raises(SsrStateCorruptError):
         load_persisted_ssr_active_map(state_path, as_of_date=t1)
-    assert _lookup_mover_ssr_active(
-        tmp_path, "ANY_SHORT", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    assert (
+        resolve_ssr_status("ANY_SHORT", root=tmp_path, now=datetime(2025, 12, 9, 15, 0, tzinfo=UTC))
+        == "unknown"
     )
     with pytest.raises(SsrStateCorruptError):
         save_persisted_ssr_active_map(state_path, {"CCC": t1}, as_of_date=t0)
@@ -777,7 +698,8 @@ def test_r2_p1_passive_short_repeg_and_pyramid_addon_blocked_under_ssr(tmp_path:
     )
     assert outcome == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
     assert len(spy.replaced) == 0
-    assert lane.counters.get("ssr_short_entry_blocks") == 1
+    assert not lane.counters.get("ssr_short_entry_blocks")
+    assert repeg.completed and lane.counters["SSR_REPRICE_SKIPPED"] == 1
 
     # 2. House-money short pyramid add-on (collared IOC below NBB) -> BLOCKED under SSR!
     guard = Guard(
@@ -801,7 +723,9 @@ def test_r2_p1_passive_short_repeg_and_pyramid_addon_blocked_under_ssr(tmp_path:
         lane,
         guard,
         session="RTH",
-        now_utc=datetime(2026, 12, 7, 15, 0, tzinfo=UTC),
+        now_utc=rule.NOW,
+        quote_time=rule.NOW,
+        best_ask=Decimal("96.02"),
         quote_price=Decimal("96.00"),
         spread_bps=Decimal("2"),
         best_bid=Decimal("96.00"),
@@ -817,9 +741,9 @@ def test_r2_p1_passive_short_repeg_and_pyramid_addon_blocked_under_ssr(tmp_path:
 
 def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_path: Path) -> None:
     """P1 #7: Synthetic stop armed in EARLY (20:30 ET) rolls cleanly into OVERNIGHT (21:05 ET)."""
-    mon_2030_et = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)  # Mon 20:30 ET -> EARLY
-    mon_2105_et = datetime(2026, 12, 8, 2, 5, tzinfo=UTC)  # Mon 21:05 ET -> OVERNIGHT
-    tue_0355_et = datetime(2026, 12, 8, 8, 55, tzinfo=UTC)  # Tue 03:55 ET -> CLOSED pause
+    mon_2030_et = datetime(2025, 12, 9, 1, 30, tzinfo=UTC)  # Mon 20:30 ET -> EARLY
+    mon_2105_et = datetime(2025, 12, 9, 2, 5, tzinfo=UTC)  # Mon 21:05 ET -> OVERNIGHT
+    tue_0355_et = datetime(2025, 12, 9, 8, 55, tzinfo=UTC)  # Tue 03:55 ET -> CLOSED pause
 
     adapter = IbkrPaperAdapter(tmp_path, port=4002, client_id=202)
     transport = _StubIbkrTransport()
@@ -839,8 +763,13 @@ def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_pat
         session="EARLY",
         now_utc=mon_2030_et,
         client_order_id="cid-early-entry-roll",
+        best_bid=Decimal("140"),
+        best_ask=Decimal("140.02"),
+        quote_time=mon_2030_et,
     )
     assert entry["admitted"] is True
+    assert entry["ssr_tag"] == "SSR_STATUS_UNKNOWN"
+    assert adapter.counters["SSR_STATUS_UNKNOWN"] == 1
     assert entry["session"] == "EARLY"
     assert entry["venue"] == "EARLY"
 
@@ -898,49 +827,48 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     tmp_path: Path,
 ) -> None:
     """R3 P1 #1–#4: evidence_dir + fresh NBBO, exact Decimal -10%, malformed expiry, strict JSON."""
-    now_rth = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)  # Mon 10:00 ET RTH
-    t1 = date(2026, 12, 8)
+    now_rth = datetime(2025, 12, 8, 15, 0, tzinfo=UTC)  # Mon 10:00 ET RTH
+    t1 = date(2025, 12, 9)
 
     # 1. Exact Decimal -10.0% check (90.0 / 100.0) without IEEE-754 drift when bars are empty.
-    st_exact = evaluate_ssr_rule201_state(
-        [], "RTH", 100.0, -9.999999999999998, now_utc=now_rth, current_price=90.0
-    )
-    assert st_exact["ssr_active"] is True
-    assert st_exact["ssr_triggered_today"] is True
+    snapshot = {"AAPL": {"latest_trade_timestamp_utc": now_rth.isoformat(), "last_price": 90}}
+    st_exact = ExtremeMoverScanner()._ssr_evidence(
+        ["AAPL"], now_rth, {"AAPL": 100}, {}, False, snapshots=snapshot
+    )["AAPL"]
+    assert resolve_ssr_status("AAPL", root=None, now=now_rth, row=st_exact) == "active"
 
-    # 2. Malformed expiry fails closed unconditionally even without ssr_active bool;
-    #    2-hop _source_row cycle terminates; valid expired outer row skips stale _source_row.
-    assert is_row_ssr_active({"ssr_active_until_date": "bad-date"}, symbol="AAPL", now_utc=now_rth)
-    assert is_row_ssr_active(
-        {"ssr_active_until_date": "2026-12-16GARBAGE"}, symbol="AAPL", now_utc=now_rth
-    )
+    # 2. An unreadable expiry is unknown, never an affirmative active or clear.
+    for raw in ("bad-date", "2025-12-16GARBAGE"):
+        row = {"ssr_active_until_date": raw}
+        assert not is_row_ssr_active(row, symbol="AAPL", now_utc=now_rth)
+        assert resolve_ssr_status("AAPL", row=row, now=now_rth, root=None) == "unknown"
     row_a: dict[str, Any] = {"symbol": "AAPL"}
     row_b: dict[str, Any] = {"symbol": "AAPL", "_source_row": row_a}
     row_a["_source_row"] = row_b
     assert not is_row_ssr_active(row_a, symbol="AAPL", now_utc=now_rth)
 
-    dec9 = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    dec10 = datetime(2025, 12, 10, 15, 0, tzinfo=UTC)
     outer_expired = {
-        "ssr_active_until_date": "2026-12-08",
+        "ssr_active_until_date": "2025-12-09",
         "_source_row": {"ssr_active": True},
     }
-    assert not is_row_ssr_active(outer_expired, symbol="AAPL", now_utc=dec9)
+    assert not is_row_ssr_active(outer_expired, symbol="AAPL", now_utc=dec10)
     assert is_row_ssr_active(
         outer_expired,
         symbol="AAPL",
-        ssr_active_until_by_symbol={"AAPL": "2026-12-10"},
-        now_utc=dec9,
+        ssr_active_until_by_symbol={"AAPL": "2025-12-11"},
+        now_utc=dec10,
     )
 
     # 3. Strict corrupt-ledger parsing rejects duplicate keys, case duplicates, empty keys, garbage.
     bad_payloads = [
-        '{"symbols": {"AAPL": "2026-12-16", "AAPL": "2026-12-01"}}',
-        '{"symbols": {"aapl": "2026-12-16", "AAPL": "2026-12-16"}}',
-        '{"symbols": {"": "2026-12-16"}}',
-        '{"symbols": {"MSFT": "2026-12-16GARBAGE"}}',
+        '{"symbols": {"AAPL": "2025-12-16", "AAPL": "2025-12-01"}}',
+        '{"symbols": {"aapl": "2025-12-16", "AAPL": "2025-12-16"}}',
+        '{"symbols": {"": "2025-12-16"}}',
+        '{"symbols": {"MSFT": "2025-12-16GARBAGE"}}',
         (
-            '{"symbols": {"AAPL": "2026-12-16", "AAPL": "2026-12-01", '
-            '"": "2026-12-16", "MSFT": "2026-12-16GARBAGE"}}'
+            '{"symbols": {"AAPL": "2025-12-16", "AAPL": "2025-12-01", '
+            '"": "2025-12-16", "MSFT": "2025-12-16GARBAGE"}}'
         ),
     ]
     for idx, raw_json in enumerate(bad_payloads):
@@ -956,7 +884,7 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     live_dir.mkdir()
     shared_ev_dir.mkdir()
     save_persisted_ssr_active_map(
-        shared_ev_dir / DEFAULT_SSR_STATE_FILENAME, {"NVDA": t1}, as_of_date=date(2026, 12, 7)
+        shared_ev_dir / DEFAULT_SSR_STATE_FILENAME, {"NVDA": t1}, as_of_date=date(2025, 12, 8)
     )
 
     class _MiniBroker:
@@ -1002,7 +930,7 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
         initial_limit_price=Decimal("96.05"),
         current_limit_price=Decimal("96.05"),
         hard_limit_price=Decimal("95.80"),
-        max_repegs=1,
+        max_repegs=3,
         cadence_secs=0.0,
         last_repeg_mono=0.0,
         ssr_active=False,  # Deliberately False; must be discovered via shared evidence_dir!
@@ -1016,9 +944,9 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
         now_utc=now_rth,
         evidence_dir=shared_ev_dir,
     )
-    assert outcome == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+    assert outcome == "SSR_NO_QUOTE"
     assert len(broker.replaced) == 0
-    assert lane.counters.get("ssr_short_entry_blocks") == 1
+    assert lane.counters.get("SSR_REPRICE_SKIPPED") == 1
 
     # 5. R4 P1 #1: Missing quote.timestamp under active SSR fails closed (even at $95 bid);
     #    fresh quote.timestamp with passive limit strictly above NBB ($95.80 > $95.01) admits!
@@ -1045,7 +973,7 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
         now_utc=now_rth,
         evidence_dir=shared_ev_dir,
     )
-    assert outcome_missing_ts == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+    assert outcome_missing_ts == "SSR_NO_QUOTE"
     assert len(broker.replaced) == 0
 
     outcome_fresh_passive = reconcile_pending_entry_repeg(
@@ -1062,24 +990,25 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
 
     # 6. R4 P1 #2: _merge_ssr_until_value never truncates [:10] or lets valid date overwrite
     #    a malformed fail-closed entry; non-string values escalate to CORRUPT.
-    merged_bad = _merge_ssr_until_value(None, "2026-12-01bad", treat_empty_as_corrupt=True)
-    assert merged_bad == "2026-12-01bad"
-    assert is_row_ssr_active(
-        None, symbol="NVDA", ssr_active_until_by_symbol={"NVDA": merged_bad}, now_utc=now_rth
+    merged_bad = _merge_ssr_until_value(None, "2025-12-01bad", treat_empty_as_corrupt=True)
+    assert merged_bad == "2025-12-01bad"
+    assert (
+        resolve_ssr_status("NVDA", symbols={"NVDA": merged_bad}, now=now_rth, root=None)
+        == "unknown"
     )
     assert (
-        _merge_ssr_until_value(merged_bad, "2026-12-01", treat_empty_as_corrupt=True)
-        == "2026-12-01bad"
+        _merge_ssr_until_value(merged_bad, "2025-12-01", treat_empty_as_corrupt=True)
+        == "2025-12-01bad"
     )
     assert (
-        _merge_ssr_until_value("2026-12-01", "2026-12-01bad", treat_empty_as_corrupt=True)
-        == "2026-12-01bad"
+        _merge_ssr_until_value("2025-12-01", "2025-12-01bad", treat_empty_as_corrupt=True)
+        == "2025-12-01bad"
     )
     assert _merge_ssr_until_value(None, 12345, treat_empty_as_corrupt=True) == "CORRUPT"
     assert _merge_ssr_until_value(None, "", treat_empty_as_corrupt=True) == "CORRUPT"
 
     # 7. R5 P1: Explicit "ssr_active_symbols": null / non-mapping fails closed in BOTH
-    #    run_execution manifest collection AND _lookup_mover_ssr_active, while absent key stays ok.
+    #    run_execution manifest collection and symbol lookup.
     assert _collect_manifest_ssr_active_symbols({"entries": []}, persisted_ssr_map={}) == (
         {},
         False,
@@ -1091,21 +1020,21 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
         {"ssr_active_symbols": ["NVDA"]}, persisted_ssr_map={}
     ) == ({}, True)
     assert _collect_manifest_ssr_active_symbols(
-        {"ssr_active_symbols": {"NVDA": "2026-12-01bad"}}, persisted_ssr_map={}
-    ) == ({"NVDA": "2026-12-01bad"}, False)
+        {"ssr_active_symbols": {"NVDA": "2025-12-01bad"}}, persisted_ssr_map={}
+    ) == ({"NVDA": "2025-12-01bad"}, False)
 
     movers_dir = tmp_path / "r5_movers_check"
     movers_dir.mkdir()
     m_path = movers_dir / "live_whole_market_movers_manifest.json"
-    # Absent ssr_active_symbols key -> backward-compatible False.
+    # An absent active map cannot clear a short.
     m_path.write_text(json.dumps({"entries": []}), encoding="utf-8")
-    assert not _lookup_mover_ssr_active(movers_dir, "NVDA", now_utc=now_rth)
-    # Explicit null / non-mapping / per-symbol null -> fail closed True.
+    assert resolve_ssr_status("NVDA", root=movers_dir, now=now_rth) == "unknown"
+    # Malformed inputs also leave the status unknown.
     for bad_manifest in (
         {"ssr_active_symbols": None, "entries": []},
         {"ssr_active_symbols": ["NVDA"], "entries": []},
         {"ssr_active_symbols": {"NVDA": None}, "entries": []},
-        {"ssr_active_symbols": {"": "2026-12-08"}, "entries": []},
+        {"ssr_active_symbols": {"": "2025-12-09"}, "entries": []},
     ):
         m_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
-        assert _lookup_mover_ssr_active(movers_dir, "NVDA", now_utc=now_rth) is True
+        assert resolve_ssr_status("NVDA", root=movers_dir, now=now_rth) == "unknown"

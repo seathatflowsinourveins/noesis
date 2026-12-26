@@ -523,6 +523,7 @@ def test_grader_blocked_duplicate_all_losses_and_window() -> None:
         assert row["reversal_timing"]["paired_2m_late_control_edge_bps"] == "100.00"
 
 
+@pytest.mark.usefixtures("last_closes_in_time")
 def test_overnight_nested_scanner_presets(tmp_path, monkeypatch):
     monkeypatch.setattr(scanner, "_load_persymbol_mtf_playback_lookup", lambda *a, **kw: {})
     monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **kw: ({}, {}))

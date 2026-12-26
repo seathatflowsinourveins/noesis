@@ -786,6 +786,7 @@ def build_nautilus_ibkr_order(
     is_exit: bool = False,
     client_id: int = IBKR_NATIVE_CLIENT_ID,
     ts_init_ns: int | None = None,
+    ssr_unknown: bool = False,
 ) -> LimitOrder | StopLimitOrder | StopMarketOrder:
     """Build a native NautilusTrader v2 order enforcing the session venue & outsideRth rules."""
     if not contract.admitted:
@@ -816,6 +817,8 @@ def build_nautilus_ibkr_order(
     nt_tif = TimeInForce.GTC if (is_exit and contract.ibkr_session == "RTH") else TimeInForce.DAY
     ts_ns = ts_init_ns if ts_init_ns is not None else int(datetime.now(UTC).timestamp() * 1e9)
     tags = contract.format_nautilus_tags(is_exit=is_exit)
+    if ssr_unknown and side == "SHORT" and not is_exit:
+        tags.append("SSR_STATUS_UNKNOWN")
     if contract.omit_outside_rth and any("outsideRth" in t or "outside_rth" in t for t in tags):
         raise ValueError(
             "Invariant violation: outsideRth must be omitted when omit_outside_rth=True"
@@ -2745,6 +2748,16 @@ def _deterministic_ibkr_cid(
     return f"ibkr-{role.lower()}-{digest}"
 
 
+_NATR_COLUMNS = {
+    "natr_status": "VARCHAR",
+    "natr_valid_bars": "INTEGER",
+    "natr_invalid_bars": "INTEGER",
+    "natr_gaps": "INTEGER",
+    "natr_cause": "VARCHAR",
+    "natr_width_source": "VARCHAR",
+}
+
+
 class IbkrNativePaperSubmitter:
     """Fail-closed native IBKR :4002 paper submitter backed by NautilusTrader 2.0.0rc10.
 
@@ -2947,6 +2960,10 @@ class IbkrNativePaperSubmitter:
                 "ALTER TABLE ibkr_paper_orders "
                 "ADD COLUMN IF NOT EXISTS reverse_scan_decision VARCHAR"
             )
+            for column, sql_type in _NATR_COLUMNS.items():
+                conn.execute(
+                    f"ALTER TABLE ibkr_paper_orders ADD COLUMN IF NOT EXISTS {column} {sql_type}"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ibkr_paper_executions (
@@ -2976,7 +2993,8 @@ class IbkrNativePaperSubmitter:
                 "venue, order_type, limit_price, stop_price, is_exit, status, "
                 "protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc, "
                 "COALESCE(filled_qty, 0.0), stop_limit_price, COALESCE(limit_collar_bps, 50.0), "
-                "parent_entry_cid, reverse_scan_decision "
+                "parent_entry_cid, reverse_scan_decision, natr_status, natr_valid_bars, "
+                "natr_invalid_bars, natr_gaps, natr_cause, natr_width_source "
                 "FROM ibkr_paper_orders"
             ).fetchall():
                 self._orders_by_cid[str(row[0])] = {
@@ -2996,6 +3014,7 @@ class IbkrNativePaperSubmitter:
                     "limit_collar_bps": float(row[19] if row[19] is not None else 50.0),
                     "parent_entry_cid": str(row[20]) if row[20] else None,
                     "reverse_scan_decision": json.loads(row[21]) if row[21] else None,
+                    **dict(zip(_NATR_COLUMNS, row[22:], strict=True)),
                     "is_exit": bool(row[11]),
                     "status": str(row[12]),
                     "protective_exit_mechanism": str(row[13]),
@@ -3055,9 +3074,11 @@ class IbkrNativePaperSubmitter:
                     venue, order_type, limit_price, stop_price, is_exit, status,
                     protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc,
                     filled_qty, stop_limit_price, limit_collar_bps, parent_entry_cid,
-                    reverse_scan_decision
+                    reverse_scan_decision, natr_status, natr_valid_bars, natr_invalid_bars,
+                    natr_gaps, natr_cause, natr_width_source
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?
                 )
                 """,
                 [
@@ -3092,6 +3113,7 @@ class IbkrNativePaperSubmitter:
                     json.dumps(rec["reverse_scan_decision"])
                     if rec.get("reverse_scan_decision")
                     else None,
+                    *(rec.get(key) for key in _NATR_COLUMNS),
                 ],
             )
 
@@ -5060,6 +5082,8 @@ class IbkrNativePaperSubmitter:
         trailing_schedule: str = "baseline",
         limit_collar_bps: float = 50.0,
         reverse_scan_decision: Mapping[str, Any] | None = None,
+        natr_observation: Mapping[str, Any] | None = None,
+        ssr_unknown: bool = False,
     ) -> dict[str, Any]:
         """Submit a guarded IBKR paper entry + executable protection via NautilusTrader adapter."""
         validate_ibkr_paper_endpoint(
@@ -5233,6 +5257,7 @@ class IbkrNativePaperSubmitter:
                 limit_price=limit_price,
                 order_type="LIMIT",
                 is_exit=False,
+                ssr_unknown=ssr_unknown,
                 client_id=self.client_id,
                 ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
             )
@@ -5450,6 +5475,7 @@ class IbkrNativePaperSubmitter:
                 "ats_destination": contract.ats_destination,
                 "origin": origin,
                 "reverse_scan_decision": reverse_scan_decision,
+                **{key: natr_observation.get(key) for key in _NATR_COLUMNS if natr_observation},
                 "trailing_schedule": trailing_schedule,
                 "order_type": "LIMIT",
                 "entry_order_type": "LIMIT",

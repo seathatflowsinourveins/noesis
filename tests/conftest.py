@@ -171,6 +171,26 @@ def no_live_broker_access(monkeypatch: pytest.MonkeyPatch) -> Iterator[LiveBroke
         )
 
 
+@pytest.fixture
+def last_closes_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt in for a scan between 20:00 and 21:00 New York whose fakes answer at once.
+
+    A real request gives the background answers a head start. An instant fake does not, so
+    without this the test would depend on which thread runs first.
+    """
+    from tests.last_close_support import join_last_closes
+
+    from tier0_sota.live.scanner import ExtremeMoverScanner
+
+    request = ExtremeMoverScanner._request_last_closes
+
+    def answered(self: ExtremeMoverScanner, *args: Any) -> None:
+        request(self, *args)
+        join_last_closes()
+
+    monkeypatch.setattr(ExtremeMoverScanner, "_request_last_closes", answered)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_workstation_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never share the workstation's data root, state root, Optuna DB or DuckDB spill directory.

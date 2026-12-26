@@ -147,6 +147,40 @@ def test_sic_to_11_gics_subthemes_direct_etfs_and_unmapped_retained() -> None:
 
 
 def test_polars_duckdb_exact_parity_and_zero_truncation_2000_symbols() -> None:
+    # Filling a missing volume must move the observation's source with it.
+    rows_by_source = [
+        {"symbol": "MIN", "tod_rvol": None},
+        {"symbol": "MIN", "rvol": 3.5},
+        {"symbol": "MIN", "tod_rvol": 9.0},
+        {"symbol": "DAY", "volume_breakpoint": {"tod_rvol": 3.5}, "rvol": 10.0},
+        {"symbol": "DAY", "rvol": 5.0},
+        {"symbol": "NONE"},
+        {"symbol": "ZERO"},
+        {"symbol": "ZERO", "tod_rvol": 0.0, "rvol": 4.0},
+    ]
+    reference = ranker.compute_all_market_5pillar_polars(rows_by_source)
+    assert not ranker._is_valid_ranked_parquet(
+        reference.with_columns(pl.lit("other").alias("tod_rvol_source"))
+    )
+    assert {
+        sym: (value, source)
+        for sym, value, source in reference.select(
+            "symbol", "tod_rvol", "tod_rvol_source"
+        ).iter_rows()
+    } == {
+        "MIN": (3.5, "same_session_minutes"),
+        "DAY": (3.5, "time_of_day"),
+        "NONE": (0.0, "unknown"),
+        "ZERO": (0.0, "time_of_day"),
+    }
+    for engine in (
+        ranker.compute_all_market_5pillar_polars,
+        ranker.compute_all_market_5pillar_duckdb,
+    ):
+        assert ranker.compute_polars_duckdb_max_abs_diff(reference, engine(reference)) < 1e-9
+        alternate = engine(reference.with_columns(pl.lit("unknown").alias("tod_rvol_source")))
+        assert alternate.drop("tod_rvol_source").equals(reference.drop("tod_rvol_source"))
+
     sics = [
         "3674",
         "7372",
