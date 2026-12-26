@@ -8,6 +8,9 @@ real falsification dossier and Stage-4 drill manifest.
 
 from __future__ import annotations
 
+import ast
+import asyncio
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -16,20 +19,30 @@ import json
 import math
 import os
 import shutil
+import signal
+import socket
+import subprocess
+import sys
 import tempfile
+import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import duckdb
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
+from tests import test_live_tiers as tiers
 
 from tier0_sota import provenance as prov
-from tier0_sota.live import merit
+from tier0_sota.live import execution, merit
 from tier0_sota.live.merit import (
     CAPITAL_LADDER,
     LIVE_PROMOTION_MERIT_SCHEMA,
@@ -4123,3 +4136,1184 @@ def test_demoted_short_leg_counts_only_rows_decided_after_its_demotion(tmp_path:
         "NONE",
     )
     assert merit.live_entry_leg_merit(again, record, "SHORT", now_utc=moment, thresholds=SMALL)
+
+
+# --- Item 1643: Key A is calculated once per scan, in a process of its own, with the lock free ----
+
+_REAL_APART = execution._evaluate_promotion_apart
+_NOT_CALCULATED = execution.HOLD_LIVE_MERIT_NOT_CALCULATED
+_MOVERS = ("AAPL", "MSFT", "AMZN", "META", "GOOG")
+_STATE_FILE = execution.LIVE_PROMOTION_STATE_FILENAME
+_EVIDENCE_FILE = execution.LIVE_PROMOTION_EVIDENCE_FILENAME
+
+
+def _until(condition: Callable[[], Any], secs: float = 10.0) -> bool:
+    limit = time.monotonic() + secs
+    while not condition():
+        if time.monotonic() > limit:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+def _new_scan(root: Path, *movers: str, session: str = "RTH") -> str:
+    doc = tiers._scan_with_movers(*(movers or ("NVDA",)))
+    doc["entries"] = [row | {"session": session} for row in doc["entries"]] if movers else []
+    path = root / "manifests" / tiers._SCAN_MANIFEST
+    path.parent.mkdir(parents=True, exist_ok=True)
+    scratch = path.with_suffix(".new")
+    scratch.write_text(json.dumps(doc), encoding="utf-8")
+    os.replace(scratch, path)
+    return str(doc["generated_at_utc"])
+
+
+class _KeyA:
+    """Stands in for the calculation process and records who asked, when and how many at once."""
+
+    def __init__(self, answer: Any = None) -> None:
+        self.answer = answer
+        self.threads: list[str] = []
+        self.active = self.most = 0
+        self.gate = threading.Event()
+        self.gate.set()
+
+    def __call__(self, _running: dict[str, Any], evidence_dir: Path, **asked: Any) -> Any:
+        self.threads.append(threading.current_thread().name)
+        self.active += 1
+        self.most = max(self.most, self.active)
+        try:
+            assert self.gate.wait(30)
+            if self.answer is not None:
+                return self.answer(evidence_dir, **asked)
+            return merit.evaluate_promotion_state_with_freshness(evidence_dir, **asked)
+        finally:
+            self.active -= 1
+
+
+def _supervise(
+    root: Path,
+    key_a: Any,
+    script: dict[int, Callable[[SimpleNamespace], Any]],
+    *,
+    movers: tuple[str, ...] = _MOVERS,
+    opt_in: bool = False,
+    sim: Any = None,
+    ticks: int = 0,
+    constants: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> SimpleNamespace:
+    """The live supervisor over a fresh scan of ``movers``; every ``script`` step is a tick."""
+    _new_scan(root, *movers, session=kwargs.get("session", "RTH"))
+    (root / "manifests" / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+    options: dict[str, Any] = {"session": "RTH"} | kwargs
+    return tiers._run_p3_supervisor(
+        root,
+        tiers._live_sim(session="RTH") if sim is None else sim,
+        ticks=ticks or max(script, default=0) + 2,
+        script=script,
+        constants={
+            "_evaluate_promotion_apart": key_a,
+            "_verified_live_tier3_opt_in": lambda: opt_in,
+            **(constants or {}),
+        },
+        **options,
+    )
+
+
+def _holds(run: SimpleNamespace) -> list[dict[str, str]]:
+    """``entry_holds`` of every status written, without repeats."""
+    seen = [doc["entry_holds"] for doc in run.drive.docs[tiers._EXECUTION_STATUS]]
+    return [doc for index, doc in enumerate(seen) if index == 0 or doc != seen[index - 1]]
+
+
+def _small_thresholds(monkeypatch: pytest.MonkeyPatch) -> None:
+    configured = merit._configured
+    monkeypatch.setattr(merit, "_configured", lambda t: SMALL if t is None else configured(t))
+
+
+def _long_earned(root: Path, *, state: dict[str, Any] | None = None) -> tuple[Path, Path]:
+    """Evidence on which LONG alone earns Key A now, and a state that never saw a demotion."""
+    now = datetime.now(UTC)
+    plan = _base_plan(before=now)
+    plan["dossier"], plan["live"] = _dossier(long_pass=True, short_pass=False), None
+    evidence_dir = _write_plan(root, plan, now=now)
+    live_dir = root / "live" / "manifests"
+    live_dir.mkdir(parents=True)
+    state = state or merit.initial_promotion_state(now_utc=now - timedelta(days=30))
+    (live_dir / _STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+    (live_dir / _EVIDENCE_FILE).write_text(json.dumps(QUIET | {"as_of_utc": now.isoformat()}))
+    return evidence_dir, live_dir
+
+
+def _long_lapsed(root: Path) -> tuple[Path, Path]:
+    """The same evidence after a promotion, with a dossier that no longer passes."""
+    evidence_dir, live_dir = _long_earned(root)
+    earned, detail = execution.evaluate_live_tier3_leg_merit(evidence_dir, live_dir, "LONG")
+    assert earned is True and detail["state"]["legs"]["LONG"]["status"] == "PROMOTED"
+    (live_dir / _STATE_FILE).write_text(json.dumps(detail["state"]), encoding="utf-8")
+    dossier = _dossier(long_pass=False, short_pass=False)
+    dossier["generated_at_utc"] = datetime.now(UTC).isoformat()
+    (evidence_dir / merit.DOSSIER_FILE).write_text(json.dumps(dossier), encoding="utf-8")
+    return evidence_dir, live_dir
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+def test_scan_merit_is_calculated_once_per_scan_and_never_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Five names and two legs share one calculation, and only its own thread ever makes one."""
+    persisted_by: list[str] = []
+    calculated_by: list[str] = []
+    persist, compute = merit.persist_promotion_state_locked, merit.compute_live_promotion_merit
+
+    def count(*args: Any, **kwargs: Any) -> Any:
+        calculated_by.append(threading.current_thread().name)
+        return compute(*args, **kwargs)
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        persisted_by.append(threading.current_thread().name)
+        return persist(*args, **kwargs)
+
+    monkeypatch.setattr(merit, "persist_promotion_state_locked", spy)
+    _small_thresholds(monkeypatch)
+    _long_lapsed(tmp_path)
+    monkeypatch.setattr(merit, "compute_live_promotion_merit", count)
+    key_a = _KeyA()
+    scans: list[str] = []
+
+    def finished(_ctx: Any) -> None:
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+        assert len(key_a.threads) == len(scans) + 1
+
+    def rescan(ctx: Any) -> None:
+        finished(ctx)
+        scans.append(_new_scan(tmp_path, *_MOVERS))
+
+    # Between a finished calculation and the next scan come ticks that must not start another.
+    script = {3: finished, 7: rescan, 9: finished, 13: rescan, 15: finished, 19: rescan}
+    run = _supervise(tmp_path, key_a, script | {21: finished}, ticks=26)
+    assert len(key_a.threads) == 4 and key_a.most == 1  # one per scan, none per name, leg or tick
+    assert len(calculated_by) == 4 and len(persisted_by) == 1
+    assert all("run_scan_merit" in name for name in calculated_by + persisted_by)
+    assert run.status["supervision_faults"]["reconcile"] == 0
+    # And by the text: nothing else in the module calls the leg's evaluation or its two parts.
+    tree = ast.parse(Path(execution.__file__).read_text(encoding="utf-8"))
+    callers: dict[str, set[str]] = {}
+
+    def visit(node: ast.AST, inside: tuple[str, ...]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Name | ast.Attribute):
+                name = child.id if isinstance(child, ast.Name) else child.attr
+                callers.setdefault(name, set()).add(".".join(inside))
+            deeper = isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+            visit(child, (*inside, child.name) if deeper else inside)
+
+    visit(tree, ())
+    worker, leg = "run_execution.run_scan_merit", "evaluate_live_tier3_leg_merit"
+    assert callers[leg] == {worker}
+    assert callers["_evaluate_promotion_apart"] == {worker}
+    assert callers["evaluate_promotion_state_with_freshness"] == {leg}
+    assert callers["persist_promotion_state_locked"] == {leg}
+    assert callers["run_scan_merit"] == {"run_execution.start_scan_merit"}
+    assert "compute_live_promotion_merit" not in callers
+
+
+def _many_rows(evidence_dir: Path, times: int) -> None:
+    """Multiply the rows of the first paper ledger; each copy has its own order ids."""
+    ledger = evidence_dir / PAPER_FILES[0]
+    with duckdb.connect(str(ledger)) as db:
+        for table, ids in (
+            ("paper_tca_fills", ("execution_id", "entry_client_order_id")),
+            ("paper_entry_decisions", ("client_order_id",)),
+        ):
+            copies = ", ".join(f"{name} || '-' || r AS {name}" for name in ids)
+            db.execute(
+                f"INSERT INTO {table} SELECT * REPLACE ({copies}) "  # noqa: S608
+                f"FROM {table}, range({times}) AS copy(r)".replace("*", f"{table}.*", 1)
+            )
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize("case", ["blocks_for_15_s", "real_on_96000_entries"])
+def test_prices_exits_and_stop_coverage_go_on_while_key_a_is_calculated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The trading lead's case. Five names after one scan; the price falls through a held stop.
+
+    ``HELD`` prints fifty times a second and ``QUIET`` never prints: its price comes by request.
+    The loop ticks once a second as it does in the program. The calculation either blocks for
+    15 s or is the real one, in its own process, over far larger ledgers.
+    """
+    blocks = case == "blocks_for_15_s"
+    if not blocks:
+        now = datetime.now(UTC)
+        plan = _base_plan(before=now) | {"live": None}  # the supervisor's own ledger goes there
+        _many_rows(_write_plan(tmp_path, plan, now=now), 6000)
+    monkeypatch.setattr(
+        tiers,
+        "futures_wait",
+        lambda futures, timeout=None, return_when="", _wait=tiers.futures_wait: _wait(
+            futures, timeout=1.0 if timeout == 0.005 else timeout, return_when=return_when
+        ),
+    )
+    blocked: list[float] = []
+
+    def calculate(running: Any, evidence_dir: Path, **asked: Any) -> Any:
+        blocked.append(time.monotonic())
+        try:
+            if not blocks:
+                return _REAL_APART(running, evidence_dir, **asked)
+            time.sleep(15.0)
+            return merit.evaluate_promotion_state_with_freshness(evidence_dir, **asked)
+        finally:
+            blocked.append(time.monotonic())
+
+    checks: list[tuple[str, float]] = []  # symbol, checked at
+    waits: list[float] = []  # from when a trade was due until its handler was done
+    drive_price, cover = execution.drive_guard_price, execution.ensure_native_protective_stops
+    covered: list[float] = []
+
+    def check(guard: Any, price: Any, *args: Any, **kwargs: Any) -> Any:
+        result = drive_price(guard, price, *args, **kwargs)
+        checks.append((guard.symbol, time.monotonic()))
+        return result
+
+    def coverage(*args: Any, **kwargs: Any) -> Any:
+        covered.append(time.monotonic())
+        return cover(*args, **kwargs)
+
+    sim = tiers._live_sim(session="PRE_MARKET")
+    for symbol in ("HELD", "QUIET"):
+        sim.set_price(symbol, "100")
+        sim.open_position(symbol, 10, "100")
+    rest = tiers._LatestTrades()
+    fell: list[float] = []
+    exits: dict[str, float] = {}
+    done = threading.Event()
+
+    def price() -> float:
+        return 90.0 if fell else 100.0
+
+    async def tape(deliver: Any) -> None:
+        start, count = time.monotonic(), 0
+        while len(blocked) < 2 or set(exits) != {"HELD", "QUIET"}:
+            due = start + count * 0.02  # on schedule: a trade that waits makes the next one wait
+            await asyncio.sleep(max(0.0, due - time.monotonic()))
+            stamp = datetime.now(UTC)
+            if count == (250 if blocks else 50):
+                sim.set_price("HELD", "90")
+                sim.set_price("QUIET", "90")
+                fell.append(time.monotonic())
+            rest.latest["QUIET"] = SimpleNamespace(price=price(), timestamp=stamp)
+            await deliver(SimpleNamespace(symbol="HELD", price=price(), timestamp=stamp))
+            waits.append(time.monotonic() - due)
+            for call in sim.calls("submit_order"):
+                if fell and call.payload["side"] == "sell":
+                    exits.setdefault(call.payload["symbol"], time.monotonic())
+            count += 1
+        done.set()
+
+    def start(ctx: SimpleNamespace) -> None:
+        assert _until(lambda: bool(blocked))
+        rest.latest["QUIET"] = SimpleNamespace(price=100.0, timestamp=datetime.now(UTC))
+        threading.Thread(target=lambda: asyncio.run(tape(ctx.sip.callback)), daemon=True).start()
+
+    run = _supervise(
+        tmp_path,
+        calculate,
+        {3: start},
+        sim=sim,
+        session="PRE_MARKET",
+        data_client=rest,
+        cadence=2.0,
+        until=lambda: done.is_set() and len(blocked) == 2,
+        deadline=60.0,
+        constants={"drive_guard_price": check, "ensure_native_protective_stops": coverage},
+    )
+    waits.sort()
+    assert len(blocked) == 2 and len(waits) > (600 if blocks else 100)
+    assert waits[int(len(waits) * 0.99)] <= 1.0 and waits[-1] <= 2.0, waits[-5:]
+    assert exits["HELD"] - fell[0] <= 2.0 and exits["QUIET"] - fell[0] <= 4.0
+    assert not blocks or max(exits.values()) < blocked[1]  # both while it was still blocked
+    asked = [blocked[0], *(at for symbol, at in checks if symbol == "QUIET" and at < fell[0])]
+    assert max(b - a for a, b in zip(asked, [*asked[1:], fell[0]], strict=True)) <= 3.5
+    during = [at for at in covered if blocked[0] <= at <= blocked[1]]
+    assert max(b - a for a, b in zip(during, during[1:], strict=False)) <= 3.5
+    assert during[0] - blocked[0] <= 3.5 and blocked[1] - during[-1] <= 3.5
+    assert run.status["supervision_faults"]["process"] == 0
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+def test_a_calculation_longer_than_the_scan_interval_never_serves_the_next_scan(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One at a time, the newest scan next, and a scan replaced meanwhile is never calculated."""
+    key_a = _KeyA()
+    key_a.gate.clear()
+    asked: list[tuple[int, int]] = []
+
+    def rescan(_ctx: Any) -> None:
+        assert _until(lambda: key_a.active == 1)
+        _new_scan(tmp_path, *_MOVERS)
+
+    def note(_ctx: Any) -> None:
+        asked.append((len(key_a.threads), key_a.active))
+
+    def release(_ctx: Any) -> None:
+        key_a.gate.set()
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+
+    script: dict[int, Callable[[SimpleNamespace], Any]] = {
+        3: rescan,
+        5: note,
+        6: rescan,
+        8: note,
+        9: release,
+        11: note,
+    }
+    run = _supervise(tmp_path, key_a, script, opt_in=True, ticks=16)
+    assert asked == [(1, 1), (1, 1), (2, 0)] or asked == [(1, 1), (1, 1), (2, 1)]
+    assert len(key_a.threads) == 2 and key_a.most == 1  # the first scan and the third
+    assert _holds(run)[-1] == dict.fromkeys(sorted(_MOVERS), _NOT_CALCULATED)
+    assert run.farm.lanes[tiers._LIVE_ACCOUNT].trading_client.mutating_call_count == 0
+
+
+def _program(body: str) -> str:
+    return "import json, os, sys, time\nasked = json.load(sys.stdin)\n" + body
+
+
+_ASKED_AT = datetime(2026, 12, 15, 15, 0, tzinfo=UTC)
+_MALFORMED: dict[str, str] = {
+    "exit_code": "sys.exit('no memory')",
+    "nothing": "",
+    "not_json": "print('[{')",
+    "null": "print('null')",
+    "two_empty": "print('[{}, {}]')",
+    "cut_short": "print(answer[: len(answer) // 2])",
+    "record_edited": "print(answer.replace('EVIDENCE', 'EVIDENCY').replace('MISSING', 'PRESENT'))",
+    "other_prior": "print(json.dumps([state, record | {'prior_state_sha256': None}]))",
+    "leg_missing": "state['legs'].pop('SHORT'); print(json.dumps([state, record]))",
+    "leg_status": "state['legs']['LONG']['status'] = 'YES'; print(json.dumps([state, record]))",
+}
+
+
+@pytest.mark.parametrize("case", ["sound", "other_time", *_MALFORMED])
+def test_only_a_sound_answer_to_the_question_is_taken_from_the_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    prior = merit.initial_promotion_state(now_utc=_ASKED_AT - timedelta(days=9))
+    asked: dict[str, Any] = {"prior_state": prior, "live_evidence": None, "now_utc": _ASKED_AT}
+    told: dict[str, Any] = asked | (
+        {"now_utc": _ASKED_AT - timedelta(minutes=1)} if case == "other_time" else {}
+    )
+    answer = merit.evaluate_promotion_state_with_freshness(tmp_path, **told)
+    say = _MALFORMED.get(case, "print(answer)")
+    program = _program(
+        f"answer = {json.dumps(answer)!r}\nstate, record = json.loads(answer)\n{say}"
+    )
+    monkeypatch.setattr(execution, "_PROMOTION_PROCESS", program)
+    running: dict[str, Any] = {}
+    if case == "sound":
+        assert _REAL_APART(running, tmp_path, **asked) == answer
+    elif case == "exit_code":
+        with pytest.raises(RuntimeError, match="exit 1: no memory") as failed:
+            _REAL_APART(running, tmp_path, **asked)
+        assert failed.type is RuntimeError  # only code 3 means memory or room
+    else:
+        with pytest.raises((RuntimeError, ValueError, TypeError, KeyError)):
+            _REAL_APART(running, tmp_path, **asked)
+    assert running["child"].returncode is not None
+
+
+def test_the_process_gives_the_answer_of_a_direct_call(passing_dir: Path) -> None:
+    earned = merit.initial_promotion_state(now_utc=NOW - timedelta(days=30))
+    live = QUIET | {"as_of_utc": NOW.isoformat()}
+    for prior, evidence in ((earned, live), (earned, None), (None, None)):
+        asked: dict[str, Any] = {"prior_state": prior, "live_evidence": evidence, "now_utc": NOW}
+        direct = merit.evaluate_promotion_state_with_freshness(passing_dir, **asked)
+        assert _REAL_APART({}, passing_dir, **asked) == direct
+
+
+_WATCHED = """
+import os, sys
+written = []
+def watch(event, args):
+    if event == "open" and isinstance(args[2], int):
+        if args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+            written.append(str(args[0]))
+    elif event in ("os.mkdir", "os.rename", "os.link", "os.symlink", "os.truncate"):
+        written.append(str(args[0]))
+    elif event in ("socket.connect", "socket.bind", "subprocess.Popen", "os.fork"):
+        written.append(event)
+sys.addaudithook(watch)
+"""
+_LOOKS_AFTERWARDS = """
+fds = []
+for fd in range(1024):
+    try:
+        opened = os.readlink(f"/proc/self/fd/{fd}").partition(":")[0]
+    except FileNotFoundError:
+        continue
+    if not opened.endswith("/statm"):  # the memory guard looks there all the time
+        fds.append(opened)
+tops = {name.partition(".")[0] for name in sys.modules if name[0] != "_"}
+print(json.dumps({"own": sorted(n for n in sys.modules if n.startswith("tier0_sota")),
+    "other": sorted(tops - sys.stdlib_module_names - {"tier0_sota"}), "written": written,
+    "env": dict(os.environ), "fds": fds, "nice": os.nice(0)}), file=sys.stderr)
+"""
+
+
+def test_the_process_loads_only_what_the_calculation_needs(
+    tmp_path: Path, passing_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a whole calculation with a dossier and a demoted leg, which import more on the way.
+
+    The list of what is loaded, an empty environment, none of the parent's descriptors, and no
+    attempt to write outside the scratch folder: a ``__pycache__`` in a release would make its
+    file check fail.
+    """
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "synthetic-not-a-key")
+    release = tmp_path / "release"
+    unbuilt = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(Path(execution.__file__).parents[1], release / "tier0_sota", ignore=unbuilt)
+    monkeypatch.setattr(merit, "__file__", str(release / "tier0_sota" / "live" / "merit.py"))
+    program = _WATCHED + execution._PROMOTION_PROCESS + _LOOKS_AFTERWARDS
+    monkeypatch.setattr(execution, "_PROMOTION_PROCESS", program)
+    errors: list[str] = []
+    real = subprocess.Popen.communicate
+
+    def communicate(self: Any, *args: Any, **kwargs: Any) -> Any:
+        out, err = real(self, *args, **kwargs)
+        errors.append(err)
+        return out, err
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    prior = merit.initial_promotion_state(now_utc=NOW - timedelta(days=30))
+    prior["legs"]["SHORT"] |= {
+        "status": "DEMOTED",
+        "latched": True,
+        "demoted_at": (NOW - timedelta(days=20)).isoformat(),
+    }
+    live = QUIET | {"as_of_utc": NOW.isoformat()}
+    asked: dict[str, Any] = {"prior_state": prior, "live_evidence": live, "now_utc": NOW}
+    ledger = tmp_path / "writer.duckdb"
+    with (
+        duckdb.connect(str(ledger)),
+        socket.create_server(("127.0.0.1", 0)) as server,
+        (tmp_path / "lock").open("w") as lock,
+    ):
+        os.set_inheritable(server.fileno(), True)  # the worst case: marked to be handed down
+        os.set_inheritable(lock.fileno(), True)
+        answer = _REAL_APART({}, passing_dir, **asked)
+    assert answer == merit.evaluate_promotion_state_with_freshness(passing_dir, **asked)
+    seen = json.loads(errors[0].strip().splitlines()[-1])
+    assert seen["own"] == [
+        "tier0_sota",
+        "tier0_sota.live",
+        "tier0_sota.live.compounding_feedback",
+        "tier0_sota.live.merit",
+        "tier0_sota.provenance",
+    ]
+    imported = {"duckdb", "exchange_calendars", "nautilus_trader", "polars", "pydantic"}
+    with_them = {
+        *("annotated_types", "pydantic_core", "typing_extensions", "typing_inspection"),
+        *("cloudpickle", "cython_runtime", "dateutil", "korean_lunar_calendar", "numpy"),
+        *("pandas", "pyarrow", "pyluach", "pytz", "six", "toolz"),
+    }
+    # No broker or data client is among them, and nothing that is not listed here.
+    assert imported <= set(seen["other"]) <= imported | with_them
+    scratch = seen["env"].pop("TMPDIR")
+    assert seen["written"] and all(path.startswith(scratch) for path in seen["written"])
+    assert not list(release.rglob("__pycache__"))
+    assert set(seen["env"]) <= {"LC_CTYPE", "_RJEM_MALLOC_CONF"}  # Python and polars set these
+    assert seen["fds"] == ["pipe"] * 3
+    assert seen["nice"] == 19 and "\nos.nice(19)\n" in execution._PROMOTION_PROCESS
+
+
+def test_the_process_loads_the_source_tree_of_the_running_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The program may run from a release directory that is not the installed package."""
+    source = Path(execution.__file__).parents[2]
+    release = tmp_path / "release"
+    for name in ("__init__.py", "live/merit.py", "live/compounding_feedback.py"):
+        copied = release / "tier0_sota" / name
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source / "tier0_sota" / name, copied)
+    (release / "tier0_sota" / "live" / "__init__.py").write_text("raise RuntimeError('loaded')")
+    program = execution._PROMOTION_PROCESS.replace(
+        "asked = {", "sys.exit(evaluate.__code__.co_filename)\nasked = {"
+    )
+    monkeypatch.setattr(execution, "_PROMOTION_PROCESS", program)
+    asked: dict[str, Any] = {"prior_state": None, "live_evidence": None, "now_utc": NOW}
+    for tree in (source, release):
+        monkeypatch.setattr(merit, "__file__", str(tree / "tier0_sota" / "live" / "merit.py"))
+        with pytest.raises(RuntimeError, match=f"exit 1: {tree}/tier0_sota/live/merit.py$"):
+            _REAL_APART({}, tmp_path, **asked)
+
+
+_SLEEPS = _program("print('up', file=sys.stderr, flush=True)\ntime.sleep(60)")
+
+
+def _is_gone(process: Path) -> bool:
+    """Whether a process under ``/proc`` has ended; it can vanish between two looks."""
+    try:
+        return "State:\tZ" in (process / "status").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
+def _scratch_dirs() -> set[Path]:
+    return set(Path(tempfile.gettempdir()).glob("tier0-scan-merit-*"))
+
+
+def test_the_process_is_killed_at_its_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert execution.PAPER_SCANNER_BAR_FRESHNESS_SECS == 90.0
+    monkeypatch.setattr(execution, "PAPER_SCANNER_BAR_FRESHNESS_SECS", 0.3)
+    monkeypatch.setattr(execution, "_PROMOTION_PROCESS", _SLEEPS)
+    running: dict[str, Any] = {}
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # other test processes use theirs
+    began = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        _REAL_APART(running, tmp_path, prior_state=None, live_evidence=None, now_utc=NOW)
+    assert time.monotonic() - began < 5.0
+    assert running["child"].returncode == -signal.SIGKILL and not _scratch_dirs()
+
+
+def test_a_process_that_starts_after_its_main_program_is_gone_calculates_nothing() -> None:
+    question = json.dumps([1, "/none", "/none", NOW.isoformat(), None, None])  # not its parent
+    command = [sys.executable, "-I", "-c", execution._PROMOTION_PROCESS]
+    done = subprocess.run(command, input=question, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 1 and done.stdout == ""
+    assert done.stderr.strip() == "the main program is gone"
+
+
+def test_no_process_outlives_a_crash_of_the_main_program(tmp_path: Path) -> None:
+    program = execution._PROMOTION_PROCESS.partition("package =")[0]
+    pid_file = tmp_path / "pid"
+    program += (
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\nimport time\ntime.sleep(60)\n"
+    )
+    parent = f"""
+import datetime, pathlib
+from tier0_sota.live import execution
+execution._PROMOTION_PROCESS = {program!r}
+execution._evaluate_promotion_apart({{}}, pathlib.Path({str(tmp_path)!r}), prior_state=None,
+    live_evidence=None, now_utc=datetime.datetime.now(datetime.UTC))
+"""
+    main = subprocess.Popen([sys.executable, "-c", parent], cwd=tmp_path)
+    try:
+        assert _until(lambda: pid_file.is_file() and pid_file.read_text(), 60.0)
+        child = Path("/proc") / pid_file.read_text()
+        assert child.is_dir()
+        main.kill()
+        main.wait()
+        assert _until(lambda: _is_gone(child))
+    finally:
+        main.kill()
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+def test_the_program_ends_at_once_while_the_calculation_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(execution, "_PROMOTION_PROCESS", _SLEEPS)
+    seen: dict[str, Any] = {}
+
+    def apart(running: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        seen["running"] = running
+        return _REAL_APART(running, *args, **kwargs)
+
+    def last_tick(_ctx: Any) -> None:
+        assert _until(lambda: "child" in seen["running"])
+        assert seen["running"]["child"].poll() is None
+        (worker,) = [t for t in threading.enumerate() if "run_scan_merit" in t.name]
+        assert worker.daemon  # the interpreter does not wait for it either
+        seen["ends"] = time.monotonic()
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # other test processes use theirs
+    _supervise(tmp_path, apart, {4: last_tick}, ticks=4)
+    assert time.monotonic() - seen["ends"] < 2.0
+    child = seen["running"]["child"]
+    assert _until(lambda: child.poll() == -signal.SIGKILL, 2.0)
+    assert _until(lambda: not _scratch_dirs(), 2.0)
+    assert "Key A not" not in caplog.text  # the end of the program is not a failed calculation
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize("case", ["enough", "no_memory", "no_room", "no_room_for_live"])
+def test_a_process_short_of_memory_or_room_leaves_the_state_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """It ends with a code of its own, which is a refusal under a name of its own. merit.py would
+    answer that a ledger is missing, and the approved leg would be written down as demoted for
+    good. The rebuild's own check is answered "permitted", so that a trade reaches the submit."""
+    with monkeypatch.context() as earning:
+        _small_thresholds(earning)
+        evidence_dir, live_dir = _long_lapsed(tmp_path)
+    path, before = live_dir / _STATE_FILE, (live_dir / _STATE_FILE).read_bytes()
+    assert json.loads(before)["legs"]["LONG"]["status"] == "PROMOTED"
+    room = 2 * max(ledger.stat().st_size for ledger in evidence_dir.glob("paper_lane_*.duckdb"))
+    if case == "no_room":
+        room -= 1
+    elif case == "no_room_for_live":  # the live ledgers are copied too, from another folder
+        (live_dir / "paper_lane_synthetic.duckdb").write_bytes(b"0" * room)
+    program = execution._PROMOTION_PROCESS
+    if case == "no_memory":
+        assert program.count("< 1 << 30:") == 1
+        program = program.replace("< 1 << 30:", "< 1 << 26:")
+    elif case != "enough":
+        full = f"shutil.disk_usage = lambda at: {{os.environ['TMPDIR']: Disk({room})}}[at]\n"
+        disk = "from collections import namedtuple\nDisk = namedtuple('Disk', 'free')\n"
+        program = program.replace("sizes =", f"{disk}{full}sizes =")
+    monkeypatch.setattr(execution, "_PROMOTION_PROCESS", program)
+
+    def calculated(_ctx: Any) -> None:
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()), 30.0)
+
+    hold = execution._scan_merit_hold
+
+    def admit(lane: Any, scan_merit: Any, leg: str, now: datetime) -> Any:
+        return (None, False, None) if scan_merit is None else hold(lane, scan_merit, leg, now)
+
+    def trade(ctx: SimpleNamespace) -> None:
+        calculated(ctx)
+        ctx.farm.lanes[tiers._LIVE_ACCOUNT].margin_snapshot = SimpleNamespace()
+        ctx.sip.deliver("NVDA", "100.00")
+
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    run = _supervise(
+        tmp_path,
+        _REAL_APART,
+        {4: trade},
+        movers=("NVDA",),
+        opt_in=True,
+        sim=sim,
+        ticks=6,
+        deadline=60.0,
+        constants={"_scan_merit_hold": admit},
+    )
+    assert sim.mutating_call_count == 0
+    failed = [r.getMessage() for r in caplog.records if "Key A not" in r.getMessage()]
+    if case == "enough":  # the lapse is real, and with memory and room it is written
+        assert json.loads(path.read_text("utf-8"))["legs"]["LONG"]["status"] == "DEMOTED"
+        assert failed == [] and run.status["entry_holds"] == {"NVDA": "HOLD_TIER_NOT_GRANTED"}
+    else:
+        assert path.read_bytes() == before
+        assert run.status["entry_holds"] == {"NVDA": execution.HOLD_LIVE_MERIT_NO_MEMORY_OR_ROOM}
+        why = "exit 3: too much memory" if case == "no_memory" else "exit 3: no room for the copy"
+        assert len(failed) == 1 and why in failed[0]
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize("case", ["raises", "nonsense", "no_process", "no_thread", "no_files"])
+def test_a_calculation_that_fails_is_a_refusal_and_the_program_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    key_a: Any = _KeyA()
+    if case == "raises":
+        key_a.answer = mock.Mock(side_effect=MemoryError("synthetic"))
+    elif case == "nonsense":
+        key_a.answer = mock.Mock(return_value=("yes", 42))
+    elif case == "no_process":
+        key_a = _REAL_APART
+        no_room = mock.Mock(side_effect=BlockingIOError(11, "Resource temporarily unavailable"))
+        monkeypatch.setattr(execution.subprocess, "Popen", no_room)
+    elif case == "no_thread":
+        start = threading.Thread.start
+
+        def refuse(self: threading.Thread) -> None:
+            if "run_scan_merit" in self.name:
+                raise RuntimeError("can't start new thread")
+            start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", refuse)
+    shared: list[Any] = []
+    hold = execution._scan_merit_hold
+
+    def spy(lane: Any, scan_merit: Any, leg: str, now: datetime) -> Any:
+        shared.append((scan_merit, hold(lane, scan_merit, leg, now)))
+        return shared[-1][1]
+
+    def rescan(_ctx: Any) -> None:
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+        _new_scan(tmp_path, *_MOVERS)
+
+    sim = tiers._live_sim(session="RTH")
+    run = _supervise(
+        tmp_path,
+        key_a,
+        {4: rescan, 8: rescan},
+        opt_in=True,
+        sim=sim,
+        ticks=14,
+        constants={"_scan_merit_hold": spy},
+    )
+    assert len(shared) == 15 and all(held[0] == _NOT_CALCULATED for _, held in shared)
+    assert sim.mutating_call_count == 0 and run.status["status"] == "STOPPED"
+    assert run.status["supervision_faults"]["reconcile"] == 0
+    failed = [r for r in caplog.records if "Key A not" in r.getMessage()]
+    # One line per scan. An answer without a state gives no leg merit; it is not a fault here.
+    assert len(failed) == (0 if case in ("nonsense", "no_files") else 3)
+    # What a caller gets from such a result later in the same scan.
+    lane = run.farm.lanes[tiers._LIVE_ACCOUNT]
+    broken: tuple[Any, ...] = (
+        {},
+        {"LONG": "yes"},
+        {"LONG": (True, None)},
+        {"LONG": (True, {})},
+        42,
+    )
+    for result in broken:
+        assert hold(lane, result, "LONG", NOW) == ("HOLD_ENTRY_CHECK_FAILED", False, None)
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+def test_a_granted_approval_admits_no_new_name_through_the_rebuild_yet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The safe side of Item 1643, first part, held on purpose.
+
+    The rebuild that starts the calculation cannot have its result, so every name is refused as
+    not calculated for that scan, and nothing looks at it again when the approval arrives. The
+    part that lets the names wait must land before new live entries are ever switched on.
+    """
+    _small_thresholds(monkeypatch)
+    _long_earned(tmp_path)
+    key_a = _KeyA()
+    granted: list[bool] = []
+    leg_merit = execution.evaluate_live_tier3_leg_merit
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        result = leg_merit(*args, **kwargs)
+        granted.append(result[0])
+        return result
+
+    def trade(ctx: SimpleNamespace) -> None:
+        assert _until(lambda: len(granted) == 2 and not key_a.active)
+        for symbol in _MOVERS:
+            ctx.sip.deliver(symbol, "100.00")
+
+    sim = tiers._live_sim(session="RTH")
+    run = _supervise(
+        tmp_path,
+        key_a,
+        {4: trade, 6: trade},
+        opt_in=True,
+        sim=sim,
+        constants={"evaluate_live_tier3_leg_merit": spy},
+    )
+    assert granted == [True, False]  # LONG is approved, SHORT is not
+    assert _holds(run)[-1] == dict.fromkeys(sorted(_MOVERS), _NOT_CALCULATED)
+    rotation = run.status["next_mover_rotation_queue"]
+    assert {(row["hold_reason"], row["actionable_now"]) for row in rotation} == {
+        (_NOT_CALCULATED, False)
+    }
+    assert sim.mutating_call_count == 0
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+def test_the_submit_path_admits_only_on_the_result_of_its_own_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``handle()`` with an admitted name: refused until its scan's own approval is there.
+
+    The rebuild's own check is answered "permitted", as the names that wait will be once they
+    are built. The approval of the scan before is there when the second scan's name trades.
+    """
+    _small_thresholds(monkeypatch)
+    _long_earned(tmp_path)
+    key_a, hold = _KeyA(), execution._scan_merit_hold
+    building = threading.local()
+    results: list[tuple[Any, str | None]] = []
+
+    def admit(lane: Any, scan_merit: Any, leg: str, now: datetime) -> Any:
+        answer = hold(lane, scan_merit, leg, now)
+        if threading.current_thread() is loop[0] and not getattr(building, "trading", False):
+            return None, False, None
+        results.append((scan_merit, answer[0]))
+        return answer
+
+    loop = [threading.current_thread()]
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+
+    def orders() -> int:
+        return len(sim.calls("submit_order"))
+
+    def trade(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[tiers._LIVE_ACCOUNT]
+        lane.margin_snapshot = execution.conviction.extract_broker_margin_snapshot(
+            sim.get_account()
+        )
+        ctx.sip.deliver("NVDA", "100.00")
+
+    steps: list[tuple[str, int]] = []
+
+    def second_scan(_ctx: SimpleNamespace) -> None:
+        assert _until(lambda: len(key_a.threads) == 1 and not key_a.active)
+        key_a.gate.clear()
+        _new_scan(tmp_path, "NVDA")
+
+    def before_the_result(ctx: SimpleNamespace) -> None:
+        assert _until(lambda: key_a.active == 1)
+        trade(ctx)
+        steps.append((str(results[-1][1]), orders()))
+        key_a.gate.set()
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+
+    def with_the_result(ctx: SimpleNamespace) -> None:
+        trade(ctx)
+        steps.append((str(results[-1][1]), orders()))
+
+    _supervise(
+        tmp_path,
+        key_a,
+        {3: second_scan, 5: before_the_result, 6: with_the_result},
+        movers=("NVDA",),
+        opt_in=True,
+        sim=sim,
+        constants={"_scan_merit_hold": admit},
+    )
+    assert steps[0] == (_NOT_CALCULATED, 0) and results[0][0] is None
+    assert steps[1][0] == "None" and steps[1][1] >= 1
+    (entry, *_) = sim.calls("submit_order")
+    assert entry.payload["symbol"] == "NVDA" and int(entry.payload["qty"]) == 1  # the first step
+
+
+_ADDS_ARE_NOTED: dict[str, Any] = {  # a trade reaches the add, and nothing else asks for a price
+    "GUARD_REST_POLL_SECS": 3600.0,
+    "_minute_of_day_et": lambda _dt: 660,
+    "_pyramid_in_memory_preflight_reason": lambda *_a, **_k: (None, {}),
+}
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+def test_the_add_to_a_position_gets_only_the_result_of_the_scan_that_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """None before the result is there, then the scan's own, and none again once it is too old."""
+    key_a, added = _KeyA(), []
+    key_a.gate.clear()
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 10, "100")
+
+    def fire(ctx: SimpleNamespace) -> list[Any]:
+        guard, before = ctx.guards["NVDA"], len(added)
+        guard.lock_tier, guard.lane.margin_snapshot = 1, SimpleNamespace()
+        guard.last_pyramid_mono = guard.last_stop_replace_mono = 0.0
+        ctx.sip.deliver("NVDA", "100.00")
+        return added[before:]
+
+    seen: dict[str, list[Any]] = {}
+
+    def running(ctx: SimpleNamespace) -> None:
+        assert _until(lambda: key_a.active == 1)
+        seen["running"] = fire(ctx)
+        key_a.gate.set()
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+        seen["there"] = fire(ctx)
+        with monkeypatch.context() as aged:
+            aged.setattr(execution, "PAPER_SCANNER_BAR_FRESHNESS_SECS", 0.001)
+            seen["too_old"] = fire(ctx)
+        key_a.answer = mock.Mock(side_effect=OSError("synthetic"))
+        _new_scan(tmp_path, "NVDA")
+
+    def failed(ctx: SimpleNamespace) -> None:
+        assert _until(lambda: len(key_a.threads) == 2 and not key_a.active)
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+        seen["failed"] = fire(ctx)
+
+    _supervise(
+        tmp_path,
+        key_a,
+        {4: running, 7: failed},
+        movers=("NVDA",),
+        sim=sim,
+        cadence=3600.0,
+        constants={
+            **_ADDS_ARE_NOTED,
+            "execute_house_money_pyramid_tranche": lambda *_a, **k: added.append(k["scan_merit"]),
+        },
+    )
+    assert seen["running"] == [None]
+    ((legs,),) = [seen["there"]]
+    assert set(legs) == set(merit.LEGS) and not any(granted for granted, _ in legs.values())
+    assert [legs for legs in seen["too_old"] if legs is not None] == []
+    assert seen["failed"] == [{}]  # nothing of the scan before is left
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+def test_the_add_to_a_position_refuses_for_each_result_as_before(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    sim = tiers._live_sim(start=now, session="RTH")
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_price("NVDA", "103.00")
+    sim.open_position("NVDA", 1000, "100.00")
+    farm = tiers.pf.AlpacaLiveVenueCoordinator(
+        tmp_path / "live", trading_client=sim, autonomous_opt_in=True
+    )
+    lane = farm.lanes[tiers._LIVE_ACCOUNT]
+    lane.start_equity, lane.equity_verified_at = Decimal("100000"), now.timestamp()
+    lane.margin_snapshot = execution.conviction.extract_broker_margin_snapshot(sim.get_account())
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH", now_utc=now)
+    guard.lock_tier, guard.stop = 1, Decimal("100.20")
+
+    def add(scan_merit: Any) -> str:
+        guard.last_pyramid_mono = guard.last_stop_replace_mono = 0.0
+        result = execution.execute_house_money_pyramid_tranche(
+            lane,
+            guard,
+            session="RTH",
+            now_utc=now,
+            quote_price=Decimal("103.00"),
+            spread_bps=Decimal("2"),
+            macro_regime=1,
+            conviction_score=Decimal("85"),
+            realized_vol_annual=Decimal("0.15"),
+            stress_vix_level=Decimal("16"),
+            scan_merit=scan_merit,
+        )
+        assert result["ok"] is False
+        return str(result["reason"])
+
+    def approved(step: Any) -> dict[str, Any]:
+        detail = {"state": {"legs": {"LONG": {"capital_step": step}}}, "record": {}}
+        return {"LONG": (True, detail)}
+
+    orders = sim.mutating_call_count
+    assert add(None) == _NOT_CALCULATED
+    assert add({}) == "HOLD_ENTRY_CHECK_FAILED"
+    assert add({"LONG": (False, {})}) == "HOLD_TIER_NOT_GRANTED"
+    with mock.patch.object(merit, "live_entry_leg_merit", lambda *_a, **_k: True):
+        assert add(approved({"index": 9})) == "HOLD_LIVE_CAPITAL_STEP_INVALID"
+        # Approved with a sound step: past the approval, and refused by a later test of the add.
+        later = add(approved(CAPITAL_LADDER[0].model_dump(mode="json")))
+    assert not later.startswith("HOLD_"), later
+    assert sim.mutating_call_count == orders
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize("names", [0, 1, 5])
+def test_a_lapse_is_written_once_however_many_names_ask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: int
+) -> None:
+    """Also when no name reaches the check: then only the calculation can notice the lapse."""
+    _small_thresholds(monkeypatch)
+    _, live_dir = _long_lapsed(tmp_path)
+    writes: list[dict[str, Any]] = []
+    write = merit.atomic_write_json
+
+    def spy(path: Path, payload: Any, **kwargs: Any) -> None:
+        if Path(path).name == _STATE_FILE:
+            writes.append(payload)
+        write(path, payload, **kwargs)
+
+    monkeypatch.setattr(merit, "atomic_write_json", spy)
+    key_a = _KeyA()
+
+    def rescan(_ctx: Any) -> None:
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+        _new_scan(tmp_path, *_MOVERS[:names])
+
+    _supervise(tmp_path, key_a, {4: rescan, 8: rescan}, movers=_MOVERS[:names], ticks=12)
+    assert len(key_a.threads) == 3 and len(writes) == 1
+    legs = json.loads((live_dir / _STATE_FILE).read_text("utf-8"))["legs"]
+    assert legs["LONG"]["status"] == "DEMOTED" and legs["LONG"]["latched"] is True
+    assert legs["SHORT"]["status"] == "PAPER"
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+def test_a_lapse_on_a_state_somebody_else_changed_follows_todays_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SHORT is demoted on disk while the calculation runs: both demotions are there after it."""
+    _small_thresholds(monkeypatch)
+    _, live_dir = _long_lapsed(tmp_path)
+    path = live_dir / _STATE_FILE
+    demoted_at = datetime.now(UTC).isoformat()
+
+    def answer(evidence_dir: Path, **asked: Any) -> Any:
+        result = merit.evaluate_promotion_state_with_freshness(evidence_dir, **asked)
+        if len(key_a.threads) == 1:
+            disk = json.loads(path.read_text("utf-8"))
+            disk["legs"]["SHORT"] |= {
+                "status": "DEMOTED",
+                "latched": True,
+                "live_entry_eligible": False,
+                "demoted_at": demoted_at,
+                "demotion_reasons": ["SYNTHETIC_OTHER_WRITER"],
+            }
+            path.write_text(json.dumps(disk), encoding="utf-8")
+        return result
+
+    key_a = _KeyA(answer)
+
+    def wait(_ctx: Any) -> None:
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+
+    _supervise(tmp_path, key_a, {4: wait}, ticks=6)
+    # Asked again under the file lock because the file had changed, as before, and still apart.
+    assert len(key_a.threads) == 2 and key_a.most == 1
+    legs = json.loads(path.read_text("utf-8"))["legs"]
+    assert legs["LONG"]["status"] == "DEMOTED" and legs["LONG"]["latched"] is True
+    assert legs["SHORT"]["demotion_reasons"] == ["SYNTHETIC_OTHER_WRITER"]
+    assert legs["SHORT"]["demoted_at"] == demoted_at
+
+
+def test_every_ledger_stays_open_to_its_writer_during_the_calculation(tmp_path: Path) -> None:
+    """The process reads the bytes and opens its own copy: a writer can always open the file."""
+    evidence_dir = _write_plan(tmp_path, _base_plan(), now=NOW)
+    ledgers = [evidence_dir / name for name in PAPER_FILES]
+    for ledger in ledgers:
+        with duckdb.connect(str(ledger)) as db:
+            db.execute("CREATE TABLE filler AS SELECT r, md5(r::VARCHAR) t FROM range(400000) x(r)")
+    done = threading.Event()
+
+    def calculate() -> None:
+        with contextlib.suppress(ValueError):
+            for _ in range(3):
+                _REAL_APART({}, evidence_dir, prior_state=None, live_evidence=None, now_utc=NOW)
+        done.set()
+
+    thread = threading.Thread(target=calculate)
+    thread.start()
+    opened = 0
+    while not done.is_set():
+        for ledger in ledgers:
+            with duckdb.connect(str(ledger)) as db:  # raises if any other process has it open
+                db.execute("CREATE OR REPLACE TABLE writer AS SELECT 1 AS alive")
+            opened += 1
+    thread.join()
+    assert opened >= 10
+
+
+@pytest.mark.usefixtures("no_live_broker_access")
+@pytest.mark.parametrize(
+    "case", ["unchanged", "other_leg", "demoted", "gone", "damaged", "not_text", "damaged_entry"]
+)
+def test_what_the_state_file_says_after_the_calculation_counts_for_each_leg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """LONG earns it. If somebody else demotes it meanwhile, or its state is gone, it gets no
+    approval from this calculation. A damaged entry of one leg costs only that leg its result:
+    the lapse of the other one is written all the same."""
+    _small_thresholds(monkeypatch)
+    if case == "damaged_entry":  # SHORT was approved once and does not earn it now
+        _, live_dir = _long_lapsed(tmp_path)
+        state = json.loads((live_dir / _STATE_FILE).read_text("utf-8"))
+        state["legs"] = {"LONG": 5, "SHORT": state["legs"]["LONG"]}
+        (live_dir / _STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+    else:
+        _, live_dir = _long_earned(tmp_path)
+    path = live_dir / _STATE_FILE
+
+    def answer(evidence: Path, **asked: Any) -> Any:
+        result = merit.evaluate_promotion_state_with_freshness(evidence, **asked)
+        if case in {"demoted", "other_leg"}:
+            disk = json.loads(path.read_text("utf-8"))
+            demoted_at = datetime.now(UTC).isoformat()
+            leg = "LONG" if case == "demoted" else "SHORT"
+            disk["legs"][leg] |= {"status": "DEMOTED", "demoted_at": demoted_at}
+            path.write_text(json.dumps(disk), encoding="utf-8")
+        elif case == "gone":
+            path.unlink()
+        elif case == "damaged":
+            path.write_text("{", encoding="utf-8")
+        elif case == "not_text":
+            path.write_bytes(b"\xff")
+        return result
+
+    added: list[Any] = []
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 10, "100")
+
+    def fire(ctx: SimpleNamespace) -> None:
+        assert _until(lambda: not any("run_scan" in t.name for t in threading.enumerate()))
+        guard = ctx.guards["NVDA"]
+        guard.lock_tier, guard.lane.margin_snapshot = 1, SimpleNamespace()
+        guard.last_pyramid_mono = guard.last_stop_replace_mono = 0.0
+        ctx.sip.deliver("NVDA", "100.00")
+
+    _supervise(
+        tmp_path,
+        _KeyA(answer),
+        {4: fire},
+        movers=("NVDA",),
+        sim=sim,
+        cadence=3600.0,
+        constants=_ADDS_ARE_NOTED
+        | {"execute_house_money_pyramid_tranche": lambda *_a, **k: added.append(k["scan_merit"])},
+    )
+    (legs,) = added
+    approved = [leg for leg, (granted, _) in legs.items() if granted]
+    assert approved == (["LONG"] if case in {"unchanged", "other_leg"} else [])
+    failed = [r.getMessage() for r in caplog.records if "Key A not" in r.getMessage()]
+    if case == "damaged_entry":
+        assert set(legs) == {"SHORT"} and len(failed) == 1 and "'LONG'" in failed[0]
+        written = json.loads(path.read_text("utf-8"))["legs"]
+        assert {leg: entry["status"] for leg, entry in written.items()} == {
+            "LONG": "DEMOTED",
+            "SHORT": "DEMOTED",
+        }
+    elif case == "not_text":  # it cannot be read at all: no result is left
+        assert legs == {} and len(failed) == 1
+    else:
+        assert set(legs) == set(merit.LEGS) and failed == []
+
+
+def _today(lane: Any, answer: Any, leg: str | None) -> str | None:
+    """The refusal rule of the three callers before Item 1643, each with its own calculation."""
+    try:
+        granted = False
+        if leg is not None:
+            if answer is None:
+                raise RuntimeError("the calculation failed")
+            granted = answer
+        return lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=granted)
+    except Exception:
+        return "HOLD_ENTRY_CHECK_FAILED"
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+@pytest.mark.parametrize("verified", [False, True])
+@pytest.mark.parametrize("leg", ["LONG", "SHORT"])
+def test_the_shared_rule_refuses_as_before_except_before_its_result_is_there(
+    tmp_path: Path, passing_dir: Path, opt_in: bool, verified: bool, leg: str
+) -> None:
+    lane = tiers._live_lane(tmp_path, live_execution_enabled=opt_in)
+    lane.equity_verified_at = NOW.timestamp() if verified else None
+    prior = merit.initial_promotion_state(now_utc=NOW - timedelta(days=30))
+    live = QUIET | {"as_of_utc": NOW.isoformat()}
+    state, record = merit.evaluate_promotion_state_with_freshness(
+        passing_dir, prior_state=prior, live_evidence=live, now_utc=NOW, thresholds=SMALL
+    )
+    detail = {"state": state, "record": record}
+    with mock.patch.object(merit, "_configured", lambda t: SMALL if t is None else t):
+        for answer in (True, False, None):
+            shared = {} if answer is None else {leg: (answer, detail)}
+            reason, granted, _ = execution._scan_merit_hold(lane, shared, leg, NOW)
+            assert reason == _today(lane, answer, leg), (answer, reason)
+            assert granted is (answer is True)
+        # An approval is not good for longer than its record.
+        late = NOW + timedelta(hours=48)
+        assert execution._scan_merit_hold(lane, {leg: (True, detail)}, leg, late)[:2] == (
+            _today(lane, False, leg),
+            False,
+        )
+    # The one new reason, and only where the merit decides.
+    reason, granted, _ = execution._scan_merit_hold(lane, None, leg, NOW)
+    assert reason == (_today(lane, True, leg) or _NOT_CALCULATED)
+    assert (reason == _NOT_CALCULATED) is (opt_in and verified)
+    short = {leg: (execution.HOLD_LIVE_MERIT_NO_MEMORY_OR_ROOM, None)}
+    refused = execution._scan_merit_hold(lane, short, leg, NOW)
+    assert refused == (_today(lane, True, leg) or short[leg][0], False, None)
+    assert granted is False
+    broken = mock.Mock(entry_hold_reason=mock.Mock(return_value=None), live_execution_enabled=False)
+    assert execution._scan_merit_hold(broken, None, leg, NOW)[0] == _NOT_CALCULATED

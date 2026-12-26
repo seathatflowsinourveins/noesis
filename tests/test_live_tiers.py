@@ -1428,7 +1428,15 @@ def test_property_no_unauthorised_entry_reaches_submit_order(
         assert run.hold_site == "no candidate" and run.status["entry_holds"] == {}
     elif not supervisor_grant_at_build:
         assert run.hold_site == "candidate build"
-        assert run.status["entry_holds"] == {run.symbol: "HOLD_TIER_NOT_GRANTED"}
+        # With the opt-in given the merit decides, and the rebuild that starts its calculation
+        # does not have it yet (Item 1643). An inverse ETF belongs to no leg: no merit is asked.
+        assert run.status["entry_holds"] == {
+            run.symbol: "HOLD_TIER_NOT_GRANTED"
+            if not opt_in or run.symbol != "NVDA"
+            else execution.HOLD_LIVE_MERIT_NOT_CALCULATED
+            if equity_verified
+            else "HOLD_LIVE_EQUITY_UNVERIFIED"
+        }
     else:
         assert run.hold_site == "before submit"
         assert run.status["entry_holds"] == {
@@ -1571,13 +1579,21 @@ class _ScriptedTradeStream:
         self.drive.prints_delivered.set()
 
 
+def _key_a_here(
+    _running: dict[str, Any], evidence_dir: Path, **asked: Any
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The scan's Key A calculation (Item 1643) without its process, for drives not about it."""
+    return execution.live_merit.evaluate_promotion_state_with_freshness(evidence_dir, **asked)
+
+
 class _SupervisorDrive:
     """Drives ``run_execution`` deterministically: prints go out after the candidate build.
 
     It stands in for the two market-data streams and for the supervisor loop's ``wait``. The
     loop refreshes, and builds its candidates, between two ``wait`` calls, so the second call
-    means one refresh is complete. Only then does the active feed deliver the scripted prints;
-    when its ``run`` returns, the supervisor stops.
+    means one refresh is complete. Only then, and once the scan's Key A calculation beside the
+    loop is done (Item 1643), does the active feed deliver the scripted prints; when its ``run``
+    returns, the supervisor stops.
     """
 
     def __init__(
@@ -1600,7 +1616,8 @@ class _SupervisorDrive:
     def wait(self, futures: Any, timeout: float | None = None, return_when: str = "") -> Any:
         del timeout  # the supervisor's 1 s tick, shortened so that a drive takes milliseconds
         self.loop_ticks += 1
-        if self.loop_ticks >= 2:
+        calculating = any("run_scan_merit" in thread.name for thread in threading.enumerate())
+        if self.loop_ticks >= 2 and not calculating:
             self.candidates_built.set()
         return futures_wait(futures, timeout=0.005, return_when=return_when)
 
@@ -1710,8 +1727,8 @@ def _drive_live_supervisor(
     ``root/manifests`` is the shared (paper) directory with a fresh scan manifest and the TCA
     receipt; the live directory is ``root/live/manifests`` unless given. ``candidate`` seeds an
     earlier closed entry (``REENTRY`` same side, ``REVERSE`` opposite). With
-    ``grant_at_candidate_build`` the lane's first hold check answers "permitted", as it will once
-    a leg has merit, so the candidate reaches the admission path and its second hold site.
+    ``grant_at_candidate_build`` the first hold check answers "permitted", as if the scan's Key A
+    were there and granted, so the candidate reaches the admission path and its second hold site.
     """
     shared_dir = root / "manifests"
     live_dir = root / "live" / "manifests" if live_dir is None else live_dir
@@ -1739,6 +1756,13 @@ def _drive_live_supervisor(
     drive = _SupervisorDrive(drive_feed, (symbol,), now_utc=effective_now)
     built: list[pf.AlpacaLiveVenueCoordinator] = []
     hold_checks: list[Any] = []
+    real_scan_merit_hold = execution._scan_merit_hold
+
+    def scan_merit_hold(*args: Any) -> tuple[str | None, bool, dict[str, Any] | None]:
+        if grant_at_candidate_build and not hold_checks:
+            hold_checks.append("AUTONOMOUS_ENTRY")
+            return None, False, None
+        return real_scan_merit_hold(*args)
 
     def refresh_accounts(
         farm: pf.PaperFarmCoordinator, now: datetime, _session: str, **_kwargs: Any
@@ -1803,6 +1827,8 @@ def _drive_live_supervisor(
             (pf, "LIVE_LINEAGE_ENTRIES_ENABLED", lineage_enabled),
             (execution, "build_live_venue_coordinator", build_coordinator),
             (execution, "refresh_accounts", refresh_accounts),
+            (execution, "_scan_merit_hold", scan_merit_hold),
+            (execution, "_evaluate_promotion_apart", _key_a_here),
             (execution, "wait", drive.wait),
             (execution, "_atomic_write_json", drive.write_json),
             # The simulator's virtual clock runs years ahead of the wall clock; these drives
@@ -2039,18 +2065,35 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
     assert handles["paper_only"] is False and handles["live_execution_enabled"] is False
     assert list(shipped.status["rate_budget_live_rpm"]["per_account"]) == [_LIVE_ACCOUNT]
 
-    # 2. Opt-in given and equity verified, or equity unverified: still held, since no leg has
-    #    merit yet. The opt-in shows in the stamps and nowhere else.
-    held_cases: tuple[tuple[str, dict[str, Any]], ...] = (
-        ("opted-in", {"opt_in": True, "lineage_enabled": True}),
-        ("unverified", {"opt_in": True, "equity_verified": False}),
-        ("short", {"opt_in": False, "side": "SHORT", "session": "AFTER_HOURS"}),
+    # 2. Opt-in given and equity verified, or equity unverified: still held. With both the merit
+    #    decides, and the rebuild that starts its calculation does not have it yet (Item 1643).
+    held_cases: tuple[tuple[str, str, dict[str, Any]], ...] = (
+        ("opted-in", "HOLD_LIVE_MERIT_NOT_CALCULATED", {"opt_in": True, "lineage_enabled": True}),
+        ("unverified", "HOLD_LIVE_EQUITY_UNVERIFIED", {"opt_in": True, "equity_verified": False}),
+        (
+            "short",
+            "HOLD_TIER_NOT_GRANTED",
+            {"opt_in": False, "side": "SHORT", "session": "AFTER_HOURS"},
+        ),
     )
-    for case, kwargs in held_cases:
+    for case, reason, kwargs in held_cases:
         held = _drive_live_supervisor(tmp_path / case, **kwargs)
         _assert_live_supervisor_held_quietly(held)
         assert held.hold_site == "candidate build"
-        assert held.status["entry_holds"] == {"NVDA": "HOLD_TIER_NOT_GRANTED"}
+        assert held.status["entry_holds"] == {"NVDA": reason}
+    #    An overnight SHORT goes to the inverse ETF, which belongs to no leg: the merit is not
+    #    asked, so the reason is the old one, at the candidate build and before the submit.
+    for grant in (False, True):
+        inverse = _drive_live_supervisor(
+            tmp_path / f"inverse-{grant}",
+            opt_in=True,
+            side="SHORT",
+            session="OVERNIGHT",
+            grant_at_candidate_build=grant,
+        )
+        _assert_live_supervisor_held_quietly(inverse)
+        assert inverse.hold_site == ("before submit" if grant else "candidate build")
+        assert inverse.status["entry_holds"] == {"NVDS": "HOLD_TIER_NOT_GRANTED"}
 
     # 3. A candidate that was permitted when the candidates were built is checked again just
     #    before the submit: the whole admission path runs (reads only) and it is held there.
@@ -14158,6 +14201,7 @@ def _run_p3_supervisor(
     patches: list[tuple[Any, str, Any]] = [
         (execution, "wait", drive.wait),
         (execution, "_atomic_write_json", drive.write_json),
+        (execution, "_evaluate_promotion_apart", _key_a_here),
         (execution, "restore_guards", restore_guards),
         (execution, "STOP_COVERAGE_RECONCILE_SECS", cadence),
         (execution, "STREAM_RESTART_BACKOFF_BASE_SECS", 0.0),
