@@ -3913,7 +3913,11 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
         (out_dir / "tv_mcp_sync_receipt.json").write_text(
             json.dumps(
                 {
-                    "official_tv_mcp": {"authenticated": True, "status": "OK"},
+                    "official_tv_mcp": {
+                        "endpoint": "https://mcp.tradingview.com/mcp",
+                        "authenticated": True,
+                        "status": "OK",
+                    },
                     "display_only": False,
                     "order_eligible": True,
                     "pine_cloud_validations": entries,
@@ -3940,7 +3944,11 @@ def test_tv_sync_receipt_withdraws_runtime_verified_today_when_cloud_check_is_ol
     flags = {}
     for case, entry in validations.items():
         result = refresh({script: entry})["pine_cloud_validations"][script]
-        assert result.get("verified_at_utc") == entry.get("verified_at_utc")
+        if case == "unparseable.pine":
+            assert "verified_at_utc" not in result
+        else:
+            assert result.get("verified_at_utc") == entry.get("verified_at_utc")
+        assert "script_id" not in result
         flags[case] = result.get("runtime_verified_today")
     assert flags == {
         "same_day.pine": True,

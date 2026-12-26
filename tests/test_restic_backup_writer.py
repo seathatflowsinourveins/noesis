@@ -255,7 +255,7 @@ def captured(tmp_path_factory: pytest.TempPathFactory) -> tuple[Job, dict[str, A
     return job, receipt
 
 
-def test_first_copy_and_checks(captured):
+def test_first_copy_and_checks(captured, tmp_path, subtests: pytest.Subtests):
     job, receipt = captured
     (row,) = job.rows(job.secondary)
     assert row["original"] == receipt["snapshot_id"] == receipt["primary_z"]["snapshot_id"]
@@ -265,6 +265,44 @@ def test_first_copy_and_checks(captured):
     for key in LINKS:
         assert receipt["verified_restore_files"][key] == LINK_OK
     assert receipt["secondary_c"]["restic_copy_ok"] and receipt["secondary_c"]["restic_check_ok"]
+
+    # Restic cmd_copy.go changed the verbose saved line in 0.19. Keep both
+    # formats under test with real snapshots, independent of the installed CLI.
+    output = '> "$WORK_TMP/copy.log"'
+    assert WRITER.count(output) == 1
+    saved = r"^snapshot [0-9a-f]{8} saved(, copied from source snapshot [0-9a-f]{8})?$"
+    source = "${SNAPSHOT_ID:0:8}"
+    rotate = "0123456789abcdef 123456789abcdef0"
+    wrong = f"$(echo {source} | tr {rotate})"
+    suffix = "saved, copied from source snapshot"
+    skip = rf"skipping source snapshot {source}, was already copied to snapshot \1"
+    for name, edit, action, valid in (
+        ("0.18", "s/ saved.*/ saved/", "written", True),
+        ("0.19+", f"s/ saved.*/ {suffix} {source}/", "written", True),
+        ("wrong-source", f"s/ saved.*/ {suffix} {wrong}/", "unknown", False),
+        ("malformed", f"s/ saved.*/ {suffix} truncated/", "unknown", False),
+        ("duplicate", "p", "unknown", False),
+        ("save-and-skip", rf"p;s/^snapshot ([0-9a-f]+) saved.*/{skip}/", "unknown", False),
+        (
+            "wrong-destination",
+            r"s/^snapshot ([0-9a-f]+) saved.*/\1/;"
+            "y/0123456789abcdef/123456789abcdef0/;s/.*/snapshot & saved/",
+            "written",
+            False,
+        ),
+    ):
+        with subtests.test(message=name):
+            copy = Job(tmp_path / name)
+            script = WRITER.replace(output, f'| sed -E -e "/{saved}/!b" -e "{edit}" {output}')
+            result = copy.receipt(script)["secondary_c"]
+            (destination,) = copy.rows(copy.secondary)
+            assert result["copy_action"] == action
+            if valid:
+                assert result["snapshot_id"] == destination["id"]
+                assert result["snapshot_id_unproven_reason"] is None
+            else:
+                assert result["snapshot_id"] is None
+                assert result["snapshot_id_unproven_reason"] == "copy_output_mismatch"
 
 
 def test_wants_restore(captured):

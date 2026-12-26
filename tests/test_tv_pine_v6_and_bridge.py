@@ -17,7 +17,7 @@ from typing import Any
 
 import duckdb
 import pytest
-from tests.tv_pack_fixtures import available_scan, scan_json
+from tests.tv_pack_fixtures import PINE_V6_FUNCTIONS_JSON, available_scan, scan_json
 
 from tier0_sota import risk as risk_kernel
 from tier0_sota.provenance import EXPECTED_RISK_SHA256
@@ -364,13 +364,12 @@ def test_pine_v6_zero_self_invention_upstream_entry_gates() -> None:
 
 
 def test_pine_v6_builtins_match_osi_pinescript_mcp_catalog() -> None:
-    """When TIER0_PINE_V6_FUNCTIONS_JSON is set (just pine-ci), validate every Pine builtin."""
-    catalog_env = os.environ.get("TIER0_PINE_V6_FUNCTIONS_JSON", "").strip()
-    if not catalog_env:
-        pytest.skip("TIER0_PINE_V6_FUNCTIONS_JSON unset (verified cleanly inside just pine-ci)")
-    catalog_path = Path(catalog_env)
-    assert catalog_path.is_file(), f"Missing MIT pinescript-mcp catalog: {catalog_path}"
-    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    """Use the MIT reference data directly, including in a standalone pytest run."""
+    # https://github.com/paulieb89/pinescript-mcp/tree/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0
+    assert hashlib.sha256(PINE_V6_FUNCTIONS_JSON).hexdigest() == (
+        "8173b7b961274e9d5393f7fced16a08b0e81e5f0d4e1d30423c8530dba85ecf9"
+    )
+    catalog = json.loads(PINE_V6_FUNCTIONS_JSON)
     funcs = set(catalog["functions"])
     namespaces = sorted((str(x) for x in catalog["namespaces"]), key=len, reverse=True)
     ns_pat = "|".join(re.escape(ns) for ns in namespaces)
@@ -1743,8 +1742,8 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         }
     )
     assert _active_meta["cloud_watchlist_id"] == "357504680"
-    assert _active_meta["cloud_watchlist_name"] == "Example"
-    assert _active_meta["cloud_watchlist_symbol_count"] == 2
+    assert _active_meta["cloud_watchlist_name"] is None
+    assert _active_meta["cloud_watchlist_symbol_count"] is None
     # Phase-6 P1 #1/#2 & P2 #6: embedded sync/flat nested alert IDs, both payload paths, backfill.
     _embedded_bad_payload = {
         "watchlists": {
@@ -1802,7 +1801,11 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         }
     }
     _flat_nested_ok = {
-        "official_tv_mcp": {"authenticated": True, "status": "OK"},
+        "official_tv_mcp": {
+            "endpoint": "https://mcp.tradingview.com/mcp",
+            "authenticated": True,
+            "status": "OK",
+        },
         "watchlist_sync_payload": {
             "watchlist_id": "357504680",
             "alert_bound_watchlist_id": "357553990",
@@ -1834,20 +1837,11 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     _conv_ok = build_tv_upstream_sota_convergence_manifest(
         {"active_session": "RTH", "tickets": []}, tv_cloud_sync=_flat_nested_ok
     )
-    assert (
-        _conv_ok["official_tradingview_upstreams"]["tradingview_official_mcp"][
-            "verified_cloud_watchlists"
-        ]["active"]
-        == "357504680"
-    )
-    assert (
-        _conv_ok["official_tradingview_upstreams"]["tradingview_official_mcp"][
-            "verified_cloud_watchlists"
-        ]["alert_bound"]
-        == "357553990"
-    )
-    # P2 #6: ID-only cloud_watchlist backfills name/symbols from matching watchlists.active;
-    # explicit zero symbol_count / empty symbols list [] is preserved.
+    _official = _conv_ok["official_tradingview_upstreams"]["tradingview_official_mcp"]
+    assert _official["authenticated"] is True
+    assert _official["verified_cloud_watchlists"] == {}
+    # Only the local destination survives nested input. Never republish personal list contents,
+    # names or counts, even when the supplied observation represents an empty list.
     _backfill_meta = _summarize_tv_cloud_mcp_sync(
         {
             "cloud_watchlist": {"id": "357504680"},
@@ -1860,8 +1854,9 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
             },
         }
     )
-    assert _backfill_meta["cloud_watchlist_name"] == "Example"
-    assert _backfill_meta["cloud_watchlist_symbol_count"] == 2
+    assert _backfill_meta["cloud_watchlist_id"] == "357504680"
+    assert _backfill_meta["cloud_watchlist_name"] is None
+    assert _backfill_meta["cloud_watchlist_symbol_count"] is None
     _zero_meta = _summarize_tv_cloud_mcp_sync(
         {
             "cloud_watchlist": {"id": "357504680", "symbol_count": 0},
@@ -1870,8 +1865,9 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
             },
         }
     )
-    assert _zero_meta["cloud_watchlist_name"] == "Empty"
-    assert _zero_meta["cloud_watchlist_symbol_count"] == 0
+    assert _zero_meta["cloud_watchlist_id"] == "357504680"
+    assert _zero_meta["cloud_watchlist_name"] is None
+    assert _zero_meta["cloud_watchlist_symbol_count"] is None
     _empty_list_meta = _summarize_tv_cloud_mcp_sync(
         {
             "cloud_watchlist": {"id": "357504680", "symbols": []},
@@ -1880,8 +1876,10 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
             },
         }
     )
-    assert _empty_list_meta["cloud_watchlist_symbol_count"] == 0
-    # Final P1-1 & P2-5: role-record alert_bound/sync recursion + nested cloud_watchlist backfill.
+    assert _empty_list_meta["cloud_watchlist_id"] == "357504680"
+    assert _empty_list_meta["cloud_watchlist_name"] is None
+    assert _empty_list_meta["cloud_watchlist_symbol_count"] is None
+    # Preserve the destination role while rejecting conflicting nested IDs.
     for _role_doc, _match in (
         (
             {
@@ -1936,10 +1934,9 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
             },
         }
     )
-    assert (_deep_meta["cloud_watchlist_name"], _deep_meta["cloud_watchlist_symbol_count"]) == (
-        "Desk",
-        2,
-    )
+    assert _deep_meta["cloud_watchlist_id"] == "357504680"
+    assert _deep_meta["cloud_watchlist_name"] is None
+    assert _deep_meta["cloud_watchlist_symbol_count"] is None
     _nested_zero = _summarize_tv_cloud_mcp_sync(
         {
             "cloud_watchlist": {"id": "357504680"},
@@ -1947,8 +1944,10 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
             "watchlist_sync_payload": {"cloud_watchlist": {"id": "357504680", "symbols": []}},
         }
     )
-    assert _nested_zero["cloud_watchlist_symbol_count"] == 0
-    # Phase-7 P1-1 & P2-6: preserve enclosing role through nested wrappers + deep flat metadata.
+    assert _nested_zero["cloud_watchlist_id"] == "357504680"
+    assert _nested_zero["cloud_watchlist_name"] is None
+    assert _nested_zero["cloud_watchlist_symbol_count"] is None
+    # Nested wrappers cannot promote an alert-bound destination into the active role.
     for _wrap_bad in (
         {"cloud_watchlist": {"id": "357504680"}},
         {"watchlist": {"id": "357504680"}},
@@ -1987,10 +1986,9 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
                 },
             }
         )
-        assert (_deep_flat["cloud_watchlist_name"], _deep_flat["cloud_watchlist_symbol_count"]) == (
-            "Desk",
-            0,
-        )
+        assert _deep_flat["cloud_watchlist_id"] == "357504680"
+        assert _deep_flat["cloud_watchlist_name"] is None
+        assert _deep_flat["cloud_watchlist_symbol_count"] is None
     # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
     import tempfile
 

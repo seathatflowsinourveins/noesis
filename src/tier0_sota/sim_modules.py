@@ -10,9 +10,9 @@ US-equities backtest fidelity inside `BacktestEngine` and `BacktestNode`:
 2. `LuldHaltReopenModule`: SEC Limit-Up/Limit-Down (LULD) 5-minute trading pauses (explicit halt
    windows or causal rolling 5-min reference band breaches) freezing stop/trailing fills during
    halts and executing queued exits at the reopening cross with configurable collar/gap slippage.
-3. `ShortBorrowCtbRecallModule`: Daily short-borrow Cost-To-Borrow (CTB) fee accrual aligned with
-   FINRA Rule 4560 / `paper_farm.py` (100-share round lots, 360-day count, Friday 3-day weekend
-   accrual), per-symbol locate inventory caps, and deterministic HTB forced recall buy-ins.
+3. `ShortBorrowCtbRecallModule`: Local cost-to-borrow (CTB) assumptions include a default
+   100-share lot, a 360-day year and three days of accrual on Friday. The simulation also
+   models per-symbol locate caps and hard-to-borrow (HTB) recall penalties.
 4. `PitCorporateActionsModule`: Point-in-time split, reverse-split, and cash-dividend adjustments
    across multi-month 1-minute SIP replays (both Polars PIT bar normalization and live replay
    ex-date dividend credits/debits + split continuity) preventing phantom split stop-outs.
@@ -571,7 +571,7 @@ class LuldHaltReopenModule(SimulationModule):
 
 
 class ShortBorrowCtbRecallConfig(BaseModel):
-    """Pydantic v2 config for FINRA Rule 4560 / `paper_farm.py` CTB, locate & HTB recall."""
+    """Pydantic configuration for simulated borrow fees, locate caps and HTB recalls."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -627,11 +627,11 @@ class ShortBorrowCtbRecallConfig(BaseModel):
 class ShortBorrowCtbRecallModule(SimulationModule):
     """Short-borrow CTB accrual, locate inventory cap, and HTB recall SimulationModule.
 
-    Debits daily Cost-To-Borrow fees directly against NautilusTrader's simulated account
-    via `SimulationModule.process() -> list[Money]` using `paper_farm.py` / FINRA Rule 4560
-    conventions (`round_lot_up(qty, 100) * ref_px * annual_rate / 360 * accrual_days`, with
-    Friday = 3 calendar days), enforces per-symbol locate inventory caps, and simulates
-    deterministic HTB forced recall buy-ins.
+    Return simulated cash adjustments via `SimulationModule.process()`. The local fee
+    model uses the quantity rounded up to the configured lot size, the mark price,
+    the annual rate and the assumed accrual days divided by 360. Recall events and
+    penalties depend on the configured inputs. FINRA Rule 4560 covers reporting of
+    short interest (https://www.finra.org/rules-guidance/rulebooks/finra-rules/4560).
     """
 
     def __init__(self, config: ShortBorrowCtbRecallConfig | None = None) -> None:
@@ -709,7 +709,7 @@ class ShortBorrowCtbRecallModule(SimulationModule):
     def compute_daily_ctb_usd(
         self, *, symbol: str, short_qty: Decimal, mark_price: Decimal, session_day: date
     ) -> tuple[Decimal, int]:
-        """Compute exact Decimal daily short-borrow fee matching `paper_farm.py` / Rule 4560."""
+        """Compute the simulated borrow fee in Decimal and round to cents."""
         rate = self.annual_rate_for(symbol)
         days = _borrow_accrual_days(session_day)
         if short_qty <= _ZERO or mark_price <= _ZERO or rate <= _ZERO:

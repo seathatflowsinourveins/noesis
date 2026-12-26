@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -239,16 +240,25 @@ def test_run_all_stage4_drills_emits_verified_receipt(
     )
     out_manifest = tmp_path / "stage4_drills_manifest.json"
     out_receipt = tmp_path / "stage4_drills_receipt.json"
-    rc = s4.main(
-        [
-            "--manifest-dir",
-            str(tmp_path),
-            "--output-path",
-            str(out_manifest),
-            "--receipt-path",
-            str(out_receipt),
-        ]
-    )
+    tcp = tmp_path / "tcp"
+    tcp.write_text("sl local_address rem_address st\n")
+    with (
+        mock.patch.object(pf, "DEFAULT_PROC_NET_PATHS", (tcp,)),
+        mock.patch.object(
+            pf, "_scan_forbidden_live_ports", wraps=pf._scan_forbidden_live_ports
+        ) as observed,
+    ):
+        rc = s4.main(
+            [
+                "--manifest-dir",
+                str(tmp_path),
+                "--output-path",
+                str(out_manifest),
+                "--receipt-path",
+                str(out_receipt),
+            ]
+        )
+    observed.assert_called_once_with()
     assert rc == 0
     assert out_manifest.is_file()
     assert out_receipt.is_file()
@@ -284,7 +294,28 @@ def test_run_all_stage4_drills_emits_verified_receipt(
         "   0: 0100007F:0FA1 00000000:0000 0A 00000000:00000000\n"
         "   1: 0100007F:C350 0A000002:1D48 01 00000000:00000000\n"
     )
-    parsed_ports = s4.parse_proc_net_tcp_ports(proc_sample)
-    assert 4001 in parsed_ports and 7496 in parsed_ports
+    tcp.write_text(proc_sample)
+    assert pf._scan_forbidden_live_ports(proc_net_paths=(tcp,)) == [4001, 7496]
+    for observed_ports in ([4001, 7496], None):
+        table = tcp if observed_ports else tmp_path / "missing"
+        with (
+            mock.patch.object(pf, "DEFAULT_PROC_NET_PATHS", (table,)),
+            mock.patch.object(
+                pf, "_scan_forbidden_live_ports", wraps=pf._scan_forbidden_live_ports
+            ) as probe,
+            mock.patch.object(pf.subprocess, "run", side_effect=FileNotFoundError()) as ss,
+        ):
+            blocked = s4.run_all_stage4_drills(manifest_dir=tmp_path, dry_run=True)
+        assert ss.call_count == (1 if not observed_ports and sys.platform == "linux" else 0)
+        probe.assert_called_once_with()
+        assert blocked["all_drills_passed"] is False
+        assert blocked["safety_invariants"]["live_ports_zero_ok"] is False
+        proof = blocked["drills"]["paper_farm_stage4_receipt"]
+        assert proof["all_passed"] is False
+        assert blocked["safety_invariants"]["forbidden_live_ports_open"] == observed_ports
+        assert proof["safety_attestation"]["open_live_ports"] == observed_ports
+        assert proof["safety_attestation"]["open_live_ports_count"] == (
+            2 if observed_ports else None
+        )
     assert PAPER_ALPACA_ENDPOINT == "https://paper-api.alpaca.markets"
     assert Decimal("0") <= Decimal("0.0200")

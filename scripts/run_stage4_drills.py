@@ -90,42 +90,6 @@ def verify_risk_kernel_sha256(
     }
 
 
-def parse_proc_net_tcp_ports(proc_text: str) -> set[int]:
-    """Parse local and remote TCP port numbers from Linux `/proc/net/tcp{,6}` text."""
-    ports: set[int] = set()
-    for line in proc_text.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        state = parts[3].strip().upper()
-        # 0A = LISTEN, 01 = ESTABLISHED, 02 = SYN_SENT
-        if state not in {"0A", "01", "02"}:
-            continue
-        for addr in (parts[1], parts[2]):
-            if ":" not in addr:
-                continue
-            hex_port = addr.rsplit(":", 1)[1]
-            try:
-                port = int(hex_port, 16)
-            except ValueError:
-                continue
-            if port > 0:
-                ports.add(port)
-    return ports
-
-
-def inspect_forbidden_live_ports() -> list[int]:
-    """Return any active forbidden live broker ports (`FORBIDDEN_LIVE_IBKR_PORTS`) on host."""
-    active_ports: set[int] = set()
-    for proc_file in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
-        if proc_file.is_file():
-            try:
-                active_ports |= parse_proc_net_tcp_ports(proc_file.read_text(encoding="utf-8"))
-            except OSError:
-                continue
-    return sorted(active_ports & set(eng.FORBIDDEN_LIVE_IBKR_PORTS))
-
-
 # ---------------------------------------------------------------------------
 # Drill 1: K3 Engine Kill-Switch (NautilusTrader v2 RiskEngine & TradingState)
 # ---------------------------------------------------------------------------
@@ -1027,7 +991,6 @@ def run_all_stage4_drills(
     """Run all ADR-0020 Stage-4 K3/K4/3-way drills and emit deterministic JSON manifests."""
     now_iso = datetime.now(UTC).isoformat()
     risk_check = verify_risk_kernel_sha256(risk_path)
-    open_live_ports = inspect_forbidden_live_ports()
     k3_res = run_k3_engine_kill_switch_drill(risk_path=risk_path)
     k4_res = run_k4_flatten_drill()
     recon_res = run_three_way_reconciliation_drill(manifest_dir)
@@ -1047,9 +1010,11 @@ def run_all_stage4_drills(
     else:
         pf_receipt = run_paper_farm_stage4_drills(output_path=resolved_receipt_path)
 
+    # The manifest and its paper-farm receipt must use the same host observation.
+    open_live_ports = pf_receipt["safety_attestation"]["open_live_ports"]
     all_passed = bool(
         risk_check["ok"]
-        and len(open_live_ports) == 0
+        and open_live_ports == []
         and k3_res["passed"]
         and k4_res["passed"]
         and recon_res["passed"]
@@ -1076,7 +1041,7 @@ def run_all_stage4_drills(
             "risk_kernel_sha256_ok": bool(risk_check["ok"]),
             "forbidden_live_ports_checked": sorted(eng.FORBIDDEN_LIVE_IBKR_PORTS),
             "forbidden_live_ports_open": open_live_ports,
-            "live_ports_zero_ok": len(open_live_ports) == 0,
+            "live_ports_zero_ok": open_live_ports == [],
             "cdp_9223_disabled": True,
         },
         "drills": {

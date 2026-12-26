@@ -480,7 +480,10 @@ def test_nonstop_loop_stage4_calls_tca_sync_and_feedback_policy_summary(
     )
 
     # Ensure adr0040_sim_e2e check passes if file absent; skip persymbol heavy run
+    tcp = tmp_path / "tcp"
+    tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue\n", encoding="utf-8")
     status = mod.run_compounding_iteration(
+        proc_net_paths=(tcp,),
         manifest_dir=tmp_path,
         data_root=tmp_path,
         skip_calibration=True,
