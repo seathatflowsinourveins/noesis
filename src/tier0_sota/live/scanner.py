@@ -5023,6 +5023,14 @@ def _duplicate_evidence(row: Mapping[str, Any], snap: Any) -> dict[str, Any]:
     }
 
 
+# What Alpaca's trading-status codes do, by tape ("Status Codes", real-time stock data): A and B
+# are the CTA's, C and O the UTP's. Any other code of a tape neither halts nor resumes.
+TRADING_STATUS_ACTIONS: dict[str, dict[str, str]] = {
+    **dict.fromkeys("AB", {"2": "halt", "3": "resume"}),
+    **dict.fromkeys("CO", {"H": "halt", "P": "pause", "Q": "quotation", "T": "resume"}),
+}
+
+
 @dataclass
 class _TradingState:
     """Per-scanner evidence only. REST never supplies a status or a connect time."""
@@ -5036,13 +5044,7 @@ class _TradingState:
 
     @staticmethod
     def action(event: TradingStatus) -> str:
-        if event.tape in ("A", "B"):
-            return {"2": "halt", "3": "resume"}.get(event.status_code, "unknown")
-        if event.tape in ("C", "O"):
-            return {"H": "halt", "P": "pause", "Q": "quotation", "T": "resume"}.get(
-                event.status_code, "unknown"
-            )
-        return "unknown"
+        return TRADING_STATUS_ACTIONS.get(event.tape, {}).get(event.status_code, "unknown")
 
     def observe(self, event: TradingStatus, received: datetime) -> None:
         stamp = _parse_utc_iso_opt(event.timestamp)

@@ -50,6 +50,7 @@ from tier0_sota.live.paper_farm import (
     INTEGRITY_ERROR_PARK_REASON,
     MISSING_CAUSAL_QUOTE_AFTER_GRACE,
     PAPER_ALPACA_ENDPOINT,
+    PAPER_OPEN_FILL_DELAY,
     TEST_ORDER_CLIENT_ID_PREFIXES,
     TEST_ORDER_FILL_RESOLUTION_REASONS,
     UNATTRIBUTED_LEGACY_EXIT_QUOTE_STATUS,
@@ -67,6 +68,7 @@ from tier0_sota.live.paper_farm import (
     ensure_parked_fills_table,
     ensure_tca_table,
     ensure_wire_table,
+    is_paper_open_fill_delay,
     open_bounded_duckdb,
     resolve_alpaca_live_env_creds,
     resolve_alpaca_paper_venue_profile,
@@ -882,11 +884,12 @@ def refresh_markouts(
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         _ensure_markout_attempts_table(conn)
         pending = conn.execute(
-            "SELECT f.execution_id,f.symbol,f.side,f.fill_price,CAST(f.ts_utc AS TIMESTAMPTZ) "
+            "SELECT f.execution_id,f.symbol,f.side,f.fill_price,CAST(f.ts_utc AS TIMESTAMPTZ),"
+            "f.causal_quote_status "
             "FROM paper_tca_fills f LEFT JOIN paper_markout_attempts a "
             "ON a.account = f.account AND a.execution_id = f.execution_id "
             "WHERE f.execution_id IS NOT NULL AND f.markout_60s_bps IS NULL "
-            "AND f.account = ? "
+            "AND f.measured_markout_60s_bps IS NULL AND f.account = ? "
             "AND CAST(f.ts_utc AS TIMESTAMPTZ) <= now()-INTERVAL '60 seconds' "
             "AND (a.last_attempt_utc IS NULL OR CAST(a.last_attempt_utc AS TIMESTAMPTZ) "
             "<= now() - to_seconds(CAST(? AS BIGINT))) "
@@ -895,11 +898,11 @@ def refresh_markouts(
             "CAST(f.ts_utc AS TIMESTAMPTZ) DESC" + limit_sql,
             params,
         ).fetchall()
-    updates: list[tuple[Decimal, str, str]] = []
+    updates: list[tuple[Decimal | None, Decimal | None, str, str]] = []
     attempted: list[tuple[str, str, str]] = []
     cycles = _mounted_observer_cycles(data)
     try:
-        for eid, symbol, side, price, filled in pending:
+        for eid, symbol, side, price, filled, quote_status in pending:
             # The observer adapter divides the shrinking lane slice between connect and read.
             # Leave a short tail unused instead of starting a quote with almost no read time.
             # Unattempted fills remain eligible on the next rotation, without a cooldown.
@@ -913,13 +916,17 @@ def refresh_markouts(
             attempted.append((lane.account, str(eid), datetime.now(UTC).isoformat()))
             if mid is not None:
                 sign = 1 if side == "BUY" else -1
-                updates.append((sign * (mid - price) / price * 10000, lane.account, eid))
+                bps = sign * (mid - price) / price * 10000
+                # Item 1614: a late fill keeps its markout apart, for LIVE's cost file only.
+                late = quote_status == PAPER_OPEN_FILL_DELAY
+                pair = (None, bps) if late else (bps, None)
+                updates.append((*pair, lane.account, eid))
     finally:
         if updates or attempted:
             with open_bounded_duckdb(lane.duckdb_path) as conn:
                 if updates:
                     conn.executemany(
-                        "UPDATE paper_tca_fills SET markout_60s_bps=? "
+                        "UPDATE paper_tca_fills SET markout_60s_bps=?, measured_markout_60s_bps=? "
                         "WHERE account=? AND execution_id=?",
                         updates,
                     )
@@ -4239,6 +4246,7 @@ def _owned_broker_fill_record_kwargs(
         ),
         trade_date=datetime.fromisoformat(fill["transaction_time"]).astimezone(NY).date(),
         taken_under_paper_breaker_override=taken_override,
+        broker_order=order,
     )
 
 
@@ -5103,7 +5111,11 @@ def reconcile_fills(
                     )
                     last_completed_fill = fill
                     continue
-                if getattr(context, "causal_quote_status", None) is not None:
+                if getattr(
+                    context, "causal_quote_status", None
+                ) is not None and not is_paper_open_fill_delay(
+                    lane.environment, order, fill["transaction_time"]
+                ):
                     lane.counters["reconcile_missing_causal_quote_fills"] = (
                         lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1
                     )

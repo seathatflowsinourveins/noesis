@@ -1463,15 +1463,28 @@ def _paper_criteria(
     if shortfall_gaps:
         out["paper_shortfall"] = missing("paper_shortfall", shortfall_gaps)
     else:
+        # Item 1614: one fill delayed by the PAPER open leaves the whole round trip out, or its
+        # other leg would stand for it. The minimum then applies to the trips that remain.
+        delayed = {
+            (fill.get(_LEDGER_KEY), fill.get("entry_client_order_id"))
+            for fill in view.fills
+            if fill.get("causal_quote_status") == "PAPER_OPEN_FILL_DELAY"
+        }
+        assessed = [
+            row
+            for row in round_trips
+            if (row.get(_LEDGER_KEY), row.get("client_order_id")) not in delayed
+        ]
         per_trip = _round_trip_shortfalls(
-            round_trips, _shortfall_by_entry(view, forward_audit_freeze=freeze_dt)
+            assessed, _shortfall_by_entry(view, forward_audit_freeze=freeze_dt)
         )
         covered = [values for values in per_trip if values is not None]
-        if not round_trips or len(covered) != len(round_trips):
+        too_few = len(assessed) < min(len(round_trips), limits.min_round_trips)
+        if not assessed or too_few or len(covered) != len(assessed):
             out["paper_shortfall"] = missing(
                 "paper_shortfall",
                 ["SHORTFALL_EVIDENCE_MISSING"],
-                f"FILLS_LINKED_FOR_{len(covered)}_OF_{len(round_trips)}_ROUND_TRIPS",
+                f"FILLS_LINKED_FOR_{len(covered)}_OF_{len(assessed)}_ROUND_TRIPS",
             )
         else:
             # Old round trips never age out of the overall mean, so the latest
