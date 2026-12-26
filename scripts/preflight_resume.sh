@@ -315,7 +315,14 @@ reconcile_binary() {
   fi
   # A failed mise lookup can leave command -v pointing back at the shim.
   [[ -f "$bin" && -x "$bin" && "$bin" != */shims/* ]] || return 1
-  target=$(command -p realpath -e -- "$bin") || return 1
+  # Apple's realpath(1) already requires an existing path and has no GNU -e.
+  # https://github.com/apple-oss-distributions/shell_cmds/blob/298787009e5432c5e4c378a077f98267077e3495/realpath/realpath.c#L53-L78
+  if [[ $(command -p uname -s) == Darwin ]]; then
+    target=$(command -p realpath -- "$bin") || return 1
+    [[ -f "$target" && -x "$target" && "$target" -ef "$bin" ]] || return 1
+  else
+    target=$(command -p realpath -e -- "$bin") || return 1
+  fi
   [[ ${target##*/} != mise && ! "$target" -ef "$(command -v mise)" ]] || return 1
   printf '%s\n' "$bin"
 }
@@ -1066,7 +1073,7 @@ if [[ "$RECONCILE" == "true" ]]; then
   fi
 
   if [[ -b /dev/sdc && -r /proc/swaps ]]; then
-    if ! awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
+    if ! awk 'NR>1 {print $1}' /proc/swaps | grep -x '/dev/sdc' >/dev/null; then
       log_line "RECONCILE" "Re-enabling WSL /dev/sdc swap..."
       if sudo -n swapon /dev/sdc >/dev/null 2>&1; then
         record_action "wsl_swap_reconcile" "true" "device=/dev/sdc enabled=true"
@@ -1761,7 +1768,7 @@ CG_LIVE_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/tier0-live-supe
 CG_PAPER_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/tier0-paper-farm-execution.service/cpu.weight)"
 
 SWAP_SDC_ACTIVE="false"
-if [[ -r /proc/swaps ]] && awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
+if [[ -r /proc/swaps ]] && awk 'NR>1 {print $1}' /proc/swaps | grep -x '/dev/sdc' >/dev/null; then
   SWAP_SDC_ACTIVE="true"
 fi
 

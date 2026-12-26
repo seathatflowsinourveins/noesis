@@ -4129,7 +4129,9 @@ def build_finos_openbb_export(
     return {
         "schema_version": "tier0.finos-openbb-paper-farm.v1",
         "generated_at_utc": generated_at_utc or datetime.now(UTC).isoformat(),
-        "plugin": "@finos-workspace/ag-grid@2.3.0",
+        # A table export does not establish which renderer or license the client has.
+        # https://github.com/openbq-org/finos-workspace-plugins/blob/d2bc9ca2a38641fba7e8df5249f9f6dae8c4788d/ag-grid/package.json#L1-L19
+        "plugin": None,
         "paper_only": True,
         "live_execution_enabled": False,
         "openbb_rows": [per_lane[a] for a in accts],
