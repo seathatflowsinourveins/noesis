@@ -38,7 +38,23 @@ paths = [
   '''(?:^|/)\.gitleaks\.toml$''',
 ]
 
-[allowlist]
+# Commit d4949c93 (#616, reverted by #617) stays in history. All 162 matches are commit ids of the
+# upstream repositories its manifest names. Exact finding only: every condition must hold.
+[[allowlists]]
+description = "162 upstream commit ids in one historical evidence manifest (#616)."
+condition = "AND"
+targetRules = ["sourcegraph-access-token"]
+commits = ["d4949c9334b24598095d69b533f9751c7b0e62d8"]
+paths = [
+  '''^docs/evidence/grand_reset_12topic_convergence_manifest\.v1\.json$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^[0-9a-f]{40}$''',
+]
+
+# [[allowlists]] is the 8.25+ spelling of [allowlist]; gitleaks rejects a config that mixes both.
+[[allowlists]]
 description = "Exclude local virtualenvs, caches, DVC cache, and MLflow/DuckDB artifacts ignored by git."
 paths = [
   '''(?:^|/)\.venv/''',

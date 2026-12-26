@@ -1255,7 +1255,7 @@
         {
           "name": "opa",
           "package": "opa",
-          "pinned_version": "1.23.0",
+          "pinned_version": "1.23.3",
           "upstream_repo_url": "https://github.com/open-policy-agent/opa",
           "upstream_map_layer": "L7",
           "parity_source": "mise_lock",

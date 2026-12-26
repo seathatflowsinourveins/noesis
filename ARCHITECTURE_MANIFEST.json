@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 57,
+    "total_adrs": 58,
     "counts_by_status": {
-      "accepted": 53,
+      "accepted": 54,
       "superseded": 4
     },
     "supersession_edges": [
@@ -247,6 +247,7 @@
         "ADR-0044",
         "ADR-0046",
         "ADR-0048",
+        "ADR-0051",
         "ADR-0052",
         "ADR-0053",
         "ADR-0054",
@@ -274,6 +275,7 @@
         "ADR-0045",
         "ADR-0049",
         "ADR-0050",
+        "ADR-0051",
         "ADR-0052",
         "ADR-0053",
         "ADR-0055",
@@ -389,6 +391,7 @@
         "ADR-0047",
         "ADR-0048",
         "ADR-0049",
+        "ADR-0051",
         "ADR-0052",
         "ADR-0053",
         "ADR-0054",
@@ -526,9 +529,9 @@
         "ADR-0060"
       ]
     },
-    "fitness_bound_accepted_ratio": "53/53",
+    "fitness_bound_accepted_ratio": "54/54",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "cee214fa6cd168b56d13ada0129a0e6e1029179fea3f84b71662094f9a84057c"
+    "corpus_sha256": "658957e7890f357c2f360a3b9d123a470bf8ef093f67c86520fd6de1d4bd5f8e"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -834,6 +837,7 @@
         "docs/adr/ADR-0048.md",
         "docs/adr/ADR-0049.md",
         "docs/adr/ADR-0050.md",
+        "docs/adr/ADR-0051.md",
         "docs/adr/ADR-0052.md",
         "docs/adr/ADR-0053.md",
         "docs/adr/ADR-0054.md",
@@ -1315,6 +1319,7 @@
     "docs/adr/ADR-0048.md",
     "docs/adr/ADR-0049.md",
     "docs/adr/ADR-0050.md",
+    "docs/adr/ADR-0051.md",
     "docs/adr/ADR-0052.md",
     "docs/adr/ADR-0053.md",
     "docs/adr/ADR-0054.md",
