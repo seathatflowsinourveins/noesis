@@ -226,6 +226,11 @@ class JevCalibratorProtocol(Protocol):
     def calibrate(self, raw_prob: Decimal, /) -> Any: ...
 
 
+def _log_odds_shift(hist: Decimal, model: Decimal) -> Decimal:
+    """Use the caller's isolated Decimal context for both calibration paths."""
+    return (hist / (_O - hist)).ln() - (model / (_O - model)).ln()
+
+
 class PlattCalibrator:
     """Exact-``Decimal`` Platt, temperature (T=1/slope), & ADR-0048 prior-shift calibrator."""
 
@@ -251,7 +256,7 @@ class PlattCalibrator:
         h = _prob(hist_rate, "hist", strict_open=True)
         m = _prob(model_rate, "model", strict_open=True)
         with localcontext(_CTX):
-            return cls(_O, (h / (_O - h)).ln() - (m / (_O - m)).ln())
+            return cls(_O, _log_odds_shift(h, m))
 
     def calibrate(self, raw_prob: NumericInput, *, as_of_utc: datetime | None = None) -> Decimal:
         if as_of_utc is not None:
@@ -425,6 +430,36 @@ class CalibrationMetricsReport:
     trap_count: int
 
 
+def _decimal_calibration_metrics(
+    probabilities: Sequence[Decimal], outcomes: Sequence[Decimal], num_bins: int
+) -> tuple[Decimal, Decimal, list[tuple[int, Decimal | None, Decimal | None, Decimal]]]:
+    """Score validated pairs before any lane-specific rounding, in the caller's context."""
+    n = Decimal(len(probabilities))
+    counts = [0] * num_bins
+    predictions = [_Z] * num_bins
+    positives = [_Z] * num_bins
+    brier = _Z
+    for p, y in zip(probabilities, outcomes, strict=True):
+        i = min(int(p * num_bins), num_bins - 1)
+        counts[i] += 1
+        predictions[i] += p
+        positives[i] += y
+        error = p - y
+        brier += error * error
+
+    ece = _Z
+    bins: list[tuple[int, Decimal | None, Decimal | None, Decimal]] = []
+    for count, predicted, positive in zip(counts, predictions, positives, strict=True):
+        if not count:
+            bins.append((0, None, None, _Z))
+            continue
+        confidence, accuracy = predicted / count, positive / count
+        gap = abs(accuracy - confidence)
+        ece += (Decimal(count) / n) * gap
+        bins.append((count, confidence, accuracy, gap))
+    return brier / n, ece, bins
+
+
 def compute_calibration_metrics(
     observations: Sequence[CalibrationObservation],
     *,
@@ -446,8 +481,7 @@ def compute_calibration_metrics(
         if calibration_cutoff_utc
         else None
     )
-    buckets: list[list[CalibrationObservation]] = [[] for _ in range(m)]
-    n_d, m_d = Decimal(len(observations)), Decimal(m)
+    n_d = Decimal(len(observations))
     for i, o in enumerate(observations):
         if not isinstance(o, CalibrationObservation):
             raise ValueError(f"observations[{i}] invalid")
@@ -457,26 +491,20 @@ def compute_calibration_metrics(
             raise ValueError(f"Cross-track blending forbidden: {track!r} vs {o.track_id!r}")
         if cut is not None and o.observed_at_utc > cut:
             raise ValueError(f"Causal lookahead violation in observations[{i}]")
-        with localcontext(_CTX):
-            idx = m - 1 if o.predicted_prob == _O else int(o.predicted_prob * m_d)
-        buckets[max(0, min(idx, m - 1))].append(o)
     if track is None:  # pragma: no cover
         raise ValueError("Missing track_id")
     with localcontext(_CTX):
-        brier = sum(((o.predicted_prob - (_O if o.outcome else _Z)) ** 2 for o in observations), _Z)
+        brier, ece, _ = _decimal_calibration_metrics(
+            [o.predicted_prob for o in observations],
+            [_O if o.outcome else _Z for o in observations],
+            m,
+        )
         ent = sum((compute_binary_entropy(o.predicted_prob) for o in observations), _Z)
-        ece = _Z
-        for b in buckets:
-            if b:
-                c = Decimal(len(b))
-                avg_p = sum((i.predicted_prob for i in b), _Z) / c
-                acc = sum(((_O if i.outcome else _Z) for i in b), _Z) / c
-                ece += (c / n_d) * abs(avg_p - acc)
         return CalibrationMetricsReport(
             track,
             len(observations),
             m,
-            _q(brier / n_d),
+            _q(brier),
             _q(ece),
             _q(ent / n_d),
             sum(o.trap_flag for o in observations),
