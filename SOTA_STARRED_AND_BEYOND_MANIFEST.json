@@ -562,7 +562,7 @@
           "status": "graduated",
           "priority_ahead_of": "apache/iceberg-python",
           "pilot_helper": "src/tier0_sota/provenance.py:DuckLakeSnapshotLedger",
-          "trigger": "ACID AT (VERSION => n) snapshot time-travel and multi-writer Parquet metadata natively inside DuckDB 2.0.1 (GRADUATED to active L1 in ADR-0028: DuckLakeSnapshotLedger in src/tier0_sota/provenance.py & src/tier0_sota/live/after_alert_manifest.py)",
+          "trigger": "ACID AT (VERSION => n) snapshot time-travel and multi-writer Parquet metadata natively inside DuckDB 2.0.1 (GRADUATED to active L1 in ADR-0028: DuckLakeSnapshotLedger in src/tier0_sota/provenance.py)",
           "graduated_to": "L1",
           "version": "1.1",
           "adr": "ADR-0028"

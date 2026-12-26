@@ -4924,14 +4924,221 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-22T08:34:51Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
-        "unchanged_pair_count": 10518,
+        "unchanged_pair_count": 10512,
         "added_node_ids": [
             (
                 "tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_dates_are_"
                 "observed_only"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[22-15-46-active-only]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[22-15-46-also-pending]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[22-16-30-active-only]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[22-16-30-also-pending]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[23-10-0-active-only]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[23-10-0-also-pending]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[23-15-59-active-only]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[23-15-59-also-pending]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[23-16-1-active-only]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[23-16-1-also-pending]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[23-5-0-active-only]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_active_impossible_minute_publishes"
+                "[23-5-0-also-pending]"
+            ),
+            "tests/test_after_alert_grades.py::test_active_ranking_still_requires_ohl[h]",
+            "tests/test_after_alert_grades.py::test_active_ranking_still_requires_ohl[l]",
+            "tests/test_after_alert_grades.py::test_active_ranking_still_requires_ohl[o]",
+            "tests/test_after_alert_grades.py::test_active_rejection_only_excludes_grading_bar",
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[0200]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[0400]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[0800]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[092959]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[0930]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_alert_before_close_gets_same_day_close_"
+                "and_path[half-day-0800]"
+            ),
+            "tests/test_after_alert_grades.py::test_broken_row_does_not_hide_neighbors[broken]",
+            "tests/test_after_alert_grades.py::test_broken_row_does_not_hide_neighbors[duplicate]",
+            "tests/test_after_alert_grades.py::test_broken_row_does_not_hide_neighbors[outside]",
+            "tests/test_after_alert_grades.py::test_daemon_preserves_active_and_pending_ohlc",
+            "tests/test_after_alert_grades.py::test_disarm_clears_both_side_permissions",
+            "tests/test_after_alert_grades.py::test_grade_rejects_invalid_evidence[clamp]",
+            "tests/test_after_alert_grades.py::test_grade_rejects_invalid_evidence[early-bar]",
+            "tests/test_after_alert_grades.py::test_grade_rejects_invalid_evidence[future]",
+            "tests/test_after_alert_grades.py::test_grade_rejects_invalid_evidence[premature]",
+            "tests/test_after_alert_grades.py::test_grade_rejects_invalid_evidence[wrong-close]",
+            (
+                "tests/test_after_alert_grades.py::test_grades_page_distinguishes_open_empty_un"
+                "readable_and_gross_zero"
+            ),
+            "tests/test_after_alert_grades.py::test_half_day_excludes_later_stop",
+            "tests/test_after_alert_grades.py::test_input_digest_covers_each_ohlc_field",
+            "tests/test_after_alert_grades.py::test_latest_hundred_only_from_advisory_sip[feed]",
+            "tests/test_after_alert_grades.py::test_latest_hundred_only_from_advisory_sip[mode]",
+            "tests/test_after_alert_grades.py::test_latest_hundred_only_from_advisory_sip[newest]",
+            "tests/test_after_alert_grades.py::test_missing_five_minute_bar_and_rounded_gross",
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[all]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[entry]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[exit]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[fee]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[none]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_net_requires_both_spreads_and_explicit_"
+                "fee[zero]"
+            ),
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[2000-new-york]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[at-close]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[holiday]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[normal-close]",
+            "tests/test_after_alert_grades.py::test_no_session_has_no_close[weekend]",
+            "tests/test_after_alert_grades.py::test_offline_excursions_stop_at_half_day_close",
+            (
+                "tests/test_after_alert_grades.py::test_old_close_cannot_block_new_alerts_or_re"
+                "sume_grading[half-day]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_old_close_cannot_block_new_alerts_or_re"
+                "sume_grading[premarket]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_old_premarket_receipt_counts_only_with_"
+                "matching_close[half-day]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_old_premarket_receipt_counts_only_with_"
+                "matching_close[holiday]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_old_premarket_receipt_counts_only_with_"
+                "matching_close[normal]"
+            ),
+            "tests/test_after_alert_grades.py::test_old_record_without_sip_is_distinct",
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[after-close]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[half-day-close]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[holiday]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[premarket]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[regular-long]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_page_shows_side_session_and_signed_grad"
+                "e[regular-short]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_partial_costs_do_not_reprice_other_exit"
+                "s_or_the_cohort"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_pending_ohlc_rejections_preserve_missin"
+                "g_horizon"
+            ),
+            "tests/test_after_alert_grades.py::test_real_121cdb30_records",
+            "tests/test_after_alert_grades.py::test_rejected_minute_handover[bad-good-True]",
+            "tests/test_after_alert_grades.py::test_rejected_minute_handover[bad-omit-False]",
+            "tests/test_after_alert_grades.py::test_rejected_minute_handover[good-bad-True]",
+            "tests/test_after_alert_grades.py::test_rejected_minute_handover[omit-bad-False]",
+            "tests/test_after_alert_grades.py::test_rejected_minute_handover[omit-corrected-True]",
+            (
+                "tests/test_after_alert_grades.py::test_rejected_minute_matches_effective_target"
+                "[floor]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_rejected_minute_matches_effective_target"
+                "[half-day]"
+            ),
+            (
+                "tests/test_after_alert_grades.py::test_shared_gate_matches_base_for_radar_and_"
+                "paper_cases"
+            ),
+            "tests/test_after_alert_grades.py::test_stored_detail_omits_rejected_minute_returns",
+            (
+                "tests/test_after_alert_grades.py::test_straddling_bar_is_close_only_for_horizo"
+                "ns_and_excluded_from_path"
+            ),
+            "tests/test_after_alert_grades.py::test_unfinished_minute_cannot_be_graded",
+            (
+                "tests/test_after_alert_grades.py::test_validation_caches_only_session_dates_an"
+                "d_parses_queue_once"
             ),
             (
                 "tests/test_architecture_manifest.py::test_retired_pine_digest_cannot_supply_the_"
@@ -5600,6 +5807,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_passes_dr"
                 "aft_2020_12_jsonschema"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_codex_r1_62"
+                "9b_single_use_and_audit_guard"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_finos_629b_"
+                "native_type_form"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_pr411_closi"
+                "ng_leg_ratchet_stop"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_shared_rank"
+                "ing_gate_enforced_across_radar_and_paper_farm"
             ),
             (
                 "tests/test_wave37_unified_diff_eval_corpus.py::test_w4_sentinel_standalone_carbo"
@@ -7865,6 +8088,30 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "nonical_post_alert_grader_and_fail_closed_gates"
             ),
             (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_codex_r1_ma"
+                "nifest_temporal_maturity_sell_side_and_629b_single_use_and_audit_guard"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_codex_r24_a"
+                "uto_captured_observer_clock_validation"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_ducklake11_"
+                "acid_time_travel_and_unified_after_alert_manifest"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_finos_live_"
+                "after_alert_leaderboard_and_629b_native_type_form"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_pr411_codex"
+                "_review_closing_leg_ratchet_stop_and_mature_wiring"
+            ),
+            (
+                "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_shared_rank"
+                "ing_gate_enforced_across_openbb_radar_and_paper_farm"
+            ),
+            (
                 "tests/test_wave30_post_alert_performance_monitor.py::test_causal_lookahead_rejec"
                 "ted_fail_closed"
             ),
@@ -8852,14 +9099,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            " && python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml="
+            ".github/test-durations-delta.xml tests/test_after_alert_grades.py tests/test_w"
+            "ave2_after_alert_live_rank_finos629b_mcp16906.py::test_finos_629b_native_type_"
+            "form tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_shared"
+            "_ranking_gate_enforced_across_radar_and_paper_farm tests/test_wave2_after_aler"
+            "t_live_rank_finos629b_mcp16906.py::test_codex_r1_629b_single_use_and_audit_gua"
+            "rd tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py::test_pr411_cl"
+            "osing_leg_ratchet_stop"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "2eb2c8071e8f64d9b161f561c10af3a5b04b213a8e49671d256ad4d8a99b902c",
+        "delta_pairs_sha256": "c95365dff67cb39876580634ae820dd3f3e3195720458b35a329076200367cd4",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10806,
+    "pairs_sha256": "7b8e982f06ffe989a00129e19e5e3b7682c379808ea11e515095faf07282f63f",
+    "provenance_sha256": "a92a409a2b872275fd563a66c5f34233e6dd0ba54b77e02a836ce10a89fca866",
 }
 
 

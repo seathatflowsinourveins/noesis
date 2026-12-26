@@ -4,9 +4,8 @@ Enforces:
 - Strict causality: ONLY SIP bars with `bar_ts_utc > alert_ts_utc` (never `>=`) enter
   forward outcomes, MFE/MAE, counterfactual Rule-612 / 4-tier R-lock simulation, and
   alpha half-life; pre-alert bars in `[-5m, 0)` strictly feed the leakage baseline only.
-- `America/New_York` 16:00:00 RTH clamp per alert's ET trading date (handles both EDT/EST
-  automatically via `zoneinfo.ZoneInfo("America/New_York")`); bars after 16:00 ET or on
-  subsequent trading dates are strictly excluded.
+- An alert before the XNYS close on a session day gets that close, even before the open.
+  Excursions and stops require the entire one-minute bar to follow the alert.
 - Full OHLCV + NBBO `spread_bps` bars (`open, high, low, close, volume, spread_bps`) with
   backward-compatible close-only construction.
 - Exact `Decimal` forward returns (`+1m/+5m/+15m/+60m/+EOD`), MFE/MAE bps & elapsed
@@ -32,6 +31,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tier0_sota import risk as _risk
+from tier0_sota.discovery import get_xnys_calendar
 from tier0_sota.engine import (
     R_LOCK_TIER_PRESETS,
     compute_progressive_trailing_stop,
@@ -45,7 +45,7 @@ from tier0_sota.live.alert_pregate import (
 )
 
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
-RTH_CLOSE_HOUR: Final[int] = 16
+SIP_BAR_INTERVAL: Final[timedelta] = timedelta(minutes=1)
 PREWALL_RIGHT_CENSOR_DATE: Final[date] = date(2026, 9, 24)
 HORIZON_BAR_SPACING_TOLERANCE: Final[timedelta] = timedelta(seconds=60)
 PRE_ALERT_LOOKBACK: Final[timedelta] = timedelta(minutes=5)
@@ -121,12 +121,34 @@ def assert_sip_timestamp_allowed(
     return utc_dt
 
 
-def compute_et_rth_close_utc(alert_ts_utc: datetime) -> datetime:
-    """Return the `16:00:00 America/New_York` RTH close UTC instant for `alert_ts_utc`'s ET day."""
-    utc_dt = _ensure_utc(alert_ts_utc, field_name="alert_ts_utc")
-    et_dt = utc_dt.astimezone(NY_TZ)
-    rth_close_et = datetime(et_dt.year, et_dt.month, et_dt.day, RTH_CLOSE_HOUR, 0, 0, tzinfo=NY_TZ)
-    return rth_close_et.astimezone(UTC)
+def xnys_alert_session(alert_ts_utc: datetime) -> tuple[str, datetime | None]:
+    """Classify the alert on its New York date and return any remaining regular close."""
+    instant = _ensure_utc(alert_ts_utc, field_name="alert_ts_utc")
+    day = instant.astimezone(NY_TZ).date().isoformat()
+    calendar = get_xnys_calendar()
+    if not calendar.is_session(day):
+        return "no session", None
+    start, end = calendar.session_open_close(day)
+    if instant < end:
+        phase = "before open" if instant < start else "regular session"
+        return phase, end.to_pydatetime().astimezone(UTC)
+    return "after close", None
+
+
+def compute_et_rth_close_utc(alert_ts_utc: datetime) -> datetime | None:
+    """Return today's XNYS close for any earlier alert, without rolling dates."""
+    return xnys_alert_session(alert_ts_utc)[1]
+
+
+def is_fixed_close_receipt(stamp: datetime, stored: datetime) -> bool:
+    """Recognize the former writer's same-day 16:00 marker for integrity checks only."""
+    local = stored.astimezone(NY_TZ)
+    return local.date() == stamp.astimezone(NY_TZ).date() and (
+        local.hour,
+        local.minute,
+        local.second,
+        local.microsecond,
+    ) == (16, 0, 0, 0)
 
 
 class SipAlertEvent(BaseModel):
@@ -141,7 +163,7 @@ class SipAlertEvent(BaseModel):
     side: AlertSide = "LONG"
     entry_spread_bps: Decimal | None = None
     natr_pct: Decimal = ZERO_DECIMAL
-    cost_bps_per_side: Decimal = ZERO_DECIMAL
+    cost_bps_per_side: Decimal | None = None
     r_lock_preset: RLockPresetName = "default_tight"
     session: SipSessionName = "RTH"
 
@@ -155,21 +177,21 @@ class SipAlertEvent(BaseModel):
     def _validate_entry_price(cls, value: Decimal) -> Decimal:
         return _ensure_positive_decimal(value, field_name="entry_price")
 
-    @field_validator("entry_spread_bps")
+    @field_validator("entry_spread_bps", "cost_bps_per_side")
     @classmethod
-    def _validate_entry_spread(cls, value: Decimal | None) -> Decimal | None:
+    def _validate_optional_cost(cls, value: Decimal | None) -> Decimal | None:
         if value is None:
             return None
-        return _ensure_nonneg_decimal(value, field_name="entry_spread_bps")
+        return _ensure_nonneg_decimal(value, field_name="cost")
 
-    @field_validator("natr_pct", "cost_bps_per_side")
+    @field_validator("natr_pct")
     @classmethod
     def _validate_nonneg(cls, value: Decimal) -> Decimal:
         return _ensure_nonneg_decimal(value, field_name="nonneg_param")
 
 
 class SipBar(BaseModel):
-    """1m (or finer) SIP OHLCV + NBBO spread bar for strict-causal grading."""
+    """One-minute SIP OHLCV + NBBO spread bar for strict-causal grading."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -276,7 +298,7 @@ class SipForwardOutcome(BaseModel):
     case_id: str
     symbol: str
     alert_ts_utc: datetime
-    rth_close_utc: datetime
+    rth_close_utc: datetime | None
     side: AlertSide
     entry_price: Decimal
     right_censored: bool
@@ -545,7 +567,7 @@ def _select_causal_eod_bar(
     sorted_bar_ts: Sequence[datetime],
     sorted_bars: Sequence[SipBar],
 ) -> tuple[SipBar | None, bool, bool]:
-    """Select strictly causal bar reaching within 60s of `rth_close_utc` (16:00 ET) for +EOD."""
+    """Select strictly causal bar reaching within 60s of `rth_close_utc` for +EOD."""
     if alert_ts_utc >= rth_close_utc:
         return None, True, True
 
@@ -570,10 +592,10 @@ def _collect_causal_forward_bars(
     sorted_bar_ts: Sequence[datetime],
     sorted_bars: Sequence[SipBar],
 ) -> list[SipBar]:
-    """Return all bars strictly satisfying `alert_ts_utc < bar_ts_utc <= rth_close_utc`."""
+    """Return whole minutes opening at or after the alert and ending by the close."""
     if alert_ts_utc >= rth_close_utc or not sorted_bars:
         return []
-    start_idx = bisect_right(sorted_bar_ts, alert_ts_utc)
+    start_idx = bisect_left(sorted_bar_ts, alert_ts_utc + SIP_BAR_INTERVAL)
     end_idx = bisect_right(sorted_bar_ts, rth_close_utc)
     if start_idx >= end_idx:
         return []
@@ -647,18 +669,11 @@ def _round_trip_cost_bps(
     *,
     entry_spread_bps: Decimal | None,
     exit_spread_bps: Decimal | None,
-    cost_bps_per_side: Decimal,
+    cost_bps_per_side: Decimal | None,
 ) -> Decimal | None:
-    has_cost = (
-        entry_spread_bps is not None
-        or exit_spread_bps is not None
-        or cost_bps_per_side > ZERO_DECIMAL
-    )
-    if not has_cost:
+    if entry_spread_bps is None or exit_spread_bps is None or cost_bps_per_side is None:
         return None
-    entry_half = (entry_spread_bps / TWO_DECIMAL) if entry_spread_bps is not None else ZERO_DECIMAL
-    exit_half = exit_spread_bps / TWO_DECIMAL if exit_spread_bps is not None else entry_half
-    return entry_half + exit_half + (TWO_DECIMAL * cost_bps_per_side)
+    return (entry_spread_bps + exit_spread_bps) / TWO_DECIMAL + TWO_DECIMAL * cost_bps_per_side
 
 
 def simulate_counterfactual_rule612_exit(
@@ -688,11 +703,11 @@ def simulate_counterfactual_rule612_exit(
         max_loss_pct=eff_cap,
     )
     canonical_rth_close = compute_et_rth_close_utc(alert.alert_ts_utc)
-    eff_rth_close = (
-        min(_ensure_utc(rth_close_utc, field_name="rth_close_utc"), canonical_rth_close)
-        if rth_close_utc is not None
-        else canonical_rth_close
-    )
+    eff_rth_close = canonical_rth_close
+    if rth_close_utc is not None and canonical_rth_close is not None:
+        eff_rth_close = min(
+            _ensure_utc(rth_close_utc, field_name="rth_close_utc"), canonical_rth_close
+        )
     target_sym = alert.symbol.strip().upper()
     for b in causal_bars:
         if mode is not None:
@@ -710,11 +725,12 @@ def simulate_counterfactual_rule612_exit(
             b
             for b in causal_bars
             if b.symbol.strip().upper() == target_sym
-            and alert.alert_ts_utc < b.bar_ts_utc <= eff_rth_close
+            and eff_rth_close is not None
+            and alert.alert_ts_utc + SIP_BAR_INTERVAL <= b.bar_ts_utc <= eff_rth_close
         ),
         key=lambda b: b.bar_ts_utc,
     )
-    if not clamped_bars:
+    if canonical_rth_close is None or eff_rth_close is None or not clamped_bars:
         return CounterfactualRule612Exit(
             rule612_initial_stop=initial_stop,
             rule612_stopped_out=False,
@@ -767,7 +783,8 @@ def simulate_counterfactual_rule612_exit(
             favorable_extreme=favorable_extreme,
             current_stop=current_stop,
             profile=profile,
-            cost_bps_per_side=alert.cost_bps_per_side,
+            # Preserve the existing stop model without treating its default as cost evidence.
+            cost_bps_per_side=alert.cost_bps_per_side or ZERO_DECIMAL,
             natr_pct=alert.natr_pct,
             initial_stop=initial_stop,
             r_lock_tiers=r_lock_tiers,
@@ -793,7 +810,7 @@ def simulate_counterfactual_rule612_exit(
 
     if not stopped:
         last_bar = clamped_bars[-1]
-        # P1-5 + R8 #4: Effective observation cutoff MUST reach canonical 16:00 ET close before
+        # P1-5 + R8 #4: Effective observation cutoff MUST reach canonical XNYS close before
         # applying final-bar spacing tolerance (prevents 15:59:30 ET cutoff masquerading as EOD).
         if (
             eff_rth_close >= canonical_rth_close
@@ -806,7 +823,7 @@ def simulate_counterfactual_rule612_exit(
             exit_ts = last_bar.bar_ts_utc
             exit_bar = last_bar
         else:
-            # Feed truncated before 16:00 ET without triggering a stop: do NOT grade as EOD_CLOSE!
+            # The feed ended before the exchange close without triggering a stop.
             return CounterfactualRule612Exit(
                 rule612_initial_stop=initial_stop,
                 rule612_stopped_out=False,
@@ -824,11 +841,11 @@ def simulate_counterfactual_rule612_exit(
         raise RuntimeError("Missing counterfactual exit state")
     gross_bps = compute_exact_decimal_return_bps(alert.entry_price, exit_price, side=alert.side)
     rt_cost = _round_trip_cost_bps(
-        entry_spread_bps=entry_spread_bps,
+        entry_spread_bps=alert.entry_spread_bps if entry_spread_bps is None else entry_spread_bps,
         exit_spread_bps=exit_bar.spread_bps,
         cost_bps_per_side=alert.cost_bps_per_side,
     )
-    net_bps = (gross_bps - rt_cost) if rt_cost is not None else gross_bps
+    net_bps = (gross_bps - rt_cost) if rt_cost is not None else None
 
     return CounterfactualRule612Exit(
         rule612_initial_stop=initial_stop,
@@ -910,7 +927,7 @@ def grade_sip_forward_outcomes(
     *,
     mode: PreGateMode = "prewall_pit",
 ) -> tuple[tuple[SipForwardOutcome, ...], SipCohortSummary]:
-    """Grade all alerts against SIP bars with strict causality, ET 16:00 clamp, and PIT seal."""
+    """Grade all alerts against SIP bars with strict causality, XNYS clamp, and PIT seal."""
     if mode not in ("prewall_pit", "prospective_paper"):
         raise ValueError(f"Unsupported SIP grader mode: {mode!r}")
 
@@ -933,8 +950,10 @@ def grade_sip_forward_outcomes(
         rth_close_utc = compute_et_rth_close_utc(alert.alert_ts_utc)
         alert_et_date = alert.alert_ts_utc.astimezone(NY_TZ).date()
 
-        # Pre-wall right-censor after 2026-09-24 (no uncensored forward outcomes).
-        if mode == "prewall_pit" and alert_et_date > PREWALL_RIGHT_CENSOR_DATE:
+        # Censor alerts without a remaining close and respect the earlier pre-wall cutoff.
+        if rth_close_utc is None or (
+            mode == "prewall_pit" and alert_et_date > PREWALL_RIGHT_CENSOR_DATE
+        ):
             outcomes.append(
                 SipForwardOutcome(
                     case_id=alert.case_id,
@@ -1050,7 +1069,7 @@ def grade_sip_forward_outcomes(
             b: SipBar | None,
             *,
             entry_sp: Decimal | None = entry_spread_bps,
-            side_cost: Decimal = alert.cost_bps_per_side,
+            side_cost: Decimal | None = alert.cost_bps_per_side,
         ) -> Decimal | None:
             if gross is None or b is None:
                 return None
@@ -1059,7 +1078,7 @@ def grade_sip_forward_outcomes(
                 exit_spread_bps=b.spread_bps,
                 cost_bps_per_side=side_cost,
             )
-            return (gross - cost) if cost is not None else gross
+            return (gross - cost) if cost is not None else None
 
         hs_decomp: HuangStollDecomposition | None = None
         if entry_spread_bps is not None:
@@ -1188,7 +1207,13 @@ def grade_sip_forward_outcomes(
         if survival_vals
         else None
     )
-    net_returns = [r.counterfactual_net_return_bps for r in active_rows]
+    # Never present only the priced exits as the net result of the entire cohort.
+    net_returns = [
+        r.counterfactual_net_return_bps
+        for r in active_rows
+        if r.counterfactual_gross_return_bps is not None
+    ]
+    complete_costs = None not in net_returns
 
     summary = SipCohortSummary(
         mode=mode,
@@ -1204,8 +1229,8 @@ def grade_sip_forward_outcomes(
         horizon_eod=_build_horizon_stats("fwd_eod_bps", 0, "+EOD"),
         mean_mfe_bps=_mean_decimal([r.mfe_bps for r in active_rows]),
         mean_mae_bps=_mean_decimal([r.mae_bps for r in active_rows]),
-        mean_net_expectancy_bps=_mean_decimal(net_returns),
-        net_profit_factor=compute_decimal_profit_factor(net_returns),
+        mean_net_expectancy_bps=_mean_decimal(net_returns) if complete_costs else None,
+        net_profit_factor=compute_decimal_profit_factor(net_returns) if complete_costs else None,
         rule612_survival_rate=survival_rate,
         mean_tca_shortfall_bps=_mean_decimal([r.tca_shortfall_bps for r in active_rows]),
         mean_effective_spread_bps=_mean_decimal([r.effective_spread_bps for r in active_rows]),
@@ -1229,7 +1254,7 @@ __all__ = [
     "PREWALL_RIGHT_CENSOR_DATE",
     "PRE_ALERT_LOOKBACK",
     "RLockPresetName",
-    "RTH_CLOSE_HOUR",
+    "SIP_BAR_INTERVAL",
     "SipAlertEvent",
     "SipBar",
     "SipCohortSummary",
@@ -1243,5 +1268,7 @@ __all__ = [
     "compute_exact_decimal_return_bps",
     "compute_huang_stoll_decomposition",
     "grade_sip_forward_outcomes",
+    "is_fixed_close_receipt",
     "simulate_counterfactual_rule612_exit",
+    "xnys_alert_session",
 ]

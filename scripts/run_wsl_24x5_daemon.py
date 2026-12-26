@@ -27,10 +27,12 @@ import re
 import signal
 import sqlite3
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, DecimalException, InvalidOperation
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, Protocol
 from zoneinfo import ZoneInfo
@@ -71,6 +73,7 @@ from tier0_sota.live.scanner import (
 )
 from tier0_sota.live.scanner import Timeout as ObserverTimeout
 from tier0_sota.live.sip_outcome_grader import (
+    SIP_BAR_INTERVAL,
     AlertSide,
     HorizonMinutes,
     SipAlertEvent,
@@ -82,6 +85,7 @@ from tier0_sota.live.sip_outcome_grader import (
     compute_decimal_profit_factor,
     compute_et_rth_close_utc,
     grade_sip_forward_outcomes,
+    is_fixed_close_receipt,
 )
 from tier0_sota.live.stage_manifest import (
     SCAN_CODE_DIGEST_FIELD,
@@ -407,6 +411,9 @@ def _compute_input_provenance(
         sip_rows.append(
             {
                 "bar_ts_utc": bar_ts_utc.isoformat(),
+                "open": str(bar.open),
+                "high": str(bar.high),
+                "low": str(bar.low),
                 "close": str(bar.close),
                 "symbol": bar.symbol,
             }
@@ -795,6 +802,7 @@ def fetch_alpaca_sip_bars(
     earliest_bar_utc: datetime | None = None,
     max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
     publication: _SipPublication | None = None,
+    rejected_closes: set[tuple[str, datetime]] | None = None,
 ) -> tuple[pl.DataFrame, list[SipBar]]:
     """Fetch read-only Alpaca SIP 1m bars and shape them for `run_once()` (fail-closed).
 
@@ -805,6 +813,7 @@ def fetch_alpaca_sip_bars(
     print before that close and `session_open` is the first print of the current session
     segment. Any missing credential, SDK/transport error, malformed bar, bar-cap overrun, empty
     result or newest bar older than `max_bar_age_sec` raises `AlpacaSipBarsError`.
+    Impossible OHLC ordering excludes the minute from grading only.
     """
     universe = normalize_symbols(symbols)
     now = _normalize_bar_ts_utc(now_utc)
@@ -974,18 +983,34 @@ def fetch_alpaca_sip_bars(
     )
     # Preserve grading bars for every fetched symbol (including pending-only symbols dropped
     # from active-session ranking across session rollovers) independently of ranking eligibility.
-    try:
-        sip_bars = [
-            SipBar(
-                symbol=row["symbol"],
-                bar_ts_utc=row["bar_ts_utc"],
-                close=Decimal(str(row["close"])),
+    sip_bars: list[SipBar] = []
+    invalid: set[tuple[str, datetime]] = set()
+    for sym in universe:
+        for row in sorted(parsed.get(sym, []), key=lambda r: r["bar_ts_utc"]):
+            try:
+                sip_bars.append(
+                    SipBar(
+                        symbol=sym,
+                        bar_ts_utc=row["bar_ts_utc"],
+                        open=Decimal(str(row["open"])),
+                        high=Decimal(str(row["high"])),
+                        low=Decimal(str(row["low"])),
+                        close=Decimal(str(row["close"])),
+                    )
+                )
+            except ValueError:
+                # Required prices passed the ranking checks above. An impossible
+                # price path cannot grade a horizon or stand in for its close.
+                invalid.add((sym, row["bar_ts_utc"] + SIP_BAR_INTERVAL))
+    if invalid:
+        invalid.difference_update((b.symbol, b.bar_ts_utc + SIP_BAR_INTERVAL) for b in sip_bars)
+        if rejected_closes is not None:
+            rejected_closes.update(invalid)
+        if invalid:
+            print(
+                json.dumps({"active_ohlc_rejected": Counter(sym for sym, _ in invalid)}),
+                file=sys.stderr,
             )
-            for sym in universe
-            for row in sorted(parsed.get(sym, []), key=lambda r: r["bar_ts_utc"])
-        ]
-    except (InvalidOperation, ValueError) as exc:
-        raise AlpacaSipBarsError(f"Alpaca SIP bar close invalid for grading: {exc}") from exc
     return bars_df, sip_bars
 
 
@@ -998,6 +1023,7 @@ def _fetch_pending_grading_sip_bars(
     max_bars: int = ALPACA_MAX_BARS,
     chunk_size: int = 10,
     max_window_hours: int = 24,
+    rejected_closes: set[tuple[str, datetime]] | None = None,
 ) -> list[SipBar]:
     """Fetch bounded historical SIP bars strictly for pending grading symbols.
 
@@ -1020,6 +1046,7 @@ def _fetch_pending_grading_sip_bars(
     start = min(now - timedelta(minutes=5), earliest_norm - timedelta(minutes=5))
     window_delta = timedelta(hours=max(1, int(max_window_hours)))
     by_key: dict[tuple[str, datetime], SipBar] = {}
+    invalid: set[tuple[str, datetime]] = set()
 
     def _fetch_slice(batch: tuple[str, ...], win_start: datetime, win_end: datetime) -> None:
         request = StockBarsRequest(
@@ -1073,9 +1100,20 @@ def _fetch_pending_grading_sip_bars(
                         f"Alpaca pending bar {sym} at {bar_ts} is after now={now}"
                     )
                 close_px = _positive_price(item, "c", sym)
-                parsed_slice.append(
-                    SipBar(symbol=sym, bar_ts_utc=bar_ts, close=Decimal(str(close_px)))
-                )
+                try:
+                    parsed_slice.append(
+                        SipBar(
+                            symbol=sym,
+                            bar_ts_utc=bar_ts,
+                            close=Decimal(str(close_px)),
+                            open=Decimal(str(_positive_price(item, "o", sym))),
+                            high=Decimal(str(_positive_price(item, "h", sym))),
+                            low=Decimal(str(_positive_price(item, "l", sym))),
+                        )
+                    )
+                except (AlpacaSipBarsError, InvalidOperation, OverflowError, ValueError):
+                    # The close was validated separately. Retry incomplete price paths later.
+                    invalid.add((sym, bar_ts + SIP_BAR_INTERVAL))
         if batch_total >= max_bars:
             if len(batch) > 1:
                 mid_sym = len(batch) // 2
@@ -1104,6 +1142,16 @@ def _fetch_pending_grading_sip_bars(
             win_end = min(now, cursor + window_delta)
             _fetch_slice(batch, cursor, win_end)
             cursor = win_end
+    if invalid:
+        # A subdivided request may also have returned the same minute intact.
+        invalid.difference_update((sym, ts + SIP_BAR_INTERVAL) for sym, ts in by_key)
+        if rejected_closes is not None:
+            rejected_closes.update(invalid)
+        if invalid:
+            print(
+                json.dumps({"pending_ohlc_rejected": Counter(sym for sym, _ in invalid)}),
+                file=sys.stderr,
+            )
     return sorted(by_key.values(), key=lambda b: (b.symbol, b.bar_ts_utc))
 
 
@@ -1987,12 +2035,47 @@ def _require_aware_utc(dt: datetime, *, field_name: str) -> datetime:
         raise RuntimeError(f"Corrupt {field_name}={dt!r}: {exc}") from exc
 
 
+@lru_cache(maxsize=512)
+def _session_close(day: date) -> datetime | None:
+    """Only the XNYS schedule is shared across ledger validations."""
+    calendar = get_xnys_calendar()
+    key = day.isoformat()
+    if not calendar.is_session(key):
+        return None
+    return calendar.session_close(key).to_pydatetime().astimezone(UTC)
+
+
+def _ledger_close(stamp: datetime) -> datetime | None:
+    end = _session_close(stamp.astimezone(NY_TZ).date())
+    return end if end is not None and stamp < end else None
+
+
+def _superseded_close(
+    doc: Mapping[str, Any], stamp: datetime, close: datetime | None
+) -> datetime | None:
+    """Identify a pre-calendar receipt. Its stored close is for integrity checks only."""
+    outcome = doc.get("sip_forward_outcome")
+    if not isinstance(outcome, dict) or outcome.get("rth_close_utc") is None:
+        return None
+    stored = _parse_ledger_ts_utc(outcome["rth_close_utc"], field_name="rth_close_utc")
+    if stored == close:
+        return None
+    # Only the old writer's exact same-day receipt qualifies. Never invent a session,
+    # repair a malformed grade, or use this timestamp to grade another horizon.
+    if not is_fixed_close_receipt(stamp, stored) or (
+        _parse_ledger_ts_utc(outcome.get("alert_ts_utc"), field_name="alert_ts_utc") != stamp
+    ):
+        raise RuntimeError("Corrupt stored SIP session close")
+    return stored
+
+
 def _validate_graded_horizon_bar_ts(
     *,
     case_id: str,
     horizon_key: str,
     horizon_minutes: int,
     alert_ts_utc: datetime,
+    rth_close: datetime | None,
     bar_ts_utc: datetime | None,
     rth_clamped: bool,
 ) -> datetime:
@@ -2009,8 +2092,7 @@ def _validate_graded_horizon_bar_ts(
             f"Corrupt GRADED horizon {horizon_key}: sealed holdout bar_ts_utc "
             f"{bar_dt.isoformat()} for {case_id}"
         )
-    rth_close = compute_et_rth_close_utc(alert_ts_utc)
-    if alert_ts_utc >= rth_close:
+    if rth_close is None or alert_ts_utc >= rth_close:
         raise RuntimeError(
             f"Corrupt GRADED horizon {horizon_key}: after-hours alert cannot be GRADED "
             f"for {case_id}"
@@ -2164,7 +2246,7 @@ class AppendOnlyAlertLedger:
     ) -> tuple[tuple[str, ...], datetime | None]:
         """Return symbols with ungraded alerts and earliest pending alert timestamp."""
         sql = (
-            "SELECT symbol, alert_ts_utc FROM alert_grading_queue "
+            "SELECT symbol, alert_ts_utc, outcome_json FROM alert_grading_queue "
             "WHERE mode = ? "
             "AND (horizon_5m_graded = 0 OR horizon_15m_graded = 0 OR horizon_60m_graded = 0)"
         )
@@ -2177,13 +2259,20 @@ class AppendOnlyAlertLedger:
             params.append(feed)
         with self._connect() as con:
             rows = con.execute(sql, tuple(params)).fetchall()
-        syms = sorted({str(r[0]).strip().upper() for r in rows if r[0]})
+        syms: set[str] = set()
         earliest: datetime | None = None
-        for _, raw_ts in rows:
+        for symbol, raw_ts, raw_outcome in rows:
             ts = _parse_ledger_ts_utc(raw_ts, field_name="alert_grading_queue.alert_ts_utc")
+            if raw_outcome is not None:
+                doc = _parse_strict_json_object(
+                    raw_outcome, field_name="alert_grading_queue.outcome_json"
+                )
+                if _superseded_close(doc, ts, _ledger_close(ts)) is not None:
+                    continue
+            syms.add(str(symbol).strip().upper())
             if earliest is None or ts < earliest:
                 earliest = ts
-        return tuple(syms), earliest
+        return tuple(sorted(syms)), earliest
 
     def count_prior_same_et_day_timestamps(
         self,
@@ -2442,7 +2531,8 @@ class AppendOnlyAlertLedger:
         )
         sql = (
             "SELECT case_id, symbol, alert_ts_utc, entry_price, side, "
-            "horizon_5m_graded, horizon_15m_graded, horizon_60m_graded, right_censored "
+            "horizon_5m_graded, horizon_15m_graded, horizon_60m_graded, "
+            "right_censored "
             "FROM alert_grading_queue WHERE mode = ?"
         )
         params: list[Any] = [mode]
@@ -2454,7 +2544,8 @@ class AppendOnlyAlertLedger:
         try:
             con.isolation_level = None
             con.execute("BEGIN DEFERRED")
-            self._validate_and_summarize_on_conn(con, mode=mode, feed=feed)
+            archived: set[str] = set()
+            self._validate_and_summarize_on_conn(con, mode=mode, feed=feed, archived=archived)
             rows = con.execute(sql, tuple(params)).fetchall()
         finally:
             if con.in_transaction:
@@ -2491,12 +2582,14 @@ class AppendOnlyAlertLedger:
                 raise RuntimeError(
                     f"Corrupt alert_grading_queue.side={side!r} for case_id={case_id!r}"
                 )
+            if case_id in archived:
+                continue
             try:
                 if eval_now < alert_ts:
                     pending_immature += 1
                     continue
-                rth_close = compute_et_rth_close_utc(alert_ts)
-                after_hours_terminal = alert_ts >= rth_close
+                rth_close = _ledger_close(alert_ts)
+                after_hours_terminal = rth_close is None
                 sym_max = sym_max_map.get(sym_u, fallback_max)
                 if not after_hours_terminal and (sym_max is None or sym_max <= alert_ts):
                     pending_immature += 1
@@ -2505,7 +2598,7 @@ class AppendOnlyAlertLedger:
                 if effective_now < alert_ts:
                     pending_immature += 1
                     continue
-                rth_clamped_ready = after_hours_terminal or (alert_ts < rth_close <= effective_now)
+                rth_clamped_ready = rth_close is None or rth_close <= effective_now
                 due_5 = int(g5) == 0 and (
                     effective_now >= alert_ts + min_horizon or rth_clamped_ready
                 )
@@ -2552,6 +2645,7 @@ class AppendOnlyAlertLedger:
         graded_at_utc: datetime,
         feed: str | None = None,
         max_bar_ts_by_symbol: Mapping[str, datetime] | None = None,
+        rejected_closes: set[tuple[str, datetime]] | None = None,
     ) -> tuple[int, list[SipForwardOutcome]]:
         """Persist immutable per-horizon outcomes (enforcing per-horizon maturity)."""
         if not outcomes:
@@ -2624,6 +2718,13 @@ class AppendOnlyAlertLedger:
                     merged_doc = _parse_strict_json_object(
                         q_row[0], field_name=f"alert_grading_queue.outcome_json({out.case_id})"
                     )
+                    if (
+                        _superseded_close(merged_doc, q_alert_ts, _ledger_close(q_alert_ts))
+                        is not None
+                    ):
+                        raise RuntimeError(
+                            f"Cannot extend a superseded SIP grade for {out.case_id}"
+                        )
                     horizon_map = merged_doc["horizons"]
                 else:
                     merged_doc = {}
@@ -2632,18 +2733,23 @@ class AppendOnlyAlertLedger:
                 alert_ts = _require_aware_utc(
                     out.alert_ts_utc, field_name=f"SipForwardOutcome.alert_ts_utc({out.case_id})"
                 )
-                supplied_rth_close = _require_aware_utc(
-                    out.rth_close_utc, field_name=f"SipForwardOutcome.rth_close_utc({out.case_id})"
+                supplied_rth_close = (
+                    None
+                    if out.rth_close_utc is None
+                    else _require_aware_utc(
+                        out.rth_close_utc,
+                        field_name=f"SipForwardOutcome.rth_close_utc({out.case_id})",
+                    )
                 )
                 canonical_rth_close = compute_et_rth_close_utc(alert_ts)
                 if supplied_rth_close != canonical_rth_close:
                     raise RuntimeError(
                         f"Corrupt SipForwardOutcome.rth_close_utc="
-                        f"{supplied_rth_close.isoformat()} != canonical "
-                        f"{canonical_rth_close.isoformat()} for {out.case_id}"
+                        f"{supplied_rth_close} != canonical "
+                        f"{canonical_rth_close} for {out.case_id}"
                     )
                 rth_close = canonical_rth_close
-                after_hours_censored = alert_ts >= rth_close
+                after_hours_censored = rth_close is None
                 has_any_fwd = any(
                     v is not None
                     for v in (
@@ -2671,7 +2777,7 @@ class AppendOnlyAlertLedger:
                 effective_now = min(graded_at, sym_max) if sym_max is not None else graded_at
                 if effective_now < alert_ts:
                     continue
-                rth_clamped_ready = after_hours_censored or (alert_ts < rth_close <= effective_now)
+                rth_clamped_ready = rth_close is None or rth_close <= effective_now
 
                 horizon_specs: tuple[
                     tuple[str, int, Decimal | None, datetime | None, bool], ...
@@ -2689,6 +2795,11 @@ class AppendOnlyAlertLedger:
                     if h_key in existing_horizons:
                         continue
                     horizon_target = alert_ts + timedelta(minutes=h_min)
+                    if rejected_closes and rth_close is not None:
+                        target = min(horizon_target, rth_close).replace(second=0, microsecond=0)
+                        if (out.symbol, target) in rejected_closes:
+                            # Do not let the one-minute tolerance substitute a prior close.
+                            continue
                     horizon_mature = (
                         after_hours_censored
                         or rth_clamped_ready
@@ -2708,6 +2819,7 @@ class AppendOnlyAlertLedger:
                             horizon_key=h_key,
                             horizon_minutes=h_min,
                             alert_ts_utc=alert_ts,
+                            rth_close=rth_close,
                             bar_ts_utc=bar_ts_val,
                             rth_clamped=clamped_flag,
                         )
@@ -2771,7 +2883,27 @@ class AppendOnlyAlertLedger:
                     merged_doc["entry_price"] = str(out.entry_price)
                     merged_doc["horizons"] = horizon_map
                     merged_doc["horizon_shortfall"] = list(remaining_shortfalls)
-                    merged_doc["sip_forward_outcome"] = out.model_dump(mode="json")
+                    detail = out.model_dump(mode="json")
+                    if rejected_closes and rth_close is not None:
+                        # Keep the serialized detail consistent with the horizon rows.
+                        # A close within the grader's tolerance can be a minute early.
+                        deadlines = {
+                            f"{n}m": min(alert_ts + timedelta(minutes=n), rth_close)
+                            for n in (1, 5, 15, 60)
+                        }
+                        deadlines["eod"] = rth_close
+                        for key, deadline in deadlines.items():
+                            minute = deadline.replace(second=0, microsecond=0)
+                            if (out.symbol, minute) not in rejected_closes:
+                                continue
+                            detail[f"fwd_{key}_bps"] = None
+                            detail[f"net_{key}_bps"] = None
+                            detail[f"fwd_{key}_bar_ts_utc"] = None
+                            if key == "eod":
+                                detail["eod_shortfall"] = True
+                            elif key != "1m" and f"+{key}" not in detail["horizon_shortfall"]:
+                                detail["horizon_shortfall"].append(f"+{key}")
+                    merged_doc["sip_forward_outcome"] = detail
                     con.execute(
                         """
                         UPDATE alert_grading_queue
@@ -2831,6 +2963,7 @@ class AppendOnlyAlertLedger:
         *,
         mode: PreGateMode | None,
         feed: str | None = None,
+        archived: set[str] | None = None,
     ) -> SipCohortSummary:
         """Transactionally validate orphan-free cohort integrity and compute cohort summary."""
         orphan_outcome = con.execute(
@@ -3151,7 +3284,6 @@ class AppendOnlyAlertLedger:
                         f"{h_bar_ts_by_case[cid_str][hk].isoformat()} > recorded_at_utc "
                         f"{parsed_rec_ts.isoformat()} for {cid_str}:{hk}"
                     )
-                by_h[hk].append(bps_val)
             elif status == "RIGHT_CENSORED":
                 if raw_bps is not None or h_doc.get("fwd_bps") is not None:
                     raise RuntimeError(
@@ -3289,7 +3421,18 @@ class AppendOnlyAlertLedger:
                     f"outcomes={sorted(statuses)} for {cid_str}"
                 )
             case_statuses = h_status_by_case.get(cid_str, {})
-            case_rth_close = compute_et_rth_close_utc(alert_ts)
+            q_doc = (
+                _parse_strict_json_object(
+                    q_outcome_json, field_name=f"alert_grading_queue.outcome_json({cid_str})"
+                )
+                if q_outcome_json is not None
+                else {}
+            )
+            close = _ledger_close(alert_ts)
+            archived_close = _superseded_close(q_doc, alert_ts, close)
+            if archived is not None and archived_close is not None:
+                archived.add(cid_str)
+            case_rth_close = archived_close or close
             case_rec_map = h_rec_ts_by_case.get(cid_str, {})
             for hk, h_doc_item in case_h_docs.items():
                 rec_ts = case_rec_map[hk]
@@ -3306,9 +3449,12 @@ class AppendOnlyAlertLedger:
                         horizon_key=hk,
                         horizon_minutes=h_min,
                         alert_ts_utc=alert_ts,
+                        rth_close=case_rth_close,
                         bar_ts_utc=b_ts,
                         rth_clamped=bool(h_doc_item.get("rth_clamped")),
                     )
+                    if case_rth_close is None:
+                        raise RuntimeError(f"Graded alert outside XNYS session: {cid_str}")
                     maturity_floor = min(alert_ts + timedelta(minutes=h_min), case_rth_close)
                     if rec_ts < maturity_floor:
                         raise RuntimeError(
@@ -3342,9 +3488,6 @@ class AppendOnlyAlertLedger:
                         f"Corrupt alert_grading_queue: NULL outcome_json despite committed "
                         f"horizons {sorted(committed_h)} for {cid_str}"
                     )
-                q_doc = _parse_strict_json_object(
-                    q_outcome_json, field_name=f"alert_grading_queue.outcome_json({cid_str})"
-                )
                 raw_hmap = q_doc.get("horizons")
                 if not isinstance(raw_hmap, dict) or set(raw_hmap.keys()) != committed_h:
                     raise RuntimeError(
@@ -3398,6 +3541,13 @@ class AppendOnlyAlertLedger:
                         f"Corrupt alert_grading_queue: ungraded case has persisted grading "
                         f"metadata for {cid_str}"
                     )
+            if archived_close is not None and "GRADED" in statuses:
+                # Keep the immutable history but never count an incompatible observation.
+                n_shortfall += 1
+                continue
+            for hk, item in case_h_docs.items():
+                if item["status"] == "GRADED":
+                    by_h[hk].append(Decimal(item["fwd_bps"]))
             if rc_flag == 1:
                 n_cens += 1
             elif 1 <= (int(g5) + int(g15) + int(g60)) <= 2:
@@ -3454,6 +3604,15 @@ class AppendOnlyAlertLedger:
             con.close()
 
 
+def _closed_sip_bars(bars: Sequence[SipBar], as_of: datetime) -> list[SipBar]:
+    """Convert provider minute opens to observation times without dropping the price path."""
+    return [
+        bar.model_copy(update={"bar_ts_utc": bar.bar_ts_utc + SIP_BAR_INTERVAL})
+        for bar in bars
+        if bar.bar_ts_utc + SIP_BAR_INTERVAL <= as_of
+    ]
+
+
 def run_once(
     *,
     manifest_dir: Path,
@@ -3475,6 +3634,7 @@ def run_once(
     bars_source: BarsSource | None = None,
     max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
     publication: _SipPublication | None = None,
+    rejected_closes: set[tuple[str, datetime]] | None = None,
 ) -> Path:
     """Execute one complete WSL-native 24/5 advisory cycle and publish atomic manifest."""
     resolved_root = resolve_repo_root(repo_root)
@@ -4027,16 +4187,7 @@ def run_once(
         )
         total_ledger_count = committed_cumulative_summary.n_total
     else:
-        # Alpaca 1m bars are open-stamped while `close` is knowable only at bar_open + 60s.
-        close_stamped_sip_bars = [
-            SipBar(
-                symbol=b.symbol,
-                bar_ts_utc=_normalize_bar_ts_utc(b.bar_ts_utc) + timedelta(minutes=1),
-                close=b.close,
-            )
-            for b in causal_raw_sip_bars
-            if _normalize_bar_ts_utc(b.bar_ts_utc) + timedelta(minutes=1) <= generated_at_utc
-        ]
+        close_stamped_sip_bars = _closed_sip_bars(causal_raw_sip_bars, generated_at_utc)
         max_bar_ts_by_symbol: dict[str, datetime] = {}
         for b in close_stamped_sip_bars:
             b_sym = str(b.symbol).strip().upper()
@@ -4063,6 +4214,7 @@ def run_once(
             graded_at_utc=generated_at_utc,
             feed=eff_feed_label,
             max_bar_ts_by_symbol=max_bar_ts_by_symbol,
+            rejected_closes=rejected_closes,
         )
         sip_summary = _summarize_projections(newly_committed_projs, target_mode=mode)
         mature_evaluated_count = len(mature_alerts)
@@ -4136,55 +4288,6 @@ def run_once(
 
     manifest_path = manifest_dir / MANIFEST_FILENAME
     _atomic_write_json(manifest_path, manifest_payload)
-    if not is_synthetic:
-        from tier0_sota.live.after_alert_manifest import (
-            build_after_alert_performance_live_rank_manifest,
-            load_mature_outcomes_from_alert_ledger,
-            load_watched_sqlite_alerts,
-            write_after_alert_performance_live_rank_manifest,
-        )
-
-        def _read_optional_manifest(p: Path) -> dict[str, Any] | None:
-            if not p.is_file():
-                return None
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return None
-            return loaded if isinstance(loaded, dict) else None
-
-        live_rank_doc = _read_optional_manifest(manifest_dir / "grand_market_ranking_manifest.json")
-        live_movers_doc = _read_optional_manifest(
-            manifest_dir / "live_whole_market_movers_manifest.json"
-        )
-        raw_emb = (
-            live_movers_doc.get("grand_market_ranking")
-            if isinstance(live_movers_doc, dict)
-            else None
-        )
-        eff_rank_doc: dict[str, Any] = (
-            live_rank_doc
-            if live_rank_doc is not None
-            else (raw_emb if isinstance(raw_emb, dict) else {})
-        )
-        ledger_mature = load_mature_outcomes_from_alert_ledger(
-            ledger.db_path, mode=mode, as_of_utc=generated_at_utc
-        )
-        ledger_watched = load_watched_sqlite_alerts(ledger.db_path)
-        if eff_rank_doc or ledger_mature or ledger_watched:
-            aa_manifest = build_after_alert_performance_live_rank_manifest(
-                ranking_doc=eff_rank_doc,
-                movers_doc=live_movers_doc,
-                standalone_ranking_doc=live_rank_doc if live_movers_doc is not None else None,
-                mature_outcomes=ledger_mature,
-                watched_alerts=ledger_watched,
-                mode=mode,
-                now_utc=generated_at_utc,
-            )
-            write_after_alert_performance_live_rank_manifest(
-                aa_manifest,
-                manifest_dir=manifest_dir,
-            )
     if publication is not None:
         publication.manifest_published = True
     return manifest_path
@@ -4380,6 +4483,7 @@ def main(argv: list[str] | None = None) -> int:
     external_nbbo_spreads: dict[str, float] | None = None
     external_quote_ts: dict[str, datetime] | None = None
     publication = None
+    rejected_closes: set[tuple[str, datetime]] = set()
     if args.bars_source == "alpaca_sip":
         publication = _SipPublication()
         verify_risk_kernel_sha256(resolve_repo_root(args.repo_root))
@@ -4481,6 +4585,7 @@ def main(argv: list[str] | None = None) -> int:
                     earliest_bar_utc=None,
                     max_bar_age_sec=args.max_bar_age_sec,
                     publication=publication,
+                    rejected_closes=rejected_closes,
                 )
                 if pending_syms and earliest_pending_ts is not None and captured_clients:
                     pending_sip_bars = _fetch_pending_grading_sip_bars(
@@ -4488,6 +4593,7 @@ def main(argv: list[str] | None = None) -> int:
                         now_utc=now,
                         earliest_bar_utc=earliest_pending_ts,
                         client=captured_clients[-1],
+                        rejected_closes=rejected_closes,
                     )
                     if pending_sip_bars:
                         by_key = {(b.symbol, b.bar_ts_utc): b for b in external_sip_bars}
@@ -4495,6 +4601,11 @@ def main(argv: list[str] | None = None) -> int:
                             by_key[(pb.symbol, pb.bar_ts_utc)] = pb
                         external_sip_bars = sorted(
                             by_key.values(), key=lambda b: (b.symbol, b.bar_ts_utc)
+                        )
+                    if rejected_closes:
+                        # Either request can supply the intact minute.
+                        rejected_closes.difference_update(
+                            (b.symbol, b.bar_ts_utc + SIP_BAR_INTERVAL) for b in external_sip_bars
                         )
                 if captured_clients:
                     external_nbbo_spreads, external_quote_ts = fetch_alpaca_sip_nbbo_quotes(
@@ -4528,6 +4639,7 @@ def main(argv: list[str] | None = None) -> int:
             bars_source=args.bars_source,
             max_bar_age_sec=args.max_bar_age_sec,
             publication=publication,
+            rejected_closes=rejected_closes,
         )
     except (
         RuntimeError,

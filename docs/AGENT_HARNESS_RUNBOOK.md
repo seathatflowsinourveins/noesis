@@ -156,6 +156,58 @@ The marker tracks the whole update. If a step or marker write fails, or the proc
 
 Under the restart gate, Release Ops reviews the engine release and shared environment, handles unit installation, manager reload, timer activation and necessary restarts, and handles any IBKR Paper rebuild or recreation and attended login via `just ibkr-up`. A systemd manager reload rereads every unit, including paper and funded definitions, so this applies even to a DuckDB UI unit edit. Sandbox and XERJ image changes also require manual review. A successful display marker grants no restart or trading authority.
 
+#### Rolling the WSL advisory daemon back to the fixed-close reader
+
+A checkout change can affect the next timer tick. The reader in `121cdb30` rejects early-close grades because it expects both a 16:00 New York deadline and a bar within 60 seconds of its target. Changing only the clamp flag cannot restore compatibility.
+
+Release Ops runs these Bash commands under the restart gate. Stop before changing the checkout. Leave the separate display history ledger alone.
+
+1. Pause the timer and let the one-shot service finish. Repeat the two `show` commands until both units are inactive, the service has `MainPID=0` and no job is queued. Hold if another launcher can start a writer.
+
+   ```bash
+   timer=tier0-wsl-24x5-daemon.timer
+   service=tier0-wsl-24x5-daemon.service
+   systemctl --user stop "$timer"
+   systemctl --user show "$timer" -p ActiveState -p SubState -p Job
+   systemctl --user show "$service" -p ActiveState -p SubState -p Job -p MainPID -p WorkingDirectory
+   ```
+
+2. Resolve the paths from the installed service, including its overrides. Use the service working directory for relative paths. Set `manifest_arg` and `ledger_arg` to the effective `--manifest-dir` and `--alert-ledger-db` arguments if present. Use only the two named path variables from the service environment. Leave absent inputs empty. The manifest default is relative to the repository root, which is the shipped working directory. Stop if the effective paths are uncertain.
+
+   ```bash
+   cd -- "$(systemctl --user show "$service" -p WorkingDirectory --value)"
+   manifest_dir=${manifest_arg:-${TIER0_WSL_DAEMON_MANIFEST_DIR:-"$PWD/artifacts/wsl_24x5_daemon"}}
+   ledger=${ledger_arg:-${TIER0_WSL_24X5_ALERT_LEDGER_DB:-"$manifest_dir/wsl_24x5_alert_ledger.sqlite3"}}
+   files=("$ledger")
+   for companion in "$ledger-wal" "$ledger-shm"; do
+       if [[ -e "$companion" || -L "$companion" ]]; then files+=("$companion"); fi
+   done
+   ls -l -- "${files[@]}"
+   fuser -v "${files[@]}"
+   ```
+
+   Require a regular advisory database, no symlinks and no open handles, including readers. An empty `fuser` result with status 1 and no diagnostics means no matching handles. If a process is listed, wait for it to close the file, then rebuild the file list and repeat. Hold on errors, insufficient visibility or any change to the set.
+
+3. Archive the database with its existing SQLite companions in a private directory beside it. Verify the move before allowing the older checkout to run. All source paths must be absent and every listed file must be present under its original name in the archive. On a partial move, keep the timer stopped and preserve both sets. See [SQLite WAL persistence](https://www.sqlite.org/wal.html#the_wal_file).
+
+   ```bash
+   archive=$(mktemp -d -- "$ledger.archive.XXXXXXXX") &&
+       mv -- "${files[@]}" "$archive/" &&
+       ls -l -- "$archive/"
+   [[ ! -e "$ledger" && ! -e "$ledger-wal" && ! -e "$ledger-shm" ]]
+   ```
+
+4. After the approved rollback, resume the timer. Check the next service run and confirm a fresh advisory manifest and database at the resolved paths.
+
+   ```bash
+   systemctl --user start "$timer"
+   systemctl --user list-timers "$timer"
+   journalctl --user -u "$service" -n 20 --no-pager
+   ls -l -- "$manifest_dir/wsl_24x5_daemon_manifest.json" "$ledger"
+   ```
+
+Pending grades and cumulative counts start over. The same-day repeat count per symbol also resets to zero, affecting the pre-gate for the rest of that day. The grade panel no longer shows archived alerts. Keep the archive for a compatible reader. Never replay alerts or splice rows into the new ledger.
+
 ### Hosted Pytest 10-Shard `.test_durations` Regeneration Procedure
 
 `.github/workflows/ci.yml` partitions the full hosted pytest suite across 10 independent runners (`pytest-shard-1` .. `pytest-shard-10`, calling `.github/workflows/_pytest-shard.yml` with `shard_total: 10`, `timeout-minutes: 15`, and `pytest-split==0.11.0 --splitting-algorithm least_duration`) using root `.test_durations`. Ordinary CI enforces **strict 0-drift full `node_id` bijection** (`0` missing, `0` obsolete; zero warning-only thresholds) and cryptographically bound provenance (`TEST_DURATIONS_PROVENANCE`, `provenance_sha256`, `pairs_sha256`) via two non-circular modes that never weaken checks or omit tests:
