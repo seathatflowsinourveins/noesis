@@ -1822,10 +1822,18 @@ def _drive_live_supervisor(
                 execution.runner, "verify_live_environment", lambda: opt_in, create=True
             )
         )
-        execution.run_execution(live_dir, venue_profile=LIVE_TIERED_VENUE_ID, shared_dir=shared_dir)
+        with mock.patch.object(pf.IbkrPaperAdapter, "__init__", side_effect=AssertionError) as ibkr:
+            execution.run_execution(
+                live_dir, venue_profile=LIVE_TIERED_VENUE_ID, shared_dir=shared_dir
+            )
+            ibkr.assert_not_called()
 
     (farm,) = built
     status = json.loads((live_dir / _EXECUTION_STATUS).read_text("utf-8"))
+    assert "ibkr_paper" not in status and "ibkr_paper" not in status["lossless_coverage"]
+    coverage_path = live_dir / execution.LOSSLESS_COVERAGE_MANIFEST
+    if coverage_path.exists():
+        assert "ibkr_paper" not in json.loads(coverage_path.read_text("utf-8"))
     if sim.calls("get_asset"):
         hold_site = "before submit"  # the admission path ran: clock, asset, quote, ledger
     elif status["entry_holds"]:
@@ -2015,7 +2023,14 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
 
     # 1. The shipped state (no tier-3 opt-in): the scanner candidate is held where candidates
     #    are built, so it is never subscribed and the broker is never asked about it.
-    shipped = _drive_live_supervisor(tmp_path / "shipped", opt_in=False)
+    with mock.patch.object(
+        execution, "ThreadPoolExecutor", wraps=execution.ThreadPoolExecutor
+    ) as pool:
+        shipped = _drive_live_supervisor(tmp_path / "shipped", opt_in=False)
+    # Every LIVE worker belongs to a stream. Only paper reserves a cache reader.
+    pool.assert_called_once_with(
+        max_workers=len(shipped.drive.streams) + len(shipped.farm.trade_update_streams())
+    )
     _assert_live_supervisor_held_quietly(shipped)
     assert shipped.hold_site == "candidate build"
     assert shipped.status["entry_holds"] == {"NVDA": "HOLD_TIER_NOT_GRANTED"}

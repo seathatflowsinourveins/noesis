@@ -14301,8 +14301,9 @@ def build_lossless_coverage_record(
 ) -> dict[str, Any]:
     """Lossless coverage record (R12), schema ``tier0.lossless-coverage.v1``.
 
-    An audit that does not trust the supervisor's guards: every share count comes from two
-    broker reads per lane, the positions (``positions``, as read by the caller) and the open
+    The totals and all_shares_protected cover only the supervised Alpaca lanes.
+    The paper IBKR cache is an independent observation with no broker verification.
+    Each Alpaca share count uses the caller's positions and the open
     orders with their legs (read here unless the caller hands in ``open_orders`` from the same
     read cycle). Per symbol and in total it states ``natively_protected_shares``,
     ``synthetically_supervised_shares`` and ``unprotected_shares_count``; a fractional
@@ -14370,6 +14371,11 @@ def build_lossless_coverage_record(
     return {
         "schema_version": LOSSLESS_COVERAGE_SCHEMA,
         "generator": LOSSLESS_COVERAGE_GENERATOR,
+        **(
+            {"ibkr_paper": farm.ibkr.broker_read_status(now_utc=now_utc)}
+            if farm.environment == "PAPER"
+            else {}
+        ),
         "generated_at_utc": now_utc.isoformat(),
         "environment": farm.environment,
         "paper_only": farm.environment == "PAPER",
@@ -24494,6 +24500,7 @@ def run_execution(
                 "trade_update_fill_events": trade_update_fills,
             },
             "lossless_coverage": coverage_status(),
+            **({"ibkr_paper": farm.ibkr.broker_read_status()} if not is_live else {}),
             "stop_coverage": {
                 "reconcile_secs": STOP_COVERAGE_RECONCILE_SECS,
                 "last_actions": list(stop_coverage_actions),
@@ -27809,7 +27816,11 @@ def run_execution(
         for acct, update_stream in update_streams.items():
             update_stream.subscribe_trade_updates(_make_trade_update_handler(acct))
         report("AWAITING_MARKET_DATA")
-        with ThreadPoolExecutor(max_workers=len(streams) + len(update_streams)) as pool:
+        with ThreadPoolExecutor(
+            max_workers=len(streams) + len(update_streams) + int(not is_live)
+        ) as pool:
+            if not is_live:
+                farm.ibkr.schedule_broker_read(pool)
             market_futures = {
                 pool.submit(run_stream, f"market:{feed.value}", s): f"market:{feed.value}"
                 for feed, s in streams.items()
@@ -27836,6 +27847,8 @@ def run_execution(
                         LOG.error("Market stream(s) ended, supervising on: %s", streams_ended)
                     if stop is not None and stop.is_set():
                         break
+                    if not is_live:
+                        farm.ibkr.schedule_broker_read(pool)
                     with lock:
                         if trade_path["status_dirty"]:
                             # Item 736: a guard took prints since the last tick. What a print

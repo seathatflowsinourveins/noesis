@@ -19,6 +19,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
@@ -278,7 +279,6 @@ _IBKR_SUBMITTER_TELEMETRY_KEYS: tuple[str, ...] = (
     "worker_active",
     "worker_client_id",
     "worker_heartbeat_utc",
-    "reconnecting",
     "entitlement_fault",
     "entitlement_fault_reason",
     "last_read_fault",
@@ -10343,6 +10343,10 @@ class IbkrPaperAdapter:
     start_equity: Decimal = Decimal("100000")
     symbol_lock: CrossLaneSymbolLock = field(default_factory=CrossLaneSymbolLock)
     submitter: IbkrNativePaperSubmitter | None = None
+    _read_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _read_future: Future[None] | None = field(default=None, init=False, repr=False)
+    _read_deadline: float = field(default=0.0, init=False)
+    _next_read: float = field(default=0.0, init=False)
     rate_budget: rk.ProtectiveExitRateBudget = field(init=False)
     breaker: rk.DailyDrawdownBreaker = field(init=False)
     counters: dict[str, int] = field(init=False)
@@ -10386,6 +10390,7 @@ class IbkrPaperAdapter:
             "ibkr_error_354": 0,
             "ibkr_error_10311": 0,
             "paper_entries_under_breaker_record_only_total": 0,
+            **{f"{tag.lower()}_total": 0 for tag in _ibkr_submitter._IBKR_ENTRY_OBSERVATIONS},
         }
 
     @property
@@ -11068,9 +11073,109 @@ class IbkrPaperAdapter:
         )
         return res
 
+    def broker_read_status(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        """Read a published snapshot without acquiring a broker or submitter lock."""
+        sub = self.submitter
+        # A telemetry-only observer has no native read and cannot attest a flat account.
+        good = getattr(sub, "last_good_read", {})
+        fault = getattr(sub, "last_read_fault", None)
+        return self._read_status(good, fault, now_utc or datetime.now(UTC))
+
+    @staticmethod
+    def _read_status(good: Mapping[str, Any], fault: str | None, now: datetime) -> dict[str, Any]:
+        fresh = not fault and _ibkr_submitter.paper_read_is_fresh(good, now)
+        result = "NOT_READ"
+        if fresh:
+            result = "CACHE_COVERED"
+            if good["unprotected_shares_count"]:
+                result = "CACHE_UNPROTECTED"
+            elif good["over_stacked_stop_shares"]:
+                result = "CACHE_SURPLUS"
+        # Select fields explicitly so an observer never republishes an old verdict.
+        return {
+            "result": result,
+            "counts_source": "NAUTILUS_CACHE",
+            "broker_verified": False,
+            "broker_verified_at_utc": None,
+            "last_account_response_utc": good.get("last_account_response_utc"),
+            "last_read_fault": fault,
+            "over_stacked_since_utc": good.get("over_stacked_since_utc"),
+            **{
+                key: good.get(key) if fresh else None
+                for key in (
+                    "positions",
+                    "native_covered_shares",
+                    "unprotected_shares_count",
+                    "over_stacked_stop_shares",
+                    "coverage_by_symbol",
+                )
+            },
+        }
+
+    def schedule_broker_read(self, pool: ThreadPoolExecutor) -> Future[None] | None:
+        """Coalesce order notifications and timer ticks into one outstanding read."""
+        sub = self.submitter
+        if sub is None:
+            return None
+        with self._read_lock:
+            now = time.monotonic()
+            if self._read_future is not None and not self._read_future.done():
+                if now >= self._read_deadline:
+                    sub.last_read_fault = "IBKR_READ_TIMEOUT"
+                return None
+            if now < self._next_read and not sub.read_requested.is_set():
+                return None
+            self._next_read = now + _ibkr_submitter.IBKR_READ_INTERVAL_SECS
+            self._read_deadline = now + 5
+            sub.read_requested.clear()
+            self._read_future = pool.submit(self._observe_broker, sub)
+            return self._read_future
+
+    def _observe_broker(self, sub: IbkrNativePaperSubmitter) -> None:
+        try:
+            transport = sub.transport
+            raw_orders, raw_positions, response = transport.fetch_coverage()
+            orders_ok, orders, order_error = _normalize_transport_read(raw_orders)
+            positions_ok, positions, position_error = _normalize_transport_read(raw_positions)
+            if not orders_ok or not positions_ok:
+                sub.last_read_fault = order_error or position_error or "IBKR_READ_FAILED"
+                return
+            if time.monotonic() >= self._read_deadline:
+                raise TimeoutError
+            if self.submitter is not sub or not transport.is_connected():
+                raise ConnectionError
+            if any(
+                not str(row.get("symbol") or "").strip()
+                or not float(row["qty"]).is_integer()
+                or (
+                    row.get("account_id")
+                    and str(row["account_id"]).split("-")[-1] != sub.account_id
+                )
+                for row in positions
+            ):
+                raise ValueError("Invalid whole-share position")
+            self.reconcile_broker_state(
+                open_orders=orders,
+                positions=positions,
+                executions=[],
+                read_deadline=self._read_deadline,
+                broker_response_utc=response,
+            )
+        except TimeoutError:
+            sub.last_read_fault = "IBKR_READ_TIMEOUT"
+        except ConnectionError:
+            sub.last_read_fault = "IBKR_TRANSPORT_DISCONNECTED"
+        except Exception as exc:
+            sub.last_read_fault = f"IBKR_READ_FAILED:{type(exc).__name__}"
+            logging.getLogger(__name__).warning(
+                "IBKR paper observation failed (%s)", type(exc).__name__
+            )
+
     def reconcile_broker_state(
         self,
         *,
+        read_deadline: float | None = None,
+        broker_response_utc: datetime | None = None,
         open_orders: list[dict[str, Any]] | None = None,
         executions: list[dict[str, Any]] | None = None,
         positions: list[dict[str, Any]] | None = None,
@@ -11083,6 +11188,16 @@ class IbkrPaperAdapter:
                 "read_available": False,
                 "reason": "IBKR_SUBMITTER_UNARMED",
             }
+        if read_deadline is not None:
+            if open_orders is None or positions is None or executions != []:
+                raise ValueError("Incomplete paper observation")
+            return self.submitter.reconcile_broker_state(
+                open_orders=open_orders,
+                positions=positions,
+                executions=(),
+                read_deadline=read_deadline,
+                broker_response_utc=broker_response_utc,
+            )
         raw_orders = (
             open_orders if open_orders is not None else self.submitter.transport.fetch_open_orders()
         )
@@ -11455,7 +11570,6 @@ class IbkrPaperAdapter:
             "worker_heartbeat_utc": (
                 str(sub_snap["worker_heartbeat_utc"]) if sub_snap is not None else None
             ),
-            "reconnecting": bool(sub_snap["reconnecting"]) if sub_snap is not None else False,
             "entitlement_fault": (
                 bool(sub_snap["entitlement_fault"]) if sub_snap is not None else False
             ),
@@ -11463,6 +11577,7 @@ class IbkrPaperAdapter:
                 sub_snap["entitlement_fault_reason"] if sub_snap is not None else None
             ),
             "last_read_fault": sub_snap["last_read_fault"] if sub_snap is not None else None,
+            "ibkr_paper": self.broker_read_status(now_utc=now_utc),
             "early_permission_verified": (
                 bool(sub_snap["early_permission_verified"]) if sub_snap is not None else False
             ),
@@ -11550,12 +11665,37 @@ class IbkrPaperAdapter:
             for key in _IBKR_SUBMITTER_TELEMETRY_KEYS:
                 if key in prior:
                     payload[key] = prior[key]
+            # Age the original execution snapshot independently of this observer's clock stamp.
+            snapshot = prior.get("ibkr_paper")
+            if (
+                isinstance(snapshot, dict)
+                and prior.get("native_submitter_wired") is True
+                and (not probe or probe.get("account_id") == prior.get("account_id"))
+            ):
+                payload["ibkr_paper"] = self._read_status(
+                    snapshot, snapshot.get("last_read_fault"), now_utc or datetime.now(UTC)
+                )
+            if isinstance(snapshot, dict) and "counts_source" not in snapshot:
+                # Older writers also copied cache estimates into the proof fields.
+                payload["native_covered_shares"] = 0
+                payload["enforceable_managed_covered_shares"] = 0
+                payload["first_broker_exercise_qualified"] = False
             if "unprotected_shares_count" in prior:
                 payload["submitter_telemetry_copied"] = True
                 payload["unprotected_shares_count_at_utc"] = _prior_authoritative_count_ts()
             else:
                 payload["submitter_telemetry_copied"] = False
                 payload["unprotected_shares_count_at_utc"] = None
+        payload.pop("reconnecting", None)
+        payload.pop("reconnects", None)
+        # The legacy paper display checks last_read_fault before certifying a
+        # flat account. A cache reading cannot certify either cover or a zero gap.
+        if payload["native_submitter_wired"] and not payload["ibkr_paper"]["broker_verified"]:
+            payload["last_read_fault"] = (
+                payload["last_read_fault"] or "IBKR_BROKER_STATE_UNAVAILABLE"
+            )
+        if payload["ibkr_paper"]["last_account_response_utc"] is not None:
+            payload["unprotected_shares_count_at_utc"] = None
         if probe:
             for key in (
                 "account_id",
