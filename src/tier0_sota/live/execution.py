@@ -8646,9 +8646,14 @@ class Guard:
             fav_gain_pct = fav_gain / entry_px
             if fav_gain_pct >= (fast_sell_gain_protect_pct if is_paper_lane else eff_be_trigger):
                 self.fast_sell_armed = True
+            # A broker snapshot can seed protection on a rebuild. Only a qualifying
+            # print in this LIVE process can latch a new peak reverse.
+            reverse_gain_pct = fav_gain_pct
+            if self.lane.environment == "LIVE":
+                reverse_gain_pct = (price - entry_px if long else entry_px - price) / entry_px
             if (
                 not self.restart_exit_only
-                and fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]
+                and reverse_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]
             ):
                 self.peak_reverse_armed = True
 
@@ -18192,7 +18197,10 @@ def adopt_unmanaged_broker_positions(
                     cand_stop = better(cand_stop, session_be_floor)
                 if behind(cand_stop, curr_px):
                     active_stop = better(initial_stop, cand_stop)
-            if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
+            if (
+                lane.environment == "PAPER"
+                and fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]
+            ):
                 peak_reverse_armed = True
 
             # A new lifecycle per adoption: the id ends the adoption id and so is part of every
@@ -19484,7 +19492,7 @@ def restore_guards(
             if lane.environment == "LIVE" and existing_guards is None:
                 # refresh_accounts has read positions and open orders. Retire before recovery
                 # can close or save a row, then build the guards from the cleaned state.
-                _retire_live_reverses(farm, lane, _live_reverse_rows(db), writer=db)
+                _retire_live_reverses(farm, lane, db)
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
@@ -20382,25 +20390,16 @@ def _write_reverse_queue(
         raise RuntimeError(f"Missing reverse source lifecycle: {item.source_client_id}")
 
 
-def _live_reverse_rows(
-    db: duckdb.DuckDBPyConnection,
-) -> list[tuple[str, str, bool, str | None]]:
-    return db.execute(
+def _retire_live_reverses(
+    farm: PaperFarmCoordinator, lane: AlpacaPaperLane, db: duckdb.DuckDBPyConnection
+) -> None:
+    """Retire only unclaimed reverse intent, once per source lifecycle at LIVE startup."""
+    rows = db.execute(
         "SELECT client_order_id,symbol,reverse_queue_state IS NOT NULL,"
         "try_cast(reconcile_reverse_state AS JSON) FROM paper_entry_decisions "
         "WHERE reverse_queue_state IS NOT NULL OR "
         "(closed_at IS NULL AND reconcile_reverse_state IS NOT NULL)"
     ).fetchall()
-
-
-def _retire_live_reverses(
-    farm: PaperFarmCoordinator,
-    lane: AlpacaPaperLane,
-    rows: list[tuple[str, str, bool, str | None]],
-    *,
-    writer: duckdb.DuckDBPyConnection | None = None,
-) -> None:
-    """Retire only unclaimed reverse intent, once per source lifecycle."""
     for cid, symbol, journalled, raw in rows:
         try:
             state = json.loads(raw) if raw else None
@@ -20430,27 +20429,19 @@ def _retire_live_reverses(
                 patch["reconcile_reverse_decision"] = None
         if not causes:
             continue
-        claimed = _reverse_entry_claimed(
-            farm, cid, writer=(lane, writer) if writer is not None else None
-        )
-        with (
-            contextlib.nullcontext(writer)
-            if writer is not None
-            else open_bounded_duckdb(lane.duckdb_path)
-        ) as db:
-            if claimed or not patch:
-                db.execute(
-                    "UPDATE paper_entry_decisions SET reverse_queue_state=NULL "
-                    "WHERE client_order_id=?",
-                    [cid],
-                )
-            else:
-                db.execute(
-                    "UPDATE paper_entry_decisions SET reverse_queue_state=NULL,"
-                    "reconcile_reverse_state=json_merge_patch(reconcile_reverse_state, ?) "
-                    "WHERE client_order_id=?",
-                    [json.dumps(patch), cid],
-                )
+        claimed = _reverse_entry_claimed(farm, cid, writer=(lane, db))
+        if claimed or not patch:
+            db.execute(
+                "UPDATE paper_entry_decisions SET reverse_queue_state=NULL WHERE client_order_id=?",
+                [cid],
+            )
+        else:
+            db.execute(
+                "UPDATE paper_entry_decisions SET reverse_queue_state=NULL,"
+                "reconcile_reverse_state=json_merge_patch(reconcile_reverse_state, ?) "
+                "WHERE client_order_id=?",
+                [json.dumps(patch), cid],
+            )
         if claimed:
             LOG.info("Reverse %s already belongs to the entry journal", cid)
             continue
@@ -20462,12 +20453,12 @@ def _retire_live_reverses(
 def _restore_reverse_queue(
     farm: PaperFarmCoordinator, pending: dict[str, PendingReverseCandidate], *, now_utc: datetime
 ) -> None:
-    """Retire LIVE intents at startup and rehydrate PAPER closed-source intents.
+    """Rehydrate PAPER closed-source intents. LIVE startup retirement belongs to restore_guards.
     The entry journal owns a submitted leg, including ambiguous ACKs.
     Only a fresh tick can pass the all-account flat, stop, venue, TTL and admission gates.
     """
     for lane in farm.lanes.values():
-        if not lane.duckdb_path.is_file():
+        if lane.environment != "PAPER" or not lane.duckdb_path.is_file():
             continue
         with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
             if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
@@ -20475,19 +20466,11 @@ def _restore_reverse_queue(
             columns = db.execute("PRAGMA table_info('paper_entry_decisions')").fetchall()
             if not any(col[1] == "reverse_queue_state" for col in columns):
                 continue  # Legacy ledger: there was no durable queue to restore.
-            if lane.environment == "LIVE":
-                intents = _live_reverse_rows(db)
-            else:
-                rows = db.execute(
-                    "SELECT client_order_id,symbol,side,close_cause,reverse_queue_state "
-                    "FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
-                    "AND reverse_queue_state IS NOT NULL "
-                    "AND (? OR origin IS DISTINCT FROM ?) ORDER BY closed_at",
-                    [lane.environment != "LIVE", _UNRESOLVED_ADOPTION_ORIGIN],
-                ).fetchall()
-        if lane.environment == "LIVE":
-            _retire_live_reverses(farm, lane, intents)
-            continue
+            rows = db.execute(
+                "SELECT client_order_id,symbol,side,close_cause,reverse_queue_state "
+                "FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
+                "AND reverse_queue_state IS NOT NULL ORDER BY closed_at"
+            ).fetchall()
         for cid, symbol, side, cause, raw in rows:
             try:
                 item = _REVERSE_QUEUE.validate_json(raw)
@@ -20502,7 +20485,7 @@ def _restore_reverse_queue(
                 item.journal_account,
             ) != (cid, symbol, side, lane.account) or (
                 not item.flatten_first
-                or _pending_reverse_is_paper(item) != (lane.environment == "PAPER")
+                or not _pending_reverse_is_paper(item)
                 or item.live_execution_enabled != lane.live_execution_enabled
             ):
                 LOG.error("HOLD mismatched reverse journal %s/%s", lane.account, cid)
@@ -20595,11 +20578,35 @@ def _guard_broker_flat_confirmed(
     parent_status = str(getattr(getattr(guard.parent, "status", None), "value", "") or "").lower()
     if not guard._synthetic_parent and parent_status not in TERMINAL:
         return False
-    if guard.child is not None:
-        child_status = str(getattr(getattr(guard.child, "status", None), "value", "") or "").lower()
-        if child_status not in TERMINAL:
-            return False
-    return True
+    if guard.child is None or _order_status_text(guard.child) in TERMINAL:
+        return True
+    # An adopted position can vanish before the exit cancel lands. The position
+    # 404 leaves the last working stop snapshot on the guard. Verify that exact
+    # fill before handing a current LIVE climax to the normal admission path.
+    if not (
+        guard.reverse_armed_here
+        and guard.reverse_candidate
+        and guard.reverse_candidate.get("reconcile_reverse_decision")
+    ):
+        return False
+    lane = guard.lane
+    child_id = str(getattr(guard.child, "id", "") or "")
+    if child_id and _consume_read_slot(lane, time.time()):
+        try:
+            stop = lane.trading_client.get_order_by_id(child_id)
+        except (APIError, OSError):
+            stop = None
+        if (
+            str(getattr(stop, "id", "")) == child_id
+            and getattr(stop, "symbol", None) == sym
+            and _enum_text(getattr(stop, "side", "")) == ("sell" if guard.side == "LONG" else "buy")
+            and _order_status_text(stop) == "filled"
+        ):
+            return True
+    key = "reverse_stop_unconfirmed"
+    lane.counters[key] = lane.counters.get(key, 0) + 1
+    LOG.warning("%s %s %s, cannot confirm stop fill %s", key, lane.account, sym, child_id)
+    return False
 
 
 def reconcile_closed_guards_for_reverse_and_reentry(
@@ -20631,6 +20638,8 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         except ValueError:
             age_s = PENDING_REVERSE_TTL_SECS + 1.0
         if age_s < 0 or age_s > PENDING_REVERSE_TTL_SECS:
+            if item.journal_account is not None:
+                _write_reverse_queue(farm.lanes[item.journal_account], item, clear=True)
             pending_reverses.pop(rev_sym, None)
 
     for raw_sym, prev_guard in prev_guards.items():

@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-24T03:14:29Z",
+        "measured_at": "2026-12-26T11:18:09Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5156,6 +5156,8 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero bid_size]",
             "tests/test_item1184_scan_generation.py::test_live_add_final_check[MTF_STALE]",
             "tests/test_item1184_scan_generation.py::test_live_add_final_check[SCAN_CHANGED]",
+            "tests/test_item1184_scan_generation.py::test_live_climax_stop_fills_before_cancel[False]",
+            "tests/test_item1184_scan_generation.py::test_live_climax_stop_fills_before_cancel[True]",
             "tests/test_item1184_scan_generation.py::test_live_cta_resume",
             "tests/test_item1184_scan_generation.py::test_live_entry_status[2]",
             "tests/test_item1184_scan_generation.py::test_live_entry_status[D]",
@@ -5165,6 +5167,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
                 "[queue rebuild]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_rebuild_expires_journal_"
+                "before_restart"
             ),
             "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[accepted]",
             (
@@ -5176,6 +5182,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[301]",
             "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[61]",
             "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[7]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[broker peak-peak arm]"
+            ),
             (
                 "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
                 "[flatten-flatten]"
@@ -5411,6 +5421,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[short-funded]",
             "tests/test_item851_trim_close.py::test_known_regime_decides_as_before[short-paper]",
+            (
+                "tests/test_item851_trim_close.py::test_live_broker_peak_protects_without_arming_"
+                "reverse[adopt-LONG-190]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_broker_peak_protects_without_arming_"
+                "reverse[adopt-SHORT-155]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_broker_peak_protects_without_arming_"
+                "reverse[restore-LONG-190]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_broker_peak_protects_without_arming_"
+                "reverse[restore-SHORT-155]"
+            ),
             "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-flip]",
             "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-peak]",
             "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[close-flip]",
@@ -9516,14 +9542,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "on_the_live_unit"
             " tests/test_item851_trim_close.py::test_unreadable_pair_list_does_not_e"
             "nd_the_row_count"
+            " tests/test_item1184_scan_generation.py::test_live_climax_stop_fills_before_cancel"
+            " tests/test_item1184_scan_generation.py::test_live_rebuild_expires_journal_before_"
+            "restart"
+            " tests/test_item851_trim_close.py::test_live_broker_peak_protects_without_arming_"
+            "reverse"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "8f799c1694ccbf1f2fc94cd901223df5ec494aea5a1758baf02453da3d851ca9",
-        "delta_pairs_sha256": "e2b070e648f4f0e189094ad09cbef02ad462fc9663b9a8f96e0684e0c9341ed1",
+        "junit_xml_sha256": "c3d09c43ece1e64ccdd51baa1ce070c2afbc6be551a5139f156fb9934c3bea86",
+        "delta_pairs_sha256": "92be4cde215e1d00c06e3e9b8748670c0693677a786a60a2c35bd12adf7525bc",
     },
-    "pair_count": 10990,
-    "pairs_sha256": "6516fd96e101ee608765224a8662ffd87f90bfd51f1934f82e2779648ab222b1",
-    "provenance_sha256": "5a12a2a34f3102468cfd4f50b7ed8a1563b78fd389cda019eaaaf0f47719e3c7",
+    "pair_count": 10998,
+    "pairs_sha256": "b9faf3a413e164a8857b7e0b741b9a660e80fcf21ad9cefbbe707c89dd985693",
+    "provenance_sha256": "db3361ac9e6327281677b482e9ab84b65c944d5e4d330232f1ee69f20c3d9eab",
 }
 
 

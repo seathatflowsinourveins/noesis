@@ -31,11 +31,14 @@ def _position(
     funded: bool = False,
     attach_stops: bool = False,
     symbol: str = _SYM,
+    broker_price: str | None = None,
 ) -> tuple[pf.PaperFarmCoordinator, FaultInjectingAlpacaSim, execution.Guard]:
     sim = FaultInjectingAlpacaSim(start=_NOW, session="RTH", auto_fill=False, paper=not funded)
     sim.set_account(equity="71", last_equity="71", multiplier="1")
     sim.set_asset(symbol, marginable=False)
     sim.open_position(symbol, 3 if side == "LONG" else -3, _PRICE)
+    if broker_price is not None:
+        sim.set_price(symbol, broker_price)
     farm: pf.PaperFarmCoordinator
     if funded:
         farm = pf.AlpacaLiveVenueCoordinator(root, trading_client=sim)
@@ -430,6 +433,23 @@ def test_live_restart_after_read_fault(
         if form == "flip":
             assert json.loads(raw)["restart_exit_only"]
     assert all(call.kind == "read" for call in sim.calls())
+
+
+@pytest.mark.parametrize(("side", "peak"), [("LONG", "190"), ("SHORT", "155")])
+@pytest.mark.parametrize("restart", [False, True], ids=["adopt", "restore"])
+def test_live_broker_peak_protects_without_arming_reverse(
+    tmp_path: Path, side: str, peak: str, restart: bool
+) -> None:
+    farm, sim, guard = _position(
+        tmp_path, side, funded=True, broker_price=None if restart else peak
+    )
+    if restart:
+        sim.set_price(_SYM, peak)
+        guard = _restart(farm, guard)
+    assert guard.peak_favorable_px == Decimal(peak)
+    assert not guard.peak_reverse_armed
+    guard.on_price(_PRICE, "AFTER_HOURS")
+    assert not guard.peak_reverse_armed and not guard.reverse_candidate
 
 
 def test_live_restart_print_after_recovery(tmp_path: Path) -> None:

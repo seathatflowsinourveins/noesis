@@ -577,6 +577,16 @@ def _drive_position(root: Path, patch: pytest.MonkeyPatch, case: str, *, add: bo
         )
         if case == "queue rebuild" and i == 6:
             _touch_a_ledger(ctx)
+        if case == "expired reverse" and i == 7:
+            (lane,) = ctx.farm.lanes.values()
+            with ex.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+                assert db.execute(
+                    "SELECT reverse_queue_state IS NOT NULL FROM paper_entry_decisions "
+                    "WHERE symbol='NVDA' AND closed_at IS NOT NULL"
+                ).fetchall() == [(True,)]
+            sim.set_time(sim.now + timedelta(seconds=301))
+            _touch_a_ledger(ctx)
+            return  # Rebuild without a trade that could prune the queue on admission.
         if case == "queue pass" and i == 10:
             sim.set_price("AMD", "100")
             sim.open_position("AMD", 1, "100")
@@ -732,6 +742,58 @@ def test_live_running_reverse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
         assert status["tick_admission_skips"]["QUOTE_UNAVAILABLE"] == 1
     elif case in {"reverse H", "reverse Q", "reverse 2"}:
         assert status["tick_admission_skips"]["TRADING_STATUS_HALTED"] > 0
+
+
+@pytest.mark.parametrize("read_fault", [False, True])
+def test_live_climax_stop_fills_before_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    read_fault: bool,
+) -> None:
+    cancel = FaultInjectingAlpacaSim.cancel_order_by_id
+
+    def fill_first(sim: FaultInjectingAlpacaSim, order_id: Any) -> None:
+        (stop,) = tiers._resting_stops(sim, "NVDA")
+        assert str(stop.id) == str(order_id)
+        sim.fill(stop.id)
+        if read_fault:
+            sim.fail_next("get_order_by_id", "timeout")
+        cancel(sim, order_id)
+
+    monkeypatch.setattr(FaultInjectingAlpacaSim, "cancel_order_by_id", fill_first)
+    sim, status = _drive_position(tmp_path, monkeypatch, "reverse")
+    assert [c.outcome for c in sim.calls("cancel_order_by_id")] == ["error:422"]
+    assert sum(
+        str(c.payload.get("client_order_id")).startswith("noesis-rev-")
+        for c in sim.calls("submit_order")
+    ) == int(not read_fault)
+    assert not status["pending_reverse_queue"]
+    if read_fault:
+        assert status["auto_reverses_dispatched_total"] == 0
+        assert tiers._position_qty(sim, "NVDA") == 0
+        assert any("reverse_stop_unconfirmed" in line for line in caplog.messages)
+        return
+    assert status["auto_reverses_dispatched_total"] == 1
+    assert status["reentry_cooldown_blocks_total"] > 0
+    assert tiers._position_qty(sim, "NVDA") == -1
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+
+def test_live_rebuild_expires_journal_before_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sim, status = _drive_position(tmp_path, monkeypatch, "expired reverse")
+    assert not status["pending_reverse_queue"]
+    farm, lane = tiers._live_farm(tmp_path / "live" / "manifests", sim)
+    with ex.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT reverse_queue_state FROM paper_entry_decisions WHERE symbol='NVDA'"
+        ).fetchall() == [(None,)]
+    positions = ex.runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    assert not ex.restore_guards(farm, positions, now_utc=sim.now)
+    assert not lane.counters.get("reverse_restart_dropped")
+    assert not any("restart dropped reverse" in line for line in caplog.messages)
 
 
 @pytest.mark.parametrize("case", ["owner", "other", "readable", "no history"])
@@ -950,8 +1012,16 @@ def test_live_restart_claimed_reverse(
 def test_live_queue_survives_rebuild(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    _, status = _drive_position(tmp_path, monkeypatch, case)
+    sim, status = _drive_position(tmp_path, monkeypatch, case)
     assert status["pending_reverse_queue"]
+    farm, lane = tiers._live_farm(tmp_path / "live" / "manifests", sim)
+    pending: dict[str, ex.PendingReverseCandidate] = {}
+    ex._restore_reverse_queue(farm, pending, now_utc=sim.now)
+    assert not pending and not lane.counters.get("reverse_restart_dropped")
+    with ex.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT reverse_queue_state IS NOT NULL FROM paper_entry_decisions WHERE symbol='NVDA'"
+        ).fetchall() == [(True,)]
 
 
 def test_live_cta_resume() -> None:
@@ -1239,6 +1309,7 @@ def test_live_restart_drops_reverse(
     ("case", "cause"),
     [
         ("peak", "peak arm"),
+        ("broker peak", "peak arm"),
         ("fresh peak", "peak arm"),
         ("peak exit", "candidate"),
         ("flip", "candidate"),
@@ -1328,7 +1399,8 @@ def test_live_restart_in_supervisor(
     sim.set_time(restart)
     low = "101" if flip else "103" if working else "100.5"
     fresh = case == "fresh peak"
-    sim.set_price("NVDA", "106" if fresh else low)
+    broker_price = "106" if case in {"broker peak", "fresh peak"} else low
+    sim.set_price("NVDA", broker_price)
     sim.reset_call_log()
     caplog.clear()
     publish(low if flip else None)
@@ -1358,6 +1430,10 @@ def test_live_restart_in_supervisor(
         for c in sim.calls("submit_order")
     ]
     assert orders[0] == ("sell", "market" if flip else "limit", 3)
+    assert sum(
+        str(c.payload.get("client_order_id")).startswith("noesis-rev-")
+        for c in sim.calls("submit_order")
+    ) == int(fresh)
     assert tiers._position_qty(sim, "NVDA") == (-1 if fresh else 0)
     assert after["auto_reverses_dispatched_total"] == int(fresh)
     assert not after["pending_reverse_queue"]
