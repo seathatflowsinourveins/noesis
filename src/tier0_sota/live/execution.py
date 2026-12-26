@@ -3771,6 +3771,9 @@ class Guard:
     reverse_scan_decision: dict[str, Any] | None = None
     reconcile_context: dict[str, Any] | None = None
     reconcile_scan: tuple[Path, tuple[int, int, int]] | None = None
+    # Only an arm observed by this process can authorize the opposite leg.
+    reverse_armed_here: bool = False
+    restart_exit_only: bool = False
     confidence_tier: str | None = None
     symbol_quality_tier: str | None = None
     decisive_confidence_score: Decimal | None = None
@@ -4673,6 +4676,7 @@ class Guard:
         if self.regime_flip_flatten:
             cand["regime_flip"] = True
         self.reverse_candidate = cand
+        self.reverse_armed_here = self.lane.environment == "LIVE"
         return cand
 
     def flatten_first_climax_reverse(
@@ -4755,6 +4759,8 @@ class Guard:
             "peak_reverse_armed": bool(self.peak_reverse_armed),
             "reconcile_context": self.reconcile_context,
         }
+        if self.restart_exit_only and self.reverse_flatten and not self.is_regt_trim_flatten:
+            payload["restart_exit_only"] = True
         if self.is_regt_trim_flatten:
             payload["regt_trim_flatten"] = True
             if self.lane.environment == "PAPER":
@@ -4785,6 +4791,8 @@ class Guard:
         return json.dumps(payload, default=str)
 
     def _apply_reconcile_state_payload(self, raw: Any) -> None:
+        live = self.lane.environment == "LIVE"
+        self.restart_exit_only = live and self.triggered
         if not raw or not isinstance(raw, str):
             return
         try:
@@ -4804,18 +4812,9 @@ class Guard:
         self.pyramid_protective_cid = parsed.get("pyramid_protective_cid")
         self.pyramid_exit_from_qty = runner._positive_decimal(parsed.get("pyramid_exit_from_qty"))
         self.pyramid_exit_fill_qty = runner._positive_decimal(parsed.get("pyramid_exit_fill_qty"))
-        rev_dec = parsed.get("reconcile_reverse_decision")
-        if self.reconcile_reverse_decision is None and isinstance(rev_dec, Mapping):
-            self.reconcile_reverse_decision = dict(rev_dec)
         scan_decision = parsed.get("reverse_scan_decision")
         if isinstance(scan_decision, Mapping):
             self.reverse_scan_decision = dict(scan_decision)
-        rev_cand = parsed.get("reverse_candidate")
-        if self.reverse_candidate is None and isinstance(rev_cand, Mapping):
-            self.reverse_candidate = dict(rev_cand)
-        rev_ctx = parsed.get("reconcile_context")
-        if self.reconcile_context is None and isinstance(rev_ctx, Mapping):
-            self.reconcile_context = dict(rev_ctx)
         self.reverse_flatten = bool(self.reverse_flatten or parsed.get("reverse_flatten"))
         if self.reverse_flatten and self.triggered and parsed.get("regt_trim_flatten") is True:
             self.regt_trim_target_qty = 0
@@ -4824,7 +4823,22 @@ class Guard:
             self.regime_flip_flatten = True
             if self.triggered and parsed.get("regime_trigger"):
                 self.trigger_cause = "REVERSE_FLATTEN"
-        self.peak_reverse_armed = bool(self.peak_reverse_armed or parsed.get("peak_reverse_armed"))
+        if live:
+            # The matching in-memory guard, if any, supplies reverse authority on a rebuild.
+            self.restart_exit_only = self.triggered or self.reverse_flatten
+        else:
+            rev_dec = parsed.get("reconcile_reverse_decision")
+            if self.reconcile_reverse_decision is None and isinstance(rev_dec, Mapping):
+                self.reconcile_reverse_decision = dict(rev_dec)
+            rev_cand = parsed.get("reverse_candidate")
+            if self.reverse_candidate is None and isinstance(rev_cand, Mapping):
+                self.reverse_candidate = dict(rev_cand)
+            rev_ctx = parsed.get("reconcile_context")
+            if self.reconcile_context is None and isinstance(rev_ctx, Mapping):
+                self.reconcile_context = dict(rev_ctx)
+            self.peak_reverse_armed = bool(
+                self.peak_reverse_armed or parsed.get("peak_reverse_armed")
+            )
         if parsed.get("deferred_residual_exit"):
             self.deferred_residual_exit = True
             if "deferred_residual_allow_nonstop_release" in parsed:
@@ -8229,6 +8243,8 @@ class Guard:
         """Tighten a native stop or supervise a collared extended-session exit."""
         if self.lifecycle_closed:
             return  # Broker truth said flat: this lifecycle must not act on a later position.
+        if not self.triggered and not self.reverse_flatten:
+            self.restart_exit_only = False
         prev_price = self.last_price
         self.last_price = price
         self.last_price_mono = time.monotonic()
@@ -8625,7 +8641,15 @@ class Guard:
             fav_gain_pct = fav_gain / entry_px
             if fav_gain_pct >= (fast_sell_gain_protect_pct if is_paper_lane else eff_be_trigger):
                 self.fast_sell_armed = True
-            if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
+            # A broker snapshot can seed protection on a rebuild. Only a qualifying
+            # print in this LIVE process can latch a new peak reverse.
+            reverse_gain_pct = fav_gain_pct
+            if self.lane.environment == "LIVE":
+                reverse_gain_pct = (price - entry_px if long else entry_px - price) / entry_px
+            if (
+                not self.restart_exit_only
+                and reverse_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]
+            ):
                 self.peak_reverse_armed = True
 
         breached = price <= self.stop if long else price >= self.stop
@@ -9055,6 +9079,7 @@ class Guard:
         )
         if (
             (self.peak_reverse_armed or force_exit)
+            and not self.restart_exit_only
             and self.reverse_candidate is None
             and not self.is_regt_trim_flatten
         ):
@@ -10442,6 +10467,8 @@ def _withdraw_regime_flip_flatten(guard: Guard) -> None:
     if guard.triggered and guard.trigger_cause == "REVERSE_FLATTEN":
         guard.triggered = False
         guard.trigger_cause = ""
+    if not guard.triggered:
+        guard.restart_exit_only = False
     guard.save()
 
 
@@ -17739,8 +17766,8 @@ def execute_house_money_pyramid_tranche(
     }
 
 
-def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool:
-    """True iff ``symbol`` has a prior closed owner-opened or lineage lifecycle on ``lane``."""
+def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool | None:
+    """Check for a closed owner lifecycle. A failed ledger read leaves this unknown."""
     if not lane.duckdb_path.is_file():
         return False
     sym = symbol.strip().upper()
@@ -17764,7 +17791,7 @@ def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool:
             ).fetchone()
             return row is not None
     except duckdb.Error:
-        return False
+        return None
 
 
 LIVE_PROMOTION_STATE_FILENAME = "live_promotion_state.json"
@@ -18085,7 +18112,10 @@ def adopt_unmanaged_broker_positions(
                     cand_stop = better(cand_stop, session_be_floor)
                 if behind(cand_stop, curr_px):
                     active_stop = better(initial_stop, cand_stop)
-            if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
+            if (
+                lane.environment == "PAPER"
+                and fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]
+            ):
                 peak_reverse_armed = True
 
             # A new lifecycle per adoption: the id ends the adoption id and so is part of every
@@ -18256,6 +18286,9 @@ def _merge_guard_runtime_state(
         return guard
     guard.legacy_pyramid_orders = prev.legacy_pyramid_orders
     guard.row_gone_pyramid_orders = prev.row_gone_pyramid_orders
+    guard.reverse_armed_here = prev.reverse_armed_here
+    if prev.triggered or prev.reverse_flatten:
+        guard.restart_exit_only = prev.restart_exit_only
     if guard.pending_entry_qty is not None:
         guard.archetype = prev.archetype
         guard.lossless_trailing_profile = prev.lossless_trailing_profile
@@ -18279,9 +18312,6 @@ def _merge_guard_runtime_state(
         guard.reverse_candidate = dict(prev.reverse_candidate)
     if guard.reconcile_reverse_decision is None and prev.reconcile_reverse_decision is not None:
         guard.reconcile_reverse_decision = dict(prev.reconcile_reverse_decision)
-    if guard.lane.environment == "LIVE":
-        # Only the running guard can pair its row with the scan file it saw.
-        guard.reconcile_context = None
     if guard.reconcile_context is None and prev.reconcile_context is not None:
         guard.reconcile_context = dict(prev.reconcile_context)
         guard.reconcile_scan = prev.reconcile_scan
@@ -19372,6 +19402,10 @@ def restore_guards(
             if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
                 continue
             _ensure_entry_decisions_table(db)  # a ledger older than the tier columns gains them
+            if lane.environment == "LIVE" and existing_guards is None:
+                # refresh_accounts has read positions and open orders. Retire before recovery
+                # can close or save a row, then build the guards from the cleaned state.
+                _retire_live_reverses(farm, lane, db)
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
@@ -20269,15 +20303,75 @@ def _write_reverse_queue(
         raise RuntimeError(f"Missing reverse source lifecycle: {item.source_client_id}")
 
 
+def _retire_live_reverses(
+    farm: PaperFarmCoordinator, lane: AlpacaPaperLane, db: duckdb.DuckDBPyConnection
+) -> None:
+    """Retire only unclaimed reverse intent, once per source lifecycle at LIVE startup."""
+    rows = db.execute(
+        "SELECT client_order_id,symbol,reverse_queue_state IS NOT NULL,"
+        "try_cast(reconcile_reverse_state AS JSON) FROM paper_entry_decisions "
+        "WHERE reverse_queue_state IS NOT NULL OR "
+        "(closed_at IS NULL AND reconcile_reverse_state IS NOT NULL)"
+    ).fetchall()
+    for cid, symbol, journalled, raw in rows:
+        try:
+            state = json.loads(raw) if raw else None
+        except ValueError:
+            state = None  # DuckDB also accepts JSON that Python cannot read.
+        causes = ["journalled"] if journalled else []
+        patch: dict[str, bool | None] = {}
+        if isinstance(state, dict):
+            if state.get("reverse_candidate") is not None:
+                causes.append("candidate")
+                patch["reverse_candidate"] = None
+            if state.get("peak_reverse_armed"):
+                causes.append("peak arm")
+                patch["peak_reverse_armed"] = None
+            if (
+                state.get("reverse_flatten")
+                and not state.get("regt_trim_flatten")
+                and not state.get("restart_exit_only")
+            ):
+                causes.append("flatten")
+                patch["restart_exit_only"] = True
+            # A later save may clear the opening decision here. The source row keeps its copy.
+            if not causes and str(cid).startswith("noesis-rev-"):
+                continue
+            if state.get("reconcile_reverse_decision") is not None:
+                causes.append("decision")
+                patch["reconcile_reverse_decision"] = None
+        if not causes:
+            continue
+        claimed = _reverse_entry_claimed(farm, cid, writer=(lane, db))
+        if claimed or not patch:
+            db.execute(
+                "UPDATE paper_entry_decisions SET reverse_queue_state=NULL WHERE client_order_id=?",
+                [cid],
+            )
+        else:
+            db.execute(
+                "UPDATE paper_entry_decisions SET reverse_queue_state=NULL,"
+                "reconcile_reverse_state=json_merge_patch(reconcile_reverse_state, ?) "
+                "WHERE client_order_id=?",
+                [json.dumps(patch), cid],
+            )
+        if claimed:
+            LOG.info("Reverse %s already belongs to the entry journal", cid)
+            continue
+        LOG.warning("LIVE restart dropped reverse for %s (%s)", symbol, ", ".join(causes))
+        key = "reverse_restart_dropped"
+        lane.counters[key] = lane.counters.get(key, 0) + 1
+
+
 def _restore_reverse_queue(
     farm: PaperFarmCoordinator, pending: dict[str, PendingReverseCandidate], *, now_utc: datetime
 ) -> None:
-    """Rehydrate closed-source intents, never a broker request. The entry journal owns
-    a submitted leg (including ambiguous ACKs), independent of its route or account.
+    """Rehydrate PAPER closed-source intents. LIVE startup retirement belongs to restore_guards.
+    The entry journal owns a submitted leg, including ambiguous ACKs.
     Only a fresh tick can pass the all-account flat, stop, venue, TTL and admission gates.
     """
     for lane in farm.lanes.values():
-        if not lane.duckdb_path.is_file():
+        if lane.environment != "PAPER" or not lane.duckdb_path.is_file():
             continue
         with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
             if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
@@ -20288,9 +20382,7 @@ def _restore_reverse_queue(
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,close_cause,reverse_queue_state "
                 "FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
-                "AND reverse_queue_state IS NOT NULL "
-                "AND (? OR origin IS DISTINCT FROM ?) ORDER BY closed_at",
-                [lane.environment != "LIVE", _UNRESOLVED_ADOPTION_ORIGIN],
+                "AND reverse_queue_state IS NOT NULL ORDER BY closed_at"
             ).fetchall()
         for cid, symbol, side, cause, raw in rows:
             try:
@@ -20306,7 +20398,7 @@ def _restore_reverse_queue(
                 item.journal_account,
             ) != (cid, symbol, side, lane.account) or (
                 not item.flatten_first
-                or _pending_reverse_is_paper(item) != (lane.environment == "PAPER")
+                or not _pending_reverse_is_paper(item)
                 or item.live_execution_enabled != lane.live_execution_enabled
             ):
                 LOG.error("HOLD mismatched reverse journal %s/%s", lane.account, cid)
@@ -20327,11 +20419,21 @@ def _restore_reverse_queue(
             pending[item.reverse_symbol] = item
 
 
-def _reverse_entry_claimed(farm: PaperFarmCoordinator, source_id: str) -> bool:
+def _reverse_entry_claimed(
+    farm: PaperFarmCoordinator,
+    source_id: str,
+    *,
+    writer: tuple[AlpacaPaperLane, duckdb.DuckDBPyConnection] | None = None,
+) -> bool:
     for lane in farm.lanes.values():
         if not lane.duckdb_path.is_file():
             continue
-        with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        # DuckDB cannot open the same ledger read-only while it is open for writing.
+        with (
+            contextlib.nullcontext(writer[1])
+            if writer is not None and lane is writer[0]
+            else open_bounded_duckdb(lane.duckdb_path, read_only=True)
+        ) as db:
             if ("paper_entry_decisions",) in db.execute("SHOW TABLES").fetchall() and db.execute(
                 "SELECT 1 FROM paper_entry_decisions WHERE lineage_parent_id=? "
                 "AND starts_with(client_order_id,'noesis-rev-') LIMIT 1",
@@ -20389,11 +20491,35 @@ def _guard_broker_flat_confirmed(
     parent_status = str(getattr(getattr(guard.parent, "status", None), "value", "") or "").lower()
     if not guard._synthetic_parent and parent_status not in TERMINAL:
         return False
-    if guard.child is not None:
-        child_status = str(getattr(getattr(guard.child, "status", None), "value", "") or "").lower()
-        if child_status not in TERMINAL:
-            return False
-    return True
+    if guard.child is None or _order_status_text(guard.child) in TERMINAL:
+        return True
+    # An adopted position can vanish before the exit cancel lands. The position
+    # 404 leaves the last working stop snapshot on the guard. Verify that exact
+    # fill before handing a current LIVE climax to the normal admission path.
+    if not (
+        guard.reverse_armed_here
+        and guard.reverse_candidate
+        and guard.reverse_candidate.get("reconcile_reverse_decision")
+    ):
+        return False
+    lane = guard.lane
+    child_id = str(getattr(guard.child, "id", "") or "")
+    if child_id and _consume_read_slot(lane, time.time()):
+        try:
+            stop = lane.trading_client.get_order_by_id(child_id)
+        except (APIError, OSError):
+            stop = None
+        if (
+            str(getattr(stop, "id", "")) == child_id
+            and getattr(stop, "symbol", None) == sym
+            and _enum_text(getattr(stop, "side", "")) == ("sell" if guard.side == "LONG" else "buy")
+            and _order_status_text(stop) == "filled"
+        ):
+            return True
+    key = "reverse_stop_unconfirmed"
+    lane.counters[key] = lane.counters.get(key, 0) + 1
+    LOG.warning("%s %s %s, cannot confirm stop fill %s", key, lane.account, sym, child_id)
+    return False
 
 
 def reconcile_closed_guards_for_reverse_and_reentry(
@@ -20425,6 +20551,8 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         except ValueError:
             age_s = PENDING_REVERSE_TTL_SECS + 1.0
         if age_s < 0 or age_s > PENDING_REVERSE_TTL_SECS:
+            if item.journal_account is not None:
+                _write_reverse_queue(farm.lanes[item.journal_account], item, clear=True)
             pending_reverses.pop(rev_sym, None)
 
     for raw_sym, prev_guard in prev_guards.items():
@@ -20481,6 +20609,8 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             continue
         if not (prev_guard.reverse_flatten or prev_guard.reverse_candidate is not None):
             continue
+        if prev_guard.lane.environment == "LIVE" and not prev_guard.reverse_armed_here:
+            continue
         if prev_guard.regime_flip_flatten and prev_guard.last_exit_submit_mono <= 0.0:
             # Item 835: the regime flip asked this guard to flatten, and no exit order of its
             # ladder was ever sent: the position closed by something else. That is a guard
@@ -20505,14 +20635,13 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         is_live_lane = prev_guard.lane.environment == "LIVE"
         if is_live_lane and prev_guard.entry_origin == _UNRESOLVED_ADOPTION_ORIGIN:
             continue
-        has_owner_lineage = (
-            _symbol_has_owner_lineage(prev_guard.lane, sym) if is_live_lane else False
-        )
+        owner_route = _symbol_has_owner_lineage(prev_guard.lane, sym) if is_live_lane else False
+        # A switch can supply a fallback only after a confirmed negative history read.
         is_conf_scaled_guard = is_live_lane and (
             is_confidence_scaled_live_origin(prev_guard.entry_origin)
             or (
                 not is_micro_live_origin(prev_guard.entry_origin)
-                and not has_owner_lineage
+                and owner_route is False
                 and is_live_dynamic_confidence_sizing_enabled()
             )
         )
@@ -20521,15 +20650,15 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             and not is_conf_scaled_guard
             and (
                 is_micro_live_origin(prev_guard.entry_origin)
-                or (not has_owner_lineage and is_live_micro_1share_enabled())
+                or (owner_route is False and is_live_micro_1share_enabled())
             )
         )
-        if (
-            is_live_lane
-            and not has_owner_lineage
-            and not is_micro_guard
-            and not is_conf_scaled_guard
-        ):
+        if is_live_lane and not owner_route and not is_micro_guard and not is_conf_scaled_guard:
+            if owner_route is None:
+                counters = prev_guard.lane.counters
+                key = "reverse_lineage_unread"
+                counters[key] = counters.get(key, 0) + 1
+                LOG.warning("%s %s %s, owner history unreadable", key, prev_guard.lane.account, sym)
             continue
         if is_conf_scaled_guard and not is_live_dynamic_confidence_sizing_enabled():
             continue
@@ -23649,6 +23778,7 @@ def run_execution(
         for guard in guards.values():
             if (
                 guard.reverse_flatten
+                and not guard.restart_exit_only
                 and guard.reverse_candidate is None
                 and not guard.is_regt_trim_flatten
             ):
@@ -23778,7 +23908,8 @@ def run_execution(
                 session=sess,
                 now_utc=now_dt,
             )
-            _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
+            if not is_live:
+                _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
             for g_sym, guard in guards.items():
                 row_meta = rows_map.get(g_sym) if rows_map else None
                 if isinstance(row_meta, dict):
@@ -24255,7 +24386,8 @@ def run_execution(
                     session=sess,
                     now_utc=now_dt,
                 )
-                _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
+                if not is_live:
+                    _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
             cached_ledger_sig = ledger_sig_before
             # What a rebuild could not resolve is looked at again after a pause, not on every
             # tick: a position that is not eligible after REBUILD_RETRY_HOLD_SECS, a fill
@@ -27980,7 +28112,8 @@ def run_execution(
             note_stop_check_pairs(
                 {acct: None for acct in farm.lanes if acct not in unread_at_start}
             )
-            _restore_reverse_queue(farm, pending_reverses, now_utc=init_now)
+            if not is_live:
+                _restore_reverse_queue(farm, pending_reverses, now_utc=init_now)
             for g_sym, guard in guards.items():
                 parsed_cal = _parse_calibrated_min_trailing_pct(init_cal_trails.get(g_sym))
                 if parsed_cal is not None:
