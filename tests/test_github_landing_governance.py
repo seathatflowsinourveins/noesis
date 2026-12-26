@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-22T05:05:25Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5133,6 +5133,77 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachin"
                 "e::runTest"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[2]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[H]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[P]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[boundary]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[crossed]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[expired]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[manual]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[missing ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[missing bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[no resume]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[old mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[old row]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[untimed mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[untimed row]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[0]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[61]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[7]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[boundary]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[crossed]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[expired]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[manual]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[missing ask"
+                "_size]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[missing bid"
+                "_size]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[no resume]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[old mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[old row]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed ben"
+                "chmark]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed row]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[QUOTE_STALE]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[REVERSE_"
+                "SCAN_CHANGED]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse 2]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse H]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[aged]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[breach]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[current]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[deleted]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[elapsed]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[missing]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[no level]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[race]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[torn]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[unreadable]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[withdrawn]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads[get"
+                "_all_positions]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads[get"
+                "_orders]"
             ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
@@ -8547,6 +8618,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
+            "uv run --frozen --group off-hot-path-llm "
             "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
             "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
             "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
@@ -8852,14 +8924,21 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            " tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+            " tests/test_item1184_scan_generation.py::test_live_running_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_signal_print"
+            " tests/test_item1184_scan_generation.py::test_live_add_evidence"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+            " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "d328304dddb157b262cbbc51e2230dc94373121bea71fb949dcf064c77ac6cb8",
+        "delta_pairs_sha256": "cbe331d6686bb64133f455d1f2829cbd76e7176fd47571dedc7bf111e2d478db",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10783,
+    "pairs_sha256": "c4059e625a06cc86a2507768ed6542a0a46d19d9aa8b982c19919514d129e0c7",
+    "provenance_sha256": "e26bbea0bb841f183acf1baeabe54575a1789deacfd687d92b9ba43650717f2e",
 }
 
 
