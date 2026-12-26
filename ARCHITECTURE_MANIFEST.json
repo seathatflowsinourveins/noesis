@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 59,
+    "total_adrs": 60,
     "counts_by_status": {
-      "accepted": 55,
+      "accepted": 56,
       "superseded": 4
     },
     "supersession_edges": [
@@ -255,7 +255,8 @@
         "ADR-0056",
         "ADR-0058",
         "ADR-0060",
-        "ADR-0061"
+        "ADR-0061",
+        "ADR-0062"
       ],
       "L10": [
         "ADR-0001",
@@ -429,7 +430,8 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0062"
       ],
       "L6": [
         "ADR-0001",
@@ -487,7 +489,8 @@
         "ADR-0058",
         "ADR-0059",
         "ADR-0060",
-        "ADR-0061"
+        "ADR-0061",
+        "ADR-0062"
       ],
       "L8": [
         "ADR-0001",
@@ -535,9 +538,9 @@
         "ADR-0061"
       ]
     },
-    "fitness_bound_accepted_ratio": "55/55",
+    "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "d7906574bb376b762b4b25fd4dcb0125af920b85de08f333ea831c4d76e00f27"
+    "corpus_sha256": "e883457c2d2795cacdd6a7c18202f9510b44cecdcee407a1167f0ce65876995c"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -853,7 +856,8 @@
         "docs/adr/ADR-0058.md",
         "docs/adr/ADR-0059.md",
         "docs/adr/ADR-0060.md",
-        "docs/adr/ADR-0061.md"
+        "docs/adr/ADR-0061.md",
+        "docs/adr/ADR-0062.md"
       ]
     },
     "L7": {
@@ -1337,6 +1341,7 @@
     "docs/adr/ADR-0059.md",
     "docs/adr/ADR-0060.md",
     "docs/adr/ADR-0061.md",
+    "docs/adr/ADR-0062.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/dec26_l11_3topic_convergence_manifest.v1.json",
@@ -1434,6 +1439,8 @@
     "ops/systemd/tier0-wsl-24x5-daemon.timer",
     "orca.yaml",
     "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+    "policy/causal_promotion.rego",
+    "policy/causal_promotion_test.rego",
     "policy/input.jq",
     "policy/live_surface.rego",
     "policy/live_surface_test.rego",
@@ -1712,6 +1719,7 @@
     "tests/test_catalyst_dashboard_contracts.py",
     "tests/test_catalyst_multi_model_rag.py",
     "tests/test_catalyst_schedule.py",
+    "tests/test_causal_promotion_policy.py",
     "tests/test_claude_model_tiering.py",
     "tests/test_closed_loop_compounding_feedback.py",
     "tests/test_compounding_loop_convergence.py",
