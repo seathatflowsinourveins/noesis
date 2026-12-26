@@ -165,8 +165,12 @@ def test_flagship_tqqq_preserved_against_microcaps_and_multifeed_fusion_is_pit_s
             latest_quote=SimpleNamespace(
                 timestamp=now_utc, bid_price=px * 0.9995, ask_price=px * 1.0005
             ),
-            daily_bar=SimpleNamespace(open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995),
-            previous_daily_bar=SimpleNamespace(close=pc, volume=pvol),
+            daily_bar=SimpleNamespace(
+                timestamp=now_utc, open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995
+            ),
+            previous_daily_bar=SimpleNamespace(
+                timestamp=now_utc - timedelta(days=1), close=pc, volume=pvol
+            ),
         )
 
     class _Trading:
@@ -518,8 +522,12 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
                 timestamp=now_utc, bid_price=px * 0.9995, ask_price=px * 1.0005
             ),
             minute_bar=bars_map[sym][-1],
-            daily_bar=SimpleNamespace(open=px * 0.96, close=px, volume=15_000_000, vwap=px * 0.985),
-            previous_daily_bar=SimpleNamespace(close=pc, volume=6_000_000),
+            daily_bar=SimpleNamespace(
+                timestamp=now_utc, open=px * 0.96, close=px, volume=15_000_000, vwap=px * 0.985
+            ),
+            previous_daily_bar=SimpleNamespace(
+                timestamp=now_utc - timedelta(days=1), close=pc, volume=6_000_000
+            ),
         )
 
     class _Trading:
@@ -627,8 +635,12 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
                 timestamp=same_day_utc, bid_price=px * 0.9995, ask_price=px * 1.0005
             ),
             minute_bar=bars_map[sym][-1],
-            daily_bar=SimpleNamespace(open=px * 0.96, close=px, volume=15_000_000, vwap=px * 0.985),
-            previous_daily_bar=SimpleNamespace(close=pc, volume=6_000_000),
+            daily_bar=SimpleNamespace(
+                timestamp=same_day_utc, open=px * 0.96, close=px, volume=15_000_000, vwap=px * 0.985
+            ),
+            previous_daily_bar=SimpleNamespace(
+                timestamp=same_day_utc - timedelta(days=1), close=pc, volume=6_000_000
+            ),
         )
     same_day_doc = scanner.scan(
         top_k=5,

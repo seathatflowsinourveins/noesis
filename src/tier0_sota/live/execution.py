@@ -96,6 +96,7 @@ from tier0_sota.live.paper_farm import (
     MICRO_LIVE_MAX_QTY,
     MICRO_LIVE_ORIGIN_PREFIX,
     ORPHAN_STOP_LEG_RELEASED_CAUSE,
+    PAPER_SCANNER_BAR_FRESHNESS_SECS,
     RTH_ENTRY_COLLAR_PCT,
     SESSIONS_24X5,
     SINGLE_STOCK_INVERSE_ETF_MAP,
@@ -111,11 +112,13 @@ from tier0_sota.live.paper_farm import (
     _duckdb_filename,
     _ensure_entry_decisions_quarantine_table,
     _ensure_entry_decisions_table,
+    _entry_natr,
     _entry_refusal_http,
     _feedback_notional,
     _lane_exit_reserve_intact,
     _order_group_key,
     _paper_scanner_rows,
+    _verified_etb,
     _verified_preset_lineage,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
@@ -123,6 +126,7 @@ from tier0_sota.live.paper_farm import (
     compute_dynamic_lossless_profit_stop,
     compute_fast_reverse_trigger,
     compute_symbol_min_trailing_pct,
+    count_ssr,
     default_live_manifest_dir,
     evaluate_mtf_decisive_entry,
     evaluate_pretrade_ssr_short_entry,
@@ -144,8 +148,11 @@ from tier0_sota.live.paper_farm import (
     resolve_lane_entry_plan,
     resolve_live_confidence_bounds,
     resolve_mtf_sync_context,
+    resolve_ssr_status,
     select_short_or_inverse_fallback,
     select_situation_lane,
+    ssr_quote_valid,
+    ssr_short_limit,
 )
 from tier0_sota.live.runner import refresh_accounts, verify_paper_environment
 from tier0_sota.live.scanner import (
@@ -155,12 +162,13 @@ from tier0_sota.live.scanner import (
     MTF_SYNC_INTERVALS,
     MTF_SYNC_SCHEMA,
     ExtremeMoverScanner,
-    SsrStateCorruptError,
     load_extreme_mover_calibration,
     load_persisted_ssr_active_map,
     lookup_alpaca_paper_borrow,
+    official_ssr,
     resolve_alpaca_env_creds,
     resolve_session_market_feed,
+    save_persisted_ssr_active_map,
 )
 
 LOG = logging.getLogger(__name__)
@@ -317,6 +325,7 @@ def _merge_scanner_candidate_rows(
                     natr_ok = False
             if not natr_ok:
                 item["natr_pct"] = 0.015
+                item["_natr_defaulted"] = True
             rows[sym] = item
     for row in rows.values():
         lineage = _decision_lineage(row, doc)
@@ -962,7 +971,6 @@ STOP_REPLACE_MIN_INTERVAL_SECS = 1.0
 PYRAMID_ENTRY_403_BACKOFF_SECS = 60.0
 # Item 785 Wave 2A (PAPER-only PROSPECTIVE_PAPER_UNFITTED_PRIOR bounds; LIVE stays unchanged).
 PAPER_WS_BAR_FRESHNESS_SECS = 15.0
-PAPER_SCANNER_BAR_FRESHNESS_SECS = 90.0
 LIVE_BAR_FRESHNESS_SECS = 60.0
 PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS = 15.0
 # Feed state (Item 736), LIVE and PAPER alike. Every valid print on the active feed counts,
@@ -1681,24 +1689,20 @@ def reconcile_pending_entry_repeg(
     ssr_active_now = False
     if repeg.side == "SHORT":
         repeg_mf_dir = getattr(repeg.lane, "manifest_dir", None)
-        ssr_dirs: list[Path] = []
-        if isinstance(evidence_dir, Path):
-            ssr_dirs.append(evidence_dir)
-        if isinstance(repeg_mf_dir, Path) and repeg_mf_dir not in ssr_dirs:
-            ssr_dirs.append(repeg_mf_dir)
         ssr_active_now = (
-            repeg.ssr_active
-            or ssr_force_active
-            or is_row_ssr_active(
-                None,
-                symbol=repeg.symbol,
-                ssr_active_until_by_symbol=ssr_active_symbols,
-                now_utc=repeg_now_utc,
+            ssr_force_active
+            or resolve_ssr_status(
+                repeg.symbol,
+                now=repeg_now_utc,
+                root=evidence_dir or repeg_mf_dir,
+                secondary=repeg_mf_dir,
+                active=repeg.ssr_active,
+                symbols=ssr_active_symbols,
             )
-            or any(
-                _lookup_mover_ssr_active(d, repeg.symbol, now_utc=repeg_now_utc) for d in ssr_dirs
-            )
+            != "clear"
         )
+    quote_now = repeg_now_utc
+    q_ts = None
     bid: Decimal | None = None
     ask: Decimal | None = None
     if next_step < repeg.max_repegs or ssr_active_now:
@@ -1729,6 +1733,18 @@ def reconcile_pending_entry_repeg(
                 bid = ask = None
         except Exception:
             bid = ask = None
+
+    def skip_step(reason: str) -> str:
+        if reason != "NOOP_UNCHANGED":
+            count_ssr(repeg.lane, "SSR_REPRICE_SKIPPED", repeg_now_utc)
+        repeg.repeg_count = next_step
+        repeg.last_repeg_mono = now_m
+        if next_step >= repeg.max_repegs and not repeg.supervises_ttl:
+            repeg.completed = True
+        return reason
+
+    if ssr_active_now and not ssr_quote_valid(bid, ask, q_ts, quote_now):
+        return skip_step("SSR_NO_QUOTE")
     target_limit = repeg.hard_limit_price
     if next_step < repeg.max_repegs:
         frac = Decimal(next_step) / Decimal(repeg.max_repegs)
@@ -1760,17 +1776,9 @@ def reconcile_pending_entry_repeg(
             is_exit=False,
         )
         if not ssr_eval.allowed:
-            repeg.lane.counters["ssr_short_entry_blocks"] = (
-                repeg.lane.counters.get("ssr_short_entry_blocks", 0) + 1
-            )
-            repeg.last_repeg_mono = now_m
-            return ssr_eval.reason
+            return skip_step(ssr_eval.reason)
     if target_limit == repeg.current_limit_price:
-        repeg.repeg_count = next_step
-        repeg.last_repeg_mono = now_m
-        if repeg.repeg_count >= repeg.max_repegs and not repeg.supervises_ttl:
-            repeg.completed = True
-        return "NOOP_UNCHANGED"
+        return skip_step("NOOP_UNCHANGED")
     try:
         replaced = repeg.lane.broker_replace(
             repeg.broker_order_id, ReplaceOrderRequest(limit_price=float(target_limit))
@@ -1836,6 +1844,62 @@ def _scan_age_seconds(generation: object, now: datetime) -> float | None:
     except (TypeError, ValueError, OverflowError):
         # A naive timestamp cannot establish an age against the UTC decision clock.
         return None
+
+
+def _current_scan_time(stamp: object, now: datetime) -> bool:
+    age = _scan_age_seconds(stamp, now)
+    return age is not None and 0 <= age < PAPER_SCANNER_BAR_FRESHNESS_SECS
+
+
+def _live_mtf_source(doc: Mapping[str, Any], root: Path) -> Mapping[str, Any]:
+    if isinstance(doc.get("market_indicator_mtf_sync"), Mapping):
+        return doc
+    return _read_json_mapping(root / "multi_interval_sota_decision_manifest.json") or {}
+
+
+def _live_increase_hold(
+    doc: Mapping[str, Any], symbol: str, mtf: Mapping[str, Any], now: datetime
+) -> str | None:
+    if not _current_scan_time(doc.get("generated_at_utc"), now):
+        return "SCAN_STALE"
+    # Check the original rows. Discovery merges can synthesize a missing bar time
+    # from the publication time, which is not evidence of when the bar closed.
+    pools = ("entries", "first_hint_unusual_volume_movers", "early_stage_ignition_movers")
+    rows = (r for pool in pools for r in doc.get(pool) or () if isinstance(r, Mapping))
+    # Match the first-row precedence used by _merge_scanner_candidate_rows,
+    # including the benchmarks consumed by resolve_mtf_sync_context.
+    needed = {symbol, "SOXX", "QQQ"}
+    for row in rows:
+        name = str(row.get("symbol")).strip().upper()
+        if name not in needed:
+            continue
+        needed.remove(name)
+        stamp = row.get("bar_close_utc")
+        if not _current_scan_time(stamp, now):
+            return "ROW_STALE"
+        for key in ("mtf_summary", "market_indicator_mtf_sync"):
+            embedded = row.get(key)
+            if isinstance(embedded, Mapping) and not _current_scan_time(
+                embedded.get("generated_at_utc", stamp), now
+            ):
+                return "MTF_STALE"
+        if not needed:
+            break
+    sync = mtf.get("market_indicator_mtf_sync")
+    if isinstance(sync, Mapping) and (
+        not _current_scan_time(mtf.get("generated_at_utc"), now)
+        or not _current_scan_time(sync.get("generated_at_utc", mtf.get("generated_at_utc")), now)
+    ):
+        return "MTF_STALE"
+    return None
+
+
+def _scan_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
 
 
 def resolve_entry_bar_freshness(
@@ -2465,6 +2529,72 @@ def _should_cancel_stale_exit_for_repeg(
             if side == "SHORT" and existing_limit < price and existing_limit < target_limit:
                 return True, "OUT_OF_MARKET_COLLAR_REPEG"
     return False, ""
+
+
+def _entry_nbbo(
+    data: Any,
+    symbol: str,
+    feed: DataFeed,
+    side: str,
+    lane: Any,
+    root: Path,
+    now_utc: datetime | None = None,
+    *,
+    order_id: str,
+) -> Any:
+    """Count an unpriceable short even when the quote filter runs before sizing."""
+    try:
+        quote = data.get_stock_latest_quote(
+            StockLatestQuoteRequest(symbol_or_symbols=symbol, feed=feed)
+        )[symbol]
+    except (KeyError, ValidationError, APIError, OSError, TypeError, AttributeError, RuntimeError):
+        if (
+            side != "SHORT"
+            or resolve_ssr_status(
+                symbol, now=now_utc or datetime.now(UTC), root=root, secondary=lane.manifest_dir
+            )
+            == "clear"
+        ):
+            raise
+        quote = None
+    if side == "SHORT":
+        now = now_utc or datetime.now(UTC)
+        if (
+            not ssr_quote_valid(
+                _parse_positive_decimal(getattr(quote, "bid_price", None)),
+                _parse_positive_decimal(getattr(quote, "ask_price", None)),
+                getattr(quote, "timestamp", None),
+                now,
+            )
+            and resolve_ssr_status(symbol, now=now, root=root, secondary=lane.manifest_dir)
+            != "clear"
+        ):
+            count_ssr(lane, "SSR_NO_QUOTE", now, order_id=order_id)
+            return None
+    return quote
+
+
+def _live_quote_hold(quote: Any, now: datetime) -> str | None:
+    bid = _parse_positive_decimal(getattr(quote, "bid_price", None))
+    ask = _parse_positive_decimal(getattr(quote, "ask_price", None))
+    if bid is None or ask is None or bid >= ask:
+        return "QUOTE_INVALID_MARKET"
+    if any(
+        _parse_positive_decimal(getattr(quote, side, None)) is None
+        for side in ("bid_size", "ask_size")
+    ):
+        return "QUOTE_SIZE_UNAVAILABLE"
+    # UTP §3.3: Z means no open/no resume. H is a manual quote, not status H.
+    if "Z" in (getattr(quote, "conditions", None) or ()):
+        return "QUOTE_NO_RESUME"
+    stamp = getattr(quote, "timestamp", None)
+    if (
+        not isinstance(stamp, datetime)
+        or stamp.tzinfo is None
+        or not 0 <= (now - stamp).total_seconds() <= ENTRY_PRINT_MAX_AGE_SECS
+    ):
+        return "QUOTE_STALE"
+    return None
 
 
 def quote_microstructure_allows_entry(bid: Decimal, ask: Decimal, session: str) -> bool:
@@ -3691,6 +3821,9 @@ class Guard:
     reconcile_reverse_decision: dict[str, Any] | None = None
     reverse_scan_decision: dict[str, Any] | None = None
     reconcile_context: dict[str, Any] | None = None
+    reconcile_scan: tuple[Path, tuple[int, int, int]] | None = None
+    # Only an arm observed by this process can authorize the opposite leg.
+    reverse_armed_here: bool = False
     confidence_tier: str | None = None
     symbol_quality_tier: str | None = None
     decisive_confidence_score: Decimal | None = None
@@ -3708,6 +3841,9 @@ class Guard:
     first_fill_utc: datetime | None = None
     # Active guard count hint for N_g-scaled PAPER stop-ratchet cadence.
     active_guards_hint: int = 1
+    # A later stop can change the exit attribution, never the intent for this lifecycle.
+    climax_close_only: bool = False
+    climax_evidence_age_seconds: float | Literal["unknown"] | None = None
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -4593,6 +4729,7 @@ class Guard:
         if self.regime_flip_flatten:
             cand["regime_flip"] = True
         self.reverse_candidate = cand
+        self.reverse_armed_here = self.lane.environment == "LIVE"
         return cand
 
     def flatten_first_climax_reverse(
@@ -4647,6 +4784,19 @@ class Guard:
         """A full margin trim borrows the flatten machinery without requesting a reverse."""
         return self.regt_trim_target_qty == 0
 
+    @property
+    def is_climax_close_only(self) -> bool:
+        return self.lane.environment == "PAPER" and self.climax_close_only
+
+    def _mark_climax_close_only(self) -> None:
+        self.climax_close_only = True
+        self.peak_reverse_armed = False
+        self.reverse_candidate = None
+
+    @property
+    def flatten_without_reverse(self) -> bool:
+        return self.is_regt_trim_flatten or self.is_climax_close_only
+
     def _reconcile_state_payload(self) -> str | None:
         if (
             self.pending_entry_qty is None
@@ -4655,6 +4805,7 @@ class Guard:
             and self.reverse_candidate is None
             and self.reconcile_context is None
             and not self.reverse_flatten
+            and not self.is_climax_close_only
             and not self.peak_reverse_armed
             and not self.deferred_residual_exit
             and self.pyramid_pending_cid is None
@@ -4679,6 +4830,10 @@ class Guard:
             payload["regt_trim_flatten"] = True
             if self.lane.environment == "PAPER":
                 payload["paper_close_cause"] = "REGT_EOD_TRIM"
+        elif self.is_climax_close_only:
+            payload["paper_close_cause"] = "CLIMAX_CLOSE_ONLY"
+        if self.lane.environment == "PAPER" and self.climax_evidence_age_seconds is not None:
+            payload["climax_evidence_age_seconds"] = self.climax_evidence_age_seconds
         if self.paper_oco_legacy_id is not None:
             payload["paper_oco_legacy_id"] = self.paper_oco_legacy_id
             payload["paper_oco_confirmed_at"] = self.paper_oco_confirmed_at
@@ -4734,8 +4889,20 @@ class Guard:
         if self.reverse_candidate is None and isinstance(rev_cand, Mapping):
             self.reverse_candidate = dict(rev_cand)
         rev_ctx = parsed.get("reconcile_context")
-        if self.reconcile_context is None and isinstance(rev_ctx, Mapping):
+        if (
+            self.lane.environment != "LIVE"
+            and self.reconcile_context is None
+            and isinstance(rev_ctx, Mapping)
+        ):
             self.reconcile_context = dict(rev_ctx)
+            if self.lane.environment == "PAPER":
+                # A saved scan cannot authorize a short in a new process. Only a warm
+                # merge or the next scan can supply the current borrow answer.
+                self.reconcile_context.pop("etb_available", None)
+        if self.lane.environment == "PAPER":
+            age = parsed.get("climax_evidence_age_seconds")
+            if age == "unknown" or isinstance(age, (float, int)):
+                self.climax_evidence_age_seconds = age
         self.reverse_flatten = bool(self.reverse_flatten or parsed.get("reverse_flatten"))
         if self.reverse_flatten and self.triggered and parsed.get("regt_trim_flatten") is True:
             self.regt_trim_target_qty = 0
@@ -4745,6 +4912,12 @@ class Guard:
             if self.triggered and parsed.get("regime_trigger"):
                 self.trigger_cause = "REVERSE_FLATTEN"
         self.peak_reverse_armed = bool(self.peak_reverse_armed or parsed.get("peak_reverse_armed"))
+        if (
+            self.lane.environment == "PAPER"
+            and parsed.get("paper_close_cause") == "CLIMAX_CLOSE_ONLY"
+        ):
+            self.trigger_cause = "CLIMAX_CLOSE_ONLY"
+            self._mark_climax_close_only()
         if parsed.get("deferred_residual_exit"):
             self.deferred_residual_exit = True
             if "deferred_residual_allow_nonstop_release" in parsed:
@@ -4764,19 +4937,37 @@ class Guard:
                 self.protection_fault_code = raw_fault
                 self.protection_fault_count = max(1, int(self.protection_fault_count))
 
+    def _reconcile_scan_current(self) -> bool:
+        if self.lane.environment != "LIVE":
+            return True
+        if self.reconcile_scan is not None:
+            path, signature = self.reconcile_scan
+            if (
+                _current_scan_time(self.pyramid_scan_generation, datetime.now(UTC))
+                and _scan_signature(path) == signature
+            ):
+                return True
+        _clear_live_reconcile_context(self)
+        return False
+
     def _build_extreme_volume_reconcile_input(
         self,
         price: Decimal,
         session: str,
         *,
+        now_utc: datetime | None = None,
         unprotected_shares_count: int = 0,
     ) -> conviction.ExtremeVolumeReconcileInput | None:
         ctx = self.reconcile_context
-        if not isinstance(ctx, Mapping):
+        if not isinstance(ctx, Mapping) or not self._reconcile_scan_current():
             return None
         raw_reconcile = ctx.get("reconcile_level_px")
         if raw_reconcile is None:
             return None
+        if self.lane.environment == "PAPER":
+            age = _scan_age_seconds(ctx.get("generated_at_utc"), now_utc or datetime.now(UTC))
+            if age is None or not -5 <= age <= 3600:
+                return None
 
         def _dec_or(val: Any, default: Decimal) -> Decimal:
             if val is None or isinstance(val, bool) or val == "":
@@ -4899,11 +5090,43 @@ class Guard:
             rate_budget=rate_budget,
             now_s=now_s,
         )
-        if not (decision.should_reverse and decision.flatten_first):
+        paper = self.lane.environment == "PAPER"
+        # Only these route and entry refusals follow every confirmation and safety check.
+        reverse = decision.should_reverse and decision.flatten_first
+        if not reverse and not (
+            paper
+            and decision.blocked_reason
+            in {
+                "OVERNIGHT_SHORT_REQUIRES_VERIFIED_INVERSE_HEDGE",
+                "SHORT_NOT_ETB_AND_NO_VERIFIED_INVERSE_HEDGE",
+                "SIZED_SHARES_ZERO",
+                "PROTECTIVE_EXIT_RATE_RESERVE_ONLY",
+            }
+        ):
             return False, decision, None
-        # A qualifying signal (including a scanner refresh) cannot reverse an unfilled order.
-        if Decimal(str(getattr(self.parent, "filled_qty", None) or "0")) <= 0:
+        # Only a filled order can exit. Paper guards supervise whole shares.
+        filled = Decimal(str(getattr(self.parent, "filled_qty", None) or "0"))
+        if filled <= 0 or (paper and (filled < 1 or self.flatten_without_reverse)):
             return False, decision, None
+        if paper:
+            # Record the age once, before either exit can reach the broker. Direct requests
+            # can bring their own evidence without a stored scan.
+            age = _scan_age_seconds(
+                (self.reconcile_context or {}).get("generated_at_utc"), now_utc or datetime.now(UTC)
+            )
+            self.climax_evidence_age_seconds = age if age is not None else "unknown"
+            tag = "with_reverse" if reverse else "only"
+            key = f"climax_close_{tag}_{req.session}"
+            self.lane.counters[key] = self.lane.counters.get(key, 0) + 1
+        if paper and not reverse:
+            self._set_reverse_flatten()
+            self._set_triggered()
+            self.trigger_cause = "CLIMAX_CLOSE_ONLY"
+            self.regime_flip_flatten = False
+            self._mark_climax_close_only()
+            self.save()
+            self.on_price(req.current_price, req.session)
+            return True, decision, None
 
         cand = self._arm_climax_reverse(req.current_price, req.session, now_utc=now_utc)
         if decision.route_type == "INVERSE_HEDGE_ETF":
@@ -8131,6 +8354,7 @@ class Guard:
         session: str,
         *,
         reconcile_input: conviction.ExtremeVolumeReconcileInput | None = None,
+        reconcile_now_utc: datetime | None = None,
         unprotected_shares_count: int = 0,
     ) -> None:
         """Tighten a native stop or supervise a collared extended-session exit."""
@@ -8532,7 +8756,10 @@ class Guard:
             fav_gain_pct = fav_gain / entry_px
             if fav_gain_pct >= (fast_sell_gain_protect_pct if is_paper_lane else eff_be_trigger):
                 self.fast_sell_armed = True
-            if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
+            if (
+                fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]
+                and not self.is_climax_close_only
+            ):
                 self.peak_reverse_armed = True
 
         breached = price <= self.stop if long else price >= self.stop
@@ -8579,16 +8806,20 @@ class Guard:
             and not self.triggered
             and not self.reverse_flatten
             and self.reverse_candidate is None
-            and not self.is_regt_trim_flatten
+            and not self.flatten_without_reverse
         ):
+            if is_paper_lane and self.reconcile_context is not None:
+                reconcile_now_utc = reconcile_now_utc or datetime.now(UTC)
             eff_req = reconcile_input or self._build_extreme_volume_reconcile_input(
                 price,
                 session,
+                now_utc=reconcile_now_utc,
                 unprotected_shares_count=unprotected_shares_count,
             )
             if eff_req is not None:
                 rev_ok, _rev_dec, _rev_cand = self.maybe_trigger_extreme_volume_reconcile_reverse(
                     eff_req,
+                    now_utc=reconcile_now_utc,
                     drawdown_breaker=self.lane.breaker,
                     rate_budget=self.lane.rate_budget,
                     now_s=time.time(),
@@ -8963,7 +9194,7 @@ class Guard:
         if (
             (self.peak_reverse_armed or force_exit)
             and self.reverse_candidate is None
-            and not self.is_regt_trim_flatten
+            and not self.flatten_without_reverse
         ):
             self._record_reverse_candidate(price, session, trail_spec, now_utc=now_utc)
         if self.reentry_eligible_after_utc is None:
@@ -10191,7 +10422,7 @@ class Guard:
                 )
         elif self.fast_sell_armed:
             self.lane.counters["fast_sells"] += 1
-        if force_exit or self.peak_reverse_armed:
+        if (force_exit or self.peak_reverse_armed) and not self.is_climax_close_only:
             self.lane.counters["reverses"] += 1
 
 
@@ -10718,7 +10949,12 @@ def drive_guard_price(
         guard.last_trade_ts = stamp
     guard.last_price_source = source
     try:
-        guard.on_price(price, session, unprotected_shares_count=unprotected_shares_count)
+        guard.on_price(
+            price,
+            session,
+            reconcile_now_utc=clock if guard.lane.environment == "PAPER" else None,
+            unprotected_shares_count=unprotected_shares_count,
+        )
     except Exception as exc:  # noqa: BLE001
         guard.last_price_mono = now_mono
         guard.last_price_lag_secs = lag_secs
@@ -14707,8 +14943,17 @@ def _get_or_fetch_asset_margin_policy(
     return policy
 
 
+def _clear_live_reconcile_context(guard: Guard) -> None:
+    if guard.lane.environment == "LIVE" and guard.reconcile_context is not None:
+        guard.reconcile_context = None
+        guard.reconcile_scan = None
+        counters = guard.lane.counters
+        counters["reconcile_context_cleared"] = counters.get("reconcile_context_cleared", 0) + 1
+
+
 def _clear_guard_pyramid_metadata(guard: Guard) -> None:
     """Drop row evidence without touching stop, fill, exit or market-wide state."""
+    _clear_live_reconcile_context(guard)
     guard.pyramid_scan_generation = None
     guard.conviction_score = None
     guard.realized_vol_annual = None
@@ -14723,6 +14968,16 @@ def _clear_guard_pyramid_metadata(guard: Guard) -> None:
     guard.auto_leverage_decision = None
 
 
+def _sync_borrow_without_level(guard: Guard, row: Mapping[str, Any] | None) -> None:
+    """Keep the earlier signal and its timestamp, but save changes to paper borrow."""
+    ctx = guard.reconcile_context
+    if guard.lane.environment == "PAPER" and ctx is not None:
+        verified = row is not None and _verified_etb(row)
+        if ctx.get("etb_available") is not verified:
+            ctx["etb_available"] = verified
+            guard.save()
+
+
 def _sync_guard_pyramid_metadata(
     guard: Guard,
     *,
@@ -14731,6 +14986,7 @@ def _sync_guard_pyramid_metadata(
     crash_detected: bool | None = None,
     row_meta: Mapping[str, Any] | None = None,
     scan_generation: str | None = None,
+    scan_source: tuple[Path, tuple[int, int, int] | None] | None = None,
 ) -> None:
     if macro_regime is not None:
         guard.macro_regime = int(macro_regime)
@@ -14746,6 +15002,7 @@ def _sync_guard_pyramid_metadata(
         guard.legacy_pyramid_orders = ()
     if not isinstance(row_meta, Mapping):
         _clear_guard_pyramid_metadata(guard)
+        _sync_borrow_without_level(guard, None)
         return
     if scan_generation != guard.pyramid_scan_generation:
         _clear_guard_pyramid_metadata(guard)
@@ -14849,6 +15106,17 @@ def _sync_guard_pyramid_metadata(
     pb_scarcity = row_meta.get("playback_scarcity")
     pb_map: Mapping[str, Any] = pb_scarcity if isinstance(pb_scarcity, Mapping) else {}
     reconcile_px = rev_map.get("reconcile_level_px", row_meta.get("reconcile_level_px"))
+    if guard.lane.environment == "LIVE":
+        if (
+            _parse_positive_decimal(reconcile_px) is None
+            or scan_source is None
+            or scan_source[1] is None
+        ):
+            _clear_live_reconcile_context(guard)
+            reconcile_px = None
+        else:
+            guard.reconcile_scan = (scan_source[0], scan_source[1])
+            guard.reconcile_context = None  # Never borrow a field from a prior publication.
     if reconcile_px is not None:
         prev_ctx = (
             dict(guard.reconcile_context) if isinstance(guard.reconcile_context, Mapping) else {}
@@ -14905,12 +15173,22 @@ def _sync_guard_pyramid_metadata(
                         prev_ctx.get("reconcile_reversal_hit_rate", "0.45"),
                     ),
                 ),
-                "etb_available": bool(
-                    row_meta.get("etb_available", prev_ctx.get("etb_available", False))
+                "etb_available": (
+                    _verified_etb(row_meta)
+                    if guard.lane.environment == "PAPER"
+                    else bool(row_meta.get("etb_available", prev_ctx.get("etb_available", False)))
                 ),
             }
         )
+        if guard.lane.environment == "PAPER":
+            prev_ctx["generated_at_utc"] = scan_generation
+        changed = guard.lane.environment == "PAPER" and guard.reconcile_context != prev_ctx
         guard.reconcile_context = prev_ctx
+        if changed:
+            # The next trade can arrive after a restart, before any stop or exit write.
+            guard.save()
+    else:
+        _sync_borrow_without_level(guard, row_meta)
     row_cf = getattr(sig, "catalyst_factor", None) if sig is not None else None
     if row_cf is None:
         row_cf = row_meta.get("catalyst_factor")
@@ -17090,8 +17368,12 @@ def execute_house_money_pyramid_tranche(
     entry_hold_held: bool = False,
     coverage_snapshot: Mapping[str, Any] | None = None,
     best_bid: Decimal | None = None,
+    best_ask: Decimal | None = None,
+    quote_time: datetime | None = None,
+    ssr_now_utc: datetime | None = None,
     ssr_active: bool | None = None,
     ssr_active_symbols: Mapping[str, date | str] | None = None,
+    live_evidence_hold: Callable[[], str | None] | None = None,
 ) -> dict[str, Any]:
     """Execute a wash-trade-safe RTH house-money pyramid tranche with pooled monotonic stops.
 
@@ -17418,40 +17700,37 @@ def execute_house_money_pyramid_tranche(
     limit_px = engine.compute_collared_entry_limit_price(
         quote_price, guard.side, RTH_ENTRY_COLLAR_PCT
     )
+    ssr_tag = None
     if guard.side == "SHORT":
-        mf_dir_ssr = evidence_dir or manifest_dir or getattr(lane, "manifest_dir", None)
-        pyr_ssr_active = (
-            ssr_active
-            if ssr_active is not None
-            else (
-                is_row_ssr_active(
-                    None,
-                    symbol=sym,
-                    ssr_active_until_by_symbol=ssr_active_symbols,
-                    now_utc=now_utc,
-                )
-                or (
-                    mf_dir_ssr is not None
-                    and _lookup_mover_ssr_active(mf_dir_ssr, sym, now_utc=now_utc)
-                )
-            )
+        ssr_now = ssr_now_utc or now_utc
+        status = resolve_ssr_status(
+            sym,
+            now=ssr_now,
+            root=evidence_dir or manifest_dir or lane.manifest_dir,
+            secondary=lane.manifest_dir,
+            active=ssr_active,
+            symbols=ssr_active_symbols,
         )
-        if pyr_ssr_active:
-            eff_bid = best_bid if best_bid is not None else quote_price
-            ssr_eval = evaluate_pretrade_ssr_short_entry(
-                symbol=sym,
-                side="SHORT",
-                ssr_active=True,
-                order_price=limit_px,
-                best_bid=eff_bid,
-                is_market=False,
-                is_exit=False,
-            )
-            if not ssr_eval.allowed:
+        ssr_eval = ssr_short_limit(
+            lane,
+            sym,
+            status,
+            limit_px,
+            best_bid,
+            best_ask,
+            quote_time,
+            ssr_now,
+            order_id=f"add:{guard.client_id}:{guard.pyramid_scan_generation}",
+        )
+        if not ssr_eval.allowed:
+            if ssr_eval.reason != "SSR_NO_QUOTE":
                 lane.counters["ssr_short_entry_blocks"] = (
                     lane.counters.get("ssr_short_entry_blocks", 0) + 1
                 )
-                return _blocked(ssr_eval.reason, plan=plan)
+            return _blocked(ssr_eval.reason, plan=plan)
+        if status == "unknown":
+            limit_px = ssr_eval.repriced_price or limit_px
+            ssr_tag = ssr_eval.reason
     add_cid = f"noesis-pyr-{guard._order_id_stem()}-{uuid4().hex[:8]}"
     add_req = LimitOrderRequest(
         symbol=sym,
@@ -17490,6 +17769,8 @@ def execute_house_money_pyramid_tranche(
         coverage_hold = _coverage_increase_hold(
             coverage_snapshot, environment="LIVE", account=lane.account, now_utc=now_utc
         )
+        if coverage_hold is None and live_evidence_hold is not None:
+            coverage_hold = live_evidence_hold()
         if coverage_hold:
             guard.pyramid_pending_cid = None
             guard.pyramid_start_qty = None
@@ -17502,6 +17783,8 @@ def execute_house_money_pyramid_tranche(
         lane.submit_house_money_pyramid_entry(
             add_req, entry_authority=authority, leg_merit=leg_merit
         )
+        if ssr_tag:
+            count_ssr(lane, ssr_tag, now_utc)
     except Exception as exc:  # noqa: BLE001
         if isinstance(exc, APIError) and _entry_refusal_http(exc):
             reason = f"PYRAMID_ENTRY_REFUSED_HTTP_{exc.status_code}"
@@ -17534,7 +17817,8 @@ def execute_house_money_pyramid_tranche(
     if book is None:
         guard.save()
         return _blocked(fault or "PYRAMID_BOOK_UNREADABLE", plan=plan) | {
-            "protection_pending": True
+            **({"ssr_tag": ssr_tag} if ssr_tag else {}),
+            "protection_pending": True,
         }
     new_whole_qty = int(book.qty)
     if new_whole_qty > existing_qty:
@@ -17564,6 +17848,7 @@ def execute_house_money_pyramid_tranche(
         reason = fault or "PYRAMID_IOC_PARTIAL"
     if reason or fault:
         return _blocked(reason or str(fault), plan=plan) | {
+            **({"ssr_tag": ssr_tag} if ssr_tag else {}),
             "protection_pending": guard.pyramid_pending_cid is not None,
             "add_qty": max(0, new_whole_qty - existing_qty),
             "total_qty_after": new_whole_qty,
@@ -17601,6 +17886,7 @@ def execute_house_money_pyramid_tranche(
         "ok": True,
         "allowed": True,
         "reason": "PYRAMID_EXECUTED",
+        **({"ssr_tag": ssr_tag} if ssr_tag else {}),
         **paper_feedback_policy_tags(
             fb_gate,
             environment=lane.environment,
@@ -17870,10 +18156,12 @@ def adopt_unmanaged_broker_positions(
             mover = movers.get(sym, {})
             raw_natr = mover.get("natr_pct")
             natr_d = Decimal("0.015")
+            width_source = "fixed_0.015"
             if raw_natr not in (None, "", 0) and not isinstance(raw_natr, bool):
                 cand_natr = Decimal(str(raw_natr))
                 if cand_natr.is_finite() and cand_natr > Decimal("0"):
                     natr_d = cand_natr
+                    width_source = "row"
             raw_spread = mover.get("spread_bps")
             spread_d = Decimal("5") if active_session == "RTH" else Decimal("8")
             if raw_spread not in (None, "") and not isinstance(raw_spread, bool):
@@ -17998,8 +18286,10 @@ def adopt_unmanaged_broker_positions(
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                     "annual_rate,prior_close,initial_stop,natr_pct,active_stop,exit_triggered,"
                     "adopted_external,entry_authority,entry_qty,adoption_anchor_price,"
-                    "dossier_hypothesis_id,scan_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "dossier_hypothesis_id,scan_id,natr_status,natr_valid_bars,natr_invalid_bars,"
+                    "natr_gaps,natr_cause,natr_width_source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, ?, ?, ?, ?)",
                     (
                         cid,
                         sym,
@@ -18020,6 +18310,11 @@ def adopt_unmanaged_broker_positions(
                         anchor_px,
                         None,
                         None,
+                        *(
+                            _entry_natr(mover, width_source).values()
+                            if lane.environment == "PAPER"
+                            else (None,) * 6
+                        ),
                     ),
                 )
             if active_session != "RTH":
@@ -18139,6 +18434,7 @@ def _merge_guard_runtime_state(
         return guard
     guard.legacy_pyramid_orders = prev.legacy_pyramid_orders
     guard.row_gone_pyramid_orders = prev.row_gone_pyramid_orders
+    guard.reverse_armed_here = prev.reverse_armed_here
     if guard.pending_entry_qty is not None:
         guard.archetype = prev.archetype
         guard.lossless_trailing_profile = prev.lossless_trailing_profile
@@ -18160,10 +18456,18 @@ def _merge_guard_runtime_state(
     guard.reverse_flatten = bool(guard.reverse_flatten or prev.reverse_flatten)
     if guard.reverse_candidate is None and prev.reverse_candidate is not None:
         guard.reverse_candidate = dict(prev.reverse_candidate)
+    if guard.lane.environment == "PAPER" and (guard.climax_close_only or prev.is_climax_close_only):
+        guard._mark_climax_close_only()
+    if guard.lane.environment == "PAPER" and guard.climax_evidence_age_seconds is None:
+        guard.climax_evidence_age_seconds = prev.climax_evidence_age_seconds
     if guard.reconcile_reverse_decision is None and prev.reconcile_reverse_decision is not None:
         guard.reconcile_reverse_decision = dict(prev.reconcile_reverse_decision)
-    if guard.reconcile_context is None and prev.reconcile_context is not None:
-        guard.reconcile_context = dict(prev.reconcile_context)
+    if prev.reconcile_context is not None:
+        if guard.reconcile_context is None:
+            guard.reconcile_context = dict(prev.reconcile_context)
+            guard.reconcile_scan = prev.reconcile_scan
+        elif guard.lane.environment == "PAPER" and "etb_available" in prev.reconcile_context:
+            guard.reconcile_context["etb_available"] = prev.reconcile_context["etb_available"]
     if guard.reentry_eligible_after_utc is None and prev.reentry_eligible_after_utc is not None:
         guard.reentry_eligible_after_utc = prev.reentry_eligible_after_utc
     guard.last_exit_check = max(guard.last_exit_check, prev.last_exit_check)
@@ -20151,19 +20455,30 @@ def _write_reverse_queue(
 def _restore_reverse_queue(
     farm: PaperFarmCoordinator, pending: dict[str, PendingReverseCandidate], *, now_utc: datetime
 ) -> None:
-    """Rehydrate closed-source intents, never a broker request. The entry journal owns
-    a submitted leg (including ambiguous ACKs), independent of its route or account.
+    """Retire LIVE intents at startup and rehydrate PAPER closed-source intents.
+    The entry journal owns a submitted leg, including ambiguous ACKs.
     Only a fresh tick can pass the all-account flat, stop, venue, TTL and admission gates.
     """
     for lane in farm.lanes.values():
         if not lane.duckdb_path.is_file():
             continue
-        with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        with open_bounded_duckdb(lane.duckdb_path, read_only=lane.environment != "LIVE") as db:
             if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
                 continue
             columns = db.execute("PRAGMA table_info('paper_entry_decisions')").fetchall()
             if not any(col[1] == "reverse_queue_state" for col in columns):
                 continue  # Legacy ledger: there was no durable queue to restore.
+            if lane.environment == "LIVE":
+                # Include an exit still in progress. Its flatten must finish, but the
+                # old process's cooldown did not survive to authorize a new position.
+                dropped = db.execute(
+                    "UPDATE paper_entry_decisions SET reverse_queue_state=NULL "
+                    "WHERE reverse_queue_state IS NOT NULL RETURNING client_order_id"
+                ).fetchall()
+                if dropped:
+                    lane.counters["reverse_restart_dropped"] = len(dropped)
+                    LOG.warning("LIVE restart dropped reverse intents for %s", dropped)
+                continue
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,close_cause,reverse_queue_state "
                 "FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
@@ -20356,9 +20671,11 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         )
         recorded_cooldowns.append(sym)
 
-        if prev_guard.is_regt_trim_flatten:
+        if prev_guard.flatten_without_reverse:
             continue
         if not (prev_guard.reverse_flatten or prev_guard.reverse_candidate is not None):
+            continue
+        if prev_guard.lane.environment == "LIVE" and not prev_guard.reverse_armed_here:
             continue
         if prev_guard.regime_flip_flatten and prev_guard.last_exit_submit_mono <= 0.0:
             # Item 835: the regime flip asked this guard to flatten, and no exit order of its
@@ -20584,6 +20901,7 @@ def admit_pending_reverse_on_tick(
     unprotected_shares_count: int | None = None,
     coverage_snapshot: Mapping[str, Any] | None = None,
     ssr_active_symbols: Mapping[str, str] | None = None,
+    status_buffer: LiveMTFSyncBuffer | None = None,
 ) -> tuple[bool, str]:
     """Consume a queued flatten-first reverse on a fresh tick with full Tier-0 safety gates."""
     sym = str(getattr(trade, "symbol", "") or "").strip().upper()
@@ -20736,6 +21054,7 @@ def admit_pending_reverse_on_tick(
 
     # Read once per venue. Live must prove freshness before spending broker read slots.
     scan_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    reverse_scan_sig = _scan_signature(scan_path) if is_live_farm else None
     scan_doc = (_read_json_mapping(scan_path) or {}) if is_live_farm else {}
     # Keep observations separate from reconcile_reverse_decision. Its presence
     # selects the durable flatten-first journal for a subsequent reverse.
@@ -20779,12 +21098,18 @@ def admit_pending_reverse_on_tick(
 
     # Re-resolve route for the live session (e.g., AFTER_HOURS -> OVERNIGHT inverse substitution
     # and SEC Reg SHO Rule 201 SSR short-entry rerouting).
-    rev_ssr_active = is_row_ssr_active(
-        pending_rev.to_dict(),
-        symbol=src_sym,
-        ssr_active_until_by_symbol=ssr_active_symbols,
-        now_utc=now,
-    ) or _lookup_mover_ssr_active(manifest_dir, src_sym, now_utc=now)
+    rev_ssr_active = (
+        pending_rev.reverse_side == "SHORT"
+        and resolve_ssr_status(
+            src_sym,
+            now=now,
+            root=manifest_dir,
+            secondary=pref_lane.manifest_dir,
+            row=pending_rev.to_dict(),
+            symbols=ssr_active_symbols,
+        )
+        == "active"
+    )
     if (
         not rev_ssr_active
         and ibkr_ready
@@ -20911,21 +21236,45 @@ def admit_pending_reverse_on_tick(
                 return False, f"HTB_REROUTED_TO_{fb_sym}"
             return False, "SHORT_NOT_ETB"
 
-    if eff_side == "SHORT" and (
-        is_row_ssr_active(
-            pending_rev.to_dict(),
-            symbol=eff_sym,
-            ssr_active_until_by_symbol=ssr_active_symbols,
-            now_utc=now,
+    if eff_side == "SHORT":
+        rev_status = resolve_ssr_status(
+            eff_sym,
+            now=now,
+            root=manifest_dir,
+            secondary=lane.manifest_dir,
+            row=pending_rev.to_dict(),
+            symbols=ssr_active_symbols,
         )
-        or _lookup_mover_ssr_active(manifest_dir, eff_sym, now_utc=now)
-    ):
-        return False, "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+        if rev_status == "active":
+            return False, "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+        if is_live_farm and rev_status == "unknown":
+            return False, "SSR_STATUS_UNKNOWN"
 
-    quote = data.get_stock_latest_quote(
-        StockLatestQuoteRequest(symbol_or_symbols=eff_sym, feed=feed)
-    )[eff_sym]
+    digest = hashlib.sha256(
+        f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
+    ).hexdigest()
+    cid = "noesis-rev-" + digest[:28]
+    ibkr_cid = "noesis-ibkr-rev-" + digest[:24]
+    try:
+        quote = _entry_nbbo(
+            data,
+            eff_sym,
+            feed,
+            eff_side,
+            farm.ibkr if ibkr_short else lane,
+            manifest_dir,
+            now_utc,
+            order_id=ibkr_cid if ibkr_short else cid,
+        )
+        if quote is None:
+            return False, "SSR_NO_QUOTE"
+    except (KeyError, ValidationError):
+        if is_live_farm:
+            return False, "QUOTE_UNAVAILABLE"
+        raise
     quote_now = now_utc or datetime.now(UTC)
+    if is_live_farm and (hold := _live_quote_hold(quote, quote_now)):
+        return False, hold
     bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
     if (
         not Decimal("0") < bid <= ask
@@ -20934,12 +21283,6 @@ def admit_pending_reverse_on_tick(
     ):
         return False, "QUOTE_MICROSTRUCTURE_REJECTED"
 
-    cid = (
-        "noesis-rev-"
-        + hashlib.sha256(
-            f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
-        ).hexdigest()[:28]
-    )
     if pending_rev.journal_account and _reverse_entry_claimed(farm, pending_rev.source_client_id):
         _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
         pending_reverses.pop(sym, None)
@@ -21004,6 +21347,7 @@ def admit_pending_reverse_on_tick(
     rev_cal_trail = pending_rev.calibrated_min_trailing_pct
     plan = None
     target_natr = pending_rev.natr_pct
+    width_source = "source_guard"
     target_spread_bps = (
         (ask - bid) * Decimal("20000") / (bid + ask) if (bid + ask) > 0 else pending_rev.spread_bps
     )
@@ -21014,6 +21358,7 @@ def admit_pending_reverse_on_tick(
                 parsed_natr = Decimal(str(raw_target_natr))
                 if parsed_natr.is_finite() and parsed_natr > 0:
                     target_natr = parsed_natr
+                    width_source = "row"
         if rev_cal_trail is None:
             rev_cal_trail = _parse_calibrated_min_trailing_pct(
                 _load_calibration_trails_from_dir(manifest_dir).get(eff_sym)
@@ -21046,6 +21391,7 @@ def admit_pending_reverse_on_tick(
             or (ibkr_short and plan.account != IBKR_PAPER_ACCOUNT)
         ):
             return False, "PAPER_ASSIGNMENT_UNAVAILABLE"
+        plan._natr.update(_entry_natr(target_row, width_source))
         if plan.account == IBKR_PAPER_ACCOUNT:
             pending_reverses[sym] = replace(pending_rev, strategy_assignment=plan)
             if not farm.ibkr.is_submitter_ready(now_utc=now):
@@ -21053,12 +21399,6 @@ def admit_pending_reverse_on_tick(
                     False,
                     farm.ibkr.submitter_block_reason(now_utc=now) or "IBKR_SUBMITTER_UNARMED",
                 )
-            ibkr_cid = (
-                "noesis-ibkr-rev-"
-                + hashlib.sha256(
-                    f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
-                ).hexdigest()[:24]
-            )
             reverse_scan_held()  # Record age on paper, never hold.
             ibkr_res = farm.ibkr.submit_guarded_entry(
                 symbol=eff_sym,
@@ -21070,7 +21410,11 @@ def admit_pending_reverse_on_tick(
                 entry_plan=plan,
                 client_order_id=ibkr_cid,
                 now_utc=now,
+                ssr_now_utc=(now_utc or datetime.now(UTC)) if eff_side == "SHORT" else None,
                 ssr_active=rev_ssr_active and eff_side == "SHORT",
+                best_ask=ask,
+                quote_time=quote.timestamp,
+                ssr_root=manifest_dir,
                 best_bid=bid,
                 reverse_scan_decision=scan_decision,
             )
@@ -21140,9 +21484,13 @@ def admit_pending_reverse_on_tick(
     rev_macro_regime: int | None = None
     rev_meta: dict[str, Any] = {}
     if is_live_farm:
-        rev_row, rev_mtf_sync, rev_market_rows = _lookup_mover_context(
-            manifest_dir, eff_sym, scan_doc
-        )
+        mtf_source = _live_mtf_source(scan_doc, manifest_dir)
+        if hold := _live_increase_hold(scan_doc, eff_sym, mtf_source, now_utc or datetime.now(UTC)):
+            return False, f"REVERSE_{hold}"
+        raw_sync = mtf_source.get("market_indicator_mtf_sync")
+        rev_mtf_sync = dict(raw_sync) if isinstance(raw_sync, Mapping) else None
+        rev_market_rows = _merge_scanner_candidate_rows(scan_doc)
+        rev_row = rev_market_rows.get(eff_sym)
         _, rev_macro_regime = _load_mtf_sync_from_dir(manifest_dir, scan_doc)
         has_mover_score = rev_row is not None
         reconcile_rev_meta_chk = pending_rev.reconcile_reverse_decision
@@ -21265,6 +21613,18 @@ def admit_pending_reverse_on_tick(
     # Stamp both venues at admission, holding only live.
     if reverse_scan_held():
         return False, "REVERSE_SCAN_STALE"
+    if is_live_farm:
+        final_now = now_utc or datetime.now(UTC)
+        if reverse_scan_sig is None or reverse_scan_sig != _scan_signature(scan_path):
+            return False, "REVERSE_SCAN_CHANGED"
+        if hold := _live_increase_hold(scan_doc, eff_sym, mtf_source, final_now):
+            return False, f"REVERSE_{hold}"
+        if hold := _live_quote_hold(quote, final_now):
+            return False, hold
+        if status_buffer is not None:
+            _, halt = status_buffer.is_symbol_halted_or_cooling(eff_sym)
+            if halt:
+                return False, halt
 
     attempts_before = lane.broker_mutation_attempts
     try:
@@ -21288,6 +21648,7 @@ def admit_pending_reverse_on_tick(
             annual_borrow_rate=annual_borrow_rate,
             prior_close=prior_close,
             now_s=now.timestamp(),
+            ssr_now_utc=(now_utc or datetime.now(UTC)) if eff_side == "SHORT" else None,
             entry_authority=pending_rev.entry_authority,
             max_qty=rev_max_qty,
             entry_plan=plan,
@@ -21298,6 +21659,9 @@ def admit_pending_reverse_on_tick(
             confidence_notional_pct=rev_conf_notional_pct,
             symbol_quality_tier=rev_quality_tier,
             ssr_active=rev_ssr_active and eff_side == "SHORT",
+            best_ask=ask,
+            quote_time=quote.timestamp,
+            ssr_root=manifest_dir,
             best_bid=bid,
             **_decision_lineage(
                 pending_rev.reconcile_reverse_decision
@@ -21375,6 +21739,7 @@ def admit_pending_reverse_on_tick(
         _sync_guard_pyramid_metadata(
             guards[eff_sym],
             scan_generation=scan_decision["generated_at_utc"],
+            scan_source=(scan_path, reverse_scan_sig),
             macro_regime=rev_macro_regime,
             row_meta=(
                 rev_meta
@@ -21561,7 +21926,9 @@ class LiveMTFSyncBuffer:
                 self._mutation_seq += 1
         return len(evicted)
 
-    def on_trading_status(self, status: Any, *, feed: DataFeed | None = None) -> None:
+    def on_trading_status(
+        self, status: Any, *, feed: DataFeed | None = None, live: bool = False
+    ) -> None:
         """Track SIP/CTA/UTP TradingStatus halts and 60s post-resume cooldowns."""
         raw_sym = (
             status.get("symbol") or status.get("S")
@@ -21587,7 +21954,8 @@ class LiveMTFSyncBuffer:
         ts_ns = _coerce_ws_ts_ns(raw_ts) or time.time_ns()
         ev_iso = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC).isoformat()
         with self._lock:
-            if code in {"H", "P", "Q", "M", "D"}:
+            # Alpaca TradingStatus.sc: CTA 2/3, UTP H/P, Q (quotes only), T.
+            if code in ({"H", "P", "Q", "2"} if live else {"H", "P", "Q", "M", "D"}):
                 self._halted_symbols[sym] = {
                     "symbol": sym,
                     "halted": True,
@@ -21596,7 +21964,7 @@ class LiveMTFSyncBuffer:
                     "resumed_at_ns": None,
                     "cooldown_until_ns": None,
                 }
-            elif code == "T":
+            elif code == "T" or (live and code == "3"):
                 prev = self._halted_symbols.get(sym)
                 if prev is not None and prev.get("halted"):
                     cd_ns = ts_ns + int(TRADING_STATUS_RESUME_COOLDOWN_SECS * 1_000_000_000)
@@ -23161,16 +23529,16 @@ def run_execution(
         )
 
     def admissible_entry_quote(
-        sym: str, feed: DataFeed, session: str
+        sym: str, feed: DataFeed, session: str, side: str, lane: Any, order_id: str
     ) -> tuple[Decimal, Decimal, datetime] | None:
         """The latest quote of ``sym`` as ``(bid, ask, time)`` if an entry may go out on it.
 
         One request to the data service. The quote must be uncrossed, no older than five
         seconds and pass the session's microstructure test.
         """
-        quote = data.get_stock_latest_quote(
-            StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
-        )[sym]
+        quote = _entry_nbbo(data, sym, feed, side, lane, evidence_dir, order_id=order_id)
+        if quote is None:
+            return None
         bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
         if (
             not 0 < bid <= ask
@@ -23497,7 +23865,7 @@ def run_execution(
             if (
                 guard.reverse_flatten
                 and guard.reverse_candidate is None
-                and not guard.is_regt_trim_flatten
+                and not guard.flatten_without_reverse
             ):
                 entry_ref = guard._reference_entry_price() or guard.initial
                 row_px = rows.get(guard.symbol, {}).get("last_price")
@@ -23625,7 +23993,8 @@ def run_execution(
                 session=sess,
                 now_utc=now_dt,
             )
-            _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
+            if not is_live:
+                _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
             for g_sym, guard in guards.items():
                 row_meta = rows_map.get(g_sym) if rows_map else None
                 if isinstance(row_meta, dict):
@@ -23644,6 +24013,7 @@ def run_execution(
                         else None
                     ),
                     row_meta=row_meta if isinstance(row_meta, Mapping) else None,
+                    scan_source=(scan_path, cached_scan_sig),
                 )
                 cal_raw = (
                     row_meta.get("min_trailing_pct")
@@ -24101,7 +24471,8 @@ def run_execution(
                     session=sess,
                     now_utc=now_dt,
                 )
-                _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
+                if not is_live:
+                    _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
             cached_ledger_sig = ledger_sig_before
             # What a rebuild could not resolve is looked at again after a pause, not on every
             # tick: a position that is not eligible after REBUILD_RETRY_HOLD_SECS, a fill
@@ -24569,7 +24940,7 @@ def run_execution(
         note_reconcile_recovered()
 
     def refresh() -> None:
-        nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts
+        nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts, ssr_active_symbols
         nonlocal cached_tca_ok, cached_tca_sig, guards, scan_generation
         nonlocal ledger_rebuild_last_mono
         try:
@@ -24593,6 +24964,10 @@ def run_execution(
                 for guard in guards.values():
                     _clear_guard_pyramid_metadata(guard)
                 raise
+            if is_live and doc["generated_at_utc"] == scan_generation:
+                # A rewrite under the same timestamp skips the normal generation rebuild.
+                for guard in guards.values():
+                    _clear_guard_pyramid_metadata(guard)
             cached_scan_sig = scan_sig
             paper_scan_evidence.clear()
             cached_scan_doc = doc
@@ -24894,19 +25269,27 @@ def run_execution(
         # BEFORE routing candidates so select_short_or_inverse_fallback and farm.route_situations
         # immediately reroute SSR short candidates fail-closed.
         cur_et_day = now.astimezone(_NY_TZ).date()
-        ssr_active_symbols.clear()
+        # A stream observation remains authoritative even if its write failed. Refresh
+        # holds the same lock as the status handler and retires only expired evidence.
+        persisted_ssr_map = {
+            sym: expiry
+            for sym, raw in ssr_active_symbols.items()
+            if (expiry := _parse_ssr_iso_date_strict(raw)) and expiry >= cur_et_day
+        }
         ssr_ledger_corrupt = False
-        try:
-            persisted_ssr_map = load_persisted_ssr_active_map(
-                evidence_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
-            )
-        except SsrStateCorruptError:
-            LOG.error(
-                "Persisted SSR state %s is corrupt; failing closed for all short entries",
-                evidence_dir / DEFAULT_SSR_STATE_FILENAME,
-            )
-            ssr_ledger_corrupt = True
-            persisted_ssr_map = {}
+        for directory in dict.fromkeys((evidence_dir, manifest_dir)):
+            path = directory / DEFAULT_SSR_STATE_FILENAME
+            try:
+                for symbol, expiry in load_persisted_ssr_active_map(
+                    path, as_of_date=cur_et_day
+                ).items():
+                    persisted_ssr_map[symbol] = max(expiry, persisted_ssr_map.get(symbol, expiry))
+            except (OSError, ValueError):
+                LOG.error(
+                    "Corrupt SSR state %s prevents clearance. Unconfirmed symbols are unknown.",
+                    path,
+                )
+                ssr_ledger_corrupt = True
         merged_doc_ssr, doc_ssr_corrupt = _collect_manifest_ssr_active_symbols(
             doc, persisted_ssr_map=persisted_ssr_map
         )
@@ -24914,9 +25297,18 @@ def run_execution(
         ssr_ledger_state["corrupt"] = ssr_ledger_corrupt
         if not is_live and ssr_ledger_corrupt:
             paper_scan_status["rule_201_reason"] = "RULE_201_STATE_CORRUPT"
-        ssr_active_symbols.update(merged_doc_ssr)
+        ssr_active_symbols = merged_doc_ssr
+        for symbol, expiry in persisted_ssr_map.items():
+            if not _parse_ssr_iso_date_strict(ssr_active_symbols[symbol]):
+                ssr_active_symbols[symbol] = expiry.isoformat()
         for s_k, s_row in list(rows.items()):
-            if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
+            # Never turn a scan-only trade into an expiry that outlives this generation.
+            scan_only = (
+                s_row.get("ssr_status") == "active"
+                and s_row.get("ssr_source") == "estimate"
+                and s_row.get("ssr_active_until_date") is None
+            )
+            if not scan_only and is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
                 raw_row_until = s_row.get("ssr_active_until_date")
                 row_cand = (
                     cur_et_day.isoformat()
@@ -24926,10 +25318,12 @@ def run_execution(
                 merged_row_u = _merge_ssr_until_value(
                     ssr_active_symbols.get(s_k), row_cand, treat_empty_as_corrupt=False
                 )
-                if merged_row_u is not None:
+                if merged_row_u is not None and (
+                    s_k not in persisted_ssr_map or _parse_ssr_iso_date_strict(merged_row_u)
+                ):
                     ssr_active_symbols[s_k] = merged_row_u
             row_until = ssr_active_symbols.get(s_k)
-            if ssr_ledger_corrupt or (
+            if scan_only or (
                 row_until is not None
                 and is_row_ssr_active(
                     None, symbol=s_k, ssr_active_until_by_symbol=ssr_active_symbols, now_utc=now
@@ -24937,15 +25331,7 @@ def run_execution(
             ):
                 updated_row = dict(s_row)
                 updated_row["ssr_active"] = True
-                if ssr_ledger_corrupt:
-                    eff_corrupt_until = _merge_ssr_until_value(
-                        row_until, cur_et_day.isoformat(), treat_empty_as_corrupt=False
-                    )
-                    updated_row["ssr_active_until_date"] = (
-                        eff_corrupt_until or cur_et_day.isoformat()
-                    )
-                elif row_until is not None:
-                    updated_row["ssr_active_until_date"] = row_until
+                updated_row["ssr_active_until_date"] = row_until
                 if (
                     not is_live
                     and s_row.get("extreme_mover_eligible") is True
@@ -25441,6 +25827,7 @@ def run_execution(
             _sync_guard_pyramid_metadata(
                 guard,
                 scan_generation=scan_generation,
+                scan_source=(scan_path, cached_scan_sig),
                 macro_regime=macro_regime,
                 stress_vix_level=macro_vix,
                 crash_detected=bool(macro_doc.get("crash_detected", False)),
@@ -25451,6 +25838,7 @@ def run_execution(
                 and not guard.triggered
                 and not guard.reverse_flatten
                 and not guard.lifecycle_closed
+                and guard._reconcile_scan_current()
             ):
                 cur_px = _parse_positive_decimal(row_meta.get("last_price"))
                 if cur_px is None and guard.peak_favorable_px > Decimal("0"):
@@ -25516,11 +25904,12 @@ def run_execution(
                 and guard.reverse_candidate is None
                 and not guard.lifecycle_closed
                 and not guard.protection_fault_code
-                and not guard.is_regt_trim_flatten
+                and not guard.flatten_without_reverse
             ):
                 reconcile_req = guard._build_extreme_volume_reconcile_input(
                     Decimal(str(trade.price)),
                     session,
+                    now_utc=now_et_dt,
                     unprotected_shares_count=unprot_cnt,
                 )
                 if reconcile_req is not None:
@@ -25593,6 +25982,7 @@ def run_execution(
                     pyr_price: Decimal | None = None
                     pyr_spread: Decimal | None = None
                     pyr_bid: Decimal | None = None
+                    q_obj = None
                     get_quote = getattr(data, "get_stock_latest_quote", None)
                     if callable(get_quote):
                         try:
@@ -25611,10 +26001,54 @@ def run_execution(
                                     )
                         except Exception:  # noqa: BLE001
                             LOG.debug("Pyramid quote lookup failed for %s", sym)
-                    if cached_scan_sig != _file_stat_sig(scan_path):
+
+                    def live_add_hold() -> str | None:
+                        _, add_hold = mtf_sync_buffer.is_symbol_halted_or_cooling(sym)
+                        check_now = datetime.now(UTC)
+                        add_hold = add_hold or _live_quote_hold(q_obj, check_now)
+                        if not add_hold:
+                            if (
+                                cached_scan_doc is None
+                                or _scan_signature(scan_path) != cached_scan_sig
+                            ):
+                                add_hold = "SCAN_CHANGED"
+                            else:
+                                # Entries and reverses may have used different fallback directories.
+                                for root in (evidence_dir, manifest_dir):
+                                    mtf = _live_mtf_source(cached_scan_doc, root)
+                                    add_hold = _live_increase_hold(
+                                        cached_scan_doc, sym, mtf, check_now
+                                    )
+                                    if add_hold or mtf is cached_scan_doc:
+                                        break
+                        if add_hold:
+                            key = f"PYRAMID_{add_hold}"
+                            tick_admission_skips[key] = tick_admission_skips.get(key, 0) + 1
+                        return add_hold
+
+                    if is_live and live_add_hold():
+                        guard.last_pyramid_mono = time.monotonic()
+                    elif cached_scan_sig != _file_stat_sig(scan_path):
                         # A scan replaced during the quote lookup awaits the next refresh.
                         _clear_guard_pyramid_metadata(guard)
                     elif pyr_price is None or pyr_spread is None:
+                        if (
+                            guard.side == "SHORT"
+                            and resolve_ssr_status(
+                                sym,
+                                now=now_et_dt,
+                                root=evidence_dir,
+                                secondary=guard.lane.manifest_dir,
+                                symbols=ssr_active_symbols,
+                            )
+                            != "clear"
+                        ):
+                            count_ssr(
+                                guard.lane,
+                                "SSR_NO_QUOTE",
+                                now_et_dt,
+                                order_id=f"add:{guard.client_id}:{guard.pyramid_scan_generation}",
+                            )
                         # Asked again no sooner than a blocked add is: the lookup runs under
                         # ``lock`` on the trade path.
                         guard.last_pyramid_mono = time.monotonic()
@@ -25624,6 +26058,7 @@ def run_execution(
                             guard,
                             session=session,
                             now_utc=now_et_dt,
+                            ssr_now_utc=datetime.now(UTC) if guard.side == "SHORT" else None,
                             quote_price=pyr_price,
                             spread_bps=pyr_spread,
                             asset_cache=asset_policy_cache,
@@ -25637,7 +26072,9 @@ def run_execution(
                             conviction_score=guard.conviction_score,
                             realized_vol_annual=guard.realized_vol_annual,
                             best_bid=pyr_bid,
-                            ssr_active=(True if ssr_ledger_state["corrupt"] else None),
+                            best_ask=_parse_positive_decimal(getattr(q_obj, "ask_price", None)),
+                            quote_time=getattr(q_obj, "timestamp", None),
+                            live_evidence_hold=live_add_hold if is_live else None,
                             ssr_active_symbols=ssr_active_symbols,
                         )
                         if tranche and tranche.get("protection_pending"):
@@ -25704,7 +26141,7 @@ def run_execution(
             return
         halted_sym, halt_reason = mtf_sync_buffer.is_symbol_halted_or_cooling(sym)
         if halted_sym:
-            if sym in candidates or sym in ibkr_candidates:
+            if sym in candidates or sym in ibkr_candidates or (is_live and sym in pending_reverses):
                 _record_tick_skip(halt_reason or "TRADING_STATUS_HALTED")
             return
         if sym in pending_reverses:
@@ -25720,7 +26157,14 @@ def run_execution(
                 reentry_cooldowns=reentry_cooldowns,
                 coverage_snapshot=coverage_summary,
                 ssr_active_symbols=ssr_active_symbols,
+                status_buffer=mtf_sync_buffer if is_live else None,
             )
+            if (
+                is_live
+                and not dispatched
+                and _rev_reason.startswith(("QUOTE_", "REVERSE_", "TRADING_STATUS_"))
+            ):
+                _record_tick_skip(_rev_reason)
             if not is_live and _rev_reason == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB":
                 rule_201_short_blocks_total += 1
                 paper_scan_status.setdefault("rule_201_reason", "RULE_201_SSR")
@@ -25779,23 +26223,17 @@ def run_execution(
                     else "EXTERNAL_FARM_ACTIVE"
                 )
                 return
-            quote = data.get_stock_latest_quote(
-                StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
-            )[sym]
-            bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
-            if (
-                not 0 < bid <= ask
-                or not 0 <= (datetime.now(UTC) - quote.timestamp).total_seconds() <= 5
-                or not quote_microstructure_allows_entry(bid, ask, session)
-            ):
-                _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE")
-                return
-            attempts.add(sym)
             ibkr_cid = (
                 "noesis-ibkr-"
                 + hashlib.sha256(f"{sym}:{ibkr_bar_close}:{ibkr_side}".encode()).hexdigest()[:24]
             )
-            ibkr_ssr_active = ssr_ledger_state["corrupt"] or is_row_ssr_active(
+            ibkr_quote = admissible_entry_quote(sym, feed, session, ibkr_side, farm.ibkr, ibkr_cid)
+            if ibkr_quote is None:
+                _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE")
+                return
+            bid, ask, ibkr_stamp = ibkr_quote
+            attempts.add(sym)
+            ibkr_ssr_active = ibkr_side == "SHORT" and is_row_ssr_active(
                 ibkr_row,
                 symbol=sym,
                 ssr_active_until_by_symbol=ssr_active_symbols,
@@ -25811,7 +26249,11 @@ def run_execution(
                 entry_plan=ibkr_plan,
                 client_order_id=ibkr_cid,
                 now_utc=now,
+                ssr_now_utc=datetime.now(UTC) if ibkr_side == "SHORT" else None,
                 ssr_active=ibkr_ssr_active,
+                best_ask=ask,
+                quote_time=ibkr_stamp,
+                ssr_root=evidence_dir,
                 best_bid=bid,
             )
             if ibkr_res.get("admitted") is True:
@@ -25907,6 +26349,10 @@ def run_execution(
                 else "EXTERNAL_FARM_ACTIVE"
             )
             return  # A distinct live external farm owns execution; do not poison attempts.
+        cid = (
+            "noesis-"
+            + hashlib.sha256(f"{sym}:{effective_bar_close}:{side}".encode()).hexdigest()[:32]
+        )
         # Item 835, paper farm only: the quote is tested before the account refresh. It is a
         # request to the data service and needs no account read, so a candidate refused on its
         # quote print after print costs no read slot on any lane. On the funded path the print
@@ -25915,7 +26361,7 @@ def run_execution(
         # on this quote:
         # the admit path takes it again below, after the refresh. A refusal here has a reason
         # of its own, so that the count of the test after the refresh stays what it was.
-        if not is_live and admissible_entry_quote(sym, feed, session) is None:
+        if not is_live and admissible_entry_quote(sym, feed, session, side, lane, cid) is None:
             _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE_BEFORE_READ")
             return
         # Recheck all three account inventories immediately before admission. The refresh
@@ -25993,15 +26439,11 @@ def run_execution(
             _record_tick_skip(asset_skip_reason or "ASSET_UNTRADABLE_OR_NOT_OVERNIGHT")
             return
         # The quote the entry is priced on is taken here, after the refresh, as before.
-        entry_quote = admissible_entry_quote(sym, feed, session)
+        entry_quote = admissible_entry_quote(sym, feed, session, side, lane, cid)
         if entry_quote is None:
             _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE")
             return
         bid, ask, quote_ts = entry_quote
-        cid = (
-            "noesis-"
-            + hashlib.sha256(f"{sym}:{effective_bar_close}:{side}".encode()).hexdigest()[:32]
-        )
         effective_origin = origin
         prior_same_closed = False
         latest_closed_dt: datetime | None = None
@@ -26516,8 +26958,12 @@ def run_execution(
                 confidence_notional_pct=submit_conf_notional_pct,
                 symbol_quality_tier=submit_quality_tier,
                 now_s=now.timestamp(),
-                ssr_active=ssr_ledger_state["corrupt"]
-                or is_row_ssr_active(
+                ssr_now_utc=datetime.now(UTC) if side == "SHORT" else None,
+                best_ask=ask,
+                quote_time=quote_ts,
+                ssr_root=evidence_dir,
+                ssr_active=side == "SHORT"
+                and is_row_ssr_active(
                     row,
                     symbol=sym,
                     ssr_active_until_by_symbol=ssr_active_symbols,
@@ -26607,8 +27053,8 @@ def run_execution(
                         if is_priority_fast_fill
                         else None,
                         is_priority_fast_fill=is_priority_fast_fill,
-                        ssr_active=ssr_ledger_state["corrupt"]
-                        or is_row_ssr_active(
+                        ssr_active=side == "SHORT"
+                        and is_row_ssr_active(
                             row,
                             symbol=sym,
                             ssr_active_until_by_symbol=ssr_active_symbols,
@@ -26703,6 +27149,7 @@ def run_execution(
             _sync_guard_pyramid_metadata(
                 guards[sym],
                 scan_generation=scan_generation,
+                scan_source=(scan_path, cached_scan_sig),
                 macro_regime=(macro_doc_entry.get("regime") if macro_doc_entry else None),
                 stress_vix_level=_macro_stress_vix(macro_doc_entry),
                 crash_detected=(
@@ -27186,7 +27633,7 @@ def run_execution(
                     last_fault_log = time.monotonic()
                     LOG.exception("Paper broker or protection error")
 
-    # Item 736: the three handlers below and the trading-status one run on the stream's own
+    # Item 736: the three handlers below run on the stream's own
     # event loop, one message at a time, so they must not block: no supervisor ``lock``, no
     # file or network I/O. They only update the in-memory buffer.
     def process_bar(bar: Any, feed: DataFeed) -> None:
@@ -27217,8 +27664,20 @@ def run_execution(
             mtf_sync_buffer.on_quote(quote, feed=feed)
             note_guard_nbbo(quote)
 
-    def process_trading_status(status_ev: Any, feed: DataFeed) -> None:
-        mtf_sync_buffer.on_trading_status(status_ev, feed=feed)
+    def record_official_ssr(sym: str, until: date, received: datetime) -> None:
+        with lock:
+            previous = _parse_ssr_iso_date_strict(ssr_active_symbols.get(sym, ""))
+            ssr_active_symbols[sym] = max(until, previous or until).isoformat()
+        try:
+            save_persisted_ssr_active_map(
+                manifest_dir / DEFAULT_SSR_STATE_FILENAME,
+                {sym: until},
+                as_of_date=received.astimezone(_NY_TZ).date(),
+                generated_at_utc=received.isoformat(),
+                official={sym: until},
+            )
+        except (OSError, ValueError):
+            LOG.exception("Could not persist official SSR for %s, retaining in memory", sym)
 
     def note_guard_nbbo(quote: Any) -> None:
         """Cache the stream NBBO on the symbol's guard for the early below-entry corroboration.
@@ -27278,7 +27737,11 @@ def run_execution(
 
     def status_callback(feed: DataFeed):
         async def on_status(status_ev):
-            process_trading_status(status_ev, feed)
+            received = datetime.now(UTC)
+            if indicator := official_ssr(status_ev, received):
+                # Only a restriction needs the supervisor lock and a file write.
+                await asyncio.to_thread(record_official_ssr, *indicator, received)
+            mtf_sync_buffer.on_trading_status(status_ev, feed=feed, live=is_live)
 
         return on_status
 
@@ -28357,58 +28820,6 @@ def _collect_manifest_ssr_active_symbols(
     return out, corrupt
 
 
-def _lookup_mover_ssr_active(
-    manifest_dir: Path, symbol: str, *, now_utc: datetime | None = None
-) -> bool:
-    """Resolve active SEC Reg SHO Rule 201 SSR status from persisted ledger and movers manifest."""
-    sym = symbol.strip().upper()
-    if not sym:
-        return False
-    cur_et_day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
-    try:
-        persisted = load_persisted_ssr_active_map(
-            manifest_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
-        )
-    except SsrStateCorruptError:
-        LOG.error(
-            "Persisted SSR state %s is corrupt; failing closed for %s",
-            manifest_dir / DEFAULT_SSR_STATE_FILENAME,
-            sym,
-        )
-        return True
-    if sym in persisted:
-        return True
-    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
-    movers_doc = _read_json_mapping(movers_path)
-    if movers_path.is_file() and movers_doc is None:
-        LOG.error(
-            "Movers manifest %s is corrupt/unreadable; failing closed for %s",
-            movers_path,
-            sym,
-        )
-        return True
-    if isinstance(movers_doc, Mapping):
-        if movers_doc.get("ssr_state_corrupt") is True:
-            return True
-        if "ssr_active_symbols" in movers_doc:
-            raw_ssr_map = movers_doc["ssr_active_symbols"]
-            if not isinstance(raw_ssr_map, Mapping):
-                return True
-            if any(not str(k or "").strip() for k in raw_ssr_map):
-                return True
-            if is_row_ssr_active(
-                None, symbol=sym, ssr_active_until_by_symbol=raw_ssr_map, now_utc=now_utc
-            ):
-                return True
-            for raw_k, raw_v in raw_ssr_map.items():
-                if str(raw_k).strip().upper() == sym and (
-                    raw_v is None or (isinstance(raw_v, str) and not raw_v.strip())
-                ):
-                    return True
-    row = _lookup_mover_entry(manifest_dir, sym)
-    return is_row_ssr_active(row, symbol=sym, now_utc=now_utc)
-
-
 def _resolve_be_activation_excursion_and_floor(
     manifest_dir: Path | None,
     *,
@@ -28730,9 +29141,11 @@ def submit_confirmed_tv_preset_paper(
             raise RuntimeError("Missing market data client")
         pre_quote_now = now_utc or datetime.now(UTC)
         feed = resolve_session_market_feed(session, int(pre_quote_now.timestamp() * 1_000_000_000))
-        quote = data.get_stock_latest_quote(
-            StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
-        )[sym]
+        quote = _entry_nbbo(
+            data, sym, feed, route_side, lane, manifest_dir, now_utc, order_id=alert_id
+        )
+        if quote is None:
+            raise ValueError(f"SSR_NO_QUOTE for {sym}")
         quote_now = now_utc or datetime.now(UTC)
         bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
         if not 0 <= (quote_now - quote.timestamp).total_seconds() <= 5:
@@ -28749,24 +29162,19 @@ def submit_confirmed_tv_preset_paper(
         arrival_price = (bid + ask) / Decimal("2")
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         entry_limit = engine.compute_collared_entry_limit_price(ref_price, route_side, entry_collar)
-        if route_side == "SHORT" and (
-            is_row_ssr_active(raw_preset, symbol=sym, now_utc=now)
-            or _lookup_mover_ssr_active(manifest_dir, sym, now_utc=now)
-        ):
-            ssr_eval = evaluate_pretrade_ssr_short_entry(
-                symbol=sym,
-                side=route_side,
-                ssr_active=True,
-                order_price=entry_limit,
-                best_bid=bid,
-                is_market=False,
-                is_exit=False,
+        ssr_tag = None
+        if route_side == "SHORT":
+            status = resolve_ssr_status(sym, now=quote_now, root=manifest_dir, row=raw_preset)
+            ssr_eval = ssr_short_limit(
+                lane, sym, status, entry_limit, bid, ask, quote.timestamp, quote_now
             )
             if not ssr_eval.allowed:
                 raise PermissionError(
-                    f"{ssr_eval.reason}: SSR Rule 201 blocks short entry for {sym} "
-                    f"at limit={entry_limit} vs NBB={bid} (uptick_min={ssr_eval.repriced_price})"
+                    f"{ssr_eval.reason}: SSR Rule 201 blocks short entry for {sym}"
                 )
+            entry_limit = ssr_eval.repriced_price or entry_limit
+            if status == "unknown":
+                ssr_tag = ssr_eval.reason
         stop_price = risk.compute_capped_stop_price(
             entry_limit, route_side, max_loss_pct=prof.initial_max_loss_pct
         )
@@ -28909,6 +29317,7 @@ def submit_confirmed_tv_preset_paper(
             "peak_climax_reverse_trigger_pct": float(trail_spec["peak_climax_reverse_trigger_pct"]),
             "auto_reverse_policy": str(trail_spec["auto_reverse_policy"]),
             "rapid_reentry_policy": trail_spec["rapid_reentry_policy"],
+            **({"ssr_tag": ssr_tag} if ssr_tag else {}),
             "entry_limit": float(entry_limit),
             "stop_price": float(stop_price),
             "stop_limit_price": float(stop_limit_price) if stop_limit_price is not None else None,
@@ -28947,6 +29356,7 @@ def submit_confirmed_tv_preset_paper(
 
         annual_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)))
         mover = _lookup_mover_entry(manifest_dir, sym)
+        observation = _entry_natr(mover, "confirmed_preset")
         lineage = _verified_preset_lineage(validated.get("momentum_trigger_reason") or {}, mover)
         prior_close = _mover_prior_close(mover)
         if origin.startswith("INVERSE_HEDGE_") and prior_close is None:
@@ -28982,8 +29392,10 @@ def submit_confirmed_tv_preset_paper(
                 "INSERT INTO paper_entry_decisions "
                 "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                 "annual_rate,prior_close,initial_stop,natr_pct,strategy_assignment,"
-                "taken_under_paper_breaker_override,entry_qty,dossier_hypothesis_id,scan_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "taken_under_paper_breaker_override,entry_qty,dossier_hypothesis_id,scan_id,"
+                "reconcile_reverse_state,natr_status,natr_valid_bars,natr_invalid_bars,natr_gaps,"
+                "natr_cause,natr_width_source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     cid,
                     sym,
@@ -29001,9 +29413,13 @@ def submit_confirmed_tv_preset_paper(
                     qty,
                     lineage.get("dossier_hypothesis_id"),
                     lineage.get("scan_id"),
+                    json.dumps({"ssr_tag": ssr_tag}) if ssr_tag else None,
+                    *observation.values(),
                 ),
             )
         order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)
+        if ssr_tag:
+            count_ssr(lane, ssr_tag, quote_now)
         if taken_under_override:
             lane.counters["paper_entries_under_breaker_record_only_total"] = (
                 lane.counters.get("paper_entries_under_breaker_record_only_total", 0) + 1
@@ -29053,6 +29469,7 @@ def submit_confirmed_tv_preset_paper(
             "dry_run": False,
             "would_submit": False,
             "submitted": True,
+            **observation,
             **paper_feedback_policy_tags(
                 tv_fb_gate,
                 environment="PAPER",
@@ -29255,24 +29672,16 @@ def submit_confirmed_tv_preset_live(
         arrival_price = (bid + ask) / Decimal("2")
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         entry_limit = engine.compute_collared_entry_limit_price(ref_price, route_side, entry_collar)
-        if route_side == "SHORT" and (
-            is_row_ssr_active(raw_preset, symbol=sym, now_utc=now)
-            or _lookup_mover_ssr_active(evidence_dir, sym, now_utc=now)
-        ):
-            ssr_eval_live = evaluate_pretrade_ssr_short_entry(
-                symbol=sym,
-                side=route_side,
-                ssr_active=True,
-                order_price=entry_limit,
-                best_bid=bid,
-                is_market=False,
-                is_exit=False,
+        if route_side == "SHORT":
+            status = resolve_ssr_status(
+                sym, now=quote_now, root=evidence_dir, secondary=live_dir, row=raw_preset
+            )
+            ssr_eval_live = ssr_short_limit(
+                lane, sym, status, entry_limit, bid, ask, quote.timestamp, quote_now
             )
             if not ssr_eval_live.allowed:
                 raise PermissionError(
-                    f"{ssr_eval_live.reason}: SSR Rule 201 blocks live short entry for {sym} "
-                    f"at limit={entry_limit} vs NBB={bid} "
-                    f"(uptick_min={ssr_eval_live.repriced_price})"
+                    f"{ssr_eval_live.reason}: SSR Rule 201 blocks live short entry for {sym}"
                 )
         asset_margin_policy = conviction.extract_asset_margin_policy(
             asset, side=route_side, symbol=sym

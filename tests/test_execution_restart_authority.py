@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.test_live_tiers import (
     _MEASURED_TCA_RECEIPT,
     _TCA_MANIFEST,
+    _clear_ssr,
     _cover,
     _live_farm,
     _live_sim,
@@ -121,7 +123,7 @@ def _flatten(
 def test_micro_404_restart_preserves_stage_through_late_parent_and_flat_close(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, micro: bool
 ) -> None:
-    sim = _live_sim(session="RTH")
+    sim = _live_sim(session="RTH", start=datetime(2025, 12, 1, 16, tzinfo=UTC))
     sim.set_price("NVDA", "100")
     farm, lane = _live_farm(tmp_path, sim)
     _decision(
@@ -171,7 +173,12 @@ def test_micro_404_restart_preserves_stage_through_late_parent_and_flat_close(
     assert pf.is_micro_live_origin(candidate.reverse_origin)
     # A tier-one score avoids the independent missing-score and tier-three clamps.
     (tmp_path / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps({"generated_at_utc": sim.now.isoformat(), "entries": [{"symbol": "NVDA"}]})
+        json.dumps(
+            {
+                **_clear_ssr(sim.now),
+                "entries": [{"symbol": "NVDA", "bar_close_utc": sim.now.isoformat()}],
+            }
+        )
     )
     monkeypatch.setattr(
         ex,
@@ -183,7 +190,9 @@ def test_micro_404_restart_preserves_stage_through_late_parent_and_flat_close(
         },
     )
     (tmp_path / _TCA_MANIFEST).write_text(json.dumps(_MEASURED_TCA_RECEIPT))
-    quote = SimpleNamespace(bid_price=104.99, ask_price=105.01, timestamp=sim.now)
+    quote = SimpleNamespace(
+        bid_price=104.99, ask_price=105.01, bid_size=1, ask_size=1, timestamp=sim.now
+    )
     ok, reason = ex.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=tmp_path,

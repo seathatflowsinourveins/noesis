@@ -1673,6 +1673,10 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
         max_qty=1,
         natr_pct=Decimal("0.015"),
         client_order_id="noesis-short-pre-entry",
+        best_bid=Decimal("40.00"),
+        best_ask=Decimal("40.03"),
+        now_s=sim_short.now.timestamp(),
+        quote_time=sim_short.now,
     )
     assert short_entry is not None
     short_stop_d = Decimal(str(short_entry["stop_price"]))

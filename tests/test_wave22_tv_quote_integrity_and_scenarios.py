@@ -30,8 +30,12 @@ def test_quote_integrity_preserves_signed_diagnostics(monkeypatch: pytest.Monkey
     clean = {
         "latest_trade": trade,
         "latest_quote": quote,
-        "daily_bar": {"open": 50, "volume": 2_000_000, "vwap": 54},
-        "previous_daily_bar": {"close": 50, "volume": 300_000},
+        "daily_bar": {"timestamp": now, "open": 50, "volume": 2_000_000, "vwap": 54},
+        "previous_daily_bar": {
+            "timestamp": now - timedelta(days=1),
+            "close": 50,
+            "volume": 300_000,
+        },
     }
     variants: dict[str, tuple[str, dict[str, Any]]] = {
         "GOOD": ("TWO_SIDED_VALID", {"trading_status": "active"}),
