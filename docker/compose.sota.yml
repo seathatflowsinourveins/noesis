@@ -435,7 +435,7 @@ services:
 
   prometheus:
     <<: *hardened
-    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     cpus: "2.0"
     mem_limit: 1g
     pids_limit: 512
@@ -469,7 +469,7 @@ services:
   # Keeps default image UID so existing root-owned docker_ntfy_data (/var/cache/ntfy) remains writable.
   ntfy:
     <<: *hardened
-    image: binwiederhier/ntfy:v2.38.3@sha256:874299b207a9815e7a0cf551b3a094241db7604fa2d274bbd86f569154b6ea51
+    image: binwiederhier/ntfy:v2.38.4@sha256:921f9adcb8687d2e72904519b572f7dafdcba51fc37984d0df5466c88ec15559
     profiles:
       - alerting
     cpus: "0.25"
@@ -703,7 +703,7 @@ services:
   # (tier0:live:execution Pub/Sub, ADR-0017/ADR-0021) without colliding with default `compose up`.
   valkey:
     <<: *hardened
-    image: valkey/valkey:9.2.1-alpine@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
+    image: valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
     profiles:
       - streaming
     cpus: "0.5"
