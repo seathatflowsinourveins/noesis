@@ -522,6 +522,7 @@ def sim_vs_paper_parity_reconciliation() -> dict[str, object]:
 
     from tier0_sota.live.paper_farm import open_bounded_duckdb
     from tier0_sota.live.performance import _DEC_ZERO, _summarize_tca_fill_details, _to_dec
+    from tier0_sota.live.tca_parity import restore_open_delay_fill
 
     manifests_dir = _resolve_data_root() / "manifests"
     perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
@@ -558,7 +559,9 @@ def sim_vs_paper_parity_reconciliation() -> dict[str, object]:
                     if "broker_order_id" in col_idx or "filled_qty" in col_idx:
                         has_order_or_qty_cols = True
                     rows = cursor.fetchall()
-                    for row in rows:
+                    for raw_row in rows:
+                        named = dict(zip(col_idx, raw_row, strict=True))
+                        row = tuple(restore_open_delay_fill(named).values())
                         is_idx = col_idx.get("implementation_shortfall_bps")
                         val = row[is_idx] if is_idx is not None else None
                         if val is None:

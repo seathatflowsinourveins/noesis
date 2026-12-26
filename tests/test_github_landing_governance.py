@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-20T20:31:28Z",
+        "measured_at": "2026-12-23T09:24:05Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5134,6 +5134,465 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachin"
                 "e::runTest"
             ),
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[2]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[H]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[P]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[Q]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[boundary]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[crossed]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[embedded]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[expired]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[inner mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[manual]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[missing ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[missing bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[no resume]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[old mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[old row]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[untimed mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[untimed row]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_add_final_check[MTF_STALE]",
+            "tests/test_item1184_scan_generation.py::test_live_add_final_check[SCAN_CHANGED]",
+            "tests/test_item1184_scan_generation.py::test_live_cta_resume",
+            "tests/test_item1184_scan_generation.py::test_live_entry_status[2]",
+            "tests/test_item1184_scan_generation.py::test_live_entry_status[D]",
+            "tests/test_item1184_scan_generation.py::test_live_entry_status[M]",
+            "tests/test_item1184_scan_generation.py::test_live_entry_status[]",
+            "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild[queue pass]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
+                "[queue rebuild]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[accepted]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
+                "[before send]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[0]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[301]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[61]",
+            "tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse[7]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[flatten-flatten]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[flip-candidate]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[fresh peak-peak arm]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[peak exit-candidate]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+                "[peak-peak arm]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[boundary]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[crossed]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[embedded]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[expired]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[inner mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[locked]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[manual]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[missing ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[missing bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[no resume]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[old mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[old row]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed benchmark]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed mtf]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[untimed row]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero ask_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_evidence[zero bid_size]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_final_check[QUOTE_STALE]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+                "[REVERSE_ROW_STALE]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+                "[REVERSE_SCAN_CHANGED]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+                "[TRADING_STATUS_HALTED]"
+            ),
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[no history]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[other]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[owner]",
+            "tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff[readable]",
+            "tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse 2]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse D]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse H]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse M]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse Q]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse missing]",
+            "tests/test_item1184_scan_generation.py::test_live_running_reverse[reverse]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[aged]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[breach]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[current]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[deleted]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[elapsed]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[future]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[missing]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[no level]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[race]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[torn]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[unreadable]",
+            "tests/test_item1184_scan_generation.py::test_live_signal_print[withdrawn]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+                "[get_all_positions]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+                "[get_orders]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_a_stop_goes_by_the_time_of_its_fil"
+                "l[stop]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_a_stop_goes_by_the_time_of_its_fil"
+                "l[stop_limit]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_a_stop_goes_by_the_time_of_its_fil"
+                "l[trailing_stop]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_an_exit_waits_for_its_quote_as_bef"
+                "ore[11:00:00-False]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_an_exit_waits_for_its_quote_as_bef"
+                "ore[9:35:00-True]"
+            ),
+            "tests/test_item1614_paper_open_exits.py::test_every_other_reason_to_cancel_stays",
+            (
+                "tests/test_item1614_paper_open_exits.py::test_expensive_late_fills_still_close_t"
+                "he_gate_of_live[every fill]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_expensive_late_fills_still_close_t"
+                "he_gate_of_live[parity run]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_expensive_late_fills_still_close_t"
+                "he_gate_of_live[scheduled job]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_fills_of_open_orders_carry_the_tag"
+                "_and_no_benchmark"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_late_fills_with_a_bad_markout_alon"
+                "e_close_the_gate_of_live[every fill]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_late_fills_with_a_bad_markout_alon"
+                "e_close_the_gate_of_live[parity run]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_late_fills_with_a_bad_markout_alon"
+                "e_close_the_gate_of_live[scheduled job]"
+            ),
+            "tests/test_item1614_paper_open_exits.py::test_no_reader_of_cost_takes_a_tagged_fill",
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[every fill-bad markout-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[every fill-bad markout-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[every fill-dear-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[every fill-dear-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[every fill-mixed-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[every fill-mixed-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[every fill-none-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[every fill-none-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[parity run-bad markout-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[parity run-bad markout-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[parity run-dear-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[parity run-dear-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[parity run-mixed-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[parity run-mixed-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[parity run-none-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[parity run-none-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-bad markout-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-bad markout-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-dear-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-dear-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-mixed-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-mixed-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-none-no price]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_cost_file_of_live_is_as_withou"
+                "t_the_tag[scheduled job-none-priced]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[LIV"
+                "E-False]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[LIV"
+                "E-True]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[PAP"
+                "ER-False]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_legacy_order_sync_tags_too[PAP"
+                "ER-True]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_markout_job_asks_as_without_th"
+                "e_tag[LIVE]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_markout_job_asks_as_without_th"
+                "e_tag[PAPER]"
+            ),
+            "tests/test_item1614_paper_open_exits.py::test_the_report_names_the_tagged_round_trips",
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-0-pass-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-0-pass-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-0-pass-out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-1-missing-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-1-missing-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[0-1-missing-out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-0-pass-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-0-pass-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-0-pass-out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-1-missing-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-1-missing-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[2-1-missing-out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[3-0-missing-in+out]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[3-0-missing-in]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_the_shortfall_test_leaves_the_whol"
+                "e_trade_out[3-0-missing-out]"
+            ),
+            "tests/test_item1614_paper_open_exits.py::test_the_tag_wins_over_a_missing_quote",
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-15:00:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:30:00-180]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:35:00-180]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:39:59-180]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:40:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[False-9:41:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[True-9:30:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[True-9:35:00-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[True-9:39:59-15]"
+            ),
+            (
+                "tests/test_item1614_paper_open_exits.py::test_when_a_pending_market_exit_is_canc"
+                "elled[True-9:41:00-15]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_every_sequence_of_up_to_four_marks"
+                "[LIVE]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_every_sequence_of_up_to_four_marks"
+                "[PAPER]"
+            ),
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE--None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-2-2-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-23-3-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-2T-T-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-3-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-D-None-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-D2-2-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-DH-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-H-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-HD-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-HT-T-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-M-None-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-P-P-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-Q-Q-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[LIVE-T-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER--None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-2-2-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-23-3-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-2T-T-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-3-None-False]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-D-None-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-D2-2-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-DH-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-H-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-HD-H-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-HT-T-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-M-None-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-P-P-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-Q-Q-True]",
+            "tests/test_item1617_paper_halt_marks.py::test_marks_and_the_entry[PAPER-T-None-False]",
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[59"
+                "-True-23]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[59"
+                "-True-HT]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[60"
+                "-False-23]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_pause_lasts_sixty_seconds[60"
+                "-False-HT]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_reverse_follows_the_same_mar"
+                "ks[2-True]"
+            ),
+            (
+                "tests/test_item1617_paper_halt_marks.py::test_paper_reverse_follows_the_same_mar"
+                "ks[D-False]"
+            ),
             (
                 "tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_testm"
                 "odel_counts_one_request_and_skips_provider_receipt"
@@ -5176,6 +5635,78 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_"
                 "opt_in_drives_guard_deterministically"
             ),
+            "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[False]",
+            "tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger[True]",
+            "tests/test_item851_trim_close.py::test_funded_restart_closed_reverse[False]",
+            "tests/test_item851_trim_close.py::test_funded_restart_closed_reverse[True]",
+            "tests/test_item851_trim_close.py::test_funded_restart_new_flip",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[candidate]",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[decision]",
+            "tests/test_item851_trim_close.py::test_funded_restart_rebuild[flatten]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-False]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-True-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[off-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-False]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-True-None]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[climax]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[flip]",
+            "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[peak]",
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[lowercase-nan-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[lowercase-nan-True]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[trailing-comma-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+                "[trailing-comma-True]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[before-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[close-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[close-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[none-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[none-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[parent-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[parent-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[save-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[save-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[side-flip]",
+            "tests/test_item851_trim_close.py::test_live_restart_after_read_fault[side-peak]",
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[arm-False-peak arm]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[candidate-False-candidate]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[cleared-False-]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[climax-False-candidate, peak arm, flatten, decision]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[climax-True-journalled, candidate, peak arm, flatten, decision]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[decision-False-decision]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[flip-False-flatten]",
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[memory-False-]",
+            (
+                "tests/test_item851_trim_close.py::test_live_restart_boundaries"
+                "[rerouted-True-journalled]"
+            ),
+            "tests/test_item851_trim_close.py::test_live_restart_boundaries[withdrawn-False-]",
+            "tests/test_item851_trim_close.py::test_live_restart_print_after_recovery",
             "tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch",
             "tests/test_mcp_server.py::test_manifests_ranking",
             "tests/test_mcp_server.py::test_mcp_watchlist_tv_sync",
@@ -8547,6 +9078,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
+            "uv run --frozen --group off-hot-path-llm "
             "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
             "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
             "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
@@ -8852,14 +9384,42 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
             "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
             "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
+            " tests/test_item1184_scan_generation.py::test_live_add_evidence"
+            " tests/test_item1184_scan_generation.py::test_live_add_final_check"
+            " tests/test_item1184_scan_generation.py::test_live_cta_resume"
+            " tests/test_item1184_scan_generation.py::test_live_entry_status"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
+            " tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff"
+            " tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync"
+            " tests/test_item1184_scan_generation.py::test_live_running_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_signal_print"
+            " tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
+            " tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
+            " tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse"
+            " tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
+            " tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger"
+            " tests/test_item851_trim_close.py::test_funded_restart_closed_reverse"
+            " tests/test_item851_trim_close.py::test_funded_restart_new_flip"
+            " tests/test_item851_trim_close.py::test_funded_restart_rebuild"
+            " tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff"
+            " tests/test_item851_trim_close.py::test_funded_reverse_rebuild"
+            " tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
+            " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
+            " tests/test_item851_trim_close.py::test_live_restart_boundaries"
+            " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
+            " tests/test_item1614_paper_open_exits.py"
+            " tests/test_item1617_paper_halt_marks.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9f19c526eb515cb10f72cdd7c31ba8b23323aa8d7b8bdbc3fdd52cb6a095c957",
-        "delta_pairs_sha256": "177b60d06dc7972535a624ba458b0580e0f119fc539e935abc6ee286d8c5e2a9",
+        "junit_xml_sha256": "f128719d45fbe61f663446fbd061f52d26f10737625b2965af484b44ba467293",
+        "delta_pairs_sha256": "ada0bc826eac0384a00045b7f6b032f8503a9002910d4133cd17d19d64ef26c1",
     },
-    "pair_count": 10730,
-    "pairs_sha256": "bf09367a55b107513800319a024ea1ed7b93aa6ee83e9d15a2253ef980d0dfcb",
-    "provenance_sha256": "886ccce5fc2c61a1c6d068514fa37685b728dfaac5ea2f81a0ac88a314cd848f",
+    "pair_count": 10973,
+    "pairs_sha256": "ab970484e6063734996234263e844972bd456cd0af3aec01d66ba22054229caa",
+    "provenance_sha256": "f448130bc7c663c202d91ffbc1433745cb632943f590dcbf1b1084e5fbd9bb92",
 }
 
 
