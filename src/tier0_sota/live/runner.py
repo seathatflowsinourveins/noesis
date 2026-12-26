@@ -26,6 +26,7 @@ import uuid
 import weakref
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
@@ -46,6 +47,7 @@ from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
     ADOPTED_EXTERNAL_RESIDUAL_STATUS,
     ALPACA_LANE_PROFILES,
+    CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE,
     IBKR_PAPER_ACCOUNT,
     INTEGRITY_ERROR_PARK_REASON,
     MISSING_CAUSAL_QUOTE_AFTER_GRACE,
@@ -799,6 +801,47 @@ def ibkr_health(
     return tcp_ok
 
 
+def _has_fair_read_time(data: Any, deadline_mono: float | None) -> bool:
+    """Whether a request asked on ``data`` now is really sent and has a fair time to read.
+
+    An observer cycle that carries a mark or is past its deadline raises before it sends, and
+    without a mounted cycle nothing vouches for the request. Below
+    ``_RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS`` on the earlier of the cycle's and the account's
+    own deadline no next fill and no markout quote is started either.
+    """
+    cycles = _mounted_observer_cycles(data)
+    ends = [c.deadline for c in cycles] + ([] if deadline_mono is None else [deadline_mono])
+    return (
+        bool(cycles)
+        and all(c.failure is None for c in cycles)
+        and min(ends) - time.monotonic() >= _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
+    )
+
+
+def _quote_was_cut_off(exc: ObserverRequestException, *, answered: bool) -> bool:
+    """Whether ``exc`` lets an exit be booked without its price: the transport had the request and
+    the line failed (a timeout, a broken connection, HTTP 429 or 5xx).
+
+    Booking is final and putting off is not, so this is narrower than
+    ``_is_transient_reconcile_observer_error``: it needs the observer adapter's own note that
+    it handed the request over, and a refusal (4xx) stays one, wherever its reply was cut off.
+
+    ``answered``: one of the exit's own requests came back with nothing usable. A timeout of its
+    next one then counts without the note as well: every later run would end the same way.
+    """
+    status = getattr(exc, "observer_sent_status", None)
+    cut_off = {"Timeout", "ConnectionError", "ChunkedEncodingError"}
+    if status is None and answered:
+        status, cut_off = 0, {"Timeout"}
+    if status is None or (400 <= status <= 499 and status != 429):
+        return False
+    origin = exc.__cause__ if isinstance(exc.__cause__, ObserverRequestException) else exc
+    names = {c.__name__ for c in type(origin).__mro__ if c.__module__.startswith("requests.")}
+    if names & {"SSLError", "ProxyError", "RetryError"}:
+        return False
+    return status == 429 or status >= 500 or not names.isdisjoint(cut_off)
+
+
 def midpoint_asof(
     data: Any,
     symbol: str,
@@ -806,8 +849,12 @@ def midpoint_asof(
     *,
     allow_rth_trade_fallback: bool = False,
     rth_quote_lookback_secs: int = 5,
+    answered_out: list[bool] | None = None,
 ) -> Decimal | None:
-    """Return a strictly causal midpoint (or causal trade price fallback) at or before ``at``."""
+    """Return a strictly causal midpoint (or causal trade price fallback) at or before ``at``.
+
+    ``answered_out`` gets a ``True`` once the quote request has come back without a fault.
+    """
     session = engine.classify_us_equity_session_et(int(at.timestamp() * 1e9))
     feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
     quote_lookback = rth_quote_lookback_secs if session == "RTH" else 60
@@ -821,6 +868,8 @@ def midpoint_asof(
             feed=feed,
         )
     ).data.get(symbol, [])
+    if answered_out is not None:
+        answered_out.append(True)
     if quotes:
         quote = quotes[0]
         if (
@@ -1107,8 +1156,15 @@ def _build_exit_context_tuple(
     data: Any,
     synthetic: bool,
     lock_attempts: int | None = None,
+    unread_quote_out: _UnreadQuote | None = None,
+    deadline_mono: float | None = None,
 ) -> tuple:
-    """Resolve decision benchmark and causal arrival midpoint for an owned exit order."""
+    """Resolve decision benchmark and causal arrival midpoint for an owned exit order.
+
+    A quote (or fallback trade) request that was cut off (``_quote_was_cut_off``) although it had
+    a fair time to read, in a run whose wait is over, is noted in ``unread_quote_out``. The fault
+    is raised all the same.
+    """
     if synthetic:
         with open_bounded_duckdb(
             lane.duckdb_path, read_only=True, lock_attempts=lock_attempts
@@ -1134,14 +1190,51 @@ def _build_exit_context_tuple(
     if decision is None or ref_ts is None or data is None:
         raise ValueError("Owned exit lacks a decision or arrival benchmark")
     session = engine.classify_us_equity_session_et(int(ref_ts.timestamp() * 1e9))
-    mid = midpoint_asof(
-        data,
-        order.symbol,
-        ref_ts,
-        allow_rth_trade_fallback=True,
-        rth_quote_lookback_secs=60,
-    )
-    side = "LONG" if order.side.value == "buy" else "SHORT"
+
+    def _context(arrival: Decimal | None) -> _OwnedExitContext:
+        return _OwnedExitContext(
+            (
+                order.symbol,
+                "LONG" if order.side.value == "buy" else "SHORT",
+                Decimal(str(decision)),
+                arrival,
+                session,
+                "PROTECTIVE_EXIT",
+                Decimal(0),
+                None,
+                ref_ts,
+            ),
+            owner_cid=cid,
+        )
+
+    # Judged once, before the first request: what the exit's own requests then take of the slice
+    # they would take in every later run too, and waiting for a better one would never end.
+    fair_read = _has_fair_read_time(data, deadline_mono)
+    mid = None
+    answered: list[bool] = []
+    try:
+        if unread_quote_out and not unread_quote_out.wait_over and session == "RTH":
+            # The newest quote of the last 5 s is also the newest of the last 60 s, and it is read
+            # much faster for a busy name. A fault here raises: the longer request is not sent.
+            mid = midpoint_asof(data, order.symbol, ref_ts)
+        if mid is None:
+            mid = midpoint_asof(
+                data,
+                order.symbol,
+                ref_ts,
+                allow_rth_trade_fallback=True,
+                rth_quote_lookback_secs=60,
+                answered_out=answered,
+            )
+    except ObserverRequestException as exc:
+        if (
+            unread_quote_out
+            and unread_quote_out.wait_over
+            and fair_read
+            and _quote_was_cut_off(exc, answered=bool(answered))
+        ):
+            unread_quote_out.context = _OwnedExitMissingCausalQuoteContext(_context(None))
+        raise
     if mid is None:
         oid = str(getattr(order, "id", "") or "")
         ref_iso = ref_ts.isoformat() if isinstance(ref_ts, datetime) else str(ref_ts)
@@ -1158,35 +1251,9 @@ def _build_exit_context_tuple(
             "Owned exit awaits a causal quote at broker submission "
             f"(order_id={oid}, symbol={order.symbol}, ref_ts={ref_iso}, synthetic={synthetic})",
             ref_ts=ref_ts,
-            context_without_arrival=_OwnedExitContext(
-                (
-                    order.symbol,
-                    side,
-                    Decimal(str(decision)),
-                    None,
-                    session,
-                    "PROTECTIVE_EXIT",
-                    Decimal(0),
-                    None,
-                    ref_ts,
-                ),
-                owner_cid=cid,
-            ),
+            context_without_arrival=_context(None),
         )
-    return _OwnedExitContext(
-        (
-            order.symbol,
-            side,
-            Decimal(str(decision)),
-            mid,
-            session,
-            "PROTECTIVE_EXIT",
-            Decimal(0),
-            None,
-            ref_ts,
-        ),
-        owner_cid=cid,
-    )
+    return _context(mid)
 
 
 class _OwnedExitAwaitsCausalQuote(ValueError):
@@ -1222,7 +1289,8 @@ class _OwnedExitMissingCausalQuoteContext(tuple):
     """An owned exit's context whose arrival price is ``None``: no causal quote after the grace.
 
     ``record_broker_fill`` writes such a fill with a NULL arrival price and NULL IS figures and
-    ``causal_quote_status`` as its provenance. Shares, fill price and fees are exact.
+    ``causal_quote_status`` as its provenance (the broker has none, or it could not be read).
+    Shares, fill price and fees are exact.
     """
 
     causal_quote_status: str = MISSING_CAUSAL_QUOTE_AFTER_GRACE
@@ -1235,6 +1303,19 @@ class _OwnedExitMissingCausalQuoteContext(tuple):
         inst = super().__new__(cls, ctx)
         inst.owner_cid = owner_cid if owner_cid is not None else getattr(ctx, "owner_cid", None)
         return inst
+
+
+@dataclass
+class _UnreadQuote:
+    """What ``reconcile_fills`` hands down for an exit of a PAPER lane.
+
+    While its fill may still wait, the last 5 s of quotes are asked first. For a quiet name that
+    can use up the time the 60 s request needs, so only a run with ``wait_over``, which asks what
+    every other caller asks, leaves a ``context`` to book when the quote could not be read.
+    """
+
+    wait_over: bool
+    context: _OwnedExitMissingCausalQuoteContext | None = None
 
 
 # How long an owned exit may wait for its causal arrival quote before it is recorded without
@@ -1840,6 +1921,7 @@ def exit_context(
     duckdb_lock_attempts: int | None = None,
     return_deferred_sentinel: Literal[True],
     return_parent_404_sentinel: bool = False,
+    unread_quote_out: _UnreadQuote | None = None,
 ) -> (
     tuple
     | _ExitContextDeferred
@@ -1871,6 +1953,7 @@ def exit_context(
     duckdb_lock_attempts: int | None = None,
     return_deferred_sentinel: bool = False,
     return_parent_404_sentinel: bool = False,
+    unread_quote_out: _UnreadQuote | None = None,
 ) -> (
     tuple
     | _ExitContextDeferred
@@ -1934,7 +2017,8 @@ def exit_context(
     it is read to its root even with no decision on the symbol, and uncapped also to its head
     (in place of the free hop; a 404 is a missing parent, a non-member leaves it incomplete). A
     test-named chain returns ``_ExitContextTestOrder`` before any candidate is tried.
-    ``duckdb_lock_attempts`` bounds the benchmark read of a synthetic exit.
+    ``duckdb_lock_attempts`` bounds the benchmark read of a synthetic exit;
+    ``unread_quote_out`` is handed to ``_build_exit_context_tuple``.
     """
     broker = lane.trading_client
     # Fail closed: the group shortcut and the pre-lookup side filter need a lane that positively
@@ -2203,6 +2287,8 @@ def exit_context(
                 data=data,
                 synthetic=use_synthetic,
                 lock_attempts=duckdb_lock_attempts,
+                unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
         parent_ord = _fetch_nested_parent(str(ref_val))
         if parent_ord is _REPLACES_LOOKUP_DEFERRED:
@@ -2219,6 +2305,8 @@ def exit_context(
                 data=data,
                 synthetic=use_synthetic,
                 lock_attempts=duckdb_lock_attempts,
+                unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
         if owner is not None:
             return owner
@@ -2254,6 +2342,8 @@ def exit_context(
                 data=data,
                 synthetic=False,
                 lock_attempts=duckdb_lock_attempts,
+                unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
 
     order_cid = getattr(order, "client_order_id", None)
@@ -2392,6 +2482,8 @@ def exit_context(
                 data=data,
                 synthetic=True,
                 lock_attempts=duckdb_lock_attempts,
+                unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
         if owner is not None:
             return owner
@@ -2416,6 +2508,8 @@ def exit_context(
                 data=data,
                 synthetic=True,
                 lock_attempts=duckdb_lock_attempts,
+                unread_quote_out=unread_quote_out,
+                deadline_mono=deadline_mono,
             )
 
     ref_ts = _resolve_order_ref_ts(order, ancestor=ancestor, fallback_ts=order_ref_ts)
@@ -2615,6 +2709,8 @@ def exit_context(
             data=data,
             synthetic=link == "synthetic",
             lock_attempts=duckdb_lock_attempts,
+            unread_quote_out=unread_quote_out,
+            deadline_mono=deadline_mono,
         )
     return _not_owned()
 
@@ -4371,7 +4467,9 @@ def reconcile_fills(
       deferral for ``causal_quote_grace_secs`` after its reference time (the quote may be late).
       After that it is recorded with a NULL arrival price, NULL IS figures and
       ``causal_quote_status`` as provenance: never with a later quote, and never dropped.
-      ``now_utc`` is the clock of that window (the wall clock when omitted).
+      ``now_utc`` is the clock of that window (the wall clock when omitted). On a PAPER lane a
+      quote request that was cut off, given a fair time to read, waits as long from the fill on
+      and is then recorded under ``CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE`` (``_UnreadQuote``).
     * An owned fill whose ``paper_tca_fills`` insert raises a DuckDB integrity or data error
       (``duckdb.IntegrityError`` / ``duckdb.DataError``: a constraint conflict, a value the
       column cannot hold) is parked as an open ``integrity_error_parked`` fault with its full
@@ -4721,6 +4819,11 @@ def reconcile_fills(
                         cached_ctx = exit_ctx_cache[oid_cache_key]
                         exit_ctx_cache_hits += 1
                     else:
+                        # From the fill on: before it, an exit may have rested for long.
+                        fill_at = _aware_utc_or_none(fill.get("transaction_time"))
+                        asked_at = _aware_utc_or_none(now_utc or datetime.now(UTC))
+                        age = (asked_at - fill_at).total_seconds() if asked_at and fill_at else 0.0
+                        unread_quote = _UnreadQuote(age > max(0.0, causal_quote_grace_secs))
                         try:
                             exit_ctx = exit_context(
                                 lane,
@@ -4738,6 +4841,7 @@ def reconcile_fills(
                                 group_owners=group_owners,
                                 return_deferred_sentinel=True,
                                 return_parent_404_sentinel=True,
+                                unread_quote_out=unread_quote if paper_lane else None,
                             )
                         except _OwnedExitAwaitsCausalQuote as quote_exc:
                             if not paper_lane:
@@ -4747,18 +4851,13 @@ def reconcile_fills(
                             )
                             if exit_ctx is None:
                                 raise  # inside the grace window: keep waiting for the quote
-                            LOG.warning(
-                                "Lane %s owned exit order_id=%s execution_id=%s symbol=%s has no "
-                                "causal quote %.0f s after its reference time %s; recording the "
-                                "fill with a NULL arrival (%s)",
-                                lane.account,
-                                oid,
-                                fill.get("id"),
-                                getattr(order, "symbol", ""),
-                                causal_quote_grace_secs,
-                                quote_exc.ref_ts,
-                                MISSING_CAUSAL_QUOTE_AFTER_GRACE,
-                            )
+                        except ObserverRequestException as read_exc:
+                            exit_ctx = unread_quote.context
+                            if exit_ctx is None:
+                                raise  # may still wait, not merely cut off, or no fair time
+                            exit_ctx.causal_quote_status = CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE
+                            # Only the mark this very fault left: an older one is another object.
+                            _clear_handled_observer_failure(data, exc=read_exc)
                         if isinstance(exit_ctx, _ExitContextDeferred):
                             stopped_early = True
                             if deadline_mono is not None and time.monotonic() >= deadline_mono:
@@ -5040,6 +5139,7 @@ def reconcile_fills(
                         last_completed_fill = fill
                         continue
                     context = cached_ctx
+                booked = lane.counters["fills"]
                 try:
                     _record_owned_broker_fill(lane, fill, order, context, override_by_cid)
                 except (duckdb.IntegrityError, duckdb.DataError) as integrity_exc:
@@ -5103,9 +5203,25 @@ def reconcile_fills(
                     )
                     last_completed_fill = fill
                     continue
-                if getattr(context, "causal_quote_status", None) is not None:
+                # A replay of an execution the ledger holds books nothing: no count, no warning.
+                quote_status = getattr(context, "causal_quote_status", None)
+                if lane.counters["fills"] == booked:
+                    quote_status = None
+                if quote_status is not None:
                     lane.counters["reconcile_missing_causal_quote_fills"] = (
                         lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1
+                    )
+                    LOG.warning(
+                        "Lane %s owned exit order_id=%s execution_id=%s symbol=%s: no causal "
+                        "quote could be read within the %.0f s wait; reference time %s; recorded "
+                        "the fill with a NULL arrival (%s)",
+                        lane.account,
+                        oid,
+                        fill.get("id"),
+                        getattr(order, "symbol", ""),
+                        causal_quote_grace_secs,
+                        context[8],
+                        quote_status,
                     )
                 fill_owner_cid = getattr(context, "owner_cid", None)
                 if (

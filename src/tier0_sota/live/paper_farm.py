@@ -932,7 +932,8 @@ class TcaFillRecord(BaseModel):
     filled_qty: Decimal
     decision_price: Decimal
     # ``None`` only together with ``causal_quote_status``: the broker holds no causal quote for
-    # the fill, so the arrival benchmark and every figure derived from it stay NULL (never 0).
+    # the fill, or it could not be read, so the arrival benchmark and every figure derived from
+    # it stay NULL (never 0).
     arrival_price: Decimal | None
     fill_price: Decimal
     horizon_price: Decimal
@@ -1410,8 +1411,8 @@ def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
         "ALTER TABLE paper_tca_fills "
         "ADD COLUMN IF NOT EXISTS taken_under_paper_breaker_override BOOLEAN DEFAULT false"
     )
-    # NULL for every fill with a causal arrival quote; ``MISSING_CAUSAL_QUOTE_AFTER_GRACE`` for an
-    # owned fill recorded without one (its arrival price and IS figures are NULL, never zero).
+    # NULL for every fill with a causal arrival quote; ``*_AFTER_GRACE`` (below) for an owned fill
+    # recorded without one (its arrival price and IS figures are NULL, never zero).
     conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS causal_quote_status VARCHAR")
     conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS attribution_status VARCHAR")
     conn.execute(
@@ -1488,6 +1489,9 @@ INTEGRITY_ERROR_PARK_REASON = "integrity_error_parked"
 # The ``paper_tca_fills.causal_quote_status`` of an owned fill recorded after the bounded wait for
 # a causal arrival quote ran out and the broker still holds none.
 MISSING_CAUSAL_QUOTE_AFTER_GRACE = "MISSING_CAUSAL_QUOTE_AFTER_GRACE"
+# A wait as long, counted from the fill, ran out and the quote request was cut off (PAPER): not
+# known whether one exists.
+CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE = "CAUSAL_QUOTE_UNREADABLE_AFTER_GRACE"
 
 # Item 1027: open fault reason when a broker fill remains unrecognized after attribution.
 UNRECOGNIZED_FILL_PARK_REASON = "unrecognized_fill"
