@@ -5558,6 +5558,7 @@ _LADDER_STATE_CARRIED = (
     "exit_repeg_grant_spent_mono",
     "exit_fallback_size_refused",
     "exit_release_unverified",
+    "exit_base",
     "ended_order_reads",
     "ended_reads_session",
 )
@@ -5596,6 +5597,7 @@ def test_every_field_of_the_ladders_state_is_carried_across_a_rebuild(tmp_path: 
     guard.exit_repeg_grant_spent_mono = time.monotonic()
     guard.exit_fallback_size_refused = True
     guard.exit_release_unverified = True
+    guard.exit_base = "exit-frac-x"
     assert guard.exit_rungs_seen and guard.ended_order_reads
     fresh = dataclasses.replace(
         guard,
@@ -5616,6 +5618,7 @@ def test_every_field_of_the_ladders_state_is_carried_across_a_rebuild(tmp_path: 
         exit_repeg_grant_spent_mono=0.0,
         exit_fallback_size_refused=False,
         exit_release_unverified=False,
+        exit_base="",
     )
     merged = execution._merge_guard_runtime_state(fresh, guard)
     for name in _LADDER_STATE_CARRIED:
