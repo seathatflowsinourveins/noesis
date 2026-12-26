@@ -3726,11 +3726,14 @@ class Guard:
     regime_flip_generations: int = 0
     regime_flip_since: datetime | None = None
     regime_flip_flatten: bool = False
-    # Item 1645: the last regime the scanner could confirm and the time of that scan (None: none
-    # in this process or since the session was closed), and where the flip stood when the scans
-    # it cannot confirm began.
+    # Item 1645: the time of the newest scan applied here, the last regime the scanner could
+    # confirm and the time of that scan (None: none in this process or since the session was
+    # closed), where the flip stood when the scans it cannot confirm began, and whether one of
+    # those fell into this flip: then it closes the position and queues no reverse.
+    regime_flip_scan: datetime | None = None
     regime_flip_known: tuple[int, datetime] | None = None
     regime_flip_unknown: _UnknownRegime | None = None
+    regime_flip_exit_only: bool = False
     trigger_cause: str = ""
     gain_protect_counted: bool = False
     strategy_assignment: PaperLaneEntryPlan | None = None
@@ -4705,6 +4708,7 @@ class Guard:
         self.peak_reverse_armed = True
         self._set_reverse_flatten()
         self.regime_flip_flatten = False  # the climax owns this flatten: a regime revert keeps it
+        self.regime_flip_exit_only = False
         cand = self._record_reverse_candidate(price, session, trail_spec, now_utc=now)
         self.reentry_eligible_after_utc = (
             now
@@ -4725,6 +4729,13 @@ class Guard:
         except (duckdb.Error, OSError) as exc:
             # Storage faults need attention, but may never veto protection.
             self._note_protection_fault("PYRAMID_INTENT_SAVE_FAILED", exc, record_only=True)
+
+    def _save_regime_flip(self) -> None:
+        """Journal a flip when it is armed or withdrawn: a restart can come before a print."""
+        try:
+            self.save()
+        except (duckdb.Error, OSError) as exc:
+            self._note_protection_fault("REGIME_FLIP_SAVE_FAILED", exc, record_only=True)
 
     def _clear_pyramid_exit(self) -> None:
         self.pyramid_protective_cid = None
@@ -4766,6 +4777,8 @@ class Guard:
         }
         if self.restart_exit_only and self.reverse_flatten and not self.is_regt_trim_flatten:
             payload["restart_exit_only"] = True
+        if self.regime_flip_exit_only and self.reverse_flatten:
+            payload["regime_flip_exit_only"] = True
         if self.is_regt_trim_flatten:
             payload["regt_trim_flatten"] = True
             if self.lane.environment == "PAPER":
@@ -4824,6 +4837,7 @@ class Guard:
         if self.reverse_flatten and self.triggered and parsed.get("regt_trim_flatten") is True:
             self.regt_trim_target_qty = 0
             self.trigger_cause = "REVERSE_FLATTEN"
+        self.regime_flip_exit_only = parsed.get("regime_flip_exit_only") is True
         if self.reverse_flatten and parsed.get("regime_flip_flatten"):
             self.regime_flip_flatten = True
             if self.triggered and parsed.get("regime_trigger"):
@@ -10414,14 +10428,16 @@ def apply_regime_flip_policy(
     flatten request alone is withdrawn with it, so the stop-coverage reconciler puts the
     resting stop back. A flatten set by the peak-climax reverse is never touched here.
 
-    With ``regime_known`` false (Item 1645) the market neither counts nor ends a flip on paper.
-    A live lane ignores the argument and takes ``market_regime`` as it stands. On paper the
-    name's own row, read in a neutral market, still counts. When it stops flipping, the guard
-    goes back to where the last known scan left it, or to zero if the market had no part in
-    that. In the first ``engine.REGIME_FLIP_MIN_SECONDS`` of unknown scans a row starts a flip
-    only if it would under the last known regime too, unless a closed session or more than that
-    time lay between the two. After them a count the row did not flip for in the last scan
-    begins again. An exit that was armed before stays armed.
+    With ``regime_known`` false (Item 1645) the market neither counts nor ends a flip, whatever
+    number ``market_regime`` carries, on paper and on a live lane alike. The name's own row, read
+    in a neutral market, still counts. When it stops flipping, the guard goes back to where the
+    last known scan left it, or to zero if the market had no part in that. In the first
+    ``engine.REGIME_FLIP_MIN_SECONDS`` of unknown scans a row starts a flip only if it would
+    under the last known regime too, unless a closed session or more than that time lay between
+    the two. After them a count the row did not flip for in the last scan begins again. An exit
+    that was armed before stays armed. A flip that such a scan fell into closes the position and
+    queues no reverse, whether the scan counted or not. A scan older than one the guard has seen
+    decides nothing, except that a closed session still ends a flip.
 
     ``already_applied`` holds the client ids of the guards this generation was applied to
     (Item 835). The policy counts generations, so a generation that is applied on its first
@@ -10501,7 +10517,7 @@ def _withdraw_regime_flip_flatten(guard: Guard) -> None:
         guard.trigger_cause = ""
     if not guard.triggered:
         guard.restart_exit_only = False
-    guard.save()
+    guard._save_regime_flip()
 
 
 def _withdraw_paired_flatten(guard: Guard) -> None:
@@ -10542,11 +10558,15 @@ def _apply_regime_flip_to_guard(
     regime_known: bool,
 ) -> bool:
     """One guard's step of ``apply_regime_flip_policy``; True if its decision is deferred."""
-    live = guard.lane.environment == "LIVE"
-    regime_known = regime_known or live  # only paper asks; LIVE takes the number as it stands
+    newest = guard.regime_flip_scan or generation_utc
+    if generation_utc < newest and session != "CLOSED":
+        return False  # Item 1645: a superseded scan starts, ages and ends nothing
+    guard.regime_flip_scan = max(newest, generation_utc)
     if not regime_known:
         market_regime = 0
-    guard.adverse_macro_regime = int(market_regime)
+    if generation_utc >= newest:
+        guard.adverse_macro_regime = int(market_regime)
+    live = guard.lane.environment == "LIVE"
     flips = guard_should_flatten_for_flip(
         guard, market_regime=market_regime, rows=rows, session=session
     )
@@ -10558,6 +10578,9 @@ def _apply_regime_flip_to_guard(
     if gap is not None and late and not gap.row_flips:
         guard.regime_flip_generations, guard.regime_flip_since = 0, None
         gap = gap._replace(generations=0, since=None)
+    if guard.regime_flip_flatten or not guard.reverse_flatten:  # a climax owns its own reverse
+        running = guard.regime_flip_generations > 0 or guard.regime_flip_flatten
+        guard.regime_flip_exit_only = not regime_known or (running and guard.regime_flip_exit_only)
     if session == "CLOSED":  # ends any flip, and nothing known before or in it counts after it
         guard.regime_flip_known = gap = None
     elif regime_known:
@@ -10651,6 +10674,7 @@ def _apply_regime_flip_to_guard(
     if gap is not None:
         guard.regime_flip_unknown = gap._replace(row_armed=True)
     actions.append(f"{sym}:REGIME_FLIP_FLATTEN")
+    guard._save_regime_flip()
     return False
 
 
@@ -17232,8 +17256,8 @@ def _pyramid_in_memory_preflight_reason(
         or (not auto_dec.arm_house_money_pyramid and not auto_dec.arm_rth_pyramid_on_open)
     ):
         return "AUTO_LEVERAGE_PYRAMID_DISARMED", {}
-    if not regime_known and lane.environment != "LIVE":
-        return "PYRAMID_REGIME_UNKNOWN", {}  # Item 1645: no paper add while a crash is suspected
+    if not regime_known or guard.regime_flip_unknown is not None:
+        return "PYRAMID_REGIME_UNKNOWN", {}  # Item 1645: no add while a crash is suspected
     if (
         eff_crash
         or (guard.side == "LONG" and not long_aligned)
@@ -17319,6 +17343,7 @@ def execute_house_money_pyramid_tranche(
     ssr_active: bool | None = None,
     ssr_active_symbols: Mapping[str, date | str] | None = None,
     live_evidence_hold: Callable[[], str | None] | None = None,
+    regime_known: bool = True,
 ) -> dict[str, Any]:
     """Execute a wash-trade-safe RTH house-money pyramid tranche with pooled monotonic stops.
 
@@ -17387,6 +17412,7 @@ def execute_house_money_pyramid_tranche(
         unprotected_shares_count=unprotected_shares_count,
         entry_hold_held=entry_hold_held,
         check_spread=True,
+        regime_known=regime_known,
     )
     if pre_reason is not None:
         return _blocked(pre_reason, touch_cooldown=pre_reason != "PYRAMID_COOLDOWN_ACTIVE")
@@ -18392,6 +18418,12 @@ def _merge_guard_runtime_state(
         guard.trigger_cause = prev.trigger_cause
     guard.gain_protect_counted = bool(guard.gain_protect_counted or prev.gain_protect_counted)
     guard.peak_reverse_armed = bool(guard.peak_reverse_armed or prev.peak_reverse_armed)
+    if guard.regime_flip_flatten and not prev.reverse_flatten:
+        # Item 1645: this process has withdrawn the flip, and that write did not reach the ledger.
+        # A stop breach since then keeps its trigger.
+        if prev.triggered:
+            guard.trigger_cause = prev.trigger_cause
+        _withdraw_regime_flip_flatten(guard)
     guard.reverse_flatten = bool(guard.reverse_flatten or prev.reverse_flatten)
     if guard.reverse_candidate is None and prev.reverse_candidate is not None:
         guard.reverse_candidate = dict(prev.reverse_candidate)
@@ -18761,8 +18793,10 @@ def _merge_guard_runtime_state(
     guard.regime_flip_generations = int(prev.regime_flip_generations)
     guard.regime_flip_since = prev.regime_flip_since
     guard.regime_flip_flatten = bool(prev.regime_flip_flatten)
+    guard.regime_flip_scan = prev.regime_flip_scan
     guard.regime_flip_known = prev.regime_flip_known
     guard.regime_flip_unknown = prev.regime_flip_unknown
+    guard.regime_flip_exit_only = prev.regime_flip_exit_only
     guard.trigger_cause = prev.trigger_cause
     if not guard.entry_origin and prev.entry_origin:
         guard.entry_origin = prev.entry_origin
@@ -20717,6 +20751,15 @@ def reconcile_closed_guards_for_reverse_and_reentry(
                 prev_guard.lane.account,
                 sym,
             )
+            continue
+        own_climax = prev_guard.peak_reverse_armed and prev_guard.trigger_cause != "REVERSE_FLATTEN"
+        if prev_guard.regime_flip_exit_only and not own_climax:
+            # Item 1645: the opposite leg would be a new position, and that needs a flip that
+            # stood in scans with a known regime alone, or a climax whose own stop closed it.
+            counters = prev_guard.lane.counters
+            key = "reverse_not_queued_regime_unknown_total"
+            counters[key] = counters.get(key, 0) + 1
+            LOG.warning("%s on %s %s", key, prev_guard.lane.account, sym)
             continue
         prev_guard.lane.assert_integrity()
         is_live_lane = prev_guard.lane.environment == "LIVE"
@@ -26053,6 +26096,7 @@ def run_execution(
                             live_evidence_hold=live_add_hold if is_live else None,
                             ssr_active=(True if ssr_ledger_state["corrupt"] else None),
                             ssr_active_symbols=ssr_active_symbols,
+                            regime_known=_regime_known(cached_scan_doc),
                         )
                         if tranche and tranche.get("protection_pending"):
                             reconcile_requested.set()
