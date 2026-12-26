@@ -1802,7 +1802,7 @@ def resolve_ecosystem_peers(
         PeerResolutionRecordV1(
             peer_name="SOTA_STARRED_AND_BEYOND_MANIFEST",
             ecosystem_repo="xerj-org/xerj",
-            adr_or_ref="xerj-v1.0.0-rc.105",
+            adr_or_ref="xerj-v1.0.0-rc.107",
             resolution_status="PINNED" if starred_path.is_file() else "PENDING_PR",
             citation_ids=("CIT_XERJ_PIN",),
             resolved_at_utc=ts,
