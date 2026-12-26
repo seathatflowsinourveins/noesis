@@ -57,7 +57,8 @@ research = [
     "edgartools[ai]>=6.0.0",
     "fredapi>=0.5.2",
     "lightgbm>=4.5.0",
-    "mapie>=1.6.0",
+    # 2026-12-20: mapie private regression quantile contract (https://pypi.org/project/MAPIE/1.6.0/), re-open when revalidated on 1.7
+    "mapie>=1.6.0,<1.7",
     "shap>=0.54.0",
     "shapiq>=1.8.0",
     "skchange>=0.18.0",

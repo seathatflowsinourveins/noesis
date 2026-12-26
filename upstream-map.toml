@@ -1691,7 +1691,7 @@ retirement_plan = "Freeze in [self_invention_debt_register]; shrink into <=250-L
 path = "evals/jev_decision_engine.py"
 adr = "ADR-0056"
 status = "frozen_delete_to_add"
-max_loc = 6095
+max_loc = 6084
 replacement_targets = ["mapie", "inspect-ai", "pydantic"]
 retirement_plan = "Freeze at max_loc (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
 

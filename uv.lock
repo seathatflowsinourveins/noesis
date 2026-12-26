@@ -2740,7 +2740,7 @@ research = [
     { name = "edgartools", extras = ["ai"], specifier = ">=6.0.0" },
     { name = "fredapi", specifier = ">=0.5.2" },
     { name = "lightgbm", specifier = ">=4.5.0" },
-    { name = "mapie", specifier = ">=1.6.0" },
+    { name = "mapie", specifier = ">=1.6.0,<1.7" },
     { name = "shap", specifier = ">=0.54.0" },
     { name = "shapiq", specifier = ">=1.8.0" },
     { name = "skchange", specifier = ">=0.18.0" },
