@@ -79,8 +79,12 @@ def _make_stub_scanner() -> tuple[ExtremeMoverScanner, datetime]:
             latest_quote=SimpleNamespace(
                 timestamp=now_utc, bid_price=px * 0.9995, ask_price=px * 1.0005
             ),
-            daily_bar=SimpleNamespace(open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995),
-            previous_daily_bar=SimpleNamespace(close=pc, volume=1_500_000.0),
+            daily_bar=SimpleNamespace(
+                timestamp=now_utc, open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995
+            ),
+            previous_daily_bar=SimpleNamespace(
+                timestamp=now_utc - timedelta(days=1), close=pc, volume=1_500_000.0
+            ),
         )
 
     class _Trading:
@@ -934,9 +938,12 @@ def test_installed_wheel_site_packages_layout_resolves_and_scans_offline(tmp_pat
                 "            timestamp=now_utc, bid_price=px * 0.9995, ask_price=px * 1.0005",
                 "        ),",
                 "        daily_bar=SimpleNamespace(",
-                "            open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995",
+                "            timestamp=now_utc, open=px * 0.99, close=px,",
+                "            volume=dvol, vwap=px * 0.995",
                 "        ),",
-                "        previous_daily_bar=SimpleNamespace(close=pc, volume=1500000.0),",
+                "        previous_daily_bar=SimpleNamespace(",
+                "            timestamp=now_utc - timedelta(days=1), close=pc, volume=1500000.0",
+                "        ),",
                 "    )",
                 "class _Trading:",
                 "    def get_all_assets(self, _req):",

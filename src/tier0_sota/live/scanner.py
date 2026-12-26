@@ -23,7 +23,8 @@ import time
 import weakref
 from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -539,18 +540,101 @@ def _compute_same_session_rvol(
     return early_fallback_rvol if _f(_ga(sess_bars[0], "volume")) > 0 else 0.0
 
 
-def _resolve_prior_close(bars: Sequence[Any], sess: str, fallback_px: float) -> float | None:
-    """Resolve prior-session close from bars, falling back to first bar open or price."""
-    prior_bars = [b for b in bars if _bar_session(b) != sess]
-    if prior_bars:
-        val = _f(_ga(prior_bars[-1], "close"), 0.0)
-        if val > 0.0:
-            return round(val, 4)
-    if bars:
-        first_open = _f(_ga(bars[0], "open"), 0.0)
-        if first_open > 0.0:
-            return round(first_open, 4)
-    return round(fallback_px, 4) if fallback_px > 0.0 else None
+def _session_day(now: datetime) -> date:
+    local = now.astimezone(_NY_TZ)
+    return local.date() + timedelta(days=int(local.hour >= 20))
+
+
+def _daily_bar_date(bar: Any) -> date | None:
+    raw = _ga(bar, "timestamp")
+    stamp = _snapshot_time(raw)
+    return stamp.astimezone(_NY_TZ).date() if stamp else _parse_iso_date_opt(raw)
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionBase:
+    day: date
+    prior: date
+    splits: Mapping[str, Mapping[str, Any]]
+
+    @classmethod
+    def at(cls, now: datetime, splits: Mapping[str, Mapping[str, Any]]) -> _SessionBase:
+        day = _session_day(now)
+        # Do not guess a weekday on calendar failure. Holidays are precisely the
+        # cases in which that guess would admit the wrong close.
+        prior = disc.get_xnys_calendar().date_to_session(
+            (day - timedelta(days=1)).isoformat(), direction="previous"
+        )
+        return cls(day, date(prior.year, prior.month, prior.day), splits)
+
+    def factor(self, symbol: str) -> float:
+        split = self.splits.get(symbol, {})
+        ex = _parse_iso_date_opt(split.get("ex_date"))
+        return _f(split.get("factor")) if ex and self.prior < ex <= self.day else 1.0
+
+    def resolve(self, symbol: str, snapshot: Any) -> tuple[Any, float, float] | None:
+        """Return the dated regular bar, adjusted close and applied split factor."""
+        matches = [
+            bar
+            for bar in (_ga(snapshot, "daily_bar"), _ga(snapshot, "previous_daily_bar"))
+            if _daily_bar_date(bar) == self.prior
+        ]
+        if not matches:
+            return None
+        close = _f(_ga(matches[0], "close"))
+        if close <= 0 or any(_f(_ga(b, "close")) != close for b in matches):
+            return None
+        factor = self.factor(symbol)
+        if factor <= 0 or not math.isfinite(close * factor) or close * factor <= 0:
+            return None
+        return matches[0], close * factor, factor
+
+
+_SESSION_FIELDS = (
+    "prior_close_date",
+    "session_volume",
+    "volume_source",
+    "volume_feeds",
+    "last_session_dollar_vol",
+)
+
+
+def _unknown_move(
+    symbol: str,
+    reason: str,
+    now: datetime,
+    feed: DataFeed,
+    snapshot: Any = None,
+    bars: Sequence[Any] = (),
+) -> dict[str, Any]:
+    """Keep only independently dated observations, never a synthetic side."""
+    trade = _ga(snapshot, "latest_trade")
+    stamp = _snapshot_time(_ga(trade, "timestamp"))
+    day = _session_day(now)
+    px = _f(_ga(trade, "price"))
+    row: dict[str, Any] = {
+        "symbol": symbol,
+        "reason": reason,
+        "prior_close_date": None,
+        "last_price": None,
+        "minute_bar": None,
+        "feed": feed.value,
+        "volume_source": "unknown",
+        "volume_feeds": [feed.value],
+        "session_volume": None,
+    }
+    if stamp and _session_day(stamp) == day and stamp <= now and px > 0:
+        row.update(last_price=px, price_observed_at_utc=stamp.isoformat())
+    bar = bars[-1] if bars else _ga(snapshot, "minute_bar")
+    opened = _snapshot_time(_ga(bar, "timestamp"))
+    if opened and _session_day(opened) == day and opened + timedelta(minutes=1) <= now:
+        values = {
+            k: _safe_finite(_ga(bar, k)) for k in ("open", "high", "low", "close", "volume", "vwap")
+        }
+        row["minute_bar"] = {"timestamp": opened.isoformat(), **values}
+        if row.get("last_price") is None and _f(values["close"]) > 0:
+            row.update(last_price=values["close"], price_observed_at_utc=opened.isoformat())
+    return row
 
 
 def _compute_volume_buildup(bars: Sequence[Any], sess: str) -> tuple[float, int]:
@@ -734,6 +818,7 @@ def resolve_session_market_feed(session: str, ts_utc_ns: int) -> DataFeed:
 
 FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
+_optional_volume = ContextVar("optional_volume", default=False)
 
 
 class ObserverCycle:
@@ -807,6 +892,11 @@ class ObserverCycle:
         # Run after the quota hook, before alpaca-py can enter its fixed retry sleep.
         client._session.hooks["response"].append(self._check_response)
 
+    def _record_request_failure(self, exc: RequestException) -> None:
+        # Optional volume can finish during an unrelated required stage.
+        if not _optional_volume.get():
+            self.failure = exc
+
     def _check_response(self, response: Response, **_ignored: Any) -> None:
         if response.status_code == 404 and _is_alpaca_order_lookup_url(
             str(getattr(response, "url", "") or "")
@@ -819,7 +909,7 @@ class ObserverCycle:
             response.raise_for_status()
         except RequestException as exc:
             response.close()
-            self.failure = exc
+            self._record_request_failure(exc)
             raise
 
 
@@ -868,10 +958,11 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                         if time.monotonic() >= self.cycle.deadline
                         else "Observer response body timed out"
                     )
-                    self.cycle.failure = Timeout(msg)
-                    raise self.cycle.failure from exc
+                    failure = Timeout(msg)
+                    self.cycle._record_request_failure(failure)
+                    raise failure from exc
                 cause = cause.__cause__ or cause.__context__
-            self.cycle.failure = exc
+            self.cycle._record_request_failure(exc)
             raise
 
 
@@ -1067,7 +1158,9 @@ class AlgoTraderPlusBudgeter:
         resp_hooks.append(_on_response)
         return client
 
-    def acquire(self, cost: int = 1, *, stop_event: threading.Event | None = None) -> float:
+    def acquire(
+        self, cost: int = 1, *, stop_event: threading.Event | None = None, optional: bool = False
+    ) -> float:
         """Reserve market data REST capacity, waiting cleanly if quota/429 backoff is active."""
         eff_cost = max(1, int(cost))
         total_waited = 0.0
@@ -1080,6 +1173,11 @@ class AlgoTraderPlusBudgeter:
                 now_wall = self._wall_fn()
                 used = self._prune_window(now_mono)
                 eff_floor = min(self._safety_floor, max(0, self._limit_rpm // 10))
+                if optional and (
+                    now_wall < self._rate_limited_until_s
+                    or min(self._remaining, self._limit_rpm - used) < eff_cost + self._safety_floor
+                ):
+                    raise Timeout("No spare market data quota for optional bars")
                 if now_wall < self._rate_limited_until_s:
                     wait_secs = min(65.0, max(0.005, self._rate_limited_until_s - now_wall))
                 elif (
@@ -1254,7 +1352,7 @@ def select_mode2_leader_mtf50_union(
         sym = str(raw_sym or "").strip().upper()
         if not sym:
             continue
-        dvol = _f(meta.get("dollar_vol"), 0.0)
+        dvol = _f(meta.get("dollar_vol"), _f(meta.get("last_session_dollar_vol")))
         if bool(meta.get("is_large_cap_liquid")) or sym in FLAGSHIP_LIQUID_SYMBOLS:
             leaders_ranked.append((dvol, sym))
         spread = _safe_finite(meta.get("spread_bps"))
@@ -7405,6 +7503,9 @@ class ExtremeMoverScanner:
         default_factory=dict, init=False, repr=False, compare=False
     )
 
+    _volume_requests: dict[DataFeed, Future[dict[str, float]]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
     observer: ObserverCycle | None = None
     observer_account: str | None = None
     # Item 785: execution environment threaded into decisive/quality/feedback gating. `None`
@@ -7781,6 +7882,90 @@ class ExtremeMoverScanner:
                 merged.update(part)
         return attest_closed_historical_1m_bars(merged, now_utc=now_utc, feed=feed)
 
+    def _start_session_volume(
+        self, symbols: Sequence[str], now: datetime
+    ) -> dict[DataFeed, Future[dict[str, float]] | None]:
+        """Fetch completed hours only. The existing minute request covers the tail.
+
+        Publication checks only finished futures. The per-feed guard belongs to this
+        scanner instance, so it cannot coordinate separate runner processes. Python
+        joins in-flight workers at process exit even after shutdown(wait=False).
+        The observer caps connect at 2 s and read inactivity at 5 s per request.
+        Continued data delivery can extend the exit wait beyond both limits.
+        """
+        start = datetime.combine(_session_day(now), datetime.min.time(), _NY_TZ) - timedelta(
+            hours=4
+        )
+        hour = start.astimezone(UTC)
+        windows: dict[DataFeed, list[datetime]] = {}
+        while hour + timedelta(hours=1) <= now:
+            ns = int(hour.timestamp()) * 1_000_000_000
+            feed = resolve_session_market_feed(eng.classify_us_equity_session_et(ns), ns)
+            windows.setdefault(feed, []).append(hour)
+            hour += timedelta(hours=1)
+        dc = self.data_client
+        if not symbols or not windows or dc is None:
+            return {}
+        budget = self._market_data_budgeter()
+
+        def completed(feed: DataFeed, hours: list[datetime]) -> dict[str, float]:
+            # One bounded page per feed. A truncated response is not a total.
+            token = _optional_volume.set(True)
+            try:
+                req = StockBarsRequest(
+                    symbol_or_symbols=list(symbols),
+                    timeframe=TimeFrame.Hour,
+                    start=hours[0],
+                    end=hours[-1] + timedelta(hours=1) - timedelta(seconds=1),
+                    feed=feed,
+                    limit=10_000,
+                )
+                budget.acquire(optional=True)
+                if callable(getattr(dc, "get", None)):
+                    result = dc.get("/stocks/bars", data=req.to_request_fields())
+                    if result.get("next_page_token"):
+                        return {}
+                    data = result.get("bars") or {}
+                else:
+                    result = dc.get_stock_bars(req)
+                    data = _ga(result, "data", result)
+                totals = {}
+                for sym, bars in data.items():
+                    seen: set[datetime] = set()
+                    total = 0.0
+                    for bar in bars:
+                        ts = _parse_utc_iso_opt(_ga(bar, "timestamp", _ga(bar, "t")))
+                        volume = _f(_ga(bar, "volume", _ga(bar, "v")), -1)
+                        if ts is None or ts not in hours or ts in seen or volume < 0:
+                            break
+                        seen.add(ts)
+                        total += volume
+                    else:
+                        if total > 0 and math.isfinite(total):
+                            totals[sym] = total
+                return totals
+            except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError) as exc:
+                LOG.warning("Session volume unavailable for %s (%s)", feed.name, type(exc).__name__)
+                return {}
+            finally:
+                _optional_volume.reset(token)
+
+        # A slow optional response must never join the scan's critical path.
+        pool = ThreadPoolExecutor(max_workers=len(windows))
+        try:
+            launched: dict[DataFeed, Future[dict[str, float]] | None] = {}
+            for feed, hours in windows.items():
+                previous = self._volume_requests.get(feed)
+                if previous is not None and not previous.done():
+                    # No backlog and no reuse of another scan's response.
+                    launched[feed] = None
+                    continue
+                self._volume_requests[feed] = pool.submit(completed, feed, hours)
+                launched[feed] = self._volume_requests[feed]
+            return launched
+        finally:
+            pool.shutdown(wait=False)
+
     def _fetch_regime_warmup_bars(
         self,
         syms: Sequence[str],
@@ -7898,7 +8083,7 @@ class ExtremeMoverScanner:
         cc = self.corp_actions_client
         if cc is None or not hasattr(cc, "get_corporate_actions"):
             return {}
-        ny_date = now_utc.astimezone(_NY_TZ).date()
+        ny_date = _session_day(now_utc)
         ny_day = ny_date.isoformat()
         cache_p = self._resolve_daily_cache_path(
             self.split_cache_path, ".nms_split_factors_cache.json"
@@ -8100,6 +8285,8 @@ class ExtremeMoverScanner:
         realtime: bool = False,
         *,
         max_workers: int = 4,
+        base: _SessionBase | None = None,
+        unknown: dict[str, dict[str, Any]] | None = None,
         qualifying_out: list[dict[str, Any]] | None = None,
         persist_all_market_parquets: bool = False,
     ) -> tuple[
@@ -8140,10 +8327,10 @@ class ExtremeMoverScanner:
 
         syms = list(universe)
         ny_date = now_utc.astimezone(_NY_TZ).date()
-        ny_day = ny_date.isoformat()
         elapsed_frac = _estimate_session_elapsed_fraction(now_utc, sess)
         is_early_close_day = _xnys_rth_close_hm(ny_date) < 960
-        split_factors = self._load_recent_split_factors(now_utc)
+        before_open = sess in {"OVERNIGHT", "PRE_MARKET"}
+        base = base or _SessionBase.at(now_utc, self._load_recent_split_factors(now_utc))
         chunks = [syms[i : i + 1000] for i in range(0, len(syms), 1000)]
         budgeter = self._market_data_budgeter()
         budgeter.attach_to_client(dc)
@@ -8208,16 +8395,16 @@ class ExtremeMoverScanner:
                 lq = _ga(snap, "latest_quote")
                 mb = _ga(snap, "minute_bar")
                 db = _ga(snap, "daily_bar")
-                pdb = _ga(snap, "previous_daily_bar")
+                resolved = base.resolve(sym, snap)
                 px = _f(_ga(lt, "price"), 0.0) if lt is not None else 0.0
                 price_from_trade = px > 0.0
-                if px <= 0.0 and db is not None:
-                    px = _f(_ga(db, "close"), 0.0)
-                prev_close = _f(_ga(pdb, "close"), 0.0) if pdb is not None else 0.0
-                dvol = _f(_ga(db, "volume"), 0.0) if db is not None else 0.0
-                pvol = _f(_ga(pdb, "volume"), 0.0) if pdb is not None else 0.0
-                dopen = _f(_ga(db, "open"), 0.0) if db is not None else 0.0
-                dvwap = _f(_ga(db, "vwap"), 0.0) if db is not None else 0.0
+                today = db if _daily_bar_date(db) == base.day else None
+                if px <= 0.0:
+                    px = _f(_ga(today, "close"))
+                use_daily = not before_open and today is not None
+                dvol = _f(_ga(today, "volume")) if use_daily else 0.0
+                dopen = _f(_ga(today, "open")) if use_daily else 0.0
+                dvwap = _f(_ga(today, "vwap")) if use_daily else 0.0
 
                 bid = _f(_ga(lq, "bid_price"), 0.0) if lq is not None else 0.0
                 ask = _f(_ga(lq, "ask_price"), 0.0) if lq is not None else 0.0
@@ -8254,38 +8441,31 @@ class ExtremeMoverScanner:
                             else _Tick(received)
                         )
                         state.rejected_at = max(state.rejected_at or watermark, watermark)
-                if px <= 0.0 or prev_close <= 0.0:
+                if resolved is None or px <= 0.0:
+                    if unknown is not None:
+                        reason = "NO_VALID_PRIOR_SESSION_CLOSE" if resolved is None else "NO_PRICE"
+                        unknown[sym] = _unknown_move(sym, reason, now_utc, feed, snap)
+                        if resolved:
+                            unknown[sym]["prior_close_date"] = base.prior.isoformat()
                     continue
+                pdb, prev_close, factor = resolved
+                pvol = _f(_ga(pdb, "volume")) / factor
+                split_adjusted = factor != 1.0
+                split_factor = round(factor, 4)
                 mb_time = _snapshot_time(_ga(mb, "timestamp"))
                 db_time = _snapshot_time(_ga(db, "timestamp"))
                 price_time = lt_time if price_from_trade else db_time
-                pdb_ts = _ga(pdb, "timestamp")
-                pdb_time = _snapshot_time(pdb_ts)
-                pdb_day: str | None = None
-                if isinstance(pdb_ts, datetime):
-                    pdb_day = pdb_ts.astimezone(_NY_TZ).date().isoformat()
-                elif isinstance(pdb_ts, date):
-                    pdb_day = pdb_ts.isoformat()
-                elif pdb_time is not None:
-                    pdb_day = pdb_time.astimezone(_NY_TZ).date().isoformat()
-
-                split_adjusted = False
-                split_factor = 1.0
-                split_rec = split_factors.get(sym)
-                if split_rec is not None:
-                    factor = _f(split_rec.get("factor"), 0.0)
-                    ex_day = str(split_rec.get("ex_date") or ny_day)[:10]
-                    if factor > 0.0 and ex_day <= ny_day and (pdb_day is None or pdb_day < ex_day):
-                        prev_close = prev_close * factor
-                        if pvol > 0.0:
-                            pvol = pvol / factor
-                        split_adjusted = True
-                        split_factor = round(factor, 4)
+                pdb_time = _snapshot_time(_ga(pdb, "timestamp"))
+                pdb_day = base.prior.isoformat()
 
                 daily_pct = ((px / prev_close) - 1.0) * 100.0
                 intra_open_pct = (((px / dopen) - 1.0) * 100.0) if dopen > 0.0 else None
                 vwap_dist_pct = (((px / dvwap) - 1.0) * 100.0) if dvwap > 0.0 else None
-                dollar_vol = px * dvol
+                # At discovery time only liquidity is known. Keep it separate
+                # from the session volume retrieved for shortlisted names.
+                if not use_daily:
+                    dvol = pvol
+                dollar_vol = (px if use_daily else prev_close) * dvol
                 is_flagship = sym in FLAGSHIP_LIQUID_SYMBOLS
                 eff_sweep_dvol = max(dollar_vol, prev_close * pvol * 0.25 if pvol > 0.0 else 0.0)
                 is_large_cap_liquid = (
@@ -8341,6 +8521,7 @@ class ExtremeMoverScanner:
                     **state.evidence(received),
                     "px": px,
                     "prev_close": prev_close,
+                    "use_daily": use_daily,
                     "dvol": dvol,
                     "pvol": pvol,
                     "daily_pct": daily_pct,
@@ -8369,6 +8550,10 @@ class ExtremeMoverScanner:
                     observed.setdefault(sym, []).append((lt_time, lq_time, parsed_all[sym], snap))
 
         # Reconcile all priced observations before either signed display or admission.
+        if unknown:
+            for symbol in unknown:
+                parsed_all.pop(symbol, None)
+                observed.pop(symbol, None)
         # A rejection still advances its own watermark above, even if superseded here.
         duplicates: dict[str, list[dict[str, Any]]] = {}
         snap_meta: dict[str, dict[str, Any]] = {}
@@ -8469,6 +8654,7 @@ class ExtremeMoverScanner:
         for sym, rec in parsed_all.items():
             px = float(rec["px"])
             prev_close = float(rec["prev_close"])
+            use_daily = rec["use_daily"]
             dvol = float(rec["dvol"])
             pvol = float(rec["pvol"])
             daily_pct = float(rec["daily_pct"])
@@ -8488,7 +8674,7 @@ class ExtremeMoverScanner:
                 base_vol = pvol
                 rvol_baseline_source = "prev_daily_bar"
 
-            daily_rvol = (dvol / base_vol) if base_vol > 0.0 else 0.0
+            daily_rvol = (dvol / base_vol) if use_daily and base_vol > 0.0 else 0.0
             tod_rvol = (daily_rvol / elapsed_frac) if daily_rvol > 0.0 else 0.0
             landscape_rocket_ok = (
                 px >= 2.0
@@ -8518,6 +8704,11 @@ class ExtremeMoverScanner:
                 "quote_reject_reason": rec["quote_reject_reason"],
                 "order_eligible": False,
                 "as_of_utc": now_utc.isoformat(),
+                "prior_close_date": base.prior.isoformat(),
+                "last_session_dollar_vol": round(prev_close * pvol, 2) if pvol > 0 else None,
+                "volume_source": "daily_bar" if use_daily and dvol > 0 else "unknown",
+                "volume_feeds": [feed.value],
+                "session_volume": dvol if use_daily and dvol > 0 else None,
             }
             snap_meta[sym] = {
                 **admission,
@@ -8527,15 +8718,15 @@ class ExtremeMoverScanner:
                 "prev_close": prev_close,
                 "last_price": px,
                 "daily_change_pct": round(daily_pct, 2),
-                "daily_volume": dvol,
+                "daily_volume": dvol if use_daily else None,
                 "prev_daily_volume": pvol,
                 "adv_20": round(adv20_val, 0) if adv20_val is not None else None,
-                "rvol_baseline_source": rvol_baseline_source,
-                "daily_rvol": round(daily_rvol, 2),
-                "tod_rvol": round(tod_rvol, 2),
+                "rvol_baseline_source": rvol_baseline_source if use_daily else None,
+                "daily_rvol": round(daily_rvol, 2) if use_daily else None,
+                "tod_rvol": round(tod_rvol, 2) if use_daily else None,
                 "tod_rvol_expected_frac": round(elapsed_frac, 4),
                 "is_flagship_liquid": sym in FLAGSHIP_LIQUID_SYMBOLS,
-                "dollar_vol": round(dollar_vol, 2),
+                "dollar_vol": round(dollar_vol, 2) if use_daily else None,
                 "spread_bps": spread_bps,
                 "split_adjusted": split_adjusted,
                 "split_factor": split_factor,
@@ -8599,7 +8790,9 @@ class ExtremeMoverScanner:
                 - spread_penalty
             )
             low_rvol_demoted = (
-                stage in {"PARABOLIC_CLIMAX_SURGE", "ACTIVE_EXTREME_EXPANSION"} and tod_rvol < 1.0
+                use_daily
+                and stage in {"PARABOLIC_CLIMAX_SURGE", "ACTIVE_EXTREME_EXPANSION"}
+                and tod_rvol < 1.0
             )
             row = {
                 **admission,
@@ -8627,18 +8820,18 @@ class ExtremeMoverScanner:
                 "vwap_anchor_kind": "SESSION_VWAP_DAILY_BAR" if dvwap_px is not None else None,
                 "is_true_anchored_vwap": False,
                 "vwap_dist_pct": round(vwap_dist_pct, 2) if vwap_dist_pct is not None else None,
-                "daily_volume": round(dvol, 0),
+                "daily_volume": round(dvol, 0) if use_daily else None,
                 "prev_daily_volume": round(pvol, 0),
                 "adv_20": round(adv20_val, 0) if adv20_val is not None else None,
-                "rvol_baseline_source": rvol_baseline_source,
-                "daily_rvol": round(daily_rvol, 2),
-                "tod_rvol": round(tod_rvol, 2),
+                "rvol_baseline_source": rvol_baseline_source if use_daily else None,
+                "daily_rvol": round(daily_rvol, 2) if use_daily else None,
+                "tod_rvol": round(tod_rvol, 2) if use_daily else None,
                 "tod_rvol_expected_frac": round(elapsed_frac, 4),
                 "is_flagship_liquid": sym in FLAGSHIP_LIQUID_SYMBOLS,
                 "early_ignition_detected": bool(tod_rvol >= 8.0 and abs(daily_pct) >= 2.5),
-                "rvol": round(tod_rvol, 2),
-                "rvol_normalized": round(tod_rvol, 2),
-                "dollar_vol": round(dollar_vol, 2),
+                "rvol": round(tod_rvol, 2) if use_daily else None,
+                "rvol_normalized": round(tod_rvol, 2) if use_daily else None,
+                "dollar_vol": round(dollar_vol, 2) if use_daily else None,
                 "spread_bps": spread_bps,
                 "split_adjusted": split_adjusted,
                 "split_factor": split_factor,
@@ -8729,7 +8922,7 @@ class ExtremeMoverScanner:
             )
         )
         early_candidates.sort(
-            key=lambda r: (-float(r["early_stage_score"]), -float(r["tod_rvol"]), r["symbol"])
+            key=lambda r: (-float(r["early_stage_score"]), -_f(r["tod_rvol"]), r["symbol"])
         )
         top_early_pool: list[dict[str, Any]] = list(early_candidates[:15])
         seen_early = {r["symbol"] for r in top_early_pool}
@@ -8761,7 +8954,7 @@ class ExtremeMoverScanner:
                 merged_early.sort(
                     key=lambda r: (
                         -float(r["early_stage_score"]),
-                        -float(r["tod_rvol"]),
+                        -_f(r["tod_rvol"]),
                         r["symbol"],
                     )
                 )
@@ -8942,8 +9135,10 @@ class ExtremeMoverScanner:
         out.sort(key=lambda r: (-_f(r.get("potential_priority_score"), 0.0), str(r["symbol"])))
         return [r | {"radar_rank": i} for i, r in enumerate(out[: max(0, int(top_n))], 1)]
 
-    def _fetch_prev_closes(self, syms: Sequence[str], feed: DataFeed) -> dict[str, float]:
-        """Fetch official Alpaca previous_daily_bar.close via StockSnapshotRequest."""
+    def _fetch_prev_closes(
+        self, syms: Sequence[str], feed: DataFeed, base: _SessionBase
+    ) -> dict[str, float]:
+        """Fetch the same dated close as the sweep, including for benchmarks."""
         dc = self.data_client
         if dc is None or not syms or not hasattr(dc, "get_stock_snapshot"):
             return {}
@@ -8965,10 +9160,11 @@ class ExtremeMoverScanner:
             if not isinstance(snaps, Mapping):
                 continue
             for sym, snap in snaps.items():
-                pdb = _ga(snap, "previous_daily_bar")
-                pc = _f(_ga(pdb, "close"), 0.0) if pdb is not None else 0.0
-                if pc > 0.0:
-                    out[str(sym).strip().upper()] = pc
+                symbol = str(sym).strip().upper()
+                if isinstance(snap, dict):
+                    snap = _raw_snapshot_fields(snap)
+                if resolved := base.resolve(symbol, snap):
+                    out[symbol] = resolved[1]
         return out
 
     def _resolve_vix_proxy_daily_pct(
@@ -8976,6 +9172,7 @@ class ExtremeMoverScanner:
         sweep_snap_meta: Mapping[str, Mapping[str, Any]],
         feed: DataFeed,
         sess: str,
+        base: _SessionBase,
     ) -> float | None:
         """Resolve causal daily % change for VIXY proxy from sweep metadata or snapshot."""
         vix_meta = sweep_snap_meta.get(VIX_PROXY_SYMBOL) or {}
@@ -8995,13 +9192,15 @@ class ExtremeMoverScanner:
                 )
                 v_sn = v_snaps.get(VIX_PROXY_SYMBOL) if isinstance(v_snaps, Mapping) else None
                 if v_sn is not None:
+                    if isinstance(v_sn, dict):
+                        v_sn = _raw_snapshot_fields(v_sn)
                     v_lt = _ga(v_sn, "latest_trade")
                     v_db = _ga(v_sn, "daily_bar")
-                    v_pdb = _ga(v_sn, "previous_daily_bar")
+                    resolved = base.resolve(VIX_PROXY_SYMBOL, v_sn)
                     v_px = _f(_ga(v_lt, "price"), 0.0) if v_lt is not None else 0.0
-                    if v_px <= 0.0 and v_db is not None:
+                    if v_px <= 0.0 and _daily_bar_date(v_db) == base.day:
                         v_px = _f(_ga(v_db, "close"), 0.0)
-                    v_pc = _f(_ga(v_pdb, "close"), 0.0) if v_pdb is not None else 0.0
+                    v_pc = resolved[1] if resolved else 0.0
                     if v_px > 0.0 and v_pc > 0.0:
                         return round(((v_px / v_pc) - 1.0) * 100.0, 3)
             except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
@@ -9207,6 +9406,10 @@ class ExtremeMoverScanner:
             ),
         )
         feed = resolve_session_market_feed(sess, now_ns)
+        base = _SessionBase.at(
+            now, self._load_recent_split_factors(now) if sess != "CLOSED" else {}
+        )
+        unknown: dict[str, dict[str, Any]] = {}
         full_qualifying_capture: list[dict[str, Any]] = []
         full_market_top, early_stage_top, sweep_summary, sweep_snap_meta = required(
             "sweep",
@@ -9216,9 +9419,29 @@ class ExtremeMoverScanner:
                 feed,
                 now_utc is None,
                 qualifying_out=full_qualifying_capture,
+                base=base,
+                unknown=unknown,
                 persist_all_market_parquets=False,
             ),
         )
+        before_open = sess in {"OVERNIGHT", "PRE_MARKET"}
+        if before_open:
+            # Both movers and most-actives can still describe the last session.
+            # Keep discovery membership only, even for shortlist prioritization.
+            for symbol, candidate in raw_cands.items():
+                observed_row = sweep_snap_meta.get(symbol, {})
+                candidate.update(
+                    price=_f(observed_row.get("last_price")),
+                    volume=0.0,
+                    trade_count=0.0,
+                    move=_f(observed_row.get("daily_change_pct")),
+                )
+                candidate["tags"] = list(
+                    dict.fromkeys(
+                        "alpaca_movers" if tag in {"alpaca_gainers", "alpaca_losers"} else tag
+                        for tag in candidate.get("tags", [])
+                    )
+                )
         raw_count = len(raw_cands)
         admitted_snapshots = sweep_snap_meta
         if self.environment != "LIVE":
@@ -9317,7 +9540,12 @@ class ExtremeMoverScanner:
             f_sym
             for f_sym in FLAGSHIP_LIQUID_SYMBOLS
             if abs(_f((admitted_snapshots.get(f_sym) or {}).get("daily_change_pct"), 0.0)) >= 3.0
-            and _f((admitted_snapshots.get(f_sym) or {}).get("dollar_vol"), 0.0)
+            and _f(
+                (admitted_snapshots.get(f_sym) or {}).get(
+                    "last_session_dollar_vol" if before_open else "dollar_vol"
+                ),
+                0.0,
+            )
             >= self.min_dollar_vol
         }
         landscape_rockets = {
@@ -9333,7 +9561,7 @@ class ExtremeMoverScanner:
             | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
         )
         cands = self._bound_enrichment_candidates(raw_cands, priority_enrichment)
-        if observer and sess != "CLOSED" and not sweep_snap_meta:
+        if observer and sess != "CLOSED" and not sweep_snap_meta and not unknown:
             observer.status["sweep"] = "unavailable"
             raise RuntimeError(f"Required whole-market snapshots unavailable ({feed.name})")
         bars_map, trf_stats = required(
@@ -9368,6 +9596,17 @@ class ExtremeMoverScanner:
                 }
             observer.status["sip"] = "unavailable"
             raise RuntimeError(f"Required {feed.name} bars unavailable")
+        hours = self._start_session_volume(sorted(cands), now) if before_open else {}
+        last_open = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+        if before_open:
+            for symbol, bars in bars_map.items():
+                bars_map[symbol] = [
+                    b
+                    for b in bars
+                    if (stamp := _parse_utc_iso_opt(_ga(b, "timestamp"))) is not None
+                    and _session_day(stamp) == base.day
+                    and stamp <= last_open
+                ]
         # Item 785: upgrade the daily-VWAP proxy to a true causal swing-extreme AVWAP wherever
         # attested CLOSED 1m bars exist; otherwise keep the honest dvwap fallback (False).
         _apply_closed_bar_true_avwap_upgrades(
@@ -9382,10 +9621,20 @@ class ExtremeMoverScanner:
         missing_prev = sorted((set(cands) | set(EQUITY_BENCHMARKS)) - set(prev_closes))
         if missing_prev:
             prev_closes.update(
-                required("previous_closes", lambda: self._fetch_prev_closes(missing_prev, feed))
+                required(
+                    "previous_closes", lambda: self._fetch_prev_closes(missing_prev, feed, base)
+                )
             )
 
-        last_open = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+        for symbol, evidence in unknown.items():
+            if bars := bars_map.get(symbol):
+                bar_row = _unknown_move(symbol, evidence["reason"], now, feed, bars=bars)
+                if bar_row["minute_bar"]:
+                    evidence["minute_bar"] = bar_row["minute_bar"]
+                    if evidence["last_price"] is None:
+                        evidence.update(
+                            bar_row | {"prior_close_date": evidence["prior_close_date"]}
+                        )
 
         def _causal_bm_bars(bm_sym: str) -> list[Any]:
             raw = bars_map.get(bm_sym) or ()
@@ -9520,7 +9769,7 @@ class ExtremeMoverScanner:
             )
 
         vix_proxy_daily_pct = required(
-            "vix", lambda: self._resolve_vix_proxy_daily_pct(sweep_snap_meta, feed, sess)
+            "vix", lambda: self._resolve_vix_proxy_daily_pct(sweep_snap_meta, feed, sess, base)
         )
         raw_intraday_regime = macro_regime
         macro_regime, regime_substate, regime_reason = _reconcile_causal_macro_regime(
@@ -9595,13 +9844,71 @@ class ExtremeMoverScanner:
             if prev_u is None or until_d > prev_u:
                 active_ssr_until[sym_k] = until_d
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
+        completed_hours = [f.result() if f is not None and f.done() else {} for f in hours.values()]
+        feeds = [source.value for source in hours]
+        tail = now.replace(minute=0, second=0, microsecond=0)
+        if feed.value not in feeds and (not feeds or now.minute):
+            feeds.append(feed.value)
+        if before_open:
+            # No same-clock history is available. Do not use daily volume for
+            # pace or substitute a partial total when a feed is unavailable.
+            for symbol in cands:
+                tail_bars = [b for b in bars_map.get(symbol, []) if b.timestamp >= tail]
+                current = [_f(_ga(b, "volume"), -1) for b in tail_bars]
+                total = sum(part.get(symbol, 0.0) for part in completed_hours) + sum(current)
+                known = (
+                    all(symbol in part for part in completed_hours)
+                    and (now.minute == 0 or bool(current))
+                    and len({b.timestamp for b in tail_bars}) == len(current)
+                    and all(v >= 0 for v in current)
+                    and math.isfinite(total)
+                    and total > 0
+                )
+                meta_row = admitted_snapshots.get(symbol)
+                if meta_row is not None:
+                    meta_row.update(
+                        session_volume=total if known else None,
+                        volume_feeds=feeds,
+                        volume_source="session_bars" if known else "unknown",
+                        daily_volume=total if known else None,
+                        dollar_vol=round(total * meta_row["last_price"], 2) if known else None,
+                    )
+                cands[symbol]["volume"] = total if known else 0.0
+            for row in (*full_market_top, *early_stage_top, *full_qualifying_capture):
+                snap_row = admitted_snapshots.get(row["symbol"], {})
+                for key in (
+                    "session_volume",
+                    "volume_source",
+                    "volume_feeds",
+                    "daily_volume",
+                    "dollar_vol",
+                ):
+                    if key in snap_row:
+                        row[key] = snap_row[key]
+        signed = sweep_summary.get("pure_signed_pct_movers", {})
+        for group in ("top_gainers", "top_losers"):
+            for row in signed.get(group, []):
+                facts = sweep_snap_meta.get(row["symbol"], {})
+                row.update({k: facts[k] for k in _SESSION_FIELDS if k in facts})
         scored: list[dict[str, Any]] = []
         for sym, meta in cands.items():
             sb = bars_map.get(sym) or []
             observed = _ga(sb[-1], "timestamp") if sb else None
             bar_close = observed + timedelta(minutes=1) if observed is not None else None
-            px = float(sb[-1].close) if sb else float(meta["price"])
             sm = admitted_snapshots.get(sym) or {}
+            px = _f(_ga(sb[-1], "close")) if sb else _f(meta["price"])
+            if px <= 0 and _f(sm.get("last_price")) > 0:
+                px = _f(sm["last_price"])
+                sb = []
+                bar_close = None
+            prior_close = prev_closes.get(sym)
+            if sym in unknown or prior_close is None or not math.isfinite(px) or px <= 0:
+                if sym not in unknown:
+                    reason = "NO_VALID_PRIOR_SESSION_CLOSE" if not prior_close else "NO_PRICE"
+                    unknown[sym] = _unknown_move(sym, reason, now, feed, bars=sb)
+                    if prior_close:
+                        unknown[sym]["prior_close_date"] = base.prior.isoformat()
+                continue
             if (
                 px < self.min_price
                 and sym not in pins
@@ -9613,22 +9920,23 @@ class ExtremeMoverScanner:
                 if len(sb) >= 2 and float(sb[0].open) > 0
                 else 0.0
             )
-            snap_prev_close = prev_closes.get(sym)
-            daily_mv = (
-                ((px / snap_prev_close) - 1.0) * 100.0
-                if snap_prev_close is not None and snap_prev_close > 0.0 and px > 0.0
-                else None
+            daily_mv = ((px / prior_close) - 1.0) * 100.0
+            is_split_adj = base.factor(sym) != 1.0
+            mv = (
+                meta["move"]
+                if not before_open
+                and (not sm or sm.get("daily_volume") is not None)
+                and not is_split_adj
+                and feed == DataFeed.SIP
+                and abs(meta["move"]) > 0.0
+                else daily_mv
             )
-            is_split_adj = bool(sm.get("split_adjusted", False))
-            if is_split_adj and daily_mv is not None:
-                mv = daily_mv
-            else:
-                mv = (
-                    meta["move"]
-                    if feed == DataFeed.SIP and abs(meta["move"]) > 0.0
-                    else (daily_mv if daily_mv is not None else bmv)
-                )
-            vol = max(float(meta["volume"]), sum(_f(_ga(b, "volume")) for b in sb))
+            minute_volume = sum(_f(_ga(b, "volume")) for b in sb)
+            vol = (
+                (float(meta["volume"]) or minute_volume)
+                if before_open
+                else max(float(meta["volume"]), minute_volume)
+            )
             dollar_vol = px * vol
             snap_rvol = _f(sm.get("tod_rvol"), 0.0)
             same_sess_rvol = _compute_same_session_rvol(sb, sess, early_fallback_rvol=self.min_rvol)
@@ -9636,11 +9944,6 @@ class ExtremeMoverScanner:
                 rvol = snap_rvol
             else:
                 rvol = max(same_sess_rvol, snap_rvol)
-            prior_close = (
-                snap_prev_close
-                if snap_prev_close is not None
-                else _resolve_prior_close(sb, sess, px)
-            )
             bar_sess_match = (
                 bar_close is not None
                 and eng.classify_us_equity_session_et(
@@ -10095,23 +10398,32 @@ class ExtremeMoverScanner:
                     "score": round(sc, 2),
                     "last_price": round(px, 4),
                     "prior_close": prior_close,
+                    "prior_close_date": base.prior.isoformat(),
+                    "last_session_dollar_vol": sm.get("last_session_dollar_vol"),
+                    "session_volume": (meta["volume"] or None)
+                    if before_open
+                    else sm.get("session_volume"),
+                    "volume_source": ("session_bars" if meta["volume"] else "unknown")
+                    if before_open
+                    else sm.get("volume_source", "unknown"),
+                    "volume_feeds": feeds,
                     "ssr_active": ssr_active,
                     "ssr_carried_over_t1": ssr_carried_over_t1,
                     "ssr_active_until_date": ssr_active_until_iso,
                     "annual_borrow_rate": annual_borrow_rate,
                     "session_move_pct": round(mv, 2),
-                    "daily_change_pct": round(daily_mv, 2)
-                    if daily_mv is not None
-                    else round(mv, 2),
+                    "daily_change_pct": round(daily_mv, 2),
                     "intraday_window_pct": round(bmv, 2),
                     "change_pct": round(mv, 2),
-                    "rvol_normalized": round(rvol, 2),
-                    "rvol": round(rvol, 2),
+                    "rvol_normalized": round(rvol, 2) if not before_open or rvol > 0 else None,
+                    "rvol": round(rvol, 2) if not before_open or rvol > 0 else None,
                     "adv_20": sm.get("adv_20"),
-                    "rvol_baseline_source": sm.get("rvol_baseline_source") or "prev_daily_bar",
+                    "rvol_baseline_source": "same_session_minutes"
+                    if before_open
+                    else sm.get("rvol_baseline_source") or "prev_daily_bar",
                     "spread_bps": sm.get("spread_bps"),
                     "split_adjusted": is_split_adj,
-                    "split_factor": _f(sm.get("split_factor"), 1.0),
+                    "split_factor": round(base.factor(sym), 4),
                     "vol_buildup_ratio": round(vol_buildup_ratio, 2),
                     "vol_ramp_bars": vol_ramp_bars,
                     "unusual_volume_buildup": unusual_volume_buildup,
@@ -10159,7 +10471,7 @@ class ExtremeMoverScanner:
                     "technicals": technicals,
                     "early_detection": early_detection,
                     "session_order_presets": session_order_presets,
-                    "dollar_vol": round(dollar_vol, 2),
+                    "dollar_vol": round(dollar_vol, 2) if not before_open or vol > 0 else None,
                     "darkpool_trf_ratio": trf_val,
                     "trf_round_lot_ratio": trf_round_lot_ratio,
                     "trf_block_ratio": trf_block_ratio,
@@ -10517,8 +10829,12 @@ class ExtremeMoverScanner:
                 d_vol_m = _f(r.get("dollar_vol"), 0.0) / 1_000_000.0
                 parts = [
                     f"{d_chg:+.2f}% daily",
-                    f"PaceRVOL {t_rvol:.1f}x",
-                    f"Vol {_f(r.get('daily_volume'), 0.0) / 1_000_000.0:.2f}M (${d_vol_m:.1f}M)",
+                    f"PaceRVOL {t_rvol:.1f}x"
+                    if r.get("tod_rvol") is not None
+                    else "PaceRVOL unknown",
+                    f"Vol {_f(r.get('daily_volume'), 0.0) / 1_000_000.0:.2f}M (${d_vol_m:.1f}M)"
+                    if r.get("daily_volume") is not None
+                    else "Volume unknown",
                     str(r.get("stage") or "EARLY_STAGE_WATCH"),
                     str(r.get("price_tier") or "SMALLCAP_EARLY_1_TO_10"),
                 ]
@@ -10554,14 +10870,24 @@ class ExtremeMoverScanner:
                 paper_feedback_reporting=report_rows,
             )
         )
+        volume_rows = {r["symbol"]: r for r in entries}
         for fh_row in (*first_hint_movers, *unusual_vol_anomalies):
+            facts = volume_rows.get(fh_row["symbol"]) or admitted_snapshots.get(
+                fh_row["symbol"], {}
+            )
+            for key in _SESSION_FIELDS:
+                fh_row[key] = facts.get(key)
+            if before_open:
+                fh_row["tod_rvol"] = None
             fh_row[SCAN_CODE_DIGEST_FIELD] = scan_code_digest
             if not fh_row.get("market_feed_reason"):
                 fh_row["market_feed_reason"] = regime_reason
             if not fh_row.get("ranking_reason"):
                 fh_parts = [
                     f"{_f(fh_row.get('daily_change_pct'), 0.0):+.2f}% daily",
-                    f"ToD-RVOL {_f(fh_row.get('tod_rvol'), 0.0):.2f}x",
+                    "ToD-RVOL unknown"
+                    if before_open
+                    else f"ToD-RVOL {_f(fh_row.get('tod_rvol'), 0.0):.2f}x",
                     f"Triggers:{','.join(fh_row.get('ignition_triggers') or [])}",
                     str(fh_row.get("stage") or "FIRST_HINT_UNUSUAL_VOLUME"),
                     f"Macro:{regime_substate}",
@@ -10788,6 +11114,7 @@ class ExtremeMoverScanner:
                 "max_enrichment_candidates": int(self.max_enrichment_candidates),
             },
             "full_market_sweep_summary": sweep_summary,
+            "unknown_moves": [unknown[s] for s in sorted(unknown)],
             "first_hint_summary": first_hint_summary,
             "first_hint_unusual_volume_movers": first_hint_movers,
             "unusual_volume_anomalies": unusual_vol_anomalies,
@@ -12307,6 +12634,7 @@ def build_grand_market_ranking(
 
         entry_obj: dict[str, Any] = {
             "grand_rank": None,
+            **{k: row[k] for k in _SESSION_FIELDS if k in row},
             **feedback_policy_fields(dec),
             "symbol": sym,
             "tv_symbol": tv_sym,
@@ -12338,7 +12666,9 @@ def build_grand_market_ranking(
             "early_momentum_rocket": is_rocket,
             "lossless_1000rpm_plan": lossless_1000rpm,
             "playback_scarcity": pb_stats,
-            "volume_breakpoint": vol_bp,
+            "volume_breakpoint": (vol_bp | {"tod_rvol": None})
+            if "volume_source" in row and active_session in {"OVERNIGHT", "PRE_MARKET"}
+            else vol_bp,
             "reversal_convergence": rev_conv,
             "auto_leverage_plan": auto_lev,
             "lossless_protection": lossless_prot,
