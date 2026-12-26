@@ -466,6 +466,14 @@ def _replace_bytes(path: Path, data: bytes, *, deadline_ns: int | None = None) -
             temporary.unlink(missing_ok=True)
 
 
+_PUBLISHER_LEDGER_LOCKDOWN = (
+    "SET enable_external_access = false",
+    "SET autoload_known_extensions = false",
+    "SET autoinstall_known_extensions = false",
+    "SET lock_configuration = true",
+)
+
+
 @contextmanager
 def publisher_ledger(out: Path, state: Path) -> Generator[duckdb.DuckDBPyConnection]:
     """Serialize one publisher across output, private durable state, and reconciliation."""
@@ -488,6 +496,8 @@ def publisher_ledger(out: Path, state: Path) -> Generator[duckdb.DuckDBPyConnect
             str(database),
             config={"threads": 1, "temp_directory": str(state / "tv_publisher_ledger.duckdb.tmp")},
         ) as db:
+            for statement in _PUBLISHER_LEDGER_LOCKDOWN:
+                db.execute(statement)
             db.execute(LEDGER_SCHEMA)
             yield db
 
@@ -768,11 +778,13 @@ def _export_snapshot(
         raise ValueError("snapshot clock must advance")
     temp = Path(tempfile.mkdtemp(prefix=f".tmp-{os.getpid()}-", dir=snapshots))
     try:
+        import pyarrow.parquet as pq
+
         tables = {}
         for table in LEDGER_TABLES:
             path = temp / (table + ".parquet")
             relation = db.table(table)
-            relation.write_parquet(str(path))
+            pq.write_table(relation.to_arrow_table(), str(path))
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 os.fsync(stream.fileno())

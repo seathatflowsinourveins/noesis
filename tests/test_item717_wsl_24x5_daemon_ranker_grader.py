@@ -963,6 +963,101 @@ def test_sip_grader_truncated_feed_right_censors_and_flags_shortfall() -> None:
     assert "+5m" in early_outcomes[0].horizon_shortfall
 
 
+def test_sip_grader_xnys_early_close_clamps_dec24_2026_1800z() -> None:
+    """F4 regression (ADR-0064): Dec 24 2026 17:59Z alert never grades an 18:04Z post-close bar."""
+    from datetime import date
+
+    from tier0_sota.engine import us_equity_session_bounds_et
+
+    # XNYS Christmas Eve early close is 13:00 EST == 18:00 UTC (matching engine.py bounds).
+    dec24_alert_ts = datetime(2026, 12, 24, 17, 59, 0, tzinfo=UTC)  # 12:59 EST
+    dec24_expected_close = datetime(2026, 12, 24, 18, 0, 0, tzinfo=UTC)  # 13:00 EST
+    bounds = us_equity_session_bounds_et(date(2026, 12, 24))
+    assert bounds is not None
+    assert bounds.regular_close.astimezone(UTC) == dec24_expected_close
+    assert compute_et_rth_close_utc(dec24_alert_ts) == dec24_expected_close
+
+    # Black Friday 2026-11-27 is also a 13:00 EST (18:00 UTC) NYSE early close.
+    assert compute_et_rth_close_utc(datetime(2026, 11, 27, 17, 0, 0, tzinfo=UTC)) == datetime(
+        2026, 11, 27, 18, 0, 0, tzinfo=UTC
+    )
+
+    alert = SipAlertEvent(
+        case_id="f4_dec24_early_close",
+        symbol="NVDA",
+        alert_ts_utc=dec24_alert_ts,
+        entry_price=Decimal("100.00"),
+        side="LONG",
+    )
+    post_close_bar = SipBar(
+        symbol="NVDA",
+        bar_ts_utc=datetime(2026, 12, 24, 18, 4, 0, tzinfo=UTC),  # 13:04 EST (after 13:00 close!)
+        close=Decimal("101.00"),
+    )
+
+    # Counterexample from Review 08 F4: must NOT grade +100 bps across the 18:00Z early close.
+    outcomes, summary = grade_sip_forward_outcomes(
+        [alert],
+        [post_close_bar],
+        mode="prospective_paper",
+    )
+    row = outcomes[0]
+    assert row.rth_close_utc == dec24_expected_close
+    assert row.fwd_1m_bps is None
+    assert row.fwd_5m_bps is None
+    assert row.fwd_15m_bps is None
+    assert row.fwd_60m_bps is None
+    assert row.fwd_eod_bps is None
+    assert row.rth_clamped_5m is True
+    assert row.mfe_bps is None
+    assert row.counterfactual_exit_reason == "NO_BARS"
+    assert summary.horizon_5m.n_graded == 0
+
+    # When an in-session 18:00Z bar exists alongside 18:04Z, all horizons clamp to 18:00Z (+50 bps).
+    at_close_bar = SipBar(
+        symbol="NVDA",
+        bar_ts_utc=dec24_expected_close,
+        close=Decimal("100.50"),
+    )
+    clamped_outcomes, _ = grade_sip_forward_outcomes(
+        [alert],
+        [at_close_bar, post_close_bar],
+        mode="prospective_paper",
+    )
+    clamped = clamped_outcomes[0]
+    assert clamped.fwd_1m_bps == Decimal("50")
+    assert clamped.fwd_5m_bps == Decimal("50")
+    assert clamped.fwd_15m_bps == Decimal("50")
+    assert clamped.fwd_60m_bps == Decimal("50")
+    assert clamped.fwd_eod_bps == Decimal("50")
+    assert clamped.fwd_5m_bar_ts_utc == dec24_expected_close
+    assert clamped.rth_clamped_5m is True
+    assert clamped.counterfactual_exit_reason == "EOD_CLOSE"
+    assert clamped.counterfactual_exit_ts_utc == dec24_expected_close
+
+    # Christmas Day 2026-12-25 is a full XNYS holiday: zero RTH bars may be graded.
+    xmas_alert = SipAlertEvent(
+        case_id="f4_dec25_holiday",
+        symbol="NVDA",
+        alert_ts_utc=datetime(2026, 12, 25, 15, 0, 0, tzinfo=UTC),
+        entry_price=Decimal("100.00"),
+        side="LONG",
+    )
+    xmas_bar = SipBar(
+        symbol="NVDA",
+        bar_ts_utc=datetime(2026, 12, 25, 15, 5, 0, tzinfo=UTC),
+        close=Decimal("102.00"),
+    )
+    holiday_outcomes, _ = grade_sip_forward_outcomes(
+        [xmas_alert],
+        [xmas_bar],
+        mode="prospective_paper",
+    )
+    assert holiday_outcomes[0].fwd_5m_bps is None
+    assert holiday_outcomes[0].rth_clamped_5m is True
+    assert holiday_outcomes[0].counterfactual_exit_reason == "NO_BARS"
+
+
 def test_durable_batch_grader_counts_real_duplicate_classifier_invocations(tmp_path: Path) -> None:
     """P2-2 & NB-2: Replay has 0 duplicates; forced second recording increments to 2 (1 dup)."""
     from tier0_sota.live import durable_alert_grader as grader_module

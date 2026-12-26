@@ -25,6 +25,8 @@ sibling_error := "changed path is a live supervisor unit sibling or drop-in"
 flags_error := "unit and live-up flags differ"
 execution_error := "LIVE_EXECUTION_ENABLED must be false"
 lacks_error := "policy input lacks the PR comparison data"
+head_tv_evidence_error := "head manifest exit_checklist evidence must not cite TradingView display-only artifacts"
+base_tv_evidence_error := "base manifest exit_checklist evidence must not cite TradingView display-only artifacts"
 
 behind(path) := sprintf("%s: branch is behind main's launcher; update the branch", [path])
 
@@ -328,4 +330,43 @@ test_policy_with_unrelated_justfile_edit_passes if {
 
 test_missing_comparison_fails_closed if {
 	violations(object.remove(current, {"previous_unit"})) == {lacks_error}
+}
+
+tv_display_only_refs := [
+	"alert_after_performance.parquet",
+	"artifacts/alert_after_performance.parquet",
+	"manifests/tv_sota_pack/live_half_auto_tickets.json",
+	"manifests\\tv_sota_pack\\tv_order_presets.json",
+	"tv_half_auto_audit.duckdb",
+	"tv_staged_presets.parquet",
+	"tv_cloud_mcp_sync.json",
+	"TV_PUBLISHER_LEDGER.DUCKDB",
+	"src/tier0_sota/tv/publisher.py",
+	"src/tier0_sota/live/sip_outcome_grader.py",
+]
+
+test_head_manifest_denies_tv_display_only_evidence[ref] if {
+	some ref in tv_display_only_refs
+	item0 := object.union(e2e.exit_checklist[0], {
+		"passed": true,
+		"evidence": [{"kind": "artifact", "ref": ref, "sha256": crypto.sha256("obs")}],
+	})
+	head := object.union(e2e, {"exit_checklist": array.concat([item0], array.slice(e2e.exit_checklist, 1, 4))})
+	violations(object.union(current, {"head_manifest": head, "changed_paths": [policy.manifest_path]})) == {manifest_error, head_tv_evidence_error}
+}
+
+test_base_manifest_denies_tv_display_only_evidence_for_sizing[ref] if {
+	some ref in tv_display_only_refs
+	item0 := object.union(ready.exit_checklist[0], {
+		"passed": true,
+		"evidence": [{"kind": "artifact", "ref": ref, "sha256": crypto.sha256("obs")}],
+	})
+	bad_base := object.union(ready, {"exit_checklist": array.concat([item0], array.slice(ready.exit_checklist, 1, 4))})
+	violations(object.union(exit_pr, {"base_manifest": bad_base})) == {base_error, base_tv_evidence_error}
+}
+
+test_head_manifest_f1_counterexample_alert_after_performance_denied if {
+	obs_ref := [{"kind": "artifact", "ref": "alert_after_performance.parquet", "sha256": crypto.sha256("f1-counterexample")}]
+	head := object.union(ready, {"exit_checklist": checklist(true, obs_ref)})
+	violations(object.union(current, {"head_manifest": head, "changed_paths": [policy.manifest_path]})) == {manifest_error, head_tv_evidence_error}
 }

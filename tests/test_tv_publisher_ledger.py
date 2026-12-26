@@ -295,3 +295,32 @@ def test_skipped_alert_keeps_independent_display_receipts(tmp_path, monkeypatch)
         names = {r[0] for r in db.execute("SELECT output FROM tv_publication_receipts").fetchall()}
     assert names == {publisher.META_FILE, publisher.WATCH_FILE, publisher.PAYLOAD_FILE}
     assert not (out / publisher.ALERT_FILE).exists()
+
+
+def test_publisher_ledger_enforces_duckdb_external_access_lockdown(tmp_path):
+    """F8 regression (ADR-0064): publisher_ledger locks DuckDB config and disables external I/O."""
+    out, state = tmp_path / "out", tmp_path / "state"
+    for path in (out, state):
+        path.mkdir(mode=0o700)
+    probe_parquet = tmp_path / "external_probe.parquet"
+    with duckdb.connect(":memory:") as writer:
+        writer.sql("SELECT 1 AS x").write_parquet(str(probe_parquet))
+
+    with publisher.publisher_ledger(out, state) as db:
+        assert db.execute("SELECT current_setting('enable_external_access')").fetchall() == [
+            (False,)
+        ]
+        assert db.execute("SELECT current_setting('autoload_known_extensions')").fetchall() == [
+            (False,)
+        ]
+        assert db.execute("SELECT current_setting('autoinstall_known_extensions')").fetchall() == [
+            (False,)
+        ]
+        assert db.execute("SELECT current_setting('lock_configuration')").fetchall() == [(True,)]
+        with pytest.raises(duckdb.Error):
+            db.execute("SET enable_external_access = true")
+        with pytest.raises(duckdb.PermissionException):
+            db.execute("SELECT * FROM read_parquet(?)", [str(probe_parquet)]).fetchall()
+        # Atomic snapshot export still works via Arrow/pyarrow without reopening DuckDB FS access.
+        publisher._export_snapshot(db, state)
+        assert len(list((state / "snapshots").iterdir())) == 1

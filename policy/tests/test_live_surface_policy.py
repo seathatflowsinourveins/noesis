@@ -746,6 +746,50 @@ def test_value_only_stale_branch(tmp_path: Path) -> None:
     assert evaluate(tmp_path, base, FILES, previous=FILES) == expected
 
 
+def test_tv_display_only_evidence_denied_on_head_and_base(tmp_path: Path) -> None:
+    """F1 regression (ADR-0064): reject alert_after_performance.parquet on head & base manifests."""
+    import hashlib
+
+    obs_ev = {
+        "kind": "artifact",
+        "ref": "alert_after_performance.parquet",
+        "sha256": hashlib.sha256(b"f1-obs-evidence").hexdigest(),
+    }
+    head_doc = json.loads(FILES["manifest"])
+    head_doc["exit_checklist"][0]["passed"] = True
+    head_doc["exit_checklist"][0]["evidence"] = [obs_ev]
+    head = FILES | {"manifest": json.dumps(head_doc)}
+    head_dir = tmp_path / "head"
+    head_dir.mkdir()
+    assert evaluate(head_dir, FILES, head, paths=(MANIFEST,)) == sorted(
+        [
+            MANIFEST_ERROR,
+            "head manifest exit_checklist evidence must not cite "
+            "TradingView display-only artifacts",
+        ]
+    )
+
+    base, promoted = promotion(FILES)
+    bad_base_doc = json.loads(base["manifest"])
+    bad_base_doc["exit_checklist"][0]["evidence"] = [obs_ev]
+    bad_base = base | {"manifest": json.dumps(bad_base_doc)}
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    assert evaluate(
+        base_dir,
+        bad_base,
+        promoted,
+        previous=base,
+        paths=(UNIT, "justfile", MANIFEST),
+    ) == sorted(
+        [
+            "base manifest exit_checklist evidence must not cite "
+            "TradingView display-only artifacts",
+            "sizing requires all four evidenced checklist items to have passed on the base commit",
+        ]
+    )
+
+
 SURFACE_FILES = ["unit", "justfile"]
 PARAMETERS = {
     "test_guard_requires_a_deny_set": (("rule", "code"), GUARD_CASES),

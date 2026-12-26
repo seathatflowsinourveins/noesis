@@ -126,12 +126,24 @@ valid_evidence_digest(e) if {
 	regex.match(`^[0-9a-f]{64}$`, e.sha256)
 }
 
+# TradingView display-only and observational after-alert artifacts or modules may never
+# satisfy execution promotion evidence on either head_manifest or base_manifest (ADR-0050,
+# ADR-0051, ADR-0064).
+tv_display_only_ref_pattern := `(?i)(?:^|[^a-z0-9])(?:alert_after_performance|after_alert_performance|tv_sota_pack|tv_half_auto_audit|tv_staged_presets|live_half_auto_tickets|tv_order_presets|tv_cloud_mcp_sync|tv_mcp_sync_receipt|tv_publisher_ledger|tv_diagnostics_receipt|subminute_alert_receipts|tv_engine_coordination_manifest|tv_compounding_manifest|tv_layout_blueprints|tv_alert_and_screener_blueprints|tv_watchlist_sync_payload|finos_tv_cockpit|tier0_sota_tv_[a-z0-9_]*|tier0_pure_upstream_sota_24x5|sip_outcome_grader|durable_alert_grader|after_alert_manifest|alert_after_manifest|observational_display_only|tv_display_only)(?:[^a-z0-9]|$)|(?i)(?:^|[\\/])tier0_sota[\\/]tv(?:[\\/]|$)`
+
+tv_display_only_evidence(e) if {
+	is_object(e)
+	is_string(e.ref)
+	regex.match(tv_display_only_ref_pattern, e.ref)
+}
+
 valid_evidence(e) if {
 	is_object(e)
 	object.keys(e) - {"kind", "ref", "sha256"} == set()
 	e.kind in {"test", "artifact", "commit", "mlflow_run"}
 	is_string(e.ref)
 	count(e.ref) >= 3
+	not tv_display_only_evidence(e)
 	valid_evidence_digest(e)
 }
 
@@ -197,6 +209,19 @@ stage_matches(m) if {
 
 deny contains "head manifest schema, checklist, stage, quantity or launch_flags disagrees with the launch state" if {
 	not manifest_valid(input.head_manifest, unit_flags)
+}
+
+deny contains "head manifest exit_checklist evidence must not cite TradingView display-only artifacts" if {
+	some item in input.head_manifest.exit_checklist
+	some e in item.evidence
+	tv_display_only_evidence(e)
+}
+
+deny contains "base manifest exit_checklist evidence must not cite TradingView display-only artifacts" if {
+	sizing_on(unit_flags)
+	some item in input.base_manifest.exit_checklist
+	some e in item.evidence
+	tv_display_only_evidence(e)
 }
 
 # previous_* come from the merge base for attributing changes to this PR.

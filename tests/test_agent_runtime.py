@@ -36,6 +36,28 @@ TV_DENIED_TOOLS = (
     "mcp__tradingview__close_paper_positions",
     "mcp__tradingview__update_paper_position_brackets",
 )
+# Complete 12 official TradingView Cloud MCP Paper Trading tools (7 write + 5 read-only;
+# verified from https://www.tradingview.com/mcp/docs/ per ADR-0064 / Review 08 F5).
+TV_OFFICIAL_PAPER_TRADING_TOOLS = (
+    "mcp__tradingview__initiate_paper_account",
+    "mcp__tradingview__create_paper_account",
+    "mcp__tradingview__place_paper_order",
+    "mcp__tradingview__modify_paper_order",
+    "mcp__tradingview__cancel_paper_orders",
+    "mcp__tradingview__close_paper_positions",
+    "mcp__tradingview__update_paper_position_brackets",
+    "mcp__tradingview__list_paper_accounts",
+    "mcp__tradingview__get_paper_account_summary",
+    "mcp__tradingview__list_paper_orders",
+    "mcp__tradingview__list_paper_positions",
+    "mcp__tradingview__list_paper_trades",
+)
+TV_SPECIALIST_DENIED_TOOLS = (
+    "mcp__tradingview__delete_watchlist",
+    "mcp__tradingview__remove_from_watchlist",
+    "mcp__tradingview__delete_alert",
+    *TV_OFFICIAL_PAPER_TRADING_TOOLS,
+)
 
 # Roles whose job is to read and report. Read-only holds by the `tools` allowlist: Claude Code
 # ignores a subagent's `permissionMode` under a bypassPermissions, acceptEdits or auto parent,
@@ -1026,11 +1048,14 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     assert research_doc["pinescript-mcp"] == pine_srv
 
     denied = set(TV_DENIED_TOOLS)
+    all_specialist_denied = set(TV_SPECIALIST_DENIED_TOOLS)
+    assert len(TV_OFFICIAL_PAPER_TRADING_TOOLS) == 12
+    assert len(all_specialist_denied) == 15
     tv_role = _frontmatter(AGENTS_DIR / "tv-pine-specialist.md")
     allowed = set(_tool_list(tv_role["tools"]))
     assert "mcp__tradingview__*" in allowed
-    assert denied.isdisjoint(allowed)
-    assert denied | {"Agent"} <= set(_tool_list(tv_role["disallowedTools"]))
+    assert all_specialist_denied.isdisjoint(allowed)
+    assert all_specialist_denied | {"Agent"} <= set(_tool_list(tv_role["disallowedTools"]))
 
     codex = tomllib.loads(
         (REPO_ROOT / ".codex/agents/tv-pine-specialist.toml").read_text(encoding="utf-8")
@@ -1039,8 +1064,11 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     opencode = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     permissions = opencode["agents"]["tv-pine-specialist"]["permissions"]
     adr = (REPO_ROOT / "docs/adr/ADR-0027.md").read_text(encoding="utf-8")
+    adr64 = (REPO_ROOT / "docs/adr/ADR-0064.md").read_text(encoding="utf-8")
     for tool in denied:
-        assert tool in codex["developer_instructions"] and tool in omp and tool in adr
+        assert tool in adr
+    for tool in all_specialist_denied:
+        assert tool in codex["developer_instructions"] and tool in omp and tool in adr64
         action = tool.removeprefix("mcp__").replace("__", "_", 1)
         assert {"action": action, "resource": "*", "effect": "deny"} in permissions
 

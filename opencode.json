@@ -385,7 +385,32 @@
           "effect": "deny"
         },
         {
+          "action": "tradingview_get_paper_account_summary",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
           "action": "tradingview_initiate_paper_account",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_list_paper_accounts",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_list_paper_orders",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_list_paper_positions",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "tradingview_list_paper_trades",
           "resource": "*",
           "effect": "deny"
         },

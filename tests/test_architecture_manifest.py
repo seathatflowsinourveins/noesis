@@ -172,11 +172,12 @@ EXPECTED_RULE_IDS = {
     "single-live-broker-client-site",
     "no-handrolled-vwap-or-true-range-loop",
     "no-vendored-skill-script-execution",
+    "no-tv-display-grader-import-in-execution",
 }
 
 
 def _matches_rule_inventory(ids: list[str]) -> bool:
-    return len(ids) == 30 and set(ids) == EXPECTED_RULE_IDS
+    return len(ids) == 31 and set(ids) == EXPECTED_RULE_IDS
 
 
 def test_rule_inventory_rejects_missing_duplicate_and_substitute() -> None:

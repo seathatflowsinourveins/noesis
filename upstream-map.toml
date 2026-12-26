@@ -102,6 +102,10 @@ tv_ecosystem_firewall = [
   { repo = "Mathieu2301/TradingView-API", license = "ISC", reason = "Undocumented TradingView WebSocket/page scraping violating ToU" },
   { repo = "mnwato/tradingview-scraper", license = "MIT", reason = "Undocumented TradingView web scraping violating ToU" },
   { repo = "atilaahmettaner/tradingview-mcp", license = "MIT", reason = "Unofficial TradingView MCP relying on banned CDP (:9223) or undocumented scraping" },
+  { repo = "atilaahmettaner/tradingmcp", license = "MIT", reason = "Renamed unofficial tradingview-mcp bundling legacy openclaw/, mcp<2, and prior CDP (:9223) / scraping lineage" },
+  { repo = "AnalyzerREST/python-tradingview-ta", license = "MIT", reason = "Archived (>2.7y stale) TradingView scanner scraper violating ToU §§3 & 12; use alpacahq/alpaca-py" },
+  { repo = "paulieb89/pinescript-mcp (runtime-server==0.7.7)", license = "MIT", reason = "Runtime server hard-pins vulnerable mcp==1.26.0, fastmcp==3.3.0, starlette==0.52.1 (GHSA-jpw9-pfvf-9f58, GHSA-7xgj-8392-5q4r, GHSA-82w8-qh3p-5jfq); bar runtime in CI/uv.lock while retaining verbatim static MIT pine_v6_functions.json at tests/tv_pack_fixtures.py:105" },
+  { repo = "PyneSys/pynecore", license = "Apache-2.0", reason = "Proprietary pynesys.io cloud compiler SaaS dependency overlapping NautilusTrader v2 L3 single-engine parity" },
   { repo = "louisnw01/lightweight-charts-python", license = "MIT", reason = "Desktop WebView/PyQt wrapper overlapping hosted L10 FINOS/OpenBB + tradingview/lightweight-charts v5" },
   { repo = "proprietary-tv-webhook-relays", license = "Proprietary-SaaS", reason = "External cloud relays (TradersPost/3Commas/CrossTrade/PickMyTrade/Autoview) violate SPDX OSI, loopback-only & semi_auto_confirmed=false" },
 ]

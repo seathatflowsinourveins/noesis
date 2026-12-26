@@ -16,14 +16,14 @@ message: Hard-refused live broker endpoint or live port/mode call inside product
 rule:
   any:
     - { kind: string_content, regex: '(?i)(?:^|//|[^a-z0-9.-])api\.alpaca\.markets' }
-    - { kind: string_content, regex: '(?i)(?:(?:https?|wss?|tcp)://[^\s"''`]*?:|(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):|^:|--port=)(?:4001|7496|8798|8796)\b' }
-    - all: [{ kind: string }, { has: { kind: string_content, regex: '^(?:4001|7496|8798|8796)$', stopBy: end } }, { follows: { kind: string, has: { kind: string_content, regex: '^--port$', stopBy: end }, stopBy: end } }]
-    - { kind: keyword_argument, regex: '(?i)^(?:[A-Za-z0-9_]*_)?port\s*=\s*(?:["'']?(?:4001|7496|8798|8796)["'']?|int\(["'']?(?:4001|7496|8798|8796)["'']?\))$' }
+    - { kind: string_content, regex: '(?i)(?:(?:https?|wss?|tcp)://[^\s"''`]*?:|(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):|^:|--port=)(?:4001|7496|8798|8796|9223)\b' }
+    - all: [{ kind: string }, { has: { kind: string_content, regex: '^(?:4001|7496|8798|8796|9223)$', stopBy: end } }, { follows: { kind: string, has: { kind: string_content, regex: '^--port$', stopBy: end }, stopBy: end } }]
+    - { kind: keyword_argument, regex: '(?i)^(?:[A-Za-z0-9_]*_)?port\s*=\s*(?:["'']?(?:4001|7496|8798|8796|9223)["'']?|int\(["'']?(?:4001|7496|8798|8796|9223)["'']?\))$' }
     - all: [{ kind: keyword_argument, regex: '(?i)^(?:paper|paper_mode|is_paper|paper_trading)\s*=\s*(?:False|0)$' }, { not: { inside: { kind: function_definition, stopBy: end, has: { field: name, regex: '^build_alpaca_live_clients$' } } } }]
     - all: [{ kind: keyword_argument }, { has: { field: name, regex: '(?i)^paper$' } }, { not: { has: { field: value, kind: 'true' } } }, { not: { inside: { kind: function_definition, stopBy: end, has: { field: name, regex: '^build_alpaca_live_clients$' } } } }]
-    - all: [{ kind: assignment }, { not: { regex: '^FORBIDDEN_' } }, { regex: '(?i)(?:(?:[A-Za-z0-9_]*_)?port["'']?\]?\s*=\s*(?:["'']?(?:4001|7496|8798|8796)["'']?|int\(["'']?(?:4001|7496|8798|8796)["'']?\))|(?:paper|paper_mode|is_paper|paper_trading)["'']?\]?\s*=\s*(?:False|0))$' }]
-    - { kind: pair, regex: '(?i)^["''](?:(?:[A-Za-z0-9_]*_)?port["'']\s*:\s*(?:["'']?(?:4001|7496|8798|8796)["'']?|int\(["'']?(?:4001|7496|8798|8796)["'']?\))|(?:paper|paper_mode|is_paper|paper_trading)["'']\s*:\s*(?:False|0))$' }
-    - { kind: call, regex: '(?i)(?:setdefault|setattr|__setattr__)\s*\([^)]*(?:port["'']\s*,\s*["'']?(?:4001|7496|8798|8796)["'']?|(?:paper|paper_mode|is_paper|paper_trading)["'']\s*,\s*(?:False|0))' }
+    - all: [{ kind: assignment }, { not: { regex: '^FORBIDDEN_' } }, { regex: '(?i)(?:(?:[A-Za-z0-9_]*_)?port["'']?\]?\s*=\s*(?:["'']?(?:4001|7496|8798|8796|9223)["'']?|int\(["'']?(?:4001|7496|8798|8796|9223)["'']?\))|(?:paper|paper_mode|is_paper|paper_trading)["'']?\]?\s*=\s*(?:False|0))$' }]
+    - { kind: pair, regex: '(?i)^["''](?:(?:[A-Za-z0-9_]*_)?port["'']\s*:\s*(?:["'']?(?:4001|7496|8798|8796|9223)["'']?|int\(["'']?(?:4001|7496|8798|8796|9223)["'']?\))|(?:paper|paper_mode|is_paper|paper_trading)["'']\s*:\s*(?:False|0))$' }
+    - { kind: call, regex: '(?i)(?:setdefault|setattr|__setattr__)\s*\([^)]*(?:port["'']\s*,\s*["'']?(?:4001|7496|8798|8796|9223)["'']?|(?:paper|paper_mode|is_paper|paper_trading)["'']\s*,\s*(?:False|0))' }
 files: [src/**/*.py, scripts/**/*.py]
 ---
 id: no-custom-dashboard-server
@@ -378,3 +378,62 @@ files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 rule:
   kind: string
   regex: '\.claude/skills/.*\.(?:py|sh|bash|zsh|js|mjs|cjs|rb|pl|ps1)\b'
+---
+# L11-T3 (ADR-0051 / ADR-0064): Observational display-alert graders and TradingView display
+# publisher/audit modules must never be imported into execution, paper-farm, runner, merit,
+# engine, or risk modules; preserves only the ADR-0051:67 shared ranking-gate helper imports
+# from after_alert_manifest at paper_farm.py:4754-4761.
+id: no-tv-display-grader-import-in-execution
+language: python
+severity: error
+message: Observational display-alert graders, TV display publisher/audit modules, and non-ranking after_alert_manifest symbols must never be imported into execution, paper, runner, merit, engine, or risk modules (ADR-0051 / ADR-0064).
+files:
+  - src/tier0_sota/live/execution.py
+  - src/tier0_sota/live/merit.py
+  - src/tier0_sota/live/paper_farm.py
+  - src/tier0_sota/live/runner.py
+  - src/tier0_sota/live/ibkr_submitter.py
+  - src/tier0_sota/engine.py
+  - src/tier0_sota/risk.py
+rule:
+  any:
+    - kind: import_statement
+      regex: '\b(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|tier0_sota\.tv\.(?:publisher|audit_status))\b'
+    - all:
+        - kind: import_from_statement
+        - has:
+            field: module_name
+            regex: '(?:^|\.)(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|tv\.(?:publisher|audit_status))$'
+    - all:
+        - kind: import_from_statement
+        - has:
+            field: module_name
+            regex: '(?:^|\.)(?:live|tv)$|^\.+$'
+        - has:
+            field: name
+            regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status)\b'
+    - all:
+        - kind: import_from_statement
+        - has:
+            field: module_name
+            regex: '(?:^|\.)after_alert_manifest$'
+        - any:
+            - has: { kind: wildcard_import }
+            - has:
+                field: name
+                not:
+                  any:
+                    - { kind: dotted_name, regex: '^(?:UNIFIED_GATE_COLLECTION_KEYS|_normalize_disarm_reasons|_parse_strict_utc_iso|_validate_doc_temporal_bounds|evaluate_shared_ranking_gate_unified|parse_shared_ranking_gate_result)$' }
+                    - all:
+                        - kind: aliased_import
+                        - has:
+                            field: name
+                            kind: dotted_name
+                            regex: '^(?:UNIFIED_GATE_COLLECTION_KEYS|_normalize_disarm_reasons|_parse_strict_utc_iso|_validate_doc_temporal_bounds|evaluate_shared_ranking_gate_unified|parse_shared_ranking_gate_result)$'
+    - all:
+        - kind: call
+        - regex: '(?:import_module|__import__)'
+        - has:
+            kind: string_content
+            regex: '(?:^|\.)(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|tv\.(?:publisher|audit_status))(?:\.|$)'
+            stopBy: end

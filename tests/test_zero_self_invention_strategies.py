@@ -281,3 +281,127 @@ def test_no_llm_on_execution_hot_path_covers_live_and_dbos(tmp_path: Path) -> No
         *(("execution.py", len(approved_lines) + i) for i in range(len(rejected_lines))),
         ("ibkr_submitter.py", 0),
     }
+
+
+def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
+    tmp_path: Path,
+) -> None:
+    """F2 regression (ADR-0064): block observational grader/TV imports while preserving ADR-0051."""
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    shutil.copy(REPO_ROOT / "rules/zero_self_invention.yml", rules)
+    (tmp_path / "sgconfig.yml").write_text("ruleDirs: [rules]\n")
+    live_dir = tmp_path / "src/tier0_sota/live"
+    live_dir.mkdir(parents=True)
+
+    approved_paper_farm = [
+        "from tier0_sota.live.after_alert_manifest import (",
+        "    UNIFIED_GATE_COLLECTION_KEYS,",
+        "    _normalize_disarm_reasons,",
+        "    _parse_strict_utc_iso,",
+        "    _validate_doc_temporal_bounds,",
+        "    evaluate_shared_ranking_gate_unified,",
+        "    parse_shared_ranking_gate_result,",
+        ")",
+    ]
+    rejected_execution = [
+        "from tier0_sota.live.after_alert_manifest import AfterAlertLiveRankRowV1",
+        "from tier0_sota.live.after_alert_manifest import AfterAlertLiveRankRowV1 as Row",
+        "from tier0_sota.live.after_alert_manifest import *",
+        "from .after_alert_manifest import AfterAlertLiveRankRowV1",
+        "import tier0_sota.live.after_alert_manifest",
+        "from tier0_sota.live.sip_outcome_grader import grade_sip_forward_outcomes",
+        "from tier0_sota.live.durable_alert_grader import DurableAlertBatchGrader",
+        "from tier0_sota.live.alert_after_manifest import AlertAfterPerformanceManifest",
+        "from tier0_sota.tv.publisher import publisher_ledger",
+        "from tier0_sota.tv.audit_status import build_tv_audit_status",
+        "importlib.import_module('tier0_sota.live.after_alert_manifest')",
+    ]
+    (live_dir / "paper_farm.py").write_text(
+        "\n".join(
+            [
+                *approved_paper_farm,
+                "from tier0_sota.live.after_alert_manifest import AfterAlertLiveRankRowV1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (live_dir / "execution.py").write_text("\n".join(rejected_execution) + "\n", encoding="utf-8")
+    (live_dir / "runner.py").write_text(
+        "from tier0_sota.live.sip_outcome_grader import compute_et_rth_close_utc\n"
+        "CDP_URL = 'http://127.0.0.1:9223'\n",
+        encoding="utf-8",
+    )
+
+    binary = shutil.which("ast-grep") or str(REPO_ROOT / ".venv/bin/ast-grep")
+    assert Path(binary).exists()
+    proc = subprocess.run(
+        [
+            binary,
+            "scan",
+            "--threads",
+            "1",
+            "--json=compact",
+            "--filter",
+            "^(no-tv-display-grader-import-in-execution|no-live-broker-endpoint)$",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr
+    hits = {
+        (Path(hit["file"]).name, hit["range"]["start"]["line"], hit["ruleId"])
+        for hit in json.loads(proc.stdout)
+    }
+    assert hits == {
+        ("paper_farm.py", len(approved_paper_farm), "no-tv-display-grader-import-in-execution"),
+        *(
+            ("execution.py", idx, "no-tv-display-grader-import-in-execution")
+            for idx in range(len(rejected_execution))
+        ),
+        ("runner.py", 0, "no-tv-display-grader-import-in-execution"),
+        ("runner.py", 1, "no-live-broker-endpoint"),
+    }
+
+
+def test_tv_ecosystem_firewall_merges_l11_t3_rejects_and_preserves_static_catalog() -> None:
+    """F6/F9 regression (ADR-0064): merge TV firewall entries into rules.tv_ecosystem_firewall."""
+    import hashlib
+
+    from tests.tv_pack_fixtures import PINE_V6_FUNCTIONS_JSON
+
+    upstream = _load_upstream_map()
+    rules = upstream["rules"]
+    assert isinstance(rules, dict)
+    assert "tv_ecosystem_firewall_additions" not in rules
+
+    entries = rules.get("tv_ecosystem_firewall", [])
+    assert isinstance(entries, list) and len(entries) >= 21
+    repos = {e["repo"] for e in entries if isinstance(e, dict) and "repo" in e}
+    for required_ban in (
+        "atilaahmettaner/tradingmcp",
+        "AnalyzerREST/python-tradingview-ta",
+        "paulieb89/pinescript-mcp (runtime-server==0.7.7)",
+        "PyneSys/pynecore",
+        "FerroxLabs/tvcontrol",
+        "proprietary-tv-webhook-relays",
+    ):
+        assert required_ban in repos, f"Missing merged TV firewall ban: {required_ban}"
+
+    # Review 08 F9: RelativeValue/3 is committed predecessor; TradersPost/pine-mcp stays watch-only.
+    assert "TradingView/RelativeValue/3" not in repos
+    assert "TradersPost/pine-mcp" not in repos
+
+    for dep_file in ("pyproject.toml", "uv.lock"):
+        text = (REPO_ROOT / dep_file).read_text(encoding="utf-8").lower()
+        for banned_pkg in ("pinescript-mcp", "tradingmcp", "tradingview-ta", "pynecore"):
+            assert banned_pkg not in text, f"Firewalled TV package {banned_pkg} in {dep_file}"
+
+    assert len(PINE_V6_FUNCTIONS_JSON) == 10_508
+    assert (
+        hashlib.sha256(PINE_V6_FUNCTIONS_JSON).hexdigest()
+        == "8173b7b961274e9d5393f7fced16a08b0e81e5f0d4e1d30423c8530dba85ecf9"
+    )

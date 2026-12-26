@@ -4,9 +4,10 @@ Enforces:
 - Strict causality: ONLY SIP bars with `bar_ts_utc > alert_ts_utc` (never `>=`) enter
   forward outcomes, MFE/MAE, counterfactual Rule-612 / 4-tier R-lock simulation, and
   alpha half-life; pre-alert bars in `[-5m, 0)` strictly feed the leakage baseline only.
-- `America/New_York` 16:00:00 RTH clamp per alert's ET trading date (handles both EDT/EST
-  automatically via `zoneinfo.ZoneInfo("America/New_York")`); bars after 16:00 ET or on
-  subsequent trading dates are strictly excluded.
+- `America/New_York` XNYS calendar-aware RTH close clamp (`16:00 ET` regular sessions and
+  authoritative early closes such as `13:00 ET` / `18:00Z` on Dec 24, 2026 via locked
+  `exchange_calendars.get_calendar("XNYS")`, matching `engine.py` session bounds); bars after
+  the day's XNYS RTH close or on non-session/subsequent trading dates are strictly excluded.
 - Full OHLCV + NBBO `spread_bps` bars (`open, high, low, close, volume, spread_bps`) with
   backward-compatible close-only construction.
 - Exact `Decimal` forward returns (`+1m/+5m/+15m/+60m/+EOD`), MFE/MAE bps & elapsed
@@ -26,9 +27,12 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
+from functools import lru_cache
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
 
+import exchange_calendars as xcals
+from exchange_calendars.errors import DateOutOfBounds
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tier0_sota import risk as _risk
@@ -121,12 +125,48 @@ def assert_sip_timestamp_allowed(
     return utc_dt
 
 
+@lru_cache(maxsize=1)
+def _get_xnys_calendar() -> Any:
+    """Return the locked `exchange_calendars` XNYS calendar matching `engine.py`."""
+    return xcals.get_calendar("XNYS")
+
+
+@lru_cache(maxsize=2048)
+def _xnys_rth_close_utc_for_et_date(et_date: date) -> datetime:
+    """Resolve authoritative XNYS RTH close in UTC for an ET calendar date.
+
+    Matches `engine.py`'s XNYS calendar semantics:
+    - Regular XNYS session -> authoritative `session_close` (16:00 ET regular / 13:00 ET early
+      close such as Christmas Eve `2026-12-24T18:00:00+00:00`).
+    - Non-session XNYS day (NYSE holiday or weekend) -> ET midnight (`00:00:00 ET`) so any alert
+      on a closed day satisfies `alert_ts_utc >= rth_close_utc` and grades zero RTH bars.
+    - Date outside the `exchange_calendars` XNYS coverage window -> weekday fallback `16:00 ET`
+      (`RTH_CLOSE_HOUR`), weekend fallback ET midnight.
+    """
+    xnys = _get_xnys_calendar()
+    try:
+        if xnys.first_session.date() <= et_date <= xnys.last_session.date():
+            iso = et_date.isoformat()
+            if not xnys.is_session(iso):
+                return datetime(
+                    et_date.year, et_date.month, et_date.day, 0, 0, 0, tzinfo=NY_TZ
+                ).astimezone(UTC)
+            close_ts = xnys.session_close(iso).to_pydatetime()
+            return close_ts.astimezone(UTC)
+    except DateOutOfBounds:
+        pass
+    if et_date.weekday() < 5:
+        return datetime(
+            et_date.year, et_date.month, et_date.day, RTH_CLOSE_HOUR, 0, 0, tzinfo=NY_TZ
+        ).astimezone(UTC)
+    return datetime(et_date.year, et_date.month, et_date.day, 0, 0, 0, tzinfo=NY_TZ).astimezone(UTC)
+
+
 def compute_et_rth_close_utc(alert_ts_utc: datetime) -> datetime:
-    """Return the `16:00:00 America/New_York` RTH close UTC instant for `alert_ts_utc`'s ET day."""
+    """Return the XNYS calendar-aware RTH close UTC instant for `alert_ts_utc`'s ET day."""
     utc_dt = _ensure_utc(alert_ts_utc, field_name="alert_ts_utc")
     et_dt = utc_dt.astimezone(NY_TZ)
-    rth_close_et = datetime(et_dt.year, et_dt.month, et_dt.day, RTH_CLOSE_HOUR, 0, 0, tzinfo=NY_TZ)
-    return rth_close_et.astimezone(UTC)
+    return _xnys_rth_close_utc_for_et_date(et_dt.date())
 
 
 class SipAlertEvent(BaseModel):
@@ -545,7 +585,7 @@ def _select_causal_eod_bar(
     sorted_bar_ts: Sequence[datetime],
     sorted_bars: Sequence[SipBar],
 ) -> tuple[SipBar | None, bool, bool]:
-    """Select strictly causal bar reaching within 60s of `rth_close_utc` (16:00 ET) for +EOD."""
+    """Select strictly causal bar reaching within 60s of `rth_close_utc` (XNYS close) for +EOD."""
     if alert_ts_utc >= rth_close_utc:
         return None, True, True
 
@@ -910,7 +950,7 @@ def grade_sip_forward_outcomes(
     *,
     mode: PreGateMode = "prewall_pit",
 ) -> tuple[tuple[SipForwardOutcome, ...], SipCohortSummary]:
-    """Grade all alerts against SIP bars with strict causality, ET 16:00 clamp, and PIT seal."""
+    """Grade alerts against SIP bars with strict causality, XNYS RTH close clamp, and PIT seal."""
     if mode not in ("prewall_pit", "prospective_paper"):
         raise ValueError(f"Unsupported SIP grader mode: {mode!r}")
 
