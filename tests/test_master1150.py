@@ -21,7 +21,16 @@ def snapshot(at: datetime, condition: str = "R", symbol: str = "NVDA") -> Snapsh
 
 
 def _snapshot_payload(at: datetime, condition: str = "R") -> dict[str, Any]:
-    daily = {"n": 20, "o": 135, "h": 145, "l": 130, "c": 144, "v": 5000000, "vw": 140, "t": at}
+    daily = {
+        "n": 20,
+        "o": 135,
+        "h": 145,
+        "l": 130,
+        "c": 144,
+        "v": 5000000,
+        "vw": 140,
+        "t": at.replace(hour=15),
+    }
     return {
         "latestQuote": {
             "ap": 144,
@@ -36,7 +45,8 @@ def _snapshot_payload(at: datetime, condition: str = "R") -> dict[str, Any]:
         },
         "latestTrade": {"t": at, "p": 144, "s": 10, "i": 1, "x": "Q", "c": ["@"], "z": "C"},
         "dailyBar": daily,
-        "prevDailyBar": daily | {"c": 131, "v": 1000000},
+        "prevDailyBar": daily
+        | {"t": at.replace(hour=15) - timedelta(days=1), "c": 131, "v": 1000000},
     }
 
 

@@ -560,9 +560,11 @@ def test_scanner_pre_topk_multifeed_fusion_and_conviction_blend(
                 timestamp=now_utc,
             ),
             daily_bar=SimpleNamespace(
-                open=prev_px, high=px, low=prev_px, close=px, volume=500_000.0
+                timestamp=now_utc, open=prev_px, high=px, low=prev_px, close=px, volume=500_000.0
             ),
-            previous_daily_bar=SimpleNamespace(close=prev_px, volume=200_000.0),
+            previous_daily_bar=SimpleNamespace(
+                timestamp=now_utc - timedelta(days=1), close=prev_px, volume=200_000.0
+            ),
         )
 
     class _ScanData:

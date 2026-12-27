@@ -371,7 +371,9 @@ def test_task1_live_calibration_pin_verified_prewall_and_fail_closed(
                         vwap=px * 0.98,
                         timestamp=t0,
                     ),
-                    previous_daily_bar=SimpleNamespace(close=px * 0.95),
+                    previous_daily_bar=SimpleNamespace(
+                        timestamp=t0 - timedelta(days=1), close=px * 0.95
+                    ),
                     minute_bar=SimpleNamespace(
                         open=px * 0.995,
                         high=px * 1.002,

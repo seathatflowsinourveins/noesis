@@ -87,6 +87,7 @@ def _inputs(now: datetime, fixture: bool):
         sym = _sym(i)
         snap_meta[sym] = {
             "symbol": sym,
+            "prev_close": 10.0,
             "last_price": round(0.4 + (i % 211) * 1.37, 2),
             "dollar_vol": float((i % 17) * 1_250_000.0),
             "spread_bps": float(2 + (i % 53)),
