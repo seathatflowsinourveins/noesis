@@ -784,11 +784,16 @@ def _export_snapshot(
         for table in LEDGER_TABLES:
             path = temp / (table + ".parquet")
             relation = db.table(table)
-            pq.write_table(relation.to_arrow_table(), str(path))
+            rows = 0
+            reader = relation.to_arrow_reader(batch_size=8192)
+            with pq.ParquetWriter(str(path), reader.schema) as writer:
+                for batch in reader:
+                    writer.write_batch(batch)
+                    rows += batch.num_rows
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 os.fsync(stream.fileno())
-            tables[table] = {"file": path.name, "rows": len(relation), "sha256": digest}
+            tables[table] = {"file": path.name, "rows": rows, "sha256": digest}
         latest = dict.fromkeys(OUTPUTS)
         latest.update(
             db.execute(

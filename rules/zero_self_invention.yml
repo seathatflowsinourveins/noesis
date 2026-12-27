@@ -16,8 +16,8 @@ message: Hard-refused live broker endpoint or live port/mode call inside product
 rule:
   any:
     - { kind: string_content, regex: '(?i)(?:^|//|[^a-z0-9.-])api\.alpaca\.markets' }
-    - { kind: string_content, regex: '(?i)(?:(?:https?|wss?|tcp)://[^\s"''`]*?:|(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):|^:|--port=)(?:4001|7496|8798|8796|9223)\b' }
-    - all: [{ kind: string }, { has: { kind: string_content, regex: '^(?:4001|7496|8798|8796|9223)$', stopBy: end } }, { follows: { kind: string, has: { kind: string_content, regex: '^--port$', stopBy: end }, stopBy: end } }]
+    - { kind: string_content, regex: '(?i)(?:(?:https?|wss?|tcp)://[^\s"''`]*?:|(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):|^:|--(?:remote-debugging-)?port=)(?:4001|7496|8798|8796|9223)\b' }
+    - all: [{ kind: string }, { has: { kind: string_content, regex: '^(?:4001|7496|8798|8796|9223)$', stopBy: end } }, { follows: { kind: string, has: { kind: string_content, regex: '(?i)^--(?:remote-debugging-)?port$', stopBy: end }, stopBy: end } }]
     - { kind: keyword_argument, regex: '(?i)^(?:[A-Za-z0-9_]*_)?port\s*=\s*(?:["'']?(?:4001|7496|8798|8796|9223)["'']?|int\(["'']?(?:4001|7496|8798|8796|9223)["'']?\))$' }
     - all: [{ kind: keyword_argument, regex: '(?i)^(?:paper|paper_mode|is_paper|paper_trading)\s*=\s*(?:False|0)$' }, { not: { inside: { kind: function_definition, stopBy: end, has: { field: name, regex: '^build_alpaca_live_clients$' } } } }]
     - all: [{ kind: keyword_argument }, { has: { field: name, regex: '(?i)^paper$' } }, { not: { has: { field: value, kind: 'true' } } }, { not: { inside: { kind: function_definition, stopBy: end, has: { field: name, regex: '^build_alpaca_live_clients$' } } } }]
@@ -410,8 +410,17 @@ rule:
             field: module_name
             regex: '(?:^|\.)(?:live|tv)$|^\.+$'
         - has:
-            field: name
-            regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status)\b'
+            any:
+              - all:
+                  - kind: dotted_name
+                  - follows: { any: [{ kind: dotted_name }, { kind: relative_import }], stopBy: end }
+                  - regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status)$'
+              - all:
+                  - kind: aliased_import
+                  - has:
+                      field: name
+                      kind: dotted_name
+                      regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status)$'
     - all:
         - kind: import_from_statement
         - has:
@@ -420,16 +429,19 @@ rule:
         - any:
             - has: { kind: wildcard_import }
             - has:
-                field: name
-                not:
-                  any:
-                    - { kind: dotted_name, regex: '^(?:UNIFIED_GATE_COLLECTION_KEYS|_normalize_disarm_reasons|_parse_strict_utc_iso|_validate_doc_temporal_bounds|evaluate_shared_ranking_gate_unified|parse_shared_ranking_gate_result)$' }
-                    - all:
-                        - kind: aliased_import
-                        - has:
-                            field: name
-                            kind: dotted_name
-                            regex: '^(?:UNIFIED_GATE_COLLECTION_KEYS|_normalize_disarm_reasons|_parse_strict_utc_iso|_validate_doc_temporal_bounds|evaluate_shared_ranking_gate_unified|parse_shared_ranking_gate_result)$'
+                all:
+                  - kind: dotted_name
+                  - follows: { any: [{ kind: dotted_name }, { kind: relative_import }], stopBy: end }
+                  - not:
+                      regex: '^(?:UNIFIED_GATE_COLLECTION_KEYS|_normalize_disarm_reasons|_parse_strict_utc_iso|_validate_doc_temporal_bounds|evaluate_shared_ranking_gate_unified|parse_shared_ranking_gate_result)$'
+            - has:
+                all:
+                  - kind: aliased_import
+                  - has:
+                      field: name
+                      kind: dotted_name
+                      not:
+                        regex: '^(?:UNIFIED_GATE_COLLECTION_KEYS|_normalize_disarm_reasons|_parse_strict_utc_iso|_validate_doc_temporal_bounds|evaluate_shared_ranking_gate_unified|parse_shared_ranking_gate_result)$'
     - all:
         - kind: call
         - regex: '(?:import_module|__import__)'

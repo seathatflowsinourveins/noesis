@@ -298,7 +298,12 @@ def test_skipped_alert_keeps_independent_display_receipts(tmp_path, monkeypatch)
 
 
 def test_publisher_ledger_enforces_duckdb_external_access_lockdown(tmp_path):
-    """F8 regression (ADR-0064): publisher_ledger locks DuckDB config and disables external I/O."""
+    """F8/P2-3 regression (ADR-0064): DuckDB lockdown + bounded RecordBatchReader snapshot."""
+    import hashlib
+    import warnings
+
+    import pyarrow.parquet as pq
+
     out, state = tmp_path / "out", tmp_path / "state"
     for path in (out, state):
         path.mkdir(mode=0o700)
@@ -321,6 +326,28 @@ def test_publisher_ledger_enforces_duckdb_external_access_lockdown(tmp_path):
             db.execute("SET enable_external_access = true")
         with pytest.raises(duckdb.PermissionException):
             db.execute("SELECT * FROM read_parquet(?)", [str(probe_parquet)]).fetchall()
-        # Atomic snapshot export still works via Arrow/pyarrow without reopening DuckDB FS access.
-        publisher._export_snapshot(db, state)
-        assert len(list((state / "snapshots").iterdir())) == 1
+        # Seed >8192 rows into tv_alert_events to exercise multi-batch Arrow streaming (>1 batch).
+        db.execute(
+            "INSERT INTO tv_alert_events "
+            "SELECT 'ev-' || i::VARCHAR, 'EXTREME_MOVER', 'NVDA', 'LONG', '1m', "
+            "1700000000000 + i, NULL, '2026-12-26T15:00:00.000000Z', "
+            "'2026-12-26T15:00:00.000000Z' FROM range(0, 9000) t(i)"
+        )
+        # Atomic snapshot export streams bounded Arrow batches with zero warnings & locked FS.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            publisher._export_snapshot(db, state)
+        snapshots = list((state / "snapshots").iterdir())
+        assert len(snapshots) == 1
+        manifest = json.loads((snapshots[0] / "manifest.json").read_bytes())
+        ev_pq = snapshots[0] / "tv_alert_events.parquet"
+        assert manifest["tables"]["tv_alert_events"] == {
+            "file": "tv_alert_events.parquet",
+            "rows": 9000,
+            "sha256": hashlib.sha256(ev_pq.read_bytes()).hexdigest(),
+        }
+        assert pq.read_table(ev_pq).num_rows == 9000
+        # Empty ledger tables also produce valid 0-row Parquet files.
+        pub_pq = snapshots[0] / "tv_publications.parquet"
+        assert manifest["tables"]["tv_publications"]["rows"] == 0
+        assert pq.read_table(pub_pq).num_rows == 0

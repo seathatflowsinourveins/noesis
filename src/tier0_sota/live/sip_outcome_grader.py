@@ -131,35 +131,46 @@ def _get_xnys_calendar() -> Any:
     return xcals.get_calendar("XNYS")
 
 
+@lru_cache(maxsize=64)
+def _get_xnys_calendar_for_year(year: int) -> Any:
+    """Return an XNYS calendar covering the full calendar `year` (with boundary padding)."""
+    if year <= 1 or year >= 9999:
+        raise ValueError(f"XNYS calendar year out of supported bounds: {year}")
+    try:
+        return xcals.get_calendar("XNYS", start=f"{year - 1}-12-20", end=f"{year + 1}-01-10")
+    except Exception as exc:
+        raise ValueError(f"XNYS calendar does not cover year {year}: {exc}") from exc
+
+
 @lru_cache(maxsize=2048)
 def _xnys_rth_close_utc_for_et_date(et_date: date) -> datetime:
     """Resolve authoritative XNYS RTH close in UTC for an ET calendar date.
 
-    Matches `engine.py`'s XNYS calendar semantics:
+    Matches `engine.py`'s XNYS calendar semantics fail-closed:
     - Regular XNYS session -> authoritative `session_close` (16:00 ET regular / 13:00 ET early
       close such as Christmas Eve `2026-12-24T18:00:00+00:00`).
     - Non-session XNYS day (NYSE holiday or weekend) -> ET midnight (`00:00:00 ET`) so any alert
       on a closed day satisfies `alert_ts_utc >= rth_close_utc` and grades zero RTH bars.
-    - Date outside the `exchange_calendars` XNYS coverage window -> weekday fallback `16:00 ET`
-      (`RTH_CLOSE_HOUR`), weekend fallback ET midnight.
+    - Date outside the default XNYS coverage window -> constructs a cached per-year XNYS calendar
+      (so historical holidays such as `2000-12-25` and future dates such as `2028-12-25` are
+      resolved authoritatively), or raises `ValueError` fail-closed if unsupported by
+      `exchange_calendars` (never synthesizes a fallback `16:00 ET` close on unverified dates).
     """
     xnys = _get_xnys_calendar()
+    if not (xnys.first_session.date() <= et_date <= xnys.last_session.date()):
+        xnys = _get_xnys_calendar_for_year(et_date.year)
+        if not (xnys.first_session.date() <= et_date <= xnys.last_session.date()):
+            raise ValueError(f"XNYS calendar does not cover ET date {et_date.isoformat()}")
+    iso = et_date.isoformat()
     try:
-        if xnys.first_session.date() <= et_date <= xnys.last_session.date():
-            iso = et_date.isoformat()
-            if not xnys.is_session(iso):
-                return datetime(
-                    et_date.year, et_date.month, et_date.day, 0, 0, 0, tzinfo=NY_TZ
-                ).astimezone(UTC)
-            close_ts = xnys.session_close(iso).to_pydatetime()
-            return close_ts.astimezone(UTC)
-    except DateOutOfBounds:
-        pass
-    if et_date.weekday() < 5:
-        return datetime(
-            et_date.year, et_date.month, et_date.day, RTH_CLOSE_HOUR, 0, 0, tzinfo=NY_TZ
-        ).astimezone(UTC)
-    return datetime(et_date.year, et_date.month, et_date.day, 0, 0, 0, tzinfo=NY_TZ).astimezone(UTC)
+        if not xnys.is_session(iso):
+            return datetime(
+                et_date.year, et_date.month, et_date.day, 0, 0, 0, tzinfo=NY_TZ
+            ).astimezone(UTC)
+        close_ts = xnys.session_close(iso).to_pydatetime()
+        return close_ts.astimezone(UTC)
+    except DateOutOfBounds as exc:
+        raise ValueError(f"XNYS calendar out of bounds for ET date {iso}: {exc}") from exc
 
 
 def compute_et_rth_close_utc(alert_ts_utc: datetime) -> datetime:

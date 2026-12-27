@@ -582,10 +582,10 @@ why = "Delegates schema validation, Parquet serialization, and ACID time-travel 
 [files."src/tier0_sota/live/sip_outcome_grader.py"]
 how = "integrate"
 upstream = "pydantic"
-adr = "ADR-0050"
-secondary_upstreams = ["decimal"]
-feature = "Strict-causal SIP post-alert forward outcome grader (+5m/+15m/+60m) enforcing bar_ts > alert_ts, America/New_York 16:00 RTH clamp across EDT/EST, exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection"
-why = "Computes exact Decimal post-alert outcome cohorts with stdlib zoneinfo/bisect/Decimal and Pydantic v2 models without network or broker dependencies"
+adr = "ADR-0064"
+secondary_upstreams = ["exchange-calendars", "decimal"]
+feature = "Strict-causal SIP post-alert forward outcome grader (+1m/+5m/+15m/+60m/+EOD) enforcing bar_ts > alert_ts, exchange-calendars XNYS calendar-aware RTH & early-close clamping (13:00 ET / 18:00Z Dec 24, holiday fail-closed), exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection (ADR-0050, ADR-0064)"
+why = "Computes exact Decimal post-alert outcome cohorts with exchange-calendars XNYS bounds, stdlib zoneinfo/bisect/Decimal, and Pydantic v2 models without network or broker dependencies"
 
 [files."src/tier0_sota/live/durable_alert_grader.py"]
 how = "integrate"
@@ -652,10 +652,10 @@ why = "Reads the bridge's own DuckDB audit store read-only through information_s
 [files."src/tier0_sota/tv/publisher.py"]
 how = "integrate"
 upstream = "pydantic"
-adr = "ADR-0050"
-secondary_upstreams = ["duckdb"]
-feature = "Governed TradingView publication from a single scanner generation"
-why = "Pydantic validates the display and preview contracts. DuckDB transactions bind publication bytes to receipts and first-seen event identities."
+adr = "ADR-0064"
+secondary_upstreams = ["duckdb", "pyarrow"]
+feature = "Governed TradingView publication from a single scanner generation with DuckDB enable_external_access=false / lock_configuration=true lockdown and bounded pyarrow.parquet.ParquetWriter RecordBatchReader snapshot streaming (ADR-0050, ADR-0064)"
+why = "Pydantic validates the display and preview contracts. Locked DuckDB transactions bind publication bytes to receipts and first-seen event identities, and PyArrow streams bounded Parquet snapshots without reopening DuckDB filesystem access."
 
 [files."src/tier0_sota/tv/tickets.py"]
 how = "integrate"

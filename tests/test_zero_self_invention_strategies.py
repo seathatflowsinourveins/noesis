@@ -303,6 +303,8 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         "    evaluate_shared_ranking_gate_unified,",
         "    parse_shared_ranking_gate_result,",
         ")",
+        "from tier0_sota.live import scanner",
+        "from tier0_sota.tv import bridge",
     ]
     rejected_execution = [
         "from tier0_sota.live.after_alert_manifest import AfterAlertLiveRankRowV1",
@@ -316,12 +318,30 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         "from tier0_sota.tv.publisher import publisher_ledger",
         "from tier0_sota.tv.audit_status import build_tv_audit_status",
         "importlib.import_module('tier0_sota.live.after_alert_manifest')",
+        # P1-2 multi-import counterexamples (permitted first import, prohibited 2nd import)
+        "from tier0_sota.live import scanner, sip_outcome_grader",
+        "from tier0_sota.live import scanner, sip_outcome_grader as grader",
+        "from tier0_sota.tv import bridge, publisher",
+        "from tier0_sota.tv import bridge, audit_status as aud",
+        "from . import scanner, sip_outcome_grader",
+        (
+            "from tier0_sota.live.after_alert_manifest import "
+            "UNIFIED_GATE_COLLECTION_KEYS, AfterAlertLiveRankRowV1"
+        ),
+        (
+            "from tier0_sota.live.after_alert_manifest import "
+            "UNIFIED_GATE_COLLECTION_KEYS, AfterAlertLiveRankRowV1 as Row"
+        ),
+        "from .after_alert_manifest import UNIFIED_GATE_COLLECTION_KEYS, AfterAlertLiveRankRowV1",
     ]
     (live_dir / "paper_farm.py").write_text(
         "\n".join(
             [
                 *approved_paper_farm,
-                "from tier0_sota.live.after_alert_manifest import AfterAlertLiveRankRowV1",
+                "from tier0_sota.live.after_alert_manifest import (",
+                "    UNIFIED_GATE_COLLECTION_KEYS,",
+                "    AfterAlertLiveRankRowV1,",
+                ")",
             ]
         )
         + "\n",
@@ -330,7 +350,9 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
     (live_dir / "execution.py").write_text("\n".join(rejected_execution) + "\n", encoding="utf-8")
     (live_dir / "runner.py").write_text(
         "from tier0_sota.live.sip_outcome_grader import compute_et_rth_close_utc\n"
-        "CDP_URL = 'http://127.0.0.1:9223'\n",
+        "CDP_URL = 'http://127.0.0.1:9223'\n"
+        "CDP_ARG_EQ = '--remote-debugging-port=9223'\n"
+        "CDP_ARGV = ['chromium', '--remote-debugging-port', '9223']\n",
         encoding="utf-8",
     )
 
@@ -364,6 +386,8 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         ),
         ("runner.py", 0, "no-tv-display-grader-import-in-execution"),
         ("runner.py", 1, "no-live-broker-endpoint"),
+        ("runner.py", 2, "no-live-broker-endpoint"),
+        ("runner.py", 3, "no-live-broker-endpoint"),
     }
 
 

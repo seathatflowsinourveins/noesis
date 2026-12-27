@@ -71,6 +71,7 @@ from tier0_sota.live.scanner import (
 )
 from tier0_sota.live.scanner import Timeout as ObserverTimeout
 from tier0_sota.live.sip_outcome_grader import (
+    RTH_CLOSE_HOUR,
     AlertSide,
     HorizonMinutes,
     SipAlertEvent,
@@ -1987,6 +1988,24 @@ def _require_aware_utc(dt: datetime, *, field_name: str) -> datetime:
         raise RuntimeError(f"Corrupt {field_name}={dt!r}: {exc}") from exc
 
 
+def _legacy_fixed_et_rth_close_utc(alert_ts_utc: datetime) -> datetime:
+    """Return the pre-ADR-0064 hardcoded 16:00 ET close instant for base-to-head quarantine."""
+    et_dt = _require_aware_utc(alert_ts_utc, field_name="alert_ts_utc").astimezone(NY_TZ)
+    return datetime(
+        et_dt.year, et_dt.month, et_dt.day, RTH_CLOSE_HOUR, 0, 0, tzinfo=NY_TZ
+    ).astimezone(UTC)
+
+
+def _is_genuine_xnys_early_close_day(alert_ts_utc: datetime, canonical_close: datetime) -> bool:
+    """True iff `alert_ts_utc`'s ET date is an XNYS session closing earlier than 16:00 ET."""
+    et_dt = _require_aware_utc(alert_ts_utc, field_name="alert_ts_utc").astimezone(NY_TZ)
+    et_midnight = datetime(et_dt.year, et_dt.month, et_dt.day, 0, 0, 0, tzinfo=NY_TZ).astimezone(
+        UTC
+    )
+    legacy_close = _legacy_fixed_et_rth_close_utc(alert_ts_utc)
+    return et_midnight < canonical_close < legacy_close
+
+
 def _validate_graded_horizon_bar_ts(
     *,
     case_id: str,
@@ -1995,6 +2014,7 @@ def _validate_graded_horizon_bar_ts(
     alert_ts_utc: datetime,
     bar_ts_utc: datetime | None,
     rth_clamped: bool,
+    rth_close_override: datetime | None = None,
 ) -> datetime:
     """Enforce strict aware UTC, causal & horizon-target bounds on GRADED forward bar timestamps."""
     if bar_ts_utc is None:
@@ -2009,7 +2029,11 @@ def _validate_graded_horizon_bar_ts(
             f"Corrupt GRADED horizon {horizon_key}: sealed holdout bar_ts_utc "
             f"{bar_dt.isoformat()} for {case_id}"
         )
-    rth_close = compute_et_rth_close_utc(alert_ts_utc)
+    rth_close = (
+        _require_aware_utc(rth_close_override, field_name="rth_close_override")
+        if rth_close_override is not None
+        else compute_et_rth_close_utc(alert_ts_utc)
+    )
     if alert_ts_utc >= rth_close:
         raise RuntimeError(
             f"Corrupt GRADED horizon {horizon_key}: after-hours alert cannot be GRADED "
@@ -2450,11 +2474,17 @@ class AppendOnlyAlertLedger:
             sql += " AND feed = ?"
             params.append(feed)
         sql += " ORDER BY alert_ts_utc ASC, case_id ASC"
+        quarantined_legacy_cases: set[str] = set()
         con = self._connect()
         try:
             con.isolation_level = None
             con.execute("BEGIN DEFERRED")
-            self._validate_and_summarize_on_conn(con, mode=mode, feed=feed)
+            self._validate_and_summarize_on_conn(
+                con,
+                mode=mode,
+                feed=feed,
+                _quarantined_out=quarantined_legacy_cases,
+            )
             rows = con.execute(sql, tuple(params)).fetchall()
         finally:
             if con.in_transaction:
@@ -2497,6 +2527,8 @@ class AppendOnlyAlertLedger:
                     continue
                 rth_close = compute_et_rth_close_utc(alert_ts)
                 after_hours_terminal = alert_ts >= rth_close
+                if str(case_id) in quarantined_legacy_cases and after_hours_terminal:
+                    continue
                 sym_max = sym_max_map.get(sym_u, fallback_max)
                 if not after_hours_terminal and (sym_max is None or sym_max <= alert_ts):
                     pending_immature += 1
@@ -2831,6 +2863,7 @@ class AppendOnlyAlertLedger:
         *,
         mode: PreGateMode | None,
         feed: str | None = None,
+        _quarantined_out: set[str] | None = None,
     ) -> SipCohortSummary:
         """Transactionally validate orphan-free cohort integrity and compute cohort summary."""
         orphan_outcome = con.execute(
@@ -3076,6 +3109,7 @@ class AppendOnlyAlertLedger:
             ).fetchall()
 
         by_h: dict[str, list[Decimal]] = {"5m": [], "15m": [], "60m": []}
+        h_bps_by_case: dict[str, dict[str, Decimal]] = {}
         h_docs_by_case: dict[str, dict[str, dict[str, Any]]] = {}
         h_status_by_case: dict[str, dict[str, str]] = {}
         h_bar_ts_by_case: dict[str, dict[str, datetime]] = {}
@@ -3151,7 +3185,7 @@ class AppendOnlyAlertLedger:
                         f"{h_bar_ts_by_case[cid_str][hk].isoformat()} > recorded_at_utc "
                         f"{parsed_rec_ts.isoformat()} for {cid_str}:{hk}"
                     )
-                by_h[hk].append(bps_val)
+                h_bps_by_case.setdefault(cid_str, {})[hk] = bps_val
             elif status == "RIGHT_CENSORED":
                 if raw_bps is not None or h_doc.get("fwd_bps") is not None:
                     raise RuntimeError(
@@ -3291,6 +3325,7 @@ class AppendOnlyAlertLedger:
             case_statuses = h_status_by_case.get(cid_str, {})
             case_rth_close = compute_et_rth_close_utc(alert_ts)
             case_rec_map = h_rec_ts_by_case.get(cid_str, {})
+            effective_graded_h = 0
             for hk, h_doc_item in case_h_docs.items():
                 rec_ts = case_rec_map[hk]
                 if rec_ts < alert_ts:
@@ -3301,21 +3336,57 @@ class AppendOnlyAlertLedger:
                 b_ts = h_bar_ts_by_case.get(cid_str, {}).get(hk)
                 if case_statuses.get(hk) == "GRADED":
                     h_min = _HORIZON_MINUTES_BY_KEY[hk]
-                    _validate_graded_horizon_bar_ts(
-                        case_id=cid_str,
-                        horizon_key=hk,
-                        horizon_minutes=h_min,
-                        alert_ts_utc=alert_ts,
-                        bar_ts_utc=b_ts,
-                        rth_clamped=bool(h_doc_item.get("rth_clamped")),
-                    )
-                    maturity_floor = min(alert_ts + timedelta(minutes=h_min), case_rth_close)
-                    if rec_ts < maturity_floor:
-                        raise RuntimeError(
-                            f"Corrupt alert_horizon_outcomes: GRADED recorded_at_utc "
-                            f"{rec_ts.isoformat()} < maturity {maturity_floor.isoformat()} "
-                            f"for {cid_str}:{hk}"
+                    is_quarantined_legacy = False
+                    try:
+                        _validate_graded_horizon_bar_ts(
+                            case_id=cid_str,
+                            horizon_key=hk,
+                            horizon_minutes=h_min,
+                            alert_ts_utc=alert_ts,
+                            bar_ts_utc=b_ts,
+                            rth_clamped=bool(h_doc_item.get("rth_clamped")),
                         )
+                        maturity_floor = min(alert_ts + timedelta(minutes=h_min), case_rth_close)
+                        if rec_ts < maturity_floor:
+                            raise RuntimeError(
+                                f"Corrupt alert_horizon_outcomes: GRADED recorded_at_utc "
+                                f"{rec_ts.isoformat()} < maturity {maturity_floor.isoformat()} "
+                                f"for {cid_str}:{hk}"
+                            )
+                    except RuntimeError:
+                        # Base-to-head compatibility (ADR-0064 / P1-3): preserve immutable
+                        # append-only SQLite rows committed under the pre-ADR-0064 fixed 16:00 ET
+                        # close on genuine XNYS early-close sessions, but deterministically
+                        # quarantine & exclude them from summary aggregates. Regular days,
+                        # holidays, and any row invalid even under legacy 16:00 ET still fail
+                        # closed.
+                        if not _is_genuine_xnys_early_close_day(alert_ts, case_rth_close):
+                            raise
+                        legacy_close = _legacy_fixed_et_rth_close_utc(alert_ts)
+                        _validate_graded_horizon_bar_ts(
+                            case_id=cid_str,
+                            horizon_key=hk,
+                            horizon_minutes=h_min,
+                            alert_ts_utc=alert_ts,
+                            bar_ts_utc=b_ts,
+                            rth_clamped=bool(h_doc_item.get("rth_clamped")),
+                            rth_close_override=legacy_close,
+                        )
+                        legacy_maturity_floor = min(
+                            alert_ts + timedelta(minutes=h_min), legacy_close
+                        )
+                        if rec_ts < legacy_maturity_floor:
+                            raise RuntimeError(
+                                f"Corrupt alert_horizon_outcomes: GRADED recorded_at_utc "
+                                f"{rec_ts.isoformat()} < legacy maturity "
+                                f"{legacy_maturity_floor.isoformat()} for {cid_str}:{hk}"
+                            ) from None
+                        is_quarantined_legacy = True
+                    if not is_quarantined_legacy:
+                        by_h[hk].append(h_bps_by_case[cid_str][hk])
+                        effective_graded_h += 1
+                    elif _quarantined_out is not None:
+                        _quarantined_out.add(cid_str)
                 elif b_ts is not None:
                     raise RuntimeError(
                         f"Corrupt alert_horizon_outcomes: RIGHT_CENSORED bar_ts_utc="
@@ -3400,7 +3471,7 @@ class AppendOnlyAlertLedger:
                     )
             if rc_flag == 1:
                 n_cens += 1
-            elif 1 <= (int(g5) + int(g15) + int(g60)) <= 2:
+            elif 1 <= effective_graded_h <= 2:
                 n_shortfall += 1
 
         def _h_stats(h_min: HorizonMinutes) -> SipHorizonStats:

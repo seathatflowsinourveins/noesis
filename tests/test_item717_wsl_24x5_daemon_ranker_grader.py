@@ -1057,6 +1057,267 @@ def test_sip_grader_xnys_early_close_clamps_dec24_2026_1800z() -> None:
     assert holiday_outcomes[0].rth_clamped_5m is True
     assert holiday_outcomes[0].counterfactual_exit_reason == "NO_BARS"
 
+    # P2-2: Historical dates outside default XNYS window resolve via per-year XNYS calendar
+    # (never fall back to a synthetic 16:00 ET close on closed holidays such as Christmas 2000).
+    assert compute_et_rth_close_utc(datetime(2000, 12, 25, 15, 0, 0, tzinfo=UTC)) == datetime(
+        2000, 12, 25, 5, 0, 0, tzinfo=UTC
+    )
+    assert compute_et_rth_close_utc(datetime(2000, 11, 24, 15, 0, 0, tzinfo=UTC)) == datetime(
+        2000, 11, 24, 18, 0, 0, tzinfo=UTC
+    )
+    # Dates outside exchange_calendars supported nanosecond range fail closed with ValueError.
+    with pytest.raises(ValueError, match="XNYS calendar"):
+        compute_et_rth_close_utc(datetime(2300, 12, 25, 15, 0, 0, tzinfo=UTC))
+
+
+def test_append_only_alert_ledger_quarantines_legacy_early_close_rows_base_to_head(
+    tmp_path: Path,
+) -> None:
+    """P1-3 regression (ADR-0064): legacy 16:00 ET rows on XNYS early-close days quarantine cleanly.
+
+    Preserves append-only SQLite rows and keeps summarize_committed_outcomes() & append_alerts()
+    unblocked while excluding cross-early-close returns from summary aggregates and still failing
+    closed on genuine corruption (regular trading days or malformed early-close rows).
+    """
+    import json
+    import sqlite3
+
+    from scripts.run_wsl_24x5_daemon import AppendOnlyAlertLedger
+
+    db_path = tmp_path / "legacy_base_to_head.sqlite3"
+    ledger = AppendOnlyAlertLedger(db_path)
+    scan_digest = "a" * 64
+    feed = "alpaca_sip"
+
+    # 1. Seed a normal valid regular-day alert (2026-12-10, +40 bps at +5m) and two Dec 24
+    #    early-close alerts (17:59Z before 18:00Z close & 18:05Z between 18:00Z and legacy 21:00Z).
+    reg_ts = datetime(2026, 12, 10, 15, 0, 0, tzinfo=UTC)
+    early_pre_ts = datetime(2026, 12, 24, 17, 59, 0, tzinfo=UTC)
+    early_post_ts = datetime(2026, 12, 24, 18, 5, 0, tzinfo=UTC)
+    records = [
+        (
+            SipAlertEvent(
+                case_id="reg_dec10",
+                symbol="NVDA",
+                alert_ts_utc=reg_ts,
+                entry_price=Decimal("100.00"),
+                side="LONG",
+            ),
+            {"note": "regular"},
+        ),
+        (
+            SipAlertEvent(
+                case_id="legacy_dec24_1759z",
+                symbol="NVDA",
+                alert_ts_utc=early_pre_ts,
+                entry_price=Decimal("100.00"),
+                side="LONG",
+            ),
+            {"note": "legacy_pre_close"},
+        ),
+        (
+            SipAlertEvent(
+                case_id="legacy_dec24_1805z",
+                symbol="AMD",
+                alert_ts_utc=early_post_ts,
+                entry_price=Decimal("100.00"),
+                side="LONG",
+            ),
+            {"note": "legacy_post_early_close"},
+        ),
+    ]
+    assert (
+        ledger.append_alerts(
+            records=records,
+            mode="prospective_paper",
+            feed=feed,
+            scan_code_digest=scan_digest,
+            emitted_at_utc=datetime(2026, 12, 24, 18, 6, 0, tzinfo=UTC),
+        )
+        == 3
+    )
+
+    def _insert_committed_5m(
+        con: sqlite3.Connection,
+        *,
+        case_id: str,
+        symbol: str,
+        fwd_bps: str,
+        bar_ts: datetime,
+        recorded_at: datetime,
+        rth_clamped: bool,
+    ) -> None:
+        h_doc = {
+            "horizon": "5m",
+            "status": "GRADED",
+            "fwd_bps": fwd_bps,
+            "bar_ts_utc": bar_ts.isoformat(),
+            "rth_clamped": rth_clamped,
+            "recorded_at_utc": recorded_at.isoformat(),
+        }
+        q_doc = {
+            "case_id": case_id,
+            "symbol": symbol,
+            "side": "LONG",
+            "entry_price": "100.00",
+            "horizon_shortfall": ["+15m", "+60m"],
+            "horizons": {"5m": h_doc},
+        }
+        con.execute(
+            "INSERT INTO alert_horizon_outcomes("
+            "case_id, horizon, status, fwd_bps, outcome_json, recorded_at_utc"
+            ") VALUES (?, '5m', 'GRADED', ?, ?, ?)",
+            (case_id, fwd_bps, json.dumps(h_doc, sort_keys=True), recorded_at.isoformat()),
+        )
+        con.execute(
+            "UPDATE alert_grading_queue SET horizon_5m_graded=1, last_graded_at_utc=?, "
+            "outcome_json=? WHERE case_id=?",
+            (recorded_at.isoformat(), json.dumps(q_doc, sort_keys=True), case_id),
+        )
+
+    # Simulate rows persisted by base (pre-ADR-0064 hardcoded 16:00 ET close) directly in SQLite.
+    with sqlite3.connect(db_path) as con:
+        _insert_committed_5m(
+            con,
+            case_id="reg_dec10",
+            symbol="NVDA",
+            fwd_bps="40",
+            bar_ts=reg_ts + timedelta(minutes=5),
+            recorded_at=reg_ts + timedelta(minutes=6),
+            rth_clamped=False,
+        )
+        _insert_committed_5m(
+            con,
+            case_id="legacy_dec24_1759z",
+            symbol="NVDA",
+            fwd_bps="100",
+            bar_ts=datetime(2026, 12, 24, 18, 4, 0, tzinfo=UTC),
+            recorded_at=datetime(2026, 12, 24, 18, 5, 0, tzinfo=UTC),
+            rth_clamped=False,
+        )
+        _insert_committed_5m(
+            con,
+            case_id="legacy_dec24_1805z",
+            symbol="AMD",
+            fwd_bps="120",
+            bar_ts=datetime(2026, 12, 24, 18, 10, 0, tzinfo=UTC),
+            recorded_at=datetime(2026, 12, 24, 18, 11, 0, tzinfo=UTC),
+            rth_clamped=False,
+        )
+        con.commit()
+
+    def _snapshot(path: Path) -> list[tuple[object, ...]]:
+        with sqlite3.connect(path) as con:
+            return con.execute(
+                "SELECT case_id, horizon, status, fwd_bps, outcome_json, recorded_at_utc "
+                "FROM alert_horizon_outcomes ORDER BY case_id, horizon"
+            ).fetchall()
+
+    before_outcomes = _snapshot(db_path)
+
+    # 2. summarize_committed_outcomes() succeeds, preserves SQLite rows, and excludes legacy rows.
+    summary = ledger.summarize_committed_outcomes(mode="prospective_paper", feed=feed)
+    assert summary.n_total == 3
+    assert summary.n_horizon_shortfall == 1  # only reg_dec10; quarantined rows excluded
+    assert summary.horizon_5m.n_graded == 1
+    assert summary.horizon_5m.mean_bps == Decimal("40")
+    assert summary.horizon_5m.gross_profit_bps == Decimal("40")
+    assert _snapshot(db_path) == before_outcomes
+
+    # 3. append_alerts(records=[]) succeeds without blocking on legacy early-close rows.
+    assert (
+        ledger.append_alerts(
+            records=[],
+            mode="prospective_paper",
+            feed=feed,
+            scan_code_digest=scan_digest,
+            emitted_at_utc=datetime(2026, 12, 26, 15, 0, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+
+    # 4. load_mature_alerts_for_grading() succeeds and does NOT schedule legacy_dec24_1805z.
+    due, _, _ = ledger.load_mature_alerts_for_grading(
+        mode="prospective_paper",
+        eval_now_utc=datetime(2026, 12, 26, 15, 0, 0, tzinfo=UTC),
+        feed=feed,
+    )
+    due_ids = {ev.case_id for ev in due}
+    assert "legacy_dec24_1805z" not in due_ids
+
+    # 5. Negative control A: corruption on a REGULAR trading day STILL raises RuntimeError.
+    reg_bad_db = tmp_path / "regular_day_corrupt.sqlite3"
+    reg_bad_ledger = AppendOnlyAlertLedger(reg_bad_db)
+    reg_bad_ledger.append_alerts(
+        records=[records[0]],
+        mode="prospective_paper",
+        feed=feed,
+        scan_code_digest=scan_digest,
+        emitted_at_utc=reg_ts,
+    )
+    with sqlite3.connect(reg_bad_db) as con:
+        _insert_committed_5m(
+            con,
+            case_id="reg_dec10",
+            symbol="NVDA",
+            fwd_bps="40",
+            bar_ts=reg_ts + timedelta(minutes=5),
+            recorded_at=reg_ts + timedelta(minutes=6),
+            rth_clamped=True,  # invalid on regular trading day!
+        )
+        con.commit()
+    with pytest.raises(RuntimeError, match="Corrupt GRADED horizon 5m"):
+        reg_bad_ledger.summarize_committed_outcomes(mode="prospective_paper", feed=feed)
+
+    # 6. Negative control B: malformed/non-causal row on an early-close day STILL raises!
+    early_bad_db = tmp_path / "early_day_corrupt.sqlite3"
+    early_bad_ledger = AppendOnlyAlertLedger(early_bad_db)
+    early_bad_ledger.append_alerts(
+        records=[records[1]],
+        mode="prospective_paper",
+        feed=feed,
+        scan_code_digest=scan_digest,
+        emitted_at_utc=early_pre_ts,
+    )
+    with sqlite3.connect(early_bad_db) as con:
+        # Non-causal bar_ts <= alert_ts on Dec 24 is invalid even under legacy 16:00 ET!
+        _insert_committed_5m(
+            con,
+            case_id="legacy_dec24_1759z",
+            symbol="NVDA",
+            fwd_bps="100",
+            bar_ts=early_pre_ts,
+            recorded_at=early_pre_ts + timedelta(minutes=6),
+            rth_clamped=False,
+        )
+        con.commit()
+    with pytest.raises(RuntimeError, match="Corrupt GRADED horizon 5m"):
+        early_bad_ledger.summarize_committed_outcomes(mode="prospective_paper", feed=feed)
+
+    # 7. Negative control C: Dec 24 row with bar_ts past legacy 16:00 ET (21:00Z) STILL raises!
+    early_past_legacy_db = tmp_path / "early_day_past_legacy.sqlite3"
+    early_past_legacy_ledger = AppendOnlyAlertLedger(early_past_legacy_db)
+    early_past_legacy_ledger.append_alerts(
+        records=[records[1]],
+        mode="prospective_paper",
+        feed=feed,
+        scan_code_digest=scan_digest,
+        emitted_at_utc=early_pre_ts,
+    )
+    with sqlite3.connect(early_past_legacy_db) as con:
+        _insert_committed_5m(
+            con,
+            case_id="legacy_dec24_1759z",
+            symbol="NVDA",
+            fwd_bps="100",
+            bar_ts=datetime(2026, 12, 24, 21, 5, 0, tzinfo=UTC),
+            recorded_at=datetime(2026, 12, 24, 21, 6, 0, tzinfo=UTC),
+            rth_clamped=False,
+        )
+        con.commit()
+    with pytest.raises(RuntimeError, match="Corrupt GRADED horizon 5m"):
+        early_past_legacy_ledger.summarize_committed_outcomes(mode="prospective_paper", feed=feed)
+
 
 def test_durable_batch_grader_counts_real_duplicate_classifier_invocations(tmp_path: Path) -> None:
     """P2-2 & NB-2: Replay has 0 duplicates; forced second recording increments to 2 (1 dup)."""
