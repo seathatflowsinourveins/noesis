@@ -245,6 +245,48 @@ def test_winners_past_breakeven_are_excluded(tmp_path, flag_on):
     assert _evaluate(guard, D("99.50")) is False
     assert guard.adverse_below_entry_ticks == 0
 
+    # A lock tier is not a profitable exit: the price the exit gets must be strictly past entry.
+    # Rows are LONG prices around a $1.00 entry; SHORT is their reflection through it.
+    unusable = ("NaN", "sNaN", "Infinity", "-Infinity", "0", "-1.00")
+
+    def ref(px: str, side: str) -> Decimal:
+        return D(px) if px in unusable or side == "LONG" else D("2.00") - D(px)
+
+    for side in ("LONG", "SHORT"):
+        guard.side = side
+        for tier, stop, child_fill, exit_px, expected in (
+            # No exit price and no child fill: the stop decides, whatever the tier.
+            (2, "0.99", None, None, False),  # tick-rounded / behind-market lock left at a loss
+            (1, "1.00", None, None, False),  # break-even is not profit
+            (1, "1.01", None, None, True),
+            (0, "1.01", None, None, True),
+            # An explicit exit price decides over the stop and the child fill, both ways.
+            (2, "1.01", None, "0.99", False),  # print gapped through a locked stop
+            (2, "1.01", "1.01", "1.00", False),
+            (2, "0.99", None, "1.02", True),
+            (2, "0.99", "0.99", "1.02", True),
+            # Without one, the child's fill decides over the stop, both ways.
+            (2, "1.01", "0.99", None, False),  # stop slipped below entry
+            (2, "0.99", "1.01", None, True),
+            (1, "1.01", "0", None, True),  # not filled: the stop decides
+            (1, "0.99", "0", None, False),
+            # An unusable price never proves profit.
+            *((2, "1.01", "1.01", bad, False) for bad in unusable),
+            *((2, bad, None, None, False) for bad in unusable),
+        ):
+            guard.lock_tier = tier
+            guard.stop = ref(stop, side)
+            guard.child = (
+                SimpleNamespace(filled_avg_price=str(ref(child_fill, side))) if child_fill else None
+            )
+            price = ref(exit_px, side) if exit_px else None
+            guard.parent.filled_avg_price = "1.00"
+            row = (side, tier, stop, child_fill, exit_px)
+            assert guard.is_exit_in_profit(price) is expected, row
+            for bad_entry in (None, "NaN", "Infinity", "0", "-1.00"):
+                guard.parent.filled_avg_price = bad_entry
+                assert guard.is_exit_in_profit(price) is False, (*row, bad_entry)
+
 
 def test_unfilled_or_triggered_guards_are_excluded(tmp_path, flag_on):
     guard = _guard(_paper_lane(tmp_path))

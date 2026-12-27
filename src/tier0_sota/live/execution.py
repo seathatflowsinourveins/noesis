@@ -3912,29 +3912,23 @@ class Guard:
         return None
 
     def is_exit_in_profit(self, exit_price: Decimal | None = None) -> bool:
-        """True when position closes in locked profit without an adverse below-entry cut."""
+        """True when the exit's executable price is strictly past entry and it is no adverse cut.
+
+        One price decides: ``exit_price`` when given, else the child's fill, else the stop. The
+        lock tier does not: tick rounding or the behind-market rule can leave a tier >= 1 stop at
+        or behind entry. A missing, non-finite or non-positive entry or price is never profit.
+        """
         if self.adverse_below_entry_cut or self.trigger_cause == "ADVERSE_BELOW_ENTRY_CUT":
             return False
-        if self.lock_tier >= 1:
-            return True
         entry_px = self._reference_entry_price()
-        if entry_px is None or entry_px <= Decimal("0"):
+        if exit_price is not None:
+            ref = _parse_positive_decimal(exit_price)
+        else:
+            child_fill = _parse_positive_decimal(getattr(self.child, "filled_avg_price", None))
+            ref = child_fill if child_fill is not None else _parse_positive_decimal(self.stop)
+        if entry_px is None or ref is None:
             return False
-        candidates: list[Decimal] = []
-        if exit_price is not None and exit_price.is_finite() and exit_price > Decimal("0"):
-            candidates.append(exit_price)
-        child_fill = getattr(self.child, "filled_avg_price", None)
-        parsed_child = _parse_positive_decimal(child_fill)
-        if parsed_child is not None:
-            candidates.append(parsed_child)
-        if self.stop.is_finite() and self.stop > Decimal("0"):
-            candidates.append(self.stop)
-        for ref in candidates:
-            if self.side == "LONG" and ref > entry_px:
-                return True
-            if self.side == "SHORT" and ref < entry_px:
-                return True
-        return False
+        return ref > entry_px if self.side == "LONG" else ref < entry_px
 
     def exit_reads_rank(self, session: str, now_mono: float | None = None) -> int:
         """The class of this guard's ladder reads, 1 to 3 (see EXIT_WORKING_READ_MAX_AGE_SECS).
