@@ -2340,7 +2340,7 @@ def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> Non
             "PyrateLimiter wrong distribution 'mapie' (expected 'pyrate-limiter')",
         ),
         (
-            adr0005_text.replace("`skfolio==1.15.6`", "`mapie==1.6.0`"),
+            adr0005_text.replace("`skfolio==1.17.11`", "`mapie==1.6.0`"),
             "skfolio wrong distribution 'mapie' (expected 'skfolio')",
         ),
         (
