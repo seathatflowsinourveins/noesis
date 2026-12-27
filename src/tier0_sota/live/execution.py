@@ -222,6 +222,9 @@ _UNRESOLVED_ADOPTION_ORIGIN = "ADOPTED_ORIGIN_UNRESOLVED"
 # Ledger authority of a position the owner opened and the harness adopted.
 _OWNER_ADOPTED_AUTHORITY = "OWNER_ADOPTED"
 _FRESH_FILL_SETTLE_SECS = 10.0
+# A session that ended this short a time ago can still be the one that a caller read before.
+SESSION_END_DOUBT_SECS = 60.0
+SESSION_AGE_MAX_SECS = 600.0  # a time further back than this is no recent reading of the host clock
 EXIT_REPEG_MIN_AGE_SECS = 15.0
 STEADY_STATE_REPORT_INTERVAL_SECS = 3.0
 DEFAULT_VALKEY_HOST = "127.0.0.1"
@@ -1215,6 +1218,9 @@ class PendingEntryRepeg:
     fill_tag: str | None = None
     cancel_position_qty: Decimal | None = None
     flat_since_mono: float | None = None
+    # The order that the current one is to replace, until the broker shows that it did. If the
+    # current one is refused first, that order still works and is the one to supervise.
+    replacing: str = ""
     _guard_armed_by_repeg: bool = False
     entry_client_id: str = field(init=False)
 
@@ -1376,7 +1382,11 @@ def _unconfirmed_paper_entry(
     unresolved: str = "CANCEL_OUTCOME_UNKNOWN",
     successor: str = "",
 ) -> str:
-    """Settle an untraceable TTL order only after two complete, separated flat reads."""
+    """Settle an untraceable TTL order only after two complete, separated flat reads.
+
+    One that names a ``successor`` nobody could read is not flat, however long that lasts: what
+    came after the successor can be at work under ids that no read has shown.
+    """
     lane = repeg.lane
     if repeg.ttl_secs is None or now_mono - repeg.submitted_mono < repeg.ttl_secs:
         return unresolved
@@ -1428,17 +1438,27 @@ def _unconfirmed_paper_entry(
     for order in pair[1]:
         oid = str(getattr(order, "id", "") or "").strip()
         cid = str(getattr(order, "client_order_id", "") or "").strip()
-        # A re-peg without an answer can be here under an id that no read has shown yet.
+        # A re-peg without an answer can be here under an id that no read has shown yet. So can
+        # the end of a chain whose middle is not in this list, so any order of this name and side
+        # that took the place of another counts.
         if (
-            oid in {str(repeg.broker_order_id), successor}
-            or str(getattr(order, "replaces", None) or "") == str(repeg.broker_order_id)
+            oid in {str(repeg.broker_order_id), repeg.replacing or None}
             or cid in {repeg.client_order_id, repeg.entry_client_id, lost_cid}
+            or (
+                getattr(order, "replaces", None)
+                and str(getattr(order, "symbol", "")).strip().upper() == repeg.symbol
+                and _enum_text(getattr(order, "side", ""))
+                == ("buy" if repeg.side == "LONG" else "sell")
+            )
         ):
             repeg.flat_since_mono = None
             return unresolved
         if not oid or not cid:
             fault = "ORDER_UNKNOWN"
     if fault:
+        return unresolved
+    if successor:
+        repeg.flat_since_mono = None
         return unresolved
     if repeg.flat_since_mono is None:
         repeg.flat_since_mono = now_mono
@@ -1469,7 +1489,7 @@ def _follow_lost_repeg(repeg: PendingEntryRepeg, order: Any, now_mono: float) ->
     filled = _parse_finite_decimal(getattr(order, "filled_qty", None) or "0")
     if (
         str(getattr(successor, "id", "")) != str(order.replaced_by)
-        or str(getattr(successor, "replaces", None) or order.id) != str(order.id)
+        or str(getattr(successor, "replaces", None) or "") != str(order.id)
         or any(
             str(getattr(o, "symbol", "")).strip().upper() != repeg.symbol
             or _enum_text(getattr(o, "side", "")) != ("buy" if repeg.side == "LONG" else "sell")
@@ -1490,7 +1510,45 @@ def _follow_lost_repeg(repeg: PendingEntryRepeg, order: Any, now_mono: float) ->
     )
     repeg.repeg_count = min(repeg.repeg_count + 1, repeg.max_repegs)
     repeg.last_repeg_mono = now_mono
+    # The old order is gone, so a PATCH of it that had no answer can't arrive any more.
+    repeg.lane.unsettled_orders.pop(str(order.id), None)
     return successor
+
+
+def _confirmed_repeg_order(repeg: PendingEntryRepeg, order: Any, now_s: float) -> Any | None:
+    """``order``, or the one it was to replace when that one goes on instead.
+
+    A step is answered with a successor that is ``pending_new``. It can still be refused or
+    cancelled, and the old order then works as before, under the same time limit. ``None``: that
+    is still open.
+    """
+    if not repeg.replacing:
+        return order
+    status = _order_status_text(order)
+    if status in {"new", "partially_filled", "filled", "replaced"}:
+        repeg.replacing = ""
+        return order
+    if status == "pending_new":
+        return None
+    if repeg.lane.environment == "PAPER" and not _consume_read_slot(repeg.lane, now_s):
+        return None
+    try:
+        before = repeg.lane.trading_client.get_order_by_id(repeg.replacing)
+    except (APIError, OSError):
+        return None
+    if str(getattr(before, "id", "")) != repeg.replacing:
+        return None
+    if _order_status_text(before) == "replaced":
+        repeg.replacing = ""
+        return order
+    if status not in TERMINAL or _order_status_text(before) == "pending_replace":
+        return None
+    repeg.broker_order_id, repeg.replacing = repeg.replacing, ""
+    repeg.client_order_id = str(getattr(before, "client_order_id", "") or repeg.client_order_id)
+    repeg.current_limit_price = (
+        _parse_positive_decimal(getattr(before, "limit_price", None)) or repeg.current_limit_price
+    )
+    return before
 
 
 def reconcile_pending_entry_repeg(
@@ -1548,6 +1606,8 @@ def reconcile_pending_entry_repeg(
     except (APIError, OSError) as exc:
         if repeg.supervises_ttl:
             return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch)
+        if repeg.replacing:
+            return "ORDER_UNCONFIRMED"
         if isinstance(exc, APIError) and exc.status_code in (404, 422):
             repeg.completed = True
             return "ORDER_MISSING"
@@ -1556,6 +1616,12 @@ def reconcile_pending_entry_repeg(
         if not repeg.supervises_ttl:
             return "ORDER_UNCONFIRMED"
         return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch, "ORDER_UNCONFIRMED")
+    if (current := _confirmed_repeg_order(repeg, order, now_epoch)) is None:
+        if repeg.supervises_ttl and _order_status_text(order) in TERMINAL:
+            # Neither of the two is known to work. The open book settles that, never this read.
+            return _unconfirmed_paper_entry(repeg, guard, now_m, now_epoch, "ORDER_UNCONFIRMED")
+        return "PENDING_REPLACE"
+    order = current
     followed: set[str] = set()
     while (
         _order_status_text(order) == "replaced"
@@ -1577,6 +1643,8 @@ def reconcile_pending_entry_repeg(
             )
         order = successor  # supervised like any other step, its time limit in this same call
     status = _enum_text(getattr(order, "status", ""))
+    if status in TERMINAL:
+        repeg.lane.unsettled_orders.pop(str(repeg.broker_order_id), None)
     if repeg.supervises_ttl and status in TERMINAL:
         filled = _parse_finite_decimal(getattr(order, "filled_qty", None))
         if (
@@ -1694,6 +1762,7 @@ def reconcile_pending_entry_repeg(
             repeg.filled_avg_price = None
             repeg.cancel_outcome = "canceled"
             repeg.completed = True
+            repeg.lane.unsettled_orders.pop(str(repeg.broker_order_id), None)
             if guard is not None and cancel_res.readback_order is not None:
                 _apply_paper_cancel_outcome_to_guard(guard, cancel_res, now_utc=repeg_ttl_now_utc)
             return "TTL_CANCELED_UNFILLED"
@@ -1858,6 +1927,8 @@ def reconcile_pending_entry_repeg(
             repeg.completed = True
             return "REPLACE_RACE"
         raise
+    if _order_status_text(replaced) in {"pending_new", "accepted"}:
+        repeg.replacing = str(repeg.broker_order_id)
     repeg.broker_order_id = str(getattr(replaced, "id", "") or repeg.broker_order_id)
     repeg.client_order_id = str(getattr(replaced, "client_order_id", "") or repeg.client_order_id)
     repeg.repeg_count = next_step
@@ -1865,7 +1936,7 @@ def reconcile_pending_entry_repeg(
     repeg.last_repeg_mono = now_m
     repeg.lane.counters["entry_repegs"] = repeg.lane.counters.get("entry_repegs", 0) + 1
     repeg.lane.record_rpm_activity("entry_repegs", now_epoch)
-    if repeg.repeg_count >= repeg.max_repegs and not repeg.supervises_ttl:
+    if repeg.repeg_count >= repeg.max_repegs and not (repeg.supervises_ttl or repeg.replacing):
         repeg.completed = True
     return "REPEGGED"
 
@@ -3738,6 +3809,8 @@ class Guard:
     exit_repeg_count: int = 0
     last_exit_repeg_reason: str | None = None
     _synthetic_parent: bool = False
+    # When the session of the current run was read, on the monotonic clock.
+    _session_mono: float | None = field(default=None, repr=False)
     pending_entry_qty: Decimal | None = None
     # One lifecycle = one position from first fill to flat. Its id is part of every client
     # order id this guard sends, so an id is never reused by a later position in the symbol.
@@ -8322,7 +8395,7 @@ class Guard:
             self.restart_exit_only = False
         prev_price = self.last_price
         self.last_price = price
-        self.last_price_mono = time.monotonic()
+        self.last_price_mono = self._session_mono = time.monotonic()
         # A price handed straight to the guard is current; drive_guard_price sets the lag of a
         # late stream print once this call has returned.
         self.last_price_lag_secs = 0.0
@@ -9744,6 +9817,9 @@ class Guard:
             self.deferred_residual_exit and not force_exit and not self.adverse_below_entry_cut
         )
         base_id = f"{_HARNESS_EXIT_PREFIX}{self._order_id_stem()}"
+        in_session = None
+        if session == "RTH":  # its exit is a day order
+            in_session = _session_holds(session, now_utc, self._session_mono)
         # A full end-of-day sale is this exit, and its stops are gone: it goes again at once.
         whole = session == "RTH" and self.regt_trim_target_qty == 0
         lost_key = (self.symbol, OrderSide(exit_side), False)
@@ -9774,6 +9850,14 @@ class Guard:
         # Wait for the broker to release reserved shares and settle late partial fills.
         for order in (self.parent, self.child):
             if order and order.status.value not in TERMINAL:
+                if (
+                    order is self.parent
+                    and self.pending_entry_qty is not None
+                    and str(order.id) == self.client_id
+                ):
+                    # The broker has not shown this entry yet, so there is no id to cancel it by.
+                    # What it bought is in the position and goes out. The handoff cancels the rest.
+                    continue
                 if order is self.child and preserve_working_stops:
                     child_oid = str(getattr(order, "id", "") or "")
                     child_cls = classify_stop_order_protection(
@@ -10308,7 +10392,13 @@ class Guard:
             exit_record_price = float(limit)
         try:
             self._take_exit_order_slot("the submit of its exit order")
-            submitted_exit = self.lane.broker_submit(exit_req, intent="PROTECTIVE")
+            submitted_exit = self.lane.broker_submit(
+                exit_req,
+                intent="PROTECTIVE",
+                held=held,
+                in_session=in_session,
+                known_id=not lost_id,
+            )
         except APIError as exc:
             status_code = exc.status_code
             if status_code == 403:
@@ -11039,6 +11129,41 @@ def _measure_broker_clock_skew(broker: Any) -> Decimal | None:
 
 
 _DEFAULT_MEASURE_BROKER_CLOCK_SKEW = _measure_broker_clock_skew
+
+
+def _session_holds(
+    session: str, now_utc: datetime, read_mono: float | None = None
+) -> Callable[[AlpacaPaperLane, bool], bool]:
+    """For the moment before an order goes: whether ``session`` still runs. Nothing is read yet.
+
+    Look-ups and a locked ledger can take seconds, and a day order that is sent after the close
+    waits for the next morning. ``now_utc`` is the time of this call or a little before it, and
+    ``read_mono`` when the caller got ``session``, if that was earlier. An order that follows a
+    lost one (``after_lost``) asks the broker's clock too if that took a second or more.
+    """
+    start = time.monotonic()
+
+    def at(passed: float) -> str:
+        moment = int((now_utc + timedelta(seconds=passed)).timestamp())
+        return engine.classify_us_equity_session_et(moment * 1_000_000_000)
+
+    def holds(lane: AlpacaPaperLane, after_lost: bool = False) -> bool:
+        mono = time.monotonic()
+        waited = mono - (start if read_mono is None else read_mono)
+        if not lane.host_clock_skewed:
+            aged = (datetime.now(UTC) - now_utc).total_seconds()
+            runs = at(max(mono - start, aged if aged < SESSION_AGE_MAX_SECS else 0.0)) == session
+            if not runs and at(0) == session:
+                return False
+            if runs and not (after_lost and waited >= 1):
+                return True
+            if not runs and waited < 1 and at(-SESSION_END_DOUBT_SECS) != session:
+                return True
+        # The broker's own clock decides where the one of the host is wrong, had another session
+        # from the start or is not enough. An exit does not wait for one that can't be read.
+        return _measure_broker_clock_skew_and_open(lane.trading_client)[1] is not False
+
+    return holds
 
 
 def _exit_collar_mult(attempt: int, refusals: int) -> int:
@@ -14790,6 +14915,7 @@ def close_fractional_remainder_rth(
             "qty": str(qty_d),
             "session": session,
         }
+    in_session = _session_holds(session, datetime.now(UTC))
     broker = lane.trading_client
     asset = broker.get_asset(sym)
     if not getattr(asset, "tradable", False) or not getattr(asset, "fractionable", False):
@@ -14824,7 +14950,7 @@ def close_fractional_remainder_rth(
         time_in_force=TimeInForce.DAY,
         client_order_id=cid,
     )
-    order = lane.broker_submit(req, intent="PROTECTIVE")
+    order = lane.broker_submit(req, intent="PROTECTIVE", in_session=in_session)
     lane.counters["fractional_protective_exits"] = (
         lane.counters.get("fractional_protective_exits", 0) + 1
     )
@@ -14846,10 +14972,22 @@ _NY_TZ = ZoneInfo("America/New_York")
 _REGT_TRIM_EXIT_PREFIX = f"{_HARNESS_EXIT_PREFIX}regt-trim-"
 
 
+def _held_qty(position: Any) -> Decimal | None:
+    """The shares of a position, without its side. ``None`` when it does not say."""
+    qty = _parse_finite_decimal(getattr(position, "qty", None))
+    return None if qty is None else abs(qty)
+
+
 def _minute_of_day_et(now_utc: datetime) -> int:
     utc_dt = now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc.astimezone(UTC)
     et_dt = utc_dt.astimezone(_NY_TZ)
     return et_dt.hour * 60 + et_dt.minute
+
+
+def _eod_trim_minute_et(now_utc: datetime) -> int:
+    """The minute at which the trim of this New York day starts."""
+    utc_dt = now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc
+    return conviction.eod_regt_trim_minute_et(utc_dt.astimezone(_NY_TZ).date())
 
 
 def _extract_valid_capital_step(detail: Any, leg: str | None) -> dict[str, Any] | None:
@@ -15868,9 +16006,10 @@ def reconcile_eod_regt_trims(
     minute_of_day_et: int | None = None,
     coverage_pairs: _BrokerPairs | None = None,
 ) -> list[str]:
-    """Enforce 15:50 ET RTH Reg-T trim while keeping ``unprotected_shares_count == 0``.
+    """Enforce the RTH Reg-T trim while keeping ``unprotected_shares_count == 0``.
 
-    For positions exceeding Reg-T overnight notional limits when ``minute_of_day_et >= 950``:
+    For positions exceeding Reg-T overnight notional limits in the last ten minutes before the
+    regular close of the day (from 15:50 ET, on a day that ends at 13:00 from 12:50):
     - If ``remaining_qty >= 1``: resizes the resting protective stop down to ``remaining_qty``
       first (respecting ``STOP_REPLACE_MIN_INTERVAL_SECS`` and ``pending_replace``/``422``
       deferrals), prevents ``_ensure_guard_stop_coverage`` from resizing it back up via
@@ -15887,13 +16026,15 @@ def reconcile_eod_regt_trims(
     if session != "RTH":
         return []
     et_minute = minute_of_day_et if minute_of_day_et is not None else _minute_of_day_et(now_utc)
-    if et_minute < conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET:
+    trim_start_minute = _eod_trim_minute_et(now_utc)
+    if et_minute < trim_start_minute:
         return []
 
     actions: list[str] = []
     mutation_attempts = _broker_mutation_attempts(farm) if coverage_pairs is not None else None
     read_pairs: _BrokerPairs = {}
     heartbeat_mono = time.monotonic()
+    in_session = _session_holds(session, now_utc)
     for acct, lane in farm.lanes.items():
         lane.assert_integrity()
         if lane.margin_snapshot is None:
@@ -16099,7 +16240,7 @@ def reconcile_eod_regt_trims(
                     )
                 )
                 continue
-            if not guard.triggered and lane.sale_open(sym, OrderSide(exit_side)):
+            if not guard.triggered and lane.sale_open(sym, OrderSide(exit_side), abs_qty):
                 has_harness_exit = True  # no other sale can go yet, so no stop is touched for one
             if has_harness_exit:
                 account_inputs.append(
@@ -16218,6 +16359,7 @@ def reconcile_eod_regt_trims(
             positions=account_inputs,
             snapshot=lane.margin_snapshot,
             minute_of_day_et=et_minute,
+            trim_start_minute_et=trim_start_minute,
             catalyst_factors=cat_factors_by_sym or None,
         )
 
@@ -16304,6 +16446,7 @@ def reconcile_eod_regt_trims(
                             continue
                         avail_whole = Decimal("0")
                     else:
+                        pos = pos_after
                         avail_after = _available_qty(pos_after, long=side == "LONG")
                         avail_whole = (
                             avail_after.to_integral_value(rounding=ROUND_FLOOR)
@@ -16331,7 +16474,9 @@ def reconcile_eod_regt_trims(
                     client_order_id=flat_cid,
                 )
                 try:
-                    submitted_flat = lane.broker_submit(flat_req, intent="PROTECTIVE")
+                    submitted_flat = lane.broker_submit(
+                        flat_req, intent="PROTECTIVE", held=_held_qty(pos), in_session=in_session
+                    )
                 except OrderUnconfirmed as exc:
                     # It can be at the broker: the exit stays on and repeats it under its id.
                     guard._note_protection_fault("REGT_TRIM_SALE_UNCONFIRMED", exc)
@@ -16478,6 +16623,7 @@ def reconcile_eod_regt_trims(
                         _clear_regt_trim_target(guard)
                         actions.append(f"{acct}:{sym}:REGT_TRIM_POS_RECHECK_HTTP_{exc.status_code}")
                         continue
+                    pos = pos_after
                     avail_after = _available_qty(pos_after, long=side == "LONG")
                     avail_whole = (
                         avail_after.to_integral_value(rounding=ROUND_FLOOR)
@@ -16645,7 +16791,9 @@ def reconcile_eod_regt_trims(
                 client_order_id=trim_cid,
             )
             try:
-                submitted_trim = lane.broker_submit(trim_req, intent="PROTECTIVE")
+                submitted_trim = lane.broker_submit(
+                    trim_req, intent="PROTECTIVE", held=_held_qty(pos), in_session=in_session
+                )
             except APIError as exc:
                 _clear_regt_trim_target(guard)
                 guard.last_stop_replace_mono = 0.0
@@ -16885,6 +17033,7 @@ def _pyramid_reconcile(
             LOG.warning("Tranche position read for %s: %s", sym, reason)
             return None, reason
 
+    in_session = _session_holds("RTH", now)  # its exit is a day order
     retry_exit_cid = None
     for attempt in range(3):
         # Size only from a pair read after the last order lookup (including an exit fill).
@@ -17014,7 +17163,9 @@ def _pyramid_reconcile(
             guard.pyramid_exit_from_qty = book.qty
             guard._save_pyramid_protective_intent()
             try:
-                exit_order = lane.broker_submit(req, intent="PROTECTIVE")
+                exit_order = lane.broker_submit(
+                    req, intent="PROTECTIVE", held=book.qty, in_session=in_session
+                )
             except Exception as exc:  # noqa: BLE001
                 cid = guard._track_pyramid_order(str(req.client_order_id))
                 if isinstance(exc, APIError) and _entry_refusal_http(exc):
@@ -17147,6 +17298,7 @@ def _pyramid_in_memory_preflight_reason(
     entry_hold_held: bool = False,
     check_spread: bool = True,
     scan_generation: str | None = None,
+    trim_minute_et: int = conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET,
 ) -> tuple[str | None, dict[str, Any]]:
     """Cheap in-memory pyramid eligibility check run BEFORE any DuckDB or broker REST reads."""
     sym = guard.symbol.strip().upper()
@@ -17165,7 +17317,7 @@ def _pyramid_in_memory_preflight_reason(
         return "UNPROTECTED_SHARES_PRESENT", {}
     if session != "RTH":
         return "RTH_ONLY_FOR_PYRAMID", {}
-    if minute_et >= conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET:
+    if minute_et >= trim_minute_et:
         return "EOD_REGT_TRIM_WINDOW_NO_NEW_PYRAMID", {}
     if lane.margin_snapshot is None:
         return "MARGIN_SNAPSHOT_MISSING", {}
@@ -17339,7 +17491,7 @@ def execute_house_money_pyramid_tranche(
 ) -> dict[str, Any]:
     """Execute a wash-trade-safe RTH house-money pyramid tranche with pooled monotonic stops.
 
-    Enforces ``session == "RTH"``, ``minute_of_day_et < 950``, ``lock_tier >= 1``,
+    Enforces ``session == "RTH"``, a time before the end-of-day trim, ``lock_tier >= 1``,
     ``unprotected_shares_count == 0``, ``STOP_REPLACE_MIN_INTERVAL_SECS`` cooldown,
     ``LIVE`` Tier-3 merit + opt-in + ``CAPITAL_LADDER`` caps (or ``OWNER_LINEAGE``),
     and ``conviction.evaluate_house_money_pyramid_tranche`` before executing:
@@ -17386,11 +17538,13 @@ def execute_house_money_pyramid_tranche(
         }
 
     minute_et = _minute_of_day_et(now_utc)
+    trim_minute_et = _eod_trim_minute_et(now_utc)
     pre_reason, pre_ctx = _pyramid_in_memory_preflight_reason(
         lane,
         guard,
         session=session,
         minute_et=minute_et,
+        trim_minute_et=trim_minute_et,
         quote_price=quote_price,
         spread_bps=spread_bps,
         macro_regime=macro_regime,
@@ -17563,6 +17717,7 @@ def execute_house_money_pyramid_tranche(
         natr_pct=guard.natr,
         spread_bps=eff_spread,
         minute_of_day_et=minute_et,
+        trim_start_minute_et=trim_minute_et,
         is_leveraged_or_inverse=asset_policy.is_leveraged_or_inverse,
         catalyst_factor=g_cf,
     )
@@ -19501,6 +19656,7 @@ def restore_guards(
         for oid, sup in load_armed_supervised_stops_duckdb(lane.duckdb_path).items():
             lane.supervised_stops.setdefault(oid, sup)
         with open_bounded_duckdb(lane.duckdb_path) as db:
+            lane.load_unsettled_sales(db)  # before anything here can send another sale
             if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
                 continue
             _ensure_entry_decisions_table(db)  # a ledger older than the tier columns gains them
@@ -23516,6 +23672,8 @@ def run_execution(
             checked_at_utc=datetime.now(UTC).isoformat(),
             entries_blocked=skewed,
         )
+        for each in farm.lanes.values():
+            each.host_clock_skewed = skewed
         clock_offset_ns = int(skew * 1_000_000_000) if skewed else 0
 
     def _file_stat_sig(path: Path) -> tuple[int, int, int] | None:
@@ -24314,7 +24472,7 @@ def run_execution(
                     reconciled_any = True
                     if time.monotonic() - guard.last_exit_check < 1:
                         continue
-                    guard.last_exit_check = time.monotonic()
+                    guard.last_exit_check = guard._session_mono = time.monotonic()
                     _, sched = engine.select_pooled_trailing_schedule(guard.natr)
                     prof = engine.get_session_protection_profile(sess, sched)
                     try:
@@ -25953,7 +26111,7 @@ def run_execution(
                     )
                     is None
                 )
-                and _minute_of_day_et(now_et_dt) < conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET
+                and _minute_of_day_et(now_et_dt) < _eod_trim_minute_et(now_et_dt)
                 and time.monotonic() - guard.last_pyramid_mono >= STOP_REPLACE_MIN_INTERVAL_SECS
                 and time.monotonic() - guard.last_stop_replace_mono
                 >= STOP_REPLACE_MIN_INTERVAL_SECS
@@ -25972,6 +26130,7 @@ def run_execution(
                     guard,
                     session=session,
                     minute_et=minute_et,
+                    trim_minute_et=_eod_trim_minute_et(now_et_dt),
                     now_s=now_et_dt.timestamp(),
                     unprotected_shares_count=pyramid_unprotected,
                     entry_hold_held=bool(entry_hold["held"]),
@@ -28335,11 +28494,9 @@ def run_execution(
                                 trim_now_et = reconcile_now + timedelta(
                                     microseconds=clock_offset_ns // 1000
                                 )
-                                if (
-                                    reconcile_sess == "RTH"
-                                    and _minute_of_day_et(trim_now_et)
-                                    >= conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET
-                                ):
+                                if reconcile_sess == "RTH" and _minute_of_day_et(
+                                    trim_now_et
+                                ) >= _eod_trim_minute_et(trim_now_et):
                                     reconcile_eod_regt_trims(
                                         farm,
                                         guards,
@@ -28515,6 +28672,9 @@ def run_execution(
                                 if (
                                     rp_outcome in ("REPEGGED", "FILLED", "TTL_CANCELED_PARTIAL")
                                     and rp_sym in guards
+                                    # A successor that can still be refused is not the entry
+                                    # yet. The guard finds it itself once the old one ends.
+                                    and not repeg_item.replacing
                                     and not repeg_item._guard_armed_by_repeg
                                 ):
                                     guard_obj = guards[rp_sym]
