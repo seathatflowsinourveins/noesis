@@ -52,7 +52,7 @@ provenance = "github-attestations"
 [[tools.ast-grep]]
 version = "0.51.4"
 backend = "aqua:ast-grep/ast-grep"
-specifiers = ["0.51.4"]
+specifiers = ["0.51"]
 
 [tools.ast-grep."platforms.linux-arm64"]
 checksum = "sha256:f69f77886e2facaf1ef953566f2dc50cbdc8a6ee0f491d77bbb213443fc7113b"
