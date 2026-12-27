@@ -14396,6 +14396,7 @@ def test_guard_acts_when_host_clock_behind(tmp_path: Path) -> None:
     assert exit_order["side"] == "sell" and Decimal(str(exit_order["qty"])) == 10
     clock = run.status["clock_skew"]
     assert clock["status"] == "SKEWED" and clock["entries_blocked"] is True
+    assert all(lane.host_clock_skewed for lane in run.farm.lanes.values())
     assert Decimal(clock["skew_secs"]) > 3600 and run.status["active_session"] == "PRE_MARKET"
     assert run.status["supervision_faults"]["process"] == 0
     assert run.status["last_trade_utc"] == {"sip": seen["stamps"][-1].isoformat()}
@@ -15140,8 +15141,8 @@ def test_existing_native_cover_clears_stop_attach_backoff(tmp_path: Path, client
     farm, _lane = _live_farm(tmp_path, sim)
     guards: dict[str, execution.Guard] = {}
     (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
-    sim.fail_next("submit_order", 500)
-    assert _cover(farm, guards, "OVERNIGHT") == [f"{_LIVE_ACCOUNT}:AMD:FAULT_HTTP_500"]
+    sim.fail_next("submit_order", 403)  # W-1650: a 500 is no refusal, so it sets no back-off
+    assert _cover(farm, guards, "OVERNIGHT") == [f"{_LIVE_ACCOUNT}:AMD:FAULT_HTTP_403"]
     assert guard.stop_attach_fault_count == 1 and guard.next_stop_attach_mono > 0
 
     # Coverage appeared at the broker while the guard was backing off.
@@ -15456,8 +15457,9 @@ def test_single_guard_fault_does_not_stop_other_symbols(tmp_path: Path) -> None:
         scan_doc=_scan_with_movers("MU"),
         script={2: nvda_replace_fails_twice, 3: others_carry_on, 4: broker_answers_again},
     )
-    assert seen["faults"] == [("SUPERVISION_ERROR_APIERROR", 1), ("SUPERVISION_ERROR_APIERROR", 2)]
-    assert seen["nvda_fault_while_others_ran"] == "SUPERVISION_ERROR_APIERROR"
+    unknown = "SUPERVISION_ERROR_ORDERUNCONFIRMED"
+    assert seen["faults"] == [(unknown, 1), (unknown, 2)]
+    assert seen["nvda_fault_while_others_ran"] == unknown
     assert run.ctx.guards["AMD"].stop > seen["amd_stop"]
     assert _entry_submits(sims, "MU") == ["ok"]
     assert seen["after"][:2] == (None, 0) and seen["after"][2] > seen["nvda_stop"]
@@ -15501,7 +15503,7 @@ def test_single_guard_fault_does_not_stop_other_symbols(tmp_path: Path) -> None:
     live_guards["AMD"].fetch()
     assert live_guards["AMD"].protection_fault_code is None
     snapshot = live_guards["NVDA"].to_position_snapshot("RTH")
-    assert snapshot["protection_fault_code"] == "SUPERVISION_ERROR_APIERROR"
+    assert snapshot["protection_fault_code"] == unknown
     assert snapshot["protection_fault_count"] == 3
     # Three in a row alert; a spent exit ladder alerts at once (nothing is left to try).
     assert execution.protection_fault_alerts("SUPERVISION_ERROR_APIERROR", 2) is False
@@ -16997,6 +16999,10 @@ def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
         sim.complete_replace()
         assert repeg.repeg_count == step
         assert repeg.current_limit_price <= hard_lim
+    # The last step is done once the broker shows that its order took over, not with the answer.
+    assert repeg.replacing and repeg.completed is False
+    outcome = execution.reconcile_pending_entry_repeg(repeg, data=data, feed=DataFeed.SIP)
+    assert outcome == "MAX_REPEGS_REACHED" and not repeg.replacing
     assert repeg.completed is True and repeg.current_limit_price == hard_lim
     assert lane.counters["entry_repegs"] == 3
     assert lane.rpm_activity_counts()["entry_repegs"] == 3
@@ -17011,7 +17017,7 @@ def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
         symbol="NVDA",
         side="LONG",
         client_order_id="cid-low",
-        broker_order_id=res["broker_order_id"],
+        broker_order_id=repeg.broker_order_id,  # the one that works, after three steps
         session="OVERNIGHT",
         initial_limit_price=Decimal("100.30"),
         current_limit_price=Decimal("100.30"),

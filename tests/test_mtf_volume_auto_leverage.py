@@ -1233,6 +1233,7 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
     assert pending["NVDA"].reverse_side == "SHORT"
     for client in clients.values():
         client.fail_next("submit_order", "timeout", applied=True)
+        client.fail_next("get_order_by_client_id", 503)  # the look-up gets no answer either
     with pytest.raises(TimeoutError, match="submit_order"):
         execution.admit_pending_reverse_on_tick(
             farm=farm,

@@ -1155,10 +1155,25 @@ DEFAULT_STANDARD_LONG_MMR: Decimal = Decimal("0.30")
 DEFAULT_STANDARD_SHORT_MMR: Decimal = Decimal("0.50")
 DEFAULT_REGT_OVERNIGHT_MULT: Decimal = Decimal("2.00")
 DEFAULT_RTH_INTRADAY_MAX_MULT: Decimal = Decimal("4.00")
-DEFAULT_EOD_REGT_TRIM_MINUTE_ET: int = 15 * 60 + 50
+EOD_REGT_TRIM_LEAD_MINUTES: int = 10
+DEFAULT_EOD_REGT_TRIM_MINUTE_ET: int = 16 * 60 - EOD_REGT_TRIM_LEAD_MINUTES  # a 16:00 close
 DEFAULT_PYRAMID_MAX_SPREAD_BPS: Decimal = Decimal("6.0")
 DEFAULT_PYRAMID_SLIP_BUFFER_PCT: Decimal = Decimal("0.0010")
 DEFAULT_PYRAMID_FEE_BUFFER_PCT: Decimal = Decimal("0.0010")
+
+
+def eod_regt_trim_minute_et(day: date) -> int:
+    """The New York minute at which the trim of ``day`` starts: ten before its regular close.
+
+    The close is the one the session classifier uses, so a day that ends at 13:00 trims at 12:50.
+    """
+    from tier0_sota.engine import us_equity_session_bounds_et
+
+    bounds = us_equity_session_bounds_et(day)
+    if bounds is None:
+        return DEFAULT_EOD_REGT_TRIM_MINUTE_ET
+    close = bounds.regular_close
+    return close.hour * 60 + close.minute - EOD_REGT_TRIM_LEAD_MINUTES
 
 
 def _parse_decimal_opt(value: Any) -> Decimal | None:
@@ -1285,6 +1300,7 @@ class HouseMoneyPyramidInput(BaseModel):
     )
     spread_bps: Decimal = Field(default=Decimal("3.0"), ge=_ZERO, allow_inf_nan=False)
     minute_of_day_et: int = Field(default=11 * 60, ge=0, le=24 * 60)
+    trim_start_minute_et: int = Field(default=DEFAULT_EOD_REGT_TRIM_MINUTE_ET, ge=0, le=24 * 60)
     is_leveraged_or_inverse: bool = False
     tranche_risk_per_trade_pct: Decimal = Field(
         default=Decimal("0.0050"), gt=_ZERO, le=_ONE, allow_inf_nan=False
@@ -1716,8 +1732,8 @@ def evaluate_house_money_pyramid_tranche(
     if req.session != "RTH":
         return _blocked_pyramid_plan(req, "RTH_ONLY_FOR_PYRAMID")
 
-    # 3. EOD Reg-T trim window freeze (>= 15:50 ET)
-    if req.minute_of_day_et >= DEFAULT_EOD_REGT_TRIM_MINUTE_ET:
+    # 3. EOD Reg-T trim window freeze (>= 15:50 ET on a regular day)
+    if req.minute_of_day_et >= req.trim_start_minute_et:
         return _blocked_pyramid_plan(req, "EOD_REGT_TRIM_WINDOW_NO_NEW_PYRAMID")
 
     # 4. Never stack margin / pyramid on leveraged or inverse ETFs
@@ -4438,6 +4454,7 @@ __all__ = [
     "DEFAULT_STANDARD_LONG_MMR",
     "DEFAULT_STANDARD_SHORT_MMR",
     "DILUTION_SEC_FORMS",
+    "EOD_REGT_TRIM_LEAD_MINUTES",
     "FINRA_LONG_MMR_PER_LEVERAGE",
     "FINRA_SHORT_MMR_PER_LEVERAGE",
     "MIN_PROXY_CONVICTION_SCORE",
@@ -4477,6 +4494,7 @@ __all__ = [
     "compute_fundamental_quality_profile",
     "compute_liquidity_quality_profile",
     "early_second_signal_to_playback_input",
+    "eod_regt_trim_minute_et",
     "evaluate_broker_margin_affordability",
     "evaluate_extreme_volume_reconcile_reverse",
     "evaluate_house_money_pyramid_tranche",

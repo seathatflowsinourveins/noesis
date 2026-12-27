@@ -745,7 +745,7 @@ def test_t4_s05_flash_crash_circuit_breaker_and_fault_injection_week(
             client_order_id="e2e-w5-429-probe",
         )
     assert err_info.value.status_code == 429
-    assert lock.snapshot().get("QQQ") == "ALPACA_PA3"
+    assert "QQQ" not in lock.snapshot()  # W-1650: a 429 placed nothing, so the name is free
     sim.clear_faults()
 
     sim.auto_fill = False
