@@ -391,15 +391,98 @@ def test_finality_controls_stale_revising_missing_unsubscribed_unavailable(tmp_p
     assert m_unavail.fully_evidenced_5tf is False
 
 
-def test_zero_lookahead_higher_tf_overlays_and_anchored_vwap_refusal() -> None:
+def _synthetic_rth_bars(opened: datetime, count: int, minutes: int = 1) -> list[dict[str, int]]:
+    start = int(opened.timestamp())
+    return [
+        {
+            "open_s": start + i * minutes * 60,
+            "close_s": start + (i + 1) * minutes * 60,
+            "open": 100 + i,
+            "high": 100 + i,
+            "low": 100 + i,
+            "close": 100 + i,
+            "volume": 1,
+        }
+        for i in range(count)
+    ]
+
+
+def _check_rth_open_vwap(subtests: pytest.Subtests) -> None:
+    friday = datetime(2026, 9, 18, 13, 30, tzinfo=UTC)
+    christmas_eve = datetime(2025, 12, 24, 14, 30, tzinfo=UTC)
+
+    # An extra post-close bar must neither extend nor change the completed session.
+    for case, opened, count, snapshot in (
+        ("midnight", friday, 390, "2026-09-19T00:00:00-04:00"),
+        ("saturday", friday, 390, "2026-09-19T12:00:00-04:00"),
+        ("before-next-open", friday, 390, "2026-09-21T09:29:59-04:00"),
+        ("early-close", christmas_eve, 210, "2025-12-24T14:00:00-05:00"),
+        ("christmas", christmas_eve, 210, "2025-12-25T12:00:00-05:00"),
+    ):
+        with subtests.test(case=case):
+            rows = _synthetic_rth_bars(opened, count + 1)
+            result = build_symbol_overlays_bundle(
+                symbol="AAPL", timeframe="1m", bars_by_tf={"1m": rows}, rth_asof_utc=snapshot
+            )["anchored_vwaps"]["rth_open"]
+            assert result["status"] == "AVAILABLE"
+            assert result["anchor_time"] == result["knowable_at"] == opened.isoformat()
+            assert result["latest_value"] == 100 + (count - 1) / 2
+            assert len(result["points"]) == count
+            assert result["points"][-1]["time"] == rows[count - 1]["open_s"]
+
+    for case, missing, expected in (
+        ("middle", {1}, ["13:31"]),
+        ("late-start", {0, 1}, ["13:30", "13:31"]),
+        ("stale-tail", {3}, ["13:33"]),
+    ):
+        with subtests.test(case=case):
+            rows = [bar for i, bar in enumerate(_synthetic_rth_bars(friday, 4)) if i not in missing]
+            line = compute_anchored_vwaps(rows, rth_asof_utc="2026-09-18T13:34:30Z")["rth_open"]
+            assert line["status"] == "UNAVAILABLE"
+            assert line["points"] == [] and "latest_value" not in line
+            assert line["anchor_time"] == friday.isoformat()
+            assert line["reason"] == "MISSING_RTH_BARS"
+            assert line["missing_bar_opens"] == [
+                f"2026-09-18T{minute}:00+00:00" for minute in expected
+            ]
+
+    with subtests.test(case="next-open-before-first-close"):
+        rows = _synthetic_rth_bars(friday, 390)
+        monday = "2026-09-21T13:30:00+00:00"
+        line = compute_anchored_vwaps(rows, rth_asof_utc=monday)["rth_open"]
+        assert line["anchor_time"] == monday
+        assert line["points"] == []
+        assert line["reason"] == "NO_CLOSED_RTH_BARS"
+
+    with subtests.test(case="no-observation"):
+        line = compute_anchored_vwaps([])["rth_open"]
+        assert line["points"] == [] and line["anchor_time"] is None
+        assert line["reason"] == "NO_SESSION_HAS_OPENED"
+
+    with subtests.test(case="five-minute-complete-intervals"):
+        rows = _synthetic_rth_bars(friday, 3, minutes=5)
+        line = compute_anchored_vwaps(rows, timeframe="5m", rth_asof_utc="2026-09-18T13:44:59Z")[
+            "rth_open"
+        ]
+        assert line["latest_value"] == 100.5
+        gap = compute_anchored_vwaps(
+            rows[::2], timeframe="5m", rth_asof_utc="2026-09-18T13:45:00Z"
+        )["rth_open"]
+        assert gap["points"] == []
+        assert gap["missing_bar_opens"] == ["2026-09-18T13:35:00+00:00"]
+
+
+def test_zero_lookahead_higher_tf_overlays_and_anchored_vwap_refusal(
+    subtests: pytest.Subtests,
+) -> None:
     """Higher-TF bars must never leak before bar_close_utc; zero-volume VWAP must refuse."""
-    start_dt = datetime(2026, 10, 15, 13, 30, 0, tzinfo=UTC)
+    start_dt = datetime(2026, 9, 17, 13, 30, 0, tzinfo=UTC)
     bars_1m = _make_closed_1m_bars(start_dt, 45, base_price=100.0, volume=500.0)
     # Construct 3 closed 15m bars: [13:30..13:45], [13:45..14:00], [14:00..14:15]
     bars_15m = [
         {
-            "bar_open_utc": "2026-10-15T13:30:00+00:00",
-            "bar_close_utc": "2026-10-15T13:45:00+00:00",
+            "bar_open_utc": "2026-09-17T13:30:00+00:00",
+            "bar_close_utc": "2026-09-17T13:45:00+00:00",
             "open": 100.0,
             "high": 101.0,
             "low": 99.5,
@@ -407,8 +490,8 @@ def test_zero_lookahead_higher_tf_overlays_and_anchored_vwap_refusal() -> None:
             "volume": 7500.0,
         },
         {
-            "bar_open_utc": "2026-10-15T13:45:00+00:00",
-            "bar_close_utc": "2026-10-15T14:00:00+00:00",
+            "bar_open_utc": "2026-09-17T13:45:00+00:00",
+            "bar_close_utc": "2026-09-17T14:00:00+00:00",
             "open": 100.5,
             "high": 120.0,
             "low": 100.0,
@@ -421,8 +504,8 @@ def test_zero_lookahead_higher_tf_overlays_and_anchored_vwap_refusal() -> None:
     assert proj["zero_lookahead_enforced"] is True
 
     # Before 13:45:00 (first 15m close), ZERO projected points may exist!
-    first_close_s = int(datetime(2026, 10, 15, 13, 45, 0, tzinfo=UTC).timestamp())
-    second_close_s = int(datetime(2026, 10, 15, 14, 0, 0, tzinfo=UTC).timestamp())
+    first_close_s = int(datetime(2026, 9, 17, 13, 45, 0, tzinfo=UTC).timestamp())
+    second_close_s = int(datetime(2026, 9, 17, 14, 0, 0, tzinfo=UTC).timestamp())
     for pt in proj["fast_ema"]:
         assert pt["time"] >= first_close_s
         assert pt["source_htf_close_s"] <= pt["time"]
@@ -440,18 +523,20 @@ def test_zero_lookahead_higher_tf_overlays_and_anchored_vwap_refusal() -> None:
     # Anchored VWAPs provenance & catalyst knowable_at zero-lookahead
     avwaps = compute_anchored_vwaps(
         bars_1m,
-        catalyst_anchor_utc="2026-10-15T13:35:00+00:00",
-        catalyst_knowable_at_utc="2026-10-15T13:50:00+00:00",
+        catalyst_anchor_utc="2026-09-17T13:35:00+00:00",
+        catalyst_knowable_at_utc="2026-09-17T13:50:00+00:00",
     )
     assert avwaps["rth_open"]["status"] == "AVAILABLE"
     assert avwaps["known_at_catalyst"]["status"] == "AVAILABLE"
-    assert avwaps["known_at_catalyst"]["anchor_time"] == "2026-10-15T13:35:00+00:00"
-    assert avwaps["known_at_catalyst"]["knowable_at"] == "2026-10-15T13:50:00+00:00"
+    assert avwaps["known_at_catalyst"]["anchor_time"] == "2026-09-17T13:35:00+00:00"
+    assert avwaps["known_at_catalyst"]["knowable_at"] == "2026-09-17T13:50:00+00:00"
     assert avwaps["known_at_catalyst"]["price_basis"] == "typical_hlc3"
     assert avwaps["known_at_catalyst"]["volume_basis"] == "bar_volume"
-    knowable_s = int(datetime(2026, 10, 15, 13, 50, 0, tzinfo=UTC).timestamp())
+    knowable_s = int(datetime(2026, 9, 17, 13, 50, 0, tzinfo=UTC).timestamp())
     for pt in avwaps["known_at_catalyst"]["points"]:
         assert pt["time"] + 60 >= knowable_s
+
+    _check_rth_open_vwap(subtests)
 
 
 def test_vbp_conservation_tied_bins_poc_va_and_zero_vol_unavailable() -> None:
@@ -3028,93 +3113,3 @@ def test_live_momentum_alerts_refuses_loopback_redirects_fail_closed() -> None:
     finally:
         thread.join(timeout=2)
         server.server_close()
-
-
-# Synthetic chart snapshots. All prices and volumes are invented.
-FRIDAY = datetime(2026, 9, 18, 13, 30, tzinfo=UTC)
-CHRISTMAS_EVE = datetime(2026, 12, 24, 14, 30, tzinfo=UTC)
-
-
-def _synthetic_rth_bars(opened: datetime, count: int, minutes: int = 1) -> list[dict[str, int]]:
-    start = int(opened.timestamp())
-    return [
-        {
-            "open_s": start + i * minutes * 60,
-            "close_s": start + (i + 1) * minutes * 60,
-            "open": 100 + i,
-            "high": 100 + i,
-            "low": 100 + i,
-            "close": 100 + i,
-            "volume": 1,
-        }
-        for i in range(count)
-    ]
-
-
-@pytest.mark.parametrize(
-    ("opened", "count", "snapshot"),
-    [
-        pytest.param(FRIDAY, 390, "2026-09-19T00:00:00-04:00", id="midnight"),
-        pytest.param(FRIDAY, 390, "2026-09-19T12:00:00-04:00", id="saturday"),
-        pytest.param(FRIDAY, 390, "2026-09-21T09:29:59-04:00", id="before-next-open"),
-        pytest.param(CHRISTMAS_EVE, 210, "2026-12-24T14:00:00-05:00", id="early-close"),
-        pytest.param(CHRISTMAS_EVE, 210, "2026-12-25T12:00:00-05:00", id="christmas"),
-    ],
-)
-def test_last_open_survives_until_next_session(opened: datetime, count: int, snapshot: str) -> None:
-    # An extra post-close bar must neither extend nor change the completed session.
-    rows = _synthetic_rth_bars(opened, count + 1)
-    result = build_symbol_overlays_bundle(
-        symbol="AAPL", timeframe="1m", bars_by_tf={"1m": rows}, rth_asof_utc=snapshot
-    )["anchored_vwaps"]["rth_open"]
-    assert result["status"] == "AVAILABLE"
-    assert result["anchor_time"] == result["knowable_at"] == opened.isoformat()
-    assert result["latest_value"] == 100 + (count - 1) / 2
-    assert len(result["points"]) == count
-    assert result["points"][-1]["time"] == rows[count - 1]["open_s"]
-
-
-@pytest.mark.parametrize(
-    ("missing", "expected"),
-    [
-        pytest.param({1}, ["13:31"], id="middle"),
-        pytest.param({0, 1}, ["13:30", "13:31"], id="late-start"),
-        pytest.param({3}, ["13:33"], id="stale-tail"),
-    ],
-)
-def test_incomplete_session_names_missing_minutes(missing: set[int], expected: list[str]) -> None:
-    rows = [bar for i, bar in enumerate(_synthetic_rth_bars(FRIDAY, 4)) if i not in missing]
-    line = compute_anchored_vwaps(rows, rth_asof_utc="2026-09-18T13:34:30Z")["rth_open"]
-    assert line["status"] == "UNAVAILABLE"
-    assert line["points"] == [] and "latest_value" not in line
-    assert line["anchor_time"] == FRIDAY.isoformat()
-    assert line["reason"] == "MISSING_RTH_BARS"
-    assert line["missing_bar_opens"] == [f"2026-09-18T{minute}:00+00:00" for minute in expected]
-
-
-def test_next_open_replaces_friday_before_first_close() -> None:
-    rows = _synthetic_rth_bars(FRIDAY, 390)
-    monday = "2026-09-21T13:30:00+00:00"
-    line = compute_anchored_vwaps(rows, rth_asof_utc=monday)["rth_open"]
-    assert line["anchor_time"] == monday
-    assert line["points"] == []
-    assert line["reason"] == "NO_CLOSED_RTH_BARS"
-
-
-def test_no_observation_has_no_session_anchor() -> None:
-    line = compute_anchored_vwaps([])["rth_open"]
-    assert line["points"] == [] and line["anchor_time"] is None
-    assert line["reason"] == "NO_SESSION_HAS_OPENED"
-
-
-def test_five_minute_session_counts_only_complete_intervals() -> None:
-    rows = _synthetic_rth_bars(FRIDAY, 3, minutes=5)
-    line = compute_anchored_vwaps(rows, timeframe="5m", rth_asof_utc="2026-09-18T13:44:59Z")[
-        "rth_open"
-    ]
-    assert line["latest_value"] == 100.5
-    gap = compute_anchored_vwaps(rows[::2], timeframe="5m", rth_asof_utc="2026-09-18T13:45:00Z")[
-        "rth_open"
-    ]
-    assert gap["points"] == []
-    assert gap["missing_bar_opens"] == ["2026-09-18T13:35:00+00:00"]

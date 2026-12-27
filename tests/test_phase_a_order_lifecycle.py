@@ -272,8 +272,8 @@ def test_r28_reversal_entry_never_adds_to_a_position_a_leftover_exit_opened(
     assert s.opened == ["LONG", "SHORT"] and s.entry_max > 0, seen
     if second_exit:
         assert stops == [_ST.FILLED] * 2 and s.by_exit == 1, seen
-        # Without the cache guard only rc11 reaches 397 shares against the 200-share cap
-        # and fails this case. Pinned rc10 stays within the cap with or without the guard.
+        # Without the guard, nautilus-trader 2.0.0rc11 reaches 397 shares against the
+        # 200-share cap. Pinned rc10 stays within the cap with or without the guard.
         assert s.auto_reverses == 0 and flat, seen
     else:
         assert stops[:1] == [_ST.FILLED] and s.by_exit == 0 and s.auto_reverses == 1, seen
