@@ -35,6 +35,11 @@ TV_DENIED_TOOLS = (
     "mcp__tradingview__cancel_paper_orders",
     "mcp__tradingview__close_paper_positions",
     "mcp__tradingview__update_paper_position_brackets",
+    "mcp__tradingview__list_paper_accounts",
+    "mcp__tradingview__get_paper_account_summary",
+    "mcp__tradingview__list_paper_orders",
+    "mcp__tradingview__list_paper_positions",
+    "mcp__tradingview__list_paper_trades",
 )
 
 # Roles whose job is to read and report. Read-only holds by the `tools` allowlist: Claude Code
@@ -988,7 +993,7 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     research_raw = research_mcp_path.read_text(encoding="utf-8")
     assert re.search(r"(?:^|//|[^a-z0-9.-])api\.alpaca\.markets", research_raw) is None
     research_doc = json.loads(research_raw)["mcpServers"]
-    assert {"mlflow", "optuna", "alpaca-paper", "pinescript-mcp"}.issubset(research_doc.keys())
+    assert set(research_doc) == {"mlflow", "optuna", "alpaca-paper"}
     assert research_doc["alpaca-paper"]["env"]["LIVE_EXECUTION_ENABLED"] == "false"
     assert research_doc["alpaca-paper"]["env"]["APCA_API_BASE_URL"] == (
         "https://paper-api.alpaca.markets"
@@ -997,40 +1002,15 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     tv_mcp_raw = (REPO_ROOT / ".claude" / "mcp-lanes" / "tv.mcp.json").read_text(encoding="utf-8")
     assert "9223" not in tv_mcp_raw, "tv.mcp.json must never reference banned CDP port 9223"
     tv_mcp_servers = json.loads(tv_mcp_raw)["mcpServers"]
-    assert tv_mcp_servers["tradingview"] == {
-        "type": "http",
-        "url": "https://mcp.tradingview.com/mcp",
-    }
-    pine_srv = tv_mcp_servers["pinescript-mcp"]
+    assert set(tv_mcp_servers) == {"codebase-memory", "nautilus-engine", "xerj"}
 
-    def check_pine_server(server: dict[str, object]) -> None:
-        assert set(server) == {"type", "command", "args"}
-        assert server["type"] == "stdio"
-        assert server["command"] == "uvx"
-        assert server["args"] == [
-            "--python",
-            "3.13",
-            "--from",
-            "pinescript-mcp==0.7.7",
-            "pinescript-mcp",
-        ]
-
-    check_pine_server(pine_srv)
-    with pytest.raises(AssertionError):
-        check_pine_server({**pine_srv, "args": ["--from", "other-package", *pine_srv["args"]]})
-    with pytest.raises(AssertionError):
-        check_pine_server({**pine_srv, "env": {}})
-
-    # `just claude-lane tv --with-plugins` loads the research overlay last.
-    assert "tradingview" not in research_doc
-    assert research_doc["pinescript-mcp"] == pine_srv
-
-    denied = set(TV_DENIED_TOOLS)
+    # No shared server grant. Keep exact exclusions if a personal client attaches the server.
+    assert len(set(TV_DENIED_TOOLS)) == len(TV_DENIED_TOOLS) == 15
     tv_role = _frontmatter(AGENTS_DIR / "tv-pine-specialist.md")
-    allowed = set(_tool_list(tv_role["tools"]))
-    assert "mcp__tradingview__*" in allowed
-    assert denied.isdisjoint(allowed)
-    assert denied | {"Agent"} <= set(_tool_list(tv_role["disallowedTools"]))
+    assert not any(t.startswith("mcp__tradingview__") for t in _tool_list(tv_role["tools"]))
+    assert _tool_list(tv_role["disallowedTools"]) == ["Agent", *TV_DENIED_TOOLS]
+    launcher_denials = re.findall(r'^ +tv_denied_tools *= *"([^"]+)"$', just_text, re.M)
+    assert launcher_denials == [",".join(TV_DENIED_TOOLS)] * 2
 
     codex = tomllib.loads(
         (REPO_ROOT / ".codex/agents/tv-pine-specialist.toml").read_text(encoding="utf-8")
@@ -1039,10 +1019,17 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     opencode = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     permissions = opencode["agents"]["tv-pine-specialist"]["permissions"]
     adr = (REPO_ROOT / "docs/adr/ADR-0027.md").read_text(encoding="utf-8")
-    for tool in denied:
-        assert tool in codex["developer_instructions"] and tool in omp and tool in adr
-        action = tool.removeprefix("mcp__").replace("__", "_", 1)
-        assert {"action": action, "resource": "*", "effect": "deny"} in permissions
+    for instructions in (codex["developer_instructions"], omp):
+        exclusions = instructions.partition("- Never call ")[2].splitlines()[0]
+        assert re.findall(r"`(mcp__tradingview__\w+)`", exclusions) == list(TV_DENIED_TOOLS)
+    assert [p for p in permissions if p["action"].startswith("tradingview_")] == [
+        {
+            "action": tool.removeprefix("mcp__").replace("__", "_", 1),
+            "resource": "*",
+            "effect": "deny",
+        }
+        for tool in sorted(TV_DENIED_TOOLS)
+    ]
 
     assert "https://www.tradingview.com/mcp/docs/) (read 2026-12-20)" in adr
     tv_lane = _LANE_HTML_COMMENT_RE.sub("", lane_texts["half-auto-tv"])
@@ -1051,6 +1038,9 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         .partition("## TradingView MCP access and limits\n")[2]
         .partition("\n## ")[0]
     )
+    assert re.findall(r"^- `(mcp__tradingview__\w+)`$", adr_limits, re.M) == list(TV_DENIED_TOOLS)
+    assert "ADR-0010" in adr_limits and "personal interactive client" in adr_limits
+    assert "list_paper_accounts" in adr_limits and "creates the main account" in adr_limits
     for visible in (tv_lane, adr_limits):
         for term in (
             "TradingView is display only (TradingView Terms of Use section 3).",
@@ -1063,12 +1053,6 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
             "On 2026-12-20 the owner wrote in MASTER item `1482`, event `e42465`",
             '"yes, always allow with seamless sota automation, '
             'including the mcp for llm native sota workflow"',
-            "TradingView MCP access is limited to `lane-tv` "
-            "(`tv-pine-specialist` with `.claude/mcp-lanes/tv.mcp.json`)",
-            "`NOESIS-TV-META` and `NOESIS-EARLY-MOVERS` (the trading lead). "
-            "These two bots may use the MCP only to view charts, layouts and alerts, "
-            "never to decide trades.",
-            "All other WSL bots, chats, workers, and subagents remain barred.",
             "Use the TradingView MCP only to answer the owner's own requests "
             "and show the owner the results.",
             "Never store or share MCP data, download it in bulk, collect it into datasets "
@@ -1914,7 +1898,6 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         "mlflow",
         "nautilus-engine",
         "optuna",
-        "pinescript-mcp",
         "xerj",
     ]
 

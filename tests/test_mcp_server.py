@@ -3145,7 +3145,7 @@ def test_personal_tradingview_endpoint_left_every_shared_profile_and_launcher() 
             encoding="utf-8"
         )
     )["mcpServers"]
-    assert sorted(research) == ["alpaca-paper", "mlflow", "optuna", "pinescript-mcp"]
+    assert sorted(research) == ["alpaca-paper", "mlflow", "optuna"]
     # alpaca-mcp-server 2.4.1 exposes every toolset when ALPACA_TOOLSETS is unset (72 tools, ten
     # of them write orders or positions). The opt-in entry selects market-data toolsets only, so
     # the server never builds its trading-API client and registers no order-writing tool.
@@ -3161,7 +3161,11 @@ def test_personal_tradingview_endpoint_left_every_shared_profile_and_launcher() 
     ]
     shared = [*_project_mcp_config_files(), REPO_ROOT / ".codex" / "config.toml"]
     shared += sorted((REPO_ROOT / ".codex" / "mcp-lanes").glob("*.toml"))
-    shared += [REPO_ROOT / "justfile", REPO_ROOT / "orca.yaml"]
+    shared += [
+        REPO_ROOT / "justfile",
+        REPO_ROOT / "orca.yaml",
+        REPO_ROOT / "ops/openbb-mcp/openbb-mcp.json",
+    ]
     shared += [
         REPO_ROOT / "scripts" / "launch_clean_lanes.ps1",
         REPO_ROOT / "scripts" / "run_multi_runtime_convergence.py",
@@ -3177,16 +3181,11 @@ def test_personal_tradingview_endpoint_left_every_shared_profile_and_launcher() 
     def check_shared_profile(path: Path, text: str) -> None:
         if path.suffix == ".json":
             profile = json.loads(text, object_pairs_hook=unique_object)
-            if path == tv_lane_mcp:
-                tv_servers = profile["mcpServers"]
-                assert tv_servers["tradingview"] == {
-                    "type": "http",
-                    "url": "https://mcp.tradingview.com/mcp",
-                }
-                del tv_servers["tradingview"]
             text = json.dumps(profile)
         assert "tradingview-official" not in text.lower(), path
         assert "mcp.tradingview.com" not in text.lower(), path
+        assert "pinescript-mcp" not in text.lower(), path
+        assert "pinescript_mcp" not in text.lower(), path
 
     for path in shared:
         if path.is_file():
@@ -3194,12 +3193,15 @@ def test_personal_tradingview_endpoint_left_every_shared_profile_and_launcher() 
 
     profile = json.loads(tv_lane_mcp.read_text(encoding="utf-8"))
     servers = profile["mcpServers"]
-    official = servers["tradingview"]
+    assert set(servers) == {"codebase-memory", "nautilus-engine", "xerj"}
+    official = {"type": "http", "url": "https://mcp.tradingview.com/mcp"}
     for override in (
+        {"tradingview": official},
         {"tradingview": {**official, "headers": {}}},
         {"tradingview": {**official, "type": "sse"}},
         {"second": official},
         {"second": {"command": "uvx", "env": {"URL": official["url"]}}},
+        {"second": {"command": "uvx", "args": ["--from", "pinescript-mcp==0.7.7", "python"]}},
     ):
         with pytest.raises(AssertionError):
             check_shared_profile(

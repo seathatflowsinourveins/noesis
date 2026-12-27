@@ -147,6 +147,25 @@ def test_spdx_license_firewall_excludes_pineforge_codegen() -> None:
         if isinstance(e, dict) and "repo" in e
     }
     assert tv_fw.get("pineforge-4pass/pineforge-codegen-oss") == "PineForge-Source-License-1.2"
+    assert {
+        "atilaahmettaner/tradingview-mcp",
+        "atilaahmettaner/tradingmcp",
+        "AnalyzerREST/python-tradingview-ta",
+        "paulieb89/pinescript-mcp (runtime-server==0.7.7)",
+        "PyneSys/pynecore",
+        "proprietary-tv-webhook-relays",
+        "pricealerts.tradingview.com",
+    } <= tv_fw.keys()
+    audit = upstream["official_upstream_org_audit"]
+    assert isinstance(audit, dict)
+    for entry in audit["tradingview_active_admitted"]:
+        assert "pinescript-mcp" not in entry and "mcp.tradingview.com" not in entry
+    files = upstream["files"]
+    assert isinstance(files, dict)
+    for path in ("scripts/tv_console.sh", "src/tier0_sota/tv/tickets.py"):
+        entry = files[path]
+        for source in (entry["upstream"], *entry["secondary_upstreams"]):
+            assert "pinescript-mcp" not in source
 
     sota_manifest = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
@@ -161,6 +180,7 @@ def test_spdx_license_firewall_excludes_pineforge_codegen() -> None:
     for dep_file in ("pyproject.toml", "uv.lock"):
         text = (REPO_ROOT / dep_file).read_text(encoding="utf-8").lower()
         assert "pineforge-codegen" not in text, f"Non-OSI pineforge-codegen leaked into {dep_file}"
+        assert "pinescript-mcp" not in text, f"Retired Pine runtime leaked into {dep_file}"
 
 
 def test_observer_sdk_transport_rule_is_path_scoped(tmp_path: Path) -> None:
