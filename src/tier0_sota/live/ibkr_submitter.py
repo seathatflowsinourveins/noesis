@@ -10,7 +10,7 @@ primitives (`InteractiveBrokersExecutionClientConfig`, `InteractiveBrokersExecut
 `LiveNode`, `LiveRiskEngineConfig`, `LimitOrder`, `StopLimitOrder`, `StopMarketOrder`).
 
 Empirical protocol verification (nautilus_trader==2.0.0rc10, Rust `ibapi-5.0.0`, IB Gateway
-10.53.1c, IBKR Dec 6 02:00 ET / FAQ 377201135):
+10.53.1c, IBKR Dec 6 02:00 ET / FAQ 377201135; paper image pin now 10.54.1b, not re-verified):
 - Rust `ibapi-5.0.0` exposes `outside_rth` and `include_overnight`, NOT `include_early`.
 - US EARLY session (Sunday 18:00-21:00 ET and Monday-Thursday 20:00-21:00 ET; NO Friday EARLY)
   allows Early / Early+Day LIMIT orders ONLY and requires OMITTING `outsideRth` on `EARLY`.
@@ -84,7 +84,7 @@ IBKR_PAPER_ACCOUNT = "IBKR_DU_4002"
 IBKR_NATIVE_CLIENT_ID = 101
 IBKR_PROBE_CLIENT_ID = 97
 IBKR_PAPER_ALLOWED_PORTS = frozenset({4002, 7497})
-IBKR_GATEWAY_TARGET_VERSION = "10.53.1c"
+IBKR_GATEWAY_TARGET_VERSION = "10.54.1b"
 IBKR_TRACKED_ERROR_CODES: tuple[int, ...] = (100, 162, 201, 354, 10311)
 
 _NY_TZ = ZoneInfo("America/New_York")
