@@ -9,11 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pandas_market_calendars as mcal
 import pytest
 from alpaca.data.enums import DataFeed
 from nautilus_trader import model as nm
 from tests.test_ibkr_paper_native_submitter import _du_test_account, _StubIbkrTransport
 
+from tier0_sota import engine as eng
 from tier0_sota.conviction import BrokerMarginSnapshot
 from tier0_sota.live import ibkr_submitter
 from tier0_sota.live.execution import (
@@ -815,6 +817,280 @@ def test_r2_p1_passive_short_repeg_and_pyramid_addon_blocked_under_ssr(tmp_path:
     assert len(spy.submitted) == 0
 
 
+def _wired_ibkr_adapter(work_dir: Path, at: datetime) -> tuple[IbkrPaperAdapter, Any]:
+    """IBKR paper adapter on the stub transport, armed and EARLY/OVERNIGHT permitted at ``at``."""
+    adapter = IbkrPaperAdapter(work_dir, port=4002, client_id=202)
+    transport = _StubIbkrTransport()
+    submitter = adapter.attach_native_submitter(
+        account_id=_du_test_account("9988776"),
+        transport=transport,
+        synthetic_supervisor_armed=True,
+        early_permission_verified=True,
+        overnight_permission_verified=True,
+    )
+    adapter.write_status(gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=at)
+    assert submitter.heartbeat_synthetic_supervisor(now_utc=at) is not None
+    return adapter, transport
+
+
+def _fail_calendar_once(
+    mp: pytest.MonkeyPatch, *, on_call: int = 1, at_load: bool = False
+) -> list[str]:
+    """Raise on one upstream calendar call, then answer normally; returns the growing call log.
+
+    ``at_load`` faults the pandas_market_calendars load underneath the engine, from cold caches.
+    Otherwise the fault is raised by the engine's per-day consistency report.
+    """
+    calls: list[str] = []
+    target, name = (mcal, "get_calendar") if at_load else (eng, "session_calendar_consistency")
+    fault: Exception = OSError("one-shot load") if at_load else RuntimeError("one-shot report")
+    real = getattr(target, name)
+
+    def _flaky(*args: Any, **kwargs: Any) -> Any:
+        calls.append(name)
+        if len(calls) == on_call:
+            raise fault
+        return real(*args, **kwargs)
+
+    if at_load:
+        eng._session_day.cache_clear()
+        eng._nyse_extended_hours_rows.cache_clear()
+    mp.setattr(target, name, _flaky)
+    return calls
+
+
+def _check_calendar_fault_refuses_synthetic_exit(work_dir: Path) -> None:
+    """A calendar fault refuses the breached stop at that instant and reports it as uncovered."""
+    at = datetime(2026, 11, 26, 23, 30, tzinfo=UTC)  # Thanksgiving 18:30 ET -> EARLY
+    adapter, transport = _wired_ibkr_adapter(work_dir, at)
+    sub = adapter.submitter
+    assert sub is not None
+    entry = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="EARLY",
+        now_utc=at,
+        client_order_id="cid-tg-short",
+    )
+    assert (entry["admitted"], entry["session"], entry["venue"]) == (True, "EARLY", "EARLY")
+    qty = entry["qty"]
+    execution = {
+        "exec_id": "EXEC-TG-1",
+        "client_order_id": "cid-tg-short",
+        "venue_order_id": entry["broker_order_id"],
+        "symbol": "NVDA",
+        "side": "SHORT",
+        "filled_qty": qty,
+        "fill_price": 140.0,
+        "session": "EARLY",
+        "exec_time_utc": at.isoformat(),
+    }
+    transport.executions.append(execution)
+    transport.positions.append({"symbol": "NVDA", "qty": -qty})
+    assert adapter.reconcile_broker_state(now_utc=at)["unprotected_shares_count"] == 0
+
+    breach_px = Decimal(str(entry["stop_price"])) + Decimal("0.50")
+    rolled = at + timedelta(hours=2, minutes=45)  # 21:15 ET -> OVERNIGHT
+    submitted = len(transport.submitted)
+    # The Thanksgiving counterexample is the first row: one failed NYSE load, then a healthy one.
+    for idx, (fault_at, at_load, on_call) in enumerate(
+        (
+            (at, True, 1),
+            (at + timedelta(minutes=1), False, 1),
+            (at + timedelta(minutes=2), False, 2),
+            (rolled, True, 1),
+            (rolled + timedelta(minutes=1), False, 1),
+            (rolled + timedelta(minutes=2), False, 2),
+        )
+    ):
+        with pytest.MonkeyPatch.context() as mp:
+            calls = _fail_calendar_once(mp, on_call=on_call, at_load=at_load)
+            refused = adapter.trigger_synthetic_protective_exit(
+                symbol="NVDA",
+                mark_price=breach_px,
+                now_utc=fault_at,
+                client_order_id=f"cid-tg-fault-{idx}",
+            )
+            assert (refused["admitted"], refused["triggered"]) == (False, True)
+            assert refused["reason"] == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+            assert refused["synthetic_exit_route_verified"] is False
+            assert refused["enforceable_managed_covered_shares"] == 0
+            assert refused["unprotected_shares_count"] == qty
+            # The calendars answer again, yet nothing at this instant re-classifies it.
+            assert sub.calendar_decision(now_utc=fault_at).session == "CLOSED"
+            assert sub.is_ready(now_utc=fault_at) is False
+            assert sub.block_reason(now_utc=fault_at) == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+            exit_again = adapter.submit_guarded_exit(
+                symbol="NVDA", side="LONG", qty=qty, limit_price=breach_px, now_utc=fault_at
+            )
+            assert exit_again["reason"] == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+            snap = sub.telemetry_snapshot(now_utc=fault_at)
+            assert (snap["synthetic_exit_route_verified"], snap["worker_active"]) == (False, False)
+            assert snap["unprotected_shares_count"] == qty
+            assert len(calls) == on_call
+            assert len(transport.submitted) == submitted
+            # One second later the same position is protected again, with no restart.
+            healed = sub.telemetry_snapshot(now_utc=fault_at + timedelta(seconds=1))
+            assert healed["synthetic_exit_route_verified"] is True
+            assert healed["unprotected_shares_count"] == 0
+
+    # A label that already says CLOSED is final: no chained re-classification into a live session.
+    chained = sub.trigger_synthetic_protective_exit(
+        symbol="NVDA", mark_price=breach_px, session="CLOSED", now_utc=at + timedelta(minutes=3)
+    )
+    assert (chained["admitted"], chained["reason"]) == (False, "SESSION_CLOSED_NO_IBKR_ROUTE")
+    assert chained["synthetic_exit_route_verified"] is False
+    assert len(transport.submitted) == submitted
+
+    # Every telemetry verdict comes from one decision: two day lookups, never a contradiction.
+    sub.synthetic_exit_demonstrated = True
+    assert sub.heartbeat_synthetic_supervisor(now_utc=rolled + timedelta(minutes=2)) is not None
+    for on_call in range(1, 8):
+        with pytest.MonkeyPatch.context() as mp:
+            calls = _fail_calendar_once(mp, on_call=on_call)
+            snap = sub.telemetry_snapshot(now_utc=rolled + timedelta(minutes=2, seconds=on_call))
+        healthy = on_call > 2
+        assert len(calls) == min(on_call, 2)
+        assert snap["first_broker_exercise_qualified"] is healthy
+        assert snap["synthetic_exit_route_verified"] is healthy
+        assert snap["worker_active"] is healthy
+        assert snap["unprotected_shares_count"] == (0 if healthy else qty)
+
+    done = adapter.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=breach_px,
+        now_utc=rolled + timedelta(minutes=3),
+        client_order_id="cid-tg-rolled",
+    )
+    assert (done["admitted"], done["session"], done["venue"]) == (True, "OVERNIGHT", "SMART")
+    assert (done["outside_rth"], done["omit_outside_rth"]) == (True, False)
+    assert len(transport.submitted) == submitted + 1
+
+
+def _check_calendar_fault_refuses_entry_beside_native_stop(work_dir: Path) -> None:
+    """0 uncovered shares must not hide a calendar fault from entry qualification or routing."""
+    at = datetime(2026, 11, 26, 23, 30, tzinfo=UTC)  # Thanksgiving 18:30 ET -> EARLY
+    adapter, transport = _wired_ibkr_adapter(work_dir, at)
+    sub = adapter.submitter
+    assert sub is not None
+    held = sub.reconcile_broker_state(
+        open_orders=[
+            {
+                "client_order_id": "cid-native-stop",
+                "symbol": "AAPL",
+                "side": "BUY",
+                "qty": 1,
+                "order_type": "STOP_MARKET",
+                "status": "ACCEPTED",
+                "is_exit": True,
+            }
+        ],
+        executions=[],
+        positions=[{"symbol": "AAPL", "qty": -1}],
+        now_utc=at,
+    )
+    assert (held["native_covered_shares"], held["unprotected_shares_count"]) == (1, 0)
+
+    def _enter(
+        now: datetime, session: str = "EARLY", symbol: str = "NVDA", **kwargs: Any
+    ) -> dict[str, Any]:
+        return sub.submit_entry(
+            symbol=symbol,
+            side="SHORT",
+            qty=1,
+            limit_price=Decimal("140.00"),
+            stop_price=Decimal("142.00"),
+            stop_limit_price=Decimal("143.00"),
+            session=session,
+            now_utc=now,
+            **kwargs,
+        )
+
+    for idx, (at_load, on_call) in enumerate(((True, 1), (False, 1), (False, 2))):
+        fault_at = at + timedelta(minutes=idx)
+        for door in ("submit_entry", "block_reason", "is_ready", "adapter"):
+            fault_at += timedelta(seconds=1)
+            with pytest.MonkeyPatch.context() as mp:
+                calls = _fail_calendar_once(mp, on_call=on_call, at_load=at_load)
+                if door == "block_reason":
+                    assert sub.block_reason(now_utc=fault_at) == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+                elif door == "is_ready":
+                    assert adapter.is_submitter_ready(now_utc=fault_at) is False
+                elif door == "adapter":
+                    refused = adapter.submit_guarded_entry(
+                        symbol="NVDA",
+                        side="SHORT",
+                        ref_price=Decimal("140.00"),
+                        session="EARLY",
+                        now_utc=fault_at,
+                    )
+                    assert refused["reason"] == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+                # Whichever door met the fault, the entry at this instant is refused.
+                refused = _enter(fault_at)
+                assert (refused["admitted"], refused["status"]) == (False, "REFUSED")
+                assert refused["reason"] == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+                assert sub.unprotected_shares_count == 0
+                assert len(calls) == on_call
+                assert (
+                    adapter.plan_guarded_order(
+                        symbol="NVDA",
+                        side="SHORT",
+                        ref_price=Decimal("140.00"),
+                        session="EARLY",
+                        now_utc=fault_at,
+                    )
+                    is None
+                )
+    assert transport.submitted == []
+
+    later = at + timedelta(minutes=5)
+    # A decision resolved at another instant qualifies nothing, and that is not a calendar fault.
+    stale = sub.calendar_decision(now_utc=later)
+    moved = _enter(later + timedelta(seconds=1), calendar_decision=stale)
+    assert (moved["admitted"], moved["reason"]) == (False, "IBKR_SESSION_CALENDAR_UNVERIFIED")
+    closed = _enter(later + timedelta(seconds=1), session="CLOSED")
+    assert (closed["admitted"], closed["reason"]) == (False, "SESSION_CLOSED_NO_IBKR_ROUTE")
+    assert transport.submitted == []
+    assert sub.heartbeat_synthetic_supervisor(now_utc=later) is not None
+    # Healthy calendars admit it, and one decision (two day lookups) both qualifies and routes it.
+    with pytest.MonkeyPatch.context() as mp:
+        calls = _fail_calendar_once(mp, on_call=3)
+        admitted = _enter(later + timedelta(seconds=1), client_order_id="cid-tg-late")
+    assert (admitted["admitted"], admitted["venue"], len(calls)) == (True, "EARLY", 2)
+    assert len(transport.submitted) == 1
+
+    # Late fills on canceled entries are re-armed, or refused, by reconcile's single decision: the
+    # healthy pass never reaches a third day lookup, and a fault leaves every share uncovered.
+    second = _enter(later + timedelta(seconds=2), symbol="AMD", client_order_id="cid-tg-late-2")
+    assert second["admitted"] is True
+    for cid in ("cid-tg-late", "cid-tg-late-2"):
+        sub.handle_order_event(
+            {"client_order_id": cid, "status": "CANCELED", "ts_utc": later.isoformat()}
+        )
+    assert sub._armed_protections == {}
+    positions: list[dict[str, Any]] = []
+    for cid, symbol, on_call in (("cid-tg-late", "NVDA", 3), ("cid-tg-late-2", "AMD", 2)):
+        positions.append({"symbol": symbol, "qty": -1})
+        with pytest.MonkeyPatch.context() as mp:
+            calls = _fail_calendar_once(mp, on_call=on_call)
+            late = sub.reconcile_broker_state(
+                open_orders=[],
+                all_orders=[{"client_order_id": cid, "status": "CANCELED", "filled_qty": 1}],
+                executions=[],
+                positions=positions,
+                now_utc=later + timedelta(seconds=on_call),
+            )
+        healthy = on_call > 2
+        assert len(calls) == 2
+        assert late["synthetic_exit_route_verified"] is healthy
+        assert late["unprotected_shares_count"] == (0 if healthy else len(positions))
+        assert (symbol in sub._armed_protections) is healthy
+    assert sub.counters["late_fill_protections_rearmed"] == 1
+    assert sub._late_fill_faults[-1]["flatten_reason"] == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+    assert len(transport.submitted) == 2
+
+
 def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_path: Path) -> None:
     """P1 #7: Synthetic stop armed in EARLY (20:30 ET) rolls cleanly into OVERNIGHT (21:05 ET)."""
     mon_2030_et = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)  # Mon 20:30 ET -> EARLY
@@ -892,6 +1168,10 @@ def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_pat
     assert any('"outsideRth":true' in t for t in rolled_exit["tags"])
     assert rolled_exit["synthetic_exit_route_verified"] is True
     assert rolled_exit["unprotected_shares_count"] == 0
+
+    # #657 Part B: a transient calendar fault never routes an order or certifies protection.
+    _check_calendar_fault_refuses_synthetic_exit(tmp_path / "calendar_fault_exit")
+    _check_calendar_fault_refuses_entry_beside_native_stop(tmp_path / "calendar_fault_entry")
 
 
 def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(

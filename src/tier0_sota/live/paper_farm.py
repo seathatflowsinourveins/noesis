@@ -79,6 +79,7 @@ from tier0_sota.live.ibkr_submitter import (
     IBKR_NATIVE_CLIENT_ID,
     IbkrNativePaperSubmitter,
     IbkrPaperTransport,
+    _IbkrCalendarDecision,
     _normalize_transport_read,
     inspect_nautilus_ibkr_capabilities,
     is_ibkr_native_submitter_auto_wire_enabled,
@@ -10622,6 +10623,16 @@ class IbkrPaperAdapter:
             and doc.get("first_broker_exercise_qualified") is True
         )
 
+    def _calendar_decision(self, now_utc: datetime | None) -> _IbkrCalendarDecision | None:
+        """The native submitter's fault-latched calendar decision at ``now_utc``.
+
+        Sizing, routing and submission share it. None (no native submitter, or no clock given)
+        leaves the session contract to its own calendar lookup.
+        """
+        if now_utc is None or not isinstance(self.submitter, IbkrNativePaperSubmitter):
+            return None
+        return self.submitter.calendar_decision(now_utc=now_utc)
+
     def submitter_block_reason(self, *, now_utc: datetime | None = None) -> str | None:
         """Return explicit fail-closed reason why native IBKR submission is unavailable."""
         if self.submitter is None:
@@ -10734,6 +10745,7 @@ class IbkrPaperAdapter:
             include_early_supported=(
                 self.submitter.include_early_supported if self.submitter is not None else False
             ),
+            calendar_decision=self._calendar_decision(now_utc),
         )
         if not contract.admitted:
             return None
@@ -10865,10 +10877,12 @@ class IbkrPaperAdapter:
         natr_d = _to_finite_decimal(natr_pct, "natr_pct")
         risk_d = _to_finite_decimal(risk_per_trade_pct, "risk_per_trade_pct")
         max_not_d = _to_finite_decimal(max_notional_pct, "max_notional_pct")
+        calendar_decision = self._calendar_decision(ref_now)
         contract = resolve_ibkr_session_order_contract(
             session,
             now_utc=ref_now,
             include_early_supported=self.submitter.include_early_supported,
+            calendar_decision=calendar_decision,
         )
         if not contract.admitted:
             return {
@@ -10953,6 +10967,7 @@ class IbkrPaperAdapter:
             trailing_schedule=sched,
             limit_collar_bps=float(prof.limit_collar_bps),
             reverse_scan_decision=reverse_scan_decision,
+            calendar_decision=calendar_decision,
         )
         self._sync_submitter_counters()
         if res.get("admitted") is True:
@@ -11053,20 +11068,21 @@ class IbkrPaperAdapter:
         """Evaluate and execute an armed synthetic collared-LIMIT exit via the native submitter."""
         if self.submitter is None:
             return {"admitted": False, "status": "REFUSED", "reason": "IBKR_SUBMITTER_UNARMED"}
+        eff_now = now_utc or datetime.now(UTC)
         res = self.submitter.trigger_synthetic_protective_exit(
             symbol=symbol,
             mark_price=mark_price,
             session=session,
-            now_utc=now_utc,
+            now_utc=eff_now,
             force=force,
             client_order_id=client_order_id,
         )
         self._sync_submitter_counters()
         self.write_status(
-            gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+            gateway_ready=self.is_gateway_ready(now_utc=eff_now),
             equity=None,
             observation=True,
-            now_utc=now_utc,
+            now_utc=eff_now,
         )
         return res
 
