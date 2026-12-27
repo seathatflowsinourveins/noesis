@@ -9322,7 +9322,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     },
     "pair_count": 10877,
     "pairs_sha256": "0f3944ec28b044f2d61c440fd997b61692db4af8403b0f6cce1f12ad6d488650",
-    "provenance_sha256": "1e4aa8fab082a6a77bb0fe15d66e20d7068e9e286a4e1aa28bb0046257e48c81",
+    "provenance_sha256": "1d02cd692ca694ad0b40a79d8511cb225a2d22311298f6fe5d1cfd0173418056",
 }
 
 
