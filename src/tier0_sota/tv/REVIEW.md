@@ -18,13 +18,13 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 
 #### TradingView MCP access
 
-Apply [ADR-0027](../../../docs/adr/ADR-0027.md#tradingview-mcp-access-and-limits) and [TradingView’s personal-use terms](https://www.tradingview.com/mcp/docs/#terms-of-use) to each session. Use the [official MCP](https://www.tradingview.com/mcp/docs/) at `https://mcp.tradingview.com/mcp` only for the owner’s own requests and personal display. Check the effective launch permissions before use.
+Under [ADR-0027](../../../docs/adr/ADR-0027.md#tradingview-mcp-access-and-limits), only the owner may configure the [TradingView Cloud MCP](https://www.tradingview.com/mcp/docs/) in a personal interactive client outside both repositories. Limit use to inspecting chart data for the owner. Disable model training and check the effective permissions before use.
 
-- Only `lane-tv` through `tv-pine-specialist` with [`.claude/mcp-lanes/tv.mcp.json`](../../../.claude/mcp-lanes/tv.mcp.json), `NOESIS-TV-META` and `NOESIS-EARLY-MOVERS` (the trading lead) may use the MCP. The two bots may only view charts, layouts and alerts. They must never decide trades. All other WSL bots, chats, workers and subagents are barred.
+- Verify that `lane-tv`, [`tv.mcp.json`](../../../.claude/mcp-lanes/tv.mcp.json), research plugins and shared profiles grant no TradingView access to bots, workers or subagents. Keep the retired `pinescript-mcp` server out of all lanes, CI and replay setup.
 - Never share credentials or use a multi-user bot, workplace research workflow or CDP. Never store, share or bulk-download MCP data, collect it into datasets or use it to train models. Keep it out of Sim, Paper, compounding manifests and all trading decisions. No TradingView input may reach paper or live orders.
 - Keep the governed layouts and alert `357055160` unchanged. Prefix agent-created alerts with `[T0-LIVE]`. Require **no webhook** on any alert an agent creates or edits. Check [alert restrictions](https://www.tradingview.com/mcp/docs/#create_alert) separately from sign-in.
 
-Verify that the specialist denies these ten tools by exact name. Recheck new catalog entries against the same limits.
+Verify that `tv-pine-specialist` and both `claude-lane` launchers deny all 15 tools below by exact name, including the five Paper Trading reads. These safeguards grant no access. Recheck the list when the catalog changes.
 
 - `mcp__tradingview__delete_watchlist`
 - `mcp__tradingview__remove_from_watchlist`
@@ -36,6 +36,11 @@ Verify that the specialist denies these ten tools by exact name. Recheck new cat
 - `mcp__tradingview__cancel_paper_orders`
 - `mcp__tradingview__close_paper_positions`
 - `mcp__tradingview__update_paper_position_brackets`
+- `mcp__tradingview__list_paper_accounts`
+- `mcp__tradingview__get_paper_account_summary`
+- `mcp__tradingview__list_paper_orders`
+- `mcp__tradingview__list_paper_positions`
+- `mcp__tradingview__list_paper_trades`
 
 ### 2. Confirmed bars and higher timeframes
 
@@ -98,8 +103,8 @@ Check that rows and the catalog links survive. A catalog URL alone supplies no e
 
 ## Required Verification Commands
 
-Use the checked-in catalog fixture for offline validation. The root `just pine-ci` recipe can fetch the
-pinned package on a cache miss. The console's `tv_pine_ci` runs the four suites directly with
+`just pine-ci` runs three suites against the checked-in MIT catalog. The console's `tv_pine_ci`
+adds the tick-chart guard and runs all four suites directly with
 [uv offline mode](https://docs.astral.sh/uv/reference/cli/#uv-run--offline).
 
 ```bash

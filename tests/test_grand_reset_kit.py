@@ -1365,19 +1365,11 @@ def test_isolated_cli_recipes_pin_versions_and_guards() -> None:
         assert not missing, f"{os_name} agent-scan must clear {sorted(missing)} before scanning"
         assert text.index(clear_marker[os_name]) < text.index(f"--from {scan_pin} ")
 
-    tv_ps1 = (REPO_ROOT / "scripts" / "tv_console.ps1").read_text(encoding="utf-8")
-    hints = re.findall(r"uvx --from (\S+)", tv_ps1)
-    pine_pin = frontier["paulieb89/pinescript-mcp"]["pypi"]
-    assert hints == [pine_pin]
-    assert all(EXACT_PYPI_PIN_RE.fullmatch(hint) for hint in hints)
-
-    tickets_py = (REPO_ROOT / "src" / "tier0_sota" / "tv" / "tickets.py").read_text(
-        encoding="utf-8"
-    )
-    ticket_pine_hints = re.findall(r"uvx --from (\S+)", tickets_py)
-    assert ticket_pine_hints and all(hint == pine_pin for hint in ticket_pine_hints), (
-        f"Unpinned pinescript-mcp uvx invocation in tickets.py: {ticket_pine_hints}"
-    )
+    # Pine checks use the embedded catalog. Neither operator surface should launch uvx.
+    for path in ("scripts/tv_console.ps1", "src/tier0_sota/tv/tickets.py"):
+        text = (REPO_ROOT / path).read_text(encoding="utf-8")
+        assert "just pine-ci" in text
+        assert "uvx --from" not in text, path
 
     crosshair_py = (REPO_ROOT / "evals" / "symbolic_risk_crosshair.py").read_text(encoding="utf-8")
     crosshair_hints = re.findall(r"uvx --from (\S+)", crosshair_py)
