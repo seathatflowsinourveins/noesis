@@ -4876,7 +4876,8 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
     assert ("https", "www.tradingview.com", "/chart/", "") in needed_urls
     assert ("https", "app.alpaca.markets", "/", "") in needed_urls
     assert ("http", "localhost:11420", "/", "") not in needed_urls
-    assert "/mcp" in res_needed.stdout
+    assert "open Pine Editor" in res_needed.stdout
+    assert "/mcp" not in res_needed.stdout
     _assert_no_secrets(res_needed.stdout + res_needed.stderr)
     assert not browser_log.exists()
 
