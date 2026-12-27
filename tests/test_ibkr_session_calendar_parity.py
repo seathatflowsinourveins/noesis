@@ -395,23 +395,24 @@ def test_ibkr_calendar_fallback_out_of_range_and_exception_fail_closed(
     assert adapter_oserr.submitter.enforceable_managed_covered_shares == 0
     assert adapter_oserr.submitter.unprotected_shares_count == entry1["qty"]
 
-    # 2. Restore real upstream calendar; out-of-range Dec 24, 2027 (past XNYS last_session
-    #    2027-12-23) reports source == "fallback" and MUST fail closed across all daytime/night.
+    # 2. Restore real upstream calendar; dynamically derive an out-of-range weekday past XNYS's
+    #    rolling last_session (never hardcoding a calendar date that rolls past UTC midnight).
     monkeypatch.undo()
     _REAL_SESSION_DAY.cache_clear()
     _REAL_NYSE_ROWS.cache_clear()
     out_of_range_day = ec.get_calendar("XNYS").last_session.date() + timedelta(days=1)
-    assert out_of_range_day <= date(2027, 12, 24)
-    assert (
-        engine.session_calendar_consistency(date(2027, 12, 24))["reason"]
-        == "exchange_calendars_out_of_range"
-    )
+    oor_weekday = out_of_range_day
+    while oor_weekday.weekday() >= 5:
+        oor_weekday += timedelta(days=1)
+    oor_report = engine.session_calendar_consistency(oor_weekday)
+    assert oor_report["reason"] == "exchange_calendars_out_of_range"
+    assert oor_report["source"] == "fallback"
     for hh, mm in ((2, 0), (10, 30), (17, 30), (21, 30)):
-        oor_utc = _et_to_utc(2027, 12, 24, hh, mm)
+        oor_utc = _et_to_utc(oor_weekday.year, oor_weekday.month, oor_weekday.day, hh, mm)
         assert _classify_active_ibkr_session_at_et(oor_utc) == "CLOSED"
         assert resolve_ibkr_session_order_contract("RTH", now_utc=oor_utc).admitted is False
 
-    oor_utc_exit = _et_to_utc(2027, 12, 24, 10, 30)
+    oor_utc_exit = _et_to_utc(oor_weekday.year, oor_weekday.month, oor_weekday.day, 10, 30)
     adapter_oor, _t2, entry2 = _arm_filled_short_adapter(
         tmp_path / "oor_fallback",
         client_id=212,
@@ -463,6 +464,121 @@ def test_ibkr_calendar_fallback_out_of_range_and_exception_fail_closed(
     assert adapter_exc.submitter._is_synthetic_exit_route_verified_locked(later_ovn_utc) is False
     assert adapter_exc.submitter.enforceable_managed_covered_shares == 0
     assert adapter_exc.submitter.unprotected_shares_count == entry3["qty"]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "et_tuple", "fail_call_index"),
+    [
+        ("nov26-1830-early-call1-fault", (2026, 11, 26, 18, 30), 1),
+        ("nov26-1830-early-call2-fault", (2026, 11, 26, 18, 30), 2),
+        ("nov26-2115-overnight-call1-fault", (2026, 11, 26, 21, 15), 1),
+        ("nov26-2115-overnight-call2-fault", (2026, 11, 26, 21, 15), 2),
+    ],
+    ids=[
+        "nov26-1830-early-call1-fault",
+        "nov26-1830-early-call2-fault",
+        "nov26-2115-overnight-call1-fault",
+        "nov26-2115-overnight-call2-fault",
+    ],
+)
+def test_ibkr_transient_calendar_failure_preserves_fail_closed_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_calendar_caches: None,
+    case_id: str,
+    et_tuple: tuple[int, int, int, int, int],
+    fail_call_index: int,
+) -> None:
+    """P1-1: Single transient calendar RuntimeError never retries or overrides CLOSED with EARLY."""
+    entry_utc = _et_to_utc(2026, 11, 26, 18, 5)
+    target_utc = _et_to_utc(*et_tuple)
+    adapter, _transport, entry = _arm_filled_short_adapter(
+        tmp_path / case_id,
+        client_id=220 + fail_call_index,
+        account_suffix="7711330",
+        entry_utc=entry_utc,
+        cid=f"cid-{case_id}-entry",
+    )
+    assert adapter.submitter is not None
+
+    real_consistency = engine.session_calendar_consistency
+    calls = {"n": 0}
+
+    def _fail_once(day: date) -> dict[str, object]:
+        calls["n"] += 1
+        if calls["n"] == fail_call_index:
+            raise RuntimeError(f"transient calendar fault #{fail_call_index}")
+        return real_consistency(day)
+
+    monkeypatch.setattr(engine, "session_calendar_consistency", _fail_once)
+
+    res = adapter.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=Decimal(str(entry["stop_price"])) + Decimal("0.50"),
+        session=None,
+        now_utc=target_utc,
+        client_order_id=f"cid-{case_id}-exit",
+    )
+    assert res["admitted"] is False
+    assert res["triggered"] is True
+    assert res["reason"] == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+    assert res["synthetic_exit_route_verified"] is False
+    assert res["enforceable_managed_covered_shares"] == 0
+    assert res["unprotected_shares_count"] == entry["qty"]
+    assert adapter.submitter.enforceable_managed_covered_shares == 0
+    assert adapter.submitter.unprotected_shares_count == entry["qty"]
+    assert adapter.submitter._is_synthetic_exit_route_verified_locked(target_utc) is False
+    # Single-decision check: never re-queried after failing on fail_call_index.
+    assert calls["n"] == fail_call_index
+    # Subsequent timestamp recovers cleanly once transient fault passes.
+    assert (
+        adapter.submitter._is_synthetic_exit_route_verified_locked(
+            target_utc + timedelta(seconds=1)
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_report",
+    [
+        {"consistent": True, "source": "upstream", "is_session": None},
+        {"consistent": True, "source": "upstream", "is_session": 0},
+        {"consistent": True, "source": "upstream", "is_session": 1},
+        {"consistent": True, "source": "upstream", "is_session": "true"},
+        {"consistent": True, "source": "upstream", "is_session": "false"},
+        {"consistent": True, "source": "upstream"},
+    ],
+    ids=[
+        "is_session-none",
+        "is_session-int-0",
+        "is_session-int-1",
+        "is_session-str-true",
+        "is_session-str-false",
+        "is_session-omitted",
+    ],
+)
+def test_ibkr_non_bool_is_session_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_calendar_caches: None,
+    bad_report: dict[str, object],
+) -> None:
+    """P1-2: Non-boolean or omitted is_session fails closed to CLOSED (never holiday EARLY)."""
+    real_consistency = engine.session_calendar_consistency
+    nov26 = date(2026, 11, 26)
+
+    def _corrupt_today(day: date) -> dict[str, object]:
+        if day == nov26:
+            return dict(bad_report)
+        return real_consistency(day)
+
+    monkeypatch.setattr(engine, "session_calendar_consistency", _corrupt_today)
+    # 18:30 ET on Thanksgiving would classify as EARLY if non-bool is_session were treated as False.
+    for hh, mm in ((10, 30), (18, 30), (21, 15)):
+        ts_utc = _et_to_utc(2026, 11, 26, hh, mm)
+        assert _classify_active_ibkr_session_at_et(ts_utc) == "CLOSED"
+        assert resolve_ibkr_session_order_contract("EARLY", now_utc=ts_utc).admitted is False
+        assert resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=ts_utc).admitted is False
 
 
 def test_ibkr_early_to_overnight_stop_rollover_and_rule612_subpenny_rejection(

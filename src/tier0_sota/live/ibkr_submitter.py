@@ -445,7 +445,9 @@ def _verified_upstream_ibkr_day(
 
     Fails closed (``(False, None)``) whenever ``exchange_calendars`` XNYS is out of range,
     ``pandas_market_calendars`` NYSE is unavailable or disagrees with XNYS
-    (``source != "upstream"`` or ``consistent is not True``), or any calendar lookup raises.
+    (``source != "upstream"`` or ``consistent is not True``), ``is_session`` is missing or
+    not a strict ``bool`` (rejecting ``None``, ``0``, ``1``, ``"true"``, ``"false"``), or
+    any calendar lookup raises.
     """
     try:
         report = eng.session_calendar_consistency(ny_day)
@@ -453,7 +455,10 @@ def _verified_upstream_ibkr_day(
             return (False, None)
         if report.get("consistent") is not True or report.get("source") != "upstream":
             return (False, None)
-        if report.get("is_session") is not True:
+        is_session = report.get("is_session")
+        if type(is_session) is not bool:
+            return (False, None)
+        if not is_session:
             return (True, None)
         bounds = eng.us_equity_session_bounds_et(ny_day)
     except Exception:
@@ -464,16 +469,14 @@ def _verified_upstream_ibkr_day(
     return (True, bounds)
 
 
-def _classify_active_ibkr_session_at_et(now_utc: datetime) -> IbkrSessionKind:
-    """Return the active IBKR US equity session at ``now_utc`` per FAQs 377201135 & 377201257.
+def _classify_active_ibkr_session_at_et_checked(
+    now_utc: datetime,
+) -> tuple[IbkrSessionKind, bool]:
+    """Return ``(session, calendar_verified)`` from a single upstream calendar evaluation.
 
-    Strictly requires consistent upstream ``exchange_calendars`` (``XNYS``) and
-    ``pandas_market_calendars`` (``NYSE``) session bounds (``source == "upstream"``).
-    Any fallback, calendar disagreement, out-of-range date, or calendar exception fails closed
-    to ``"CLOSED"``. On verified US market holidays whose immediately following civil day is
-    an open XNYS session (e.g. Thanksgiving, MLK Day), IBKR ``EARLY`` starts at ``18:00 ET``
-    per IBKR FAQ 377201257 (Sunday remains ``18:00 ET``; ordinary open weekdays remain
-    ``20:00 ET``; evenings preceding a holiday or weekend stay ``"CLOSED"``).
+    Fails closed to ``("CLOSED", False)`` on any fallback, calendar disagreement,
+    out-of-range date, non-boolean ``is_session``, or lookup exception so callers never
+    re-classify on a transient failure or promote a failed ``"CLOSED"`` result to ``"EARLY"``.
     """
     et_dt = now_utc.astimezone(_NY_TZ)
     ny_day = et_dt.date()
@@ -481,15 +484,15 @@ def _classify_active_ibkr_session_at_et(now_utc: datetime) -> IbkrSessionKind:
     weekday = et_dt.weekday()  # Mon=0 .. Sun=6
     # Daily 03:50-04:00 ET transition pause: closed for IBKR trading.
     if _OVERNIGHT_END_MIN_ET <= minute_et < _PRE_MARKET_START_MIN_ET:
-        return "CLOSED"
+        return ("CLOSED", True)
     today_ok, today_bounds = _verified_upstream_ibkr_day(ny_day)
     if not today_ok:
-        return "CLOSED"
+        return ("CLOSED", False)
     # Post-midnight 00:00-03:50 ET OVERNIGHT belongs to today's verified XNYS session.
     if minute_et < _OVERNIGHT_END_MIN_ET:
         if weekday in (0, 1, 2, 3, 4) and today_bounds is not None:
-            return "OVERNIGHT"
-        return "CLOSED"
+            return ("OVERNIGHT", True)
+        return ("CLOSED", True)
     # Evening EARLY / OVERNIGHT belongs to the immediately following civil day's verified session.
     # Sunday and US market holidays open EARLY at 18:00 ET (FAQ 377201257); open Mon-Thu at 20:00.
     is_sunday_evening = weekday == 6 and minute_et >= _EARLY_SUN_START_MIN_ET
@@ -505,47 +508,78 @@ def _classify_active_ibkr_session_at_et(now_utc: datetime) -> IbkrSessionKind:
     )
     if is_sunday_evening or is_holiday_evening or is_open_weekday_evening:
         next_ok, next_bounds = _verified_upstream_ibkr_day(ny_day + timedelta(days=1))
-        if not next_ok or next_bounds is None:
-            return "CLOSED"
-        return "EARLY" if minute_et < _EARLY_END_MIN_ET else "OVERNIGHT"
+        if not next_ok:
+            return ("CLOSED", False)
+        if next_bounds is None:
+            return ("CLOSED", True)
+        return ("EARLY" if minute_et < _EARLY_END_MIN_ET else "OVERNIGHT", True)
     # Daytime extended & regular equity sessions governed by verified XNYS/NYSE upstream bounds.
     if today_bounds is None:
-        return "CLOSED"
+        return ("CLOSED", True)
     pre_open_min = today_bounds.pre_open.hour * 60 + today_bounds.pre_open.minute
     rth_open_min = today_bounds.regular_open.hour * 60 + today_bounds.regular_open.minute
     rth_close_min = today_bounds.regular_close.hour * 60 + today_bounds.regular_close.minute
     post_close_min = today_bounds.post_close.hour * 60 + today_bounds.post_close.minute
     if pre_open_min <= minute_et < rth_open_min:
-        return "PRE_MARKET"
+        return ("PRE_MARKET", True)
     if rth_open_min <= minute_et < rth_close_min:
-        return "RTH"
+        return ("RTH", True)
     if rth_close_min <= minute_et < post_close_min:
-        return "AFTER_HOURS"
-    return "CLOSED"
+        return ("AFTER_HOURS", True)
+    return ("CLOSED", True)
+
+
+def _classify_active_ibkr_session_at_et(now_utc: datetime) -> IbkrSessionKind:
+    """Return the active IBKR US equity session at ``now_utc`` per FAQs 377201135 & 377201257.
+
+    Strictly requires consistent upstream ``exchange_calendars`` (``XNYS``) and
+    ``pandas_market_calendars`` (``NYSE``) session bounds (``source == "upstream"``).
+    Any fallback, calendar disagreement, out-of-range date, non-boolean ``is_session``, or
+    calendar exception fails closed to ``"CLOSED"``. On verified US market holidays whose
+    immediately following civil day is an open XNYS session (e.g. Thanksgiving, MLK Day),
+    IBKR ``EARLY`` starts at ``18:00 ET`` per IBKR FAQ 377201257 (Sunday remains ``18:00 ET``;
+    ordinary open weekdays remain ``20:00 ET``; evenings preceding a holiday or weekend stay
+    ``"CLOSED"``).
+    """
+    return _classify_active_ibkr_session_at_et_checked(now_utc)[0]
 
 
 def classify_ibkr_session_et(
     session: str,
     *,
     now_utc: datetime | None = None,
+    _resolved_active_session: IbkrSessionKind | None = None,
 ) -> IbkrSessionKind:
-    """Resolve the exact IBKR US equity session per published IBKR FAQ 377201135 schedule.
+    """Resolve the exact IBKR US equity session per IBKR FAQs 377201135 & 377201257.
 
-    Schedule (America/New_York):
-    - Sunday 18:00-21:00 ET -> EARLY
-    - Monday-Thursday 20:00-21:00 ET -> EARLY
-    - Friday 20:00-24:00 ET -> CLOSED (no Friday EARLY or evening OVERNIGHT)
-    - Sunday & Monday-Thursday 21:00-24:00 ET -> OVERNIGHT (IBEOS)
-    - Monday-Friday 00:00-03:50 ET -> OVERNIGHT (IBEOS)
-    - Daily 03:50-04:00 ET -> CLOSED
+    Schedule (America/New_York, gated by verified upstream XNYS/NYSE next-civil-day sessions):
+    - Sunday 18:00-21:00 ET -> EARLY (only when Monday is a verified upstream XNYS session)
+    - Verified Mon-Thu US market holidays 18:00-21:00 ET -> EARLY per IBKR FAQ 377201257
+      (only when the immediately following civil day is a verified upstream XNYS session,
+      e.g. Thanksgiving and MLK Day)
+    - Open Monday-Thursday 20:00-21:00 ET -> EARLY (only when the immediately following civil
+      day is a verified upstream XNYS session)
+    - Evenings preceding a US market holiday or weekend (incl. Friday 20:00-24:00 ET) -> CLOSED
+    - Sunday & Monday-Thursday 21:00-24:00 ET -> OVERNIGHT (when next civil day is an open XNYS
+      session)
+    - Monday-Friday 00:00-03:50 ET -> OVERNIGHT (only when today is an open XNYS session)
+    - Daily 03:50-04:00 ET -> CLOSED; early-close days follow upstream NYSE RTH/post-close
+      bounds; any calendar fallback, disagreement, out-of-range date, or exception -> CLOSED.
     """
     sess_u = str(session or "").strip().upper()
-    if now_utc is not None:
+    if _resolved_active_session is not None:
+        active = _resolved_active_session
+        if active == "CLOSED" or sess_u == "CLOSED":
+            return "CLOSED"
+    elif now_utc is not None:
         active = _classify_active_ibkr_session_at_et(now_utc)
-        if active == "EARLY":
-            return "EARLY"
         if active == "CLOSED":
             return "CLOSED"
+    else:
+        active = None
+    if active is not None:
+        if active == "EARLY":
+            return "EARLY"
         if sess_u == "EARLY":
             return "CLOSED"
         if sess_u in ("OVERNIGHT", "OVERNIGHT_BOATS"):
@@ -577,28 +611,39 @@ def resolve_ibkr_session_order_contract(
     include_early_supported: bool = False,
     prefer_smart_include_early: bool = False,
     include_overnight_smart: bool = False,
+    _resolved_active_session: IbkrSessionKind | None = None,
 ) -> IbkrSessionRouteContract:
     """Resolve verified IBKR routing, TIF, outsideRth, and protection per session.
 
-    Each session is qualified independently:
-    - EARLY (Sunday 18:00-21:00 ET & Monday-Thursday 20:00-21:00 ET; no Friday EARLY):
+    Each session is qualified independently (gated by verified upstream XNYS/NYSE sessions):
+    - EARLY (Sunday 18:00-21:00 ET, verified Mon-Thu US market holidays 18:00-21:00 ET per
+      IBKR FAQ 377201257, and open Monday-Thursday 20:00-21:00 ET — strictly when the
+      immediately following civil day is a verified upstream XNYS session; evenings preceding
+      a holiday or weekend, including Friday, fail closed to CLOSED):
       venue=`EARLY` (or `SMART` with `includeEarly=True` ONLY when negotiated & supported
       by both API client and gateway; refused if requested without adapter capability),
       LIMIT + DAY only, OMIT `outsideRth`, resting stops UNSUPPORTED -> requires armed
       `SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT` exit or fail-closed refusal.
-    - OVERNIGHT (Sun & Mon-Thu 21:00-24:00 ET; Mon-Fri 00:00-03:50 ET): post-Dec-6 IBKR 23x5
-      routes via venue=`SMART` with `outsideRth=True` (IBKR retired the standalone `OVERNIGHT`
-      destination and deprecated `includeOvernight` in TWS API 10.53 after 2026-12-06 02:00 ET;
-      passing deprecated `include_overnight_smart=True` fails closed), LIMIT + DAY only, resting
-      stops UNSUPPORTED -> requires armed `SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT`
-      exit or fail-closed refusal.
+    - OVERNIGHT (Sun & Mon-Thu 21:00-24:00 ET when the immediately following civil day is an
+      open XNYS session; Mon-Fri 00:00-03:50 ET when today is an open XNYS session): post-Dec-6
+      IBKR 23x5 routes via venue=`SMART` with `outsideRth=True` (IBKR retired the standalone
+      `OVERNIGHT` destination and deprecated `includeOvernight` in TWS API 10.53 after
+      2026-12-06 02:00 ET; passing deprecated `include_overnight_smart=True` fails closed),
+      LIMIT + DAY only, resting stops UNSUPPORTED -> requires armed
+      `SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT` exit or fail-closed refusal.
     - PRE_MARKET / AFTER_HOURS: venue=`SMART`, `outsideRth=True`, LIMIT + DAY entry,
-      `STOP_LIMIT` (`outsideRth=True`) + supervised collared LIMIT fallback.
+      `STOP_LIMIT` (`outsideRth=True`) + supervised collared LIMIT fallback (early-close days
+      follow upstream NYSE regular/post-close bounds).
     - RTH: venue=`SMART`, `outsideRth=False` (omitted), LIMIT + DAY entry, native `STOP_MARKET`
       protective exit.
-    - CLOSED (incl. Friday 20:00-24:00 ET and daily 03:50-04:00 ET): fail-closed refusal.
+    - CLOSED (incl. Friday 20:00-24:00 ET, evenings before a holiday/weekend, daily 03:50-04:00
+      ET pause, or any unverified/fallback/out-of-range calendar state): fail-closed refusal.
     """
-    ibkr_sess = classify_ibkr_session_et(session, now_utc=now_utc)
+    ibkr_sess = classify_ibkr_session_et(
+        session,
+        now_utc=now_utc,
+        _resolved_active_session=_resolved_active_session,
+    )
     if ibkr_sess == "EARLY":
         if prefer_smart_include_early and not include_early_supported:
             return IbkrSessionRouteContract(
@@ -2905,6 +2950,7 @@ class IbkrNativePaperSubmitter:
             now_init_iso if self._synthetic_supervisor_armed else None
         )
         self._synthetic_heartbeat_explicit: bool = False
+        self._last_calendar_fault_at: datetime | None = None
         self.counters: dict[str, int] = {
             "orders_submitted": 0,
             "orders_accepted": 0,
@@ -3981,17 +4027,22 @@ class IbkrNativePaperSubmitter:
             )
             return True, None
 
+        active_sess, cal_ok = self._resolve_single_calendar_session_locked(ref_now)
         contract = resolve_ibkr_session_order_contract(
             params["session"],
             now_utc=ref_now,
             include_early_supported=self.include_early_supported,
+            _resolved_active_session=active_sess,
         )
         if (
-            not contract.admitted
+            not cal_ok
+            or not contract.admitted
             or not contract.resting_stop_supported
             or contract.protective_order_type not in ("STOP_MARKET", "STOP_LIMIT")
         ):
-            if self._is_synthetic_exit_route_verified_locked(ref_now):
+            if cal_ok and self._is_synthetic_exit_route_verified_locked(
+                ref_now, active_session=active_sess
+            ):
                 self._set_entry_armed_protection_locked(
                     sym,
                     cid,
@@ -4273,23 +4324,12 @@ class IbkrNativePaperSubmitter:
             }
 
         eff_session = str(existing.get("session") or "OVERNIGHT").strip().upper()
-        try:
-            contract = resolve_ibkr_session_order_contract(
-                eff_session,
-                now_utc=ref_now,
-                include_early_supported=self.include_early_supported,
-            )
-            if not contract.admitted:
-                active_sess = _classify_active_ibkr_session_at_et(ref_now)
-                contract = resolve_ibkr_session_order_contract(
-                    active_sess,
-                    now_utc=ref_now,
-                    include_early_supported=self.include_early_supported,
-                )
-        except Exception:
-            LOG.exception("IBKR emergency flatten session resolution failed; failing closed")
+        active_sess, cal_ok = self._resolve_single_calendar_session_locked(ref_now)
+        if not cal_ok:
             self._pending_unprotected_shares += qty
-            self._recompute_coverage_locked(ref_now)
+            self._recompute_coverage_locked(
+                ref_now, active_session="CLOSED", force_route_unverified=True
+            )
             return {
                 "admitted": False,
                 "triggered": True,
@@ -4297,9 +4337,26 @@ class IbkrNativePaperSubmitter:
                 "reason": "IBKR_SESSION_CALENDAR_UNVERIFIED",
                 "symbol": sym,
             }
+        contract = resolve_ibkr_session_order_contract(
+            eff_session,
+            now_utc=ref_now,
+            include_early_supported=self.include_early_supported,
+            _resolved_active_session=active_sess,
+        )
+        if not contract.admitted and active_sess != "CLOSED":
+            contract = resolve_ibkr_session_order_contract(
+                active_sess,
+                now_utc=ref_now,
+                include_early_supported=self.include_early_supported,
+                _resolved_active_session=active_sess,
+            )
         if not contract.admitted:
             self._pending_unprotected_shares += qty
-            self._recompute_coverage_locked(ref_now)
+            self._recompute_coverage_locked(
+                ref_now,
+                active_session=active_sess,
+                force_route_unverified=(active_sess == "CLOSED"),
+            )
             return {
                 "admitted": False,
                 "triggered": True,
@@ -4885,17 +4942,44 @@ class IbkrNativePaperSubmitter:
         age_s = (ref_now - hb_dt).total_seconds()
         return -5.0 <= age_s <= self.synthetic_heartbeat_max_age_secs
 
-    def _is_synthetic_exit_route_verified_locked(self, ref_now: datetime) -> bool:
+    def _resolve_single_calendar_session_locked(
+        self, ref_now: datetime
+    ) -> tuple[IbkrSessionKind, bool]:
+        """Classify ``ref_now`` once, preserving calendar-fault fail-closed for the same instant."""
+        if self._last_calendar_fault_at is not None and ref_now == self._last_calendar_fault_at:
+            return ("CLOSED", False)
         try:
-            active_sess = _classify_active_ibkr_session_at_et(ref_now)
-            session_contract = resolve_ibkr_session_order_contract(
-                active_sess,
-                now_utc=ref_now,
-                include_early_supported=self.include_early_supported,
-            )
+            active_sess, cal_ok = _classify_active_ibkr_session_at_et_checked(ref_now)
         except Exception:
-            LOG.exception("IBKR synthetic exit route classification failed; failing closed")
+            LOG.exception("IBKR session classification failed for %s; failing closed", ref_now)
+            self._last_calendar_fault_at = ref_now
+            return ("CLOSED", False)
+        if not cal_ok:
+            self._last_calendar_fault_at = ref_now
+            return ("CLOSED", False)
+        self._last_calendar_fault_at = None
+        return (active_sess, True)
+
+    def _is_synthetic_exit_route_verified_locked(
+        self,
+        ref_now: datetime,
+        *,
+        active_session: IbkrSessionKind | None = None,
+    ) -> bool:
+        if active_session is None:
+            active_sess, cal_ok = self._resolve_single_calendar_session_locked(ref_now)
+            if not cal_ok:
+                return False
+        else:
+            active_sess = active_session
+        if active_sess == "CLOSED":
             return False
+        session_contract = resolve_ibkr_session_order_contract(
+            active_sess,
+            now_utc=ref_now,
+            include_early_supported=self.include_early_supported,
+            _resolved_active_session=active_sess,
+        )
         return (
             session_contract.admitted
             and self._synthetic_supervisor_armed
@@ -4908,9 +4992,21 @@ class IbkrNativePaperSubmitter:
             and self._is_synthetic_heartbeat_fresh_locked(ref_now)
         )
 
-    def _recompute_coverage_locked(self, ref_now: datetime) -> None:
+    def _recompute_coverage_locked(
+        self,
+        ref_now: datetime,
+        *,
+        active_session: IbkrSessionKind | None = None,
+        force_route_unverified: bool = False,
+    ) -> bool:
         """Compute distinct native vs enforceable-managed coverage; fail closed on any fault."""
-        route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
+        route_ok = (
+            False
+            if force_route_unverified
+            else self._is_synthetic_exit_route_verified_locked(
+                ref_now, active_session=active_session
+            )
+        )
         total_native = 0
         total_managed = 0
         total_unprotected = 0
@@ -4978,8 +5074,14 @@ class IbkrNativePaperSubmitter:
         self.over_stacked_stop_shares = total_over_stacked
         self._last_over_stacked_stops_by_sym = over_stacked_by_sym
         self._last_coverage_by_symbol = coverage_by_symbol
+        return route_ok
 
-    def _is_ready_locked(self, ref_now: datetime) -> bool:
+    def _is_ready_locked(
+        self,
+        ref_now: datetime,
+        *,
+        route_ok: bool | None = None,
+    ) -> bool:
         if (
             not self.paper_only
             or self.live_execution_enabled
@@ -4989,26 +5091,38 @@ class IbkrNativePaperSubmitter:
             or not self.transport.is_connected()
         ):
             return False
+        eff_route_ok = route_ok
         if self._last_known_positions:
-            self._recompute_coverage_locked(ref_now)
+            if eff_route_ok is None:
+                eff_route_ok = self._recompute_coverage_locked(ref_now)
+            else:
+                self._recompute_coverage_locked(ref_now, force_route_unverified=(not eff_route_ok))
         if self.unprotected_shares_count > 0 or self.over_stacked_stop_shares > 0:
             return False
-        return (
-            self.enforceable_managed_covered_shares == 0
-            or self._is_synthetic_exit_route_verified_locked(ref_now)
-        )
+        if self.enforceable_managed_covered_shares == 0:
+            return True
+        if eff_route_ok is not None:
+            return eff_route_ok
+        return self._is_synthetic_exit_route_verified_locked(ref_now)
 
-    def _is_first_broker_exercise_qualified_locked(self, ref_now: datetime) -> bool:
+    def _is_first_broker_exercise_qualified_locked(
+        self,
+        ref_now: datetime,
+        *,
+        route_ok: bool | None = None,
+    ) -> bool:
         """True iff real broker fill + live verified protection proof (never bare armed counter)."""
-        if not self._is_ready_locked(ref_now):
+        if not self._is_ready_locked(ref_now, route_ok=route_ok):
             return False
         if self.counters["orders_accepted"] <= 0 or self.counters["fills"] <= 0:
             return False
         if self.enforceable_managed_covered_shares > 0:
-            return (
-                self._is_synthetic_exit_route_verified_locked(ref_now)
-                and self.synthetic_exit_demonstrated
+            eff_route_ok = (
+                route_ok
+                if route_ok is not None
+                else self._is_synthetic_exit_route_verified_locked(ref_now)
             )
+            return eff_route_ok and self.synthetic_exit_demonstrated
         if self.native_covered_shares > 0:
             return self.counters["protective_exits_accepted"] > 0
         return self.synthetic_exit_demonstrated or self.counters["protective_exits_accepted"] > 0
@@ -5832,7 +5946,7 @@ class IbkrNativePaperSubmitter:
 
             breached = (mark_d <= stop_d) if exit_side == "SHORT" else (mark_d >= stop_d)
             if not force and not breached:
-                self._recompute_coverage_locked(ref_now)
+                route_ok = self._recompute_coverage_locked(ref_now)
                 return {
                     "admitted": False,
                     "triggered": False,
@@ -5843,28 +5957,19 @@ class IbkrNativePaperSubmitter:
                     "qty": exit_qty,
                     "mark_price": float(mark_d),
                     "stop_price": float(stop_d),
-                    "synthetic_exit_route_verified": self._is_synthetic_exit_route_verified_locked(
-                        ref_now
-                    ),
+                    "synthetic_exit_route_verified": route_ok,
                     "synthetic_exit_demonstrated": self.synthetic_exit_demonstrated,
                     "synthetic_supervisor_heartbeat_utc": self._synthetic_heartbeat_utc,
                     "first_broker_exercise_qualified": (
-                        self._is_first_broker_exercise_qualified_locked(ref_now)
+                        self._is_first_broker_exercise_qualified_locked(ref_now, route_ok=route_ok)
                     ),
                 }
 
-            try:
-                eff_session = (
-                    session if session is not None else _classify_active_ibkr_session_at_et(ref_now)
+            active_sess, cal_ok = self._resolve_single_calendar_session_locked(ref_now)
+            if not cal_ok:
+                self._recompute_coverage_locked(
+                    ref_now, active_session="CLOSED", force_route_unverified=True
                 )
-                contract = resolve_ibkr_session_order_contract(
-                    eff_session,
-                    now_utc=ref_now,
-                    include_early_supported=self.include_early_supported,
-                )
-            except Exception:
-                LOG.exception("IBKR synthetic protective exit session check failed; failing closed")
-                self._recompute_coverage_locked(ref_now)
                 return {
                     "admitted": False,
                     "triggered": True,
@@ -5875,17 +5980,42 @@ class IbkrNativePaperSubmitter:
                     "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
                     "unprotected_shares_count": self.unprotected_shares_count,
                 }
+            if active_sess == "CLOSED" or (
+                session is not None and str(session).strip().upper() == "CLOSED"
+            ):
+                self._recompute_coverage_locked(
+                    ref_now, active_session="CLOSED", force_route_unverified=True
+                )
+                return {
+                    "admitted": False,
+                    "triggered": True,
+                    "status": "REFUSED",
+                    "reason": "SESSION_CLOSED_NO_IBKR_ROUTE",
+                    "symbol": sym,
+                    "synthetic_exit_route_verified": False,
+                    "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
+                    "unprotected_shares_count": self.unprotected_shares_count,
+                }
+            eff_session = session if session is not None else active_sess
+            contract = resolve_ibkr_session_order_contract(
+                eff_session,
+                now_utc=ref_now,
+                include_early_supported=self.include_early_supported,
+                _resolved_active_session=active_sess,
+            )
             if not contract.admitted:
-                self._recompute_coverage_locked(ref_now)
+                route_ok = self._recompute_coverage_locked(
+                    ref_now,
+                    active_session=active_sess,
+                    force_route_unverified=(session is None),
+                )
                 return {
                     "admitted": False,
                     "triggered": True,
                     "status": "REFUSED",
                     "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
                     "symbol": sym,
-                    "synthetic_exit_route_verified": self._is_synthetic_exit_route_verified_locked(
-                        ref_now
-                    ),
+                    "synthetic_exit_route_verified": route_ok,
                     "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
                     "unprotected_shares_count": self.unprotected_shares_count,
                 }
@@ -5996,9 +6126,8 @@ class IbkrNativePaperSubmitter:
                     delta_filled=exit_qty,
                     newly_terminal_fill=True,
                 )
-            self._recompute_coverage_locked(ref_now)
-            route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
-            first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
+            route_ok = self._recompute_coverage_locked(ref_now, active_session=active_sess)
+            first_qual = self._is_first_broker_exercise_qualified_locked(ref_now, route_ok=route_ok)
             rec = {
                 "admitted": broker_acked or routed_pending,
                 "routed": broker_acked or routed_pending or bool(resp.get("routed", False)),
@@ -6492,12 +6621,11 @@ class IbkrNativePaperSubmitter:
             prev_positions=prev_positions,
         )
         self._pending_unprotected_shares = 0
-        self._recompute_coverage_locked(ref_now)
+        route_ok = self._recompute_coverage_locked(ref_now)
         if self.over_stacked_stop_shares > 0:
             self.counters["over_stacked_stop_faults"] += 1
         self.last_heartbeat_utc = now_iso
-        route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
-        first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
+        first_qual = self._is_first_broker_exercise_qualified_locked(ref_now, route_ok=route_ok)
         return {
             "orders_synced": orders_synced,
             "new_fills": new_fills,
@@ -6543,12 +6671,13 @@ class IbkrNativePaperSubmitter:
         ref_now = now_utc or datetime.now(UTC)
         with self._lock:
             if self._last_known_positions:
-                self._recompute_coverage_locked(ref_now)
-            route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
-            first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
+                route_ok = self._recompute_coverage_locked(ref_now)
+            else:
+                route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
+            first_qual = self._is_first_broker_exercise_qualified_locked(ref_now, route_ok=route_ok)
             return {
                 "native_submitter_wired": True,
-                "worker_active": self._is_ready_locked(ref_now),
+                "worker_active": self._is_ready_locked(ref_now, route_ok=route_ok),
                 "worker_client_id": self.client_id,
                 "worker_pid": os.getpid(),
                 "worker_runner_id": self.runner_id,

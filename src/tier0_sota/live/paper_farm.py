@@ -11053,20 +11053,21 @@ class IbkrPaperAdapter:
         """Evaluate and execute an armed synthetic collared-LIMIT exit via the native submitter."""
         if self.submitter is None:
             return {"admitted": False, "status": "REFUSED", "reason": "IBKR_SUBMITTER_UNARMED"}
+        eff_now = now_utc or datetime.now(UTC)
         res = self.submitter.trigger_synthetic_protective_exit(
             symbol=symbol,
             mark_price=mark_price,
             session=session,
-            now_utc=now_utc,
+            now_utc=eff_now,
             force=force,
             client_order_id=client_order_id,
         )
         self._sync_submitter_counters()
         self.write_status(
-            gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+            gateway_ready=self.is_gateway_ready(now_utc=eff_now),
             equity=None,
             observation=True,
-            now_utc=now_utc,
+            now_utc=eff_now,
         )
         return res
 
