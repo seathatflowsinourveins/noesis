@@ -386,7 +386,7 @@
         {
           "name": "ast-grep",
           "package": "ast-grep-cli",
-          "pinned_version": "0.51.3",
+          "pinned_version": "0.51.4",
           "upstream_repo_url": "https://github.com/ast-grep/ast-grep",
           "upstream_map_layer": "L7",
           "parity_source": "uv_lock",
@@ -1052,7 +1052,7 @@
       "allowed_banked_api_pool_workloads": []
     },
     "tradingview_and_cockpit": {
-      "title": "TradingView Pine v6, Official TV MCP, FINOS/OpenBB Workspace & Local Reactive Cockpit",
+      "title": "TradingView Pine v6, FINOS/OpenBB Workspace & Local Reactive Cockpit",
       "kind": "cockpit",
       "upstream_map_layers": [
         "L10"
@@ -1083,15 +1083,6 @@
       ],
       "upstream_repos": [
         {
-          "name": "pinescript-mcp",
-          "package": "pinescript-mcp",
-          "pinned_version": "0.7.7",
-          "upstream_repo_url": "https://github.com/paulieb89/pinescript-mcp",
-          "upstream_map_layer": "L10",
-          "parity_source": "sota_manifest",
-          "native_workflow": "Pine Script v6 syntax validation paired with official https://mcp.tradingview.com/mcp OAuth 2.1 (zero CDP)"
-        },
-        {
           "name": "finos-workspace",
           "package": "finos-workspace",
           "pinned_version": "1.0.0",
@@ -1108,6 +1099,15 @@
           "upstream_map_layer": "L10",
           "parity_source": "sota_manifest",
           "native_workflow": "Stock aggrid-livegrid (ag-grid@2.3.0) WS delta stream & plotly-charts@2.5.0 declarative visualizations"
+        },
+        {
+          "name": "openbb-charting",
+          "package": "openbb-charting",
+          "pinned_version": "4.0.0",
+          "upstream_repo_url": "https://github.com/OpenBB-finance/OpenBB",
+          "upstream_map_layer": "L10",
+          "parity_source": "openbb_odp_lock",
+          "native_workflow": "Verify the OpenBB ODP charting extension against ops/openbb-odp/uv.lock"
         },
         {
           "name": "openbb-core",

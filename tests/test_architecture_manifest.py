@@ -172,11 +172,12 @@ EXPECTED_RULE_IDS = {
     "single-live-broker-client-site",
     "no-handrolled-vwap-or-true-range-loop",
     "no-vendored-skill-script-execution",
+    "no-tv-display-grader-import-in-execution",
 }
 
 
 def _matches_rule_inventory(ids: list[str]) -> bool:
-    return len(ids) == 30 and set(ids) == EXPECTED_RULE_IDS
+    return len(ids) == 31 and set(ids) == EXPECTED_RULE_IDS
 
 
 def test_rule_inventory_rejects_missing_duplicate_and_substitute() -> None:
@@ -309,13 +310,7 @@ def test_harness_ssot_and_scoped_mcp_lanes() -> None:
             "xerj",
         ],
         "paper.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
-        "tv.mcp.json": [
-            "codebase-memory",
-            "nautilus-engine",
-            "pinescript-mcp",
-            "tradingview",
-            "xerj",
-        ],
+        "tv.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
         "gate.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
     }
     for fname, expected_servers in expected_lanes.items():
@@ -1283,12 +1278,17 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert "spdx" not in imports and "repo" not in imports
     assert all("license_category" not in e for e in display_entries if e is not service)
     repositories = [e for e in display_entries if "repo" in e]
-    assert len(display_entries) == len(repositories) + 2 == 5
+    assert len(display_entries) == len(repositories) + 2 == 4
     assert {e["repo"]: e["spdx"] for e in repositories} == {
         "tradingview/lightweight-charts": "Apache-2.0",
         "tradingview/fancy-canvas": "MIT",
-        "paulieb89/pinescript-mcp": "MIT",
     }
+    l15 = sota["earned_trigger_frontier_l11_to_l15"]["L15"]
+    [catalog] = [c for c in l15["candidates"] if c["slug"] == "paulieb89/pinescript-mcp"]
+    assert catalog["slug"] not in l15["graduated_or_admitted_entries"]
+    assert catalog["slug"] in l15["unadmitted_watch_candidates"]
+    assert catalog["status"] == "reference_only_watch" and catalog["spdx"] == "MIT"
+    assert "pypi" not in catalog and "pinned" not in catalog
     assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
         "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
         "in OSI-verified frontier candidates"

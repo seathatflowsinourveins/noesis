@@ -126,12 +126,48 @@ valid_evidence_digest(e) if {
 	regex.match(`^[0-9a-f]{64}$`, e.sha256)
 }
 
+# Match the reference independently of its declared kind, digest or containing directory.
+# Keep bare output names covered even when an artifact is copied out of the publisher tree.
+display_only_families := concat("|", [
+	# Scorecards, grader checkpoints, daemon manifests and alert ledgers.
+	`alert_after_performance|after_alert_performance|live_tv_alert_manifest|live_meta_trend_manifest`,
+	`wsl[-_]24x5[-_](?:daemon|alert[-_]ledger|[a-z0-9_-]*checkpoint)[a-z0-9_-]*`,
+	`(?:tv[-_]alert[-_]ledger|durable[-_]alert[-_]checkpoint|alert[-_]grading[-_]checkpoint)[a-z0-9_-]*`,
+	# Publisher snapshots, publication tables and diagnostic receipts.
+	`tv[-_]publisher|tv_publications|tv_publication_receipts?|tv_publication_symbols`,
+	`tv_alert_events|tv_alert_publication|tv_alert_publication_events|tv_alert_publication_counts`,
+	`tv_alert_dispatches|tv_publish_state|tv_health_snapshots|offline_diagnostics`,
+	`tv_diagnostics_receipt|subminute_alert_receipts|tv_subminute_alert_receipt`,
+	# Display pack, ticket exports, bridge and audit stores.
+	`tv_grand_rank_alerts|tv_upstream_sota_convergence_manifest`,
+	`tv_sota_pack|tv_half_auto_audit|tv_staged_presets|tv_staged_preset_contracts`,
+	`staged_tv_presets|staged_scan_presets|tv_display_alerts|live_half_auto_tickets|tv_order_presets`,
+	`tv_cloud_mcp_sync|tv_mcp_sync_receipt|tv_engine_coordination_manifest|tv_compounding_manifest`,
+	`tv_layout_blueprints|tv_alert_and_screener_blueprints|tv_watchlist_sync_payload|finos_tv_cockpit`,
+	`tier0_sota_tv_[a-z0-9_]*|tier0_pure_upstream_sota_24x5|observational_display_only|tv_display_only`,
+	`sip_outcome_grader|durable_alert_grader|after_alert_manifest|alert_after_manifest`,
+])
+
+display_only_pattern := sprintf(`(?i)(?:^|[^a-z0-9])(?:%s)(?:[^a-z0-9]|$)|(?:^|[\\/])tier0_sota[\\/]tv(?:[\\/]|$)`, [display_only_families])
+
+display_only_evidence(e) if {
+	is_string(e.ref)
+	regex.match(display_only_pattern, e.ref)
+}
+
+has_display_only_evidence(m) if {
+	some item in m.exit_checklist
+	some e in item.evidence
+	display_only_evidence(e)
+}
+
 valid_evidence(e) if {
 	is_object(e)
 	object.keys(e) - {"kind", "ref", "sha256"} == set()
 	e.kind in {"test", "artifact", "commit", "mlflow_run"}
 	is_string(e.ref)
 	count(e.ref) >= 3
+	not display_only_evidence(e)
 	valid_evidence_digest(e)
 }
 
@@ -197,6 +233,15 @@ stage_matches(m) if {
 
 deny contains "head manifest schema, checklist, stage, quantity or launch_flags disagrees with the launch state" if {
 	not manifest_valid(input.head_manifest, unit_flags)
+}
+
+deny contains "head manifest exit_checklist evidence must not cite TradingView display-only artifacts" if {
+	has_display_only_evidence(input.head_manifest)
+}
+
+deny contains "base manifest exit_checklist evidence must not cite TradingView display-only artifacts" if {
+	sizing_on(unit_flags)
+	has_display_only_evidence(input.base_manifest)
 }
 
 # previous_* come from the merge base for attributing changes to this PR.

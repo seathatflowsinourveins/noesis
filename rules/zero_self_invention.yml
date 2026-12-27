@@ -378,3 +378,101 @@ files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 rule:
   kind: string
   regex: '\.claude/skills/.*\.(?:py|sh|bash|zsh|js|mjs|cjs|rb|pl|ps1)\b'
+---
+id: no-tv-display-grader-import-in-execution
+language: python
+severity: error
+message: Keep TradingView display alerts, publisher receipts and SIP outcome grading out of execution.
+files:
+  - src/tier0_sota/engine.py
+  - src/tier0_sota/risk.py
+  - src/tier0_sota/live/execution.py
+  - src/tier0_sota/live/merit.py
+  - src/tier0_sota/live/paper_farm.py
+  - src/tier0_sota/live/runner.py
+rule:
+  any:
+    - kind: import_statement
+      has:
+        stopBy: end
+        kind: dotted_name
+        any:
+          - regex: '^tier0_sota\s*\.\s*tv$'
+          - regex: &displaySource '^(?:(?:tier0_sota\s*\.\s*|\.+\s*)(?:tv\s*\.\s*publisher|live\s*\.\s*sip_outcome_grader)|\.+\s*sip_outcome_grader)$'
+    - kind: import_from_statement
+      # The original name is a dotted_name even in a multi-import with an alias.
+      any:
+        - has: { field: module_name, regex: *displaySource }
+        - all:
+            - has: { field: module_name, regex: '^(?:tier0_sota|\.+)$' }
+            - any:
+                - has: { kind: wildcard_import }
+                - has: { kind: dotted_name, regex: '^tv$', stopBy: end }
+        - all:
+            - has: { field: module_name, regex: '^(?:(?:tier0_sota\s*\.|\.+)\s*live|\.+)$' }
+            - any:
+                - has: { kind: wildcard_import }
+                - has: { kind: dotted_name, regex: '^sip_outcome_grader$', stopBy: end }
+        - all:
+            - has: { field: module_name, regex: '^(?:tier0_sota\s*\.|\.+)\s*tv$' }
+            - has: { kind: dotted_name, regex: '^publisher$', stopBy: end }
+        - all:
+            - has: { field: module_name, regex: '^(?:tier0_sota\s*\.|\.+)\s*tv(?:\s*\.\s*bridge)?$' }
+            - any:
+                - has: { kind: wildcard_import }
+                - has:
+                    stopBy: end
+                    kind: dotted_name
+                    regex: '^(?:TvAlertV1|SubMinuteAlertReceipt|build_subminute_alert_receipt|write_subminute_alert_receipt)$'
+    - all:
+        - kind: call
+        # Inspect only the module argument, never a package argument or an unrelated literal.
+        - has:
+            field: arguments
+            has:
+              any:
+                - all:
+                    - &moduleLiteral
+                      kind: string
+                      has:
+                        kind: string_content
+                        regex: '^(?:(?:tier0_sota\.|\.+)(?:tv(?:\.publisher)?|live\.sip_outcome_grader)|\.+sip_outcome_grader)$'
+                    - nthChild: { position: 1, ofRule: { not: { kind: comment } } }
+                - kind: keyword_argument
+                  all:
+                    - has: { field: name, regex: '^name$' }
+                    - has: { field: value, all: [*moduleLiteral] }
+        # Bind the actual callee to its import or assignment in a preceding statement.
+        - any:
+            - has: { field: function, regex: '^(?:(?:importlib\s*\.\s*)?import_module|(?:builtins\s*\.\s*)?__import__)$' }
+            - all:
+                - has: { field: function, pattern: $FN }
+                - inside:
+                    stopBy: end
+                    follows:
+                      stopBy: end
+                      any:
+                        - kind: import_from_statement
+                          all:
+                            - has: { field: module_name, regex: '^importlib$' }
+                            - has:
+                                kind: aliased_import
+                                all:
+                                  - has: { field: name, regex: '^import_module$' }
+                                  - has: { field: alias, pattern: $FN }
+                        - has:
+                            any:
+                              - pattern: $FN = import_module
+                              - pattern: $FN = importlib.import_module
+            - all:
+                - has: { field: function, pattern: $LIB.import_module }
+                - inside:
+                    stopBy: end
+                    follows:
+                      stopBy: end
+                      kind: import_statement
+                      has:
+                        kind: aliased_import
+                        all:
+                          - has: { field: name, regex: '^importlib$' }
+                          - has: { field: alias, pattern: $LIB }

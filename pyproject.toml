@@ -38,7 +38,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "ast-grep-cli>=0.51.3",
+    "ast-grep-cli>=0.51.4",
     "deptry>=0.23.0",
     "hypothesis>=6.170.15",
     "jsonschema==4.26.0",

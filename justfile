@@ -343,20 +343,9 @@ tv-e2e:
     {{uv_run}} ty check src/tier0_sota/tv tests/test_tv_automation.py
     {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_automation.py
 
-# OSI-only Pine v6 CI: MIT pinescript-mcp==0.7.7 builtin reference (offline-first, online uvx fallback for GitHub CI) + zero-self-invention pytest gates. pineforge-codegen (PineForge Source License 1.2, non-OSI) is firewalled and never installed.
-[unix]
+# Check Pine v6 against the embedded MIT catalog in tests/tv_pack_fixtures.py.
 pine-ci:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    resolver='import pathlib, pinescript_mcp; print(pathlib.Path(pinescript_mcp.__file__).parent / "docs" / "reference" / "pine_v6_functions.json")'
-    fn_json="$(uvx --offline --from pinescript-mcp==0.7.7 python -c "$resolver" 2>/dev/null || uvx --from pinescript-mcp==0.7.7 python -c "$resolver")"
-    test -f "$fn_json"
-    TIER0_PINE_V6_FUNCTIONS_JSON="$fn_json" {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py
-
-# OSI-only Pine v6 CI: MIT pinescript-mcp==0.7.7 builtin reference + zero-self-invention pytest gates (pineforge-codegen firewalled: non-OSI PineForge Source License 1.2)
-[windows]
-pine-ci:
-    $resolver = 'import pathlib, pinescript_mcp; print(pathlib.Path(pinescript_mcp.__file__).parent / "docs" / "reference" / "pine_v6_functions.json")'; $fnJson = (uvx --offline --from pinescript-mcp==0.7.7 python -c $resolver 2>$null); if ($LASTEXITCODE -ne 0 -or -not $fnJson) { $fnJson = (uvx --from pinescript-mcp==0.7.7 python -c $resolver) }; if (-not (Test-Path -LiteralPath $fnJson)) { throw 'pinescript-mcp==0.7.7 pine_v6_functions.json not found' }; $env:TIER0_PINE_V6_FUNCTIONS_JSON = $fnJson; {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py; exit $LASTEXITCODE
+    {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py
 
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
 [positional-arguments]
@@ -2105,7 +2094,7 @@ login-launch mode="needed" *args:
     fi
     echo "=== Tier-0 SOTA Login Auto-Launcher (mode=${mode}, dry_run=${dry_run}) ==="
     if [[ "$tv_needed" -eq 1 ]]; then
-      echo "[HINT] TradingView Cloud/Pine sync needed: run 'claude' -> '/mcp' to re-auth TradingView MCP OAuth or open Pine Editor"
+      echo "[HINT] TradingView Cloud/Pine sync needed: open Pine Editor. Chart inspection via MCP is personal-client only."
     fi
     if [[ "${#target_urls[@]}" -eq 0 ]]; then
       echo "  All checks clear; zero login portals needed."
@@ -2307,7 +2296,7 @@ login-launch mode="needed" *args:
     $targetsCsv = if ($targetNames.Count -eq 0) { 'none' } else { ($targetNames -join ',') }
     Write-Host "=== Tier-0 SOTA Login Auto-Launcher (mode=$mode, dry_run=$dryRun) ==="
     if ($tvNeeded -eq 1) {
-        Write-Host "[HINT] TradingView Cloud/Pine sync needed: run 'claude' -> '/mcp' to re-auth TradingView MCP OAuth or open Pine Editor"
+        Write-Host "[HINT] TradingView Cloud/Pine sync needed: open Pine Editor. Chart inspection via MCP is personal-client only."
     }
     if ($targetUrls.Count -eq 0) {
         Write-Host '  All checks clear; zero login portals needed.'
@@ -2355,7 +2344,7 @@ claude-lane lane *args:
       fi
     done
     if [[ "$profile" == tv ]]; then
-      tv_denied_tools="mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets"
+      tv_denied_tools="mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets,mcp__tradingview__list_paper_accounts,mcp__tradingview__get_paper_account_summary,mcp__tradingview__list_paper_orders,mcp__tradingview__list_paper_positions,mcp__tradingview__list_paper_trades"
       mcp_configs+=(--disallowedTools "$tv_denied_tools")
     fi
     exec claude --mcp-config "${mcp_configs[@]}" --strict-mcp-config ${pass_args[@]+"${pass_args[@]}"}
@@ -2385,7 +2374,7 @@ claude-lane lane *args:
     if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
         raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
     cfgs = [f".claude/mcp-lanes/{lane_map[lane]}.mcp.json"]
-    tv_denied_tools = "mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets"
+    tv_denied_tools = "mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets,mcp__tradingview__list_paper_accounts,mcp__tradingview__get_paper_account_summary,mcp__tradingview__list_paper_orders,mcp__tradingview__list_paper_positions,mcp__tradingview__list_paper_trades"
     denials = ["--disallowedTools", tv_denied_tools] if lane_map[lane] == "tv" else []
     pass_args = []
     for arg in sys.argv[2:]:
@@ -3943,7 +3932,7 @@ _skill-replay-pin:
       | unique | select(length==1) | .[0] | select(test("^[0-9a-f]{40}$")) | [., $digest] | @tsv
     ' UPSTREAM_SKILLS_LOCK.json
 
-# Cache upstream sources and the Pine reference once, outside the locked skill tree.
+# Cache upstream skill sources once, outside the locked skill tree.
 [unix]
 skill-replay-setup:
     #!/usr/bin/env bash
@@ -3958,7 +3947,6 @@ skill-replay-setup:
       "https://codeload.github.com/tradermonty/claude-trading-skills/tar.gz/$pin" -o "$tmp"
     printf '%s  %s\n' "$digest" "$tmp" | shasum -a 256 -c -
     mv "$tmp" "$cache/$digest.tar.gz"
-    uvx --from pinescript-mcp==0.7.7 python -c 'import pinescript_mcp'
 
 # Execute the pinned swing workflow on fixtures using the project's actual skill scripts.
 [unix]

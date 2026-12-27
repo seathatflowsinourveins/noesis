@@ -3427,6 +3427,7 @@ def test_engine_coordination_manifest_active_positions_and_1000rpm_pack_sync(
     assert re.search(r"(?i)reject [^.\n]*`expr\[1\]`[^.\n]*`barmerge\.lookahead_off`", htf)
     for text in (quick_md, guide):
         assert "lane-tv" in text and "tv.mcp.json" in text
+        assert "personal interactive client outside both repositories" in text
         assert "delete_alert" in text and "delete_watchlist" in text
         assert "remove_from_watchlist" in text
         assert "no webhook" in text.lower()
@@ -6615,9 +6616,9 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
     assert "(`12` zero-CDP" not in quickstart
     assert bp["mcp_ecosystem"]["local_mit_pine_mcp"]["tools_count"] is None
     assert bp["mcp_ecosystem"]["local_mit_pine_mcp"]["command"] is None
-    assert "Avoid `just pine-ci`" in quickstart
+    assert "`just pine-ci` checks" in quickstart
     assert "uv run --offline --no-sync pytest -q tests/test_tv_pine_v6_and_bridge.py" in quickstart
-    assert "can download" in quickstart
+    assert "can download" not in quickstart and "uvx --from" not in quickstart
     assert bp["mcp_ecosystem"]["user_official_tradingview_mcp"]["capabilities"] == [
         "list_watchlists",
         "get_watchlist",
