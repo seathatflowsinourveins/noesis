@@ -8,7 +8,7 @@ with zero Mac SSH/uptime dependency and zero polling loops:
 - Vectorized Polars & DuckDB cross-sectional ranker with numerical parity check (`< 1e-9`),
   locked `H128` anti-chase orientation, and all 6 owner-required alert fields.
 - Dual-mode `$0`-token `DetPreGate` + 14-field PAPER schema bridge (hard Oct 2-15 holdout block).
-- Strict-causal SIP forward outcome grader (+5m/+15m/+60m, ET 16:00 RTH clamp, exact `Decimal` PF).
+- Strict-causal SIP forward outcome grader (+5m/+15m/+60m, XNYS RTH close clamp, exact `Decimal`).
 - SQLite WAL durable batch grader pinned to frozen `R5` (`0f8160b7...`, `order_eligible=False`).
 - Atomic JSON manifest emission (`wsl_24x5_daemon_manifest.json`).
 - Item 736 Finding #17: opt-in read-only Alpaca SIP 1m bars (`--bars-source alpaca_sip`) with
@@ -2188,8 +2188,7 @@ class AppendOnlyAlertLedger:
     ) -> tuple[tuple[str, ...], datetime | None]:
         """Return symbols with ungraded alerts and earliest pending alert timestamp."""
         sql = (
-            "SELECT case_id, symbol, alert_ts_utc, "
-            "horizon_5m_graded, horizon_15m_graded, horizon_60m_graded, right_censored "
+            "SELECT case_id, symbol, alert_ts_utc "
             "FROM alert_grading_queue "
             "WHERE mode = ? "
             "AND (horizon_5m_graded = 0 OR horizon_15m_graded = 0 OR horizon_60m_graded = 0)"
@@ -2201,74 +2200,38 @@ class AppendOnlyAlertLedger:
         if feed is not None:
             sql += " AND feed = ?"
             params.append(feed)
-        with self._connect() as con:
+        quarantined_legacy_cases: set[str] = set()
+        con = self._connect()
+        try:
+            con.isolation_level = None
+            con.execute("BEGIN DEFERRED")
+            # Reuse the full ledger quarantine validator before authorizing any SIP fetch so
+            # corrupt queue flags or mismatched horizon rows fail closed (P2-1 / ADR-0064).
+            self._validate_and_summarize_on_conn(
+                con,
+                mode=mode,
+                feed=feed,
+                _quarantined_out=quarantined_legacy_cases,
+            )
             rows = con.execute(sql, tuple(params)).fetchall()
             syms_set: set[str] = set()
             earliest: datetime | None = None
-            for case_id, raw_sym, raw_ts, g5, g15, g60, rc_flag in rows:
+            for case_id, raw_sym, raw_ts in rows:
                 ts = _parse_ledger_ts_utc(raw_ts, field_name="alert_grading_queue.alert_ts_utc")
                 rth_close = compute_et_rth_close_utc(ts)
-                # P1-3 (ADR-0064): exclude terminal quarantined legacy post-early-close rows
-                # committed under pre-ADR-0064 16:00 ET close from pending SIP fetch discovery
-                # while preserving append-only SQLite history and failing closed on corruption.
-                if (
-                    int(rc_flag) == 0
-                    and (int(g5) == 1 or int(g15) == 1 or int(g60) == 1)
-                    and ts >= rth_close
-                    and _is_genuine_xnys_early_close_day(ts, rth_close)
-                ):
-                    legacy_close = _legacy_fixed_et_rth_close_utc(ts)
-                    h_rows = con.execute(
-                        "SELECT horizon, status, outcome_json, recorded_at_utc "
-                        "FROM alert_horizon_outcomes WHERE case_id = ?",
-                        (str(case_id),),
-                    ).fetchall()
-                    if h_rows and all(str(r[1]) == "GRADED" for r in h_rows):
-                        for h_key, _status, h_json, h_rec in h_rows:
-                            hk = str(h_key)
-                            if hk not in _HORIZON_MINUTES_BY_KEY:
-                                raise RuntimeError(
-                                    f"Corrupt alert_horizon_outcomes.horizon={h_key!r}"
-                                )
-                            h_doc = _parse_strict_json_object(
-                                h_json,
-                                field_name=f"alert_horizon_outcomes.outcome_json({case_id}:{hk})",
-                            )
-                            raw_bar_ts = h_doc.get("bar_ts_utc")
-                            bar_ts = (
-                                _parse_ledger_ts_utc(
-                                    raw_bar_ts,
-                                    field_name=f"alert_horizon_outcomes.bar_ts_utc({case_id}:{hk})",
-                                )
-                                if raw_bar_ts is not None
-                                else None
-                            )
-                            rec_ts = _parse_ledger_ts_utc(
-                                h_rec,
-                                field_name=f"alert_horizon_outcomes.recorded_at_utc({case_id}:{hk})",
-                            )
-                            h_min = _HORIZON_MINUTES_BY_KEY[hk]
-                            _validate_graded_horizon_bar_ts(
-                                case_id=str(case_id),
-                                horizon_key=hk,
-                                horizon_minutes=h_min,
-                                alert_ts_utc=ts,
-                                bar_ts_utc=bar_ts,
-                                rth_clamped=bool(h_doc.get("rth_clamped")),
-                                rth_close_override=legacy_close,
-                            )
-                            legacy_maturity_floor = min(ts + timedelta(minutes=h_min), legacy_close)
-                            if rec_ts < legacy_maturity_floor:
-                                raise RuntimeError(
-                                    f"Corrupt alert_horizon_outcomes: GRADED recorded_at_utc "
-                                    f"{rec_ts.isoformat()} < legacy maturity "
-                                    f"{legacy_maturity_floor.isoformat()} for {case_id}:{hk}"
-                                )
-                        continue
+                # P1-3 (ADR-0064): exclude validated terminal quarantined legacy post-early-close
+                # rows committed under pre-ADR-0064 16:00 ET close from pending SIP fetch discovery
+                # while preserving append-only SQLite history.
+                if str(case_id) in quarantined_legacy_cases and ts >= rth_close:
+                    continue
                 if raw_sym:
                     syms_set.add(str(raw_sym).strip().upper())
                 if earliest is None or ts < earliest:
                     earliest = ts
+        finally:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            con.close()
         return tuple(sorted(syms_set)), earliest
 
     def count_prior_same_et_day_timestamps(

@@ -981,6 +981,11 @@ def test_sip_grader_xnys_early_close_clamps_dec24_2026_1800z() -> None:
     assert compute_et_rth_close_utc(datetime(2026, 11, 27, 17, 0, 0, tzinfo=UTC)) == datetime(
         2026, 11, 27, 18, 0, 0, tzinfo=UTC
     )
+    # P2-2 regression (ADR-0064): non-UTC extreme timestamps raise ValueError (not OverflowError).
+    from datetime import timezone
+
+    with pytest.raises(ValueError, match="out of supported bounds"):
+        compute_et_rth_close_utc(datetime.min.replace(tzinfo=timezone(timedelta(hours=1))))
 
     alert = SipAlertEvent(
         case_id="f4_dec24_early_close",
@@ -1350,6 +1355,19 @@ def test_append_only_alert_ledger_quarantines_legacy_early_close_rows_base_to_he
         )
     assert mock_calls == []
     assert _snapshot(amd_only_db) == amd_before
+
+    # 4c. P2-1 regression (ADR-0064): corrupt horizon_5m_graded flag MUST fail closed in
+    #     list_pending_symbols_and_earliest_ts() BEFORE authorizing any pending SIP fetch.
+    amd_corrupt_db = tmp_path / "legacy_amd_1805z_corrupt_flag.sqlite3"
+    with sqlite3.connect(amd_only_db) as src_con, sqlite3.connect(amd_corrupt_db) as dst_con:
+        src_con.backup(dst_con)
+    with sqlite3.connect(amd_corrupt_db) as con:
+        con.execute("UPDATE alert_grading_queue SET horizon_5m_graded = 0")
+        con.commit()
+    with pytest.raises(RuntimeError, match="horizon flag mismatch"):
+        AppendOnlyAlertLedger(amd_corrupt_db).list_pending_symbols_and_earliest_ts(
+            mode="prospective_paper", et_date=None, feed=feed
+        )
 
     # 5. Negative control A: corruption on a REGULAR trading day STILL raises RuntimeError.
     reg_bad_db = tmp_path / "regular_day_corrupt.sqlite3"

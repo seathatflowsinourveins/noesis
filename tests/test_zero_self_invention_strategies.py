@@ -350,6 +350,8 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         "from .after_alert_manifest import UNIFIED_GATE_COLLECTION_KEYS, AfterAlertLiveRankRowV1",
         # P1-2 R2 tier0_sota.tv publisher re-exports, wildcard & bare package imports
         "from tier0_sota.tv import TvAlertV1, build_subminute_alert_receipt",
+        "from tier0_sota.tv import TvAlertV1",
+        "from tier0_sota.tv import TvAlertV1 as Alert",
         "from tier0_sota.tv import SubMinuteAlertReceipt as Receipt",
         "from tier0_sota.tv import write_subminute_alert_receipt",
         "from tier0_sota.tv import *",
@@ -358,6 +360,13 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         "from .. import tv as tv_pkg",
         "importlib.import_module('tier0_sota.tv')",
         *(f"from tier0_sota.tv import {sym}" for sym in publisher_reexports),
+    ]
+    aliased_exec_lines = [
+        "from importlib import import_module as load",
+        "import importlib",
+        "fn = importlib.import_module",
+        "load('tier0_sota.tv.publisher')",
+        "fn('tier0_sota.tv.publisher')",
     ]
     (live_dir / "paper_farm.py").write_text(
         "\n".join(
@@ -372,7 +381,9 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         + "\n",
         encoding="utf-8",
     )
-    (live_dir / "execution.py").write_text("\n".join(rejected_execution) + "\n", encoding="utf-8")
+    (live_dir / "execution.py").write_text(
+        "\n".join([*rejected_execution, *aliased_exec_lines]) + "\n", encoding="utf-8"
+    )
     (live_dir / "runner.py").write_text(
         "from tier0_sota.live.sip_outcome_grader import compute_et_rth_close_utc\n"
         "CDP_URL = 'http://127.0.0.1:9223'\n"
@@ -408,6 +419,16 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         *(
             ("execution.py", idx, "no-tv-display-grader-import-in-execution")
             for idx in range(len(rejected_execution))
+        ),
+        (
+            "execution.py",
+            len(rejected_execution) + 3,
+            "no-tv-display-grader-import-in-execution",
+        ),
+        (
+            "execution.py",
+            len(rejected_execution) + 4,
+            "no-tv-display-grader-import-in-execution",
         ),
         ("runner.py", 0, "no-tv-display-grader-import-in-execution"),
         ("runner.py", 1, "no-live-broker-endpoint"),

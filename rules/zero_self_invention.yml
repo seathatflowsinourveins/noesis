@@ -445,14 +445,14 @@ rule:
                 all:
                   - kind: dotted_name
                   - follows: { any: [{ kind: dotted_name }, { kind: relative_import }], stopBy: end }
-                  - regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status|SubMinuteAlertReceipt|build_subminute_alert_receipt|write_subminute_alert_receipt)$'
+                  - regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status|TvAlertV1|SubMinuteAlertReceipt|build_subminute_alert_receipt|write_subminute_alert_receipt)$'
             - has:
                 all:
                   - kind: aliased_import
                   - has:
                       field: name
                       kind: dotted_name
-                      regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status|SubMinuteAlertReceipt|build_subminute_alert_receipt|write_subminute_alert_receipt)$'
+                      regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status|TvAlertV1|SubMinuteAlertReceipt|build_subminute_alert_receipt|write_subminute_alert_receipt)$'
     - all:
         - kind: import_from_statement
         - has:
@@ -481,3 +481,44 @@ rule:
             kind: string_content
             regex: '(?:^|\.)(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|tv\.(?:publisher|audit_status))(?:\.|$)|(?:^|\.)tv$'
             stopBy: end
+    - all:
+        - kind: call
+        - has:
+            field: arguments
+            has:
+              kind: string
+              has:
+                kind: string_content
+                regex: '(?:^|\.)(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|tv\.(?:publisher|audit_status))(?:\.|$)|(?:^|\.)tv$'
+        - inside:
+            kind: module
+            stopBy: end
+            any:
+              - has:
+                  kind: import_from_statement
+                  stopBy: end
+                  has:
+                    field: module_name
+                    regex: '^importlib$'
+                  all:
+                    - has:
+                        kind: aliased_import
+                        has:
+                          field: name
+                          kind: dotted_name
+                          regex: '^import_module$'
+              - has:
+                  kind: import_statement
+                  stopBy: end
+                  has:
+                    kind: dotted_name
+                    regex: '^importlib$'
+              - has:
+                  kind: import_statement
+                  stopBy: end
+                  has:
+                    kind: aliased_import
+                    has:
+                      field: name
+                      kind: dotted_name
+                      regex: '^importlib$'

@@ -759,6 +759,8 @@ def test_tv_display_only_evidence_denied_on_head_and_base(tmp_path: Path) -> Non
         "tv-publisher/state/snapshots/20261224T180000.000000Z/manifest.json",
         "wsl_24x5_daemon_manifest.json",
         "wsl_24x5_alert_ledger.sqlite3",
+        "wsl_24x5_grader_checkpoints.sqlite3",
+        "artifacts/wsl_24x5_grader_checkpoints.sqlite3",
     )
     base, promoted = promotion(FILES)
     for idx, ref in enumerate(counterexamples):

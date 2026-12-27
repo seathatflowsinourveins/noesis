@@ -347,6 +347,8 @@ tv_display_only_refs := [
 	"artifacts/wsl_24x5_daemon_manifest.json",
 	"wsl_24x5_alert_ledger.sqlite3",
 	"wsl_24x5_alert_ledger_synthetic.sqlite3",
+	"wsl_24x5_grader_checkpoints.sqlite3",
+	"artifacts/wsl_24x5_grader_checkpoints.sqlite3",
 	"tv_alert_ledger.sqlite3",
 	"snapshots/20261226T000000.000000Z/tv_publications.parquet",
 	"snapshots/20261226T000000.000000Z/tv_publication_symbols.parquet",
