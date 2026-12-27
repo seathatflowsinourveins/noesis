@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 59,
+    "total_adrs": 60,
     "counts_by_status": {
-      "accepted": 55,
+      "accepted": 56,
       "superseded": 4
     },
     "supersession_edges": [
@@ -255,7 +255,8 @@
         "ADR-0056",
         "ADR-0058",
         "ADR-0060",
-        "ADR-0061"
+        "ADR-0061",
+        "ADR-0064"
       ],
       "L10": [
         "ADR-0001",
@@ -285,7 +286,8 @@
         "ADR-0058",
         "ADR-0059",
         "ADR-0060",
-        "ADR-0061"
+        "ADR-0061",
+        "ADR-0064"
       ],
       "L11": [
         "ADR-0001",
@@ -399,7 +401,8 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0064"
       ],
       "L5": [
         "ADR-0001",
@@ -487,7 +490,8 @@
         "ADR-0058",
         "ADR-0059",
         "ADR-0060",
-        "ADR-0061"
+        "ADR-0061",
+        "ADR-0064"
       ],
       "L8": [
         "ADR-0001",
@@ -532,12 +536,13 @@
         "ADR-0058",
         "ADR-0059",
         "ADR-0060",
-        "ADR-0061"
+        "ADR-0061",
+        "ADR-0064"
       ]
     },
-    "fitness_bound_accepted_ratio": "55/55",
+    "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "6e3820c30c6a09329568fdaa76c772caec4c0834cdf09602a9d2853231262ac6"
+    "corpus_sha256": "e1239648e6026b6b5dc71edbb4426c75e515471ccec9832d899b374652f268ec"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -853,7 +858,8 @@
         "docs/adr/ADR-0058.md",
         "docs/adr/ADR-0059.md",
         "docs/adr/ADR-0060.md",
-        "docs/adr/ADR-0061.md"
+        "docs/adr/ADR-0061.md",
+        "docs/adr/ADR-0064.md"
       ]
     },
     "L7": {
@@ -1337,6 +1343,7 @@
     "docs/adr/ADR-0059.md",
     "docs/adr/ADR-0060.md",
     "docs/adr/ADR-0061.md",
+    "docs/adr/ADR-0064.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/dec26_l11_3topic_convergence_manifest.v1.json",
