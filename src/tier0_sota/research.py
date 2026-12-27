@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -1387,13 +1388,15 @@ def evaluate_hftbacktest_multi_order_markout(
 
 
 def _complete_trial_panel(trial_returns: Sequence[np.ndarray]) -> list[np.ndarray] | None:
-    """Every submitted arm, or None when any arm is thin, non-finite or constant.
+    """Every submitted arm, or None when any arm is thin, non-finite, constant or not one series.
 
-    Dropping an unusable arm would compute PBO and trial variance over fewer trials than were run.
+    Dropping an unusable arm would compute PBO and trial variance over fewer trials than were run,
+    and flattening a matrix would invent a trial that never traded in that order.
     """
-    arms = [np.asarray(r, dtype=float).ravel() for r in trial_returns]
+    arms = [np.asarray(r, dtype=float) for r in trial_returns]
     if len(arms) < 2 or any(
-        a.size < MIN_CPCV_SAMPLES
+        a.ndim != 1
+        or a.size < MIN_CPCV_SAMPLES
         or not bool(np.all(np.isfinite(a)))
         or not float(np.std(a, ddof=1)) > 1e-12
         for a in arms
@@ -1415,24 +1418,29 @@ def _verified_cpcv_splits(n_rows: int) -> list[tuple[np.ndarray, list[np.ndarray
     """Upstream 8/3 CPCV splits, refused unless they are the complete set of disjoint splits.
 
     Every PBO and path count depends on what the splitter returned, so that output is checked and
-    not a second instance: eight contiguous folds partition the rows, each fold triple is tested
-    once, and training is exactly the rows outside the test folds, their purge and their embargo.
+    not a second instance: eight contiguous folds partition the rows, each triple of distinct folds
+    is tested once and as exactly three arrays, and training is exactly the rows outside the test
+    folds, their purge and their embargo.
     """
     splits = [
         (np.asarray(train), [np.asarray(fold) for fold in folds])
         for train, folds in _cpcv().split(np.zeros((n_rows, 1)))
     ]
-    folds = {(int(fold[0]), int(fold[-1]) + 1) for _, tests in splits for fold in tests}
-    triples = {tuple(sorted({int(fold[0]) for fold in tests})) for _, tests in splits}
-    edges = sorted(folds)
+    edges = sorted(
+        {(int(fold[0]), int(fold[-1]) + 1) for _, tests in splits for fold in tests if fold.size}
+    )
+    starts = [start for start, _ in edges]
+    # Every array of a split counts here, so a repeated or empty one cannot equal any fold triple.
+    tested = [
+        tuple(sorted(int(fold[0]) if fold.size else -1 for fold in tests)) for _, tests in splits
+    ]
     complete = (
         len(edges) == CPCV_N_FOLDS
-        and [start for start, _ in edges] == [0, *(stop for _, stop in edges[:-1])]
+        and starts == [0, *(stop for _, stop in edges[:-1])]
         and edges[-1][1] == n_rows
-        and len(splits) == len(triples) == math.comb(CPCV_N_FOLDS, CPCV_N_TEST_FOLDS)
-        and all(len(triple) == CPCV_N_TEST_FOLDS for triple in triples)
+        and sorted(tested) == list(itertools.combinations(starts, CPCV_N_TEST_FOLDS))
     )
-    for train, tests in splits:
+    for train, tests in splits if complete else ():
         outside = np.ones(n_rows, dtype=bool)
         for fold in tests:
             start, stop = int(fold[0]), int(fold[-1]) + 1
@@ -1484,7 +1492,10 @@ def _cpcv_chronology(splits: Sequence[Any]) -> dict[str, int]:
 
 
 def _causal_trade_arrays(trades: pl.DataFrame, *, window_end_ns: int) -> pl.DataFrame:
-    """Sorted decision/label/return columns; refuse missing, inverted or post-window evidence."""
+    """Sorted decision/label/return columns; refuse missing, inverted or post-window evidence.
+
+    Simultaneous decisions are ordered by their clocks and returns, never by the caller's row order.
+    """
     # Imported here so that importing research does not load provenance (ADR-0026).
     from tier0_sota.provenance import PREWALL_FIT_MAX_UTC_NS
 
@@ -1506,6 +1517,19 @@ def _causal_trade_arrays(trades: pl.DataFrame, *, window_end_ns: int) -> pl.Data
         "params_fit_end_ns", pl.Int64
     ) not in (pl.Int64, pl.Null):
         raise ValueError(f"Causal trades need columns {want}, got {dict(schema)}")
+    fitted = (
+        pl.col("params_fit_end_ns").cast(pl.Int64)
+        if "params_fit_end_ns" in schema
+        else pl.lit(None, pl.Int64)
+    )
+    # Every row counts, not only the test rows: a later cutoff read labels that did not exist yet.
+    if late := trades.filter(
+        (fitted <= 0) | (fitted > pl.col("decision_ts_ns")) | (fitted > window_end_ns)
+    ).height:
+        raise ValueError(
+            f"{late} causal trade(s) have a params_fit_end_ns that is not positive, or that is "
+            f"later than their decision or the window ({window_end_ns})"
+        )
     bad = trades.filter(
         pl.any_horizontal(pl.col(list(want)).is_null())
         | ~pl.all_horizontal(pl.col("return_1x", "return_2x").is_finite())
@@ -1518,18 +1542,39 @@ def _causal_trade_arrays(trades: pl.DataFrame, *, window_end_ns: int) -> pl.Data
             f"{bad.height} causal trade(s) have a missing value, a label that does not end after "
             f"its decision, or a label that ends after the window ({window_end_ns})"
         )
-    return trades.sort("decision_ts_ns", maintain_order=True)
+    order = [*want, *(name for name in ("params_fit_end_ns", "strategy_id") if name in schema)]
+    return trades.sort(order, maintain_order=True)
+
+
+def _exact_sum(returns: Sequence[float] | np.ndarray | pl.Series) -> float:
+    """Exactly rounded sum, whatever the row order; infinite when it overflows.
+
+    Polars adds the floats of a group in a varying order. That can change the last bit between two
+    runs, and one bit is enough to rank two arms that tie.
+    """
+    try:
+        return math.fsum(returns)
+    except OverflowError:
+        return math.inf
+
+
+def mean_return_bps(returns: Sequence[float] | np.ndarray) -> float | None:
+    """Exactly rounded mean in basis points, whatever the row order; None when it overflows."""
+    bps = _exact_sum(returns) / len(returns) * 1e4
+    return bps if math.isfinite(bps) else None
 
 
 def walk_forward_oos_validation(trades: pl.DataFrame, *, window_end_ns: int) -> dict[str, Any]:
     """Stage A: forward-in-time OOS validation with upstream `skfolio` `WalkForward`.
 
     The last three eighths of the decisions are the test folds, which is where the one
-    chronological CPCV split tests. That membership depends on the number of decisions only: no
-    label, however late it ends, can move a loss out of the test set. Each fold drops from its own
-    training end every decision whose label is still open when the fold starts. Parameters
-    in force inside a fold (`params_fit_end_ns`, when the column exists) must have been fitted on
-    labels the fold trains on, so refits happen at fold boundaries.
+    chronological CPCV split tests. Decisions made at one instant have no order, so a boundary that
+    would divide them moves back to the first of them and tests them all. That membership depends
+    on the decision clocks only: no label, however late it ends, and no renamed decision can move a
+    loss out of the test set. Each fold drops from its own training end every decision whose label
+    is still open when the fold starts, together with the decisions made at the same instant.
+    Parameters in force inside a fold (`params_fit_end_ns`, when the column exists) must have been
+    fitted on labels the fold trains on, so refits happen at fold boundaries.
     """
     from skfolio.model_selection import WalkForward
 
@@ -1556,21 +1601,23 @@ def walk_forward_oos_validation(trades: pl.DataFrame, *, window_end_ns: int) -> 
         else np.zeros(n_obs, dtype=np.int64)
     )
     folds: list[dict[str, int]] = []
-    for start in range(first_test, n_obs, test_size):
-        stop = min(start + test_size, n_obs)
+    # The position of the first decision made at the same instant as each nominal boundary.
+    starts = np.unique(np.searchsorted(ts, ts[first_test::test_size])).tolist()
+    for start, stop in itertools.pairwise([*starts, n_obs]):
         still_open = np.flatnonzero(label_end[:start] > ts[start])
-        purge = start - int(still_open[0]) if still_open.size else 0
-        if purge == start:
+        train_end = int(np.searchsorted(ts, ts[still_open[0]])) if still_open.size else start
+        if train_end == 0:
             return out  # Upstream trims training from its end only, and here nothing is left.
+        purge = start - train_end
         ((train, test),) = WalkForward(
-            test_size=test_size,
-            train_size=start - purge,
+            test_size=stop - start,
+            train_size=train_end,
             expand_train=True,
             reduce_test=True,
             purged_size=purge,
         ).split(np.zeros((stop, 1)))
         if not (
-            np.array_equal(train, np.arange(start - purge))
+            np.array_equal(train, np.arange(train_end))
             and np.array_equal(test, np.arange(start, stop))
         ):
             raise RuntimeError(f"WalkForward did not test exactly decisions {start}..{stop - 1}")
@@ -1589,19 +1636,18 @@ def walk_forward_oos_validation(trades: pl.DataFrame, *, window_end_ns: int) -> 
                 f"{int(fitted[test].max())} > {fold}"
             )
         folds.append(fold)
-    with np.errstate(over="ignore", invalid="ignore"):
-        bps = {
-            panel: float(np.mean(df[f"return_{panel}"].to_numpy()[first_test:]) * 1e4)
-            for panel in ("1x", "2x")
-        }
+    # The mean of finite returns can still overflow; that is no evidence of an edge.
+    bps = {
+        panel: mean_return_bps(df[f"return_{panel}"].to_numpy()[starts[0] :])
+        for panel in ("1x", "2x")
+    }
     out["folds"] = folds
     out["forward_oos_evidence"] = True
-    out["n_oos_obs"] = n_obs - first_test
-    # The mean of finite returns can still overflow; that is no evidence of an edge.
-    out["oos_mean_bps"] = {panel: b if math.isfinite(b) else None for panel, b in bps.items()}
+    out["n_oos_obs"] = n_obs - starts[0]
+    out["oos_mean_bps"] = bps
     out["passed"] = bool(
         out["n_oos_obs"] >= MIN_CPCV_SAMPLES
-        and all(math.isfinite(b) and b > 0.0 for b in bps.values())
+        and all(mean is not None and mean > 0.0 for mean in bps.values())
     )
     return out
 
@@ -1679,12 +1725,15 @@ def symmetric_cpcv_selection_diagnostic(
         df.with_columns(disc._ny_date_expr("decision_ts_ns", "et_date"))
         .group_by("et_date", "strategy_id")
         .agg(
-            pl.col("return_1x", "return_2x").sum(),
+            pl.col("return_1x", "return_2x"),
             pl.col("decision_ts_ns").min().alias("first_ns"),
             pl.col("decision_ts_ns").max().alias("last_ns"),
             pl.col("label_end_ts_ns").max(),
         )
         .filter(pl.len().over("et_date") == len(arms))
+        .with_columns(
+            pl.col("return_1x", "return_2x").map_elements(_exact_sum, return_dtype=pl.Float64)
+        )
     )
     days = (
         daily.group_by("et_date")
@@ -1731,20 +1780,63 @@ def _compute_empirical_trial_sr_variance(trial_returns: Sequence[np.ndarray]) ->
     return max(1e-6, var) if math.isfinite(var) else None
 
 
+def newey_west_lags(n_obs: int) -> int:
+    """The Newey-West bandwidth that Gate 6 uses for a sample of this size."""
+    return max(1, int(4 * (n_obs / 100.0) ** (2.0 / 9.0)))
+
+
+def return_moments(returns: np.ndarray) -> tuple[float | None, float | None]:
+    """The skewness and excess kurtosis that DSR uses; None where the sample has none."""
+    from scipy.stats import kurtosis, skew
+
+    if returns.size < 3 or not float(np.std(returns, ddof=1)) > 1e-12:
+        return None, None
+    return float(skew(returns)), float(kurtosis(returns)) if returns.size > 3 else None
+
+
+def _reconciled_trial_statistics(
+    trial_returns: Sequence[np.ndarray], *, n_trials: int, pbo: Any, variance: Any
+) -> tuple[float | None, float | None, bool]:
+    """PBO and trial Sharpe variance of a submitted panel, and whether Gate 4 may use them.
+
+    The panel is the evidence. A statistic supplied with it can only repeat what the panel gives,
+    to the four and six decimals these are reported with; it never replaces an undefined one. The
+    trial count may exceed the panel, which can hold one study of many, but not fall short of it.
+    """
+    measured = (
+        _compute_cpcv_pbo(trial_returns),
+        _compute_empirical_trial_sr_variance(trial_returns),
+    )
+    credible = len(trial_returns) <= n_trials and all(
+        value is not None
+        and (
+            given is None or math.isclose(float(given), value, rel_tol=1e-6, abs_tol=0.5 * 10**-dp)
+        )
+        for given, value, dp in zip((pbo, variance), measured, (4, 6), strict=True)
+    )
+    return *measured, credible
+
+
 def falsify_trade_returns(
     trade_returns: np.ndarray, *, n_trials_total: int, **o: Any
 ) -> dict[str, Any]:
     """Run skfolio CPCV, ml4t DSR/MinTRL/PBO, arch Hansen SPA & statsmodels HAC gates.
+
+    `trial_returns` holds every trial as one series of at least 48 returns on the same dates. PBO
+    and the trial variance then come from it, and a supplied `pbo` or `variance_trials` that
+    disagrees fails Gate 4, as does a trial count below the number of series. Without
+    `trial_returns` the supplied values are used as given.
 
     The `cpcv_oos_*` values are symmetric CPCV diagnostics: most splits also train on later data.
     Forward out-of-sample evidence comes from `walk_forward_oos_validation`.
     """
     tr_r = np.asarray(trade_returns, dtype=float)
     n_s, n_t = int(tr_r.size), max(1, int(n_trials_total))
-    pbo = o.get("pbo")
-    trial_rets = o.get("trial_returns")
-    if trial_rets is not None and pbo is None:
-        pbo = _compute_cpcv_pbo(trial_rets)
+    pbo, variance, trials_ok = o.get("pbo"), o.get("variance_trials"), True
+    if (trial_rets := o.get("trial_returns")) is not None:
+        pbo, variance, trials_ok = _reconciled_trial_statistics(
+            trial_rets, n_trials=n_t, pbo=pbo, variance=variance
+        )
     worst_pct = round(float(np.min(tr_r)) * 100.0, 4) if n_s > 0 else 0.0
     hlz_t = hlz_t_hurdle(n_t)
     if n_s < MIN_CPCV_SAMPLES:
@@ -1787,26 +1879,19 @@ def falsify_trade_returns(
     cpcv_oos_med = float(np.median(split_oos_means)) if split_oos_means else 0.0
     cpcv_oos_p05 = float(np.percentile(split_oos_means, 5)) if split_oos_means else 0.0
     mean_r, std_r = float(np.mean(tr_r)), float(np.std(tr_r, ddof=1))
-    # Neither a supplied PBO nor the default variance can stand in for unusable submitted trials.
-    trials_ok = trial_rets is None or _complete_trial_panel(trial_rets) is not None
-    if o.get("variance_trials") is not None:
-        vt = max(1e-6, float(o["variance_trials"]))
-    elif trial_rets is not None and (emp_vt := _compute_empirical_trial_sr_variance(trial_rets)):
-        vt = emp_vt
-    else:
-        vt = 0.25
+    vt = 0.25 if variance is None else max(1e-6, float(variance))
     dsr_val, min_trl = 0.0, None
     if std_r > 1e-12:
         from ml4t.diagnostic.evaluation import stats as mstats
-        from scipy.stats import kurtosis, skew
 
+        skewness, excess_kurtosis = (moment or 0.0 for moment in return_moments(tr_r))
         dsr_res = mstats.deflated_sharpe_ratio_from_statistics(
             mean_r / std_r,
             n_s,
             n_t,
             vt,
-            skewness=float(skew(tr_r)),
-            excess_kurtosis=float(kurtosis(tr_r)),
+            skewness=skewness,
+            excess_kurtosis=excess_kurtosis,
             frequency="daily",
         )
         dsr_val = float(dsr_res.probability)
@@ -1817,8 +1902,9 @@ def falsify_trade_returns(
         import statsmodels.api as sm
         from arch.bootstrap import SPA
 
-        nw = max(1, int(4 * (n_s / 100.0) ** (2.0 / 9.0)))
-        ols = sm.OLS(tr_r, np.ones((n_s, 1))).fit(cov_type="HAC", cov_kwds={"maxlags": nw})
+        ols = sm.OLS(tr_r, np.ones((n_s, 1))).fit(
+            cov_type="HAC", cov_kwds={"maxlags": newey_west_lags(n_s)}
+        )
         hac_t = float(ols.tvalues[0])
         spa = SPA(np.zeros_like(tr_r), (-tr_r).reshape(-1, 1), block_size=2, reps=300, seed=42)
         spa.compute()
@@ -1832,7 +1918,7 @@ def falsify_trade_returns(
         and math.isfinite(cpcv_oos_m)
         and cpcv_oos_m > 0.0
     )
-    pbo_ok = bool(pbo is not None and math.isfinite(float(pbo)) and float(pbo) < 0.50)
+    pbo_ok = bool(pbo is not None and 0.0 <= float(pbo) < 0.50)
     dsr_pbo_ok = bool(
         math.isfinite(dsr_val)
         and dsr_val >= 0.95

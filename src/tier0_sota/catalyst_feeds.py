@@ -883,8 +883,8 @@ _REQUIRED = {
 # A schedule from a feed without this column still uses acceptance, but such a feed cannot produce
 # the filing population that causal promotion evidence needs (`build_edgar_filing_population`).
 # In a feed that has it, every clock must name its time zone, repeated acceptance columns must agree
-# and no filing date may follow the release: otherwise the schedule and the population could date
-# the same filing differently.
+# and no filing date or filing time may follow the release: otherwise the schedule and the
+# population could date the same filing differently.
 _ACCEPTANCE_COPIES = ("accepted_at_utc", "acceptanceDateTime")
 _CLOCKS = ("known_at_ns", "accepted", *_ACCEPTANCE_COPIES, "disseminated_at_utc")
 _PLANS = ("target_date_utc", "scheduled_date_utc")
@@ -1027,6 +1027,25 @@ def _day(name: str, dtype: pl.DataType, ns: pl.Expr) -> pl.Expr:
     return day
 
 
+def _filed_after(name: str, dtype: pl.DataType, public_ns: pl.Expr) -> pl.Expr:
+    """Whether a filing date or time contradicts the release; null when it cannot be read.
+
+    The schedule hides a row until its filing time, so a time after the release would show the
+    filing later than the knowledge clock says. A time of day without a zone cannot be compared
+    with the release at all. Midnight without a zone is how a plain date is often stored.
+    """
+    if dtype.is_integer():  # Integer filing dates are epoch days.
+        observed = zoned = pl.lit(None, dtype=pl.Int64)
+    else:
+        observed, zoned = (_instant(name, dtype, zoned=named) for named in (False, True))
+    public_day = pl.from_epoch(public_ns, time_unit="ns").dt.date()
+    return (
+        (_day(name, dtype, observed) > public_day)
+        | (observed > public_ns).fill_null(False)
+        | (zoned.is_null() & (observed % 86_400_000_000_000 != 0)).fill_null(False)
+    )
+
+
 def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> pl.LazyFrame:
     """Filter evidence before classifying unreadable rows. Plans can outlive the fit period."""
     schema = lf.collect_schema()
@@ -1103,7 +1122,7 @@ def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> p
                 if name in ("filed", "filing_date"):
                     bad &= present
                 if public_ns is not None:
-                    bad |= day > pl.from_epoch(public_ns, time_unit="ns").dt.date()
+                    bad |= _filed_after(name, dtype, public_ns)
                 # Preserve filing labels and main's treatment of integer bars.
                 if name != "filed" and not (name == "date" and dtype.is_integer()):
                     normalized[name] = day
@@ -1316,6 +1335,8 @@ def build_edgar_filing_population(
     Rows released after the window are removed first, by their clocks alone, so nothing else in a
     sealed row can change this result. A row without a usable release time is removed only if it
     was accepted after the window; otherwise it might belong inside, and it refuses the population.
+    Rows released before the window are removed too when every clock they have agrees with that, but
+    a filing inside the window may not have such an earlier copy, whichever registrant lists it.
     """
     if not all(type(bound) is int and bound > 0 for bound in (window_start_ns, window_end_ns)):
         raise ValueError(
@@ -1340,19 +1361,42 @@ def build_edgar_filing_population(
     if problem := _schema_problem("sec_filings", schema):
         raise ValueError(f"EDGAR population cannot read column {problem!r} ({schema[problem]})")
 
-    released, accepted = (
-        _instant(name, schema[name], zoned=True) for name in ("disseminated_at_utc", "accepted")
+    released, accepted = pl.col("_released"), pl.col("_accepted")
+    settled = [released < window_start_ns, accepted <= released]
+    for name, dtype in schema.items():
+        if name == "known_at_ns":
+            settled.append(_known_ns(dtype) < window_start_ns)
+        elif name in _ACCEPTANCE_COPIES:
+            blank = pl.col(name).is_null()
+            if dtype == pl.String:
+                blank |= pl.col(name).str.strip_chars() == ""
+            settled.append(blank | (_instant(name, dtype, zoned=True) == accepted))
+        elif name in _DAYS and name not in _IPO_DATES:
+            settled.append(~_filed_after(name, dtype, released).fill_null(False))
+    lf = lf.with_columns(
+        _released=_instant("disseminated_at_utc", schema["disseminated_at_utc"], zoned=True),
+        _accepted=_instant("accepted", schema["accepted"], zoned=True),
+    ).with_columns(
+        _after_window=(pl.coalesce(released, accepted) > window_end_ns).fill_null(False),
+        _before_window=pl.all_horizontal(settled).fill_null(False),
     )
-    after_window = (pl.coalesce(released, accepted) > window_end_ns).fill_null(False)
-    typed = _typed_inputs(lf.filter(~after_window), "sec_filings", schema)
+    after_window, before_window = pl.col("_after_window"), pl.col("_before_window")
     ciks = sorted({cik for cik in issuers.values() if cik is not None})
-    ours = typed.filter(pl.col("cik").is_in(ciks))
-    scanned = _scan_filings(ours, window_end_ns, True, all_forms=True).with_columns(
+    in_universe = pl.col("cik").is_in(ciks)
+    number = pl.col(accession).cast(pl.String).str.strip_chars()
+    earlier = lf.filter(before_window).select(accession_number=number)
+    typed = _typed_inputs(lf.filter(~after_window & ~before_window), "sec_filings", schema)
+    ours = typed.filter(in_universe)
+    # A submission can also list registrants outside the universe. Their copies are evidence about
+    # the same submission, so they are read and compared, although they are not sealed.
+    others = typed.filter(~in_universe).join(ours.select(accession), on=number, how="semi")
+    copies = pl.concat([ours, others])
+    scanned = _scan_filings(copies, window_end_ns, True, all_forms=True).with_columns(
         accession_number=pl.col("accession_number").str.strip_chars(),
         items=pl.col("items").str.extract_all(r"[^\s,]+").list.unique().list.sort().list.join(","),
     )
-    unknown_cik, n_ours, rows = pl.collect_all(
-        [typed.select(pl.col("cik").is_null().sum()), ours.select(pl.len()), scanned]
+    unknown_cik, n_copies, rows, released_earlier = pl.collect_all(
+        [typed.select(pl.col("cik").is_null().sum()), copies.select(pl.len()), scanned, earlier]
     )
     usable = rows.filter(
         pl.col("_bad_column").is_null()
@@ -1362,18 +1406,21 @@ def build_edgar_filing_population(
         & (pl.col("known_at_ns") == pl.col("_public_ns"))
     )
     # The reader leaves out rows whose clocks disagree about the window, so count from its input.
-    if n_bad := unknown_cik.item() + n_ours.item() - usable.height:
+    if n_bad := unknown_cik.item() + n_copies.item() - usable.height:
         raise ValueError(
             f"{n_bad} EDGAR filing(s) lack an identity, valid items or a usable "
             "acceptance/dissemination clock, so the population cannot be sealed as complete"
         )
     # One accession is one submission. Compare whole copies before any column is dropped.
     submission = ("accession_number", "form", "items", "filed", "_accepted_ns", "_public_ns")
-    copies = usable.select(submission).unique()["accession_number"]
-    if conflicts := sorted(copies.filter(copies.is_duplicated()).unique()):
+    numbers = usable.select(submission).unique()["accession_number"]
+    disputed = numbers.is_duplicated() | numbers.is_in(
+        released_earlier["accession_number"].implode()
+    )
+    if conflicts := sorted(numbers.filter(disputed).unique()):
         raise ValueError(f"EDGAR filing(s) have conflicting copies: {conflicts[:5]}")
     filings = (
-        usable.filter(pl.col("_public_ns").is_between(window_start_ns, window_end_ns))
+        usable.filter(in_universe & pl.col("_public_ns").is_between(window_start_ns, window_end_ns))
         .select(
             "accession_number",
             "cik",
@@ -1469,11 +1516,10 @@ def _sec_events(
         fil_lf = fil_lf.filter((pl.col("filed") == "") | (pl.col("filed") >= min_filed_iso))
     if min_known_ns is not None:
         fil_lf = fil_lf.filter(pl.col("_public_ns" if observed else "_accepted_ns") >= min_known_ns)
-    joined = (
-        fil_lf.join(sym_lf, on="cik", how="inner")
-        .sort(["symbol", "form", "filed", "_accepted_ns", "items"])
-        .collect()
-    )
+    order = ["symbol", "form", "filed", "_accepted_ns", "items"]
+    if "file_number" in tables["sec_filings"].columns:
+        order.append("file_number")  # Copies of one submission always leave the same one behind.
+    joined = fil_lf.join(sym_lf, on="cik", how="inner").sort(order).collect()
     citation = _citation_for_sec(as_of_dt)
 
     events_by_id: dict[str, CatalystEventV1] = {}
@@ -1554,7 +1600,9 @@ def _sec_events(
         suffix_parts.append(str(accepted_ns))
         if items_norm:
             suffix_parts.append(_slug("_".join(items_norm)))
-        if file_no:
+        # One submission can carry several file numbers. They tell filings apart only when there is
+        # no accession number to do it.
+        if file_no and not acc_no:
             suffix_parts.append(_slug(file_no))
         uniq_suffix = "_".join(suffix_parts)
         ev_id = f"EVT_SEC_{sym}_{_slug(form)}_{filed}_{uniq_suffix}"

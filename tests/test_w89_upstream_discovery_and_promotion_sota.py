@@ -357,7 +357,7 @@ def _assert_walk_forward_is_strictly_forward() -> None:
         (ends.shift(1), False),
         (pl.Series([None] * 41 + [ends[40]] + [None] * 22, dtype=pl.Int64), False),
         (pl.Series([None] * 41 + [ends[39]] + [None] * 22, dtype=pl.Int64), True),
-        (pl.Series([ends[39]] * 48 + [ends[47]] * 16), True),
+        (pl.Series([None] * 40 + [ends[39]] * 8 + [ends[47]] * 16, dtype=pl.Int64), True),
         (pl.Series([None] * 64), True),
     ):
         fitted = trades.with_columns(params_fit_end_ns=cutoffs)
@@ -366,6 +366,46 @@ def _assert_walk_forward_is_strictly_forward() -> None:
         else:
             with pytest.raises(ValueError, match="fitted after its training data"):
                 research.walk_forward_oos_validation(fitted, window_end_ns=end_ns)
+    # Every parameter clock counts, wherever its row is: positive, and never after the decision.
+    first = pl.col("decision_ts_ns") == pl.col("decision_ts_ns").min()
+    decided = trades["decision_ts_ns"][0]
+    both = pl.concat([trades, trades.with_columns(strategy_id=pl.lit("b"))])
+    for clock in (decided + 1, end_ns, end_ns + 1, 0, -1):
+        late = both.with_columns(params_fit_end_ns=pl.when(first).then(pl.lit(clock, pl.Int64)))
+        for stage in (
+            lambda f=late: research.walk_forward_oos_validation(
+                f.filter(strategy_id="a"), window_end_ns=end_ns
+            ),
+            lambda f=late: research.symmetric_cpcv_selection_diagnostic(
+                f, arms=["a", "b"], window_end_ns=end_ns
+            ),
+        ):
+            with pytest.raises(ValueError, match="params_fit_end_ns that is not positive"):
+                stage()
+    # Simultaneous decisions have no order. A boundary keeps them together, on the test side, and
+    # neither the row order nor the position of the loss among them changes the result.
+    clock, label = trades["decision_ts_ns"].to_numpy().copy(), 900_000_000_000
+    clock[37:43] = clock[40]
+    for boundary, n_oos in ((clock, 27), (np.full(64, clock[0]), 0)):
+        tied = trades.with_columns(
+            decision_ts_ns=pl.Series(boundary), label_end_ts_ns=pl.Series(boundary + label)
+        )
+        outcomes = [
+            research.walk_forward_oos_validation(
+                tied.sample(fraction=1.0, shuffle=True, seed=seed), window_end_ns=end_ns
+            )
+            for seed in range(6)
+        ]
+        assert all(outcome == outcomes[0] for outcome in outcomes)
+        assert outcomes[0]["n_oos_obs"] == n_oos
+    # One open label purges every decision made at the same instant as its own.
+    clock = trades["decision_ts_ns"].to_numpy().copy()
+    clock[30:34] = clock[30]
+    ends = clock + label
+    ends[31] += 20 * 86_400_000_000_000
+    held = trades.with_columns(decision_ts_ns=pl.Series(clock), label_end_ts_ns=pl.Series(ends))
+    purged = research.walk_forward_oos_validation(held, window_end_ns=end_ns)["folds"][0]
+    assert (purged["n_train"], purged["purged_size"], purged["n_test"]) == (30, 10, 8)
     # P2-2: finite returns whose mean overflows are not an infinite edge.
     huge = trades.with_columns(return_1x=pl.lit(1e308), return_2x=pl.lit(1e308))
     overflow = research.walk_forward_oos_validation(huge, window_end_ns=end_ns)
@@ -451,13 +491,47 @@ def _assert_symmetric_cpcv_is_only_a_diagnostic() -> None:
     assert aligned["pbo"]["1x"] != research._compute_cpcv_pbo([a[:70], b[20:]])
     assert research._compute_cpcv_pbo([a, b[20:]]) is None
 
+    # Many trades a day with two exit prices make the arms tie. Summed in another order, a day's
+    # returns can differ in the last bit, which would rank the arms differently from run to run.
+    exits = np.random.default_rng(15).random((2, 64, 20)) < 0.45
+    bracket = pl.concat(
+        _causal_trades(arm, np.where(hit[:, i], 0.012, -0.004)).with_columns(
+            pl.col("decision_ts_ns", "label_end_ts_ns") + i * 10**9
+        )
+        for arm, hit in zip(("a", "b"), exits, strict=True)
+        for i in range(20)
+    )
+    runs = [
+        research.symmetric_cpcv_selection_diagnostic(
+            bracket.sample(fraction=1.0, shuffle=True, seed=seed),
+            arms=["a", "b"],
+            window_end_ns=end_ns,
+        )
+        for seed in range(12)
+    ]
+    assert all(run == runs[0] for run in runs) and runs[0]["pbo"]["1x"] is not None
+    ordered = research._causal_trade_arrays(bracket, window_end_ns=end_ns)
+    values = ordered.filter(strategy_id="a")["return_2x"].to_list()
+    assert len({research._exact_sum(values[i:] + values[:i]) for i in range(50)}) == 1
+
     # P1-10: PBO and trial variance describe every submitted arm or nothing.
     g = np.random.default_rng(659)
     good, weak = 0.01 + 0.001 * g.standard_normal(64), 0.003 + 0.001 * g.standard_normal(64)
     whole = research.falsify_trade_returns(good, n_trials_total=2, trial_returns=[good, weak])
     assert whole["pbo"] == 0.0 and whole["gate_checks"]["4_dsr_pbo_credible"] and whole["promoted"]
     gap = np.where(np.arange(64) == 5, np.inf, good)
-    for arm in (good[:10], np.zeros(62), np.zeros(64), np.full(63, np.nan), gap, np.empty(0)):
+    # A matrix is not a trial: flattening it would invent an order for its returns.
+    for arm in (
+        good[:10],
+        np.zeros(62),
+        np.zeros(64),
+        np.full(63, np.nan),
+        gap,
+        np.empty(0),
+        good.reshape(8, 8),
+        good.reshape(64, 1),
+        np.array(0.01),
+    ):
         panel = [good, weak, arm]
         assert research._compute_cpcv_pbo(panel) is None
         assert research._compute_empirical_trial_sr_variance(panel) is None
@@ -467,11 +541,43 @@ def _assert_symmetric_cpcv_is_only_a_diagnostic() -> None:
                 good, n_trials_total=3, trial_returns=panel, **given
             )
             assert partial["gate_checks"]["4_dsr_pbo_credible"] is partial["promoted"] is False
-    # One date fewer cannot be aligned, so PBO is undefined and Gate 4 fails as well.
-    uneven = research.falsify_trade_returns(
-        good, n_trials_total=3, trial_returns=[good, weak, good[:63]]
-    )
-    assert uneven["pbo"] is None and uneven["promoted"] is False
+    # PBO is undefined for unaligned dates and below the CPCV floor. A supplied value cannot
+    # define it, and it cannot contradict the value that a usable panel gives.
+    mirrored = [good, 2 * good.mean() - good]
+    for panel, pbo in (
+        ([good, weak, good[:63]], None),
+        ([good[:47], weak[:47]], None),
+        (mirrored, 0.5536),
+    ):
+        for given in ({}, {"pbo": 0.0}, {"pbo": 0.0, "variance_trials": 0.25}):
+            report = research.falsify_trade_returns(
+                good, n_trials_total=3, trial_returns=panel, **given
+            )
+            assert report["pbo"] == pbo and report["promoted"] is False
+            assert report["gate_checks"]["4_dsr_pbo_credible"] is False
+    variance = research._compute_empirical_trial_sr_variance([good, weak])
+    assert variance is not None
+    claims: list[tuple[dict[str, Any], bool]] = [
+        ({"pbo": 0.0}, True),
+        ({"variance_trials": round(variance, 6)}, True),
+        ({"pbo": 0.0179}, False),
+        ({"pbo": 0.4821}, False),
+        ({"pbo": float("nan")}, False),
+        ({"variance_trials": variance / 2}, False),
+        ({"variance_trials": 1e-6}, False),
+    ]
+    for given, promoted in claims:
+        report = research.falsify_trade_returns(
+            good, n_trials_total=2, trial_returns=[good, weak], **given
+        )
+        assert report["pbo"] == 0.0 and report["promoted"] is promoted
+    # The trial count cannot be smaller than the number of submitted trials.
+    fewer = research.falsify_trade_returns(good, n_trials_total=1, trial_returns=[good, weak])
+    assert fewer["pbo"] == 0.0 and fewer["promoted"] is False
+    # Without a panel the supplied PBO is the only one there is, but it must be a probability.
+    for pbo, promoted in ((0.0, True), (0.4999, True), (0.5, False), (-0.1, False), (None, False)):
+        alone = research.falsify_trade_returns(good, n_trials_total=2, pbo=pbo)
+        assert alone["pbo"] == pbo and alone["promoted"] is promoted
 
     # A missing arm, a lone arm, and too few shared dates leave PBO undefined, which fails.
     for frame, arms in (

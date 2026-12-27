@@ -9,6 +9,7 @@ import json
 import tomllib
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -68,6 +69,41 @@ def _costed(leg: str, return_1x: float) -> dict[str, Any]:
     }
 
 
+def _filing_history() -> list[dict[str, Any]]:
+    """Every filing of the study. Both windows observe this one history, each accession once.
+
+    Every filing is accepted at 17:45 ET and becomes public the next morning at 06:00 ET. The first
+    four filings numbered from 10 are public before FIT ends, inside the HOLDOUT lookback.
+    """
+    return [
+        {
+            "accession_number": f"{cik:010d}-26-{first + i:06d}",
+            "cik": cik,
+            "form_type": "8-K",
+            "items": "2.02,9.01",
+            "accepted_at_ns": _WINDOW_T0[window] + (i - 1) * 10 * _DAY_NS - 56_700 * 10**9,
+            "disseminated_at_ns": _WINDOW_T0[window] + (i - 1) * 10 * _DAY_NS - 12_600 * 10**9,
+        }
+        for window, first, count in (("FIT", 0, 8), ("HOLDOUT", 10, 3))
+        for i in range(count)
+        for cik in (1001, 1002)
+    ]
+
+
+def _known_filings(filings: list[dict[str, Any]], symbol: str, ts: int) -> list[dict[str, Any]]:
+    """The filings a decision on `symbol` at `ts` has to cite."""
+    return [
+        f
+        for f in filings
+        if f["cik"] == _ISSUERS[symbol] and ts - _LOOKBACK_NS <= f["disseminated_at_ns"] <= ts
+    ]
+
+
+def _in_ledger_order(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    names = ("decision_ts_ns", "strategy_id", "leg", "symbol")
+    return sorted(decisions, key=lambda d: tuple(d[name] for name in names))
+
+
 def _causal_window(
     window: str,
     parent: str | None = None,
@@ -80,27 +116,15 @@ def _causal_window(
     `long_returns` replaces the LONG returns of an arm.
     """
     t0, step = _WINDOW_T0[window], _DAY_NS if window == "FIT" else 4 * 3_600 * 10**9
-    # Every filing is accepted at 17:45 ET and becomes public the next morning at 06:00 ET.
-    filings: list[dict[str, Any]] = [
-        {
-            "accession_number": f"{cik:010d}-26-{i + 1:06d}",
-            "cik": cik,
-            "form_type": "8-K",
-            "items": "2.02,9.01",
-            "accepted_at_ns": t0 + i * 10 * _DAY_NS - 56_700 * 10**9,
-            "disseminated_at_ns": t0 + i * 10 * _DAY_NS - 12_600 * 10**9,
-        }
-        for i in range(-1, 7 if window == "FIT" else 1)
-        for cik in (1001, 1002)
-    ]
+    start, end = t0 - 20 * _DAY_NS, prov.PROMOTION_WINDOW_BOUNDS_V2[window][1]
     population = {
         "schema_version": prov.EDGAR_POPULATION_V2_SCHEMA,
         "window": window,
         "universe_sha256": "e" * 64,
-        "window_start_ns": t0 - 20 * _DAY_NS,
-        "window_end_ns": prov.PROMOTION_WINDOW_BOUNDS_V2[window][1],
+        "window_start_ns": start,
+        "window_end_ns": end,
         "issuers": dict(_ISSUERS),
-        "filings": filings,
+        "filings": [f for f in _filing_history() if start <= f["disseminated_at_ns"] <= end],
     }
     noise = 0.0002 + 0.0025 * np.random.default_rng(7).standard_normal(64)
     returns = {
@@ -125,24 +149,27 @@ def _causal_window(
                         "label_end_ts_ns": ts + _LABEL_NS,
                         "params_fit_end_ns": None,
                         **_costed(leg, value),
-                        "filings": [
-                            f
-                            for f in filings
-                            if f["cik"] == _ISSUERS[symbol]
-                            and ts - _LOOKBACK_NS <= f["disseminated_at_ns"] <= ts
-                        ],
+                        "filings": _known_filings(population["filings"], symbol, ts),
                     }
                 )
-    decisions.sort(key=lambda d: d["decision_ts_ns"])
     ledger = {
         "schema_version": prov.CAUSAL_DECISION_LEDGER_V2_SCHEMA,
         "study_id": "causal_two_window_study",
         "window": window,
         "universe_sha256": "e" * 64,
         "filing_lookback_ns": _LOOKBACK_NS,
-        "decisions": decisions,
+        "decisions": _in_ledger_order(decisions),
+    }
+    return {
+        "manifest": _honest_manifest(ledger, parent),
+        "decision_ledger": ledger,
+        "edgar_population": population,
     }
 
+
+def _honest_manifest(ledger: dict[str, Any], parent: str | None = None) -> dict[str, Any]:
+    """The sealed manifest whose claims are exactly what the reported ledger returns give."""
+    window, decisions = ledger["window"], ledger["decisions"]
     receipts = {"LONG": g1m._eligible_l1_receipt("BUY"), "SHORT": g1m._eligible_l1_receipt("SELL")}
     payload = g1m._build_full_manifest_v2_payload(
         window=window,
@@ -152,20 +179,32 @@ def _causal_window(
     )
     rng = np.random.default_rng(303)
     trials = [0.001 + 0.0025 * rng.standard_normal(64) for _ in range(7)]
-    for arm, by_leg in returns.items():
+    for arm in ("primary", "short_fails"):
         payload["legs"][arm] = {}
         for leg in prov.PROMOTION_LEGS_V2:
-            pooled = leg == "COMBINED"
+            rows = [
+                d for d in decisions if d["strategy_id"] == arm and leg in (d["leg"], "COMBINED")
+            ]
             # Decision order alternates LONG and SHORT; SPA and HAC depend on that order.
-            r1 = np.column_stack(list(by_leg.values())).ravel() if pooled else by_leg[leg]
-            others = [np.repeat(t, 2) for t in trials] if pooled else trials
-            payload["legs"][arm][leg] = g1m._build_leg_v2(
+            r1, r2, ts, ends = (
+                np.array([d[name] for d in rows])
+                for name in ("return_1x", "return_2x", "decision_ts_ns", "label_end_ts_ns")
+            )
+            others = [np.repeat(t, 2) for t in trials] if leg == "COMBINED" else trials
+            row = payload["legs"][arm][leg] = g1m._build_leg_v2(
                 direction=leg,
                 returns_1x=r1,
-                returns_2x=r1 + _COST_1X - _COST_2X,
+                returns_2x=r2,
                 trial_returns=[r1, *others],
                 l1_rep=receipts.get(leg),
                 combined_gate1=True,
+            )
+            row["cpcv"] |= research.measure_cpcv_separation(ts, ends)
+            for panel in (row["falsification_1x"], row["falsification_2x"]):
+                # A constant sample has no higher moments.
+                panel |= {k: None for k in ("skew", "kurtosis") if np.isnan(panel[k])}
+            row["causality_counts"]["sec_acceptance"]["checked"] = sum(
+                len(d["filings"]) for d in rows
             )
     payload["promotion_eligible"] = any(
         all(row["promotion_eligible"] for row in matrix.values())
@@ -177,26 +216,7 @@ def _causal_window(
     et_dates = {datetime.fromtimestamp(d["decision_ts_ns"] // 10**9, _ET).date() for d in decisions}
     for block in payload["joint_spa"].values():
         block["spa_n_dates"] = len(et_dates)
-    for arm, matrix in payload["legs"].items():
-        for leg, row in matrix.items():
-            rows = [
-                d for d in decisions if d["strategy_id"] == arm and leg in (d["leg"], "COMBINED")
-            ]
-            ts, ends = (
-                np.array([d[name] for d in rows]) for name in ("decision_ts_ns", "label_end_ts_ns")
-            )
-            row["cpcv"] |= research.measure_cpcv_separation(ts, ends)
-            for panel in (row["falsification_1x"], row["falsification_2x"]):
-                # A constant sample has no higher moments.
-                panel |= {k: None for k in ("skew", "kurtosis") if np.isnan(panel[k])}
-            row["causality_counts"]["sec_acceptance"]["checked"] = sum(
-                len(d["filings"]) for d in rows
-            )
-    return {
-        "manifest": prov.build_unified_sota_backtest_manifest_v2(payload),
-        "decision_ledger": ledger,
-        "edgar_population": population,
-    }
+    return prov.build_unified_sota_backtest_manifest_v2(payload)
 
 
 def _assert_edgar_population_reconciliation(fit: dict[str, Any]) -> None:
@@ -218,7 +238,7 @@ def _assert_edgar_population_reconciliation(fit: dict[str, Any]) -> None:
         )
 
     good = reconcile(ledger, population, trusted)
-    assert good["n_sealed_filings"] == 16 and good["n_decisions"] == 256
+    assert good["n_sealed_filings"] == 20 and good["n_decisions"] == 256
     legs = good["filings_checked"]["primary"]
     assert legs["LONG"] > 0 and legs["COMBINED"] == legs["LONG"] + legs["SHORT"]
 
@@ -297,6 +317,23 @@ def _assert_edgar_population_reconciliation(fit: dict[str, Any]) -> None:
     ]
     with pytest.raises(prov.CausalProvenanceError, match="does not cover"):
         reconcile(ledger, short_cover)
+
+    # Registrants can share an accession, but not disagree about what it says or when.
+    first, second = population["filings"][:2]
+    shared = {**first, "cik": second["cik"]}
+    for change in (
+        {},
+        {"items": "3.02,9.01"},
+        {"form_type": "8-K/A"},
+        {"accepted_at_ns": first["accepted_at_ns"] - 1},
+        {"disseminated_at_ns": first["disseminated_at_ns"] + 1},
+    ):
+        copies = {**population, "filings": [first, shared | change, *population["filings"][2:]]}
+        if change:
+            with pytest.raises(ValidationError, match="conflicting copies"):
+                prov.EdgarFilingPopulationV2.model_validate(copies)
+        else:
+            prov.EdgarFilingPopulationV2.model_validate(copies)
 
     # A filing date is not a clock, and both clocks are mandatory and ordered.
     for bad in (
@@ -466,6 +503,48 @@ def _assert_test_membership_ignores_labels(
     assert build({"FIT": once["FIT"]})["reasons"] == ["HOLDOUT:manifest_missing"]
 
 
+def _assert_simultaneous_decisions_have_no_order(
+    build: Callable[..., dict[str, Any]], holdout: dict[str, Any]
+) -> None:
+    """Renaming decisions made at one instant cannot move a loss across the first test boundary."""
+    weak = -0.004 + 0.001 * np.random.default_rng(11).standard_normal(64)
+    reports = []
+    for tail, ids in ((0.00095, "ABC"), (0.00095, "CBA"), (0.0004, "ABC"), (0.0004, "CBA")):
+        series = np.r_[np.full(40, 0.012), -0.004, np.full(23, tail)]
+        fit = _causal_window("FIT", long_returns={"primary": series, "short_fails": weak})
+        ledger, filings = fit["decision_ledger"], fit["edgar_population"]["filings"]
+        by_id = {d["decision_id"]: d for d in ledger["decisions"]}
+        win, short, loss = (
+            by_id[f"FIT-primary-{name}"] for name in ("LONG-039", "SHORT-039", "LONG-040")
+        )
+        ts = loss["decision_ts_ns"]
+        win["symbol"] = "SPY"
+        for d, name in zip((win, short, loss), ids, strict=True):
+            d |= {
+                "decision_id": name,
+                "decision_ts_ns": ts,
+                "label_end_ts_ns": ts + _LABEL_NS,
+                "filings": _known_filings(filings, d["symbol"], ts),
+            }
+        by_name = sorted(ledger["decisions"], key=lambda d: (d["decision_ts_ns"], d["decision_id"]))
+        with pytest.raises(ValidationError, match="sorted by decision time, arm, leg and symbol"):
+            prov.CausalDecisionLedgerV2.model_validate({**ledger, "decisions": by_name})
+        ledger["decisions"] = _in_ledger_order(ledger["decisions"])
+        fit["manifest"] = _honest_manifest(ledger)
+        later = copy.deepcopy(holdout)
+        later["manifest"] = _honest_manifest(
+            later["decision_ledger"], fit["manifest"]["manifest_sha256"]
+        )
+        reports.append(build({"FIT": fit, "HOLDOUT": later}))
+    for report, renamed in (reports[:2], reports[2:]):
+        # Both decisions of the boundary instant are tested, so the loss always counts.
+        assert report["walk_forward"]["LONG"]["n_oos_obs"] == 25
+        for part in ("walk_forward", "cpcv_selection_diagnostic", "realized_mean_bps", "reasons"):
+            assert report[part] == renamed[part]
+    assert reports[0]["reasons"] == []
+    assert reports[2]["reasons"] == ["FIT:LONG:walk_forward_oos"]
+
+
 def _assert_returns_reconcile_with_fills(
     build: Callable[..., dict[str, Any]], rebuilt: Callable[..., dict[str, dict[str, Any]]]
 ) -> None:
@@ -507,12 +586,59 @@ def _assert_returns_reconcile_with_fills(
     with pytest.raises(prov.CausalProvenanceError, match="pinned 13.74 bps"):
         build(rebuilt("FIT", tca))
 
+    # The reported returns gain 4e-10 on average after the 16 bps, but their own fills lose. The
+    # difference is within the serialization tolerance, and it must not decide the verdict.
+    edge = 0.0008 + 0.0048 / 23 + 4e-10
+    weak = -0.004 + 0.001 * np.random.default_rng(11).standard_normal(64)
+    series = np.r_[np.full(40, 0.012), -0.004, np.full(23, edge)]
+    rounded = _causal_window("FIT", long_returns={"primary": series, "short_fails": weak})
+    tested = [
+        d
+        for d in rounded["decision_ledger"]["decisions"]
+        if (d["strategy_id"], d["leg"]) == ("primary", "LONG")
+    ][40:]
+    assert build({"FIT": rounded})["reasons"] == ["HOLDOUT:manifest_missing"]
+    for d in tested:
+        d["exit_fill_price"] = f"{float(d['exit_fill_price']) - 8e-8:.12f}"
+    assert sum(d["return_2x"] for d in tested) > 0.0
+    verdict = build({"FIT": rounded})
+    assert verdict["reasons"] == ["HOLDOUT:manifest_missing", "FIT:LONG:walk_forward_oos"]
+    fills = [
+        prov.CausalDecisionV2.model_validate(d).gross_return - Fraction(16, 10_000) for d in tested
+    ]
+    assert verdict["walk_forward"]["LONG"]["oos_mean_bps"]["2x"] == pytest.approx(
+        float(sum(fills) / 24 * 10_000), rel=1e-9
+    )
+    assert sum(fills) < 0
+
     # An honest manifest of a constant loss is sound evidence, and it is not a promotion.
     fit = _causal_window("FIT", long_returns={"primary": np.full(64, -0.01)})
     reasons = build({"FIT": fit})["reasons"]
     assert {
         f"FIT:LONG:{cost}:{why}" for cost in ("1x", "2x") for why in ("sharpe", "realized_mean")
     } <= (set(reasons))
+
+
+def _with_filings(
+    change: Callable[[dict[str, Any]], dict[str, Any] | None],
+) -> Callable[[dict[str, Any]], Any]:
+    """Rewrite or drop filings of a population, with every citation and count to match."""
+
+    def apply(evidence: dict[str, Any]) -> None:
+        population, decisions = evidence["edgar_population"], evidence["decision_ledger"]
+        kept = [new for f in population["filings"] if (new := change(dict(f))) is not None]
+        population["filings"] = kept
+        for d in decisions["decisions"]:
+            d["filings"] = _known_filings(kept, d["symbol"], d["decision_ts_ns"])
+        for arm, matrix in evidence["manifest"]["legs"].items():
+            for leg, row in matrix.items():
+                row["causality_counts"]["sec_acceptance"]["checked"] = sum(
+                    len(d["filings"])
+                    for d in decisions["decisions"]
+                    if d["strategy_id"] == arm and leg in (d["leg"], "COMBINED")
+                )
+
+    return apply
 
 
 def _assert_holdout_is_frozen(
@@ -559,6 +685,75 @@ def _assert_holdout_is_frozen(
     ):
         with pytest.raises(prov.CausalProvenanceError, match=f"frozen rerun.*{message}"):
             build(rebuilt("HOLDOUT", change))
+    # Filings that were public in FIT are the same filings in HOLDOUT, whichever side changes. The
+    # citations of 18 HOLDOUT decisions follow this one.
+    shared, fit_end = "0000001001-26-000011", prov.PREWALL_FIT_MAX_UTC_NS
+    changes: dict[str, Callable[[dict[str, Any]], dict[str, Any] | None]] = {
+        "items": lambda f: f | {"items": "3.02,9.01"},
+        "deletion": lambda f: None,
+        "clock": lambda f: f | {"accepted_at_ns": f["accepted_at_ns"] - 1},
+        "number": lambda f: f | {"accession_number": "0000001001-26-000099"},
+    }
+    for change in changes.values():
+        edit = _with_filings(
+            lambda f, change=change: change(f) if f["accession_number"] == shared else f
+        )
+        for window in ("FIT", "HOLDOUT"):
+            with pytest.raises(prov.CausalProvenanceError, match=f"frozen rerun.*{shared}"):
+                build(rebuilt(window, edit))
+    # A filing that became public after FIT belongs to HOLDOUT alone, but not under a used number.
+    later, used = "0000001002-26-000012", "0000001002-26-000003"
+    build(
+        rebuilt("HOLDOUT", _with_filings(lambda f: f if f["accession_number"] != later else None))
+    )
+    with pytest.raises(prov.CausalProvenanceError, match=f"frozen rerun.*{used}"):
+        build(
+            rebuilt(
+                "HOLDOUT",
+                _with_filings(
+                    lambda f: (
+                        f | {"accession_number": used} if f["accession_number"] == later else f
+                    )
+                ),
+            )
+        )
+
+    # A FIT population that stops early leaves nothing to compare those HOLDOUT filings with.
+    def cut(evidence: dict[str, Any]) -> None:
+        end_ns = evidence["decision_ledger"]["decisions"][-1]["label_end_ts_ns"]
+        population = evidence["edgar_population"]
+        population["window_end_ns"] = end_ns
+        population["filings"] = [
+            f for f in population["filings"] if f["disseminated_at_ns"] <= end_ns < fit_end
+        ]
+
+    with pytest.raises(prov.CausalProvenanceError, match="frozen rerun.*FIT filing coverage"):
+        build(rebuilt("FIT", cut))
+
+    def in_both(*changes: Callable[[dict[str, Any]], Any]) -> dict[str, dict[str, Any]]:
+        return rebuilt("HOLDOUT", changes[-1], rebuilt("FIT", changes[0]))
+
+    def purge(sessions: int | None) -> Callable[[dict[str, Any]], Any]:
+        return lambda e: e["manifest"]["split_config"].update(purge_gap_trading_days=sessions)
+
+    # 143 sessions open after the last FIT label and close before the first HOLDOUT decision.
+    for sessions in (None, 0, 143):
+        assert build(in_both(purge(sessions)))["promotion_eligible"] is True
+    for sessions in (144, 99_999):
+        with pytest.raises(prov.CausalProvenanceError, match=f"={sessions}, but only 143 session"):
+            build(in_both(purge(sessions)))
+    # Without HOLDOUT the gap is bounded by the end of its window.
+    with pytest.raises(prov.CausalProvenanceError, match="=99999, but only 153 session"):
+        build({"FIT": rebuilt("FIT", purge(99_999))["FIT"]})
+
+    # JSON tells these values apart, and so must the comparison of open-ended definitions.
+    def control(value: Any) -> Callable[[dict[str, Any]], Any]:
+        return leg("SHORT", early_entry_control={"rule": [{"enabled": value}]})
+
+    assert build(in_both(control(True)))["promotion_eligible"] is True
+    for before, after in ((True, 1), (1, 1.0), (0, False), (True, "true"), (None, False)):
+        with pytest.raises(prov.CausalProvenanceError, match="primary.SHORT.early_entry_control"):
+            build(in_both(control(before), control(after)))
     for window, (start, end) in prov.PROMOTION_WINDOW_BOUNDS_V2.items():
         for early in (start, end - 1):
             with pytest.raises(prov.CausalProvenanceError, match="earlier than evidence"):
@@ -575,6 +770,15 @@ def _assert_measurements_come_from_the_ledger(
 
     def leg(block: str, **values: Any) -> Callable[[dict[str, Any]], Any]:
         return lambda e: e["manifest"]["legs"]["primary"]["LONG"][block].update(values)
+
+    def joint_spa(p_upper: float, **ratios: float) -> Callable[[dict[str, Any]], Any]:
+        block = {
+            "spa_p_upper": p_upper,
+            "spa_p_consistent_to_upper_ratio": 1.0,
+            "spa_p_lower_to_consistent_ratio": 1.0,
+            **ratios,
+        }
+        return lambda e: e["manifest"]["joint_spa"]["2x"].update(block)
 
     def one_trial(evidence: dict[str, Any]) -> None:
         evidence["manifest"]["n_trials_cumulative"] = 1
@@ -597,6 +801,24 @@ def _assert_measurements_come_from_the_ledger(
         (leg("falsification_1x", spa_p_upper=0.04), "1x claims spa_p_upper"),
         (leg("falsification_2x", hac_t_minus_hlz_hurdle=1.0), "2x claims hac_t"),
         (leg("falsification_1x", sharpe=1.0), "1x claims sharpe"),
+        # A PBO counts 56 splits and an SPA p-value 300 replications: these lie between two counts.
+        (leg("falsification_1x", pbo=0.4999), "1x claims pbo=0.4999, which is no whole number"),
+        (leg("falsification_2x", pbo=0.01), "2x claims pbo=0.01, which is no whole number"),
+        (joint_spa(0.0125), "2x claims spa_p_upper=0.0125, which is no whole number"),
+        # The consistent value would be 1.5 replications, and the lower one 1.2.
+        (joint_spa(0.01, spa_p_consistent_to_upper_ratio=0.5), "claims spa_p_consistent=0.005"),
+        (joint_spa(0.01, spa_p_lower_to_consistent_ratio=0.4), "claims spa_p_lower=0.004"),
+        # These round a count that fails, 28 of 56 and 15 of 300, to a passing decimal.
+        (leg("falsification_1x", pbo=0.49996), "1x claims gate 4"),
+        (joint_spa(0.04996), "spa_p_upper=0.04996, which rounds a failing value"),
+        (leg("falsification_1x", hac_lags=99_999), "1x claims hac_lags=99999"),
+        (leg("falsification_2x", hac_lags=4), "2x claims hac_lags=4"),
+        (leg("falsification_1x", skew=-99.0), "1x claims skew=-99.0"),
+        (leg("falsification_1x", skew=None), "1x claims skew=None"),
+        (leg("falsification_2x", kurtosis=-999.0), "2x claims kurtosis=-999.0"),
+        (leg("falsification_1x", sr_trials_std=1000.0), "1x claims sr_trials_std=1000.0"),
+        (leg("falsification_2x", dsr_trial_variance=1e-6), "2x claims sr_trials_std"),
+        (leg("falsification_2x", dsr_trial_variance=1e-9, sr_trials_std=0.0), "2x claims sr_tri"),
         # The manifest accepts Gate 3 from sample counts alone; this leg loses money.
         (
             lambda e: e["manifest"]["legs"]["short_fails"]["SHORT"]["gates"].update(gate3=True),
@@ -606,6 +828,93 @@ def _assert_measurements_come_from_the_ledger(
         for window in ("FIT", "HOLDOUT"):
             with pytest.raises(prov.CausalProvenanceError, match=message):
                 build(rebuilt(window, change))
+    # A study can preregister a stricter SPA level than the canonical gate. The measured p-value of
+    # 3 replications in 300 fails 0.01, and a claim within the rounding tolerance fails with it.
+    canonical = research.falsify_trade_returns
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            research,
+            "falsify_trade_returns",
+            lambda *a, **k: canonical(*a, **k) | {"spa_p": 0.01, "spa_p_upper": 0.01},
+        )
+        for claimed, refused in ((0.01, False), (0.0099, True)):
+
+            def strict(evidence: dict[str, Any], claimed: float = claimed) -> None:
+                manifest = evidence["manifest"]
+                manifest["thresholds"]["spa_alpha"] = 0.01
+                manifest["promotion_eligible"] = False
+                for matrix in manifest["legs"].values():
+                    for row in matrix.values():
+                        # Gate 5 is claimed only where the claimed p-value passes the level.
+                        passes = claimed < 0.01 and row["gates"]["gate5"]
+                        row["gates"] |= {
+                            "gate5": passes,
+                            "all_passed": passes and row["gates"]["all_passed"],
+                        }
+                        row["promotion_eligible"] &= passes
+                        for cost in ("falsification_1x", "falsification_2x"):
+                            row[cost] |= {"spa_p_consistent": claimed, "spa_p_upper": claimed}
+
+            study = {"FIT": rebuilt("FIT", strict)["FIT"]}
+            if refused:
+                with pytest.raises(prov.CausalProvenanceError, match=r"rounds failing \['spa'\]"):
+                    build(study)
+            else:
+                assert "FIT:LONG:1x:spa" in build(study)["reasons"]
+    # 27 of 56 is the largest count that passes, reported here to four decimals.
+    assert build(rebuilt("HOLDOUT", leg("falsification_1x", pbo=0.4821)))["promotion_eligible"]
+
+    def stress(
+        vix: str | None, credit: str | None, *, available: bool = True, regimes: Any = None
+    ) -> Callable[[dict[str, Any]], Any]:
+        status = "AVAILABLE" if available else "UNAVAILABLE_NO_FIT_VINTAGE"
+        return leg(
+            "stress_regimes",
+            status=status,
+            vixcls_vintage=vix,
+            baml_hy_oas_vintage=credit,
+            regimes=regimes if regimes is not None else {"above": True} if available else {},
+        )
+
+    # A vintage is an input: it was public by the last input, or it was not used. FIT ends at
+    # midnight UTC on October 1, and HOLDOUT on October 15.
+    for window, last, late in (
+        ("FIT", "2026-10-01", ("2026-10-02", "2026-10-12")),
+        ("HOLDOUT", "2026-10-15", ()),
+    ):
+        assert build(rebuilt(window, stress(last, "2026-09-30")))["promotion_eligible"] is True
+        for vintage in late:
+            for pair in ((vintage, last), (last, vintage)):
+                with pytest.raises(prov.CausalProvenanceError, match=f"{vintage} was not public"):
+                    build(rebuilt(window, stress(*pair)))
+        for change in (
+            stress(None, last),
+            stress(last, None),
+            stress(last, last, regimes={}),
+            stress(last, None, available=False),
+            stress(None, None, available=False, regimes={"above": True}),
+        ):
+            with pytest.raises(prov.CausalProvenanceError, match="contradicts its status"):
+                build(rebuilt(window, change))
+        for old in ("0001-01-01", "2023-12-31"):
+            with pytest.raises(prov.CausalProvenanceError, match="is older than the study"):
+                build(rebuilt(window, stress(last, old)))
+        for text in ("soon", "2026-10-16", "2026-13-01"):
+            with pytest.raises(ValueError, match="vixcls_vintage|month must be"):
+                build(rebuilt(window, stress(text, last)))
+    # A study that read its last input earlier cannot hold a later vintage either.
+    with pytest.raises(prov.CausalProvenanceError, match="2026-03-10 was not public"):
+        build(
+            rebuilt(
+                "FIT",
+                lambda e: (
+                    stress("2026-03-10", "2026-03-09")(e),
+                    e["manifest"].update(
+                        max_input_ts_ns=e["decision_ledger"]["decisions"][-1]["decision_ts_ns"]
+                    ),
+                ),
+            )
+        )
     # Rows before the CPCV floor have no splits, so nothing may be claimed for them.
     few = research.measure_cpcv_separation(np.arange(47), np.arange(47) + 1)
     assert set(few.values()) == {0}
@@ -659,6 +968,9 @@ def _assert_splitter_faults_and_inexact_bounds_are_refused() -> None:
         [*splits[:-1], (train[1:], tests)],
         [*splits[:-1], (train, tests[:2])],
         [*splits[:-1], (train, [tests[0], tests[1], tests[1]])],
+        # A fourth array scores its rows twice, and an empty one is not a fold.
+        [*splits[:-1], (train, [*tests, tests[0]])],
+        [*splits[:-1], (train, [*tests, tests[0][:0]])],
         [*splits[:-1], (train, [tests[0], tests[1], tests[2][:-1]])],
         [*splits[:-1], (train, [tests[0], tests[1], np.delete(tests[2], 3)])],
         # A test row, a purged row and an embargoed row put back into training.
@@ -682,12 +994,51 @@ def _assert_splitter_faults_and_inexact_bounds_are_refused() -> None:
                     score()
 
 
+def _assert_supplied_pbo_cannot_replace_the_trials() -> None:
+    """The six-gate report reads PBO from submitted trials, whatever PBO comes with them."""
+    g = np.random.default_rng(659)
+    a, b = (mean + 0.001 * g.standard_normal(64) for mean in (0.01, 0.003))
+
+    def verdict(**evidence: Any) -> tuple[str, float | None, float | None]:
+        report = research.evaluate_six_gate_falsification(
+            bars_df=pl.DataFrame(),
+            signals_by_ts=None,
+            n_trials_total=3,
+            precomputed_bt_1x=SimpleNamespace(trade_returns=a, total_return_pct=10.0),
+            precomputed_bt_2x=SimpleNamespace(trade_returns=a - 0.0008, total_return_pct=9.0),
+            precomputed_l1_markout=g1m._eligible_l1_receipt("BUY"),
+            **evidence,
+        )
+        return (
+            report["verdict"],
+            report["falsification_1x"]["pbo"],
+            report["falsification_2x"]["pbo"],
+        )
+
+    for trials, measured in (
+        ([a, b, a[:63]], None),
+        ([a, 2 * a.mean() - a], 0.5536),
+        ([a, b, a.reshape(8, 8)], None),
+        ([a[:47], b[:47]], None),
+    ):
+        for given in (None, 0.0):
+            assert verdict(trial_returns=trials, pbo=given) == ("DISCARD", measured, measured)
+    assert verdict(trial_returns=[a, b], pbo=0.4821) == ("DISCARD", 0.0, 0.0)
+    for evidence in (
+        {"trial_returns": [a, b]},
+        {"trial_returns": [a, b], "pbo": 0.0},
+        {"pbo": 0.0},
+    ):
+        assert verdict(**evidence) == ("PROMOTE", 0.0, 0.0)
+
+
 def _assert_causal_provenance_v2() -> None:
     fit = _causal_window("FIT")
     holdout = _causal_window("HOLDOUT", parent=fit["manifest"]["manifest_sha256"])
     _assert_edgar_population_reconciliation(fit)
     _assert_selected_leg_eligibility(fit, holdout)
     _assert_splitter_faults_and_inexact_bounds_are_refused()
+    _assert_supplied_pbo_cannot_replace_the_trials()
 
     def build(
         windows: dict[str, dict[str, Any]],
@@ -758,6 +1109,7 @@ def _assert_causal_provenance_v2() -> None:
         return evidence
 
     _assert_test_membership_ignores_labels(build, rebuilt)
+    _assert_simultaneous_decisions_have_no_order(build, holdout)
     _assert_returns_reconcile_with_fills(build, rebuilt)
     _assert_holdout_is_frozen(build, rebuilt)
     _assert_measurements_come_from_the_ledger(build, rebuilt)
@@ -1004,6 +1356,13 @@ def _assert_edgar_dissemination_clock(tmp_path: Path) -> None:
         {"disseminated_at_utc": [public]},
         {"disseminated_at_utc": [datetime(2026, 9, 15, 10, 0, tzinfo=UTC)]},
         {"filed": ["2026-09-14"]},
+        # A filing time may name any instant up to the release. Midnight without a zone is a date.
+        {"filed": ["2026-09-15T06:00:00-04:00"]},
+        {"filed": ["20260915055959"]},
+        {"filed": ["2026-09-15T00:00:00"]},
+        {"filed": [datetime(2026, 9, 15, 10, 0, tzinfo=UTC)]},
+        {"filing_date": [datetime(2026, 9, 15)]},
+        {"date": [date(2026, 9, 15)]},
     ):
         assert len(load(public, **columns)) == 1 and load(public - 1, **columns) == []
         assert population({**base, **columns}) == population(base)
@@ -1019,6 +1378,16 @@ def _assert_edgar_dissemination_clock(tmp_path: Path) -> None:
         {"disseminated_at_utc": [datetime(2026, 9, 15, 10, 0)]},
         {"disseminated_at_utc": [date(2026, 9, 15)]},
         {"filed": ["2026-09-16"]},
+        # A filing time after the release would hide the filing until then, yet date it earlier.
+        # Without a zone it could be such a time.
+        *({column: ["2026-09-15T14:30:00Z"]} for column in ("filed", "filing_date", "date")),
+        {"filed": ["2026-09-15T10:00:00.000000001Z"]},
+        {"filed": ["2026-09-15T06:00:01-04:00"]},
+        {"filed": ["20260915060001"]},
+        {"filed": ["2026-09-15T09:00:00"]},
+        {"filing_date": [datetime(2026, 9, 15, 14, 30, tzinfo=UTC)]},
+        {"date": [datetime(2026, 9, 15, 9, 0)]},
+        {"filing_date": [date(2026, 9, 16)]},
     ):
         assert load(noon, **columns) == []
         with pytest.raises(ValueError, match="cannot be sealed as complete"):
@@ -1027,6 +1396,87 @@ def _assert_edgar_dissemination_clock(tmp_path: Path) -> None:
     assert load(noon, known_at_ns=[public + 1])[0].known_at_ns == public + 1
     with pytest.raises(ValueError, match="cannot be sealed as complete"):
         population({**base, "known_at_ns": [public + 1]}, **fit_end)
+
+    # One submission is one event, however many registration statements it is filed under.
+    for numbers in (["333-002", "333-001"], ["333-001", None], ["333-001", "333-001"]):
+        filed_under = {**twice, "file_number": pl.Series(numbers, dtype=pl.String)}
+        (one,) = load(public, **filed_under)
+        assert one.event_id == event.event_id and one.known_at_ns == public
+        assert one.metadata["file_number"] == max(filter(None, numbers))
+        assert population(filed_under) == population(base)
+    # Without an accession number the file number is what separates two filings.
+    unnumbered = {k: v for k, v in twice.items() if k != "accession_number"}
+    pl.DataFrame({**unnumbered, "file_number": ["333-001", "333-002"]}).write_parquet(filings)
+    assert (
+        len(
+            feeds.load_sec_catalyst_schedule(
+                sec_filings_path=filings, sec_symbols_path=symbols, as_of_ns=public
+            )
+        )
+        == 2
+    )
+
+    # A filing released before the window cannot belong to it, whatever else it contains.
+    later_start = {"window_start_ns": accepted - _DAY_NS // 2}
+    inside = population(base, **later_start)
+
+    def preceded(**columns: Any) -> dict[str, Any]:
+        earlier = {
+            **base,
+            "accession_number": ["0000001001-26-000000"],
+            "accepted": ["2026-09-11T21:45:00Z"],
+            "disseminated_at_utc": ["2026-09-12T10:00:00Z"],
+            "filed": ["2026-09-12"],
+            **columns,
+        }
+        return {name: [*base.get(name, [None]), *earlier[name]] for name in earlier}
+
+    settled: list[dict[str, Any]] = [
+        {},
+        {"form": [None]},
+        {"items": [None]},
+        {"items": ["earnings"]},
+        {"cik": [None]},
+        {"cik": [-1]},
+        {"accession_number": [None]},
+        {"filed": ["not a date"]},
+        {"form": [None], "accepted_at_utc": ["2026-09-11T17:45:00-04:00"]},
+    ]
+    for columns in settled:
+        assert population(preceded(**columns), **later_start) == inside
+    # An unknown, disordered or disagreeing clock leaves the release itself in doubt.
+    doubtful: list[dict[str, Any]] = [
+        {"disseminated_at_utc": [None]},
+        {"disseminated_at_utc": ["2026-09-12T10:00:00"]},
+        {"accepted": [None]},
+        {"accepted": ["2026-09-12T10:00:01Z"]},
+        {"filed": ["2026-09-16"]},
+        {"filed": ["2026-09-12T14:30:00Z"]},
+        {"form": [None], "accepted_at_utc": ["2026-09-15T09:00:00Z"]},
+        {"form": [None], "accepted_at_utc": ["bad"]},
+    ]
+    for columns in doubtful:
+        with pytest.raises(ValueError, match="cannot be sealed as complete"):
+            population(preceded(**columns), **later_start)
+    known = {"known_at_ns": [public, public]}
+    with pytest.raises(ValueError, match="cannot be sealed as complete"):
+        population({**preceded(), **known}, **later_start)
+    # A copy of a filing in the window is evidence about that filing, even if it is malformed or
+    # belongs to a registrant outside the universe.
+    number = {"accession_number": base["accession_number"]}
+    for columns in ({}, {"form": [None]}, {"cik": [None]}, {"cik": [9999]}):
+        with pytest.raises(ValueError, match="conflicting copies"):
+            population(preceded(**number, **columns), **later_start)
+    joint = {**twice, "cik": [1001, 9999]}
+    assert population(joint) == population(base)
+    for column, other in (("items", "3.02"), ("disseminated_at_utc", "2026-09-15T09:59:59Z")):
+        with pytest.raises(ValueError, match="conflicting copies"):
+            population({**joint, column: [*base[column], other]})
+    with pytest.raises(ValueError, match="cannot be sealed as complete"):
+        population({**joint, "items": ["2.02", None]})
+    # Another submission of that registrant is not this population's concern.
+    foreign = {**joint, "accession_number": [*base["accession_number"], "0000009999-26-000001"]}
+    assert population({**foreign, "items": ["2.02", None]}) == population(base)
 
     # P2-3: a filing dated Friday and released Tuesday is new on Tuesday.
     weekend = {"filed": ["2026-09-11"], "accepted": ["2026-09-11T21:45:00Z"]}
