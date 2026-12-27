@@ -20,6 +20,7 @@ from typing import Any
 
 import jsonschema
 import pytest
+import yaml
 from tests.test_gate1_fail_closed_and_manifest_v2 import _build_full_manifest_v2_payload
 
 from tier0_sota.provenance import (
@@ -509,7 +510,7 @@ def test_p2_2_vendor_delisted_availability_separated_from_universe_coverage(
 
 
 def test_p2_1_head_policy_tested_in_pytest_without_weakening_policy_gate() -> None:
-    """P2-1: Head policy is collected under pytest `testpaths` while policy-gate stays intact."""
+    """P2-1: Regular CI shards and release install locked OPA; policy-gate stays intact."""
     mise_lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
     assert mise_lock["tools"]["opa"][0]["version"] == "1.23.3"
 
@@ -518,6 +519,18 @@ def test_p2_1_head_policy_tested_in_pytest_without_weakening_policy_gate() -> No
     assert (REPO_ROOT / "tests" / "test_causal_promotion_policy.py").is_file()
     assert (POLICY_DIR / "causal_promotion.rego").is_file()
     assert (POLICY_DIR / "causal_promotion_test.rego").is_file()
+
+    for wf_name in ("_pytest-shard.yml", "release.yml"):
+        wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / wf_name).read_text("utf-8"))
+        steps = [
+            step
+            for job in wf["jobs"].values()
+            for step in job.get("steps", [])
+            if str(step.get("uses", "")).startswith("jdx/mise-action@")
+        ]
+        assert len(steps) == 1, wf_name
+        tokens = set(str(steps[0]["with"]["install_args"]).split())
+        assert {"--locked", "just", "opa"} <= tokens, (wf_name, tokens)
 
     # Confirm policy-gate.yml stays strictly base-anchored on live_surface.rego.
     pg = (REPO_ROOT / ".github" / "workflows" / "policy-gate.yml").read_text(encoding="utf-8")

@@ -4924,7 +4924,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-26T10:53:47Z",
+        "measured_at": "2026-12-27T00:35:24Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10518,
@@ -5101,6 +5101,47 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_catalyst_schedule.py::test_feed_seal_before_count[cols3-1]",
             "tests/test_catalyst_schedule.py::test_feed_seal_before_count[cols4-1]",
             "tests/test_catalyst_schedule.py::test_schedule_seal_before_collect",
+            "tests/test_causal_promotion_policy.py::test_opa_strict_check_format_and_policy_suite",
+            (
+                "tests/test_causal_promotion_policy.py::test_p1_1_holdout_leakage_and_refit_bound"
+                "ary_denied"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_p1_2_sec_bare_acceptance_and_mef_pos"
+                "462b_denied"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_p1_3_canonical_seal_drift_and_toy_di"
+                "gests_denied"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_p1_4_spa_arm_equality_and_selected_l"
+                "eg_1x_2x_binding_denied"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_p1_5_chronological_cpcv_and_nonzero_"
+                "purge_embargo_denied"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_p1_6_four_typed_counterexamples_and_"
+                "future_timestamp_denied"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_p2_1_head_policy_tested_in_pytest_wi"
+                "thout_weakening_policy_gate"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_p2_2_vendor_delisted_availability_se"
+                "parated_from_universe_coverage"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_real_v2_manifest_pair_admits_preserv"
+                "ed_sealed_october"
+            ),
+            (
+                "tests/test_causal_promotion_policy.py::test_superseded_non_overlapping_forward_w"
+                "indow_admits"
+            ),
             (
                 "tests/test_dual_machine_remote.py::test_remote_profiles_exclude_openclaw_from_de"
                 "fault_grants"
@@ -8770,7 +8811,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
-            "uv run --no-sync "
+            "uv run --frozen --offline --isolated --group off-hot-path-llm "
             "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
             "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
             "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
@@ -9107,14 +9148,15 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "restart"
             " tests/test_item851_trim_close.py::test_live_broker_peak_protects_without_arming_"
             "reverse"
+            " tests/test_causal_promotion_policy.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "5590a82321bc2fda8ede6c75fa5107eb0f4cab1cc643483282380289de7d48b5",
-        "delta_pairs_sha256": "5ad45f544bbeb5fdc3a9e15589a8a29f8d91f631c85bcf558a967eaa10085b9e",
+        "junit_xml_sha256": "5681c56cce640beaba7154f9fd0126c49422f3dd8855d8e56e13a6417a6bce49",
+        "delta_pairs_sha256": "8f418c3b288a8bb1a285d2e07c6435a54349d02112546a9a23ead2c5e6ea836c",
     },
-    "pair_count": 10872,
-    "pairs_sha256": "0a0bf415d18529e1228ec751664cc7d9e52bdc31e9f790b30043fd49853efc6b",
-    "provenance_sha256": "d529fc797a6590d11daef09648c2a254a76db2f31d9b942f03fd073f86680bc4",
+    "pair_count": 10883,
+    "pairs_sha256": "1319cb3761e85f750dd604d5f4341a50e92721bf2d19ecf1391c6af8352e348e",
+    "provenance_sha256": "01647bc2b1718e96c92ad6b1ffd094b019ba08c758dc6d30c154c9d2edf28738",
 }
 
 
