@@ -13,7 +13,7 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 
 - Check the imports on lines 8–11 of `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine` against [TradingView/ta/14](https://www.tradingview.com/script/BICzyhq0-ta/), [TradingView/TechnicalRating/3](https://www.tradingview.com/script/jDWyb5PG-TechnicalRating/), [TradingView/RelativeValue/3](https://www.tradingview.com/script/cZnSLls2-RelativeValue/) and the community library [PineCoders/Time/5](https://www.tradingview.com/script/tyeeNU9I-Time/). Check the release notes for each version. Native `ta.vwap` is a Pine built-in. Thresholds, combinations of signals and pane sizes are local decisions.
 - Reject Python copies of indicator primitives already available from the pinned upstreams. See `rules/zero_self_invention.yml` and the [Pine v6 reference](https://www.tradingview.com/pine-script-reference/v6/).
-- The [local MIT catalog](../../../tests/tv_pack_fixtures.py) checks names offline. Match it to the [release](https://github.com/paulieb89/pinescript-mcp/tree/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0) and retain its [license](https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0/LICENSE). The [server package](https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0/pyproject.toml) pins dependencies affected by [MCP](https://github.com/modelcontextprotocol/python-sdk/security/advisories/GHSA-jpw9-pfvf-9f58), [FastMCP](https://github.com/advisories/GHSA-7xgj-8392-5q4r) and [Starlette](https://github.com/advisories/GHSA-82w8-qh3p-5jfq) advisories. Keep the server out of CI.
+- The [local MIT catalog](../../../tests/tv_pack_fixtures.py) checks names offline. Match it to the [release](https://github.com/paulieb89/pinescript-mcp/tree/f1edba9bbe7b) and retain its [license](https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b/LICENSE). The [server package](https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b/pyproject.toml) pins dependencies affected by [MCP](https://github.com/modelcontextprotocol/python-sdk/security/advisories/GHSA-jpw9-pfvf-9f58), [FastMCP](https://github.com/advisories/GHSA-7xgj-8392-5q4r) and [Starlette](https://github.com/advisories/GHSA-82w8-qh3p-5jfq) advisories. Keep the server out of CI.
 - Only a matching TradingView compiler result proves compilation.
 
 #### TradingView MCP access
@@ -24,7 +24,7 @@ Under [ADR-0027](../../../docs/adr/ADR-0027.md#tradingview-mcp-access-and-limits
 - Never share credentials or use a multi-user bot, workplace research workflow or CDP. Never store, share or bulk-download MCP data, collect it into datasets or use it to train models. Keep it out of Sim, Paper, compounding manifests and all trading decisions. No TradingView input may reach paper or live orders.
 - Keep the governed layouts and alert `357055160` unchanged. Prefix agent-created alerts with `[T0-LIVE]`. Require **no webhook** on any alert an agent creates or edits. Check [alert restrictions](https://www.tradingview.com/mcp/docs/#create_alert) separately from sign-in.
 
-Verify that `tv-pine-specialist` and both `claude-lane` launchers deny all 15 tools below by exact name, including the five Paper Trading reads. These safeguards grant no access. Recheck the list when the catalog changes.
+Verify that the project-level `permissions.deny` list in `.claude/settings.json`, the `tv-pine-specialist` role and both `claude-lane` launchers deny all 15 tools below by exact name, including the five Paper Trading reads. These safeguards grant no access. Recheck the list when the catalog changes.
 
 - `mcp__tradingview__delete_watchlist`
 - `mcp__tradingview__remove_from_watchlist`
@@ -97,7 +97,7 @@ Run [the tick-chart guard](../../../tests/test_w61_pine_isticks_guard.py) before
 
 ### 9. Workspace data exports
 
-The [tagged grid manifest](https://github.com/openbq-org/finos-workspace-plugins/blob/6dd7a6542bb3f08f59744b09aca8cc11523ecc40/ag-grid/package.json) names a private package with enterprise dependencies.
+The [tagged grid manifest](https://github.com/openbq-org/finos-workspace-plugins/blob/6dd7a6542bb3/ag-grid/package.json) names a private package with enterprise dependencies.
 Keep `plugin` null in the TV cockpit and `plugins` empty in both TV summaries.
 Check that rows and the catalog links survive. A catalog URL alone supplies no evidence of a running endpoint or an installed widget.
 

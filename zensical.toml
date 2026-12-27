@@ -76,6 +76,7 @@ nav = [
   { "ADR-0059: Grand Reset L09-L11 Upstream Convergence (7d Cooldown Promotions, Holds & CLI Sandbox Audit)" = "adr/ADR-0059.md" },
   { "ADR-0060: Grand Reset 12-Topic Pure-Upstream Convergence Evidence Manifest (Two-Tier Active vs. Candidates)" = "adr/ADR-0060.md" },
   { "ADR-0061: Dec 26 3-Topic L11 Pure-Upstream Convergence Evidence Manifest (Zero Signal Promotion)" = "adr/ADR-0061.md" },
+  { "ADR-0064: L11-T3 TradingView Display-Only Diagnostics, XNYS Early Closes & Cloud MCP Denials" = "adr/ADR-0064.md" },
 ]
 
 [project.theme]
