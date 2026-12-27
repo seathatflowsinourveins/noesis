@@ -933,6 +933,8 @@ EXIT_UNSLOTTED_READ_NEEDS_ORDER_SLOT = False
 EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS = 30.0
 EXIT_SKIP_LOG_SECS = 10.0
 _EXIT_ORDER_WORKING_STATUSES = frozenset({"new", "accepted", "partially_filled"})
+# The close causes that are a loss for the re-entry cooldown (ADR-0039), whatever the stop was.
+_LOSS_CLOSE_CAUSES = frozenset({"ADVERSE_BELOW_ENTRY_CUT", "STOP_BREACH"})
 # Host clock against the broker clock: read at start and on this cadence. Above the limit
 # entries are blocked and sessions are classified from broker time.
 CLOCK_SKEW_CHECK_SECS = 30.0
@@ -3727,6 +3729,14 @@ class Guard:
     regime_flip_since: datetime | None = None
     regime_flip_flatten: bool = False
     trigger_cause: str = ""
+    # How the position closed, for the re-entry cooldown (ADR-0039). ``close_loss_seen``: an exit
+    # order was read to have sold at a price not past entry; it stands for the lifecycle and is
+    # kept in the lifecycle JSON, like ``trigger_cause``. The other two are this process's own:
+    # the shares each exit order was read to have sold past entry, by client order id, and the
+    # shares the ladder set out to sell (0: it has sent no order).
+    close_loss_seen: bool = False
+    close_gain_fills: dict[str, Decimal] = field(default_factory=dict)
+    close_qty_due: Decimal = Decimal("0")
     gain_protect_counted: bool = False
     strategy_assignment: PaperLaneEntryPlan | None = None
     entry_origin: str = ""
@@ -3906,69 +3916,130 @@ class Guard:
         return None
 
     def is_exit_in_profit(self, exit_price: Decimal | None = None) -> bool:
-        """True when one reference price is strictly past entry and the exit is no adverse cut.
+        """True when the exit is no adverse cut and is strictly past entry.
 
         ``exit_price`` decides when given: the print, mark or retained breach price the caller
-        acts on, which is an observation and not a guaranteed fill. Without one the stop leg's
-        average fill decides, else the stop. The stop alone never makes a gain of a
-        ``STOP_BREACH``; the stop leg's fill does, unless the exit ladder sold shares as well.
+        acts on, which is an observation and not a guaranteed fill. Without one the question is
+        how the position closed (``_closed_in_profit``).
 
         The lock tier proves nothing: tick rounding or the behind-market rule can leave a
         tier >= 1 stop at or behind entry. A missing, non-finite or non-positive entry or price
         is never profit.
         """
-        if self.adverse_below_entry_cut or self.trigger_cause == "ADVERSE_BELOW_ENTRY_CUT":
-            return False
+        if exit_price is None:
+            return self._closed_in_profit()
+        return (
+            not self.adverse_below_entry_cut
+            and self.trigger_cause != "ADVERSE_BELOW_ENTRY_CUT"
+            and self._past_entry(exit_price)
+        )
+
+    def _past_entry(self, price: Any) -> bool:
         entry_px = self._reference_entry_price()
-        if exit_price is not None:
-            ref = _parse_positive_decimal(exit_price)
-        else:
-            ref = _parse_positive_decimal(getattr(self.child, "filled_avg_price", None))
-            if self.trigger_cause == "STOP_BREACH" and (
-                ref is None or self.last_exit_submit_mono > 0.0
-            ):
-                return False
-            if ref is None:
-                ref = _parse_positive_decimal(self.stop)
+        ref = _parse_positive_decimal(price)
         if entry_px is None or ref is None:
             return False
         return (self.side == "LONG" and ref > entry_px) or (self.side == "SHORT" and ref < entry_px)
 
-    def _note_losing_exit(self, price: Decimal | None) -> None:
-        """Make the cause ``STOP_BREACH`` where an exit price contradicts a gain.
+    def _closed_in_profit(self, stop_leg: Any = None) -> bool:
+        """Whether what is known of the fills shows that the whole position closed past entry.
 
-        Without this a gain cause, or a stop that locks a gain, would give a losing close the
-        winner cooldown. Any other cause stands: it already gets the loser cooldown.
+        ``stop_leg`` is a newer read of the stop leg than the guard's own. One losing fill, of
+        an exit order or of the stop leg, makes the close a loss.
+
+        Once the guard was triggered or its ladder has sent an order, the stop proves nothing:
+        the close is a gain only if the exit orders were read to have sold, past entry, every
+        share the ladder set out to sell. An order whose fill was not read, a restart since it
+        was sent and shares sold by anything else leave it unproven, which is no gain. The one
+        exception is an entry whose own stop leg reads ``filled``: the ladder sends nothing
+        after that, so the stop leg closed the position.
+
+        Then, and on a guard that was never triggered, the stop leg's average fill decides, else
+        the stop. The stop alone never makes a gain of a ``STOP_BREACH``; the stop leg's fill
+        does, unless an exit order of the harness was sent as well.
         """
         if (
-            price is not None
-            and not self.is_exit_in_profit(price)
-            and (
-                self.trigger_cause == "FAST_SELL_GAIN_PROTECT" or self.is_exit_in_profit(self.stop)
-            )
+            self.close_loss_seen
+            or self.adverse_below_entry_cut
+            or self.trigger_cause == "ADVERSE_BELOW_ENTRY_CUT"
         ):
-            self.trigger_cause = "STOP_BREACH"
+            return False
+        leg_px = self._stop_leg_fill(stop_leg)
+        if leg_px is not None and not self._past_entry(leg_px):
+            return False
+        if self.triggered or self.close_qty_due > 0:
+            sold = sum(self.close_gain_fills.values(), Decimal("0"))
+            if 0 < self.close_qty_due <= sold:
+                return self._past_entry(self.stop)  # as the ledger compares it
+            if self._synthetic_parent or "filled" not in (
+                _order_status_text(stop_leg),
+                _order_status_text(self.child),
+            ):
+                return False
+        breach = self.trigger_cause == "STOP_BREACH"
+        if leg_px is not None:
+            return not (breach and self.last_exit_submit_mono > 0.0)
+        return not breach and self._past_entry(self.stop)
 
-    def _close_cause(self, default: str, stop_leg: Any = None) -> str:
-        """The cause to journal at the close. The durable cooldown takes ``STOP_BREACH`` as a loss.
-
-        The fill of the stop leg (of ``stop_leg``, a newer read, before the guard's own) corrects
-        the cause its breach print set, both ways, on the terms of ``is_exit_in_profit``. A loss
-        at the initial stop keeps its cause: only a ratcheted stop can read as a gain in the
-        ledger.
-        """
-        cause = self.trigger_cause or default
-        fill = _parse_positive_decimal(
+    def _stop_leg_fill(self, stop_leg: Any = None) -> Decimal | None:
+        """The average fill of ``stop_leg``, else the one on the guard's own stop leg."""
+        return _parse_positive_decimal(
             getattr(stop_leg, "filled_avg_price", None)
         ) or _parse_positive_decimal(getattr(self.child, "filled_avg_price", None))
-        if fill is None or cause == "ADVERSE_BELOW_ENTRY_CUT":
+
+    def _note_exit_fill(self, client_id: str, order: Any) -> bool:
+        """Keep what a read of an exit order, working or ended, shows it sold; True if it sold.
+
+        A fill that is not past entry is a loss for good. One that is counts by its shares.
+        """
+        px = _parse_positive_decimal(getattr(order, "filled_avg_price", None))
+        if px is None:
+            return False
+        if self.is_exit_in_profit(px):
+            qty = _parse_positive_decimal(getattr(order, "filled_qty", None))
+            self.close_gain_fills[client_id] = qty or Decimal("0")
+        else:
+            self._note_losing_exit(px, filled=True)
+        return True
+
+    def _note_losing_exit(self, price: Decimal, *, filled: bool = False) -> None:
+        """Keep what an exit price that is not past entry says, in the ledger as well.
+
+        A gain cause, or a stop that locks a gain, becomes ``STOP_BREACH``; any other cause
+        stands. A losing fill (``filled``) also sets ``close_loss_seen``, whatever the stop is.
+        """
+        if self.is_exit_in_profit(price):
+            return
+        before = (self.trigger_cause, self.close_loss_seen)
+        self.close_loss_seen = self.close_loss_seen or filled
+        if self.trigger_cause == "FAST_SELL_GAIN_PROTECT" or self.is_exit_in_profit(self.stop):
+            self.trigger_cause = "STOP_BREACH"
+        if before == (self.trigger_cause, self.close_loss_seen):
+            return
+        try:
+            self.save()
+        except (duckdb.Error, OSError) as exc:
+            # A storage fault may never hold up the exit. The guard keeps what it saw.
+            self._note_protection_fault("EXIT_LOSS_SAVE_FAILED", exc, record_only=True)
+
+    def _close_cause(self, default: str, stop_leg: Any = None) -> str:
+        """The cause to journal at the close, corrected by what is known of the fills.
+
+        ``stop_leg`` as in ``_closed_in_profit``. A gain cause that is not proven becomes
+        ``STOP_BREACH``, and a ``STOP_BREACH`` that closed at a gain after all becomes
+        ``default``. A losing fill of the stop leg makes the cause ``STOP_BREACH`` too, except
+        at the initial stop: only a ratcheted stop can read as a gain in the ledger.
+        """
+        cause = self.trigger_cause or default
+        if cause == "ADVERSE_BELOW_ENTRY_CUT":
             return cause
-        if not self.is_exit_in_profit(fill):
-            gain_claimed = cause == "FAST_SELL_GAIN_PROTECT" or self.stop != self.initial
-            return "STOP_BREACH" if gain_claimed else cause
-        if cause == "STOP_BREACH" and self.last_exit_submit_mono <= 0.0:
-            return default
-        return cause
+        if self._closed_in_profit(stop_leg):
+            return default if cause == "STOP_BREACH" else cause
+        leg_px = self._stop_leg_fill(stop_leg)
+        lost_at_ratchet = (
+            leg_px is not None and not self._past_entry(leg_px) and self.stop != self.initial
+        )
+        return "STOP_BREACH" if cause == "FAST_SELL_GAIN_PROTECT" or lost_at_ratchet else cause
 
     def exit_reads_rank(self, session: str, now_mono: float | None = None) -> int:
         """The class of this guard's ladder reads, 1 to 3 (see EXIT_WORKING_READ_MAX_AGE_SECS).
@@ -4777,6 +4848,8 @@ class Guard:
             and not self.deferred_residual_exit
             and self.pyramid_pending_cid is None
             and self.paper_oco_legacy_id is None
+            and not self.trigger_cause
+            and not self.close_loss_seen
         ):
             return None
         payload: dict[str, Any] = {
@@ -4793,6 +4866,10 @@ class Guard:
             "peak_reverse_armed": bool(self.peak_reverse_armed),
             "reconcile_context": self.reconcile_context,
         }
+        if self.trigger_cause:
+            payload["trigger_cause"] = self.trigger_cause
+        if self.close_loss_seen:
+            payload["close_loss_seen"] = True
         if self.restart_exit_only and self.reverse_flatten and not self.is_regt_trim_flatten:
             payload["restart_exit_only"] = True
         if self.is_regt_trim_flatten:
@@ -4857,6 +4934,10 @@ class Guard:
             self.regime_flip_flatten = True
             if self.triggered and parsed.get("regime_trigger"):
                 self.trigger_cause = "REVERSE_FLATTEN"
+        # The cause as last saved, a later downgrade included, outranks the two derived above.
+        if parsed.get("trigger_cause"):
+            self.trigger_cause = str(parsed["trigger_cause"])
+        self.close_loss_seen = self.close_loss_seen or parsed.get("close_loss_seen") is True
         if live:
             # The matching in-memory guard, if any, supplies reverse authority on a rebuild.
             self.restart_exit_only = self.triggered or self.reverse_flatten
@@ -9286,12 +9367,13 @@ class Guard:
                         self.deferred_breach_child_id = None
                         self.deferred_breach_ts = self.last_trade_ts or now_utc
                         self.deferred_breach_price = price
-                prev_cause = self.trigger_cause
-                if fast_sell_gain_protect and prev_cause != "STOP_BREACH":
-                    self.trigger_cause = "FAST_SELL_GAIN_PROTECT"
-                elif breached:
+                if breached and not fast_sell_gain_protect:
                     self._note_losing_exit(price)
-                if self.trigger_cause != prev_cause:
+                elif fast_sell_gain_protect and self.trigger_cause not in (
+                    "FAST_SELL_GAIN_PROTECT",
+                    "STOP_BREACH",
+                ):
+                    self.trigger_cause = "FAST_SELL_GAIN_PROTECT"
                     self.save()
                 return  # The broker owns this trigger.
         if self.regime_flip_flatten and self.trigger_cause == "REVERSE_FLATTEN" and breached:
@@ -9393,6 +9475,8 @@ class Guard:
         fallback_cause = self._close_cause("NATIVE_STOP_OR_EXTERNAL_CLOSE")
         with open_bounded_duckdb(self.lane.duckdb_path) as db:
             _ensure_entry_decisions_table(db)
+            if not self._closed_in_profit():
+                _save_no_gain_verdict(db, self.client_id)
             db.execute(
                 "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
                 "active_stop=?, close_cause=coalesce(close_cause, ?) "
@@ -9851,6 +9935,8 @@ class Guard:
                 str(getattr(raw_exit_status, "value", raw_exit_status) or "").strip().lower()
             )
             self.note_order_read(existing, key=exit_client_id)
+            # Before any return below: a working order can have sold shares already.
+            self._note_exit_fill(exit_client_id, existing)
             # Item 835: what this run's reads have shown of the exit orders so far. A rung read
             # as working puts the guard's later reads in the third class; once the rung that
             # worked is read as ended and none works, they are first class again.
@@ -9931,9 +10017,6 @@ class Guard:
                 return
             # A spent order (filled in part, cancelled, expired or rejected) is history: what
             # is still held comes from the position below, never from summing these fills.
-            self._note_losing_exit(
-                _parse_positive_decimal(getattr(existing, "filled_avg_price", None))
-            )
             rejected += int(exit_status == "rejected")
             attempt += 1
         else:
@@ -10263,6 +10346,11 @@ class Guard:
             exit_record_price = float(limit)
         try:
             self._take_exit_order_slot("the submit of its exit order")
+            # Before the submit, whose answer can be lost: every whole share held is now to be
+            # accounted for by a read of an exit order.
+            self.close_qty_due = max(
+                self.close_qty_due, sum(self.close_gain_fills.values(), Decimal("0")) + whole
+            )
             submitted_exit = self.lane.broker_submit(exit_req, intent="PROTECTIVE")
         except APIError as exc:
             status_code = exc.status_code
@@ -10341,9 +10429,8 @@ class Guard:
             )
             self.lane.supervised_stops[parent_id] = trig_sup
             persist_supervised_stop_duckdb(self.lane.duckdb_path, trig_sup)
-        self._note_losing_exit(
-            _parse_positive_decimal(getattr(submitted_exit, "filled_avg_price", None)) or price
-        )
+        if not self._note_exit_fill(exit_client_id, submitted_exit):
+            self._note_losing_exit(price)
         if self.trigger_cause == "FAST_SELL_GAIN_PROTECT":
             if not self.gain_protect_counted:
                 self.gain_protect_counted = True
@@ -18721,6 +18808,9 @@ def _merge_guard_runtime_state(
     guard.regime_flip_since = prev.regime_flip_since
     guard.regime_flip_flatten = bool(prev.regime_flip_flatten)
     guard.trigger_cause = prev.trigger_cause
+    guard.close_loss_seen = guard.close_loss_seen or prev.close_loss_seen
+    guard.close_gain_fills = dict(prev.close_gain_fills)
+    guard.close_qty_due = prev.close_qty_due
     if not guard.entry_origin and prev.entry_origin:
         guard.entry_origin = prev.entry_origin
     guard.adverse_below_entry_ticks = max(
@@ -18792,6 +18882,8 @@ def _close_flipped_lifecycle(
             if exc.status_code not in (404, 422):
                 raise
     with open_bounded_duckdb(lane.duckdb_path) as db:
+        if not _saved_close_verdict(db, cid, "SIDE_FLIP_REBUILD")[1]:
+            _save_no_gain_verdict(db, cid)
         db.execute(
             "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
             "close_cause=coalesce(close_cause, ?) WHERE client_order_id=?",
@@ -18819,18 +18911,22 @@ def _close_flat_entry_decision(
     """Close flat entry decision in DuckDB while preserving trigger cause & active stop.
 
     ``rebuilt`` is the guard a rebuild has just read from the broker: its stop leg can show the
-    fill that the running guard has not seen, or that no running guard is left to see.
+    fill that the running guard has not seen, or that no running guard is left to see. With
+    neither guard the exit state saved on the row decides.
     """
     prev_guard_row = prev_map.get(sym)
     same_cid_prev = prev_guard_row is not None and prev_guard_row.client_id == cid
     cause_guard = prev_guard_row if same_cid_prev else rebuilt
-    prev_cause = (
-        cause_guard._close_cause(default_cause, rebuilt.child if rebuilt is not None else None)
-        if cause_guard is not None
-        else default_cause
-    )
     prev_stop_f = float(prev_guard_row.stop) if same_cid_prev else None
     with open_bounded_duckdb(lane.duckdb_path) as db:
+        if cause_guard is not None:
+            stop_leg = rebuilt.child if rebuilt is not None else None
+            prev_cause = cause_guard._close_cause(default_cause, stop_leg)
+            in_profit = cause_guard._closed_in_profit(stop_leg)
+        else:
+            prev_cause, in_profit = _saved_close_verdict(db, cid, default_cause)
+        if not in_profit:
+            _save_no_gain_verdict(db, cid)
         db.execute(
             "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
             "active_stop=coalesce(?, active_stop), "
@@ -18838,6 +18934,45 @@ def _close_flat_entry_decision(
             "WHERE client_order_id=?",
             [prev_stop_f, prev_cause, cid],
         )
+
+
+def _save_no_gain_verdict(db: duckdb.DuckDBPyConnection, cid: str) -> None:
+    """Keep in the lifecycle JSON that the close about to be written is no gain.
+
+    The durable re-entry cooldown reads it first: its own comparison of the stop with the
+    decision price sees neither a losing fill nor one that was never read. Written before the
+    close, so that no closed row lacks it.
+    """
+    db.execute(
+        "UPDATE paper_entry_decisions SET reconcile_reverse_state=json_merge_patch("
+        "coalesce(try_cast(reconcile_reverse_state AS JSON), '{}'), ?) "
+        "WHERE client_order_id=? AND closed_at IS NULL",
+        [json.dumps({"exit_in_profit": False}), cid],
+    )
+
+
+def _saved_close_verdict(
+    db: duckdb.DuckDBPyConnection, cid: str, default_cause: str
+) -> tuple[str, bool]:
+    """``(close cause, may be a gain)`` of a row that is closed with no guard to ask.
+
+    No fill of such a row is known. If its exit was triggered or a loss was saved it is no gain.
+    Otherwise the ledger's comparison of its stop decides, under ``default_cause``: a saved gain
+    cause that no fill proves does not shorten the cooldown.
+    """
+    row = db.execute(
+        "SELECT exit_triggered, "
+        "json_extract_string(try_cast(reconcile_reverse_state AS JSON), '$.trigger_cause'), "
+        "json_extract_string(try_cast(reconcile_reverse_state AS JSON), '$.close_loss_seen') "
+        "FROM paper_entry_decisions WHERE client_order_id=?",
+        [cid],
+    ).fetchone()
+    triggered, saved_cause, loss_seen = row or (None, None, None)
+    if not (triggered or loss_seen or saved_cause in _LOSS_CLOSE_CAUSES):
+        return default_cause, True
+    if saved_cause == "FAST_SELL_GAIN_PROTECT":
+        return "STOP_BREACH", False
+    return saved_cause or default_cause, False
 
 
 def _broker_read_completeness(
@@ -26427,21 +26562,27 @@ def run_execution(
                 )
                 loser_cutoff = now_cd - timedelta(seconds=loser_secs)
                 recent_closed_rows = db.execute(
-                    "SELECT closed_at, decision_price, active_stop, close_cause, entry_qty "
+                    "SELECT closed_at, decision_price, active_stop, close_cause, entry_qty, "
+                    "json_extract_string(try_cast(reconcile_reverse_state AS JSON), "
+                    "'$.exit_in_profit') "
                     "FROM paper_entry_decisions WHERE symbol=? AND side=? "
                     "AND closed_at>? "
                     "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?))",
                     [sym, side, loser_cutoff, _ENTRY_REJECT_CAUSE_PREFIX],
                 ).fetchall()
-                for c_ts, c_dec_px, c_act_stop, c_cause, c_qty in recent_closed_rows:
+                for c_ts, c_dec_px, c_act_stop, c_cause, c_qty, c_gain in recent_closed_rows:
                     if isinstance(c_ts, datetime):
                         c_dt = c_ts if c_ts.tzinfo is not None else c_ts.replace(tzinfo=UTC)
                     else:
                         c_dt = now_cd
                     row_in_profit = False
-                    # A cause that records a loss outranks a stop that had locked a gain.
-                    if c_cause not in ("ADVERSE_BELOW_ENTRY_CUT", "STOP_BREACH") and (
-                        c_dec_px is not None and c_act_stop is not None
+                    # What the close recorded outranks a stop that had locked a gain, and one
+                    # that reads as a gain only against the decision price, not the fill.
+                    if (
+                        c_gain != "false"
+                        and c_cause not in _LOSS_CLOSE_CAUSES
+                        and c_dec_px is not None
+                        and c_act_stop is not None
                     ):
                         try:
                             dec_d, stop_d = Decimal(str(c_dec_px)), Decimal(str(c_act_stop))
