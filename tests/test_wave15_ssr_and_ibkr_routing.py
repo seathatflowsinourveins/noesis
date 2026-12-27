@@ -430,8 +430,9 @@ def test_pretrade_ssr_short_gate_sim_parity_and_inverse_hedge_routing(tmp_path: 
 def test_ibkr_post_dec6_smart_overnight_entries_and_exits_and_1053_1c_docstring() -> None:
     """Post-Dec-6 IBKR OVERNIGHT uses SMART + outsideRth=True for both entries and exits."""
     doc = ibkr_submitter.__doc__ or ""
-    assert IBKR_GATEWAY_TARGET_VERSION == "10.53.1c"
-    assert "10.53.1c" in doc
+    assert IBKR_GATEWAY_TARGET_VERSION == "10.54.1b"
+    assert "10.53.1c" in doc  # historical Dec 6 verification build
+    assert IBKR_GATEWAY_TARGET_VERSION in doc
     assert "10.53.1b" not in doc
 
     caps = inspect_nautilus_ibkr_capabilities()
