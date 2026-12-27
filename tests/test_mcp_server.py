@@ -1350,6 +1350,24 @@ def _fail_no_arb_check(check: str) -> Any:
             "right_wing_asymptotic_ok",
         )
     ],
+    ids=[
+        "missing-symbol-open-interest-date",
+        "missing-symbol-greeks-model",
+        "missing-conventions-greeks-model",
+        "unexpected-sign-convention",
+        "unexpected-gex-unit",
+        "unexpected-schema-version",
+        "live-execution-enabled-true",
+        "contracts-included-string",
+        "butterfly-ok-non-boolean",
+        "empty-symbols-list",
+        "entitlement-false",
+        "source-class-licensed-vendor",
+        "no-arb-put-call-parity-false",
+        "no-arb-butterfly-false",
+        "no-arb-calendar-false",
+        "no-arb-right-wing-asymptotic-false",
+    ],
 )
 def test_readonly_options_synthetic_negative_controls_return_empty_symbols(
     tmp_path: Path, mutate: Any, status: str, reason: str
