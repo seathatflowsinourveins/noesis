@@ -3790,9 +3790,25 @@ def test_wave1a_round13_feed_partition_and_corrupt_ledger_cleanup(
             "right_censored INTEGER NOT NULL DEFAULT 0, "
             "last_graded_at_utc TEXT, outcome_json TEXT) STRICT"
         )
+        legacy_payload = {
+            "case_id": "case_legacy",
+            "mode": "prospective_paper",
+            "feed": "offline_synthetic",
+            "symbol": "NVDA",
+            "side": "LONG",
+            "alert_ts_utc": sip_start.isoformat(),
+            "entry_price": "100.0",
+            daemon_mod.SCAN_CODE_DIGEST_FIELD: "a" * 64,
+        }
         con.execute(
             "INSERT INTO alerts(identity, emitted, feed, pool, payload) VALUES (?, ?, ?, ?, ?)",
-            ("id_legacy", sip_start.isoformat(), "offline_synthetic", "daemon", "{}"),
+            (
+                "id_legacy",
+                sip_start.isoformat(),
+                "offline_synthetic",
+                daemon_mod.ALERT_LEDGER_POOL,
+                json.dumps(legacy_payload),
+            ),
         )
         con.execute(
             "INSERT INTO alert_grading_queue(case_id, identity, mode, symbol, alert_ts_utc, "
@@ -3858,6 +3874,7 @@ def test_wave1a_round13_feed_partition_and_corrupt_ledger_cleanup(
     assert rc_corrupt == 2
     assert not prev_manifest.exists()
     err_corrupt = json.loads(cap_corrupt.err.strip().splitlines()[-1])
+    assert err_corrupt["stage"] == "fetch"
     assert err_corrupt["state"] == "DATA_ERROR"
     assert err_corrupt["reason"] == "alert_ledger_unavailable"
     assert err_corrupt["manifest_published"] is False
@@ -4113,7 +4130,8 @@ def test_wave1a_round14_same_tick_cross_feed_and_corrupt_checkpoint_json(
         con.commit()
     with monkeypatch.context() as mp:
         mp.setattr(daemon_mod, "datetime", _ClockSame)
-        mp.setattr(daemon_mod, "fetch_alpaca_sip_bars", lambda _s, **_kw: (syn_bars, same_sip_bars))
+        mp.setattr(daemon_mod, "fetch_alpaca_sip_bars", _reject_sip_fetch)
+        mp.setattr(daemon_mod, "_fetch_pending_grading_sip_bars", _reject_sip_fetch)
         rc_bl = daemon_mod.main(
             [
                 "--once",
@@ -4129,9 +4147,14 @@ def test_wave1a_round14_same_tick_cross_feed_and_corrupt_checkpoint_json(
     assert rc_bl == 2
     assert not prev_m_ledger.exists()
     err_bl = json.loads(cap_bl.err.strip().splitlines()[-1])
-    assert err_bl["stage"] == "run_once"
-    assert err_bl["error_type"] == "RuntimeError"
+    assert err_bl["stage"] == "fetch"
+    assert err_bl["reason"] == "alert_ledger_unavailable"
+    assert err_bl["error_type"] == "AlpacaSipBarsError"
     assert err_bl["manifest_published"] is False
+
+
+def _reject_sip_fetch(*_args: Any, **_kwargs: Any) -> None:
+    pytest.fail("corrupt alert ledger authorized a SIP request")
 
 
 def test_wave1a_round15_strict_ledger_boundary_validation(
@@ -4198,11 +4221,13 @@ def test_wave1a_round15_strict_ledger_boundary_validation(
             out_dir / daemon_mod.ALERT_LEDGER_FILENAME,
         )
 
-    def _assert_main_fails_closed_and_unlinks(out_dir: Path, prev_manifest: Path) -> dict[str, Any]:
+    def _assert_main_fails_closed_and_unlinks(out_dir: Path, prev_manifest: Path) -> None:
         assert prev_manifest.exists()
         with monkeypatch.context() as mp:
             mp.setattr(daemon_mod, "datetime", _Clock)
-            mp.setattr(daemon_mod, "fetch_alpaca_sip_bars", lambda _s, **_kw: (syn_bars, sip_bars))
+            mp.setattr(daemon_mod, "fetch_alpaca_sip_bars", _reject_sip_fetch)
+            mp.setattr(daemon_mod, "_fetch_pending_grading_sip_bars", _reject_sip_fetch)
+            mp.setattr(daemon_mod, "fetch_alpaca_sip_nbbo_quotes", _reject_sip_fetch)
             rc = daemon_mod.main(
                 [
                     "--once",
@@ -4219,7 +4244,10 @@ def test_wave1a_round15_strict_ledger_boundary_validation(
         assert not prev_manifest.exists()
         err_doc = json.loads(cap.err.strip().splitlines()[-1])
         assert err_doc["manifest_published"] is False
-        return err_doc
+        assert err_doc["stage"] == "fetch"
+        assert err_doc["reason"] == "alert_ledger_unavailable"
+        assert err_doc["error_type"] == "AlpacaSipBarsError"
+        assert err_doc["exit_code"] == 2
 
     # 1-3. Corrupt alert_horizon_outcomes: GRADED with 'NaN', 'Infinity', or NULL fwd_bps.
     for label, bad_bps in (("nan", "NaN"), ("inf", "Infinity"), ("null", None)):
@@ -4232,27 +4260,30 @@ def test_wave1a_round15_strict_ledger_boundary_validation(
                 (cid, bad_bps, eval_now.isoformat()),
             )
             con.commit()
-        err = _assert_main_fails_closed_and_unlinks(d, pm)
-        assert err["stage"] == "run_once"
-        assert err["error_type"] == "RuntimeError"
+        _assert_main_fails_closed_and_unlinks(d, pm)
 
     # 4. Corrupt alerts.payload with non-finite float 1e999.
     d4, pm4, ldb4 = _seed_clean_dir("bad_payload_inf")
     with sqlite3.connect(ldb4) as con:
         con.execute("UPDATE alerts SET payload = ?", ('{"x": 1e999}',))
         con.commit()
-    err4 = _assert_main_fails_closed_and_unlinks(d4, pm4)
-    assert err4["stage"] == "run_once"
-    assert err4["error_type"] == "RuntimeError"
+    _assert_main_fails_closed_and_unlinks(d4, pm4)
 
     # 5. Corrupt overflow timestamp 0001-01-01T00:00:00+01:00 in alert_grading_queue.
     d5, pm5, ldb5 = _seed_clean_dir("bad_overflow_ts")
     with sqlite3.connect(ldb5) as con:
         con.execute("UPDATE alert_grading_queue SET alert_ts_utc = '0001-01-01T00:00:00+01:00'")
         con.commit()
-    err5 = _assert_main_fails_closed_and_unlinks(d5, pm5)
-    assert err5["stage"] == "fetch"
-    assert err5["reason"] == "alert_ledger_unavailable"
+    _assert_main_fails_closed_and_unlinks(d5, pm5)
+
+    # Even rows marked fully graded must be reconciled before pending-symbol discovery.
+    d_flags, pm_flags, ldb_flags = _seed_clean_dir("missing_committed_horizons")
+    with sqlite3.connect(ldb_flags) as con:
+        con.execute(
+            "UPDATE alert_grading_queue SET horizon_5m_graded=1, "
+            "horizon_15m_graded=1, horizon_60m_graded=1"
+        )
+    _assert_main_fails_closed_and_unlinks(d_flags, pm_flags)
 
     # 6. Direct ledger unit check: empty outcome_json '' or non-dict {"horizons": []} fails closed
     # instead of silently replacing previously recorded horizon metadata.
@@ -5701,6 +5732,53 @@ def test_wave1a_round23_after_hours_lower_bound_and_persisted_maturity(
         con.commit()
     with pytest.raises(RuntimeError, match="< maturity"):
         ledger2.summarize_committed_outcomes(mode="prospective_paper", feed="alpaca_sip")
+
+    # A legacy post-close grade stays on disk but cannot authorize more grading or SIP calls.
+    ledger = AppendOnlyAlertLedger(tmp_path / "early_close.sqlite3")
+    eve = datetime(2026, 12, 24, 18, 5, tzinfo=UTC)
+    legacy = rth_ev.model_copy(update={"case_id": "legacy", "alert_ts_utc": eve})
+    holiday = ah_ev.model_copy(update={"case_id": "holiday", "alert_ts_utc": eve.replace(day=25)})
+    ledger.append_alerts(
+        records=[(legacy, {}), (holiday, {})],
+        mode="prospective_paper",
+        feed="alpaca_sip",
+        scan_code_digest="a" * 64,
+        emitted_at_utc=holiday.alert_ts_utc,
+    )
+    old_close = eve.replace(hour=21, minute=0)
+    old_grade = out_4m_bar.model_copy(
+        update={
+            "case_id": legacy.case_id,
+            "alert_ts_utc": eve,
+            "rth_close_utc": old_close,
+            "fwd_5m_bar_ts_utc": eve + timedelta(minutes=5),
+        }
+    )
+    with monkeypatch.context() as mp:
+        # Reproduce the old writer's cutoff only while seeding the database.
+        mp.setattr(daemon_mod, "compute_et_rth_close_utc", lambda _ts: old_close)
+        assert (
+            ledger.record_graded_outcomes_detailed(
+                [old_grade], graded_at_utc=eve + timedelta(minutes=5), feed="alpaca_sip"
+            )[0]
+            == 1
+        )
+    summary = ledger.summarize_committed_outcomes(mode="prospective_paper", feed="alpaca_sip")
+    assert summary.n_total == 2 and summary.horizon_5m.n_graded == 0
+    assert summary.n_horizon_shortfall == 0
+    assert ledger.list_pending_symbols_and_earliest_ts(
+        mode="prospective_paper", feed="alpaca_sip"
+    ) == ((), None)
+    assert ledger.load_mature_alerts_for_grading(
+        mode="prospective_paper", feed="alpaca_sip", eval_now_utc=eve.replace(day=31)
+    ) == ([], 0, 2)
+    with sqlite3.connect(ledger.db_path) as con:
+        assert con.execute("SELECT case_id, horizon FROM alert_horizon_outcomes").fetchall() == [
+            ("legacy", "5m")
+        ]
+        con.execute("UPDATE alert_grading_queue SET horizon_5m_graded=0 WHERE case_id='legacy'")
+    with pytest.raises(RuntimeError, match="horizon flag mismatch"):
+        ledger.list_pending_symbols_and_earliest_ts(mode="prospective_paper", feed="alpaca_sip")
 
 
 def test_pr398_codex_threads_reversal_disarmed_replay_spread_and_multiday_recovery(
