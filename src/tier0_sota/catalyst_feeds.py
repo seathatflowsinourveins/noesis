@@ -882,7 +882,11 @@ _REQUIRED = {
 # https://www.sec.gov/submit-filings/filer-support-resources/how-do-i-guides/determine-status-my-filing
 # A schedule from a feed without this column still uses acceptance, but such a feed cannot produce
 # the filing population that causal promotion evidence needs (`build_edgar_filing_population`).
-_CLOCKS = ("known_at_ns", "accepted", "accepted_at_utc", "disseminated_at_utc")
+# In a feed that has it, every clock must name its time zone, repeated acceptance columns must agree
+# and no filing date may follow the release: otherwise the schedule and the population could date
+# the same filing differently.
+_ACCEPTANCE_COPIES = ("accepted_at_utc", "acceptanceDateTime")
+_CLOCKS = ("known_at_ns", "accepted", *_ACCEPTANCE_COPIES, "disseminated_at_utc")
 _PLANS = ("target_date_utc", "scheduled_date_utc")
 _IPO_DATES = ("debut_date", "lockup_expiry_date")
 _DAYS = ("filed", "filing_date", "date", "observation_date", "vintage_date", *_IPO_DATES)
@@ -913,6 +917,17 @@ _NUMBERS = {
 _FLAGS = {"withdrawn", "binary_risk_flag"}
 
 
+def _lossless_cik(raw: pl.Expr, dtype: pl.DataType) -> pl.Expr:
+    """A CIK is a positive number of at most ten digits. Nothing is rounded or cast into one."""
+    if dtype == pl.String:
+        raw = pl.when(raw.str.contains(r"^[0-9]{1,10}$")).then(raw)
+    cik = raw.cast(pl.Int64, strict=False)
+    valid = cik.is_between(1, 9_999_999_999)
+    if dtype.is_float():
+        valid &= raw == cik
+    return pl.when(valid).then(cik)
+
+
 def _typed_inputs(lf: pl.LazyFrame, source: str, schema: pl.Schema) -> pl.LazyFrame:
     """Convert only the fields used by this source. Time fields need the original precision."""
     fields = set(_REQUIRED[source].split()) | set(_OPTIONAL.get(source, "").split())
@@ -934,7 +949,9 @@ def _typed_inputs(lf: pl.LazyFrame, source: str, schema: pl.Schema) -> pl.LazyFr
             elif dtype == pl.String:
                 raw = raw.str.strip_chars()
             if name in _INTS:
-                columns[name] = raw.cast(pl.Int64, strict=False)
+                columns[name] = (
+                    _lossless_cik(raw, dtype) if name == "cik" else raw.cast(pl.Int64, strict=False)
+                )
                 if name == "cik":
                     columns["_cik_error"] = pl.when(
                         raw.is_not_null() & columns[name].is_null()
@@ -971,7 +988,7 @@ def _schema_problem(source: str, schema: pl.Schema) -> str | None:
         elif name in (*_CLOCKS, *_DAYS, *_PLANS):
             if dtype.is_integer() and name in (
                 "accepted",
-                "accepted_at_utc",
+                *_ACCEPTANCE_COPIES,
                 "disseminated_at_utc",
                 "date",
                 "filed",
@@ -988,8 +1005,13 @@ def _schema_problem(source: str, schema: pl.Schema) -> str | None:
     return None
 
 
-def _instant(name: str, dtype: pl.DataType) -> pl.Expr:
-    return _polars_sec_accepted_utc_expr(dtype, allow_naive_utc=True, column=name).dt.epoch("ns")
+def _instant(name: str, dtype: pl.DataType, *, zoned: bool = False) -> pl.Expr:
+    """Parse one instant. `zoned` refuses values whose time zone would have to be assumed."""
+    ns = _polars_sec_accepted_utc_expr(dtype, allow_naive_utc=not zoned, column=name).dt.epoch("ns")
+    # SEC documents its 14-digit acceptance stamp as Eastern time, but no such form for release.
+    if zoned and name == "disseminated_at_utc" and dtype == pl.String:
+        ns = pl.when(~pl.col(name).str.strip_chars().str.contains(_PL_SEC14_RE)).then(ns)
+    return ns
 
 
 def _day(name: str, dtype: pl.DataType, ns: pl.Expr) -> pl.Expr:
@@ -1010,6 +1032,8 @@ def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> p
     schema = lf.collect_schema()
     clocks: list[pl.Expr] = []
     accepted_ns: pl.Expr | None = None
+    public_ns: pl.Expr | None = None
+    zoned = "disseminated_at_utc" in schema
     errors: list[pl.Expr] = []
     normalized: dict[str, pl.Expr] = {}
     for name in (*_CLOCKS, *_DAYS, *_PLANS):
@@ -1025,16 +1049,16 @@ def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> p
         elif dtype.is_integer() and name not in _CLOCKS:
             ns = pl.lit(None, dtype=pl.Int64)
         else:
-            ns = _instant(name, dtype)
+            ns = _instant(name, dtype, zoned=zoned and name in _CLOCKS)
         if dtype == pl.String:
             alias = f"_parsed_{name}"
             lf = lf.with_columns(ns.alias(alias))
             ns = pl.col(alias)
-        # ISO text cannot substitute for the required integer clock, but it can
-        # still identify a sealed row that must never enter the error count.
+        # ISO text cannot substitute for the required integer clock, nor a naive time for a
+        # zoned one, but both can still identify a sealed row that must never enter the error count.
         observed = (
             pl.coalesce(ns, _instant(name, dtype))
-            if name == "known_at_ns" and dtype == pl.String
+            if (name == "known_at_ns" and dtype == pl.String) or (zoned and name in _CLOCKS)
             else ns
         )
         day = _day(name, dtype, observed)
@@ -1064,18 +1088,22 @@ def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> p
                 bad = ns.is_null()
                 if name == "accepted":
                     normalized["_accepted_ns"] = accepted_ns = ns
-                if name == "accepted_at_utc":
+                if name in _ACCEPTANCE_COPIES:
                     bad &= present
+                    if zoned and accepted_ns is not None:
+                        bad |= ns != accepted_ns
                 if name == "disseminated_at_utc":
                     # A feed that observes dissemination must have it for every row. A filing
                     # cannot become public before EDGAR accepted it.
-                    normalized["_public_ns"] = ns
+                    normalized["_public_ns"] = public_ns = ns
                     if accepted_ns is not None:
                         bad |= ns < accepted_ns
             else:
                 bad = day.is_null()
                 if name in ("filed", "filing_date"):
                     bad &= present
+                if public_ns is not None:
+                    bad |= day > pl.from_epoch(public_ns, time_unit="ns").dt.date()
                 # Preserve filing labels and main's treatment of integer bars.
                 if name != "filed" and not (name == "date" and dtype.is_integer()):
                     normalized[name] = day
@@ -1134,13 +1162,17 @@ def _ipo_plans(lf: pl.LazyFrame, default_lockup_days: int) -> pl.LazyFrame:
     )
 
 
-def _scan_filings(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> pl.LazyFrame:
+def _scan_filings(
+    lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool, *, all_forms: bool = False
+) -> pl.LazyFrame:
     schema = lf.collect_schema()
     lf = lf.with_columns(
         form=pl.col("form").str.strip_chars().str.to_uppercase(),
         items=pl.col("items") if schema.get("items") == pl.String else pl.lit(None, pl.String),
         filed=pl.col("filed") if "filed" in schema else pl.lit(""),
-    ).filter(pl.col("form").is_in(sorted(_EXPANDED_SEC_FORMS)))
+    )
+    if not all_forms:
+        lf = lf.filter(pl.col("form").is_in(sorted(_EXPANDED_SEC_FORMS)))
     lf = _schedule_rows(lf, as_of_ns, prewall_enforced)
     valid_items = pl.col("items").str.contains(
         r"^[\s,]*[1-9]\.[0-9]{2}(?:\s*,[\s,]*[1-9]\.[0-9]{2})*[\s,]*$"
@@ -1276,10 +1308,20 @@ def build_edgar_filing_population(
     """List every raw EDGAR filing of the universe's issuers that became public in a FIT window.
 
     The result is what an independent custodian seals; causal reconciliation compares decisions
-    with it. No form filter applies, and one filing that cannot be identified or placed in time
-    refuses the whole population, because its completeness could no longer be shown. A filing date
-    is not a clock: both `accepted` and the observed `disseminated_at_utc` are required.
+    with it. Rows are read exactly as the catalyst schedule reads them, but no form filter applies
+    and one filing that the schedule would drop, date differently or see in two versions refuses
+    the whole population, because its completeness could no longer be shown. A filing date is not a
+    clock: both `accepted` and the observed `disseminated_at_utc` are required.
+
+    Rows released after the window are removed first, by their clocks alone, so nothing else in a
+    sealed row can change this result. A row without a usable release time is removed only if it
+    was accepted after the window; otherwise it might belong inside, and it refuses the population.
     """
+    if not all(type(bound) is int and bound > 0 for bound in (window_start_ns, window_end_ns)):
+        raise ValueError(
+            "EDGAR population bounds must be positive integers, got "
+            f"{window_start_ns!r}, {window_end_ns!r}"
+        )
     if window_end_ns > PREWALL_FIT_MAX_UTC_NS:
         raise PreWallViolationError(
             f"EDGAR population window_end_ns ({window_end_ns}) reads past the FIT window "
@@ -1292,37 +1334,57 @@ def build_edgar_filing_population(
     )
     schema = lf.collect_schema()
     accession = "accession_number" if "accession_number" in schema else "accession_no"
-    needed = ("cik", "form", accession, "accepted", "disseminated_at_utc")
+    needed = ("cik", "form", "items", accession, "accepted", "disseminated_at_utc")
     if missing := [name for name in needed if name not in schema]:
         raise ValueError(f"EDGAR population needs column(s) {missing}")
+    if problem := _schema_problem("sec_filings", schema):
+        raise ValueError(f"EDGAR population cannot read column {problem!r} ({schema[problem]})")
 
-    def clock(name: str) -> pl.Expr:
-        parsed = _polars_sec_accepted_utc_expr(schema[name], allow_naive_utc=False, column=name)
-        return parsed.dt.epoch("ns")
-
+    released, accepted = (
+        _instant(name, schema[name], zoned=True) for name in ("disseminated_at_utc", "accepted")
+    )
+    after_window = (pl.coalesce(released, accepted) > window_end_ns).fill_null(False)
+    typed = _typed_inputs(lf.filter(~after_window), "sec_filings", schema)
     ciks = sorted({cik for cik in issuers.values() if cik is not None})
-    rows = lf.select(
-        accession_number=pl.col(accession).cast(pl.String).str.strip_chars(),
-        cik=pl.col("cik").cast(pl.Int64, strict=False),
-        form_type=pl.col("form").cast(pl.String).str.strip_chars().str.to_uppercase(),
-        accepted_at_ns=clock("accepted"),
-        disseminated_at_ns=clock("disseminated_at_utc"),
-    ).filter(pl.col("cik").is_null() | pl.col("cik").is_in(ciks))
-    unusable = pl.any_horizontal(pl.all().is_null()) | (
-        pl.col("disseminated_at_ns") < pl.col("accepted_at_ns")
+    ours = typed.filter(pl.col("cik").is_in(ciks))
+    scanned = _scan_filings(ours, window_end_ns, True, all_forms=True).with_columns(
+        accession_number=pl.col("accession_number").str.strip_chars(),
+        items=pl.col("items").str.extract_all(r"[^\s,]+").list.unique().list.sort().list.join(","),
     )
-    in_window = pl.col("disseminated_at_ns").is_between(window_start_ns, window_end_ns)
-    counts, filings = pl.collect_all(
-        [
-            rows.filter(unusable).select(pl.len()),
-            rows.filter(in_window).unique().sort("disseminated_at_ns", "accession_number", "cik"),
-        ]
+    unknown_cik, n_ours, rows = pl.collect_all(
+        [typed.select(pl.col("cik").is_null().sum()), ours.select(pl.len()), scanned]
     )
-    if n_bad := counts.item():
+    usable = rows.filter(
+        pl.col("_bad_column").is_null()
+        & (pl.col("accession_number").fill_null("") != "")
+        & (pl.col("form").fill_null("") != "")
+        # Any other clock after the release is an instant the schedule would have waited for.
+        & (pl.col("known_at_ns") == pl.col("_public_ns"))
+    )
+    # The reader leaves out rows whose clocks disagree about the window, so count from its input.
+    if n_bad := unknown_cik.item() + n_ours.item() - usable.height:
         raise ValueError(
-            f"{n_bad} EDGAR filing(s) lack an identity or a usable acceptance/dissemination "
-            "clock, so the population cannot be sealed as complete"
+            f"{n_bad} EDGAR filing(s) lack an identity, valid items or a usable "
+            "acceptance/dissemination clock, so the population cannot be sealed as complete"
         )
+    # One accession is one submission. Compare whole copies before any column is dropped.
+    submission = ("accession_number", "form", "items", "filed", "_accepted_ns", "_public_ns")
+    copies = usable.select(submission).unique()["accession_number"]
+    if conflicts := sorted(copies.filter(copies.is_duplicated()).unique()):
+        raise ValueError(f"EDGAR filing(s) have conflicting copies: {conflicts[:5]}")
+    filings = (
+        usable.filter(pl.col("_public_ns").is_between(window_start_ns, window_end_ns))
+        .select(
+            "accession_number",
+            "cik",
+            "items",
+            form_type="form",
+            accepted_at_ns="_accepted_ns",
+            disseminated_at_ns="_public_ns",
+        )
+        .unique()
+        .sort("disseminated_at_ns", "accession_number", "cik")
+    )
     return EdgarFilingPopulationV2.model_validate(
         {
             "schema_version": EDGAR_POPULATION_V2_SCHEMA,
@@ -1396,15 +1458,16 @@ def _sec_events(
     if want_syms is not None:
         sym_lf = sym_lf.filter(pl.col("symbol").is_in(sorted(want_syms)))
     fil_lf = tables["sec_filings"].lazy()
+    observed = "_public_ns" in tables["sec_filings"].columns
+    # A filing date bounds acceptance, not release: a filing can become public days after it.
     min_filed_iso = (
         (as_of_dt - timedelta(days=max(1, int(lookback_days)) + 2)).date().isoformat()
-        if lookback_days is not None
+        if lookback_days is not None and not observed
         else None
     )
     if min_filed_iso is not None:
         fil_lf = fil_lf.filter((pl.col("filed") == "") | (pl.col("filed") >= min_filed_iso))
     if min_known_ns is not None:
-        observed = "_public_ns" in tables["sec_filings"].columns
         fil_lf = fil_lf.filter(pl.col("_public_ns" if observed else "_accepted_ns") >= min_known_ns)
     joined = (
         fil_lf.join(sym_lf, on="cik", how="inner")

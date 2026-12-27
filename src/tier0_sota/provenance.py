@@ -3912,8 +3912,10 @@ class CausalProvenanceError(ValueError):
 
 
 class EdgarFilingIdentityV2(BaseModel):
-    """One raw EDGAR filing with both of its clocks.
+    """One raw EDGAR filing with both of its clocks and the content that a signal reads.
 
+    `form_type` and `items` decide the direction of a catalyst (8-K item 2.02 is LONG, 3.02 is
+    SHORT), so they belong to the sealed identity. `items` lists distinct sorted item numbers.
     `disseminated_at_ns` is when EDGAR made the filing public and is the only clock a decision is
     compared with. There is no filing-date field: EDGAR dates most submissions begun after 17:30 ET
     to the next business day, and a date cannot order a filing against an intraday decision.
@@ -3923,9 +3925,21 @@ class EdgarFilingIdentityV2(BaseModel):
 
     accession_number: str = Field(pattern=r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$")
     cik: PosInt
-    form_type: str = Field(min_length=1)
+    form_type: str = Field(pattern=r"^[^\sa-z]([^a-z]*[^\sa-z])?$")
+    items: str
     accepted_at_ns: PosInt
     disseminated_at_ns: PosInt
+
+    @model_validator(mode="after")
+    def _validate_items(self) -> EdgarFilingIdentityV2:
+        items = self.items.split(",") if self.items else []
+        if items != sorted(set(items)) or any(re.search(r"^$|\s", item) for item in items):
+            raise ValueError(f"{self.accession_number} items are not distinct and sorted")
+        if self.form_type in ("8-K", "8-K/A") and not (
+            items and all(re.fullmatch(r"[1-9]\.[0-9]{2}", item) for item in items)
+        ):
+            raise ValueError(f"{self.accession_number} is an 8-K without valid items")
+        return self
 
     @model_validator(mode="after")
     def _validate_clock_order(self) -> EdgarFilingIdentityV2:
@@ -3975,7 +3989,11 @@ class EdgarFilingPopulationV2(BaseModel):
 
 
 class CausalDecisionV2(BaseModel):
-    """One realized decision: its clocks, costed returns, and the filings known when it was made."""
+    """One realized decision: its clocks, fills, costed returns, and the filings known at the time.
+
+    Both returns are net returns on the entry notional of the same two average fill prices, so
+    each must equal the gross return less the manifest's pinned round-trip cost.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -3987,6 +4005,8 @@ class CausalDecisionV2(BaseModel):
     label_end_ts_ns: PosInt
     # End of the last training label behind the parameters in force; null when nothing was fitted.
     params_fit_end_ns: PosInt | None
+    entry_fill_price: str
+    exit_fill_price: str
     return_1x: float
     return_2x: float
     filings: list[EdgarFilingIdentityV2]
@@ -3995,6 +4015,18 @@ class CausalDecisionV2(BaseModel):
     @classmethod
     def _val_returns(cls, v: Any) -> float:
         return _require_finite_float_strict(v, field_name="causal return")
+
+    @field_validator("entry_fill_price", "exit_fill_price", mode="before")
+    @classmethod
+    def _val_fill_prices(cls, v: Any) -> str:
+        if Decimal(_require_decimal_str(v, field_name="fill price")) <= 0:
+            raise ValueError(f"fill prices must be positive, got {v}")
+        return v
+
+    @property
+    def gross_return(self) -> Decimal:
+        entry, exit_ = Decimal(self.entry_fill_price), Decimal(self.exit_fill_price)
+        return (exit_ - entry if self.leg == "LONG" else entry - exit_) / entry
 
     @model_validator(mode="after")
     def _validate_clocks(self) -> CausalDecisionV2:
@@ -4026,6 +4058,10 @@ class CausalDecisionLedgerV2(BaseModel):
         order = [(d.decision_ts_ns, d.decision_id) for d in self.decisions]
         if order != sorted(order) or len({d.decision_id for d in self.decisions}) != len(order):
             raise ValueError("decisions must have unique ids and be sorted by decision time")
+        # Positions are netted per symbol, so a repeated entry is one trade counted twice.
+        entries = {(d.strategy_id, d.leg, d.symbol, d.decision_ts_ns) for d in self.decisions}
+        if len(entries) != len(order):
+            raise ValueError("an arm enters the same symbol and direction twice at one instant")
         start, end = PROMOTION_WINDOW_BOUNDS_V2[self.window]
         for d in self.decisions:
             if d.decision_ts_ns < start or d.label_end_ts_ns > end:
@@ -4125,6 +4161,7 @@ def reconcile_edgar_population_v2(
         "edgar_population_sha256": trusted_edgar_population_sha256,
         "n_decisions": len(led.decisions),
         "n_sealed_filings": len(pop.filings),
+        "filing_lookback_ns": led.filing_lookback_ns,
         "filings_checked": checked,
     }
 
@@ -4151,6 +4188,7 @@ def evaluate_selected_leg_eligibility_v2(
 ) -> dict[str, Any]:
     """Decide eligibility from the selected strategy's own legs, windows, and cost panels.
 
+    This reads what the manifests claim; `build_causal_provenance_v2` checks the claims first.
     A v2 manifest is `promotion_eligible` when any arm passes, so that flag is necessary here but
     never sufficient. Promotion covers a whole strategy: LONG, SHORT and COMBINED must all be
     selected and must each pass at 1x and 2x costs in FIT and HOLDOUT. Another arm, an unselected
@@ -4202,11 +4240,14 @@ def evaluate_selected_leg_eligibility_v2(
 
 def _bind_ledger_to_manifest(
     ledger: CausalDecisionLedgerV2,
+    population: EdgarFilingPopulationV2,
     frame: pl.DataFrame,
     manifest: UnifiedSotaBacktestManifestV2,
     filings_checked: Mapping[str, Mapping[str, int]],
 ) -> None:
-    """Refuse a manifest whose population, clocks, or statistics do not come from the ledger."""
+    """Refuse a manifest whose population, clocks, costs or samples do not come from the ledger."""
+    from tier0_sota.discovery import _ny_date_expr
+    from tier0_sota.research import measure_cpcv_separation
 
     def require(ok: bool, what: str) -> None:
         if not ok:
@@ -4219,24 +4260,44 @@ def _bind_ledger_to_manifest(
         manifest.universe_selected_at_ns <= ledger.decisions[0].decision_ts_ns,
         "the universe was selected after the first decision",
     )
-    require(
-        max(d.label_end_ts_ns for d in ledger.decisions) <= manifest.max_label_end_ns,
-        "max_label_end_ns",
-    )
+    last_label_ns = max(d.label_end_ts_ns for d in ledger.decisions)
+    require(last_label_ns <= manifest.max_label_end_ns, "max_label_end_ns")
     require(ledger.decisions[-1].decision_ts_ns <= manifest.max_input_ts_ns, "max_input_ts_ns")
+    # A complete filing population exists only once its window has ended.
+    require(
+        manifest.generated_at_ns
+        >= max(manifest.max_input_ts_ns, manifest.max_label_end_ns, population.window_end_ns),
+        "generated_at_ns is earlier than evidence the manifest contains",
+    )
+    _, round_trip_1x, _, round_trip_2x = CANONICAL_COST_SCHEDULES_V2[manifest.cost_table_sha256]
+    for d in ledger.decisions:
+        for cost, net, bps in (
+            ("1x", d.return_1x, round_trip_1x),
+            ("2x", d.return_2x, round_trip_2x),
+        ):
+            owed = float(d.gross_return - Decimal(bps) / 10_000)
+            require(
+                math.isclose(net, owed, rel_tol=0.0, abs_tol=1e-9),
+                f"{d.decision_id} return_{cost} is not its fills less the pinned {bps} bps",
+            )
+    n_dates = frame.select(_ny_date_expr("decision_ts_ns", "et_date").n_unique()).item()
+    for cost, block in (("1x", manifest.joint_spa.cost_1x), ("2x", manifest.joint_spa.cost_2x)):
+        require(block.spa_n_dates == n_dates, f"joint SPA {cost} spa_n_dates is not {n_dates}")
     require(set(manifest.legs) == set(frame["strategy_id"].unique()), "the set of arms")
+    require(
+        manifest.n_trials_cumulative >= len(manifest.legs),
+        "n_trials_cumulative counts fewer trials than there are arms",
+    )
     for kind, matrix in manifest.legs.items():
         arm = frame.filter(pl.col("strategy_id") == kind)
         for leg_name in PROMOTION_LEGS_V2:
             leg: LegEvaluationV2 = getattr(matrix, leg_name)
             rows = arm if leg_name == "COMBINED" else arm.filter(pl.col("leg") == leg_name)
             loc = f"{kind}.{leg_name}"
+            for cost, panel in (("1x", leg.falsification_1x), ("2x", leg.falsification_2x)):
+                require(panel.n_obs == rows.height, f"{loc} {cost} n_obs")
             # A symmetric CPCV split fits on folds that come after its test fold.
             require(not leg.cpcv.refit_per_fold, f"{loc} refits inside symmetric CPCV")
-            require(
-                leg.cpcv.purge_min_ns >= leg.cpcv.label_horizon_ns and leg.cpcv.embargo_min_ns > 0,
-                f"{loc} CPCV purge is shorter than the label horizon, or has no embargo",
-            )
             if ledger.window == "HOLDOUT":
                 require(not leg.cpcv.params_fitted, f"{loc} fits parameters on HOLDOUT")
             if leg_name != "COMBINED":  # The pooled leg can mix fitted and fixed directions.
@@ -4245,14 +4306,28 @@ def _bind_ledger_to_manifest(
                     bool(fitted.all() if leg.cpcv.params_fitted else not fitted.any()),
                     f"{loc} params_fitted and the decisions' params_fit_end_ns",
                 )
+            horizon = rows.select(
+                (pl.col("label_end_ts_ns") - pl.col("decision_ts_ns")).max()
+            ).item()
+            require(horizon is None or horizon <= leg.cpcv.label_horizon_ns, f"{loc} label horizon")
+            measured = measure_cpcv_separation(
+                rows["decision_ts_ns"].to_numpy(), rows["label_end_ts_ns"].to_numpy()
+            )
+            for name, value in measured.items():
+                claimed = getattr(leg.cpcv, name)
+                require(
+                    claimed == value
+                    if isinstance(value, int)
+                    else math.isclose(claimed, value, rel_tol=0.0, abs_tol=1e-6),
+                    f"{loc} CPCV {name} is {claimed}, measured {value}",
+                )
             require(
-                (leg.cpcv.observed_splits, leg.cpcv.observed_oos_paths)
-                == (
-                    (_CPCV_8_3_MAX_SPLITS, _CPCV_8_3_MAX_OOS_PATHS)
-                    if rows.height >= leg.cpcv.cpcv_min_samples
-                    else (0, 0)
+                measured["observed_splits"] == 0
+                or (
+                    leg.cpcv.purge_min_ns >= leg.cpcv.label_horizon_ns
+                    and leg.cpcv.embargo_min_ns > 0
                 ),
-                f"{loc} reports an incomplete set of CPCV splits or paths",
+                f"{loc} CPCV purge is shorter than the label horizon, or has no embargo",
             )
             require(
                 leg.joint_spa_member_1x and leg.joint_spa_member_2x,
@@ -4264,50 +4339,153 @@ def _bind_ledger_to_manifest(
                 == (filings_checked.get(kind, {}).get(leg_name, 0), 0, 0),
                 f"{loc} sec_acceptance counts",
             )
-            horizon = rows.select(
-                (pl.col("label_end_ts_ns") - pl.col("decision_ts_ns")).max()
-            ).item()
-            require(horizon is None or horizon <= leg.cpcv.label_horizon_ns, f"{loc} label horizon")
-            for cost, panel in (("1x", leg.falsification_1x), ("2x", leg.falsification_2x)):
-                returns = rows[f"return_{cost}"]
-                require(panel.n_obs == returns.len(), f"{loc} {cost} n_obs")
-                std = returns.std()
-                if isinstance(std, float) and std > 1e-12:
-                    sharpe = float(returns.sum()) / returns.len() / std
-                    require(
-                        math.isclose(panel.sharpe, sharpe, rel_tol=1e-4, abs_tol=1e-5),
-                        f"{loc} {cost} per-trade sharpe",
+
+
+def _recompute_leg_statistics(
+    frame: pl.DataFrame, manifest: UnifiedSotaBacktestManifestV2, window: str
+) -> None:
+    """Refuse per-leg statistics or gates that the canonical falsification does not reproduce.
+
+    `dsr_trial_variance`, `pbo` and `n_trials_cumulative` describe tuning trials that are not in
+    the ledger, and the joint SPA p-values have no canonical producer. For those the manifest's
+    trusted digest is the only evidence.
+    """
+    from tier0_sota.research import falsify_trade_returns
+
+    for (kind, matrix), leg_name in itertools.product(manifest.legs.items(), PROMOTION_LEGS_V2):
+        leg: LegEvaluationV2 = getattr(matrix, leg_name)
+        rows = frame.filter(pl.col("strategy_id") == kind)
+        if leg_name != "COMBINED":
+            rows = rows.filter(pl.col("leg") == leg_name)
+        for cost, panel in (("1x", leg.falsification_1x), ("2x", leg.falsification_2x)):
+            loc = f"{window} {kind}.{leg_name} {cost}"
+            returns = rows[f"return_{cost}"].to_numpy()
+            std = float(returns.std(ddof=1)) if rows.height > 1 else 0.0
+            # A constant sample has no Sharpe ratio, so none may be claimed for it.
+            sharpe = float(returns.mean()) / std if std > 1e-12 else 0.0
+            actual = falsify_trade_returns(
+                returns,
+                n_trials_total=manifest.n_trials_cumulative,
+                variance_trials=panel.dsr_trial_variance,
+                pbo=panel.pbo,
+            )
+            min_trl = None if actual["min_trl"] is None else actual["min_trl"] / rows.height
+            hac_excess = actual["hac_t_raw"] - actual["hlz_t_hurdle_raw"]
+            # The tolerances admit the rounding of `falsify_trade_returns` and nothing more.
+            for name, claimed, value, tolerance in (
+                ("sharpe", panel.sharpe, sharpe, 1e-5 + 1e-4 * abs(sharpe)),
+                ("dsr", panel.dsr, actual["dsr"], 1e-4),
+                ("min_trl_obs_ratio", panel.min_trl_obs_ratio, min_trl, 1e-4),
+                ("spa_p_consistent", panel.spa_p_consistent, actual["spa_p"], 1e-4),
+                ("spa_p_upper", panel.spa_p_upper, actual["spa_p_upper"], 1e-4),
+                ("hac_t_minus_hlz_hurdle", panel.hac_t_minus_hlz_hurdle, hac_excess, 1e-4),
+            ):
+                if (
+                    claimed != value
+                    if claimed is None or value is None
+                    else not math.isclose(claimed, value, rel_tol=0.0, abs_tol=tolerance)
+                ):
+                    raise CausalProvenanceError(
+                        f"{loc} claims {name}={claimed}, but its decisions give {value}"
                     )
+            for name, passed in actual["gate_checks"].items():
+                if getattr(leg.gates, f"gate{name[0]}") and not passed:
+                    raise CausalProvenanceError(f"{loc} claims gate {name}, which its returns fail")
+
+
+# What a window measures. Every other leg field defines the study and must not change, so a field
+# added to the manifest later is frozen until it is listed here.
+_MEASURED_PANEL_FIELDS_V2: Final[set[str]] = {
+    "sharpe",
+    "n_obs",
+    "skew",
+    "kurtosis",
+    "dsr",
+    "dsr_trial_variance",
+    "sr_trials_std",
+    "min_trl_obs_ratio",
+    "pbo",
+    "spa_p_consistent",
+    "spa_p_upper",
+    "hac_t_minus_hlz_hurdle",
+    "hac_lags",
+}
+_MEASURED_LEG_FIELDS_V2: Final[dict[str, Any]] = {
+    "all_triggers_scored": True,
+    "by_trigger_timeframe": True,
+    "causality_counts": True,
+    "gate1_wrapper": {"passed", "fail_closed_reason"},
+    "l1": True,
+    "cpcv": {
+        "params_fitted",
+        "purge_min_ns",
+        "embargo_min_ns",
+        "min_test_fold_obs_fraction",
+        "observed_splits",
+        "observed_oos_paths",
+    },
+    "falsification_1x": _MEASURED_PANEL_FIELDS_V2,
+    "falsification_2x": _MEASURED_PANEL_FIELDS_V2,
+    "gates": True,
+    "stress_regimes": True,
+    "shadow": {"harmful_shift_detected", "empirical_coverage"},
+    "promotion_eligible": True,
+}
+
+
+def _leg_definition(leg: LegEvaluationV2) -> dict[str, Any]:
+    definition = leg.model_dump(exclude=_MEASURED_LEG_FIELDS_V2)
+    return definition | {"trigger_timeframes": sorted(leg.by_trigger_timeframe)}
 
 
 def _require_frozen_holdout(
-    fit: UnifiedSotaBacktestManifestV2, holdout: UnifiedSotaBacktestManifestV2
+    manifests: Mapping[str, UnifiedSotaBacktestManifestV2],
+    ledgers: Mapping[str, CausalDecisionLedgerV2],
+    populations: Mapping[str, EdgarFilingPopulationV2],
 ) -> None:
-    """HOLDOUT must rerun the exact FIT study, arms, and definitions, after FIT was sealed."""
-
-    def definitions(m: UnifiedSotaBacktestManifestV2) -> dict[str, Any]:
-        return {
-            f"{kind}.{leg}": (row.definition_id, row.source_sha256, row.params_sha256)
-            for kind, matrix in m.legs.items()
-            for leg in PROMOTION_LEGS_V2
-            for row in (getattr(matrix, leg),)
-        }
-
-    same = ("study_id", "git_commit", "prereg_sha256", "cost_table_sha256", "universe_sha256")
+    """HOLDOUT must rerun the exact FIT study, arms, data and definitions, after FIT was sealed."""
+    fit, holdout = manifests["FIT"], manifests["HOLDOUT"]
+    same = (
+        "study_id",
+        "git_commit",
+        "prereg_sha256",
+        "cost_table_sha256",
+        "universe_sha256",
+        "universe_selected_at_ns",
+        "mtf_asof_lag_ns",
+        "risk_kernel_sha256",
+        "split_config",
+    )
     changed = [name for name in same if getattr(fit, name) != getattr(holdout, name)]
+    if ledgers["FIT"].filing_lookback_ns != ledgers["HOLDOUT"].filing_lookback_ns:
+        changed.append("filing_lookback_ns")
+    if populations["FIT"].issuers != populations["HOLDOUT"].issuers:
+        changed.append("issuers")
     if holdout.parent_manifest_sha256 != fit.manifest_sha256:
         changed.append("parent_manifest_sha256")
     if holdout.generated_at_ns <= fit.generated_at_ns:
         changed.append("generated_at_ns")
     if holdout.n_trials_cumulative < fit.n_trials_cumulative:
         changed.append("n_trials_cumulative")
-    if (holdout.thresholds.gate1_min_l1_fills, holdout.thresholds.spa_alpha) != (
-        fit.thresholds.gate1_min_l1_fills,
-        fit.thresholds.spa_alpha,
+    # The HLZ hurdle follows the cumulative trial count and is bound to it by the manifest.
+    if fit.thresholds.model_dump(exclude={"hlz_t_hurdle"}) != holdout.thresholds.model_dump(
+        exclude={"hlz_t_hurdle"}
     ):
         changed.append("thresholds")
-    if definitions(fit) != definitions(holdout):
-        changed.append("arm definitions")
+    if set(fit.legs) != set(holdout.legs):
+        changed.append("arms")
+    for kind in sorted(set(fit.legs) & set(holdout.legs)):
+        for leg_name in PROMOTION_LEGS_V2:
+            before: LegEvaluationV2 = getattr(fit.legs[kind], leg_name)
+            after: LegEvaluationV2 = getattr(holdout.legs[kind], leg_name)
+            old, new = _leg_definition(before), _leg_definition(after)
+            # Without a receipt in both windows Gate 1 fails, and there is no engine to compare.
+            if before.l1 is not None and after.l1 is not None:
+                engine = {"side", "engine", "engine_version", "queue_model", "exchange_model"}
+                for row, l1 in ((old, before.l1), (new, after.l1)):
+                    row["l1"] = l1.model_dump(include=engine | {"latency_model"})
+                    row["l1"]["markout_horizon_ns"] = l1.replay_audit.markout_horizon_ns
+            changed += [f"{kind}.{leg_name}.{name}" for name in old if old[name] != new[name]]
     if changed:
         raise CausalProvenanceError(f"HOLDOUT is not a frozen rerun of FIT: {changed}")
 
@@ -4339,6 +4517,8 @@ def build_causal_provenance_v2(
         raise CausalProvenanceError("every window needs its own trusted anchors")
     prereg = _require_sha256_hex_strict(trusted_prereg_sha256, field_name="trusted prereg digest")
     manifests: dict[str, UnifiedSotaBacktestManifestV2] = {}
+    ledgers: dict[str, CausalDecisionLedgerV2] = {}
+    populations: dict[str, EdgarFilingPopulationV2] = {}
     reconciliation: dict[str, Any] = {}
     frames: dict[str, pl.DataFrame] = {}
     for window, evidence in windows.items():
@@ -4357,22 +4537,43 @@ def build_causal_provenance_v2(
             trusted_decision_ledger_sha256=anchors.decision_ledger_sha256,
             trusted_edgar_population_sha256=anchors.edgar_population_sha256,
         )
-        ledger = CausalDecisionLedgerV2.model_validate(evidence["decision_ledger"])
+        ledgers[window] = CausalDecisionLedgerV2.model_validate(evidence["decision_ledger"])
+        populations[window] = EdgarFilingPopulationV2.model_validate(evidence["edgar_population"])
         frames[window] = pl.DataFrame(
-            [d.model_dump(exclude={"filings"}) for d in ledger.decisions],
+            [d.model_dump(exclude={"filings"}) for d in ledgers[window].decisions],
             schema_overrides={"params_fit_end_ns": pl.Int64},
         )
         _bind_ledger_to_manifest(
-            ledger, frames[window], manifest, reconciliation[window]["filings_checked"]
+            ledgers[window],
+            populations[window],
+            frames[window],
+            manifest,
+            reconciliation[window]["filings_checked"],
         )
         manifests[window] = manifest
     if "HOLDOUT" in manifests:
-        _require_frozen_holdout(manifests["FIT"], manifests["HOLDOUT"])
+        _require_frozen_holdout(manifests, ledgers, populations)
+    for window, frame in frames.items():
+        _recompute_leg_statistics(frame, manifests[window], window)
 
     eligibility = evaluate_selected_leg_eligibility_v2(
         manifests, selected_strategy_id=selected_strategy_id, selected_legs=selected_legs
     )
     reasons = list(eligibility["reasons"])
+    # Every selected leg must have made money after costs, whatever its ratios say.
+    realized: dict[str, dict[str, dict[str, float | None]]] = {}
+    for window, frame in frames.items():
+        selected = frame.filter(pl.col("strategy_id") == selected_strategy_id)
+        realized[window] = {}
+        for leg_name in eligibility["selected_legs"]:
+            rows = selected if leg_name == "COMBINED" else selected.filter(leg=leg_name)
+            bps: dict[str, float | None] = {}
+            for cost in ("1x", "2x"):
+                mean = rows.select(pl.mean(f"return_{cost}") * 1e4).item()
+                bps[cost] = mean if mean is not None and math.isfinite(mean) else None
+                if mean is None or not (math.isfinite(mean) and mean > 0.0):
+                    reasons.append(f"{window}:{leg_name}:{cost}:realized_mean")
+            realized[window][leg_name] = bps
     walk_forward: dict[str, Any] = {}
     cpcv: dict[str, Any] = {}
     # HOLDOUT is itself forward in time and is never split or refitted.
@@ -4397,6 +4598,7 @@ def build_causal_provenance_v2(
         "prereg_sha256": prereg,
         "trusted_anchors": {window: dict(trusted_anchors[window]) for window in manifests},
         "edgar_reconciliation": reconciliation,
+        "realized_mean_bps": realized,
         "walk_forward": walk_forward,
         "cpcv_selection_diagnostic": cpcv,
         "leg_eligibility": eligibility,
