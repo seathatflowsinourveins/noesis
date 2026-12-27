@@ -3129,6 +3129,24 @@ def _safe_finite(val: Any) -> float | None:
     return out if math.isfinite(out) else None
 
 
+def _requires_measured_tod(row: Mapping[str, Any], session: str) -> bool:
+    return session.strip().upper() in {"OVERNIGHT", "PRE_MARKET"} or (
+        row.get("rvol_baseline_source") == "same_session_minutes"
+    )
+
+
+def _time_of_day_rvol(
+    row: Mapping[str, Any], *, session: str | None = None, allow_raw: bool = True
+) -> float | None:
+    """Minute RVOL cannot supply a missing same-clock baseline."""
+    if row.get("tod_rvol") is not None:
+        return _safe_finite(row["tod_rvol"])
+    if _requires_measured_tod(row, session or str(row.get("session") or "")):
+        return None
+    normalized = row.get("rvol_normalized")
+    return _safe_finite(row.get("rvol") if allow_raw and normalized is None else normalized)
+
+
 def _compute_interval_vote(
     *,
     label: str,
@@ -4135,15 +4153,7 @@ def evaluate_decisive_moment_and_quality(
         if dvol_m is not None:
             dollar_vol = dvol_m * 1_000_000.0
     spread_bps = _safe_finite(meta.get("spread_bps"))
-    tod_rvol = _safe_finite(
-        meta.get("tod_rvol")
-        if meta.get("tod_rvol") is not None
-        else (
-            meta.get("rvol_normalized")
-            if meta.get("rvol_normalized") is not None
-            else meta.get("rvol")
-        )
-    )
+    tod_rvol = _time_of_day_rvol(meta)
     vbr = _safe_finite(meta.get("vol_buildup_ratio"))
     hvr = _safe_finite(
         meta.get("hidden_volume_ratio")
@@ -5865,15 +5875,7 @@ def compute_first_hint_unusual_volume_movers(
         if px is None or px <= 0.0 or chg is None or dollar_vol is None:
             continue
 
-        tod_rvol = _safe_finite(
-            row.get("tod_rvol")
-            if row.get("tod_rvol") is not None
-            else (
-                row.get("rvol_normalized")
-                if row.get("rvol_normalized") is not None
-                else row.get("rvol")
-            )
-        )
+        tod_rvol = _time_of_day_rvol(row)
         vol_buildup = _safe_finite(row.get("vol_buildup_ratio"))
         hidden_vol = _safe_finite(
             row.get("hidden_volume_ratio")
@@ -6090,6 +6092,12 @@ def compute_first_hint_unusual_volume_movers(
             "ranking_reason": row.get("ranking_reason"),
             "market_feed_reason": row.get("market_feed_reason"),
         }
+        if tod_rvol is None and row.get("rvol_baseline_source") == "same_session_minutes":
+            # Keep the observed minute ratio and its provenance separate from ToD credit.
+            normalized = row.get("rvol_normalized")
+            minute_rvol = _safe_finite(normalized if normalized is not None else row.get("rvol"))
+            record["rvol"] = round(minute_rvol, 2) if minute_rvol is not None else None
+            record["rvol_baseline_source"] = "same_session_minutes"
         dec_input = dict(record)
         for fwd_key in (
             "liquidity_tier",
@@ -6151,7 +6159,7 @@ def compute_first_hint_unusual_volume_movers(
             dollar_vol=dollar_vol,
             spread_bps=spread_bps,
             chg=chg,
-            tod_rvol=float(early_bp["tod_rvol"]),
+            tod_rvol=float(early_bp["tod_rvol"] or 0.0),
             bar_vol_ratio=float(early_bp["bar_vol_ratio"]),
             vol_buildup=float(early_bp["vol_buildup_ratio"]),
         )
@@ -10782,7 +10790,7 @@ class ExtremeMoverScanner:
                 chg=daily_disp,
                 dollar_vol=max(0.0, _f(enriched.get("dollar_vol"), 0.0)),
                 spread_bps=_safe_finite(enriched.get("spread_bps")),
-                tod_rvol=_safe_finite(enriched.get("rvol_normalized")),
+                tod_rvol=_time_of_day_rvol(enriched, session=sess, allow_raw=False),
                 vol_buildup=_safe_finite(enriched.get("vol_buildup_ratio")),
                 mtf_score=_safe_finite(mtf_summary_entry.get("mtf_alignment_score")),
                 hist_tier=mtf_summary_entry["historical_edge_tier"],
@@ -11492,15 +11500,9 @@ def _build_volume_breakpoint_payload(
     bars_seq: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble volume_breakpoint metrics & early extreme-volume breakpoint flag."""
-    tod_rvol = _safe_finite(
-        row.get("tod_rvol")
-        if row.get("tod_rvol") is not None
-        else (
-            row.get("rvol_normalized")
-            if row.get("rvol_normalized") is not None
-            else row.get("rvol")
-        )
-    )
+    sess_u = active_session.strip().upper()
+    tod_rvol = _time_of_day_rvol(row, session=sess_u)
+    unknown_tod = tod_rvol is None and _requires_measured_tod(row, sess_u)
     bar_vol_ratio = _safe_finite(row.get("bar_vol_ratio"))
     vol_zscore = _safe_finite(row.get("vol_zscore"))
     if (bar_vol_ratio is None or vol_zscore is None) and bars_seq:
@@ -11532,7 +11534,6 @@ def _build_volume_breakpoint_payload(
     rth_tod = float(thr.get("rth_tod_rvol_min", 1.5))
     rth_vz = float(thr.get("rth_vol_zscore_min", 2.0))
 
-    sess_u = active_session.strip().upper()
     pm_break = sess_u == "PRE_MARKET" and (bvr_v >= pm_bvr or tod_v >= pm_tod) and vz_v >= pm_vz
     rth_break = sess_u == "RTH" and (
         (bvr_v >= rth_bvr and tod_v >= rth_tod) or (bvr_v >= 3.0 and vz_v >= rth_vz)
@@ -11540,13 +11541,13 @@ def _build_volume_breakpoint_payload(
     general_break = tod_v >= 2.5 and (bvr_v >= 3.0 or vbr_v >= 1.8) and abs(chg) >= 1.5
     extreme_bp = bool(
         row.get("extreme_early_vol_breakpoint")
-        or row.get("early_extreme_volume_confirmed")
+        or (not unknown_tod and row.get("early_extreme_volume_confirmed"))
         or pm_break
         or rth_break
         or general_break
     )
     return {
-        "tod_rvol": tod_v,
+        "tod_rvol": None if unknown_tod else tod_v,
         "bar_vol_ratio": bvr_v,
         "vol_zscore": vz_v,
         "vol_buildup_ratio": vbr_v,
@@ -12371,6 +12372,7 @@ def build_grand_market_ranking(
 
         dec_row = row_for_playback | {
             "symbol": sym,
+            "session": sess_u,
             "historical_context": hist_ctx,
             "historical_edge_tier": hist_tier,
             "mtf_summary": mtf_sum,
@@ -12406,13 +12408,14 @@ def build_grand_market_ranking(
             thresholds=cal_thr,
             bars_seq=(bars_map or {}).get(sym),
         )
+        tod_rvol = float(vol_bp["tod_rvol"] or 0.0)
         is_rocket = _is_early_momentum_rocket(
             row,
             px=px,
             dollar_vol=dollar_vol,
             spread_bps=spread_bps,
             chg=chg,
-            tod_rvol=float(vol_bp["tod_rvol"]),
+            tod_rvol=tod_rvol,
             bar_vol_ratio=float(vol_bp["bar_vol_ratio"]),
             vol_buildup=float(vol_bp["vol_buildup_ratio"]),
         )
@@ -12580,7 +12583,7 @@ def build_grand_market_ranking(
             and (
                 is_rocket
                 or bool(vol_bp["extreme_early_vol_breakpoint"])
-                or float(vol_bp["tod_rvol"]) >= 2.5
+                or tod_rvol >= 2.5
                 or abs(chg) >= 5.0
             )
         )
@@ -12666,9 +12669,7 @@ def build_grand_market_ranking(
             "early_momentum_rocket": is_rocket,
             "lossless_1000rpm_plan": lossless_1000rpm,
             "playback_scarcity": pb_stats,
-            "volume_breakpoint": (vol_bp | {"tod_rvol": None})
-            if "volume_source" in row and active_session in {"OVERNIGHT", "PRE_MARKET"}
-            else vol_bp,
+            "volume_breakpoint": vol_bp,
             "reversal_convergence": rev_conv,
             "auto_leverage_plan": auto_lev,
             "lossless_protection": lossless_prot,
@@ -13165,9 +13166,7 @@ def build_live_lane_preset_bundle(
             chg=_f(row.get("daily_change_pct", row.get("session_move_pct")), 0.0),
             dollar_vol=max(0.0, _f(row.get("dollar_vol"), 0.0)),
             spread_bps=_safe_finite(row.get("spread_bps")),
-            tod_rvol=_safe_finite(
-                row.get("tod_rvol") if row.get("tod_rvol") is not None else rvol_raw
-            ),
+            tod_rvol=_time_of_day_rvol(row, session=sess, allow_raw=False),
             vol_buildup=_safe_finite(row.get("vol_buildup_ratio")),
             mtf_score=_safe_finite(raw_mtf_sum.get("mtf_alignment_score")),
             hist_tier=validated_bundle_tier,

@@ -477,6 +477,80 @@ def test_build_grand_market_ranking_contract_and_tracks(tmp_path: pathlib.Path) 
     assert rklb["auto_leverage_plan"]["max_leverage_eligible"] is False
     assert rklb["auto_leverage_plan"]["blocked_reason"] == "SCARCE_PLAYBACK_HISTORY"
 
+    # Missing same-clock volume must not turn a minute surge into leverage or a rocket.
+    minute = {
+        "symbol": "TWIN",
+        "last_price": 118.72,
+        "daily_change_pct": 4.0,
+        "dollar_vol": 60_000_000.0,
+        "spread_bps": 5.0,
+        "volume_source": "session_bars",
+        "tod_rvol": None,
+        "rvol_normalized": 3.51,
+        "bar_vol_ratio": 1.0,
+        "vol_zscore": 2.6,
+        "vol_buildup_ratio": 1.9,
+    }
+    for session in ("pre_market", "OVERNIGHT"):
+        for ratio in (3.51, 5.5):
+            probe = minute | {"rvol_normalized": ratio}
+            if ratio == 5.5:
+                probe.update(adv_20=500_000.0, vol_buildup_ratio=1.0, vol_zscore=1.0)
+            # The non-scarce flagship would otherwise qualify for a leveraged proxy.
+            flagship = candidates[0] | probe | {"symbol": "NVDA", "dollar_vol": 450_000_000.0}
+            ranking = scanner.build_grand_market_ranking(
+                [probe, flagship],
+                active_session=session,
+                market_indicator_mtf_sync={"mtf_sync_state": "STRONG_LONG"},
+                macro_regime=1,
+            )
+            rows = {
+                r["symbol"]: r for r in ranking["top_candidates"] + ranking["disarmed_candidates"]
+            }
+            assert rows["TWIN"]["opportunity_quality_score"] == 50.9
+            for item in rows.values():
+                assert item["volume_breakpoint"]["tod_rvol"] is None
+                assert item["volume_breakpoint"]["extreme_early_vol_breakpoint"] is False
+                assert item["early_momentum_rocket"] is False
+                assert "landscape_extreme_movers" not in item["list_memberships"]
+            assert not ranking["landscape_extreme_movers"]
+            plan = rows["NVDA"]["auto_leverage_plan"]
+            assert plan["max_leverage_eligible"] is False
+            assert plan["leverage_stage"] == "STANDARD_1X"
+            assert plan["blocked_reason"] == "NO_EXTREME_VOL_OR_RECONCILE_TRIGGER"
+
+    stale = minute | {"early_extreme_volume_confirmed": True, "rvol_normalized": None, "rvol": 3.51}
+    assert not scanner._build_volume_breakpoint_payload(
+        stale, active_session="pre_market", chg=4.0
+    )["extreme_early_vol_breakpoint"]
+    # Bar evidence remains independently usable. A real ToD observation still takes precedence.
+    strong = minute | {
+        "bar_vol_ratio": 3.5,
+        "vol_zscore": 3.0,
+        "mtf_summary": {"mtf_alignment_score": 80.0},
+    }
+    assert scanner._build_volume_breakpoint_payload(strong, active_session="pre_market", chg=4.0)[
+        "extreme_early_vol_breakpoint"
+    ]
+    for attrs, confirmed in (
+        ({"session": "pre_market", "rvol_baseline_source": "same_session_minutes"}, False),
+        ({"session": "RTH", "rvol_baseline_source": "same_session_minutes"}, False),
+        ({"session": "RTH"}, True),
+        ({"session": "PRE_MARKET", "tod_rvol": 2.5}, True),
+    ):
+        entry = strong | attrs
+        bundle = scanner.build_live_lane_preset_bundle({"entries": [entry]})
+        assert bundle["top_potential_symbols"][0]["early_extreme_volume_confirmed"] is confirmed
+        _, hints, _ = scanner.compute_first_hint_unusual_volume_movers(
+            [entry], playback_by_symbol={}
+        )
+        assert hints[0]["early_extreme_volume_confirmed"] is confirmed
+        if not confirmed:
+            assert hints[0]["tod_rvol"] is None
+            assert hints[0]["rvol"] == 3.51
+            assert hints[0]["rvol_baseline_source"] == "same_session_minutes"
+            assert not any(t.startswith("tod_rvol") for t in hints[0]["ignition_triggers"])
+
 
 def test_scanner_scan_emits_and_embeds_grand_market_ranking(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

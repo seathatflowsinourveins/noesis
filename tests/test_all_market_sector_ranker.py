@@ -150,8 +150,10 @@ def test_polars_duckdb_exact_parity_and_zero_truncation_2000_symbols() -> None:
     # Filling a missing volume must move the observation's source with it.
     rows_by_source = [
         {"symbol": "MIN", "tod_rvol": None},
-        {"symbol": "MIN", "rvol": 3.5},
+        {"symbol": "MIN", "rvol": 3.5, "rvol_baseline_source": "same_session_minutes"},
         {"symbol": "MIN", "tod_rvol": 9.0},
+        {"symbol": "FH", "tod_rvol": None, "rvol": 3.5, "rvol_baseline_source": "prev_daily_bar"},
+        {"symbol": "UNLABELLED", "rvol": 3.5},
         {"symbol": "DAY", "volume_breakpoint": {"tod_rvol": 3.5}, "rvol": 10.0},
         {"symbol": "DAY", "rvol": 5.0},
         {"symbol": "NONE"},
@@ -169,6 +171,8 @@ def test_polars_duckdb_exact_parity_and_zero_truncation_2000_symbols() -> None:
         ).iter_rows()
     } == {
         "MIN": (3.5, "same_session_minutes"),
+        "FH": (3.5, "unknown"),
+        "UNLABELLED": (3.5, "unknown"),
         "DAY": (3.5, "time_of_day"),
         "NONE": (0.0, "unknown"),
         "ZERO": (0.0, "time_of_day"),

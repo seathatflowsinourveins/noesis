@@ -903,7 +903,11 @@ def prepare_canonical_input_frame(
             source = vb.get("tod_rvol_source", "time_of_day")
         if tod_rvol is None:
             tod_rvol = _safe_opt_float(raw.get("rvol"))
-            source = "same_session_minutes"
+            source = (
+                "same_session_minutes"
+                if raw.get("rvol_baseline_source") == "same_session_minutes"
+                else "unknown"
+            )
         if (
             tod_rvol is None
             or tod_rvol < 0
