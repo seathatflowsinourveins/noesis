@@ -25,6 +25,8 @@ sibling_error := "changed path is a live supervisor unit sibling or drop-in"
 flags_error := "unit and live-up flags differ"
 execution_error := "LIVE_EXECUTION_ENABLED must be false"
 lacks_error := "policy input lacks the PR comparison data"
+head_tv_evidence_error := "head manifest exit_checklist evidence must not cite TradingView display-only artifacts"
+base_tv_evidence_error := "base manifest exit_checklist evidence must not cite TradingView display-only artifacts"
 
 behind(path) := sprintf("%s: branch is behind main's launcher; update the branch", [path])
 
@@ -328,4 +330,85 @@ test_policy_with_unrelated_justfile_edit_passes if {
 
 test_missing_comparison_fails_closed if {
 	violations(object.remove(current, {"previous_unit"})) == {lacks_error}
+}
+
+tv_display_only_refs := [
+	"alert_after_performance.parquet",
+	"artifacts/alert_after_performance.parquet",
+	"after_alert_performance.parquet",
+	"tv_grand_rank_alerts.json",
+	"artifacts/tv_grand_rank_alerts.json",
+	"tv_upstream_sota_convergence_manifest.json",
+	"artifacts/tv_upstream_sota_convergence_manifest.json",
+	"live_tv_alert_manifest.json",
+	"live_meta_trend_manifest.json",
+	"live_tv_alert_manifest.json.receipt.json",
+	"live_meta_trend_manifest.json.receipt.json",
+	"tv_alert_events.parquet",
+	"tv_publication_receipts.parquet",
+	"tv-publisher/state/snapshots/20261224T180000.000000Z/manifest.json",
+	"tv_publisher/state/snapshots/20261224T180000.000000Z/manifest.json",
+	"wsl_24x5_daemon_manifest.json",
+	"artifacts/wsl_24x5_daemon_manifest.json",
+	"wsl_24x5_alert_ledger.sqlite3",
+	"wsl_24x5_alert_ledger_synthetic.sqlite3",
+	"wsl_24x5_grader_checkpoints.sqlite3",
+	"artifacts/wsl_24x5_grader_checkpoints.sqlite3",
+	"tv_alert_ledger.sqlite3",
+	"durable_alert_checkpoints.sqlite3",
+	"alert_grading_checkpoints.sqlite3",
+	"snapshots/20261226T000000.000000Z/tv_publications.parquet",
+	"snapshots/20261226T000000.000000Z/tv_publication_symbols.parquet",
+	"tv_alert_publication_events.parquet",
+	"tv_alert_publication_counts.parquet",
+	"tv_alert_dispatches.parquet",
+	"tv_publish_state.json",
+	"tv_health_snapshots.parquet",
+	"offline_diagnostics.parquet",
+	"staged_tv_presets.json",
+	"tv_display_alerts.parquet",
+	"manifests/tv_sota_pack/live_half_auto_tickets.json",
+	"manifests\\tv_sota_pack\\tv_order_presets.json",
+	"tv_half_auto_audit.duckdb",
+	"tv_staged_presets.parquet",
+	"tv_cloud_mcp_sync.json",
+	"TV_PUBLISHER_LEDGER.DUCKDB",
+	"src/tier0_sota/tv/publisher.py",
+	"src/tier0_sota/live/sip_outcome_grader.py",
+]
+
+# A valid digest and a clean first pointer cannot legitimize a second, display-only pointer.
+with_artifact(m, ref) := json.patch(m, [{
+	"op": "add",
+	"path": "/exit_checklist/3/evidence/-",
+	"value": {"kind": "artifact", "ref": ref, "sha256": crypto.sha256("fixture")},
+}])
+
+test_head_manifest_denies_tv_display_only_evidence[ref] if {
+	some ref in tv_display_only_refs
+	head := with_artifact(ready, ref)
+	violations(object.union(current, {"head_manifest": head, "changed_paths": [policy.manifest_path]})) == {manifest_error, head_tv_evidence_error}
+}
+
+test_base_manifest_denies_tv_display_only_evidence_for_sizing[ref] if {
+	some ref in tv_display_only_refs
+	bad_base := with_artifact(ready, ref)
+	violations(object.union(exit_pr, {"base_manifest": bad_base})) == {base_error, base_tv_evidence_error}
+}
+
+test_base_display_evidence_does_not_block_sizing_off if {
+	base := with_artifact(ready, "tv_grand_rank_alerts.json")
+	violations(object.union(current, {"base_manifest": base})) == set()
+}
+
+test_display_evidence_cannot_be_relabelled_as_a_test if {
+	refs := [{"kind": "test", "ref": "artifacts/tv_grand_rank_alerts.json"}]
+	head := object.union(e2e, {"exit_checklist": checklist(false, refs)})
+	violations(object.union(current, {"head_manifest": head})) == {manifest_error, head_tv_evidence_error}
+}
+
+test_non_display_control_artifact_allowed_on_head_and_base if {
+	base := with_artifact(ready, "artifacts/control.json")
+	head := with_artifact(automatic, "artifacts/control.json")
+	violations(object.union(exit_pr, {"base_manifest": base, "previous_manifest": base, "head_manifest": head})) == set()
 }

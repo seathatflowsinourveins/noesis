@@ -281,3 +281,120 @@ def test_no_llm_on_execution_hot_path_covers_live_and_dbos(tmp_path: Path) -> No
         *(("execution.py", len(approved_lines) + i) for i in range(len(rejected_lines))),
         ("ibkr_submitter.py", 0),
     }
+
+
+def test_observational_imports_are_blocked_only_on_execution_paths(tmp_path: Path) -> None:
+    """Match the imported name or loader call, including aliases, without banning bridge guards."""
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    shutil.copy(REPO_ROOT / "rules/zero_self_invention.yml", rules)
+    (tmp_path / "sgconfig.yml").write_text("ruleDirs: [rules]\n")
+    package = tmp_path / "src/tier0_sota"
+    (package / "live").mkdir(parents=True)
+    guarded = (
+        "engine.py",
+        "risk.py",
+        "live/execution.py",
+        "live/merit.py",
+        "live/paper_farm.py",
+        "live/runner.py",
+    )
+    allowed = [
+        "from tier0_sota.tv.bridge import refuse_live_endpoints, _check_staged_row",
+        "from tier0_sota.tv import bridge",
+        "from tier0_sota.tv.tickets import build_tv_order_presets",
+        "from tier0_sota.live.after_alert_manifest import (",
+        "    UNIFIED_GATE_COLLECTION_KEYS, _normalize_disarm_reasons, _parse_strict_utc_iso,",
+        "    _validate_doc_temporal_bounds, evaluate_shared_ranking_gate_unified,",
+        "    parse_shared_ranking_gate_result,",
+        ")",
+        "from . import scanner",
+        "from elsewhere import publisher",
+        "import importlib",
+        "import importlib as il",
+        "import json, importlib as lib",
+        "from importlib import import_module",
+        "from importlib import import_module as load",
+        "from importlib import util as support, import_module as resolve",
+        "fn = import_module",
+        "other_fn = importlib.import_module",
+        "fn('tier0_sota.tv.bridge')",
+        "import_module('tier0_sota.tv.tickets')",
+        "print('tier0_sota.tv.publisher')",
+        "print(name='tier0_sota.live.sip_outcome_grader')",
+        "unrelated('tier0_sota.tv.publisher')",
+        "support('tier0_sota.tv.publisher')",
+        "log('import_module', 'tier0_sota.tv.publisher')",
+        "import_module('other', package='tier0_sota.tv.publisher')",
+    ]
+    blocked = [
+        "import tier0_sota.tv",
+        "import tier0_sota.tv as tv_pkg",
+        "from tier0_sota import tv",
+        "from tier0_sota import engine, tv as display",
+        "from . import tv",
+        "from .. import tv as display",
+        "from tier0_sota import *",
+        "from tier0_sota.tv import *",
+        "from ..tv import *",
+        "import os, tier0_sota.tv.publisher as pub",
+        "import tier0_sota . tv . publisher",
+        "from tier0_sota . tv import TvAlertV1",
+        "from tier0_sota . live . sip_outcome_grader import grade_sip_forward_outcomes",
+        "from tier0_sota.tv import bridge, publisher",
+        "from ..tv import publisher as pub",
+        "from tier0_sota.tv.publisher import publisher_ledger",
+        "from tier0_sota.tv.bridge import TvAlertV1 as Alert",
+        "import tier0_sota.live.sip_outcome_grader",
+        "from tier0_sota.live import scanner, sip_outcome_grader as grader",
+        "from . import scanner, sip_outcome_grader",
+        "from .sip_outcome_grader import grade_sip_forward_outcomes",
+        "from tier0_sota.live.sip_outcome_grader import compute_et_rth_close_utc",
+        *(
+            f"from tier0_sota.tv import {prefix}{name}{alias}"
+            for name in (
+                "TvAlertV1",
+                "SubMinuteAlertReceipt",
+                "build_subminute_alert_receipt",
+                "write_subminute_alert_receipt",
+            )
+            for prefix, alias in (("", ""), ("", " as receipt"), ("bridge, ", " as receipt"))
+        ),
+        "importlib.import_module('tier0_sota.tv')",
+        "import_module(name='tier0_sota.tv.publisher')",
+        "importlib.import_module(name='tier0_sota.live.sip_outcome_grader')",
+        "il.import_module('tier0_sota.tv.publisher')",
+        "lib.import_module('tier0_sota.tv.publisher')",
+        "resolve(name='tier0_sota.live.sip_outcome_grader')",
+        "__import__('tier0_sota.tv.publisher')",
+        "load('tier0_sota.tv.publisher')",
+        "fn('tier0_sota.tv.publisher')",
+        "other_fn('tier0_sota.live.sip_outcome_grader')",
+        "other_fn(name='tier0_sota.tv.publisher')",
+        "local = import_module; local('tier0_sota.tv.publisher')",
+        "read = importlib.import_module; read('tier0_sota.tv.publisher')",
+    ]
+    for path in (*guarded, "live/ibkr_submitter.py", "live/engine.py", "live/scanner.py"):
+        (package / path).write_text("\n".join([*allowed, *blocked]) + "\n")
+
+    binary = shutil.which("ast-grep")
+    assert binary is not None
+    proc = subprocess.run(
+        [
+            binary,
+            "scan",
+            "--json=compact",
+            "--filter",
+            "^no-tv-display-grader-import-in-execution$",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr
+    hits = {
+        (Path(hit["file"]).relative_to("src/tier0_sota").as_posix(), hit["range"]["start"]["line"])
+        for hit in json.loads(proc.stdout)
+    }
+    assert hits == {(path, len(allowed) + i) for path in guarded for i in range(len(blocked))}
