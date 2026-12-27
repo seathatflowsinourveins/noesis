@@ -358,7 +358,7 @@
         {
           "name": "ruff",
           "package": "ruff",
-          "pinned_version": "0.17.6",
+          "pinned_version": "0.17.8",
           "upstream_repo_url": "https://github.com/astral-sh/ruff",
           "upstream_map_layer": "L7",
           "parity_source": "uv_lock",
@@ -567,7 +567,7 @@
         {
           "name": "inspect-ai",
           "package": "inspect-ai",
-          "pinned_version": "0.3.297",
+          "pinned_version": "0.3.298",
           "upstream_repo_url": "https://github.com/UKGovernmentBEIS/inspect_ai",
           "upstream_map_layer": "L8",
           "parity_source": "uv_lock",
@@ -585,7 +585,7 @@
         {
           "name": "dspy",
           "package": "dspy",
-          "pinned_version": "3.5.0",
+          "pinned_version": "3.5.1",
           "upstream_repo_url": "https://github.com/stanfordnlp/dspy",
           "upstream_map_layer": "L8",
           "parity_source": "uv_lock",
@@ -603,7 +603,7 @@
         {
           "name": "opentelemetry-sdk",
           "package": "opentelemetry-sdk",
-          "pinned_version": "1.46.1",
+          "pinned_version": "1.46.2",
           "upstream_repo_url": "https://github.com/open-telemetry/opentelemetry-python",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
@@ -612,7 +612,7 @@
         {
           "name": "opentelemetry-semantic-conventions",
           "package": "opentelemetry-semantic-conventions",
-          "pinned_version": "0.67b1",
+          "pinned_version": "0.67b2",
           "upstream_repo_url": "https://github.com/open-telemetry/semantic-conventions-genai",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
@@ -621,7 +621,7 @@
         {
           "name": "mlflow",
           "package": "mlflow",
-          "pinned_version": "3.18.1",
+          "pinned_version": "3.18.2",
           "upstream_repo_url": "https://github.com/mlflow/mlflow",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
@@ -771,7 +771,7 @@
         {
           "name": "pandas-market-calendars",
           "package": "pandas-market-calendars",
-          "pinned_version": "5.7.0",
+          "pinned_version": "5.7.2",
           "upstream_repo_url": "https://github.com/rsheftel/pandas_market_calendars",
           "upstream_map_layer": "L1",
           "parity_source": "uv_lock",
@@ -1236,7 +1236,7 @@
         {
           "name": "zensical",
           "package": "zensical",
-          "pinned_version": "0.1.4",
+          "pinned_version": "0.1.7",
           "peer_wave26_version": "0.1.5",
           "upstream_repo_url": "https://github.com/zensical/zensical",
           "upstream_map_layer": "L6",
