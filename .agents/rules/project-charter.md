@@ -60,20 +60,20 @@ Verify supported versions before adoption or upgrade and record whether each cap
 | Orchestration | Orca | `1.4.288` (`127.0.0.1:6768`) | `exercised` | `orca.yaml`, `LLM_HARNESS_MANIFEST.json` |
 | Typed Workflows | Pydantic AI / DBOS | `pydantic 2.14.4` (`pydantic-ai` / `dbos` unpinned) | `staged` | `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
 | Evals (Prompt/Red-Team) | Promptfoo | MIT watch (90d audit; unpinned in `uv.lock`) | `staged` | `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
-| Evals (Benchmark/Safety) | Inspect AI | `inspect-ai 0.3.297` | `exercised` | `uv.lock`, `evals/tier0_inspect_eval.py` |
-| Prompt Optimization | DSPy / GEPA | `dspy 3.5.0`, `gepa 0.1.4` | `exercised` | `uv.lock`, `evals/dspy_self_reflect.py` |
-| Observability | OTel | `opentelemetry-sdk 1.45.2`, `otel-collector-contrib 0.166.0` | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
-| Observability | MLflow | `mlflow 3.18.1` (`:5000`) | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
-| Observability | Inspect View | `inspect-ai 0.3.297` (`:7575`) | `exercised` | `docker/compose.sota.yml` |
+| Evals (Benchmark/Safety) | Inspect AI | `inspect-ai 0.3.298` | `exercised` | `uv.lock`, `evals/tier0_inspect_eval.py` |
+| Prompt Optimization | DSPy / GEPA | `dspy 3.5.1`, `gepa 0.1.4` | `exercised` | `uv.lock`, `evals/dspy_self_reflect.py` |
+| Observability | OTel | `opentelemetry-sdk 1.46.2`, `otel-collector-contrib 0.167.0` | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
+| Observability | MLflow | `mlflow 3.18.2` (`:5000`) | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
+| Observability | Inspect View | `inspect-ai 0.3.298` (`:7575`) | `exercised` | `docker/compose.sota.yml` |
 | Trading & Replay | NautilusTrader v2 | `nautilus-trader 2.0.0rc10` | `exercised` | `pyproject.toml`, `src/tier0_sota/engine.py` |
 | Trading & Replay | hftbacktest | `hftbacktest 2.4.4` | `exercised` | `uv.lock`, `src/tier0_sota/engine.py` |
 | Data | DuckDB / Polars | `duckdb 2.0.1` (`mise 2.0`), `polars 2.2.0` | `exercised` | `uv.lock`, `mise.toml` |
 | Data | Dagster | `dagster 1.13.31` (`:3000`) | `exercised` | `pyproject.toml`, `src/tier0_sota/definitions.py` |
 | Research & Display | OpenBB | V5+ backend `:6900`, `openbb-mcp-server 2.0.1`, FINOS `:1420` | `exercised` | `.agents/mcp_config.json`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
 | Research & Display | TradingView | Pine v6 + `TvAlertV1` bridge (zero CDP `:9223`) | `exercised` | `pine/pure_upstream/*.pine`, `src/tier0_sota/tv/bridge.py` |
-| Analysis | DoubleML | `doubleml 0.11.4` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
+| Analysis | DoubleML | `doubleml 0.11.5` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
 | Analysis | MAPIE | `mapie 1.6.0` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
-| Analysis | skfolio | `skfolio 1.15.6` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
+| Analysis | skfolio | `skfolio 1.17.11` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
 | Analysis | SHAP | `shap 0.54.1` | `exercised` | `uv.lock`, `src/tier0_sota/discovery.py` |
 | Analysis | River | `river 0.27.0` | `exercised` | `uv.lock`, `src/tier0_sota/discovery.py` |
 | Analysis | ml4t | `ml4t-diagnostic 0.2.1`, `ml4t-engineer 0.2.2` | `exercised` | `uv.lock`, `src/tier0_sota/` |
