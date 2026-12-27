@@ -189,7 +189,8 @@ def test_tranche_follows_the_id_its_write_went_out_under(
     sim.open_position(_SYM, 7, "105")
     guard.last_stop_replace_mono = 0
     ended = ex.time.monotonic() - pf.ORDER_ARRIVAL_SECS
-    lane.unsettled_orders[key] = pf.LostOrder(lost, ended, Decimal(1007))
+    tries = (pf.SaleTry("market", Decimal(7), None, held=Decimal(1007)),) if sale else ()
+    lane.unsettled_orders[key] = pf.LostOrder(lost, ended, tries)
     if write != "patch":
         sim.fail_next("replace_order_by_id", 403)
     if sale:

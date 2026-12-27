@@ -932,7 +932,7 @@ def _sound(sim: Sim, side: str = "LONG") -> None:
     working = sum(
         Decimal(str(o.qty)) - Decimal(str(o.filled_qty))
         for o in sim.inspect_orders("open", "NVDA")
-        if o.side is closing
+        if o.side is closing and o.status is not OrderStatus.HELD  # it waits, and reserves nothing
     )
     assert held >= 0 and working <= held
 
@@ -1283,6 +1283,8 @@ def test_lost_full_sale_goes_again_for_what_is_still_held(
 ) -> None:
     if left == 0:
         _assert_a_sale_is_open_until_the_position_shows_it(tmp_path / "lag", clock, live, side)
+    else:
+        _assert_an_answer_nobody_can_read_is_no_answer(tmp_path / "unread", clock, live, side)
     farm, sim, guard, guards = _ended_day(tmp_path, clock, side, live)
     sim.fail_next("submit_order", "timeout")
     _trim_pass(farm, sim, guards)
@@ -1383,7 +1385,11 @@ def _assert_no_day_order_after_the_close(root: Path, clock: _Clock, live: bool, 
                 _trim_pass(farm, sim, guards)
             else:
                 tiers._tick(guard, trim._PRICE, "RTH")
-        assert sim.market_session == "AFTER_HOURS" and len(_sales(sim)) == sent
+        assert sim.market_session == "AFTER_HOURS"
+        # The trim sends nothing. The exit goes at once, as the order that trades in both sessions.
+        crossed = _sales(sim)[sent:]
+        assert len(crossed) == (slow != "get_all_positions")
+        assert all(c.payload["type"] == "limit" and c.payload["extended_hours"] for c in crossed)
         assert abs(tiers._position_qty(sim, trim._SYM)) == 3
         # The next price finds the session that runs, and the order that goes in it.
         guard._set_triggered()
@@ -1404,14 +1410,21 @@ def _assert_no_day_order_after_the_close(root: Path, clock: _Clock, live: bool, 
     assert not holds(lane) and len(sim.calls("get_clock")) == reads
     # Read before the close and used after it: by one guard after another on the same tick.
     assert not ex._session_holds("RTH", at + timedelta(seconds=30))(lane)
+    assert len(sim.calls("get_clock")) == reads + 1
     noon = datetime(2026, 9, 20, 16, tzinfo=UTC)  # a Sunday
     sunday = ex._session_holds("RTH", noon)
     assert sunday(lane) and len(sim.calls("get_clock")) == reads + 1
     assert not ex._session_holds("RTH", noon, ex.time.monotonic() - 1)(lane)
     clock.tick()
     assert not sunday(lane) and len(sim.calls("get_clock")) == reads + 3
+    still = sim.get_clock().model_copy(
+        update={"is_open": True, "timestamp": at, "next_close": at + timedelta(seconds=2)}
+    )
+    with mock.patch.object(sim, "get_clock", return_value=still):
+        assert sunday(lane)  # the broker's clock decides, at 15:59:58
+    # Without an answer nobody knows it, and that is no permission.
     sim.fail_next("get_clock", 503)
-    assert sunday(lane)
+    assert sunday(lane) is None
     # While the host clock still says so, the broker's is asked after a lost order that took time.
     reads = len(sim.calls("get_clock"))
     morning = ex._session_holds("RTH", at - timedelta(hours=5))
@@ -1433,11 +1446,58 @@ def _assert_no_day_order_after_the_close(root: Path, clock: _Clock, live: bool, 
     lane.host_clock_skewed = False
 
 
+def _assert_a_day_order_needs_a_session_that_still_runs(
+    root: Path, clock: _Clock, live: bool, side: str
+) -> None:
+    """The broker's own clock crosses the close while it answers, or it does not answer (P1-6)."""
+    for case in ("slow clock", "slow look-up, no clock", "no time in it", "no clock at noon"):
+        (root / case).mkdir(parents=True)
+        farm, sim, guard, guards = _ended_day(root / case, clock, side, live)
+        lane, late = guard.lane, case != "no clock at noon"
+        clock.tick(sim, seconds=598 if late else 0)
+        sim.fail_next("submit_order", "timeout")
+        _trim_pass(farm, sim, guards)
+        clock.tick(sim)
+        lane.host_clock_skewed = True
+        ask, look = sim.get_clock, sim.get_order_by_client_id
+
+        def told(case: str = case, sim: Sim = sim, ask: Any = ask) -> Any:
+            if "no clock" in case:
+                raise _api_error(503, "no answer")
+            found = ask()
+            clock.tick(sim, seconds=2)
+            return found.model_copy(update={"timestamp": None} if case == "no time in it" else {})
+
+        def slow(cid: str, case: str = case, sim: Sim = sim, look: Any = look) -> Any:
+            if case.startswith("slow look-up"):
+                clock.tick(sim, seconds=2)
+            return look(cid)
+
+        sim.auto_fill = True
+        with (
+            mock.patch.object(sim, "get_clock", told),
+            mock.patch.object(sim, "get_order_by_client_id", slow),
+        ):
+            for _ in range(1 if late else 3):
+                tiers._tick(guard, trim._PRICE, "RTH")
+        sent = _sales(sim)[1:]
+        assert all(c.payload["type"] == "limit" and c.payload["extended_hours"] for c in sent), case
+        assert guard.triggered or guard.lifecycle_closed
+        # The exit goes on, with what may trade in either session.
+        for _ in range(12):
+            clock.tick(sim)
+            tiers._tick(guard, trim._PRICE, "AFTER_HOURS" if late else "RTH")
+        assert sim.inspect_position(trim._SYM) is None
+        assert len([c for c in _sales(sim)[1:] if c.outcome == "ok"]) == 1
+        lane.host_clock_skewed = False
+
+
 @_PROGRAMS
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_lost_full_sale_at_the_close(tmp_path: Path, clock: _Clock, live: bool, side: str) -> None:
     """A day order sent after the close would wait for the morning, so the normal exit goes."""
     _assert_no_day_order_after_the_close(tmp_path / "crossing", clock, live, side)
+    _assert_a_day_order_needs_a_session_that_still_runs(tmp_path / "told", clock, live, side)
     farm, sim, guard, guards = _ended_day(tmp_path, clock, side, live)
     sim.fail_next("submit_order", "timeout")
     _trim_pass(farm, sim, guards)
@@ -1798,11 +1858,12 @@ def _assert_a_foreign_answer_settles_no_sale(root: Path, clock: _Clock, live: bo
 def _assert_a_sale_is_open_until_the_position_shows_it(
     root: Path, clock: _Clock, live: bool, side: str
 ) -> None:
-    """All three shares are sold, and the position still shows them for some seconds (P1-1)."""
+    """All three shares are sold, and the position still shows them, however long (P1-1)."""
     for found in ("later", "at once"):
         (root / found).mkdir(parents=True)
         farm, sim, guard, guards = _ended_day(root / found, clock, side, live)
         sim.auto_fill = True
+        sim.set_account(buying_power="5000")  # the broker would take a second sale
         before = sim.get_open_position(trim._SYM)
         sim.fail_next("submit_order", "timeout", applied=True)
         if found == "later":
@@ -1814,7 +1875,7 @@ def _assert_a_sale_is_open_until_the_position_shows_it(
             mock.patch.object(sim, "get_open_position", return_value=before),
             mock.patch.object(sim, "get_all_positions", return_value=[before]),
         ):
-            for _ in range(9):
+            for _ in range(25):  # past every time limit
                 clock.tick(sim)
                 tiers._tick(guard, trim._PRICE, "RTH")
                 _trim_pass(farm, sim, guards)
@@ -1825,8 +1886,142 @@ def _assert_a_sale_is_open_until_the_position_shows_it(
         assert guard.lifecycle_closed and len(_sales(sim)) == 1
 
 
+def _assert_an_answer_nobody_can_read_is_no_answer(
+    root: Path, clock: _Clock, live: bool, side: str
+) -> None:
+    """The broker sold all three and answers ``{}``. The old position is shown again (P1-2)."""
+    for found in ("at once", "later"):
+        (root / found).mkdir(parents=True)
+        farm, sim, guard, guards = _ended_day(root / found, clock, side, live)
+        sim.auto_fill = True
+        sim.set_account(buying_power="5000")
+        before, post = sim.get_open_position(trim._SYM), sim.post
+        if found == "later":
+            sim.fail_next("get_order_by_client_id", 503)
+
+        def unread(*args: Any, post: Any = post, **kwargs: Any) -> Any:
+            post(*args, **kwargs)
+            return {}
+
+        with mock.patch.object(sim, "post", unread), contextlib.suppress(ValueError):
+            _trim_pass(farm, sim, guards)
+        (sale,) = _sales(sim)
+        closing = ex.OrderSide.SELL if side == "LONG" else ex.OrderSide.BUY
+        lost = guard.lane.unsettled_orders[trim._SYM, closing, False]
+        assert lost.cid == sale.payload["client_order_id"] and lost.held == 3
+        assert guard.triggered and sim.inspect_position(trim._SYM) is None
+        with (
+            mock.patch.object(sim, "get_open_position", return_value=before),
+            mock.patch.object(sim, "get_all_positions", return_value=[before]),
+        ):
+            for _ in range(12):
+                clock.tick(sim)
+                tiers._tick(guard, trim._PRICE, "RTH")
+                _trim_pass(farm, sim, guards)
+                assert sim.inspect_position(trim._SYM) is None and len(_sales(sim)) == 1
+        clock.tick(sim)
+        tiers._tick(guard, trim._PRICE, "RTH")
+        assert guard.lifecycle_closed and len(_sales(sim)) == 1
+        tiers._cover(farm, guards, "RTH")
+        assert not guard.lane.unsettled_orders and len(_sales(sim)) == 1
+
+    # A stop and its raise in the same way: there is one of each, and the guard has it.
+    post_all, patch_all = Sim.post, Sim.patch
+
+    def unread_post(sim: Sim, *args: Any, **kwargs: Any) -> Any:
+        post_all(sim, *args, **kwargs)
+        return {}
+
+    def unread_patch(sim: Sim, *args: Any, **kwargs: Any) -> Any:
+        patch_all(sim, *args, **kwargs)
+        return {}
+
+    with mock.patch.object(Sim, "post", unread_post):
+        farm, sim, held = _holding(root / "stop", live, side=side)
+    assert tiers._stop_cover_qty(sim, "NVDA") == 10 and len(sim.calls("submit_order")) == 1
+    price = Decimal(110 if side == "LONG" else 90)
+    sim.set_price("NVDA", price)
+    clock.tick(sim, seconds=3)
+    with mock.patch.object(Sim, "patch", unread_patch):
+        ex.drive_guard_price(held["NVDA"], price, "RTH", trade_ts=sim.now, now_utc=sim.now)
+    (stop,) = tiers._resting_stops(sim, "NVDA")
+    assert stop.id == held["NVDA"].child.id and Decimal(str(stop.stop_price)) == held["NVDA"].stop
+    assert len(_patches(sim)) == 1 and not held["NVDA"].lane.unsettled_orders
+
+
+def _assert_only_the_sale_itself_settles_it(root: Path, clock: _Clock, live: bool) -> None:
+    """The look-up shows an order with the id of the lost sale and other terms (P1-1)."""
+    market = OrderStatus.CANCELED
+    for name, change in (
+        ("symbol", {"symbol": "MSFT", "status": market}),
+        ("side", {"side": ex.OrderSide.BUY, "status": market}),
+        ("quantity", {"qty": "6", "type": OrderType.MARKET, "status": market}),
+        ("kind", {"qty": "4", "status": market}),
+        ("filled", {"qty": "6", "type": OrderType.MARKET, "status": OrderStatus.FILLED}),
+    ):
+        _farm, sim, guard = _part_of_ten(root / name, live)
+        sim.set_account(buying_power="5000")
+        (stop,) = tiers._resting_stops(sim, "NVDA")
+        filled = "6" if name == "filled" else "0"
+        other = stop.model_copy(
+            update={"client_order_id": "exit-regt-lost", "filled_qty": filled} | change
+        )
+        read = sim.get_order_by_client_id
+
+        def shown(cid: str, other: Any = other, read: Any = read) -> Any:
+            return other if cid == "exit-regt-lost" else read(cid)
+
+        sim.fail_next("submit_order", "timeout")
+        with mock.patch.object(sim, "get_order_by_client_id", shown):
+            with pytest.raises(pf.OrderUnconfirmed, match="another order"):
+                guard.lane.broker_submit(
+                    _sale("exit-regt-lost", 4), intent="PROTECTIVE", held=Decimal(10)
+                )
+            (lost,) = _sales(sim)
+            guard._set_triggered()
+            _exits(sim, clock, guard, 14)
+            assert len(_sales(sim)) == 1 and tiers._stop_cover_qty(sim, "NVDA") == 6, name
+            assert guard.lane.unsettled_orders["NVDA", ex.OrderSide.SELL, False].sold is None
+            _arrive(sim, lost)
+            _exits(sim, clock, guard, 4)
+            assert tiers._position_qty(sim, "NVDA") == 6
+        _exits(sim, clock, guard, 4)
+        assert tiers._position_qty(sim, "NVDA") == 0 and not sim.inspect_orders("open", "NVDA")
+
+
+def _assert_the_try_that_arrived_is_the_one_that_counts(
+    root: Path, clock: _Clock, live: bool
+) -> None:
+    """Four of ten are lost, and arrive just ahead of the next try under that id, for six."""
+    _farm, sim, guard = _part_of_ten(root, live)
+    lane, slot = guard.lane, ("NVDA", ex.OrderSide.SELL, False)
+    lane.broker_cancel(tiers._resting_stops(sim, "NVDA")[0].id)
+    sim.fail_next("submit_order", "timeout")
+    with pytest.raises(pf.OrderUnconfirmed):
+        lane.broker_submit(_sale("exit-regt-lost", 4), intent="PROTECTIVE", held=Decimal(10))
+    clock.tick(sim, seconds=pf.ORDER_ARRIVAL_SECS)
+    submit = sim.submit_order
+
+    def overtaken(again: Any) -> Any:
+        _arrive(sim, _sales(sim)[0])
+        return submit(again)
+
+    with (
+        mock.patch.object(sim, "submit_order", overtaken),
+        pytest.raises(pf.OrderUnconfirmed, match="another order"),
+    ):
+        lane.broker_submit(_sale("exit-new", 6), intent="PROTECTIVE", held=Decimal(6))
+    assert _ids(_sales(sim)) == {"exit-regt-lost"} and tiers._position_qty(sim, "NVDA") == 6
+    assert lane.unsettled_orders[slot].held == 10
+    assert lane.sale_open("NVDA", ex.OrderSide.SELL, Decimal(10))
+    assert not lane.sale_open("NVDA", ex.OrderSide.SELL, Decimal(6)) and not lane.unsettled_orders
+
+
 def _assert_shares_bought_meanwhile_are_sold_too(root: Path, clock: _Clock, live: bool) -> None:
-    """Four of ten were sold and five were bought: the position never shows six (P1-1)."""
+    """Four of ten were sold and five were bought: the position never shows six (P1-1).
+
+    That it shows eleven proves nothing by itself. The broker's own fills have to add up to it.
+    """
     _farm, sim, guard = _part_of_ten(root, live)
     sim.fail_next("submit_order", "timeout", applied=True)
     sim.fail_next("get_order_by_client_id", 503)
@@ -1835,7 +2030,14 @@ def _assert_shares_bought_meanwhile_are_sold_too(root: Path, clock: _Clock, live
     sim.open_position("NVDA", 5, "100.00")
     assert tiers._position_qty(sim, "NVDA") == 11
     guard._set_triggered()
-    _exits(sim, clock, guard, 10)
+    sim.fail_next("get_account_activities", 503, times=1000)
+    _exits(sim, clock, guard, 15)
+    assert len(_sales(sim)) == 1 and tiers._stop_cover_qty(sim, "NVDA") == 6
+    sim.clear_faults()
+    # Fills that do not add up to what is shown are no evidence either.
+    behind = sim.get_open_position("NVDA").model_copy(update={"qty": "10", "qty_available": "4"})
+    with mock.patch.object(sim, "get_open_position", return_value=behind):
+        _exits(sim, clock, guard, 15)
     assert len(_sales(sim)) == 1 and tiers._stop_cover_qty(sim, "NVDA") == 6
     _exits(sim, clock, guard, 4)
     assert tiers._position_qty(sim, "NVDA") == 0
@@ -1966,6 +2168,8 @@ def test_another_sale_waits_for_the_lost_one(
 ) -> None:
     if became == "nothing":
         _assert_a_foreign_answer_settles_no_sale(tmp_path / "foreign", clock, live)
+        _assert_only_the_sale_itself_settles_it(tmp_path / "itself", clock, live)
+        _assert_the_try_that_arrived_is_the_one_that_counts(tmp_path / "try", clock, live)
         _assert_shares_bought_meanwhile_are_sold_too(tmp_path / "bought", clock, live)
         _assert_a_sale_that_hangs_is_cancelled(tmp_path / "hangs", clock, live)
         if not live:
@@ -2037,7 +2241,11 @@ def test_lost_replacement_is_looked_up_under_both_ids(
         with pytest.raises(pf.OrderUnconfirmed):
             lane.broker_replace(stop.id, raised)
     if by == "new id":
+        # Only the old stop can say what the new one has to be, so nothing is taken without it.
         sim.fail_next("get_order_by_id", 503)
+        with pytest.raises(pf.OrderUnconfirmed, match="No answer"):
+            lane.broker_replace(stop.id, raised)
+        assert str(stop.id) in lane.unsettled_orders
     else:
         sim.fail_next("get_order_by_client_id", 404)
     assert lane.broker_replace(stop.id, raised).client_order_id == "stop-raised"
@@ -2095,9 +2303,13 @@ def _one_entry(root: Path, live: bool) -> tuple[dict[str, Any], Sim]:
 
 
 def _assert_an_entry_nobody_can_look_up_is_sold_all_the_same(
-    root: Path, clock: _Clock, live: bool, left: int
+    root: Path, clock: _Clock, live: bool, left: int, covers: bool = True
 ) -> None:
-    """The short is there, and its entry can't be found for good. The stop goes, the price rises."""
+    """The short is there, and its entry can't be found for good. The stop goes, the price rises.
+
+    With a share ``left`` the entry still works, and the broker lets no cover go beside it. Only
+    its fills name it then (P1-7), to the stop pass (``covers``) and to the exit itself.
+    """
     root.mkdir()
     args, sim = _one_entry(root, live)
     farm, guards = args["farm"], args["guards"]
@@ -2123,12 +2335,17 @@ def _assert_an_entry_nobody_can_look_up_is_sold_all_the_same(
             (entry,) = [o for o in sim.inspect_orders("open", "NVDA") if o.type == "limit"]
             held = int(str(entry.qty)) - left
             sim.fill_partial(entry.id, held)
+            if left:
+                sim.set_price("NVDA", "99.80")  # the rest of the entry waits at 99.95
         assert tiers._position_qty(sim, "NVDA") == -held
-        for _ in range(3):
-            clock.tick(sim)
-            tiers._cover(farm, guards, "RTH")
         guard = guards["NVDA"]
         assert guard.parent.id == guard.client_id and guard.pending_entry_qty
+        for _ in range(3 if covers else 0):
+            clock.tick(sim)
+            tiers._cover(farm, guards, "RTH")
+        if covers:  # the entry is over for the guard, with the shares it bought
+            assert guard.pending_entry_qty is None and tiers._stop_cover_qty(sim, "NVDA") == held
+            assert sim.inspect_order(entry.id).status.value == ("canceled" if left else "filled")
         for stop in tiers._resting_stops(sim, "NVDA"):
             sim.external_cancel(stop.id)
         sim.reset_call_log()
@@ -2138,10 +2355,10 @@ def _assert_an_entry_nobody_can_look_up_is_sold_all_the_same(
             clock.tick(sim)
             price += Decimal("0.05")
             tiers._tick(guard, price, "RTH")
-            if tick % 2:
+            if covers and tick % 2:
                 tiers._cover(farm, guards, "RTH")
             _sound(sim, "SHORT")
-        assert tiers._position_qty(sim, "NVDA") == 0
+        assert tiers._position_qty(sim, "NVDA") == 0 and not sim.inspect_orders("open", "NVDA")
     (cover,) = [c for c in _sales(sim) if c.payload["side"] == "buy" and c.outcome == "ok"]
     assert int(float(cover.payload["qty"])) == held
 
@@ -2152,7 +2369,10 @@ def _assert_an_entry_nobody_can_look_up_is_sold_all_the_same(
 def test_lost_entry(tmp_path: Path, clock: _Clock, live: bool, lost: str, arrives: str) -> None:
     """Found at once it is an entry like any other. Not found, the name waits for it."""
     if lost == "timeout" and arrives == "late":
-        _assert_an_entry_nobody_can_look_up_is_sold_all_the_same(tmp_path / "all", clock, live, 0)
+        for name, left, covers in (("all", 0, True), ("part", 1, True), ("exit", 1, False)):
+            _assert_an_entry_nobody_can_look_up_is_sold_all_the_same(
+                tmp_path / name, clock, live, left, covers
+            )
     args, sim = _one_entry(tmp_path, live)
     sim.fail_next("submit_order", _LOST[lost], applied=arrives == "at once")
     if arrives == "at once":
@@ -2221,6 +2441,12 @@ def test_lost_replacement_of_a_waiting_entry(
         _assert_the_old_entry_stays_until_the_new_one_took_over(
             tmp_path / "refused", clock, monkeypatch, live
         )
+    if silent and not arrived:
+        _assert_a_step_the_broker_refuses_changes_nothing(
+            tmp_path / "no step", clock, monkeypatch, live
+        )
+    if arrived and silent:
+        _assert_a_successor_is_not_forgotten(tmp_path / "chain", clock, monkeypatch, live)
     args, sim = _one_entry(tmp_path, live)
     lane = next(iter(args["farm"].lanes.values()))
     order = sim.submit_order(
@@ -2710,12 +2936,70 @@ def test_a_successor_with_other_terms_is_not_the_answer(
     assert lane.broker_replace(now.id, _patch(10, 99.5)).status.value == "new"
 
 
+def _assert_the_guard_takes_no_other_stop(root: Path, clock: _Clock, live: bool) -> None:
+    """The raise arrived. Either look-up shows it with other terms than the stop had (P1-4)."""
+    for by in ("new id", "old id"):
+        for name, change in (
+            ("all", {"symbol": "MSFT", "side": ex.OrderSide.BUY, "qty": "1"}),
+            ("symbol", {"symbol": "MSFT"}),
+            ("side", {"side": ex.OrderSide.BUY}),
+            ("quantity", {"qty": "1"}),
+            ("kind", {"type": OrderType.TRAILING_STOP}),
+        ):
+            farm, sim, guards = _holding(root / by / name, live)
+            guard = guards["NVDA"]
+            (old,) = tiers._resting_stops(sim, "NVDA")
+            by_cid, by_id = sim.get_order_by_client_id, sim.get_order_by_id
+
+            def look(
+                cid: str, by: str = by, read: Any = by_cid, change: dict[str, Any] = change
+            ) -> Any:
+                if by == "old id":
+                    raise _api_error(404, "order not found")
+                return read(cid).model_copy(update=change)
+
+            def look_by_id(
+                order_id: Any,
+                *args: Any,
+                old: str = str(old.id),
+                read: Any = by_id,
+                change: dict[str, Any] = change,
+            ) -> Any:
+                order = read(order_id, *args)
+                return order if str(order_id) == old else order.model_copy(update=change)
+
+            sim.set_price("NVDA", "110.00")
+            guard.last_stop_replace_mono = 0.0
+            clock.tick(sim, seconds=3)
+            sim.fail_next("replace_order_by_id", "timeout", applied=True)
+            with (
+                mock.patch.object(sim, "get_order_by_client_id", look),
+                mock.patch.object(sim, "get_order_by_id", look_by_id)
+                if by == "old id"
+                else contextlib.nullcontext(),
+            ):
+                ex.drive_guard_price(
+                    guard, Decimal("110.00"), "RTH", trade_ts=sim.now, now_utc=sim.now
+                )
+            assert len(_patches(sim)) == 1
+            child = guard.child
+            assert (child.symbol, child.side.value, Decimal(child.qty)) == ("NVDA", "sell", 10)
+            assert str(child.id) == str(old.id), (by, name)
+            for _ in range(3):
+                clock.tick(sim, seconds=ex.STOP_COVERAGE_RECONCILE_SECS)
+                tiers._cover(farm, guards, "RTH")
+            (stop,) = tiers._resting_stops(sim, "NVDA")
+            assert str(stop.id) == str(guard.child.id) and tiers._stop_cover_qty(sim, "NVDA") == 10
+
+
 @_PROGRAMS
 @pytest.mark.parametrize("lost", ["now", "before"])
 def test_a_successor_of_another_stop_is_not_the_answer(
     tmp_path: Path, clock: _Clock, live: bool, lost: str
 ) -> None:
     """It has the asked terms and the id, but it took the place of another order."""
+    if lost == "now":
+        _assert_the_guard_takes_no_other_stop(tmp_path / "guard", clock, live)
     _farm, sim, guards = _holding(tmp_path, live)
     lane = guards["NVDA"].lane
     (old,) = tiers._resting_stops(sim, "NVDA")
@@ -3016,6 +3300,184 @@ def _assert_the_old_entry_stays_until_the_new_one_took_over(
             assert sim.get_order_by_id(old).status.value == "canceled"
 
 
+def _assert_a_step_the_broker_refuses_changes_nothing(
+    root: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    """The successor comes back refused, or the PATCH does. The old order works on (P1-3)."""
+    for answer in ("rejected", "canceled", 404, 422, "404, then silence"):
+        (root / str(answer)).mkdir(parents=True)
+        repeg, sim, step = _waiting(root / str(answer), live, monkeypatch)
+        old, patch = repeg.broker_order_id, sim.replace_order_by_id
+        if answer in ("rejected", "canceled"):
+            sim.reject_next_order()
+        else:
+            sim.fail_next("replace_order_by_id", 422 if answer == 422 else 404)
+
+        def refused(*args: Any, patch: Any = patch, status: Any = answer) -> Any:
+            return patch(*args).model_copy(update={"status": OrderStatus(status)})
+
+        clock.tick(sim, seconds=3)
+        with (
+            mock.patch.object(sim, "replace_order_by_id", refused)
+            if answer in ("rejected", "canceled")
+            else contextlib.nullcontext()
+        ):
+            if answer == "404, then silence":
+                read = sim.get_order_by_id
+                answers = iter([read(old)])  # the read ahead of the step, and none after it
+
+                def dries_up(order_id: Any, *args: Any, answers: Any = answers) -> Any:
+                    for found in answers:
+                        return found
+                    raise TimeoutError("no answer")
+
+                with mock.patch.object(sim, "get_order_by_id", dries_up):
+                    outcome = step()
+            else:
+                outcome = step()
+        assert outcome in ("REPLACE_REFUSED", "REPLACE_RACE", "ORDER_UNCONFIRMED"), answer
+        assert len(_patches(sim)) == 1 and not repeg.replacing and not repeg.completed
+        assert (repeg.broker_order_id, repeg.current_limit_price) == (old, 99)
+        assert repeg.repeg_count == 0 and sim.get_order_by_id(old).status.value == "new"
+        clock.tick(sim, seconds=3)
+        if live:  # the next step is the first
+            assert step() == "REPEGGED" and repeg.repeg_count == 1
+        else:
+            assert step() == "TTL_CANCELED_UNFILLED" and repeg.completed
+            assert not sim.inspect_orders("open", "NVDA")
+            assert sim.get_order_by_id(old).status.value == "canceled"
+    # One that did end is settled by its own read, and leaves nothing behind.
+    (root / "ended").mkdir()
+    repeg, sim, step = _waiting(root / "ended", live, monkeypatch)
+    patch = sim.replace_order_by_id
+    clock.tick(sim, seconds=3)
+    sim.fail_next("replace_order_by_id", "timeout")
+    assert step() == "ORDER_UNCONFIRMED" and repeg.lane.unsettled_orders
+
+    def too_late(order_id: Any, request: Any) -> Any:
+        sim.fill(order_id)
+        return patch(order_id, request)
+
+    repeg.last_repeg_mono, repeg.ttl_secs = 0.0, 60.0
+    with mock.patch.object(sim, "replace_order_by_id", too_late):
+        first = step()
+    outcomes = {first} if repeg.completed else {first, step()}
+    assert "FILLED" in outcomes and repeg.completed and not repeg.lane.unsettled_orders
+
+
+def _assert_a_successor_is_not_forgotten(
+    root: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    """A names B once, and from then on no read shows A or B. C works, unlinked (P1-5)."""
+    for told in (
+        "by the read of A",
+        "by the look-up of the step",
+        "by the look-up, and B is over",
+        "by the cancel of A",
+    ):
+        (root / told).mkdir(parents=True)
+        repeg, sim, step = _waiting(root / told, live, monkeypatch)
+        if live and told == "by the cancel of A":
+            continue  # no time limit there, so no cancel either
+        first = repeg.broker_order_id
+        read, listed = sim.get_order_by_id, sim.get_orders
+        silent: set[str] = set()
+
+        def quiet(order_id: Any, *args: Any, silent: Any = silent, read: Any = read) -> Any:
+            if str(order_id) in silent:
+                raise _api_error(404, "order not found") if live else TimeoutError("no answer")
+            return read(order_id, *args)
+
+        def rows(*args: Any, listed: Any = listed, **kwargs: Any) -> list[Any]:
+            found = listed(*args, **kwargs)
+            return [order.model_copy(update={"replaces": None}) for order in found]
+
+        def chain(
+            sim: Sim = sim, silent: Any = silent, told: str = told, first: str = first
+        ) -> str:
+            sim.complete_replace()
+            (second,) = sim.inspect_orders("open", "NVDA")
+            silent.add(str(second.id))
+            if told != "by the read of A":
+                silent.add(first)
+            return str(_replaced(sim, second.id).id)
+
+        with (
+            mock.patch.object(sim, "get_order_by_id", quiet),
+            mock.patch.object(sim, "get_orders", rows),
+        ):
+            clock.tick(sim, seconds=3)
+            if told == "by the read of A":
+                sim.fail_next("replace_order_by_id", "timeout", applied=True)
+                sim.fail_next("get_order_by_client_id", 503)
+                assert step() == "ORDER_UNCONFIRMED"
+                third = chain()
+                clock.tick(sim)
+                assert step() in ("ORDER_UNCONFIRMED", "CANCEL_OUTCOME_UNKNOWN")
+                silent.add(first)
+            elif told.startswith("by the look-up"):
+                # The PATCH arrives, A says so, and B can't be read or has been replaced itself.
+                over = told.endswith("B is over")
+                sim.fail_next("replace_order_by_id", "timeout", applied=True)
+                by_cid = mock.Mock(side_effect=_api_error(404, "order not found"))
+                look = {"n": 0}
+
+                def once(
+                    order_id: Any,
+                    *args: Any,
+                    look: Any = look,
+                    read: Any = read,
+                    sim: Sim = sim,
+                    first: str = first,
+                    over: bool = over,
+                ) -> Any:
+                    look["n"] += 1
+                    if look["n"] == 1:
+                        return read(order_id, *args)
+                    sim.complete_replace()
+                    if str(order_id) != first and not over:
+                        raise TimeoutError("no answer")
+                    if str(order_id) != first:
+                        _replaced(sim, order_id)
+                    return read(order_id, *args)
+
+                with (
+                    mock.patch.object(sim, "get_order_by_client_id", by_cid),
+                    mock.patch.object(sim, "get_order_by_id", once),
+                ):
+                    assert step() == "ORDER_UNCONFIRMED"
+                if over:
+                    (last,) = sim.inspect_orders("open", "NVDA")
+                    third = str(last.id)
+                    silent |= {first, str(last.replaces)}
+                else:
+                    third = chain()
+                # As after a restart: nothing but the entry itself remembers the step.
+                repeg.lane.unsettled_orders.clear()
+            else:
+                # The broker replaced A on its own just ahead of the cancel at the time limit.
+                cancel = sim.cancel_order_by_id
+
+                def overtaken(order_id: Any, cancel: Any = cancel, sim: Sim = sim) -> Any:
+                    _replaced(sim, order_id)
+                    return cancel(order_id)
+
+                clock.tick(sim)
+                with mock.patch.object(sim, "cancel_order_by_id", overtaken):
+                    assert step() in ("CANCEL_REFUSED", "CANCEL_PENDING")
+                third = chain()
+            for _ in range(5):
+                clock.tick(sim, seconds=31)
+                assert step() in ("ORDER_UNCONFIRMED", "CANCEL_OUTCOME_UNKNOWN"), told
+                assert not repeg.completed
+                assert [str(o.id) for o in sim.inspect_orders("open", "NVDA")] == [third]
+        # As soon as B can be read, C is the entry, and its time is over.
+        clock.tick(sim)
+        assert step() == ("REPEGGED" if live else "TTL_CANCELED_UNFILLED")
+        assert repeg.broker_order_id == third and repeg.completed != live
+        assert not repeg.lane.unsettled_orders
+
+
 def _assert_a_refused_step_does_not_hold_the_name_for_good(
     root: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3166,6 +3628,28 @@ def _assert_a_settled_step_leaves_nothing_behind(
     assert step() == "ORDER_UNCONFIRMED" and repeg.lane.unsettled_orders
     clock.tick(sim, seconds=2)
     assert step() == "TTL_CANCELED_UNFILLED" and not repeg.lane.unsettled_orders
+    # Nor when shares fill just ahead of that cancel, some of them or all (P2-1).
+    for shares, outcome in ((10, "FILLED"), (4, "TTL_CANCELED_PARTIAL")):
+        (root / outcome).mkdir()
+        repeg, sim, step = _waiting(root / outcome, False, monkeypatch, qty=10)
+        clock.tick(sim, seconds=2)
+        sim.fail_next("replace_order_by_id", "timeout")
+        assert step() == "ORDER_UNCONFIRMED"
+        assert list(repeg.lane.unsettled_orders) == [repeg.broker_order_id]
+        cancel = sim.cancel_order_by_id
+
+        def overtaken(
+            order_id: Any, sim: Sim = sim, shares: int = shares, cancel: Any = cancel
+        ) -> Any:
+            sim.fill_partial(order_id, shares)
+            return cancel(order_id)
+
+        clock.tick(sim, seconds=2)
+        with mock.patch.object(sim, "cancel_order_by_id", overtaken):
+            assert step() == outcome and repeg.completed
+        assert repeg.filled_qty == shares and not repeg.lane.unsettled_orders
+        clock.tick(sim, seconds=60)
+        assert step() == "COMPLETED" and not sim.inspect_orders("open", "NVDA")
 
 
 @pytest.mark.parametrize("steps", [0, 1, 2, 3])

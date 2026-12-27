@@ -21,7 +21,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -813,8 +813,21 @@ ORDER_ARRIVAL_SECS = 10.0
 _ORDER_AT_WORK_STATUSES = frozenset(
     {"new", "accepted", "pending_new", "partially_filled", "held", "accepted_for_bidding"}
 )
+# The fills since a sale are read in pages, and at most so many of them in one call.
+_SALE_FILL_PAGES = 5
+_SALE_FILL_PAGE_SIZE = 100
+_NO_FILLS = ("", Decimal(0), Decimal(0))  # the last one read, the shares of the sale, and of all
 # Seconds to connect to the broker, and to wait for each part of an answer.
 BROKER_TIMEOUT_SECS = (2.0, 5.0)
+
+
+class SaleTry(NamedTuple):
+    """The terms of a sale that was sent, and the shares that it was sized on."""
+
+    type: str
+    qty: Decimal | None
+    limit_price: Decimal | None
+    held: Decimal | None = None
 
 
 class LostOrder(NamedTuple):
@@ -822,9 +835,19 @@ class LostOrder(NamedTuple):
 
     cid: str
     ended: float  # when its call ended, on the monotonic clock
-    held: Decimal | None = None  # the shares a sale was sized on
-    sold: Decimal | None = None  # what the broker says that sale sold, once it has ended
-    seen: float = 0.0  # when that was read
+    # Of a sale: every try under this id that can have arrived. The broker took one at most.
+    tries: tuple[SaleTry, ...] = ()
+    # Of a sale that the broker says has ended: what it sold, what that leaves of the shares it was
+    # sized on, and the order itself, by which its fills are found.
+    sold: Decimal | None = None
+    left: Decimal | None = None
+    order: Any = None
+    fills: tuple[str, Decimal, Decimal] = _NO_FILLS  # read so far (``_fills_show``)
+
+    @property
+    def held(self) -> Decimal | None:
+        """The shares that the last try was sized on."""
+        return self.tries[-1].held if self.tries else None
 
 
 def _bound_requests(client: Any) -> Any:
@@ -839,10 +862,67 @@ def _bound_requests(client: Any) -> Any:
 class OrderUnconfirmed(APIError, TimeoutError):  # noqa: N818 - neither done nor refused
     """What became of an order call is not known, or an earlier one has to be settled first."""
 
+    # The order that a PATCH was to replace, as it was read on the way to this answer, if it was.
+    replaced: Any = None
+
+
+class NotInSession(OrderUnconfirmed):
+    """Nothing was sent: the session of that order has ended, or nobody can say that it runs."""
+
 
 def _order_text(order: Any, name: str) -> str:
     raw = getattr(order, name, None)
     return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
+def _side_text(side: Any) -> str:
+    return str(getattr(side, "value", side) or "").strip().lower()
+
+
+def _opt_time(raw: Any) -> datetime | None:
+    """The time of a fill, in UTC when it names no other zone. ``None`` when it states none."""
+    try:
+        when = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    return when.replace(tzinfo=UTC) if when.tzinfo is None else when
+
+
+def _sale_terms(order: Any) -> tuple[str, Decimal | None, Decimal | None]:
+    """What makes two sales of one name and side the same one, asked for or found."""
+    return (
+        _order_text(order, "type"),
+        _opt_dec(getattr(order, "qty", None)),
+        _opt_dec(getattr(order, "limit_price", None)),
+    )
+
+
+def _replaces(found: Any, before: Any, asked: Any) -> bool:
+    """Whether ``found`` is the order ``before`` with what the PATCH ``asked`` changes, no more."""
+
+    def term(order: Any, name: str) -> Decimal | None:
+        return _opt_dec(getattr(order, name, None))
+
+    kind = _order_text(before, "type")
+    kept = ["limit_price"] if getattr(asked, "limit_price", None) is None else []
+    if kind != "trailing_stop" and getattr(asked, "stop_price", None) is None:
+        kept.append("stop_price")  # the one of a trailing stop moves by itself
+    if getattr(asked, "trail", None) is None:
+        kept += ["trail_price", "trail_percent"]
+    if getattr(asked, "qty", None) is None:
+        qty, size = term(before, "qty"), term(found, "qty")
+        # The broker states the size of a successor with what filled before it, or without.
+        if qty is None or size not in (qty, qty - (term(before, "filled_qty") or _DEC_ZERO)):
+            return False
+    same = ["symbol", "side", "type"]
+    if getattr(asked, "time_in_force", None) is None:
+        same.append("time_in_force")
+    return (
+        kind != ""
+        and all(_order_text(found, name) == _order_text(before, name) for name in same)
+        and all(term(found, name) == term(before, name) for name in kept)
+        and _order_does(found, asked)
+    )
 
 
 def _order_does(found: Any, asked: Any) -> bool:
@@ -8314,22 +8394,28 @@ class AlpacaPaperLane:
         finally:
             self.symbol_lock.release(symbol, self.account)
 
-    def _look_up(self, name: str, key: Any, is_exit: bool = True) -> Any:
-        """One read that takes a slot. ``None`` is the broker's clear "there is none".
-
-        An order that does not have the id that was asked for says nothing about that id.
-        """
+    def _ask(self, key: Any, ask: Callable[[Any], Any], is_exit: bool = True) -> Any:
+        """One read that takes a slot. ``None`` is the broker's clear "there is none"."""
         with self._budget_lock:
             # Never behind the last slot: the caller's clock can be ahead of the host's.
             now_s = max([time.time(), *self.rate_budget._timestamps])
             if not self.rate_budget.try_consume(now_s, is_exit=is_exit):
                 raise OrderUnconfirmed(f"No read slot to look up {key}")
         try:
-            found = getattr(self._one_try_client(), name)(key)
-        except (APIError, OSError) as exc:
+            return ask(self._one_try_client())
+        except Exception as exc:  # an answer that nobody can read is none either
             if getattr(exc, "status_code", None) == 404:
                 return None
             raise OrderUnconfirmed(f"No answer to the look-up of {key}: {exc}") from exc
+
+    def _look_up(self, name: str, key: Any, is_exit: bool = True) -> Any:
+        """The order or position behind ``key``.
+
+        An order that does not have the id that was asked for says nothing about that id.
+        """
+        found = self._ask(key, lambda client: getattr(client, name)(key), is_exit)
+        if found is None:
+            return None
         part = {"get_order_by_client_id": "client_order_id", "get_order_by_id": "id"}.get(name)
         if part is not None and str(getattr(found, part, "")) != str(key):
             raise OrderUnconfirmed(f"The look-up of {key} shows another order")
@@ -8363,56 +8449,45 @@ class AlpacaPaperLane:
             self.unsettled_orders.pop(slot, None)
         raise OrderUnconfirmed(f"{cid} is another order at the broker, or it has ended")
 
-    def _find_replacement(
-        self, request: Any, cid: str, order_id: Any, again: bool = False
-    ) -> Any | None:
+    def _find_replacement(self, request: Any, cid: str, order_id: Any) -> Any | None:
         """The successor that a lost PATCH made. ``None``: it made none, and can go again.
 
-        Raises as long as that is open, and once for a successor that is not what ``request``
-        asks for: the caller has to read again. It is open until the successor has taken over:
-        the broker can still refuse one that is ``pending_new``, and the old order goes on then.
-        ``again`` says that an earlier PATCH, which can have had other terms, went out under this
-        id.
+        Raises as long as that is open, and once for a successor that is not the old order with
+        what ``request`` asks for: the caller has to read again. Only the old order can say what
+        the PATCH left as it was, so it is read whichever way the successor is found. It is open
+        until the successor has taken over: the broker can still refuse one that is
+        ``pending_new``, and the old order goes on then.
         """
-        key = str(order_id)
-        found, before = self._look_up("get_order_by_client_id", cid), None
+        found = self._look_up("get_order_by_client_id", cid)
+        before = self._look_up("get_order_by_id", order_id)
+        try:
+            return self._taken_over(request, str(order_id), before, found)
+        except OrderUnconfirmed as unclear:
+            unclear.replaced = before
+            raise
+
+    def _taken_over(self, request: Any, key: str, before: Any, found: Any) -> Any | None:
+        """``found``, or else the order that ``before`` names, if it has taken over as asked."""
+        status = _order_text(before, "status")
+        successor = getattr(before, "replaced_by", None)
+        if found is None and successor is not None:
+            found = self._look_up("get_order_by_id", successor)
         if found is None:
-            before = self._look_up("get_order_by_id", order_id)
-            successor = getattr(before, "replaced_by", None)
-            if successor is None:
-                status = _order_text(before, "status")
-                if before is None or status in _ORDER_AT_WORK_STATUSES:
-                    return None
-                if status in _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES | {"filled"}:
-                    self.unsettled_orders.pop(key, None)
-                raise OrderUnconfirmed(f"{key} is {status}, and its replacement does not show")
-            if (found := self._look_up("get_order_by_id", successor)) is None:
+            if successor is not None:
                 raise OrderUnconfirmed(f"{successor} took the place of {key} and does not show")
-        # What the request leaves out has to be as it was before.
-        kept = [
-            name
-            for name in ("qty", "limit_price", "stop_price")
-            if again and getattr(request, name) is None and getattr(found, name, None) is not None
-        ]
+            if before is None or status in _ORDER_AT_WORK_STATUSES:
+                return None
+            if status in _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES | {"filled"}:
+                self.unsettled_orders.pop(key, None)
+            raise OrderUnconfirmed(f"{key} is {status}, and its replacement does not show")
         waits = _order_text(found, "status") not in ("new", "partially_filled", "filled")
-        if kept or waits:
-            before = before or self._look_up("get_order_by_id", order_id)
         if (
             str(getattr(found, "replaces", "")) == key
-            and _order_does(found, request)
-            and all(_opt_dec(getattr(found, n)) == _opt_dec(getattr(before, n, None)) for n in kept)
-            and (
-                before is None
-                or all(
-                    _order_text(found, name) == _order_text(before, name)
-                    for name in ("symbol", "side", "type")
-                )
-            )
-            and (not waits or _order_text(before, "status") == "replaced")
+            and (successor is None or str(getattr(found, "id", "")) == str(successor))
+            and _replaces(found, before, request)
+            and (not waits or status == "replaced")
         ):
             return found
-        before = before or self._look_up("get_order_by_id", order_id)
-        status = _order_text(before, "status")
         if status in ("", "pending_replace") or (
             waits and {status, _order_text(found, "status")} <= _ORDER_AT_WORK_STATUSES
         ):
@@ -8431,16 +8506,17 @@ class AlpacaPaperLane:
         that was found: position and open orders have to be read again. The exit ladder looks up
         the ids that start with ``own_id`` itself.
 
-        A sale that was found is over when it has ended and the position shows what it sold:
-        ``held``, the shares the caller has just read, or a read of its own. One that still works
-        after 10 s holds up only the next sale, not the caller that wants to cancel it.
+        An order that is not the lost sale itself, by name, side, size and terms, says nothing about
+        it. One that was found is over when it has ended and the position shows what it sold
+        (``_shows_sale``): ``held``, the shares the caller has just read, or a read of its own.
+        Time alone never ends that. One that still works after 10 s holds up only the next sale,
+        not the caller that wants to cancel it.
         """
         lost = self.unsettled_orders.get(key)
         if lost is None or (own_id and lost.cid.startswith(own_id)):
             return ""
         late = time.monotonic() - lost.ended >= ORDER_ARRIVAL_SECS
-        first = lost.sold is None
-        if first:
+        if lost.sold is None:
             try:
                 found = self._look_up("get_order_by_client_id", lost.cid)
             except OrderUnconfirmed:
@@ -8455,21 +8531,27 @@ class AlpacaPaperLane:
             sold = _opt_dec(getattr(found, "filled_qty", None))
             over = _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES | (set() if key[2] else {"replaced"})
             unfilled = status in over and sold == _DEC_ZERO
+            sizes = [t.held for t in lost.tries if t[:3] == _sale_terms(found)]
+            if not key[2] and (
+                not sizes
+                or _order_text(found, "symbol") != str(key[0]).lower()
+                or _order_text(found, "side") != _side_text(key[1])
+            ):
+                raise OrderUnconfirmed(f"The look-up of {lost.cid} shows another order")
             if unfilled or key[2]:
                 self._settled(key)
                 if unfilled:
                     return ""
                 raise OrderUnconfirmed(f"{lost.cid} is at the broker")
-            if (_order_text(found, "symbol"), _order_text(found, "side")) != (
-                str(key[0]).lower(),
-                str(getattr(key[1], "value", key[1])).lower(),
-            ):
-                raise OrderUnconfirmed(f"The look-up of {lost.cid} shows another order")
             if status not in over | {"filled"} or not sold:
                 if held is None and late:
                     return ""
                 raise OrderUnconfirmed(f"{lost.cid} is at the broker")
-            lost = self.unsettled_orders[key] = lost._replace(sold=sold, seen=time.monotonic())
+            # Two tries of the same terms do not tell which one it was: the fewest shares count.
+            known = [size for size in sizes if size is not None]
+            left = min(known) - sold if len(known) == len(sizes) else None
+            lost = lost._replace(sold=sold, left=left, order=found)
+            self.unsettled_orders[key] = lost
             if held is None:
                 raise OrderUnconfirmed(f"{lost.cid} is at the broker, and it sold {sold}")
         shown = held
@@ -8478,15 +8560,70 @@ class AlpacaPaperLane:
             shown = _DEC_ZERO if position is None else _opt_dec(getattr(position, "qty", None))
             if shown is not None and key[1] != OrderSide.SELL:
                 shown = -shown
-        # A position can lag a fill by seconds, never by this long: what it shows then is right,
-        # and shares that were bought meanwhile are not kept from being sold.
-        if time.monotonic() - lost.seen < ORDER_ARRIVAL_SECS and (
-            shown is None or lost.held is None or shown > lost.held - (lost.sold or _DEC_ZERO)
-        ):
+        if not self._shows_sale(key, lost, shown):
             raise OrderUnconfirmed(f"The position does not show yet what {lost.cid} sold")
         if held is not None:
             self._settled(key)
         return ""
+
+    def _shows_sale(self, key: Any, lost: LostOrder, shown: Decimal | None) -> bool:
+        """Whether a position of ``shown`` shares is one from after a sale that has ended.
+
+        A position can lag a fill, and nothing says for how long. It is from after the sale when
+        nothing is left of it, or what the sale left. If shares were traded meanwhile it never
+        shows that, and then the broker's own fills have to add up to it.
+        """
+        if shown is None or shown <= _DEC_ZERO:
+            return shown is not None
+        if lost.left is None:
+            return False
+        return lost.left.is_infinite() or shown == lost.left or self._fills_show(key, lost, shown)
+
+    def _fills_show(self, key: Any, lost: LostOrder, shown: Decimal) -> bool:
+        """Whether ``shown`` is what every fill since the sale arrived leaves of the shares.
+
+        The fills are read oldest first. The ones of the sale itself have to be among them with all
+        it sold, or their list lags as well. What was read is kept while there is more to read and
+        once it adds up. If it does not, the next call starts again: a fill can be listed late.
+        """
+        since = getattr(lost.order, "created_at", None)
+        if not isinstance(since, datetime) or lost.left is None or lost.sold is None:
+            return False
+        since = since.replace(tzinfo=UTC) if since.tzinfo is None else since
+        order_id, closing = str(getattr(lost.order, "id", "")), _side_text(key[1])
+        token, own, net = lost.fills
+        for _ in range(_SALE_FILL_PAGES):
+            params = {
+                "direction": "asc",
+                "page_size": str(_SALE_FILL_PAGE_SIZE),
+                "after": (since - timedelta(milliseconds=1)).isoformat(),
+            } | ({"page_token": token} if token else {})
+            page = self._ask(
+                f"the fills since {lost.cid}",
+                lambda client, params=params: client.get("/account/activities/FILL", params),
+            )
+            if not isinstance(page, list) or not all(isinstance(fill, dict) for fill in page):
+                return False
+            for fill in page:
+                if str(fill.get("symbol") or "").strip().upper() != str(key[0]).strip().upper():
+                    continue
+                qty, when = _opt_dec(fill.get("qty")), _opt_time(fill.get("transaction_time"))
+                if qty is None or when is None:
+                    return False
+                if str(fill.get("order_id") or "") == order_id:
+                    own += qty
+                elif not own and when <= since:
+                    continue  # it was there before the sale was
+                side = str(fill.get("side") or "").strip().lower().removesuffix("_short")
+                net += -qty if side == closing else qty
+            token = str(page[-1].get("id") or "") if page else token
+            if len(page) < _SALE_FILL_PAGE_SIZE:
+                right = own == lost.sold and shown == lost.left + lost.sold + net
+                fills = (token, own, net) if right else _NO_FILLS
+                self.unsettled_orders[key] = lost._replace(fills=fills)
+                return right
+        self.unsettled_orders[key] = lost._replace(fills=(token, own, net))
+        return False
 
     def sale_open(self, symbol: str, side: OrderSide, held: Decimal | None = None) -> bool:
         """Whether no other sale (cover of a short) can go because of one of unknown outcome."""
@@ -8498,9 +8635,23 @@ class AlpacaPaperLane:
 
     def _settled(self, key: Any) -> None:
         """Nothing is open under ``key`` any more."""
-        self.unsettled_orders.pop(key, None)
+        self._put_lost(key, None)
         if isinstance(key, tuple) and not key[2]:
             self._save_sale(key, None)
+
+    def _put_lost(self, key: Any, lost: LostOrder | None) -> None:
+        if lost is None:
+            self.unsettled_orders.pop(key, None)
+        else:
+            self.unsettled_orders[key] = lost
+
+    def forget_flat_sales(self, symbol: str) -> None:
+        """Nobody holds or supervises ``symbol``: a sale of it that ended or never came is over."""
+        for key in list(self.unsettled_orders):
+            if isinstance(key, tuple) and key[0] == symbol and not key[2]:
+                with suppress(OrderUnconfirmed):  # it can still arrive, or it still works
+                    if self.lost_order(key, held=_DEC_ZERO):
+                        self._settled(key)
 
     def _save_sale(self, slot: Any, sale: LostOrder | None, *, wait: bool = False) -> bool:
         """Add the state of a sale to the ledger: its own id, or that none is open any more.
@@ -8513,7 +8664,9 @@ class AlpacaPaperLane:
             symbol,
             str(getattr(side, "value", side)),
             None if sale is None else sale.cid,
-            None if sale is None or sale.held is None else str(sale.held),
+            None
+            if sale is None
+            else json.dumps([[None if v is None else str(v) for v in t] for t in sale.tries]),
         )
         try:
             self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -8524,7 +8677,7 @@ class AlpacaPaperLane:
             ) as db:
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS paper_unsettled_sales (ts_utc VARCHAR, "
-                    "symbol VARCHAR, side VARCHAR, client_order_id VARCHAR, held_qty VARCHAR)"
+                    "symbol VARCHAR, side VARCHAR, client_order_id VARCHAR, tries VARCHAR)"
                 )
                 db.execute("INSERT INTO paper_unsettled_sales VALUES (?, ?, ?, ?, ?)", row)
         except (duckdb.Error, OSError):
@@ -8542,45 +8695,64 @@ class AlpacaPaperLane:
         if self._sales_loaded:
             return
         if ("paper_unsettled_sales",) in db.execute("SHOW TABLES").fetchall():
-            for symbol, side, cid, held in db.execute(
-                "SELECT symbol, side, client_order_id, held_qty FROM paper_unsettled_sales "
+            for symbol, side, cid, tries in db.execute(
+                "SELECT symbol, side, client_order_id, tries FROM paper_unsettled_sales "
                 "QUALIFY row_number() OVER (PARTITION BY symbol, side ORDER BY rowid DESC) = 1"
             ).fetchall():
                 if cid:
                     # Its 10 s start again: when the call ended is not known.
                     self.unsettled_orders.setdefault(
                         (symbol, OrderSide(side), False),
-                        LostOrder(cid, time.monotonic(), _opt_dec(held)),
+                        LostOrder(
+                            cid,
+                            time.monotonic(),
+                            tuple(
+                                SaleTry(kind, *(None if v is None else Decimal(v) for v in rest))
+                                for kind, *rest in json.loads(tries)
+                            ),
+                        ),
                     )
         self._sales_loaded = True
 
     def _settle(
         self,
-        exc: Any,
+        exc: Exception,
         find: Callable[[], Any],
         key: Any = None,
-        cid: str = "",
-        held: Decimal | None = None,
+        lost: LostOrder | None = None,
     ) -> Any:
-        """The order behind a call that got no clear answer. A refusal is raised as it came."""
+        """The order behind a call that got no clear answer. A refusal is raised as it came.
+
+        The call left its own record under ``key`` before it went out, and it stays there for as
+        long as nobody knows. ``lost`` is the one from before the call, and it is put back when
+        this call made nothing: then the earlier one is all that can be at the broker.
+        """
+        if isinstance(exc, NotImplementedError):  # this client has no such call: nothing went out
+            if key is not None:
+                self._put_lost(key, lost)
+            raise exc
+        mine = self.unsettled_orders.get(key)
         code = exc.status_code if isinstance(exc, APIError) else None
         refused = isinstance(exc, APIError) and (code or 0) < 500
         taken = refused and "client_order_id must be unique" in str(exc).lower()
         # What refuses a second try can be the first one, which arrived and holds the shares.
-        lost = None if key is None else self.unsettled_orders.get(key)
-        again = lost is not None and lost.cid == cid
-        if refused and not taken and (code == 429 or not again):
-            raise exc
+        again = lost is not None and mine is not None and lost.cid == mine.cid
         # Only a connection that was never made (urllib3 names it so) is a clear "not sent".
         kinds = {c.__name__ for arg in exc.args for c in type(getattr(arg, "reason", 0)).__mro__}
-        why = str(exc)
-        if "ConnectTimeoutError" not in kinds:
-            if key is not None and (taken or not refused):
-                self.unsettled_orders[key] = LostOrder(cid, time.monotonic(), held)
+        unsent = "ConnectTimeoutError" in kinds
+        if key is not None:
+            if unsent or (refused and (again or not taken)):
+                self._put_lost(key, lost)
+            elif mine is not None:
+                self._put_lost(key, mine._replace(ended=time.monotonic()))
+        if refused and not taken and (code == 429 or not again):
+            raise exc
+        why, replaced = str(exc), None
+        if not unsent:
             try:
                 found = find()
             except OrderUnconfirmed as unclear:
-                why = f"{why} ({unclear})"
+                why, replaced = f"{why} ({unclear})", unclear.replaced
             else:
                 if found is not None:
                     # A sale stays on record until the position shows it (``lost_order``).
@@ -8589,7 +8761,9 @@ class AlpacaPaperLane:
                     return found
                 if refused and not taken:
                     raise exc
-        raise OrderUnconfirmed(why, None if refused else getattr(exc, "_http_error", None)) from exc
+        unknown = OrderUnconfirmed(why, None if refused else getattr(exc, "_http_error", None))
+        unknown.replaced = replaced
+        raise unknown from exc
 
     def broker_submit(
         self,
@@ -8605,14 +8779,15 @@ class AlpacaPaperLane:
         live_max_notional_pct: Decimal | None = None,
         symbol_quality_tier: str | None = None,
         held: Decimal | None = None,
-        in_session: Callable[[AlpacaPaperLane, bool], bool] | None = None,
+        in_session: Callable[[AlpacaPaperLane, bool], bool | None] | None = None,
         known_id: bool = False,
     ) -> Any:
         """Send through the tier gate; settle a journaled entry only on a definitive refusal.
 
         For a sale (or the cover of a short), ``held`` is what the caller sized it on and
-        ``in_session`` is asked last of all, after every read and write that can take time. Its
-        own id is in the ledger before it goes. One that the caller works out again after a
+        ``in_session`` is asked last of all, after every read and write that can take time: only
+        a clear yes lets it go. It is on record as lost, here and in the ledger, before it goes,
+        and that ends with a clear answer alone. One whose id the caller works out again after a
         restart (``known_id``) does not wait for a locked ledger.
         """
         self._authorize_broker_mutation(intent, leg_merit=leg_merit)
@@ -8632,7 +8807,7 @@ class AlpacaPaperLane:
             symbol_quality_tier=symbol_quality_tier,
         )
         cid = request.client_order_id or str(uuid4())
-        slot, after_lost = None, False
+        slot, lost, after_lost = None, None, False
         if intent == "PROTECTIVE":
             stops = ("stop_price", "stop_loss", "trail_price", "trail_percent")
             slot = (request.symbol, request.side, any(getattr(request, n, None) for n in stops))
@@ -8650,24 +8825,37 @@ class AlpacaPaperLane:
                 OrderSide.SELL if request.side == OrderSide.BUY else OrderSide.BUY,
                 False,
             )
-            if (lost := self.unsettled_orders.get(closing)) is not None:
-                self.unsettled_orders[closing] = lost._replace(held=Decimal("Infinity"))
+            if (old := self.unsettled_orders.get(closing)) is not None:
+                old = old._replace(
+                    tries=tuple(t._replace(held=Decimal("Infinity")) for t in old.tries),
+                    left=None if old.left is None else Decimal("Infinity"),
+                )
+                self.unsettled_orders[closing] = old
+                self._save_sale(closing, old)
         request.client_order_id = cid
         sale = slot is not None and not slot[2]
-        if sale:
-            lost = self.unsettled_orders.get(slot)
-            known = known_id or (lost is not None and lost.cid == cid)
-            if not self._save_sale(slot, LostOrder(cid, 0.0, held), wait=not known) and not known:
-                raise OrderUnconfirmed(f"{cid} is not sent: the ledger is locked")
-        client = self._one_try_client()
-        if in_session is not None and not in_session(self, after_lost):
+        if slot is not None:
+            again = lost is not None and lost.cid == cid
+            tries: tuple[SaleTry, ...] = ()
             if sale:
-                self._save_sale(slot, self.unsettled_orders.get(slot))
-            raise OrderUnconfirmed(f"{cid} is not sent: its session has ended")
+                this = SaleTry(*_sale_terms(request), held)
+                tries = (*(t for t in (lost.tries if lost and again else ()) if t != this), this)
+            mine = LostOrder(cid, time.monotonic(), tries)
+            known = known_id or again or not sale
+            if sale and not self._save_sale(slot, mine, wait=not known) and not known:
+                raise OrderUnconfirmed(f"{cid} is not sent: the ledger is locked")
+            self._put_lost(slot, mine)
+        client = self._one_try_client()
+        if in_session is not None and (runs := in_session(self, after_lost)) is not True:
+            self._put_lost(slot, lost)
+            if sale:
+                self._save_sale(slot, lost)
+            why = "nobody says that its session runs" if runs is None else "its session has ended"
+            raise NotInSession(f"{cid} is not sent: {why}")
         try:
             self.broker_mutation_attempts += 1
             order = client.submit_order(request)
-        except (APIError, OSError) as exc:
+        except Exception as exc:  # also a success that nobody can read
             code = None
             if isinstance(exc, APIError):
                 self._count_order_call_refusal("submit", exc)
@@ -8703,7 +8891,7 @@ class AlpacaPaperLane:
                     )
             find = partial(self._find_submitted, request, cid, slot)
             try:
-                order = self._settle(exc, find, slot, cid, held)
+                order = self._settle(exc, find, slot, lost)
             finally:
                 if sale:
                     self._save_sale(slot, self.unsettled_orders.get(slot))
@@ -8777,18 +8965,19 @@ class AlpacaPaperLane:
         # A PATCH goes again under the id of the lost one: the broker takes an own id only once.
         cid = lost.cid if lost else request.client_order_id or str(uuid4())
         request.client_order_id = cid
-        find = partial(self._find_replacement, request, cid, order_id, again=lost is not None)
+        find = partial(self._find_replacement, request, cid, order_id)
         if lost and (found := find()) is not None:
             del self.unsettled_orders[key]
             return found
         client = self._one_try_client()
         self.broker_mutation_attempts += 1
+        self.unsettled_orders[key] = LostOrder(cid, time.monotonic())
         try:
             replaced = client.replace_order_by_id(order_id, request)
-        except (APIError, OSError) as exc:
+        except Exception as exc:  # also a success that nobody can read
             if isinstance(exc, APIError):
                 self._count_order_call_refusal("replace", exc)
-            return self._settle(exc, find, key, cid)
+            return self._settle(exc, find, key, lost)
         self.unsettled_orders.pop(key, None)
         return replaced
 
@@ -8805,7 +8994,7 @@ class AlpacaPaperLane:
         client = self._one_try_client()
         try:
             return client.cancel_order_by_id(order_id)
-        except (APIError, OSError) as exc:
+        except Exception as exc:  # also a success that nobody can read
             if isinstance(exc, APIError) and not (
                 self.environment == "PAPER"
                 and exc.status_code == 422
@@ -9909,6 +10098,7 @@ class AlpacaPaperLane:
                 extended_hours=True,
             ),
             intent="PROTECTIVE",
+            held=abs(position_qty),
         )
         exit_id = str(getattr(order, "id", ""))
         now_iso = datetime.now(UTC).isoformat()
