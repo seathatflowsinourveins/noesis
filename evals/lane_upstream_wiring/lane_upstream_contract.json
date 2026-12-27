@@ -386,7 +386,7 @@
         {
           "name": "ast-grep",
           "package": "ast-grep-cli",
-          "pinned_version": "0.51.3",
+          "pinned_version": "0.51.4",
           "upstream_repo_url": "https://github.com/ast-grep/ast-grep",
           "upstream_map_layer": "L7",
           "parity_source": "uv_lock",
