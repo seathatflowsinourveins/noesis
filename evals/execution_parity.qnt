@@ -26,18 +26,24 @@
 //     restart :23174
 //     cooldown gate in the ledger :26368-26416 (row in profit = persisted stop strictly beyond the
 //     decision price :26390-26399)
-//     pending reverse: restart :20366-20419 and :20306-20360, cooldown :20940-20951 and
-//     :21107-21113, target-side rows :21220-21228, route :20470-20478 and :21032-21075, SSR refusal
-//     :21166-21175, ownership after the first send :21583-21591
+//     pending reverse: route when it is staged :4639-4647, queued under the name it goes out in
+//     :20676-20689, :20719-20726, route again before it is sent :20446-20478 and :21032-21075,
+//     restart :20366-20419 and :20306-20360, cooldown :20940-20951, :20958-20986 and :21107-21113,
+//     target-side rows :21220-21228, SSR refusal :21166-21175, ownership after the first send
+//     :21583-21591
+//     only a reverse in this very name holds an ordinary entry back :26033
 //   src/tier0_sota/live/paper_farm.py: ALPACA_LANE_PROFILES :740-792, overnight short :8746
-//   @654 execution.py: _give_up_entry :19438-19459, foreign shares :19531-19549, clock of a look-up
-//     :19539, look-up schedule :19599-19610, unanswered read :19734-19737, first send
-//     :22096-22104
+//   @654 execution.py: _give_up_entry :19438-19459, foreign shares close the row before anything is
+//     asked :19545-19552, clock of a look-up :19539, look-up schedule and the fourth clear answer
+//     :19599-19610, unanswered read :19734-19737, closed rows :13438-13469, first send :22096-22104
 //   @654 paper_farm.py: ORDER_ARRIVAL_SECS :862, LOST_ENTRY_BLOCK_SECS :864,
 //     load_lost_orders :8459, lost_entry_blocks :8468, lost_order_blocks :8476
 //   @664 paper_farm.py: lost_order :8498-8567, load_unsettled_sales :8693-8715, second look before
 //     a sale is sent :8813-8820
-//   @664 execution.py: the exit waits for a lost sale :9886-9899, exit under the lost id :10434
+//   @664 execution.py: the exit waits for a lost sale :9886-9899, cancel of the stop :9966-9976, of
+//     the orders that hold shares :9547-9645 and :10379-10388, what counts as at work :2499,
+//     :11604-11627, size of the exit :9841-9865, :10171-10178 and :10401-10434, a flat leg ends
+//     without an order :9488-9529, shares without cover :14248-14249, :14426-14430, :14488-14489
 //
 // WHAT THE LEG MODEL COVERS
 //   Prices are integers in $0.0001 units, the unit of risk.py's own integer kernel.
@@ -60,7 +66,14 @@
 //   E5 no exit fills better than its stop, so the fill that Guard.is_exit_in_profit also reads
 //      never turns an exit at tier 0 into a win
 //   E6 the lane is an Alpaca lane, and a name that is sold short is easy to borrow
-//   E7 a look-up gives any answer at any time. A broker that contradicts itself only adds traces
+//   E7 a look-up gives any answer at any time. A broker that contradicts itself only adds traces.
+//      One limit: shares it has shown as sold stay sold. An answer that knows nothing of them comes
+//      only once the position is without them
+//   E8 any session can follow any other at any time, which only adds traces. The session that an
+//      action names is the active one from then on
+//   E9 a pending reverse is one that ADR-0044 journals. A PAPER restart loses any other (:20291-20297)
+//   E10 the process runs and has a fresh price of the leg. Without one nothing covers a leg outside
+//      regular hours, lost sale or not (@664 _synthetic_coverage_gap :14240-14262)
 //
 // NOT MODELLED (what it would change)
 //   N1 breakeven_trigger_override and its half-R lock, the non-noise trail, catalyst multiplier,
@@ -68,13 +81,21 @@
 //      live guard, each behind the same strict test; they can only tighten the stop
 //   N2 a look-up that finds the entry: it leaves the lost-entry path
 //   N3 a pass that defers its reads for lack of rate budget: it delays the next look-up
-//   N4 the other name a reverse is rerouted to: only that it leaves this name is modelled
-//   N5 look-ups after the name is free (@654 watches the id for up to 90 days)
+//   N4 the inverse fund a reverse is routed to: its cooldowns, its price and its entry. A reverse
+//      staged for the fund stays pending until it leaves this model. It never turns into one in
+//      this name
+//   N5 look-ups of a closed entry after the name is free (@654 watches the id for up to 90 days),
+//      and their new start when somebody else's shares get a guard or change (:13435-13437)
 //   N6 the IBKR overnight short, which has its own route (:21082-21092)
 //   N7 a submission the broker refuses outright. It uses up a reverse as well (:21583-21591)
-//   N8 while an exit waits for a lost sale: a fill of the stop that covers the other shares, and
-//      the ladder's cancel of that stop, which @664 sends in the same runs as the cancel of a sale
-//      still at work. The exit itself is one step
+//   N8 while an exit waits for a lost sale: a fill of the stop that covers the other shares, and a
+//      full end-of-day sale that falls due only after a partial one was lost. Also the ladder's
+//      residual mode, which keeps a working stop and sells only what it does not cover
+//      (`deferred_residual_exit`). The exit itself is one step: the ladder first cancels the stop,
+//      and until its next run nothing covers the leg
+//   N9 hours in which the market is closed. No order of this model is sent in them
+//   N10 the pace at which the stop at the broker follows the guard's own stop (smallest step on
+//      PAPER, cadence per lane, :8940-8955). `stopTicks` is the guard's stop
 
 module execution_parity_core {
   // 10 in production (@664 ORDER_ARRIVAL_SECS); 9999 in the deadlock fault model
@@ -90,15 +111,20 @@ module execution_parity_core {
   type SsrStatus = SsrClear | SsrActive | SsrUnknown
   type Regime = RegKnownBull | RegKnownCrash | RegUnknown
   type RevPhase = RevNone | RevFlatReady
+  // Where a pending reverse goes out: in the name that was closed, or in an inverse fund.
+  type RevRoute = RouteNone | RouteThisName | RouteInverseFund
   // What the last look-up said about a partial sale whose own answer was lost (@664 lost_order).
   type PartialState =
     | PartialNone
-    | PartialUnanswered     // no look-up yet, or the last one got no answer
-    | PartialNotFound       // a clear 404: it is not at the broker, and can still arrive
-    | PartialWorking        // found, still at work
-    | PartialEndedUnfilled  // found, over, nothing sold
-    | PartialEndedFilled    // found, over, `sold` shares sold; the position does not show it yet
-    | PartialShown          // ... and now the position does
+    | PartialUnanswered       // no look-up yet, or the last one got no answer
+    | PartialNotFound         // a clear 404: it is not at the broker, and can still arrive
+    | PartialWorking          // found at work (`new`, `partially_filled`): its cancel may go
+    | PartialCancelRequested  // ... and a cancel went out. The next look-up tells what it did
+    | PartialCancelRefused    // ... and the broker refused that cancel (404, 422)
+    | PartialPendingCancel    // found on its way out (`pending_cancel`): no second cancel goes
+    | PartialEndedUnfilled    // found, over, nothing sold
+    | PartialEndedFilled      // found, over, `sold` shares sold; the position is still to be read
+    | PartialShown            // ... and the position shows it
   // LostOpen: the entry's row is open and unresolved. LostClosed: the row is closed, its id stays
   // on record and holds the name until enough clear answers are in.
   type LostPhase = LostNone | LostOpen | LostClosed
@@ -111,18 +137,23 @@ module execution_parity_core {
     { side: PosSide, decisionTicks: int, stopTicks: int, tier: int, cooldownSecs: int }
   // The cooldown the running process holds for the name: the last close only, gone at a restart.
   type RapidCooldown = { closedSide: PosSide, closedAt: int, eligibleAt: int }
+  // All but `state`, `lostAt` and `askedAt` outlives a restart: the first two sizes are in the
+  // ledger (@664 SaleTry), the rest is what the broker has shown.
   type LostSale = {
     state: PartialState,
     qty: int,             // shares in the sale: no stop covers them
-    sold: int,            // of those, sold; known from PartialEndedFilled on
+    sizedOn: int,         // shares held when it was sent
+    sold: int,            // of `qty`, sold as far as the broker has shown
+    shown: int,           // of `sold`, gone from the position
     lostAt: int,
     askedAt: int,         // UNSET until the first look-up
-    cancelAsked: bool,
+    cancels: int,         // ghost: cancels sent for it
   }
   // Ghost: the last protective exit that went out, and what was known of the lost sale then.
+  // PartialNone: none yet.
   type ProtectiveExit = {
-    state: PartialState, answerAge: int, whole: bool, waited: int, sold: int, exitQty: int,
-    legQty: int,
+    state: PartialState, answerAge: int, sess: SessionKind, waited: int, saleQty: int, sold: int,
+    exitQty: int, legQty: int,
   }
   type LostEntry = {
     phase: LostPhase,
@@ -133,8 +164,10 @@ module execution_parity_core {
     firstAskAt: int,              // UNSET until the first look-up went out
     clearAskedAt: List[int],      // ghost: when each look-up that got a clear answer went out
     foreignSharesSince: int,      // UNSET while the broker's positions show none
-    closedAt: int,
+    closedAt: int,                // when the pass began that closed the row
     closedWithoutEvidence: bool,  // ghost, latched
+    lastAskAt: int,               // ghost: when the last look-up of the open row went out
+    closedClearAt: int,           // ghost: when the last clear answer about the closed row came
   }
   // Ghost: the last entry sent to the broker, with the raw inputs of its admission.
   type SendRecord = {
@@ -149,6 +182,8 @@ module execution_parity_core {
     rowClosedAt: int,             // last close of a row on that side
     memory: RapidCooldown,
     queuedAt: int,                // of the reverse
+    closedSide: PosSide,          // the leg it reverses
+    stagedIn: SessionKind,        // the session it was staged in
     sameProcess: bool,            // no restart since the reverse was queued
   }
 
@@ -174,10 +209,13 @@ module execution_parity_core {
   pure val NO_EXIT: ExitRecord =
     { side: Flat, decisionTicks: 0, stopTicks: 0, tier: 0, cooldownSecs: 0 }
   pure val NO_MEMORY: RapidCooldown = { closedSide: Flat, closedAt: 0, eligibleAt: 0 }
-  pure val NO_SALE: LostSale =
-    { state: PartialNone, qty: 0, sold: 0, lostAt: 0, askedAt: UNSET, cancelAsked: false }
+  pure val NO_SALE: LostSale = {
+    state: PartialNone, qty: 0, sizedOn: 0, sold: 0, shown: 0, lostAt: 0, askedAt: UNSET,
+    cancels: 0,
+  }
   pure val NO_PROTECTIVE_EXIT: ProtectiveExit = {
-    state: PartialNone, answerAge: 0, whole: false, waited: 0, sold: 0, exitQty: 0, legQty: 0,
+    state: PartialNone, answerAge: 0, sess: SessRth, waited: 0, saleQty: 0, sold: 0, exitQty: 0,
+    legQty: 0,
   }
   pure val NO_LOST_ENTRY: LostEntry = {
     phase: LostNone,
@@ -190,6 +228,8 @@ module execution_parity_core {
     foreignSharesSince: UNSET,
     closedAt: 0,
     closedWithoutEvidence: false,
+    lastAskAt: UNSET,
+    closedClearAt: UNSET,
   }
   pure val NO_SEND: SendRecord = {
     side: Flat,
@@ -203,6 +243,8 @@ module execution_parity_core {
     rowClosedAt: UNSET,
     memory: NO_MEMORY,
     queuedAt: 0,
+    closedSide: Flat,
+    stagedIn: SessRth,
     sameProcess: true,
   }
 
@@ -425,17 +467,38 @@ module execution_parity_core {
     }
   }
 
+  // @654 :13441-13444, when the id of a closed row is looked up next, after `clear` clear answers.
+  // From the third one on the look-ups go on every minute, and one falls due at the end of the LIVE
+  // block at the latest (`blockEnds`, 0 without a block). That @654 asks every ten minutes from the
+  // 13th on does not move that one.
+  pure def closedLookupDueAt(clear: int, since: int, blockEnds: int): int =
+    if (clear <= 0) since
+    else if (clear == 1) since + 10
+    else if (clear == 2) since + 70
+    else if (blockEnds > 0) minInt(since + 60, blockEnds)
+    else since + 60
+
   // ---------- Lost partial sale (@664 lost_order) ----------
 
   // Whether the exit may be sent on this evidence. Time alone releases nothing: without an answer
   // it never goes. A sale that is not at the broker can still arrive for `cap` seconds, unless it
-  // was the full end-of-day sale, which is this exit. One that is still at work has to end first,
-  // and one that sold shares has to show in the position.
+  // was the full end-of-day sale and regular hours still run: that one is this exit. One that is
+  // still at work has to end first, and one that sold shares has to show in the position.
   pure def saleReleasesExit(state: PartialState, whole: bool, waited: int, cap: int): bool = or {
     state == PartialNotFound and (whole or waited >= cap),
     state == PartialEndedUnfilled,
     state == PartialShown,
   }
+
+  // The states in which the sale can still sell shares, and in which it is looked up again.
+  pure val SALE_IS_OPEN: Set[PartialState] = Set(
+    PartialUnanswered, PartialNotFound, PartialWorking, PartialCancelRequested,
+    PartialCancelRefused, PartialPendingCancel
+  )
+  pure val SALE_ANSWERS: Set[PartialState] = Set(
+    PartialUnanswered, PartialNotFound, PartialWorking, PartialPendingCancel, PartialEndedUnfilled,
+    PartialEndedFilled
+  )
 
   // ---------- Lane, SSR, regime and mode projections ----------
 
@@ -460,11 +523,20 @@ module execution_parity_core {
     else if (m == LIVE) false
     else passiveAboveNbb
 
-  // Whether a pending reverse goes out in the name that was closed. A SHORT under an active SSR, or
-  // overnight on an Alpaca lane, becomes a LONG in an inverse fund instead (:20470-20478), however
-  // passive its price would be. That fund is another name, so this name sees no entry.
-  pure def reverseStaysInThisName(target: PosSide, sess: SessionKind, s: SsrStatus): bool =
-    target == Long or (target == Short and sess != SessOvernight and s != SsrActive)
+  // The route a reverse is staged with (_record_reverse_candidate). Overnight no Alpaca lane sells
+  // short, so the reverse of a LONG is staged as a LONG in an inverse fund.
+  pure def stagedRoute(closed: PosSide, sess: SessionKind): RevRoute =
+    if (closed == Long and sess == SessOvernight) RouteInverseFund else RouteThisName
+
+  // The route it has when it is about to be sent (resolve_reverse_candidate_for_session). A SHORT
+  // under an active SSR, or overnight, leaves for the fund, however passive its price would be. One
+  // that was staged for the fund stays there, whatever the session is by then.
+  pure def routeWhenSent(
+    staged: RevRoute, target: PosSide, sess: SessionKind, s: SsrStatus
+  ): RevRoute =
+    if (staged == RouteThisName and (target != Short or (sess != SessOvernight and s != SsrActive)))
+      RouteThisName
+    else RouteInverseFund
 
   // #649: a crash (-1) is aligned with a LONG in an inverse fund (SOXS, SQQQ, NVDS).
   pure def regimeAllowsEntry(side: PosSide, r: Regime, inverseFund: bool): bool =
@@ -585,11 +657,12 @@ module execution_parity_core {
   var epoch: int
   var watermark: int
   var highestScan: int         // ghost: the highest scan generation taken so far
+  var activeSession: SessionKind
   // leg
   var posSide: PosSide
-  var posQty: int
-  var protectedQty: int        // shares under the resting stop
-  var posSession: SessionKind
+  var posQty: int              // what the broker's position shows
+  var restingStopQty: int      // shares of the resting stop, whether it can act now or not
+  var posSession: SessionKind  // the session it was opened in
   var posSchedule: TrailSchedule
   var legPlan: LegPlan
   var favorableTicks: int
@@ -601,8 +674,11 @@ module execution_parity_core {
   var revPhase: RevPhase
   var revClaimed: bool         // the entry journal has the last reverse: it was sent
   var revEpoch: int
-  var revTargetSide: PosSide
+  var revTargetSide: PosSide   // the side it takes in the name its route leads to
+  var revRoute: RevRoute
   var revEnqueuedAt: int
+  var revClosedSide: PosSide   // ghost: the leg it reverses
+  var revStagedIn: SessionKind // ghost: the session it was staged in
   // cooldowns: the first six are in the ledger and outlive a restart, `memory` does not
   var lastFlatAt: int
   var longCooldownUntil: int
@@ -624,8 +700,6 @@ module execution_parity_core {
   val legRiskBps = -signedGainBps(posSide, legPlan.entryTicks, legPlan.initialStopTicks)
   val favGainBps = signedGainBps(posSide, legPlan.entryTicks, favorableTicks)
   val stopFloorBps = signedGainBps(posSide, legPlan.entryTicks, stopTicks)
-  // Neither under the stop nor in a sale of unknown outcome.
-  val unprotectedShares = maxInt(0, posQty - protectedQty - sale.qty)
   val lostEntryActive = lost.phase == LostOpen
   val lostEntry404Count = lost.clear404s
   val nextPermittedLostEntryLookupAt = lost.nextPermittedLostEntryLookupAt
@@ -642,7 +716,19 @@ module execution_parity_core {
   }
 
   val protectiveDue = sale.state != PartialNone
-  val saleIsWhole = sale.qty == posQty
+
+  // Shares under a protection that can act now (@664 _coverage_rows). In regular hours that is the
+  // resting stop. Outside them the stop is dormant and the process watches the price instead, unless
+  // its exit is held up by a lost sale: then nothing covers any share.
+  val protectedQty =
+    if (activeSession == SessRth) restingStopQty else if (protectiveDue) 0 else posQty
+  val unprotectedShares = posQty - protectedQty
+  // Shares the lost sale can still sell. They are spoken for, and no stop may promise them twice.
+  // That is an account of orders and no protection: they count as unprotected.
+  val reservedShares = if (SALE_IS_OPEN.contains(sale.state)) sale.qty - sale.shown else 0
+
+  // The full end-of-day sale, and only for as long as regular hours run (@664 :9891).
+  val saleIsWhole = sale.qty == sale.sizedOn and activeSession == SessRth
   // The ladder looks the sale up at every run, so a "not found" or "at work" of an earlier second
   // releases nothing now. An order that has ended stays ended.
   val saleAnswerIsCurrent =
@@ -657,11 +743,31 @@ module execution_parity_core {
     saleAnswerIsCurrent,
     saleReleasesExit(sale.state, saleIsWhole, now - sale.lostAt, PARTIAL_CAP_SECS),
   }
+  // However many cancels went before. The ladder sends one per run, and every run asks first.
   val cancelWorkingSaleEnabled = and {
     sale.state == PartialWorking,
     saleAnswerIsCurrent,
-    not(sale.cancelAsked),
     now - sale.lostAt >= PARTIAL_CAP_SECS,
+  }
+  // A sale at work or on its way out lets the ladder run from 10 s on, and the first thing that run
+  // cancels is the stop.
+  val releaseStopEnabled = and {
+    Set(PartialWorking, PartialPendingCancel).contains(sale.state),
+    saleAnswerIsCurrent,
+    now - sale.lostAt >= PARTIAL_CAP_SECS,
+    restingStopQty > 0,
+  }
+
+  // Somebody else's shares have shown for 10 s without a break. The next pass closes the row before
+  // it asks for the order again, so no look-up goes out any more (@654 :19547-19550).
+  val foreignSharesHaveStood = and {
+    lost.foreignSharesSince != UNSET,
+    now - lost.foreignSharesSince >= ORDER_ARRIVAL_SECS,
+  }
+  val openLookupIsDue = and {
+    lostEntryActive,
+    not(foreignSharesHaveStood),
+    now >= lost.nextPermittedLostEntryLookupAt,
   }
 
   def ledgerCooldownUntil(side: PosSide): int =
@@ -679,12 +785,18 @@ module execution_parity_core {
   def reentryCooldownOver(side: PosSide): bool =
     rapidCooldownAllows(side, 0) and now >= ledgerCooldownUntil(side)
 
-  // A pending reverse waits 60 s for the opposite side only while the process that closed the leg
-  // still runs. After a restart the ledger is asked about the target side alone.
-  val pendingReverseIsDue = and {
+  val pendingReverseIsFresh = and {
     revPhase == RevFlatReady,
     now - revEnqueuedAt >= 0,
     now - revEnqueuedAt <= PENDING_REVERSE_TTL_SECS,
+  }
+  // One that is queued for the fund is under the fund's name and holds nothing back in this one.
+  val reversePendingHere = revPhase == RevFlatReady and revRoute == RouteThisName
+  // A pending reverse waits 60 s for the opposite side only while the process that closed the leg
+  // still runs. After a restart the ledger is asked about the target side alone.
+  val pendingReverseIsDue = and {
+    pendingReverseIsFresh,
+    reversePendingHere,
     rapidCooldownAllows(revTargetSide, OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS),
   }
   def targetSideRowsAllow(side: PosSide): bool =
@@ -715,14 +827,16 @@ module execution_parity_core {
 
   // ---------- Frames: what an action leaves unchanged ----------
 
-  action keepScope: bool = all {
+  action keepConfig: bool = all {
     mode' = mode, lane' = lane, watermark' = watermark, highestScan' = highestScan,
   }
+  action keepScope: bool = all { keepConfig, activeSession' = activeSession }
 
-  action keepLeg: bool = all {
+  action keepHoldings: bool = all { posQty' = posQty, restingStopQty' = restingStopQty }
+
+  // Everything about the leg but its size and the size of its stop.
+  action keepLegTerms: bool = all {
     posSide' = posSide,
-    posQty' = posQty,
-    protectedQty' = protectedQty,
     posSession' = posSession,
     posSchedule' = posSchedule,
     legPlan' = legPlan,
@@ -732,13 +846,17 @@ module execution_parity_core {
     tightestStopTicks' = tightestStopTicks,
     openedViaReverse' = openedViaReverse,
   }
+  action keepLeg: bool = all { keepLegTerms, keepHoldings }
 
   action keepReverse: bool = all {
     revPhase' = revPhase,
     revClaimed' = revClaimed,
     revEpoch' = revEpoch,
     revTargetSide' = revTargetSide,
+    revRoute' = revRoute,
     revEnqueuedAt' = revEnqueuedAt,
+    revClosedSide' = revClosedSide,
+    revStagedIn' = revStagedIn,
   }
 
   // No reverse is pending any more. `claimed`: because it was sent.
@@ -747,7 +865,10 @@ module execution_parity_core {
     revClaimed' = claimed,
     revEpoch' = revEpoch,
     revTargetSide' = Flat,
+    revRoute' = RouteNone,
     revEnqueuedAt' = 0,
+    revClosedSide' = Flat,
+    revStagedIn' = SessRth,
   }
 
   action keepLedgerCooldowns: bool = all {
@@ -778,9 +899,10 @@ module execution_parity_core {
     epoch' = 1,
     watermark' = 0,
     highestScan' = 0,
+    activeSession' = SessRth,
     posSide' = Flat,
     posQty' = 0,
-    protectedQty' = 0,
+    restingStopQty' = 0,
     posSession' = SessRth,
     posSchedule' = SchedBaseline,
     legPlan' = NO_LEG,
@@ -793,7 +915,10 @@ module execution_parity_core {
     revClaimed' = false,
     revEpoch' = 0,
     revTargetSide' = Flat,
+    revRoute' = RouteNone,
     revEnqueuedAt' = 0,
+    revClosedSide' = Flat,
+    revStagedIn' = SessRth,
     lastFlatAt' = 0,
     longCooldownUntil' = 0,
     shortCooldownUntil' = 0,
@@ -829,12 +954,20 @@ module execution_parity_core {
     keepScope, keepLeg, keepReverse, keepCooldowns, keepPartial, keepLostEntry,
   }
 
+  // Another session begins, for example PRE_MARKET at 04:00 ET.
+  action changeSession(sess: SessionKind): bool = all {
+    sess != activeSession,
+    activeSession' = sess,
+    now' = now, epoch' = epoch,
+    keepConfig, keepLeg, keepReverse, keepCooldowns, keepPartial, keepLostEntry,
+  }
+
   // Only a newer scan generation is taken.
   action observeScan(g: int): bool = all {
     g > watermark,
     watermark' = g,
     highestScan' = maxInt(highestScan, g),
-    mode' = mode, lane' = lane, now' = now, epoch' = epoch,
+    mode' = mode, lane' = lane, activeSession' = activeSession, now' = now, epoch' = epoch,
     keepLeg, keepReverse, keepCooldowns, keepPartial, keepLostEntry,
   }
 
@@ -860,12 +993,15 @@ module execution_parity_core {
       rowClosedAt: rowClosedAt(side),
       memory: memory,
       queuedAt: revEnqueuedAt,
+      closedSide: revClosedSide,
+      stagedIn: revStagedIn,
       sameProcess: epoch == revEpoch,
     },
+    activeSession' = sess,
     if (acked) all {
       posSide' = side,
       posQty' = qty,
-      protectedQty' = qty,
+      restingStopQty' = qty,
       posSession' = sess,
       posSchedule' = sched,
       legPlan' = plan,
@@ -887,18 +1023,18 @@ module execution_parity_core {
       },
     },
     now' = now, epoch' = epoch,
-    keepScope, keepCooldowns, keepPartial, keepLiveBlock,
+    keepConfig, keepCooldowns, keepPartial, keepLiveBlock,
   }
 
   action submitPosition(
     side: PosSide, rawQty: int, sess: SessionKind, sched: TrailSchedule, plan: LegPlan,
     ssrSt: SsrStatus, passiveOk: bool, reg: Regime, inverseFund: bool, acked: bool
   ): bool = all {
-    revPhase != RevFlatReady,
+    not(reversePendingHere),
     reentryCooldownOver(side),
     regimeAllowsEntry(side, reg, inverseFund),
     sendEntry(side, projectModeQty(mode, rawQty), sess, sched, plan, ssrSt, passiveOk, false, acked),
-    endReverse(false),
+    if (revPhase == RevFlatReady) keepReverse else endReverse(false),
   }
 
   action openPosition(
@@ -914,7 +1050,7 @@ module execution_parity_core {
     ssrSt: SsrStatus, passiveOk: bool, acked: bool
   ): bool = all {
     pendingReverseIsDue,
-    reverseStaysInThisName(revTargetSide, sess, ssrSt),
+    routeWhenSent(revRoute, revTargetSide, sess, ssrSt) == RouteThisName,
     targetSideRowsAllow(revTargetSide),
     sendEntry(
       revTargetSide, projectModeQty(mode, rawQty), sess, sched, plan, ssrSt, passiveOk, true, acked
@@ -927,13 +1063,17 @@ module execution_parity_core {
     ssrSt: SsrStatus, passiveOk: bool
   ): bool = submitPendingReverse(rawQty, sess, sched, plan, ssrSt, passiveOk, true)
 
-  // The route leads to an inverse fund. The reverse goes on under that name and never returns.
+  // The route leads to an inverse fund: the reverse goes on under that name and never returns. Only
+  // a reverse that SSR sends there has waited out this name's cooldown first (:20958-20986).
   action reroutePendingReverse(sess: SessionKind, ssrSt: SsrStatus): bool = all {
-    pendingReverseIsDue,
-    not(reverseStaysInThisName(revTargetSide, sess, ssrSt)),
+    posSide == Flat,
+    pendingReverseIsFresh,
+    routeWhenSent(revRoute, revTargetSide, sess, ssrSt) == RouteInverseFund,
+    revRoute == RouteInverseFund or sess == SessOvernight or pendingReverseIsDue,
     endReverse(false),
+    activeSession' = sess,
     now' = now, epoch' = epoch,
-    keepScope, keepLeg, keepCooldowns, keepPartial, keepLostEntry,
+    keepConfig, keepLeg, keepCooldowns, keepPartial, keepLostEntry,
   }
 
   action expirePendingReverse: bool = all {
@@ -953,30 +1093,34 @@ module execution_parity_core {
     nextFavTicks > 0,
     behind(posSide, favorableTicks, nextFavTicks),
     favorableTicks' = nextFavTicks,
-    posSide' = posSide, posQty' = posQty, protectedQty' = protectedQty,
-    posSession' = posSession, posSchedule' = posSchedule, legPlan' = legPlan,
+    posSide' = posSide, posSession' = posSession, posSchedule' = posSchedule, legPlan' = legPlan,
     lockTier' = lockTier, stopTicks' = stopTicks, tightestStopTicks' = tightestStopTicks,
     openedViaReverse' = openedViaReverse,
     now' = now, epoch' = epoch,
-    keepScope, keepReverse, keepCooldowns, keepPartial, keepLostEntry,
+    keepScope, keepHoldings, keepReverse, keepCooldowns, keepPartial, keepLostEntry,
   }
 
   // ADR-0007 ratchet: the engine's stop and tier for the favorable extreme, from the trailing
-  // reference. The tier is latched even when no candidate could be placed, exactly as
-  // Guard.lock_tier is. A leg whose exit is due does not trail any more.
+  // reference and under the profile of the session that runs now. The tier is latched even when no
+  // candidate could be placed, exactly as Guard.lock_tier is. A tighter session cap moves the stop
+  // at tier 0 already. Where that cap leaves no feasible stop risk.py raises and nothing moves. A
+  // leg whose exit is due does not trail any more.
   action ratchetTrailingTier(nextTier: int): bool = {
     val engine =
-      progressiveStop(posSide, posSession, posSchedule, legPlan, favorableTicks, stopTicks)
+      progressiveStop(posSide, activeSession, posSchedule, legPlan, favorableTicks, stopTicks)
     all {
       posSide != Flat,
       posQty > 0,
       not(protectiveDue),
+      hardStop(
+        posSide, legPlan.entryTicks, sessionInitialRiskBps(activeSession, posSchedule)
+      ) > 0,
       nextTier == engine.tier,
       nextTier > lockTier or behind(posSide, stopTicks, engine.stopTicks),
-      lockTier' = nextTier,
+      lockTier' = maxInt(lockTier, nextTier),
       stopTicks' = engine.stopTicks,
       tightestStopTicks' = better(posSide, tightestStopTicks, engine.stopTicks),
-      protectedQty' = posQty,
+      restingStopQty' = posQty,
       posSide' = posSide, posQty' = posQty, posSession' = posSession,
       posSchedule' = posSchedule, legPlan' = legPlan, favorableTicks' = favorableTicks,
       openedViaReverse' = openedViaReverse,
@@ -997,7 +1141,7 @@ module execution_parity_core {
       posQty > 0,
       posSide' = Flat,
       posQty' = 0,
-      protectedQty' = 0,
+      restingStopQty' = 0,
       posSession' = posSession,
       posSchedule' = posSchedule,
       legPlan' = NO_LEG,
@@ -1023,19 +1167,26 @@ module execution_parity_core {
     }
   }
 
-  // ADR-0007 flatten-first climax reverse: flat first, then the opposite side is queued. A leg
-  // that was itself opened by a reverse can climax-flatten again.
-  action initiateClimaxFlatten: bool = all {
-    unprotectedShares == 0,
-    not(protectiveDue),
-    revPhase == RevNone,
-    flattenLeg(CauseStop),
-    keepPartial,
-    revPhase' = RevFlatReady,
-    revClaimed' = false,
-    revEpoch' = epoch,
-    revTargetSide' = if (posSide == Long) Short else Long,
-    revEnqueuedAt' = now,
+  // ADR-0007 flatten-first climax reverse: flat first, then the opposite side is queued, under the
+  // route of the session it is staged in. A leg that was itself opened by a reverse can
+  // climax-flatten again.
+  action initiateClimaxFlatten: bool = {
+    val route = stagedRoute(posSide, activeSession)
+    all {
+      unprotectedShares == 0,
+      not(protectiveDue),
+      not(reversePendingHere),
+      flattenLeg(CauseStop),
+      keepPartial,
+      revPhase' = RevFlatReady,
+      revClaimed' = false,
+      revEpoch' = epoch,
+      revTargetSide' = if (posSide == Long and route == RouteThisName) Short else Long,
+      revRoute' = route,
+      revEnqueuedAt' = now,
+      revClosedSide' = posSide,
+      revStagedIn' = activeSession,
+    }
   }
 
   // Stop, fast-sell gain protection or adverse cut. The caller names the cause, never the outcome.
@@ -1056,54 +1207,105 @@ module execution_parity_core {
     not(protectiveDue),
     qty >= 1,
     qty <= posQty,
-    qty == posQty implies posSession == SessRth,
-    sale' = { ...NO_SALE, state: PartialUnanswered, qty: qty, lostAt: now },
+    qty == posQty implies activeSession == SessRth,
+    sale' = { ...NO_SALE, state: PartialUnanswered, qty: qty, sizedOn: posQty, lostAt: now },
     lastProtectiveExit' = lastProtectiveExit,
-    protectedQty' = posQty - qty,
-    posSide' = posSide, posQty' = posQty, posSession' = posSession,
-    posSchedule' = posSchedule, legPlan' = legPlan, favorableTicks' = favorableTicks,
-    lockTier' = lockTier, stopTicks' = stopTicks, tightestStopTicks' = tightestStopTicks,
-    openedViaReverse' = openedViaReverse,
+    posQty' = posQty,
+    restingStopQty' = posQty - qty,
     now' = now, epoch' = epoch,
-    keepScope, keepReverse, keepCooldowns, keepLostEntry,
+    keepScope, keepLegTerms, keepReverse, keepCooldowns, keepLostEntry,
   }
 
-  // One look-up of the sale under its own id. `sold` only for one that ended with a fill.
+  // One look-up of the sale under its own id. `sold` is what the order shows as filled: of one that
+  // is over all of it, of one at work what it has so far. Fills only grow (E7).
   action observePartialSale(answer: PartialState, sold: int): bool = all {
-    Set(PartialUnanswered, PartialNotFound, PartialWorking).contains(sale.state),
-    not(Set(PartialNone, PartialShown).contains(answer)),
-    if (answer == PartialEndedFilled) sold >= 1 and sold <= sale.qty else sold == 0,
-    sale' = { ...sale, state: answer, sold: sold, askedAt: now },
+    SALE_IS_OPEN.contains(sale.state),
+    SALE_ANSWERS.contains(answer),
+    if (answer == PartialEndedFilled) sold >= maxInt(1, sale.sold) and sold <= sale.qty
+    else if (Set(PartialWorking, PartialPendingCancel).contains(answer))
+      sold >= sale.sold and sold < sale.qty
+    else sold == 0,
+    Set(PartialNotFound, PartialEndedUnfilled).contains(answer) implies sale.sold == sale.shown,
+    sale' = { ...sale, state: answer, sold: maxInt(sale.sold, sold), askedAt: now },
     lastProtectiveExit' = lastProtectiveExit,
     now' = now, epoch' = epoch,
     keepScope, keepLeg, keepReverse, keepCooldowns, keepLostEntry,
   }
 
-  // The position has caught up with what the sale sold (_shows_sale).
+  // The broker's position is read, and `sold` shares of the sale are gone from it. The position is
+  // the one record of what is held: every later size comes from it, also after a restart. When
+  // nothing is left the leg is over, and no exit is sent (@664 _end_lifecycle_when_flat).
+  action positionShowsSold(sold: int): bool = all {
+    sold >= 1,
+    sold >= sale.shown,
+    sold <= sale.qty,
+    if (sold == sale.sizedOn) all { flattenLeg(CauseStop), sale' = NO_SALE }
+    else all {
+      sale' = {
+        ...sale,
+        state: if (sale.state == PartialEndedFilled) PartialShown else sale.state,
+        sold: maxInt(sale.sold, sold),
+        shown: sold,
+      },
+      posQty' = sale.sizedOn - sold,
+      restingStopQty' = restingStopQty,
+      now' = now, epoch' = epoch,
+      keepScope, keepLegTerms, keepCooldowns, keepLostEntry,
+    },
+    lastProtectiveExit' = lastProtectiveExit,
+    keepReverse,
+  }
+
+  // The position has caught up with what the look-ups said (_shows_sale) ...
   action observeSaleInPosition: bool = all {
-    sale.state == PartialEndedFilled,
-    sale' = { ...sale, state: PartialShown },
-    lastProtectiveExit' = lastProtectiveExit,
-    now' = now, epoch' = epoch,
-    keepScope, keepLeg, keepReverse, keepCooldowns, keepLostEntry,
+    sale.state == PartialEndedFilled or sale.sold > sale.shown,
+    positionShowsSold(sale.sold),
   }
 
-  // A sale still at work after 10 s holds back the next sale, not its own cancel.
-  action cancelWorkingSale: bool = all {
+  // ... or it is ahead of them: it lacks shares that no look-up has told of yet.
+  action observeFillBeforeItsLookup(sold: int): bool = all {
+    SALE_IS_OPEN.contains(sale.state),
+    sold > sale.sold,
+    positionShowsSold(sold),
+  }
+
+  // A sale still at work after 10 s holds back the next sale, not its own cancel. The ladder has
+  // cancelled the stop in the run before, and for these two runs there is one step here. What the
+  // cancel did is not known until the next look-up, whether the broker took it or refused it: an
+  // order that still shows as at work gets another one, one in `pending_cancel` does not.
+  action sendCancelOfWorkingSale(refused: bool): bool = all {
     cancelWorkingSaleEnabled,
-    sale' = { ...sale, cancelAsked: true },
+    sale' = {
+      ...sale,
+      state: if (refused) PartialCancelRefused else PartialCancelRequested,
+      cancels: sale.cancels + 1,
+    },
     lastProtectiveExit' = lastProtectiveExit,
+    posQty' = posQty,
+    restingStopQty' = 0,
     now' = now, epoch' = epoch,
-    keepScope, keepLeg, keepReverse, keepCooldowns, keepLostEntry,
+    keepScope, keepLegTerms, keepReverse, keepCooldowns, keepLostEntry,
+  }
+  action cancelWorkingSale: bool = sendCancelOfWorkingSale(false)
+  action cancelWorkingSaleIsRefused: bool = sendCancelOfWorkingSale(true)
+
+  // The first of the two runs alone. Beside a sale in `pending_cancel` there is no second one.
+  action releaseStopForTheExit: bool = all {
+    releaseStopEnabled,
+    posQty' = posQty,
+    restingStopQty' = 0,
+    now' = now, epoch' = epoch,
+    keepScope, keepLegTerms, keepReverse, keepCooldowns, keepPartial, keepLostEntry,
   }
 
-  // The exit sells what the broker still holds: the leg without what the lost sale sold.
+  // The exit sells what the position shows.
   action triggerProtectiveExit: bool = all {
     triggerProtectiveExitEnabled,
     flattenLeg(CauseStop),
     lastProtectiveExit' = {
-      state: sale.state, answerAge: now - sale.askedAt, whole: saleIsWhole,
-      waited: now - sale.lostAt, sold: sale.sold, exitQty: posQty - sale.sold, legQty: posQty,
+      state: sale.state, answerAge: now - sale.askedAt, sess: activeSession,
+      waited: now - sale.lostAt, saleQty: sale.qty, sold: sale.sold, exitQty: posQty,
+      legQty: sale.sizedOn,
     },
     sale' = NO_SALE,
     keepReverse,
@@ -1114,7 +1316,9 @@ module execution_parity_core {
   // #640 (ADR-0044) for the reverse. The cooldown record in memory is gone in every mode, and
   // nothing rebuilds it (:23174, :20366-20419). @654 for a lost entry: the look-ups of an open row
   // live in memory and begin anew; a closed row's id comes back from the ledger with one answer
-  // counted. @664 for a lost sale: its id comes back from the ledger, its 10 s start again.
+  // counted. @664 for a lost sale: its id and its sizes come back from the ledger and its 10 s start
+  // again. The position is the broker's and stays what it is, without the shares already sold. A
+  // reverse that is restored keeps the route it was staged with.
   action restartProcess: bool = {
     val nextRev = restartReversePhase(mode, revPhase, now - revEnqueuedAt)
     all {
@@ -1123,11 +1327,14 @@ module execution_parity_core {
       revClaimed' = revClaimed,
       revEpoch' = revEpoch,
       revTargetSide' = if (nextRev == RevNone) Flat else revTargetSide,
+      revRoute' = if (nextRev == RevNone) RouteNone else revRoute,
       revEnqueuedAt' = if (nextRev == RevNone) 0 else revEnqueuedAt,
+      revClosedSide' = if (nextRev == RevNone) Flat else revClosedSide,
+      revStagedIn' = if (nextRev == RevNone) SessRth else revStagedIn,
       memory' = NO_MEMORY,
       sale' =
         if (Set(PartialNone, PartialEndedUnfilled).contains(sale.state)) sale
-        else { ...NO_SALE, state: PartialUnanswered, qty: sale.qty, lostAt: now },
+        else { ...sale, state: PartialUnanswered, lostAt: now, askedAt: UNSET },
       lastProtectiveExit' = lastProtectiveExit,
       lost' =
         if (lost.phase == LostOpen) {
@@ -1137,10 +1344,11 @@ module execution_parity_core {
           firstAskAt: UNSET,
           clearAskedAt: [],
           foreignSharesSince: UNSET,
+          lastAskAt: UNSET,
         } else if (lost.phase == LostClosed) {
           ...lost,
           clear404s: 1,
-          nextPermittedLostEntryLookupAt: lost.closedAt + ORDER_ARRIVAL_SECS,
+          nextPermittedLostEntryLookupAt: closedLookupDueAt(1, lost.closedAt, 0),
         } else lost,
       lastSend' = lastSend,
       now' = now,
@@ -1157,24 +1365,69 @@ module execution_parity_core {
   }
   action keepAllButLostEntry: bool = all { now' = now, keepAllButLostEntryAndClock }
 
+  // @654 _give_up_entry, the only way out of LostOpen. `seen` is the record with what this pass has
+  // learned, `closedAfter` the seconds from the start of the pass to the closed row. LIVE blocks the
+  // name for 24 h from the send time. The target-side gate of a reverse sees the closed row. The
+  // ordinary gate skips it: its close cause is a refused entry. @654 puts three clear answers on
+  // record for a row that the fourth one closed. From three on the number makes no difference. The
+  // ghost records whether the broker's answers support the closure.
+  action giveUpLostEntry(seen: LostEntry, closedAfter: int): bool = {
+    val blockEnds = if (mode == LIVE) lost.sentAt + LIVE_BLOCK_24H_SECS else 0
+    val backedBy404s =
+      seen.clearAskedAt.length() == LOST_ENTRY_404_THRESHOLD
+      and clearLookupsAreSpaced(seen.clearAskedAt)
+    val backedByForeignShares = and {
+      lost.foreignSharesSince != UNSET,
+      now - lost.foreignSharesSince >= ORDER_ARRIVAL_SECS,
+    }
+    all {
+      lost' = {
+        ...seen,
+        phase: LostClosed,
+        closedAt: now,
+        nextPermittedLostEntryLookupAt: closedLookupDueAt(seen.clear404s, now, blockEnds),
+        closedWithoutEvidence:
+          lost.closedWithoutEvidence or not(backedBy404s or backedByForeignShares),
+      },
+      liveBlockActive' = (mode == LIVE or liveBlockActive),
+      liveBlockUntil' = if (mode == LIVE) blockEnds else liveBlockUntil,
+      longRowClosedAt' = if (lost.side == Long) now + closedAfter else longRowClosedAt,
+      shortRowClosedAt' = if (lost.side == Short) now + closedAfter else shortRowClosedAt,
+      lastFlatAt' = lastFlatAt,
+      longCooldownUntil' = longCooldownUntil,
+      shortCooldownUntil' = shortCooldownUntil,
+      lastExit' = lastExit,
+      memory' = memory,
+      lastSend' = lastSend,
+      now' = now + closedAfter, epoch' = epoch,
+      keepScope, keepLeg, keepReverse, keepPartial,
+    }
+  }
+
   // A clear "not found" that arrives `tookSecs` after the look-up went out. @654 reads the clock
   // before the request (:19539), so the next look-up is measured from the start of this one: not
-  // from its answer, and not from the send time of the entry.
-  action observeLostEntry404After(tookSecs: int): bool = all {
-    lostEntryActive,
-    tookSecs >= 0,
-    lost.clear404s < LOST_ENTRY_404_THRESHOLD,
-    now >= lost.nextPermittedLostEntryLookupAt,
-    lost' = {
+  // from its answer, and not from the send time of the entry. The fourth one closes the row in the
+  // same pass (:19602-19610).
+  action observeLostEntry404After(tookSecs: int): bool = {
+    val seen = {
       ...lost,
       clear404s: lost.clear404s + 1,
       nextPermittedLostEntryLookupAt: now + waitAfterClear404(lost.clear404s),
       firstAskAt: if (lost.firstAskAt == UNSET) now else lost.firstAskAt,
       clearAskedAt: lost.clearAskedAt.append(now),
-    },
-    now' = now + tookSecs,
-    keepLiveBlock,
-    keepAllButLostEntryAndClock,
+      lastAskAt: now,
+    }
+    all {
+      openLookupIsDue,
+      tookSecs >= 0,
+      if (seen.clear404s >= LOST_ENTRY_404_THRESHOLD) giveUpLostEntry(seen, tookSecs)
+      else all {
+        lost' = seen,
+        now' = now + tookSecs,
+        keepLiveBlock,
+        keepAllButLostEntryAndClock,
+      },
+    }
   }
   action observeLostEntry404: bool = observeLostEntry404After(0)
 
@@ -1182,14 +1435,13 @@ module execution_parity_core {
   action observeLostEntryUnansweredAfter(tookSecs: int): bool = {
     val first = if (lost.firstAskAt == UNSET) now else lost.firstAskAt
     all {
-      lostEntryActive,
+      openLookupIsDue,
       tookSecs >= 0,
-      lost.clear404s < LOST_ENTRY_404_THRESHOLD,
-      now >= lost.nextPermittedLostEntryLookupAt,
       lost' = {
         ...lost,
         nextPermittedLostEntryLookupAt: now + minInt(now - first, ORDER_ARRIVAL_SECS),
         firstAskAt: first,
+        lastAskAt: now,
       },
       now' = now + tookSecs,
       keepLiveBlock,
@@ -1215,79 +1467,48 @@ module execution_parity_core {
     keepAllButLostEntry,
   }
 
-  // @654 _give_up_entry, the only way out of LostOpen. LIVE blocks the name for 24 h from the send
-  // time. The row is closed now, which the target-side gate of a reverse sees. The ordinary gate
-  // skips it: its close cause is a refused entry. The ghost records whether the broker's answers
-  // support the closure.
-  action giveUpLostEntry: bool = {
-    val backedBy404s =
-      lost.clearAskedAt.length() == LOST_ENTRY_404_THRESHOLD
-      and clearLookupsAreSpaced(lost.clearAskedAt)
-    val backedByForeignShares = and {
-      lost.foreignSharesSince != UNSET,
-      now - lost.foreignSharesSince >= ORDER_ARRIVAL_SECS,
-    }
-    all {
-      lostEntryActive,
-      lost' = {
-        ...lost,
-        phase: LostClosed,
-        closedAt: now,
-        nextPermittedLostEntryLookupAt:
-          if (lost.clear404s == 0) now else now + ORDER_ARRIVAL_SECS,
-        closedWithoutEvidence:
-          lost.closedWithoutEvidence or not(backedBy404s or backedByForeignShares),
-      },
-      liveBlockActive' = (mode == LIVE or liveBlockActive),
-      liveBlockUntil' = if (mode == LIVE) lost.sentAt + LIVE_BLOCK_24H_SECS else liveBlockUntil,
-      longRowClosedAt' = if (lost.side == Long) now else longRowClosedAt,
-      shortRowClosedAt' = if (lost.side == Short) now else shortRowClosedAt,
-      lastFlatAt' = lastFlatAt,
-      longCooldownUntil' = longCooldownUntil,
-      shortCooldownUntil' = shortCooldownUntil,
-      lastExit' = lastExit,
-      memory' = memory,
-      lastSend' = lastSend,
-      now' = now, epoch' = epoch,
-      keepScope, keepLeg, keepReverse, keepPartial,
-    }
-  }
-
-  // Four spaced clear answers.
-  action closeLostEntryBy404: bool = all {
-    lost.clear404s >= LOST_ENTRY_404_THRESHOLD,
-    giveUpLostEntry,
-  }
-
-  // Somebody else's shares in every reading of the broker's positions for 10 s or more.
+  // Somebody else's shares in every reading of the broker's positions for 10 s or more. The pass
+  // that finds this closes the row and asks for nothing, so no clear answer is added.
   action closeLostEntryByForeignShares: bool = all {
-    lost.foreignSharesSince != UNSET,
-    now - lost.foreignSharesSince >= ORDER_ARRIVAL_SECS,
-    giveUpLostEntry,
+    lostEntryActive,
+    foreignSharesHaveStood,
+    giveUpLostEntry(lost, 0),
   }
 
-  // A closed row's id is looked up at its closure and 10 s later, until the name is free.
-  action observeClosedLostOrder404: bool = all {
-    lostNameBlocked,
-    now >= lost.nextPermittedLostEntryLookupAt,
-    lost' = {
-      ...lost,
-      clear404s: lost.clear404s + 1,
-      nextPermittedLostEntryLookupAt: lost.closedAt + ORDER_ARRIVAL_SECS,
-    },
-    keepLiveBlock,
-    keepAllButLostEntry,
+  // One look-up of a closed row's id, as long as it holds the name. A clear answer counts, and at or
+  // after the end of the LIVE block the same answer ends that block, too (:13461-13466). An
+  // unanswered one does neither. After a time-out @654 waits 10 s, after a 5xx it asks at once.
+  action lookUpClosedEntry(answered: bool): bool = {
+    val clear = lost.clear404s + 1
+    val endsBlock = answered and liveBlockActive and now >= liveBlockUntil
+    all {
+      lost.phase == LostClosed,
+      liveBlockedNow or lostNameBlocked,
+      now >= lost.nextPermittedLostEntryLookupAt,
+      lost' =
+        if (not(answered)) lost
+        else {
+          ...lost,
+          clear404s: clear,
+          nextPermittedLostEntryLookupAt: closedLookupDueAt(
+            clear, if (clear > 3) now else lost.closedAt,
+            if (liveBlockActive and not(endsBlock)) liveBlockUntil else 0
+          ),
+          closedClearAt: now,
+        },
+      liveBlockActive' = (liveBlockActive and not(endsBlock)),
+      liveBlockUntil' = if (endsBlock) 0 else liveBlockUntil,
+      keepAllButLostEntry,
+    }
   }
+  action observeClosedLostOrder404: bool = lookUpClosedEntry(true)
 
-  // The 24 h block ends by a clear look-up at or after its end, never by the clock alone.
+  // The look-up that can end the 24 h block. The clock alone never does.
   action releaseLiveBlockWithLookup(lookupOk: bool): bool = all {
     mode == LIVE,
     liveBlockActive,
     now >= liveBlockUntil,
-    liveBlockActive' = not(lookupOk),
-    liveBlockUntil' = if (lookupOk) 0 else liveBlockUntil,
-    lost' = lost,
-    keepAllButLostEntry,
+    lookUpClosedEntry(lookupOk),
   }
 
   // ---------- Bounded exploration ----------
@@ -1297,7 +1518,7 @@ module execution_parity_core {
   // The actions keep their own guards; what they refuse is replayed by the negative tests.
   action openAny: bool = all {
     posSide == Flat,
-    revPhase == RevNone,
+    not(reversePendingHere),
     not(nameUnavailable),
     {
       nondet side = oneOf(SIDES)
@@ -1363,14 +1584,15 @@ module execution_parity_core {
 
   action reverseAny: bool = all {
     posSide == Flat,
-    pendingReverseIsDue,
+    pendingReverseIsFresh,
     {
       nondet sess = oneOf(SESSIONS)
       nondet ssrSt = oneOf(SSR_STATES)
       nondet passiveOk = oneOf(BOOLS)
-      if (not(reverseStaysInThisName(revTargetSide, sess, ssrSt)))
+      if (routeWhenSent(revRoute, revTargetSide, sess, ssrSt) == RouteInverseFund)
         reroutePendingReverse(sess, ssrSt)
       else all {
+        pendingReverseIsDue,
         not(nameUnavailable),
         targetSideRowsAllow(revTargetSide),
         shortSaleRulesAllow(revTargetSide, sess, ssrSt, passiveOk),
@@ -1400,10 +1622,11 @@ module execution_parity_core {
   }
 
   action lookUpSaleAny: bool = {
-    nondet answer = oneOf(
-      Set(PartialUnanswered, PartialNotFound, PartialWorking, PartialEndedUnfilled)
-    )
-    observePartialSale(answer, 0)
+    nondet answer = oneOf(SALE_ANSWERS)
+    nondet sold = oneOf(if (answer == PartialEndedFilled) Set(1, 2, 4, 10)
+      else if (Set(PartialWorking, PartialPendingCancel).contains(answer)) Set(0, 2)
+      else Set(0))
+    observePartialSale(answer, sold)
   }
 
   // One run of the exit ladder once the 10 s are over: it acts on what it knows, or asks again.
@@ -1412,16 +1635,23 @@ module execution_parity_core {
     if (now - sale.lostAt < PARTIAL_DEADLINE_SECS)
       advanceTime(PARTIAL_DEADLINE_SECS - (now - sale.lostAt))
     else if (triggerProtectiveExitEnabled) triggerProtectiveExit
-    else if (cancelWorkingSaleEnabled) cancelWorkingSale
-    else lookUpSaleAny,
+    else if (cancelWorkingSaleEnabled)
+      any { cancelWorkingSale, cancelWorkingSaleIsRefused, releaseStopForTheExit }
+    else if (sale.state == PartialEndedFilled) observeSaleInPosition
+    else any {
+      lookUpSaleAny,
+      // After a cancel, the answer that the order is at work all the same.
+      all { sale.cancels > 0, observePartialSale(PartialWorking, sale.sold) },
+    },
   }
 
   action partialSaleAny: bool = any {
     { nondet qty = oneOf(Set(1, 4, 10)) startPartialSale(qty) },
-    all { protectiveDue, lookUpSaleAny },
-    { nondet sold = oneOf(Set(1, 4, 10)) observePartialSale(PartialEndedFilled, sold) },
+    lookUpSaleAny,
     observeSaleInPosition,
+    { nondet sold = oneOf(Set(1, 2, 4)) observeFillBeforeItsLookup(sold) },
     cancelWorkingSale,
+    releaseStopForTheExit,
     triggerProtectiveExit,
   }
 
@@ -1442,14 +1672,14 @@ module execution_parity_core {
     { nondet took = oneOf(Set(0, 1, 5)) observeLostEntryUnansweredAfter(took) },
     observeForeignShares,
     observeNoForeignShares,
-    closeLostEntryBy404,
     closeLostEntryByForeignShares,
-    observeClosedLostOrder404,
-    { nondet ok = oneOf(BOOLS) releaseLiveBlockWithLookup(ok) },
+    { nondet answered = oneOf(BOOLS) lookUpClosedEntry(answered) },
+    releaseLiveBlockWithLookup(true),
   }
 
   action environmentAny: bool = any {
     { nondet dt = oneOf(Set(1, 5, 10, 20, 30, 60, 301, 86400)) advanceTime(dt) },
+    { nondet sess = oneOf(SESSIONS) changeSession(sess) },
     { nondet g = oneOf((watermark - 1).to(watermark + 2)) observeScan(g) },
     restartProcess,
   }
@@ -1476,7 +1706,7 @@ module execution_parity_core {
     attemptEntry,
     favorablePrintAny,
     favorableTick,
-    all { posSide != Flat, { nondet tier = oneOf(1.to(MAX_LOCK_TIER)) ratchetTrailingTier(tier) } },
+    all { posSide != Flat, { nondet tier = oneOf(0.to(MAX_LOCK_TIER)) ratchetTrailingTier(tier) } },
     initiateClimaxFlatten,
     { nondet cause = oneOf(EXIT_CAUSES) closePositionNormal(cause) },
     reverseAny,
@@ -1489,9 +1719,31 @@ module execution_parity_core {
 
   // ---------- Safety invariants ----------
 
-  // Every share is under the resting stop, or in a sale of unknown outcome that no stop may cover
-  // twice. Outside such a sale the stop covers the whole leg.
-  val invEveryShareIsCovered = protectedQty >= 0 and protectedQty + sale.qty == posQty
+  // Outside a lost sale every share is covered, and the resting stop has the size of the leg.
+  val invNoGapWithoutALostSale =
+    not(protectiveDue) implies (unprotectedShares == 0 and restingStopQty == posQty)
+
+  // While an exit waits for a lost sale there is a gap, and it is reported in full: what is held
+  // without what the stop covers now. Shares that are reserved for the sale are not covered by that,
+  // and the stop never promises them a second time. A cancel of the sale leaves no stop behind.
+  val invCoverageGapIsReported = protectiveDue implies and {
+    activeSession == SessRth implies unprotectedShares == posQty - restingStopQty,
+    activeSession != SessRth implies unprotectedShares == posQty,
+    unprotectedShares >= reservedShares,
+    0 <= restingStopQty and restingStopQty + reservedShares <= posQty,
+    sale.cancels > 0 implies restingStopQty == 0,
+  }
+
+  // The leg is what was held when the sale was sent, without what the position shows as sold. A
+  // restart changes nothing about it.
+  val invHoldingsFollowTheSale = protectiveDue implies and {
+    posQty == sale.sizedOn - sale.shown,
+    0 <= sale.shown and sale.shown <= sale.sold and sale.sold <= sale.qty,
+  }
+
+  // A protective exit sells shares. A leg that the lost sale has sold in full ends without one.
+  val invProtectiveExitSellsShares =
+    lastProtectiveExit.state != PartialNone implies lastProtectiveExit.exitQty >= 1
 
   val invLegSideAndQtyAgree = and {
     posSide == Flat implies (posQty == 0 and not(protectiveDue)),
@@ -1507,7 +1759,9 @@ module execution_parity_core {
     behind(posSide, stopTicks, favorableTicks),
     not(behind(posSide, stopTicks, legPlan.initialStopTicks)),
     stopTicks == tightestStopTicks,
-    lockTier <= earnedTier(posSide, posSession, posSchedule, legPlan, favorableTicks),
+    // The break-even trigger differs between sessions, and the tier outlives the one it came from.
+    SESSIONS.exists(sess =>
+      lockTier <= earnedTier(posSide, sess, posSchedule, legPlan, favorableTicks)),
   }
 
   // P1-6 of #657 stated without the kernel: a LONG at $1.00 that has moved one cent has no room
@@ -1533,34 +1787,42 @@ module execution_parity_core {
   }
 
   val invLiveStageE2eOneShareCap = (mode == LIVE) implies (posQty <= LIVE_E2E_MAX_QTY)
-  val invFlattenBeforeReverseOpen =
-    (revPhase == RevFlatReady) implies (posSide == Flat and posQty == 0)
+  val invFlattenBeforeReverseOpen = reversePendingHere implies (posSide == Flat and posQty == 0)
 
-  // Once the broker's answer allows it, the exit, or the cancel of a sale still at work, can go.
-  // Stated with the 10 s of @664 and not with the cap of this instance. A sale nobody has answered
-  // for is not on this list: there the exit has to wait, however long it takes.
+  // A reverse is pending under the route of the session it was staged in, across every change of
+  // session and every restart. Overnight the reverse of a LONG is a LONG in the fund.
+  val invStagedRouteIsKept = (revPhase == RevFlatReady) implies and {
+    (revClosedSide == Long and revStagedIn == SessOvernight) iff revRoute == RouteInverseFund,
+    revRoute == RouteInverseFund implies revTargetSide == Long,
+    revRoute == RouteThisName implies revTargetSide == (if (revClosedSide == Long) Short else Long),
+  }
+
+  // Once the broker's answer allows it, the exit, or the cancel of a sale still at work, can go: the
+  // cancel as often as the order shows as at work, no matter how many went before. Stated with the
+  // 10 s of @664 and not with the cap of this instance. A sale nobody has answered for is not on
+  // this list: there the exit has to wait, however long it takes.
   val invNoProtectiveDeadlock = and {
     (protectiveDue and or {
       sale.state == PartialEndedUnfilled,
       sale.state == PartialShown,
       sale.state == PartialNotFound and sale.askedAt == now
-        and (sale.qty == posQty or now - sale.lostAt >= PARTIAL_DEADLINE_SECS),
+        and ((sale.qty == sale.sizedOn and activeSession == SessRth)
+          or now - sale.lostAt >= PARTIAL_DEADLINE_SECS),
     }) implies triggerProtectiveExitEnabled,
-    (sale.state == PartialWorking and sale.askedAt == now and not(sale.cancelAsked)
+    (sale.state == PartialWorking and sale.askedAt == now
       and now - sale.lostAt >= PARTIAL_DEADLINE_SECS)
     implies cancelWorkingSaleEnabled,
   }
 
   // No protective exit went out while the lost sale could still sell shares, and the two together
-  // never sold more than the leg. The states are listed apart from `saleReleasesExit`.
-  val invExitWaitsForSaleEvidence = lastProtectiveExit.legQty == 0 or and {
-    lastProtectiveExit.state != PartialNone,
-    lastProtectiveExit.state != PartialUnanswered,
-    lastProtectiveExit.state != PartialWorking,
-    lastProtectiveExit.state != PartialEndedFilled,
+  // sold exactly the leg. The states are listed apart from `saleReleasesExit`.
+  val invExitWaitsForSaleEvidence = lastProtectiveExit.state == PartialNone or and {
+    Set(PartialNotFound, PartialEndedUnfilled, PartialShown).contains(lastProtectiveExit.state),
     lastProtectiveExit.state == PartialNotFound implies and {
       lastProtectiveExit.answerAge == 0,
-      lastProtectiveExit.whole or lastProtectiveExit.waited >= PARTIAL_DEADLINE_SECS,
+      (lastProtectiveExit.saleQty == lastProtectiveExit.legQty
+        and lastProtectiveExit.sess == SessRth)
+      or lastProtectiveExit.waited >= PARTIAL_DEADLINE_SECS,
     },
     lastProtectiveExit.exitQty + lastProtectiveExit.sold == lastProtectiveExit.legQty,
   }
@@ -1570,6 +1832,17 @@ module execution_parity_core {
     lost.clear404s == lost.clearAskedAt.length(),
     clearLookupsAreSpaced(lost.clearAskedAt),
   }
+
+  // The fourth clear answer closes the row in the same step, so no open row ever has four.
+  val invFourthClearAnswerClosesTheRow =
+    lostEntryActive implies lost.clear404s < LOST_ENTRY_404_THRESHOLD
+
+  // Once somebody else's shares have shown for 10 s no look-up of the open row goes out any more.
+  val invForeignSharesCloseBeforeALookup =
+    lost.foreignSharesSince != UNSET implies lost.lastAskAt < lost.foreignSharesSince + 10
+
+  // A clear answer about the closed row at or after the end of the LIVE block leaves no block.
+  val invClearAnswerEndsTheLiveBlock = liveBlockActive implies lost.closedClearAt < liveBlockUntil
 
   // Time alone never closes a lost entry, in any mode, and no leg is open beside an unresolved one.
   // A leg opened once the name was free may stand beside the closed row's id: a restart counts one
@@ -1591,6 +1864,8 @@ module execution_parity_core {
       lastSend.ssr == SsrUnknown implies (lastSend.passiveAboveNbb and mode != LIVE),
     },
     lastSend.viaReverse implies and {
+      lastSend.closedSide == (if (lastSend.side == Long) Short else Long),
+      lastSend.side == Short implies lastSend.stagedIn != SessOvernight,
       lastSend.sentAt >= lastSend.queuedAt,
       lastSend.sentAt - lastSend.queuedAt <= 300,
       lastSend.sameProcess implies lastSend.sentAt - lastSend.queuedAt >= 60,
@@ -1603,7 +1878,7 @@ module execution_parity_core {
   // pending beside it. A reverse is pending or in the journal, never both.
   val invLostSendUsesUpTheReverse = and {
     lostEntryActive implies and {
-      revPhase == RevNone,
+      not(reversePendingHere),
       not(lastSend.acked),
       lastSend.side == lost.side and lastSend.sentAt == lost.sentAt,
       lost.sentAt >= ledgerCooldownUntil(lost.side),
@@ -1624,16 +1899,23 @@ module execution_parity_core {
 module execution_parity {
   import execution_parity_core(PARTIAL_CAP_SECS = 10).*
 
-  invariant everyShareIsCovered = invEveryShareIsCovered
+  invariant noGapWithoutALostSale = invNoGapWithoutALostSale
+  invariant coverageGapIsReported = invCoverageGapIsReported
+  invariant holdingsFollowTheSale = invHoldingsFollowTheSale
+  invariant protectiveExitSellsShares = invProtectiveExitSellsShares
   invariant legSideAndQtyAgree = invLegSideAndQtyAgree
   invariant monotoneTrailingFloor = invMonotoneTrailingFloor
   invariant pennyLongLocksNoProfitInOneTick = invPennyLongLocksNoProfitInOneTick
   invariant losingExitKeepsLossCooldown = invLosingExitKeepsLossCooldown
   invariant liveStageE2eOneShareCap = invLiveStageE2eOneShareCap
   invariant flattenBeforeReverseOpen = invFlattenBeforeReverseOpen
+  invariant stagedRouteIsKept = invStagedRouteIsKept
   invariant noProtectiveDeadlock = invNoProtectiveDeadlock
   invariant exitWaitsForSaleEvidence = invExitWaitsForSaleEvidence
   invariant lostEntryLookupsAreSpaced = invLostEntryLookupsAreSpaced
+  invariant fourthClearAnswerClosesTheRow = invFourthClearAnswerClosesTheRow
+  invariant foreignSharesCloseBeforeALookup = invForeignSharesCloseBeforeALookup
+  invariant clearAnswerEndsTheLiveBlock = invClearAnswerEndsTheLiveBlock
   invariant lostEntryClosesOnBrokerEvidenceOnly = invLostEntryClosesOnBrokerEvidenceOnly
   invariant everySendWasAdmitted = invEverySendWasAdmitted
   invariant lostSendUsesUpTheReverse = invLostSendUsesUpTheReverse
@@ -1763,6 +2045,35 @@ module execution_parity {
       .expect(lockTier == 4 and stopTicks == 9988)
       .expect(progressiveStop(Long, SessRth, SchedTight, plan, 10098, 9851).stopTicks == 9910)
   }
+
+  // The ratchet runs under the session of the print. A leg from regular hours with its stop 2 % away
+  // is held to the 1 % of OVERNIGHT from the first print there on, without any tier, and earns tier
+  // 1 at 30 bps instead of 40. Back in regular hours the stop and the tier stay.
+  run ratchetFollowsTheActiveSessionTest =
+    initMode(PAPER)
+      .then(openPosition(Long, 10, SessRth, SchedBaseline, legAt100(Long, 200), SsrClear, true, RegKnownBull, false))
+      .then(changeSession(SessOvernight))
+      .then(ratchetTrailingTier(0))
+      .expect(stopTicks == 990000 and lockTier == 0 and invMonotoneTrailingFloor)
+      .then(advanceFavorableExcursion(favAt(Long, USD_100, 30)))
+      .then(ratchetTrailingTier(1))
+      .expect(stopTicks == 1001000 and lockTier == 1)
+      .then(changeSession(SessRth))
+      .then(advanceFavorableExcursion(favAt(Long, USD_100, 39)))
+      .then(ratchetTrailingTier(0))
+      .fail()
+
+  // Tier 1 is earned in regular hours at 40 bps, though no lock fits under $1.01. PRE_MARKET asks for
+  // 45 bps and holds the stop to 1.5 %: the stop moves, and the tier is not taken back.
+  run tierOutlivesTheSessionThatEarnedItTest =
+    initMode(PAPER)
+      .then(openPosition(Long, 10, SessRth, SchedBaseline, planAt(Long, USD_1, 200, 0), SsrClear, true, RegKnownBull, false))
+      .then(advanceFavorableExcursion(10040))
+      .then(ratchetTrailingTier(1))
+      .expect(stopTicks == 9800 and lockTier == 1)
+      .then(changeSession(SessPreMarket))
+      .then(ratchetTrailingTier(0))
+      .expect(stopTicks == 9850 and lockTier == 1 and invMonotoneTrailingFloor)
 
   // A tier-1 stop exactly at the decision price is no winner: execution.py:26397 compares strictly.
   run stopAtTheEntryIsNoWinnerTest =
@@ -1907,12 +2218,13 @@ module execution_parity {
 
   // ---------- Lost partial sale and the protective exit ----------
 
-  // Ten shares, four of them in a sale that got no answer. The stop covers the other six.
+  // Ten shares, four of them in a sale that got no answer. The stop covers the other six, and the
+  // four have no protection: they are reserved for the sale, which is not the same.
   action fourOfTenInALostSale: bool =
     initMode(PAPER)
       .then(openPosition(Long, 10, SessRth, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
       .then(startPartialSale(4))
-      .expect(protectedQty == 6 and sale.qty == 4 and unprotectedShares == 0)
+      .expect(posQty == 10 and protectedQty == 6 and unprotectedShares == 4 and reservedShares == 4)
 
   // Without an answer the exit waits: after 11 s, after 60 s and after a day. That is the rule of
   // @664 and no deadlock. An exit of ten and then the four would sell fourteen.
@@ -1926,6 +2238,7 @@ module execution_parity {
       .expect(now == 60 and not(triggerProtectiveExitEnabled) and invNoProtectiveDeadlock)
       .then(advanceTime(86400))
       .expect(not(triggerProtectiveExitEnabled) and posQty == 10 and protectedQty == 6)
+      .expect(unprotectedShares == 4 and invCoverageGapIsReported)
 
   // A clear 404 releases it at 10 s, for all ten, under the id of the lost sale.
   run clear404ReleasesTheExitAtTenSecondsTest =
@@ -1948,23 +2261,108 @@ module execution_parity {
       .then(observePartialSale(PartialUnanswered, 0))
       .expect(not(triggerProtectiveExitEnabled) and invNoProtectiveDeadlock)
 
+  // Held, stopped and unprotected as @664 _coverage_rows gives them for the same leg: 10/6/4, 8/6/2
+  // and 6/6/0. The reservation shrinks with every fill, and the gap follows the position alone.
+  run coverageGapFollowsThePositionTest =
+    fourOfTenInALostSale
+      .then(observeFillBeforeItsLookup(2))
+      .expect((posQty, protectedQty, unprotectedShares, reservedShares) == (8, 6, 2, 2))
+      .then(observePartialSale(PartialEndedFilled, 4))
+      .expect((posQty, protectedQty, unprotectedShares, reservedShares) == (8, 6, 2, 0))
+      .then(observeSaleInPosition)
+      .expect((posQty, protectedQty, unprotectedShares, reservedShares) == (6, 6, 0, 0))
+      .expect(invCoverageGapIsReported and invHoldingsFollowTheSale)
+
+  // 10/0/10: beside the full end-of-day sale there is no stop at all.
+  run wholeSaleLeavesNoShareCoveredTest =
+    initMode(PAPER)
+      .then(openPosition(Long, 10, SessRth, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(startPartialSale(10))
+      .expect((posQty, protectedQty, unprotectedShares) == (10, 0, 10) and invCoverageGapIsReported)
+
+  // After the close the six are under a stop that is dormant, and the process that would watch them
+  // instead is held up by the lost sale. Without one it covers the whole leg.
+  run lostSaleAfterTheCloseCoversNothingTest =
+    initMode(PAPER)
+      .then(openPosition(Long, 10, SessRth, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(changeSession(SessAfterHours))
+      .expect(unprotectedShares == 0 and invNoGapWithoutALostSale)
+      .then(startPartialSale(4))
+      .expect((posQty, restingStopQty, unprotectedShares) == (10, 6, 10) and invCoverageGapIsReported)
+      .then(changeSession(SessRth))
+      .expect(unprotectedShares == 4)
+
   // A sale still at work: at 10 s its cancel may go, the exit not before it has ended and the
-  // position shows the four. Then six are left to sell.
+  // position shows the four. Then six are left to sell. The stop went before the cancel, so in
+  // between nothing covers any share.
   run workingSaleIsCancelledAndItsFillReconciledTest =
     fourOfTenInALostSale
       .then(advanceTime(9))
       .then(observePartialSale(PartialWorking, 0))
-      .expect(not(cancelWorkingSaleEnabled))
+      .expect(not(cancelWorkingSaleEnabled) and not(releaseStopEnabled))
       .then(advanceTime(1))
       .then(observePartialSale(PartialWorking, 0))
       .expect(cancelWorkingSaleEnabled and not(triggerProtectiveExitEnabled) and invNoProtectiveDeadlock)
       .then(cancelWorkingSale)
+      .expect((posQty, protectedQty, unprotectedShares) == (10, 0, 10))
       .then(advanceTime(1))
       .then(observePartialSale(PartialEndedFilled, 4))
       .expect(not(triggerProtectiveExitEnabled) and invNoProtectiveDeadlock)
       .then(observeSaleInPosition)
       .then(triggerProtectiveExit)
       .expect(posSide == Flat and lastProtectiveExit.exitQty == 6 and invExitWaitsForSaleEvidence)
+
+  // An order that stays `new` gets a cancel in every run: at 10, 11 and 60 s. Neither one that was
+  // sent nor one that was refused uses the next one up.
+  run saleThatStaysAtWorkIsCancelledAgainTest =
+    fourOfTenInALostSale
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialWorking, 0))
+      .then(cancelWorkingSale)
+      .expect(sale.state == PartialCancelRequested and invNoProtectiveDeadlock)
+      .then(advanceTime(1))
+      .then(observePartialSale(PartialWorking, 0))
+      .then(cancelWorkingSaleIsRefused)
+      .expect(sale.state == PartialCancelRefused and invNoProtectiveDeadlock)
+      .then(advanceTime(49))
+      .then(observePartialSale(PartialWorking, 0))
+      .expect(now == 60 and cancelWorkingSaleEnabled and not(triggerProtectiveExitEnabled))
+      .then(cancelWorkingSale)
+      .expect(sale.cancels == 3)
+
+  // The same with two of the four sold already. The position is without them at once, so eight are
+  // held, and eight are sold when the rest of the sale has been cancelled.
+  run partlyFilledSaleAtWorkIsCancelledAgainTest =
+    fourOfTenInALostSale
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialWorking, 2))
+      .then(observeSaleInPosition)
+      .expect(sale.state == PartialWorking and posQty == 8 and unprotectedShares == 2)
+      .then(cancelWorkingSale)
+      .then(advanceTime(1))
+      .then(observePartialSale(PartialWorking, 2))
+      .expect(cancelWorkingSaleEnabled and unprotectedShares == 8)
+      .then(cancelWorkingSale)
+      .then(advanceTime(1))
+      .then(observePartialSale(PartialPendingCancel, 2))
+      .expect(not(cancelWorkingSaleEnabled) and not(triggerProtectiveExitEnabled))
+      .then(advanceTime(1))
+      .then(observePartialSale(PartialEndedFilled, 2))
+      .then(observeSaleInPosition)
+      .then(triggerProtectiveExit)
+      .expect(sale == NO_SALE and lastProtectiveExit.exitQty == 8 and lastProtectiveExit.sold == 2)
+
+  // `pending_cancel` can end with the order at work again. Then the next cancel may go.
+  run cancelThatFailsAtTheVenueIsSentAgainTest =
+    fourOfTenInALostSale
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialPendingCancel, 0))
+      .expect(not(cancelWorkingSaleEnabled) and releaseStopEnabled)
+      .then(releaseStopForTheExit)
+      .expect((posQty, protectedQty, unprotectedShares) == (10, 0, 10))
+      .then(advanceTime(1))
+      .then(observePartialSale(PartialWorking, 0))
+      .expect(cancelWorkingSaleEnabled and invNoProtectiveDeadlock)
 
   // One that ended without a fill holds nothing back, also before 10 s.
   run unfilledSaleReleasesTheExitAtOnceTest =
@@ -1986,6 +2384,62 @@ module execution_parity {
       .then(observePartialSale(PartialNotFound, 0))
       .then(triggerProtectiveExit)
       .expect(now == 0 and posSide == Flat and posQty == 0)
+
+  // Across the close it is no day order any more. The same 404 waits out the 10 s then, at 1 s and
+  // at 9 s, and a sale lost after hours is never a full one in this sense.
+  run wholeSaleCrossingTheCloseWaitsTenSecondsTest =
+    initMode(PAPER)
+      .then(openPosition(Long, 10, SessRth, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(startPartialSale(10))
+      .then(advanceTime(1))
+      .then(changeSession(SessAfterHours))
+      .then(observePartialSale(PartialNotFound, 0))
+      .expect(not(saleIsWhole) and not(triggerProtectiveExitEnabled) and invNoProtectiveDeadlock)
+      .then(advanceTime(8))
+      .then(observePartialSale(PartialNotFound, 0))
+      .expect(now == 9 and not(triggerProtectiveExitEnabled))
+      .then(advanceTime(1))
+      .then(observePartialSale(PartialNotFound, 0))
+      .then(triggerProtectiveExit)
+      .expect(now == 10 and lastProtectiveExit.exitQty == 10 and invExitWaitsForSaleEvidence)
+
+  // Two of the four are sold and the position shows eight. A restart forgets the answer and not the
+  // position: the exit that a later 404 releases sells eight.
+  run restartKeepsWhatTheSaleHasSoldTest =
+    fourOfTenInALostSale
+      .then(observePartialSale(PartialEndedFilled, 2))
+      .then(observeSaleInPosition)
+      .then(restartProcess)
+      .expect(sale.state == PartialUnanswered and posQty == 8 and unprotectedShares == 2)
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialNotFound, 0))
+      .then(triggerProtectiveExit)
+      .expect((lastProtectiveExit.legQty, lastProtectiveExit.exitQty, lastProtectiveExit.sold) == (10, 8, 2))
+      .expect(invExitWaitsForSaleEvidence and invProtectiveExitSellsShares)
+
+  // Found again after the restart, the sale is compared with the size it was sent for. The position
+  // of eight shows it, and the two are not taken off a second time.
+  run saleFoundAgainAfterARestartCountsOnceTest =
+    fourOfTenInALostSale
+      .then(observePartialSale(PartialEndedFilled, 2))
+      .then(observeSaleInPosition)
+      .then(restartProcess)
+      .then(observePartialSale(PartialEndedFilled, 2))
+      .then(observeSaleInPosition)
+      .expect(now == 0 and sale.state == PartialShown and posQty == 8)
+      .then(triggerProtectiveExit)
+      .expect(lastProtectiveExit.exitQty == 8)
+
+  // One share, sold in full by the lost sale: the leg is over, its cooldown runs, and no exit of
+  // zero shares goes out.
+  run fullyFilledSaleEndsTheLegWithoutAnExitTest =
+    initMode(LIVE)
+      .then(openPosition(Long, 1, SessRth, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(startPartialSale(1))
+      .then(observePartialSale(PartialEndedFilled, 1))
+      .then(observeSaleInPosition)
+      .expect(posSide == Flat and posQty == 0 and not(protectiveDue) and longCooldownUntil == 60)
+      .expect(lastProtectiveExit == NO_PROTECTIVE_EXIT)
 
   // @664 load_unsettled_sales: the sale is known after a restart, and its 10 s start again.
   run restartStartsTheTenSecondsOfALostSaleAgainTest =
@@ -2024,6 +2478,45 @@ module execution_parity {
       .expect(posSide == Flat and revPhase == RevNone and not(revClaimed))
       .then(executePendingReverse(10, SessRth, SchedBaseline, legAt100(Short, 100), SsrClear, true))
       .fail()
+
+  // The reverse of a LONG that is closed overnight is staged for the fund. It keeps that route when
+  // PRE_MARKET begins at 04:00 ET, and over a restart.
+  action overnightLongIsClimaxFlattened: bool =
+    initMode(PAPER)
+      .then(openPosition(Long, 1, SessOvernight, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(initiateClimaxFlatten)
+      .expect(revRoute == RouteInverseFund and revTargetSide == Long and invStagedRouteIsKept)
+
+  run overnightRouteOutlivesTheRolloverTest =
+    overnightLongIsClimaxFlattened
+      .then(advanceTime(60))
+      .then(changeSession(SessPreMarket))
+      .expect(pendingReverseIsFresh and revRoute == RouteInverseFund and not(pendingReverseIsDue))
+      .then(restartProcess)
+      .expect(revPhase == RevFlatReady and revRoute == RouteInverseFund and invStagedRouteIsKept)
+      .then(reroutePendingReverse(SessPreMarket, SsrClear))
+      .expect(posSide == Flat and revPhase == RevNone and not(revClaimed))
+
+  // Queued under the fund's name, it holds no ordinary entry in this one back (:26033).
+  run reverseForTheFundLeavesThisNameFreeTest =
+    initConfig(PAPER, LanePA1)
+      .then(openPosition(Long, 1, SessOvernight, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(initiateClimaxFlatten)
+      .then(advanceTime(30))
+      .then(openPosition(Long, 1, SessOvernight, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .expect(posSide == Long and not(openedViaReverse) and revRoute == RouteInverseFund)
+      .expect(invFlattenBeforeReverseOpen and invStagedRouteIsKept)
+
+  // A direct SHORT that is pending when OVERNIGHT begins leaves at once, without the 60 s: the
+  // cooldown belongs to this name, and the fund is another one (:20958-20986).
+  run directReverseLeavesWhenOvernightBeginsTest =
+    initMode(PAPER)
+      .then(openPosition(Long, 1, SessAfterHours, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(initiateClimaxFlatten)
+      .expect(revRoute == RouteThisName and revTargetSide == Short)
+      .then(advanceTime(1))
+      .then(reroutePendingReverse(SessOvernight, SsrClear))
+      .expect(now == 1 and activeSession == SessOvernight and revPhase == RevNone)
 
   // The reverse of a SHORT is a LONG in the same name, whatever the status.
   run activeSsrDoesNotTouchALongReverseTest =
@@ -2083,7 +2576,7 @@ module execution_parity {
 
   // ---------- Lost-entry scenarios ----------
 
-  // A lost entry closed on clear answers at 0, 10, 30 and 60 s.
+  // A lost entry closed by the fourth of its clear answers, at 0, 10, 30 and 60 s.
   action entryLostAndClosedAt60s(m: Mode): bool =
     initMode(m)
       .then(beginLostEntryProbe)
@@ -2094,7 +2587,6 @@ module execution_parity {
       .then(observeLostEntry404)
       .then(advanceTime(30))
       .then(observeLostEntry404)
-      .then(closeLostEntryBy404)
 
   // A lost entry with clear answers at 0, 10 and, late, 59 s.
   action thirdClearAnswerAt59s: bool =
@@ -2135,7 +2627,6 @@ module execution_parity {
       .expect(nextPermittedLostEntryLookupAt == 120)
       .then(advanceTime(30))
       .then(observeLostEntry404)
-      .then(closeLostEntryBy404)
       .expect(now == 120 and not(lostEntryActive) and liveBlockUntil == 86400)
 
   // A late third answer moves the fourth one with it: 0, 10 and 59 s, then not before 89 s.
@@ -2144,9 +2635,7 @@ module execution_parity {
       .expect(nextPermittedLostEntryLookupAt == 89 and invLostEntryLookupsAreSpaced)
       .then(advanceTime(30))
       .then(observeLostEntry404)
-      .expect(now == 89 and invLostEntryLookupsAreSpaced)
-      .then(closeLostEntryBy404)
-      .expect(not(lostEntryActive) and invLostEntryClosesOnBrokerEvidenceOnly)
+      .expect(now == 89 and not(lostEntryActive) and invLostEntryClosesOnBrokerEvidenceOnly)
 
   // The check of the spacing looks at every gap and not at the sum.
   run clearLookupSpacingChecksEveryGapTest =
@@ -2178,7 +2667,6 @@ module execution_parity {
       .expect(nextPermittedLostEntryLookupAt == 119)
       .then(advanceTime(30))
       .then(observeLostEntry404)
-      .then(closeLostEntryBy404)
       .expect(now == 119 and not(lostEntryActive) and invLostEntryClosesOnBrokerEvidenceOnly)
 
   // The same holds without an answer: asked at 20 s and timed out at 25 s, it is due at 30 s.
@@ -2207,7 +2695,6 @@ module execution_parity {
       .then(observeLostEntry404)
       .then(advanceTime(30))
       .then(observeLostEntry404)
-      .then(closeLostEntryBy404)
       .expect(now == 120 and not(nameUnavailable))
       .then(executePendingReverse(1, SessRth, SchedBaseline, legAt100(Short, 100), SsrClear, true))
       .fail()
@@ -2262,6 +2749,23 @@ module execution_parity {
       .then(observeLostEntry404)
       .expect(lostEntry404Count == 2 and nextPermittedLostEntryLookupAt == 40)
 
+  // The fourth clear answer is the closure. No open row with four of them is left behind that would
+  // need a second step, also when that answer takes its time: the row is closed when it is in, and
+  // the look-ups that follow count from when it was asked.
+  run fourthClearAnswerClosesTheRowTest =
+    initMode(LIVE)
+      .then(beginLostEntryProbe)
+      .then(observeLostEntry404)
+      .then(advanceTime(10))
+      .then(observeLostEntry404)
+      .then(advanceTime(20))
+      .then(observeLostEntry404)
+      .then(advanceTime(30))
+      .expect(lostEntryActive and lostEntry404Count == 3)
+      .then(observeLostEntry404After(5))
+      .expect(lost.phase == LostClosed and lostEntry404Count == 4 and invFourthClearAnswerClosesTheRow)
+      .expect(now == 65 and longRowClosedAt == 65 and nextPermittedLostEntryLookupAt == 120)
+
   // PAPER after four clear answers: the row is closed and the name is free.
   run paperLostEntryReentersAfterFourClear404sTest =
     entryLostAndClosedAt60s(PAPER)
@@ -2285,6 +2789,39 @@ module execution_parity {
       .then(observeClosedLostOrder404)
       .expect(not(nameUnavailable))
 
+  // Clear answers beside somebody else's shares: at 10 s the pass closes the row and asks nothing,
+  // so the one answer from 0 s is all there is. The shares are gone at 11 s, and the name stays
+  // blocked until the second answer at 20 s.
+  run foreignSharesCloseBeforeTheSecondLookupTest =
+    initMode(PAPER)
+      .then(beginLostEntryProbe)
+      .then(observeForeignShares)
+      .then(observeLostEntry404)
+      .then(advanceTime(10))
+      .expect(foreignSharesHaveStood and not(openLookupIsDue))
+      .then(closeLostEntryByForeignShares)
+      .expect(lostEntry404Count == 1 and invForeignSharesCloseBeforeALookup)
+      .then(advanceTime(1))
+      .then(observeNoForeignShares)
+      .expect(now == 11 and nameUnavailable and nextPermittedLostEntryLookupAt == 20)
+      .then(advanceTime(9))
+      .expect(nameUnavailable)
+      .then(observeClosedLostOrder404)
+      .expect(now == 20 and lostEntry404Count == 2 and not(nameUnavailable))
+      .then(beginLostEntryProbe)
+      .expect(lostEntryActive)
+
+  // Gone again before the pass at 10 s, the shares close nothing and the look-ups go on.
+  run shortLivedForeignSharesLeaveTheLookupsAloneTest =
+    initMode(PAPER)
+      .then(beginLostEntryProbe)
+      .then(observeForeignShares)
+      .then(observeLostEntry404)
+      .then(advanceTime(10))
+      .then(observeNoForeignShares)
+      .then(observeLostEntry404)
+      .expect(lostEntryActive and lostEntry404Count == 2 and nextPermittedLostEntryLookupAt == 30)
+
   // A restart forgets the clear answers of an open row, and all four are needed again.
   run restartBeginsTheLookupsAnewTest =
     initMode(PAPER)
@@ -2306,6 +2843,48 @@ module execution_parity {
       .then(advanceTime(10))
       .then(observeClosedLostOrder404)
       .expect(not(nameUnavailable))
+
+  // LIVE, 24 h after the send, after a restart: one clear answer is the second on record and ends the
+  // block as well. Two of them would let the name out later than @654 does.
+  run oneAnswerEndsTheLiveBlockAfterARestartTest =
+    entryLostAndClosedAt60s(LIVE)
+      .then(advanceTime(86340))
+      .then(restartProcess)
+      .expect(now == 86400 and lostEntry404Count == 1 and liveBlockedNow and lostNameBlocked)
+      .then(releaseLiveBlockWithLookup(true))
+      .expect(lostEntry404Count == 2 and not(liveBlockedNow) and not(nameUnavailable))
+      .expect(invClearAnswerEndsTheLiveBlock)
+      .then(openPosition(Long, 1, SessRth, SchedBaseline, legAt100(Long, 200), SsrClear, true, RegKnownBull, false))
+      .expect(posSide == Long)
+
+  // The look-ups of a closed row, 10, 60 and 60 s apart. From the third answer on one falls due at
+  // the end of the block at the latest. After two answers that is not so: a row closed at 86395 s is
+  // asked about at 86465 s, and the block of 86400 s lasts that long.
+  run closedRowLookupScheduleTest =
+    initMode(LIVE)
+      .expect(and {
+        closedLookupDueAt(0, 60, 86400) == 60,
+        closedLookupDueAt(1, 60, 86400) == 70,
+        closedLookupDueAt(2, 60, 86400) == 130,
+        closedLookupDueAt(3, 60, 86400) == 120,
+        closedLookupDueAt(4, 86370, 86400) == 86400,
+        closedLookupDueAt(2, 86395, 86400) == 86465,
+        closedLookupDueAt(4, 60, 0) == 120,
+      })
+      .then(beginLostEntryProbe)
+      .then(advanceTime(86380))
+      .then(observeLostEntry404)
+      .then(advanceTime(5))
+      .then(observeForeignShares)
+      .then(advanceTime(5))
+      .then(observeLostEntry404)
+      .then(advanceTime(5))
+      .then(closeLostEntryByForeignShares)
+      .expect(now == 86395 and lostEntry404Count == 2 and nextPermittedLostEntryLookupAt == 86465)
+      .then(observeNoForeignShares)
+      .then(advanceTime(70))
+      .then(observeClosedLostOrder404)
+      .expect(not(liveBlockActive) and not(nameUnavailable))
 
   // ---------- Negative controls: the last transition of each trace is refused ----------
 
@@ -2390,6 +2969,82 @@ module execution_parity {
       .then(triggerProtectiveExit)
       .fail()
 
+  // ... nor one whose cancel was sent ...
+  run negExitBesideARequestedCancelDeniedTest =
+    fourOfTenInALostSale
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialWorking, 0))
+      .then(cancelWorkingSale)
+      .then(triggerProtectiveExit)
+      .fail()
+
+  // ... or refused ...
+  run negExitBesideARefusedCancelDeniedTest =
+    fourOfTenInALostSale
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialWorking, 0))
+      .then(cancelWorkingSaleIsRefused)
+      .then(triggerProtectiveExit)
+      .fail()
+
+  // ... or is still pending.
+  run negExitBesideAPendingCancelDeniedTest =
+    fourOfTenInALostSale
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialPendingCancel, 0))
+      .then(triggerProtectiveExit)
+      .fail()
+
+  // No second cancel for an order that is in `pending_cancel` ...
+  run negCancelOfAPendingCancelDeniedTest =
+    fourOfTenInALostSale
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialWorking, 0))
+      .then(cancelWorkingSale)
+      .then(advanceTime(1))
+      .then(observePartialSale(PartialPendingCancel, 0))
+      .then(cancelWorkingSale)
+      .fail()
+
+  // ... and none without a look-up after the first one.
+  run negCancelWithoutANewLookupDeniedTest =
+    fourOfTenInALostSale
+      .then(advanceTime(10))
+      .then(observePartialSale(PartialWorking, 0))
+      .then(cancelWorkingSale)
+      .then(advanceTime(1))
+      .then(cancelWorkingSale)
+      .fail()
+
+  // Shares that the broker has shown as sold do not come back.
+  run negFillsNeverShrinkTest =
+    fourOfTenInALostSale
+      .then(observePartialSale(PartialWorking, 2))
+      .then(any {
+        observePartialSale(PartialWorking, 1),
+        observePartialSale(PartialNotFound, 0),
+        observePartialSale(PartialEndedUnfilled, 0),
+      })
+      .fail()
+
+  // A leg that the lost sale has sold in full has nothing left for an exit.
+  run negExitOfAnEmptyLegDeniedTest =
+    initMode(LIVE)
+      .then(openPosition(Long, 1, SessRth, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(startPartialSale(1))
+      .then(observePartialSale(PartialEndedFilled, 1))
+      .then(observeSaleInPosition)
+      .then(triggerProtectiveExit)
+      .fail()
+
+  // The sale of the whole leg is a day order of regular hours. After the close there is none.
+  run negWholeSaleAfterTheCloseDeniedTest =
+    initMode(PAPER)
+      .then(openPosition(Long, 10, SessRth, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
+      .then(changeSession(SessAfterHours))
+      .then(startPartialSale(10))
+      .fail()
+
   // The other ways out are shut meanwhile.
   run negNormalCloseBesideALostSaleDeniedTest =
     fourOfTenInALostSale
@@ -2461,9 +3116,9 @@ module execution_parity {
       .then(observeLostEntry404)
       .fail()
 
-  // Three clear answers do not close the row.
-  run negPrematureLostEntryCloseDeniedTest =
-    initMode(LIVE)
+  // Three clear answers do not close the row, and the name takes no other entry.
+  run negEntryAfterThreeClearAnswersDeniedTest =
+    initMode(PAPER)
       .then(beginLostEntryProbe)
       .then(observeLostEntry404)
       .then(advanceTime(10))
@@ -2471,17 +3126,17 @@ module execution_parity {
       .then(advanceTime(20))
       .then(observeLostEntry404)
       .then(advanceTime(30))
-      .expect(now == 60)
-      .then(closeLostEntryBy404)
+      .expect(now == 60 and lostEntryActive)
+      .then(openPosition(Long, 1, SessRth, SchedBaseline, legAt100(Long, 100), SsrClear, true, RegKnownBull, false))
       .fail()
 
-  // P1-5: 60 s of silence on PAPER close nothing, by neither way out ...
+  // P1-5: 60 s of silence on PAPER close nothing ...
   run negUnansweredPaperEntryCannotCloseAt60sTest =
     initMode(PAPER)
       .then(beginLostEntryProbe)
       .then(advanceTime(60))
-      .expect(lostEntry404Count == 0)
-      .then(any { closeLostEntryBy404, closeLostEntryByForeignShares })
+      .expect(lostEntry404Count == 0 and lostEntryActive)
+      .then(closeLostEntryByForeignShares)
       .fail()
 
   // ... and the name takes no other entry.
@@ -2510,6 +3165,32 @@ module execution_parity {
       .then(observeForeignShares)
       .then(advanceTime(9))
       .then(closeLostEntryByForeignShares)
+      .fail()
+
+  // After 10 s of somebody else's shares the row closes first: no look-up goes out before that, and
+  // so none is counted, whether the broker would answer it or not.
+  run negLookupBesideStandingForeignSharesDeniedTest =
+    initMode(PAPER)
+      .then(beginLostEntryProbe)
+      .then(observeForeignShares)
+      .then(observeLostEntry404)
+      .then(advanceTime(10))
+      .then(any { observeLostEntry404, observeLostEntryUnanswered })
+      .fail()
+
+  // And the name that was closed this way at 10 s takes no entry at 11 s or at 19 s.
+  run negReentryBeforeTheSecondClearAnswerDeniedTest =
+    initMode(PAPER)
+      .then(beginLostEntryProbe)
+      .then(observeForeignShares)
+      .then(observeLostEntry404)
+      .then(advanceTime(10))
+      .then(closeLostEntryByForeignShares)
+      .then(advanceTime(1))
+      .then(observeNoForeignShares)
+      .then(advanceTime(8))
+      .expect(now == 19)
+      .then(any { observeClosedLostOrder404, beginLostEntryProbe })
       .fail()
 
   // A row closed on foreign shares leaves its name blocked on PAPER, too.
@@ -2626,6 +3307,25 @@ module execution_parity {
       .then(initiateClimaxFlatten)
       .then(advanceTime(60))
       .then(executePendingReverse(1, SessOvernight, SchedBaseline, legAt100(Short, 100), SsrClear, true))
+      .fail()
+
+  // ... not after the rollover to PRE_MARKET either, with the route it was staged with, as SHORT ...
+  run negOvernightRouteAfterTheRolloverDeniedTest =
+    overnightLongIsClimaxFlattened
+      .then(advanceTime(60))
+      .then(any {
+        executePendingReverse(1, SessPreMarket, SchedBaseline, legAt100(Short, 100), SsrClear, true),
+        executePendingReverse(1, SessPreMarket, SchedBaseline, legAt100(Long, 100), SsrClear, true),
+      })
+      .fail()
+
+  // ... or after a restart on top of it ...
+  run negOvernightRouteAfterRolloverAndRestartDeniedTest =
+    overnightLongIsClimaxFlattened
+      .then(advanceTime(60))
+      .then(changeSession(SessPreMarket))
+      .then(restartProcess)
+      .then(executePendingReverse(1, SessPreMarket, SchedBaseline, legAt100(Short, 100), SsrClear, true))
       .fail()
 
   // ... and not as an entry, which is refused (paper_farm.py:8746).
