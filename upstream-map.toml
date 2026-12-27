@@ -355,7 +355,7 @@ how = "integrate"
 upstream = "dspy"
 adr = "ADR-0043"
 secondary_upstreams = ["gepa", "inspect-ai", "xerj", "mcp", "omniroute", "pydantic"]
-feature = "Off-hot-path multi-model catalyst research operator (ml4t-research-operator + ml4t-agent-state-memory replay checkpoints, DSPy 3.5.0 + dspy.GEPA with disk cache disabled, OmniRoute :20128 routing), maintained XERJ :9200 768d RAG with zero-downtime _reindex/_aliases migration & ecosystem/peer resolution (ADR-0043)"
+feature = "Off-hot-path multi-model catalyst research operator (ml4t-research-operator + ml4t-agent-state-memory replay checkpoints, DSPy 3.5.1 + dspy.GEPA with disk cache disabled, OmniRoute :20128 routing), maintained XERJ :9200 768d RAG with zero-downtime _reindex/_aliases migration & ecosystem/peer resolution (ADR-0043)"
 why = "Delegates prompt reflection, safety evals, MCP stdio transport, and semantic memory to pinned OSI upstreams strictly off execution hot paths with zero raw HTTP/sockets in src/"
 
 [files."src/tier0_sota/discovery.py"]
@@ -1043,7 +1043,7 @@ how = "integrate"
 upstream = "inspect-ai"
 adr = "ADR-0043"
 secondary_upstreams = ["dspy", "pydantic", "xerj", "omniroute"]
-feature = "Inspect AI 0.3.297 safety & invariant evaluation suite for ADR-0043 catalyst research"
+feature = "Inspect AI 0.3.298 safety & invariant evaluation suite for ADR-0043 catalyst research"
 why = "Canonical Inspect AI safety evaluation task (catalyst_research_safety_eval) verified by tests/e2e_catalyst/."
 
 [files."evals/decimal_meter.py"]
@@ -1084,7 +1084,7 @@ upstream = "opentelemetry-sdk"
 adr = "ADR-0054"
 secondary_upstreams = ["prometheus-client"]
 feature = "Atomic versioned GenAI OTel meter receipt producer read by paper-farm performance telemetry"
-why = "Thin 521-LOC off-hot-path bridge emitting OTel gen_ai.* attributes (opentelemetry-sdk==1.46.2, prometheus-client==0.27.0) into genai_otel_meter_receipt.v1.json."
+why = "Thin 535-LOC off-hot-path bridge emitting OTel gen_ai.* attributes (opentelemetry-sdk==1.46.2, prometheus-client==0.27.0) into genai_otel_meter_receipt.v1.json."
 
 [files."evals/jev_decision_engine.py"]
 how = "integrate"
@@ -1165,7 +1165,7 @@ upstream = "httpx2"
 adr = "ADR-0018"
 secondary_upstreams = ["anthropic", "openai"]
 feature = "Thin Wave 13 Delete-to-Add off-hot-path SDK transport core (httpx2==2.18.1, anthropic==2.17.0, openai==3.74.1)"
-why = "Thin 607-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.74.1 SDKs."
+why = "Thin 404-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.74.1 SDKs."
 
 [files."evals/prompt_registry.py"]
 how = "integrate"
@@ -1251,7 +1251,7 @@ how = "integrate"
 upstream = "inspect-ai"
 adr = "ADR-0018"
 secondary_upstreams = ["mlflow", "pydantic"]
-feature = "Canonical Inspect AI 0.3.297 Tier-0 safety & philosophy convergence evaluation suite"
+feature = "Canonical Inspect AI 0.3.298 Tier-0 safety & philosophy convergence evaluation suite"
 why = "Authoritative Inspect AI safety CI gate executed in ci.yml, release.yml, and compounding-sota-audit.yml (tested by 10 tests)."
 
 [files."scripts/archive_worktree_env.sh"]
@@ -1482,7 +1482,7 @@ upstream = "dspy"
 adr = "ADR-0018"
 secondary_upstreams = ["inspect-ai", "optuna", "mlflow", "polars"]
 feature = "Dual-Flywheel compounding self-reflection & empirical PBO optimization CLI"
-why = "Active CLI integrating pinned dspy==3.5.0, inspect-ai==0.3.297, optuna==5.1.0, and mlflow==3.18.1 (invoked by justfile and 10 test suites)."
+why = "Active CLI integrating pinned dspy==3.5.1, inspect-ai==0.3.298, optuna==5.1.0, and mlflow==3.18.2 (invoked by justfile and 10 test suites)."
 
 [files."scripts/run_grand_reversal_playback_study.py"]
 how = "integrate"
@@ -1730,7 +1730,7 @@ adr = "ADR-0048"
 status = "frozen_delete_to_add"
 max_loc = 1621
 replacement_targets = ["promptfoo", "inspect-ai", "mlflow"]
-retirement_plan = "Freeze in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.297 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
+retirement_plan = "Freeze in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.298 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
 
 [[self_invention_debt_register.retired_runners]]
 path = "evals/sota_frameworks_power_router.py"
