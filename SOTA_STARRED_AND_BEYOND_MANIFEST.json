@@ -1712,7 +1712,7 @@
           },
           {
             "repo": "prometheus/prometheus",
-            "version": "v3.16.0",
+            "version": "v3.17.0",
             "spdx": "Apache-2.0",
             "endpoint": "http://127.0.0.1:19090"
           },
