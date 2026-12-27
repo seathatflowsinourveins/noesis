@@ -448,6 +448,7 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
                         "symbol": "SOXS",
                         "side": "BUY",
                         "session": "OVERNIGHT",
+                        "bar_close_utc": sim.now.isoformat(),
                         "last_price": 100,
                     }
                 ],
@@ -461,7 +462,9 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
         farm, guards, inventory, session=sim.market_session, now_utc=sim.now, last_feed_trade={}
     )
     assert audit["all_shares_protected"] is True
-    quote = SimpleNamespace(bid_price=100, ask_price=100.01, timestamp=sim.now)
+    quote = SimpleNamespace(
+        bid_price=100, ask_price=100.01, bid_size=1, ask_size=1, timestamp=sim.now
+    )
     assert execution.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=tmp_path,

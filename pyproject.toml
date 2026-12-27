@@ -38,7 +38,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "ast-grep-cli>=0.51.3",
+    "ast-grep-cli>=0.51.4",
     "deptry>=0.23.0",
     "hypothesis>=6.170.15",
     "jsonschema==4.26.0",
@@ -196,6 +196,7 @@ DEP004 = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+strict_parametrization_ids = true
 markers = [
   "noesis_data_gpu: requires local pre-wall Parquet lake and local CUDA GPU",
 ]

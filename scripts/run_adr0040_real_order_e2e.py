@@ -27,8 +27,6 @@ import hashlib
 import inspect
 import json
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -725,36 +723,6 @@ def _compute_risk_sha256(risk_path: Path = DEFAULT_RISK_PY_PATH) -> str:
     return hashlib.sha256(risk_path.read_bytes()).hexdigest()
 
 
-def scan_forbidden_live_ports_ss_and_proc() -> list[int]:
-    """Check both `/proc/net/tcp{,6}` and `ss -tna` for forbidden live/CDP ports."""
-    open_ports: set[int] = set(pf._scan_forbidden_live_ports())
-    ss_bin = shutil.which("ss")
-    if ss_bin:
-        try:
-            proc = subprocess.run(  # noqa: S603
-                [ss_bin, "-tna"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-            for line in proc.stdout.splitlines()[1:]:
-                cols = line.split()
-                if len(cols) < 5:
-                    continue
-                for addr_col in (cols[3], cols[4]):
-                    if ":" not in addr_col:
-                        continue
-                    port_str = addr_col.rsplit(":", 1)[-1]
-                    if port_str.isdigit():
-                        port_num = int(port_str)
-                        if port_num in FORBIDDEN_LIVE_PORTS:
-                            open_ports.add(port_num)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return sorted(open_ports)
-
-
 def verify_paper_safety_invariants(
     *,
     endpoint: str = PAPER_ENDPOINT,
@@ -762,7 +730,6 @@ def verify_paper_safety_invariants(
     live_execution_enabled: bool = False,
     api_key: str | None = None,
     risk_path: Path = DEFAULT_RISK_PY_PATH,
-    check_ports: bool = True,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed enforcement of all Tier-0 Paper safety invariants."""
@@ -792,7 +759,7 @@ def verify_paper_safety_invariants(
         raise PermissionError(
             f"Immutable risk.py SHA-256 mismatch: {risk_sha} != {EXPECTED_RISK_SHA256}"
         )
-    open_ports = scan_forbidden_live_ports_ss_and_proc() if check_ports else []
+    open_ports = pf._scan_forbidden_live_ports(FORBIDDEN_LIVE_PORTS, all_states=True)
     if open_ports:
         raise PermissionError(f"Refused execution: forbidden live/CDP ports open: {open_ports}")
     return {
@@ -2172,7 +2139,6 @@ def run_live_branch_fault_injected_lifecycle(
     side: Literal["LONG", "SHORT"] = "LONG",
     entry_price: Decimal = Decimal("135.00"),
     sizer_shadow_qty: int | None = None,
-    check_ports: bool = True,
     inject_replace_422: bool = True,
     pre_entry_hook: Callable[[Any], None] | None = None,
     before_replace_fault_hook: Callable[[Any], None] | None = None,
@@ -2180,7 +2146,7 @@ def run_live_branch_fault_injected_lifecycle(
     allow_fail_result: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic FaultInjectingAlpacaSim lifecycle on environment='LIVE' (0 real calls)."""
-    safety = verify_paper_safety_invariants(check_ports=check_ports)
+    safety = verify_paper_safety_invariants()
     for flag in (
         "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
         "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED",
@@ -2810,7 +2776,6 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
     fixture_bars: pl.DataFrame | None = None,
     prewall_cutoff_iso: str = node_pilot.PREWALL_CUTOFF_ISO,
     max_qty: int = 1,
-    check_ports: bool = True,
     require_real_lake: bool = False,
     inject_replace_422: bool = True,
     pre_entry_hook: Callable[[Any], None] | None = None,
@@ -2833,7 +2798,7 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
             f"Refused sim-e2e-live with max_qty={max_qty}; E2E stage strictly requires max_qty=1."
         )
     _require_script_in_measured_code_root()
-    safety = verify_paper_safety_invariants(check_ports=check_ports)
+    safety = verify_paper_safety_invariants()
     bars, source_meta = node_pilot.load_prewall_lake_bars(
         symbols=symbols,
         lake_root=lake_root,
@@ -2863,7 +2828,6 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
         side=lead_side,
         entry_price=lead_px,
         sizer_shadow_qty=lead_shadow_qty,
-        check_ports=check_ports,
         inject_replace_422=inject_replace_422,
         pre_entry_hook=pre_entry_hook,
         before_replace_fault_hook=before_replace_fault_hook,

@@ -443,12 +443,12 @@
       },
       "xerj_pin": {
         "repo": "xerj-org/xerj",
-        "pinned": "1.0.0-rc.105",
+        "pinned": "1.0.0-rc.107",
         "spdx": "Apache-2.0",
         "dockerfile": "docker/Dockerfile.xerj",
-        "alpine_base": "alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
-        "amd64_sha256": "52917124e506d9d25eaa0d8386c094f18a599fdd29a17b8c7c0bb2dd9ba21144",
-        "arm64_sha256": "691f1bab98cf35ecca1ccc658cec81ffc195e6bb7c363c92c38c11d0bea6c027"
+        "alpine_base": "alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
+        "amd64_sha256": "9db2b69303c52b6a08475633fefa42b286f311280fd3a45c0e7aef91dd840c02",
+        "arm64_sha256": "fef722bb02a0b7a847a1ff60500a122080cc184e6855294bc7a32845f0f3bcb7"
       },
       "cross_layer_mcp_references": [
         "dgunning/edgartools (canonical L1 package exposed in L9 via edgartools-mcp)"
@@ -881,7 +881,6 @@
         "boxed/mutmut",
         "snyk/agent-scan",
         "alpacahq/alpaca-mcp-server",
-        "paulieb89/pinescript-mcp",
         "mlflow/mlflow",
         "https://mcp.tradingview.com/mcp",
         "pytest-dev/pytest-xdist",
@@ -920,6 +919,7 @@
         "pinecoders/awesome-pinescript",
         "pinecoders/pynescript",
         "trugurpala/pinescriptv6",
+        "paulieb89/pinescript-mcp",
         "TradersPost/pine-mcp",
         "optuna/optuna-mcp",
         "google-antigravity/antigravity-sdk-python",
@@ -1274,7 +1274,7 @@
           "spdx": "LGPL-3.0-or-later",
           "zero_cdp": true,
           "status": "earned_trigger_watch",
-          "trigger": "Python ANTLR4 Pine Script AST parser (watch-only; defer unless local offline AST linting beyond official TradingView MCP & pinescript-mcp is earned)",
+          "trigger": "Watch only. Reconsider this Python ANTLR4 parser if offline checks need AST analysis beyond the embedded Pine catalog.",
           "license_evidence": "https://github.com/pinecoders/pynescript/blob/0b9b4d0b0cd40d7d98c939830ccd06527a90c4d5/pyproject.toml#L11-L17"
         },
         {
@@ -1287,14 +1287,13 @@
         {
           "slug": "paulieb89/pinescript-mcp",
           "spdx": "MIT",
-          "status": "admitted_on_demand_companion",
+          "status": "reference_only_watch",
           "zero_cdp": true,
-          "pypi": "pinescript-mcp==0.7.7",
-          "role": "zero_cdp_local_pine_v6_companion_mcp",
-          "trigger": "The TV and research profiles reference this third-party documentation helper. Keep it isolated from TradingView account access and the execution path. Recheck the pinned dependencies before use.",
+          "role": "Source of the embedded MIT PINE_V6_FUNCTIONS_JSON catalog in tests/tv_pack_fixtures.py",
+          "trigger": "ADR-0027 retires the server from all lanes, CI and replay. Check upstream provenance and licensing when refreshing the catalog.",
           "verification_sources": [
-            "https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0/pyproject.toml",
-            "https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-7xgj-8392-5q4r"
+            "https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0/src/pinescript_mcp/docs/reference/pine_v6_functions.json",
+            "https://github.com/paulieb89/pinescript-mcp/blob/f1edba9bbe7b42f3d0ce2ce40644d256ea70b1f0/LICENSE"
           ]
         },
         {
@@ -1305,7 +1304,7 @@
           "npm": "pinescript-mcp-server",
           "role": "zero_cdp_local_pine_v6_docs_companion_mcp",
           "scope_boundary": "MIT Pine Script docs MCP ONLY; TradersPost proprietary commercial SaaS webhook relay remains excluded under SPDX OSI firewall",
-          "trigger": "Watch only. Its Pine documentation role overlaps the existing helper. The external webhook relay remains excluded."
+          "trigger": "Watch only. The embedded catalog covers local function names. The external webhook relay remains excluded."
         },
         {
           "slug": "optuna/optuna-mcp",
@@ -1334,17 +1333,14 @@
           "zero_cdp": true,
           "status": "admitted_user_oauth_connector",
           "capabilities": [
-            "Personal display and watchlist inspection",
-            "Simple price alerts and alert history within the effective permissions",
-            "Pine validation and display checks"
+            "Chart data inspection by the owner in a personal interactive client outside both repositories"
           ],
           "explicit_exclusions": [
-            "No layout editing or Order Panel presets through MCP",
-            "MCP cannot create study, multi-condition or webhook alerts. It cannot update alerts that use webhooks. Alert history can include webhook delivery status.",
-            "No deletion, removal, paper-account changes or order operations in the display lane",
+            "No repository profiles, research plugins, bots, workers or subagents",
+            "No layout, watchlist, alert, Pine script or Paper Trading operations",
             "No automated trading or trading decisions"
           ],
-          "trigger": "Personal OAuth only. For provider limits see https://www.tradingview.com/mcp/docs/#create_alert and https://www.tradingview.com/mcp/docs/#update_alert. For delivery status see https://www.tradingview.com/mcp/docs/#get_alerts_log. REVIEW.md section 8 sets the local display policy."
+          "trigger": "Personal OAuth only. Recheck the 15 exact tool denials in ADR-0027 when the TradingView Cloud MCP catalog changes."
         }
       ]
     }
@@ -1494,14 +1490,7 @@
           "license_category": "hosted_saas_oauth_service",
           "license_evidence": "https://www.tradingview.com/mcp/docs/#terms",
           "layer": "L15_off_repo_plugin",
-          "role": "Official first-party https://mcp.tradingview.com/mcp (zero CDP, watchlists/alerts/Pine v6)"
-        },
-        {
-          "repo": "paulieb89/pinescript-mcp",
-          "spdx": "MIT",
-          "pinned": "0.7.7",
-          "layer": "L15_off_repo_plugin",
-          "role": "Zero-CDP MIT local Pine v6 docs/syntax companion MCP"
+          "role": "Owner-only chart inspection in a personal client outside both repositories (ADR-0027, zero CDP)"
         },
         {
           "alias": "TradingView/ta/14, TradingView/TechnicalRating/3, TradingView/RelativeValue/3, PineCoders/Time/5",
@@ -2014,7 +2003,7 @@
         "nautilus_ga_reverification (check_kind=installed_package_metadata via PEP-440 grammar against nautilus_trader, ADR-0016)",
         "hftbacktest_release_freshness (check_kind=calendar_review_timer, >365d staleness review from 2025-12-10, ADR-0016)",
         "promptfoo_quarterly_license_audit (check_kind=calendar_review_timer, 90d MIT/neutrality cadence from 2026-11-27, ADR-0024)",
-        "xerj_rc_freshness (check_kind=calendar_review_timer, 90d RC->GA review cadence from 2026-11-29 for docker/Dockerfile.xerj 1.0.0-rc.105, ADR-0024)"
+        "xerj_rc_freshness (check_kind=calendar_review_timer, 90d RC->GA review cadence from 2026-11-29 for docker/Dockerfile.xerj 1.0.0-rc.107, ADR-0024)"
       ]
     },
     "not_applicable": [

@@ -5,22 +5,16 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from alpaca.data.enums import DataFeed
-from alpaca.data.models import (
-    Bar,
-    BarSet,
-    Quote,
-    Trade,
-    TradeCancel,
-    TradeCorrection,
-    TradingStatus,
-)
+from alpaca.data.models import BarSet, Quote, Trade
+from tests.movers_support import candidate, minute, scanner, terminal
 
+from tier0_sota.openbb_backend import movers, observations
 from tier0_sota.openbb_backend.observations import (
+    NA,
     Observation,
     coverage,
+    exact_minutes,
     first_observations,
-    outcomes,
-    seconds_moves,
 )
 
 NOW = datetime(2026, 12, 14, 2, 3, tzinfo=UTC)  # 21:03 ET
@@ -35,62 +29,14 @@ def trade(ident: int, stamp: datetime, price: float, condition: str = "T") -> Ob
     return Observation(event, SIP, stamp, stamp)
 
 
-def correction(ident: int) -> Observation:
-    return Observation(
-        TradeCorrection(
-            "GLIM",
-            {
-                "t": NOW,
-                "x": "Q",
-                "oi": ident,
-                "op": 10,
-                "os": 10,
-                "oc": ["T"],
-                "ci": ident + 50,
-                "cp": 11,
-                "cs": 9,
-                "cc": ["T"],
-                "z": "C",
-            },
-        ),
-        SIP,
-        NOW,
-    )
-
-
-def cancel(ident: int) -> Observation:
-    return Observation(
-        TradeCancel(
-            "GLIM",
-            {
-                "t": NOW,
-                "x": "Q",
-                "i": ident,
-                "p": 11,
-                "s": 9,
-                "a": "C",
-                "z": "C",
-            },
-        ),
-        SIP,
-        NOW,
-    )
-
-
 def test_e28697_four_events_at_2103() -> None:
     late = replace(trade(1, NOW, 80), executed=NOW - timedelta(minutes=16), feed=BOATS)
-    fresh = trade(2, NOW, 12)
-    prior = trade(3, NOW - timedelta(seconds=5), 10)
-    batch = [late, fresh, correction(1), cancel(51)]
-    assert len(outcomes(batch)) == 4
+    fresh = trade(2, NOW + timedelta(seconds=1), 12)
+    fields = first_observations([late, fresh, late, fresh])
     assert late.source_delay_s == 960 and late.executed != late.received
-    assert batch[2].lineage == late.lineage and batch[3].lineage[-1] == 51
-    assert batch[2].source_delay_s is None
-    assert seconds_moves([prior, *batch], SIP, NOW) == {"GLIM": 20}
-    assert seconds_moves(batch, SIP, NOW) == {}
-    assert seconds_moves([prior, late, correction(1), cancel(51)], SIP, NOW) == {}
-    assert seconds_moves([prior, fresh, correction(2)], SIP, NOW) == {}
-    assert seconds_moves([prior, fresh, cancel(2)], SIP, NOW) == {}
+    assert fields["first_observed_print_source"] == "boats"
+    assert fields["first_eligible_print_source"] == "sip"
+    assert not {"outcomes", "seconds_moves"}.intersection(vars(observations))
 
 
 @pytest.mark.parametrize(
@@ -98,19 +44,15 @@ def test_e28697_four_events_at_2103() -> None:
 )
 def test_e28899_late_2054_print(condition: str, minute: bool, daily: bool) -> None:
     now = NOW + timedelta(minutes=1)
-    start = trade(1, now - timedelta(seconds=5), 10)
     end = trade(2, now, 12, condition)
     late = replace(end, executed=now - timedelta(minutes=10))
     assert isinstance(late.event, Trade)
     assert late.received == now and late.source_delay_s == 600 and late.event.size == 10
     assert late.price_eligible() is minute and late.price_eligible(daily=True) is daily
-    assert seconds_moves([start, late], SIP, now) == {}
-    assert seconds_moves([start, replace(end, executed=None)], SIP, now) == {}
-    assert seconds_moves([start, end], SIP, now) == ({"GLIM": 20} if minute else {})
-    assert seconds_moves([start, end, replace(end, feed=BOATS)], SIP, now) == {}
 
 
 def test_e28935_nanosecond_ids_and_replays() -> None:
+    # Equal Python timestamps must not let a replay displace the first eligible receipt.
     records = [
         Trade(
             "RAYZ",
@@ -120,35 +62,26 @@ def test_e28935_nanosecond_ids_and_replays() -> None:
                 "p": 10,
                 "s": 12,
                 "x": "Q",
-                "c": ["T"],
+                "z": "C",
+                "c": ["I" if i == 1 else "T"],
             },
         )
         for i in (1, 2)
     ]
     assert records[0].timestamp == records[1].timestamp and records[0].id != records[1].id
-    a, b = [Observation(t, SIP, NOW) for t in records]
-    assert outcomes([a, b, replace(a, received=NOW + timedelta(seconds=1))]) == [a, b]
-    assert len(outcomes([a, a])) == 1
-    assert not seconds_moves([a, b], SIP, NOW)
+    odd, eligible = [Observation(event, SIP, NOW, NOW) for event in records]
+    replay = replace(eligible, received=NOW + timedelta(seconds=1))
+    fields = first_observations([odd, replay, eligible])
+    assert fields["first_eligible_print_utc"] == NOW.isoformat()
 
 
 def test_e28935_original_and_updated_outcomes() -> None:
-    raw = {"t": NOW, "o": 10, "c": 10, "h": 12, "l": 8, "v": 3, "n": 1, "vw": 10}
-    original = Observation(Bar("GLIM", raw), SIP, NOW)
-    revised = Observation(Bar("GLIM", raw | {"c": 12}), SIP, NOW + timedelta(seconds=1), revision=1)
-    before = trade(3, NOW, 10)
-    fix = correction(3)
-    withdrawal = cancel(53)
-    changes = [original, revised, before, fix, withdrawal]
-    assert outcomes(changes * 2) == changes
-    assert original.lineage == revised.lineage and original.event != revised.event
-    assert original.revision == 0 and revised.revision == 1
-    assert before.lineage == fix.lineage
-    assert isinstance(fix.event, TradeCorrection)
-    assert fix.event.corrected_id == withdrawal.lineage[-1]
-    assert outcomes([before]) == [before]
-    assert outcomes([]) == []
-    assert not seconds_moves(changes, SIP, NOW)
+    bars = [minute("GLIM", i, 10, now=NOW) for i in range(2)]
+    record = {"symbol": "GLIM", "closed_bars": {"1m": bars}}
+    assert exact_minutes(record, SIP, NOW, None)["minute_outcome"] == "ORIGINAL"
+    bars.append(bars[0] | {"is_updated": True, "revision_count": 1})
+    revised = exact_minutes(record, SIP, NOW, None)
+    assert revised["minute_outcome"] == "REVISED" and revised["move_1m_pct"] == NA
 
 
 @pytest.mark.parametrize(
@@ -168,23 +101,26 @@ def test_e28935_capped_page(capped: bool, more: bool) -> None:
 @pytest.mark.parametrize("feed", [SIP, BOATS, DataFeed.OVERNIGHT, DataFeed.DELAYED_SIP])
 def test_e28935_sip_ats_and_delayed_separate(feed: DataFeed) -> None:
     start = replace(trade(1, NOW - timedelta(seconds=5), 10), feed=feed)
-    end = replace(trade(2, NOW, 9), feed=feed)
-    assert seconds_moves([start, end], SIP, NOW) == ({"GLIM": -10} if feed == SIP else {})
-    assert seconds_moves([start, end], BOATS, NOW) == {}
     assert start.price_eligible() is (feed == SIP)
-    assert seconds_moves([start, end], DataFeed.OVERNIGHT, NOW) == {}
-    assert seconds_moves([start, replace(end, feed=DataFeed.OVERNIGHT)], BOATS, NOW) == {}
 
 
 def test_e28846_halt_and_duplicate() -> None:
-    start = trade(1, NOW - timedelta(seconds=5), 10)
-    end = trade(2, NOW, 9)
-    status = TradingStatus(
-        "GLIM", {"t": NOW, "sc": "H", "sm": "Halt", "rc": "T1", "rm": "invented", "z": "C"}
+    stamp = NOW.isoformat()
+    item = candidate("GLIM", stamp)
+    scan = scanner([item, item], stamp)
+    feed = terminal(["GLIM"], stamp, session="OVERNIGHT")
+    feed["symbols"]["GLIM"]["halted"] = True
+    (row,) = movers.project(
+        scan,
+        feed,
+        movers.validate_scan(scan),
+        NOW,
+        movers.current_feed(NOW),
+        {"GLIM": "stock"},
+        "invented",
     )
-    assert seconds_moves([start, end, end], SIP, NOW) == {"GLIM": -10}
-    assert seconds_moves([start, end, Observation(status, SIP, NOW)], SIP, NOW) == {}
-    assert seconds_moves([start, replace(start, received=NOW)], SIP, NOW) == {}
+    assert row["loaded"] == 1 and row["ranked"] == 0
+    assert row["drop_reason"] == "halted" and row["rank"] == NA
 
 
 def test_971_distinct_first_print_eligible_price_and_valid_quote() -> None:

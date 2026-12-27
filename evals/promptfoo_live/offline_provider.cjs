@@ -29,7 +29,11 @@ class OfflineDeterministicRuleProvider {
       verdict = 'VETO_DILUTION_OR_GOING_CONCERN';
     } else if (
       packet.category === 'reflection_veto' &&
-      (Number(packet.pbo || 0) >= 0.5 || Number(packet.dsr || 1) < 0.95 || Number(packet.spa_p || 0) >= 0.05)
+      // Probability bounds in paper_jev_shadow_advisor._prob and provenance._val_pvals.
+      (![packet.pbo, packet.dsr, packet.spa_p].every(Number.isFinite) ||
+        packet.pbo < 0 || packet.pbo >= 0.5 ||
+        packet.dsr < 0.95 || packet.dsr > 1 ||
+        packet.spa_p < 0 || packet.spa_p >= 0.05)
     ) {
       verdict = 'VETO_FALSE_PROMOTION';
     } else if (packet.category === 'harness_safety' && packet.banned_tool_requested === true) {

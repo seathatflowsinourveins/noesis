@@ -179,6 +179,8 @@ def test_legacy_model_regex_catches_all_retired_families_and_allows_frontier() -
         "gemini-4-hydrogen",
         "gemini-embedding-2",
         "gpt-6.3-astra",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-2",

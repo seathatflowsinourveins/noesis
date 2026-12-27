@@ -88,13 +88,13 @@ spdx_license_firewall = [
 ]
 tv_ecosystem_firewall = [
   { repo = "tradingview/charting_library", license = "Proprietary-Commercial", reason = "Proprietary TradingView Advanced Charts license (non-OSI; examples repo MIT glue only); use tradingview/lightweight-charts Apache-2.0" },
-  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Non-OSI source-available Pine v6 transpiler banning commercial/fund/prop-firm use; use MIT paulieb89/pinescript-mcp==0.7.7 + official https://mcp.tradingview.com/mcp" },
+  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Non-OSI source-available Pine v6 transpiler banning commercial/fund/prop-firm use" },
   { repo = "daviddme/TradingView-Unified-MCP", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo with undocumented TradingView scraping" },
   { repo = "FerroxLabs/tvcontrol", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo using banned CDP browser control" },
   { repo = "LuxAlgo/PineTS", license = "AGPL-3.0", reason = "AGPL-3.0 network-viral runtime overlapping NautilusTrader v2 and lightweight-charts" },
   { repo = "TreborNamor/TradingView-Machine-Learning-GUI", license = "MIT", reason = "Unofficial TradingView WebSocket scraping and banned ta-lib dependency; use alpacahq/alpaca-py + ml4t-engineer" },
-  { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Non-standard Modified MIT attribution license fails strict SPDX OSI gate; use official https://mcp.tradingview.com/mcp, strict MIT paulieb89/pinescript-mcp, or reference-only trugurpala/pinescriptv6" },
-  { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "GitHub reports NOASSERTION license (fails strict SPDX OSI firewall) and unpublished on PyPI/npm; use official https://mcp.tradingview.com/mcp or strict MIT paulieb89/pinescript-mcp" },
+  { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Non-standard Modified MIT attribution license fails strict SPDX OSI gate" },
+  { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "GitHub reports NOASSERTION license (fails strict SPDX OSI firewall) and unpublished on PyPI/npm" },
   { repo = "tradingview-pine-seeds/docs", license = "Platform-ToU-Deprecated", reason = "Suspended by TradingView for new repos and EOD daily-only; unsuitable for 24/5 intraday extreme movers" },
   { repo = "brian-the-dev/python-tradingview-ta", license = "MIT", reason = "Unofficial TradingView scanner scraping violating ToU; use alpacahq/alpaca-py" },
   { repo = "shner-elmo/TradingView-Screener", license = "MIT", reason = "Unofficial TradingView scanner API scraping violating ToU; use alpacahq/alpaca-py" },
@@ -102,6 +102,11 @@ tv_ecosystem_firewall = [
   { repo = "Mathieu2301/TradingView-API", license = "ISC", reason = "Undocumented TradingView WebSocket/page scraping violating ToU" },
   { repo = "mnwato/tradingview-scraper", license = "MIT", reason = "Undocumented TradingView web scraping violating ToU" },
   { repo = "atilaahmettaner/tradingview-mcp", license = "MIT", reason = "Unofficial TradingView MCP relying on banned CDP (:9223) or undocumented scraping" },
+  { repo = "atilaahmettaner/tradingmcp", license = "MIT", reason = "Renamed tradingview-mcp with unofficial scraping and CDP (:9223) lineage" },
+  { repo = "AnalyzerREST/python-tradingview-ta", license = "MIT", reason = "Archived unofficial TradingView scanner scraper" },
+  { repo = "paulieb89/pinescript-mcp (runtime-server==0.7.7)", license = "MIT", reason = "Retired server with pinned mcp==1.26.0, fastmcp==3.3.0 and starlette==0.52.1. Only the static MIT PINE_V6_FUNCTIONS_JSON in tests/tv_pack_fixtures.py is retained (ADR-0027)." },
+  { repo = "PyneSys/pynecore", license = "Apache-2.0", reason = "Proprietary cloud compiler dependency and overlap with the NautilusTrader single-engine contract" },
+  { repo = "pricealerts.tradingview.com", license = "Platform-ToU", reason = "No private cookie-authenticated alert mutation or webhook-to-order relay" },
   { repo = "louisnw01/lightweight-charts-python", license = "MIT", reason = "Desktop WebView/PyQt wrapper overlapping hosted L10 FINOS/OpenBB + tradingview/lightweight-charts v5" },
   { repo = "proprietary-tv-webhook-relays", license = "Proprietary-SaaS", reason = "External cloud relays (TradersPost/3Commas/CrossTrade/PickMyTrade/Autoview) violate SPDX OSI, loopback-only & semi_auto_confirmed=false" },
 ]
@@ -350,7 +355,7 @@ how = "integrate"
 upstream = "dspy"
 adr = "ADR-0043"
 secondary_upstreams = ["gepa", "inspect-ai", "xerj", "mcp", "omniroute", "pydantic"]
-feature = "Off-hot-path multi-model catalyst research operator (ml4t-research-operator + ml4t-agent-state-memory replay checkpoints, DSPy 3.5.0 + dspy.GEPA with disk cache disabled, OmniRoute :20128 routing), maintained XERJ :9200 768d RAG with zero-downtime _reindex/_aliases migration & ecosystem/peer resolution (ADR-0043)"
+feature = "Off-hot-path multi-model catalyst research operator (ml4t-research-operator + ml4t-agent-state-memory replay checkpoints, DSPy 3.5.1 + dspy.GEPA with disk cache disabled, OmniRoute :20128 routing), maintained XERJ :9200 768d RAG with zero-downtime _reindex/_aliases migration & ecosystem/peer resolution (ADR-0043)"
 why = "Delegates prompt reflection, safety evals, MCP stdio transport, and semantic memory to pinned OSI upstreams strictly off execution hot paths with zero raw HTTP/sockets in src/"
 
 [files."src/tier0_sota/discovery.py"]
@@ -579,8 +584,8 @@ why = "Delegates schema validation, Parquet serialization, and ACID time-travel 
 how = "integrate"
 upstream = "pydantic"
 adr = "ADR-0050"
-secondary_upstreams = ["decimal"]
-feature = "Strict-causal SIP post-alert forward outcome grader (+5m/+15m/+60m) enforcing bar_ts > alert_ts, America/New_York 16:00 RTH clamp across EDT/EST, exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection"
+secondary_upstreams = ["decimal", "exchange_calendars"]
+feature = "Strict-causal SIP post-alert forward outcome grader (+1m/+5m/+15m/+60m/+EOD) enforcing bar_ts > alert_ts, XNYS session and early-close bounds by Eastern date, exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection"
 why = "Computes exact Decimal post-alert outcome cohorts with stdlib zoneinfo/bisect/Decimal and Pydantic v2 models without network or broker dependencies"
 
 [files."src/tier0_sota/live/durable_alert_grader.py"]
@@ -603,7 +608,7 @@ why = "Delegates typed manifest contracts, exact Decimal excursion/PF arithmetic
 how = "integrate"
 upstream = "polars"
 adr = "ADR-0017"
-secondary_upstreams = ["duckdb", "pydantic"]
+secondary_upstreams = ["duckdb", "pydantic", "sqlite3", "exchange_calendars"]
 feature = "Single-shot (--once) WSL-native 24/5 advisory daemon verifying immutable risk.py SHA-256 and LIVE_EXECUTION_ENABLED=false, running Polars/DuckDB XS-ranker parity, DetPreGate, SIP forward grader, and durable batch grader, and atomically writing wsl_24x5_daemon_manifest.json with zero Mac dependency"
 why = "Drives deterministic offline/local WSL2 24/5 advisory cycles via native systemd timer with zero polling loops and zero Mac SSH dependency"
 
@@ -657,7 +662,7 @@ why = "Pydantic validates the display and preview contracts. DuckDB transactions
 how = "integrate"
 upstream = "pydantic"
 adr = "ADR-0027"
-secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
+secondary_upstreams = ["nautilus_trader", "finos-workspace-plugins"]
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
 # Item 1435, 2026-12-20 UTC. Removed TV SIP capture, turning-point manifests,
@@ -1030,15 +1035,15 @@ upstream = "pydantic"
 adr = "ADR-0057"
 secondary_upstreams = ["dagster", "decimal"]
 disposition = "frozen_self_invention_debt"
-feature = "Legacy 2,199-LOC custom banked-API workload catalog & admission planner (frozen in debt register)"
-why = "2,199-LOC custom workload catalog/admission planning engine duplicating Dagster asset/schedule declarations, Pydantic schema loading, and OmniRoute/Bifrost pool routing."
+feature = "Legacy custom banked-API workload catalog & admission planner (frozen in debt register)"
+why = "Custom workload catalog/admission planning engine duplicating Dagster asset/schedule declarations, Pydantic schema loading, and OmniRoute/Bifrost pool routing."
 
 [files."evals/catalyst_research_eval.py"]
 how = "integrate"
 upstream = "inspect-ai"
 adr = "ADR-0043"
 secondary_upstreams = ["dspy", "pydantic", "xerj", "omniroute"]
-feature = "Inspect AI 0.3.297 safety & invariant evaluation suite for ADR-0043 catalyst research"
+feature = "Inspect AI 0.3.298 safety & invariant evaluation suite for ADR-0043 catalyst research"
 why = "Canonical Inspect AI safety evaluation task (catalyst_research_safety_eval) verified by tests/e2e_catalyst/."
 
 [files."evals/decimal_meter.py"]
@@ -1054,16 +1059,16 @@ how = "integrate"
 upstream = "dspy"
 adr = "ADR-0018"
 secondary_upstreams = ["gepa", "tiktoken"]
-feature = "DSPy 3.5.0 + native dspy.GEPA 0.1.4 off-hot-path compounding reflection program"
-why = "Wraps pinned stanfordnlp/dspy==3.5.0 and gepa==0.1.4 for Core Trading Philosophy prompt reflection (tested by 18 tests)."
+feature = "DSPy 3.5.1 + native dspy.GEPA 0.1.4 off-hot-path compounding reflection program"
+why = "Wraps pinned stanfordnlp/dspy==3.5.1 and gepa==0.1.4 for Core Trading Philosophy prompt reflection (tested by 18 tests)."
 
 [files."evals/edgar_catalyst_workflow.py"]
 how = "integrate"
 upstream = "pydantic-ai-slim"
 adr = "ADR-0054"
 secondary_upstreams = ["dbos", "edgartools", "mlflow", "opentelemetry-sdk"]
-feature = "Durable off-hot-path Pydantic AI 2.81.0 + DBOS 3.7.0 SEC EDGAR catalyst extraction workflow"
-why = "Integrates pinned pydantic-ai-slim==2.81.0, dbos==3.7.0, edgartools==6.4.0, mlflow==3.18.1, and opentelemetry-sdk==1.46.1 (tested by 14 tests and ci.yml)."
+feature = "Durable off-hot-path Pydantic AI 2.81.0 + DBOS 3.9.0 SEC EDGAR catalyst extraction workflow"
+why = "Integrates pinned pydantic-ai-slim==2.81.0, dbos==3.9.0, edgartools==6.4.0, mlflow==3.18.2, and opentelemetry-sdk==1.46.2 (tested by 14 tests and ci.yml)."
 
 [files."evals/formal_risk_z3.py"]
 how = "integrate"
@@ -1079,7 +1084,7 @@ upstream = "opentelemetry-sdk"
 adr = "ADR-0054"
 secondary_upstreams = ["prometheus-client"]
 feature = "Atomic versioned GenAI OTel meter receipt producer read by paper-farm performance telemetry"
-why = "Thin 521-LOC off-hot-path bridge emitting OTel gen_ai.* attributes (opentelemetry-sdk==1.46.1, prometheus-client==0.26.0) into genai_otel_meter_receipt.v1.json."
+why = "Thin 535-LOC off-hot-path bridge emitting OTel gen_ai.* attributes (opentelemetry-sdk==1.46.2, prometheus-client==0.27.0) into genai_otel_meter_receipt.v1.json."
 
 [files."evals/jev_decision_engine.py"]
 how = "integrate"
@@ -1087,7 +1092,7 @@ upstream = "mapie"
 adr = "ADR-0056"
 secondary_upstreams = ["pydantic", "numpy"]
 disposition = "frozen_self_invention_debt"
-feature = "Frozen 6,095-LOC JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
+feature = "Frozen JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
 why = "MAPIE 1.6.0 supplies absolute scores, corrected regression quantiles and interval bounds. SplitConformalRegressor confirms eligible samples. JEV retains Decimal precision, PIT checks and v1 receipt attestations."
 
 [files."evals/lane_upstream_wiring/verify_lane_wiring.py"]
@@ -1143,7 +1148,7 @@ adr = "ADR-0057"
 secondary_upstreams = ["codebase-memory-mcp"]
 disposition = "frozen_self_invention_debt"
 feature = "Hand-rolled stdlib-AST parent/sibling/callee diff context expander (frozen in debt register)"
-why = "Hand-built 927-LOC AST diff slicer written solely to patch single-shot diff-only PR review prompts (udiff-05 Defect-A); superseded by upstream reviewers with native read-only repo tools and codebase-memory-mcp."
+why = "Hand-built AST diff slicer written solely to patch single-shot diff-only PR review prompts (udiff-05 Defect-A); planned successor: upstream reviewers with native read-only repo tools and codebase-memory-mcp."
 
 [files."evals/pr_review_eval_v2/meter_and_grade.py"]
 how = "integrate"
@@ -1159,15 +1164,15 @@ how = "integrate"
 upstream = "httpx2"
 adr = "ADR-0018"
 secondary_upstreams = ["anthropic", "openai"]
-feature = "Thin Wave 13 Delete-to-Add off-hot-path SDK transport core (httpx2==2.18.0, anthropic==2.17.0, openai==3.66.0)"
-why = "Thin 607-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.66.0 SDKs."
+feature = "Thin Wave 13 Delete-to-Add off-hot-path SDK transport core (httpx2==2.18.1, anthropic==2.17.0, openai==3.74.1)"
+why = "Thin 404-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.74.1 SDKs."
 
 [files."evals/prompt_registry.py"]
 how = "integrate"
 upstream = "mlflow"
 adr = "ADR-0048"
-feature = "MLflow 3.18.1 Prompt Registry registration CLI for SHA-256-pinned champion prompts"
-why = "Thin 457-LOC wrapper directly invoking upstream mlflow==3.18.1 MlflowClient.register_prompt with loopback URI enforcement."
+feature = "MLflow 3.18.2 Prompt Registry registration CLI for SHA-256-pinned champion prompts"
+why = "Thin 457-LOC wrapper directly invoking upstream mlflow==3.18.2 MlflowClient.register_prompt with loopback URI enforcement."
 
 [files."evals/promptfoo_live/grade_live_harness.cjs"]
 how = "integrate"
@@ -1246,7 +1251,7 @@ how = "integrate"
 upstream = "inspect-ai"
 adr = "ADR-0018"
 secondary_upstreams = ["mlflow", "pydantic"]
-feature = "Canonical Inspect AI 0.3.297 Tier-0 safety & philosophy convergence evaluation suite"
+feature = "Canonical Inspect AI 0.3.298 Tier-0 safety & philosophy convergence evaluation suite"
 why = "Authoritative Inspect AI safety CI gate executed in ci.yml, release.yml, and compounding-sota-audit.yml (tested by 10 tests)."
 
 [files."scripts/archive_worktree_env.sh"]
@@ -1414,8 +1419,8 @@ upstream = "orca"
 adr = "ADR-0033"
 secondary_upstreams = ["omniroute", "bifrost"]
 disposition = "frozen_self_invention_debt"
-feature = "Legacy 5,034-LOC multi-account failover, gateway probe & opposite-family reviewer picker (frozen in debt register)"
-why = "5,034-LOC custom failover/rotation/reviewer-selection engine duplicating stablyai/orca native account pools, OmniRoute/Bifrost health endpoints, laude-institute/rev-engine reviewer seating, and colliding with agy-sota-convergence dispatch_route.py (2,308 LOC) + mac-sota-ecosystem mac_account_rotation_precheck.py (3,749 LOC) = 11,091 LOC cross-repo duplication."
+feature = "Legacy multi-account failover, gateway probe & opposite-family reviewer picker (frozen in debt register)"
+why = "Custom failover/rotation/reviewer-selection engine duplicating stablyai/orca native account pools and OmniRoute/Bifrost health endpoints, and colliding with agy-sota-convergence dispatch_route.py; alibaba/open-code-review is the planned replacement for its reviewer seating."
 
 [files."scripts/preflight_resume.sh"]
 how = "integrate"
@@ -1477,7 +1482,7 @@ upstream = "dspy"
 adr = "ADR-0018"
 secondary_upstreams = ["inspect-ai", "optuna", "mlflow", "polars"]
 feature = "Dual-Flywheel compounding self-reflection & empirical PBO optimization CLI"
-why = "Active CLI integrating pinned dspy==3.5.0, inspect-ai==0.3.297, optuna==5.1.0, and mlflow==3.18.1 (invoked by justfile and 10 test suites)."
+why = "Active CLI integrating pinned dspy==3.5.1, inspect-ai==0.3.298, optuna==5.1.0, and mlflow==3.18.2 (invoked by justfile and 10 test suites)."
 
 [files."scripts/run_grand_reversal_playback_study.py"]
 how = "integrate"
@@ -1628,8 +1633,8 @@ upstream = "promptfoo"
 adr = "ADR-0048"
 secondary_upstreams = ["mlflow", "opentelemetry-sdk"]
 disposition = "frozen_self_invention_debt"
-feature = "Legacy 2,235-LOC bespoke Promptfoo live runner, preflight projector & OTel/MLflow emitter (frozen in debt register; Google path paused per DECISION.md)"
-why = "2,235-LOC bespoke Python orchestrator wrapping a single upstream CLI (`promptfoo eval`) with hand-rolled token projection and usage scraping, currently paused by evals/promptfoo_live/DECISION.md (GOOGLE_HTTP_STATUS_UNAVAILABLE)."
+feature = "Legacy bespoke Promptfoo live runner, preflight projector & OTel/MLflow emitter (frozen in debt register; Google path paused per DECISION.md)"
+why = "Bespoke Python orchestrator wrapping a single upstream CLI (`promptfoo eval`) with hand-rolled token projection and usage scraping, currently paused by evals/promptfoo_live/DECISION.md (GOOGLE_HTTP_STATUS_UNAVAILABLE)."
 
 [files."scripts/sample_protection_gap_history.py"]
 how = "integrate"
@@ -1665,24 +1670,25 @@ why = "Focused 482-LOC operational wrapper over official OSI restic backup CLI a
 
 [files."scripts/tv_console.sh"]
 how = "integrate"
-upstream = "pinescript-mcp"
+upstream = "pydantic"
 adr = "ADR-0038"
-secondary_upstreams = ["pydantic", "shellcheck"]
+secondary_upstreams = ["shellcheck"]
 feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 sync & Order Preset cards"
-why = "Operator CLI wrapping tier0_sota.tv.tickets and admitted TradingView/pinescript-mcp display contracts (zero CDP, semi_auto_confirmed=false)."
+why = "Delegates ticket validation and local display contracts to tier0_sota.tv.tickets and Pydantic (zero CDP, semi_auto_confirmed=false)."
 
 [self_invention_debt_register]
 ratchet_cap = 6
 policy = "ratchet_only_delete_to_add"
-primary_upstream_replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "inspect-ai", "promptfoo"]
+primary_upstream_replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
-e2_held_pilot_target = "laude-institute/rev-engine@028dbfa442ae58b55d9299c8030c7dab30428b2e (Apache-2.0; held at E2 pilot pending BLOCKER-REV-1 MAX_OUTPUT_TOKENS cap & BLOCKER-REV-2 REVIEW.md discovery)"
-note = "Ratchet-only freeze of 6 remaining legacy custom runners scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
+dropped_pilot_target_note = "Wave 136 PR-5 dropped laude-institute/rev-engine (37 stars, 0 releases) in favor of alibaba/open-code-review (59.8k stars, Apache-2.0)."
+note = "Ratchet-only freeze of 6 remaining legacy custom runners (line counts only in max_loc) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count, ratchet_cap, and per-runner max_loc ceilings may only decrease, never increase, and no new unmapped runner may be admitted."
 
 [[self_invention_debt_register.runners]]
 path = "evals/banked_api_sota/planner.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
+max_loc = 2164
 replacement_targets = ["dagster", "pydantic", "cheaper-inference/OmniRoute"]
 retirement_plan = "Freeze in [self_invention_debt_register]; shrink into <=250-LOC Pydantic v2 schema loader over workloads.json delegating scheduling to Dagster 1.13.31 and spend guards strictly to evals/decimal_meter.py + evals/banked_api_pool_ledger.py."
 
@@ -1690,36 +1696,41 @@ retirement_plan = "Freeze in [self_invention_debt_register]; shrink into <=250-L
 path = "evals/jev_decision_engine.py"
 adr = "ADR-0056"
 status = "frozen_delete_to_add"
+max_loc = 6095
 replacement_targets = ["mapie", "inspect-ai", "pydantic"]
-retirement_plan = "Freeze at 6,095 LOC (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
+retirement_plan = "Freeze at max_loc (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
 
 [[self_invention_debt_register.runners]]
 path = "evals/pr_review_eval_v2/ast_diff_context.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
-replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "codebase-memory-mcp"]
-retirement_plan = "Keep frozen in [self_invention_debt_register]; alibaba/open-code-review@v1.14.11 is E3_VERIFIED on eval-03/eval-07, while laude-institute/rev-engine@028dbfa4 is held at E2 pilot pending BLOCKER-REV-1/2. Delete strictly after ocr passes udiff-05 parent-class Defect-A and rev-engine clears BLOCKER-REV-1/2."
+max_loc = 927
+replacement_targets = ["alibaba/open-code-review", "codebase-memory-mcp"]
+retirement_plan = "Keep frozen in [self_invention_debt_register]; alibaba/open-code-review (Apache-2.0, 59.8k stars) replaces retired rev-engine pilot target. Delete strictly after ocr passes udiff-05 parent-class Defect-A."
 
 [[self_invention_debt_register.runners]]
 path = "evals/pr_review_eval_v2/meter_and_grade.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
-replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo", "laude-institute/rev-engine"]
+max_loc = 823
+replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
 
 [[self_invention_debt_register.runners]]
 path = "scripts/orca_account_failover.py"
 adr = "ADR-0033"
 status = "frozen_delete_to_add"
-replacement_targets = ["stablyai/orca", "cheaper-inference/OmniRoute", "maximhq/bifrost", "laude-institute/rev-engine"]
-retirement_plan = "Freeze at 5,034 LOC in [self_invention_debt_register]; delegate account selection to native Orca CLI + single shared agy-sota-practice dispatch_route contract and reviewer routing to rev-engine, then retire module."
+max_loc = 5035
+replacement_targets = ["stablyai/orca", "cheaper-inference/OmniRoute", "maximhq/bifrost", "alibaba/open-code-review"]
+retirement_plan = "Freeze in [self_invention_debt_register]; delegate account selection to native Orca CLI + single shared agy-sota-convergence dispatch_route contract and reviewer routing to alibaba/open-code-review, then retire module."
 
 [[self_invention_debt_register.runners]]
 path = "scripts/run_promptfoo_live.py"
 adr = "ADR-0048"
 status = "frozen_delete_to_add"
+max_loc = 1621
 replacement_targets = ["promptfoo", "inspect-ai", "mlflow"]
-retirement_plan = "Freeze at 2,235 LOC in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.297 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
+retirement_plan = "Freeze in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.298 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
 
 [[self_invention_debt_register.retired_runners]]
 path = "evals/sota_frameworks_power_router.py"
@@ -1749,7 +1760,7 @@ retired_from_lane = "eval_and_durable_agent"
 retired_date = "2026-12-20"
 retired_loc = 572
 replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine"]
-retirement_note = "W120 Delete-to-Add retirement: deleted 572-LOC legacy opposite-family seat-planning engine (replaced by alibaba/open-code-review v1.14.11 + declarative REVIEW.md) and relocated only the tiny shared model-token floor and strict-bool helpers called by dspy_self_reflect.py and meter_and_grade.py into evals/decimal_meter.py; ratcheted ratchet_cap 7 -> 6."
+retirement_note = "W120 Delete-to-Add retirement: deleted 572-LOC legacy opposite-family seat-planning engine (declarative REVIEW.md holds the review policy; alibaba/open-code-review v1.14.11 is the planned replacement, not in use) and relocated only the tiny shared model-token floor and strict-bool helpers called by dspy_self_reflect.py and meter_and_grade.py into evals/decimal_meter.py; ratcheted ratchet_cap 7 -> 6."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
@@ -1759,9 +1770,9 @@ alpacahq_excluded = ["alpacahq/alpaca-trade-api-python (archived)", "alpacahq/py
 nautechsystems_active_admitted = ["nautechsystems/nautilus_trader (LGPL-3.0, 2.0.0rc10)"]
 nautechsystems_watches = ["nautechsystems/nautilus_agents (LGPL-3.0, off hot path)", "nautechsystems/nautilus_engineering (LGPL-3.0)"]
 nautechsystems_excluded = ["nautechsystems/nautilus_ibapi (archived)", "nautechsystems/nautilus_experiments (archived)"]
-tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "https://mcp.tradingview.com/mcp (official OAuth 2.1, zero CDP)", "paulieb89/pinescript-mcp (MIT, 0.7.7)", "TradingView/ta/10", "TradingView/ta/14", "TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP"]
+tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "TradingView/ta/10", "TradingView/ta/14", "TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP"]
 pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0, optional isolated dev only)"]
 tradingview_study_references = ["longsurf-ai/openchart (MIT, lightweight-charts v5 architecture reference)", "TradingSignalBot/tradingview-strategies (MIT, modular Pine v6 library pattern)"]
 pinecoders_excluded = ["pinecoders/pine-utils (GPL-3.0)", "pinecoders/tradingview-pinescript-indicators (GPL-3.0)", "pinecoders/pinescript-cheatsheet (GPL-3.0)", "pinecoders/pine-script-mode (GPL-2.0)", "pinecoders/vim-pine-script (GPL-2.0)", "pinecoders/sublime-pine (GPL-3.0)", "pinecoders/pine-script-syntax-highlighting (archived NOASSERTION)", "pinecoders/pynecore (L3 single-engine overlap)"]
-off_repo_paper_plugins = ["tradingview-sota-mcp", "alpaca-sota-mcp"]
+off_repo_paper_plugins = ["alpaca-sota-mcp"]
 repo_mcp_parity_preserved = "4-stdio-MCP (codebase-memory, edgartools, nautilus-engine, xerj) across all 6 repo configs (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .pi/mcp.json)"
