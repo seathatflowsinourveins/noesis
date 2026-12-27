@@ -25,7 +25,7 @@ Antigravity-only non-authoritative companion to root `AGENTS.md`. Root `AGENTS.m
   - Protect secrets and account or email identifiers,
   - Run `gitleaks`,
   - Test both passing and rejecting behavior.
-- Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`286115c4544676596262c88663ae51f021fd9708b9e80e23f3f29dd2ac4c961f`), source entitlements, the FIT/holdout boundary (fit, tuning, and discovery `<= 2026-10-01` inclusive; `2026-10-02` through `2026-10-15` sealed and unread, including discovery and enumeration), the USD 25 floor in each credit pool, and zero card liability.
+- Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`9ca0346ddf6df104bc22df05612bf629b2ee2c03393dc475f683d89c2a9c5d5d`), source entitlements, the FIT/holdout boundary (fit, tuning, and discovery `<= 2026-10-01` inclusive; `2026-10-02` through `2026-10-15` sealed and unread, including discovery and enumeration), the USD 25 floor in each credit pool, and zero card liability.
 - Respect installed trading exclusions and the owner's declared attended or maintenance exclusion windows.
 - Hold a change only on a real functional failure; reuse valid evidence, resolve routine timing exceptions within owner authority, and land qualified source through the existing serial PR slot.
 
@@ -65,7 +65,7 @@ Verify supported versions before adoption or upgrade and record whether each cap
 | Observability | OTel | `opentelemetry-sdk 1.46.2`, `otel-collector-contrib 0.167.0` | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
 | Observability | MLflow | `mlflow 3.18.2` (`:5000`) | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
 | Observability | Inspect View | `inspect-ai 0.3.298` (`:7575`) | `exercised` | `docker/compose.sota.yml` |
-| Trading & Replay | NautilusTrader v2 | `nautilus-trader 2.0.0rc10` | `exercised` | `pyproject.toml`, `src/tier0_sota/engine.py` |
+| Trading & Replay | NautilusTrader v2 | `nautilus-trader 2.0.0rc11` | `exercised` | `pyproject.toml`, `src/tier0_sota/engine.py` |
 | Trading & Replay | hftbacktest | `hftbacktest 2.4.4` | `exercised` | `uv.lock`, `src/tier0_sota/engine.py` |
 | Data | DuckDB / Polars | `duckdb 2.0.1` (`mise 2.0`), `polars 2.2.0` | `exercised` | `uv.lock`, `mise.toml` |
 | Data | Dagster | `dagster 1.13.31` (`:3000`) | `exercised` | `pyproject.toml`, `src/tier0_sota/definitions.py` |

@@ -717,7 +717,7 @@
         {
           "name": "nautilus-trader",
           "package": "nautilus-trader",
-          "pinned_version": "2.0.0rc10",
+          "pinned_version": "2.0.0rc11",
           "upstream_repo_url": "https://github.com/nautechsystems/nautilus_trader",
           "upstream_map_layer": "L3",
           "parity_source": "uv_lock",

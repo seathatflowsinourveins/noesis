@@ -1323,7 +1323,7 @@ class Manifest(Strict):
 
 class PilotContract(Strict):
     schema_version: Literal["tier0.node-pilot-receipt.v1"] = "tier0.node-pilot-receipt.v1"
-    installed_nautilus: Literal["2.0.0rc10"]
+    installed_nautilus: Literal["2.0.0rc11"]
     status: Literal["SCHEMA_ONLY_NO_FIT_RECEIPT"] = "SCHEMA_ONLY_NO_FIT_RECEIPT"
     live_activation_evidence: Literal[False] = False
 

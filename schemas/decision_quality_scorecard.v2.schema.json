@@ -767,7 +767,7 @@
       "additionalProperties": false,
       "properties": {
         "installed_nautilus": {
-          "const": "2.0.0rc10",
+          "const": "2.0.0rc11",
           "title": "Installed Nautilus",
           "type": "string"
         },

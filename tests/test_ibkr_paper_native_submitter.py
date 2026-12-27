@@ -215,7 +215,7 @@ class _StubIbkrTransport:
 def test_nautilus_ibkr_capabilities_and_live_node_config(tmp_path: Path) -> None:
     acct = _du_test_account("1234567")
     caps = inspect_nautilus_ibkr_capabilities()
-    assert caps.nautilus_trader_version == "2.0.0rc10"
+    assert caps.nautilus_trader_version == "2.0.0rc11"
     assert "rust-ibapi-5.0.0" in caps.ibapi_backend
     assert caps.supports_include_early is False
     assert caps.supports_include_overnight is True

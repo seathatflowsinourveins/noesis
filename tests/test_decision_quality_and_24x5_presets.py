@@ -63,7 +63,7 @@ def test_cutoff_before_access(bad: object) -> None:
 def test_metrics_direction_and_native_backbone(manifests: tuple[dq.Scorecard, dq.Presets]) -> None:
     score, presets = manifests
     assert len(score.slices) == len(presets.presets) == 8
-    assert score.nautilus_pilot.installed_nautilus == "2.0.0rc10"
+    assert score.nautilus_pilot.installed_nautilus == "2.0.0rc11"
     for s in score.slices:
         m = s.metrics
         assert m.status == "CALIBRATED"

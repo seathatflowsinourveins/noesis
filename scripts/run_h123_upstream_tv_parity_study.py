@@ -858,7 +858,7 @@ class H123Strategy(eng.SignalExecutionStrategy):
             (
                 int(event.ts_event),
                 event.realized_pnl.as_double(),
-                float(event.avg_px_open) * event.peak_qty.as_double(),
+                float(event.avg_px_open) * event.peak_quantity.as_double(),
                 event.entry == nm.OrderSide.SELL,
             )
         )
