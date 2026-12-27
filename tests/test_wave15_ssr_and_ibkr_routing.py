@@ -429,10 +429,14 @@ def test_pretrade_ssr_short_gate_sim_parity_and_inverse_hedge_routing(tmp_path: 
 
 def test_ibkr_post_dec6_smart_overnight_entries_and_exits_and_1053_1c_docstring() -> None:
     """Post-Dec-6 IBKR OVERNIGHT uses SMART + outsideRth=True for both entries and exits."""
-    doc = ibkr_submitter.__doc__ or ""
+    doc = " ".join((ibkr_submitter.__doc__ or "").split())
+    clause = doc.partition("Empirical protocol verification (")[2].partition("):")[0]
+    verified, _, disclaimer = clause.partition("; ")
     assert IBKR_GATEWAY_TARGET_VERSION == "10.54.1b"
-    assert "10.53.1c" in doc  # historical Dec 6 verification build
-    assert IBKR_GATEWAY_TARGET_VERSION in doc
+    # 10.53.1c is the build verified on Dec 6; the current pin is only disclaimed, never claimed.
+    assert "IB Gateway 10.53.1c, IBKR Dec 6 02:00 ET" in verified
+    assert IBKR_GATEWAY_TARGET_VERSION not in verified
+    assert disclaimer == f"paper image pin now {IBKR_GATEWAY_TARGET_VERSION}, not re-verified"
     assert "10.53.1b" not in doc
 
     caps = inspect_nautilus_ibkr_capabilities()
