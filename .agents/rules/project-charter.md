@@ -25,7 +25,7 @@ Antigravity-only non-authoritative companion to root `AGENTS.md`. Root `AGENTS.m
   - Protect secrets and account or email identifiers,
   - Run `gitleaks`,
   - Test both passing and rejecting behavior.
-- Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`359dd021e409f3c90855ba3bfb8b40b9ba5438cabf4e2d3ba4a7d1e9988d75d0`), source entitlements, the FIT/holdout boundary (fit, tuning, and discovery `<= 2026-10-01` inclusive; `2026-10-02` through `2026-10-15` sealed and unread, including discovery and enumeration), the USD 25 floor in each credit pool, and zero card liability.
+- Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`286115c4544676596262c88663ae51f021fd9708b9e80e23f3f29dd2ac4c961f`), source entitlements, the FIT/holdout boundary (fit, tuning, and discovery `<= 2026-10-01` inclusive; `2026-10-02` through `2026-10-15` sealed and unread, including discovery and enumeration), the USD 25 floor in each credit pool, and zero card liability.
 - Respect installed trading exclusions and the owner's declared attended or maintenance exclusion windows.
 - Hold a change only on a real functional failure; reuse valid evidence, resolve routine timing exceptions within owner authority, and land qualified source through the existing serial PR slot.
 
