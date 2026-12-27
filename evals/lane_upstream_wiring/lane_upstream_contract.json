@@ -527,6 +527,7 @@
         "evals/dspy_self_reflect.py",
         "evals/edgar_catalyst_workflow.py",
         "evals/entry_hold.qnt",
+        "evals/execution_parity.qnt",
         "evals/formal_risk_z3.py",
         "evals/genai_meter_receipt.py",
         "evals/jev_decision_engine.py",

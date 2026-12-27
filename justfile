@@ -88,7 +88,7 @@ crosshair:
 crosshair:
     $env:PYTHONPATH = Join-Path $PWD 'src'; uvx --from crosshair-tool==0.0.114 crosshair check --per_condition_timeout=10 evals/symbolic_risk_crosshair.py; exit $LASTEXITCODE
 
-# Sample Tier-3 promotion and entry-hold invariants and replay their scenarios (ADR-0047).
+# Sample Tier-3 promotion, entry-hold and execution-parity invariants and replay their scenarios (ADR-0047, ADR-0063).
 [script("bash", "-euo", "pipefail")]
 [arg("serial", long, value="true")]
 spec $serial="false":
@@ -113,6 +113,8 @@ spec $serial="false":
     }
     sample live_promotion promotion_as_wired 20
     sample entry_hold entry_hold_pr200 40
+    sample execution_parity execution_parity 25
+    run_quint test evals/execution_parity.qnt --main execution_parity_fault_deadlock --backend typescript --seed 0x2a --max-samples 1
     if [[ $serial == true ]] || (( cores > 2 )); then
         sample live_promotion promotion_pure 1
         sample entry_hold entry_hold_pr200_slow 40
