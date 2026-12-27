@@ -224,6 +224,9 @@ def test_observer_sdk_transport_rule_is_path_scoped(tmp_path: Path) -> None:
         *(("other.py", i) for i in range(len(imports))),
         *(("scanner.py", len(approved) + i) for i in range(len(rejected))),
     }
+    obs_root = tmp_path / "tv_observational_airgap"
+    obs_root.mkdir()
+    _assert_tv_observational_imports_blocked_only_on_execution_paths(obs_root)
 
 
 def test_no_llm_on_execution_hot_path_covers_live_and_dbos(tmp_path: Path) -> None:
@@ -283,13 +286,13 @@ def test_no_llm_on_execution_hot_path_covers_live_and_dbos(tmp_path: Path) -> No
     }
 
 
-def test_observational_imports_are_blocked_only_on_execution_paths(tmp_path: Path) -> None:
+def _assert_tv_observational_imports_blocked_only_on_execution_paths(obs_root: Path) -> None:
     """Match the imported name or loader call, including aliases, without banning bridge guards."""
-    rules = tmp_path / "rules"
+    rules = obs_root / "rules"
     rules.mkdir()
     shutil.copy(REPO_ROOT / "rules/zero_self_invention.yml", rules)
-    (tmp_path / "sgconfig.yml").write_text("ruleDirs: [rules]\n")
-    package = tmp_path / "src/tier0_sota"
+    (obs_root / "sgconfig.yml").write_text("ruleDirs: [rules]\n")
+    package = obs_root / "src/tier0_sota"
     (package / "live").mkdir(parents=True)
     guarded = (
         "engine.py",
@@ -387,7 +390,7 @@ def test_observational_imports_are_blocked_only_on_execution_paths(tmp_path: Pat
             "--filter",
             "^no-tv-display-grader-import-in-execution$",
         ],
-        cwd=tmp_path,
+        cwd=obs_root,
         capture_output=True,
         text=True,
         check=False,
