@@ -579,8 +579,8 @@ why = "Delegates schema validation, Parquet serialization, and ACID time-travel 
 how = "integrate"
 upstream = "pydantic"
 adr = "ADR-0050"
-secondary_upstreams = ["decimal"]
-feature = "Strict-causal SIP post-alert forward outcome grader (+5m/+15m/+60m) enforcing bar_ts > alert_ts, America/New_York 16:00 RTH clamp across EDT/EST, exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection"
+secondary_upstreams = ["decimal", "exchange_calendars"]
+feature = "Strict-causal SIP post-alert forward outcome grader (+1m/+5m/+15m/+60m/+EOD) enforcing bar_ts > alert_ts, XNYS session and early-close bounds by Eastern date, exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection"
 why = "Computes exact Decimal post-alert outcome cohorts with stdlib zoneinfo/bisect/Decimal and Pydantic v2 models without network or broker dependencies"
 
 [files."src/tier0_sota/live/durable_alert_grader.py"]
@@ -603,7 +603,7 @@ why = "Delegates typed manifest contracts, exact Decimal excursion/PF arithmetic
 how = "integrate"
 upstream = "polars"
 adr = "ADR-0017"
-secondary_upstreams = ["duckdb", "pydantic"]
+secondary_upstreams = ["duckdb", "pydantic", "sqlite3", "exchange_calendars"]
 feature = "Single-shot (--once) WSL-native 24/5 advisory daemon verifying immutable risk.py SHA-256 and LIVE_EXECUTION_ENABLED=false, running Polars/DuckDB XS-ranker parity, DetPreGate, SIP forward grader, and durable batch grader, and atomically writing wsl_24x5_daemon_manifest.json with zero Mac dependency"
 why = "Drives deterministic offline/local WSL2 24/5 advisory cycles via native systemd timer with zero polling loops and zero Mac SSH dependency"
 
