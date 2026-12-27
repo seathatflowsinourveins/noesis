@@ -27,10 +27,13 @@ from fastapi.responses import JSONResponse
 
 from tier0_sota.live.ranking_contract import MTF_TIMEFRAME_SLOTS
 from tier0_sota.live.terminal_feed_store import (
+    ALLOWED_DAILY_FINALITY_SOURCES,
+    ALLOWED_DATA_FEEDS,
+    INTRADAY_INTERVAL_SECONDS,
     TERMINAL_FEED_MANIFEST_FILENAME,
     _aggregate_1m_to_interval,
     _normalize_bar_record,
-    _parse_utc_instant,
+    _normalize_feed_name,
     listen_valkey_terminal_feed_events,
     load_terminal_feed_snapshot,
     subscribe_terminal_feed_events,
@@ -41,7 +44,11 @@ from tier0_sota.terminal.manifest import (
     build_terminal_generation_manifest,
     resolve_terminal_manifest_dir,
 )
-from tier0_sota.terminal.overlays import build_symbol_overlays_bundle
+from tier0_sota.terminal.overlays import (
+    _normalize_bars,
+    _parse_epoch_ns,
+    build_symbol_overlays_bundle,
+)
 from tier0_sota.terminal.radar import build_linked_radar_rows, build_radar_benchmark_fixture
 
 
@@ -63,15 +70,17 @@ def _extract_bars_for_symbol(
 ) -> dict[str, list[dict[str, Any]]]:
     """Assemble closed 1m/5m/15m/1h/1D bars from local feed snapshot and local manifests."""
     sym = str(symbol).strip().upper()
-    asof_dt = _parse_utc_instant(asof_utc)
+    asof_ns = _parse_epoch_ns(asof_utc)
     eff_feed = (
         feed_snapshot
         if feed_snapshot is not None
         else load_terminal_feed_snapshot(manifest_dir=manifest_dir)
     )
     bars_by_tf: dict[str, list[dict[str, Any]]] = {tf: [] for tf in MTF_TIMEFRAME_SLOTS}
-    if asof_dt is None:
+    if asof_ns is None:
         return bars_by_tf
+    # Feed bars are on the whole-second grid. Avoid float rounding up to the next second.
+    asof_dt = datetime.fromtimestamp(asof_ns // 1_000_000_000, tz=UTC)
 
     feed_sym: Mapping[str, Any] = {}
     if isinstance(eff_feed, Mapping) and isinstance(eff_feed.get("symbols"), Mapping):
@@ -81,39 +90,56 @@ def _extract_bars_for_symbol(
 
     raw_closed_obj = feed_sym.get("closed_bars")
     raw_closed: Mapping[str, Any] = raw_closed_obj if isinstance(raw_closed_obj, Mapping) else {}
-    norm_1m: list[dict[str, Any]] = []
-    raw_1m = raw_closed.get("1m")
-    for item in (
-        raw_1m if isinstance(raw_1m, Sequence) and not isinstance(raw_1m, (str, bytes)) else []
+    # Validate the published OHLCV before the feed adapter can fill defaults.
+    # Use the same symbol, feed and finality requirements as attributable MTF slots.
+    default_feed = _normalize_feed_name(feed_sym.get("feed"))
+    seen = feed_sym.get("feeds_seen") or ()
+    if not isinstance(seen, Sequence) or isinstance(seen, (str, bytes)):
+        return bars_by_tf
+    feeds = {_normalize_feed_name(f) for f in seen} - {None}
+    if (
+        any(str(feed_sym.get(k, sym) or "").strip().upper() != sym for k in ("symbol", "S"))
+        or (default_feed is not None and default_feed not in ALLOWED_DATA_FEEDS)
+        or not feeds.issubset(ALLOWED_DATA_FEEDS)
     ):
-        if isinstance(item, Mapping):
-            norm = _normalize_bar_record(
-                item,
-                interval_secs=60,
-                as_of_dt=asof_dt,
-                default_source="alpaca_stream_closed_bar",
-            )
-            if norm is not None:
-                norm_1m.append(norm)
-    norm_1m.sort(key=lambda b: int(b["open_s"]))
-
-    iv_secs_map = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600}
-    for iv, iv_secs in iv_secs_map.items():
-        by_open: dict[int, dict[str, Any]] = {}
-        for agg in _aggregate_1m_to_interval(norm_1m, interval=iv, as_of_dt=asof_dt):
-            by_open[int(agg["open_s"])] = agg
+        return bars_by_tf
+    if len(feeds) > 1:
+        default_feed = None
+    norm_1m: list[dict[str, Any]] = []
+    for iv, iv_secs in INTRADAY_INTERVAL_SECONDS.items():
+        by_open = {
+            int(agg["open_s"]): agg
+            for agg in _aggregate_1m_to_interval(norm_1m, interval=iv, as_of_dt=asof_dt)
+        }
         raw_iv = raw_closed.get(iv)
         if isinstance(raw_iv, Sequence) and not isinstance(raw_iv, (str, bytes)):
+            direct: dict[int, dict[str, Any]] = {}
             for item in raw_iv:
-                if isinstance(item, Mapping):
-                    norm = _normalize_bar_record(
-                        item,
-                        interval_secs=iv_secs,
-                        as_of_dt=asof_dt,
-                        default_source="alpaca_stream_closed_bar",
-                    )
-                    if norm is not None:
-                        by_open[int(norm["open_s"])] = norm
+                if not isinstance(item, Mapping) or any(
+                    str(item.get(key, sym) or "").strip().upper() != sym for key in ("symbol", "S")
+                ):
+                    continue
+                closed = _normalize_bars([item], asof_ns=asof_ns, timeframe=iv)
+                if not closed:
+                    continue
+                norm = _normalize_bar_record(
+                    {**item, **closed[0]},
+                    interval_secs=iv_secs,
+                    as_of_dt=asof_dt,
+                    default_source=None,
+                    expected_symbol=sym,
+                    require_explicit_finality=True,
+                    default_feed=default_feed,
+                )
+                if norm is not None:
+                    # Match _aggregate_1m_to_interval_checked on out-of-order revisions.
+                    key = int(norm["open_s"])
+                    if key not in direct or norm["revision_count"] >= direct[key]["revision_count"]:
+                        direct[key] = norm
+            by_open.update(direct)
+        ordered = [by_open[k] for k in sorted(by_open)]
+        if iv == "1m":
+            norm_1m = ordered
         bars_by_tf[iv] = [
             {
                 "time": int(b["open_s"]),
@@ -128,49 +154,32 @@ def _extract_bars_for_symbol(
                 "volume": float(b["volume"]),
                 "vwap": b.get("vwap"),
             }
-            for b in [by_open[k] for k in sorted(by_open)]
+            for b in ordered
         ]
 
     # 1D closed bars if present in feed_sym.closed_bars["1D"]
     raw_1d = raw_closed.get("1D")
     if isinstance(raw_1d, Sequence) and not isinstance(raw_1d, (str, bytes)):
-        d1_list: list[dict[str, Any]] = []
-        for item in raw_1d:
-            if not isinstance(item, Mapping):
-                continue
-            open_dt = _parse_utc_instant(item.get("bar_open_utc") or item.get("time"))
-            close_dt = _parse_utc_instant(item.get("bar_close_utc") or item.get("prior_close_utc"))
-            if open_dt is None and close_dt is not None:
-                open_dt = close_dt
-            if close_dt is None and open_dt is not None:
-                close_dt = open_dt
-            if open_dt is None or close_dt is None or close_dt > asof_dt:
-                continue
-            try:
-                cl = float(item["close"])
-                op = float(item.get("open", cl))
-                hi = float(item.get("high", max(op, cl)))
-                lo = float(item.get("low", min(op, cl)))
-                vol = max(0.0, float(item.get("volume", 0.0)))
-            except (KeyError, TypeError, ValueError):
-                continue
-            d1_list.append(
-                {
-                    "time": int(open_dt.timestamp()),
-                    "open_s": int(open_dt.timestamp()),
-                    "close_s": int(close_dt.timestamp()),
-                    "bar_open_utc": open_dt.isoformat(),
-                    "bar_close_utc": close_dt.isoformat(),
-                    "open": op,
-                    "high": max(hi, op, cl),
-                    "low": min(lo, op, cl),
-                    "close": cl,
-                    "volume": vol,
-                    "vwap": item.get("vwap"),
-                }
-            )
-        d1_list.sort(key=lambda b: int(b["open_s"]))
-        bars_by_tf["1D"] = d1_list
+        bars_by_tf["1D"] = _normalize_bars(
+            [
+                item
+                for item in raw_1d
+                if isinstance(item, Mapping)
+                and all(
+                    str(item.get(key, sym) or "").strip().upper() == sym for key in ("symbol", "S")
+                )
+                and not item.get("is_updated")
+                and not item.get("is_trade_synthesized")
+                and (
+                    "finality_source" not in item
+                    or str(item["finality_source"]) in ALLOWED_DAILY_FINALITY_SOURCES
+                )
+                and (_normalize_feed_name(item.get("feed")) or default_feed)
+                in (ALLOWED_DATA_FEEDS | {None})
+            ],
+            asof_ns=asof_ns,
+            timeframe="1D",
+        )
 
     return bars_by_tf
 
@@ -368,6 +377,7 @@ def create_terminal_router(
             symbol=sym,
             timeframe=tf,
             bars_by_tf=bars_by_tf,
+            rth_asof_utc=manifest.asof_utc,
             catalyst_anchor_utc=catalyst_anchor_utc,
             catalyst_knowable_at_utc=catalyst_knowable_at_utc,
             fills=fills,

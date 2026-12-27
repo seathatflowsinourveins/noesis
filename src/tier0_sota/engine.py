@@ -2210,7 +2210,7 @@ class SignalExecutionStrategy(Strategy):
             float(event.realized_pnl.as_double()) if event.realized_pnl is not None else 0.0
         )
         self._cur_trade_lock_tier = 0
-        notl = float(event.avg_px_open) * float(event.peak_qty.as_double())
+        notl = float(event.avg_px_open) * float(event.peak_quantity.as_double())
         if notl > 0.0 and event.realized_pnl is not None:
             self._trade_returns.append(closed_pnl / notl)
         self._fav_ext = self._stop_session = self._init_stop_px = self._rep_plan = None
@@ -2223,7 +2223,9 @@ class SignalExecutionStrategy(Strategy):
         rpnl = self._dec(self.portfolio.realized_pnl(iid)) - self._day_start_rpnl
         ok_b = self.breaker.update(realized_pnl=rpnl, unrealized_pnl=_ZERO)
         shut = self._halt_triggered or bool(self._active_orders(iid))
-        ok = ok_b and not shut
+        # A second exit can reopen exposure before PositionClosed reaches this callback.
+        # https://nautilustrader.io/docs/latest/concepts/cache/
+        ok = ok_b and not shut and self._open_pos(iid) is None
         if was_rev and ok and sd and px and self._submit_entry(iid, sd, px, ts):
             self.auto_reverses += 1
             self._last_closed_side, self._reentry_count = None, 0
