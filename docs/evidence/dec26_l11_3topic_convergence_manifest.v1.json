@@ -1,0 +1,167 @@
+{
+  "manifest_schema": "tier0.dec26-l11-3topic-evidence.v1",
+  "manifest_revision": 1,
+  "adr_ref": "ADR-0061",
+  "generated_date": "2026-12-26",
+  "base_commit_prefix_12": "143ee1a6f4ba",
+  "evidence_policy": {
+    "two_tier_honesty_rule": "Separates (1) active_in_repo_verified (controls, merges, and lockfile pins currently tracked in noesis@143ee1a6f4ba) from (2) researched_candidates_not_adopted (items from the three Dec 26 L11 convergence packages requiring future amending or Delete-to-Add PRs) and (3) excluded_or_banned_in_repo_policy.",
+    "signals_admitted_today": 0,
+    "zero_self_invention": true,
+    "live_execution_enabled": false,
+    "paper_only": true,
+    "mac_broker_ports": 0,
+    "fit_end_iso": "2026-10-01",
+    "sealed_holdout_range": "2026-10-02..2026-10-15",
+    "wall_trade_date": "2026-10-15",
+    "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+    "freeze_scope_note": "noesis#622 carries two unedited COMMENTED PullRequestReview entries (2026-12-25T01:17:58Z, 2026-12-25T16:24:58Z) stating FREEZE LIFTED: seathatflowsinourveins/noesis#622. Per sota-harness ADR-0010, owner out-of-band confirmation covers SOTA-Harness-VM, SOTA-Internal, 15 ACL deny rules, 3 Defender Firewall blocks, key-only internal-switch SSH, and WSL bot retirement only — NOT blanket L11 code/lockfile mutations. Accordingly, ADR-0061 touches zero #622-frozen paths (mise.*, uv.lock, pyproject.toml, fnox.toml, .python-version, pine/, src/, scripts/, ops/, docker/systemd/, docker/marimo/).",
+    "gitleaks_hygiene": "Zero edits to .gitleaks.toml and zero .gitleaksignore entries. All Git commit references use 12-char lowercase hex prefixes and all artifact digests use 64-char SHA-256 hex strings (zero raw 40-hex commit SHAs).",
+    "custody_scope": "Repository custody covers the three archive filenames, byte sizes, SHA-256 digests, independent review SHA-256 digests, verdicts, aggregate P0/P1/P2 counts, and P1 revision summaries (6/7/8 matching p1 counts). Underlying .zip archives and full review transcripts reside outside noesis (matching ADR-0060 custody limits), and the 9 aggregate P2 findings (3/4/2) are recorded as counts only rather than itemized text.",
+    "review_policy": "REVIEW.md holds the whole review contract. This manifest grants no review waiver or live-trading authorization."
+  },
+  "dec26_l11_topic_packages_and_independent_reviews": [
+    {
+      "topic_id": "L11-T1",
+      "topic_slug": "l11-causal-pit-quant-signals",
+      "archive_filename": "l11-causal-pit-quant-signals-sota-convergence-2026-12-26.zip",
+      "archive_bytes": 26336,
+      "archive_sha256": "8ba4cdf3711732083850d5d6ab09326a57e218dab1534f55ad2d640d5d941a4a",
+      "topic_author": "Anthropic claude-opus-5-6",
+      "raw_registry_counts": { "accept": 19, "hold_cooldown": 4, "reject": 8 },
+      "independent_reviewer": "OpenAI gpt-6.3-astra xhigh",
+      "review_sha256": "aec9b42baf26f3d93a075d93928435968128268cbc921cccd3faf4e48ea490d6",
+      "review_verdict": "REVISE",
+      "findings_counts": { "p0": 0, "p1": 6, "p2": 3 },
+      "signals_admitted": 0,
+      "key_revisions_required": [
+        "Do not refit or reuse sealed October holdout (2026-10-02..2026-10-15); restrict refitting to FIT <= 2026-10-01.",
+        "Preserve observed SEC dissemination knowledge time rather than raw acceptance timestamps (account for MEF/POS 462B exceptions).",
+        "Bind manifest digest verification to canonical seal checks (src/tier0_sota/provenance.py) instead of untyped placeholder strings.",
+        "Bind selected-leg eligibility and exact preregistered SPA arm identities across both cost panels.",
+        "Enforce chronological decision-time training plus non-zero purge/embargo bounds in CPCV (skfolio 1.15.6).",
+        "Reject null/string/future-dated fields strictly in any future policy/causal_promotion.rego before adoption."
+      ]
+    },
+    {
+      "topic_id": "L11-T2",
+      "topic_slug": "l11-execution-parity-microstructure",
+      "archive_filename": "l11-execution-parity-microstructure-sota-convergence-2026-12-26.zip",
+      "archive_bytes": 27715,
+      "archive_sha256": "281c39a228e728660f727f95084a0a7ea803020b2d0e0ad3d24e483125f2f4be",
+      "topic_author": "OpenAI gpt-6.3-astra",
+      "raw_registry_counts": { "accept": 6, "hold_cooldown": 3, "reject": 4 },
+      "independent_reviewer": "Google gemini-4-neon xhigh",
+      "review_sha256": "7bf765f64aef008f346cfca0ccc668dc13186617a0669fd47ecb49450764f117",
+      "review_verdict": "REVISE",
+      "findings_counts": { "p0": 0, "p1": 7, "p2": 4 },
+      "key_revisions_required": [
+        "Do not enable repo-wide pytest strict_parametrization_ids (3 existing tests fail collection) or duplicate already-locked == pins in [dependency-groups].l11-parity.",
+        "Retain ADR-0047 TypeScript simulator (`just spec`) rather than unprovisioned Apalache `quint verify`.",
+        "Reconcile authority/restart/timeout semantics with merged #640 (ADR-0044) and open drafts #636, #644, #648, #649, and #651-#654 (avoiding protective-exit deadlocks).",
+        "Preserve LIVE vs PAPER SSR split (#636) rather than closing all UTP/Nasdaq shorting in SIM/PAPER.",
+        "Do not adopt raw 1Min 100%-completeness ADV20 contract on Alpaca (sparse-minute omission & 156x pagination overhead); address 20:00-21:00 ET SIP prior-close defect (#644).",
+        "Project mode-stage and degraded-policy asymmetries explicitly rather than literal D_SIM = D_PAPER = D_LIVE_shadow equality.",
+        "Fix dual HOLD_COOLDOWN/REJECT classification: retain locked nautilus-trader 2.0.0rc10, quint 0.35.0, hypothesis 6.170.24; hypothesis 6.182.2 is Git-tag-only and absent from PyPI."
+      ]
+    },
+    {
+      "topic_id": "L11-T3",
+      "topic_slug": "l11-tv-display-only-diagnostics",
+      "archive_filename": "l11-tv-display-only-diagnostics-sota-convergence-2026-12-26.zip",
+      "archive_bytes": 28369,
+      "archive_sha256": "05c7e86e7f781d0538d7daf44200f9547086fab0223161c0e6a5da328821af06",
+      "topic_author": "Google gemini-4-carbon-high + gemini-4-neon-high",
+      "raw_registry_counts": { "accept": 15, "hold_cooldown": 4, "reject": 20 },
+      "independent_reviewer": "OpenAI gpt-6.3-astra xhigh",
+      "review_sha256": "1db43ed5583d422f56097dc72315b23ae1bc453ecebe574db573b4aaf9d45c7b",
+      "review_verdict": "REVISE",
+      "findings_counts": { "p0": 0, "p1": 8, "p2": 2 },
+      "verified_static_catalog_match": {
+        "upstream_file": "paulieb89/pinescript-mcp/src/pinescript_mcp/docs/reference/pine_v6_functions.json",
+        "repo_anchor": "tests/tv_pack_fixtures.py:105 (PINE_V6_FUNCTIONS_JSON)",
+        "bytes": 10508,
+        "function_count": 413,
+        "sha256": "8173b7b961274e9d5393f7fced16a08b0e81e5f0d4e1d30423c8530dba85ecf9"
+      },
+      "key_revisions_required": [
+        "Align proposed OPA airgap rules to actual policy/input.jq schema (`head_manifest.exit_checklist[].evidence[]`).",
+        "Fix ast-grep inline rule syntax (missing AST kind returned exit 8) and cover after_alert_manifest without breaking ADR-0051 shared ranking imports.",
+        "Represent observational after-alert invariants directly without claiming unimplemented policy-freeze chronology.",
+        "Fix sip_outcome_grader.py hardcoded 16:00 ET close (Dec 24, 2026 NYSE early close is 18:00Z).",
+        "Use exact official TradingView Cloud MCP tool names (12 Paper Trading tools) instead of invented classes.",
+        "Merge any firewall entries into existing `rules.tv_ecosystem_firewall` rather than a separate inert TOML key.",
+        "Preserve separate research (mcp 1.30.0) vs readonly-mcp (mcp 2.3.0) environments in pyproject.toml/uv.lock.",
+        "Withdraw overstated publisher.py DuckDB lockdown (DuckDB 2.0.1 defaults enable_external_access=true; lockdown lives in audit_status.py) and note bridge.py persists pasted display payloads; restrict offline evidence to the synthetic contract and keep derived SIP entitlement unresolved per ADR-0051."
+      ]
+    }
+  ],
+  "active_in_repo_verified": {
+    "immutable_controls": [
+      "src/tier0_sota/risk.py (SHA-256 ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847, Z3 UNSAT via evals/formal_risk_z3.py)",
+      "LIVE_EXECUTION_ENABLED=false fail-closed default (ARCHITECTURE_MANIFEST.json, LIVE_E2E_STAGE_MANIFEST.json, policy/live_surface.rego, docker/systemd/tier0-live-supervisor.service)",
+      "policy/live_surface.rego (129/129 OPA cases via opa test --fail-on-empty --strict-builtin-errors policy/)",
+      "FIT_END_ISO = 2026-10-01, sealed holdout 2026-10-02..2026-10-15, WALL_TRADE_DATE = 2026-10-15",
+      "ADR-0047 offline TypeScript Quint simulator (just spec; quint 0.35.0)",
+      "ADR-0050 / ADR-0051 TradingView display-only boundary and tests/tv_pack_fixtures.py static catalog (10,508 B, 413 functions, SHA-256 8173b7b961274e9d5393f7fced16a08b0e81e5f0d4e1d30423c8530dba85ecf9)"
+    ],
+    "recent_merged_prs_at_143ee1a6f4ba": [
+      { "pr": 629, "commit_prefix_12": "5788fa29e89a", "summary": "Restore opa 1.23.3 in mise.lock after Dec 22 paper switch" },
+      { "pr": 639, "commit_prefix_12": "9ae2773c9369", "summary": "Require current LIVE signals, quotes, and rows for reverses and adds" },
+      { "pr": 590, "commit_prefix_12": "271d3d302437", "summary": "Clear stale ranking totals and show scheduled feed in OpenBB" },
+      { "pr": 626, "commit_prefix_12": "ca79f81f7599", "summary": "Bump quint 0.34.0 -> 0.35.0 in mise.lock" },
+      { "pr": 640, "commit_prefix_12": "9cf6be7cecdf", "summary": "Retire only unclaimed LIVE reverses after restart reads" },
+      { "pr": 603, "commit_prefix_12": "5fa717ed387a", "summary": "Distinguish local TV evidence from cloud state and refuse unknown socket checks" },
+      { "pr": 625, "commit_prefix_12": "763e1117057c", "summary": "Bump xerj 1.0.0-rc.105 -> 1.0.0-rc.107 in docker/Dockerfile.xerj" },
+      { "pr": 628, "commit_prefix_12": "329ef8cd8189", "summary": "Verify source IDs in Restic copy receipts" },
+      { "pr": 613, "commit_prefix_12": "143ee1a6f4ba", "summary": "Allow idle OmniRoute shutdown and report both PAPER/LIVE premarket coverage checks" }
+    ],
+    "current_locked_pins": {
+      "alpaca-py": "0.45.0",
+      "exchange-calendars": "4.13.4",
+      "z3-solver": "5.5.0.0",
+      "pytest": "9.2.0",
+      "hypothesis": "6.170.24",
+      "nautilus-trader": "2.0.0rc10",
+      "duckdb": "2.0.1",
+      "polars": "2.2.0",
+      "pandera": "0.36.0",
+      "edgartools": "6.4.0",
+      "sqlglot": "30.38.0",
+      "skfolio": "1.15.6",
+      "doubleml": "0.11.4",
+      "mcp_readonly": "2.3.0",
+      "pydantic-ai-slim": "2.81.0",
+      "inspect-ai": "0.3.297",
+      "opentelemetry-sdk": "1.46.1",
+      "zensical": "0.1.4",
+      "opa": "1.23.3",
+      "quint": "0.35.0",
+      "ast-grep": "0.51.3",
+      "gitleaks": "8.30.1",
+      "xerj": "1.0.0-rc.107"
+    }
+  },
+  "researched_candidates_not_adopted": [
+    { "name": "policy/causal_promotion.rego", "status": "researched_candidate_not_adopted", "reason": "Strict-OPA syntax compatible, but requires fixing P1-1..P1-6 (holdout reuse, SEC clock, canonical seal check, SPA arm binding, chronological CPCV, strict typing) before adoption." },
+    { "name": "pandera 0.37.1 / edgartools 6.7.0 / sqlglot 30.41.0 / skfolio 1.17.11 / doubleml 0.11.5", "status": "researched_candidate_not_adopted", "reason": "Deferred pending separate post-confirmation dependency PR." },
+    { "name": "nautilus-trader 2.0.0rc11 (draft #627)", "status": "researched_candidate_not_adopted", "reason": "Cooled 2026-12-21 (LGPL-3.0-only on PyPI; correct #627 SPDX note from LGPL-3.0-or-later); deferred pending owner L11 approval." },
+    { "name": "hypothesis 6.177.1", "status": "researched_candidate_not_adopted", "reason": "Cooled 2026-12-24 (MPL-2.0); newest cooled PyPI upgrade above locked 6.170.24." },
+    { "name": "cooldown holds", "status": "researched_candidate_not_adopted", "reason": "pydantic-ai-slim 2.84.0 (2026-12-30T00:24:06Z), mcp 2.4.1 (2026-12-30T00:59:17Z), vortex-data 0.99.0 (2026-12-30T05:15:39Z), quint 0.35.1 (2026-12-30T18:22:50Z), hypothesis 6.179.0 (2027-01-01T03:14:58Z), orca 1.4.323 (2027-01-01T17:04:15Z), edgartools 6.8.0 (2027-01-01T22:03:38Z), nautilus-trader 2.0.0rc12 (2027-01-02T06:04:27Z), skfolio 1.18.6 (2027-01-02T18:07:38Z)." },
+    { "name": "open blocked runtime drafts (#636, #644, #645, #648, #649, #651-#654)", "status": "researched_candidate_not_adopted", "reason": "Held outside ADR-0061; require dedicated code fixes and cold-start opposite-family review." },
+    { "name": "sip_outcome_grader.py Dec 24 early-close fix & ibkr_submitter.py XNYS holiday guard", "status": "researched_candidate_not_adopted", "reason": "Verified real precision gaps in frozen src/ paths; deferred to post-confirmation PRs." },
+    { "name": "TradingView RelativeValue/4 & Lightweight Charts 5.3.0 & ast-grep 0.51.4", "status": "researched_candidate_not_adopted", "reason": "Retain existing RelativeValue/3 expectation and ast-grep 0.51.3 pending dedicated migration PRs." }
+  ],
+  "excluded_or_banned_in_repo_policy": [
+    { "name": "IBKR TWS API SDK", "status": "rejected", "reason": "LicenseRef-IBKR-NonCommercial fails OSI admission." },
+    { "name": "PriorLabs/TabPFN", "status": "rejected", "reason": "Non-OSI weights; barred by upstream-map.toml and ADR-0060." },
+    { "name": "amazon/chronos-3-base (real-data weights overlapping FIT)", "status": "rejected", "reason": "Training cutoff 2025-01-15 overlaps FIT <= 2026-10-01." },
+    { "name": "hypothesis 6.182.2", "status": "rejected_as_pin", "reason": "Git tag only; absent from PyPI and GitHub Releases." },
+    { "name": "unprovisioned Apalache quint verify", "status": "rejected", "reason": "Violates offline no-download contract and ADR-0047." },
+    { "name": "raw 1Min 100%-completeness Alpaca ADV20 contract", "status": "rejected", "reason": "Structurally unimplementable (sparse zero-trade minute omission, 156x pagination overhead, excludes closing auction)." },
+    { "name": "unbounded protective-exit wait on UNCERTAIN partial sales", "status": "rejected", "reason": "Deadlocks stops during broker timeouts." },
+    { "name": "blanket SIM/PAPER denial of UNKNOWN SSR", "status": "rejected", "reason": "Closes all UTP/Nasdaq short entries in SIM/PAPER." },
+    { "name": "CDP :9223, TradingView scraping, webhook-to-order relays, and pinescript-mcp runtime in CI", "status": "rejected", "reason": "Violates TradingView display-only boundary (ADR-0050/ADR-0051)." },
+    { "name": "1-minute momentum-chase H128 score boosting, weekly ATS volume ignition, and winner-conditioned float-turnover AUC", "status": "rejected", "reason": "Look-ahead/latency defects; H111 and H119-H122 remain discarded." }
+  ]
+}

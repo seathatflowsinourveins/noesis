@@ -2456,6 +2456,8 @@ class _ScriptedQuotes:
             symbol: SimpleNamespace(
                 bid_price=float(self.nbbo[symbol][0]),
                 ask_price=float(self.nbbo[symbol][1]),
+                bid_size=1,
+                ask_size=1,
                 timestamp=stamp,
             )
             for symbol in wanted
@@ -3646,6 +3648,7 @@ def _pyramid_run(
             data_client=quotes,
             cadence=3600.0,
             ticks=len(steps) + 4,
+            scan_doc=tiers._scan_with_movers("NVDA"),
             constants={"GUARD_REST_POLL_SECS": 3600.0} | _MIDDAY_ET,
             script={2: prepare} | {index + 3: step(index) for index in range(len(steps))},
         )

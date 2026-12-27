@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
@@ -209,10 +210,16 @@ def read_joined(
             )
         )
         # Pin the inodes across the raw-byte digest, clock pass and bounded projection.
-        names = [f"/proc/self/fd/{fd.fileno()}" for fd in fds]
+        # Darwin fd(4) duplicates the open descriptor. Never reopen the caller's path.
+        fd_root = "/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"
+        names = [f"{fd_root}/{fd.fileno()}" for fd in fds]
         stamps = [_stable(fd) for fd in fds]
         # Raw bytes only: a digest decodes no column.
         digests = [hashlib.file_digest(fd, "sha256").hexdigest() for fd in fds]
+        # file_digest leaves the stream position unspecified. Darwin fd(4) shares it.
+        # DuckDB uses positional reads for the Parquet scan. Keep the original inode.
+        for fd in fds:
+            fd.seek(0)
         if stamps != [_stable(fd) for fd in fds]:
             raise ValueError("FIT input changed while it was hashed")
         if expected_digests is not None and digests != expected_digests:

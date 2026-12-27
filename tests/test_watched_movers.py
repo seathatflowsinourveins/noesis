@@ -125,7 +125,9 @@ def test_e28891_switch_pair(source: Source, minute_et: int, feed: str) -> None:
     assert row["newest_event_utc"] == row["feed_status"] == row["rank"] == NA
 
 
-def test_e28891_switch_does_not_restamp_overnight(source: Source) -> None:
+def test_e28891_switch_does_not_restamp_overnight(
+    source: Source, subtests: pytest.Subtests
+) -> None:
     before = datetime(2026, 12, 14, 1, 59, 59, tzinfo=UTC)
     source.publish(before, "boats")
     assert source.rows()[0]["rank"] == 1
@@ -137,6 +139,46 @@ def test_e28891_switch_does_not_restamp_overnight(source: Source) -> None:
     source.feed["symbols"]["RAYZ"]["last_trade_utc"] = before.isoformat()
     row = source.rows()[0]
     assert row["feed_status"] == "STALE" and row["rank"] == NA
+
+    for local, session, chosen in [
+        ("04 03:59:59", "OVERNIGHT", "alpaca_boats"),
+        ("04 04:00:00", "PRE_MARKET", "alpaca_sip"),
+        ("04 21:00:00", "CLOSED", NA),
+        ("06 21:00:00", "OVERNIGHT", "alpaca_sip"),
+        ("07 20:59:59", "OVERNIGHT", "alpaca_boats"),
+        ("07 21:00:00", "OVERNIGHT", "alpaca_sip"),
+        ("07 23:59:59", "OVERNIGHT", "alpaca_sip"),
+        ("08 00:00:00", "OVERNIGHT", "alpaca_sip"),
+        ("08 04:00:00", "PRE_MARKET", "alpaca_sip"),
+        ("11 20:59:59", "CLOSED", NA),
+        ("25 21:00:00", "CLOSED", NA),
+    ]:
+        with subtests.test(local=local):
+            now = datetime.fromisoformat(f"2026-12-{local}").replace(tzinfo=movers.NY)
+            source.clock = now.astimezone(UTC)
+            schedule = movers.current_feed(source.clock)
+            assert (schedule["session"], schedule["feed_source"]) == (session, chosen)
+            if session != "CLOSED":
+                start = datetime.fromisoformat(schedule["sip_start_utc"]).astimezone(movers.NY)
+                assert start.hour == (4 if now.day == 4 else 21)
+            for observed in ("boats", "sip"):
+                stamp = source.clock.isoformat()
+                result = main._resolve_feed_telemetry(
+                    session, {"last_trade_utc": {observed: stamp}}
+                )
+                assert result["feed_source"] == chosen
+                assert result[f"{observed}_last_trade_utc"] == stamp
+                assert result["last_feed_trade_utc"] == (
+                    stamp if chosen == f"alpaca_{observed}" else ""
+                )
+                row = main._expand_execution_status_valkey_rows(
+                    {
+                        "active_session": session,
+                        "last_trade_utc": {observed: stamp},
+                        "active_positions": [{"symbol": "RAYZ"}],
+                    }
+                )[0]
+                assert result.items() <= row.items()
 
 
 def test_e28891_publication_clock_and_feed_window(source: Source) -> None:
@@ -720,13 +762,73 @@ def test_e28891_observed_switch_times(source: Source) -> None:
     assert [r["feed"] for r in main.first_hint_unusual_volume()] == ["sip", "sip", "boats"]
 
 
-def test_e28694_scan_age_is_not_refresh_age(source: Source) -> None:
+def test_e28694_scan_age_is_not_refresh_age(source: Source, subtests: pytest.Subtests) -> None:
+    # Trades keep arriving while the original scan ages out.
     source.clock = NOW + timedelta(seconds=180)
     source.feed = terminal(["RAYZ"], source.clock.isoformat(), "sip", "OVERNIGHT")
-    row = source.rows()[0]
+    first = source.rows()
+    row = first[0]
     assert row["feed_age_s"] == 0 and row["source_age_s"] == 180
     assert row["ranking_status"] == "STALE" and row["rank"] == NA
     assert main.first_hint_unusual_volume()[0]["drop_reason"] == "STALE_SCANNER"
+
+    fresh = NOW + timedelta(minutes=4)
+    source.publish(fresh)
+    assert source.rows()[0]["breadth_pct"] == 100
+    quote = {"symbol": "RAYZ", "last_price": 99, "ranked": 999}
+    for age in (179, 180):
+        source.clock = fresh + timedelta(seconds=age)
+        source.feed = terminal(["RAYZ"], source.clock.isoformat(), "sip", "OVERNIGHT")
+        source.write()
+        update = main._prepare_movers_partial_valkey_update(quote)
+        if age == 179:
+            assert update and update[0]["ranked"] == 1
+        else:
+            assert update is None
+    refresh = main._build_live_movers_stream_rows()
+
+    source.publish(source.clock + timedelta(seconds=1), symbols=("RAYZ", "GLIM"))
+    for pool in movers.POOLS:
+        source.scan[pool] = []
+    empty = source.rows()
+    assert {row["symbol"] for row in empty} == {"RAYZ", "GLIM", NA}
+
+    source.publish(fresh - timedelta(seconds=1))
+    source.clock = fresh + timedelta(minutes=4)
+    replay = source.rows()
+    source.clock += timedelta(minutes=15)
+    source.movers_path.unlink()
+    restart = main.finos_live_movers()["rowData"]
+
+    for path, rows, reason in (
+        ("first", first, "STALE_SCANNER"),
+        ("refresh", refresh, "STALE_SCANNER"),
+        ("empty", empty, "EMPTY_SCANNER"),
+        ("replay", replay, "REPLAY"),
+        ("restart", restart, "SCANNER_FileNotFoundError"),
+    ):
+        with subtests.test(path=path):
+            assert "RAYZ" in {row["symbol"] for row in rows}
+            for row in rows:
+                for key in (
+                    "queried",
+                    "loaded",
+                    "eligible",
+                    "observed",
+                    "ranked",
+                    "observed_1m",
+                    "ranked_1m",
+                    "eligible_5s",
+                    "observed_5s",
+                    "drops",
+                    "coverage",
+                    "breadth_pct",
+                ):
+                    assert row[key] == NA
+                assert row["drop_reason"] == reason
+    source.publish(source.clock)
+    restored = source.rows()[0]
+    assert restored["ranked"] == 1 and restored["breadth_pct"] == 100
 
 
 def test_e28886_quote_cannot_reprice_rank_or_alert(source: Source) -> None:

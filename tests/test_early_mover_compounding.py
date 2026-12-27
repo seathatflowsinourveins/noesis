@@ -335,6 +335,15 @@ def test_scanner_loads_tuned_weights_fallback_and_emits_categories_and_alignment
             return SimpleNamespace(gainers=[], losers=[])
 
     class _PmData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, Any]:
+            return {
+                sym: SimpleNamespace(
+                    previous_daily_bar=SimpleNamespace(timestamp=fri_close_utc, close=px)
+                )
+                for sym, px in {"NVDA": 130.01, "AAPL": 225.0}.items()
+                if sym in req.symbol_or_symbols
+            }
+
         def get_stock_bars(self, _req: Any) -> SimpleNamespace:
             return SimpleNamespace(
                 data={
@@ -708,6 +717,7 @@ def test_scanner_split_adjustment_spread_gate_adv20_tod_rvol_vwap_cap_and_vixy(
             latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
             latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=bid, ask_price=ask),
             daily_bar=SimpleNamespace(
+                timestamp=now_utc,
                 open=dopen if dopen is not None else prev_c,
                 close=px,
                 volume=dvol,

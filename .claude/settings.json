@@ -137,7 +137,22 @@
       "mcp__mlflow__restore_experiment",
       "mcp__mlflow__restore_run",
       "mcp__mlflow__update_experiment",
-      "mcp__nautilus-engine__stage_semi_auto_order_preset"
+      "mcp__nautilus-engine__stage_semi_auto_order_preset",
+      "mcp__tradingview__delete_watchlist",
+      "mcp__tradingview__remove_from_watchlist",
+      "mcp__tradingview__delete_alert",
+      "mcp__tradingview__initiate_paper_account",
+      "mcp__tradingview__create_paper_account",
+      "mcp__tradingview__place_paper_order",
+      "mcp__tradingview__modify_paper_order",
+      "mcp__tradingview__cancel_paper_orders",
+      "mcp__tradingview__close_paper_positions",
+      "mcp__tradingview__update_paper_position_brackets",
+      "mcp__tradingview__list_paper_accounts",
+      "mcp__tradingview__get_paper_account_summary",
+      "mcp__tradingview__list_paper_orders",
+      "mcp__tradingview__list_paper_positions",
+      "mcp__tradingview__list_paper_trades"
     ],
     "ask": []
   },

@@ -1,10 +1,12 @@
-"""Persistent Off-Hot-Path Pydantic AI 2.79.0 + DBOS 3.7.0 SEC Catalyst Workflow.
+"""SEC filing triage with Pydantic AI and DBOS, outside the trading loop.
 
-Strictly off the synchronous NautilusTrader v2 / Decimal risk execution hot path:
+The off-hot-path-llm group in pyproject.toml selects these libraries. See uv.lock for
+the resolved pydantic-ai-slim, google-genai and dbos distributions.
+
 - Zero imports of `tier0_sota.engine`, `tier0_sota.risk`, `alpaca`, or `ib_insync`.
-- Local SQLite DBOS 3.7.0 durable execution (`sqlite:///...`) with `retries_allowed=False`
-  on budget preflight and LLM submission steps (`max_retries=0`, `retries=0`) and
-  `max_recovery_attempts=0`, so an interrupted workflow is never run a second time.
+- The local SQLite workflow sets `max_recovery_attempts=0` and disables DBOS retries
+  on the preflight, submission and reporting steps. An interrupted external call
+  still needs independent settlement evidence.
 - The default provider is Google (the Gemini Developer API through Pydantic AI's native Google
   model). A funded Google run reserves its worst case in the monthly pool ledger
   (`evals.banked_api_pool_ledger`) before durable dispatch and settles it in the submission
@@ -1407,11 +1409,11 @@ def build_submit_model_settings(config: WorkflowRunConfig) -> Mapping[str, Any]:
 class SingleRequestGuard:
     """httpx2 request hook: the client sends one request, no larger than its reserve covers.
 
-    google-genai 2.34.0 continues a non-streamed response in further requests when it ends with
-    the finish reason `CONTINUATION` (`automatic_continuation` defaults to true), and Pydantic AI
-    2.79.0 has no setting that turns this off. Each such request is billed. So the limit sits
-    where every request has to pass, whichever layer asked for it: a second request, or one whose
-    body is larger than the bound the reserve was priced on, raises before it is sent.
+    With a continuation token and finish reason `CONTINUATION`, google-genai can
+    send another request by default. It supports `automatic_continuation=False`.
+    This transport guard independently rejects a second request or a body larger
+    than the reservation covers before sending it.
+    https://github.com/googleapis/python-genai/blob/0dc788c7c7318f2a7c33b1e57cac64902e2f56f0/google/genai/models.py#L6269-L6276
     """
 
     max_request_bytes: int
@@ -1591,9 +1593,9 @@ def extract_usage_for_decimal_meter(
 def extract_provider_run_facts(result: Any) -> dict[str, Any]:
     """Read the request count and provider ids a Pydantic AI run result exposes.
 
-    Pydantic AI 2.79 returns the provider message id as `provider_response_id` and does not
-    expose the HTTP request id, so `provider_request_id` is filled only when the response's
-    `provider_details` carries one. Nothing here is a credential.
+    The Google adapter maps `response.response_id` to `provider_response_id`.
+    Record an HTTP request id only when `provider_details` supplies it.
+    https://github.com/pydantic/pydantic-ai/blob/11efbf606e9767bda88e12c261997327b75e80f5/pydantic_ai_slim/pydantic_ai/models/google.py#L1410-L1437
     """
     raw_requests = getattr(getattr(result, "usage", None), "requests", None)
     request_count = (
@@ -1927,8 +1929,9 @@ def extract_google_response_facts(
 ) -> dict[str, Any]:
     """Keep the wire evidence separate from the name used for the existing SDK comparison.
 
-    Pydantic AI 2.79.0 uses `response.model_version or self._model_name`. Whitespace
-    survives this fallback but supplies no model evidence. Overrides have no raw hook.
+    The Google adapter above uses `response.model_version or self._model_name`.
+    A missing or empty version can therefore yield the requested model name.
+    Whitespace supplies no model evidence. Overrides have no raw hook.
     """
     response = getattr(result, "response", None)
     details = getattr(response, "provider_details", None)
@@ -2380,7 +2383,7 @@ def run_edgar_catalyst_workflow(
     use_dbos: bool = True,
     clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Execute durable Pydantic AI 2.79.0 + DBOS 3.7.0 SEC catalyst triage workflow.
+    """Run the SEC filing workflow using the dependencies resolved in uv.lock.
 
     A run with no `model_override` is funded: it will call the provider. `clock` supplies the
     UTC time the ledger's month and day are read from; it defaults to the system clock.

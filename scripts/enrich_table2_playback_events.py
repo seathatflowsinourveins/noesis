@@ -37,7 +37,7 @@ import sys
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import IO, Any, NamedTuple
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -153,15 +153,15 @@ def read_fit_export(path: Path) -> FitExport:
     resolved = path.resolve()
     with exporter._table2_export_lock(resolved, exclusive=False), resolved.open("rb") as held:
         opened = os.fstat(held.fileno())
-        pinned = f"/proc/self/fd/{held.fileno()}"  # every read below is of this open file
         sidecar = exporter.table2_events_sidecar_path(resolved)
         stated = json.loads(sidecar.read_text(encoding="utf-8"))
         _refuse_unless_fit(stated)
-        footer = pq.read_metadata(pinned)
+        footer = pq.read_metadata(held)
         seal = json.loads((footer.metadata or {}).get(exporter._TABLE2_SEAL_KEY, b"null"))
         _refuse_unless_fit(seal)
         _refuse_late_footer_clocks(footer)
-        clocks = pl.read_parquet(pinned, columns=list(CLOCK_COLUMNS))
+        held.seek(0)
+        clocks = pl.read_parquet(held, columns=list(CLOCK_COLUMNS))
         outside = rows_outside_fit(
             clocks,
             cutoff_ns=min(stated["cutoff_close_utc_ns"], seal["cutoff_close_utc_ns"]),
@@ -182,7 +182,8 @@ def read_fit_export(path: Path) -> FitExport:
                 opened.st_mtime_ns,
             ):
                 raise ValueError("the Table-2 export changed between its clock check and its seal")
-            inputs = pl.read_parquet(pinned, columns=list(INPUT_COLUMNS))
+            held.seek(0)
+            inputs = pl.read_parquet(held, columns=list(INPUT_COLUMNS))
     return FitExport(inputs, payload, checked, str(resolved))
 
 
@@ -213,12 +214,11 @@ class Lake:
             names = [e.name for e in entries if DAY_DIR.match(e.name)]
         return sorted(d for d in map(date.fromisoformat, names) if d <= last)
 
-    def clocks_hold(self, day: date, files: list[str]) -> bool:
+    def clocks_hold(self, day: date, files: list[IO[bytes]]) -> bool:
         """Whether a partition holds only bars of its own New York day that close inside FIT.
 
         Only `t_ns` is read. A partition that fails is rejected whole and counted in the
-        receipt; none of its price or volume columns is ever read. `files` name the
-        partition's files as `bars` holds them open.
+        receipt. Polars reads the same open files for the clock and price projections.
         """
         check = self._entry(BARS).setdefault(
             "partition_clock_check",
@@ -259,13 +259,14 @@ class Lake:
             return None
         files = sorted(folder.glob("*.parquet"))
         with ExitStack() as stack:
-            held = [stack.enter_context(file.open("rb")) for file in files]
-            pinned = [f"/proc/self/fd/{handle.fileno()}" for handle in held]
-            if not self.clocks_hold(day, pinned):
+            held: list[IO[bytes]] = [stack.enter_context(file.open("rb")) for file in files]
+            if not self.clocks_hold(day, held):
                 self.rejected.add(day)
                 return None
+            for handle in held:
+                handle.seek(0)
             frame = (
-                pl.read_parquet(pinned, columns=["symbol", "t_ns", "o", "h", "l", "c", "v"])
+                pl.read_parquet(held, columns=["symbol", "t_ns", "o", "h", "l", "c", "v"])
                 .with_columns(pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase())
                 .filter(pl.col("symbol").is_in(symbols))
                 .filter(pl.col("t_ns") + MINUTE <= FIT_NS)

@@ -287,8 +287,8 @@ PRIMARY_FINISHED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # Replicate snapshot to separate physical drive C: secondary repository + integrity check + retention
 COPY_STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 nice -n 19 restic snapshots --json "$SNAPSHOT_ID" > "$WORK_TMP/source.json"
-# restic 0.18.1 reports saved vs skipped at verbosity two. Only the JSON
-# inventories can supply full ids. Unrecognized output proves neither action.
+# https://github.com/restic/restic/blob/7d0aa7f2e30546fba7c8f1c0bae4d6704e3d8423/cmd/restic/cmd_copy.go#L164
+# https://github.com/restic/restic/blob/9c88ff768f10c192dc6a87619a65a16374080e33/cmd/restic/cmd_copy.go#L361
 nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" copy -vv \
   --from-repo "$RESTIC_REPOSITORY" \
   --from-password-file "$RESTIC_PASSWORD_FILE" \
@@ -325,11 +325,11 @@ def copy_identity(work, source_id):
     rows = json.loads((work / "destination.json").read_bytes())
     ids = [row["id"] for row in rows if matches(row)]
     log = (work / "copy.log").read_text(errors="replace")
-    saved = re.findall(r"^snapshot ([0-9a-f]{8}) saved$", log, re.M)
+    saved = re.findall(r"^snapshot ([0-9a-f]{8}) saved(?:, copied from source snapshot ([0-9a-f]{8}))?$", log, re.M)
     skipped = re.findall(r"^skipping source snapshot ([0-9a-f]{8}), was already copied "
                          r"to snapshot [0-9a-f]{8}$", log, re.M)
     action = "unknown"
-    if len(saved) == 1 and not skipped:
+    if len(saved) == 1 and saved[0][1] in ("", source_id[:8]) and not skipped:
         action = "written"
     elif skipped == [source_id[:8]] and not saved:
         action = "reused"
@@ -338,7 +338,7 @@ def copy_identity(work, source_id):
         reason = "ambiguous" if ids else "missing"
     elif action == "reused":
         reason = "reused"
-    elif action != "written" or not ids[0].startswith(saved[0]):
+    elif action != "written" or not ids[0].startswith(saved[0][0]):
         reason = "copy_output_mismatch"
     return {"snapshot_id": None if reason else ids[0], "source_original": original,
             "copy_action": action, "snapshot_id_unproven_reason": reason}

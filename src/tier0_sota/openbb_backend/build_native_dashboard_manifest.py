@@ -182,7 +182,18 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
 
     state, docs = read_ticket_pack(MANIFEST_DIR / "tv_sota_pack")
     cloud = _as_dict(docs.get("tv_compounding_manifest", {}).get("tv_cloud_mcp_sync_summary"))
-    count = cloud.get("cloud_watchlist_symbol_count") if cloud.get("present") is True else None
+    cloud_count = (
+        cloud.get("cloud_watchlist_symbol_count") if cloud.get("present") is True else None
+    )
+    convergence = docs.get("tv_upstream_sota_convergence_manifest", {})
+    local_count = _as_dict(convergence.get("live_tv_pack_verification")).get(
+        "watchlist_active_symbol_count"
+    )
+    watchlist_summary = None
+    if type(cloud_count) is int and cloud_count >= 0:
+        watchlist_summary = f"cloud watchlist symbols={cloud_count}"
+    elif type(local_count) is int and local_count >= 0:
+        watchlist_summary = f"local watchlist symbols={local_count}"
 
     apps_path = Path(__file__).parent / "apps.json"
     obb_tabs = 6
@@ -317,9 +328,10 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "url": "https://mcp.tradingview.com/mcp",
             "http_status": None,
             "status": cloud.get("official_tv_mcp_status") or "UNKNOWN",
-            "reason": state["reason"] or ("MISSING_WATCHLIST_COUNT" if count is None else None),
+            "reason": state["reason"]
+            or ("MISSING_WATCHLIST_COUNT" if watchlist_summary is None else None),
             "primary_role": "Display-only Pine v6 cockpit, Supercharts Bar Replay & semi-auto alerts",  # noqa: E501
-            "counts_summary": f"watchlist symbols={count}" if count is not None else None,
+            "counts_summary": watchlist_summary,
             "upstream_engine": "TradingView Official Streamable HTTP OAuth 2.1 MCP + pinescript-mcp 0.7.7",  # noqa: E501
             "zero_custom_html_js": True,
         },

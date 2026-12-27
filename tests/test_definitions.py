@@ -408,7 +408,7 @@ def test_frontier_trigger_telemetry_mechanized_upstream_watches(
     xr = watches["xerj_rc_freshness"]
     assert xr["check_kind"] == "calendar_review_timer"
     assert xr["upstream"] == "xerj-org/xerj"
-    assert xr["pinned_version"] == "1.0.0-rc.105"
+    assert xr["pinned_version"] == "1.0.0-rc.107"
     assert xr["spdx_license"] == "Apache-2.0"
     assert xr["last_audited_utc"] == "2026-11-29"
     assert xr["cadence_days"] == 90

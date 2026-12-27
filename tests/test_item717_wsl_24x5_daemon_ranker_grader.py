@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -520,7 +520,17 @@ def test_det_pregate_priority1_traps_and_sec_debt_exemptions() -> None:
 
 
 def test_sip_grader_strict_causality_rth_clamp_edt_est_and_decimal_pf() -> None:
-    """Strict bar_ts > alert_ts, EDT/EST 16:00 RTH clamp, exact Decimal PF, right-censor."""
+    """Strict bar_ts > alert_ts, XNYS RTH clamp, exact Decimal PF, right-censor."""
+    for month, day in ((11, 27), (12, 24)):
+        stamp = datetime(2026, month, day, 17, 59, tzinfo=UTC)
+        assert compute_et_rth_close_utc(stamp) == datetime(2026, month, day, 18, tzinfo=UTC)
+    for invalid in (
+        datetime.min.replace(tzinfo=timezone(timedelta(hours=1))),
+        datetime.max.replace(tzinfo=UTC),
+    ):
+        with pytest.raises(ValueError, match="XNYS"):
+            compute_et_rth_close_utc(invalid)
+
     # EDT check: 2026-09-15 16:00 ET == 20:00 UTC
     edt_alert_ts = datetime(2026, 9, 15, 19, 50, 0, tzinfo=UTC)  # 15:50 EDT
     assert compute_et_rth_close_utc(edt_alert_ts) == datetime(2026, 9, 15, 20, 0, 0, tzinfo=UTC)
@@ -886,6 +896,8 @@ def test_systemd_user_units_pinned_and_wsl_native() -> None:
 
 def test_sip_grader_truncated_feed_right_censors_and_flags_shortfall() -> None:
     """P2-3: Truncated +1m feed populates +1m, right-censors +5m/+15m/+60m & flags shortfall."""
+    from tier0_sota.live import alert_after_manifest as aam
+
     alert_ts = datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC)  # 10:00 EST (well before 16:00 EST)
     alert = SipAlertEvent(
         case_id="trunc_1m_only",
@@ -961,6 +973,44 @@ def test_sip_grader_truncated_feed_right_censors_and_flags_shortfall() -> None:
     )
     assert early_outcomes[0].fwd_5m_bps is None
     assert "+5m" in early_outcomes[0].horizon_shortfall
+
+    # A missing closing bar cannot be replaced with the first post-close print.
+    eve = datetime(2026, 12, 24, 17, 59, tzinfo=UTC)
+    at_close = datetime(2026, 12, 24, 18, tzinfo=UTC)
+    eve_alert = alert.model_copy(update={"alert_ts_utc": eve})
+    late = SipBar(symbol="NVDA", bar_ts_utc=eve + timedelta(minutes=5), close=Decimal("101"))
+    (missing,), _ = grade_sip_forward_outcomes([eve_alert], [late], mode="prospective_paper")
+    assert missing.rth_clamped_5m and missing.fwd_5m_bps is None
+    assert missing.mfe_bps is None and missing.counterfactual_exit_reason == "NO_BARS"
+    closing = SipBar(symbol="NVDA", bar_ts_utc=at_close, close=Decimal("100.50"))
+    (clamped,), _ = grade_sip_forward_outcomes(
+        [eve_alert], [closing, late], mode="prospective_paper"
+    )
+    assert clamped.fwd_5m_bar_ts_utc == clamped.counterfactual_exit_ts_utc == at_close
+    assert clamped.fwd_1m_bps == clamped.fwd_5m_bps == clamped.fwd_15m_bps == Decimal("50")
+    assert clamped.fwd_60m_bps == clamped.fwd_eod_bps == Decimal("50")
+
+    # P1-11. The same five-minute window spans a regular session, early close and holiday.
+    # A measured flat return counts exactly as often as a nonzero return.
+    for price in (Decimal("101"), Decimal("100")):
+        counts = []
+        for day in (23, 24, 25):
+            at = datetime(2026, 12, day, 17, 59, tzinfo=UTC)
+            packet = _make_valid_packet_dict(
+                bar_ts_utc=at.isoformat(), filed_at_utc=(at - timedelta(minutes=5)).isoformat()
+            )
+            event = aam.AlertAfterEventInput(packet=packet, entry_price_ref=Decimal("100"))
+            bar = aam.AlertAfterBar(
+                symbol="NVDA", bar_ts_utc=datetime(2026, 12, day, 18, 4, tzinfo=UTC), close=price
+            )
+            doc = aam.build_alert_after_performance_manifest(
+                [event], [bar], mode="prospective_paper", generated_at_utc=at + timedelta(hours=1)
+            )
+            cohort = doc["cohort_summary"]
+            assert cohort["alerts_total"] == 1 and cohort["right_censored_count"] == 0
+            assert cohort["by_horizon"]["5m"]["n_graded"] == cohort["graded_count"]
+            counts.append(cohort["graded_count"])
+        assert tuple(counts) == (1, 0, 0)
 
 
 def test_durable_batch_grader_counts_real_duplicate_classifier_invocations(tmp_path: Path) -> None:
