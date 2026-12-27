@@ -466,6 +466,14 @@ def _replace_bytes(path: Path, data: bytes, *, deadline_ns: int | None = None) -
             temporary.unlink(missing_ok=True)
 
 
+_PUBLISHER_LEDGER_LOCKDOWN = (
+    "SET enable_external_access = false",
+    "SET autoload_known_extensions = false",
+    "SET autoinstall_known_extensions = false",
+    "SET lock_configuration = true",
+)
+
+
 @contextmanager
 def publisher_ledger(out: Path, state: Path) -> Generator[duckdb.DuckDBPyConnection]:
     """Serialize one publisher across output, private durable state, and reconciliation."""
@@ -488,6 +496,8 @@ def publisher_ledger(out: Path, state: Path) -> Generator[duckdb.DuckDBPyConnect
             str(database),
             config={"threads": 1, "temp_directory": str(state / "tv_publisher_ledger.duckdb.tmp")},
         ) as db:
+            for statement in _PUBLISHER_LEDGER_LOCKDOWN:
+                db.execute(statement)
             db.execute(LEDGER_SCHEMA)
             yield db
 
@@ -751,6 +761,8 @@ SNAPSHOT_NAME = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z")
 def _export_snapshot(
     db: duckdb.DuckDBPyConnection, state: Path, *, timeline: _Timeline | None = None
 ) -> None:
+    import pyarrow.parquet as pq
+
     snapshots = state / "snapshots"
     snapshots.mkdir(mode=0o700, exist_ok=True)
     if snapshots.is_symlink():
@@ -771,12 +783,19 @@ def _export_snapshot(
         tables = {}
         for table in LEDGER_TABLES:
             path = temp / (table + ".parquet")
-            relation = db.table(table)
-            relation.write_parquet(str(path))
+            # Only PyArrow opens the snapshot file. DuckDB stays locked throughout export.
+            rows = 0
+            with (
+                db.table(table).to_arrow_reader(batch_size=8192) as reader,
+                pq.ParquetWriter(path, reader.schema) as writer,
+            ):
+                for batch in reader:
+                    writer.write_batch(batch)
+                    rows += batch.num_rows
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 os.fsync(stream.fileno())
-            tables[table] = {"file": path.name, "rows": len(relation), "sha256": digest}
+            tables[table] = {"file": path.name, "rows": rows, "sha256": digest}
         latest = dict.fromkeys(OUTPUTS)
         latest.update(
             db.execute(
