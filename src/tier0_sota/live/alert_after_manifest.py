@@ -707,15 +707,18 @@ def build_alert_after_performance_manifest(
             if outcome.right_censored:
                 right_censored_count += 1
             else:
-                graded_count += 1
-                if outcome.fwd_1m_bps is not None:
-                    horizon_vals["1m"].append(outcome.fwd_1m_bps)
-                if outcome.fwd_5m_bps is not None:
-                    horizon_vals["5m"].append(outcome.fwd_5m_bps)
-                if outcome.fwd_15m_bps is not None:
-                    horizon_vals["15m"].append(outcome.fwd_15m_bps)
-                if outcome.fwd_60m_bps is not None:
-                    horizon_vals["60m"].append(outcome.fwd_60m_bps)
+                measured = False
+                for values, bps in (
+                    (horizon_vals["1m"], outcome.fwd_1m_bps),
+                    (horizon_vals["5m"], outcome.fwd_5m_bps),
+                    (horizon_vals["15m"], outcome.fwd_15m_bps),
+                    (horizon_vals["60m"], outcome.fwd_60m_bps),
+                ):
+                    if bps is not None:
+                        values.append(bps)
+                        measured = True
+                if measured:
+                    graded_count += 1
                 eval_ret = (
                     outcome.fwd_15m_bps if outcome.fwd_15m_bps is not None else outcome.fwd_5m_bps
                 )

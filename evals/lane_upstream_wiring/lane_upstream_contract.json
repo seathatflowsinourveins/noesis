@@ -358,7 +358,7 @@
         {
           "name": "ruff",
           "package": "ruff",
-          "pinned_version": "0.17.6",
+          "pinned_version": "0.17.8",
           "upstream_repo_url": "https://github.com/astral-sh/ruff",
           "upstream_map_layer": "L7",
           "parity_source": "uv_lock",
@@ -367,7 +367,7 @@
         {
           "name": "ty",
           "package": "ty",
-          "pinned_version": "1.2.0",
+          "pinned_version": "1.5.0",
           "upstream_repo_url": "https://github.com/astral-sh/ty",
           "upstream_map_layer": "L7",
           "parity_source": "uv_lock",
@@ -386,7 +386,7 @@
         {
           "name": "ast-grep",
           "package": "ast-grep-cli",
-          "pinned_version": "0.51.3",
+          "pinned_version": "0.51.4",
           "upstream_repo_url": "https://github.com/ast-grep/ast-grep",
           "upstream_map_layer": "L7",
           "parity_source": "uv_lock",
@@ -449,7 +449,7 @@
         {
           "name": "xerj",
           "package": "xerj",
-          "pinned_version": "1.0.0-rc.105",
+          "pinned_version": "1.0.0-rc.107",
           "upstream_repo_url": "https://github.com/xerj-org/xerj",
           "upstream_map_layer": "L9",
           "parity_source": "sota_manifest",
@@ -558,8 +558,8 @@
         {
           "name": "dbos",
           "package": "dbos",
-          "pinned_version": "3.7.0",
-          "upstream_repo_url": "https://pypi.org/project/dbos/3.7.0/",
+          "pinned_version": "3.9.0",
+          "upstream_repo_url": "https://pypi.org/project/dbos/3.9.0/",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
           "native_workflow": "Sole accepted Postgres/SQLite durable workflow engine (zero Temporal/Restate overlap)"
@@ -567,7 +567,7 @@
         {
           "name": "inspect-ai",
           "package": "inspect-ai",
-          "pinned_version": "0.3.297",
+          "pinned_version": "0.3.298",
           "upstream_repo_url": "https://github.com/UKGovernmentBEIS/inspect_ai",
           "upstream_map_layer": "L8",
           "parity_source": "uv_lock",
@@ -585,7 +585,7 @@
         {
           "name": "dspy",
           "package": "dspy",
-          "pinned_version": "3.5.0",
+          "pinned_version": "3.5.1",
           "upstream_repo_url": "https://github.com/stanfordnlp/dspy",
           "upstream_map_layer": "L8",
           "parity_source": "uv_lock",
@@ -603,7 +603,7 @@
         {
           "name": "opentelemetry-sdk",
           "package": "opentelemetry-sdk",
-          "pinned_version": "1.46.1",
+          "pinned_version": "1.46.2",
           "upstream_repo_url": "https://github.com/open-telemetry/opentelemetry-python",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
@@ -612,7 +612,7 @@
         {
           "name": "opentelemetry-semantic-conventions",
           "package": "opentelemetry-semantic-conventions",
-          "pinned_version": "0.67b1",
+          "pinned_version": "0.67b2",
           "upstream_repo_url": "https://github.com/open-telemetry/semantic-conventions-genai",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
@@ -621,7 +621,7 @@
         {
           "name": "mlflow",
           "package": "mlflow",
-          "pinned_version": "3.18.1",
+          "pinned_version": "3.18.2",
           "upstream_repo_url": "https://github.com/mlflow/mlflow",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
@@ -771,7 +771,7 @@
         {
           "name": "pandas-market-calendars",
           "package": "pandas-market-calendars",
-          "pinned_version": "5.7.0",
+          "pinned_version": "5.7.2",
           "upstream_repo_url": "https://github.com/rsheftel/pandas_market_calendars",
           "upstream_map_layer": "L1",
           "parity_source": "uv_lock",
@@ -868,7 +868,7 @@
         {
           "name": "skfolio",
           "package": "skfolio",
-          "pinned_version": "1.15.6",
+          "pinned_version": "1.17.11",
           "upstream_repo_url": "https://github.com/skfolio/skfolio",
           "upstream_map_layer": "L5",
           "parity_source": "uv_lock",
@@ -1052,7 +1052,7 @@
       "allowed_banked_api_pool_workloads": []
     },
     "tradingview_and_cockpit": {
-      "title": "TradingView Pine v6, Official TV MCP, FINOS/OpenBB Workspace & Local Reactive Cockpit",
+      "title": "TradingView Pine v6, FINOS/OpenBB Workspace & Local Reactive Cockpit",
       "kind": "cockpit",
       "upstream_map_layers": [
         "L10"
@@ -1083,15 +1083,6 @@
       ],
       "upstream_repos": [
         {
-          "name": "pinescript-mcp",
-          "package": "pinescript-mcp",
-          "pinned_version": "0.7.7",
-          "upstream_repo_url": "https://github.com/paulieb89/pinescript-mcp",
-          "upstream_map_layer": "L10",
-          "parity_source": "sota_manifest",
-          "native_workflow": "Pine Script v6 syntax validation paired with official https://mcp.tradingview.com/mcp OAuth 2.1 (zero CDP)"
-        },
-        {
           "name": "finos-workspace",
           "package": "finos-workspace",
           "pinned_version": "1.0.0",
@@ -1108,6 +1099,15 @@
           "upstream_map_layer": "L10",
           "parity_source": "sota_manifest",
           "native_workflow": "Stock aggrid-livegrid (ag-grid@2.3.0) WS delta stream & plotly-charts@2.5.0 declarative visualizations"
+        },
+        {
+          "name": "openbb-charting",
+          "package": "openbb-charting",
+          "pinned_version": "4.0.0",
+          "upstream_repo_url": "https://github.com/OpenBB-finance/OpenBB",
+          "upstream_map_layer": "L10",
+          "parity_source": "openbb_odp_lock",
+          "native_workflow": "Verify the OpenBB ODP charting extension against ops/openbb-odp/uv.lock"
         },
         {
           "name": "openbb-core",
@@ -1236,7 +1236,7 @@
         {
           "name": "zensical",
           "package": "zensical",
-          "pinned_version": "0.1.4",
+          "pinned_version": "0.1.7",
           "peer_wave26_version": "0.1.5",
           "upstream_repo_url": "https://github.com/zensical/zensical",
           "upstream_map_layer": "L6",
@@ -1255,7 +1255,7 @@
         {
           "name": "opa",
           "package": "opa",
-          "pinned_version": "1.23.0",
+          "pinned_version": "1.23.3",
           "upstream_repo_url": "https://github.com/open-policy-agent/opa",
           "upstream_map_layer": "L7",
           "parity_source": "mise_lock",

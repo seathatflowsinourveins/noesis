@@ -352,6 +352,26 @@ def _add_second_provider(doc: dict[str, Any]) -> None:
         (lambda d: d.update(prompts=["a {{packet_json}}", "b {{packet_json}}"]), "one inline"),
         (lambda d: d.update(tests=[{"vars": {"packet_json": "{}"}}]), "file:// reference"),
     ],
+    ids=[
+        "provider-config-api-key",
+        "provider-config-api-host",
+        "provider-config-api-base-url",
+        "provider-config-passthrough",
+        "provider-env-api-key",
+        "top-level-env-api-host",
+        "command-line-options-env-path",
+        "evaluate-options-max-concurrency",
+        "second-provider",
+        "provider-id-non-contract-google",
+        "provider-id-vertex",
+        "default-test-remove-assert",
+        "default-test-llm-rubric",
+        "default-test-assert-provider",
+        "default-test-options-provider",
+        "prompt-file-reference",
+        "multiple-inline-prompts",
+        "inline-tests-not-file-reference",
+    ],
 )
 def test_config_contract_refuses_everything_outside_it(
     funded_google_pool: Any, fake_promptfoo: Any, tmp_path: Path, mutate: Any, match: str

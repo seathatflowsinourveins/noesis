@@ -633,8 +633,66 @@ OrderAggregationStatus = Literal["DECIDED", "ABSTAIN_ORDER_UNSTABLE", "ABSTAIN_C
 DecisionVerdict = Literal["DECIDE_EARLY_IGNITION", "REJECT_CHASE_TRAP", "ABSTAIN_UNCERTAIN"]
 CalibratedRuntimeProfile = Literal["ollaya", "batch_invariant_kernel"]
 FirewallSourceKind = Literal["jev_official", "local_calibrated_runtime"]
-ConformalBackend = Literal["mapie_split_conformal", "stdlib_exact_split_conformal"]
+ConformalBackend = Literal[
+    "mapie_split_conformal", "mapie_exact_split_conformal", "stdlib_exact_split_conformal"
+]
 WeightEvidenceMode = Literal["artifact_path", "artifact_bytes", "claimed_digest"]
+
+
+# V1 seal membership is independent of model evolution. Canonical serialization sorts keys.
+# fmt: off
+_HISTORICAL_V1: Final[tuple[str, ...]] = (
+    "schema_version", "track", "window_start_utc", "window_end_utc", "label_horizon_seconds",
+    "allow_postwall_live", "n_observations", "n_positives", "empirical_base_rate",
+    "dataset_sha256",
+)
+_MODEL_V1: Final[tuple[str, ...]] = (
+    "schema_version", "track", "model_id", "window_start_utc", "window_end_utc",
+    "allow_postwall_live", "n_predictions", "empirical_model_base_rate", "predictions_sha256",
+)
+_PROBABILITY_V1: Final[tuple[str, ...]] = (
+    "schema_version", "prior_shifted", "identity_shift", "raw_p", "model_base_rate",
+    "historical_base_rate", "calibrated_p", "log_odds_shift", "source_id", "calibration_regime",
+    "base_rate_evidence_sha256", "model_base_rate_evidence_sha256",
+)
+_EV_V1: Final[tuple[str, ...]] = (
+    "schema_version", "paper_only", "live_execution_enabled", "order_eligible",
+    "semi_auto_confirmed", "win_payoff_bps", "loss_payoff_bps", "roundtrip_cost_bps",
+    "net_win_bps", "net_loss_bps", "gross_ev_bps", "net_ev_bps", "net_payoff_ratio_b",
+    "full_kelly_risk_fraction", "kelly_fraction_scale", "max_risk_fraction",
+    "max_notional_fraction", "bounded_risk_fraction", "bounded_notional_fraction",
+    "allow_unattested_shift", "edge_positive",
+)
+_CONFORMAL_V1: Final[tuple[str, ...]] = (
+    "schema_version", "track", "alpha", "target_coverage", "n_calibration",
+    "order_statistic_rank", "point_pred_bps", "conformal_quantile_bps", "lower_bps",
+    "upper_bps", "interval_width_bps", "decision_ts_utc", "allow_postwall_live",
+    "calibration_horizon_seconds", "calibration_window_start_utc", "calibration_window_end_utc",
+    "calibration_timestamps_sha256", "calibration_predictions_sha256",
+    "calibration_outcomes_sha256", "calibration_residuals_sha256",
+)
+_MEAN_EDGE_V1: Final[tuple[str, ...]] = (
+    "schema_version", "method", "track", "alpha", "component_alpha", "target_confidence",
+    "n_calibration", "empirical_win_rate", "mean_predicted_prob", "mean_prob_bias",
+    "prob_bias_radius", "mean_predicted_ev_bps", "mean_realized_edge_bps",
+    "cohort_realized_radius_bps", "cohort_realized_lcb_bps", "current_point_ev_bps",
+    "current_payoff_span_bps", "bias_adjusted_lcb_bps", "mean_edge_lcb_bps", "decision_ts_utc",
+    "allow_postwall_live", "calibration_horizon_seconds", "calibration_window_start_utc",
+    "calibration_window_end_utc", "calibration_rows_sha256",
+)
+_RECEIPT_V1: Final[tuple[str, ...]] = (
+    "schema_version", "paper_only", "live_execution_enabled", "order_eligible",
+    "semi_auto_confirmed", "mac_broker_ports", "risk_py_sha256", "symbol", "track", "direction",
+    "decision_ts_utc", "signal_ts_utc", "allow_postwall_live", "anonymization_salt",
+    "extra_roundtrip_cost_bps", "verdict", "verdict_reasons", "mtf_agreement",
+    "advisory_risk_fraction", "advisory_notional_fraction", "signal", "policy",
+    "historical_base_rate_evidence", "model_base_rate_evidence", "kv_decision_card",
+    "order_aggregation", "calibrated_probability", "calibrated_ev", "calibration_rows",
+    "mean_edge_bound", "conformal_interval", "context_metadata_allowlist",
+    "blind_audit_payload", "blind_audit_provenance_sha256", "tdm_firewall_receipt",
+    "weight_integrity_receipt",
+)
+# fmt: on
 
 
 # ---------------------------------------------------------------------------
@@ -1082,10 +1140,10 @@ def verify_historical_base_rate_evidence(
             raise PriorShiftCalibrationError(
                 f"empirical_base_rate mismatch: expected {expected_rate}, got {stored_rate}"
             )
-    payload = _extract_model_fields(
+    fields = _extract_model_fields(
         evidence, HistoricalBaseRateEvidence, exc_cls=PriorShiftCalibrationError
     )
-    payload.pop("evidence_sha256")
+    payload = {k: fields[k] for k in _HISTORICAL_V1}
     payload["empirical_base_rate"] = stored_rate
     expected_sha = canonical_sha256(payload)
     if not _safe_compare_digest(evidence.evidence_sha256, expected_sha):
@@ -1123,10 +1181,9 @@ def build_historical_base_rate_evidence(
         empirical_base_rate=empirical_rate,
         dataset_sha256=ds_sha,
     )
-    schema = HistoricalBaseRateEvidence.model_fields["schema_version"].default
-    return HistoricalBaseRateEvidence(
-        **fields, evidence_sha256=canonical_sha256(dict(schema_version=schema, **fields))
-    )
+    fields["schema_version"] = "tier0.historical-base-rate-evidence.v1"
+    digest = canonical_sha256({k: fields[k] for k in _HISTORICAL_V1})
+    return HistoricalBaseRateEvidence(**fields, evidence_sha256=digest)
 
 
 class ModelBaseRateEvidence(BaseModel):
@@ -1204,10 +1261,10 @@ def verify_model_base_rate_evidence(
         field_name="empirical_model_base_rate",
         max_sig_digits=50,
     )
-    payload = _extract_model_fields(
+    fields = _extract_model_fields(
         evidence, ModelBaseRateEvidence, exc_cls=PriorShiftCalibrationError
     )
-    payload.pop("evidence_sha256")
+    payload = {k: fields[k] for k in _MODEL_V1}
     payload["empirical_model_base_rate"] = rate
     expected_sha = canonical_sha256(payload)
     if not _safe_compare_digest(evidence.evidence_sha256, expected_sha):
@@ -1251,10 +1308,9 @@ def build_model_base_rate_evidence(
         empirical_model_base_rate=mean_p,
         predictions_sha256=preds_sha,
     )
-    schema = ModelBaseRateEvidence.model_fields["schema_version"].default
-    return ModelBaseRateEvidence(
-        **fields, evidence_sha256=canonical_sha256(dict(schema_version=schema, **fields))
-    )
+    fields["schema_version"] = "tier0.model-base-rate-evidence.v1"
+    digest = canonical_sha256({k: fields[k] for k in _MODEL_V1})
+    return ModelBaseRateEvidence(**fields, evidence_sha256=digest)
 
 
 def _compute_prior_shift_50d(
@@ -1311,8 +1367,7 @@ class CalibratedProbability(BaseModel):
 
 def _calibrated_prob_digest_payload(**fields: Any) -> dict[str, Any]:
     """The v1 seal binds nested evidence by digest only."""
-    excluded = {"calibration_receipt_sha256", "base_rate_evidence", "model_base_rate_evidence"}
-    return {k: fields[k] for k in CalibratedProbability.model_fields.keys() - excluded}
+    return {k: fields[k] for k in _PROBABILITY_V1}
 
 
 def _calibration_source(source_id: str, calibration_regime: str) -> tuple[str, str]:
@@ -1509,7 +1564,7 @@ def prior_shift_probability(
         ),
     )
     payload = _calibrated_prob_digest_payload(
-        schema_version=CalibratedProbability.model_fields["schema_version"].default, **fields
+        schema_version="tier0.calibrated-probability.v1", **fields
     )
     return CalibratedProbability(**fields, calibration_receipt_sha256=canonical_sha256(payload))
 
@@ -1708,13 +1763,8 @@ class CalibratedDecisionEv(BaseModel):
 
 
 def _ev_digest_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
-    """Keep v1 defaults and bind the nested calibration by its verified digest."""
-    excluded = {"calibrated_probability", "ev_receipt_sha256"}
-    payload = {
-        name: fields.get(name, field.default)
-        for name, field in CalibratedDecisionEv.model_fields.items()
-        if name not in excluded
-    }
+    """Bind the nested calibration by its verified digest."""
+    payload = {k: fields[k] for k in _EV_V1}
     probability = fields["calibrated_probability"]
     payload["calibration_receipt_sha256"] = probability.calibration_receipt_sha256
     return payload
@@ -1787,6 +1837,11 @@ def _compute_ev_values(
         edge_positive = net_ev_bps > _ZERO
 
     return {
+        "schema_version": "tier0.calibrated-decision-ev.v1",
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "order_eligible": False,
+        "semi_auto_confirmed": False,
         "calibrated_probability": calibrated_prob,
         "win_payoff_bps": win_payoff_bps,
         "loss_payoff_bps": loss_payoff_bps,
@@ -3988,14 +4043,7 @@ class SplitConformalInterval(BaseModel):
 
 
 def _conformal_seal_payload(ci: Mapping[str, Any]) -> dict[str, Any]:
-    excluded = {
-        "backend",
-        "mapie_version",
-        "mapie_cross_checked",
-        "interval_sha256",
-        "calibration_sorted_residuals_bps",
-    }
-    return {k: ci[k] for k in SplitConformalInterval.model_fields.keys() - excluded}
+    return {k: ci[k] for k in _CONFORMAL_V1}
 
 
 def _calibration_decimal(value: Any, name: str) -> Decimal:
@@ -4004,23 +4052,22 @@ def _calibration_decimal(value: Any, name: str) -> Decimal:
     )
 
 
-def _mapie_geometry(scores: tuple[Decimal, ...], point: Decimal, alpha: Decimal) -> dict[str, Any]:
-    """Apply MAPIE's finite-sample correction to ordinals so ties and Decimal digits survive."""
-    # MAPIE 1.6 exposes only float bounds through predict_interval. Use its own
-    # correction on one-based positions to recover the exact Decimal at that rank.
-    import mapie
-    from mapie.conformity_scores import AbsoluteConformityScore
+def _mapie_geometry(
+    scores: tuple[Decimal, ...], point: Decimal, alpha: Decimal
+) -> tuple[str, dict[str, Any]]:
+    """Use MAPIE 1.6's correction on ordinals to preserve ties and exact Decimal digits."""
+    try:
+        import mapie
+        from mapie.conformity_scores import AbsoluteConformityScore
+        from mapie.utils import _compute_regression_quantile
+    except ImportError as err:
+        raise JevDecisionEngineError(f"MAPIE interval component unavailable: {err}") from err
 
     version = getattr(mapie, "__version__", None)
-    if not isinstance(version, str) or not re.fullmatch(r"1\.6\.\d+", version):
+    if not isinstance(version, str) or not re.fullmatch(r"1\.6\.[0-9]+(?:\.post[0-9]+)?", version):
         raise JevDecisionEngineError(
             f"MAPIE >=1.6,<1.7 required, got {version!r}. Revalidate the private quantile API."
         )
-    try:
-        from mapie.utils import _compute_regression_quantile
-    except ImportError as err:
-        raise JevDecisionEngineError("MAPIE _compute_regression_quantile unavailable") from err
-
     with localcontext(_DEC_CTX):
         coverage = _ONE - alpha
         try:
@@ -4034,7 +4081,7 @@ def _mapie_geometry(scores: tuple[Decimal, ...], point: Decimal, alpha: Decimal)
         lo, hi = AbsoluteConformityScore().get_estimation_distribution(
             np.array(point), np.array([-q, q])
         )
-        return dict(
+        return version, dict(
             target_coverage=coverage,
             order_statistic_rank=rank,
             conformal_quantile_bps=q,
@@ -4059,16 +4106,15 @@ class _IdentityPointPredictor:
 
 def _mapie_attestation(
     preds: list[Decimal], outcomes: list[Decimal], coverage: Decimal, targets: tuple[Decimal, ...]
-) -> str | None:
+) -> bool:
     # The v1 backend records whether the regressor confirmed the exact Decimal seal.
     with localcontext(_DEC_CTX):
         if len(preds) <= max(_ONE / coverage, _ONE / (_ONE - coverage)):
-            return None
+            return False
     try:
-        from mapie import __version__
         from mapie.regression import SplitConformalRegressor
     except ImportError:
-        return None
+        return False
     except Exception as err:
         raise JevDecisionEngineError(f"MAPIE import failed unexpectedly: {err}") from err
     try:
@@ -4091,7 +4137,7 @@ def _mapie_attestation(
             ).any()
         ):
             raise ValueError("invalid or divergent MAPIE interval")
-        return __version__
+        return True
     except Exception as err:
         raise JevDecisionEngineError(f"MAPIE cross-check failed: {err}") from err
 
@@ -4172,11 +4218,14 @@ def verify_split_conformal_interval(
         )
         if len(scores) != ci.n_calibration or scores != tuple(sorted(scores)) or scores[0] < 0:
             raise ReceiptVerificationError("Invalid sorted calibration residuals")
-        geometry = _mapie_geometry(scores, ci.point_pred_bps, alpha)
+        _, geometry = _mapie_geometry(scores, ci.point_pred_bps, alpha)
     except ValueError as err:
         raise ReceiptVerificationError(str(err)) from err
-    is_mapie = ci.backend == "mapie_split_conformal"
-    if ci.mapie_cross_checked != is_mapie or (ci.mapie_version is not None) != is_mapie:
+    if (
+        ci.mapie_cross_checked != (ci.backend == "mapie_split_conformal")
+        or (ci.mapie_version is None) != (ci.backend == "stdlib_exact_split_conformal")
+        or (ci.mapie_version is not None and not ci.mapie_version.strip())
+    ):
         raise ReceiptVerificationError("Inconsistent MAPIE attestation fields")
     if forbid_zero_quantile and ci.conformal_quantile_bps == _ZERO:
         raise ReceiptVerificationError("Degenerate zero conformal quantile rejected")
@@ -4207,7 +4256,10 @@ def compute_split_conformal_interval(
     use_mapie: bool = True,
 ) -> SplitConformalInterval:
     """Seal the MAPIE interval. use_mapie controls the additional regression attestation."""
-    from mapie.conformity_scores import AbsoluteConformityScore
+    try:
+        from mapie.conformity_scores import AbsoluteConformityScore
+    except ImportError as err:
+        raise JevDecisionEngineError("MAPIE AbsoluteConformityScore unavailable") from err
 
     if type(use_mapie) is not bool or type(allow_zero_quantile) is not bool:
         raise JevDecisionEngineError("use_mapie and allow_zero_quantile must be strict bools")
@@ -4244,15 +4296,13 @@ def compute_split_conformal_interval(
             np.asarray(outcomes), np.asarray(preds)
         )
         scores = tuple(np.sort(np.abs(signed), kind="stable"))
-    geometry = _mapie_geometry(scores, point, level)
+    version, geometry = _mapie_geometry(scores, point, level)
     if not allow_zero_quantile and geometry["conformal_quantile_bps"] == _ZERO:
         raise JevDecisionEngineError("Degenerate zero conformal quantile rejected")
     # Older conservative regressors can return the next order statistic.
     k = geometry["order_statistic_rank"]
-    version = (
-        _mapie_attestation(preds, outcomes, geometry["target_coverage"], scores[k - 1 : k + 1])
-        if use_mapie
-        else None
+    checked = use_mapie and _mapie_attestation(
+        preds, outcomes, geometry["target_coverage"], scores[k - 1 : k + 1]
     )
     fields: dict[str, Any] = dict(
         schema_version="tier0.split-conformal-interval.v1",
@@ -4275,9 +4325,9 @@ def compute_split_conformal_interval(
         **fields,
         calibration_sorted_residuals_bps=scores,
         interval_sha256=canonical_sha256(_conformal_seal_payload(fields)),
-        backend="mapie_split_conformal" if version else "stdlib_exact_split_conformal",
+        backend="mapie_split_conformal" if checked else "mapie_exact_split_conformal",
         mapie_version=version,
-        mapie_cross_checked=version is not None,
+        mapie_cross_checked=checked,
     )
 
 
@@ -4383,7 +4433,7 @@ class MeanEdgeConfidenceBound(BaseModel):
 
 
 def _mean_edge_seal_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: fields[k] for k in MeanEdgeConfidenceBound.model_fields if k != "bound_sha256"}
+    return {k: fields[k] for k in _MEAN_EDGE_V1}
 
 
 def verify_mean_edge_confidence_bound(
@@ -5159,45 +5209,8 @@ class JevDecisionReceipt(BaseModel):
 
 
 def _receipt_seal_payload(receipt_fields: Mapping[str, Any]) -> dict[str, Any]:
-    """Seal EVERY receipt field including calibration rows, LCB, & conformal attestation."""
-    return {
-        "schema_version": receipt_fields["schema_version"],
-        "paper_only": receipt_fields["paper_only"],
-        "live_execution_enabled": receipt_fields["live_execution_enabled"],
-        "order_eligible": receipt_fields["order_eligible"],
-        "semi_auto_confirmed": receipt_fields["semi_auto_confirmed"],
-        "mac_broker_ports": receipt_fields["mac_broker_ports"],
-        "risk_py_sha256": receipt_fields["risk_py_sha256"],
-        "symbol": receipt_fields["symbol"],
-        "track": receipt_fields["track"],
-        "direction": receipt_fields["direction"],
-        "decision_ts_utc": receipt_fields["decision_ts_utc"],
-        "signal_ts_utc": receipt_fields["signal_ts_utc"],
-        "allow_postwall_live": receipt_fields["allow_postwall_live"],
-        "anonymization_salt": receipt_fields["anonymization_salt"],
-        "extra_roundtrip_cost_bps": receipt_fields["extra_roundtrip_cost_bps"],
-        "verdict": receipt_fields["verdict"],
-        "verdict_reasons": receipt_fields["verdict_reasons"],
-        "mtf_agreement": receipt_fields["mtf_agreement"],
-        "advisory_risk_fraction": receipt_fields["advisory_risk_fraction"],
-        "advisory_notional_fraction": receipt_fields["advisory_notional_fraction"],
-        "signal": receipt_fields["signal"],
-        "policy": receipt_fields["policy"],
-        "historical_base_rate_evidence": receipt_fields["historical_base_rate_evidence"],
-        "model_base_rate_evidence": receipt_fields["model_base_rate_evidence"],
-        "kv_decision_card": receipt_fields["kv_decision_card"],
-        "order_aggregation": receipt_fields["order_aggregation"],
-        "calibrated_probability": receipt_fields["calibrated_probability"],
-        "calibrated_ev": receipt_fields["calibrated_ev"],
-        "calibration_rows": receipt_fields["calibration_rows"],
-        "mean_edge_bound": receipt_fields["mean_edge_bound"],
-        "conformal_interval": receipt_fields["conformal_interval"],
-        "context_metadata_allowlist": receipt_fields["context_metadata_allowlist"],
-        "blind_audit_payload": receipt_fields["blind_audit_payload"],
-        "blind_audit_provenance_sha256": receipt_fields["blind_audit_provenance_sha256"],
-        "tdm_firewall_receipt": receipt_fields["tdm_firewall_receipt"],
-        "weight_integrity_receipt": receipt_fields["weight_integrity_receipt"],
-    }
+    """Bind the full conformal attestation and calibration rows in the outer receipt."""
+    return {name: receipt_fields[name] for name in _RECEIPT_V1}
 
 
 def _normalize_hmac_key(hmac_key: bytes | str) -> bytes:
@@ -5564,36 +5577,7 @@ def build_early_ignition_decision_card(
         receipt_hmac = hmac.new(key_bytes, receipt_sha.encode("utf-8"), hashlib.sha256).hexdigest()
 
     return JevDecisionReceipt(
-        risk_py_sha256=risk_sha,
-        symbol=signal.symbol,
-        track=signal.track,
-        direction=signal.direction,
-        decision_ts_utc=signal.decision_ts_utc,
-        signal_ts_utc=signal.signal_ts_utc,
-        allow_postwall_live=signal.allow_postwall_live,
-        anonymization_salt=cleaned_salt,
-        extra_roundtrip_cost_bps=extra_cost,
-        verdict=verdict,
-        verdict_reasons=verdict_reasons,
-        mtf_agreement=signal.mtf_agreement,
-        advisory_risk_fraction=advisory_risk,
-        advisory_notional_fraction=advisory_notional,
-        signal=signal,
-        policy=active_policy,
-        historical_base_rate_evidence=historical_base_rate_evidence,
-        model_base_rate_evidence=model_base_rate_evidence,
-        kv_decision_card=kv_card,
-        order_aggregation=order_agg,
-        calibrated_probability=calibrated_prob,
-        calibrated_ev=calibrated_ev,
-        calibration_rows=evaluated_cal["rows"],
-        mean_edge_bound=mean_edge_bound,
-        conformal_interval=conformal_interval,
-        context_metadata_allowlist=sorted_allowlist,
-        blind_audit_payload=blind_payload,
-        blind_audit_provenance_sha256=blind_provenance_sha,
-        tdm_firewall_receipt=firewall_receipt,
-        weight_integrity_receipt=weight_integrity_receipt,
+        **seal_fields,
         receipt_sha256=receipt_sha,
         receipt_hmac_sha256=receipt_hmac,
     )
@@ -5862,18 +5846,23 @@ def _verify_receipt_core(
         )
 
     ci = receipt.conformal_interval
-    rebound = compute_split_conformal_interval(
-        point_pred_bps=ci.point_pred_bps,
-        calibration_predictions_bps=evaluated_cal["aligned_preds"],
-        calibration_outcomes_bps=evaluated_cal["aligned_outcomes"],
-        calibration_timestamps_utc=evaluated_cal["start_utcs"],
-        decision_ts_utc=ci.decision_ts_utc,
-        alpha=ci.alpha,
-        calibration_horizon_seconds=cal_horizon,
-        track=ci.track,
-        allow_postwall_live=ci.allow_postwall_live,
-        use_mapie=False,
-    )
+    try:
+        rebound = compute_split_conformal_interval(
+            point_pred_bps=ci.point_pred_bps,
+            calibration_predictions_bps=evaluated_cal["aligned_preds"],
+            calibration_outcomes_bps=evaluated_cal["aligned_outcomes"],
+            calibration_timestamps_utc=evaluated_cal["start_utcs"],
+            decision_ts_utc=ci.decision_ts_utc,
+            alpha=ci.alpha,
+            calibration_horizon_seconds=cal_horizon,
+            track=ci.track,
+            allow_postwall_live=ci.allow_postwall_live,
+            use_mapie=False,
+        )
+    except (PitIntegrityError, ReceiptVerificationError):
+        raise
+    except JevDecisionEngineError as err:
+        raise ReceiptVerificationError(f"Invalid conformal calibration_rows: {err}") from err
     if not _safe_compare_digest(ci.interval_sha256, rebound.interval_sha256):
         raise ReceiptVerificationError(
             "SplitConformalInterval is not bound to sealed predictor calibration_rows"

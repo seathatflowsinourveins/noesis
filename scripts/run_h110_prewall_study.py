@@ -465,8 +465,8 @@ def _load_symbol_day_bundles(
             .select(["trade_date", "symbol", "raw_open", "prev_raw_close", "mean_20d_vol"])
             .collect()
         )
-        for td, sym, op, pc, m20v in base_df.iter_rows():
-            gap = abs((float(op) / max(float(pc or op), 1e-6)) - 1.0)
+        for td, sym, op, prev_close, m20v in base_df.iter_rows():
+            gap = abs((float(op) / max(float(prev_close or op), 1e-6)) - 1.0)
             base_by_date.setdefault(str(td), []).append((str(sym), float(m20v), gap))
 
     bundles: list[dict[str, Any]] = []

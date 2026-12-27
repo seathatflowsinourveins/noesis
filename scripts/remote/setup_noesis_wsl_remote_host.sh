@@ -2737,7 +2737,7 @@ run_root install -m 0644 "$SSH_SOCKET_TMP" "$SSH_SOCKET_DROPIN"
 run_root mkdir -p /run/sshd
 run_root /usr/sbin/sshd -t
 run_root systemctl daemon-reload
-if run_root systemctl list-unit-files ssh.socket 2>/dev/null | grep -q 'ssh\.socket'; then
+if run_root systemctl list-unit-files ssh.socket 2>/dev/null | grep 'ssh\.socket' >/dev/null; then
   run_root systemctl enable --now ssh.socket
   run_root systemctl restart ssh.socket
 else

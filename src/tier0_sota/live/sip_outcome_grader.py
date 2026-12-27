@@ -4,9 +4,8 @@ Enforces:
 - Strict causality: ONLY SIP bars with `bar_ts_utc > alert_ts_utc` (never `>=`) enter
   forward outcomes, MFE/MAE, counterfactual Rule-612 / 4-tier R-lock simulation, and
   alpha half-life; pre-alert bars in `[-5m, 0)` strictly feed the leakage baseline only.
-- `America/New_York` 16:00:00 RTH clamp per alert's ET trading date (handles both EDT/EST
-  automatically via `zoneinfo.ZoneInfo("America/New_York")`); bars after 16:00 ET or on
-  subsequent trading dates are strictly excluded.
+- XNYS regular-session close for the alert's Eastern date, including early closes.
+  Exclude post-close bars and all forward bars on non-session dates.
 - Full OHLCV + NBBO `spread_bps` bars (`open, high, low, close, volume, spread_bps`) with
   backward-compatible close-only construction.
 - Exact `Decimal` forward returns (`+1m/+5m/+15m/+60m/+EOD`), MFE/MAE bps & elapsed
@@ -26,12 +25,14 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
+from functools import lru_cache
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tier0_sota import risk as _risk
+from tier0_sota.discovery import get_xnys_calendar
 from tier0_sota.engine import (
     R_LOCK_TIER_PRESETS,
     compute_progressive_trailing_stop,
@@ -45,7 +46,6 @@ from tier0_sota.live.alert_pregate import (
 )
 
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
-RTH_CLOSE_HOUR: Final[int] = 16
 PREWALL_RIGHT_CENSOR_DATE: Final[date] = date(2026, 9, 24)
 HORIZON_BAR_SPACING_TOLERANCE: Final[timedelta] = timedelta(seconds=60)
 PRE_ALERT_LOOKBACK: Final[timedelta] = timedelta(minutes=5)
@@ -121,12 +121,25 @@ def assert_sip_timestamp_allowed(
     return utc_dt
 
 
+@lru_cache(maxsize=2048)
+def _xnys_close_utc(day: date) -> datetime:
+    """Bound the forward window by the actual close, or ET midnight on closed days."""
+    calendar = get_xnys_calendar()
+    if not calendar.first_session.date() <= day <= calendar.last_session.date():
+        raise ValueError(f"XNYS calendar does not cover {day}")
+    if not calendar.is_session(day):
+        # No timestamp on this Eastern date can precede the cutoff.
+        return datetime.combine(day, datetime.min.time(), NY_TZ).astimezone(UTC)
+    return calendar.session_close(day).to_pydatetime().astimezone(UTC)
+
+
 def compute_et_rth_close_utc(alert_ts_utc: datetime) -> datetime:
-    """Return the `16:00:00 America/New_York` RTH close UTC instant for `alert_ts_utc`'s ET day."""
-    utc_dt = _ensure_utc(alert_ts_utc, field_name="alert_ts_utc")
-    et_dt = utc_dt.astimezone(NY_TZ)
-    rth_close_et = datetime(et_dt.year, et_dt.month, et_dt.day, RTH_CLOSE_HOUR, 0, 0, tzinfo=NY_TZ)
-    return rth_close_et.astimezone(UTC)
+    """Return the XNYS grading cutoff for the alert's Eastern date in UTC."""
+    try:
+        stamp = _ensure_utc(alert_ts_utc, field_name="alert_ts_utc")
+        return _xnys_close_utc(stamp.astimezone(NY_TZ).date())
+    except OverflowError as exc:
+        raise ValueError("XNYS calendar timestamp out of supported bounds") from exc
 
 
 class SipAlertEvent(BaseModel):
@@ -545,7 +558,7 @@ def _select_causal_eod_bar(
     sorted_bar_ts: Sequence[datetime],
     sorted_bars: Sequence[SipBar],
 ) -> tuple[SipBar | None, bool, bool]:
-    """Select strictly causal bar reaching within 60s of `rth_close_utc` (16:00 ET) for +EOD."""
+    """Select a strictly causal bar within 60s of the XNYS close for +EOD."""
     if alert_ts_utc >= rth_close_utc:
         return None, True, True
 
@@ -793,7 +806,7 @@ def simulate_counterfactual_rule612_exit(
 
     if not stopped:
         last_bar = clamped_bars[-1]
-        # P1-5 + R8 #4: Effective observation cutoff MUST reach canonical 16:00 ET close before
+        # P1-5 + R8 #4: Effective observation cutoff MUST reach canonical XNYS close before
         # applying final-bar spacing tolerance (prevents 15:59:30 ET cutoff masquerading as EOD).
         if (
             eff_rth_close >= canonical_rth_close
@@ -806,7 +819,7 @@ def simulate_counterfactual_rule612_exit(
             exit_ts = last_bar.bar_ts_utc
             exit_bar = last_bar
         else:
-            # Feed truncated before 16:00 ET without triggering a stop: do NOT grade as EOD_CLOSE!
+            # A truncated feed without a stop cannot establish EOD_CLOSE.
             return CounterfactualRule612Exit(
                 rule612_initial_stop=initial_stop,
                 rule612_stopped_out=False,
@@ -910,7 +923,7 @@ def grade_sip_forward_outcomes(
     *,
     mode: PreGateMode = "prewall_pit",
 ) -> tuple[tuple[SipForwardOutcome, ...], SipCohortSummary]:
-    """Grade all alerts against SIP bars with strict causality, ET 16:00 clamp, and PIT seal."""
+    """Grade alerts against SIP bars with strict causality, XNYS close clamp, and PIT seal."""
     if mode not in ("prewall_pit", "prospective_paper"):
         raise ValueError(f"Unsupported SIP grader mode: {mode!r}")
 
@@ -1229,7 +1242,6 @@ __all__ = [
     "PREWALL_RIGHT_CENSOR_DATE",
     "PRE_ALERT_LOOKBACK",
     "RLockPresetName",
-    "RTH_CLOSE_HOUR",
     "SipAlertEvent",
     "SipBar",
     "SipCohortSummary",

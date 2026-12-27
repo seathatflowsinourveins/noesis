@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 58,
+    "total_adrs": 60,
     "counts_by_status": {
-      "accepted": 54,
+      "accepted": 56,
       "superseded": 4
     },
     "supersession_edges": [
@@ -254,7 +254,9 @@
         "ADR-0055",
         "ADR-0056",
         "ADR-0058",
-        "ADR-0060"
+        "ADR-0060",
+        "ADR-0061",
+        "ADR-0064"
       ],
       "L10": [
         "ADR-0001",
@@ -283,7 +285,9 @@
         "ADR-0057",
         "ADR-0058",
         "ADR-0059",
-        "ADR-0060"
+        "ADR-0060",
+        "ADR-0061",
+        "ADR-0064"
       ],
       "L11": [
         "ADR-0001",
@@ -397,7 +401,8 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0064"
       ],
       "L5": [
         "ADR-0001",
@@ -456,7 +461,8 @@
         "ADR-0057",
         "ADR-0058",
         "ADR-0059",
-        "ADR-0060"
+        "ADR-0060",
+        "ADR-0061"
       ],
       "L7": [
         "ADR-0001",
@@ -483,7 +489,9 @@
         "ADR-0057",
         "ADR-0058",
         "ADR-0059",
-        "ADR-0060"
+        "ADR-0060",
+        "ADR-0061",
+        "ADR-0064"
       ],
       "L8": [
         "ADR-0001",
@@ -499,7 +507,8 @@
         "ADR-0057",
         "ADR-0058",
         "ADR-0059",
-        "ADR-0060"
+        "ADR-0060",
+        "ADR-0061"
       ],
       "L9": [
         "ADR-0001",
@@ -526,12 +535,14 @@
         "ADR-0057",
         "ADR-0058",
         "ADR-0059",
-        "ADR-0060"
+        "ADR-0060",
+        "ADR-0061",
+        "ADR-0064"
       ]
     },
-    "fitness_bound_accepted_ratio": "54/54",
+    "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "658957e7890f357c2f360a3b9d123a470bf8ef093f67c86520fd6de1d4bd5f8e"
+    "corpus_sha256": "62cea5d14d21ea84e09714a6594c9cc5f4e191e47c5059f3b9e2df25a12fc385"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -846,7 +857,9 @@
         "docs/adr/ADR-0057.md",
         "docs/adr/ADR-0058.md",
         "docs/adr/ADR-0059.md",
-        "docs/adr/ADR-0060.md"
+        "docs/adr/ADR-0060.md",
+        "docs/adr/ADR-0061.md",
+        "docs/adr/ADR-0064.md"
       ]
     },
     "L7": {
@@ -1329,8 +1342,11 @@
     "docs/adr/ADR-0058.md",
     "docs/adr/ADR-0059.md",
     "docs/adr/ADR-0060.md",
+    "docs/adr/ADR-0061.md",
+    "docs/adr/ADR-0064.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
+    "docs/evidence/dec26_l11_3topic_convergence_manifest.v1.json",
     "docs/evidence/grand_reset_12topic_convergence_manifest.v1.json",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
     "docs/evidence/prewall-early-entry/evidence.json",

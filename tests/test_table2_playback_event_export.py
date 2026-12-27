@@ -1432,7 +1432,12 @@ def test_table2_suffix_case_parity_and_atomic_verified_reader(tmp_path: Path) ->
         pass
 
     # Original lowercase export remains completely intact and verifiable.
-    assert not upper.exists()
+    # A case-insensitive volume can resolve both spellings to the same directory entry.
+    assert [p.name for p in lower.parent.iterdir() if p.name.casefold() == lower.name] == [
+        lower.name
+    ]
+    if upper.exists():
+        assert upper.samefile(lower)
     df_fit, payload_fit = pb_builder.read_verified_table2_export(lower)
     assert payload_fit == fit.sidecar_payload
     assert df_fit.height == fit.row_count

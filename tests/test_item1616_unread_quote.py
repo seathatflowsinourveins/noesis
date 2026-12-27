@@ -6,6 +6,7 @@ import importlib.util
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -50,14 +51,21 @@ def _exits(root: Path, count: int = 1) -> tuple[Any, Any]:
 
 
 def _socket_get(session: requests.Session, reply: bytes, end: str) -> None:
-    """Send real bytes to http.client. Closing with the GET unread produces ECONNRESET."""
+    """Send real bytes to http.client, distinguishing an abortive TCP close from EOF."""
     getresponse = HTTPConnection.getresponse
-    client, server = socket.socketpair()
+    if end == "reset":
+        # An unread socketpair can produce plain EOF on macOS. Force a real TCP RST.
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            client = socket.create_connection(listener.getsockname(), timeout=1)
+            server, _ = listener.accept()
+    else:
+        client, server = socket.socketpair()
     with client, server:
 
         def receive(conn: Any) -> Any:
-            if end != "reset":
-                assert server.recv(4096).startswith(b"GET ")
+            assert server.recv(4096).startswith(b"GET ")
+            if end == "reset":
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             server.sendall(reply)
             if end != "stall":
                 server.close()
@@ -100,15 +108,17 @@ class _Data:
             reply = b"" if answer == "silence" else b"HTTP/1.1 403 Forbidden"
             _socket_get(self._session, reply, "stall")
         elif answer in ("refused", "connect-timeout"):
-            # Keep the ephemeral loopback port bound. On Linux a full accept queue
-            # leaves the second connect pending until the client's connect deadline.
             with socket.socket() as listener, socket.socket() as filler:
                 listener.bind(("127.0.0.1", 0))
                 address = listener.getsockname()
                 if answer == "connect-timeout":
-                    listener.listen(0)
+                    # Fill the accept queue. Darwin treats a zero backlog as the default.
+                    listener.listen(1 if sys.platform == "darwin" else 0)
                     filler.settimeout(1)
                     filler.connect(address)
+                elif sys.platform == "darwin":
+                    # A bound, non-listening port times out here instead of refusing.
+                    listener.close()
                 self._session.get(f"http://127.0.0.1:{address[1]}/", timeout=0.04)
         elif answer in ("timeout", "broken", 600):
             code = 600 if answer == 600 else 200
@@ -479,7 +489,7 @@ def main(tmp_path_factory: pytest.TempPathFactory) -> Any:
             "archive",
             "--format=zip",
             f"--output={archive}",
-            "121cdb30fdc742bfe6471451bf17fce501fdb38c:src/tier0_sota/live",
+            "f0a9119e0bb855c49d6fb9ffe502c548c233d900:src/tier0_sota/live",
             "paper_farm.py",
             "scanner.py",
             "runner.py",

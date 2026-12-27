@@ -860,9 +860,29 @@ def test_parallel_pytest_helper_dry_run_and_fail_closed_guards(tmp_path: Path) -
         assert ok_par.returncode == 0, ok_par.stderr
         par_plan = json.loads(ok_par.stdout)
         assert par_plan["mode"] == "parallel"
-        # An unprivileged process cannot lower its niceness, so only a start below 5 must succeed.
-        assert isinstance(par_plan["renice_applied"], bool)
-        assert par_plan["renice_applied"] or os.getpriority(os.PRIO_PROCESS, 0) >= 5
+        # Darwin can deny setpriority even for a child lowering its own priority.
+        # Check that capability in another short-lived shell, never on this test worker.
+        if sys.platform == "darwin":
+            can_renice = True
+            priority = subprocess.run(  # noqa: S603
+                [bash_bin, "-c", 'renice -n 5 "$$"'],
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fake_home)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if priority.returncode:
+                assert "setpriority" in priority.stderr
+                assert "WARN: renice -n 5 " in ok_par.stderr
+                assert "failed; continuing with inherited nice priority" in ok_par.stderr
+                can_renice = False
+            assert par_plan["renice_applied"] is can_renice
+            if can_renice:
+                assert "WARN: renice" not in ok_par.stderr
+        else:
+            # Only a start below 5 must succeed for an unprivileged process.
+            assert isinstance(par_plan["renice_applied"], bool)
+            assert par_plan["renice_applied"] or os.getpriority(os.PRIO_PROCESS, 0) >= 5
         assert 4 <= par_plan["workers"] <= 8
         assert "-n" in par_plan["argv"]
         assert str(par_plan["workers"]) in par_plan["argv"]
