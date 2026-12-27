@@ -48,7 +48,7 @@ def test_tv_console_supports_macos_pbcopy_pbpaste_and_alpaca_paper_1000() -> Non
 def test_justfile_tv_tickets_defaults_to_alpaca_paper_1000() -> None:
     """justfile tv-tickets defaults TIER0_ALPACA_RPM to 1000 on both unix and windows."""
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
-    # The console must not invoke the root recipe's network-capable fallback.
+    # The console adds the tick-chart guard to the three local pine-ci suites.
     console = (REPO_ROOT / "scripts" / "tv_console.sh").read_text(encoding="utf-8")
     pine_console = console.split("tv_pine_ci() {", 1)[1].split("\n}", 1)[0]
     powershell = (REPO_ROOT / "scripts/tv_console.ps1").read_text(encoding="utf-8")
@@ -58,6 +58,8 @@ def test_justfile_tv_tickets_defaults_to_alpaca_paper_1000() -> None:
     assert "uvx" not in pine_console
     assert "just pine-ci" not in pine_console
     pine_recipe = just_text.split("\npine-ci:\n", 1)[1].split("\n#", 1)[0]
+    assert "uvx" not in pine_recipe and "uvx" not in status
+    assert "just pine-ci" in status and "can download" not in status
     assert "tests/test_tv_pine_v6_and_bridge.py" in pine_recipe
     for suite in (
         "tests/test_tv_pine_v6_and_bridge.py",
