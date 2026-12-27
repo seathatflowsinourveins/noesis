@@ -9,6 +9,7 @@ explicitly exempting the in-memory post-wall negative control
 
 from __future__ import annotations
 
+import itertools
 import tempfile
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version as pkg_version
@@ -26,7 +27,7 @@ from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, ru
 from river.drift import ADWIN
 from tests import test_live_merit as tlm
 
-from tier0_sota import discovery
+from tier0_sota import discovery, research
 from tier0_sota.live import merit
 
 _PREWALL_START_DT = datetime(2026, 9, 15, 13, 30, 0, tzinfo=UTC)
@@ -262,6 +263,169 @@ def test_river_adwin_detects_step_shift_and_ignores_stationary() -> None:
     assert all(shock_reg[shock_ts[idx]] == -1 for idx in adwin_only_indices)
 
 
+def _causal_trades(
+    arm: str,
+    returns: np.ndarray,
+    *,
+    step_ns: int = 86_400_000_000_000,
+    label_ns: int = 900_000_000_000,
+) -> pl.DataFrame:
+    """One arm's decisions, the last of which closes well before the FIT window ends."""
+    last_ns = int(datetime(2026, 9, 24, 15, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+    ts = last_ns - step_ns * np.arange(returns.size, dtype=np.int64)[::-1]
+    return pl.DataFrame(
+        {
+            "strategy_id": [arm] * returns.size,
+            "decision_ts_ns": ts,
+            "label_end_ts_ns": ts + label_ns,
+            "return_1x": returns,
+            "return_2x": returns - 0.0004,
+        }
+    )
+
+
+def _assert_walk_forward_is_strictly_forward() -> None:
+    """Stage A: upstream WalkForward, purged by the label horizon, scores later returns only."""
+    end_ns = int(datetime(2026, 9, 25, 23, 59, 59, tzinfo=UTC).timestamp()) * 1_000_000_000
+    minute = 60_000_000_000
+    rng = np.random.default_rng(659)
+    steady = 0.010 + 0.002 * rng.standard_normal(200)
+
+    # Decisions every minute with 15-minute labels: 14 labels are still open at any decision.
+    dense = _causal_trades("a", steady, step_ns=minute, label_ns=15 * minute)
+    result = research.walk_forward_oos_validation(dense, window_end_ns=end_ns)
+    assert result["passed"] is True and result["purged_size"] == 14
+    assert result["forward_oos_evidence"] is True
+    assert result["train_size"] == 125 and result["n_oos_obs"] == 200 - 125 - 14
+    for earlier, later in zip(result["folds"], result["folds"][1:], strict=False):
+        assert earlier["test_min_decision_ns"] < later["test_min_decision_ns"]
+        assert earlier["n_train"] < later["n_train"]
+    for fold in result["folds"]:
+        assert fold["train_max_label_end_ns"] <= fold["test_min_decision_ns"]
+        assert fold["test_max_label_end_ns"] <= end_ns
+    # Row order carries no information: only the clocks do.
+    shuffled = dense.sample(fraction=1.0, shuffle=True, seed=1)
+    assert research.walk_forward_oos_validation(shuffled, window_end_ns=end_ns) == result
+
+    # The observation purge equals a direct count of open labels, also on irregular clocks.
+    base = dense["decision_ts_ns"][0]
+    irregular = np.sort(base + rng.integers(0, 10**12, size=150)).astype(np.int64)
+    for horizon in (1, minute, minute + 1, 40 * minute):
+        for clock in (dense["decision_ts_ns"].to_numpy(), irregular):
+            still_open = max(int(np.sum(clock[:s] + horizon > clock[s])) for s in range(clock.size))
+            assert research.label_horizon_purge_size(clock, horizon) == still_open
+
+    # An edge that has died is rejected although its pooled mean and symmetric CPCV mean pass.
+    decayed = np.where(np.arange(64) < 40, 0.02, -0.002)
+    dead = research.walk_forward_oos_validation(_causal_trades("a", decayed), window_end_ns=end_ns)
+    assert dead["passed"] is False and dead["oos_mean_bps"]["1x"] < 0.0
+    assert decayed.mean() > 0.0
+    symmetric = research.falsify_trade_returns(decayed, n_trials_total=1, pbo=0.0)
+    assert symmetric["gate_checks"]["3_cpcv_oos_positive"] is True
+    # Costs decide too, and thin or fully purged samples never pass.
+    thin_edge = _causal_trades("a", np.tile([0.0011, -0.0007], 32))
+    assert research.walk_forward_oos_validation(thin_edge, window_end_ns=end_ns)["passed"] is False
+    for frame in (
+        _causal_trades("a", steady[:47]),
+        _causal_trades("a", steady[:64], step_ns=minute, label_ns=600 * minute),
+    ):
+        short = research.walk_forward_oos_validation(frame, window_end_ns=end_ns)
+        assert short["passed"] is False and short["folds"] == []
+        assert short["forward_oos_evidence"] is False
+
+    # A label that resolves after the window would read sealed data.
+    last_label = dense["label_end_ts_ns"].max()
+    assert isinstance(last_label, int)
+    research.walk_forward_oos_validation(dense, window_end_ns=last_label)
+    with pytest.raises(ValueError, match="after the window"):
+        research.walk_forward_oos_validation(dense, window_end_ns=last_label - 1)
+    for broken in (
+        dense.with_columns(label_end_ts_ns=pl.col("decision_ts_ns")),
+        dense.with_columns(return_2x=pl.lit(float("nan"))),
+        dense.with_columns(decision_ts_ns=pl.lit(None, pl.Int64)),
+        dense.with_columns(pl.col("decision_ts_ns").cast(pl.Float64)),
+        dense.drop("label_end_ts_ns"),
+    ):
+        with pytest.raises(ValueError, match="[Cc]ausal trade"):
+            research.walk_forward_oos_validation(broken, window_end_ns=end_ns)
+
+
+def _assert_symmetric_cpcv_is_only_a_diagnostic() -> None:
+    """Stage B: 56 splits and 21 paths rank arms; exactly one split is chronological."""
+    end_ns = int(datetime(2026, 9, 25, 23, 59, 59, tzinfo=UTC).timestamp()) * 1_000_000_000
+    combos = list(itertools.combinations(range(8), 3))
+    forward = [c for c in combos if max(set(range(8)) - set(c)) < min(c)]
+    assert forward == [(5, 6, 7)]
+    accounting = research.cpcv_chronology_accounting()
+    assert accounting == {
+        "n_splits": len(combos),
+        "n_paths": 21,
+        "splits_without_prior_training": sum(0 in c for c in combos),
+        "paths_without_prior_training": 21,
+        "chronological_splits": 1,
+    }
+    assert (accounting["n_splits"], accounting["splits_without_prior_training"]) == (56, 21)
+
+    rng = np.random.default_rng(6590)
+    a, b = (mean + 0.004 * rng.standard_normal(90) for mean in (0.0010, 0.0008))
+    trades = pl.concat([_causal_trades("a", a), _causal_trades("b", b)])
+    result = research.symmetric_cpcv_selection_diagnostic(
+        trades, arms=["a", "b"], window_end_ns=end_ns
+    )
+    assert accounting.items() <= result.items()
+    assert result["forward_oos_evidence"] is False
+    assert result["independent_return_sequences"] == 1 and result["n_common_et_dates"] == 90
+    # Purge and embargo are measured on the real splits and are separate from each other.
+    assert (result["min_purge_rows"], result["min_embargo_rows"]) == (2, 2)
+    assert result["min_purge_ns"] > 0 and result["min_embargo_ns"] > 0
+    assert result["pbo"]["1x"] == research._compute_cpcv_pbo([a, b])
+
+    # Arms are compared on shared dates. Dropping early days of one arm shifts a positional stack.
+    gappy = pl.concat([_causal_trades("a", a), _causal_trades("b", b)[20:]])
+    aligned = research.symmetric_cpcv_selection_diagnostic(
+        gappy, arms=["a", "b"], window_end_ns=end_ns
+    )
+    assert (aligned["n_et_dates"], aligned["n_common_et_dates"]) == (90, 70)
+    assert aligned["pbo"]["1x"] == research._compute_cpcv_pbo([a[20:], b[20:]])
+    assert aligned["pbo"]["1x"] != research._compute_cpcv_pbo([a[:70], b[20:]])
+    assert research._compute_cpcv_pbo([a, b[20:]]) is None
+
+    # A missing arm, a lone arm, and too few shared dates leave PBO undefined, which fails.
+    for frame, arms in (
+        (trades, ["a", "b", "never_traded"]),
+        (_causal_trades("a", a), ["a"]),
+        (pl.concat([_causal_trades("a", a), _causal_trades("b", b)[43:]]), ["a", "b"]),
+    ):
+        undefined = research.symmetric_cpcv_selection_diagnostic(
+            frame, arms=arms, window_end_ns=end_ns
+        )
+        assert undefined["passed"] is False and undefined["pbo"] == {"1x": None, "2x": None}
+    with pytest.raises(ValueError, match="preregistered arms"):
+        research.symmetric_cpcv_selection_diagnostic(trades, arms=["a"], window_end_ns=end_ns)
+    # Putting one purged or embargoed row back into training is detected on the split itself.
+    day = 86_400_000_000_000
+    opens = np.arange(90, dtype=np.int64) * day
+    splits = list(research._cpcv().split(np.zeros((90, 1))))
+    assert len(splits) == 56
+    for index, (train, tests) in enumerate(splits):
+        block = np.concatenate(tests)
+        for row in {int(block.min()) - 1, int(block.max()) + 4} & set(range(90)):
+            assert row not in train
+            leaky = [*splits]
+            leaky[index] = (np.union1d(train, [row]), tests)
+            with pytest.raises(ValueError, match="overlaps a test label or its embargo"):
+                research._cpcv_separation(leaky, opens, opens + 1)
+    # Two purged dates cannot separate labels that stay open for four days.
+    with pytest.raises(ValueError, match="overlaps a test label"):
+        research.symmetric_cpcv_selection_diagnostic(
+            trades.filter(pl.col("decision_ts_ns") < end_ns - 5 * 86_400_000_000_000).with_columns(
+                label_end_ts_ns=pl.col("decision_ts_ns") + 4 * 86_400_000_000_000
+            ),
+            arms=["a", "b"],
+            window_end_ns=end_ns,
+        )
+
+
 def test_compute_causal_market_regime_prefix_non_lookahead() -> None:
     k = 80
     full_df = _build_regime_bars_with_late_crash(k=k, extra=40)
@@ -278,6 +442,9 @@ def test_compute_causal_market_regime_prefix_non_lookahead() -> None:
     # Liveness: the late crash actually drives bear/crash (-1) regimes after index k.
     post_crash_regs = [val for ts, val in reg_full.items() if ts > cutoff_t_close_ns]
     assert -1 in post_crash_regs
+
+    _assert_walk_forward_is_strictly_forward()
+    _assert_symmetric_cpcv_is_only_a_diagnostic()
 
 
 # --- 3. skchange (PELT, MovingWindow, CAPA) -------------------------------------------------------
