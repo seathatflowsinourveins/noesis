@@ -4915,7 +4915,7 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
     script_body = textwrap.dedent(just_text[start:end])
     agent = (REPO_ROOT / ".claude/agents/tv-pine-specialist.md").read_text(encoding="utf-8")
     denied = yaml.safe_load(agent.split("---", 2)[1])["disallowedTools"].split(", ")
-    assert denied[0] == "Agent" and len(denied[1:]) == 10
+    assert denied[0] == "Agent" and len(denied[1:]) == len(set(denied[1:])) == 15
 
     script_file = tmp_path / "win_claude_lane.py"
     script_file.write_text(script_body, encoding="utf-8")

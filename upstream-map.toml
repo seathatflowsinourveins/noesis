@@ -88,13 +88,13 @@ spdx_license_firewall = [
 ]
 tv_ecosystem_firewall = [
   { repo = "tradingview/charting_library", license = "Proprietary-Commercial", reason = "Proprietary TradingView Advanced Charts license (non-OSI; examples repo MIT glue only); use tradingview/lightweight-charts Apache-2.0" },
-  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Non-OSI source-available Pine v6 transpiler banning commercial/fund/prop-firm use; use MIT paulieb89/pinescript-mcp==0.7.7 + official https://mcp.tradingview.com/mcp" },
+  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Non-OSI source-available Pine v6 transpiler banning commercial/fund/prop-firm use" },
   { repo = "daviddme/TradingView-Unified-MCP", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo with undocumented TradingView scraping" },
   { repo = "FerroxLabs/tvcontrol", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo using banned CDP browser control" },
   { repo = "LuxAlgo/PineTS", license = "AGPL-3.0", reason = "AGPL-3.0 network-viral runtime overlapping NautilusTrader v2 and lightweight-charts" },
   { repo = "TreborNamor/TradingView-Machine-Learning-GUI", license = "MIT", reason = "Unofficial TradingView WebSocket scraping and banned ta-lib dependency; use alpacahq/alpaca-py + ml4t-engineer" },
-  { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Non-standard Modified MIT attribution license fails strict SPDX OSI gate; use official https://mcp.tradingview.com/mcp, strict MIT paulieb89/pinescript-mcp, or reference-only trugurpala/pinescriptv6" },
-  { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "GitHub reports NOASSERTION license (fails strict SPDX OSI firewall) and unpublished on PyPI/npm; use official https://mcp.tradingview.com/mcp or strict MIT paulieb89/pinescript-mcp" },
+  { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Non-standard Modified MIT attribution license fails strict SPDX OSI gate" },
+  { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "GitHub reports NOASSERTION license (fails strict SPDX OSI firewall) and unpublished on PyPI/npm" },
   { repo = "tradingview-pine-seeds/docs", license = "Platform-ToU-Deprecated", reason = "Suspended by TradingView for new repos and EOD daily-only; unsuitable for 24/5 intraday extreme movers" },
   { repo = "brian-the-dev/python-tradingview-ta", license = "MIT", reason = "Unofficial TradingView scanner scraping violating ToU; use alpacahq/alpaca-py" },
   { repo = "shner-elmo/TradingView-Screener", license = "MIT", reason = "Unofficial TradingView scanner API scraping violating ToU; use alpacahq/alpaca-py" },
@@ -102,6 +102,11 @@ tv_ecosystem_firewall = [
   { repo = "Mathieu2301/TradingView-API", license = "ISC", reason = "Undocumented TradingView WebSocket/page scraping violating ToU" },
   { repo = "mnwato/tradingview-scraper", license = "MIT", reason = "Undocumented TradingView web scraping violating ToU" },
   { repo = "atilaahmettaner/tradingview-mcp", license = "MIT", reason = "Unofficial TradingView MCP relying on banned CDP (:9223) or undocumented scraping" },
+  { repo = "atilaahmettaner/tradingmcp", license = "MIT", reason = "Renamed tradingview-mcp with unofficial scraping and CDP (:9223) lineage" },
+  { repo = "AnalyzerREST/python-tradingview-ta", license = "MIT", reason = "Archived unofficial TradingView scanner scraper" },
+  { repo = "paulieb89/pinescript-mcp (runtime-server==0.7.7)", license = "MIT", reason = "Retired server with pinned mcp==1.26.0, fastmcp==3.3.0 and starlette==0.52.1. Only the static MIT PINE_V6_FUNCTIONS_JSON in tests/tv_pack_fixtures.py is retained (ADR-0027)." },
+  { repo = "PyneSys/pynecore", license = "Apache-2.0", reason = "Proprietary cloud compiler dependency and overlap with the NautilusTrader single-engine contract" },
+  { repo = "pricealerts.tradingview.com", license = "Platform-ToU", reason = "No private cookie-authenticated alert mutation or webhook-to-order relay" },
   { repo = "louisnw01/lightweight-charts-python", license = "MIT", reason = "Desktop WebView/PyQt wrapper overlapping hosted L10 FINOS/OpenBB + tradingview/lightweight-charts v5" },
   { repo = "proprietary-tv-webhook-relays", license = "Proprietary-SaaS", reason = "External cloud relays (TradersPost/3Commas/CrossTrade/PickMyTrade/Autoview) violate SPDX OSI, loopback-only & semi_auto_confirmed=false" },
 ]
@@ -657,7 +662,7 @@ why = "Pydantic validates the display and preview contracts. DuckDB transactions
 how = "integrate"
 upstream = "pydantic"
 adr = "ADR-0027"
-secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
+secondary_upstreams = ["nautilus_trader", "finos-workspace-plugins"]
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
 # Item 1435, 2026-12-20 UTC. Removed TV SIP capture, turning-point manifests,
@@ -1665,11 +1670,11 @@ why = "Focused 482-LOC operational wrapper over official OSI restic backup CLI a
 
 [files."scripts/tv_console.sh"]
 how = "integrate"
-upstream = "pinescript-mcp"
+upstream = "pydantic"
 adr = "ADR-0038"
-secondary_upstreams = ["pydantic", "shellcheck"]
+secondary_upstreams = ["shellcheck"]
 feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 sync & Order Preset cards"
-why = "Operator CLI wrapping tier0_sota.tv.tickets and admitted TradingView/pinescript-mcp display contracts (zero CDP, semi_auto_confirmed=false)."
+why = "Delegates ticket validation and local display contracts to tier0_sota.tv.tickets and Pydantic (zero CDP, semi_auto_confirmed=false)."
 
 [self_invention_debt_register]
 ratchet_cap = 6
@@ -1765,9 +1770,9 @@ alpacahq_excluded = ["alpacahq/alpaca-trade-api-python (archived)", "alpacahq/py
 nautechsystems_active_admitted = ["nautechsystems/nautilus_trader (LGPL-3.0, 2.0.0rc10)"]
 nautechsystems_watches = ["nautechsystems/nautilus_agents (LGPL-3.0, off hot path)", "nautechsystems/nautilus_engineering (LGPL-3.0)"]
 nautechsystems_excluded = ["nautechsystems/nautilus_ibapi (archived)", "nautechsystems/nautilus_experiments (archived)"]
-tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "https://mcp.tradingview.com/mcp (official OAuth 2.1, zero CDP)", "paulieb89/pinescript-mcp (MIT, 0.7.7)", "TradingView/ta/10", "TradingView/ta/14", "TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP"]
+tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "TradingView/ta/10", "TradingView/ta/14", "TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP"]
 pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0, optional isolated dev only)"]
 tradingview_study_references = ["longsurf-ai/openchart (MIT, lightweight-charts v5 architecture reference)", "TradingSignalBot/tradingview-strategies (MIT, modular Pine v6 library pattern)"]
 pinecoders_excluded = ["pinecoders/pine-utils (GPL-3.0)", "pinecoders/tradingview-pinescript-indicators (GPL-3.0)", "pinecoders/pinescript-cheatsheet (GPL-3.0)", "pinecoders/pine-script-mode (GPL-2.0)", "pinecoders/vim-pine-script (GPL-2.0)", "pinecoders/sublime-pine (GPL-3.0)", "pinecoders/pine-script-syntax-highlighting (archived NOASSERTION)", "pinecoders/pynecore (L3 single-engine overlap)"]
-off_repo_paper_plugins = ["tradingview-sota-mcp", "alpaca-sota-mcp"]
+off_repo_paper_plugins = ["alpaca-sota-mcp"]
 repo_mcp_parity_preserved = "4-stdio-MCP (codebase-memory, edgartools, nautilus-engine, xerj) across all 6 repo configs (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .pi/mcp.json)"
