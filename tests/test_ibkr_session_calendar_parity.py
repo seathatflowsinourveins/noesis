@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -33,9 +34,81 @@ _CI_HYPOTHESIS_SETTINGS = settings(
     suppress_health_check=[HealthCheck.too_slow],
 )
 
+_REAL_SESSION_DAY = engine._session_day
+_REAL_NYSE_ROWS = engine._nyse_extended_hours_rows
+
 
 def _et_to_utc(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
     return datetime(year, month, day, hour, minute, tzinfo=NY_TZ).astimezone(UTC)
+
+
+@pytest.fixture
+def fresh_calendar_caches() -> Iterator[None]:
+    """Reset engine session/NYSE calendar caches around fault-injection tests."""
+
+    def _clear() -> None:
+        _REAL_SESSION_DAY.cache_clear()
+        _REAL_NYSE_ROWS.cache_clear()
+
+    _clear()
+    yield
+    _clear()
+
+
+def _arm_filled_short_adapter(
+    work_dir: Path,
+    *,
+    client_id: int,
+    account_suffix: str,
+    entry_utc: datetime,
+    cid: str,
+) -> tuple[IbkrPaperAdapter, _StubIbkrTransport, dict[str, object]]:
+    """Build an isolated IBKR paper adapter with a filled EARLY short and armed synthetic stop."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    adapter = IbkrPaperAdapter(work_dir, port=4002, client_id=client_id)
+    transport = _StubIbkrTransport()
+    adapter.attach_native_submitter(
+        account_id=_du_test_account(account_suffix), transport=transport
+    )
+    assert adapter.submitter is not None
+    adapter.write_status(
+        gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=entry_utc
+    )
+    adapter.submitter.early_permission_verified = True
+    adapter.submitter.synthetic_supervisor_armed = True
+    assert adapter.submitter.heartbeat_synthetic_supervisor(now_utc=entry_utc) is not None
+
+    entry = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="EARLY",
+        now_utc=entry_utc,
+        client_order_id=cid,
+    )
+    assert entry["admitted"] is True
+    assert entry["session"] == "EARLY"
+    assert entry["venue"] == "EARLY"
+    assert entry["omit_outside_rth"] is True
+
+    transport.executions.append(
+        {
+            "exec_id": f"EXEC-{cid}",
+            "client_order_id": cid,
+            "venue_order_id": entry["broker_order_id"],
+            "symbol": "NVDA",
+            "side": "SHORT",
+            "filled_qty": entry["qty"],
+            "fill_price": 140.0,
+            "session": "EARLY",
+            "exec_time_utc": entry_utc.isoformat(),
+        }
+    )
+    transport.positions.append({"symbol": "NVDA", "qty": -entry["qty"]})
+    adapter.reconcile_broker_state(now_utc=entry_utc)
+    assert adapter.submitter.enforceable_managed_covered_shares == entry["qty"]
+    assert adapter.submitter.unprotected_shares_count == 0
+    return adapter, transport, entry
 
 
 @pytest.mark.parametrize(
@@ -64,20 +137,28 @@ def _et_to_utc(year: int, month: int, day: int, hour: int, minute: int) -> datet
         ((2026, 1, 18, 18, 30), "CLOSED"),
         ((2026, 1, 18, 20, 30), "CLOSED"),
         ((2026, 1, 18, 21, 30), "CLOSED"),
-        # MLK Day full holiday (Mon Jan 19, 2026) -> closed until 20:00 ET opening for Tue Jan 20
+        # MLK Day 2026 & 2027 (IBKR FAQ 377201257: EARLY opens 18:00 ET when Tue is open)
         ((2026, 1, 19, 1, 30), "CLOSED"),
         ((2026, 1, 19, 10, 30), "CLOSED"),
-        ((2026, 1, 19, 19, 59), "CLOSED"),
+        ((2026, 1, 19, 17, 59), "CLOSED"),
+        ((2026, 1, 19, 18, 0), "EARLY"),
+        ((2026, 1, 19, 18, 30), "EARLY"),
+        ((2026, 1, 19, 19, 59), "EARLY"),
         ((2026, 1, 19, 20, 30), "EARLY"),
         ((2026, 1, 19, 21, 30), "OVERNIGHT"),
+        ((2027, 1, 18, 17, 59), "CLOSED"),
+        ((2027, 1, 18, 18, 30), "EARLY"),
+        ((2027, 1, 18, 21, 0), "OVERNIGHT"),
         # Thanksgiving Eve (Wed Nov 25, 2026): evening closed because Thu Nov 26 is Thanksgiving
         ((2026, 11, 25, 19, 59), "AFTER_HOURS"),
         ((2026, 11, 25, 20, 0), "CLOSED"),
         ((2026, 11, 25, 21, 30), "CLOSED"),
-        # Thanksgiving Day (Thu Nov 26, 2026): closed all day, opens 20:00 ET for Black Friday
+        # Thanksgiving Day (Thu Nov 26, 2026): FAQ 377201257 EARLY opens 18:00 ET for Black Friday
         ((2026, 11, 26, 1, 0), "CLOSED"),
         ((2026, 11, 26, 12, 0), "CLOSED"),
-        ((2026, 11, 26, 19, 59), "CLOSED"),
+        ((2026, 11, 26, 17, 59), "CLOSED"),
+        ((2026, 11, 26, 18, 0), "EARLY"),
+        ((2026, 11, 26, 19, 59), "EARLY"),
         ((2026, 11, 26, 20, 30), "EARLY"),
         ((2026, 11, 26, 21, 30), "OVERNIGHT"),
         # Black Friday early close (Fri Nov 27, 2026): RTH ends 13:00 ET, AH ends 17:00 ET
@@ -95,10 +176,11 @@ def _et_to_utc(year: int, month: int, day: int, hour: int, minute: int) -> datet
         ((2026, 12, 24, 17, 0), "CLOSED"),
         ((2026, 12, 24, 20, 30), "CLOSED"),
         ((2026, 12, 24, 21, 30), "CLOSED"),
-        # Christmas Day full holiday (Fri Dec 25, 2026): closed all 24h
+        # Christmas Day full holiday (Fri Dec 25, 2026): next day Sat -> closed all 24h incl. 18:00
         ((2026, 12, 25, 1, 0), "CLOSED"),
         ((2026, 12, 25, 10, 30), "CLOSED"),
         ((2026, 12, 25, 15, 0), "CLOSED"),
+        ((2026, 12, 25, 18, 30), "CLOSED"),
         ((2026, 12, 25, 20, 30), "CLOSED"),
         ((2026, 12, 25, 22, 0), "CLOSED"),
     ],
@@ -123,17 +205,25 @@ def _et_to_utc(year: int, month: int, day: int, hour: int, minute: int) -> datet
         "holiday-eve-sun-1830-closed-before-mlk",
         "holiday-eve-sun-2030-closed-before-mlk",
         "holiday-eve-sun-2130-closed-before-mlk",
-        "mlk-holiday-0130-closed",
-        "mlk-holiday-1030-closed",
-        "mlk-holiday-1959-closed",
-        "mlk-holiday-2030-early-for-tue",
-        "mlk-holiday-2130-overnight-for-tue",
+        "mlk-2026-0130-closed",
+        "mlk-2026-1030-closed",
+        "mlk-2026-1759-closed",
+        "mlk-2026-1800-early-faq377201257",
+        "mlk-2026-1830-early-faq377201257",
+        "mlk-2026-1959-early-faq377201257",
+        "mlk-2026-2030-early-for-tue",
+        "mlk-2026-2130-overnight-for-tue",
+        "mlk-2027-1759-closed",
+        "mlk-2027-1830-early-faq377201257",
+        "mlk-2027-2100-overnight-for-tue",
         "thanksgiving-eve-1959-afterhours",
         "thanksgiving-eve-2000-closed",
         "thanksgiving-eve-2130-closed",
         "thanksgiving-0100-closed",
         "thanksgiving-1200-closed",
-        "thanksgiving-1959-closed",
+        "thanksgiving-1759-closed",
+        "thanksgiving-1800-early-faq377201257",
+        "thanksgiving-1959-early-faq377201257",
         "thanksgiving-2030-early-for-black-friday",
         "thanksgiving-2130-overnight-for-black-friday",
         "black-friday-0200-overnight",
@@ -152,6 +242,7 @@ def _et_to_utc(year: int, month: int, day: int, hour: int, minute: int) -> datet
         "xmas-day-0100-closed",
         "xmas-day-1030-closed",
         "xmas-day-1500-closed",
+        "xmas-day-1830-closed",
         "xmas-day-2030-closed",
         "xmas-day-2200-closed",
     ],
@@ -189,15 +280,16 @@ def test_ibkr_session_holidays_and_early_closes_gated_by_xnys(
 )
 @example(day_offset=357, minute_of_day=13 * 60)  # Dec 24, 2026 13:00 ET early close
 @example(day_offset=358, minute_of_day=10 * 60)  # Dec 25, 2026 10:00 ET Christmas holiday
-@example(day_offset=329, minute_of_day=12 * 60)  # Nov 26, 2026 12:00 ET Thanksgiving holiday
+@example(day_offset=329, minute_of_day=18 * 60)  # Nov 26, 2026 18:00 ET Thanksgiving EARLY open
 @example(day_offset=330, minute_of_day=17 * 60)  # Nov 27, 2026 17:00 ET Black Friday AH close
 @example(day_offset=17, minute_of_day=20 * 60 + 30)  # Sun Jan 18, 2026 20:30 ET before MLK Day
+@example(day_offset=18, minute_of_day=18 * 60 + 30)  # Mon Jan 19, 2026 18:30 ET MLK EARLY open
 @example(day_offset=340, minute_of_day=3 * 60 + 55)  # Mon Dec 7, 2026 03:55 ET closed pause
 def test_ibkr_session_hypothesis_ci_calendar_and_pause_invariants(
     day_offset: int,
     minute_of_day: int,
 ) -> None:
-    """Deterministic Hypothesis CI invariant check against XNYS across full 2026 calendar."""
+    """Deterministic Hypothesis CI invariant check against XNYS + FAQ 377201257 across 2026."""
     ny_day = date(2026, 1, 1) + timedelta(days=day_offset)
     et_dt = datetime(
         ny_day.year, ny_day.month, ny_day.day, minute_of_day // 60, minute_of_day % 60, tzinfo=NY_TZ
@@ -220,14 +312,16 @@ def test_ibkr_session_hypothesis_ci_calendar_and_pause_invariants(
         assert label == ("OVERNIGHT" if today_is_session else "CLOSED")
         return
 
-    # 3. Evening EARLY/OVERNIGHT opens ONLY if tomorrow is an XNYS session (no holiday jump).
-    if ny_day.weekday() == 6 and minute_of_day >= 18 * 60:
-        if not next_is_session:
-            assert label == "CLOSED"
-        else:
-            assert label == ("EARLY" if minute_of_day < 21 * 60 else "OVERNIGHT")
-        return
-    if ny_day.weekday() in (0, 1, 2, 3) and minute_of_day >= 20 * 60:
+    # 3. Evening EARLY/OVERNIGHT opens ONLY if tomorrow is an XNYS session (no holiday jump):
+    #    Sunday & Mon-Thu US holidays open EARLY at 18:00 ET (FAQ 377201257); open Mon-Thu at 20:00.
+    is_sun_ev = ny_day.weekday() == 6 and minute_of_day >= 18 * 60
+    is_hol_ev = (
+        ny_day.weekday() in (0, 1, 2, 3) and not today_is_session and minute_of_day >= 18 * 60
+    )
+    is_open_wk_ev = (
+        ny_day.weekday() in (0, 1, 2, 3) and today_is_session and minute_of_day >= 20 * 60
+    )
+    if is_sun_ev or is_hol_ev or is_open_wk_ev:
         if not next_is_session:
             assert label == "CLOSED"
         else:
@@ -256,84 +350,139 @@ def test_ibkr_session_hypothesis_ci_calendar_and_pause_invariants(
     assert classify_ibkr_session_et(label, now_utc=utc_dt) == label
 
 
+def test_ibkr_calendar_fallback_out_of_range_and_exception_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_calendar_caches: None,
+) -> None:
+    """P1-3: Calendar fallback, OSError, out-of-range dates & exceptions fail closed everywhere."""
+    # 1. Mocked _nyse_extended_hours_rows raising OSError on Dec 24, 2026 17:30 ET must NOT
+    #    fall back to AFTER_HOURS (20:00 ET) — it MUST fail closed to CLOSED and clear coverage.
+    dec24_1730_utc = _et_to_utc(2026, 12, 24, 17, 30)
+    entry_utc = _et_to_utc(2026, 12, 23, 20, 30)  # Wed Dec 23 20:30 ET -> EARLY for Dec 24
+    adapter_oserr, _t1, entry1 = _arm_filled_short_adapter(
+        tmp_path / "oserr_fallback",
+        client_id=211,
+        account_suffix="7711223",
+        entry_utc=entry_utc,
+        cid="cid-cal-oserr-entry",
+    )
+    assert adapter_oserr.submitter is not None
+
+    def _raise_oserror() -> None:
+        raise OSError("simulated nyse schedule unavailable")
+
+    monkeypatch.setattr(engine, "_nyse_extended_hours_rows", _raise_oserror)
+    _REAL_SESSION_DAY.cache_clear()
+    assert engine.session_calendar_consistency(date(2026, 12, 24))["source"] == "fallback"
+    assert _classify_active_ibkr_session_at_et(dec24_1730_utc) == "CLOSED"
+    assert (
+        resolve_ibkr_session_order_contract("AFTER_HOURS", now_utc=dec24_1730_utc).admitted is False
+    )
+
+    breach_px1 = Decimal(str(entry1["stop_price"])) + Decimal("0.50")
+    oserr_exit = adapter_oserr.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=breach_px1,
+        session=None,
+        now_utc=dec24_1730_utc,
+        client_order_id="cid-cal-oserr-exit",
+    )
+    assert oserr_exit["admitted"] is False
+    assert oserr_exit["triggered"] is True
+    assert oserr_exit["synthetic_exit_route_verified"] is False
+    assert adapter_oserr.submitter._is_synthetic_exit_route_verified_locked(dec24_1730_utc) is False
+    assert adapter_oserr.submitter.enforceable_managed_covered_shares == 0
+    assert adapter_oserr.submitter.unprotected_shares_count == entry1["qty"]
+
+    # 2. Restore real upstream calendar; out-of-range Dec 24, 2027 (past XNYS last_session
+    #    2027-12-23) reports source == "fallback" and MUST fail closed across all daytime/night.
+    monkeypatch.undo()
+    _REAL_SESSION_DAY.cache_clear()
+    _REAL_NYSE_ROWS.cache_clear()
+    out_of_range_day = ec.get_calendar("XNYS").last_session.date() + timedelta(days=1)
+    assert out_of_range_day <= date(2027, 12, 24)
+    assert (
+        engine.session_calendar_consistency(date(2027, 12, 24))["reason"]
+        == "exchange_calendars_out_of_range"
+    )
+    for hh, mm in ((2, 0), (10, 30), (17, 30), (21, 30)):
+        oor_utc = _et_to_utc(2027, 12, 24, hh, mm)
+        assert _classify_active_ibkr_session_at_et(oor_utc) == "CLOSED"
+        assert resolve_ibkr_session_order_contract("RTH", now_utc=oor_utc).admitted is False
+
+    oor_utc_exit = _et_to_utc(2027, 12, 24, 10, 30)
+    adapter_oor, _t2, entry2 = _arm_filled_short_adapter(
+        tmp_path / "oor_fallback",
+        client_id=212,
+        account_suffix="7711224",
+        entry_utc=_et_to_utc(2026, 12, 7, 20, 30),
+        cid="cid-cal-oor-entry",
+    )
+    assert adapter_oor.submitter is not None
+    oor_exit = adapter_oor.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=Decimal(str(entry2["stop_price"])) + Decimal("0.50"),
+        session=None,
+        now_utc=oor_utc_exit,
+        client_order_id="cid-cal-oor-exit",
+    )
+    assert oor_exit["admitted"] is False
+    assert oor_exit["triggered"] is True
+    assert oor_exit["synthetic_exit_route_verified"] is False
+    assert adapter_oor.submitter._is_synthetic_exit_route_verified_locked(oor_utc_exit) is False
+    assert adapter_oor.submitter.enforceable_managed_covered_shares == 0
+    assert adapter_oor.submitter.unprotected_shares_count == entry2["qty"]
+
+    # 3. Direct calendar exception inside session_calendar_consistency fails closed cleanly.
+    adapter_exc, _t3, entry3 = _arm_filled_short_adapter(
+        tmp_path / "calendar_exc",
+        client_id=213,
+        account_suffix="7711225",
+        entry_utc=_et_to_utc(2026, 12, 7, 20, 30),
+        cid="cid-cal-exc-entry",
+    )
+    assert adapter_exc.submitter is not None
+    later_ovn_utc = _et_to_utc(2026, 12, 7, 21, 15)
+
+    def _boom(_day: date) -> dict[str, object]:
+        raise RuntimeError("simulated calendar fault")
+
+    monkeypatch.setattr(engine, "session_calendar_consistency", _boom)
+    assert _classify_active_ibkr_session_at_et(later_ovn_utc) == "CLOSED"
+    exc_exit = adapter_exc.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=Decimal(str(entry3["stop_price"])) + Decimal("0.50"),
+        session=None,
+        now_utc=later_ovn_utc,
+        client_order_id="cid-cal-exc-exit",
+    )
+    assert exc_exit["admitted"] is False
+    assert exc_exit["triggered"] is True
+    assert exc_exit["synthetic_exit_route_verified"] is False
+    assert adapter_exc.submitter._is_synthetic_exit_route_verified_locked(later_ovn_utc) is False
+    assert adapter_exc.submitter.enforceable_managed_covered_shares == 0
+    assert adapter_exc.submitter.unprotected_shares_count == entry3["qty"]
+
+
 def test_ibkr_early_to_overnight_stop_rollover_and_rule612_subpenny_rejection(
     tmp_path: Path,
 ) -> None:
-    """Verify EARLY -> OVERNIGHT stop rollover, Christmas refusal, and P2-1 sub-penny >= $1.00."""
-    # 1. Synthetic stop armed in EARLY rolls cleanly into OVERNIGHT SMART, fails closed on Dec 25.
-    thu_early_utc = _et_to_utc(2026, 11, 26, 20, 30)  # Thanksgiving eve for Black Friday -> EARLY
-    thu_ovn_utc = _et_to_utc(2026, 11, 26, 21, 15)  # OVERNIGHT SMART for Black Friday
-    fri_pause_utc = _et_to_utc(2026, 11, 27, 3, 55)  # 03:50-04:00 ET CLOSED pause
-    xmas_utc = _et_to_utc(2026, 12, 25, 11, 0)  # Christmas holiday CLOSED
-
-    adapter = IbkrPaperAdapter(tmp_path, port=4002, client_id=203)
-    transport = _StubIbkrTransport()
-    adapter.attach_native_submitter(account_id=_du_test_account("8877665"), transport=transport)
-    assert adapter.submitter is not None
-    adapter.write_status(
-        gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=thu_early_utc
+    """Verify independent chronological EARLY->OVERNIGHT rollover, refusals & P2-1 Rule 612."""
+    # Scenario A (chronological): Thanksgiving 18:30 ET EARLY (FAQ 377201257) -> 21:15 ET OVERNIGHT.
+    thu_early_utc = _et_to_utc(2026, 11, 26, 18, 30)
+    thu_ovn_utc = _et_to_utc(2026, 11, 26, 21, 15)
+    adapter_roll, _t_roll, entry_roll = _arm_filled_short_adapter(
+        tmp_path / "scenario_rollover",
+        client_id=203,
+        account_suffix="8877665",
+        entry_utc=thu_early_utc,
+        cid="cid-cal-early-roll",
     )
-    adapter.submitter.early_permission_verified = True
-    adapter.submitter.synthetic_supervisor_armed = True
-    assert adapter.submitter.heartbeat_synthetic_supervisor(now_utc=thu_early_utc) is not None
-
-    entry = adapter.submit_guarded_entry(
+    assert adapter_roll.submitter is not None
+    rolled = adapter_roll.trigger_synthetic_protective_exit(
         symbol="NVDA",
-        side="SHORT",
-        ref_price=Decimal("140.00"),
-        session="EARLY",
-        now_utc=thu_early_utc,
-        client_order_id="cid-cal-early-entry",
-    )
-    assert entry["admitted"] is True
-    assert entry["session"] == "EARLY"
-    assert entry["venue"] == "EARLY"
-    assert entry["omit_outside_rth"] is True
-
-    transport.executions.append(
-        {
-            "exec_id": "EXEC-CAL-1",
-            "client_order_id": "cid-cal-early-entry",
-            "venue_order_id": entry["broker_order_id"],
-            "symbol": "NVDA",
-            "side": "SHORT",
-            "filled_qty": entry["qty"],
-            "fill_price": 140.0,
-            "session": "EARLY",
-            "exec_time_utc": thu_early_utc.isoformat(),
-        }
-    )
-    transport.positions.append({"symbol": "NVDA", "qty": -entry["qty"]})
-    adapter.reconcile_broker_state(now_utc=thu_early_utc)
-
-    breach_px = Decimal(str(entry["stop_price"])) + Decimal("0.50")
-
-    # Closed pause (03:55 ET) fails closed.
-    pause_exit = adapter.trigger_synthetic_protective_exit(
-        symbol="NVDA",
-        mark_price=breach_px,
-        session=None,
-        now_utc=fri_pause_utc,
-        client_order_id="cid-cal-pause-refused",
-    )
-    assert pause_exit["admitted"] is False
-    assert pause_exit["triggered"] is True
-
-    # Christmas Day full holiday fails closed.
-    xmas_exit = adapter.trigger_synthetic_protective_exit(
-        symbol="NVDA",
-        mark_price=breach_px,
-        session=None,
-        now_utc=xmas_utc,
-        client_order_id="cid-cal-xmas-refused",
-    )
-    assert xmas_exit["admitted"] is False
-    assert xmas_exit["triggered"] is True
-
-    # Rollover to OVERNIGHT (21:15 ET) routes to SMART + outsideRth=True.
-    rolled = adapter.trigger_synthetic_protective_exit(
-        symbol="NVDA",
-        mark_price=breach_px,
+        mark_price=Decimal(str(entry_roll["stop_price"])) + Decimal("0.50"),
         session=None,
         now_utc=thu_ovn_utc,
         client_order_id="cid-cal-ovn-rollover",
@@ -343,9 +492,58 @@ def test_ibkr_early_to_overnight_stop_rollover_and_rule612_subpenny_rejection(
     assert rolled["venue"] == "SMART"
     assert rolled["outside_rth"] is True
     assert rolled["omit_outside_rth"] is False
+    assert rolled["synthetic_exit_route_verified"] is True
     assert rolled["unprotected_shares_count"] == 0
 
-    # 2. P2-1 aligned to paper_farm.py:3995-4008: sub-penny >= $1.00 bid & off-grid price checks.
+    # Scenario B (independent, chronological): EARLY -> 03:55 ET closed transition pause refusal.
+    fri_pause_utc = _et_to_utc(2026, 11, 27, 3, 55)
+    adapter_pause, _t_pause, entry_pause = _arm_filled_short_adapter(
+        tmp_path / "scenario_pause",
+        client_id=204,
+        account_suffix="8877666",
+        entry_utc=_et_to_utc(2026, 11, 26, 20, 30),
+        cid="cid-cal-pause-entry",
+    )
+    assert adapter_pause.submitter is not None
+    pause_exit = adapter_pause.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=Decimal(str(entry_pause["stop_price"])) + Decimal("0.50"),
+        session=None,
+        now_utc=fri_pause_utc,
+        client_order_id="cid-cal-pause-refused",
+    )
+    assert pause_exit["admitted"] is False
+    assert pause_exit["triggered"] is True
+    assert pause_exit["synthetic_exit_route_verified"] is False
+    assert adapter_pause.submitter._is_synthetic_exit_route_verified_locked(fri_pause_utc) is False
+    assert adapter_pause.submitter.enforceable_managed_covered_shares == 0
+    assert adapter_pause.submitter.unprotected_shares_count == entry_pause["qty"]
+
+    # Scenario C (independent, chronological): Wed Dec 23 EARLY -> Fri Dec 25 Christmas refusal.
+    xmas_utc = _et_to_utc(2026, 12, 25, 11, 0)
+    adapter_xmas, _t_xmas, entry_xmas = _arm_filled_short_adapter(
+        tmp_path / "scenario_xmas",
+        client_id=205,
+        account_suffix="8877667",
+        entry_utc=_et_to_utc(2026, 12, 23, 20, 30),
+        cid="cid-cal-xmas-entry",
+    )
+    assert adapter_xmas.submitter is not None
+    xmas_exit = adapter_xmas.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=Decimal(str(entry_xmas["stop_price"])) + Decimal("0.50"),
+        session=None,
+        now_utc=xmas_utc,
+        client_order_id="cid-cal-xmas-refused",
+    )
+    assert xmas_exit["admitted"] is False
+    assert xmas_exit["triggered"] is True
+    assert xmas_exit["synthetic_exit_route_verified"] is False
+    assert adapter_xmas.submitter._is_synthetic_exit_route_verified_locked(xmas_utc) is False
+    assert adapter_xmas.submitter.enforceable_managed_covered_shares == 0
+    assert adapter_xmas.submitter.unprotected_shares_count == entry_xmas["qty"]
+
+    # P2-1 aligned to paper_farm.py:3995-4008: sub-penny >= $1.00 bid & off-grid price checks.
     subpenny_bid_101 = evaluate_pretrade_ssr_short_entry(
         symbol="NVDA",
         side="SHORT",
@@ -401,7 +599,6 @@ def test_hypothesis_ci_subpenny_ge_one_dollar_rule612_rejection(
 ) -> None:
     """Off-grid sub-penny orders >= $1.00 reject; sub-penny bids require +$0.02 uptick."""
     off_grid_px = Decimal(whole_dollars) + Decimal(sub_cents) / Decimal("10000")
-    # Skip exact $0.01 multiples (only test strictly sub-penny prices >= $1.00).
     if (off_grid_px % Decimal("0.01")) != Decimal("0"):
         res_off = evaluate_pretrade_ssr_short_entry(
             symbol="TEST",
@@ -415,7 +612,6 @@ def test_hypothesis_ci_subpenny_ge_one_dollar_rule612_rejection(
         assert res_off.repriced_price is not None
         assert (res_off.repriced_price % Decimal("0.01")) == Decimal("0")
 
-        # Sub-penny bid >= $1.00 (e.g. 1.0001) rejects +$0.01 (1.01) and requires ceil(bid+$0.01).
         plus_one_cent = Decimal(whole_dollars) + Decimal("0.01")
         res_bid = evaluate_pretrade_ssr_short_entry(
             symbol="TEST",
