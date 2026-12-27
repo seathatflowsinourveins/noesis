@@ -161,7 +161,7 @@ def _assert_review_md_sections(markdown_text: str, risk_sha: str) -> None:
         (
             "5. Zero Self-Invention",
             (
-                "30/30",
+                "31/31",
                 "ast-grep",
                 "0` custom repository runtime hooks",
                 "TradingView Display-Only Boundary",

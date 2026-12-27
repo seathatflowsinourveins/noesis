@@ -3516,9 +3516,14 @@ def build_1000rpm_lossless_workflow_manifest(
         "early_movers_summary": movers_summary,
     }
 
-    if any(
-        value is None for key, value in tier2_state.items() if key.endswith(("_count", "_total"))
-    ):
+    # Local pack completeness is independent of a TradingView cloud observation.
+    required_counts = (
+        "tickets_count",
+        "ready_tickets_count",
+        "staged_presets_total",
+        "coordination_ready_count",
+    )
+    if any(tier2_state[key] is None for key in required_counts):
         tier2_state["reason"] = state["reason"] or "MISSING_TV_FIGURES"
 
     raw_legs = live_promo.get("legs") if isinstance(live_promo, Mapping) else None

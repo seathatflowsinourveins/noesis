@@ -50,7 +50,11 @@ class _QuoteDataClient:
     def get_stock_latest_quote(self, req: Any) -> dict[str, SimpleNamespace]:
         sym = str(req.symbol_or_symbols).upper()
         bid, ask = self.quotes[sym]
-        return {sym: SimpleNamespace(bid_price=bid, ask_price=ask, timestamp=self.now_utc)}
+        return {
+            sym: SimpleNamespace(
+                bid_price=bid, ask_price=ask, bid_size=1, ask_size=1, timestamp=self.now_utc
+            )
+        }
 
     def get_stock_quotes(self, req: Any) -> SimpleNamespace:
         self.hist_calls += 1

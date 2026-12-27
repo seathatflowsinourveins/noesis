@@ -1365,19 +1365,11 @@ def test_isolated_cli_recipes_pin_versions_and_guards() -> None:
         assert not missing, f"{os_name} agent-scan must clear {sorted(missing)} before scanning"
         assert text.index(clear_marker[os_name]) < text.index(f"--from {scan_pin} ")
 
-    tv_ps1 = (REPO_ROOT / "scripts" / "tv_console.ps1").read_text(encoding="utf-8")
-    hints = re.findall(r"uvx --from (\S+)", tv_ps1)
-    pine_pin = frontier["paulieb89/pinescript-mcp"]["pypi"]
-    assert hints == [pine_pin]
-    assert all(EXACT_PYPI_PIN_RE.fullmatch(hint) for hint in hints)
-
-    tickets_py = (REPO_ROOT / "src" / "tier0_sota" / "tv" / "tickets.py").read_text(
-        encoding="utf-8"
-    )
-    ticket_pine_hints = re.findall(r"uvx --from (\S+)", tickets_py)
-    assert ticket_pine_hints and all(hint == pine_pin for hint in ticket_pine_hints), (
-        f"Unpinned pinescript-mcp uvx invocation in tickets.py: {ticket_pine_hints}"
-    )
+    # Pine checks use the embedded catalog. Neither operator surface should launch uvx.
+    for path in ("scripts/tv_console.ps1", "src/tier0_sota/tv/tickets.py"):
+        text = (REPO_ROOT / path).read_text(encoding="utf-8")
+        assert "just pine-ci" in text
+        assert "uvx --from" not in text, path
 
     crosshair_py = (REPO_ROOT / "evals" / "symbolic_risk_crosshair.py").read_text(encoding="utf-8")
     crosshair_hints = re.findall(r"uvx --from (\S+)", crosshair_py)
@@ -4060,7 +4052,7 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     # omitted so zero unlisted or process-level keys can ever enter the container environment.
     # Pin pull_policy: never so cold hosts skip registry pull and build locally from Dockerfile,
     # while warm hosts reuse the cached local tag. Release Ops owns Dockerfile rebuilds.
-    assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1c"
+    assert svc.get("image") == "tier0-sota-ibkr-paper:10.54.1b"
     assert svc.get("pull_policy") == "never"
     assert svc.get("pull_policy") not in {None, "build", "always", "missing"}
     assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
@@ -4111,8 +4103,8 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         "GATEWAY_OR_TWS": "gateway",
         "IBC_COMMAND": "gateway",
         "HOME": "/home/ibgateway",
-        "IB_GATEWAY_VERSION": "10.53.1c",
-        "TWS_MAJOR_VRSN": "10.53.1c",
+        "IB_GATEWAY_VERSION": "10.54.1b",
+        "TWS_MAJOR_VRSN": "10.54.1b",
         "IBC_PATH": "/home/ibgateway/ibc",
         "IBC_INI": "/home/ibgateway/ibc/config.ini",
         "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
@@ -4276,8 +4268,8 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
     df_text = df_bytes.decode("utf-8")
 
     expected_base = (
-        "ghcr.io/gnzsnz/ib-gateway:10.53.1c"
-        "@sha256:d87c79dc1232803d409c65cb74da5c5696928d18bd95bad80598fbe6b86aa323"
+        "ghcr.io/gnzsnz/ib-gateway:10.54.1b"
+        "@sha256:f06d8f2d2ae13b869fe3797fbecb4b79aa0f628969e1480e406da5d4f4484cc5"
     )
     non_comment_lines = [
         line.strip()
@@ -4328,8 +4320,8 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         "GATEWAY_OR_TWS": "gateway",
         "IBC_COMMAND": "gateway",
         "HOME": "/home/ibgateway",
-        "IB_GATEWAY_VERSION": "10.53.1c",
-        "TWS_MAJOR_VRSN": "10.53.1c",
+        "IB_GATEWAY_VERSION": "10.54.1b",
+        "TWS_MAJOR_VRSN": "10.54.1b",
         "IBC_PATH": "/home/ibgateway/ibc",
         "IBC_INI": "/home/ibgateway/ibc/config.ini",
         "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
@@ -4390,7 +4382,7 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         svc_doc = rendered_doc["services"]["ibkr-paper"]
         assert "env_file" not in svc_doc
         assert svc_doc.get("pull_policy") == "never"
-        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1c"
+        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.54.1b"
         assert svc_doc.get("build", {}).get("dockerfile") == "Dockerfile.ibkr-paper"
         rendered_env = svc_doc["environment"]
         assert set(rendered_env.keys()) == allowed_env_keys, (
@@ -4876,7 +4868,8 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
     assert ("https", "www.tradingview.com", "/chart/", "") in needed_urls
     assert ("https", "app.alpaca.markets", "/", "") in needed_urls
     assert ("http", "localhost:11420", "/", "") not in needed_urls
-    assert "/mcp" in res_needed.stdout
+    assert "open Pine Editor" in res_needed.stdout
+    assert "/mcp" not in res_needed.stdout
     _assert_no_secrets(res_needed.stdout + res_needed.stderr)
     assert not browser_log.exists()
 
@@ -4915,7 +4908,7 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
     script_body = textwrap.dedent(just_text[start:end])
     agent = (REPO_ROOT / ".claude/agents/tv-pine-specialist.md").read_text(encoding="utf-8")
     denied = yaml.safe_load(agent.split("---", 2)[1])["disallowedTools"].split(", ")
-    assert denied[0] == "Agent" and len(denied[1:]) == 10
+    assert denied[0] == "Agent" and len(denied[1:]) == len(set(denied[1:])) == 15
 
     script_file = tmp_path / "win_claude_lane.py"
     script_file.write_text(script_body, encoding="utf-8")

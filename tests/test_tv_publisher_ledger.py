@@ -1,8 +1,11 @@
 """Durability and visibility checks on a private, fictional publication."""
 
+import hashlib
 import json
+import warnings
 
 import duckdb
+import pyarrow.parquet as pq
 import pytest
 
 from tier0_sota.tv import publisher
@@ -15,6 +18,14 @@ def test_tick_lock_rejects_concurrent_writer(tmp_path):
     out.mkdir(mode=0o700)
     with publisher.publisher_ledger(out, state) as db:
         assert len(db.execute("SHOW TABLES").fetchall()) == 6
+        assert db.execute(
+            "SELECT current_setting('enable_external_access'), "
+            "current_setting('autoload_known_extensions'), "
+            "current_setting('autoinstall_known_extensions'), "
+            "current_setting('lock_configuration')"
+        ).fetchone() == (False, False, False, True)
+        with pytest.raises(duckdb.InvalidInputException, match="locked"):
+            db.execute("SET enable_external_access = true")
         with pytest.raises(BlockingIOError), publisher.publisher_ledger(out, state):
             pytest.fail("admitted competing publisher")
     with publisher.publisher_ledger(out, state) as db:
@@ -22,8 +33,6 @@ def test_tick_lock_rejects_concurrent_writer(tmp_path):
 
 
 def test_scan_bytes_read_once_and_original_time_preserved(tmp_path):
-    import hashlib
-
     raw = b'{"generated_at_utc":"2026-01-05T14:01:02+00:00","grand_market_ranking":{}}'
     scan = tmp_path / "movers.json"
     scan.write_bytes(raw)
@@ -68,15 +77,38 @@ def test_failed_snapshot_keeps_independently_readable_previous_generation(tmp_pa
     for path in (out, state):
         path.mkdir(mode=0o700)
     with publisher.publisher_ledger(out, state) as db:
-        publisher._export_snapshot(db, state)
+        db.execute(
+            "INSERT INTO tv_alert_events "
+            "SELECT 'ev-' || i, 'EXTREME_MOVER', 'FQZZ', 'BUY', '1m', "
+            "1700000000000 + i, NULL, '2026-01-02T14:00:01Z', '2026-01-02T14:00:00Z' "
+            "FROM range(9000) t(i)"
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            publisher._export_snapshot(db, state)
         (generation,) = (state / "snapshots").iterdir()
         latest = (generation / "manifest.json").read_bytes()
         assert len(list(generation.glob("tv_*.parquet"))) == 6
+        manifest = json.loads(latest)
+        events = generation / "tv_alert_events.parquet"
+        assert manifest["tables"]["tv_alert_events"] == {
+            "file": events.name,
+            "rows": 9000,
+            "sha256": hashlib.sha256(events.read_bytes()).hexdigest(),
+        }
+        # Each streamed Arrow batch is written as one Parquet row group.
+        metadata = pq.read_metadata(events)
+        group_sizes = [metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)]
+        assert group_sizes == [8192, 808]
+        ids = pq.read_table(events, columns=["event_id"])["event_id"].to_pylist()
+        assert set(ids) == {f"ev-{i}" for i in range(9000)}
+        with pytest.raises(duckdb.PermissionException):
+            db.execute("SELECT * FROM read_parquet(?)", [str(events)]).fetchall()
         with duckdb.connect(":memory:") as reader:
             assert reader.read_parquet(str(generation / "tv_publications.parquet")).count(
                 "*"
             ).fetchall() == [(0,)]
-        manifest = json.loads((generation / "manifest.json").read_bytes())
+        assert manifest["tables"]["tv_publications"]["rows"] == 0
         assert manifest["latest_receipted"] == dict.fromkeys(publisher.OUTPUTS)
 
         def fail_export(*args, **kwargs):
@@ -256,8 +288,6 @@ def test_transaction_refuses_changed_first_digest_decision(tmp_path, monkeypatch
 
 
 def test_snapshot_retains_two_atomic_full_generations(tmp_path):
-    import hashlib
-
     out, state = tmp_path / "out", tmp_path / "state"
     for path in (out, state):
         path.mkdir(mode=0o700)
@@ -276,6 +306,33 @@ def test_snapshot_retains_two_atomic_full_generations(tmp_path):
                 assert record == dict(
                     rows=0, file=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest()
                 )
+        _assert_display_price_stays_out_of_storage(db, out, state)
+
+
+def _assert_display_price_stays_out_of_storage(db, out, state):
+    from tests.test_tv_publisher_previews import _fixture
+
+    frame = _fixture()
+    frame.previews[0]["payload"]["trigger_price"] = 10.0123
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(publisher, "_wall_now", lambda: frame.instant)
+        clock.setattr(publisher, "monotonic_ns", lambda: 1)
+        publisher._write_tick(db, out, lambda: frame)
+    visible = json.loads((out / publisher.ALERT_FILE).read_bytes())
+    assert visible["alerts"][0]["payload"]["trigger_price"] == 10.0123
+    publisher._export_snapshot(db, state)
+    previous, latest = sorted((state / "snapshots").iterdir())
+    assert pq.read_metadata(previous / "tv_alert_events.parquet").num_rows == 0
+    assert pq.read_metadata(latest / "tv_alert_events.parquet").num_rows == 2
+    for table in publisher.LEDGER_TABLES:
+        ledger = db.table(table)
+        snapshot = pq.read_table(latest / (table + ".parquet"))
+        assert snapshot.column_names == ledger.columns
+        assert "trigger_price" not in ledger.columns
+        for rows in (ledger.fetchall(), snapshot.to_pylist()):
+            stored = json.dumps(rows, default=str)
+            assert "trigger_price" not in stored
+            assert "10.0123" not in stored
 
 
 def test_skipped_alert_keeps_independent_display_receipts(tmp_path, monkeypatch):

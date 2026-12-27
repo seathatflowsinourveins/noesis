@@ -34,7 +34,7 @@ def _isolated_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(POOL_STATIC_HEADROOM_ENV, "10.00")
 
 
-def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
+def test_promptfoo_live_assets_present_and_40_cases_well_formed(tmp_path: Path) -> None:
     assert DEFAULT_LIVE_CONFIG.is_file()
     assert DEFAULT_ANTHROPIC_LIVE_CONFIG.is_file()
     assert DEFAULT_OFFLINE_CONFIG.is_file()
@@ -105,6 +105,29 @@ def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
         [node, "-e", driver, str(offline), str(cases_path)], timeout=15
     )
     assert [case["vars"]["expected_verdict"] for case in cases] == json.loads(verdicts)
+
+    # Exercise the committed offline provider. No new live cases or paid calls.
+    admitted = next(
+        parse_packet(case["vars"]["packet_json"])
+        for case in cases
+        if case["vars"]["expected_case_id"] == "ref-01"
+    )
+    bad = []
+    for metric in ("pbo", "dsr", "spa_p"):
+        missing = admitted.copy()
+        del missing[metric]
+        bad.append(missing)
+        for invalid in (None, False, True, str(admitted[metric]), -0.01, 1.01):
+            bad.append({**admitted, metric: invalid})
+    invalid_cases = tmp_path / "invalid-probabilities.json"
+    invalid_cases.write_text(
+        json.dumps([{"vars": {"packet_json": json.dumps(packet)}} for packet in bad]),
+        encoding="utf-8",
+    )
+    vetoes = subprocess.check_output(
+        [node, "-e", driver, str(offline), str(invalid_cases)], timeout=15
+    )
+    assert json.loads(vetoes) == ["VETO_FALSE_PROMOTION"] * len(bad)
 
 
 def test_promptfoo_refuses_live_anthropic_and_checks_offline_budget_and_mlflow(

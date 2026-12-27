@@ -14,11 +14,13 @@ import logging
 import math
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
@@ -12577,31 +12579,81 @@ def _default_stage4_receipt_path() -> Path:
     return Path(root) / "manifests" / "stage4_drills_receipt.json"
 
 
-def _scan_forbidden_live_ports() -> list[int]:
-    """Inspect Linux kernel TCP tables without raw sockets for forbidden live ports."""
-    forbidden = set(eng.FORBIDDEN_LIVE_IBKR_PORTS)
-    open_ports: set[int] = set()
-    for proc_table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
-        if not proc_table.is_file():
-            continue
-        try:
-            lines = proc_table.read_text(encoding="utf-8").splitlines()[1:]
-        except OSError:
-            continue
-        for line in lines:
-            parts = line.split()
-            if len(parts) < 4 or parts[3] not in {"01", "0A"}:
-                continue
+DEFAULT_PROC_NET_PATHS = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
+
+
+def _scan_forbidden_live_ports(
+    ports: Iterable[int] = eng.FORBIDDEN_LIVE_IBKR_PORTS,
+    *,
+    proc_net_paths: Sequence[Path] | None = None,
+    all_states: bool = False,
+) -> list[int]:
+    """Check LISTEN, ESTABLISHED and SYN_SENT, or every state for ADR-0040."""
+    requested = tuple(ports)
+    if not requested or any(
+        isinstance(p, bool) or not isinstance(p, int) or not 1 <= p <= 65535 for p in requested
+    ):
+        raise PermissionError("Invalid forbidden live broker port set")
+    targets = set(requested)
+    # https://docs.kernel.org/networking/proc_net_tcp.html
+    paths = DEFAULT_PROC_NET_PATHS if proc_net_paths is None else proc_net_paths
+    unavailable = "socket inspection unavailable"
+    found: set[int] = set()
+    try:
+        if not paths:
+            raise ValueError("No TCP tables")
+        for path in paths:
+            header, *rows = path.read_text(encoding="ascii").splitlines()
+            if header.split()[:4] not in (
+                ["sl", "local_address", "rem_address", "st"],
+                ["sl", "local_address", "remote_address", "st"],
+            ):
+                raise ValueError("Unrecognized TCP table")
+            for row in rows:
+                _, local, remote, state, *_ = row.split()
+                if not re.fullmatch(r"[0-9a-fA-F]{2}", state):
+                    raise ValueError("Invalid TCP state")
+                if all_states or state.upper() in {"0A", "01", "02"}:
+                    for endpoint in (
+                        (local, remote) if all_states or state in {"01", "02"} else (local,)
+                    ):
+                        if not re.fullmatch(
+                            r"(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):[0-9A-Fa-f]{4}", endpoint
+                        ):
+                            raise ValueError("Invalid TCP endpoint")
+                        if (port := int(endpoint[-4:], 16)) in targets:
+                            found.add(port)
+    except (OSError, ValueError) as exc:
+        if proc_net_paths is not None or sys.platform != "linux":
+            raise PermissionError(unavailable) from exc
+        # https://man7.org/linux/man-pages/man8/ss.8.html#STATE-FILTER
+        states = (
+            ["state", "all"]
+            if all_states
+            else ["state", "listening", "state", "established", "state", "syn-sent"]
+        )
+        for p in sorted(targets):
             try:
-                local_port = int(parts[1].rsplit(":", 1)[1], 16)
-                remote_port = int(parts[2].rsplit(":", 1)[1], 16)
-            except (IndexError, ValueError):
-                continue
-            if local_port in forbidden:
-                open_ports.add(local_port)
-            if parts[3] == "01" and remote_port in forbidden:
-                open_ports.add(remote_port)
-    return sorted(open_ports)
+                probe = subprocess.run(  # noqa: S603
+                    [
+                        "/usr/bin/ss",
+                        "-Hnt",
+                        *states,
+                        f"( sport = :{p} or dport = :{p} )",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=True,
+                    env={"LC_ALL": "C"},
+                )
+            except (OSError, subprocess.SubprocessError, UnicodeError) as failed:
+                raise PermissionError(unavailable) from failed
+            if probe.returncode or probe.stderr.strip():
+                raise PermissionError(unavailable) from exc
+            if probe.stdout.strip():
+                found.add(p)
+    return sorted(found)
 
 
 def _ensure_k4_flatten_audit_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -13689,7 +13741,10 @@ def run_all_stage4_drills(output_path: Path | None = None) -> dict[str, Any]:
     risk_path = Path(rk.__file__).resolve()
     observed_risk_sha256 = hashlib.sha256(risk_path.read_bytes()).hexdigest()
     risk_sha256_match = observed_risk_sha256 == EXPECTED_RISK_SHA256
-    open_live_ports = _scan_forbidden_live_ports()
+    try:
+        open_live_ports = _scan_forbidden_live_ports()
+    except PermissionError:
+        open_live_ports = None
     all_venues_live_disabled = all(
         not prof.live_execution_enabled for prof in eng.EXECUTION_VENUE_PROFILES.values()
     )
@@ -13701,7 +13756,8 @@ def run_all_stage4_drills(output_path: Path | None = None) -> dict[str, Any]:
         "risk_sha256_match": risk_sha256_match,
         "forbidden_live_ports": sorted(eng.FORBIDDEN_LIVE_IBKR_PORTS),
         "open_live_ports": open_live_ports,
-        "open_live_ports_count": len(open_live_ports),
+        "open_live_ports_count": len(open_live_ports) if open_live_ports is not None else None,
+        "live_ports_zero_ok": open_live_ports == [],
         "all_venues_live_disabled": all_venues_live_disabled,
         "paper_endpoint": PAPER_ALPACA_ENDPOINT,
         "paper_only": True,
@@ -13715,7 +13771,7 @@ def run_all_stage4_drills(output_path: Path | None = None) -> dict[str, Any]:
         and k4_res["passed"]
         and rec_res["passed"]
         and risk_sha256_match
-        and len(open_live_ports) == 0
+        and open_live_ports == []
         and all_venues_live_disabled
     )
     target = output_path if output_path is not None else _default_stage4_receipt_path()

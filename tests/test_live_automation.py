@@ -627,7 +627,7 @@ def test_performance_aggregator_and_finos_openbb_export(tmp_path: Path) -> None:
     assert manifest["summary"]["fast_sells"] == 9
     assert manifest["summary"]["realized_pnl_usd"] == 376.5
     finos = json.loads(finos_file.read_text(encoding="utf-8"))
-    assert finos["plugin"] == "@finos-workspace/ag-grid@2.3.0"
+    assert finos["plugin"] is None
     assert "data" not in finos
     assert "layout" not in finos
     assert finos["paper_only"] is True

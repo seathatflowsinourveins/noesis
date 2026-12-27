@@ -207,12 +207,12 @@ UPSTREAM_MAP_LAYER_WINNERS_EXEMPT: frozenset[str] = frozenset(
         "dbos",
         "promptfoo",
         "opentelemetry-semantic-conventions",
-        "pinescript-mcp",
         "marimo",
     }
 )
 UPSTREAM_MAP_WINNER_ALIASES: Mapping[str, str] = {
     "ast-grep-cli": "ast-grep",
+    "openbb-charting": "openbb",
     "openbb-core": "openbb",
     "openbb-platform-api": "openbb",
 }
@@ -1396,14 +1396,6 @@ def _verify_terminal_manifest_ast_pin(src_text: str, *, package: str, pinned_ver
 def _check_sota_manifest_entry(
     repo: UpstreamRepoSpec, sota_manifest: Mapping[str, Any], *, lane_id: str
 ) -> str | None:
-    if repo.package == "pinescript-mcp":
-        expected = f"pinescript-mcp=={repo.pinned_version}"
-        observed = sota_manifest.get("tv_ecosystem_convergence_wave11", {}).get(
-            "pinescript_mcp_pypi_pin"
-        )
-        if observed != expected:
-            return f"{lane_id}.{repo.name}: expected {expected!r}, got {observed!r}"
-        return None
     if repo.package == "marimo":
         l14_candidates = (
             sota_manifest.get("earned_trigger_frontier_l11_to_l15", {})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -64,6 +65,21 @@ WATCHED_VIEW = {
     "eligible_5s": NA,
 }
 NO_RANKS = {"rank": NA, "rank_signed": NA, "rank_1m": NA, "rank_signed_1m": NA, "rank_5s": NA}
+NO_TOTALS = dict.fromkeys(
+    (
+        "queried",
+        "loaded",
+        "eligible",
+        "observed",
+        "ranked",
+        "observed_1m",
+        "ranked_1m",
+        "drops",
+        "coverage",
+        "breadth_pct",
+    ),
+    NA,
+)
 # Display boundary supplied by the desk. No horizon, grade or account inference.
 DEFINITION_UTC = datetime(2026, 12, 14, 5, 14, 59, tzinfo=UTC)
 type Row = dict[str, Any]
@@ -135,15 +151,23 @@ def current_feed(now: datetime) -> Row:
     feed = resolve_session_market_feed(session, ns)
     et = now.astimezone(NY)
     day = et.date() - timedelta(days=et.hour < 20)
+    boats = datetime(day.year, day.month, day.day, 20, tzinfo=NY).astimezone(UTC)
+    bounds = us_equity_session_bounds_et(day + timedelta(days=1))
+    sip_start = None
+    if bounds:
+        # The scanner switches once during the night, or at premarket on older dates.
+        minutes = range(int(boats.timestamp()), int(bounds.pre_open.timestamp()), 60)
+        offset = bisect_left(
+            minutes,
+            True,
+            key=lambda ts: resolve_session_market_feed("OVERNIGHT", ts * 10**9) == DataFeed.SIP,
+        )
+        sip_start = (boats + timedelta(minutes=offset)).isoformat()
     return {
         "session": session,
         "feed_source": f"alpaca_{feed.value}" if session != "CLOSED" else NA,
-        "boats_start_utc": datetime(day.year, day.month, day.day, 20, tzinfo=NY)
-        .astimezone(UTC)
-        .isoformat(),
-        "sip_start_utc": datetime(day.year, day.month, day.day, 21, tzinfo=NY)
-        .astimezone(UTC)
-        .isoformat(),
+        "boats_start_utc": boats.isoformat() if bounds else None,
+        "sip_start_utc": sip_start,
     }
 
 
@@ -455,9 +479,7 @@ def _unavailable(now: datetime, schedule: Row, reason: str, emitted: Any = None)
         **schedule,
         "symbol": NA,
         "source_status": "UNKNOWN",
-        "observed": NA,
-        "observed_1m": NA,
-        "ranked_1m": NA,
+        **NO_TOTALS,
         "symbol_coverage": "UNCOVERED",
         "emission_status": NA,
         **alert_evidence(None),
@@ -477,30 +499,28 @@ def _unavailable(now: datetime, schedule: Row, reason: str, emitted: Any = None)
         "newest_event_utc": NA,
         "drop_reason": reason,
         **NO_RANKS,
-        "queried": NA,
-        "loaded": NA,
-        "eligible": NA,
-        "ranked": NA,
         "move_1m_pct": NA,
         "move_5m_pct": NA,
         "move_15m_pct": NA,
-        "breadth_pct": NA,
         "session_move_pct": NA,
         "price_floor_usd": MIN_PRICE_USD,
     }
 
 
-def _stale(rows: list[Row], now: datetime) -> list[Row]:
+def _stale(rows: list[Row], now: datetime, reason: str = "STALE_SCANNER") -> list[Row]:
     return [
         {
             **row,
             **LABELS,
+            **WATCHED_VIEW,
             **alert_evidence(
                 row["generated_at_utc"] if row.get("emission_status") == "EMITTED" else None
             ),
             "symbol_coverage": "UNCOVERED",
             "source_status": "STALE",
             "ranking_status": "STALE",
+            **NO_TOTALS,
+            "drop_reason": reason,
             "feed_status": "STALE",
             "source_age_s": _age(row["generated_at_utc"], now),
             "feed_age_s": _age(row["last_feed_trade_utc"], now),
@@ -737,7 +757,10 @@ def display(
                     if age >= SOURCE_FRESHNESS_CEILING_SECONDS:
                         return [_unavailable(now, schedule, "STALE_SCANNER", emitted), *log]
                     return log or [_unavailable(now, schedule, "NO_ALERTS", emitted)]
-                return [_unavailable(now, schedule, "REPLAY", emitted), *_stale(prior, now)]
+                return [
+                    _unavailable(now, schedule, "REPLAY", emitted),
+                    *_stale(prior, now, "REPLAY"),
+                ]
             switches = _capture(db, scan, display_scan_id, emitted, schedule)
             if history:
                 log = _history(db, before)
@@ -749,12 +772,10 @@ def display(
             for row in rows:
                 row.update(switches, source_age_s=age)
             if not any(scan[pool] for pool in POOLS):
+                error = _unavailable(now, schedule, "EMPTY_SCANNER", emitted) | switches
                 retained = {row["symbol"] for row in prior}
-                return [
-                    _unavailable(now, schedule, "EMPTY_SCANNER", emitted) | switches,
-                    *_stale(prior, now),
-                    *(row for row in rows if row["symbol"] not in retained),
-                ]
+                prior.extend(row for row in rows if row["symbol"] not in retained)
+                return [error, *_stale(prior, now, "EMPTY_SCANNER")]
             if age >= SOURCE_FRESHNESS_CEILING_SECONDS:
                 return _stale(rows, now)
             if any(row["feed_status"] == "CURRENT" for row in rows) and stamp != previous_stamp:
