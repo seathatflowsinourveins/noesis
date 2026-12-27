@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
+import threading
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import pandas_market_calendars as mcal
 import pytest
@@ -1091,6 +1094,353 @@ def _check_calendar_fault_refuses_entry_beside_native_stop(work_dir: Path) -> No
     assert len(transport.submitted) == 2
 
 
+def _calendar_down(_day: date) -> dict[str, Any]:
+    raise RuntimeError("calendar outage")
+
+
+def _short_one(sub: Any, now: datetime, **kwargs: Any) -> dict[str, Any]:
+    """One-share short through the submitter; NVDA in the EARLY session unless told otherwise."""
+    order: dict[str, Any] = {
+        "symbol": "NVDA",
+        "side": "SHORT",
+        "qty": 1,
+        "limit_price": Decimal("140.00"),
+        "stop_price": Decimal("142.00"),
+        "stop_limit_price": Decimal("143.00"),
+        "session": "EARLY",
+        "now_utc": now,
+    }
+    return sub.submit_entry(**(order | kwargs))
+
+
+def _broker_shows(
+    sub: Any, now: datetime, position: int, *orders: tuple[str, str, int], **kwargs: Any
+) -> dict[str, Any]:
+    """Reconcile one NVDA position snapshot (0 = none) plus ``(cid, status, filled)`` orders."""
+    return sub.reconcile_broker_state(
+        open_orders=kwargs.pop("open_orders", []),
+        all_orders=[
+            {"client_order_id": cid, "status": status, "filled_qty": filled}
+            for cid, status, filled in orders
+        ],
+        executions=[],
+        positions=[{"symbol": "NVDA", "qty": position}] if position else [],
+        now_utc=now,
+        **kwargs,
+    )
+
+
+def _wired_synthetic_short(work_dir: Path, at: datetime) -> tuple[IbkrPaperAdapter, Any, Any]:
+    """Adapter holding one filled NVDA short behind a healthy synthetic stop at 142."""
+    adapter, transport = _wired_ibkr_adapter(work_dir, at)
+    sub: Any = adapter.submitter
+    assert _short_one(sub, at, client_order_id="cid-held")["admitted"] is True
+    assert _broker_shows(sub, at, -1, ("cid-held", "FILLED", 1))["unprotected_shares_count"] == 0
+    transport.submitted.clear()
+    return adapter, sub, transport
+
+
+def _check_every_faulted_instant_stays_refused(work_dir: Path) -> None:
+    """A later fault never clears an earlier one, whichever timezone or clock names the instant."""
+    unverified = "IBKR_SESSION_CALENDAR_UNVERIFIED"
+    at = datetime(2026, 11, 26, 23, 30, tzinfo=UTC)  # Thanksgiving 18:30 ET -> EARLY
+    second = timedelta(seconds=1)
+    adapter, transport = _wired_ibkr_adapter(work_dir / "entry", at)
+    sub: Any = adapter.submitter
+
+    def _plan(**clock: Any) -> dict[str, Any] | None:
+        return adapter.plan_guarded_order(
+            symbol="NVDA", side="SHORT", ref_price=Decimal("140"), session="EARLY", **clock
+        )
+
+    held = sub.calendar_decision(now_utc=at)
+    assert held.verified is True
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(eng, "session_calendar_consistency", _calendar_down)
+        for fault_at in (at, at + second):
+            assert sub.calendar_decision(now_utc=fault_at).verified is False
+        assert _short_one(sub, at, calendar_decision=held)["reason"] == unverified
+    for fault_at in (at, at + second):
+        assert _short_one(sub, fault_at, calendar_decision=held)["reason"] == unverified
+        assert _short_one(sub, fault_at)["reason"] == unverified
+        # The planner's epoch clock names the same instant: no symbol or budget is claimed for it.
+        assert _plan(now_utc=fault_at) is None
+        assert _plan(now_s=fault_at.timestamp()) is None
+    pause = datetime(2026, 11, 27, 8, 55, tzinfo=UTC)  # 03:55 ET transition pause
+    for epoch in (pause.timestamp(), math.nan, math.inf, 1e18, -1.0):
+        assert _plan(now_s=epoch) is None
+    assert adapter.symbol_lock.snapshot() == {}
+    assert not adapter.rate_budget._timestamps
+    assert transport.submitted == []
+    plan = _plan(now_s=(at + 2 * second).timestamp())
+    assert plan is not None and plan["ibkr_venue"] == "EARLY"
+    adapter.symbol_lock.release("NVDA", "IBKR_DU_4002")
+    assert _short_one(sub, at + 2 * second)["admitted"] is True
+
+    # The latch is bounded, yet an instant that no longer fits stays refused.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ibkr_submitter, "_REFUSED_INSTANTS_MAX", 2)
+        latch = ibkr_submitter._RefusedInstants()
+        for instant in (30, 10, 20, 40):
+            latch.add(instant)
+        assert [us for us in (5, 10, 20, 25, 30, 40, 50) if us in latch] == [5, 10, 20, 30, 40]
+        assert len(latch._instants) == 2
+
+    # One physical instant in a repeated Cairo hour: unequal datetimes, the same latch.
+    local = datetime(2026, 10, 29, 23, 30, tzinfo=ZoneInfo("Africa/Cairo"))
+    for idx, (fault_at, entry_at) in enumerate(
+        ((local, local.astimezone(UTC)), (local.astimezone(UTC), local))
+    ):
+        folded, transport = _wired_ibkr_adapter(work_dir / f"fold_{idx}", local.astimezone(UTC))
+        sub = cast(Any, folded.submitter)
+        with pytest.MonkeyPatch.context() as mp:
+            _fail_calendar_once(mp)
+            assert sub.calendar_decision(now_utc=fault_at).verified is False
+            refused = _short_one(sub, entry_at, session="AFTER_HOURS")
+        assert (refused["admitted"], refused["reason"]) == (False, unverified)
+        assert transport.submitted == []
+    # Two instants of a repeated Sao Tome hour: equal datetimes, but no shared decision.
+    first = datetime(2019, 1, 1, 1, 5, tzinfo=ZoneInfo("Africa/Sao_Tome"))
+    held = sub.calendar_decision(now_utc=first)
+    assert (held.session, held.verified) == ("AFTER_HOURS", True)
+    refused = _short_one(sub, first.replace(fold=1), session="AFTER_HOURS", calendar_decision=held)
+    assert (refused["admitted"], refused["reason"]) == (False, unverified)
+    refused = _short_one(sub, datetime(2026, 12, 7, 15, 30), session="RTH")  # noqa: DTZ001
+    assert (refused["admitted"], refused["reason"]) == (False, unverified)
+    assert transport.submitted == []
+
+
+def _check_synthetic_exit_refusal_is_final_at_its_instant(work_dir: Path) -> None:
+    """Exit, status and entry eligibility give one verdict per instant, across threads too."""
+    at = datetime(2026, 11, 26, 23, 30, tzinfo=UTC)  # Thanksgiving 18:30 ET -> EARLY
+    second = timedelta(seconds=1)
+    breach = Decimal("143")
+
+    # Two faulted instants refuse the breached stop; the next one executes it.
+    _, sub, transport = _wired_synthetic_short(work_dir / "latched", at)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(eng, "session_calendar_consistency", _calendar_down)
+        for fault_at in (at, at + second):
+            assert sub.calendar_decision(now_utc=fault_at).verified is False
+    for idx, admitted in enumerate((False, False, True)):
+        exit_res = sub.trigger_synthetic_protective_exit(
+            symbol="NVDA", mark_price=breach, now_utc=at + idx * second
+        )
+        assert exit_res["admitted"] is admitted
+        assert len(transport.submitted) == int(admitted)
+
+    # Thread B latches a fault after A resolved its exit contract but before A submits.
+    adapter, sub, transport = _wired_synthetic_short(work_dir / "race", at)
+    resolved, resume = threading.Event(), threading.Event()
+    real_contract = ibkr_submitter.resolve_ibkr_session_order_contract
+    results: dict[str, dict[str, Any]] = {}
+
+    def _paused_contract(*args: Any, **kwargs: Any) -> Any:
+        contract = real_contract(*args, **kwargs)
+        if threading.current_thread().name == "exit-a" and not resolved.is_set():
+            resolved.set()
+            assert resume.wait(10)
+        return contract
+
+    def _exit_a() -> None:
+        results["exit"] = adapter.submit_guarded_exit(
+            symbol="NVDA", side="LONG", qty=1, limit_price=breach, session="EARLY", now_utc=at
+        )
+
+    def _snapshot_b() -> None:
+        results["snap"] = sub.telemetry_snapshot(now_utc=at)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ibkr_submitter, "resolve_ibkr_session_order_contract", _paused_contract)
+        exit_a = threading.Thread(target=_exit_a, name="exit-a")
+        exit_a.start()
+        assert resolved.wait(10)
+        _fail_calendar_once(mp)
+        snapshot_b = threading.Thread(target=_snapshot_b)
+        snapshot_b.start()
+        snapshot_b.join(10)
+        resume.set()
+        exit_a.join(10)
+    assert not exit_a.is_alive() and not snapshot_b.is_alive()
+    assert results["snap"]["synthetic_exit_route_verified"] is False
+    assert (results["exit"]["admitted"], results["exit"]["reason"]) == (
+        False,
+        "IBKR_SESSION_CALENDAR_UNVERIFIED",
+    )
+    assert transport.submitted == []
+
+    # The status and later entries repeat the exit's verdict. All of it costs one decision (two day
+    # lookups), so no injected fault can split the exit from the status written after it.
+    fields = (
+        "synthetic_exit_route_verified",
+        "enforceable_managed_covered_shares",
+        "unprotected_shares_count",
+    )
+    for case, session, on_call, reason in (
+        ("closed", "CLOSED", 9, "SESSION_CLOSED_NO_IBKR_ROUTE"),
+        ("budget", "EARLY", 9, "EXIT_RATE_BUDGET_EXHAUSTED"),
+        ("fault_1", "EARLY", 1, "IBKR_SESSION_CALENDAR_UNVERIFIED"),
+        ("fault_2", "EARLY", 2, "IBKR_SESSION_CALENDAR_UNVERIFIED"),
+        ("fault_3", "EARLY", 3, None),
+        ("fault_4", "EARLY", 4, None),
+    ):
+        adapter, sub, transport = _wired_synthetic_short(work_dir / case, at)
+        sub.synthetic_exit_demonstrated = True
+        sub.counters["fills"] = 1
+        with pytest.MonkeyPatch.context() as mp:
+            calls = _fail_calendar_once(mp, on_call=on_call)
+            if case == "budget":
+                mp.setattr(sub.rate_budget, "try_consume", lambda *_a, **_kw: False)
+            exit_res = adapter.trigger_synthetic_protective_exit(
+                symbol="NVDA", mark_price=breach, session=session, now_utc=at
+            )
+        assert len(calls) == min(on_call, 2)
+        assert exit_res["admitted"] is (reason is None)
+        assert exit_res.get("reason") == reason
+        status = json.loads(adapter.status_path.read_text("utf-8"))
+        verdict = (True, 1, 0) if reason is None else (False, 0, 1)
+        assert tuple(exit_res[key] for key in fields) == verdict
+        assert tuple(status[key] for key in fields) == verdict
+        assert status["worker_active"] is (reason is None)
+        assert status["first_broker_exercise_qualified"] is (reason is None)
+        if reason is not None:
+            assert _short_one(sub, at, symbol="AMD")["admitted"] is False
+            assert transport.submitted == []
+            assert sub.block_reason(now_utc=at + second) is None
+
+
+def _check_late_fill_stays_owed_until_protected(work_dir: Path) -> None:
+    """A late fill met by a calendar fault is held, then protected or flattened exactly once."""
+    early = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)  # Mon 20:30 ET -> EARLY
+    rth = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)  # Mon 10:30 ET -> RTH
+    hold = "IBKR_UNPROTECTED_SHARES_HOLD"
+
+    def _sec(base: datetime, seconds: int) -> datetime:
+        return base + timedelta(seconds=seconds)
+
+    def _canceled_entry(case: str, at: datetime, **kwargs: Any) -> tuple[Any, Any]:
+        adapter, transport = _wired_ibkr_adapter(work_dir / case, at)
+        sub: Any = adapter.submitter
+        assert _short_one(sub, at, client_order_id="late", **kwargs)["admitted"] is True
+        sub.handle_order_event(
+            {"client_order_id": "late", "status": "CANCELED", "ts_utc": _sec(at, 1).isoformat()}
+        )
+        assert sub._armed_protections == {}
+        transport.submitted.clear()
+        return sub, transport
+
+    def _faulted_late_fill(sub: Any, at: datetime, position: int) -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            _fail_calendar_once(mp)
+            faulted = _broker_shows(sub, at, position, ("late", "FILLED", 1))
+        assert faulted["unprotected_shares_count"] == 1
+        assert sub._armed_protections == {}
+        assert sub._late_fill_faults[-1]["flatten_reason"] == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+        assert sub.block_reason(now_utc=at + timedelta(microseconds=1)) == hold
+
+    # Recovery re-arms it on the next reconcile, and an identical snapshot changes nothing more.
+    for session, at, native, orders in (("EARLY", early, 0, 0), ("RTH", rth, 1, 1)):
+        sub, transport = _canceled_entry(f"recover_{session}", at, session=session)
+        _faulted_late_fill(sub, _sec(at, 2), -1)
+        for idx in range(3):
+            healed = _broker_shows(
+                sub,
+                _sec(at, 3 + idx),
+                -1,
+                ("late", "FILLED", 1),
+                open_orders=transport.fetch_open_orders(),
+            )
+            assert healed["unprotected_shares_count"] == 0
+            assert healed["native_covered_shares"] == native
+            assert healed["over_stacked_stop_shares"] == 0
+        assert list(sub._armed_protections) == ["NVDA"]
+        assert sub.counters["late_fill_protections_rearmed"] == 1
+        assert sub.counters["late_fill_emergency_flattens"] == 0
+        assert len(transport.submitted) == orders
+        assert sub.block_reason(now_utc=_sec(at, 9)) is None
+
+    # An empty snapshot that lags the fill clears neither the debt nor protection already armed.
+    for case, shown_at_fault in (("lag_fault", 0), ("lag_later", -1), ("lag_healthy", None)):
+        sub, transport = _canceled_entry(case, early)
+        if shown_at_fault is not None:
+            _faulted_late_fill(sub, _sec(early, 2), shown_at_fault)
+        for idx in range(3):
+            lagging = _broker_shows(sub, _sec(early, 3 + idx), 0, ("late", "FILLED", 1))
+            assert lagging["unprotected_shares_count"] == 1
+            refused = _short_one(sub, _sec(early, 3 + idx), symbol="AMD")
+            assert (refused["admitted"], refused["reason"]) == (False, hold)
+            assert list(sub._armed_protections) == (["NVDA"] if shown_at_fault is None else [])
+        shown = _broker_shows(sub, _sec(early, 7), -1, ("late", "FILLED", 1))
+        assert shown["unprotected_shares_count"] == 0
+        assert list(sub._armed_protections) == ["NVDA"]
+        assert sub.counters["late_fill_protections_rearmed"] == 1
+        assert transport.submitted == []
+        assert sub.block_reason(now_utc=_sec(early, 8)) is None
+
+    # Without stop parameters the retry flattens: once while that order works, again only after it
+    # expired, and a sibling's protection is not spent on the fill.
+    sub, transport = _canceled_entry("flatten", early)
+    assert _short_one(sub, _sec(early, 1), qty=5, client_order_id="sibling")["admitted"] is True
+    _broker_shows(sub, _sec(early, 1), -5, ("sibling", "FILLED", 5))
+    sub._orders_by_cid["late"]["stop_price"] = None
+    sub._released_protections_by_cid.clear()
+    transport.submitted.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        _fail_calendar_once(mp)
+        _broker_shows(sub, _sec(early, 2), -6, ("late", "FILLED", 1))
+    assert transport.submitted == []
+    for attempt, final_status in enumerate(("EXPIRED", "FILLED"), start=1):
+        for idx in range(2):
+            now = _sec(early, 10 * attempt + idx)
+            working = _broker_shows(sub, now, -6, ("late", "FILLED", 1))
+            assert working["unprotected_shares_count"] == 1
+            assert len(transport.submitted) == attempt
+            assert sub.counters["late_fill_rearm_faults"] == 1 + attempt
+        order, _, _, is_exit = transport.submitted[-1]
+        assert (is_exit, int(order.quantity)) == (True, 1)
+        sub.handle_order_event(
+            {
+                "client_order_id": str(order.client_order_id),
+                "status": final_status,
+                "cum_filled_qty": int(final_status == "FILLED"),
+                "ts_utc": _sec(early, 10 * attempt + 5).isoformat(),
+            }
+        )
+    flat = _broker_shows(sub, _sec(early, 30), -5)
+    assert (flat["unprotected_shares_count"], sub._armed_protections["NVDA"]["qty"]) == (0, 5)
+    assert len(sub._late_fill_faults) == 1
+
+    # A position the broker showed and that then stays flat was closed elsewhere: release the hold.
+    sub, transport = _canceled_entry("closed_by_hand", early)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(eng, "session_calendar_consistency", _calendar_down)
+        counts = [
+            _broker_shows(sub, _sec(early, sec), position, ("late", "FILLED", 1))[
+                "unprotected_shares_count"
+            ]
+            for sec, position in ((2, -1), (3, -1), (4, 0), (63, 0), (64, 0))
+        ]
+    assert counts == [1, 1, 1, 1, 0]
+    assert (sub.counters["late_fill_rearm_faults"], transport.submitted) == (1, [])
+
+    # The same holds for an entry whose own stop the broker refused: a lagging snapshot is no proof.
+    adapter, transport = _wired_ibkr_adapter(work_dir / "stop_refused", rth)
+    sub = cast(Any, adapter.submitter)
+    accept = transport.submit_order
+
+    def _refuse_stops(order: Any, contract: Any, *, account_id: str, is_exit: bool = False) -> Any:
+        if is_exit:
+            return {"status": "REJECTED", "reason": "STUB_STOP_REFUSED"}
+        return accept(order, contract, account_id=account_id, is_exit=is_exit)
+
+    transport.submit_order = _refuse_stops
+    entry = _short_one(sub, rth, session="RTH", client_order_id="bare")
+    assert (entry["admitted"], entry["unprotected_shares_count"]) == (True, 1)
+    for sec, position, expected in ((1, 0, 1), (2, -1, 1), (3, 0, 0)):
+        seen = _broker_shows(sub, _sec(rth, sec), position, ("bare", "FILLED", 1))
+        assert seen["unprotected_shares_count"] == expected
+
+
 def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_path: Path) -> None:
     """P1 #7: Synthetic stop armed in EARLY (20:30 ET) rolls cleanly into OVERNIGHT (21:05 ET)."""
     mon_2030_et = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)  # Mon 20:30 ET -> EARLY
@@ -1172,6 +1522,9 @@ def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_pat
     # #657 Part B: a transient calendar fault never routes an order or certifies protection.
     _check_calendar_fault_refuses_synthetic_exit(tmp_path / "calendar_fault_exit")
     _check_calendar_fault_refuses_entry_beside_native_stop(tmp_path / "calendar_fault_entry")
+    _check_every_faulted_instant_stays_refused(tmp_path / "faulted_instants")
+    _check_synthetic_exit_refusal_is_final_at_its_instant(tmp_path / "exit_refusal")
+    _check_late_fill_stays_owed_until_protected(tmp_path / "late_fill")
 
 
 def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(

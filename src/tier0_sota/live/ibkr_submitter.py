@@ -97,6 +97,9 @@ _EARLY_END_MIN_ET = 21 * 60  # 21:00 ET (IBKR US EARLY close -> OVERNIGHT/IBEOS)
 _OVERNIGHT_END_MIN_ET = 3 * 60 + 50  # 03:50 ET
 _PRE_MARKET_START_MIN_ET = 4 * 60  # 04:00 ET
 _SYNTHETIC_HEARTBEAT_MAX_AGE_SECS = 90.0
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_REFUSED_INSTANTS_MAX = 1024
+_POSITION_FLAT_CONFIRM_SECS = 60.0
 
 IbkrSessionKind = Literal["EARLY", "OVERNIGHT", "PRE_MARKET", "RTH", "AFTER_HOURS", "CLOSED"]
 IbkrOrderTypeName = Literal["LIMIT", "STOP_LIMIT", "STOP_MARKET"]
@@ -436,6 +439,73 @@ class IbkrSessionRouteContract:
         }
 
 
+class _UnverifiedClosed(str):
+    """The ``"CLOSED"`` label of a failed calendar check: a refusal, not a caller's session hint.
+
+    It equals ``"CLOSED"``, so callers see an ordinary label, but the session contract can tell the
+    two apart and never asks the calendars again to promote a refusal into a live session.
+    """
+
+    __slots__ = ()
+
+
+_UNVERIFIED_CLOSED = cast(IbkrSessionKind, _UnverifiedClosed("CLOSED"))
+
+
+def _utc_epoch_us(at: object) -> int | None:
+    """Return the exact UTC instant of ``at`` in epoch microseconds, or None if it names none.
+
+    ``datetime`` equality ignores ``fold`` within one timezone and is always false across timezones
+    in a repeated hour, so instants are compared only in this form. A naive datetime and a
+    wall-clock time skipped by a DST change name no instant.
+    """
+    if not isinstance(at, datetime) or at.utcoffset() is None:
+        return None
+    try:
+        round_trip = at.astimezone(UTC).astimezone(at.tzinfo)
+    except (OverflowError, ValueError):
+        return None
+    if round_trip.replace(tzinfo=None) != at.replace(tzinfo=None):
+        return None
+    return (at - _UTC_EPOCH) // timedelta(microseconds=1)
+
+
+def _reference_utc(now_utc: datetime | None) -> datetime:
+    """Return an operation's clock in UTC: ``now_utc``, or the current time when it is None.
+
+    A clock that names no instant is returned unchanged, so the calendar decision refuses it.
+    """
+    if now_utc is None:
+        return datetime.now(UTC)
+    return now_utc if _utc_epoch_us(now_utc) is None else now_utc.astimezone(UTC)
+
+
+class _RefusedInstants:
+    """Instants that stay refused, each on its own: a later refusal never clears an earlier one.
+
+    Bounded without forgetting. When full, the oldest instant is dropped and every instant up to
+    it is refused, so only the past closes and a later healthy instant is unaffected.
+    """
+
+    def __init__(self) -> None:
+        self._instants: set[int] = set()
+        self._refused_through: int | None = None
+
+    def __contains__(self, instant_us: int | None) -> bool:
+        if instant_us is None:
+            return True
+        floor = self._refused_through
+        return instant_us in self._instants or (floor is not None and instant_us <= floor)
+
+    def add(self, instant_us: int | None) -> None:
+        if instant_us is None or instant_us in self:
+            return
+        self._instants.add(instant_us)
+        if len(self._instants) > _REFUSED_INSTANTS_MAX:
+            self._refused_through = min(self._instants)
+            self._instants.discard(self._refused_through)
+
+
 def _verified_upstream_ibkr_day(
     ny_day: date,
 ) -> tuple[bool, tuple[int, int, int, int] | None]:
@@ -443,47 +513,69 @@ def _verified_upstream_ibkr_day(
 
     ``bounds`` is the day's (pre open, regular open, regular close, post close) in ET minutes, or
     None for a verified non-session day. Anything else fails closed to ``(False, None)``: a load
-    fault, the fallback source, a disagreement, a day outside the XNYS range, or a malformed report
-    or bounds object. The whole evaluation, including every attribute read, stays guarded.
+    fault, the fallback source, a disagreement, a day outside the XNYS range, or a report and
+    bounds object that are malformed or contradict each other. The whole evaluation, including
+    every attribute read, stays guarded.
     """
     try:
         # session_calendar_consistency() retries a failed NYSE load by contract, because that is how
         # the supervisor heals the clock, and its report does not mention the first failure. Read
-        # the table here first, so a load fault ends this decision. The engine does not remember a
-        # failed load, so the next instant asks upstream again.
+        # the table and then the day's record here first: a load fault at either read ends this
+        # decision, and the report below is built from the record that was just checked.
         _, load_error = eng._nyse_extended_hours_table()
         if load_error is not None:
             LOG.error(
                 "IBKR NYSE calendar load failed for %s; failing closed: %s", ny_day, load_error
             )
             return (False, None)
+        record = eng._session_day(ny_day)
+        if record.reason != "ok":
+            if record.reason == eng._NYSE_LOAD_FAILED:
+                # The table is loaded, so this record is left over from a failed read. Drop it, or
+                # the day would stay on its fallback bounds; the next instant reads it afresh.
+                eng._session_day.cache_clear()
+                LOG.error("IBKR NYSE calendar read failed for %s; failing closed", ny_day)
+            return (False, None)
         report = eng.session_calendar_consistency(ny_day)
-        is_session = report["is_session"]
+        bounds = eng.us_equity_session_bounds_et(ny_day)
+        is_session, bounds_hm = report["is_session"], report["bounds_hm"]
+        xnys, nyse = report["exchange_calendars_xnys"], report["pandas_market_calendars_nyse"]
         if (
-            report["consistent"] is not True
+            report["day"] != ny_day.isoformat()
+            or report["consistent"] is not True
             or report["source"] != "upstream"
             or type(is_session) is not bool
+            or xnys["in_range"] is not True
+            or xnys["is_session"] is not is_session
+            or nyse["is_session"] is not is_session
+            or is_session is not (record.bounds_hm is not None)
         ):
             return (False, None)
-        bounds = eng.us_equity_session_bounds_et(ny_day)
-        if bounds is None:
-            return (not is_session, None)
-        marks = tuple(
-            mark.astimezone(_NY_TZ)
-            for mark in (
-                bounds.pre_open,
-                bounds.regular_open,
-                bounds.regular_close,
-                bounds.post_close,
-            )
-        )
-        pre, opn, cls, post = (mark.hour * 60 + mark.minute for mark in marks)
+        if not is_session:
+            return (bounds is None and bounds_hm is None, None)
         if (
-            not is_session
+            bounds is None
             or bounds.source != "upstream"
-            or any(mark.date() != ny_day for mark in marks)
-            or not pre < opn < cls <= post
+            or type(bounds_hm) is not list
+            or any(type(hm) is not int for hm in bounds_hm)
+            or tuple(bounds_hm) != record.bounds_hm
+            or [xnys["regular_open_hm"], xnys["regular_close_hm"]] != bounds_hm[1:3]
         ):
+            return (False, None)
+        pre, opn, cls, post = bounds_hm
+        expected = [
+            _utc_epoch_us(
+                datetime(ny_day.year, ny_day.month, ny_day.day, hm // 60, hm % 60, tzinfo=_NY_TZ)
+            )
+            for hm in bounds_hm
+        ]
+        marks = (
+            bounds.pre_open,
+            bounds.regular_open,
+            bounds.regular_close,
+            bounds.post_close,
+        )
+        if not pre < opn < cls <= post or [_utc_epoch_us(mark) for mark in marks] != expected:
             return (False, None)
     except Exception:
         LOG.exception("IBKR upstream calendar lookup failed for %s; failing closed", ny_day)
@@ -497,9 +589,12 @@ def _classify_active_ibkr_session_at_et_checked(
     """Return ``(session, calendar_verified)`` from a single upstream calendar evaluation.
 
     Fails closed to ``("CLOSED", False)`` on any fallback, calendar disagreement,
-    out-of-range date, non-boolean ``is_session``, or lookup exception so callers never
-    re-classify on a transient failure or promote a failed ``"CLOSED"`` result to ``"EARLY"``.
+    out-of-range date, non-boolean ``is_session``, lookup exception, or a ``now_utc`` that names no
+    instant, so callers never re-classify on a transient failure or promote a failed ``"CLOSED"``
+    result to ``"EARLY"``.
     """
+    if _utc_epoch_us(now_utc) is None:
+        return (_UNVERIFIED_CLOSED, False)
     et_dt = now_utc.astimezone(_NY_TZ)
     ny_day = et_dt.date()
     minute_et = et_dt.hour * 60 + et_dt.minute
@@ -509,7 +604,7 @@ def _classify_active_ibkr_session_at_et_checked(
         return ("CLOSED", True)
     today_ok, today_bounds = _verified_upstream_ibkr_day(ny_day)
     if not today_ok:
-        return ("CLOSED", False)
+        return (_UNVERIFIED_CLOSED, False)
     # Post-midnight 00:00-03:50 ET OVERNIGHT belongs to today's verified XNYS session.
     if minute_et < _OVERNIGHT_END_MIN_ET:
         if weekday in (0, 1, 2, 3, 4) and today_bounds is not None:
@@ -531,7 +626,7 @@ def _classify_active_ibkr_session_at_et_checked(
     if is_sunday_evening or is_holiday_evening or is_open_weekday_evening:
         next_ok, next_bounds = _verified_upstream_ibkr_day(ny_day + timedelta(days=1))
         if not next_ok:
-            return ("CLOSED", False)
+            return (_UNVERIFIED_CLOSED, False)
         if next_bounds is None:
             return ("CLOSED", True)
         return ("EARLY" if minute_et < _EARLY_END_MIN_ET else "OVERNIGHT", True)
@@ -576,10 +671,12 @@ class _IbkrCalendarDecision:
     # True: refuse without asking the calendars, because a fault is already latched at this instant
     # or because the decision offered for it was not resolved at it.
     refused: bool = False
-    session: IbkrSessionKind = field(init=False, default="CLOSED")
+    instant_us: int | None = field(init=False, default=None)
+    session: IbkrSessionKind = field(init=False, default=_UNVERIFIED_CLOSED)
     verified: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "instant_us", _utc_epoch_us(self.now_utc))
         if self.refused or self.now_utc is None:
             return
         session, verified = _classify_active_ibkr_session_at_et_checked(self.now_utc)
@@ -590,9 +687,15 @@ class _IbkrCalendarDecision:
 def _bind_calendar_decision(decision: object, now_utc: datetime | None) -> _IbkrCalendarDecision:
     """Return ``decision`` when it was resolved at exactly ``now_utc``, else an unverified CLOSED.
 
-    Anything that is not a decision (a bare session label, for example) is refused the same way.
+    Anything that is not a decision (a bare session label, for example) is refused the same way, and
+    so is a ``now_utc`` that names no instant.
     """
-    if isinstance(decision, _IbkrCalendarDecision) and decision.now_utc == now_utc:
+    instant_us = _utc_epoch_us(now_utc)
+    if (
+        isinstance(decision, _IbkrCalendarDecision)
+        and instant_us is not None
+        and decision.instant_us == instant_us
+    ):
         return decision
     return _IbkrCalendarDecision(now_utc, refused=True)
 
@@ -621,15 +724,21 @@ def classify_ibkr_session_et(
 
     With ``calendar_decision`` the calendars are not asked again: the decision must be the one
     resolved at ``now_utc``, and a ``CLOSED`` label is final, never promoted to ``EARLY``.
+    Without one, a plain ``CLOSED`` is a hint the calendars may overrule, but a ``CLOSED`` that this
+    function returned for an unverified calendar stays a refusal when it is passed back in.
     """
+    if isinstance(session, _UnverifiedClosed):
+        return _UNVERIFIED_CLOSED
     sess_u = str(session or "").strip().upper()
     active: IbkrSessionKind | None = None
     if calendar_decision is not None:
         active = _bind_calendar_decision(calendar_decision, now_utc).session
-        if sess_u == "CLOSED":
-            return "CLOSED"
     elif now_utc is not None:
         active = _classify_active_ibkr_session_at_et(now_utc)
+    if isinstance(active, _UnverifiedClosed):
+        return _UNVERIFIED_CLOSED
+    if calendar_decision is not None and sess_u == "CLOSED":
+        return "CLOSED"
     if active is not None:
         if active == "EARLY":
             return "EARLY"
@@ -694,8 +803,9 @@ def resolve_ibkr_session_order_contract(
     - CLOSED (incl. Friday 20:00-24:00 ET, evenings before a holiday/weekend, daily 03:50-04:00
       ET pause, or any unverified/fallback/out-of-range calendar state): fail-closed refusal.
 
-    A supplied ``calendar_decision`` that is unverified, or resolved at another instant than
-    ``now_utc``, is refused as ``IBKR_SESSION_CALENDAR_UNVERIFIED``.
+    An unverified calendar is refused as ``IBKR_SESSION_CALENDAR_UNVERIFIED``. So is a supplied
+    ``calendar_decision`` resolved at another instant than ``now_utc``, and a ``CLOSED`` label that
+    ``classify_ibkr_session_et`` returned for a failed calendar check.
     """
     ibkr_sess = classify_ibkr_session_et(
         session, now_utc=now_utc, calendar_decision=calendar_decision
@@ -829,7 +939,7 @@ def resolve_ibkr_session_order_contract(
             ib_order_tags=(),
         )
     return IbkrSessionRouteContract(
-        ibkr_session="CLOSED",
+        ibkr_session=ibkr_sess,
         venue="NONE",
         ats_destination="NONE",
         entry_order_type=None,
@@ -844,10 +954,9 @@ def resolve_ibkr_session_order_contract(
         requires_synthetic_supervisor=False,
         admitted=False,
         refusal_reason=(
-            "SESSION_CLOSED_NO_IBKR_ROUTE"
-            if calendar_decision is None
-            or _bind_calendar_decision(calendar_decision, now_utc).verified
-            else "IBKR_SESSION_CALENDAR_UNVERIFIED"
+            "IBKR_SESSION_CALENDAR_UNVERIFIED"
+            if isinstance(ibkr_sess, _UnverifiedClosed)
+            else "SESSION_CLOSED_NO_IBKR_ROUTE"
         ),
     )
 
@@ -2909,6 +3018,27 @@ def _deterministic_ibkr_cid(
     return f"ibkr-{role.lower()}-{digest}"
 
 
+@dataclass(slots=True)
+class _ProtectionObligation:
+    """Shares of one entry that need protection the broker's snapshots have not confirmed yet.
+
+    It outlives the reconcile pass that created it. A late fill ends once its shares are both
+    protected and visible in a position snapshot, or once they are shown to be closed. An empty
+    position snapshot alone is no such proof: it may only lag the fill.
+    """
+
+    symbol: str
+    side: rk.Side
+    target_qty: int  # shares of the entry that a re-arm has to protect
+    open_qty: int  # of those, the shares counted as unprotected until this ends
+    # False: the entry's own stop was refused at submission. That only holds new entries.
+    late_fill: bool = True
+    fill_price: float | None = None
+    attempts: int = 0
+    seen: bool = False
+    flat_since_us: int | None = None
+
+
 class IbkrNativePaperSubmitter:
     """Fail-closed native IBKR :4002 paper submitter backed by NautilusTrader 2.0.0rc10.
 
@@ -3004,14 +3134,14 @@ class IbkrNativePaperSubmitter:
         self.enforceable_managed_covered_shares: int = 0
         self.unprotected_shares_count: int = 0
         self.over_stacked_stop_shares: int = 0
-        self._pending_unprotected_shares: int = 0
         now_init_iso = datetime.now(UTC).isoformat()
         self.last_heartbeat_utc: str = now_init_iso
         self._synthetic_heartbeat_utc: str | None = (
             now_init_iso if self._synthetic_supervisor_armed else None
         )
         self._synthetic_heartbeat_explicit: bool = False
-        self._last_calendar_fault_at: datetime | None = None
+        self._calendar_faults = _RefusedInstants()
+        self._refused_exits = _RefusedInstants()
         self.counters: dict[str, int] = {
             "orders_submitted": 0,
             "orders_accepted": 0,
@@ -3050,6 +3180,7 @@ class IbkrNativePaperSubmitter:
         self._reconcile_canceled_stop_cids: set[str] | None = None
         self._reconcile_accepted_stops: dict[str, dict[str, Any]] | None = None
         self._late_fill_faults: list[dict[str, Any]] = []
+        self._protection_obligations: dict[str, _ProtectionObligation] = {}
         self._last_known_positions: dict[str, int] = {}
         self._last_known_position_sides: dict[str, str] = {}
         self._last_native_stop_qty_by_sym: dict[str, int] = {}
@@ -3652,6 +3783,22 @@ class IbkrNativePaperSubmitter:
             return "SHORT"
         return ""
 
+    def _is_armed_stop_live_locked(self, prot: Mapping[str, Any]) -> bool:
+        """False once the native stop behind an armed protection has reached a terminal status."""
+        stop_cid = str(prot.get("client_order_id") or "").strip()
+        if prot.get("synthetic_armed") is True or not stop_cid:
+            return True
+        if stop_cid in self._canceled_native_stop_cids:
+            return False
+        stop_rec = self._orders_by_cid.get(stop_cid)
+        return stop_rec is None or str(stop_rec.get("status") or "").strip().upper() not in {
+            "FILLED",
+            "CANCELED",
+            "EXPIRED",
+            "REJECTED",
+            "DENIED",
+        }
+
     def _sync_armed_protection_summary_locked(
         self, sym: str, *, primary_entry_cid: str | None = None
     ) -> dict[str, Any] | None:
@@ -3661,20 +3808,11 @@ class IbkrNativePaperSubmitter:
             self._armed_protections.pop(sym, None)
             self._armed_protections_by_entry.pop(sym, None)
             return None
-        terminal_stop_statuses = {"FILLED", "CANCELED", "EXPIRED", "REJECTED", "DENIED"}
-        live_entries: dict[str, dict[str, Any]] = {}
-        for e_cid, e_prot in entries.items():
-            stop_cid = str(e_prot.get("client_order_id") or "").strip()
-            if e_prot.get("synthetic_armed") is not True and stop_cid:
-                if stop_cid in self._canceled_native_stop_cids:
-                    continue
-                stop_rec = self._orders_by_cid.get(stop_cid)
-                if (
-                    stop_rec is not None
-                    and str(stop_rec.get("status") or "").strip().upper() in terminal_stop_statuses
-                ):
-                    continue
-            live_entries[e_cid] = e_prot
+        live_entries = {
+            e_cid: e_prot
+            for e_cid, e_prot in entries.items()
+            if self._is_armed_stop_live_locked(e_prot)
+        }
         if not live_entries:
             self._armed_protections.pop(sym, None)
             self._armed_protections_by_entry.pop(sym, None)
@@ -3801,6 +3939,11 @@ class IbkrNativePaperSubmitter:
         """Retire or decrement armed protection entries closed by a filled exit or native stop."""
         if not sym or (delta_filled <= 0 and not newly_terminal_fill):
             return
+        # An emergency flatten closes the late fill it was sent for, not a sibling's armed shares.
+        flattened_cid = str(exit_rec.get("emergency_flatten_for_cid") or "")
+        delta_filled -= self._close_obligation_shares_locked(
+            flattened_cid, delta_filled, unprotected=True
+        )
         entries = self._armed_protections_by_entry.get(sym)
         if self._is_native_stop_order_type(exit_rec.get("order_type")):
             owner_cids: list[str] = []
@@ -3816,6 +3959,10 @@ class IbkrNativePaperSubmitter:
                         and e_cid not in owner_cids
                     ):
                         owner_cids.append(e_cid)
+            for owner_cid in owner_cids:
+                self._close_obligation_shares_locked(
+                    owner_cid, delta_filled, unprotected=owner_cid not in (entries or {})
+                )
             if entries and owner_cids:
                 changed = False
                 for owner_cid in owner_cids:
@@ -3892,6 +4039,9 @@ class IbkrNativePaperSubmitter:
                 if e_prot is None:
                     continue
                 e_qty = max(0, int(e_prot.get("qty") or 0))
+                self._close_obligation_shares_locked(
+                    e_cid, min(remaining, e_qty), unprotected=False
+                )
                 if remaining >= e_qty:
                     remaining -= e_qty
                     entries.pop(e_cid, None)
@@ -3901,6 +4051,7 @@ class IbkrNativePaperSubmitter:
                 changed = True
             if changed:
                 self._sync_armed_protection_summary_locked(sym)
+            to_retire = remaining
         elif sym in self._armed_protections:
             armed = self._armed_protections[sym]
             if not exit_side or self._normalize_armed_side(armed.get("side")) == exit_side:
@@ -3912,6 +4063,137 @@ class IbkrNativePaperSubmitter:
                     armed["qty"] = rem
                     if armed.get("synthetic_armed") is True:
                         armed["synthetic_qty"] = rem
+                to_retire = max(0, to_retire - cur_qty)
+        # Shares no armed entry accounts for close whatever is still unprotected on that side.
+        for o_cid, obligation in list(self._protection_obligations.items()):
+            if obligation.symbol == sym and obligation.side != exit_side:
+                to_retire -= self._close_obligation_shares_locked(
+                    o_cid, to_retire, unprotected=True
+                )
+
+    def _close_obligation_shares_locked(self, cid: str, qty: int, *, unprotected: bool) -> int:
+        """Take exited shares off an entry's protection obligation; return how many it absorbed.
+
+        ``unprotected`` says which shares left: those still waiting for protection, or armed ones.
+        """
+        obligation = self._protection_obligations.get(cid)
+        if obligation is None or qty <= 0:
+            return 0
+        closed = min(qty, obligation.open_qty if unprotected else obligation.target_qty)
+        obligation.target_qty -= closed
+        if unprotected:
+            obligation.open_qty -= closed
+        obligation.open_qty = min(obligation.open_qty, obligation.target_qty)
+        if obligation.open_qty <= 0:
+            del self._protection_obligations[cid]
+        return closed
+
+    def _working_flatten_qty_locked(self, cid: str) -> int:
+        """Shares of entry ``cid`` that a still working emergency flatten is about to close."""
+        return sum(
+            max(0, int(rec["qty"]) - int(float(rec.get("filled_qty") or 0.0)))
+            for rec in self._orders_by_cid.values()
+            if rec.get("emergency_flatten_for_cid") == cid
+            and str(rec.get("status") or "").strip().upper()
+            not in ("FILLED", "CANCELED", "EXPIRED", "REJECTED", "DENIED")
+        )
+
+    def _late_fill_uncovered_qty_locked(self, cid: str, obligation: _ProtectionObligation) -> int:
+        """Shares of the entry that neither live armed protection nor a working flatten covers."""
+        armed = self._armed_protections_by_entry.get(obligation.symbol, {}).get(cid)
+        armed_qty = (
+            int(armed.get("qty") or 0)
+            if armed is not None and self._is_armed_stop_live_locked(armed)
+            else 0
+        )
+        return max(0, obligation.target_qty - self._working_flatten_qty_locked(cid) - armed_qty)
+
+    def _pending_unprotected_by_symbol_locked(self) -> dict[str, int]:
+        """Count per symbol the shares that outstanding protection obligations leave unprotected.
+
+        A resting native stop protects at the broker even before the position is visible. A
+        synthetic stop cannot: its exit needs a visible position, so those shares still count.
+        """
+        pending: dict[str, int] = {}
+        for cid, obligation in self._protection_obligations.items():
+            qty = obligation.open_qty
+            if obligation.late_fill and self._late_fill_uncovered_qty_locked(cid, obligation) == 0:
+                armed = self._armed_protections_by_entry.get(obligation.symbol, {}).get(cid, {})
+                if obligation.seen or armed.get("synthetic_armed") is not True:
+                    qty = min(qty, self._working_flatten_qty_locked(cid))
+            pending[obligation.symbol] = pending.get(obligation.symbol, 0) + qty
+        return pending
+
+    def _retry_late_fill_protection_locked(
+        self,
+        *,
+        attempts_before: Mapping[str, int],
+        now_iso: str,
+        ref_now: datetime,
+        decision: _IbkrCalendarDecision,
+    ) -> None:
+        """Protect, or else flatten, late fills an earlier pass had to leave unprotected.
+
+        Runs once per pass, for shares the broker shows and no working flatten covers, so a repeat
+        never duplicates an order. While the calendar is unverified or closed nothing can route:
+        the obligation, and the entry hold it causes, simply stay.
+        """
+        if not decision.verified or decision.session == "CLOSED":
+            return
+        for cid, attempts in attempts_before.items():
+            obligation = self._protection_obligations.get(cid)
+            existing = self._orders_by_cid.get(cid)
+            if (
+                obligation is None
+                or existing is None
+                or not obligation.late_fill
+                or obligation.attempts != attempts
+                or self._last_known_position_sides.get(obligation.symbol) != obligation.side
+                or self._late_fill_uncovered_qty_locked(cid, obligation) == 0
+            ):
+                continue
+            visible = self._last_known_positions[obligation.symbol]
+            obligation.target_qty = min(obligation.target_qty, visible)
+            obligation.open_qty = min(obligation.open_qty, visible)
+            self._protect_late_fill_locked(
+                cid=cid,
+                existing=existing,
+                obligation=obligation,
+                ref_now=ref_now,
+                decision=decision,
+            )
+            existing["updated_at_utc"] = now_iso
+            self._persist_order(existing)
+
+    def _settle_protection_obligations_locked(self, ref_now: datetime) -> None:
+        """End the obligations this position snapshot resolves and keep every other one."""
+        now_us = _utc_epoch_us(ref_now)
+        for cid, obligation in list(self._protection_obligations.items()):
+            if self._last_known_position_sides.get(obligation.symbol) == obligation.side:
+                obligation.seen, obligation.flat_since_us = True, None
+                # A visible position without a stop is counted by the coverage pass itself.
+                if not obligation.late_fill or (
+                    self._working_flatten_qty_locked(cid) == 0
+                    and self._late_fill_uncovered_qty_locked(cid, obligation) == 0
+                ):
+                    del self._protection_obligations[cid]
+            elif obligation.seen:
+                # Shown before and gone now: closed elsewhere, unless this snapshot lags.
+                if now_us is None or obligation.flat_since_us is None:
+                    obligation.flat_since_us = now_us
+                elif now_us - obligation.flat_since_us >= _POSITION_FLAT_CONFIRM_SECS * 1_000_000:
+                    del self._protection_obligations[cid]
+            elif not obligation.late_fill:
+                entry = self._orders_by_cid.get(cid, {"status": "UNKNOWN"})
+                obligation.open_qty = int(float(entry.get("filled_qty") or 0.0))
+                if obligation.open_qty == 0 and str(entry.get("status") or "").upper() in (
+                    "UNKNOWN",
+                    "CANCELED",
+                    "EXPIRED",
+                    "REJECTED",
+                    "DENIED",
+                ):
+                    del self._protection_obligations[cid]
 
     def _retire_flat_symbol_armed_protections_locked(
         self,
@@ -3993,6 +4275,8 @@ class IbkrNativePaperSubmitter:
                                 in terminal_statuses
                             ):
                                 stop_terminal = True
+                    if e_cid in self._protection_obligations and not stop_terminal:
+                        continue  # filled late and not yet visible: this snapshot is no proof
                     # Any non-terminal working entry with remaining unfilled leaves > 0
                     # (including partially filled siblings) retains armed protection clamped
                     # to its remaining leaves when a prior position closes flat.
@@ -4372,7 +4656,6 @@ class IbkrNativePaperSubmitter:
                     break
 
         if not sym or qty < 1 or mark_d is None:
-            self._pending_unprotected_shares += max(0, qty)
             self._recompute_coverage_locked(ref_now, decision=decision)
             return {
                 "admitted": False,
@@ -4398,7 +4681,6 @@ class IbkrNativePaperSubmitter:
                 calendar_decision=decision,
             )
         if not contract.admitted:
-            self._pending_unprotected_shares += qty
             self._recompute_coverage_locked(ref_now, decision=decision)
             return {
                 "admitted": False,
@@ -4409,7 +4691,6 @@ class IbkrNativePaperSubmitter:
             }
 
         if self.reconnecting or not self.transport.is_connected():
-            self._pending_unprotected_shares += qty
             self._recompute_coverage_locked(ref_now, decision=decision)
             return {
                 "admitted": False,
@@ -4422,7 +4703,6 @@ class IbkrNativePaperSubmitter:
             }
 
         if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
-            self._pending_unprotected_shares += qty
             self._recompute_coverage_locked(ref_now, decision=decision)
             return {
                 "admitted": False,
@@ -4480,9 +4760,6 @@ class IbkrNativePaperSubmitter:
         elif not routed_pending:
             self.counters["orders_rejected"] += 1
             self.counters["protective_exits_rejected"] += 1
-        if status != "FILLED":
-            self._pending_unprotected_shares += qty
-        self._recompute_coverage_locked(ref_now, decision=decision)
         exit_rec = {
             "admitted": broker_acked or routed_pending,
             "routed": broker_acked or routed_pending or bool(resp.get("routed", False)),
@@ -4520,6 +4797,9 @@ class IbkrNativePaperSubmitter:
         existing["emergency_flatten_client_order_id"] = exit_cid
         existing["emergency_flatten_status"] = status
         existing["emergency_flatten_reason"] = fault_reason
+        if status == "FILLED":
+            self._close_obligation_shares_locked(cid, qty, unprotected=True)
+        self._recompute_coverage_locked(ref_now, decision=decision)
         return exit_rec
 
     def _recover_late_fill_entry_locked(
@@ -4533,7 +4813,7 @@ class IbkrNativePaperSubmitter:
         fill_price: float | None = None,
         decision: _IbkrCalendarDecision | None = None,
     ) -> None:
-        """Re-claim symbol lock & re-arm protection after a late fill on a terminal entry order."""
+        """Record a late fill on a terminal entry order as an obligation, then protect it."""
         sym = str(existing.get("symbol") or "").strip().upper()
         if not sym:
             return
@@ -4542,6 +4822,43 @@ class IbkrNativePaperSubmitter:
         decision = self._calendar_decision_locked(ref_now, decision)
         filled_shares = max(1, int(math.ceil(cand_filled - 1e-12)))
         delta_shares = max(1, filled_shares - int(prev_filled))
+        obligation = self._protection_obligations.get(cid)
+        if obligation is None or not obligation.late_fill:
+            entry_side = str(existing.get("side") or "").strip().upper()
+            obligation = _ProtectionObligation(
+                symbol=sym,
+                side="LONG" if entry_side == "LONG" else "SHORT",
+                target_qty=filled_shares,
+                open_qty=delta_shares,
+            )
+            self._protection_obligations[cid] = obligation
+        else:
+            obligation.target_qty += delta_shares
+            obligation.open_qty += delta_shares
+        if fill_price is not None:
+            obligation.fill_price = fill_price
+        self._protect_late_fill_locked(
+            cid=cid, existing=existing, obligation=obligation, ref_now=ref_now, decision=decision
+        )
+
+    def _protect_late_fill_locked(
+        self,
+        *,
+        cid: str,
+        existing: dict[str, Any],
+        obligation: _ProtectionObligation,
+        ref_now: datetime,
+        decision: _IbkrCalendarDecision,
+    ) -> None:
+        """Re-claim the symbol lock and re-arm protection, or else submit an emergency flatten.
+
+        Shares a working flatten is already closing are left to it.
+        """
+        sym = obligation.symbol
+        flattening = self._working_flatten_qty_locked(cid)
+        uncovered = self._late_fill_uncovered_qty_locked(cid, obligation)
+        delta_shares = max(0, min(obligation.open_qty - flattening, uncovered))
+        obligation.attempts += 1
 
         owner = self.symbol_lock.snapshot().get(sym)
         if owner == IBKR_PAPER_ACCOUNT:
@@ -4578,9 +4895,9 @@ class IbkrNativePaperSubmitter:
                 ref_now=ref_now,
                 fault_reason=fault_code,
                 decision=decision,
-                fill_price=fill_price,
+                fill_price=obligation.fill_price,
             )
-            self._late_fill_faults.append(
+            self._record_late_fill_fault_locked(
                 {
                     "fault": fault_code,
                     "detail": fault_detail,
@@ -4601,16 +4918,22 @@ class IbkrNativePaperSubmitter:
             cid=cid,
             existing=existing,
             sym=sym,
-            filled_shares=filled_shares,
+            filled_shares=obligation.target_qty - flattening,
             ref_now=ref_now,
             decision=decision,
         )
         if rearmed:
             self.counters["late_fill_protections_rearmed"] += 1
             existing["late_fill_protection_rearmed"] = True
+            existing.pop("late_fill_fault", None)
             self._recompute_coverage_locked(ref_now, decision=decision)
             return
 
+        # A failed re-arm may already have canceled the entry's prior stop: those shares are open.
+        unstopped = self._late_fill_uncovered_qty_locked(cid, obligation) - uncovered
+        if unstopped > 0:
+            obligation.open_qty += unstopped
+            delta_shares += unstopped
         fault_code = fail_reason or "LATE_FILL_PROTECTION_REARM_FAILED"
         fault_detail = f"{fault_code}:{sym}:cid={cid}:qty={delta_shares}"
         self.counters["late_fill_rearm_faults"] += 1
@@ -4630,9 +4953,9 @@ class IbkrNativePaperSubmitter:
             ref_now=ref_now,
             fault_reason=fault_code,
             decision=decision,
-            fill_price=fill_price,
+            fill_price=obligation.fill_price,
         )
-        self._late_fill_faults.append(
+        self._record_late_fill_fault_locked(
             {
                 "fault": fault_code,
                 "detail": fault_detail,
@@ -4647,6 +4970,14 @@ class IbkrNativePaperSubmitter:
                 "ts_utc": ref_now.isoformat(),
             }
         )
+
+    def _record_late_fill_fault_locked(self, fault: dict[str, Any]) -> None:
+        """Keep the latest fault per late-filled entry, so repeated retries cannot pile up."""
+        cid = fault["client_order_id"]
+        self._late_fill_faults = [
+            prior for prior in self._late_fill_faults if prior["client_order_id"] != cid
+        ]
+        self._late_fill_faults.append(fault)
 
     def _apply_order_status_transition_locked(
         self,
@@ -4786,15 +5117,7 @@ class IbkrNativePaperSubmitter:
                 and existing.get("emergency_flatten_for_cid")
                 and cand_filled > prev_filled + 1e-12
             ):
-                released_unprot = min(
-                    self._pending_unprotected_shares,
-                    max(0, int(math.ceil(cand_filled - 1e-12)) - int(prev_filled)),
-                )
-                if released_unprot > 0:
-                    self._pending_unprotected_shares -= released_unprot
-                    self._recompute_coverage_locked(
-                        _parse_iso_utc_or_now(now_iso), decision=decision
-                    )
+                self._recompute_coverage_locked(_parse_iso_utc_or_now(now_iso), decision=decision)
         elif target_status in terminal_non_fill:
             if target_status in ("DENIED", "REJECTED"):
                 existing["admitted"] = False
@@ -4938,15 +5261,16 @@ class IbkrNativePaperSubmitter:
     @synthetic_supervisor_armed.setter
     def synthetic_supervisor_armed(self, armed: bool) -> None:
         val = bool(armed)
-        self._synthetic_supervisor_armed = val
-        if not val:
-            self._synthetic_heartbeat_utc = None
-            self._synthetic_heartbeat_explicit = True
-        elif self._synthetic_heartbeat_utc is None:
-            self._synthetic_heartbeat_utc = datetime.now(UTC).isoformat()
-            self._synthetic_heartbeat_explicit = False
-        if self._last_known_positions:
-            self._recompute_coverage_locked(datetime.now(UTC))
+        with self._lock:
+            self._synthetic_supervisor_armed = val
+            if not val:
+                self._synthetic_heartbeat_utc = None
+                self._synthetic_heartbeat_explicit = True
+            elif self._synthetic_heartbeat_utc is None:
+                self._synthetic_heartbeat_utc = datetime.now(UTC).isoformat()
+                self._synthetic_heartbeat_explicit = False
+            if self._last_known_positions:
+                self._recompute_coverage_locked(datetime.now(UTC))
 
     @property
     def synthetic_supervisor_heartbeat_utc(self) -> str | None:
@@ -4964,13 +5288,14 @@ class IbkrNativePaperSubmitter:
 
     @synthetic_exit_route_verified.setter
     def synthetic_exit_route_verified(self, verified: bool) -> None:
-        self._synthetic_exit_route_enabled = bool(verified)
-        if self._last_known_positions:
-            self._recompute_coverage_locked(datetime.now(UTC))
+        with self._lock:
+            self._synthetic_exit_route_enabled = bool(verified)
+            if self._last_known_positions:
+                self._recompute_coverage_locked(datetime.now(UTC))
 
     def heartbeat_synthetic_supervisor(self, *, now_utc: datetime | None = None) -> str | None:
         """Record a live synthetic supervisor heartbeat when armed and healthy."""
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         with self._lock:
             if not self._synthetic_supervisor_armed:
                 self._synthetic_heartbeat_utc = None
@@ -5008,15 +5333,15 @@ class IbkrNativePaperSubmitter:
 
         A ``decision`` the operation already holds is reused, never resolved again; one resolved at
         another instant is refused. Once a fault is seen at an instant, that instant stays refused
-        even if the calendars answer again. A later instant asks upstream afresh, so protection
-        recovers without a restart.
+        even if the calendars answer again or other instants fail after it. A later instant asks
+        upstream afresh, so protection recovers without a restart.
         """
-        if self._last_calendar_fault_at == ref_now:
+        if _utc_epoch_us(ref_now) in self._calendar_faults:
             return _IbkrCalendarDecision(ref_now, refused=True)
         held = _IbkrCalendarDecision(ref_now) if decision is None else decision
         bound = _bind_calendar_decision(held, ref_now)
         if not bound.verified and not bound.refused:
-            self._last_calendar_fault_at = ref_now
+            self._calendar_faults.add(bound.instant_us)
         return bound
 
     def _is_synthetic_exit_route_verified_locked(
@@ -5032,6 +5357,7 @@ class IbkrNativePaperSubmitter:
         return (
             decision.verified
             and session_contract.admitted
+            and _utc_epoch_us(ref_now) not in self._refused_exits
             and self._synthetic_supervisor_armed
             and self._synthetic_exit_route_enabled
             and callable(getattr(self.transport, "submit_order", None))
@@ -5047,16 +5373,12 @@ class IbkrNativePaperSubmitter:
         ref_now: datetime,
         *,
         decision: _IbkrCalendarDecision | None = None,
-        exit_refused: bool = False,
     ) -> bool:
         """Compute distinct native vs enforceable-managed coverage; fail closed on any fault.
 
-        Returns whether the synthetic exit route used for that coverage is verified. A triggered
-        exit that was just refused (``exit_refused``) is not an enforceable route.
+        Returns whether the synthetic exit route used for that coverage is verified.
         """
-        route_ok = not exit_refused and self._is_synthetic_exit_route_verified_locked(
-            ref_now, decision=decision
-        )
+        route_ok = self._is_synthetic_exit_route_verified_locked(ref_now, decision=decision)
         total_native = 0
         total_managed = 0
         total_unprotected = 0
@@ -5120,7 +5442,11 @@ class IbkrNativePaperSubmitter:
             }
         self.native_covered_shares = total_native
         self.enforceable_managed_covered_shares = total_managed
-        self.unprotected_shares_count = total_unprotected + self._pending_unprotected_shares
+        # Obligations and visible uncovered shares can be the same shares: count the larger.
+        for p_sym, pending_qty in self._pending_unprotected_by_symbol_locked().items():
+            uncovered = coverage_by_symbol.get(p_sym, {}).get("unprotected_shares", 0)
+            total_unprotected += max(0, pending_qty - uncovered)
+        self.unprotected_shares_count = total_unprotected
         self.over_stacked_stop_shares = total_over_stacked
         self._last_over_stacked_stops_by_sym = over_stacked_by_sym
         self._last_coverage_by_symbol = coverage_by_symbol
@@ -5129,8 +5455,8 @@ class IbkrNativePaperSubmitter:
     def _refresh_route_and_coverage_locked(
         self, ref_now: datetime, decision: _IbkrCalendarDecision
     ) -> bool:
-        """Refresh coverage of known positions and return the route verdict it was computed with."""
-        if self._last_known_positions:
+        """Refresh coverage of known exposure and return the route verdict it was computed with."""
+        if self._last_known_positions or self._protection_obligations:
             return self._recompute_coverage_locked(ref_now, decision=decision)
         return self._is_synthetic_exit_route_verified_locked(ref_now, decision=decision)
 
@@ -5161,14 +5487,14 @@ class IbkrNativePaperSubmitter:
 
     def is_ready(self, *, now_utc: datetime | None = None) -> bool:
         """True iff connected, paper-only, 0 unprotected, no fault, and the calendar is verified."""
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         with self._lock:
             decision = self._calendar_decision_locked(ref_now)
             route_ok = self._refresh_route_and_coverage_locked(ref_now, decision)
             return self._is_ready_locked(decision, route_ok=route_ok)
 
     def block_reason(self, *, now_utc: datetime | None = None) -> str | None:
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         with self._lock:
             return self._block_reason_locked(ref_now, self._calendar_decision_locked(ref_now))
 
@@ -5179,7 +5505,7 @@ class IbkrNativePaperSubmitter:
             return self.entitlement_fault_reason or "IBKR_ENTITLEMENT_FAULT_354"
         if self.last_read_fault is not None:
             return f"IBKR_BROKER_STATE_UNAVAILABLE:{self.last_read_fault}"
-        if self._last_known_positions:
+        if self._last_known_positions or self._protection_obligations:
             self._recompute_coverage_locked(ref_now, decision=decision)
         # Checked on its own: native stops keep the uncovered count at 0 through a calendar fault.
         if not decision.verified:
@@ -5205,9 +5531,10 @@ class IbkrNativePaperSubmitter:
         *,
         client_order_id: str | None = None,
         now_utc: datetime | None = None,
+        calendar_decision: _IbkrCalendarDecision | None = None,
     ) -> dict[str, Any]:
         """Record live IBKR API error events fail-closed (zero silent degradation)."""
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         now_iso = ref_now.isoformat()
         with self._lock:
             self.last_heartbeat_utc = now_iso
@@ -5249,7 +5576,7 @@ class IbkrNativePaperSubmitter:
                                 self._released_protections_by_cid[client_order_id] = dict(
                                     dropped_prot
                                 )
-            self._recompute_coverage_locked(ref_now)
+            self._recompute_coverage_locked(ref_now, decision=calendar_decision)
         return {
             "error_code": int(error_code),
             "message": message,
@@ -5267,7 +5594,7 @@ class IbkrNativePaperSubmitter:
         """Clear error 354 entitlement latch ONLY when market data subscription is re-verified."""
         if not verified_market_data:
             return False
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         with self._lock:
             self.entitlement_fault = False
             self.entitlement_fault_reason = None
@@ -5302,7 +5629,7 @@ class IbkrNativePaperSubmitter:
             paper_only=self.paper_only,
             live_execution_enabled=self.live_execution_enabled,
         )
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         sym = symbol.strip().upper()
         if not sym or qty < 1:
             raise ValueError(f"Invalid IBKR paper entry request: symbol={sym!r}, qty={qty!r}")
@@ -5542,9 +5869,12 @@ class IbkrNativePaperSubmitter:
                 prot_cid = _deterministic_ibkr_cid(
                     sym, exit_side, contract.ibkr_session, "STOP", cid
                 )
+                unstopped = _ProtectionObligation(
+                    symbol=sym, side=side, target_qty=qty, open_qty=qty, late_fill=False
+                )
                 if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
-                    self._pending_unprotected_shares += qty
-                    self.unprotected_shares_count += qty
+                    self._protection_obligations[cid] = unstopped
+                    self._recompute_coverage_locked(ref_now, decision=decision)
                     raise RuntimeError("IBKR protective exit reserve exhausted")
                 prot_order = build_nautilus_ibkr_order(
                     symbol=sym,
@@ -5570,8 +5900,8 @@ class IbkrNativePaperSubmitter:
                 if not (p_acked or p_routed):
                     self.counters["orders_rejected"] += 1
                     self.counters["protective_exits_rejected"] += 1
-                    self._pending_unprotected_shares += qty
-                    self.unprotected_shares_count += qty
+                    self._protection_obligations[cid] = unstopped
+                    self._recompute_coverage_locked(ref_now, decision=decision)
                 else:
                     if p_acked and prot_cid not in self._acked_cids:
                         self._acked_cids.add(prot_cid)
@@ -5732,13 +6062,14 @@ class IbkrNativePaperSubmitter:
             paper_only=self.paper_only,
             live_execution_enabled=self.live_execution_enabled,
         )
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         sym = symbol.strip().upper()
+        decision = self.calendar_decision(now_utc=ref_now)
         contract = resolve_ibkr_session_order_contract(
             session,
             now_utc=ref_now,
             include_early_supported=self.include_early_supported,
-            calendar_decision=self.calendar_decision(now_utc=ref_now),
+            calendar_decision=decision,
         )
         if not contract.admitted:
             return {
@@ -5750,6 +6081,14 @@ class IbkrNativePaperSubmitter:
             sym, side, contract.ibkr_session, "EXIT", ref_now.strftime("%Y%m%dT%H%M%S")
         )
         with self._lock:
+            # Another thread may have latched a calendar fault at this instant since the contract
+            # was resolved. The latch only changes under this lock, so from here on it is final.
+            if not self._calendar_decision_locked(ref_now, decision).verified:
+                return {
+                    "admitted": False,
+                    "status": "REFUSED",
+                    "reason": "IBKR_SESSION_CALENDAR_UNVERIFIED",
+                }
             if cid in self._orders_by_cid:
                 self.counters["duplicate_cids_suppressed"] += 1
                 return dict(self._orders_by_cid[cid]) | {"idempotent_replay": True}
@@ -5837,8 +6176,13 @@ class IbkrNativePaperSubmitter:
         now_utc: datetime | None = None,
         force: bool = False,
         client_order_id: str | None = None,
+        calendar_decision: _IbkrCalendarDecision | None = None,
     ) -> dict[str, Any]:
-        """Evaluate and execute an armed collared-LIMIT synthetic protective exit via transport."""
+        """Evaluate and execute an armed collared-LIMIT synthetic protective exit via transport.
+
+        One calendar decision governs the exit and every coverage figure it returns. An adapter that
+        also writes a status for this instant passes its own ``calendar_decision`` to share it.
+        """
         validate_ibkr_paper_endpoint(
             host=self.host,
             port=self.port,
@@ -5847,7 +6191,7 @@ class IbkrNativePaperSubmitter:
             paper_only=self.paper_only,
             live_execution_enabled=self.live_execution_enabled,
         )
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         sym = symbol.strip().upper()
         mark_d = Decimal(str(mark_price))
         if not sym or not mark_d.is_finite() or mark_d <= Decimal("0"):
@@ -5864,8 +6208,9 @@ class IbkrNativePaperSubmitter:
                     "reason": "NO_ARMED_SYNTHETIC_PROTECTION",
                     "symbol": sym,
                 }
+            decision = self._calendar_decision_locked(ref_now, calendar_decision)
             if not self._synthetic_supervisor_armed:
-                self._recompute_coverage_locked(ref_now)
+                self._recompute_coverage_locked(ref_now, decision=decision)
                 return {
                     "admitted": False,
                     "triggered": False,
@@ -5874,7 +6219,7 @@ class IbkrNativePaperSubmitter:
                     "symbol": sym,
                 }
             if self.entitlement_fault:
-                self._recompute_coverage_locked(ref_now)
+                self._recompute_coverage_locked(ref_now, decision=decision)
                 return {
                     "admitted": False,
                     "triggered": False,
@@ -5883,7 +6228,7 @@ class IbkrNativePaperSubmitter:
                     "symbol": sym,
                 }
             if self.reconnecting or not self.transport.is_connected():
-                self._recompute_coverage_locked(ref_now)
+                self._recompute_coverage_locked(ref_now, decision=decision)
                 return {
                     "admitted": False,
                     "triggered": False,
@@ -5901,7 +6246,7 @@ class IbkrNativePaperSubmitter:
             raw_pos_qty = self._last_known_positions.get(sym, 0)
             current_pos_qty = abs(int(raw_pos_qty or 0))
             if current_pos_qty < 1:
-                self._recompute_coverage_locked(ref_now)
+                self._recompute_coverage_locked(ref_now, decision=decision)
                 return {
                     "admitted": False,
                     "triggered": False,
@@ -5913,7 +6258,7 @@ class IbkrNativePaperSubmitter:
             if not known_pos_side and int(raw_pos_qty or 0) < 0:
                 known_pos_side = "SHORT"
             if known_pos_side not in ("LONG", "SHORT"):
-                self._recompute_coverage_locked(ref_now)
+                self._recompute_coverage_locked(ref_now, decision=decision)
                 return {
                     "admitted": False,
                     "triggered": False,
@@ -5934,7 +6279,7 @@ class IbkrNativePaperSubmitter:
                 ]
                 matching_synth = [e_prot for _, e_prot in matching_synth_items]
                 if not matching_synth:
-                    self._recompute_coverage_locked(ref_now)
+                    self._recompute_coverage_locked(ref_now, decision=decision)
                     return {
                         "admitted": False,
                         "triggered": False,
@@ -5947,7 +6292,7 @@ class IbkrNativePaperSubmitter:
                 requested_exit_qty = sum(max(0, int(p.get("qty") or 0)) for p in matching_synth)
                 valid_stops = [p for p in matching_synth if float(p.get("stop_price") or 0.0) > 0.0]
                 if not valid_stops:
-                    self._recompute_coverage_locked(ref_now)
+                    self._recompute_coverage_locked(ref_now, decision=decision)
                     return {
                         "admitted": False,
                         "triggered": False,
@@ -5967,7 +6312,7 @@ class IbkrNativePaperSubmitter:
             else:
                 exit_side_norm = self._normalize_armed_side(armed.get("side"))
                 if exit_side_norm != required_exit_side:
-                    self._recompute_coverage_locked(ref_now)
+                    self._recompute_coverage_locked(ref_now, decision=decision)
                     return {
                         "admitted": False,
                         "triggered": False,
@@ -5983,7 +6328,7 @@ class IbkrNativePaperSubmitter:
 
             exit_qty = min(requested_exit_qty, current_pos_qty)
             if exit_qty < 1:
-                self._recompute_coverage_locked(ref_now)
+                self._recompute_coverage_locked(ref_now, decision=decision)
                 return {
                     "admitted": False,
                     "triggered": False,
@@ -5992,7 +6337,6 @@ class IbkrNativePaperSubmitter:
                     "symbol": sym,
                 }
 
-            decision = self._calendar_decision_locked(ref_now)
             breached = (mark_d <= stop_d) if exit_side == "SHORT" else (mark_d >= stop_d)
             if not force and not breached:
                 route_ok = self._recompute_coverage_locked(ref_now, decision=decision)
@@ -6024,19 +6368,12 @@ class IbkrNativePaperSubmitter:
                 calendar_decision=decision,
             )
             if not contract.admitted:
-                route_ok = self._recompute_coverage_locked(
-                    ref_now, decision=decision, exit_refused=True
+                return self._refuse_triggered_exit_locked(
+                    sym,
+                    contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
+                    ref_now=ref_now,
+                    decision=decision,
                 )
-                return {
-                    "admitted": False,
-                    "triggered": True,
-                    "status": "REFUSED",
-                    "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
-                    "symbol": sym,
-                    "synthetic_exit_route_verified": route_ok,
-                    "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
-                    "unprotected_shares_count": self.unprotected_shares_count,
-                }
 
             cid = client_order_id or _deterministic_ibkr_cid(
                 sym,
@@ -6053,14 +6390,9 @@ class IbkrNativePaperSubmitter:
                 }
 
             if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
-                self._recompute_coverage_locked(ref_now, decision=decision)
-                return {
-                    "admitted": False,
-                    "triggered": True,
-                    "status": "REFUSED",
-                    "reason": "EXIT_RATE_BUDGET_EXHAUSTED",
-                    "symbol": sym,
-                }
+                return self._refuse_triggered_exit_locked(
+                    sym, "EXIT_RATE_BUDGET_EXHAUSTED", ref_now=ref_now, decision=decision
+                )
 
             collar_pct = Decimal(str(collar_bps_raw)) / Decimal("10000")
             exit_limit_d = eng.compute_collared_limit_price(mark_d, pos_side, collar_pct)
@@ -6190,6 +6522,26 @@ class IbkrNativePaperSubmitter:
             self._persist_order(rec)
             return rec
 
+    def _refuse_triggered_exit_locked(
+        self, sym: str, reason: str, *, ref_now: datetime, decision: _IbkrCalendarDecision
+    ) -> dict[str, Any]:
+        """Refuse a triggered stop and latch it: at this instant the synthetic route is not real.
+
+        Coverage, telemetry and entry eligibility at ``ref_now`` then all repeat this verdict.
+        """
+        self._refused_exits.add(_utc_epoch_us(ref_now))
+        route_ok = self._recompute_coverage_locked(ref_now, decision=decision)
+        return {
+            "admitted": False,
+            "triggered": True,
+            "status": "REFUSED",
+            "reason": reason,
+            "symbol": sym,
+            "synthetic_exit_route_verified": route_ok,
+            "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
+            "unprotected_shares_count": self.unprotected_shares_count,
+        }
+
     def _record_error_locked(self, error_code: int, message: str) -> None:
         key = f"ibkr_error_{int(error_code)}"
         if key in self.counters:
@@ -6204,7 +6556,7 @@ class IbkrNativePaperSubmitter:
 
     def handle_disconnect(self, *, now_utc: datetime | None = None) -> None:
         """Mark submitter reconnecting; blocks new entries and fails closed on managed coverage."""
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         with self._lock:
             self.reconnecting = True
             self.last_heartbeat_utc = ref_now.isoformat()
@@ -6217,7 +6569,7 @@ class IbkrNativePaperSubmitter:
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Reconnect transport and reconcile broker open orders, executions, and positions."""
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         with self._lock:
             self.reconnecting = True
             self._recompute_coverage_locked(ref_now)
@@ -6285,9 +6637,13 @@ class IbkrNativePaperSubmitter:
         record_tca_fn: Callable[..., Any] | None,
         ref_now: datetime,
         all_orders: Sequence[Mapping[str, Any]] | None = None,
+        calendar_decision: _IbkrCalendarDecision | None = None,
     ) -> dict[str, Any]:
         now_iso = ref_now.isoformat()
-        decision = self._calendar_decision_locked(ref_now)
+        decision = self._calendar_decision_locked(ref_now, calendar_decision)
+        attempts_before = {
+            cid: obligation.attempts for cid, obligation in self._protection_obligations.items()
+        }
         new_fills = 0
         duplicate_execs = 0
         tca_replayed = 0
@@ -6438,6 +6794,10 @@ class IbkrNativePaperSubmitter:
                         decision=decision,
                     ):
                         orders_synced += 1
+
+            self._retry_late_fill_protection_locked(
+                attempts_before=attempts_before, now_iso=now_iso, ref_now=ref_now, decision=decision
+            )
 
             # Independently idempotent journal + TCA sinks: a transient TCA error NEVER traps an
             # execId as skipped on restart, while ordinary duplicate replays stay no-ops.
@@ -6639,12 +6999,12 @@ class IbkrNativePaperSubmitter:
         self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
         self._last_known_positions = pos_map
         self._last_known_position_sides = pos_sides
+        self._settle_protection_obligations_locked(ref_now)
         self._retire_flat_symbol_armed_protections_locked(
             pos_map=pos_map,
             open_orders=open_orders,
             prev_positions=prev_positions,
         )
-        self._pending_unprotected_shares = 0
         route_ok = self._recompute_coverage_locked(ref_now, decision=decision)
         if self.over_stacked_stop_shares > 0:
             self.counters["over_stacked_stop_faults"] += 1
@@ -6679,9 +7039,10 @@ class IbkrNativePaperSubmitter:
         record_tca_fn: Callable[..., Any] | None = None,
         now_utc: datetime | None = None,
         all_orders: Sequence[Mapping[str, Any]] | None = None,
+        calendar_decision: _IbkrCalendarDecision | None = None,
     ) -> dict[str, Any]:
         """Reconcile broker orders, unique execId fills, and distinct native vs managed coverage."""
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         with self._lock:
             return self._reconcile_broker_state_locked(
                 open_orders=open_orders,
@@ -6690,15 +7051,21 @@ class IbkrNativePaperSubmitter:
                 positions=positions,
                 record_tca_fn=record_tca_fn,
                 ref_now=ref_now,
+                calendar_decision=calendar_decision,
             )
 
-    def telemetry_snapshot(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    def telemetry_snapshot(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        calendar_decision: _IbkrCalendarDecision | None = None,
+    ) -> dict[str, Any]:
         """Return truthful live native worker telemetry for status & performance manifests."""
-        ref_now = now_utc or datetime.now(UTC)
+        ref_now = _reference_utc(now_utc)
         with self._lock:
             # Every verdict below comes from one calendar decision and one coverage pass, so the
             # snapshot cannot certify protection while it reports uncovered shares.
-            decision = self._calendar_decision_locked(ref_now)
+            decision = self._calendar_decision_locked(ref_now, calendar_decision)
             route_ok = self._refresh_route_and_coverage_locked(ref_now, decision)
             ready = self._is_ready_locked(decision, route_ok=route_ok)
             first_qual = self._is_first_broker_exercise_qualified_locked(
