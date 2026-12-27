@@ -4924,10 +4924,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-26T10:53:47Z",
+        "measured_at": "2026-12-27T11:29:19Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
-        "unchanged_pair_count": 10518,
+        "unchanged_pair_count": 10395,
         "added_node_ids": [
             (
                 "tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_f2_04_sec_filing_dates_are_"
@@ -5156,8 +5156,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_live_add_evidence[zero bid_size]",
             "tests/test_item1184_scan_generation.py::test_live_add_final_check[MTF_STALE]",
             "tests/test_item1184_scan_generation.py::test_live_add_final_check[SCAN_CHANGED]",
-            "tests/test_item1184_scan_generation.py::test_live_climax_stop_fills_before_cancel[False]",
-            "tests/test_item1184_scan_generation.py::test_live_climax_stop_fills_before_cancel[True]",
+            (
+                "tests/test_item1184_scan_generation.py::test_live_climax_stop_fills_before_cance"
+                "l[False]"
+            ),
+            (
+                "tests/test_item1184_scan_generation.py::test_live_climax_stop_fills_before_cance"
+                "l[True]"
+            ),
             "tests/test_item1184_scan_generation.py::test_live_cta_resume",
             "tests/test_item1184_scan_generation.py::test_live_entry_status[2]",
             "tests/test_item1184_scan_generation.py::test_live_entry_status[D]",
@@ -5290,6 +5296,78 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "he_google_provider_or_ledger"
             ),
             (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[command-line-options-env-path]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[default-test-assert-provider]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[default-test-llm-rubric]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[default-test-options-provider]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[default-test-remove-assert]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[evaluate-options-max-concurrency]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[inline-tests-not-file-reference]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[multiple-inline-prompts]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[prompt-file-reference]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[provider-config-api-base-url]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[provider-config-api-host]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[provider-config-api-key]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[provider-config-passthrough]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[provider-env-api-key]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[provider-id-non-contract-google]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[provider-id-vertex]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[second-provider]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[top-level-env-api-host]"
+            ),
+            (
                 "tests/test_item827_promptfoo_google_pool.py::test_google_promptfoo_refuses_proxy"
                 "_even_with_fallback_disabled"
             ),
@@ -5319,13 +5397,34 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[candidate]",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[decision]",
             "tests/test_item851_trim_close.py::test_funded_restart_rebuild[flatten]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-False]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-None]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-True-None]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[off-False-None]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-False]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-False-None]",
-            "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-True-None]",
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-Fa"
+                "lse-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-Fa"
+                "lse-None]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-Tr"
+                "ue-None]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[off-Fals"
+                "e-None]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-F"
+                "alse-False]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-F"
+                "alse-None]"
+            ),
+            (
+                "tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-T"
+                "rue-None]"
+            ),
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[climax]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[flip]",
             "tests/test_item851_trim_close.py::test_funded_reverse_rebuild[peak]",
@@ -5415,6 +5514,70 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "eps_eleven_stdio"
             ),
             (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[butterfly-ok-non-boolean]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[contracts-included-string]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[empty-symbols-list]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[entitlement-false]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[live-execution-enabled-true]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[missing-conventions-greeks-model]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[missing-symbol-greeks-model]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[missing-symbol-open-interest-date]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[no-arb-butterfly-false]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[no-arb-calendar-false]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[no-arb-put-call-parity-false]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[no-arb-right-wing-asymptotic-false]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[source-class-licensed-vendor]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[unexpected-gex-unit]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[unexpected-schema-version]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[unexpected-sign-convention]"
+            ),
+            (
                 "tests/test_prompt_cache_bank.py::test_dspy_gepa_bounded_sources_and_operational_"
                 "timestamps"
             ),
@@ -5442,6 +5605,370 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_provenance_and_ducklake.py::test_lake_rescores_after_another_study_ap"
                 "pends"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[boolean-observed-relative-error-bou"
+                "nd]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[expired-at-observation-instant]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[expired-explicit-bound-expires-at-u"
+                "tc]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[float-observed-relative-error-bound"
+                "]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[malformed-bound-measured-at-utc]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[measured-after-production-instant]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[missing-bound-measured-at-utc]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[missing-bound-valid-for-seconds]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[missing-observed-relative-error-bou"
+                "nd]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[missing-produced-relative-error-bou"
+                "nd]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[negative-produced-relative-error-bo"
+                "und]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[untrusted-one-way-provenance]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[zero-bound-valid-for-seconds]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[zero-relative-error-bound-both]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[attested-false]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[attested-string-true]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[bar-complete-false]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[bar-complete-int-one]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[bar-state-unavailable]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[blank-source-ref]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[finality-source-empty]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[finality-source-floored-quote-titlecas"
+                "e]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[finality-source-floored-quote]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[finality-source-relabelled]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[finality-source-self-asserted]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[finality-source-unattested]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[join-mismatched-bar-close-utc]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[join-mismatched-interval]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[join-mismatched-scan-id]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[join-mismatched-symbol]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[join-missing-scan-id]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[missing-bar-state]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[missing-finality-source]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[missing-producer-finality]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[missing-source-ref]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[overlong-source-ref]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[blank-market-data-feed]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[empty-feed-sources]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[feed-sources-with-tradingview-watchlist]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[feed-sources-with-tv-watchlist]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[feed-sources-yahoo-chart]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[market-data-feed-none]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[market-data-feed-tradingview]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[market-data-feed-unknown]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[missing-feed-sources]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[missing-market-data-feed]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[scalar-feed-sources]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[current-session-date-mismatch]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[daily-finality-source-self-asserted]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[finality-mismatched-scan-id]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[malformed-prior-session-date]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[mismatched-current-session-1m-close]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[missing-current-session-1m-close]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[missing-daily-producer-finality]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[missing-prior-close-utc]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[missing-prior-session-date]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[naive-prior-close-utc]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[prior-bar-state-unavailable]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[prior-close-after-decision-instant]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[prior-close-fallback-used]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[prior-session-date-mismatch]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[vote-invalid-string]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[vote-none]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[as-of-before-fit-end]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[as-of-invalid-string]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[as-of-none]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[cohort-direction-both]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[cohort-missing-session]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[cohort-qualified-string]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[data-cutoff-date-with-time]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[data-cutoff-on-fit-end]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[evidence-id-with-space]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[expected-cohort-ids-mismatch]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[expected-cohort-ids-non-list]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[expected-cohorts-per-side-incom"
+                "plete]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[fit-end-exclusive-without-time]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[missing-cohorts]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[missing-evidence-id]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[missing-schema-version]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[blank-boot-id]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[boolean-boottime-ns]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[mismatched-boot-id-and-timebase]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[mismatched-timebase-id]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[missing-boottime-ns]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[missing-clock-resolution-us]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[missing-timebase-id]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[missing-wall-utc-and-wall-ns]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[negative-clock-resolution-us]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[negative-relative-error-bound-us]"
             ),
             (
                 "tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_m"
@@ -6040,6 +6567,78 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "ite_stops"
             ),
             (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-file:// reference]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-must be inline]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-not computed locally]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-one inline]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract0]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract10]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract1]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract2]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract3]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract4]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract5]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract6]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract7]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract8]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-outside the paid contract9]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-provider id must be0]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[<lambda>-provider id must be1]"
+            ),
+            (
+                "tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everyt"
+                "hing_outside_it[_add_second_provider-exactly one provider]"
+            ),
+            (
                 "tests/test_item827_promptfoo_google_pool.py::test_daily_budget_counts_only_this_"
                 "job_and_only_today"
             ),
@@ -6284,6 +6883,71 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_mcp_server.py::test_readonly_entry_registers_exactly_two_tools_and_ke"
                 "eps_twelve_stdio"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-butterfly_ok_not_boolean]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-contracts_included_not_a_count]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-gex_unit_unexpected]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-greeks_model_missing0]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-greeks_model_missing1]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-live_execution_enabled_not_false]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-open_interest_date_missing]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-schema_version_unexpected]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-sign_convention_unexpected]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_INVALID-symbols_missing]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_NO_ARB_FAILED-no_arbitrage_check_false0]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_NO_ARB_FAILED-no_arbitrage_check_false1]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_NO_ARB_FAILED-no_arbitrage_check_false2]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_NO_ARB_FAILED-no_arbitrage_check_false3]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_UNAUTHORIZED-entitlement_not_granted]"
+            ),
+            (
+                "tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_retu"
+                "rn_empty_symbols[<lambda>-UNAVAILABLE_UNAUTHORIZED-synthetic_opt_in_needs_origin"
+                "al_synthetic_source]"
             ),
             (
                 "tests/test_multi_runtime_convergence.py::test_multi_model_ci_workflow_defaults_a"
@@ -7410,6 +8074,390 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_stage400_decision11_local_intake.py::test_wave1b_bridge_cli_ingest_de"
                 "cision11_diagnostic_entry_and_fail_closed"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>0]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>10]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>11]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>12]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>13]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>1]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>2]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>3]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>4]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>5]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>6]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>7]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>8]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+                "und_must_be_measured_and_hold_at_its_instant[<lambda>9]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>0]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>10]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>11]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>12]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>13]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>14]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>15]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>16]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>17]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>18]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>19]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>1]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>20]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>21]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>2]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>3]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>4]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>5]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>6]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>7]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>8]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_sel"
+                "f_asserted_or_unjoined_bar_is_not_counted[<lambda>9]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>0]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>10]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>1]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>2]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>3]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>4]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>5]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>6]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>7]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>8]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_a"
+                "n_entitled_acquisition_source[<lambda>9]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_BAR_CLOSE_INVALID-UNAVAILABL"
+                "E0]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_BAR_CLOSE_INVALID-UNAVAILABL"
+                "E1]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_BAR_CLOSE_INVALID-UNAVAILABL"
+                "E2]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_BAR_CLOSE_INVALID-UNAVAILABL"
+                "E3]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_BAR_CLOSE_INVALID-UNAVAILABL"
+                "E4]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_PRIOR_CLOSE_FALLBACK_USED-CL"
+                "OSED]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_PRIOR_SESSION_NOT_PUBLISHED-"
+                "UNAVAILABLE0]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_PRIOR_SESSION_NOT_PUBLISHED-"
+                "UNAVAILABLE1]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_PRIOR_SESSION_NOT_PUBLISHED-"
+                "UNAVAILABLE2]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_PRIOR_SESSION_NOT_PUBLISHED-"
+                "UNAVAILABLE3]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_PRIOR_SESSION_NOT_PUBLISHED-"
+                "UNAVAILABLE4]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_PRIOR_SESSION_NOT_PUBLISHED-"
+                "UNAVAILABLE5]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_VOTE_MISSING-CLOSED0]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_VOTE_MISSING-CLOSED1]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_VOTE_MISSING-CLOSED2]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+                "me_only_from_the_five_daily_reasons[<lambda>-SOURCE_VOTE_MISSING-CLOSED3]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs0-SCHEMA_INVALID"
+                "]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs1-SCHEMA_INVALID"
+                "]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs10-POINT_IN_TIME"
+                "_NOT_APPLICABLE]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs11-POINT_IN_TIME"
+                "_NOT_APPLICABLE]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs12-POINT_IN_TIME"
+                "_NOT_APPLICABLE]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs13-COHORT_SET_IN"
+                "COMPLETE]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs14-COHORT_IDENTI"
+                "TIES_MISMATCH]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs15-COHORT_IDENTI"
+                "TIES_MISMATCH]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs2-SCHEMA_INVALID"
+                "]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs3-SCHEMA_INVALID"
+                "]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs4-SCHEMA_INVALID"
+                "]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs5-COHORTS_MISSIN"
+                "G]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs6-COHORT_MALFORM"
+                "ED]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs7-COHORT_MALFORM"
+                "ED]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs8-COHORT_MALFORM"
+                "ED]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_t"
+                "hat_are_not_applicable_evidence_stay_unavailable[<lambda>-kwargs9-POINT_IN_TIME_"
+                "NOT_APPLICABLE]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>0]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>1]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>2]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>3]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>4]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>5]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>6]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>7]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>8]"
+            ),
+            (
+                "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cla"
+                "imed_only_on_complete_matching_boot_evidence[<lambda>9]"
             ),
             (
                 "tests/test_tv_publisher_contracts.py::test_governed_field_names_types_and_nullab"
@@ -8770,7 +9818,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "command": (
-            "uv run --no-sync "
+            "TZ=UTC uv run --no-sync "
             "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
             "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
             "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
@@ -8853,268 +9901,604 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "nvariants.py::TestBankedApiPoolLedgerStateMachine::runTest tests/test_hypothesis"
             "_stateful_invariants.py::TestDetPreGateAndTvAlertStateMachine::runTest tests/tes"
             "t_hypothesis_stateful_invariants.py::TestImmutableRiskKernelStateMachine::runTes"
-            "t tests/test_item425_option_a_observability_and_clean_install.py::test_edgar_tes"
-            "tmodel_counts_one_request_and_skips_provider_receipt tests/test_item425_option_a"
-            "_observability_and_clean_install.py::test_promptfoo_mixed_usage_round_trips_and_"
-            "goes_stale tests/test_item425_option_a_observability_and_clean_install.py::test_"
-            "promptfoo_mlflow_failure_reaches_journal_with_suite_counts tests/test_item425_op"
-            "tion_a_observability_and_clean_install.py::test_promptfoo_preflight_refuses_unfu"
-            "nded_runs_and_offline_never_publishes tests/test_item827_google_meter_and_jobs.p"
-            "y::test_promptfoo_job_refuses_before_the_google_provider_or_ledger tests/test_it"
-            "em827_promptfoo_google_pool.py::test_google_promptfoo_refuses_proxy_even_with_fa"
-            "llback_disabled tests/test_item827_promptfoo_google_pool.py::test_thinking_token"
-            "s_are_counted_as_output 'tests/test_item827_promptfoo_google_pool.py::test_unkno"
-            "wn_usage_is_not_zero[None]' 'tests/test_item827_promptfoo_google_pool.py::test_u"
-            "nknown_usage_is_not_zero[usage1]' 'tests/test_item827_promptfoo_google_pool.py::"
-            "test_unknown_usage_is_not_zero[usage2]' 'tests/test_item827_promptfoo_google_poo"
-            "l.py::test_unknown_usage_is_not_zero[usage3]' 'tests/test_item827_promptfoo_goog"
-            "le_pool.py::test_unknown_usage_is_not_zero[usage4]' 'tests/test_item827_promptfo"
-            "o_google_pool.py::test_unknown_usage_is_not_zero[usage5]' 'tests/test_item827_pr"
-            "omptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage6]' 'tests/test_item"
-            "827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage7]' 'tests/tes"
-            "t_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]' 'tes"
-            "ts/test_item827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]"
-            "' tests/test_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallbac"
-            "k_opt_in_drives_guard_deterministically"
-            " tests/test_mcp_server.py::test_fastmcp_registry_all_11_tools_and_dispatch test"
-            "s/test_mcp_server.py::test_manifests_ranking tests/test_mcp_server.py::test_mcp_"
-            "watchlist_tv_sync 'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stag"
-            "er_server_side[default]' 'tests/test_mcp_server.py::test_read_only_stdio_omits_t"
-            "he_stager_server_side[read-only]' tests/test_mcp_server.py::test_readonly_entry_"
-            "registers_exactly_two_tools_and_keeps_eleven_stdio tests/test_prompt_cache_bank."
-            "py::test_dspy_gepa_bounded_sources_and_operational_timestamps tests/test_prompt_"
-            "cache_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused tests/test_p"
-            "romptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_offline_budge"
-            "t_and_mlflow tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero"
-            "_auto_slugs tests/test_promptfoo_live.py::test_w44b_neon_budget3072_and_anthropi"
-            "c_4096_and_flash38_retired tests/test_promptfoo_live.py::test_w44b_promptfoo_omn"
-            "iroute_direct_env_and_auto_fable_rejection tests/test_promptfoo_live.py::test_w4"
-            "5c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardened tests/tes"
-            "t_provenance_and_ducklake.py::test_lake_rescores_after_another_study_appends tes"
-            "ts/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_math"
-            "_to_immutable_risk_kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstrea"
-            "m_pine_v6_companion_contract_loc_plots_and_alerts 'tests/test_tv_publisher_contr"
-            "acts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[live_me"
-            "ta_trend_manifest.v1.schema.json-meta-rows-not-an-array]' 'tests/test_tv_publish"
-            "er_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema"
-            "[tv_alert_publication.v1.schema.json-alert-alerts-not-an-array]' 'tests/test_tv_"
-            "publisher_contracts.py::test_fixture_payloads_validate_and_fail_closed_under_jso"
-            "nschema[tv_publication_receipt.v1.schema.json-receipt-byte_length-not-an-integer"
-            "]' 'tests/test_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fai"
-            "l_closed_under_jsonschema[tv_watchlist_sync_payload.v2.schema.json-display-secti"
-            "ons-not-an-array]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_"
-            "are_valid_draft_2020_12_with_model_parity[live_meta_trend_manifest.v1.schema.jso"
-            "n-MetaManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_ar"
-            "e_valid_draft_2020_12_with_model_parity[tv_alert_publication.v1.schema.json-Aler"
-            "tManifest]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_val"
-            "id_draft_2020_12_with_model_parity[tv_publication_receipt.v1.schema.json-Publica"
-            "tionReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_v"
-            "alid_draft_2020_12_with_model_parity[tv_subminute_alert_receipt.v1.schema.json-S"
-            "ubMinuteAlertReceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_sche"
-            "mas_are_valid_draft_2020_12_with_model_parity[tv_watchlist_sync_payload.v2.schem"
-            "a.json-DisplayPayload]' tests/test_tv_publisher_contracts.py::test_nested_nullab"
-            "ility_drift_is_rejected_by_shape_parity tests/test_tv_publisher_integration.py::"
-            "test_publisher_has_no_decision11_intake tests/test_w38_omniroute_13key_framework"
-            "_wiring.py::test_dspy_direct_google_plan_enforces_key_and_endpoint_isolation 'te"
-            "sts/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_pl"
-            "an_validates_three_families[anthropic/claude-haiku-5-5-anthropic-anthropic/claud"
-            "e-haiku-5-5-openai/anthropic/claude-haiku-5-5]' 'tests/test_w38_omniroute_13key_"
-            "framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_families[a"
-            "nthropic/claude-opus-5-5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/cl"
-            "aude-opus-5-5]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_o"
-            "mniroute_offline_plan_validates_three_families[anthropic/claude-sonnet-5-5-anthr"
-            "opic-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]' 'tests/tes"
-            "t_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_vali"
-            "dates_three_families[gemini/gemini-4-carbon-google-gemini/gemini-4-carbon-openai"
-            "/gemini/gemini-4-carbon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::t"
-            "est_dspy_omniroute_offline_plan_validates_three_families[gemini/gemini-4-hydroge"
-            "n-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_"
-            "w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_valida"
-            "tes_three_families[gemini/gemini-4-neon-google-gemini/gemini-4-neon-openai/gemin"
-            "i/gemini-4-neon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy"
-            "_omniroute_offline_plan_validates_three_families[google/gemini-4-hydrogen-google"
-            "-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_w38_omni"
-            "route_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_thre"
-            "e_families[openai/gpt-6.3-astra-openai-openai/gpt-6.3-astra-openai/openai/gpt-6."
-            "3-astra]' tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_"
-            "live_endpoints_without_probing_any_port tests/test_w40_post429_catalyst_omnirout"
-            "e_and_neon8192.py::test_catalyst_refuses_live_reflection_and_reports_offline_evi"
-            "dence_for_three_families tests/test_w40_post429_catalyst_omniroute_and_neon8192."
-            "py::test_legacy_transport_refused_and_offline_iterable_models_keep_api_base test"
-            "s/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_catalog"
-            "_validates_plans_without_paid_lm_builders tests/test_w42_tiers_review_policy.py:"
-            ":test_dspy_cache_ttl_rejects_opaque_nested_and_cyclic_settings tests/test_w42_ti"
-            "ers_review_policy.py::test_dspy_review_limits_and_effort tests/test_w42_tiers_re"
-            "view_policy.py::test_retained_decimal_meter_token_guards_and_ast_hygiene tests/t"
-            "est_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_is_refused_w"
-            "ithout_a_paid_builder tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::t"
-            "est_google_dspy_has_no_live_builder_or_budget_callback tests/test_w61_pine_istic"
-            "ks_guard.py::test_display_alerts_require_confirmed_bars tests/test_w61_pine_isti"
-            "cks_guard.py::test_w61_pine_isticks_guards_request_volume_delta_and_request_secu"
-            "rity tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m"
-            "_1d_and_tick_htf_inputs tests/test_w63_zero_self_invention_provenance_gate.py::t"
-            "est_w63_constitutional_agents_md_and_review_md_codify_provenance_law tests/test_"
-            "w63_zero_self_invention_provenance_gate.py::test_w63_live_repo_zero_self_inventi"
-            "on_provenance_gate_passes tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate "
-            "'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewa"
-            "lled_pr_review_frameworks_blocked_in_deps[Agent-Field/pr-af-pr-af]' 'tests/test_"
-            "w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_revi"
-            "ew_frameworks_blocked_in_deps[LegoX/LegoReview-legoreview]' 'tests/test_w63_zero"
-            "_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frame"
-            "works_blocked_in_deps[The-PR-Agent/pr-agent-pr-agent]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks"
-            "_blocked_in_deps[block/review-block-review]' 'tests/test_w63_zero_self_invention"
-            "_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_i"
-            "n_deps[kodustech/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_provena"
-            "nce_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[m"
-            "iracodeai/mira-mira-reviewer]' 'tests/test_w63_zero_self_invention_provenance_ga"
-            "te.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[seoes/p"
-            "roval-proval]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_"
-            "negative_firewalled_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agen"
-            "ts-klaussy-agents]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[the-open-engine/ze"
-            "roshot-zeroshot]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w6"
-            "3_negative_invalid_how_own_logic_and_missing_adr_fail_gate 'tests/test_w63_zero_"
-            "self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fai"
-            "ls_gate[docker/unmapped_workbench.py]' 'tests/test_w63_zero_self_invention_prove"
-            "nance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapp"
-            "ed_custom_eval.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test"
-            "_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]' 'te"
-            "sts/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_"
-            "synthetic_file_fails_gate[evals/unmapped_harness.mjs]' 'tests/test_w63_zero_self"
-            "_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_g"
-            "ate[ops/unmapped_service.py]' 'tests/test_w63_zero_self_invention_provenance_gat"
-            "e.py::test_w63_negative_unmapped_synthetic_file_fails_gate[pine/pure_upstream/un"
-            "mapped_indicator.pine]' 'tests/test_w63_zero_self_invention_provenance_gate.py::"
-            "test_w63_negative_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_run"
-            "ner.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negati"
-            "ve_unmapped_synthetic_file_fails_gate[scripts/unmapped_helper.sh]' 'tests/test_w"
-            "63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_"
-            "file_fails_gate[src/tier0_sota/unmapped_helper.py]' tests/test_w63_zero_self_inv"
-            "ention_provenance_gate.py::test_w7_r6_p1_5_executable_init_py_rhs_and_annotation"
-            "_cannot_bypass_provenance tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w7_r6_p1_6_non_ascii_and_quoted_tracked_paths_discovered_via_nul_delimited"
-            "_git tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_7_pr_r"
-            "eview_firewall_blocks_build_system_requires_and_workflow_run_steps tests/test_w6"
-            "3_zero_self_invention_provenance_gate.py::test_w7_r6_p2_5_base_debt_register_ret"
-            "rieval_failure_fails_closed tests/test_w63_zero_self_invention_provenance_gate.p"
-            "y::test_w7_r7_p1_d_boilerplate_init_blocks_arbitrary_subscripts_and_shadowed_typ"
-            "ing tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_e_workf"
-            "low_run_firewall_does_not_truncate_at_quoted_hash tests/test_w63_zero_self_inven"
-            "tion_provenance_gate.py::test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_"
-            "lf_paths tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r8_p1_03"
-            "_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent tests/test_w89_upstream_disc"
-            "overy_and_promotion_sota.py::TestLivePromotionStateMachine::runTest tests/test_w"
-            "89_upstream_discovery_and_promotion_sota.py::test_compute_causal_market_regime_p"
-            "refix_non_lookahead 'tests/test_w89_upstream_discovery_and_promotion_sota.py::te"
-            "st_detect_skchange_regime_anomalies_rejects_bad_inputs[empty]' 'tests/test_w89_u"
-            "pstream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_r"
-            "ejects_bad_inputs[nan_value]' 'tests/test_w89_upstream_discovery_and_promotion_s"
-            "ota.py::test_detect_skchange_regime_anomalies_rejects_bad_inputs[neg_inf]' 'test"
-            "s/test_w89_upstream_discovery_and_promotion_sota.py::test_detect_skchange_regime"
-            "_anomalies_rejects_bad_inputs[pos_inf]' tests/test_w89_upstream_discovery_and_pr"
-            "omotion_sota.py::test_detect_skchange_regime_anomalies_stationary_and_shift test"
-            "s/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_bar_schema_a"
-            "nd_causal_validation_pass 'tests/test_w89_upstream_discovery_and_promotion_sota."
-            "py::test_discovery_validate_causal_bars_rejects_invalid_frames[inverted_high_low"
-            "]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_vali"
-            "date_causal_bars_rejects_invalid_frames[nan_close]' 'tests/test_w89_upstream_dis"
-            "covery_and_promotion_sota.py::test_discovery_validate_causal_bars_rejects_invali"
-            "d_frames[negative_volume]' 'tests/test_w89_upstream_discovery_and_promotion_sota"
-            ".py::test_discovery_validate_causal_bars_rejects_invalid_frames[non_positive_ope"
-            "n]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_discovery_val"
-            "idate_causal_bars_rejects_invalid_frames[post_wall_timestamp]' tests/test_w89_up"
-            "stream_discovery_and_promotion_sota.py::test_live_promotion_paper_to_promoted_to"
-            "_demoted_liveness tests/test_w89_upstream_discovery_and_promotion_sota.py::test_"
-            "river_adwin_detects_step_shift_and_ignores_stationary tests/test_w89_upstream_di"
-            "scovery_and_promotion_sota.py::test_ruptures_pelt_threshold_parity_short_and_shi"
-            "fted tests/test_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuses"
-            "_missing_run_id tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_run"
-            "_prices_boundary_without_dispatch tests/test_wave24_frontier_metering_edgar_rag."
-            "py::test_edgar_daily_limit_and_promptfoo_http_guard_prevent_dispatch tests/test_"
-            "wave24_frontier_metering_edgar_rag.py::test_pinned_pricing_cannot_be_overridden "
-            "tests/test_wave24_frontier_metering_edgar_rag.py::test_projected_spend_rejects_i"
-            "nvalid_token_counts tests/test_wave27_banked_api_sota_workloads.py::test_fable_i"
-            "s_prohibited_regardless_of_utilization tests/test_wave27_banked_api_sota_workloa"
-            "ds.py::test_launch_template_must_bind_its_target_and_required_arguments tests/te"
-            "st_wave27_banked_api_sota_workloads.py::test_w115_p2_shared_credit_ceiling_fails"
-            "_closed_in_both_orders 'tests/test_wave27_lane_upstream_wiring.py::test_lane_ups"
-            "tream_contract_jsonschema_rejects_governance_drift[allow_admin_bypass]' 'tests/t"
+            "t 'tests/test_item1184_scan_generation.py::test_live_add_evidence[2]' 'tests/tes"
+            "t_item1184_scan_generation.py::test_live_add_evidence[H]' 'tests/test_item1184_s"
+            "can_generation.py::test_live_add_evidence[P]' 'tests/test_item1184_scan_generati"
+            "on.py::test_live_add_evidence[Q]' 'tests/test_item1184_scan_generation.py::test_"
+            "live_add_evidence[boundary]' 'tests/test_item1184_scan_generation.py::test_live_"
+            "add_evidence[crossed]' 'tests/test_item1184_scan_generation.py::test_live_add_ev"
+            "idence[embedded]' 'tests/test_item1184_scan_generation.py::test_live_add_evidenc"
+            "e[expired]' 'tests/test_item1184_scan_generation.py::test_live_add_evidence[inne"
+            "r mtf]' 'tests/test_item1184_scan_generation.py::test_live_add_evidence[locked]'"
+            " 'tests/test_item1184_scan_generation.py::test_live_add_evidence[manual]' 'tests"
+            "/test_item1184_scan_generation.py::test_live_add_evidence[missing ask_size]' 'te"
+            "sts/test_item1184_scan_generation.py::test_live_add_evidence[missing bid_size]' "
+            "'tests/test_item1184_scan_generation.py::test_live_add_evidence[no resume]' 'tes"
+            "ts/test_item1184_scan_generation.py::test_live_add_evidence[old mtf]' 'tests/tes"
+            "t_item1184_scan_generation.py::test_live_add_evidence[old row]' 'tests/test_item"
+            "1184_scan_generation.py::test_live_add_evidence[untimed mtf]' 'tests/test_item11"
+            "84_scan_generation.py::test_live_add_evidence[untimed row]' 'tests/test_item1184"
+            "_scan_generation.py::test_live_add_evidence[zero ask_size]' 'tests/test_item1184"
+            "_scan_generation.py::test_live_add_evidence[zero bid_size]' 'tests/test_item1184"
+            "_scan_generation.py::test_live_add_final_check[MTF_STALE]' 'tests/test_item1184_"
+            "scan_generation.py::test_live_add_final_check[SCAN_CHANGED]' 'tests/test_item118"
+            "4_scan_generation.py::test_live_climax_stop_fills_before_cancel[False]' 'tests/t"
+            "est_item1184_scan_generation.py::test_live_climax_stop_fills_before_cancel[True]"
+            "' tests/test_item1184_scan_generation.py::test_live_cta_resume 'tests/test_item1"
+            "184_scan_generation.py::test_live_entry_status[2]' 'tests/test_item1184_scan_gen"
+            "eration.py::test_live_entry_status[D]' 'tests/test_item1184_scan_generation.py::"
+            "test_live_entry_status[M]' 'tests/test_item1184_scan_generation.py::test_live_en"
+            "try_status[]' 'tests/test_item1184_scan_generation.py::test_live_queue_survives_"
+            "rebuild[queue pass]' 'tests/test_item1184_scan_generation.py::test_live_queue_su"
+            "rvives_rebuild[queue rebuild]' tests/test_item1184_scan_generation.py::test_live"
+            "_rebuild_expires_journal_before_restart 'tests/test_item1184_scan_generation.py:"
+            ":test_live_restart_claimed_reverse[accepted]' 'tests/test_item1184_scan_generati"
+            "on.py::test_live_restart_claimed_reverse[before send]' 'tests/test_item1184_scan"
+            "_generation.py::test_live_restart_claimed_reverse[locked]' 'tests/test_item1184_"
+            "scan_generation.py::test_live_restart_drops_reverse[0]' 'tests/test_item1184_sca"
+            "n_generation.py::test_live_restart_drops_reverse[301]' 'tests/test_item1184_scan"
+            "_generation.py::test_live_restart_drops_reverse[61]' 'tests/test_item1184_scan_g"
+            "eneration.py::test_live_restart_drops_reverse[7]' 'tests/test_item1184_scan_gene"
+            "ration.py::test_live_restart_in_supervisor[broker peak-peak arm]' 'tests/test_it"
+            "em1184_scan_generation.py::test_live_restart_in_supervisor[flatten-flatten]' 'te"
+            "sts/test_item1184_scan_generation.py::test_live_restart_in_supervisor[flip-candi"
+            "date]' 'tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor["
+            "fresh peak-peak arm]' 'tests/test_item1184_scan_generation.py::test_live_restart"
+            "_in_supervisor[peak exit-candidate]' 'tests/test_item1184_scan_generation.py::te"
+            "st_live_restart_in_supervisor[peak-peak arm]' tests/test_item1184_scan_generatio"
+            "n.py::test_live_restart_opened_reverse 'tests/test_item1184_scan_generation.py::"
+            "test_live_reverse_evidence[boundary]' 'tests/test_item1184_scan_generation.py::t"
+            "est_live_reverse_evidence[crossed]' 'tests/test_item1184_scan_generation.py::tes"
+            "t_live_reverse_evidence[embedded]' 'tests/test_item1184_scan_generation.py::test"
+            "_live_reverse_evidence[expired]' 'tests/test_item1184_scan_generation.py::test_l"
+            "ive_reverse_evidence[inner mtf]' 'tests/test_item1184_scan_generation.py::test_l"
+            "ive_reverse_evidence[locked]' 'tests/test_item1184_scan_generation.py::test_live"
+            "_reverse_evidence[manual]' 'tests/test_item1184_scan_generation.py::test_live_re"
+            "verse_evidence[missing ask_size]' 'tests/test_item1184_scan_generation.py::test_"
+            "live_reverse_evidence[missing bid_size]' 'tests/test_item1184_scan_generation.py"
+            "::test_live_reverse_evidence[no resume]' 'tests/test_item1184_scan_generation.py"
+            "::test_live_reverse_evidence[old mtf]' 'tests/test_item1184_scan_generation.py::"
+            "test_live_reverse_evidence[old row]' 'tests/test_item1184_scan_generation.py::te"
+            "st_live_reverse_evidence[untimed benchmark]' 'tests/test_item1184_scan_generatio"
+            "n.py::test_live_reverse_evidence[untimed mtf]' 'tests/test_item1184_scan_generat"
+            "ion.py::test_live_reverse_evidence[untimed row]' 'tests/test_item1184_scan_gener"
+            "ation.py::test_live_reverse_evidence[zero ask_size]' 'tests/test_item1184_scan_g"
+            "eneration.py::test_live_reverse_evidence[zero bid_size]' 'tests/test_item1184_sc"
+            "an_generation.py::test_live_reverse_final_check[QUOTE_STALE]' 'tests/test_item11"
+            "84_scan_generation.py::test_live_reverse_final_check[REVERSE_ROW_STALE]' 'tests/"
+            "test_item1184_scan_generation.py::test_live_reverse_final_check[REVERSE_SCAN_CHA"
+            "NGED]' 'tests/test_item1184_scan_generation.py::test_live_reverse_final_check[TR"
+            "ADING_STATUS_HALTED]' 'tests/test_item1184_scan_generation.py::test_live_reverse"
+            "_lineage_handoff[no history]' 'tests/test_item1184_scan_generation.py::test_live"
+            "_reverse_lineage_handoff[other]' 'tests/test_item1184_scan_generation.py::test_l"
+            "ive_reverse_lineage_handoff[owner]' 'tests/test_item1184_scan_generation.py::tes"
+            "t_live_reverse_lineage_handoff[readable]' tests/test_item1184_scan_generation.py"
+            "::test_live_row_replaced_during_sync 'tests/test_item1184_scan_generation.py::te"
+            "st_live_running_reverse[reverse 2]' 'tests/test_item1184_scan_generation.py::tes"
+            "t_live_running_reverse[reverse D]' 'tests/test_item1184_scan_generation.py::test"
+            "_live_running_reverse[reverse H]' 'tests/test_item1184_scan_generation.py::test_"
+            "live_running_reverse[reverse M]' 'tests/test_item1184_scan_generation.py::test_l"
+            "ive_running_reverse[reverse Q]' 'tests/test_item1184_scan_generation.py::test_li"
+            "ve_running_reverse[reverse missing]' 'tests/test_item1184_scan_generation.py::te"
+            "st_live_running_reverse[reverse]' 'tests/test_item1184_scan_generation.py::test_"
+            "live_signal_print[aged]' 'tests/test_item1184_scan_generation.py::test_live_sign"
+            "al_print[breach]' 'tests/test_item1184_scan_generation.py::test_live_signal_prin"
+            "t[current]' 'tests/test_item1184_scan_generation.py::test_live_signal_print[dele"
+            "ted]' 'tests/test_item1184_scan_generation.py::test_live_signal_print[elapsed]' "
+            "'tests/test_item1184_scan_generation.py::test_live_signal_print[future]' 'tests/"
+            "test_item1184_scan_generation.py::test_live_signal_print[missing]' 'tests/test_i"
+            "tem1184_scan_generation.py::test_live_signal_print[no level]' 'tests/test_item11"
+            "84_scan_generation.py::test_live_signal_print[race]' 'tests/test_item1184_scan_g"
+            "eneration.py::test_live_signal_print[torn]' 'tests/test_item1184_scan_generation"
+            ".py::test_live_signal_print[unreadable]' 'tests/test_item1184_scan_generation.py"
+            "::test_live_signal_print[withdrawn]' 'tests/test_item1184_scan_generation.py::te"
+            "st_live_startup_needs_both_reads[get_all_positions]' 'tests/test_item1184_scan_g"
+            "eneration.py::test_live_startup_needs_both_reads[get_orders]' tests/test_item425"
+            "_option_a_observability_and_clean_install.py::test_edgar_testmodel_counts_one_re"
+            "quest_and_skips_provider_receipt tests/test_item425_option_a_observability_and_c"
+            "lean_install.py::test_promptfoo_mixed_usage_round_trips_and_goes_stale tests/tes"
+            "t_item425_option_a_observability_and_clean_install.py::test_promptfoo_mlflow_fai"
+            "lure_reaches_journal_with_suite_counts tests/test_item425_option_a_observability"
+            "_and_clean_install.py::test_promptfoo_preflight_refuses_unfunded_runs_and_offlin"
+            "e_never_publishes tests/test_item827_google_meter_and_jobs.py::test_promptfoo_jo"
+            "b_refuses_before_the_google_provider_or_ledger 'tests/test_item827_promptfoo_goo"
+            "gle_pool.py::test_config_contract_refuses_everything_outside_it[command-line-opt"
+            "ions-env-path]' 'tests/test_item827_promptfoo_google_pool.py::test_config_contra"
+            "ct_refuses_everything_outside_it[default-test-assert-provider]' 'tests/test_item"
+            "827_promptfoo_google_pool.py::test_config_contract_refuses_everything_outside_it"
+            "[default-test-llm-rubric]' 'tests/test_item827_promptfoo_google_pool.py::test_co"
+            "nfig_contract_refuses_everything_outside_it[default-test-options-provider]' 'tes"
+            "ts/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_everythin"
+            "g_outside_it[default-test-remove-assert]' 'tests/test_item827_promptfoo_google_p"
+            "ool.py::test_config_contract_refuses_everything_outside_it[evaluate-options-max-"
+            "concurrency]' 'tests/test_item827_promptfoo_google_pool.py::test_config_contract"
+            "_refuses_everything_outside_it[inline-tests-not-file-reference]' 'tests/test_ite"
+            "m827_promptfoo_google_pool.py::test_config_contract_refuses_everything_outside_i"
+            "t[multiple-inline-prompts]' 'tests/test_item827_promptfoo_google_pool.py::test_c"
+            "onfig_contract_refuses_everything_outside_it[prompt-file-reference]' 'tests/test"
+            "_item827_promptfoo_google_pool.py::test_config_contract_refuses_everything_outsi"
+            "de_it[provider-config-api-base-url]' 'tests/test_item827_promptfoo_google_pool.p"
+            "y::test_config_contract_refuses_everything_outside_it[provider-config-api-host]'"
+            " 'tests/test_item827_promptfoo_google_pool.py::test_config_contract_refuses_ever"
+            "ything_outside_it[provider-config-api-key]' 'tests/test_item827_promptfoo_google"
+            "_pool.py::test_config_contract_refuses_everything_outside_it[provider-config-pas"
+            "sthrough]' 'tests/test_item827_promptfoo_google_pool.py::test_config_contract_re"
+            "fuses_everything_outside_it[provider-env-api-key]' 'tests/test_item827_promptfoo"
+            "_google_pool.py::test_config_contract_refuses_everything_outside_it[provider-id-"
+            "non-contract-google]' 'tests/test_item827_promptfoo_google_pool.py::test_config_"
+            "contract_refuses_everything_outside_it[provider-id-vertex]' 'tests/test_item827_"
+            "promptfoo_google_pool.py::test_config_contract_refuses_everything_outside_it[sec"
+            "ond-provider]' 'tests/test_item827_promptfoo_google_pool.py::test_config_contrac"
+            "t_refuses_everything_outside_it[top-level-env-api-host]' tests/test_item827_prom"
+            "ptfoo_google_pool.py::test_google_promptfoo_refuses_proxy_even_with_fallback_dis"
+            "abled tests/test_item827_promptfoo_google_pool.py::test_thinking_tokens_are_coun"
+            "ted_as_output 'tests/test_item827_promptfoo_google_pool.py::test_unknown_usage_i"
+            "s_not_zero[None]' 'tests/test_item827_promptfoo_google_pool.py::test_unknown_usa"
+            "ge_is_not_zero[usage1]' 'tests/test_item827_promptfoo_google_pool.py::test_unkno"
+            "wn_usage_is_not_zero[usage2]' 'tests/test_item827_promptfoo_google_pool.py::test"
+            "_unknown_usage_is_not_zero[usage3]' 'tests/test_item827_promptfoo_google_pool.py"
+            "::test_unknown_usage_is_not_zero[usage4]' 'tests/test_item827_promptfoo_google_p"
+            "ool.py::test_unknown_usage_is_not_zero[usage5]' 'tests/test_item827_promptfoo_go"
+            "ogle_pool.py::test_unknown_usage_is_not_zero[usage6]' 'tests/test_item827_prompt"
+            "foo_google_pool.py::test_unknown_usage_is_not_zero[usage7]' 'tests/test_item827_"
+            "promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage8]' 'tests/test_it"
+            "em827_promptfoo_google_pool.py::test_unknown_usage_is_not_zero[usage9]' tests/te"
+            "st_item835_exit_ladder_reads.py::test_supervise_rest_keepalive_fallback_opt_in_d"
+            "rives_guard_deterministically 'tests/test_item851_trim_close.py::test_funded_res"
+            "tart_above_peak_trigger[False]' 'tests/test_item851_trim_close.py::test_funded_r"
+            "estart_above_peak_trigger[True]' 'tests/test_item851_trim_close.py::test_funded_"
+            "restart_closed_reverse[False]' 'tests/test_item851_trim_close.py::test_funded_re"
+            "start_closed_reverse[True]' tests/test_item851_trim_close.py::test_funded_restar"
+            "t_new_flip 'tests/test_item851_trim_close.py::test_funded_restart_rebuild[candid"
+            "ate]' 'tests/test_item851_trim_close.py::test_funded_restart_rebuild[decision]' "
+            "'tests/test_item851_trim_close.py::test_funded_restart_rebuild[flatten]' 'tests/"
+            "test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[micro-False-Fa"
+            "lse]' 'tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff[m"
+            "icro-False-None]' 'tests/test_item851_trim_close.py::test_funded_reverse_origin_"
+            "on_handoff[micro-True-None]' 'tests/test_item851_trim_close.py::test_funded_reve"
+            "rse_origin_on_handoff[off-False-None]' 'tests/test_item851_trim_close.py::test_f"
+            "unded_reverse_origin_on_handoff[scaled-False-False]' 'tests/test_item851_trim_cl"
+            "ose.py::test_funded_reverse_origin_on_handoff[scaled-False-None]' 'tests/test_it"
+            "em851_trim_close.py::test_funded_reverse_origin_on_handoff[scaled-True-None]' 't"
+            "ests/test_item851_trim_close.py::test_funded_reverse_rebuild[climax]' 'tests/tes"
+            "t_item851_trim_close.py::test_funded_reverse_rebuild[flip]' 'tests/test_item851_"
+            "trim_close.py::test_funded_reverse_rebuild[peak]' 'tests/test_item851_trim_close"
+            ".py::test_funded_unreadable_reverse_state[lowercase-nan-False]' 'tests/test_item"
+            "851_trim_close.py::test_funded_unreadable_reverse_state[lowercase-nan-True]' 'te"
+            "sts/test_item851_trim_close.py::test_funded_unreadable_reverse_state[trailing-co"
+            "mma-False]' 'tests/test_item851_trim_close.py::test_funded_unreadable_reverse_st"
+            "ate[trailing-comma-True]' 'tests/test_item851_trim_close.py::test_live_broker_pe"
+            "ak_protects_without_arming_reverse[adopt-LONG-190]' 'tests/test_item851_trim_clo"
+            "se.py::test_live_broker_peak_protects_without_arming_reverse[adopt-SHORT-155]' '"
+            "tests/test_item851_trim_close.py::test_live_broker_peak_protects_without_arming_"
+            "reverse[restore-LONG-190]' 'tests/test_item851_trim_close.py::test_live_broker_p"
+            "eak_protects_without_arming_reverse[restore-SHORT-155]' 'tests/test_item851_trim"
+            "_close.py::test_live_restart_after_read_fault[before-flip]' 'tests/test_item851_"
+            "trim_close.py::test_live_restart_after_read_fault[before-peak]' 'tests/test_item"
+            "851_trim_close.py::test_live_restart_after_read_fault[close-flip]' 'tests/test_i"
+            "tem851_trim_close.py::test_live_restart_after_read_fault[close-peak]' 'tests/tes"
+            "t_item851_trim_close.py::test_live_restart_after_read_fault[none-flip]' 'tests/t"
+            "est_item851_trim_close.py::test_live_restart_after_read_fault[none-peak]' 'tests"
+            "/test_item851_trim_close.py::test_live_restart_after_read_fault[parent-flip]' 't"
+            "ests/test_item851_trim_close.py::test_live_restart_after_read_fault[parent-peak]"
+            "' 'tests/test_item851_trim_close.py::test_live_restart_after_read_fault[save-fli"
+            "p]' 'tests/test_item851_trim_close.py::test_live_restart_after_read_fault[save-p"
+            "eak]' 'tests/test_item851_trim_close.py::test_live_restart_after_read_fault[side"
+            "-flip]' 'tests/test_item851_trim_close.py::test_live_restart_after_read_fault[si"
+            "de-peak]' 'tests/test_item851_trim_close.py::test_live_restart_boundaries[arm-Fa"
+            "lse-peak arm]' 'tests/test_item851_trim_close.py::test_live_restart_boundaries[c"
+            "andidate-False-candidate]' 'tests/test_item851_trim_close.py::test_live_restart_"
+            "boundaries[cleared-False-]' 'tests/test_item851_trim_close.py::test_live_restart"
+            "_boundaries[climax-False-candidate, peak arm, flatten, decision]' 'tests/test_it"
+            "em851_trim_close.py::test_live_restart_boundaries[climax-True-journalled, candid"
+            "ate, peak arm, flatten, decision]' 'tests/test_item851_trim_close.py::test_live_"
+            "restart_boundaries[decision-False-decision]' 'tests/test_item851_trim_close.py::"
+            "test_live_restart_boundaries[flip-False-flatten]' 'tests/test_item851_trim_close"
+            ".py::test_live_restart_boundaries[memory-False-]' 'tests/test_item851_trim_close"
+            ".py::test_live_restart_boundaries[rerouted-True-journalled]' 'tests/test_item851"
+            "_trim_close.py::test_live_restart_boundaries[withdrawn-False-]' tests/test_item8"
+            "51_trim_close.py::test_live_restart_print_after_recovery tests/test_mcp_server.p"
+            "y::test_fastmcp_registry_all_11_tools_and_dispatch tests/test_mcp_server.py::tes"
+            "t_manifests_ranking tests/test_mcp_server.py::test_mcp_watchlist_tv_sync 'tests/"
+            "test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side[default]' "
+            "'tests/test_mcp_server.py::test_read_only_stdio_omits_the_stager_server_side[rea"
+            "d-only]' tests/test_mcp_server.py::test_readonly_entry_registers_exactly_two_too"
+            "ls_and_keeps_eleven_stdio 'tests/test_mcp_server.py::test_readonly_options_synth"
+            "etic_negative_controls_return_empty_symbols[butterfly-ok-non-boolean]' 'tests/te"
+            "st_mcp_server.py::test_readonly_options_synthetic_negative_controls_return_empty"
+            "_symbols[contracts-included-string]' 'tests/test_mcp_server.py::test_readonly_op"
+            "tions_synthetic_negative_controls_return_empty_symbols[empty-symbols-list]' 'tes"
+            "ts/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_return_"
+            "empty_symbols[entitlement-false]' 'tests/test_mcp_server.py::test_readonly_optio"
+            "ns_synthetic_negative_controls_return_empty_symbols[live-execution-enabled-true]"
+            "' 'tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_r"
+            "eturn_empty_symbols[missing-conventions-greeks-model]' 'tests/test_mcp_server.py"
+            "::test_readonly_options_synthetic_negative_controls_return_empty_symbols[missing"
+            "-symbol-greeks-model]' 'tests/test_mcp_server.py::test_readonly_options_syntheti"
+            "c_negative_controls_return_empty_symbols[missing-symbol-open-interest-date]' 'te"
+            "sts/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_return"
+            "_empty_symbols[no-arb-butterfly-false]' 'tests/test_mcp_server.py::test_readonly"
+            "_options_synthetic_negative_controls_return_empty_symbols[no-arb-calendar-false]"
+            "' 'tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_r"
+            "eturn_empty_symbols[no-arb-put-call-parity-false]' 'tests/test_mcp_server.py::te"
+            "st_readonly_options_synthetic_negative_controls_return_empty_symbols[no-arb-righ"
+            "t-wing-asymptotic-false]' 'tests/test_mcp_server.py::test_readonly_options_synth"
+            "etic_negative_controls_return_empty_symbols[source-class-licensed-vendor]' 'test"
+            "s/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_return_e"
+            "mpty_symbols[unexpected-gex-unit]' 'tests/test_mcp_server.py::test_readonly_opti"
+            "ons_synthetic_negative_controls_return_empty_symbols[unexpected-schema-version]'"
+            " 'tests/test_mcp_server.py::test_readonly_options_synthetic_negative_controls_re"
+            "turn_empty_symbols[unexpected-sign-convention]' tests/test_prompt_cache_bank.py:"
+            ":test_dspy_gepa_bounded_sources_and_operational_timestamps tests/test_prompt_cac"
+            "he_bank.py::test_paid_dspy_builder_absent_and_fable_plan_refused tests/test_prom"
+            "ptfoo_live.py::test_promptfoo_refuses_live_anthropic_and_checks_offline_budget_a"
+            "nd_mlflow tests/test_promptfoo_live.py::test_w44b_catalyst_research_eval_zero_au"
+            "to_slugs tests/test_promptfoo_live.py::test_w44b_neon_budget3072_and_anthropic_4"
+            "096_and_flash38_retired tests/test_promptfoo_live.py::test_w44b_promptfoo_omniro"
+            "ute_direct_env_and_auto_fable_rejection tests/test_promptfoo_live.py::test_w45c_"
+            "edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardened tests/test_p"
+            "rovenance_and_ducklake.py::test_lake_rescores_after_another_study_appends 'tests"
+            "/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bound_m"
+            "ust_be_measured_and_hold_at_its_instant[boolean-observed-relative-error-bound]' "
+            "'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_b"
+            "ound_must_be_measured_and_hold_at_its_instant[expired-at-observation-instant]' '"
+            "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_clock_bo"
+            "und_must_be_measured_and_hold_at_its_instant[expired-explicit-bound-expires-at-u"
+            "tc]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cross_cl"
+            "ock_bound_must_be_measured_and_hold_at_its_instant[float-observed-relative-error"
+            "-bound]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cros"
+            "s_clock_bound_must_be_measured_and_hold_at_its_instant[malformed-bound-measured-"
+            "at-utc]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cros"
+            "s_clock_bound_must_be_measured_and_hold_at_its_instant[measured-after-production"
+            "-instant]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cr"
+            "oss_clock_bound_must_be_measured_and_hold_at_its_instant[missing-bound-measured-"
+            "at-utc]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cros"
+            "s_clock_bound_must_be_measured_and_hold_at_its_instant[missing-bound-valid-for-s"
+            "econds]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_cros"
+            "s_clock_bound_must_be_measured_and_hold_at_its_instant[missing-observed-relative"
+            "-error-bound]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_"
+            "a_cross_clock_bound_must_be_measured_and_hold_at_its_instant[missing-produced-re"
+            "lative-error-bound]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py:"
+            ":test_a_cross_clock_bound_must_be_measured_and_hold_at_its_instant[negative-prod"
+            "uced-relative-error-bound]' 'tests/test_stage400_ranking_contract_and_scanner_cl"
+            "ock.py::test_a_cross_clock_bound_must_be_measured_and_hold_at_its_instant[untrus"
+            "ted-one-way-provenance]' 'tests/test_stage400_ranking_contract_and_scanner_clock"
+            ".py::test_a_cross_clock_bound_must_be_measured_and_hold_at_its_instant[zero-boun"
+            "d-valid-for-seconds]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py"
+            "::test_a_cross_clock_bound_must_be_measured_and_hold_at_its_instant[zero-relativ"
+            "e-error-bound-both]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py:"
+            ":test_a_relabelled_self_asserted_or_unjoined_bar_is_not_counted[attested-false]'"
+            " 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_s"
+            "elf_asserted_or_unjoined_bar_is_not_counted[attested-string-true]' 'tests/test_s"
+            "tage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_self_asserted_o"
+            "r_unjoined_bar_is_not_counted[bar-complete-false]' 'tests/test_stage400_ranking_"
+            "contract_and_scanner_clock.py::test_a_relabelled_self_asserted_or_unjoined_bar_i"
+            "s_not_counted[bar-complete-int-one]' 'tests/test_stage400_ranking_contract_and_s"
+            "canner_clock.py::test_a_relabelled_self_asserted_or_unjoined_bar_is_not_counted["
+            "bar-state-unavailable]' 'tests/test_stage400_ranking_contract_and_scanner_clock."
+            "py::test_a_relabelled_self_asserted_or_unjoined_bar_is_not_counted[blank-source-"
+            "ref]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabel"
+            "led_self_asserted_or_unjoined_bar_is_not_counted[finality-source-empty]' 'tests/"
+            "test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_self_asse"
+            "rted_or_unjoined_bar_is_not_counted[finality-source-floored-quote-titlecase]' 't"
+            "ests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_self"
+            "_asserted_or_unjoined_bar_is_not_counted[finality-source-floored-quote]' 'tests/"
+            "test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_self_asse"
+            "rted_or_unjoined_bar_is_not_counted[finality-source-relabelled]' 'tests/test_sta"
+            "ge400_ranking_contract_and_scanner_clock.py::test_a_relabelled_self_asserted_or_"
+            "unjoined_bar_is_not_counted[finality-source-self-asserted]' 'tests/test_stage400"
+            "_ranking_contract_and_scanner_clock.py::test_a_relabelled_self_asserted_or_unjoi"
+            "ned_bar_is_not_counted[finality-source-unattested]' 'tests/test_stage400_ranking"
+            "_contract_and_scanner_clock.py::test_a_relabelled_self_asserted_or_unjoined_bar_"
+            "is_not_counted[join-mismatched-bar-close-utc]' 'tests/test_stage400_ranking_cont"
+            "ract_and_scanner_clock.py::test_a_relabelled_self_asserted_or_unjoined_bar_is_no"
+            "t_counted[join-mismatched-interval]' 'tests/test_stage400_ranking_contract_and_s"
+            "canner_clock.py::test_a_relabelled_self_asserted_or_unjoined_bar_is_not_counted["
+            "join-mismatched-scan-id]' 'tests/test_stage400_ranking_contract_and_scanner_cloc"
+            "k.py::test_a_relabelled_self_asserted_or_unjoined_bar_is_not_counted[join-mismat"
+            "ched-symbol]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a"
+            "_relabelled_self_asserted_or_unjoined_bar_is_not_counted[join-missing-scan-id]' "
+            "'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_a_relabelled_se"
+            "lf_asserted_or_unjoined_bar_is_not_counted[missing-bar-state]' 'tests/test_stage"
+            "400_ranking_contract_and_scanner_clock.py::test_a_relabelled_self_asserted_or_un"
+            "joined_bar_is_not_counted[missing-finality-source]' 'tests/test_stage400_ranking"
+            "_contract_and_scanner_clock.py::test_a_relabelled_self_asserted_or_unjoined_bar_"
+            "is_not_counted[missing-producer-finality]' 'tests/test_stage400_ranking_contract"
+            "_and_scanner_clock.py::test_a_relabelled_self_asserted_or_unjoined_bar_is_not_co"
+            "unted[missing-source-ref]' 'tests/test_stage400_ranking_contract_and_scanner_clo"
+            "ck.py::test_a_relabelled_self_asserted_or_unjoined_bar_is_not_counted[overlong-s"
+            "ource-ref]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_"
+            "entry_needs_an_entitled_acquisition_source[blank-market-data-feed]' 'tests/test_"
+            "stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_an_entitled_"
+            "acquisition_source[empty-feed-sources]' 'tests/test_stage400_ranking_contract_an"
+            "d_scanner_clock.py::test_an_entry_needs_an_entitled_acquisition_source[feed-sour"
+            "ces-with-tradingview-watchlist]' 'tests/test_stage400_ranking_contract_and_scann"
+            "er_clock.py::test_an_entry_needs_an_entitled_acquisition_source[feed-sources-wit"
+            "h-tv-watchlist]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::tes"
+            "t_an_entry_needs_an_entitled_acquisition_source[feed-sources-yahoo-chart]' 'test"
+            "s/test_stage400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_an_en"
+            "titled_acquisition_source[market-data-feed-none]' 'tests/test_stage400_ranking_c"
+            "ontract_and_scanner_clock.py::test_an_entry_needs_an_entitled_acquisition_source"
+            "[market-data-feed-tradingview]' 'tests/test_stage400_ranking_contract_and_scanne"
+            "r_clock.py::test_an_entry_needs_an_entitled_acquisition_source[market-data-feed-"
+            "unknown]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_an_en"
+            "try_needs_an_entitled_acquisition_source[missing-feed-sources]' 'tests/test_stag"
+            "e400_ranking_contract_and_scanner_clock.py::test_an_entry_needs_an_entitled_acqu"
+            "isition_source[missing-market-data-feed]' 'tests/test_stage400_ranking_contract_"
+            "and_scanner_clock.py::test_an_entry_needs_an_entitled_acquisition_source[scalar-"
+            "feed-sources]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_"
+            "daily_reasons_come_only_from_the_five_daily_reasons[current-session-date-mismatc"
+            "h]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reaso"
+            "ns_come_only_from_the_five_daily_reasons[daily-finality-source-self-asserted]' '"
+            "tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_co"
+            "me_only_from_the_five_daily_reasons[finality-mismatched-scan-id]' 'tests/test_st"
+            "age400_ranking_contract_and_scanner_clock.py::test_daily_reasons_come_only_from_"
+            "the_five_daily_reasons[malformed-prior-session-date]' 'tests/test_stage400_ranki"
+            "ng_contract_and_scanner_clock.py::test_daily_reasons_come_only_from_the_five_dai"
+            "ly_reasons[mismatched-current-session-1m-close]' 'tests/test_stage400_ranking_co"
+            "ntract_and_scanner_clock.py::test_daily_reasons_come_only_from_the_five_daily_re"
+            "asons[missing-current-session-1m-close]' 'tests/test_stage400_ranking_contract_a"
+            "nd_scanner_clock.py::test_daily_reasons_come_only_from_the_five_daily_reasons[mi"
+            "ssing-daily-producer-finality]' 'tests/test_stage400_ranking_contract_and_scanne"
+            "r_clock.py::test_daily_reasons_come_only_from_the_five_daily_reasons[missing-pri"
+            "or-close-utc]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_"
+            "daily_reasons_come_only_from_the_five_daily_reasons[missing-prior-session-date]'"
+            " 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_"
+            "come_only_from_the_five_daily_reasons[naive-prior-close-utc]' 'tests/test_stage4"
+            "00_ranking_contract_and_scanner_clock.py::test_daily_reasons_come_only_from_the_"
+            "five_daily_reasons[prior-bar-state-unavailable]' 'tests/test_stage400_ranking_co"
+            "ntract_and_scanner_clock.py::test_daily_reasons_come_only_from_the_five_daily_re"
+            "asons[prior-close-after-decision-instant]' 'tests/test_stage400_ranking_contract"
+            "_and_scanner_clock.py::test_daily_reasons_come_only_from_the_five_daily_reasons["
+            "prior-close-fallback-used]' 'tests/test_stage400_ranking_contract_and_scanner_cl"
+            "ock.py::test_daily_reasons_come_only_from_the_five_daily_reasons[prior-session-d"
+            "ate-mismatch]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_"
+            "daily_reasons_come_only_from_the_five_daily_reasons[vote-invalid-string]' 'tests"
+            "/test_stage400_ranking_contract_and_scanner_clock.py::test_daily_reasons_come_on"
+            "ly_from_the_five_daily_reasons[vote-none]' 'tests/test_stage400_ranking_contract"
+            "_and_scanner_clock.py::test_matching_bytes_that_are_not_applicable_evidence_stay"
+            "_unavailable[as-of-before-fit-end]' 'tests/test_stage400_ranking_contract_and_sc"
+            "anner_clock.py::test_matching_bytes_that_are_not_applicable_evidence_stay_unavai"
+            "lable[as-of-invalid-string]' 'tests/test_stage400_ranking_contract_and_scanner_c"
+            "lock.py::test_matching_bytes_that_are_not_applicable_evidence_stay_unavailable[a"
+            "s-of-none]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_mat"
+            "ching_bytes_that_are_not_applicable_evidence_stay_unavailable[cohort-direction-b"
+            "oth]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_"
+            "bytes_that_are_not_applicable_evidence_stay_unavailable[cohort-missing-session]'"
+            " 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes"
+            "_that_are_not_applicable_evidence_stay_unavailable[cohort-qualified-string]' 'te"
+            "sts/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_tha"
+            "t_are_not_applicable_evidence_stay_unavailable[data-cutoff-date-with-time]' 'tes"
+            "ts/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_that"
+            "_are_not_applicable_evidence_stay_unavailable[data-cutoff-on-fit-end]' 'tests/te"
+            "st_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_that_are_"
+            "not_applicable_evidence_stay_unavailable[evidence-id-with-space]' 'tests/test_st"
+            "age400_ranking_contract_and_scanner_clock.py::test_matching_bytes_that_are_not_a"
+            "pplicable_evidence_stay_unavailable[expected-cohort-ids-mismatch]' 'tests/test_s"
+            "tage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_that_are_not_"
+            "applicable_evidence_stay_unavailable[expected-cohort-ids-non-list]' 'tests/test_"
+            "stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_that_are_not"
+            "_applicable_evidence_stay_unavailable[expected-cohorts-per-side-incomplete]' 'te"
+            "sts/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_tha"
+            "t_are_not_applicable_evidence_stay_unavailable[fit-end-exclusive-without-time]' "
+            "'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_"
+            "that_are_not_applicable_evidence_stay_unavailable[missing-cohorts]' 'tests/test_"
+            "stage400_ranking_contract_and_scanner_clock.py::test_matching_bytes_that_are_not"
+            "_applicable_evidence_stay_unavailable[missing-evidence-id]' 'tests/test_stage400"
+            "_ranking_contract_and_scanner_clock.py::test_matching_bytes_that_are_not_applica"
+            "ble_evidence_stay_unavailable[missing-schema-version]' 'tests/test_stage400_rank"
+            "ing_contract_and_scanner_clock.py::test_one_clock_is_claimed_only_on_complete_ma"
+            "tching_boot_evidence[blank-boot-id]' 'tests/test_stage400_ranking_contract_and_s"
+            "canner_clock.py::test_one_clock_is_claimed_only_on_complete_matching_boot_eviden"
+            "ce[boolean-boottime-ns]' 'tests/test_stage400_ranking_contract_and_scanner_clock"
+            ".py::test_one_clock_is_claimed_only_on_complete_matching_boot_evidence[mismatche"
+            "d-boot-id-and-timebase]' 'tests/test_stage400_ranking_contract_and_scanner_clock"
+            ".py::test_one_clock_is_claimed_only_on_complete_matching_boot_evidence[mismatche"
+            "d-timebase-id]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test"
+            "_one_clock_is_claimed_only_on_complete_matching_boot_evidence[missing-boottime-n"
+            "s]' 'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_i"
+            "s_claimed_only_on_complete_matching_boot_evidence[missing-clock-resolution-us]' "
+            "'tests/test_stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_cl"
+            "aimed_only_on_complete_matching_boot_evidence[missing-timebase-id]' 'tests/test_"
+            "stage400_ranking_contract_and_scanner_clock.py::test_one_clock_is_claimed_only_o"
+            "n_complete_matching_boot_evidence[missing-wall-utc-and-wall-ns]' 'tests/test_sta"
+            "ge400_ranking_contract_and_scanner_clock.py::test_one_clock_is_claimed_only_on_c"
+            "omplete_matching_boot_evidence[negative-clock-resolution-us]' 'tests/test_stage4"
+            "00_ranking_contract_and_scanner_clock.py::test_one_clock_is_claimed_only_on_comp"
+            "lete_matching_boot_evidence[negative-relative-error-bound-us]' tests/test_tv_pin"
+            "e_v6_and_bridge.py::test_pure_upstream_pine_delegates_rule612_math_to_immutable_"
+            "risk_kernel tests/test_tv_pine_v6_and_bridge.py::test_pure_upstream_pine_v6_comp"
+            "anion_contract_loc_plots_and_alerts 'tests/test_tv_publisher_contracts.py::test_"
+            "fixture_payloads_validate_and_fail_closed_under_jsonschema[live_meta_trend_manif"
+            "est.v1.schema.json-meta-rows-not-an-array]' 'tests/test_tv_publisher_contracts.p"
+            "y::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[tv_alert_publ"
+            "ication.v1.schema.json-alert-alerts-not-an-array]' 'tests/test_tv_publisher_cont"
+            "racts.py::test_fixture_payloads_validate_and_fail_closed_under_jsonschema[tv_pub"
+            "lication_receipt.v1.schema.json-receipt-byte_length-not-an-integer]' 'tests/test"
+            "_tv_publisher_contracts.py::test_fixture_payloads_validate_and_fail_closed_under"
+            "_jsonschema[tv_watchlist_sync_payload.v2.schema.json-display-sections-not-an-arr"
+            "ay]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_valid_draf"
+            "t_2020_12_with_model_parity[live_meta_trend_manifest.v1.schema.json-MetaManifest"
+            "]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_valid_draft_"
+            "2020_12_with_model_parity[tv_alert_publication.v1.schema.json-AlertManifest]' 't"
+            "ests/test_tv_publisher_contracts.py::test_governed_schemas_are_valid_draft_2020_"
+            "12_with_model_parity[tv_publication_receipt.v1.schema.json-PublicationReceipt]' "
+            "'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_valid_draft_202"
+            "0_12_with_model_parity[tv_subminute_alert_receipt.v1.schema.json-SubMinuteAlertR"
+            "eceipt]' 'tests/test_tv_publisher_contracts.py::test_governed_schemas_are_valid_"
+            "draft_2020_12_with_model_parity[tv_watchlist_sync_payload.v2.schema.json-Display"
+            "Payload]' tests/test_tv_publisher_contracts.py::test_nested_nullability_drift_is"
+            "_rejected_by_shape_parity tests/test_tv_publisher_integration.py::test_publisher"
+            "_has_no_decision11_intake tests/test_w38_omniroute_13key_framework_wiring.py::te"
+            "st_dspy_direct_google_plan_enforces_key_and_endpoint_isolation 'tests/test_w38_o"
+            "mniroute_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_t"
+            "hree_families[anthropic/claude-haiku-5-5-anthropic-anthropic/claude-haiku-5-5-op"
+            "enai/anthropic/claude-haiku-5-5]' 'tests/test_w38_omniroute_13key_framework_wiri"
+            "ng.py::test_dspy_omniroute_offline_plan_validates_three_families[anthropic/claud"
+            "e-opus-5-5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/claude-opus-5-5]"
+            "' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_offli"
+            "ne_plan_validates_three_families[anthropic/claude-sonnet-5-5-anthropic-anthropic"
+            "/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5-5]' 'tests/test_w38_omnirout"
+            "e_13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_fa"
+            "milies[gemini/gemini-4-carbon-google-gemini/gemini-4-carbon-openai/gemini/gemini"
+            "-4-carbon]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omnir"
+            "oute_offline_plan_validates_three_families[gemini/gemini-4-hydrogen-google-gemin"
+            "i/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_w38_omniroute_"
+            "13key_framework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_fami"
+            "lies[gemini/gemini-4-neon-google-gemini/gemini-4-neon-openai/gemini/gemini-4-neo"
+            "n]' 'tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_off"
+            "line_plan_validates_three_families[google/gemini-4-hydrogen-google-gemini/gemini"
+            "-4-hydrogen-openai/gemini/gemini-4-hydrogen]' 'tests/test_w38_omniroute_13key_fr"
+            "amework_wiring.py::test_dspy_omniroute_offline_plan_validates_three_families[ope"
+            "nai/gpt-6.3-astra-openai-openai/gpt-6.3-astra-openai/openai/gpt-6.3-astra]' test"
+            "s/test_w38_omniroute_13key_framework_wiring.py::test_dspy_refuses_live_endpoints"
+            "_without_probing_any_port tests/test_w40_post429_catalyst_omniroute_and_neon8192"
+            ".py::test_catalyst_refuses_live_reflection_and_reports_offline_evidence_for_thre"
+            "e_families tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_legac"
+            "y_transport_refused_and_offline_iterable_models_keep_api_base tests/test_w40_pos"
+            "t429_catalyst_omniroute_and_neon8192.py::test_three_family_catalog_validates_pla"
+            "ns_without_paid_lm_builders tests/test_w42_tiers_review_policy.py::test_dspy_cac"
+            "he_ttl_rejects_opaque_nested_and_cyclic_settings tests/test_w42_tiers_review_pol"
+            "icy.py::test_dspy_review_limits_and_effort tests/test_w42_tiers_review_policy.py"
+            "::test_retained_decimal_meter_token_guards_and_ast_hygiene tests/test_w50_p1_res"
+            "iduals_and_live_catalog.py::test_gap_omni_1_fable_max_is_refused_without_a_paid_"
+            "builder tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_google_dsp"
+            "y_has_no_live_builder_or_budget_callback tests/test_w61_pine_isticks_guard.py::t"
+            "est_display_alerts_require_confirmed_bars tests/test_w61_pine_isticks_guard.py::"
+            "test_w61_pine_isticks_guards_request_volume_delta_and_request_security tests/tes"
+            "t_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m_1d_and_tick_h"
+            "tf_inputs tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_consti"
+            "tutional_agents_md_and_review_md_codify_provenance_law tests/test_w63_zero_self_"
+            "invention_provenance_gate.py::test_w63_live_repo_zero_self_invention_provenance_"
+            "gate_passes tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
+            "tive_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate 'tests/test_w6"
+            "3_zero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review"
+            "_frameworks_blocked_in_deps[Agent-Field/pr-af-pr-af]' 'tests/test_w63_zero_self_"
+            "invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_"
+            "blocked_in_deps[LegoX/LegoReview-legoreview]' 'tests/test_w63_zero_self_inventio"
+            "n_provenance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_"
+            "in_deps[The-PR-Agent/pr-agent-pr-agent]' 'tests/test_w63_zero_self_invention_pro"
+            "venance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_de"
+            "ps[block/review-block-review]' 'tests/test_w63_zero_self_invention_provenance_ga"
+            "te.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[koduste"
+            "ch/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_provenance_gate.py::t"
+            "est_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[miracodeai/mira"
+            "-mira-reviewer]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w6"
+            "3_negative_firewalled_pr_review_frameworks_blocked_in_deps[seoes/proval-proval]'"
+            " 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firew"
+            "alled_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agents-klaussy-age"
+            "nts]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_"
+            "firewalled_pr_review_frameworks_blocked_in_deps[the-open-engine/zeroshot-zerosho"
+            "t]' tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_inv"
+            "alid_how_own_logic_and_missing_adr_fail_gate 'tests/test_w63_zero_self_invention"
+            "_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[docker"
+            "/unmapped_workbench.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py:"
+            ":test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_custom_eval"
+            ".py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_"
+            "unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]' 'tests/test_w63_z"
+            "ero_self_invention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file"
+            "_fails_gate[evals/unmapped_harness.mjs]' 'tests/test_w63_zero_self_invention_pro"
+            "venance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[ops/unmapp"
+            "ed_service.py]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63"
+            "_negative_unmapped_synthetic_file_fails_gate[pine/pure_upstream/unmapped_indicat"
+            "or.pine]' 'tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negat"
+            "ive_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_runner.py]' 'test"
+            "s/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmapped_sy"
+            "nthetic_file_fails_gate[scripts/unmapped_helper.sh]' 'tests/test_w63_zero_self_i"
+            "nvention_provenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gat"
+            "e[src/tier0_sota/unmapped_helper.py]' tests/test_w63_zero_self_invention_provena"
+            "nce_gate.py::test_w7_r6_p1_5_executable_init_py_rhs_and_annotation_cannot_bypass"
+            "_provenance tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1"
+            "_6_non_ascii_and_quoted_tracked_paths_discovered_via_nul_delimited_git tests/tes"
+            "t_w63_zero_self_invention_provenance_gate.py::test_w7_r6_p1_7_pr_review_firewall"
+            "_blocks_build_system_requires_and_workflow_run_steps tests/test_w63_zero_self_in"
+            "vention_provenance_gate.py::test_w7_r6_p2_5_base_debt_register_retrieval_failure"
+            "_fails_closed tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_"
+            "p1_d_boilerplate_init_blocks_arbitrary_subscripts_and_shadowed_typing tests/test"
+            "_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p1_e_workflow_run_firewa"
+            "ll_does_not_truncate_at_quoted_hash tests/test_w63_zero_self_invention_provenanc"
+            "e_gate.py::test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_lf_paths tests"
+            "/test_w63_zero_self_invention_provenance_gate.py::test_w7_r8_p1_03_unquoted_cmds"
+            "ub_hash_suffix_does_not_hide_pr_agent tests/test_w89_upstream_discovery_and_prom"
+            "otion_sota.py::TestLivePromotionStateMachine::runTest tests/test_w89_upstream_di"
+            "scovery_and_promotion_sota.py::test_compute_causal_market_regime_prefix_non_look"
+            "ahead 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_detect_skch"
+            "ange_regime_anomalies_rejects_bad_inputs[empty]' 'tests/test_w89_upstream_discov"
+            "ery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_rejects_bad_inp"
+            "uts[nan_value]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_d"
+            "etect_skchange_regime_anomalies_rejects_bad_inputs[neg_inf]' 'tests/test_w89_ups"
+            "tream_discovery_and_promotion_sota.py::test_detect_skchange_regime_anomalies_rej"
+            "ects_bad_inputs[pos_inf]' tests/test_w89_upstream_discovery_and_promotion_sota.p"
+            "y::test_detect_skchange_regime_anomalies_stationary_and_shift tests/test_w89_ups"
+            "tream_discovery_and_promotion_sota.py::test_discovery_bar_schema_and_causal_vali"
+            "dation_pass 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_disco"
+            "very_validate_causal_bars_rejects_invalid_frames[inverted_high_low]' 'tests/test"
+            "_w89_upstream_discovery_and_promotion_sota.py::test_discovery_validate_causal_ba"
+            "rs_rejects_invalid_frames[nan_close]' 'tests/test_w89_upstream_discovery_and_pro"
+            "motion_sota.py::test_discovery_validate_causal_bars_rejects_invalid_frames[negat"
+            "ive_volume]' 'tests/test_w89_upstream_discovery_and_promotion_sota.py::test_disc"
+            "overy_validate_causal_bars_rejects_invalid_frames[non_positive_open]' 'tests/tes"
+            "t_w89_upstream_discovery_and_promotion_sota.py::test_discovery_validate_causal_b"
+            "ars_rejects_invalid_frames[post_wall_timestamp]' tests/test_w89_upstream_discove"
+            "ry_and_promotion_sota.py::test_live_promotion_paper_to_promoted_to_demoted_liven"
+            "ess tests/test_w89_upstream_discovery_and_promotion_sota.py::test_river_adwin_de"
+            "tects_step_shift_and_ignores_stationary tests/test_w89_upstream_discovery_and_pr"
+            "omotion_sota.py::test_ruptures_pelt_threshold_parity_short_and_shifted tests/tes"
+            "t_wave24_b29a_regressions.py::test_f2_legacy_funded_replay_refuses_missing_run_i"
+            "d tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_dry_run_prices_bounda"
+            "ry_without_dispatch tests/test_wave24_frontier_metering_edgar_rag.py::test_edgar"
+            "_daily_limit_and_promptfoo_http_guard_prevent_dispatch tests/test_wave24_frontie"
+            "r_metering_edgar_rag.py::test_pinned_pricing_cannot_be_overridden tests/test_wav"
+            "e24_frontier_metering_edgar_rag.py::test_projected_spend_rejects_invalid_token_c"
+            "ounts tests/test_wave27_banked_api_sota_workloads.py::test_fable_is_prohibited_r"
+            "egardless_of_utilization tests/test_wave27_banked_api_sota_workloads.py::test_la"
+            "unch_template_must_bind_its_target_and_required_arguments tests/test_wave27_bank"
+            "ed_api_sota_workloads.py::test_w115_p2_shared_credit_ceiling_fails_closed_in_bot"
+            "h_orders 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract"
+            "_jsonschema_rejects_governance_drift[allow_admin_bypass]' 'tests/test_wave27_lan"
+            "e_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance_"
+            "drift[bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstr"
+            "eam_contract_jsonschema_rejects_governance_drift[missing_trading_lane]' 'tests/t"
             "est_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejec"
-            "ts_governance_drift[bad_risk_sha]' 'tests/test_wave27_lane_upstream_wiring.py::t"
-            "est_lane_upstream_contract_jsonschema_rejects_governance_drift[missing_trading_l"
-            "ane]' 'tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract_js"
-            "onschema_rejects_governance_drift[non_https_upstream_url]' 'tests/test_wave27_la"
-            "ne_upstream_wiring.py::test_lane_upstream_contract_jsonschema_rejects_governance"
-            "_drift[nonzero_p0_cap]' tests/test_wave27_lane_upstream_wiring.py::test_lane_ups"
-            "tream_contract_passes_draft_2020_12_jsonschema tests/test_wave37_unified_diff_ev"
-            "al_corpus.py::test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor t"
-            "ests/test_wave38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_ab"
-            "sent tests/test_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_an"
-            "d_risk_kernel_digest tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p"
-            "1_01_schedule_and_space_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_12_p1"
-            "_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedule_befor"
-            "e_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared"
-            "_accession_dilution_veto_is_order_invariant tests/test_wave6_sentinel_r1_12_p1_c"
-            "losure.py::test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypass "
-            "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_fractional_n"
-            "s_and_lowercase_t_reject_lookahead tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w6_r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_before_collect"
-            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_malfo"
-            "rmed_double_colon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_12_p"
-            "1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_p"
-            "olars tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_01_load_sec_"
-            "catalyst_schedule_preserves_exact_ns_acceptance tests/test_wave6_sentinel_r1_12_"
-            "p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks t"
-            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precision_"
-            "iso_parses_in_python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py"
-            "::test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polars tests/tes"
-            "t_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_polars_rejects_lea"
-            "p_second_and_ns_overflow_years tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
-            "st_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polar"
-            "s tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_"
-            "typed_datetime_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closu"
-            "re.py::test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
-            " tests/test_item1184_scan_generation.py::test_live_add_evidence"
-            " tests/test_item1184_scan_generation.py::test_live_add_final_check"
-            " tests/test_item1184_scan_generation.py::test_live_cta_resume"
-            " tests/test_item1184_scan_generation.py::test_live_entry_status"
-            " tests/test_item1184_scan_generation.py::test_live_reverse_evidence"
-            " tests/test_item1184_scan_generation.py::test_live_reverse_final_check"
-            " tests/test_item1184_scan_generation.py::test_live_reverse_lineage_handoff"
-            " tests/test_item1184_scan_generation.py::test_live_row_replaced_during_sync"
-            " tests/test_item1184_scan_generation.py::test_live_running_reverse"
-            " tests/test_item1184_scan_generation.py::test_live_signal_print"
-            " tests/test_item1184_scan_generation.py::test_live_queue_survives_rebuild"
-            " tests/test_item1184_scan_generation.py::test_live_restart_claimed_reverse"
-            " tests/test_item1184_scan_generation.py::test_live_restart_drops_reverse"
-            " tests/test_item1184_scan_generation.py::test_live_restart_in_supervisor"
-            " tests/test_item1184_scan_generation.py::test_live_restart_opened_reverse"
-            " tests/test_item1184_scan_generation.py::test_live_startup_needs_both_reads"
-            " tests/test_item851_trim_close.py::test_funded_restart_above_peak_trigger"
-            " tests/test_item851_trim_close.py::test_funded_restart_closed_reverse"
-            " tests/test_item851_trim_close.py::test_funded_restart_new_flip"
-            " tests/test_item851_trim_close.py::test_funded_restart_rebuild"
-            " tests/test_item851_trim_close.py::test_funded_reverse_origin_on_handoff"
-            " tests/test_item851_trim_close.py::test_funded_reverse_rebuild"
-            " tests/test_item851_trim_close.py::test_funded_unreadable_reverse_state"
-            " tests/test_item851_trim_close.py::test_live_restart_after_read_fault"
-            " tests/test_item851_trim_close.py::test_live_restart_boundaries"
-            " tests/test_item851_trim_close.py::test_live_restart_print_after_recovery"
-            " tests/test_item1184_scan_generation.py::test_live_climax_stop_fills_before_cancel"
-            " tests/test_item1184_scan_generation.py::test_live_rebuild_expires_journal_before_"
-            "restart"
-            " tests/test_item851_trim_close.py::test_live_broker_peak_protects_without_arming_"
-            "reverse"
+            "ts_governance_drift[non_https_upstream_url]' 'tests/test_wave27_lane_upstream_wi"
+            "ring.py::test_lane_upstream_contract_jsonschema_rejects_governance_drift[nonzero"
+            "_p0_cap]' tests/test_wave27_lane_upstream_wiring.py::test_lane_upstream_contract"
+            "_passes_draft_2020_12_jsonschema tests/test_wave37_unified_diff_eval_corpus.py::"
+            "test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor tests/test_wave"
+            "38_tv_ta14_and_layout_manifest.py::test_retired_tv_surfaces_are_absent tests/tes"
+            "t_wave3_subsecond_and_post_alert_grader.py::test_rule_612_stops_and_risk_kernel_"
+            "digest tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_schedule_"
+            "and_space_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_12_p1_closure.py::t"
+            "est_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedule_before_collect test"
+            "s/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared_accession_dil"
+            "ution_veto_is_order_invariant tests/test_wave6_sentinel_r1_12_p1_closure.py::tes"
+            "t_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypass tests/test_wav"
+            "e6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_fractional_ns_and_lowercas"
+            "e_t_reject_lookahead tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_p"
+            "ushdown_blocks_lowercase_t_and_unparseable_nonempty_before_collect tests/test_wa"
+            "ve6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_malformed_double_co"
+            "lon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::"
+            "test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_polars tests/te"
+            "st_wave6_sentinel_r1_12_p1_closure.py::test_w7_r10_p2_01_load_sec_catalyst_sched"
+            "ule_preserves_exact_ns_acceptance tests/test_wave6_sentinel_r1_12_p1_closure.py:"
+            ":test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks tests/test_wave"
+            "6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precision_iso_parses_in_"
+            "python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p"
+            "1_04_non_ascii_unicode_digits_rejected_python_and_polars tests/test_wave6_sentin"
+            "el_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_polars_rejects_leap_second_and_n"
+            "s_overflow_years tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p1_01"
+            "_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polars tests/test_w"
+            "ave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p2_01_polars_clamps_typed_datetime"
+            "_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7"
+            "_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "5590a82321bc2fda8ede6c75fa5107eb0f4cab1cc643483282380289de7d48b5",
-        "delta_pairs_sha256": "5ad45f544bbeb5fdc3a9e15589a8a29f8d91f631c85bcf558a967eaa10085b9e",
+        "junit_xml_sha256": "2f98e68a77e34fc208d73f935a92106ed52885d43c04c91772a953ca5ccc6f89",
+        "delta_pairs_sha256": "530b108614a69a170dc7b48e862b60d6668300102e0b3ad82e1117e948485a1b",
     },
     "pair_count": 10872,
-    "pairs_sha256": "0a0bf415d18529e1228ec751664cc7d9e52bdc31e9f790b30043fd49853efc6b",
-    "provenance_sha256": "d529fc797a6590d11daef09648c2a254a76db2f31d9b942f03fd073f86680bc4",
+    "pairs_sha256": "3d375926d012d973ae4585da809a16969c4760bc821ff2042f1ba5318b6b5c88",
+    "provenance_sha256": "d00d758562364ed6d81e1f00b7b3e629870600d8cfbf42ad332131c7baf976cb",
 }
 
 
