@@ -176,7 +176,12 @@ def _xnys_rth_close_utc_for_et_date(et_date: date) -> datetime:
 def compute_et_rth_close_utc(alert_ts_utc: datetime) -> datetime:
     """Return the XNYS calendar-aware RTH close UTC instant for `alert_ts_utc`'s ET day."""
     utc_dt = _ensure_utc(alert_ts_utc, field_name="alert_ts_utc")
-    et_dt = utc_dt.astimezone(NY_TZ)
+    try:
+        et_dt = utc_dt.astimezone(NY_TZ)
+    except OverflowError as exc:
+        raise ValueError(
+            f"XNYS calendar timestamp out of supported bounds: {utc_dt.isoformat()}"
+        ) from exc
     return _xnys_rth_close_utc_for_et_date(et_dt.date())
 
 

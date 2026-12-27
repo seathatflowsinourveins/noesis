@@ -294,6 +294,19 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
     live_dir = tmp_path / "src/tier0_sota/live"
     live_dir.mkdir(parents=True)
 
+    import tier0_sota.tv as tv_pkg
+
+    publisher_reexports = sorted(
+        name
+        for name in tv_pkg.__all__
+        if getattr(getattr(tv_pkg, name), "__module__", "")
+        in {"tier0_sota.tv.publisher", "tier0_sota.tv.audit_status"}
+    )
+    assert publisher_reexports == [
+        "SubMinuteAlertReceipt",
+        "build_subminute_alert_receipt",
+        "write_subminute_alert_receipt",
+    ]
     approved_paper_farm = [
         "from tier0_sota.live.after_alert_manifest import (",
         "    UNIFIED_GATE_COLLECTION_KEYS,",
@@ -305,6 +318,8 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         ")",
         "from tier0_sota.live import scanner",
         "from tier0_sota.tv import bridge",
+        "from tier0_sota.tv.bridge import TvAlertV1",
+        "from tier0_sota.tv.tickets import build_tv_order_presets",
     ]
     rejected_execution = [
         "from tier0_sota.live.after_alert_manifest import AfterAlertLiveRankRowV1",
@@ -318,7 +333,7 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
         "from tier0_sota.tv.publisher import publisher_ledger",
         "from tier0_sota.tv.audit_status import build_tv_audit_status",
         "importlib.import_module('tier0_sota.live.after_alert_manifest')",
-        # P1-2 multi-import counterexamples (permitted first import, prohibited 2nd import)
+        # P1-2 R1 multi-import counterexamples (permitted first import, prohibited 2nd import)
         "from tier0_sota.live import scanner, sip_outcome_grader",
         "from tier0_sota.live import scanner, sip_outcome_grader as grader",
         "from tier0_sota.tv import bridge, publisher",
@@ -333,6 +348,16 @@ def test_no_tv_display_grader_import_in_execution_preserves_adr0051_shared_gate(
             "UNIFIED_GATE_COLLECTION_KEYS, AfterAlertLiveRankRowV1 as Row"
         ),
         "from .after_alert_manifest import UNIFIED_GATE_COLLECTION_KEYS, AfterAlertLiveRankRowV1",
+        # P1-2 R2 tier0_sota.tv publisher re-exports, wildcard & bare package imports
+        "from tier0_sota.tv import TvAlertV1, build_subminute_alert_receipt",
+        "from tier0_sota.tv import SubMinuteAlertReceipt as Receipt",
+        "from tier0_sota.tv import write_subminute_alert_receipt",
+        "from tier0_sota.tv import *",
+        "import tier0_sota.tv",
+        "from tier0_sota import tv",
+        "from .. import tv as tv_pkg",
+        "importlib.import_module('tier0_sota.tv')",
+        *(f"from tier0_sota.tv import {sym}" for sym in publisher_reexports),
     ]
     (live_dir / "paper_farm.py").write_text(
         "\n".join(

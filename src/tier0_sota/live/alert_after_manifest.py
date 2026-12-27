@@ -707,7 +707,17 @@ def build_alert_after_performance_manifest(
             if outcome.right_censored:
                 right_censored_count += 1
             else:
-                graded_count += 1
+                has_measurable_horizon = any(
+                    v is not None
+                    for v in (
+                        outcome.fwd_1m_bps,
+                        outcome.fwd_5m_bps,
+                        outcome.fwd_15m_bps,
+                        outcome.fwd_60m_bps,
+                    )
+                )
+                if has_measurable_horizon:
+                    graded_count += 1
                 if outcome.fwd_1m_bps is not None:
                     horizon_vals["1m"].append(outcome.fwd_1m_bps)
                 if outcome.fwd_5m_bps is not None:

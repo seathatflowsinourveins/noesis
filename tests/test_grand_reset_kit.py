@@ -4916,8 +4916,9 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
     agent = (REPO_ROOT / ".claude/agents/tv-pine-specialist.md").read_text(encoding="utf-8")
     denied = yaml.safe_load(agent.split("---", 2)[1])["disallowedTools"].split(", ")
     # 3 destructive watchlist/alert tools + all 12 official TradingView Cloud MCP Paper Trading
-    # tools (ADR-0064 / F5); justfile claude-lane keeps the 10 write/destructive denials until
-    # its separate non-policy PR (policy/live_surface.rego separation discipline).
+    # tools (ADR-0064 / F5); justfile claude-lane is held untouched for PR scope isolation and
+    # retains the 10 write/destructive denials until its explicit follow-up PR adds the 5
+    # read-only Paper Trading tools (including list_paper_accounts).
     assert denied[0] == "Agent" and len(denied[1:]) == 15
     justfile_denied = denied[1:11]
 

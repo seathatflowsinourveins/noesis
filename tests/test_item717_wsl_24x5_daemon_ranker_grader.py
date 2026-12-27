@@ -1065,9 +1065,42 @@ def test_sip_grader_xnys_early_close_clamps_dec24_2026_1800z() -> None:
     assert compute_et_rth_close_utc(datetime(2000, 11, 24, 15, 0, 0, tzinfo=UTC)) == datetime(
         2000, 11, 24, 18, 0, 0, tzinfo=UTC
     )
-    # Dates outside exchange_calendars supported nanosecond range fail closed with ValueError.
-    with pytest.raises(ValueError, match="XNYS calendar"):
-        compute_et_rth_close_utc(datetime(2300, 12, 25, 15, 0, 0, tzinfo=UTC))
+    # Dates outside exchange_calendars supported nanosecond range (including datetime.min/max)
+    # fail closed with ValueError (never OverflowError or a synthetic 16:00 ET close).
+    for extreme_ts in (
+        datetime(2300, 12, 25, 15, 0, 0, tzinfo=UTC),
+        datetime.min.replace(tzinfo=UTC),
+        datetime.max.replace(tzinfo=UTC),
+    ):
+        with pytest.raises(ValueError, match="XNYS calendar"):
+            compute_et_rth_close_utc(extreme_ts)
+
+    # P2-2: Downstream alert_after_manifest distinguishes evaluated vs measurably graded alerts
+    # across regular (Dec 23), early-close (Dec 24), and holiday (Dec 25) sessions.
+    from tests.test_grand_tv_gaps_resolution import _make_packet
+
+    from tier0_sota.live import alert_after_manifest as aam
+
+    for day_num, expected_graded, expected_5m in ((23, 1, 1), (24, 0, 0), (25, 0, 0)):
+        at = datetime(2026, 12, day_num, 17, 59, 0, tzinfo=UTC)
+        pkt = _make_packet(case_id=f"p2_2_dec{day_num}", bar_ts_utc=at)
+        ev = aam.AlertAfterEventInput(packet=pkt, entry_price_ref=Decimal("100.00"))
+        bar = aam.AlertAfterBar(
+            symbol="NVDA",
+            bar_ts_utc=datetime(2026, 12, day_num, 18, 4, 0, tzinfo=UTC),
+            close=Decimal("101.00"),
+        )
+        doc = aam.build_alert_after_performance_manifest(
+            [ev],
+            [bar],
+            mode="prospective_paper",
+            generated_at_utc=datetime(2026, 12, day_num, 19, 0, 0, tzinfo=UTC),
+        )
+        cs = doc["cohort_summary"]
+        assert cs["alerts_total"] == 1
+        assert cs["graded_count"] == expected_graded
+        assert cs["right_censored_count"] == 0
+        assert cs["by_horizon"]["5m"]["n_graded"] == expected_5m
 
 
 def test_append_only_alert_ledger_quarantines_legacy_early_close_rows_base_to_head(
@@ -1236,14 +1269,87 @@ def test_append_only_alert_ledger_quarantines_legacy_early_close_rows_base_to_he
         == 0
     )
 
-    # 4. load_mature_alerts_for_grading() succeeds and does NOT schedule legacy_dec24_1805z.
+    # 4. load_mature_alerts_for_grading() AND list_pending_symbols_and_earliest_ts() both exclude
+    #    terminal quarantined legacy post-early-close alerts (P1-3 R2).
+    eval_dec31 = datetime(2026, 12, 31, 20, 0, 0, tzinfo=UTC)
     due, _, _ = ledger.load_mature_alerts_for_grading(
         mode="prospective_paper",
-        eval_now_utc=datetime(2026, 12, 26, 15, 0, 0, tzinfo=UTC),
+        eval_now_utc=eval_dec31,
         feed=feed,
     )
     due_ids = {ev.case_id for ev in due}
     assert "legacy_dec24_1805z" not in due_ids
+    pending_syms, _ = ledger.list_pending_symbols_and_earliest_ts(
+        mode="prospective_paper", et_date=None, feed=feed
+    )
+    assert "AMD" not in pending_syms  # legacy_dec24_1805z is terminal quarantined!
+
+    # 4b. Dedicated Codex P1-3 R2 fixture: sole AMD 2026-12-24T18:05Z legacy alert (5m graded,
+    #     15m/60m unset) evaluated at 2026-12-31T20:00Z -> due == 0, pending == ((), None), and
+    #     zero pending SIP fetch calls against a mock client!
+    from scripts.run_wsl_24x5_daemon import _fetch_pending_grading_sip_bars
+
+    amd_only_db = tmp_path / "legacy_amd_1805z_only.sqlite3"
+    amd_ledger = AppendOnlyAlertLedger(amd_only_db)
+    assert (
+        amd_ledger.append_alerts(
+            records=[records[2]],
+            mode="prospective_paper",
+            feed=feed,
+            scan_code_digest=scan_digest,
+            emitted_at_utc=datetime(2026, 12, 24, 18, 6, 0, tzinfo=UTC),
+        )
+        == 1
+    )
+    with sqlite3.connect(amd_only_db) as con:
+        _insert_committed_5m(
+            con,
+            case_id="legacy_dec24_1805z",
+            symbol="AMD",
+            fwd_bps="120",
+            bar_ts=datetime(2026, 12, 24, 18, 10, 0, tzinfo=UTC),
+            recorded_at=datetime(2026, 12, 24, 18, 11, 0, tzinfo=UTC),
+            rth_clamped=False,
+        )
+        con.commit()
+    amd_before = _snapshot(amd_only_db)
+    amd_summary = amd_ledger.summarize_committed_outcomes(mode="prospective_paper", feed=feed)
+    assert amd_summary.horizon_5m.n_graded == 0
+    assert (
+        amd_ledger.append_alerts(
+            records=[],
+            mode="prospective_paper",
+            feed=feed,
+            scan_code_digest=scan_digest,
+            emitted_at_utc=eval_dec31,
+        )
+        == 0
+    )
+    amd_due, _, _ = amd_ledger.load_mature_alerts_for_grading(
+        mode="prospective_paper", eval_now_utc=eval_dec31, feed=feed
+    )
+    assert len(amd_due) == 0
+    amd_pending_syms, amd_earliest = amd_ledger.list_pending_symbols_and_earliest_ts(
+        mode="prospective_paper", et_date=None, feed=feed
+    )
+    assert (amd_pending_syms, amd_earliest) == ((), None)
+
+    mock_calls: list[object] = []
+
+    class _CountingClient:
+        def get_stock_bars(self, req: object) -> object:
+            mock_calls.append(req)
+            raise AssertionError("pending fetch must not be invoked for terminal quarantined rows")
+
+    if amd_pending_syms and amd_earliest is not None:
+        _fetch_pending_grading_sip_bars(
+            amd_pending_syms,
+            now_utc=eval_dec31,
+            earliest_bar_utc=amd_earliest,
+            client=_CountingClient(),  # type: ignore[arg-type]
+        )
+    assert mock_calls == []
+    assert _snapshot(amd_only_db) == amd_before
 
     # 5. Negative control A: corruption on a REGULAR trading day STILL raises RuntimeError.
     reg_bad_db = tmp_path / "regular_day_corrupt.sqlite3"

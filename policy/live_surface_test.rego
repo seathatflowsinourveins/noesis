@@ -341,6 +341,13 @@ tv_display_only_refs := [
 	"live_meta_trend_manifest.json.receipt.json",
 	"tv_alert_events.parquet",
 	"tv_publication_receipts.parquet",
+	"tv-publisher/state/snapshots/20261224T180000.000000Z/manifest.json",
+	"tv_publisher/state/snapshots/20261224T180000.000000Z/manifest.json",
+	"wsl_24x5_daemon_manifest.json",
+	"artifacts/wsl_24x5_daemon_manifest.json",
+	"wsl_24x5_alert_ledger.sqlite3",
+	"wsl_24x5_alert_ledger_synthetic.sqlite3",
+	"tv_alert_ledger.sqlite3",
 	"snapshots/20261226T000000.000000Z/tv_publications.parquet",
 	"snapshots/20261226T000000.000000Z/tv_publication_symbols.parquet",
 	"tv_alert_publication_events.parquet",
@@ -385,4 +392,12 @@ test_head_manifest_f1_counterexample_alert_after_performance_denied if {
 	obs_ref := [{"kind": "artifact", "ref": "alert_after_performance.parquet", "sha256": crypto.sha256("f1-counterexample")}]
 	head := object.union(ready, {"exit_checklist": checklist(true, obs_ref)})
 	violations(object.union(current, {"head_manifest": head, "changed_paths": [policy.manifest_path]})) == {manifest_error, head_tv_evidence_error}
+}
+
+test_non_display_control_artifact_allowed_on_head_and_base if {
+	ctrl := [{"kind": "artifact", "ref": "artifacts/control.json", "sha256": crypto.sha256("ctrl")}]
+	head := object.union(ready, {"exit_checklist": checklist(true, ctrl)})
+	violations(object.union(current, {"head_manifest": head, "changed_paths": [policy.manifest_path]})) == set()
+	base_ctrl := object.union(ready, {"exit_checklist": checklist(true, ctrl)})
+	violations(object.union(exit_pr, {"base_manifest": base_ctrl, "previous_manifest": base_ctrl, "head_manifest": object.union(automatic, {"exit_checklist": checklist(true, ctrl)})})) == set()
 }

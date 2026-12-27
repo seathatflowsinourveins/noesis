@@ -756,6 +756,9 @@ def test_tv_display_only_evidence_denied_on_head_and_base(tmp_path: Path) -> Non
         "live_meta_trend_manifest.json",
         "tv_alert_events.parquet",
         "tv_publication_receipts.parquet",
+        "tv-publisher/state/snapshots/20261224T180000.000000Z/manifest.json",
+        "wsl_24x5_daemon_manifest.json",
+        "wsl_24x5_alert_ledger.sqlite3",
     )
     base, promoted = promotion(FILES)
     for idx, ref in enumerate(counterexamples):
@@ -797,6 +800,39 @@ def test_tv_display_only_evidence_denied_on_head_and_base(tmp_path: Path) -> Non
                 "base commit",
             ]
         ), f"base manifest failed to deny {ref}"
+
+    # Positive control: clean non-display artifact reference incurs zero denials on head & base.
+    ctrl_ev = {
+        "kind": "artifact",
+        "ref": "artifacts/control.json",
+        "sha256": hashlib.sha256(b"control-artifact").hexdigest(),
+    }
+    ctrl_head_doc = json.loads(FILES["manifest"])
+    ctrl_head_doc["exit_checklist"][0]["passed"] = True
+    ctrl_head_doc["exit_checklist"][0]["evidence"] = [ctrl_ev]
+    ctrl_head = FILES | {"manifest": json.dumps(ctrl_head_doc)}
+    ctrl_head_dir = tmp_path / "ctrl_head"
+    ctrl_head_dir.mkdir()
+    assert evaluate(ctrl_head_dir, FILES, ctrl_head, paths=(MANIFEST,)) == []
+
+    ctrl_base_doc = json.loads(base["manifest"])
+    ctrl_base_doc["exit_checklist"][0]["evidence"] = [ctrl_ev]
+    ctrl_promoted_doc = json.loads(promoted["manifest"])
+    ctrl_promoted_doc["exit_checklist"][0]["evidence"] = [ctrl_ev]
+    ctrl_base = base | {"manifest": json.dumps(ctrl_base_doc)}
+    ctrl_promoted = promoted | {"manifest": json.dumps(ctrl_promoted_doc)}
+    ctrl_base_dir = tmp_path / "ctrl_base"
+    ctrl_base_dir.mkdir()
+    assert (
+        evaluate(
+            ctrl_base_dir,
+            ctrl_base,
+            ctrl_promoted,
+            previous=ctrl_base,
+            paths=(UNIT, "justfile", MANIFEST),
+        )
+        == []
+    )
 
 
 SURFACE_FILES = ["unit", "justfile"]

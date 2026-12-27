@@ -397,30 +397,62 @@ files:
   - src/tier0_sota/risk.py
 rule:
   any:
-    - kind: import_statement
-      regex: '\b(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|tier0_sota\.tv\.(?:publisher|audit_status))\b'
     - all:
-        - kind: import_from_statement
-        - has:
-            field: module_name
-            regex: '(?:^|\.)(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|tv\.(?:publisher|audit_status))$'
-    - all:
-        - kind: import_from_statement
-        - has:
-            field: module_name
-            regex: '(?:^|\.)(?:live|tv)$|^\.+$'
+        - kind: import_statement
         - has:
             any:
               - all:
                   - kind: dotted_name
-                  - follows: { any: [{ kind: dotted_name }, { kind: relative_import }], stopBy: end }
-                  - regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status)$'
+                  - regex: '^(?:[A-Za-z0-9_.]*\.)?(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest)(?:\.[A-Za-z0-9_.]+)?$|^tier0_sota\.tv(?:\.(?:publisher|audit_status)(?:\.[A-Za-z0-9_.]+)?)?$'
               - all:
                   - kind: aliased_import
                   - has:
                       field: name
                       kind: dotted_name
-                      regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status)$'
+                      regex: '^(?:[A-Za-z0-9_.]*\.)?(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest)(?:\.[A-Za-z0-9_.]+)?$|^tier0_sota\.tv(?:\.(?:publisher|audit_status)(?:\.[A-Za-z0-9_.]+)?)?$'
+    - all:
+        - kind: import_from_statement
+        - has:
+            field: module_name
+            regex: '(?:^|\.)(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|tv\.(?:publisher|audit_status))(?:\.|$)'
+    - all:
+        - kind: import_from_statement
+        - has:
+            field: module_name
+            regex: '(?:^|\.)tier0_sota$|^\.\.+$'
+        - any:
+            - has: { kind: wildcard_import }
+            - has:
+                all:
+                  - kind: dotted_name
+                  - follows: { any: [{ kind: dotted_name }, { kind: relative_import }], stopBy: end }
+                  - regex: '^tv$'
+            - has:
+                all:
+                  - kind: aliased_import
+                  - has:
+                      field: name
+                      kind: dotted_name
+                      regex: '^tv$'
+    - all:
+        - kind: import_from_statement
+        - has:
+            field: module_name
+            regex: '(?:^|\.)(?:live|tv)$|^\.+$'
+        - any:
+            - has: { kind: wildcard_import }
+            - has:
+                all:
+                  - kind: dotted_name
+                  - follows: { any: [{ kind: dotted_name }, { kind: relative_import }], stopBy: end }
+                  - regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status|SubMinuteAlertReceipt|build_subminute_alert_receipt|write_subminute_alert_receipt)$'
+            - has:
+                all:
+                  - kind: aliased_import
+                  - has:
+                      field: name
+                      kind: dotted_name
+                      regex: '^(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|publisher|audit_status|SubMinuteAlertReceipt|build_subminute_alert_receipt|write_subminute_alert_receipt)$'
     - all:
         - kind: import_from_statement
         - has:
@@ -447,5 +479,5 @@ rule:
         - regex: '(?:import_module|__import__)'
         - has:
             kind: string_content
-            regex: '(?:^|\.)(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|tv\.(?:publisher|audit_status))(?:\.|$)'
+            regex: '(?:^|\.)(?:sip_outcome_grader|durable_alert_grader|alert_after_manifest|after_alert_manifest|tv\.(?:publisher|audit_status))(?:\.|$)|(?:^|\.)tv$'
             stopBy: end

@@ -2188,7 +2188,9 @@ class AppendOnlyAlertLedger:
     ) -> tuple[tuple[str, ...], datetime | None]:
         """Return symbols with ungraded alerts and earliest pending alert timestamp."""
         sql = (
-            "SELECT symbol, alert_ts_utc FROM alert_grading_queue "
+            "SELECT case_id, symbol, alert_ts_utc, "
+            "horizon_5m_graded, horizon_15m_graded, horizon_60m_graded, right_censored "
+            "FROM alert_grading_queue "
             "WHERE mode = ? "
             "AND (horizon_5m_graded = 0 OR horizon_15m_graded = 0 OR horizon_60m_graded = 0)"
         )
@@ -2201,13 +2203,73 @@ class AppendOnlyAlertLedger:
             params.append(feed)
         with self._connect() as con:
             rows = con.execute(sql, tuple(params)).fetchall()
-        syms = sorted({str(r[0]).strip().upper() for r in rows if r[0]})
-        earliest: datetime | None = None
-        for _, raw_ts in rows:
-            ts = _parse_ledger_ts_utc(raw_ts, field_name="alert_grading_queue.alert_ts_utc")
-            if earliest is None or ts < earliest:
-                earliest = ts
-        return tuple(syms), earliest
+            syms_set: set[str] = set()
+            earliest: datetime | None = None
+            for case_id, raw_sym, raw_ts, g5, g15, g60, rc_flag in rows:
+                ts = _parse_ledger_ts_utc(raw_ts, field_name="alert_grading_queue.alert_ts_utc")
+                rth_close = compute_et_rth_close_utc(ts)
+                # P1-3 (ADR-0064): exclude terminal quarantined legacy post-early-close rows
+                # committed under pre-ADR-0064 16:00 ET close from pending SIP fetch discovery
+                # while preserving append-only SQLite history and failing closed on corruption.
+                if (
+                    int(rc_flag) == 0
+                    and (int(g5) == 1 or int(g15) == 1 or int(g60) == 1)
+                    and ts >= rth_close
+                    and _is_genuine_xnys_early_close_day(ts, rth_close)
+                ):
+                    legacy_close = _legacy_fixed_et_rth_close_utc(ts)
+                    h_rows = con.execute(
+                        "SELECT horizon, status, outcome_json, recorded_at_utc "
+                        "FROM alert_horizon_outcomes WHERE case_id = ?",
+                        (str(case_id),),
+                    ).fetchall()
+                    if h_rows and all(str(r[1]) == "GRADED" for r in h_rows):
+                        for h_key, _status, h_json, h_rec in h_rows:
+                            hk = str(h_key)
+                            if hk not in _HORIZON_MINUTES_BY_KEY:
+                                raise RuntimeError(
+                                    f"Corrupt alert_horizon_outcomes.horizon={h_key!r}"
+                                )
+                            h_doc = _parse_strict_json_object(
+                                h_json,
+                                field_name=f"alert_horizon_outcomes.outcome_json({case_id}:{hk})",
+                            )
+                            raw_bar_ts = h_doc.get("bar_ts_utc")
+                            bar_ts = (
+                                _parse_ledger_ts_utc(
+                                    raw_bar_ts,
+                                    field_name=f"alert_horizon_outcomes.bar_ts_utc({case_id}:{hk})",
+                                )
+                                if raw_bar_ts is not None
+                                else None
+                            )
+                            rec_ts = _parse_ledger_ts_utc(
+                                h_rec,
+                                field_name=f"alert_horizon_outcomes.recorded_at_utc({case_id}:{hk})",
+                            )
+                            h_min = _HORIZON_MINUTES_BY_KEY[hk]
+                            _validate_graded_horizon_bar_ts(
+                                case_id=str(case_id),
+                                horizon_key=hk,
+                                horizon_minutes=h_min,
+                                alert_ts_utc=ts,
+                                bar_ts_utc=bar_ts,
+                                rth_clamped=bool(h_doc.get("rth_clamped")),
+                                rth_close_override=legacy_close,
+                            )
+                            legacy_maturity_floor = min(ts + timedelta(minutes=h_min), legacy_close)
+                            if rec_ts < legacy_maturity_floor:
+                                raise RuntimeError(
+                                    f"Corrupt alert_horizon_outcomes: GRADED recorded_at_utc "
+                                    f"{rec_ts.isoformat()} < legacy maturity "
+                                    f"{legacy_maturity_floor.isoformat()} for {case_id}:{hk}"
+                                )
+                        continue
+                if raw_sym:
+                    syms_set.add(str(raw_sym).strip().upper())
+                if earliest is None or ts < earliest:
+                    earliest = ts
+        return tuple(sorted(syms_set)), earliest
 
     def count_prior_same_et_day_timestamps(
         self,
