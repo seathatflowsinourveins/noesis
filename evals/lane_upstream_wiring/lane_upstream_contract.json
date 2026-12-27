@@ -367,7 +367,7 @@
         {
           "name": "ty",
           "package": "ty",
-          "pinned_version": "1.2.0",
+          "pinned_version": "1.5.0",
           "upstream_repo_url": "https://github.com/astral-sh/ty",
           "upstream_map_layer": "L7",
           "parity_source": "uv_lock",
@@ -558,8 +558,8 @@
         {
           "name": "dbos",
           "package": "dbos",
-          "pinned_version": "3.7.0",
-          "upstream_repo_url": "https://pypi.org/project/dbos/3.7.0/",
+          "pinned_version": "3.9.0",
+          "upstream_repo_url": "https://pypi.org/project/dbos/3.9.0/",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
           "native_workflow": "Sole accepted Postgres/SQLite durable workflow engine (zero Temporal/Restate overlap)"
@@ -868,7 +868,7 @@
         {
           "name": "skfolio",
           "package": "skfolio",
-          "pinned_version": "1.15.6",
+          "pinned_version": "1.17.11",
           "upstream_repo_url": "https://github.com/skfolio/skfolio",
           "upstream_map_layer": "L5",
           "parity_source": "uv_lock",
