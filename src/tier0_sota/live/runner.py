@@ -1106,6 +1106,8 @@ def _unowned_verdict(
 class _PaperQuoteWindow(NamedTuple):
     progress: bool
     deadline: float
+    run_time: datetime
+    grace_secs: float
 
 
 def _unreadable_quote_fault(note: ObserverRequestNote, exc: ObserverRequestException) -> bool:
@@ -1114,7 +1116,10 @@ def _unreadable_quote_fault(note: ObserverRequestNote, exc: ObserverRequestExcep
         return False
     if fault is not None and exc is not fault and exc.__cause__ is not fault:
         return False
-    silent = type(fault).__name__ == "ReadTimeout"
+    silent = any(
+        cls.__module__ == "requests.exceptions" and cls.__name__ == "ReadTimeout"
+        for cls in type(fault).__mro__
+    )
     status = getattr(response, "status_code", None)
     cause: BaseException | None = exc
     blocked = {"SSLError", "ProxyError", "RetryError", "ConnectTimeout", "ConnectionRefusedError"}
@@ -1135,6 +1140,8 @@ def _unreadable_quote_fault(note: ObserverRequestNote, exc: ObserverRequestExcep
         return False
     if status is None:
         return silent
+    if not isinstance(status, int) or isinstance(status, bool):
+        return False
     return 200 <= status < 300 or status == 429 or 500 <= status <= 599
 
 
@@ -1190,9 +1197,16 @@ def _build_exit_context_tuple(
         remaining = min(deadline, window.deadline) - started
         if not window.progress and remaining < _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS:
             raise
-        _clear_handled_observer_failure(data, exc=exc)
         if window.progress:
-            return _EXIT_CONTEXT_DEFERRED
+            _clear_handled_observer_failure(data, exc=exc)
+            return _UNREADABLE_QUOTE_DEFERRED
+        # A native stop's final fill can be newer than the partial being reconciled.
+        aware_ref = _aware_utc_or_none(ref_ts)
+        if aware_ref is None or (window.run_time - aware_ref).total_seconds() <= max(
+            0.0, float(window.grace_secs)
+        ):
+            raise
+        _clear_handled_observer_failure(data, exc=exc)
         unreadable, mid = True, None
     finally:
         if token is not None:
@@ -1495,6 +1509,7 @@ class _OwnedEntryRepegContext(tuple):
 
 
 _EXIT_CONTEXT_DEFERRED = _ExitContextDeferred()
+_UNREADABLE_QUOTE_DEFERRED = _ExitContextDeferred()
 _EXIT_CONTEXT_CAPPED = _ExitContextCapped()
 _HARNESS_STOP_UNMATCHED = object()
 _REPLACES_LOOKUP_DEFERRED = object()
@@ -4626,6 +4641,7 @@ def reconcile_fills(
     deferred_by_deadline = False
     caught_up = False
     deferral_reason: str | None = None
+    quote_pause: dict[str, str] = {}
     cycle_capped = 0
     cycle_replaces_limited = 0
     cycle_integrity_parked = 0
@@ -4636,6 +4652,7 @@ def reconcile_fills(
     limit = deadline_mono if deadline_mono is not None else float("inf")
     if any(prior is not None for _, prior in prior_observer_failures.values()):
         run_time = None
+    grace = max(0.0, float(causal_quote_grace_secs)) if run_time else 0.0
     # Fills of purged broker orders (404) seen since the last checkpoint. Every checkpoint writes
     # them as terminal rows in the transaction that moves the cursor past them; a pass that
     # raises before its next checkpoint leaves the cursor behind them, so they are seen again.
@@ -4790,20 +4807,24 @@ def reconcile_fills(
                     continue
                 if context is None:
                     tx = _aware_utc_or_none(fill.get("transaction_time")) if run_time else None
-                    grace = _OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS
                     old = run_time and tx and (run_time - tx).total_seconds() > grace
                     exit_ctx_cache_hit = oid_cache_key in exit_ctx_cache
                     if exit_ctx_cache_hit:
                         cached_ctx = exit_ctx_cache[oid_cache_key]
                         if isinstance(cached_ctx, _UnreadableQuote) and not old:
                             stopped_early = True
+                            quote_pause["stop_reason"] = (
+                                f"unreadable quote within grace for order_id={oid}"
+                            )
                             break
                         exit_ctx_cache_hits += 1
                     else:
                         progress = last_completed_fill is not None or pages_processed > 0
                         window = None
                         if run_time and (progress or old):
-                            window = _PaperQuoteWindow(progress, limit)
+                            window = _PaperQuoteWindow(
+                                progress, limit, run_time, causal_quote_grace_secs
+                            )
                         try:
                             exit_ctx = exit_context(
                                 lane,
@@ -4845,7 +4866,10 @@ def reconcile_fills(
                             )
                         if isinstance(exit_ctx, _ExitContextDeferred):
                             stopped_early = True
-                            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                            if exit_ctx is _UNREADABLE_QUOTE_DEFERRED:
+                                stop_reason = f"unreadable quote after progress for order_id={oid}"
+                                quote_pause["stop_reason"] = stop_reason
+                            elif deadline_mono is not None and time.monotonic() >= deadline_mono:
                                 if last_completed_fill is not None:
                                     deferred_by_deadline = True
                                 stop_reason = (
@@ -5338,6 +5362,7 @@ def reconcile_fills(
             {
                 "reconcile_clean": False,
                 "backlog_remaining": backlog_remaining,
+                **quote_pause,
                 "zero_progress_deferral": False,
                 "reconcile_deferred_by_deadline": deferred_by_deadline,
                 "reconcile_parked_fills_count": unresolved_parked,
@@ -5355,6 +5380,7 @@ def reconcile_fills(
             {
                 "reconcile_clean": False,
                 "backlog_remaining": True,
+                **quote_pause,
                 "zero_progress_deferral": False,
                 "reconcile_deferred_by_deadline": deferred_by_deadline,
                 "reconcile_parked_fills_count": unresolved_parked,

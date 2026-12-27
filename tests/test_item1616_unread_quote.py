@@ -18,7 +18,7 @@ from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -279,6 +279,11 @@ def test_drain_once_and_replay(tmp_path: Path, caplog: pytest.LogCaptureFixture)
         assert len(data.calls) == min(2, 5 - i)
         cursor = ledger._cursor(lane.duckdb_path)
         assert cursor and cursor[0] == f"exec-{i}"
+        if i + 1 < len(faults):
+            outcome = runner.last_reconcile_outcome(lane)
+            assert outcome and outcome["backlog_remaining"] and not outcome["error"]
+            assert "unreadable" in outcome["stop_reason"]
+            assert f"order_id=order-{i + 1}" in outcome["stop_reason"]
         assert len(ledger._tca_ids(lane.duckdb_path)) == i + 1
         assert not lane.counters.get("reconcile_faults")
     broker.fills[:] = broker.fills[:1]
@@ -340,6 +345,22 @@ def test_younger_partial_waits_for_new_quote(tmp_path: Path) -> None:
     assert runner.reconcile_fills(lane, _Data(200), now_utc=now + timedelta(seconds=45)) == 1
     assert ledger._tca(lane.duckdb_path)["exec-1"]["arrival_price"] == 100
 
+    # A native stop's quote is benchmarked at the final fill, 230 s after exec-0.
+    lane, broker = _partials(tmp_path / "native", 2)
+    stop = broker.orders["order-0"]
+    stop.client_order_id = f"stop-{ledger.ENTRY_UUID}-deadbeef"
+    stop.stop_price = Decimal("49.25")
+    final = STAMP + timedelta(seconds=230)
+    broker.fills[1]["transaction_time"] = final.isoformat()
+    stop.filled_at = final
+    _wait(lane, _Data("silence"), NOW)  # exec-0 is 340 s old, the reference only 110 s.
+    _wait(lane, _Data(503), final + timedelta(seconds=300))
+    stop.filled_at = final.replace(tzinfo=None)
+    _wait(lane, _Data(503), final + timedelta(seconds=301))
+    stop.filled_at = final
+    _wait(lane, _Data(503), NOW, causal_quote_grace_secs=110)
+    assert runner.reconcile_fills(lane, _Data(503), now_utc=NOW, causal_quote_grace_secs=109) == 2
+
 
 def test_replayed_partial_does_not_count_twice(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -382,6 +403,15 @@ def test_bad_time_and_preflight_wait(tmp_path: Path) -> None:
     broker.fills[0]["transaction_time"] = STAMP.replace(tzinfo=None).isoformat()
     _wait(lane, _Data(503))
     broker.fills[0]["transaction_time"] = tx
+    _wait(lane, _Data(503), causal_quote_grace_secs=340)
+    partials, partial_broker = _partials(tmp_path / "custom-grace", 2)
+    partial_broker.fills[1]["transaction_time"] = (STAMP + timedelta(seconds=20)).isoformat()
+    assert (
+        runner.reconcile_fills(partials, _Data(503), now_utc=NOW, causal_quote_grace_secs=320) == 1
+    )
+    assert ledger._tca_ids(partials.duckdb_path) == ["exec-0"]
+    outcome = runner.last_reconcile_outcome(partials)
+    assert outcome and "grace" in outcome["stop_reason"]
     for trade in (False, True):
         data = _Data(requests.Timeout("before transport"), trade=trade)
         assert str(_wait(lane, data)) == "before transport"
@@ -402,6 +432,12 @@ def test_bad_time_and_preflight_wait(tmp_path: Path) -> None:
 
 def test_other_transport_faults_wait(tmp_path: Path) -> None:
     lane, _ = _exits(tmp_path)
+
+    class ReadTimeout(requests.Timeout):
+        pass
+
+    with patch.object(HTTPAdapter, "send", side_effect=ReadTimeout()):
+        assert isinstance(_wait(lane, _Data(200)), ReadTimeout)
     for error in (
         requests.exceptions.SSLError,
         requests.exceptions.ProxyError,
@@ -423,6 +459,16 @@ def test_other_transport_faults_wait(tmp_path: Path) -> None:
 
 
 def test_status_before_headers(tmp_path: Path) -> None:
+    lane, _ = _exits(tmp_path / "invalid-status")
+    for status in ("503", 503.0, True):
+        response = requests.Response()
+        response.raw = Mock()
+        response.raw.stream.side_effect = requests.ReadTimeout()
+        with (
+            patch.object(response, "status_code", status),
+            patch.object(HTTPAdapter, "send", return_value=response),
+        ):
+            _wait(lane, _Data(200))
     for code in (200, 429, 503, 600):
         lane, _ = _exits(tmp_path / str(code))
         data = _Data((f"HTTP/1.1 {code} test\r\n".encode(), "stall"))
@@ -454,6 +500,13 @@ def test_connect_failures_wait(tmp_path: Path, trade: bool) -> None:
 
 
 def test_orders_and_bad_prices_still_fail(tmp_path: Path) -> None:
+    progress, _ = _exits(tmp_path / "progress", 2)
+    data = _Data(200, requests.Timeout("before transport"))
+    assert runner.reconcile_fills(progress, data, now_utc=NOW) == 1
+    outcome = runner.last_reconcile_outcome(progress)
+    assert outcome and outcome["reconcile_deferred_by_deadline"]
+    assert "before transport" not in outcome.get("stop_reason", "")
+
     lane, broker = _exits(tmp_path)
     lookup = broker.get_order_by_id
     for target in ("order-0", ledger.ENTRY_UUID):
