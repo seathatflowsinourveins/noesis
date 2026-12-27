@@ -986,6 +986,7 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
 
     claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
     claude_denies = set((claude_cfg.get("permissions") or {}).get("deny") or ())
+    assert set(TV_DENIED_TOOLS) <= claude_denies
     assert {"Read(~/.config/tier0/**)", "Read(~/.config/fnox/**)"} <= claude_denies
 
     research_mcp_path = REPO_ROOT / ".claude" / "mcp-lanes" / "research-plugins.mcp.json"
