@@ -5845,6 +5845,8 @@ def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_r
     def flipping_scan(ctx: SimpleNamespace) -> None:
         guard = ctx.guards["AMD"]
         assert guard.side == "LONG" and guard.reverse_flatten is False
+        if goes_stale:  # the harness wrote its first scan later than this one says
+            guard.regime_flip_scan = None
         seen["generations_before"] = guard.regime_flip_generations
         _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
         doc = tiers._scan_with_one_mover("PRE_MARKET", "SHORT", now_utc=datetime.now(UTC) - age)[0]
@@ -5937,6 +5939,8 @@ def test_the_flip_of_a_deferred_scan_reaches_a_position_the_pass_adopts_while_it
     scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
 
     def flipping_scan(ctx: SimpleNamespace) -> None:
+        # The harness wrote its first scan later than this one says.
+        ctx.guards["AMD"].regime_flip_scan = None
         sims[_ACCOUNT].open_position("TSLA", 5, "100.00")
         _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
         doc = tiers._scan_with_one_mover(

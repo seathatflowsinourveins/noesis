@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -77,7 +77,7 @@ def _covered(
     return farm, guard, sim
 
 
-def _add(guard: ex.Guard) -> dict[str, Any]:
+def _add(guard: ex.Guard, **options: Any) -> dict[str, Any]:
     guard.last_stop_replace_mono = guard.last_pyramid_mono = 0
     long = guard.side == "LONG"
     return ex.execute_house_money_pyramid_tranche(
@@ -97,7 +97,36 @@ def _add(guard: ex.Guard) -> dict[str, Any]:
             if guard.lane.environment == "LIVE"
             else None
         ),
+        **options,
     )
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["paper", "live"])
+@pytest.mark.parametrize("told_by", ["caller", "guard"])
+def test_direct_tranche_refuses_an_unknown_regime(tmp_path: Path, live: bool, told_by: str) -> None:
+    """Item 1645. The executor checks again by itself: every other condition of the add holds."""
+    _, guard, sim = _covered(tmp_path, live=live)
+
+    def scan(second: int, *, known: bool) -> None:
+        ex.apply_regime_flip_policy(
+            {_SYM: guard},
+            market_regime=1,
+            rows={},
+            session="RTH",
+            generation_utc=_NOW + timedelta(seconds=second),
+            regime_known=known,
+        )
+
+    if told_by == "guard":  # a caller that does not pass the field
+        scan(0, known=False)
+        refused = _add(guard)
+    else:
+        refused = _add(guard, regime_known=False)
+    assert (refused["ok"], refused["reason"]) == (False, "PYRAMID_REGIME_UNKNOWN")
+    assert sim.calls() == [] and guard.pyramid_pending_cid is None
+    scan(60, known=True)
+    assert _add(guard, regime_known=True)["ok"] is True
+    assert _position_qty(sim, _SYM) > 1000 and _stop_cover_qty(sim, _SYM) > 1000
 
 
 def _partial(sim: FaultInjectingAlpacaSim, *, lose_stop: bool = False) -> Any:
