@@ -343,20 +343,9 @@ tv-e2e:
     {{uv_run}} ty check src/tier0_sota/tv tests/test_tv_automation.py
     {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_automation.py
 
-# OSI-only Pine v6 CI: MIT pinescript-mcp==0.7.7 builtin reference (offline-first, online uvx fallback for GitHub CI) + zero-self-invention pytest gates. pineforge-codegen (PineForge Source License 1.2, non-OSI) is firewalled and never installed.
-[unix]
+# Check Pine v6 against the embedded MIT catalog in tests/tv_pack_fixtures.py.
 pine-ci:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    resolver='import pathlib, pinescript_mcp; print(pathlib.Path(pinescript_mcp.__file__).parent / "docs" / "reference" / "pine_v6_functions.json")'
-    fn_json="$(uvx --offline --from pinescript-mcp==0.7.7 python -c "$resolver" 2>/dev/null || uvx --from pinescript-mcp==0.7.7 python -c "$resolver")"
-    test -f "$fn_json"
-    TIER0_PINE_V6_FUNCTIONS_JSON="$fn_json" {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py
-
-# OSI-only Pine v6 CI: MIT pinescript-mcp==0.7.7 builtin reference + zero-self-invention pytest gates (pineforge-codegen firewalled: non-OSI PineForge Source License 1.2)
-[windows]
-pine-ci:
-    $resolver = 'import pathlib, pinescript_mcp; print(pathlib.Path(pinescript_mcp.__file__).parent / "docs" / "reference" / "pine_v6_functions.json")'; $fnJson = (uvx --offline --from pinescript-mcp==0.7.7 python -c $resolver 2>$null); if ($LASTEXITCODE -ne 0 -or -not $fnJson) { $fnJson = (uvx --from pinescript-mcp==0.7.7 python -c $resolver) }; if (-not (Test-Path -LiteralPath $fnJson)) { throw 'pinescript-mcp==0.7.7 pine_v6_functions.json not found' }; $env:TIER0_PINE_V6_FUNCTIONS_JSON = $fnJson; {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py; exit $LASTEXITCODE
+    {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py tests/test_wave38_tv_ta14_and_layout_manifest.py
 
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
 [positional-arguments]
@@ -1068,7 +1057,7 @@ docker-audit:
       systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
     fi
     docker run --rm -e TIER0_TAILSCALE_HOST=localhost -v "${PWD}/docker/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-    docker run --rm -v "${PWD}/docker/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro" otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f validate --config=/etc/otelcol-contrib/config.yaml
+    docker run --rm -v "${PWD}/docker/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro" otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0 validate --config=/etc/otelcol-contrib/config.yaml
     docker system df
 
 # Run full Docker, Bake, Trivy misconfig, systemd-analyze, Caddy, OTel & disk usage audit
@@ -1708,25 +1697,59 @@ premarket-wsl:
     repo="${TIER0_PROD_REPO:-$HOME/noesis}"
     data="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
-    check_wsl_audit_safety "$repo"
-    status=$(git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain --untracked-files=normal)
-    [[ -z $status ]] || { echo "FAIL dirty production checkout: $repo" >&2; exit 1; }
-    echo "clean_git=$repo"
-    probe_all_portals
-    echo "healthy_portals=$PORTALS_HEALTHY/15 ${PORTALS_DOWN[*]}"
-    [[ $PORTALS_HEALTHY == 15 ]]
-    probe_omniroute || { echo "FAIL OmniRoute :20128" >&2; exit 1; }
-    echo "omniroute=ok"
-    source scripts/bootstrap_env.sh
-    repo_env=$(resolve_wsl_uv_project_env "$repo" "")
+    rc=0
+    check_wsl_audit_safety "$repo" || { echo "FAIL check_wsl_audit_safety" >&2; rc=1; }
+    if ! status=$(git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain --untracked-files=normal); then
+        echo "FAIL cannot read production checkout: $repo" >&2
+        rc=1
+    elif [[ -n $status ]]; then
+        echo "FAIL dirty production checkout: $repo" >&2
+        rc=1
+    else
+        echo "clean_git=$repo"
+    fi
+    # Only import code from a clean checkout that passed the safety audit.
+    audit_rc=$rc
+    if probe_all_portals; then
+        echo "healthy_portals=$PORTALS_HEALTHY/15 ${PORTALS_DOWN[*]}"
+        [[ $PORTALS_HEALTHY == 15 ]] || rc=1
+    else
+        echo "FAIL probe_all_portals" >&2
+        rc=1
+    fi
+    if detail=$(probe_omniroute); then
+        echo "OmniRoute $detail"
+    else
+        echo "FAIL OmniRoute $detail" >&2
+        rc=1
+    fi
     python=
-    for venv in "${UV_PROJECT_ENVIRONMENT:-$PWD/.venv}" "$repo_env" "$HOME/noesis/.venv"; do
-        if [[ -f $venv/bin/python && -x $venv/bin/python ]]; then python="$venv/bin/python"; break; fi
-    done
-    [[ -n $python ]] || { echo "FAIL no executable Python in the caller, audited ($repo), or shared venv" >&2; exit 1; }
-    paper_farm_preflight "$python" "$repo" "$data/manifests"
-    check_lossless_coverage PAPER "$data/manifests/lossless_coverage_manifest.json"
-    check_lossless_coverage LIVE "$data/live/manifests/lossless_coverage_manifest.json"
+    if (( audit_rc )); then
+        echo "paper_farm_preflight not run: safety or checkout check failed" >&2
+    elif ! source scripts/bootstrap_env.sh || ! repo_env=$(resolve_wsl_uv_project_env "$repo" ""); then
+        echo "paper_farm_preflight not run: cannot resolve Python environment" >&2
+        rc=1
+    else
+        for venv in "${UV_PROJECT_ENVIRONMENT:-$PWD/.venv}" "$repo_env" "$HOME/noesis/.venv"; do
+            if [[ -f $venv/bin/python && -x $venv/bin/python ]]; then python="$venv/bin/python"; break; fi
+        done
+        if [[ -z $python ]]; then
+            echo "paper_farm_preflight not run: no executable Python in the caller, audited ($repo), or shared venv" >&2
+            rc=1
+        elif ! paper_farm_preflight "$python" "$repo" "$data/manifests"; then
+            echo "FAIL paper_farm_preflight" >&2
+            rc=1
+        fi
+    fi
+    if command -v python3 >/dev/null; then
+        check_lossless_coverage PAPER "$data/manifests/lossless_coverage_manifest.json" || { echo "FAIL check_lossless_coverage PAPER" >&2; rc=1; }
+        check_lossless_coverage LIVE "$data/live/manifests/lossless_coverage_manifest.json" || { echo "FAIL check_lossless_coverage LIVE" >&2; rc=1; }
+    else
+        echo "check_lossless_coverage PAPER not run: no python3" >&2
+        echo "check_lossless_coverage LIVE not run: no python3" >&2
+        rc=1
+    fi
+    exit "$rc"
 
 # Run serial EOD checks on one allowed CPU; the documentation build lives in /tmp.
 [linux]
@@ -2071,7 +2094,7 @@ login-launch mode="needed" *args:
     fi
     echo "=== Tier-0 SOTA Login Auto-Launcher (mode=${mode}, dry_run=${dry_run}) ==="
     if [[ "$tv_needed" -eq 1 ]]; then
-      echo "[HINT] TradingView Cloud/Pine sync needed: run 'claude' -> '/mcp' to re-auth TradingView MCP OAuth or open Pine Editor"
+      echo "[HINT] TradingView Cloud/Pine sync needed: open Pine Editor. Chart inspection via MCP is personal-client only."
     fi
     if [[ "${#target_urls[@]}" -eq 0 ]]; then
       echo "  All checks clear; zero login portals needed."
@@ -2273,7 +2296,7 @@ login-launch mode="needed" *args:
     $targetsCsv = if ($targetNames.Count -eq 0) { 'none' } else { ($targetNames -join ',') }
     Write-Host "=== Tier-0 SOTA Login Auto-Launcher (mode=$mode, dry_run=$dryRun) ==="
     if ($tvNeeded -eq 1) {
-        Write-Host "[HINT] TradingView Cloud/Pine sync needed: run 'claude' -> '/mcp' to re-auth TradingView MCP OAuth or open Pine Editor"
+        Write-Host "[HINT] TradingView Cloud/Pine sync needed: open Pine Editor. Chart inspection via MCP is personal-client only."
     }
     if ($targetUrls.Count -eq 0) {
         Write-Host '  All checks clear; zero login portals needed.'
@@ -2321,7 +2344,7 @@ claude-lane lane *args:
       fi
     done
     if [[ "$profile" == tv ]]; then
-      tv_denied_tools="mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets"
+      tv_denied_tools="mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets,mcp__tradingview__list_paper_accounts,mcp__tradingview__get_paper_account_summary,mcp__tradingview__list_paper_orders,mcp__tradingview__list_paper_positions,mcp__tradingview__list_paper_trades"
       mcp_configs+=(--disallowedTools "$tv_denied_tools")
     fi
     exec claude --mcp-config "${mcp_configs[@]}" --strict-mcp-config ${pass_args[@]+"${pass_args[@]}"}
@@ -2351,7 +2374,7 @@ claude-lane lane *args:
     if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
         raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
     cfgs = [f".claude/mcp-lanes/{lane_map[lane]}.mcp.json"]
-    tv_denied_tools = "mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets"
+    tv_denied_tools = "mcp__tradingview__delete_watchlist,mcp__tradingview__remove_from_watchlist,mcp__tradingview__delete_alert,mcp__tradingview__initiate_paper_account,mcp__tradingview__create_paper_account,mcp__tradingview__place_paper_order,mcp__tradingview__modify_paper_order,mcp__tradingview__cancel_paper_orders,mcp__tradingview__close_paper_positions,mcp__tradingview__update_paper_position_brackets,mcp__tradingview__list_paper_accounts,mcp__tradingview__get_paper_account_summary,mcp__tradingview__list_paper_orders,mcp__tradingview__list_paper_positions,mcp__tradingview__list_paper_trades"
     denials = ["--disallowedTools", tv_denied_tools] if lane_map[lane] == "tv" else []
     pass_args = []
     for arg in sys.argv[2:]:
@@ -3909,7 +3932,7 @@ _skill-replay-pin:
       | unique | select(length==1) | .[0] | select(test("^[0-9a-f]{40}$")) | [., $digest] | @tsv
     ' UPSTREAM_SKILLS_LOCK.json
 
-# Cache upstream sources and the Pine reference once, outside the locked skill tree.
+# Cache upstream skill sources once, outside the locked skill tree.
 [unix]
 skill-replay-setup:
     #!/usr/bin/env bash
@@ -3924,7 +3947,6 @@ skill-replay-setup:
       "https://codeload.github.com/tradermonty/claude-trading-skills/tar.gz/$pin" -o "$tmp"
     printf '%s  %s\n' "$digest" "$tmp" | shasum -a 256 -c -
     mv "$tmp" "$cache/$digest.tar.gz"
-    uvx --from pinescript-mcp==0.7.7 python -c 'import pinescript_mcp'
 
 # Execute the pinned swing workflow on fixtures using the project's actual skill scripts.
 [unix]

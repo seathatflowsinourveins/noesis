@@ -1967,7 +1967,13 @@ def test_real_scan_writes_one_scan_identity_into_both_manifests(
                 timestamp=now_utc, bid_price=px - 0.02, ask_price=px + 0.02
             ),
             daily_bar=SimpleNamespace(
-                open=prev * 1.01, high=px + 0.2, low=prev, close=px, volume=dvol, vwap=px * 0.99
+                timestamp=now_utc,
+                open=prev * 1.01,
+                high=px + 0.2,
+                low=prev,
+                close=px,
+                volume=dvol,
+                vwap=px * 0.99,
             ),
             previous_daily_bar=SimpleNamespace(
                 close=prev, volume=dvol * 0.35, timestamp=now_utc - timedelta(days=1)

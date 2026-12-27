@@ -77,9 +77,9 @@ def test_structured_cooldown_holds_and_org_seal_rules(tmp_path: Path) -> None:
     assert "fable" not in json.dumps(rules).lower()
 
     eval_repos = {u.name: u for u in lanes["eval_and_durable_agent"].upstream_repos}
-    assert eval_repos["inspect-ai"].pinned_version == "0.3.297"
+    assert eval_repos["inspect-ai"].pinned_version == "0.3.298"
     assert eval_repos["inspect-ai"].cooldown_hold is None
-    assert eval_repos["mlflow"].pinned_version == "3.18.1"
+    assert eval_repos["mlflow"].pinned_version == "3.18.2"
     assert eval_repos["mlflow"].cooldown_hold is None
     assert main(["--check", "--now", "2026-12-17T15:30:00Z", "--strict-cooldowns"]) == 0
 
@@ -88,20 +88,20 @@ def test_structured_cooldown_holds_and_org_seal_rules(tmp_path: Path) -> None:
     for repo in synthetic["lanes"]["eval_and_durable_agent"]["upstream_repos"]:
         if repo["name"] == "inspect-ai":
             repo["cooldown_hold"] = {
-                "target_version": "0.3.298",
+                "target_version": "0.3.999",
                 "clears_at_utc": "2026-12-23T15:46:00Z",
                 "advisory": "synthetic-inspect-ai-cooldown-check",
                 "restriction": "Hold until 7-day release cooldown clears.",
             }
         elif repo["name"] == "mlflow":
             repo["cooldown_hold"] = {
-                "target_version": "3.18.2",
+                "target_version": "3.18.999",
                 "clears_at_utc": "2026-12-24T07:11:00Z",
                 "advisory": "synthetic-mlflow-cooldown-check",
                 "restriction": "Hold until 7-day release cooldown clears.",
             }
 
-    # At 2026-12-23T20:00Z, inspect-ai 0.3.298 has cleared while mlflow 3.18.2 remains in cooldown.
+    # At 2026-12-23T20:00Z, synthetic inspect-ai 0.3.999 has cleared; mlflow 3.18.999 is still held.
     midday = verify_contract_parity(
         contract_raw=synthetic,
         repo_root=REPO_ROOT,

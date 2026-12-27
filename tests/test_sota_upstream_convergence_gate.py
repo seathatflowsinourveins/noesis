@@ -1349,7 +1349,7 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     deny_list = perms["deny"]
     assert isinstance(deny_list, list) and all(isinstance(d, str) and d.strip() for d in deny_list)
     deny_rules = set(deny_list)
-    assert len(deny_list) == len(deny_rules) == 86
+    assert len(deny_list) == len(deny_rules) == 101
     assert all(rule.partition("(")[0] != "Write" for rule in deny_rules)
     expected_section5_mcp_denies = {
         "mcp__codebase-memory__delete_project",
@@ -1368,6 +1368,23 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
         "mcp__xerj__xerj_search",
         "mcp__xerj__xerj_sources",
         "mcp__nautilus-engine__stage_semi_auto_order_preset",
+    }
+    expected_tv_cloud_mcp_denies = {
+        "mcp__tradingview__delete_watchlist",
+        "mcp__tradingview__remove_from_watchlist",
+        "mcp__tradingview__delete_alert",
+        "mcp__tradingview__initiate_paper_account",
+        "mcp__tradingview__create_paper_account",
+        "mcp__tradingview__place_paper_order",
+        "mcp__tradingview__modify_paper_order",
+        "mcp__tradingview__cancel_paper_orders",
+        "mcp__tradingview__close_paper_positions",
+        "mcp__tradingview__update_paper_position_brackets",
+        "mcp__tradingview__list_paper_accounts",
+        "mcp__tradingview__get_paper_account_summary",
+        "mcp__tradingview__list_paper_orders",
+        "mcp__tradingview__list_paper_positions",
+        "mcp__tradingview__list_paper_trades",
     }
     expected_control_file_denies = {
         "Edit(src/tier0_sota/risk.py)",
@@ -1389,6 +1406,7 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
         "Bash(gh pr merge *)",
         "Bash(gh api *merge*)",
         *expected_section5_mcp_denies,
+        *expected_tv_cloud_mcp_denies,
         *expected_control_file_denies,
         "mcp__mlflow__create_experiment",
         "mcp__mlflow__create_run",

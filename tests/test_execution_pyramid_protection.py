@@ -24,6 +24,7 @@ from tests.test_live_tiers import (
     _position_qty,
     _resting_stops,
     _run_p3_supervisor,
+    _scan_with_movers,
     _stop_cover_qty,
     _tick,
 )
@@ -1253,6 +1254,7 @@ def test_supervisor_holds_immediately_when_tranche_reports_pending(tmp_path: Pat
             session="RTH",
             ticks=5,
             script={3: prints},
+            scan_doc=_scan_with_movers("NVDA"),
             constants={"_minute_of_day_et": lambda _dt: 660, "GUARD_REST_POLL_SECS": 3600.0},
         )
     assert run.status["supervision_faults"]["process"] == 0

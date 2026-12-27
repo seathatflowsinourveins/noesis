@@ -8,7 +8,7 @@ with zero Mac SSH/uptime dependency and zero polling loops:
 - Vectorized Polars & DuckDB cross-sectional ranker with numerical parity check (`< 1e-9`),
   locked `H128` anti-chase orientation, and all 6 owner-required alert fields.
 - Dual-mode `$0`-token `DetPreGate` + 14-field PAPER schema bridge (hard Oct 2-15 holdout block).
-- Strict-causal SIP forward outcome grader (+5m/+15m/+60m, ET 16:00 RTH clamp, exact `Decimal` PF).
+- Strict-causal SIP forward outcome grader (+5m/+15m/+60m, XNYS close clamp, exact `Decimal` PF).
 - SQLite WAL durable batch grader pinned to frozen `R5` (`0f8160b7...`, `order_eligible=False`).
 - Atomic JSON manifest emission (`wsl_24x5_daemon_manifest.json`).
 - Item 736 Finding #17: opt-in read-only Alpaca SIP 1m bars (`--bars-source alpaca_sip`) with
@@ -28,6 +28,7 @@ import signal
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException, InvalidOperation
@@ -1993,6 +1994,7 @@ def _validate_graded_horizon_bar_ts(
     horizon_key: str,
     horizon_minutes: int,
     alert_ts_utc: datetime,
+    rth_close: datetime,
     bar_ts_utc: datetime | None,
     rth_clamped: bool,
 ) -> datetime:
@@ -2009,7 +2011,6 @@ def _validate_graded_horizon_bar_ts(
             f"Corrupt GRADED horizon {horizon_key}: sealed holdout bar_ts_utc "
             f"{bar_dt.isoformat()} for {case_id}"
         )
-    rth_close = compute_et_rth_close_utc(alert_ts_utc)
     if alert_ts_utc >= rth_close:
         raise RuntimeError(
             f"Corrupt GRADED horizon {horizon_key}: after-hours alert cannot be GRADED "
@@ -2175,15 +2176,22 @@ class AppendOnlyAlertLedger:
         if feed is not None:
             sql += " AND feed = ?"
             params.append(feed)
-        with self._connect() as con:
+        # Validate even fully flagged rows before selecting pending work. Keep both reads
+        # on one WAL snapshot so discovery cannot authorize a fetch on unvalidated data.
+        with closing(self._connect()) as con, con:
+            con.execute("BEGIN DEFERRED")
+            self._validate_and_summarize_on_conn(con, mode=mode, feed=feed)
             rows = con.execute(sql, tuple(params)).fetchall()
-        syms = sorted({str(r[0]).strip().upper() for r in rows if r[0]})
+        syms: set[str] = set()
         earliest: datetime | None = None
-        for _, raw_ts in rows:
+        for symbol, raw_ts in rows:
             ts = _parse_ledger_ts_utc(raw_ts, field_name="alert_grading_queue.alert_ts_utc")
+            if ts >= compute_et_rth_close_utc(ts):
+                continue
+            syms.add(str(symbol).strip().upper())
             if earliest is None or ts < earliest:
                 earliest = ts
-        return tuple(syms), earliest
+        return tuple(sorted(syms)), earliest
 
     def count_prior_same_et_day_timestamps(
         self,
@@ -2497,6 +2505,13 @@ class AppendOnlyAlertLedger:
                     continue
                 rth_close = compute_et_rth_close_utc(alert_ts)
                 after_hours_terminal = alert_ts >= rth_close
+                if after_hours_terminal and (
+                    not get_xnys_calendar().is_session(alert_ts.astimezone(NY_TZ).date())
+                    or (not rc_flag and (g5 or g15 or g60))
+                ):
+                    # Closed dates have no due horizons. A validated legacy post-close
+                    # grade must never be mixed with a new RIGHT_CENSORED record.
+                    continue
                 sym_max = sym_max_map.get(sym_u, fallback_max)
                 if not after_hours_terminal and (sym_max is None or sym_max <= alert_ts):
                     pending_immature += 1
@@ -2708,6 +2723,7 @@ class AppendOnlyAlertLedger:
                             horizon_key=h_key,
                             horizon_minutes=h_min,
                             alert_ts_utc=alert_ts,
+                            rth_close=canonical_rth_close,
                             bar_ts_utc=bar_ts_val,
                             rth_clamped=clamped_flag,
                         )
@@ -3076,6 +3092,7 @@ class AppendOnlyAlertLedger:
             ).fetchall()
 
         by_h: dict[str, list[Decimal]] = {"5m": [], "15m": [], "60m": []}
+        graded_bps: dict[tuple[str, str], Decimal] = {}
         h_docs_by_case: dict[str, dict[str, dict[str, Any]]] = {}
         h_status_by_case: dict[str, dict[str, str]] = {}
         h_bar_ts_by_case: dict[str, dict[str, datetime]] = {}
@@ -3151,7 +3168,7 @@ class AppendOnlyAlertLedger:
                         f"{h_bar_ts_by_case[cid_str][hk].isoformat()} > recorded_at_utc "
                         f"{parsed_rec_ts.isoformat()} for {cid_str}:{hk}"
                     )
-                by_h[hk].append(bps_val)
+                graded_bps[cid_str, hk] = bps_val
             elif status == "RIGHT_CENSORED":
                 if raw_bps is not None or h_doc.get("fwd_bps") is not None:
                     raise RuntimeError(
@@ -3291,6 +3308,7 @@ class AppendOnlyAlertLedger:
             case_statuses = h_status_by_case.get(cid_str, {})
             case_rth_close = compute_et_rth_close_utc(alert_ts)
             case_rec_map = h_rec_ts_by_case.get(cid_str, {})
+            measured_horizons = 0
             for hk, h_doc_item in case_h_docs.items():
                 rec_ts = case_rec_map[hk]
                 if rec_ts < alert_ts:
@@ -3301,21 +3319,39 @@ class AppendOnlyAlertLedger:
                 b_ts = h_bar_ts_by_case.get(cid_str, {}).get(hk)
                 if case_statuses.get(hk) == "GRADED":
                     h_min = _HORIZON_MINUTES_BY_KEY[hk]
+                    target = alert_ts + timedelta(minutes=h_min)
+                    validation_close = case_rth_close
+                    # Only persisted rows can predate early-close support. Check those
+                    # against the old regular-session schedule without counting them.
+                    if target > case_rth_close and (
+                        not h_doc_item["rth_clamped"]
+                        or (b_ts is not None and b_ts > case_rth_close)
+                    ):
+                        calendar = get_xnys_calendar()
+                        day = alert_ts.astimezone(NY_TZ).date()
+                        if day.isoformat() in calendar.early_closes:
+                            validation_close = datetime.combine(
+                                day, calendar.close_times[-1][1], NY_TZ
+                            ).astimezone(UTC)
                     _validate_graded_horizon_bar_ts(
                         case_id=cid_str,
                         horizon_key=hk,
                         horizon_minutes=h_min,
                         alert_ts_utc=alert_ts,
+                        rth_close=validation_close,
                         bar_ts_utc=b_ts,
                         rth_clamped=bool(h_doc_item.get("rth_clamped")),
                     )
-                    maturity_floor = min(alert_ts + timedelta(minutes=h_min), case_rth_close)
+                    maturity_floor = min(target, validation_close)
                     if rec_ts < maturity_floor:
                         raise RuntimeError(
                             f"Corrupt alert_horizon_outcomes: GRADED recorded_at_utc "
                             f"{rec_ts.isoformat()} < maturity {maturity_floor.isoformat()} "
                             f"for {cid_str}:{hk}"
                         )
+                    if validation_close == case_rth_close:
+                        by_h[hk].append(graded_bps[cid_str, hk])
+                        measured_horizons += 1
                 elif b_ts is not None:
                     raise RuntimeError(
                         f"Corrupt alert_horizon_outcomes: RIGHT_CENSORED bar_ts_utc="
@@ -3400,7 +3436,7 @@ class AppendOnlyAlertLedger:
                     )
             if rc_flag == 1:
                 n_cens += 1
-            elif 1 <= (int(g5) + int(g15) + int(g60)) <= 2:
+            elif 1 <= measured_horizons <= 2:
                 n_shortfall += 1
 
         def _h_stats(h_min: HorizonMinutes) -> SipHorizonStats:

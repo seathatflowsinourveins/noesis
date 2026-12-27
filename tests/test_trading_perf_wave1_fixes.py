@@ -598,7 +598,13 @@ def test_cbrs_playback_profile_not_dropped_and_mtf_short_side_not_flipped(
                 timestamp=now_utc, bid_price=px - 0.02, ask_price=px + 0.02
             ),
             daily_bar=SimpleNamespace(
-                open=prev, high=px + 0.2, low=px - 0.2, close=px, volume=dvol, vwap=px
+                timestamp=now_utc,
+                open=prev,
+                high=px + 0.2,
+                low=px - 0.2,
+                close=px,
+                volume=dvol,
+                vwap=px,
             ),
             previous_daily_bar=SimpleNamespace(
                 close=prev, volume=dvol * 0.4, timestamp=now_utc - timedelta(days=1)

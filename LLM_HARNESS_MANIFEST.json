@@ -531,8 +531,6 @@
       "mcp_servers": [
         "codebase-memory",
         "nautilus-engine",
-        "pinescript-mcp",
-        "tradingview",
         "xerj"
       ],
       "agent_roles": [
