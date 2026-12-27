@@ -934,8 +934,8 @@ why = "Enforces one content-addressed generation contract shared across FINOS/Op
 how = "integrate"
 upstream = "nautilus_trader"
 adr = "ADR-0038"
-secondary_upstreams = ["pydantic"]
-feature = "Server-computed zero-lookahead SSOT overlays (discovery.py VWAP without zero-volume fallback, higher-TF Meta-Trend bands/EMAs, anchored VWAPs, ATR/RSI, VBP conservation/POC/VA, pivot S/R, read-only fill markers)"
+secondary_upstreams = ["polars", "exchange_calendars", "pyarrow", "alpaca-py"]
+feature = "Closed-bar overlays use Nautilus VWAP, ATR and RSI, Polars EMA and the most recent 09:30 XNYS open for the session anchor. Anchored VWAPs refuse zero-volume fallback. Includes higher-TF Meta-Trend bands, VBP conservation/POC/VA, pivot S/R and read-only fill markers."
 why = "Eliminates client-side recomputation drift and enforces strict point-in-time causality on server-computed overlay data"
 
 [files."src/tier0_sota/terminal/parity.py"]
