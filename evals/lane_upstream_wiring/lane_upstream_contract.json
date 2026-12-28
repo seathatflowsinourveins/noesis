@@ -621,7 +621,7 @@
         {
           "name": "mlflow",
           "package": "mlflow",
-          "pinned_version": "3.18.2",
+          "pinned_version": "3.19.0",
           "upstream_repo_url": "https://github.com/mlflow/mlflow",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
