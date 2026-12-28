@@ -79,7 +79,7 @@ def test_structured_cooldown_holds_and_org_seal_rules(tmp_path: Path) -> None:
     eval_repos = {u.name: u for u in lanes["eval_and_durable_agent"].upstream_repos}
     assert eval_repos["inspect-ai"].pinned_version == "0.3.298"
     assert eval_repos["inspect-ai"].cooldown_hold is None
-    assert eval_repos["mlflow"].pinned_version == "3.18.2"
+    assert eval_repos["mlflow"].pinned_version == "3.19.0"
     assert eval_repos["mlflow"].cooldown_hold is None
     assert main(["--check", "--now", "2026-12-17T15:30:00Z", "--strict-cooldowns"]) == 0
 
