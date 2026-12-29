@@ -967,7 +967,7 @@
         {
           "name": "edgartools",
           "package": "edgartools",
-          "pinned_version": "6.4.0",
+          "pinned_version": "6.7.0",
           "upstream_repo_url": "https://github.com/dgunning/edgartools",
           "upstream_map_layer": "L1",
           "parity_source": "uv_lock",

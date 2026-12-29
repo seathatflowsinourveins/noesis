@@ -13,7 +13,7 @@ dependencies = [
     # 2026-11-28: floor at the locked release; Dependabot's #2 moved the lock 2.4.4 -> 2.4.2 under >=2.4.0
     "hftbacktest>=2.4.4",
     # The default groups resolve SDK 1.x; the readonly-mcp group selects SDK 2.3.0 in its own conflicting environment.
-    # 2026-12-04: edgartools 6.4.0 [ai] still requires mcp<2.0.0,>=1.28.1 (https://pypi.org/pypi/edgartools/6.4.0/json) and SDK 2.3.0 is the newest major tested here (https://github.com/modelcontextprotocol/python-sdk/releases/tag/v2.3.0); re-open when mcp 3 is released
+    # 2026-12-29: edgartools 6.7.0 [ai] still requires mcp<2.0.0,>=1.28.1 (https://pypi.org/pypi/edgartools/6.7.0/json) and SDK 2.3.0 is the newest major tested here (https://github.com/modelcontextprotocol/python-sdk/releases/tag/v2.3.0); re-open when mcp 3 is released
     "mcp>=1.28.1,<3",
     "ml4t-diagnostic>=0.2.0",
     "ml4t-engineer>=0.2.0",
@@ -54,7 +54,7 @@ research = [
     "catboost>=1.2.0",
     # 2026-11-29: graduated L13 -> L5 causal PLR DML (BSD-3-Clause); mypy excluded via [tool.uv].exclude-dependencies
     "doubleml>=0.11.4",
-    # 2026-11-28: the edgartools-mcp server the MCP configs launch needs the ai extra (mcp, starlette, tiktoken, uvicorn; https://pypi.org/pypi/edgartools/6.4.0/json)
+    # 2026-12-29: the edgartools-mcp server the MCP configs launch needs the ai extra (mcp, starlette, tiktoken, uvicorn; https://pypi.org/pypi/edgartools/6.7.0/json)
     "edgartools[ai]>=6.0.0",
     "fredapi>=0.5.2",
     "lightgbm>=4.5.0",
