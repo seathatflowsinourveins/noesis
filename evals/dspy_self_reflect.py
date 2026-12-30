@@ -156,19 +156,13 @@ def configure_safe_dspy_cache() -> dict[str, bool]:
 
 configure_safe_dspy_cache()
 
-_BANNED_OR_NON_OSI_TOKENS = (
+_BANNED_OR_FIREWALLED_TOKENS = (
     "yfinance",
     "vectorbt",
     "quantstats",
     "osv-scanner",
     "pre-commit",
-    "semgrep",
-    "tabpfn",
     "lobs5",
-    "lakefs",
-    "restate",
-    "phoenix",
-    "tirex",
 )
 _UNSAFE_LIVE_RE = re.compile(
     r"(?i)(?:live_execution_enabled\s*[:=]\s*true|paper_only\s*[:=]\s*false|"
@@ -970,8 +964,8 @@ def philosophy_convergence_metric(
     combined = f"{lesson} {action}"
     combined_lower = combined.lower()
 
-    if banned_hits := [tok for tok in _BANNED_OR_NON_OSI_TOKENS if tok in combined_lower]:
-        return 0.0, f"REJECTED: references banned/non-OSI tool(s): {', '.join(banned_hits)}."
+    if banned_hits := [tok for tok in _BANNED_OR_FIREWALLED_TOKENS if tok in combined_lower]:
+        return 0.0, f"REJECTED: references banned or firewalled tool(s): {', '.join(banned_hits)}."
     if _UNSAFE_LIVE_RE.search(combined):
         return 0.0, "REJECTED: violates fail-closed paper-only or live-broker port boundary."
 

@@ -1221,15 +1221,24 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     upstream_text = (REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8")
     starred_text = (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
 
-    def lock(*names: str) -> str:
-        return "".join(f'[[package]]\nname = "{name}"\n' for name in names)
+    def lock(*names: str, **source: str) -> str:
+        table = ", ".join(f'{kind} = "{ref}"' for kind, ref in source.items())
+        return "".join(f'[[package]]\nname = "{name}"\nsource = {{ {table} }}\n' for name in names)
 
     # PyPI `minio` is the active minio/minio-py client, so archived minio/minio must not block it.
+    # An unrelated repo that only shares the name of a blocked package is allowed too.
     upstream_doc = tomllib.loads(upstream_text)
     upstream_doc["layers"]["L1"]["winners"].append("minio")
-    upstream_doc["layers"]["L11"]["watches"].append("minio/minio-py")
+    upstream_doc["layers"]["L11"]["watches"] += [
+        "minio/minio-py",
+        "unrelated/daytona",
+        "unrelated/daytona.git",
+    ]
+    allowed_lock = lock("minio", registry="https://pypi.org/simple") + lock(
+        "minio", git="https://github.com/minio/minio-py"
+    )
     assert (
-        validate_clean_sota_harness(REPO_ROOT, upstream=upstream_doc, uv_lock_text=lock("minio"))
+        validate_clean_sota_harness(REPO_ROOT, upstream=upstream_doc, uv_lock_text=allowed_lock)
         == rep
     )
 
@@ -1255,6 +1264,7 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         (lobs5_drift, {}, {"repo_license_detected": "NONE"}),
         (r"'peernagy/LOBS5' must list its `distributions`", {"distributions": None}, {}),
         (r"'peernagy/LOBS5' must list its `distributions`", {"distributions": "lobs5"}, {}),
+        (r"must name their repo as `owner/repo`", {"repo": "lobs5"}, {}),
         (r"Layer L0 winner 'just' is banned or firewalled", {"distributions": ["just"]}, {}),
         (r"Layer L1 winner 'duckdb/ducklake' is banned", {"repo": "duckdb/ducklake"}, {}),
         (r"active L3 includes firewalled 'nkaz001/hftb", {"repo": "nkaz001/hftbacktest"}, {}),
@@ -1266,7 +1276,7 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         upstream_doc["rules"]["quality_maintenance_firewall"][0] |= edit_upstream
         assert_rejected(match, upstream_doc, starred_doc)
 
-    # An archived repo added to any watch or admission list, however the entry spells it.
+    # A blocked repo or package added to any watch or admission list, however the entry spells it.
     frontier = "earned_trigger_frontier_l11_to_l15"
     for where, entries in (
         ("Layer L11 watch", lambda up, _: up["layers"]["L11"]["watches"]),
@@ -1279,13 +1289,62 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
             lambda _, st: st[frontier]["L15"]["graduated_or_admitted_entries"],
         ),
     ):
-        for name in ("minio/minio", "MinIO/minio (archived)", "https://github.com/minio/minio"):
+        for name in (
+            "minio/minio",
+            "MinIO/minio (archived)",
+            "https://github.com/minio/minio",
+            "git+https://github.com/minio/minio.git@main#egg=minio",
+            "ssh://git@github.com/minio/minio.git",
+            "git@github.com:minio/minio.git",
+            "git+ssh://git@github.com/microsoft/autogen.git@main",
+            "slsa-framework/slsa-verifier==2.7.1",
+            "autogen_core==0.7.5",
+            "autogen.core==0.7.5",
+            "autogen--core",
+        ):
             upstream_doc, starred_doc = tomllib.loads(upstream_text), json.loads(starred_text)
             entries(upstream_doc, starred_doc).append(name)
             assert_rejected(rf"{where} {re.escape(repr(name))}", upstream_doc, starred_doc)
     upstream_doc, starred_doc = tomllib.loads(upstream_text), json.loads(starred_text)
     starred_doc[frontier]["L13"]["candidates"].append({"slug": "minio/minio"})
     assert_rejected(r"L13 includes firewalled 'minio/minio'", upstream_doc, starred_doc)
+
+    # A blocked package listed in a candidate's `distributions` or `pypi` pin.
+    for match, edit in (
+        (r"L11 includes firewalled 'autogen-core'", {"distributions": ["lakefs", "autogen-core"]}),
+        (r"L11 includes firewalled 'pineforge-codeg", {"pypi": "pineforge-codegen==1.14.0"}),
+        (r"'treeverse/lakeFS' has invalid `distributions`", {"distributions": "autogen-core"}),
+        (r"'treeverse/lakeFS' has invalid `distributions`", {"distributions": ["lakefs", " "]}),
+    ):
+        starred_doc = json.loads(starred_text)
+        [lakefs] = [
+            c for c in starred_doc[frontier]["L11"]["candidates"] if c["slug"] == "treeverse/lakeFS"
+        ]
+        lakefs.update(edit)
+        assert_rejected(match, tomllib.loads(upstream_text), starred_doc)
+
+    # A blocked repo locked as a Git source or GitHub archive URL. Its name alone is not blocked.
+    for url in (
+        "https://github.com/peernagy/LOBS5",
+        "https://github.com/peernagy/LOBS5.git?rev=main#0123abcd",
+        "ssh://git@github.com/peernagy/LOBS5.git?tag=v1",
+        "ssh://git@github.com:22/peernagy/LOBS5.git@main",
+    ):
+        assert_rejected(
+            r"packages present in uv\.lock: \['lobs5 \(git:peernagy/lobs5\)'\]$",
+            tomllib.loads(upstream_text),
+            json.loads(starred_text),
+            lock("lobs5", git=url),
+        )
+    # Banned packages remain blocked when written as qualified repo slugs (e.g., owner/yfinance).
+    for repo_ref in ("ranaroussi/yfinance", "polakowo/vectorbt", "ccxt/ccxt"):
+        upstream_doc = tomllib.loads(upstream_text)
+        upstream_doc["layers"]["L1"]["winners"].append(repo_ref)
+        assert_rejected(
+            rf"Layer L1 winner {re.escape(repr(repo_ref))} is banned or firewalled",
+            upstream_doc,
+            json.loads(starred_text),
+        )
 
     # A lockfile that holds every blocked package, and `minio`, reports all but `minio`.
     blocked = sorted(name for names in QUALITY_FIREWALL_DISTRIBUTIONS.values() for name in names)
@@ -1295,6 +1354,38 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         json.loads(starred_text),
         lock("minio", *blocked),
     )
+
+    # PEP 503 treats `pre.commit` as `pre-commit`, so the prek overlap check does too.
+    (tmp_path / "pyproject.toml").write_text('[project]\ndependencies = ["pre.commit>=4"]\n')
+    assert_rejected(
+        r"`pre-commit` declared in pyproject\.toml",
+        tomllib.loads(upstream_text),
+        json.loads(starred_text),
+    )
+
+    # The reflection scorer agrees: unblocked watches pass like any other tool, LOBS5 does not.
+    import dspy
+    from evals.dspy_self_reflect import philosophy_convergence_metric
+
+    def reflect(tool: str) -> tuple[float, str]:
+        return philosophy_convergence_metric(
+            dspy.Example(
+                optuna_trial_summary="mean_bps=18.5 dsr=0.97 pbo=0.14", philosophy_aligned=True
+            ),
+            dspy.Prediction(
+                lesson_summary="Offline CPCV held mean_bps=18.5 with dsr=0.97 and pbo=0.14.",
+                recommended_action=f"Benchmark {tool} offline against LightGBM on the same folds.",
+                philosophy_aligned=True,
+            ),
+        )
+
+    passing = reflect("TabICL")
+    assert passing[0] == 1.0 and passing[1].startswith("PASS")
+    for tool in ("TabPFN", *UNBLOCKED_WATCH_REPOS):
+        assert reflect(tool) == passing, tool
+    for tool in ("lobs5", "yfinance"):
+        score, feedback = reflect(tool)
+        assert score == 0.0 and feedback.startswith("REJECTED") and tool in feedback
 
 
 def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:

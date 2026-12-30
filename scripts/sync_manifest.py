@@ -366,21 +366,35 @@ def _to_kebab(field_name: str) -> str:
     return field_name.replace("_", "-")
 
 
+def _upstream_ref(raw: str) -> str:
+    """Drop quotes and any trailing note: `Owner/Repo==1.2 (note)` becomes `owner/repo==1.2`."""
+    return raw.strip().lower().split(" ", 1)[0].strip("()[]`\"'")
+
+
+def _is_qualified_repo_ref(raw: str) -> bool:
+    """Tell a repo reference (`Owner/Repo`, a URL or an SSH remote) from a bare package name."""
+    ref = _upstream_ref(raw)
+    return "/" in ref or ref.startswith(
+        ("git@github.com:", "git+", "http://", "https://", "ssh://")
+    )
+
+
 def _normalize_pkg_token(raw: str) -> str:
-    cleaned = raw.strip().lower()
-    cleaned = cleaned.split(" ", 1)[0].strip("()[]`\"'")
-    cleaned = re.split(r"[<>=!~\[;@]", cleaned, maxsplit=1)[0]
-    if "/" in cleaned:
-        cleaned = cleaned.rsplit("/", 1)[-1]
-    return cleaned.replace("_", "-")
+    """Reduce `Name[extra]==1.2 (note)` or `Owner/Name` to the PEP 503 form of `name`."""
+    name = re.split(r"[<>=!~\[;@?#]", _upstream_ref(raw), maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", name.rsplit("/", 1)[-1])
 
 
 def _normalize_repo_slug(raw: str) -> str:
-    """Reduce `git+https://github.com/Owner/Repo` or `Owner/Repo (v1.2, note)` to `owner/repo`."""
-    cleaned = raw.strip().lower().split(" ", 1)[0].strip("()[]`\"'")
-    path = re.sub(r"^(?:git\+)?(?:https?://)?(?:www\.)?github\.com/", "", cleaned)
-    parts = [re.split(r"[@#?]", part, maxsplit=1)[0] for part in path.split("/")[:2]]
-    return "/".join(parts).removesuffix(".git")
+    """Reduce a GitHub URL, SSH remote or `Owner/Repo==1.2` to `owner/repo`, or "" if neither."""
+    path = re.sub(
+        r"^(?:git\+)?(?:(?:https?|ssh)://)?(?:[^/@]+@)?(?:www\.)?github\.com(?::\d+)?[/:]",
+        "",
+        _upstream_ref(raw),
+    )
+    owner, _, rest = path.partition("/")
+    repo = re.split(r"[/<>=!~\[;@?#]", rest, maxsplit=1)[0].removesuffix(".git")
+    return f"{owner}/{repo}" if repo else ""
 
 
 class AdrFitnessChecks(BaseModel):
@@ -485,12 +499,16 @@ class _BlockedUpstreams(NamedTuple):
 
     slugs: set[str]
     packages: set[str]
+    banned: frozenset[str] = frozenset()
 
     def blocks(self, upstream: str) -> bool:
-        return (
-            _normalize_repo_slug(upstream) in self.slugs
-            or _normalize_pkg_token(upstream) in self.packages
-        )
+        """Match firewalled repo refs by slug only; banned package names also match repo tails."""
+        if _is_qualified_repo_ref(upstream):
+            return (
+                _normalize_repo_slug(upstream) in self.slugs
+                or _normalize_pkg_token(upstream) in self.banned
+            )
+        return _normalize_pkg_token(upstream) in self.packages
 
 
 def _build_firewall_tokens(upstream_cfg: dict[str, Any]) -> _BlockedUpstreams:
@@ -511,20 +529,26 @@ def _build_firewall_tokens(upstream_cfg: dict[str, Any]) -> _BlockedUpstreams:
             raise ValueError(
                 f"Quality firewall entry {entry['repo']!r} must list its `distributions`"
             )
-        for name in names:
-            blocked.packages.update((name.strip().lower(), _normalize_pkg_token(name)))
+        blocked.packages.update(_normalize_pkg_token(name) for name in names)
+    if "" in blocked.slugs:  # An empty slug would match every URL that is not on GitHub.
+        raise ValueError("Firewall entries must name their repo as `owner/repo`")
     return blocked
 
 
 def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> _BlockedUpstreams:
     """Add the banned packages and libraries to the firewalled repos and packages."""
     rules = upstream_cfg.get("rules", {})
-    forbidden = _build_firewall_tokens(upstream_cfg)
-    for key in ("banned_packages", "banned_libraries"):
-        for item in rules.get(key, []):
-            raw = str(item).strip().lower()
-            forbidden.packages.update((raw, _normalize_pkg_token(raw)))
-    return forbidden
+    firewall = _build_firewall_tokens(upstream_cfg)
+    banned = {
+        _normalize_pkg_token(str(item))
+        for key in ("banned_packages", "banned_libraries")
+        for item in rules.get(key, [])
+    }
+    return _BlockedUpstreams(
+        slugs=firewall.slugs,
+        packages=firewall.packages | banned,
+        banned=frozenset(banned),
+    )
 
 
 def _parse_just_recipes(repo_root: Path) -> set[str]:
@@ -1136,11 +1160,7 @@ def validate_clean_sota_harness(
     for opt_deps in pyproject.get("project", {}).get("optional-dependencies", {}).values():
         if isinstance(opt_deps, list):
             all_declared_specs.extend(str(d) for d in opt_deps)
-    declared_pkg_names = {
-        re.split(r"[<>=!~;\[\s]", spec.strip(), maxsplit=1)[0].lower().replace("_", "-")
-        for spec in all_declared_specs
-        if spec.strip()
-    }
+    declared_pkg_names = {_normalize_pkg_token(spec) for spec in all_declared_specs}
     if "pre-commit" in declared_pkg_names:
         raise ValueError(
             "Overlap violation: `pre-commit` declared in pyproject.toml alongside prek"
@@ -1148,14 +1168,27 @@ def validate_clean_sota_harness(
 
     forbidden = _build_forbidden_upstream_tokens(upstream_doc)
     firewalled = _build_firewall_tokens(upstream_doc)
-    lock_pkgs = {
-        str(pkg.get("name", "")).lower().replace("_", "-")
-        for pkg in lock_doc.get("package", [])
-        if isinstance(pkg, dict)
-    }
-    banned_in_lock = sorted(lock_pkgs & forbidden.packages)
+    banned_in_lock: set[str] = set()
+    for pkg in lock_doc.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        name = _normalize_pkg_token(str(pkg.get("name", "")))
+        if name in forbidden.packages:
+            banned_in_lock.add(name)
+        source = pkg.get("source")
+        if isinstance(source, dict):
+            for key in ("git", "url"):
+                ref = source.get(key)
+                if not isinstance(ref, str):
+                    continue
+                if key == "url" and not re.search(r"(?i)github\.com(?::\d+)?[/:]", ref):
+                    continue
+                if (slug := _normalize_repo_slug(ref)) in forbidden.slugs:
+                    banned_in_lock.add(f"{name} ({key}:{slug})")
     if banned_in_lock:
-        raise ValueError(f"Banned or firewalled packages present in uv.lock: {banned_in_lock}")
+        raise ValueError(
+            f"Banned or firewalled packages present in uv.lock: {sorted(banned_in_lock)}"
+        )
 
     # Verify required L0..L10 layers exist with non-empty winners, then check ALL [layers.*] tables
     layers_table = upstream_doc.get("layers")
@@ -1260,6 +1293,20 @@ def validate_clean_sota_harness(
         ):
             if firewalled.blocks(str(slug)):
                 raise ValueError(f"SOTA_STARRED frontier {layer_key} includes firewalled {slug!r}")
+        for cand in layer_doc.get("candidates", []):
+            dists, pypi = cand.get("distributions", []), cand.get("pypi")
+            if not isinstance(dists, list) or not all(
+                isinstance(d, str) and d.strip() for d in dists
+            ):
+                raise ValueError(
+                    f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `distributions`"
+                )
+            pins = [pypi] if isinstance(pypi, str) and pypi.strip() else []
+            for name in (*dists, *pins):
+                if _normalize_pkg_token(name) in firewalled.packages:
+                    raise ValueError(
+                        f"SOTA_STARRED frontier {layer_key} includes firewalled {name!r}"
+                    )
 
     # Verify 100% of src/tier0_sota/**/*.py is mapped in upstream-map.toml [files.*]
     mapped_files = set(upstream_doc.get("files", {}).keys())
