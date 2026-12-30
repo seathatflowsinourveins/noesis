@@ -370,25 +370,26 @@ def _to_kebab(field_name: str) -> str:
 _GITHUB_HOSTS = frozenset(
     {"github.com", "www.github.com", "ssh.github.com", "codeload.github.com", "api.github.com"}
 )
+_PYPI_PROJECT_HOSTS = frozenset({"pypi.org", "www.pypi.org", "pypi.python.org", "test.pypi.org"})
 # The lookahead keeps `name@https://...` out: that is a direct reference, not an SSH remote.
 _SCP_REMOTE_RE = re.compile(r"^[a-z0-9._-]+@[a-z0-9.-]+:(?!//)")
-_DIRECT_REF_RE = re.compile(r"^([a-z0-9][a-z0-9._-]*(?:\[[^\]]*\])?)\s*@\s*(\S+)")
+_DIRECT_REF_RE = re.compile(r"^([a-z0-9][a-z0-9._-]*(?:\s*\[[^\]]*\])?)\s*@\s*(\S+)")
 _TRAILING_NOTE_RE = re.compile(r"\s+\([^)]*\)\s*$")
 
 
 def _upstream_ref(raw: str) -> str:
-    """Drop quotes and any trailing note: `Owner/Repo==1.2 (note)` becomes `owner/repo==1.2`."""
+    """Drop quotes, emphasis and trailing notes: `Owner/Repo==1 (note)` becomes `owner/repo==1`."""
     parts = raw.strip().lower().split(None, 1)
-    return parts[0].strip("()[]`\"'") if parts else ""
+    return parts[0].strip("()[]`\"'*_") if parts else ""
 
 
 def _match_direct_ref(raw: str) -> tuple[str, str] | None:
     """Split a direct reference (`name[extra] @ url`) into its declared name and its target."""
-    text = _TRAILING_NOTE_RE.sub("", raw.strip().lower()).strip("()[]`\"'")
+    text = _TRAILING_NOTE_RE.sub("", raw.strip().lower()).strip("()[]`\"'*_")
     match = None if _SCP_REMOTE_RE.match(text) else _DIRECT_REF_RE.match(text)
     if match is None:
         return None
-    declared, target = match.group(1), match.group(2).split(";", 1)[0].strip("()[]`\"'")
+    declared, target = match.group(1), match.group(2).split(";", 1)[0].strip("()[]`\"'*_")
     if "/" in target or target.startswith("git+") or _SCP_REMOTE_RE.match(target):
         return declared, target
     return None
@@ -402,17 +403,21 @@ def _expand_upstream_refs(raw: str) -> tuple[str, ...]:
     return (ref,) if ref else ()
 
 
+def _decode_percent(value: str) -> str:
+    """Undo percent-encoding, including text that was encoded up to three times."""
+    for _ in range(3):
+        decoded = unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    return value
+
+
 def _decode_segments(path: str) -> list[str]:
     """Split a path into lower-case segments, undoing percent-encoding, `.` and `..`."""
     segments: list[str] = []
     for raw in path.split("/"):
-        decoded = raw
-        for _ in range(3):
-            once = unquote(decoded)
-            if once == decoded:
-                break
-            decoded = once
-        for segment in decoded.lower().split("/"):
+        for segment in _decode_percent(raw).lower().split("/"):
             if segment == "..":
                 segments = segments[:-1]
             elif segment not in {"", "."}:
@@ -429,14 +434,14 @@ def _split_repo_ref(ref: str) -> tuple[str, str]:
     bare = re.split(r"[?#]", ref, maxsplit=1)[0]  # A query may hold a URL of its own.
     if "://" in bare:
         parsed = urlsplit(ref)
-        return (parsed.hostname or "").lower().rstrip("."), parsed.path.strip("/")
+        return _decode_percent(parsed.hostname or "").lower().rstrip("."), parsed.path.strip("/")
     if _SCP_REMOTE_RE.match(ref):
         user_at_host, path = bare.split(":", 1)
-        return user_at_host.split("@", 1)[1].lower().rstrip("."), path.strip("/")
+        return _decode_percent(user_at_host.split("@", 1)[1]).lower().rstrip("."), path.strip("/")
     if "/" in ref:
         path = bare.strip("/")
         first, _, rest = path.partition("/")
-        host = first.split(":", 1)[0].lower().rstrip(".")
+        host = _decode_percent(first.split(":", 1)[0]).lower().rstrip(".")
         if "." in host or ":" in first or host == "localhost":
             return host, rest
         return "github.com", path
@@ -500,6 +505,19 @@ def _normalize_repo_slug(raw: str) -> str:
     owner, repo_part = owner_repo
     repo = re.split(r"[^a-z0-9._-]", repo_part, maxsplit=1)[0].removesuffix(".git")
     return f"{owner}/{repo}" if owner and repo else ""
+
+
+def _package_index_pkg(raw: str) -> str:
+    """Return the PEP 503 name in a PyPI link (`pypi.org/project/Name/1.2`), or "" if none."""
+    host, path = _split_repo_ref(_upstream_ref(raw))
+    segments = _decode_segments(path)
+    if (
+        host in _PYPI_PROJECT_HOSTS
+        and len(segments) >= 2
+        and segments[0] in {"project", "simple", "pypi"}
+    ):
+        return re.sub(r"[-_.]+", "-", re.split(r"[^a-z0-9._-]", segments[1], maxsplit=1)[0])
+    return ""
 
 
 class AdrFitnessChecks(BaseModel):
@@ -607,11 +625,15 @@ class _BlockedUpstreams(NamedTuple):
     banned: frozenset[str] = frozenset()
 
     def blocks(self, upstream: str) -> bool:
-        """Match firewalled repo refs by slug only; banned package names also match repo tails."""
+        """Match repo refs by slug and PyPI links by name; banned names also match repo tails."""
         for ref in _expand_upstream_refs(upstream):
             name = _normalize_pkg_token(ref)
             if _is_qualified_repo_ref(ref):
-                if _normalize_repo_slug(ref) in self.slugs or name in self.banned:
+                if (
+                    _normalize_repo_slug(ref) in self.slugs
+                    or name in self.banned
+                    or ((index_pkg := _package_index_pkg(ref)) and index_pkg in self.packages)
+                ):
                     return True
             elif name in self.packages:
                 return True
@@ -1226,6 +1248,77 @@ def audit_zero_paper_winners(
     }
 
 
+def _split_alias(alias: Any) -> list[str]:
+    """Split an `alias` string or list at its top-level commas, or return [] if it is malformed."""
+    items = [alias] if isinstance(alias, str) else alias
+    if not isinstance(items, list) or not all(
+        isinstance(item, str) and item.count("[") == item.count("]") for item in items
+    ):
+        return []
+    # The lookahead keeps `name[a,b]` whole.
+    parts = [part.strip() for item in items for part in re.split(r",(?![^\[]*\])", item)]
+    return parts if all(parts) else []
+
+
+# Stale pins that predate the 2026-12-30 quality directive, and the layer each may stay in.
+_GRANDFATHERED_STALE_PIN_LAYERS: dict[str, str] = {
+    "nkaz001/hftbacktest": "L3",
+    "mortada/fredapi": "L1",
+    "jerry-git/pytest-split": "L7",
+    "wecoai/aideml": "L8",
+    "skillevaluator": "L8",
+}
+
+
+def _validate_stale_pin_scope(upstream_doc: dict[str, Any], starred: dict[str, Any]) -> None:
+    """Allow each grandfathered stale pin only as a winner of its own layer."""
+    watch = upstream_doc["rules"]["stale_pin_retirement_watch"]
+    if watch != starred["stale_pin_retirement_watch"]:
+        raise ValueError(
+            "stale_pin_retirement_watch drift between upstream-map.toml and SOTA_STARRED"
+        )
+    for entry in watch:
+        repo = str(entry.get("repo", ""))
+        identity = _normalize_repo_slug(repo) or _normalize_pkg_token(repo)
+        known = (identity, entry.get("layer")) in _GRANDFATHERED_STALE_PIN_LAYERS.items()
+        if not known or entry.get("admission_basis") != "grandfathered_pre_directive_pin":
+            raise ValueError(f"stale_pin_retirement_watch entry {repo!r} is not grandfathered")
+
+    pins = {
+        key: _BlockedUpstreams(
+            slugs={key} if "/" in key else set(),
+            packages={_normalize_pkg_token(key.rsplit("/", 1)[-1])},
+            banned=frozenset({_normalize_pkg_token(key.rsplit("/", 1)[-1])}),
+        )
+        for key in _GRANDFATHERED_STALE_PIN_LAYERS
+    }
+
+    def check(refs: list[Any], where: str, winners_of: str = "") -> None:
+        for ref in refs:
+            for key, layer in _GRANDFATHERED_STALE_PIN_LAYERS.items():
+                if layer != winners_of and pins[key].blocks(str(ref)):
+                    raise ValueError(
+                        f"Grandfathered stale pin {ref!r} cannot be newly admitted in {where}"
+                    )
+
+    for source, layers in (
+        ("upstream-map.toml", upstream_doc["layers"]),
+        ("SOTA_STARRED active", starred["active_winners_by_layer"]),
+    ):
+        for layer, doc in layers.items():
+            check(doc.get("winners", []), f"{source} {layer} winners", winners_of=layer)
+            check(doc.get("watches", []), f"{source} {layer} watches")
+    for layer, doc in starred["earned_trigger_frontier_l11_to_l15"].items():
+        refs = [
+            *doc.get("unadmitted_watch_candidates", []),
+            *doc.get("graduated_or_admitted_entries", []),
+        ]
+        for cand in doc.get("candidates", []):
+            refs += [cand.get("slug", ""), cand.get("pypi", ""), *cand.get("distributions", [])]
+            refs += _split_alias(cand.get("alias"))
+        check(refs, f"SOTA_STARRED frontier {layer}")
+
+
 def validate_clean_sota_harness(
     repo_root: Path = REPO_ROOT,
     *,
@@ -1399,29 +1492,34 @@ def validate_clean_sota_harness(
             if firewalled.blocks(str(slug)):
                 raise ValueError(f"SOTA_STARRED frontier {layer_key} includes firewalled {slug!r}")
         for cand in layer_doc.get("candidates", []):
-            dists, pypi = cand.get("distributions", []), cand.get("pypi")
+            dists = cand.get("distributions", [])
             if not isinstance(dists, list) or not all(
                 isinstance(d, str) and d.strip() for d in dists
             ):
                 raise ValueError(
                     f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `distributions`"
                 )
-            if pypi is not None and not (isinstance(pypi, str) and pypi.strip()):
-                raise ValueError(f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `pypi`")
-            pins = [] if pypi is None else [pypi]
-            for name in (*dists, *pins):
+            names = [*dists]
+            # Only a missing key means there is no `pypi` or `alias`. An explicit null is an error.
+            if "pypi" in cand:
+                pypi = cand["pypi"]
+                if not (
+                    isinstance(pypi, str)
+                    and re.match(r"[A-Za-z0-9]", pypi)
+                    and _normalize_pkg_token(pypi)
+                ):
+                    raise ValueError(
+                        f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `pypi`"
+                    )
+                names.append(pypi)
+            for name in names:
                 if firewalled.blocks(name) or _normalize_pkg_token(name) in firewalled.packages:
                     raise ValueError(
                         f"SOTA_STARRED frontier {layer_key} includes firewalled {name!r}"
                     )
-            if (alias := cand.get("alias")) is not None:
-                items = [alias] if isinstance(alias, str) else alias
-                tokens = (
-                    [part.strip() for item in items for part in item.split(",")]
-                    if isinstance(items, list) and all(isinstance(item, str) for item in items)
-                    else []
-                )
-                if not tokens or not all(tokens):  # An empty part is an error, not a gap to skip.
+            if "alias" in cand:
+                tokens = _split_alias(cand["alias"])
+                if not tokens:
                     raise ValueError(
                         f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `alias`"
                     )
@@ -1430,6 +1528,7 @@ def validate_clean_sota_harness(
                         raise ValueError(
                             f"SOTA_STARRED frontier {layer_key} includes firewalled {token!r}"
                         )
+    _validate_stale_pin_scope(upstream_doc, starred)
 
     # Verify 100% of src/tier0_sota/**/*.py is mapped in upstream-map.toml [files.*]
     mapped_files = set(upstream_doc.get("files", {}).keys())
