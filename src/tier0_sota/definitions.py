@@ -512,6 +512,7 @@ def adr_governance_and_graph_sync() -> dict[str, object]:
         "corpus_sha256": adr_graph["corpus_sha256"],
         "clean_sota_harness_ok": bool(harness["ok"]),
         "spdx_firewall_count": int(harness["spdx_firewall_count"]),
+        "quality_firewall_count": int(harness["quality_firewall_count"]),
     }
 
 
@@ -1081,6 +1082,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
 
     adr_count = len(list((REPO_ROOT / "docs" / "adr").glob("ADR-*.md")))
     spdx_firewall_count = len(upstream.get("rules", {}).get("spdx_license_firewall", []))
+    quality_firewall_count = len(upstream.get("rules", {}).get("quality_maintenance_firewall", []))
 
     gepa_manifest = manifests_dir / "dspy_gepa_compiled_reflection.json"
     gepa_compiled = False
@@ -1142,6 +1144,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
         "max_concurrent_positions": max_concurrent_positions,
         "adr_count": adr_count,
         "spdx_firewall_count": spdx_firewall_count,
+        "quality_firewall_count": quality_firewall_count,
         "checked_default_packages": int(pw_audit.get("checked_default_packages") or 0),
         "unwired_lock_packages": unwired_lock_packages,
         "tca_rows_calibrated": tca_rows_calibrated,

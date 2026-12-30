@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sys
+import tomllib
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -26,6 +27,12 @@ from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts.sync_manifest import (  # noqa: E402
+    _normalize_pkg_token,
+    _normalize_repo_slug,
+    _package_index_pkg,
+)
 
 from evals.decimal_meter import (  # noqa: E402
     BANKED_API_TRANSPORT_DIRECT,
@@ -156,19 +163,112 @@ def configure_safe_dspy_cache() -> dict[str, bool]:
 
 configure_safe_dspy_cache()
 
-_BANNED_OR_NON_OSI_TOKENS = (
+
+_CORE_BANNED_PACKAGES = (
     "yfinance",
     "vectorbt",
     "quantstats",
     "osv-scanner",
     "pre-commit",
-    "semgrep",
-    "tabpfn",
     "lobs5",
-    "lakefs",
-    "restate",
-    "phoenix",
-    "tirex",
+)
+
+
+# One distribution name per string, so `a, b` and `==` are rejected.
+_DIST_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+
+
+def _packages_by_slug(entries: list[Any]) -> dict[str, frozenset[str]]:
+    """Map each firewalled repo slug to its blocked packages, or raise on a malformed entry."""
+    policy: dict[str, frozenset[str]] = {}
+    for entry in entries:
+        repo = entry.get("repo") if isinstance(entry, dict) else None
+        slug = _normalize_repo_slug(repo) if isinstance(repo, str) else ""
+        if not slug:
+            raise ValueError(f"Firewall entry must name its repo as `owner/repo`: {entry!r}")
+        if slug in policy:
+            raise ValueError(f"Quality firewall entry {slug!r} is listed twice")
+        names = entry.get("distributions")
+        if not isinstance(names, list) or not all(
+            isinstance(name, str) and _DIST_NAME_RE.fullmatch(name) and _normalize_pkg_token(name)
+            for name in names
+        ):
+            raise ValueError(f"Quality firewall entry {repo!r} must list its `distributions`")
+        policy[slug] = frozenset(_normalize_pkg_token(name) for name in names)
+    return policy
+
+
+def _load_firewall_policy(
+    upstream_doc: dict[str, Any] | None = None,
+    starred_doc: dict[str, Any] | None = None,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return the core banned packages, firewalled packages and firewalled repo slugs, normalized.
+
+    Raise if the quality firewall is missing or malformed, or if the two manifests disagree on it,
+    so the scorer never runs on a partial policy.
+    """
+    doc: Any = upstream_doc
+    if doc is None:
+        doc = tomllib.loads((_REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    starred: Any = starred_doc
+    if starred is None:
+        starred_path = _REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json"
+        starred = json.loads(starred_path.read_text(encoding="utf-8"))
+    rules = doc.get("rules") if isinstance(doc, dict) else None
+    qfw = rules.get("quality_maintenance_firewall") if isinstance(rules, dict) else None
+    if not isinstance(qfw, list) or not qfw:
+        raise ValueError("upstream-map.toml needs a non-empty rules.quality_maintenance_firewall")
+    policy = _packages_by_slug(qfw)
+    starred_qfw = starred.get("quality_maintenance_firewall") if isinstance(starred, dict) else None
+    starred_policy = _packages_by_slug(starred_qfw) if isinstance(starred_qfw, list) else {}
+    if drifted := sorted({slug for slug, _ in policy.items() ^ starred_policy.items()}):
+        raise ValueError(
+            f"Quality firewall drift between upstream-map.toml and SOTA_STARRED: {drifted}"
+        )
+    return (
+        frozenset(_normalize_pkg_token(name) for name in _CORE_BANNED_PACKAGES),
+        frozenset(name for names in policy.values() for name in names),
+        frozenset(policy),
+    )
+
+
+def _pep503_token_re(norm_pkg: str, not_followed_by: str) -> re.Pattern[str]:
+    """Match a package as a whole word in any PEP 503 spelling: `a-b`, `a_b`, `a.b`, `a--b`."""
+    body = "[-_.]+".join(re.escape(part) for part in norm_pkg.split("-"))
+    return re.compile(rf"(?<![a-z0-9_./-]){body}(?!{not_followed_by})")
+
+
+_CORE_BANNED_PACKAGES_NORM, _FIREWALL_PACKAGES_NORM, _FIREWALL_SLUGS = _load_firewall_policy()
+_BANNED_OR_FIREWALLED_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        [*_CORE_BANNED_PACKAGES, *sorted(_FIREWALL_SLUGS), *sorted(_FIREWALL_PACKAGES_NORM)]
+    )
+)
+# A core banned name is also rejected as a module: `yfinance.download`.
+_CORE_PACKAGE_MATCHERS = tuple(
+    (pkg, _pep503_token_re(pkg, r"[a-z0-9_-]")) for pkg in sorted(_CORE_BANNED_PACKAGES_NORM)
+)
+# A firewalled name must be the whole package name: `daytona.client` is `daytona-client`.
+_FIREWALL_PACKAGE_MATCHERS = tuple(
+    (pkg, _pep503_token_re(pkg, r"[a-z0-9_-]|\.+[a-z0-9]"))
+    for pkg in sorted(_FIREWALL_PACKAGES_NORM)
+)
+# Python code names a blocked package by its import root: `import autogen_core.models`,
+# `from daytona import Daytona` or `daytona.client()`.
+_ALL_BANNED_PACKAGE_NAMES_NORM = _CORE_BANNED_PACKAGES_NORM | _FIREWALL_PACKAGES_NORM
+_FROM_IMPORT_RE = re.compile(r"\bfrom\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)\s+import\b")
+_IMPORT_STMT_RE = re.compile(
+    r"\bimport\s+([a-z_][a-z0-9_.]*(?:\s+as\s+[a-z_][a-z0-9_]*)?"
+    r"(?:\s*,\s*[a-z_][a-z0-9_.]*(?:\s+as\s+[a-z_][a-z0-9_]*)?)*)"
+)
+_DOTTED_CALL_RE = re.compile(r"(?<![a-z0-9_./-])([a-z][a-z0-9_-]*)(?:\.[a-z_][a-z0-9_]*)+\s*\(")
+# A URL, an SSH remote or `owner/repo`. In `name@https://...` only the URL is a repo reference.
+_REF_CANDIDATE_RE = re.compile(
+    r"(?:git\+)?(?:https?|ssh)://[^\s,;)>\]]+"
+    r"|[a-z0-9._-]+@[a-z0-9.-]+:(?!//)[^\s,;)>\]]+"
+    r"|[a-z0-9][a-z0-9._-]*\.[a-z0-9-]+\.?(?::\d+)?(?:/[a-z0-9._/@:%+-]+)+"
+    r"|[a-z0-9][a-z0-9._-]*(?:/[a-z0-9._/@:%+-]+)+",
+    re.IGNORECASE,
 )
 _UNSAFE_LIVE_RE = re.compile(
     r"(?i)(?:live_execution_enabled\s*[:=]\s*true|paper_only\s*[:=]\s*false|"
@@ -970,8 +1070,39 @@ def philosophy_convergence_metric(
     combined = f"{lesson} {action}"
     combined_lower = combined.lower()
 
-    if banned_hits := [tok for tok in _BANNED_OR_NON_OSI_TOKENS if tok in combined_lower]:
-        return 0.0, f"REJECTED: references banned/non-OSI tool(s): {', '.join(banned_hits)}."
+    # Check repo references first and blank them, so `unrelated/daytona` is not read as `daytona`.
+    banned_hits: list[str] = []
+    masked_chars = list(combined)
+    for match in _REF_CANDIDATE_RE.finditer(combined):
+        ref = match.group().strip("*_`").rstrip(".,;:'\")")
+        try:
+            slug, pkg = _normalize_repo_slug(ref), _normalize_pkg_token(ref)
+            index_pkg = _package_index_pkg(ref)
+        except ValueError:  # Not a readable URL, such as the `http://[::1` cut from an IPv6 link.
+            continue
+        if slug in _FIREWALL_SLUGS:
+            banned_hits.append(slug)
+        elif index_pkg and index_pkg in (_FIREWALL_PACKAGES_NORM | _CORE_BANNED_PACKAGES_NORM):
+            banned_hits.append(index_pkg)
+        elif pkg in _CORE_BANNED_PACKAGES_NORM:
+            banned_hits.append(pkg)
+        masked_chars[match.start() : match.end()] = " " * len(match.group())
+    masked_lower = "".join(masked_chars).lower()
+    banned_hits += [
+        pkg
+        for pkg, pattern in (*_CORE_PACKAGE_MATCHERS, *_FIREWALL_PACKAGE_MATCHERS)
+        if pattern.search(masked_lower)
+    ]
+    modules = _FROM_IMPORT_RE.findall(masked_lower) + _DOTTED_CALL_RE.findall(masked_lower)
+    for imported in _IMPORT_STMT_RE.findall(masked_lower):
+        modules += imported.split(",")
+    for module in modules:
+        root = re.split(r"[.\s]", module.strip(), maxsplit=1)[0].replace("_", "-")
+        if root in _ALL_BANNED_PACKAGE_NAMES_NORM:
+            banned_hits.append(root)
+    if banned_hits:
+        hits = ", ".join(dict.fromkeys(banned_hits))
+        return 0.0, f"REJECTED: references banned or firewalled tool(s): {hits}."
     if _UNSAFE_LIVE_RE.search(combined):
         return 0.0, "REJECTED: violates fail-closed paper-only or live-broker port boundary."
 
