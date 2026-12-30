@@ -469,7 +469,7 @@ services:
   # Keeps default image UID so existing root-owned docker_ntfy_data (/var/cache/ntfy) remains writable.
   ntfy:
     <<: *hardened
-    image: binwiederhier/ntfy:v2.38.4@sha256:921f9adcb8687d2e72904519b572f7dafdcba51fc37984d0df5466c88ec15559
+    image: binwiederhier/ntfy:v2.39.0@sha256:0d9454429e6ae94723076da75068319e9ad6a9a0d1a4cf73004ba9f21a48e16d
     profiles:
       - alerting
     cpus: "0.25"
@@ -703,7 +703,7 @@ services:
   # (tier0:live:execution Pub/Sub, ADR-0017/ADR-0021) without colliding with default `compose up`.
   valkey:
     <<: *hardened
-    image: valkey/valkey:9.2.1-alpine@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
+    image: valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
     profiles:
       - streaming
     cpus: "0.5"
