@@ -3757,6 +3757,8 @@ class Guard:
     pyramid_protective_cid: str | None = None
     pyramid_exit_from_qty: Decimal | None = None
     pyramid_exit_fill_qty: Decimal | None = None
+    # Exit client order id -> (raw holding it was sized on, shares sold): a snapshot can lag.
+    exit_fill_claims: dict[str, tuple[Decimal, Decimal]] = field(default_factory=dict)
     macro_regime: int | None = None
     stress_vix_level: Decimal | None = None
     crash_detected: bool = False
@@ -4726,6 +4728,65 @@ class Guard:
         self.pyramid_exit_from_qty = None
         self.pyramid_exit_fill_qty = None
 
+    def _record_exit_fill_claim(
+        self, client_order_id: str, basis_qty: Decimal, filled_qty: Decimal
+    ) -> None:
+        if not client_order_id or not basis_qty.is_finite() or basis_qty <= 0:
+            return
+        basis, known = self.exit_fill_claims.get(client_order_id, (basis_qty, Decimal("0")))
+        self.exit_fill_claims[client_order_id] = (basis, max(known, filled_qty))
+
+    def _settle_exit_fill_claim(self, client_order_id: str, status: str, filled: Decimal) -> None:
+        """Apply a later read of a claimed exit; one that ended without a sale claims nothing."""
+        claim = self.exit_fill_claims.get(client_order_id)
+        if claim and filled > 0:
+            self._record_exit_fill_claim(client_order_id, claim[0], filled)
+        elif claim and claim[1] == 0 and status in TERMINAL - {"filled"}:
+            self.exit_fill_claims.pop(client_order_id)
+
+    def _effective_held_after_exit_claims(
+        self, raw_held: Decimal, *, prune: bool
+    ) -> tuple[Decimal, Decimal]:
+        """``raw_held`` less the known fills it does not show yet, and those fills."""
+        if prune:  # The holding changed: a claim sized on another quantity is superseded.
+            self.exit_fill_claims = {
+                cid: claim for cid, claim in self.exit_fill_claims.items() if claim[0] == raw_held
+            }
+        claims = self.exit_fill_claims.values()
+        accounted = sum((sold for basis, sold in claims if basis == raw_held), Decimal("0"))
+        return max(Decimal("0"), raw_held - accounted), accounted
+
+    def _held_for_exit(
+        self, broker: Any, raw: Decimal, stated_available: Decimal | None, own_rungs: str = ""
+    ) -> Decimal | None:
+        """The holding an exit may be sized on, or None while a claimed exit accounts for it."""
+        self._effective_held_after_exit_claims(raw, prune=True)
+        free = stated_available is None or stated_available >= 1
+        for cid in list(self.exit_fill_claims) if free else ():
+            # A ladder run has read ``own_rungs``, but no Reg-T flatten or rung of another stem.
+            if cid in self.ended_order_reads or (
+                own_rungs and (cid == own_rungs or cid.startswith(f"{own_rungs}-"))
+            ):
+                continue
+            hops: set[Any] = set()
+            try:
+                order = broker.get_order_by_client_id(cid)
+                while (hop := getattr(order, "replaced_by", None)) and hop not in hops:
+                    hops.add(hop)
+                    order = self._read_chain_hop(lambda hop=hop: broker.get_order_by_id(hop))
+            except APIError as exc:
+                if exc.status_code != 404:
+                    raise
+                # The broker acknowledged this order: a 404 does not say it was cancelled.
+                self._note_protection_fault("EXIT_CLAIM_UNCONFIRMED", cid)
+                return None
+            filled = _exit_order_filled_qty(order)
+            self._settle_exit_fill_claim(cid, _order_status_text(order), filled)
+            if not self.note_order_read(order, key=cid):
+                return None
+        held, accounted = self._effective_held_after_exit_claims(raw, prune=True)
+        return None if accounted > 0 and held < 1 else held
+
     @property
     def is_regt_trim_flatten(self) -> bool:
         """A full margin trim borrows the flatten machinery without requesting a reverse."""
@@ -4743,6 +4804,7 @@ class Guard:
             and not self.deferred_residual_exit
             and self.pyramid_pending_cid is None
             and self.paper_oco_legacy_id is None
+            and not self.exit_fill_claims
         ):
             return None
         payload: dict[str, Any] = {
@@ -4777,6 +4839,8 @@ class Guard:
             payload["pyramid_protective_cid"] = self.pyramid_protective_cid
             payload["pyramid_exit_from_qty"] = self.pyramid_exit_from_qty
             payload["pyramid_exit_fill_qty"] = self.pyramid_exit_fill_qty
+        if self.exit_fill_claims:
+            payload["exit_fill_claims"] = self.exit_fill_claims
         if self.deferred_residual_exit:
             payload["deferred_residual_exit"] = True
             payload["deferred_residual_allow_nonstop_release"] = bool(
@@ -4812,6 +4876,12 @@ class Guard:
         self.pyramid_protective_cid = parsed.get("pyramid_protective_cid")
         self.pyramid_exit_from_qty = runner._positive_decimal(parsed.get("pyramid_exit_from_qty"))
         self.pyramid_exit_fill_qty = runner._positive_decimal(parsed.get("pyramid_exit_fill_qty"))
+        claims = parsed.get("exit_fill_claims")
+        for cid, claim in claims.items() if isinstance(claims, Mapping) else ():
+            if isinstance(claim, list) and len(claim) == 2:
+                basis, filled = (_parse_finite_decimal(value) for value in claim)
+                if basis is not None and filled is not None:
+                    self._record_exit_fill_claim(cid, basis, filled)
         scan_decision = parsed.get("reverse_scan_decision")
         if isinstance(scan_decision, Mapping):
             self.reverse_scan_decision = dict(scan_decision)
@@ -9345,6 +9415,7 @@ class Guard:
                 if 0 <= (datetime.now(UTC) - filled_utc).total_seconds() < _FRESH_FILL_SETTLE_SECS:
                     return
         self.lifecycle_closed = True
+        self.exit_fill_claims.clear()
         self.deferred_residual_exit = False
         self.deferred_residual_allow_nonstop_release = True
         self.deferred_full_cover_observed = False
@@ -9643,6 +9714,7 @@ class Guard:
         long = self.side == "LONG"
         if (exposure > 0) != long:
             self.side_flip_detected = True
+            self.exit_fill_claims.clear()
             LOG.warning(
                 "Position side flipped at broker for %s on %s", self.symbol, self.lane.account
             )
@@ -9791,6 +9863,8 @@ class Guard:
                 # Item 835: a read showed this rung in a final status. It is history, as below,
                 # and is not read again.
                 self.exit_rungs_seen.pop(attempt, None)
+                ended_sold = _parse_finite_decimal(ended_rung[1]) or Decimal("0")
+                self._settle_exit_fill_claim(exit_client_id, ended_rung[0], ended_sold)
                 rejected += int(ended_rung[0] == "rejected")
                 attempt += 1
                 continue
@@ -9813,6 +9887,8 @@ class Guard:
                 str(getattr(raw_exit_status, "value", raw_exit_status) or "").strip().lower()
             )
             self.note_order_read(existing, key=exit_client_id)
+            exit_sold = _exit_order_filled_qty(existing)
+            self._settle_exit_fill_claim(exit_client_id, exit_status, exit_sold)
             # Item 835: what this run's reads have shown of the exit orders so far. A rung read
             # as working puts the guard's later reads in the third class; once the rung that
             # worked is read as ended and none works, they are first class again.
@@ -9935,10 +10011,13 @@ class Guard:
         position = self._exit_sizing_position(broker)
         if position is None:
             return
-        held = abs(Decimal(str(position.qty)))
+        raw_held = abs(Decimal(str(position.qty)))
+        stated_available = _available_qty(position, long=long, counters=self.lane.counters)
+        held = self._held_for_exit(broker, raw_held, stated_available, base_id)
+        if held is None:
+            return
         whole = held.to_integral_value(rounding=ROUND_FLOOR)
         self.fractional_remainder = held - whole
-        stated_available = _available_qty(position, long=long, counters=self.lane.counters)
         available = stated_available if stated_available is not None else held
         verify = self.exit_fallback_size_refused or self.exit_release_unverified
         if preserve_working_stops and open_orders is not None:
@@ -9980,7 +10059,7 @@ class Guard:
                 (whole - working_stop_cover).to_integral_value(rounding=ROUND_FLOOR),
             )
             if target_exit_total < 1:
-                if pending_exit_qty == Decimal("0"):
+                if pending_exit_qty == Decimal("0") and held == raw_held:
                     # Remaining whole shares are fully covered by working executable stops: stand
                     # down from active exit while retaining cover monitoring for later withdrawals.
                     self.triggered = False
@@ -10062,13 +10141,16 @@ class Guard:
                         self.side,
                     )
                     return
-                held = abs(exposure)
+                raw_held = abs(exposure)
+                stated_available = _available_qty(position, long=long, counters=self.lane.counters)
+                held = self._held_for_exit(broker, raw_held, stated_available, base_id)
+                if held is None:
+                    return
                 whole = held.to_integral_value(rounding=ROUND_FLOOR)
                 self.fractional_remainder = held - whole
                 if whole < 1:
                     self._end_lifecycle_when_flat()
                     return
-                stated_available = _available_qty(position, long=long, counters=self.lane.counters)
                 available = stated_available if stated_available is not None else held
                 re_pos_px = runner._positive_decimal(getattr(position, "current_price", None))
                 self._observe_open_orders_provenance(open_orders, exit_side=exit_side)
@@ -10104,7 +10186,7 @@ class Guard:
                     (whole - working_stop_cover).to_integral_value(rounding=ROUND_FLOOR),
                 )
                 if target_exit_total < 1:
-                    if pending_exit_qty == Decimal("0"):
+                    if pending_exit_qty == Decimal("0") and held == raw_held:
                         self.triggered = False
                         self.deferred_residual_exit = False
                         self.deferred_residual_allow_nonstop_release = True
@@ -10162,7 +10244,10 @@ class Guard:
                     if fresh is None:
                         return
                     stated_available = _available_qty(fresh, long=long, counters=self.lane.counters)
-                held = abs(Decimal(str(fresh.qty)))
+                raw_held = abs(Decimal(str(fresh.qty)))
+                held = self._held_for_exit(broker, raw_held, stated_available, base_id)
+                if held is None:
+                    return
                 whole = held.to_integral_value(rounding=ROUND_FLOOR)
                 self.fractional_remainder = held - whole
                 if stated_available is None:
@@ -10252,6 +10337,18 @@ class Guard:
             self.exit_release_unverified = False
         self.lane.record_rpm_activity("exits")
         exit_ack = _enum_text(getattr(submitted_exit, "status", ""))
+        exit_filled = _exit_order_filled_qty(submitted_exit, fallback_qty=qty)
+        if exit_ack != "rejected" or exit_filled > 0:
+            # The raw holding, so that orders sized on one lagging snapshot add up against it.
+            # Journalled before a fill is read. ``save`` could write an owner's stop price too.
+            self._record_exit_fill_claim(exit_client_id, raw_held, exit_filled)
+            with open_bounded_duckdb(self.lane.duckdb_path) as db:
+                _ensure_entry_decisions_table(db)
+                db.execute(
+                    "UPDATE paper_entry_decisions SET reconcile_reverse_state=? "
+                    "WHERE client_order_id=?",
+                    [self._reconcile_state_payload(), self.client_id],
+                )
         exit_oid = str(getattr(submitted_exit, "id", "") or "")
         if exit_oid:
             exit_raw_st = getattr(submitted_exit, "status", "submitted")
@@ -10677,6 +10774,14 @@ def _parse_finite_decimal(raw: Any) -> Decimal | None:
     except (InvalidOperation, ValueError):
         return None
     return val if val.is_finite() else None
+
+
+def _exit_order_filled_qty(order: Any, *, fallback_qty: Decimal | None = None) -> Decimal:
+    """Shares an order states as sold. A filled order that states none sold its whole size."""
+    filled = _parse_finite_decimal(getattr(order, "filled_qty", None))
+    if filled is None and _order_status_text(order) == "filled":
+        filled = fallback_qty or _parse_finite_decimal(getattr(order, "qty", None))
+    return max(Decimal("0"), filled or Decimal("0"))
 
 
 def _select_causal_nbbo_mark(quote: Any, side: str) -> Decimal | None:
@@ -16150,7 +16255,16 @@ def reconcile_eod_regt_trims(
                 continue
 
             if trim_plan.remaining_qty == 0:
+                basis_qty = abs(Decimal(str(pos.qty)))
                 stated_avail = _available_qty(pos, long=side == "LONG")
+                try:
+                    sizable = guard._held_for_exit(broker, basis_qty, stated_avail)
+                except (APIError, OSError) as exc:
+                    guard._note_protection_fault("REGT_FLATTEN_CLAIM_UNREADABLE", exc)
+                    sizable = None
+                if sizable is None:
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_AWAITING_FLAT")
+                    continue
                 avail_whole = (
                     stated_avail.to_integral_value(rounding=ROUND_FLOOR)
                     if stated_avail is not None
@@ -16212,6 +16326,7 @@ def reconcile_eod_regt_trims(
                             continue
                         avail_whole = Decimal("0")
                     else:
+                        basis_qty = abs(_parse_finite_decimal(pos_after.qty) or basis_qty)
                         avail_after = _available_qty(pos_after, long=side == "LONG")
                         avail_whole = (
                             avail_after.to_integral_value(rounding=ROUND_FLOOR)
@@ -16220,6 +16335,11 @@ def reconcile_eod_regt_trims(
                         )
                 if avail_whole < Decimal(whole):
                     actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
+                    continue
+                eff_held, _ = guard._effective_held_after_exit_claims(basis_qty, prune=True)
+                flat_qty = min(whole, int(eff_held.to_integral_value(rounding=ROUND_FLOOR)))
+                if flat_qty < 1:
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_AWAITING_FLAT")
                     continue
                 if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
                     guard.reverse_flatten = False
@@ -16233,7 +16353,7 @@ def reconcile_eod_regt_trims(
                 flat_cid = f"{_REGT_TRIM_EXIT_PREFIX}{guard._order_id_stem()}-{uuid4().hex[:8]}"
                 flat_req = MarketOrderRequest(
                     symbol=sym,
-                    qty=int(whole),
+                    qty=flat_qty,
                     side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
                     time_in_force=TimeInForce.DAY,
                     client_order_id=flat_cid,
@@ -16260,6 +16380,9 @@ def reconcile_eod_regt_trims(
                     guard._note_protection_fault("REGT_FLATTEN_REJECTED", flat_cid)
                     actions.append(f"{acct}:{sym}:REGT_TRIM_REJECTED")
                     continue
+                flat_filled = _exit_order_filled_qty(submitted_flat, fallback_qty=Decimal(flat_qty))
+                guard._record_exit_fill_claim(flat_cid, basis_qty, flat_filled)
+                guard.save()
                 lane.counters["regt_eod_trims"] = lane.counters.get("regt_eod_trims", 0) + 1
                 _record_regt_trim_snapshot_age(lane, sym, now_utc)
                 lane.record_rpm_activity("exits", now_utc.timestamp())
@@ -16277,7 +16400,7 @@ def reconcile_eod_regt_trims(
                             flat_oid,
                             sym,
                             "SHORT" if side == "LONG" else "LONG",
-                            float(whole),
+                            float(flat_qty),
                             "REGT_EOD_TRIM_MARKET",
                             float(curr_px),
                             float(guard.stop),
@@ -18322,6 +18445,8 @@ def _merge_guard_runtime_state(
     # still ended. A guard of another lifecycle returns above and starts with no memory.
     rebuilt_ended = tuple(guard.ended_order_reads)  # what the rebuild's own reads showed
     guard.ended_order_reads = {**prev.ended_order_reads, **guard.ended_order_reads}
+    for cid, (basis, filled) in prev.exit_fill_claims.items():
+        guard._record_exit_fill_claim(cid, basis, filled)
     guard.ended_reads_session = guard.ended_reads_session or prev.ended_reads_session
     guard.exit_working_read_mono = max(guard.exit_working_read_mono, prev.exit_working_read_mono)
     guard.exit_working_read_session = (
