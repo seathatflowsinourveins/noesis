@@ -1164,8 +1164,8 @@ how = "integrate"
 upstream = "httpx2"
 adr = "ADR-0018"
 secondary_upstreams = ["anthropic", "openai"]
-feature = "Thin Wave 13 Delete-to-Add off-hot-path SDK transport core (httpx2==2.18.1, anthropic==2.17.0, openai==3.74.1)"
-why = "Thin 404-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.74.1 SDKs."
+feature = "Thin Wave 13 Delete-to-Add off-hot-path SDK transport core (httpx2==2.18.1, anthropic==2.17.0, openai==3.76.1)"
+why = "Thin 404-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.76.1 SDKs."
 
 [files."evals/prompt_registry.py"]
 how = "integrate"
