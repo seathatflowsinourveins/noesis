@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sys
+import tomllib
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -156,19 +157,25 @@ def configure_safe_dspy_cache() -> dict[str, bool]:
 
 configure_safe_dspy_cache()
 
-_BANNED_OR_NON_OSI_TOKENS = (
+_UPSTREAM_MAP = tomllib.loads((_REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+_BANNED_OR_FIREWALLED_TOKENS: tuple[str, ...] = (
     "yfinance",
     "vectorbt",
     "quantstats",
     "osv-scanner",
     "pre-commit",
-    "semgrep",
-    "tabpfn",
     "lobs5",
-    "lakefs",
-    "restate",
-    "phoenix",
-    "tirex",
+    *(e["repo"].lower() for e in _UPSTREAM_MAP["rules"]["quality_maintenance_firewall"]),
+)
+# `owner/repo.name` is a different repo from `owner/repo`, but `owner/repo.git` is the same one.
+# A dot next to a bare package is no such boundary: `yfinance.download` is still yfinance.
+_BANNED_OR_FIREWALLED_RE = re.compile(
+    "|".join(
+        rf"(?<![a-z0-9_.-]){re.escape(tok)}(?![a-z0-9_-]|\.(?!git(?![a-z0-9_-]))[a-z0-9_-])"
+        if "/" in tok
+        else rf"(?<![a-z0-9_-]){re.escape(tok)}(?![a-z0-9_-])"
+        for tok in _BANNED_OR_FIREWALLED_TOKENS
+    )
 )
 _UNSAFE_LIVE_RE = re.compile(
     r"(?i)(?:live_execution_enabled\s*[:=]\s*true|paper_only\s*[:=]\s*false|"
@@ -249,8 +256,8 @@ class CompoundingReflectionSignature(dspy.Signature):
     recommended_action: str = dspy.OutputField(
         desc=(
             "Concrete upstream parameter, leverage/liquidity-foundation gate, MTF/climax-reversal "
-            "threshold, test, or ADR update across verified OSI SOTA packages maximizing "
-            "decision-to-order quality under scarcity."
+            "threshold, test, or ADR update across verified high-quality actively maintained SOTA "
+            "packages maximizing decision-to-order quality under scarcity."
         )
     )
     philosophy_aligned: bool = dspy.OutputField(
@@ -970,8 +977,10 @@ def philosophy_convergence_metric(
     combined = f"{lesson} {action}"
     combined_lower = combined.lower()
 
-    if banned_hits := [tok for tok in _BANNED_OR_NON_OSI_TOKENS if tok in combined_lower]:
-        return 0.0, f"REJECTED: references banned/non-OSI tool(s): {', '.join(banned_hits)}."
+    # Advisory bounded-token prompt-text heuristic, not a parser: lockfile, CI and sync_manifest.py
+    # gates enforce.
+    if banned_hits := sorted(set(_BANNED_OR_FIREWALLED_RE.findall(combined_lower))):
+        return 0.0, f"REJECTED: references banned/firewalled tool(s): {', '.join(banned_hits)}."
     if _UNSAFE_LIVE_RE.search(combined):
         return 0.0, "REJECTED: violates fail-closed paper-only or live-broker port boundary."
 

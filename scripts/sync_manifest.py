@@ -486,6 +486,70 @@ def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> set[str]:
     return tokens
 
 
+# Governed refs must already be canonical: they are compared, never parsed or repaired.
+_CANONICAL_REPO_OR_PKG_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?")
+_HOSTED_OAUTH_ENDPOINTS: frozenset[str] = frozenset({"https://mcp.tradingview.com/mcp"})
+_HOSTED_OAUTH_LABELS: frozenset[str] = frozenset(
+    {
+        "SOTA_STARRED L15.candidates",
+        "SOTA_STARRED L15.graduated_or_admitted_entries",
+        "L15.candidates",
+        "L15.graduated_or_admitted_entries",
+    }
+)
+# ADR-0038 upstreams are canonical tokens; zero legacy exceptions remain.
+
+
+def _is_canonical_token(value: str) -> bool:
+    return (
+        _CANONICAL_REPO_OR_PKG_RE.fullmatch(value) is not None
+        and not value.lower().endswith(".git")
+        and all(seg not in {".", ".."} and not seg.endswith(".") for seg in value.split("/"))
+    )
+
+
+def _index_unique_repos(doc: dict[str, Any], key: str) -> dict[str, dict[str, Any]]:
+    """Index `doc[key]` entries by lowercase `repo`, rejecting non-canonical or duplicate repos."""
+    raw = doc.get(key)
+    if not isinstance(raw, list) or not all(
+        isinstance(e, dict) and isinstance(e.get("repo"), str) and _is_canonical_token(e["repo"])
+        for e in raw
+    ):
+        raise ValueError(f"{key} must be a list of tables with a canonical string repo")
+    slugs = [e["repo"].lower() for e in raw]
+    if len(set(slugs)) != len(slugs):
+        raise ValueError(f"{key} has duplicate repo slugs: {sorted(slugs)}")
+    return dict(zip(slugs, raw, strict=True))
+
+
+def _quality_firewall_slugs(upstream_doc: dict[str, Any]) -> set[str]:
+    """Return the exact lowercase `owner/repo` slugs in `quality_maintenance_firewall`."""
+    slugs = set(_index_unique_repos(upstream_doc["rules"], "quality_maintenance_firewall"))
+    if bad := sorted(s for s in slugs if "/" not in s):
+        raise ValueError(f"quality_maintenance_firewall requires owner/repo slugs: {bad}")
+    return slugs
+
+
+def _ref_slug(raw: Any, label: str) -> str:
+    """Return the lowercase token of one governed list entry; reject anything non-canonical."""
+    value = raw
+    if label.endswith(".candidates"):
+        if not isinstance(raw, dict):
+            raise ValueError(f"{label} entries must be tables with a slug: {raw!r}")
+        value = raw.get("slug")
+    if not isinstance(value, str):
+        raise ValueError(f"{label} entries must be canonical strings: {raw!r}")
+    if value in _HOSTED_OAUTH_ENDPOINTS and label in _HOSTED_OAUTH_LABELS:
+        if label.endswith(".candidates") and not (
+            raw.get("status") == "admitted_user_oauth_connector" and raw.get("endpoint") == value
+        ):
+            raise ValueError(f"{label} hosted endpoint is not an admitted OAuth connector: {raw!r}")
+        return value
+    if not _is_canonical_token(value):
+        raise ValueError(f"{label} has a non-canonical repo or package token: {raw!r}")
+    return value.lower()
+
+
 def _parse_just_recipes(repo_root: Path) -> set[str]:
     just_text = (repo_root / "justfile").read_text(encoding="utf-8").replace("\r\n", "\n")
     recipes: set[str] = set()
@@ -570,6 +634,7 @@ def _load_adrs_with_sha(
         else tomllib.loads((repo_root / "upstream-map.toml").read_text(encoding="utf-8"))
     )
     forbidden_tokens = _build_forbidden_upstream_tokens(cfg)
+    qfw_slugs = _quality_firewall_slugs(cfg)
 
     adr_dir = repo_root / "docs" / "adr"
     adr_paths = sorted(adr_dir.glob("ADR-*.md"))
@@ -615,6 +680,11 @@ def _load_adrs_with_sha(
             if raw_lo in forbidden_tokens or norm in forbidden_tokens:
                 raise ValueError(
                     f"{adr_path.name}: non-OSI or banned upstream {up!r} declared in `upstreams`"
+                )
+            if _ref_slug(up, f"{adr_path.name}.upstreams") in qfw_slugs:
+                raise ValueError(
+                    f"{adr_path.name}: banned or quality-firewalled upstream {up!r} "
+                    "declared in `upstreams`"
                 )
 
         adrs[fm.id] = (fm, body)
@@ -1059,19 +1129,21 @@ def validate_clean_sota_harness(
     repo_root: Path = REPO_ROOT,
     *,
     upstream: dict[str, Any] | None = None,
+    starred: dict[str, Any] | None = None,
     uv_lock_text: str | None = None,
     risk_sha: str | None = None,
     ast_cache: dict[Path, ast.Module] | None = None,
 ) -> dict[str, Any]:
-    """Enforce zero-overlap single-winner discipline, SPDX OSI firewall, and 100% src mapping."""
+    """Enforce single-winner discipline, the quality firewall, and 100% src mapping."""
     upstream_doc = (
         upstream
         if upstream is not None
         else tomllib.loads((repo_root / "upstream-map.toml").read_text(encoding="utf-8"))
     )
-    starred = json.loads(
-        (repo_root / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
-    )
+    if starred is None:
+        starred = json.loads(
+            (repo_root / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+        )
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     lock_raw = (
         uv_lock_text
@@ -1105,6 +1177,45 @@ def validate_clean_sota_harness(
         raise ValueError(
             "Overlap violation: `pre-commit` declared in pyproject.toml alongside prek"
         )
+
+    # Check the retired SPDX firewall literally, before any code iterates over its entries
+    rules_doc = upstream_doc.get("rules")
+    if not isinstance(rules_doc, dict):
+        raise ValueError("upstream-map.toml missing [rules] table")
+    up_raw_fw = rules_doc.get("spdx_license_firewall")
+    st_raw_fw = starred.get("spdx_license_firewall")
+    up_fw_ok = isinstance(up_raw_fw, list) and not up_raw_fw
+    st_fw_ok = isinstance(st_raw_fw, list) and not st_raw_fw
+    if up_fw_ok != st_fw_ok:
+        raise ValueError(
+            f"SPDX firewall drift between upstream-map.toml and SOTA_STARRED: "
+            f"upstream={up_raw_fw!r} starred={st_raw_fw!r}"
+        )
+    if not isinstance(up_raw_fw, list) or up_raw_fw:
+        raise ValueError(
+            f"spdx_license_firewall is retired and must stay empty: "
+            f"upstream={up_raw_fw!r} starred={st_raw_fw!r}"
+        )
+
+    # Allow only registry and editable sources. A git, url, path or directory source could pull in
+    # a firewalled repo under any package name, so reject the kind instead of reading its URL.
+    for pkg in lock_doc.get("package", []):
+        if not isinstance(pkg, dict) or "source" not in pkg:
+            continue
+        source = pkg["source"]
+        if (
+            not isinstance(source, dict)
+            or not source
+            or not set(source) <= {"registry", "editable"}
+            or not all(
+                isinstance(v, str) and re.fullmatch(r"[!-~]+", v)  # printable ASCII, no spaces
+                for v in source.values()
+            )
+        ):
+            raise ValueError(
+                f"uv.lock source of package {pkg.get('name')!r} must be a clean registry or "
+                f"editable string: {source!r}"
+            )
 
     forbidden_tokens = _build_forbidden_upstream_tokens(upstream_doc)
     lock_pkgs = {
@@ -1177,27 +1288,80 @@ def validate_clean_sota_harness(
     if winner_rejected_overlap:
         raise ValueError(f"Winners overlap with rejected_overlaps: {winner_rejected_overlap}")
 
-    # Verify SPDX firewall parity & absence from active/frontier lists in SOTA_STARRED manifest
-    up_fw = {entry["repo"] for entry in upstream_doc["rules"]["spdx_license_firewall"]}
-    st_fw = {entry["repo"] for entry in starred["spdx_license_firewall"]}
-    if up_fw != st_fw:
-        raise ValueError(
-            f"SPDX firewall drift between upstream-map.toml and SOTA_STARRED: "
-            f"only_up={sorted(up_fw - st_fw)} only_starred={sorted(st_fw - up_fw)}"
-        )
+    # Verify quality-firewall & stale-pin parity, then exact-slug absence from every governed list
+    qfw_slugs = _quality_firewall_slugs(upstream_doc)
+    qfw_key, stale_key = "quality_maintenance_firewall", "stale_pin_retirement_watch"
+    up_qfw = _index_unique_repos(rules_doc, qfw_key)
+    if both := sorted(slug for slug, entry in up_qfw.items() if {"license", "spdx"} <= set(entry)):
+        raise ValueError(f"{qfw_key} upstream entries must not set both license and spdx: {both}")
+    up_qfw_map = {
+        slug: {"spdx" if k == "license" else k: v for k, v in entry.items()}
+        for slug, entry in up_qfw.items()
+    }
+    st_qfw_map = {
+        slug: {k: v for k, v in entry.items() if k != "verification_sources"}
+        for slug, entry in _index_unique_repos(starred, qfw_key).items()
+    }
+    # Compare JSON text, not Python values: `True == 1` would hide a type drift
+    if json.dumps(up_qfw_map, sort_keys=True) != json.dumps(st_qfw_map, sort_keys=True):
+        raise ValueError(f"{qfw_key} drift between upstream-map.toml and SOTA_STARRED")
+    up_stale = list(_index_unique_repos(rules_doc, stale_key).values())
+    st_stale = list(_index_unique_repos(starred, stale_key).values())
+    if json.dumps(up_stale, sort_keys=True) != json.dumps(st_stale, sort_keys=True):
+        raise ValueError(f"{stale_key} drift between upstream-map.toml and SOTA_STARRED")
 
-    fw_tokens = {r.lower() for r in up_fw} | {_normalize_pkg_token(r) for r in up_fw}
-    for layer_key, layer_doc in starred["active_winners_by_layer"].items():
+    active, frontier = (
+        starred["active_winners_by_layer"],
+        starred["earned_trigger_frontier_l11_to_l15"],
+    )
+    watch_key, admitted_key = "unadmitted_watch_candidates", "graduated_or_admitted_entries"
+    slugs_by_list: dict[tuple[str, str], set[str]] = {}
+    for origin, tables, field, unique in (
+        ("upstream-map.toml", layers_table, "winners", False),
+        ("upstream-map.toml", layers_table, "watches", False),
+        ("upstream-map.toml", layers_table, "candidates", False),
+        ("SOTA_STARRED", active, "winners", True),
+        ("SOTA_STARRED", active, "watches", True),
+        ("SOTA_STARRED", frontier, "candidates", True),
+        ("SOTA_STARRED", frontier, watch_key, False),
+        ("SOTA_STARRED", frontier, admitted_key, False),
+    ):
+        seen = slugs_by_list.setdefault((origin, field), set())
+        for layer_key, layer_doc in tables.items():
+            label = f"{origin} {layer_key}.{field}"
+            refs = layer_doc.get(field, [])
+            if not isinstance(refs, list):
+                raise ValueError(f"{label} must be a list")
+            slugs = [_ref_slug(ref, label) for ref in refs]
+            if hits := sorted(set(slugs) & qfw_slugs):
+                raise ValueError(f"{label} includes quality-firewalled {hits}")
+            for slug in slugs:
+                if unique and slug in seen:
+                    raise ValueError(f"{label} has duplicate case-normalized ref {slug!r}")
+                seen.add(slug)
+
+    # An unadmitted watch must not also be admitted, graduated or an active winner anywhere
+    watched_slugs = slugs_by_list["SOTA_STARRED", watch_key]
+    settled_slugs = (
+        slugs_by_list["SOTA_STARRED", admitted_key]
+        | slugs_by_list["SOTA_STARRED", "winners"]
+        | slugs_by_list["upstream-map.toml", "winners"]
+    )
+    if overlap := sorted(watched_slugs & settled_slugs):
+        raise ValueError(f"Unadmitted watch candidates overlap admitted/active winners: {overlap}")
+    for layer_key, layer_doc in frontier.items():
+        for cand in layer_doc.get("candidates", []):
+            slug = _ref_slug(cand, f"SOTA_STARRED {layer_key}.candidates")
+            status = str(cand.get("status", "")).strip().lower()
+            if slug in watched_slugs and status.startswith(("admitted", "graduated")):
+                raise ValueError(
+                    f"Unadmitted watch candidate {slug!r} has admitted/graduated status {status!r}"
+                )
+
+    for layer_key, layer_doc in active.items():
         for w in layer_doc.get("winners", []):
-            if str(w).strip().lower() in fw_tokens or _normalize_pkg_token(str(w)) in fw_tokens:
-                raise ValueError(f"SOTA_STARRED active {layer_key} includes firewalled {w!r}")
             if _normalize_pkg_token(str(w)) == "pre-commit":
                 raise ValueError(f"SOTA_STARRED active {layer_key} includes overlapping pre-commit")
-    for layer_key, layer_doc in starred["earned_trigger_frontier_l11_to_l15"].items():
-        for cand in layer_doc.get("candidates", []):
-            slug = str(cand.get("slug", ""))
-            if slug.lower() in fw_tokens or _normalize_pkg_token(slug) in fw_tokens:
-                raise ValueError(f"SOTA_STARRED frontier {layer_key} includes firewalled {slug!r}")
 
     # Verify 100% of src/tier0_sota/**/*.py is mapped in upstream-map.toml [files.*]
     mapped_files = set(upstream_doc.get("files", {}).keys())
@@ -1225,7 +1389,8 @@ def validate_clean_sota_harness(
         "intra_layer_duplicate_winners": intra_layer_duplicate_winners,
         "cross_layer_duplicate_winners": cross_layer_duplicate_winners,
         "zero_pre_commit_overlap": True,
-        "spdx_firewall_count": len(up_fw),
+        "spdx_firewall_count": len(up_raw_fw),
+        "quality_firewall_count": len(qfw_slugs),
         "src_files_mapped_ratio": f"{len(src_py_files) - len(unmapped_src)}/{len(src_py_files)}",
         "zero_paper_winners_audit": paper_winners_audit,
     }
@@ -1667,6 +1832,12 @@ def build_manifest(
         "spdx_license_firewall": [
             {"repo": e["repo"], "license": e["license"]}
             for e in upstream["rules"]["spdx_license_firewall"]
+        ],
+        "quality_maintenance_firewall": [
+            dict(e) for e in upstream["rules"]["quality_maintenance_firewall"]
+        ],
+        "stale_pin_retirement_watch": [
+            dict(e) for e in upstream["rules"]["stale_pin_retirement_watch"]
         ],
         "safety_invariants": {
             "live_execution_enabled": False,

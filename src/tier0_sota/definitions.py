@@ -77,6 +77,19 @@ def _parse_pep440_prerelease(ver: str) -> tuple[bool, bool]:
     return True, bool(match.group("pre") or match.group("dev"))
 
 
+def _ducklake_spdx() -> str:
+    """Return `duckdb/ducklake`'s SPDX id from the starred manifest, its canonical record."""
+    starred_path = REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json"
+    starred = json.loads(starred_path.read_text(encoding="utf-8"))
+    for cand in starred["earned_trigger_frontier_l11_to_l15"]["L11"]["candidates"]:
+        if cand.get("slug") == "duckdb/ducklake":
+            spdx = cand.get("spdx")
+            if isinstance(spdx, str) and spdx.strip():
+                return spdx
+            break
+    raise ValueError(f"{starred_path.name}: L11 candidate duckdb/ducklake has no spdx")
+
+
 def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[str, Any]:
     """Mechanize ADR-0016/ADR-0024 upstream version, freshness, and license review watches."""
     ref_day = today_utc or datetime.now(UTC).date()
@@ -147,7 +160,7 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
             "layer": "L1",
             "status": "graduated_L1",
             "ducklake_format_version": "1.1",
-            "spdx_license": "MIT",
+            "spdx_license": _ducklake_spdx(),
             "duckdb_version": duckdb_ver,
             "pilot_helper": "tier0_sota.provenance:DuckLakeSnapshotLedger",
             "priority_ahead_of": "apache/iceberg-python",
@@ -512,6 +525,7 @@ def adr_governance_and_graph_sync() -> dict[str, object]:
         "corpus_sha256": adr_graph["corpus_sha256"],
         "clean_sota_harness_ok": bool(harness["ok"]),
         "spdx_firewall_count": int(harness["spdx_firewall_count"]),
+        "quality_firewall_count": int(harness["quality_firewall_count"]),
     }
 
 
@@ -1081,6 +1095,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
 
     adr_count = len(list((REPO_ROOT / "docs" / "adr").glob("ADR-*.md")))
     spdx_firewall_count = len(upstream.get("rules", {}).get("spdx_license_firewall", []))
+    quality_firewall_count = len(upstream.get("rules", {}).get("quality_maintenance_firewall", []))
 
     gepa_manifest = manifests_dir / "dspy_gepa_compiled_reflection.json"
     gepa_compiled = False
@@ -1142,6 +1157,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
         "max_concurrent_positions": max_concurrent_positions,
         "adr_count": adr_count,
         "spdx_firewall_count": spdx_firewall_count,
+        "quality_firewall_count": quality_firewall_count,
         "checked_default_packages": int(pw_audit.get("checked_default_packages") or 0),
         "unwired_lock_packages": unwired_lock_packages,
         "tca_rows_calibrated": tca_rows_calibrated,

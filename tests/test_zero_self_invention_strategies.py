@@ -137,16 +137,24 @@ def test_h123_parity_script_and_manifest_lessons_compliant() -> None:
 
 
 def test_spdx_license_firewall_excludes_pineforge_codegen() -> None:
-    """pineforge-codegen (PineForge Source License 1.2) stays firewalled & uninstalled."""
+    """pineforge-codegen stays firewalled for low adoption and Pine v6 overlap, not its license.
+
+    ADR-0064 and .test_durations bind this test name, so it predates the quality firewall.
+    """
     upstream = _load_upstream_map()
     rules = upstream["rules"]
     assert isinstance(rules, dict)
+    pineforge = "pineforge-4pass/pineforge-codegen-oss"
+    assert rules["spdx_license_firewall"] == []
     tv_fw = {
-        e["repo"]: e.get("license")
+        e["repo"]: e
         for e in rules.get("tv_ecosystem_firewall", [])
         if isinstance(e, dict) and "repo" in e
     }
-    assert tv_fw.get("pineforge-4pass/pineforge-codegen-oss") == "PineForge-Source-License-1.2"
+    assert tv_fw[pineforge]["license"] == "PineForge-Source-License-1.2"
+    quality_fw = {e["repo"]: e for e in rules["quality_maintenance_firewall"]}
+    assert quality_fw[pineforge]["category"] == "low_adoption"
+    assert quality_fw[pineforge]["decision"] == "excluded"
     assert {
         "atilaahmettaner/tradingview-mcp",
         "atilaahmettaner/tradingmcp",
@@ -171,15 +179,17 @@ def test_spdx_license_firewall_excludes_pineforge_codegen() -> None:
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
     mf_rej = {
-        e["slug"]: e.get("decision")
+        e["slug"]: e
         for e in sota_manifest.get("rejected_frontier_candidates", [])
         if isinstance(e, dict) and "slug" in e
     }
-    assert mf_rej.get("pineforge-4pass/pineforge-codegen-oss") == "excluded_spdx_firewall"
+    assert mf_rej[pineforge]["decision"] == "excluded_quality_firewall"
+    for entry in (tv_fw[pineforge], quality_fw[pineforge], mf_rej[pineforge]):
+        assert re.match(r"Low adoption\b.*10 stars.* overlap with native Pine v6", entry["reason"])
 
     for dep_file in ("pyproject.toml", "uv.lock"):
         text = (REPO_ROOT / dep_file).read_text(encoding="utf-8").lower()
-        assert "pineforge-codegen" not in text, f"Non-OSI pineforge-codegen leaked into {dep_file}"
+        assert "pineforge-codegen" not in text, f"Firewalled pineforge leaked into {dep_file}"
         assert "pinescript-mcp" not in text, f"Retired Pine runtime leaked into {dep_file}"
 
 

@@ -9,7 +9,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
+from typing import Any
 
 import pytest
 
@@ -21,15 +23,26 @@ LEGACY_PATTERN = re.compile(
     r"tier0-quant(?!-falsification)|CLEAN LIVE|sota-live-tv-harness|"
     r"sota_compounding_1000rpm_harness|RTX 4090"
 )
-# The exclusions include separate data, rule and model terms even when code is OSI.
-EXCLUDED_REPOS = {
-    "treeverse/lakeFS": "BUSL-1.1",
-    "restatedev/restate": "BUSL-1.1",
-    "Arize-ai/phoenix": "Elastic-2.0",
-    "NX-AI/tirex": "NOASSERTION",
-    "semgrep/semgrep": "NOASSERTION",
+# Archived, stale or low-adoption repos. SPDX terms are recorded for provenance only.
+QUALITY_FIREWALL_REPOS = {
     "peernagy/LOBS5": "MIT",
-    "PriorLabs/TabPFN": "Apache-2.0",
+    "pineforge-4pass/pineforge-codegen-oss": "PineForge-Source-License-1.2",
+    "minio/minio": "AGPL-3.0",
+    "tensorzero/tensorzero": "Apache-2.0",
+    "microsoft/autogen": "MIT",
+    "daytonaio/daytona": "AGPL-3.0",
+    "slsa-framework/slsa-github-generator": "Apache-2.0",
+    "slsa-framework/slsa-verifier": "Apache-2.0",
+    "AnalyzerREST/python-tradingview-ta": "MIT",
+}
+# Active repos the retired license firewall used to block; now unadmitted L11..L15 watches.
+UNBLOCKED_FRONTIER_REPOS = {
+    "semgrep/semgrep",
+    "PriorLabs/TabPFN",
+    "treeverse/lakeFS",
+    "restatedev/restate",
+    "Arize-ai/phoenix",
+    "NX-AI/tirex",
 }
 
 
@@ -118,15 +131,16 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
         )
         assert len(manifest_layers[key]["repo_artifacts"]) >= 1
 
-    up_fw_raw = upstream["rules"]["spdx_license_firewall"]
-    assert isinstance(up_fw_raw, list) and len(up_fw_raw) == 7
-    up_fw = {entry["repo"] for entry in up_fw_raw}
-    man_fw_raw = manifest["spdx_license_firewall"]
-    assert isinstance(man_fw_raw, list) and len(man_fw_raw) == 7
-    man_fw = {entry["repo"] for entry in man_fw_raw}
-    assert len(EXCLUDED_REPOS) == 7
-    assert up_fw == EXCLUDED_REPOS.keys()
-    assert man_fw == EXCLUDED_REPOS.keys()
+    rules = upstream["rules"]
+    assert rules["spdx_license_firewall"] == manifest["spdx_license_firewall"] == []
+    quality_fw = rules["quality_maintenance_firewall"]
+    assert len(quality_fw) == len({entry["repo"].lower() for entry in quality_fw}) == 9
+    assert {entry["repo"]: entry["license"] for entry in quality_fw} == QUALITY_FIREWALL_REPOS
+    assert all(re.fullmatch(r"[^\s/]+/[^\s/]+", entry["repo"]) for entry in quality_fw)
+    assert all("distributions" not in entry for entry in quality_fw)
+    assert manifest["quality_maintenance_firewall"] == quality_fw
+    assert len(rules["stale_pin_retirement_watch"]) == 5
+    assert manifest["stale_pin_retirement_watch"] == rules["stale_pin_retirement_watch"]
 
     for banned_loc_key in (
         "loc_enforcement",
@@ -354,8 +368,11 @@ def test_standalone_skills_zero_yfinance_and_zero_legacy_refs() -> None:
     assert starred["schema_version"] == "tier0.sota-starred-beyond-manifest.v1"
     assert starred["zero_self_invented_hooks"] is True
     assert list(starred["active_winners_by_layer"].keys()) == [f"L{idx}" for idx in range(11)]
-    assert len(starred["spdx_license_firewall"]) == 7
-    assert {e["repo"] for e in starred["spdx_license_firewall"]} == EXCLUDED_REPOS.keys()
+    assert starred["spdx_license_firewall"] == []
+    quality_fw = starred["quality_maintenance_firewall"]
+    assert len(quality_fw) == 9
+    assert {e["repo"] for e in quality_fw} == QUALITY_FIREWALL_REPOS.keys()
+    assert len(starred["stale_pin_retirement_watch"]) == 5
     assert list(starred["earned_trigger_frontier_l11_to_l15"].keys()) == [
         f"L{idx}" for idx in range(11, 16)
     ]
@@ -1122,7 +1139,8 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall() -> None:
     assert rep["intra_layer_duplicate_winners"] == []
     assert rep["cross_layer_duplicate_winners"] == []
     assert rep["zero_pre_commit_overlap"] is True
-    assert rep["spdx_firewall_count"] == len(EXCLUDED_REPOS)
+    assert rep["spdx_firewall_count"] == 0
+    assert rep["quality_firewall_count"] == 9
     mapped_num, mapped_den = (int(x) for x in str(rep["src_files_mapped_ratio"]).split("/"))
     assert mapped_den >= 13 and mapped_num == mapped_den
     pw_audit = rep["zero_paper_winners_audit"]
@@ -1166,6 +1184,279 @@ def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
     empty_winners_upstream["layers"]["L1"]["winners"] = []
     with pytest.raises(ValueError, match=r"\[layers\.L1\] must declare a non-empty winners list"):
         validate_clean_sota_harness(REPO_ROOT, upstream=empty_winners_upstream)
+
+    # Folded into this existing node_id so .test_durations keeps exact 0-drift bijection.
+    _assert_quality_firewall_and_reflection_controls()
+
+
+def _load_firewall_docs() -> dict[str, dict[str, Any]]:
+    upstream = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    starred = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    return {"upstream": upstream, "starred": starred}
+
+
+def _validate_docs(docs: dict[str, dict[str, Any]], lock: str | None = None) -> dict[str, Any]:
+    from scripts.sync_manifest import validate_clean_sota_harness
+
+    return validate_clean_sota_harness(
+        REPO_ROOT, upstream=docs["upstream"], starred=docs["starred"], uv_lock_text=lock
+    )
+
+
+def _assert_quality_firewall_and_reflection_controls() -> None:
+    import dspy
+    from evals.dspy_self_reflect import philosophy_convergence_metric
+    from scripts.sync_manifest import _load_adrs_with_sha
+
+    for doc, table, layer, field in (
+        ("upstream", "layers", "L1", "winners"),
+        ("upstream", "layers", "L10", "watches"),
+        ("starred", "active_winners_by_layer", "L1", "winners"),
+        ("starred", "active_winners_by_layer", "L10", "watches"),
+        ("starred", "earned_trigger_frontier_l11_to_l15", "L11", "candidates"),
+        ("starred", "earned_trigger_frontier_l11_to_l15", "L11", "unadmitted_watch_candidates"),
+        ("starred", "earned_trigger_frontier_l11_to_l15", "L11", "graduated_or_admitted_entries"),
+    ):
+        docs = _load_firewall_docs()
+        entry = {"slug": "MinIO/MinIO"} if field == "candidates" else "MinIO/MinIO"
+        docs[doc][table][layer].setdefault(field, []).append(entry)
+        with pytest.raises(ValueError, match=rf"{layer}\.{field} includes .*'minio/minio'"):
+            _validate_docs(docs)
+
+    # Refs are never parsed: a URL, suffix, note, padding or control character fails closed.
+    frontier_key, endpoint = "earned_trigger_frontier_l11_to_l15", "https://mcp.tradingview.com/mcp"
+    minio_git = "git+https://github.com/minio/minio.git@main"
+    lakefs_git = "git+https://github.com/treeverse/lakeFS.git@main"
+    bad_refs = (
+        "MinIO/MinIO (v1.0)",
+        minio_git,
+        lakefs_git,
+        "https://git\thub.com/minio/minio",
+        "minio/minio\x7f",
+        "minio/minio\n",
+        " minio/minio ",
+        "minio/minio.git",
+        "minio/..",
+        "ssh://git@github.com/minio/minio.git",
+        "minio/minio@https://example.com/x",
+        "(v1.0)",
+        "minio/minio.",
+        "",
+        None,
+    )
+    for doc, table, layer, field, refs in (
+        ("upstream", "layers", "L1", "winners", bad_refs),
+        ("upstream", "layers", "L10", "watches", (*bad_refs, endpoint)),
+        ("starred", "active_winners_by_layer", "L1", "winners", (*bad_refs, endpoint)),
+        ("starred", "active_winners_by_layer", "L10", "watches", (*bad_refs, endpoint)),
+        ("starred", frontier_key, "L11", "unadmitted_watch_candidates", (lakefs_git, endpoint)),
+        ("starred", frontier_key, "L11", "graduated_or_admitted_entries", (lakefs_git, endpoint)),
+        ("starred", frontier_key, "L11", "candidates", (lakefs_git, "minio/minio")),
+    ):
+        for ref in refs:
+            docs = _load_firewall_docs()
+            docs[doc][table][layer][field].append(ref)
+            with pytest.raises(
+                ValueError, match=rf"{layer}\.{field} (has a non-canon|entries must)"
+            ):
+                _validate_docs(docs)
+    docs = _load_firewall_docs()
+    docs["starred"][frontier_key]["L11"]["candidates"].append({"slug": lakefs_git})
+    with pytest.raises(ValueError, match=r"L11\.candidates has a non-canonical"):
+        _validate_docs(docs)
+
+    # The hosted connector is allowed only in L15, and only with its admitted status and endpoint.
+    for key, wrong in (("status", "earned_trigger_watch"), ("endpoint", "https://example.com/mcp")):
+        docs = _load_firewall_docs()
+        [hosted] = [
+            c for c in docs["starred"][frontier_key]["L15"]["candidates"] if c["slug"] == endpoint
+        ]
+        hosted[key] = wrong
+        with pytest.raises(ValueError, match="not an admitted OAuth connector"):
+            _validate_docs(docs)
+
+    # A case variant of a listed ref is a duplicate, within a layer or across layers.
+    docs = _load_firewall_docs()
+    [tabm] = [
+        c
+        for c in docs["starred"][frontier_key]["L12"]["candidates"]
+        if c["slug"] == "yandex-research/tabm"
+    ]
+    tabm["slug"] = "SODA-INRIA/TABICL"
+    with pytest.raises(ValueError, match=r"duplicate case-normalized ref 'soda-inria/tabicl'"):
+        _validate_docs(docs)
+    for field, layer, ref in (("winners", "L1", "ASTRAL-SH/UV"), ("watches", "L9", "FINOS/FDC3")):
+        docs = _load_firewall_docs()
+        docs["starred"]["active_winners_by_layer"][layer].setdefault(field, []).append(ref)
+        with pytest.raises(ValueError, match=rf"duplicate case-normalized ref '{ref.lower()}'"):
+            _validate_docs(docs)
+
+    for bad_repo in ("minio/minio.git", " minio/minio-mirror", "minio-mirror"):
+        docs = _load_firewall_docs()
+        for rows in (docs["upstream"]["rules"], docs["starred"]):
+            rows["quality_maintenance_firewall"][2]["repo"] = bad_repo
+        with pytest.raises(ValueError, match="canonical string repo|requires owner/repo slugs"):
+            _validate_docs(docs)
+
+    # A repo that a real ADR declares in `upstreams` is rejected once it is quality-firewalled.
+    docs = _load_firewall_docs()
+    docs["upstream"]["rules"]["quality_maintenance_firewall"].append(
+        {"repo": "snyk/agent-scan", "license": "Apache-2.0", "category": "archived"}
+    )
+    with pytest.raises(ValueError, match=r"quality-firewalled upstream 'snyk/agent-scan'"):
+        _load_adrs_with_sha(REPO_ROOT, upstream_cfg=docs["upstream"])
+
+    # ADR `upstreams` use the exact same canonical grammar with zero legacy exceptions.
+    docs = _load_firewall_docs()
+    docs["upstream"]["rules"]["quality_maintenance_firewall"].append(
+        {"repo": "nautechsystems/nautilus_trader", "license": "LGPL-3.0", "category": "archived"}
+    )
+    with pytest.raises(ValueError, match=r"quality-firewalled upstream .*nautilus_trader"):
+        _load_adrs_with_sha(REPO_ROOT, upstream_cfg=docs["upstream"])
+    with tempfile.TemporaryDirectory() as tmp:
+        adr_dir = pathlib.Path(tmp) / "docs" / "adr"
+        shutil.copytree(REPO_ROOT / "docs" / "adr", adr_dir)
+        adr_0001 = adr_dir / "ADR-0001.md"
+        text = adr_0001.read_text(encoding="utf-8")
+        assert text.count('upstreams: ["uv"') == 1
+        for ref in (
+            "playwright (Apache-2.0)",
+            "pinescript-mcp==0.7.7 (MIT)",
+            "git+https://github.com/minio/minio.git@main",
+            "minio/minio.",
+        ):
+            adr_0001.write_text(
+                text.replace('upstreams: ["uv"', f'upstreams: ["{ref}", "uv"'), encoding="utf-8"
+            )
+            with pytest.raises(ValueError, match=r"ADR-0001\.md\.upstreams has a non-canonical"):
+                _load_adrs_with_sha(
+                    pathlib.Path(tmp), upstream_cfg=_load_firewall_docs()["upstream"]
+                )
+
+    # An unadmitted watch candidate must not also be admitted, graduated or an active winner.
+    watched = "treeverse/lakeFS"
+    for table, layer, field, ref in (
+        ("active_winners_by_layer", "L1", "winners", watched),
+        (frontier_key, "L11", "graduated_or_admitted_entries", watched),
+    ):
+        docs = _load_firewall_docs()
+        docs["starred"][table][layer][field].append(ref)
+        with pytest.raises(ValueError, match=r"overlap admitted/active .*'treeverse/lakefs'"):
+            _validate_docs(docs)
+    docs = _load_firewall_docs()
+    [cand] = [c for c in docs["starred"][frontier_key]["L11"]["candidates"] if c["slug"] == watched]
+    for status in ("admitted_library", "Graduated", " ADMITTED_cli"):
+        cand["status"] = status
+        with pytest.raises(ValueError, match=r"'treeverse/lakefs' has admitted/graduated status"):
+            _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    package = '[[package]]\nname = "minio"\nversion = "1.0"\nsource = {{ {} }}\n'
+    # Only registry and editable sources pass, whatever the repo or package name.
+    for source in (
+        'git = "https://github.com/minio/minio.git"',
+        'git = "https://github.com/minio/minio-py.git"',
+        'url = "https://github.com/minio/minio/archive/main.tar.gz"',
+        'path = "../minio"',
+        'directory = "../minio"',
+        'git = "https://github.com/minio/minio\\u007F"',
+        'registry = "https://pypi.org/simple\\u007F"',
+        'registry = "https://pypi.org/simple\\t"',
+        'registry = "https://pypi.org/\\u200Bsimple"',
+        'registry = "https://pypi.org/simple", git = "https://github.com/minio/minio.git"',
+        'registry = ""',
+        "registry = 123",
+        "git = 123",
+        'git = ""',
+        "",
+    ):
+        with pytest.raises(ValueError, match=r"uv\.lock source of package 'minio'"):
+            _validate_docs(docs, package.format(source))
+    with pytest.raises(ValueError, match=r"uv\.lock source of package 'minio'"):
+        _validate_docs(docs, '[[package]]\nname = "minio"\nsource = "https://pypi.org/simple"\n')
+    for source in ('registry = "https://pypi.org/simple"', 'editable = "."'):
+        assert _validate_docs(docs, package.format(source))["ok"] is True
+
+    for doc in ("upstream", "starred"):
+        for key in ("quality_maintenance_firewall", "stale_pin_retirement_watch"):
+            for change, error in (("duplicate", "has duplicate repo slugs"), ("drift", "drift")):
+                docs = _load_firewall_docs()
+                rows = (docs[doc]["rules"] if doc == "upstream" else docs[doc])[key]
+                if change == "duplicate":
+                    rows.append({**rows[0], "repo": rows[0]["repo"].upper()})
+                else:
+                    rows[0]["audit_date"] = "2026-01-01"
+                with pytest.raises(ValueError, match=f"{key} {error}"):
+                    _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    entry_fw = {"repo": "example/licensed", "license": "BUSL-1.1"}
+    docs["starred"]["spdx_license_firewall"].append(entry_fw)
+    with pytest.raises(ValueError, match="SPDX firewall drift"):
+        _validate_docs(docs)
+    docs["upstream"]["rules"]["spdx_license_firewall"].append(entry_fw)
+    with pytest.raises(ValueError, match="must stay empty"):
+        _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    docs["starred"]["spdx_license_firewall"] = {}
+    with pytest.raises(ValueError, match="SPDX firewall drift"):
+        _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    minio_entry = docs["starred"]["quality_maintenance_firewall"][2]
+    assert minio_entry["repo"] == "minio/minio" and minio_entry["archived"] is True
+    minio_entry["archived"] = 1
+    with pytest.raises(ValueError, match="quality_maintenance_firewall drift"):
+        _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    first_entry = docs["upstream"]["rules"]["quality_maintenance_firewall"][0]
+    assert first_entry["license"] == "MIT"
+    first_entry["spdx"] = "MIT"
+    with pytest.raises(ValueError, match="must not set both license and spdx"):
+        _validate_docs(docs)
+
+    def score(tool: str) -> tuple[float, str]:
+        pred = dspy.Prediction(
+            lesson_summary="Observed a reliable quantitative improvement in the last run.",
+            recommended_action=f"Evaluate {tool} against the current baseline.",
+            philosophy_aligned=True,
+        )
+        return philosophy_convergence_metric(dspy.Example(philosophy_aligned=True), pred)
+
+    for tool in (
+        "semgrep",
+        "tabpfn",
+        "lakefs",
+        "restate",
+        "phoenix",
+        "tirex",
+        "minio",
+        "minio/minio-py",
+        "minio/minio.client",
+        "minio/minio.github.io",
+        "minio/minio.git-tools",
+    ):
+        value, feedback = score(tool)
+        assert value > 0 and "REJECTED" not in feedback, tool
+    for tool in (
+        "yfinance",
+        "yfinance.download",
+        "openbb.yfinance",
+        "LOBS5",
+        "minio/minio",
+        "minio/minio.",
+        "minio/minio.git",
+        "minio/minio.git.",
+        "https://github.com/minio/minio.git",
+        "https://github.com/minio/minio.git@main",
+        "microsoft/autogen",
+    ):
+        value, feedback = score(tool)
+        assert value == 0.0 and "banned/firewalled" in feedback, tool
 
 
 def test_workstation_lazy_imports_and_thread_bounds_fitness(
@@ -1224,45 +1515,64 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
 
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     """Check package licenses separately from the hosted TradingView OAuth connector."""
+    from scripts.sync_manifest import _ref_slug
+
     sota = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
-
-    permissive_osi_tokens = {
-        "MIT",
-        "Apache-2.0",
-        "BSD-2-Clause",
-        "BSD-3-Clause",
-        "ISC",
-        "MPL-2.0",
-        "NCSA",
-    }
-    weak_copyleft_tokens = {
-        "LGPL-2.1-only",
-        "LGPL-3.0-only",
-        "LGPL-3.0-or-later",
-    }
-    # Standalone loopback-only unmodified Docker observability services (ADR-0027)
-    loopback_docker_agpl_slugs = {"grafana/loki", "grafana/tempo", "grafana/pyroscope"}
-    # Reference-only GPL watch never admitted into pyproject.toml / uv.lock
-    reference_only_gpl_slugs = {"cvxgrp/cvxportfolio"}
 
     frontier_cands = [
         cand
         for layer_doc in sota["earned_trigger_frontier_l11_to_l15"].values()
         for cand in layer_doc.get("candidates", [])
     ]
-    exclusions = sota["spdx_license_firewall"]
-    assert len(exclusions) == 7
-    assert {e["repo"]: e["spdx"] for e in exclusions} == EXCLUDED_REPOS
-    assert all(e["decision"] == "excluded" for e in exclusions)
-    assert (
-        sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
-            "spdx_license_firewall_preserved_exact_7"
+    assert sota["spdx_license_firewall"] == []
+    exclusions = sota["quality_maintenance_firewall"]
+    assert len(exclusions) == 9
+    assert {e["repo"]: e["spdx"] for e in exclusions} == QUALITY_FIREWALL_REPOS
+    assert all(e["decision"] == "excluded" and "distributions" not in e for e in exclusions)
+    coverage_metrics = sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"]
+    assert coverage_metrics["spdx_license_firewall_retired_empty"] is True
+    assert coverage_metrics["quality_maintenance_firewall_exact_9"] is True
+    frontier_slugs = [
+        _ref_slug(cand, f"{layer_key}.candidates")
+        for layer_key, layer_doc in sota["earned_trigger_frontier_l11_to_l15"].items()
+        for cand in layer_doc["candidates"]
+    ]
+    assert len(frontier_cands) == len(frontier_slugs) == len(set(frontier_slugs)) == 90
+    # Active refs are canonical tokens; descriptive text lives in `winner_notes`.
+    active = sota["active_winners_by_layer"]
+    for field, expected in (("winners", 88), ("watches", 5)):
+        active_slugs = [
+            _ref_slug(ref, f"{layer_key}.{field}")
+            for layer_key, layer_doc in active.items()
+            for ref in layer_doc.get(field, [])
         ]
-        is True
-    )
-    assert len(frontier_cands) == len({cand["slug"] for cand in frontier_cands}) == 84
+        assert len(active_slugs) == len(set(active_slugs)) == expected
+    assert active["L6"]["winners"].count("open-telemetry/opentelemetry-python") == 1
+    notes = {
+        k: v for layer_doc in active.values() for k, v in layer_doc.get("winner_notes", {}).items()
+    }
+    assert len(notes) == 15 and all(isinstance(v, str) and v for v in notes.values())
+    for layer_doc in active.values():
+        assert set(layer_doc.get("winner_notes", {})) <= set(layer_doc["winners"])
+    unblocked = {_ref_slug(slug, "UNBLOCKED_FRONTIER_REPOS") for slug in UNBLOCKED_FRONTIER_REPOS}
+    found: set[str] = set()
+    admitted: set[str] = set()
+    for layer_key, layer_doc in sota["earned_trigger_frontier_l11_to_l15"].items():
+        layer_watched, layer_admitted = (
+            {_ref_slug(ref, f"{layer_key}.{field}") for ref in layer_doc[field]}
+            for field in ("unadmitted_watch_candidates", "graduated_or_admitted_entries")
+        )
+        admitted |= layer_admitted
+        for cand in layer_doc["candidates"]:
+            slug = _ref_slug(cand, f"{layer_key}.candidates")
+            if slug in unblocked:
+                assert cand["status"] == "earned_trigger_watch", (layer_key, cand)
+                assert slug in layer_watched, (layer_key, cand)
+                found.add(slug)
+    assert found == unblocked and len(unblocked) == 6
+    assert not admitted & unblocked
     endpoint = "https://mcp.tradingview.com/mcp"
     [hosted] = [c for c in frontier_cands if c["status"] == "admitted_user_oauth_connector"]
     assert hosted["slug"] == hosted["endpoint"] == endpoint
@@ -1289,57 +1599,48 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         "tradingview/fancy-canvas": "MIT",
     }
     l15 = sota["earned_trigger_frontier_l11_to_l15"]["L15"]
-    [catalog] = [c for c in l15["candidates"] if c["slug"] == "paulieb89/pinescript-mcp"]
-    assert catalog["slug"] not in l15["graduated_or_admitted_entries"]
-    assert catalog["slug"] in l15["unadmitted_watch_candidates"]
+    [catalog] = [
+        c for c in l15["candidates"] if _ref_slug(c, "L15.candidates") == "paulieb89/pinescript-mcp"
+    ]
+    catalog_slug = _ref_slug(catalog, "L15.candidates")
+    l15_admitted, l15_watched = (
+        {_ref_slug(ref, f"L15.{field}") for ref in l15[field]}
+        for field in ("graduated_or_admitted_entries", "unadmitted_watch_candidates")
+    )
+    assert catalog_slug not in l15_admitted and catalog_slug in l15_watched
     assert catalog["status"] == "reference_only_watch" and catalog["spdx"] == "MIT"
     assert "pypi" not in catalog and "pinned" not in catalog
-    assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
-        "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
-        "in OSI-verified frontier candidates"
+    assert "stablyai/orca-workflow-skills" not in frontier_slugs, (
+        "stablyai/orca-workflow-skills is deferred pending a quality review and must "
+        "not be counted in frontier candidates"
     )
     rejected_by_slug = {
         str(entry["slug"]): entry for entry in sota.get("rejected_frontier_candidates", [])
     }
     assert "stablyai/orca-workflow-skills" in rejected_by_slug
+    for slug, decision in (
+        ("openai/skills", "rejected_deprecated_upstream"),
+        (
+            "third-party-community-agy-plugin-aggregators",
+            "deferred_unverified_third_party_review",
+        ),
+    ):
+        assert rejected_by_slug[slug]["decision"] == decision
+        assert "provenance only" in str(rejected_by_slug[slug]["reason"])
     orca_skills_entry = rejected_by_slug["stablyai/orca-workflow-skills"]
     assert orca_skills_entry["spdx"] == "NOASSERTION"
-    assert orca_skills_entry["decision"] == "deferred_missing_first_party_license"
+    assert orca_skills_entry["decision"] == "deferred_pending_quality_review"
+    assert orca_skills_entry["decision"] != "admitted"
     assert "change-handoff" in str(orca_skills_entry["reason"])
     assert "repository-review" in str(orca_skills_entry["reason"])
-    assert "83 SPDX" in str(
-        sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
-            "frontier_candidates_spdx_backfilled"
-        ]
-    )
-    policy_violations: list[tuple[str, str, str]] = []
+    assert "89 SPDX" in str(coverage_metrics["frontier_candidates_spdx_backfilled"])
+    # License terms are provenance only: every package candidate records one, none is screened.
     for cand in frontier_cands:
-        if cand is hosted:
-            continue
-        slug = str(cand.get("slug", ""))
-        status = str(cand.get("status", ""))
-        spdx = str(cand.get("spdx", "")).strip()
-        tokens = [t.strip() for t in re.split(r"\s+(?:OR|AND)\s+", spdx)] if spdx else []
-        if not tokens:
-            policy_violations.append((slug, status, spdx))
-            continue
-        if status == "admitted_loopback_docker_carveout" and slug in loopback_docker_agpl_slugs:
-            allowed = permissive_osi_tokens | {"AGPL-3.0-only"}
-        elif status.startswith(("admitted", "graduated")):
-            allowed = permissive_osi_tokens
-        elif status == "earned_trigger_watch":
-            allowed = permissive_osi_tokens | weak_copyleft_tokens
-            if slug in loopback_docker_agpl_slugs:
-                allowed = allowed | {"AGPL-3.0-only"}
-        elif status.startswith("reference_only"):
-            allowed = permissive_osi_tokens | weak_copyleft_tokens
-            if slug in reference_only_gpl_slugs:
-                allowed = allowed | {"GPL-3.0-or-later"}
-        else:
-            allowed = permissive_osi_tokens
-        if any(tok not in allowed for tok in tokens):
-            policy_violations.append((slug, status, spdx))
-    assert policy_violations == [], f"Frontier SPDX/copyleft policy violations: {policy_violations}"
+        if cand is not hosted:
+            raw_spdx = cand.get("spdx")
+            assert isinstance(raw_spdx, str) and bool(raw_spdx.strip()), (
+                f"Frontier candidate missing SPDX provenance: {cand['slug']}"
+            )
 
     excluded_wrappers = sota["backtest_platform_and_dashboard_form_audit"][
         "excluded_backtest_dashboard_wrappers"
@@ -1395,14 +1696,9 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         "ORATS belongs in paid_additive_stratum1_data_rails (L4 Phase-1 data rail), not Stratum 2"
     )
     for entry in (*complements, db_rail, *stratum2_sidecars):
-        assert str(entry.get("spdx", "")).strip() in permissive_osi_tokens, (
-            f"Unexpected sidecar SPDX token: {entry}"
-        )
-
-    pyproject_lower = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
-    for unadmitted_pkg in ("quantlib", "databento", "cvxportfolio"):
-        assert unadmitted_pkg not in pyproject_lower, (
-            f"Unadmitted package {unadmitted_pkg!r} must not appear in pyproject.toml"
+        raw_spdx = entry.get("spdx")
+        assert isinstance(raw_spdx, str) and bool(raw_spdx.strip()), (
+            f"Sidecar entry missing SPDX provenance: {entry}"
         )
 
     xerj_pin = sota["active_winners_by_layer"]["L9"]["xerj_pin"]
@@ -1523,23 +1819,60 @@ def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> N
     assert compose_host_port in grafana_form_d["deployment_policy"]
 
 
+def _pep503(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _assert_direct_and_transitive_watch_graph(
+    lock: dict[str, Any], watched: dict[str, str]
+) -> None:
+    """A watched package may be locked only as another locked package's dependency."""
+    (project,) = [pkg for pkg in lock["package"] if pkg.get("source", {}).get("editable") == "."]
+    direct = {_pep503(dep["name"]) for dep in project.get("dependencies", [])}
+    for section in ("optional-dependencies", "dev-dependencies"):
+        for deps in project.get(section, {}).values():
+            direct |= {_pep503(dep["name"]) for dep in deps}
+    for name in sorted(direct & set(watched)):
+        raise AssertionError((watched[name], "a direct dependency of the project"))
+    required_by: dict[str, set[str]] = {}
+    for pkg in lock["package"]:
+        if pkg is project:
+            continue
+        deps = list(pkg.get("dependencies", []))
+        for extra_deps in pkg.get("optional-dependencies", {}).values():
+            deps += extra_deps
+        for dep in deps:
+            if _pep503(dep["name"]) != _pep503(pkg["name"]):
+                required_by.setdefault(_pep503(dep["name"]), set()).add(pkg["name"])
+    for pkg in lock["package"]:
+        name = _pep503(pkg["name"])
+        if name in watched:
+            assert required_by.get(name), (watched[name], "locked without a requiring package")
+
+
 def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None:
     """ADR-0018 §4 (CW-0018-02): an L11..L15 unadmitted watch candidate is not declared in
     pyproject.toml, and is in uv.lock only as another locked package's dependency."""
+    import copy
+
     from packaging.requirements import Requirement
+    from scripts.sync_manifest import _ref_slug
 
-    def pep503(name: str) -> str:
-        return re.sub(r"[-_.]+", "-", name).lower()
-
+    pep503 = _pep503
     starred = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
     watched: dict[str, str] = {}
     watched_extras: dict[tuple[str, str], str] = {}
-    for layer in starred["earned_trigger_frontier_l11_to_l15"].values():
-        by_slug = {cand["slug"]: cand for cand in layer.get("candidates", [])}
-        for slug in layer["unadmitted_watch_candidates"]:
+    for layer_key, layer in starred["earned_trigger_frontier_l11_to_l15"].items():
+        candidates = layer.get("candidates", [])
+        by_slug = {_ref_slug(cand, f"{layer_key}.candidates"): cand for cand in candidates}
+        assert len(by_slug) == len(candidates), f"{layer_key} has duplicate candidate slugs"
+        for ref in layer["unadmitted_watch_candidates"]:
+            slug = _ref_slug(ref, f"{layer_key}.unadmitted_watch_candidates")
             watched[pep503(slug.rsplit("/", 1)[-1])] = slug
+            for dist in by_slug.get(slug, {}).get("distributions", []):
+                watched[pep503(dist)] = slug
             alias = str(by_slug.get(slug, {}).get("alias", ""))
             if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?", alias):
                 req = Requirement(alias)
@@ -1548,6 +1881,15 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
                 else:
                     watched[pep503(req.name)] = slug
     assert "treeverse/dvc" in watched.values()
+    assert {
+        "lakefs-sdk",
+        "arize-phoenix",
+        "arize-phoenix-evals",
+        "restate-sdk",
+        "tirex-ts",
+        "tabpfn",
+        "semgrep",
+    } <= set(watched)
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     specs = list(pyproject["project"]["dependencies"])
@@ -1561,27 +1903,30 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         assert name not in watched, (watched.get(name), spec)
         for extra in req.extras:
             assert (name, extra) not in watched_extras, (watched_extras.get((name, extra)), spec)
+    declared = {pep503(Requirement(spec).name) for spec in specs}
+    assert "polars" in declared
+    unadmitted = {"quantlib", "databento", "cvxportfolio"}
+    assert not declared & unadmitted
 
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
-    (project,) = [pkg for pkg in lock["package"] if pkg.get("source", {}).get("editable") == "."]
-    direct = {pep503(dep["name"]) for dep in project.get("dependencies", [])}
-    for section in ("optional-dependencies", "dev-dependencies"):
-        for deps in project.get(section, {}).values():
-            direct |= {pep503(dep["name"]) for dep in deps}
-    required_by: dict[str, set[str]] = {}
-    for pkg in lock["package"]:
-        if pkg is project:
-            continue
-        deps = list(pkg.get("dependencies", []))
-        for extra_deps in pkg.get("optional-dependencies", {}).values():
-            deps += extra_deps
-        for dep in deps:
-            required_by.setdefault(pep503(dep["name"]), set()).add(pkg["name"])
-    for pkg in lock["package"]:
-        name = pep503(pkg["name"])
-        if name in watched:
-            assert name not in direct, (watched[name], "a direct dependency of the project")
-            assert required_by.get(name), (watched[name], "locked without a requiring package")
+    graph_watched = watched | {name: name for name in unadmitted}
+    _assert_direct_and_transitive_watch_graph(lock, graph_watched)
+
+    # Negative controls: a direct dependency fails in every section, and so does an orphan package.
+    for name in sorted(unadmitted):
+        for section in ("dependencies", "optional-dependencies", "dev-dependencies"):
+            mutated = copy.deepcopy(lock)
+            [project] = [p for p in mutated["package"] if p["source"].get("editable") == "."]
+            if section == "dependencies":
+                project[section].append({"name": name})
+            else:
+                project.setdefault(section, {})["negative-control"] = [{"name": name}]
+            with pytest.raises(AssertionError, match=rf"{name}.*a direct dependency"):
+                _assert_direct_and_transitive_watch_graph(mutated, graph_watched)
+        mutated = copy.deepcopy(lock)
+        mutated["package"].append({"name": name, "version": "1.0"})
+        with pytest.raises(AssertionError, match=rf"{name}.*locked without a requiring package"):
+            _assert_direct_and_transitive_watch_graph(mutated, graph_watched)
 
 
 _ADR_CANONICAL_EVIDENCE_HEADER = (

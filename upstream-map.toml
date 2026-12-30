@@ -77,24 +77,39 @@ banned_packages = [
   "sktime",
   "zipline",
 ]
-spdx_license_firewall = [
-  { repo = "treeverse/lakeFS", license = "BSL-1.1", reason = "Non-OSI source-available license" },
-  { repo = "restatedev/restate", license = "BSL-1.1", reason = "Non-OSI source-available license" },
-  { repo = "Arize-ai/phoenix", license = "ELv2", reason = "Non-OSI Elastic License 2.0" },
-  { repo = "NX-AI/tirex", license = "custom", reason = "Non-OSI custom research license" },
-  { repo = "semgrep/semgrep", license = "Semgrep-Rules-v1.0-Non-OSI", reason = "Non-OSI Semgrep Rules License v1.0 and proprietary cross-file SAST (use opengrep LGPL-2.1 or CodeQL + ast-grep)" },
-  { repo = "peernagy/LOBS5", license = "NOASSERTION", reason = "No root OSI LICENSE (all-rights-reserved) and commercial LOBSTER data dependency (use microsoft/MarS MIT)" },
-  { repo = "PriorLabs/TabPFN", license = "Non-Commercial-Weights", reason = "Apache-2.0 code but non-commercial pretrained weights v2.5/v3 (use soda-inria/tabicl TabICLv2 BSD-3-Clause)" },
+# Retired and kept empty (verify_grand_reset.ps1 checks the key): license terms are provenance only.
+spdx_license_firewall = []
+# Fail-closed on quality and maintenance only: archived, stale or low-adoption upstreams.
+# Enforcement matches exact lowercase `owner/repo` slugs only. It never guesses distribution names,
+# so PyPI `minio` and its active minio/minio-py repo stay allowed next to the archived minio/minio.
+quality_maintenance_firewall = [
+  { repo = "peernagy/LOBS5", license = "MIT", category = "stale", decision = "excluded", stars = 36, last_commit_or_push = "2024-04-02", latest_release = "none", archived = false, audit_date = "2026-12-30", reason = "Stale: last default-branch commit 2024-04-02 (>2.7y), 36 stars, 0 releases. MIT code and separate LOBSTER data terms are noted for provenance only." },
+  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", category = "low_adoption", decision = "excluded", stars = 10, last_commit_or_push = "2026-12-30", latest_release = "v2.0.2", archived = false, audit_date = "2026-12-30", reason = "Low adoption: 10 stars and overlap with native Pine v6. PineForge Source License 1.2 is noted for provenance only." },
+  { repo = "minio/minio", license = "AGPL-3.0", category = "archived", decision = "excluded", stars = 61297, last_commit_or_push = "2026-04-24", latest_release = "RELEASE.2025-10-15T17-29-55Z", archived = true, audit_date = "2026-12-30", reason = "Archived upstream (isArchived=true)." },
+  { repo = "tensorzero/tensorzero", license = "Apache-2.0", category = "archived", decision = "excluded", stars = 11705, last_commit_or_push = "2026-06-11", latest_release = "2026.6.0", archived = true, audit_date = "2026-12-30", reason = "Archived upstream (isArchived=true)." },
+  { repo = "microsoft/autogen", license = "MIT", repo_license_detected = "CC-BY-4.0", category = "archived", decision = "excluded", stars = 62040, last_commit_or_push = "2026-11-12", latest_release = "python-v0.7.5", archived = true, audit_date = "2026-12-30", reason = "Archived upstream (isArchived=true). The code is MIT (LICENSE-CODE) and the docs are CC-BY-4.0 (LICENSE, which GitHub detects). Both are noted for provenance only." },
+  { repo = "daytonaio/daytona", license = "AGPL-3.0", repo_license_detected = "NONE", category = "archived", decision = "excluded", stars = 71030, last_commit_or_push = "2026-12-30", latest_release = "v0.190.0", archived = true, audit_date = "2026-12-30", reason = "Archived upstream (isArchived=true). Release v0.190.0 is AGPL-3.0. The current tree has no LICENSE file, so GitHub detects none. Both are noted for provenance only." },
+  { repo = "slsa-framework/slsa-github-generator", license = "Apache-2.0", category = "archived", decision = "excluded", stars = 608, last_commit_or_push = "2026-12-02", latest_release = "v2.1.0", archived = true, audit_date = "2026-12-30", reason = "Archived upstream (isArchived=true)." },
+  { repo = "slsa-framework/slsa-verifier", license = "Apache-2.0", category = "archived", decision = "excluded", stars = 350, last_commit_or_push = "2026-12-02", latest_release = "v2.7.1", archived = true, audit_date = "2026-12-30", reason = "Archived upstream (isArchived=true). Its successor slsa-framework/verifier stays on the L15 watch list." },
+  { repo = "AnalyzerREST/python-tradingview-ta", license = "MIT", category = "archived", decision = "excluded", stars = 1268, last_commit_or_push = "2024-03-23", latest_release = "v3.3.0", archived = true, audit_date = "2026-12-30", reason = "Archived upstream (isArchived=true). Unofficial TradingView scanner scraper." },
+]
+# Grandfathered pre-2026-12-30 active pins pending dedicated migration PRs (unarchived or slug-cleanup; not admitted as new winners). New/unadmitted candidates must clear quality_maintenance_firewall.
+stale_pin_retirement_watch = [
+  { repo = "nkaz001/hftbacktest", layer = "L3", status = "stale", admission_basis = "grandfathered_pre_directive_pin", stars = 5294, last_commit = "2025-12-23", latest_release = "rust-v0.9.4", latest_release_date = "2025-12-10", audit_date = "2026-12-30", action = "Last commit >372d old. Retire or consolidate into nautilus_trader." },
+  { repo = "mortada/fredapi", layer = "L1", status = "stale", admission_basis = "grandfathered_pre_directive_pin", stars = 1730, last_commit = "2026-01-28", latest_release = "v0.5.2", latest_release_date = "2024-05-05", audit_date = "2026-12-30", action = "Release 2.6y old, last commit 11m old. Replace via OpenBB FRED or direct httpx2." },
+  { repo = "jerry-git/pytest-split", layer = "L7", status = "stale_watch", admission_basis = "grandfathered_pre_directive_pin", stars = 330, last_commit = "2026-02-03", latest_release = "0.11.0", latest_release_date = "2026-02-03", audit_date = "2026-12-30", action = "Release and last commit 11m old. Evaluate native pytest-xdist sharding." },
+  { repo = "WecoAI/aideml", layer = "L8", status = "release_stale_watch", admission_basis = "grandfathered_pre_directive_pin", stars = 1673, last_commit = "2026-11-21", latest_release = "v0.2.2", latest_release_date = "2025-11-05", audit_date = "2026-12-30", action = "Release 13m old. Check maintenance activity before expanding use." },
+  { repo = "skillevaluator", layer = "L8", status = "unverified_slug", admission_basis = "grandfathered_pre_directive_pin", audit_date = "2026-12-30", action = "The bare slug does not resolve. Confirm NVIDIA/SkillEvaluator (recorded in UPSTREAM_SKILLS_LOCK.json) as the canonical upstream or remove the stale winner entry." },
 ]
 tv_ecosystem_firewall = [
   { repo = "tradingview/charting_library", license = "Proprietary-Commercial", reason = "Proprietary TradingView Advanced Charts license (non-OSI; examples repo MIT glue only); use tradingview/lightweight-charts Apache-2.0" },
-  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Non-OSI source-available Pine v6 transpiler banning commercial/fund/prop-firm use" },
+  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Low adoption (10 stars) and overlap with native Pine v6; license noted for provenance only" },
   { repo = "daviddme/TradingView-Unified-MCP", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo with undocumented TradingView scraping" },
   { repo = "FerroxLabs/tvcontrol", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo using banned CDP browser control" },
   { repo = "LuxAlgo/PineTS", license = "AGPL-3.0", reason = "AGPL-3.0 network-viral runtime overlapping NautilusTrader v2 and lightweight-charts" },
   { repo = "TreborNamor/TradingView-Machine-Learning-GUI", license = "MIT", reason = "Unofficial TradingView WebSocket scraping and banned ta-lib dependency; use alpacahq/alpaca-py + ml4t-engineer" },
-  { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Non-standard Modified MIT attribution license fails strict SPDX OSI gate" },
-  { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "GitHub reports NOASSERTION license (fails strict SPDX OSI firewall) and unpublished on PyPI/npm" },
+  { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Unofficial third-party extension overlapping official Pine v6 tooling (Modified-MIT non-standard license noted for provenance only)" },
+  { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "Unpublished on PyPI/npm and lacks active verified packaging (GitHub NOASSERTION license noted for provenance only)" },
   { repo = "tradingview-pine-seeds/docs", license = "Platform-ToU-Deprecated", reason = "Suspended by TradingView for new repos and EOD daily-only; unsuitable for 24/5 intraday extreme movers" },
   { repo = "brian-the-dev/python-tradingview-ta", license = "MIT", reason = "Unofficial TradingView scanner scraping violating ToU; use alpacahq/alpaca-py" },
   { repo = "shner-elmo/TradingView-Screener", license = "MIT", reason = "Unofficial TradingView scanner API scraping violating ToU; use alpacahq/alpaca-py" },
@@ -108,7 +123,7 @@ tv_ecosystem_firewall = [
   { repo = "PyneSys/pynecore", license = "Apache-2.0", reason = "Proprietary cloud compiler dependency and overlap with the NautilusTrader single-engine contract" },
   { repo = "pricealerts.tradingview.com", license = "Platform-ToU", reason = "No private cookie-authenticated alert mutation or webhook-to-order relay" },
   { repo = "louisnw01/lightweight-charts-python", license = "MIT", reason = "Desktop WebView/PyQt wrapper overlapping hosted L10 FINOS/OpenBB + tradingview/lightweight-charts v5" },
-  { repo = "proprietary-tv-webhook-relays", license = "Proprietary-SaaS", reason = "External cloud relays (TradersPost/3Commas/CrossTrade/PickMyTrade/Autoview) violate SPDX OSI, loopback-only & semi_auto_confirmed=false" },
+  { repo = "proprietary-tv-webhook-relays", license = "Proprietary-SaaS", reason = "External cloud relays (TradersPost/3Commas/CrossTrade/PickMyTrade/Autoview) violate loopback-only & semi_auto_confirmed=false (Proprietary-SaaS license noted for provenance only)" },
 ]
 pr_review_ecosystem_firewall = [
   { repo = "The-PR-Agent/pr-agent", sha = "4cde855327df6ae430543c3a4f69e126844d9325", license = "MIT", reason = "Hard-pins forbidden litellm==1.110.1 and langfuse==4.18.0" },
@@ -125,7 +140,8 @@ forbidden_live_ports = [4001, 7496, 8798, 8796]
 forbidden_live_hosts = ["api.alpaca.markets"]
 allowed_paper_venues = ["IBKR_PAPER_4002", "ALPACA_PAPER_1000", "ALPACA_PAPER_200"]
 # Zero Self-Invention is strictly enforced via real upstream gates only:
-# ast-grep rules, uv.lock single-winner + banned-package & SPDX OSI firewalls,
+# ast-grep rules, uv.lock single-winner + banned-package & quality/maintenance firewalls
+# (SPDX transparency only),
 # deptry, ruff, ty, prek, zizmor, trivy, gitleaks, Z3 SMT proofs, exact risk.py SHA-256,
 # and live_execution_enabled = False (zero arbitrary LOC caps).
 
@@ -136,7 +152,7 @@ standards = [
   "ISO/IEC/IEEE 42010:2022 (architecture rationale & viewpoints)",
   "Evolutionary Architecture Fitness Functions",
   "PEP 735 (uv.lock default-groups)",
-  "SPDX OSI License Firewall",
+  "Quality & Active-Maintenance Repo Firewall (SPDX Transparency Only)",
   "AFML/ML4T Causal Statistical Falsification",
   "Conventional Commits",
 ]
@@ -218,8 +234,8 @@ rejected_overlaps = ["streamlit", "dash", "gradio", "nicegui", "custom-react-blo
 [layers.L11]
 name = "High-Volume Data Lake, Multimodal Filings, Versioning & SQL Lint (Earned-Trigger Frontier Watches)"
 winners = []
-watches = ["vortex-data/vortex", "apache/iceberg-python", "treeverse/dvc", "lancedb/lancedb", "dlt-hub/dlt"]
-rejected_overlaps = ["treeverse/lakeFS"]
+watches = ["vortex-data/vortex", "apache/iceberg-python", "treeverse/dvc", "lancedb/lancedb", "dlt-hub/dlt", "treeverse/lakeFS"]
+rejected_overlaps = []
 
 [files."src/tier0_sota/__init__.py"]
 how = "install"

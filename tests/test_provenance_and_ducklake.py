@@ -437,7 +437,7 @@ def test_ducklake_l11_watch_admission_and_l10_perspective_hygiene() -> None:
     assert "duckdb/ducklake" not in l11["unadmitted_watch_candidates"]
     assert "duckdb/ducklake" in sota["active_winners_by_layer"]["L1"]["winners"]
     dl_cand = next(c for c in l11["candidates"] if c["slug"] == "duckdb/ducklake")
-    assert dl_cand["spdx"] == "MIT"
+    assert isinstance(dl_cand["spdx"], str) and bool(dl_cand["spdx"].strip())
     assert dl_cand["owner"] == "DuckDB Foundation"
     assert dl_cand["status"] == "graduated"
     assert dl_cand["graduated_to"] == "L1"
@@ -472,7 +472,7 @@ def test_ducklake_l11_watch_admission_and_l10_perspective_hygiene() -> None:
     watches = defs_mod._evaluate_upstream_watch_triggers(today_utc=date(2026, 12, 10))
     dl_watch = watches["ducklake_l11_pilot"]
     assert dl_watch["upstream"] == "duckdb/ducklake"
-    assert dl_watch["spdx_license"] == "MIT"
+    assert dl_watch["spdx_license"] == dl_cand["spdx"]
     assert dl_watch["review_due"] is False
     watches_due = defs_mod._evaluate_upstream_watch_triggers(today_utc=date(2027, 3, 5))
     assert watches_due["ducklake_l11_pilot"]["review_due"] is True
