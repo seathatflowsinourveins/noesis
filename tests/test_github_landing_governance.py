@@ -4938,7 +4938,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-27T19:38:40Z",
+        "measured_at": "2026-12-30T16:35:25Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6099,6 +6099,34 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "by_shape_parity"
             ),
             "tests/test_tv_publisher_integration.py::test_publisher_has_no_decision11_intake",
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_disables_"
+                "retries_and_binds_timeout"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[data-no-session]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[data-request-not-callable]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[trading-no-session]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[trading-request-not-callable]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_live_clients_silent_loopback_server_"
+                "times_out_within_10s"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_live_clients_stalled_request_fails_"
+                "closed_without_retry_fake_session"
+            ),
             (
                 "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan"
                 "_enforces_key_and_endpoint_isolation"
@@ -10568,14 +10596,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
+            " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "3a93bdad5235a2e926298c39c2dd7e03669f050ca5398fa0bb8da998f14e6e78",
-        "delta_pairs_sha256": "057faebb68d2361c8d550a17ad2545fee17da06ba87c9626e16fcdcd5ec8474b",
+        "junit_xml_sha256": "47cc44a85a593843f968bc8f09f557fb1f742bef6e15cfff33b6e1ff9c02b4fb",
+        "delta_pairs_sha256": "b08abcc9a52e329c95b92126905bc186baa46d61c0614eeab9862ce523a69816",
     },
-    "pair_count": 10933,
-    "pairs_sha256": "3000cf52ab2850d554860754cf7b0356293c9d77118dad0b5c7fc2b35a4cdfd4",
-    "provenance_sha256": "068fb85e21e5c93a447e9cc99ec554e743b2fe9c6d6c71c70b6e1d8c888c1d0a",
+    "pair_count": 10940,
+    "pairs_sha256": "9c5c2ba7a8f34e3164f6f0123e62471473391bcfd80b09a1eaf3d9f41479b572",
+    "provenance_sha256": "955cb1794da3294a51b599578b45e0da333de8c60c9cc8577c56d38703fbbddd",
 }
 
 
