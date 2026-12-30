@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T16:52:01Z",
+        "measured_at": "2026-12-30T16:59:33Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6091,8 +6091,36 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "by_shape_parity"
             ),
             "tests/test_tv_publisher_integration.py::test_publisher_has_no_decision11_intake",
-            ("tests/test_w12_overfit_and_river_clock1.py::test_date_contract_violations_raise"),
-            ("tests/test_w12_overfit_and_river_clock1.py::test_discovery_adwin_checks_every_bar"),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_disables_"
+                "retries_and_binds_timeout"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[data-no-session]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[data-request-not-callable]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[trading-no-session]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[trading-request-not-callable]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_live_clients_silent_loopback_server_"
+                "times_out_within_10s"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_live_clients_stalled_request_fails_"
+                "closed_without_retry_fake_session"
+            ),
+            "tests/test_w12_overfit_and_river_clock1.py::test_date_contract_violations_raise",
+            "tests/test_w12_overfit_and_river_clock1.py::test_discovery_adwin_checks_every_bar",
             (
                 "tests/test_w12_overfit_and_river_clock1.py::test_pbo_aligns_on_dates_in_every_"
                 "form_and_keeps_the_positional_path"
@@ -10579,16 +10607,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
+            " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml"
             " tests/test_w12_overfit_and_river_clock1.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "977269647a0457945703025d94c0a01c1fa961c57f4162c0b9c0d508ea802d0a",
-        "delta_pairs_sha256": "1ce3708efbbf151420afa43d5660b826865b8e6c55731c06547bac8b4c3316ba",
+        "junit_xml_sha256": "972a606ec980c41b77171ed0385c845e840b925a6ae0833be95aae01a973d509",
+        "delta_pairs_sha256": "3d7b9929ec20deae0d757049969ea30205f74eb8f38a5fc199bab466e3c34fe9",
     },
-    "pair_count": 10939,
-    "pairs_sha256": "a1db27714a4dc860e68bcc448b13b08803b8a9ceb211804ddf1306a6ac6e4cc3",
-    "provenance_sha256": "6ea19bc266c9bcfe08a1c7c475dbaba043234936629a330fc032df0ea3f5e6f2",
+    "pair_count": 10946,
+    "pairs_sha256": "4b9be5b447eb594aede36547debe2bfc2358cd7de22b40515b695bf6e8c0ec53",
+    "provenance_sha256": "e1f7abd66475e02a1dbba8edd937420918ee4f06c4d1b478ac03e3d4fa6a6159",
 }
 
 
