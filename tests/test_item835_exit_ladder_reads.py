@@ -5562,6 +5562,9 @@ _LADDER_STATE_CARRIED = (
     "exit_claim_retired",
     "exit_claim_timestamps",
     "exit_claim_replenishments",
+    "exit_inventory_ceiling",
+    "exit_ceiling_at",
+    "exit_acknowledged_rungs",
     "ended_order_reads",
     "ended_reads_session",
 )
