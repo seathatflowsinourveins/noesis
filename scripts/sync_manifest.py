@@ -1197,25 +1197,37 @@ def validate_clean_sota_harness(
             f"upstream={up_raw_fw!r} starred={st_raw_fw!r}"
         )
 
-    # Allow only registry and editable sources. A git, url, path or directory source could pull in
-    # a firewalled repo under any package name, so reject the kind instead of reading its URL.
-    for pkg in lock_doc.get("package", []):
-        if not isinstance(pkg, dict) or "source" not in pkg:
-            continue
-        source = pkg["source"]
+    # Enforce exactly one clean registry or editable source on every package record and on every
+    # explicit nested source declaration anywhere in uv.lock (zero URL parsing).
+    def _check_lock_source(label: str, source: Any) -> None:
         if (
             not isinstance(source, dict)
-            or not source
+            or len(source) != 1
             or not set(source) <= {"registry", "editable"}
-            or not all(
-                isinstance(v, str) and re.fullmatch(r"[!-~]+", v)  # printable ASCII, no spaces
-                for v in source.values()
-            )
+            or not all(isinstance(v, str) and re.fullmatch(r"[!-~]+", v) for v in source.values())
         ):
             raise ValueError(
-                f"uv.lock source of package {pkg.get('name')!r} must be a clean registry or "
+                f"uv.lock source of {label} must contain exactly one clean registry or "
                 f"editable string: {source!r}"
             )
+
+    def _walk_lock_sources(obj: Any, path: str) -> None:
+        if isinstance(obj, dict):
+            if "source" in obj:
+                _check_lock_source(path, obj["source"])
+            for key, val in obj.items():
+                _walk_lock_sources(val, f"{path}.{key}")
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk_lock_sources(item, f"{path}[{idx}]")
+
+    for pkg in lock_doc.get("package", []):
+        if not isinstance(pkg, dict) or "source" not in pkg:
+            raise ValueError(
+                f"uv.lock package {pkg.get('name') if isinstance(pkg, dict) else pkg!r} "
+                "must declare a source table"
+            )
+    _walk_lock_sources(lock_doc, "uv.lock")
 
     forbidden_tokens = _build_forbidden_upstream_tokens(upstream_doc)
     lock_pkgs = {
@@ -1305,10 +1317,14 @@ def validate_clean_sota_harness(
     # Compare JSON text, not Python values: `True == 1` would hide a type drift
     if json.dumps(up_qfw_map, sort_keys=True) != json.dumps(st_qfw_map, sort_keys=True):
         raise ValueError(f"{qfw_key} drift between upstream-map.toml and SOTA_STARRED")
-    up_stale = list(_index_unique_repos(rules_doc, stale_key).values())
-    st_stale = list(_index_unique_repos(starred, stale_key).values())
+    up_stale_by_slug = _index_unique_repos(rules_doc, stale_key)
+    st_stale_by_slug = _index_unique_repos(starred, stale_key)
+    up_stale = list(up_stale_by_slug.values())
+    st_stale = list(st_stale_by_slug.values())
     if json.dumps(up_stale, sort_keys=True) != json.dumps(st_stale, sort_keys=True):
         raise ValueError(f"{stale_key} drift between upstream-map.toml and SOTA_STARRED")
+    if qfw_stale_overlap := sorted(set(up_qfw) & set(up_stale_by_slug)):
+        raise ValueError(f"{stale_key} overlaps {qfw_key}: {qfw_stale_overlap}")
 
     active, frontier = (
         starred["active_winners_by_layer"],
@@ -1316,15 +1332,16 @@ def validate_clean_sota_harness(
     )
     watch_key, admitted_key = "unadmitted_watch_candidates", "graduated_or_admitted_entries"
     slugs_by_list: dict[tuple[str, str], set[str]] = {}
-    for origin, tables, field, unique in (
-        ("upstream-map.toml", layers_table, "winners", False),
-        ("upstream-map.toml", layers_table, "watches", False),
-        ("upstream-map.toml", layers_table, "candidates", False),
-        ("SOTA_STARRED", active, "winners", True),
-        ("SOTA_STARRED", active, "watches", True),
-        ("SOTA_STARRED", frontier, "candidates", True),
-        ("SOTA_STARRED", frontier, watch_key, False),
-        ("SOTA_STARRED", frontier, admitted_key, False),
+    layer_slugs: dict[tuple[str, str], set[str]] = {}
+    for origin, tables, field in (
+        ("upstream-map.toml", layers_table, "winners"),
+        ("upstream-map.toml", layers_table, "watches"),
+        ("upstream-map.toml", layers_table, "candidates"),
+        ("SOTA_STARRED", active, "winners"),
+        ("SOTA_STARRED", active, "watches"),
+        ("SOTA_STARRED", frontier, "candidates"),
+        ("SOTA_STARRED", frontier, watch_key),
+        ("SOTA_STARRED", frontier, admitted_key),
     ):
         seen = slugs_by_list.setdefault((origin, field), set())
         for layer_key, layer_doc in tables.items():
@@ -1336,26 +1353,71 @@ def validate_clean_sota_harness(
             if hits := sorted(set(slugs) & qfw_slugs):
                 raise ValueError(f"{label} includes quality-firewalled {hits}")
             for slug in slugs:
-                if unique and slug in seen:
+                if slug in seen:
                     raise ValueError(f"{label} has duplicate case-normalized ref {slug!r}")
                 seen.add(slug)
+            if origin == "SOTA_STARRED" and tables is frontier:
+                layer_slugs[layer_key, field] = set(slugs)
 
-    # An unadmitted watch must not also be admitted, graduated or an active winner anywhere
+    # An unadmitted watch must not also be admitted, graduated or an active winner anywhere,
+    # and every frontier candidate's status must agree with its list membership in both directions.
     watched_slugs = slugs_by_list["SOTA_STARRED", watch_key]
+    admitted_slugs = slugs_by_list["SOTA_STARRED", admitted_key]
     settled_slugs = (
-        slugs_by_list["SOTA_STARRED", admitted_key]
+        admitted_slugs
         | slugs_by_list["SOTA_STARRED", "winners"]
         | slugs_by_list["upstream-map.toml", "winners"]
     )
     if overlap := sorted(watched_slugs & settled_slugs):
         raise ValueError(f"Unadmitted watch candidates overlap admitted/active winners: {overlap}")
+    watch_statuses = {"earned_trigger_watch", "not_applicable_no_owned_rust"}
     for layer_key, layer_doc in frontier.items():
+        layer_watched = layer_slugs[layer_key, watch_key]
+        layer_admitted = layer_slugs[layer_key, admitted_key]
+        layer_cands = layer_slugs[layer_key, "candidates"]
+        if orphans := sorted((layer_watched | layer_admitted) - layer_cands):
+            raise ValueError(
+                f"SOTA_STARRED {layer_key} watch/admitted entries missing candidate record: "
+                f"{orphans}"
+            )
         for cand in layer_doc.get("candidates", []):
             slug = _ref_slug(cand, f"SOTA_STARRED {layer_key}.candidates")
             status = str(cand.get("status", "")).strip().lower()
-            if slug in watched_slugs and status.startswith(("admitted", "graduated")):
+            is_admitted = status.startswith(("admitted", "graduated"))
+            is_watch = status in watch_statuses or status.startswith("reference_only")
+            is_retired = status == "retired_superseded"
+            if is_admitted:
+                if slug in watched_slugs:
+                    raise ValueError(
+                        f"Unadmitted watch candidate {slug!r} has admitted/graduated status "
+                        f"{status!r}"
+                    )
+                if slug not in layer_admitted:
+                    raise ValueError(
+                        f"Candidate {slug!r} has admitted/graduated status {status!r} but is "
+                        f"missing from SOTA_STARRED {layer_key}.{admitted_key}"
+                    )
+            elif is_watch:
+                if slug in admitted_slugs:
+                    raise ValueError(
+                        f"Candidate {slug!r} has watch status {status!r} but appears in "
+                        f"{admitted_key}"
+                    )
+                if slug not in layer_watched:
+                    raise ValueError(
+                        f"Candidate {slug!r} has watch status {status!r} but is missing from "
+                        f"SOTA_STARRED {layer_key}.{watch_key}"
+                    )
+            elif is_retired:
+                if slug in watched_slugs or slug in admitted_slugs:
+                    raise ValueError(
+                        f"Retired candidate {slug!r} must not appear in {watch_key} or "
+                        f"{admitted_key}"
+                    )
+            else:
                 raise ValueError(
-                    f"Unadmitted watch candidate {slug!r} has admitted/graduated status {status!r}"
+                    f"SOTA_STARRED {layer_key}.candidates entry {slug!r} has unrecognized "
+                    f"status {status!r}"
                 )
 
     for layer_key, layer_doc in active.items():

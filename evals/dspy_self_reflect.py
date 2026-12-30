@@ -171,7 +171,7 @@ _BANNED_OR_FIREWALLED_TOKENS: tuple[str, ...] = (
 # A dot next to a bare package is no such boundary: `yfinance.download` is still yfinance.
 _BANNED_OR_FIREWALLED_RE = re.compile(
     "|".join(
-        rf"(?<![a-z0-9_.-]){re.escape(tok)}(?![a-z0-9_-]|\.(?!git(?![a-z0-9_-]))[a-z0-9_-])"
+        rf"(?<![a-z0-9_.-]){re.escape(tok)}(?![a-z0-9_-]|\.(?!git(?![a-z0-9_-]|\.[a-z0-9_-]))[a-z0-9_-])"
         if "/" in tok
         else rf"(?<![a-z0-9_-]){re.escape(tok)}(?![a-z0-9_-])"
         for tok in _BANNED_OR_FIREWALLED_TOKENS

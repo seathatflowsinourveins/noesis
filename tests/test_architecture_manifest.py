@@ -1335,6 +1335,54 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
                     pathlib.Path(tmp), upstream_cfg=_load_firewall_docs()["upstream"]
                 )
 
+    # Bidirectional frontier status/list agreement & zero duplicate case-normalized refs.
+    for layer_key, field, ref in (
+        ("L12", "unadmitted_watch_candidates", "SODA-INRIA/TABICL"),
+        ("L11", "graduated_or_admitted_entries", "DUCKDB/DUCKLAKE"),
+    ):
+        docs = _load_firewall_docs()
+        docs["starred"][frontier_key][layer_key][field].append(ref)
+        with pytest.raises(ValueError, match=rf"duplicate case-normalized ref '{ref.lower()}'"):
+            _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    docs["starred"][frontier_key]["L12"]["unadmitted_watch_candidates"].remove("soda-inria/tabicl")
+    docs["starred"][frontier_key]["L12"]["graduated_or_admitted_entries"].append(
+        "soda-inria/tabicl"
+    )
+    with pytest.raises(ValueError, match=r"'soda-inria/tabicl' has watch status"):
+        _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    docs["starred"][frontier_key]["L11"]["graduated_or_admitted_entries"].remove("duckdb/ducklake")
+    with pytest.raises(ValueError, match=r"'duckdb/ducklake' has admitted/graduated status"):
+        _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    docs["starred"][frontier_key]["L11"]["graduated_or_admitted_entries"].append("orphan/missing")
+    with pytest.raises(ValueError, match=r"missing candidate record.*'orphan/missing'"):
+        _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    [harbor] = [
+        c
+        for c in docs["starred"][frontier_key]["L15"]["candidates"]
+        if c["slug"] == "harbor-framework/harbor"
+    ]
+    docs["starred"][frontier_key]["L15"]["unadmitted_watch_candidates"].append(harbor["slug"])
+    with pytest.raises(ValueError, match=r"Retired candidate 'harbor-framework/harbor'"):
+        _validate_docs(docs)
+
+    docs = _load_firewall_docs()
+    [tabicl] = [
+        c
+        for c in docs["starred"][frontier_key]["L12"]["candidates"]
+        if c["slug"] == "soda-inria/tabicl"
+    ]
+    tabicl["status"] = "mystery_status"
+    with pytest.raises(ValueError, match=r"unrecognized status 'mystery_status'"):
+        _validate_docs(docs)
+
     # An unadmitted watch candidate must not also be admitted, graduated or an active winner.
     watched = "treeverse/lakeFS"
     for table, layer, field, ref in (
@@ -1354,7 +1402,7 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
 
     docs = _load_firewall_docs()
     package = '[[package]]\nname = "minio"\nversion = "1.0"\nsource = {{ {} }}\n'
-    # Only registry and editable sources pass, whatever the repo or package name.
+    # Exactly one clean registry or editable source passes, top-level or nested.
     for source in (
         'git = "https://github.com/minio/minio.git"',
         'git = "https://github.com/minio/minio-py.git"',
@@ -1366,18 +1414,53 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         'registry = "https://pypi.org/simple\\t"',
         'registry = "https://pypi.org/\\u200Bsimple"',
         'registry = "https://pypi.org/simple", git = "https://github.com/minio/minio.git"',
+        'registry = "https://pypi.org/simple", editable = "."',
         'registry = ""',
         "registry = 123",
         "git = 123",
         'git = ""',
         "",
     ):
-        with pytest.raises(ValueError, match=r"uv\.lock source of package 'minio'"):
+        with pytest.raises(ValueError, match=r"uv\.lock source of uv\.lock\.package\[0\]"):
             _validate_docs(docs, package.format(source))
-    with pytest.raises(ValueError, match=r"uv\.lock source of package 'minio'"):
+    with pytest.raises(ValueError, match=r"uv\.lock source of uv\.lock\.package\[0\]"):
         _validate_docs(docs, '[[package]]\nname = "minio"\nsource = "https://pypi.org/simple"\n')
+    with pytest.raises(ValueError, match=r"uv\.lock package 'minio' must declare a source table"):
+        _validate_docs(docs, '[[package]]\nname = "minio"\nversion = "1.0"\n')
+    for nested in (
+        (
+            'dependencies = [{ name = "dep", source = '
+            '{ git = "https://github.com/minio/minio.git" } }]'
+        ),
+        (
+            'dependencies = [{ name = "dep", source = '
+            '{ url = "https://github.com/minio/minio/archive/main.tar.gz" } }]'
+        ),
+        'dependencies = [{ name = "dep", source = { directory = "../dep" } }]',
+        (
+            "[package.dev-dependencies]\nreadonly-mcp = "
+            '[{ name = "dep", source = { git = "https://github.com/minio/minio.git" } }]'
+        ),
+        ('[package.optional-dependencies]\nai = [{ name = "dep", source = { path = "../dep" } }]'),
+    ):
+        nested_lock = (
+            '[[package]]\nname = "minio"\nversion = "1.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n' + nested + "\n"
+        )
+        with pytest.raises(ValueError, match=r"uv\.lock source of uv\.lock\.package\[0\]"):
+            _validate_docs(docs, nested_lock)
     for source in ('registry = "https://pypi.org/simple"', 'editable = "."'):
         assert _validate_docs(docs, package.format(source))["ok"] is True
+
+    # Grandfathered stale-pin register must stay disjoint from quality_maintenance_firewall.
+    docs = _load_firewall_docs()
+    docs["upstream"]["rules"]["stale_pin_retirement_watch"][0]["repo"] = "MinIO/MinIO"
+    docs["starred"]["stale_pin_retirement_watch"][0]["repo"] = "MinIO/MinIO"
+    with pytest.raises(
+        ValueError,
+        match=r"stale_pin_retirement_watch overlaps quality_maintenance_firewall.*'minio/minio'",
+    ):
+        _validate_docs(docs)
 
     for doc in ("upstream", "starred"):
         for key in ("quality_maintenance_firewall", "stale_pin_retirement_watch"):
@@ -1439,6 +1522,7 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         "minio/minio.client",
         "minio/minio.github.io",
         "minio/minio.git-tools",
+        "minio/minio.git.tools",
     ):
         value, feedback = score(tool)
         assert value > 0 and "REJECTED" not in feedback, tool

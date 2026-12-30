@@ -102,11 +102,11 @@ stale_pin_retirement_watch = [
   { repo = "skillevaluator", layer = "L8", status = "unverified_slug", admission_basis = "grandfathered_pre_directive_pin", audit_date = "2026-12-30", action = "The bare slug does not resolve. Confirm NVIDIA/SkillEvaluator (recorded in UPSTREAM_SKILLS_LOCK.json) as the canonical upstream or remove the stale winner entry." },
 ]
 tv_ecosystem_firewall = [
-  { repo = "tradingview/charting_library", license = "Proprietary-Commercial", reason = "Proprietary TradingView Advanced Charts license (non-OSI; examples repo MIT glue only); use tradingview/lightweight-charts Apache-2.0" },
+  { repo = "tradingview/charting_library", license = "Proprietary-Commercial", reason = "Commercial closed-source SDK overlapping active L10 tradingview/lightweight-charts (examples repo MIT glue only; license noted for provenance only)" },
   { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Low adoption (10 stars) and overlap with native Pine v6; license noted for provenance only" },
-  { repo = "daviddme/TradingView-Unified-MCP", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo with undocumented TradingView scraping" },
-  { repo = "FerroxLabs/tvcontrol", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo using banned CDP browser control" },
-  { repo = "LuxAlgo/PineTS", license = "AGPL-3.0", reason = "AGPL-3.0 network-viral runtime overlapping NautilusTrader v2 and lightweight-charts" },
+  { repo = "daviddme/TradingView-Unified-MCP", license = "NOASSERTION", reason = "Undocumented TradingView scraping (NOASSERTION license noted for provenance only)" },
+  { repo = "FerroxLabs/tvcontrol", license = "NOASSERTION", reason = "Uses banned CDP browser control (NOASSERTION license noted for provenance only)" },
+  { repo = "LuxAlgo/PineTS", license = "AGPL-3.0", reason = "Overlaps NautilusTrader v2 single-engine contract and lightweight-charts (AGPL-3.0 license noted for provenance only)" },
   { repo = "TreborNamor/TradingView-Machine-Learning-GUI", license = "MIT", reason = "Unofficial TradingView WebSocket scraping and banned ta-lib dependency; use alpacahq/alpaca-py + ml4t-engineer" },
   { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Unofficial third-party extension overlapping official Pine v6 tooling (Modified-MIT non-standard license noted for provenance only)" },
   { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "Unpublished on PyPI/npm and lacks active verified packaging (GitHub NOASSERTION license noted for provenance only)" },
