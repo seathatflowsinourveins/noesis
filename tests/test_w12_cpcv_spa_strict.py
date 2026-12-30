@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections import deque
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -39,7 +40,7 @@ def _dated(mat: np.ndarray, index: Any = None) -> list[Any]:
 
 
 def _falsify(candidate: Any, **kw: Any) -> dict[str, Any]:
-    return res.falsify_trade_returns(candidate, n_trials_total=10, **kw)
+    return res.falsify_trade_returns(candidate, **{"n_trials_total": 10, **kw})
 
 
 def _standardized(k: int, seed: int) -> np.ndarray:
@@ -456,17 +457,20 @@ class _SpySPA:
     better_calls: list[dict[str, Any]] = []
     panel_p: tuple[float, float] = (0.01, 0.01)
     candidate_p: tuple[float, float] = (0.01, 0.01)
+    joint_p: tuple[float, float] = (0.0, 0.0)  # a K-arm panel plus the candidate column
     better: dict[str, list[int]] = {}
 
     def __init__(self, benchmark: np.ndarray, models: np.ndarray, **kw: Any) -> None:
         type(self).calls.append({"benchmark": benchmark, "models": models, "kw": kw})
-        self._p = type(self).panel_p if models.shape[1] > 1 else type(self).candidate_p
+        self._k = models.shape[1]
+        cls = type(self)
+        self._p = {1: cls.candidate_p, K + 1: cls.joint_p}.get(self._k, cls.panel_p)
 
     def compute(self) -> None:
         self.pvalues = {"consistent": self._p[0], "upper": self._p[1]}
 
     def better_models(self, **kw: Any) -> np.ndarray:
-        type(self).better_calls.append(kw)
+        type(self).better_calls.append({**kw, "k": self._k})
         return np.array(type(self).better[kw["pvalue_type"]], dtype=np.int64)
 
 
@@ -493,8 +497,8 @@ def test_member_spa_receives_the_full_negated_panel(spy: type[_SpySPA], dated: b
     np.testing.assert_array_equal(spy.calls[0]["benchmark"], np.zeros(T))
     assert spy.calls[0]["kw"] == SPA_KW
     assert spy.better_calls == [
-        {"pvalue": 0.05, "pvalue_type": "consistent"},
-        {"pvalue": 0.05, "pvalue_type": "upper"},
+        {"pvalue": 0.05, "pvalue_type": "consistent", "k": K},
+        {"pvalue": 0.05, "pvalue_type": "upper", "k": K},
     ]
     assert (rep["spa_p"], rep["spa_p_upper"]) == (0.021, 0.034)
     assert rep["spa_candidate_in_better_models"] is True
@@ -536,16 +540,59 @@ def test_separate_candidate_takes_componentwise_worst_pvalues(
     mat = _panel()
     candidate = mat[:, 0] - 0.0008
     spy.panel_p, spy.candidate_p = panel_p, candidate_p
+    spy.better = {"consistent": [K], "upper": [K]}
     rep = _falsify(candidate, trial_returns=_cols(mat), trials_are_aligned=True)
-    assert [c["models"].shape for c in spy.calls] == [(T, K), (T, 1)]
+    assert [c["models"].shape for c in spy.calls] == [(T, K), (T, 1), (T, K + 1)]
     np.testing.assert_array_equal(spy.calls[0]["models"], -mat)
     np.testing.assert_array_equal(spy.calls[1]["models"][:, 0], -candidate)
+    np.testing.assert_array_equal(spy.calls[2]["models"], -np.column_stack([mat, candidate]))
     assert all(c["kw"] == SPA_KW for c in spy.calls)
-    assert spy.better_calls == []
+    assert spy.better_calls == [
+        {"pvalue": 0.05, "pvalue_type": "consistent", "k": K + 1},
+        {"pvalue": 0.05, "pvalue_type": "upper", "k": K + 1},
+    ]
     np.testing.assert_equal((rep["spa_p"], rep["spa_p_upper"]), expected)
     assert rep["spa_scope"] == SEPARATE_SCOPE
-    assert rep["spa_candidate_in_better_models"] is None
+    assert rep["spa_candidate_in_better_models"] is True
     assert rep["gate_checks"]["5_hansen_spa_significant"] is passes
+
+
+@pytest.mark.parametrize("excluded", [("consistent",), ("upper",), ("consistent", "upper")])
+def test_separate_candidate_must_be_better_in_the_joint_panel(
+    spy: type[_SpySPA], excluded: tuple[str, ...]
+) -> None:
+    mat = _panel()
+    others = [*range(K)]
+    spy.better = {t: others if t in excluded else [*others, K] for t in ("consistent", "upper")}
+    dated = pd.Series(mat[:, 0] - 0.0008, index=DAYS)
+    for candidate, kw in (
+        (dated.to_numpy(), {"trial_returns": _cols(mat), "trials_are_aligned": True}),
+        (dated, {"trial_panel": pd.DataFrame(mat, index=DAYS)}),
+    ):
+        rep = _falsify(candidate, **kw)
+        assert rep["spa_scope"] == SEPARATE_SCOPE and rep["spa_p"] == 0.01
+        assert rep["spa_candidate_in_better_models"] is False
+        assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+        assert rep["promoted"] is False
+
+
+def test_joint_pvalues_count_and_a_disjoint_holdout_has_no_joint_test(spy: type[_SpySPA]) -> None:
+    mat = _panel()
+    frame = pd.DataFrame(mat, index=DAYS)
+    spy.better = {"consistent": [K], "upper": [K]}
+    spy.joint_p = (0.2, 0.3)
+    candidate = pd.Series(mat[:, 0] - 0.0008, index=DAYS)
+    rep = _falsify(candidate, trial_panel=frame)
+    assert (rep["spa_p"], rep["spa_p_upper"]) == (0.2, 0.3)
+    assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+    # Sixteen shared dates are tested jointly on just those rows; fifteen are a separate window.
+    for shared, joint in ((16, [(16, K + 1)]), (15, [])):
+        spy.calls.clear()
+        late = pd.Series(candidate.to_numpy(), index=DAYS + pd.Timedelta(days=T - shared))
+        rep = _falsify(late, trial_panel=frame)
+        assert [c["models"].shape for c in spy.calls] == [(T, K), (T, 1), *joint]
+        assert rep["spa_scope"] == SEPARATE_SCOPE
+        assert rep["spa_candidate_in_better_models"] is (True if joint else None)
 
 
 @pytest.mark.parametrize("flag", [None, False])
@@ -875,7 +922,8 @@ def test_r2_p1_1_undated_overlap_thresholds() -> None:
         assert res._overlaps_arm(a[10:stop], a) is (scope == PANEL_SCOPE)
         assert res._overlaps_arm(a, a[10:stop]) is (scope == PANEL_SCOPE)
         rep = _falsify(a[10:stop], trial_returns=arms, trials_are_aligned=True)
-        assert rep["spa_scope"] == scope
+        # Fifteen dateless rows match no arm and cannot be aligned to 64, so they fail closed.
+        assert rep["spa_scope"] == (scope if scope == PANEL_SCOPE else INVALID_SCOPE)
     # Half of the shorter sample is the multiset floor.
     for shared, expected in ((32, True), (31, False)):
         assert res._overlaps_arm(np.r_[a[:shared][::-1], fresh[shared:]], a) is expected
@@ -996,3 +1044,147 @@ def test_r2_p2_1_explicit_pbo_cannot_vouch_for_an_invalid_panel() -> None:
     _assert_fail_closed(rep)
     assert rep["gate_checks"]["4_dsr_pbo_credible"] is False
     assert rep["verdict"] == "DISCARD"
+
+
+# --- 8. Codex round-3 regressions (PR review of b2e8ead3) -------------------------------------
+
+
+@pytest.mark.parametrize("n_trials", [3, 10])
+def test_r3_p1_1_transformed_member_must_beat_its_source_in_the_joint_spa(n_trials: int) -> None:
+    d, (a, b, c), p = _codex_panel()
+    utc = [s.tz_localize("UTC") for s in p]
+    ny = utc[0].tz_convert("America/New_York")
+    aligned: dict[str, Any] = {"trial_returns": [a, b, c], "trials_are_aligned": True}
+    dated: dict[str, Any] = {"trial_panel": p}
+    dropped = np.delete(a, 23) - 1e-16
+    cases: list[tuple[Any, dict[str, Any], str]] = [
+        (ny.shift(1, freq="D"), {"trial_panel": utc}, SEPARATE_SCOPE),
+        (ny.shift(1, fill_value=0.0055), {"trial_panel": utc}, SEPARATE_SCOPE),
+        (2 * p[0], dated, SEPARATE_SCOPE),
+        (p[0] - 1e-16, dated, SEPARATE_SCOPE),
+        (p[0].drop(d[23]) - 1e-16, dated, SEPARATE_SCOPE),
+    ]
+    for kw in (aligned, dated):
+        cases += [(2 * a, kw, SEPARATE_SCOPE), (a - 1e-16, kw, SEPARATE_SCOPE)]
+        cases += [(dropped, kw, INVALID_SCOPE)]
+    for candidate, kw, scope in cases:
+        rep = _falsify(candidate, n_trials_total=n_trials, **kw)
+        assert rep["spa_scope"] == scope
+        assert rep["spa_candidate_in_better_models"] is False
+        assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+        assert rep["promoted"] is False and rep["verdict"] == "DISCARD"
+        if scope == INVALID_SCOPE:
+            assert rep["spa_p"] == rep["spa_p_upper"] == 1.0
+
+
+def test_r3_p1_1_genuinely_superior_separate_candidate_still_passes() -> None:
+    _, (a, b, c), p = _codex_panel()
+    candidate = b + 0.001 * np.random.default_rng(1).standard_normal(T)
+    for cand, kw in (
+        (candidate, {"trial_returns": [a, b, c], "trials_are_aligned": True}),
+        (pd.Series(candidate, index=p[0].index), {"trial_panel": p}),
+    ):
+        rep = _falsify(cand, **kw)
+        assert rep["spa_scope"] == SEPARATE_SCOPE
+        assert rep["spa_candidate_in_better_models"] is True
+        assert rep["promoted"] is True and rep["verdict"] == "PROMOTE"
+
+
+@pytest.mark.parametrize("wiggle", [0.0, 5e-13])
+def test_r3_p1_1_candidate_constant_on_the_shared_window_fails_closed(wiggle: float) -> None:
+    mat = _panel()
+    # `arch` flags only an exact constant; the tiny wiggle would otherwise have a huge t-stat.
+    flat = 0.01 + np.tile([wiggle, -wiggle], T // 2)
+    values = np.where(np.arange(T) < 32, flat, mat[:, 0] + 0.001)
+    late = pd.Series(values, index=DAYS + pd.Timedelta(days=32))
+    rep = _falsify(late, trial_panel=_dated(mat))
+    assert rep["spa_scope"] == SEPARATE_SCOPE and rep["pbo"] is not None
+    assert rep["spa_p"] == rep["spa_p_upper"] == 1.0
+    assert rep["spa_candidate_in_better_models"] is False
+    assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+
+
+def test_r3_p1_2_reordered_positional_candidate_is_ambiguous() -> None:
+    d, (a, b, c), _ = _codex_panel()
+    frame = pd.DataFrame({"a": np.sort(a), "b": b}, index=d)
+    t = frame.sample(frac=1, random_state=0)
+    chronological = frame.a.to_numpy()
+    kw: dict[str, Any] = {"trial_returns": [chronological, b], "trials_are_aligned": True}
+    for candidate in (t.a.to_numpy(), chronological[::-1], t.a.to_numpy()[:-1]):
+        with pytest.raises(ValueError, match="Ambiguous reordered candidate"):
+            _falsify(candidate, **kw)
+    rep = _falsify(chronological, **kw)
+    assert rep["spa_scope"] == PANEL_SCOPE and rep["verdict"] == "DISCARD"
+    # Dropped, shifted and sliced rows keep their order, so they stay (inexact) members.
+    arms: dict[str, Any] = {"trial_returns": [a, b, c], "trials_are_aligned": True}
+    for candidate in (np.delete(a, 23), np.r_[0.0055, a[:-1]], a[10:26]):
+        rep = _falsify(candidate, **arms)
+        assert rep["spa_scope"] == PANEL_SCOPE and rep["promoted"] is False
+        assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_r3_p1_2_subsequence_equality_is_exact_across_dtypes(dtype: Any) -> None:
+    x = np.array([2**54, 2**54 + 1, 5], dtype=dtype)
+    assert res._is_subseq(x[[0, 2]], x) and not res._is_subseq(x[[2, 0]], x)
+    assert res._is_subseq(np.array([2.0**54, 5.0]), x)
+    assert not res._is_subseq(x[1:2], np.array([2.0**54]))
+    assert not res._is_subseq(x[[0, 0]], x)
+
+
+def test_r3_p1_3_overflowing_spa_variance_fails_closed() -> None:
+    from arch.bootstrap import SPA
+
+    h = 1e153 * (np.tile([1.0, -1.0], 32) + 0.025)
+    with np.errstate(over="ignore", invalid="ignore"):
+        spa = SPA(np.zeros(T), -h.reshape(-1, 1), block_size=2, reps=300, seed=42)
+        spa.compute()
+    assert not np.isfinite(spa._loss_diff_var).any() and float(spa.pvalues["upper"]) == 0.0
+    aligned = {"trial_returns": _cols(_panel()), "trials_are_aligned": True}
+    for action in ("ignore", "error"):
+        with warnings.catch_warnings():
+            warnings.simplefilter(action)
+            for kw in ({"pbo": 0.0}, aligned):
+                rep = _falsify(h, **kw)
+                assert rep["spa_p"] == rep["spa_p_upper"] == 1.0
+                assert rep["spa_candidate_in_better_models"] is False
+                assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+                assert rep["promoted"] is False and rep["verdict"] == "DISCARD"
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan, 0.0, -1.0])
+def test_r3_p1_3_any_invalid_spa_variance_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, value: float
+) -> None:
+    from arch.bootstrap import SPA
+
+    class BadVariance(SPA):
+        def compute(self) -> None:
+            super().compute()
+            self._loss_diff_var[-1] = value
+
+    arms = _codex_panel()[1]
+    kw: dict[str, Any] = {"trial_returns": arms, "trials_are_aligned": True}
+    assert _falsify(arms[1], **kw)["gate_checks"]["5_hansen_spa_significant"] is True
+    monkeypatch.setattr("arch.bootstrap.SPA", BadVariance)
+    rep = _falsify(arms[1], **kw)
+    assert rep["spa_p"] == rep["spa_p_upper"] == 1.0
+    assert rep["spa_candidate_in_better_models"] is False
+    assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+
+
+@pytest.mark.filterwarnings("error")
+def test_r3_p2_1_extreme_moments_discard_without_runtime_warnings() -> None:
+    one_ulp, other = _one_ulp_arms()
+    exact_base = np.full(T, 1e12)  # MinTRL's autocorrelation divides 0/0 on this one
+    exact_base[0] += np.spacing(1e12)
+    panel = {"trial_returns": [one_ulp, other], "trials_are_aligned": True}
+    for candidate, kw in (
+        (np.tile([1e100, 2e100], 32), {"pbo": 0.0}),
+        (np.tile([1e150, -1e150], 32), {"pbo": 0.0}),
+        (one_ulp, {"pbo": 0.0}),
+        (exact_base, {"pbo": 0.0}),
+        (one_ulp, panel),
+    ):
+        rep = _falsify(candidate, **kw)
+        assert rep["promoted"] is False and rep["verdict"] == "DISCARD"
