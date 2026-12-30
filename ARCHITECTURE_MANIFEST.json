@@ -32,34 +32,52 @@
       "live_execution_enabled_false_until_stage5"
     ]
   },
-  "spdx_license_firewall": [
-    {
-      "repo": "treeverse/lakeFS",
-      "license": "BSL-1.1"
-    },
-    {
-      "repo": "restatedev/restate",
-      "license": "BSL-1.1"
-    },
-    {
-      "repo": "Arize-ai/phoenix",
-      "license": "ELv2"
-    },
-    {
-      "repo": "NX-AI/tirex",
-      "license": "custom"
-    },
-    {
-      "repo": "semgrep/semgrep",
-      "license": "Semgrep-Rules-v1.0-Non-OSI"
-    },
+  "spdx_license_firewall": [],
+  "quality_maintenance_firewall": [
     {
       "repo": "peernagy/LOBS5",
-      "license": "NOASSERTION"
+      "license": "MIT",
+      "category": "stale"
     },
     {
-      "repo": "PriorLabs/TabPFN",
-      "license": "Non-Commercial-Weights"
+      "repo": "pineforge-4pass/pineforge-codegen-oss",
+      "license": "PineForge-Source-License-1.2",
+      "category": "low_adoption"
+    },
+    {
+      "repo": "minio/minio",
+      "license": "AGPL-3.0",
+      "category": "archived"
+    },
+    {
+      "repo": "tensorzero/tensorzero",
+      "license": "Apache-2.0",
+      "category": "archived"
+    },
+    {
+      "repo": "microsoft/autogen",
+      "license": "CC-BY-4.0",
+      "category": "archived"
+    },
+    {
+      "repo": "daytonaio/daytona",
+      "license": "NONE",
+      "category": "archived"
+    },
+    {
+      "repo": "slsa-framework/slsa-github-generator",
+      "license": "Apache-2.0",
+      "category": "archived"
+    },
+    {
+      "repo": "slsa-framework/slsa-verifier",
+      "license": "Apache-2.0",
+      "category": "archived"
+    },
+    {
+      "repo": "AnalyzerREST/python-tradingview-ta",
+      "license": "MIT",
+      "category": "archived"
     }
   ],
   "safety_invariants": {
@@ -551,7 +569,8 @@
     "intra_layer_duplicate_winners": [],
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
-    "spdx_firewall_count": 7,
+    "spdx_firewall_count": 0,
+    "quality_firewall_count": 9,
     "src_files_mapped_ratio": "63/63",
     "zero_paper_winners_audit": {
       "ok": true,

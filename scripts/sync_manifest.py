@@ -479,10 +479,11 @@ def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> set[str]:
             raw = str(item).strip().lower()
             tokens.add(raw)
             tokens.add(_normalize_pkg_token(raw))
-    for entry in rules.get("spdx_license_firewall", []):
-        repo = str(entry["repo"]).strip().lower()
-        tokens.add(repo)
-        tokens.add(_normalize_pkg_token(repo))
+    for key in ("spdx_license_firewall", "quality_maintenance_firewall"):
+        for entry in rules.get(key, []):
+            repo = str(entry["repo"]).strip().lower()
+            tokens.add(repo)
+            tokens.add(_normalize_pkg_token(repo))
     return tokens
 
 
@@ -613,6 +614,7 @@ def _load_adrs_with_sha(
             raw_lo = up.strip().lower()
             norm = _normalize_pkg_token(up)
             if raw_lo in forbidden_tokens or norm in forbidden_tokens:
+                # Banned or firewalled; tests/e2e_catalyst matches this exact wording.
                 raise ValueError(
                     f"{adr_path.name}: non-OSI or banned upstream {up!r} declared in `upstreams`"
                 )
@@ -625,7 +627,7 @@ def _load_adrs_with_sha(
 def validate_adr_frontmatter_and_sections(
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, tuple[AdrFrontmatter, str]]:
-    """Validate MADR 4.0 kebab-case YAML frontmatter, canonical headings, and OSI upstreams."""
+    """Validate MADR 4.0 kebab-case frontmatter, headings & zero banned or firewalled upstreams."""
     adrs, _ = _load_adrs_with_sha(repo_root)
     return adrs
 
@@ -1063,7 +1065,7 @@ def validate_clean_sota_harness(
     risk_sha: str | None = None,
     ast_cache: dict[Path, ast.Module] | None = None,
 ) -> dict[str, Any]:
-    """Enforce zero-overlap single-winner discipline, SPDX OSI firewall, and 100% src mapping."""
+    """Enforce zero-overlap single winners, the quality/maintenance firewall & 100% src mapping."""
     upstream_doc = (
         upstream
         if upstream is not None
@@ -1114,7 +1116,7 @@ def validate_clean_sota_harness(
     }
     banned_in_lock = sorted(lock_pkgs & forbidden_tokens)
     if banned_in_lock:
-        raise ValueError(f"Banned/non-OSI packages present in uv.lock: {banned_in_lock}")
+        raise ValueError(f"Banned or firewalled packages present in uv.lock: {banned_in_lock}")
 
     # Verify required L0..L10 layers exist with non-empty winners, then check ALL [layers.*] tables
     layers_table = upstream_doc.get("layers")
@@ -1145,7 +1147,7 @@ def validate_clean_sota_harness(
         for w in layer_winners:
             norm_w = _normalize_pkg_token(str(w))
             if norm_w in forbidden_tokens or str(w).strip().lower() in forbidden_tokens:
-                raise ValueError(f"Layer {layer_name} winner {w!r} violates banned/SPDX firewall")
+                raise ValueError(f"Layer {layer_name} winner {w!r} is banned or firewalled")
             if norm_w in seen_in_layer:
                 intra_layer_duplicate_winners.append(f"{norm_w}:{layer_name}")
             else:
@@ -1177,7 +1179,7 @@ def validate_clean_sota_harness(
     if winner_rejected_overlap:
         raise ValueError(f"Winners overlap with rejected_overlaps: {winner_rejected_overlap}")
 
-    # Verify SPDX firewall parity & absence from active/frontier lists in SOTA_STARRED manifest
+    # Verify firewall parity & absence from active/frontier lists in SOTA_STARRED manifest
     up_fw = {entry["repo"] for entry in upstream_doc["rules"]["spdx_license_firewall"]}
     st_fw = {entry["repo"] for entry in starred["spdx_license_firewall"]}
     if up_fw != st_fw:
@@ -1185,8 +1187,22 @@ def validate_clean_sota_harness(
             f"SPDX firewall drift between upstream-map.toml and SOTA_STARRED: "
             f"only_up={sorted(up_fw - st_fw)} only_starred={sorted(st_fw - up_fw)}"
         )
+    # Entries match field for field; SOTA_STARRED says `spdx` for `license` and may cite sources.
+    up_qfw = {e["repo"]: e for e in upstream_doc["rules"]["quality_maintenance_firewall"]}
+    st_qfw = {
+        e["repo"]: {
+            "license" if k == "spdx" else k: v for k, v in e.items() if k != "verification_sources"
+        }
+        for e in starred["quality_maintenance_firewall"]
+    }
+    if up_qfw != st_qfw:
+        drifted = sorted(r for r in {*up_qfw, *st_qfw} if up_qfw.get(r) != st_qfw.get(r))
+        raise ValueError(
+            f"Quality firewall drift between upstream-map.toml and SOTA_STARRED: {drifted}"
+        )
 
-    fw_tokens = {r.lower() for r in up_fw} | {_normalize_pkg_token(r) for r in up_fw}
+    firewalled = up_fw | up_qfw.keys()
+    fw_tokens = {r.lower() for r in firewalled} | {_normalize_pkg_token(r) for r in firewalled}
     for layer_key, layer_doc in starred["active_winners_by_layer"].items():
         for w in layer_doc.get("winners", []):
             if str(w).strip().lower() in fw_tokens or _normalize_pkg_token(str(w)) in fw_tokens:
@@ -1226,6 +1242,7 @@ def validate_clean_sota_harness(
         "cross_layer_duplicate_winners": cross_layer_duplicate_winners,
         "zero_pre_commit_overlap": True,
         "spdx_firewall_count": len(up_fw),
+        "quality_firewall_count": len(up_qfw),
         "src_files_mapped_ratio": f"{len(src_py_files) - len(unmapped_src)}/{len(src_py_files)}",
         "zero_paper_winners_audit": paper_winners_audit,
     }
@@ -1667,6 +1684,10 @@ def build_manifest(
         "spdx_license_firewall": [
             {"repo": e["repo"], "license": e["license"]}
             for e in upstream["rules"]["spdx_license_firewall"]
+        ],
+        "quality_maintenance_firewall": [
+            {"repo": e["repo"], "license": e["license"], "category": e["category"]}
+            for e in upstream["rules"]["quality_maintenance_firewall"]
         ],
         "safety_invariants": {
             "live_execution_enabled": False,

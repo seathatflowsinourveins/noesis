@@ -1,7 +1,8 @@
-# Declarative Trivy v0.76.2 config for installed Python wheel SPDX license audit.
-# Only LGPL-3.0-only (nautilus_trader dynamic dependency) is admitted per ADR-0016;
-# zero non-OSI, commercial, or strong-copyleft licenses are ignored.
-exit-code: 1
+# Declarative Trivy v0.77.0 config for the installed Python wheel SPDX license audit.
+# Advisory transparency report only: findings are listed and never fail the scan
+# (matches security.yml and `just license-audit`). Only LGPL-3.0-only
+# (nautilus_trader dynamic dependency, ADR-0016) is left out of the report.
+exit-code: 0
 format: table
 severity:
   - HIGH
