@@ -1764,7 +1764,9 @@
           },
           {
             "repo": "finos/FDC3",
-            "spdx": "Apache-2.0",
+            "spdx": "Community-Spec-1.0",
+            "license_evidence": "https://github.com/finos/FDC3/blob/main/LICENSE.md",
+            "note": "GitHub API reports NOASSERTION; LICENSE.md is Community Specification License 1.0 (official SPDX Community-Spec-1.0, isOsiApproved=false, specification-only; watch-only, not installed)",
             "role": "Cross-widget fdc3.instrument context bus inside FINOS Workspace"
           },
           {
@@ -2527,5 +2529,23 @@
     "zero_cdp_9223": true,
     "zero_tou_scrapers": true,
     "zero_custom_html_js": true
+  },
+  "dependabot_open_alert_dispositions": {
+    "dependabot_alert_4_lightgbm": {
+      "alert_number": 4,
+      "manifest_path": "uv.lock",
+      "package": "lightgbm",
+      "locked_version": "4.7.0",
+      "severity": "high",
+      "cve": "CVE-2026-92786",
+      "ghsa": "GHSA-fhjh-xqqj-cjf5",
+      "summary": "LightGBM crafted text models can cause out-of-bounds writes during SHAP prediction",
+      "vulnerable_version_range": "<= 4.7.0",
+      "first_patched_version": null,
+      "verified_date": "2026-12-30",
+      "disposition": "unreachable_in_repo_monitor_for_upstream_patch",
+      "reachability": "pred_contrib=True (src/tier0_sota/research.py:218) operates only on in-process self-trained estimators in offline studies; lgb.Booster(model_file=...) (scripts/run_h121_prewall_study.py:684, scripts/run_h122_prewall_study.py:765) loads only locally generated stage_dir artifacts; zero untrusted external model loading",
+      "reopen_trigger": "Upgrade after upstream publishes a patched lightgbm release and clears the 7-day cooldown"
+    }
   }
 }

@@ -38,6 +38,56 @@ updates:
         update-types:
           - "minor"
 
+  - package-ecosystem: "uv"
+    directory: "/ops/openbb-mcp"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7
+    versioning-strategy: "lockfile-only"
+    open-pull-requests-limit: 5
+    groups:
+      uv-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+      uv-minor:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+
+  - package-ecosystem: "uv"
+    directory: "/ops/openbb-odp"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7
+    versioning-strategy: "lockfile-only"
+    open-pull-requests-limit: 5
+    groups:
+      uv-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+      uv-minor:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
