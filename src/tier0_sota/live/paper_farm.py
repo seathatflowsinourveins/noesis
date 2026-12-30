@@ -695,6 +695,58 @@ class AlpacaLiveClients:
     trade_updates: Any = field(repr=False)
 
 
+_LIVE_HTTP_CONNECT_TIMEOUT_SECS = 3.0
+_LIVE_HTTP_READ_TIMEOUT_SECS = 7.0
+_LIVE_HTTP_DEFAULT_TIMEOUT: tuple[float, float] = (
+    _LIVE_HTTP_CONNECT_TIMEOUT_SECS,
+    _LIVE_HTTP_READ_TIMEOUT_SECS,
+)
+
+
+def _clamp_timeout(raw: Any) -> tuple[float, float]:
+    """Clamp a requests ``timeout`` to the live (connect, read) caps; refuse unusable values."""
+    if raw is None:
+        return _LIVE_HTTP_DEFAULT_TIMEOUT
+    if isinstance(raw, tuple) and len(raw) == 2:
+        raw_connect, raw_read = raw
+    else:
+        raw_connect = raw_read = raw
+
+    def _component(val: Any, cap: float) -> float:
+        if val is None:
+            return cap
+        if isinstance(val, bool) or not isinstance(val, int | float):
+            raise ValueError(f"HTTP timeout must be a number of seconds, got {val!r}")
+        fval = float(val)
+        if not (math.isfinite(fval) and fval > 0):
+            raise ValueError(f"HTTP timeout must be finite and positive, got {val!r}")
+        return min(cap, fval)
+
+    return (
+        _component(raw_connect, _LIVE_HTTP_CONNECT_TIMEOUT_SECS),
+        _component(raw_read, _LIVE_HTTP_READ_TIMEOUT_SECS),
+    )
+
+
+def _bind_default_request_timeout(client: Any, *, name: str) -> None:
+    """Give every HTTP request of an alpaca-py REST client a bounded (connect, read) timeout.
+
+    The pinned alpaca-py ``RESTClient`` sends through ``self._session.request`` with no timeout,
+    so a stalled call would block forever. A tighter caller timeout is kept. A client without a
+    requests session fails closed.
+    """
+    session = getattr(client, "_session", None)
+    send = getattr(session, "request", None)
+    if session is None or not callable(send):
+        raise RuntimeError(f"{name} exposes no HTTP session; cannot bind a request timeout")
+
+    def _request_with_timeout(method: str, url: str, **kwargs: Any) -> Any:
+        kwargs["timeout"] = _clamp_timeout(kwargs.get("timeout"))
+        return send(method, url, **kwargs)
+
+    setattr(session, "request", _request_with_timeout)  # noqa: B010
+
+
 def build_alpaca_live_clients(key: str, secret: str) -> AlpacaLiveClients:
     """Build the live trading, market-data and stream clients from the one live credential.
 
@@ -714,9 +766,17 @@ def build_alpaca_live_clients(key: str, secret: str) -> AlpacaLiveClients:
         )
     trading = at.TradingClient(key, secret, paper=False)
     _assert_live_trading_client(trading)
+    # alpaca-py 0.45.0 TradingClient omits retry options, and RESTClient ignores
+    # retry_attempts=0. Only the budgeted supervisor may retry, as on paper.
+    trading._retry = 0
+    _bind_default_request_timeout(trading, name="live trading client")
+    data = ad.StockHistoricalDataClient(key, secret)
+    if hasattr(data, "_retry"):
+        data._retry = 0
+    _bind_default_request_timeout(data, name="live market-data client")
     return AlpacaLiveClients(
         trading=trading,
-        data=ad.StockHistoricalDataClient(key, secret),
+        data=data,
         market_streams={
             feed: StockDataStream(key, secret, feed=feed) for feed in (DataFeed.SIP, DataFeed.BOATS)
         },

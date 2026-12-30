@@ -697,11 +697,7 @@ def test_adapter_trading_client_retry_defaults(tmp_path: Path, live: bool) -> No
             assert constructor.call_args_list == [
                 call(_FAKE_PAPER_KEY_ID, _FAKE_KEY_VALUE, paper=True)
             ] * len(pf.ALPACA_LANE_PROFILES)
-    assert (client._retry, client._retry_wait, client._retry_codes) == (
-        3 if live else 0,
-        3,
-        [429, 504],
-    )
+    assert (client._retry, client._retry_wait, client._retry_codes) == (0, 3, [429, 504])
 
 
 @pytest.mark.parametrize(
@@ -719,6 +715,8 @@ def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, w
     """One application submit, with the real SDK retry loop above an offline transport."""
     farm, guard, sim = _covered(tmp_path)
     client = pf.build_alpaca_live_clients(_FAKE_LIVE_KEY_ID, _FAKE_KEY_VALUE).trading
+    # Live builds set 0; re-enable SDK retries to exercise the defense-in-depth retry-loop contract.
+    client._retry = 3
     guard.pyramid_pending_cid = ""
     guard.pyramid_start_qty = Decimal(1000)
     # The setup just ratcheted the original stop. Allow its existing cadence
@@ -822,6 +820,8 @@ def test_stop_sdk_transport_outcomes(tmp_path: Path, verb: str, outcome: str) ->
     """Observe SDK retries below the request loop, including a separate caller's cancel."""
     farm, guard, sim = _covered(tmp_path)
     client = pf.build_alpaca_live_clients(_FAKE_LIVE_KEY_ID, _FAKE_KEY_VALUE).trading
+    # Live builds set 0; re-enable SDK retries to exercise the defense-in-depth retry-loop contract.
+    client._retry = 3
     (prior,) = _resting_stops(sim, _SYM)
     guard.pyramid_pending_cid = ""
     patching = verb == "PATCH"
