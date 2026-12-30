@@ -32,34 +32,84 @@
       "live_execution_enabled_false_until_stage5"
     ]
   },
-  "spdx_license_firewall": [
-    {
-      "repo": "treeverse/lakeFS",
-      "license": "BSL-1.1"
-    },
-    {
-      "repo": "restatedev/restate",
-      "license": "BSL-1.1"
-    },
-    {
-      "repo": "Arize-ai/phoenix",
-      "license": "ELv2"
-    },
-    {
-      "repo": "NX-AI/tirex",
-      "license": "custom"
-    },
-    {
-      "repo": "semgrep/semgrep",
-      "license": "Semgrep-Rules-v1.0-Non-OSI"
-    },
+  "spdx_license_firewall": [],
+  "quality_maintenance_firewall": [
     {
       "repo": "peernagy/LOBS5",
-      "license": "NOASSERTION"
+      "distributions": [],
+      "license": "MIT",
+      "category": "stale"
     },
     {
-      "repo": "PriorLabs/TabPFN",
-      "license": "Non-Commercial-Weights"
+      "repo": "pineforge-4pass/pineforge-codegen-oss",
+      "distributions": [
+        "pineforge-codegen"
+      ],
+      "license": "PineForge-Source-License-1.2",
+      "category": "low_adoption"
+    },
+    {
+      "repo": "minio/minio",
+      "distributions": [],
+      "license": "AGPL-3.0",
+      "category": "archived"
+    },
+    {
+      "repo": "tensorzero/tensorzero",
+      "distributions": [
+        "tensorzero"
+      ],
+      "license": "Apache-2.0",
+      "category": "archived"
+    },
+    {
+      "repo": "microsoft/autogen",
+      "distributions": [
+        "agbench",
+        "autogen-agentchat",
+        "autogen-core",
+        "autogen-ext",
+        "autogenstudio",
+        "autogen-test-utils",
+        "magentic-one-cli",
+        "pyautogen"
+      ],
+      "license": "MIT",
+      "category": "archived",
+      "repo_license_detected": "CC-BY-4.0"
+    },
+    {
+      "repo": "daytonaio/daytona",
+      "distributions": [
+        "daytona",
+        "daytona-api-client",
+        "daytona-api-client-async",
+        "daytona-toolbox-api-client",
+        "daytona-toolbox-api-client-async"
+      ],
+      "license": "AGPL-3.0",
+      "category": "archived",
+      "repo_license_detected": "NONE"
+    },
+    {
+      "repo": "slsa-framework/slsa-github-generator",
+      "distributions": [],
+      "license": "Apache-2.0",
+      "category": "archived"
+    },
+    {
+      "repo": "slsa-framework/slsa-verifier",
+      "distributions": [],
+      "license": "Apache-2.0",
+      "category": "archived"
+    },
+    {
+      "repo": "AnalyzerREST/python-tradingview-ta",
+      "distributions": [
+        "tradingview-ta"
+      ],
+      "license": "MIT",
+      "category": "archived"
     }
   ],
   "safety_invariants": {
@@ -542,7 +592,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "0ee049b4da87f7a16dbbd1081d1502488f88ac5ae7d5ae70db86d1547b63b110"
+    "corpus_sha256": "0c82382b6e8240ac753462a809a5ee20c92840bf2dc2ef3875d201a0952caf05"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -551,7 +601,8 @@
     "intra_layer_duplicate_winners": [],
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
-    "spdx_firewall_count": 7,
+    "spdx_firewall_count": 0,
+    "quality_firewall_count": 9,
     "src_files_mapped_ratio": "63/63",
     "zero_paper_winners_audit": {
       "ok": true,

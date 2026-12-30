@@ -2323,14 +2323,22 @@ def test_trivy_scanners_match_between_ci_and_just() -> None:
     # The required scan names its scanners: an empty input would silently follow Trivy's defaults.
     (required,) = trivy_inputs("trivy")
     assert required["scanners"] == "vuln,secret"
+    assert required["exit-code"] == "1"
     ci_scanners = set(str(required["scanners"]).split(","))
     license_job = jobs["trivy-license-audit"]
     assert license_job["if"] == "github.event_name != 'pull_request'"
     assert license_job["name"] not in REQUIRED_CHECKS
     assert len(trivy_inputs("trivy-license-audit")) == 2
+    justfile = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    # License scans are advisory transparency reports, so a finding never fails CI or `just`.
     for license_scan in trivy_inputs("trivy-license-audit"):
         assert license_scan["scanners"] == "license"
-    justfile = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+        assert license_scan["exit-code"] == "0"
+        config = (REPO_ROOT / license_scan["trivy-config"]).read_text(encoding="utf-8")
+        assert yaml.safe_load(config)["exit-code"] == 0
+    for os_name in ("unix", "windows"):
+        recipe = _extract_just_os_recipe(justfile, "license-audit", os_name)
+        assert re.findall(r"--exit-code (\S+)", recipe) == ["0", "0"], os_name
     match = re.search(
         r"(?m)^trivy:\n\s+trivy fs --scanners (\S+) --severity (\S+)"
         r" --exit-code 1 --skip-dirs (\S+) \.$",

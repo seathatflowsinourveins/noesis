@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sys
+import tomllib
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -156,20 +157,27 @@ def configure_safe_dspy_cache() -> dict[str, bool]:
 
 configure_safe_dspy_cache()
 
-_BANNED_OR_NON_OSI_TOKENS = (
-    "yfinance",
-    "vectorbt",
-    "quantstats",
-    "osv-scanner",
-    "pre-commit",
-    "semgrep",
-    "tabpfn",
-    "lobs5",
-    "lakefs",
-    "restate",
-    "phoenix",
-    "tirex",
+
+def _load_banned_or_firewalled_tokens() -> tuple[str, ...]:
+    """Core banned tools plus each quality-firewall repo and its `distributions`, lower-cased.
+
+    A repo stays whole: `minio/minio` never adds a bare `minio`, so active `minio-py` passes.
+    """
+    tokens = ["yfinance", "vectorbt", "quantstats", "osv-scanner", "pre-commit", "lobs5"]
+    upstream_doc = tomllib.loads((_REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    for entry in upstream_doc.get("rules", {}).get("quality_maintenance_firewall", []):
+        names = (entry.get("repo", ""), *entry.get("distributions", []))
+        tokens += [token for name in names if (token := str(name).strip().lower())]
+    return tuple(dict.fromkeys(tokens))
+
+
+_BANNED_OR_FIREWALLED_TOKENS = _load_banned_or_firewalled_tokens()
+_BANNED_REPO_SLUG_RES = tuple(
+    (tok, re.compile(rf"(?<![a-z0-9_.-]){re.escape(tok)}(?![a-z0-9_-])"))
+    for tok in _BANNED_OR_FIREWALLED_TOKENS
+    if "/" in tok
 )
+_BANNED_BARE_TOKENS = tuple(tok for tok in _BANNED_OR_FIREWALLED_TOKENS if "/" not in tok)
 _UNSAFE_LIVE_RE = re.compile(
     r"(?i)(?:live_execution_enabled\s*[:=]\s*true|paper_only\s*[:=]\s*false|"
     r"api\.alpaca\.markets|\b(?:4001|7496|8798|8796)\b)"
@@ -970,8 +978,11 @@ def philosophy_convergence_metric(
     combined = f"{lesson} {action}"
     combined_lower = combined.lower()
 
-    if banned_hits := [tok for tok in _BANNED_OR_NON_OSI_TOKENS if tok in combined_lower]:
-        return 0.0, f"REJECTED: references banned/non-OSI tool(s): {', '.join(banned_hits)}."
+    banned_hits = [tok for tok in _BANNED_BARE_TOKENS if tok in combined_lower] + [
+        tok for tok, pat in _BANNED_REPO_SLUG_RES if pat.search(combined_lower)
+    ]
+    if banned_hits:
+        return 0.0, f"REJECTED: references banned or firewalled tool(s): {', '.join(banned_hits)}."
     if _UNSAFE_LIVE_RE.search(combined):
         return 0.0, "REJECTED: violates fail-closed paper-only or live-broker port boundary."
 

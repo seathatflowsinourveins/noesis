@@ -199,6 +199,7 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     assert int(adr_rep["total_adrs"]) >= 24
     assert adr_rep["catalog_and_zensical_in_sync"] is True
     assert adr_rep["clean_sota_harness_ok"] is True
+    assert adr_rep["quality_firewall_count"] == 9
 
     tca_rep = sim_vs_paper_parity_reconciliation()
     assert isinstance(tca_rep, dict)
@@ -209,7 +210,8 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     frontier_rep = frontier_trigger_telemetry()
     assert isinstance(frontier_rep, dict)
     assert int(frontier_rep["adr_count"]) >= 24
-    assert int(frontier_rep["spdx_firewall_count"]) >= 7
+    assert int(frontier_rep["spdx_firewall_count"]) == 0
+    assert int(frontier_rep["quality_firewall_count"]) == 9
     assert frontier_rep["unwired_lock_packages"] == []
     assert (manifests_dir / "frontier_trigger_status.json").is_file()
 
