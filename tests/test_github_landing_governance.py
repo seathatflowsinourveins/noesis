@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T16:35:25Z",
+        "measured_at": "2026-12-30T17:04:20Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6119,6 +6119,41 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w12_live_client_timeout.py::test_live_clients_stalled_request_fails_"
                 "closed_without_retry_fake_session"
             ),
+            "tests/test_w12_real_risk_proofs.py::test_crosshair_contracts_call_the_live_kernel",
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[entrie"
+                "s_use_exit_reserve]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_i"
+                "gnores_unrealized]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_u"
+                "nlatches]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[reserv"
+                "e_rounds_down]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[size_r"
+                "ounds_up]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[size_t"
+                "akes_looser_cap]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[stop_i"
+                "nward_fallback_deleted]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[stop_r"
+                "ounds_outward]"
+            ),
+            "tests/test_w12_real_risk_proofs.py::test_pristine_risk_kernel_is_proved",
+            "tests/test_w12_real_risk_proofs.py::test_unmodelled_source_fails_closed",
             (
                 "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan"
                 "_enforces_key_and_endpoint_isolation"
@@ -10590,14 +10625,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
+            " --junitxml=.github/test-durations-delta.xml tests/test_w12_real_risk_proofs.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "47cc44a85a593843f968bc8f09f557fb1f742bef6e15cfff33b6e1ff9c02b4fb",
-        "delta_pairs_sha256": "b08abcc9a52e329c95b92126905bc186baa46d61c0614eeab9862ce523a69816",
+        "junit_xml_sha256": "13095cd040c3b0844859d32d20dda4bf3c831d80ce6c243589959fb13317c6d8",
+        "delta_pairs_sha256": "5599cbf81aff0425f4b1ff55db2704ab59e8fb049543f05ea3ad2183aafa2ab0",
     },
-    "pair_count": 10940,
-    "pairs_sha256": "9c5c2ba7a8f34e3164f6f0123e62471473391bcfd80b09a1eaf3d9f41479b572",
-    "provenance_sha256": "955cb1794da3294a51b599578b45e0da333de8c60c9cc8577c56d38703fbbddd",
+    "pair_count": 10951,
+    "pairs_sha256": "0e259983de43d4fbc916aa6ab11bf53af3df42602470301d20931cc2ddaa3390",
+    "provenance_sha256": "778f8c58249b7859101d0a1c5b4b289790f25cbc1e07fe8ec18a83ad51a5475d",
 }
 
 
