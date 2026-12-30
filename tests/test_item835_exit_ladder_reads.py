@@ -5559,6 +5559,9 @@ _LADDER_STATE_CARRIED = (
     "exit_fallback_size_refused",
     "exit_release_unverified",
     "exit_fill_claims",
+    "exit_claim_retired",
+    "exit_claim_timestamps",
+    "exit_claim_replenishments",
     "ended_order_reads",
     "ended_reads_session",
 )
@@ -5598,6 +5601,9 @@ def test_every_field_of_the_ladders_state_is_carried_across_a_rebuild(tmp_path: 
     guard.exit_fallback_size_refused = True
     guard.exit_release_unverified = True
     guard.exit_fill_claims["exit-claim"] = (Decimal("3"), Decimal("1"))
+    guard.exit_claim_retired["exit-claim"] = Decimal("1")
+    guard.exit_claim_timestamps["exit-claim"] = "2026-09-21T19:50:00+00:00"
+    guard.exit_claim_replenishments["owner-buy"] = Decimal("1")
     assert guard.exit_rungs_seen and guard.ended_order_reads
     fresh = dataclasses.replace(
         guard,
@@ -5619,6 +5625,9 @@ def test_every_field_of_the_ladders_state_is_carried_across_a_rebuild(tmp_path: 
         exit_fallback_size_refused=False,
         exit_release_unverified=False,
         exit_fill_claims={},
+        exit_claim_retired={},
+        exit_claim_timestamps={},
+        exit_claim_replenishments={},
     )
     merged = execution._merge_guard_runtime_state(fresh, guard)
     for name in _LADDER_STATE_CARRIED:
