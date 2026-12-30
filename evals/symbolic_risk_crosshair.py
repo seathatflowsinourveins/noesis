@@ -369,10 +369,14 @@ def verify_runtime_parity_with_risk_and_engine() -> dict[str, Any]:
         checked_cases += 1
 
     # 5. Non-noise min-trail parity with tier0_sota.engine when importable
-    engine_parity_checked = False
     try:
-        from tier0_sota.engine import compute_non_noise_min_trail_spec
-
+        # `from tier0_sota import engine` would raise a plain `ImportError` without `engine.py`.
+        import tier0_sota.engine as _eng
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"tier0_sota", "tier0_sota.engine"}:
+            raise  # `engine.py` exists, but one of its own imports is missing or poisoned
+        engine_parity_checked = False
+    else:
         arch_names = (
             "PARABOLIC_PEAK_REVERSAL",
             "CRASH_ALIGNMENT",
@@ -382,36 +386,42 @@ def verify_runtime_parity_with_risk_and_engine() -> dict[str, Any]:
             "DARKPOOL_ACCUMULATION",
             "PEAD_DRIFT",
         )
-        for entry_t, is_long, natr_bps, spread_bps, sess_code, arch_code in (
-            (1_356_500, True, 120, 5, 0, 4),
-            (1_356_500, True, 250, 8, 1, 3),
-            (420_000, False, 400, 12, 2, 0),
-            (100_000, True, 180, 10, 3, 1),
-            (10_000, True, 150, 5, 4, 6),
-        ):
-            c_stop, c_cap_ppm, c_trail_ppm = compute_non_noise_min_trail_contract(
-                entry_t, is_long, natr_bps, spread_bps, sess_code, arch_code
-            )
-            spec = compute_non_noise_min_trail_spec(
-                symbol="NVDA",
-                entry_price=Decimal(entry_t) / Decimal(_SCALE_TICKS),
-                side="LONG" if is_long else "SHORT",
-                session=_SESSION_CODES[sess_code],
-                natr_pct=Decimal(natr_bps) / Decimal(_SCALE_TICKS),
-                spread_bps=Decimal(spread_bps),
-                archetype=arch_names[arch_code],
-                cost_bps_per_side=Decimal("4.0"),
-            )
-            stop_price = Decimal(c_stop) / Decimal(_SCALE_TICKS)
-            cap_pct = Decimal(c_cap_ppm) / Decimal(1_000_000)
-            trail_pct = Decimal(c_trail_ppm) / Decimal(1_000_000)
-            _require(stop_price == spec["initial_stop_price"], f"engine.py stop: {stop_price}")
-            _require(cap_pct == spec["initial_max_loss_pct"], f"engine.py cap: {cap_pct}")
-            _require(trail_pct == spec["non_noise_min_trail_pct"], f"engine.py trail: {trail_pct}")
-            checked_cases += 1
+        # `engine.py` reaches `risk.py` only through `_rk`; run it on the verified kernel.
+        prev_rk = _eng._rk
+        _eng._rk = _RISK  # ty: ignore[invalid-assignment]
+        try:
+            for entry_t, is_long, natr_bps, spread_bps, sess_code, arch_code in (
+                (1_356_500, True, 120, 5, 0, 4),
+                (1_356_500, True, 250, 8, 1, 3),
+                (420_000, False, 400, 12, 2, 0),
+                (100_000, True, 180, 10, 3, 1),
+                (10_000, True, 150, 5, 4, 6),
+            ):
+                c_stop, c_cap_ppm, c_trail_ppm = compute_non_noise_min_trail_contract(
+                    entry_t, is_long, natr_bps, spread_bps, sess_code, arch_code
+                )
+                spec = _eng.compute_non_noise_min_trail_spec(
+                    symbol="NVDA",
+                    entry_price=Decimal(entry_t) / Decimal(_SCALE_TICKS),
+                    side="LONG" if is_long else "SHORT",
+                    session=_SESSION_CODES[sess_code],
+                    natr_pct=Decimal(natr_bps) / Decimal(_SCALE_TICKS),
+                    spread_bps=Decimal(spread_bps),
+                    archetype=arch_names[arch_code],
+                    cost_bps_per_side=Decimal("4.0"),
+                )
+                stop_price = Decimal(c_stop) / Decimal(_SCALE_TICKS)
+                cap_pct = Decimal(c_cap_ppm) / Decimal(1_000_000)
+                trail_pct = Decimal(c_trail_ppm) / Decimal(1_000_000)
+                _require(stop_price == spec["initial_stop_price"], f"engine.py stop: {stop_price}")
+                _require(cap_pct == spec["initial_max_loss_pct"], f"engine.py cap: {cap_pct}")
+                _require(
+                    trail_pct == spec["non_noise_min_trail_pct"], f"engine.py trail: {trail_pct}"
+                )
+                checked_cases += 1
+        finally:
+            _eng._rk = prev_rk
         engine_parity_checked = True
-    except ModuleNotFoundError:
-        engine_parity_checked = False
 
     return {
         "ok": True,

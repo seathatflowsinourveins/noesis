@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T19:15:39Z",
+        "measured_at": "2026-12-30T19:48:42Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6119,6 +6119,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w12_live_client_timeout.py::test_live_clients_stalled_request_fails_"
                 "closed_without_retry_fake_session"
             ),
+            "tests/test_w12_real_risk_proofs.py::test_absent_engine_reports_unchecked_parity",
             (
                 "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
                 "g_definitions[DailyDrawdownBreaker]"
@@ -6163,6 +6164,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[st"
                 "op_kernel_node]"
             ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_cold_engine_import_runs_on_the_verified"
+                "_kernel"
+            ),
             "tests/test_w12_real_risk_proofs.py::test_crosshair_contracts_call_the_live_kernel",
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_harness_ignores_poisoned_risk"
@@ -6191,28 +6196,77 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[Could not import your code: DNS error-False]"
+                "es[error_fetch_prices]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[Could not import your code: Failed to fetch prices-False]"
+                "es[gaierror]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[Traceback (most recent call last):\\nOSError: network was disabled-False]"
+                "es[hint_without_uv_error]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[error: Failed to download crosshair-tool: network was disabled-True]"
+                "es[import_dns_error]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[error: Failed to fetch: `https://pypi.org/simple/crosshair-tool/`-True]"
+                "es[import_fetch_prices]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[socket.gaierror: DNS error-False]"
+                "es[index_named_by_unrelated_line]"
             ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[index_named_mid_line]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[long_cause_chain]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[no_solution_while_online]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[system_exit_fetch_prices]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[traceback_network_disabled]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[uv_connectivity_disabled]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[uv_download_network_disabled]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[uv_exit_zero]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[uv_fetch_backticks]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[uv_offline_dependency_wheel]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[uv_offline_no_solution]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[uv_unreachable_dependency_wheel]"
+            ),
+            "tests/test_w12_real_risk_proofs.py::test_engine_reaches_risk_only_through_rk",
             "tests/test_w12_real_risk_proofs.py::test_every_proof_rejects_sha256_drift",
             "tests/test_w12_real_risk_proofs.py::test_formal_harness_contract",
             "tests/test_w12_real_risk_proofs.py::test_live_risk_kernel_is_verified",
@@ -6240,6 +6294,15 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_w12_real_risk_proofs.py::test_live_runtime_rejects_falsy_over_cap_sto"
                 "p[None]"
+            ),
+            "tests/test_w12_real_risk_proofs.py::test_missing_engine_dependency_propagates[polars]",
+            (
+                "tests/test_w12_real_risk_proofs.py::test_missing_engine_dependency_propagates[ti"
+                "er0_sota.risk]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_module_not_found_inside_engine_parity_p"
+                "ropagates"
             ),
             "tests/test_w12_real_risk_proofs.py::test_proofs_are_enforced_under_python_optimize",
             "tests/test_w12_real_risk_proofs.py::test_proofs_ignore_poisoned_sys_modules",
@@ -10750,23 +10813,23 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
-            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=sho"
-            "rt --junitxml=w12_risk_r2_junit.xml tests/test_w12_real_risk_proofs.py && uv r"
-            "un --no-sync python -c 'import re, subprocess; from pathlib import Path; base "
-            '= subprocess.check_output(["git", "show", "origin/main:.github/test-durations-'
-            'delta.xml"], text=True); s3 = re.search(r"<testsuite\\b.*?</testsuite>", Path("'
-            'w12_risk_r2_junit.xml").read_text(), re.S).group(0); s3 = re.sub(r"hostname=\\"'
-            '[^\\"]*\\"", "hostname=\\"redacted\\"", s3, count=1);'
-            ' Path(".github/test-durations'
-            '-delta.xml").write_text(base[:-13] + s3 + "</testsuites>", encoding="utf-8")\''
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --"
+            "tb=short --junitxml=w12_risk_r3_junit.xml tests/test_w12_real_risk_proof"
+            "s.py && uv run --no-sync python -c 'import re, subprocess; from pathlib "
+            'import Path; base = subprocess.check_output(["git", "show", "origin/main'
+            ':.github/test-durations-delta.xml"], text=True); s3 = re.search(r"<tests'
+            'uite\\b.*?</testsuite>", Path("w12_risk_r3_junit.xml").read_text(), re.S)'
+            '.group(0); s3 = re.sub(r"hostname=\\"[^\\"]*\\"", "hostname=\\"redacted\\"", '
+            's3, count=1); Path(".github/test-durations-delta.xml").write_text(base[:'
+            '-13] + s3 + "</testsuites>", encoding="utf-8")\''
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "b5953c15c6b4c053e6915668e9160fedf99b590fcc72d2c1ae2d5672e086e58a",
-        "delta_pairs_sha256": "f58e845b8a8af55cf2d8be38edbd484a65d2b8b009a4534b59573da568fe1f50",
+        "junit_xml_sha256": "c7c0b427a595656e192a5a1539948a5e89370572937a6784b5e3691859a09e5e",
+        "delta_pairs_sha256": "7b6242c51bf8c3d864b823ac6a008bfa67065b8ef20db1bede1f1185f18da4c3",
     },
-    "pair_count": 10986,
-    "pairs_sha256": "25890f3c54c5ba8d5f26332792869dce57b3389788ff24ed351cdd9f76eebead",
-    "provenance_sha256": "eeee0f2386c8d6d58396fa0b81c3e9c1cfd59cd65eeb0928019699d40eceb1e4",
+    "pair_count": 11004,
+    "pairs_sha256": "e56a14b930353bbaf3e6ce497f1a2d503633bd0d97b9b632acdca1ea4384fdf7",
+    "provenance_sha256": "b9f21e1322ce8abaa1ee45c51b746d706ccad15e091275347de89c42922abd1b",
 }
 
 

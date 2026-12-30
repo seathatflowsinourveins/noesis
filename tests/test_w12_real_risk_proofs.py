@@ -116,9 +116,17 @@ MUTANTS = {
     ),
 }
 
-# uv's own wording when it cannot reach the index; CrossHair never starts in these cases.
-# uv reports a DNS failure as "Failed to fetch"; "dns error" alone also matches Python exceptions.
-UV_OFFLINE = ("failed to fetch", "failed to download", "network was disabled")
+# uv's own diagnostics when it cannot reach the index; CrossHair never starts in these cases.
+# A bare "Failed to fetch" can come from any program, so the error line or its indented cause chain
+# must also name the package or the index.
+UV_OFFLINE = re.compile(
+    r"^(?:error: |  × )Failed to (?:fetch|download)\b[^\n]*(?:\n [^\n]*)*?"
+    r"(?:crosshair[-_]tool|pypi\.org|files\.pythonhosted\.org|network was disabled)"
+    r"|^error: Network connectivity is disabled\b"
+    r"|^error: No solution found when resolving tool dependencies\b[\s\S]*"
+    r"^hint: Packages were unavailable because the network was disabled\.",
+    re.IGNORECASE | re.MULTILINE,
+)
 # Python or CrossHair did start, so this is a real failure whatever else stderr mentions.
 NOT_UV = ("could not import your code", "traceback")
 
@@ -154,8 +162,7 @@ def _crosshair(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess
         pytest.skip("uvx is absent or TIER0_SKIP_UVX_CROSSHAIR=1")
     check = ("crosshair", "check", "--per_condition_timeout=10")
     run = _run(uvx, "--from", "crosshair-tool==0.0.114", *check, *args, cwd=cwd)
-    stderr = run.stderr.lower()
-    offline = any(t in stderr for t in UV_OFFLINE) and not any(t in stderr for t in NOT_UV)
+    offline = UV_OFFLINE.search(run.stderr) and not any(t in run.stderr.lower() for t in NOT_UV)
     if run.returncode != 0 and not run.stdout.strip() and offline:
         pytest.skip(f"uv could not download crosshair-tool: {run.stderr.strip()[:200]}")
     return run
@@ -385,6 +392,109 @@ def test_crosshair_harness_ignores_poisoned_risk_modules(monkeypatch: pytest.Mon
         assert sys.modules[name] is poisoned
 
 
+def _cold_import(code: str, root: Path = REPO_ROOT) -> list[str]:
+    """Run `code` in a fresh interpreter where `tier0_sota.engine` has never been imported."""
+    path = os.pathsep.join((str(root / "src"), str(root)))
+    run = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=root,
+        env=os.environ | {"PYTHONPATH": path},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    return run.stdout.splitlines()
+
+
+def test_cold_engine_import_runs_on_the_verified_kernel() -> None:
+    """`engine.py` binds the poisoned `risk` at import, but parity must never call it."""
+    out = _cold_import("""
+import sys
+from unittest.mock import Mock
+from tier0_sota import risk
+risk.compute_capped_stop_price = Mock(wraps=risk.compute_capped_stop_price)
+assert "tier0_sota.engine" not in sys.modules
+from evals import symbolic_risk_crosshair as ch
+assert "tier0_sota.engine" not in sys.modules
+kernel_stop = ch._RISK.compute_capped_stop_price = Mock(wraps=ch._RISK.compute_capped_stop_price)
+
+def parity():
+    rep = ch.verify_runtime_parity_with_risk_and_engine()
+    print(rep["ok"], rep["engine_parity_checked"], risk.compute_capped_stop_price.call_count)
+
+parity()
+from tier0_sota import engine
+print(kernel_stop.call_count, engine._rk is risk)
+risk.compute_capped_stop_price.side_effect = ModuleNotFoundError("poison")
+parity()
+print(kernel_stop.call_count, engine._rk is risk)
+""")
+    # Each run makes 9 direct Rule-612 calls and 5 calls through `engine.py`.
+    assert out == ["True True 0", "14 True", "True True 0", "28 True"]
+
+
+def test_module_not_found_inside_engine_parity_propagates() -> None:
+    out = _cold_import("""
+from unittest.mock import Mock
+from evals import symbolic_risk_crosshair as ch
+from tier0_sota import engine, risk
+for name in (None, "tier0_sota.engine"):
+    engine.compute_non_noise_min_trail_spec = Mock(
+        side_effect=ModuleNotFoundError("poison", name=name)
+    )
+    try:
+        print(ch.verify_runtime_parity_with_risk_and_engine())
+    except ModuleNotFoundError as exc:
+        print(exc, engine._rk is risk)
+""")
+    assert out == ["poison True"] * 2
+
+
+@pytest.mark.parametrize("module", ["tier0_sota.risk", "polars"])
+def test_missing_engine_dependency_propagates(module: str) -> None:
+    out = _cold_import(f"""
+import sys
+from evals import symbolic_risk_crosshair as ch
+assert "tier0_sota.engine" not in sys.modules
+sys.modules[{module!r}] = None
+try:
+    print(ch.verify_runtime_parity_with_risk_and_engine())
+except ModuleNotFoundError as exc:
+    print(exc.name)
+""")
+    assert out == [module]
+
+
+def test_absent_engine_reports_unchecked_parity(tmp_path: Path) -> None:
+    code = """
+import importlib.util
+from evals import symbolic_risk_crosshair as ch
+print(ch.__file__, importlib.util.find_spec("tier0_sota.engine"))
+rep = ch.verify_runtime_parity_with_risk_and_engine()
+print(rep["ok"], rep["engine_parity_checked"])
+"""
+    _write_harness(tmp_path, RISK_SOURCE)  # copies `risk.py` but no `engine.py`
+    harness = tmp_path / "evals" / "symbolic_risk_crosshair.py"
+    assert _cold_import(code, tmp_path) == [f"{harness} None", "True False"]
+
+
+def test_engine_reaches_risk_only_through_rk() -> None:
+    """Rebinding `engine._rk` suffices only while `engine.py` has no other runtime `risk` name."""
+    tree = ast.parse((REPO_ROOT / "src" / "tier0_sota" / "engine.py").read_text(encoding="utf-8"))
+    imports = {
+        (node.module, alias.name, alias.asname)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if node.module == "tier0_sota.risk" or alias.name == "risk"
+    }
+    plain = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert not {name for name in plain if name.startswith("tier0_sota")}
+    # `Side` is a `Literal` alias used in annotations.
+    assert imports == {("tier0_sota", "risk", "_rk"), ("tier0_sota.risk", "Side", None)}
+
+
 def test_crosshair_harness_rejects_sha256_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -412,21 +522,83 @@ def test_verdict_count_cannot_hide_an_unanalysed_contract() -> None:
     assert _contracts_with_verdicts(report(doubled)) == set(names) - {missing}
 
 
-@pytest.mark.parametrize(
-    ("stderr", "skips"),
-    [
-        ("Could not import your code: DNS error", False),
-        ("Could not import your code: Failed to fetch prices", False),
-        ("Traceback (most recent call last):\nOSError: network was disabled", False),
-        ("socket.gaierror: DNS error", False),
-        ("error: Failed to download crosshair-tool: network was disabled", True),
-        ("error: Failed to fetch: `https://pypi.org/simple/crosshair-tool/`", True),
-    ],
-)
+# id -> (exit code, stderr, skips); "captured" cases are real output of uv 0.13.11 or CrossHair.
+UVX_FAILURES = {
+    "import_dns_error": (2, "Could not import your code: DNS error", False),
+    "import_fetch_prices": (2, "Could not import your code: Failed to fetch prices", False),
+    "traceback_network_disabled": (
+        2,
+        "Traceback (most recent call last):\nOSError: network was disabled",
+        False,
+    ),
+    "gaierror": (2, "socket.gaierror: DNS error", False),
+    # Captured: CrossHair imports a module that raises `SystemExit("Failed to fetch prices")`.
+    "system_exit_fetch_prices": (1, "Failed to fetch prices\n", False),
+    "error_fetch_prices": (1, "error: Failed to fetch prices\n", False),
+    # An ambiguous cause-chain pattern would backtrack exponentially here.
+    "long_cause_chain": (1, "error: Failed to fetch prices\n" + "    cause: retry\n" * 40, False),
+    "index_named_mid_line": (1, "oops, error: Failed to fetch: https://pypi.org/simple/\n", False),
+    "index_named_by_unrelated_line": (1, "error: Failed to fetch prices\nsee pypi.org\n", False),
+    "hint_without_uv_error": (
+        1,
+        "hint: Packages were unavailable because the network was disabled.\n",
+        False,
+    ),
+    "no_solution_while_online": (
+        1,
+        "error: No solution found when resolving tool dependencies\n"
+        "  cause: Because there is no version of crosshair-tool==0.0.114 and you require "
+        "crosshair-tool==0.0.114, we can conclude that your requirements are unsatisfiable.\n",
+        False,
+    ),
+    "uv_exit_zero": (0, "error: Failed to fetch: https://pypi.org/simple/crosshair-tool/\n", False),
+    "uv_download_network_disabled": (
+        2,
+        "error: Failed to download crosshair-tool: network was disabled",
+        True,
+    ),
+    "uv_fetch_backticks": (
+        2,
+        "error: Failed to fetch: `https://pypi.org/simple/crosshair-tool/`",
+        True,
+    ),
+    "uv_connectivity_disabled": (2, "error: Network connectivity is disabled\n", True),
+    # Captured: `uvx --offline` with an empty cache.
+    "uv_offline_no_solution": (
+        1,
+        "error: No solution found when resolving tool dependencies\n"
+        "  cause: Because crosshair-tool was not found in the cache and you require "
+        "crosshair-tool==0.0.114, we can conclude that your requirements are unsatisfiable.\n"
+        "\n"
+        "hint: Packages were unavailable because the network was disabled. When the network is "
+        "disabled, registry packages may only be read from the cache.\n",
+        True,
+    ),
+    # Captured (URLs shortened): `uvx --offline` with metadata but no wheel in the cache.
+    "uv_offline_dependency_wheel": (
+        1,
+        "error: Failed to download `packaging==26.4`\n"
+        "  cause: Network connectivity is disabled, but the requested data wasn't found in the "
+        "cache: https://files.pythonhosted.org/packages/packaging-26.4-py3-none-any.whl\n",
+        True,
+    ),
+    # Captured (URLs shortened): the package index is unreachable.
+    "uv_unreachable_dependency_wheel": (
+        2,
+        "error: Failed to download `z3-solver==5.5.0.0`\n"
+        "  cause: Failed to fetch: https://files.pythonhosted.org/packages/z3_solver-5.5.0.0.whl\n"
+        "  cause: client error (Connect)\n",
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", UVX_FAILURES)
 def test_crosshair_skips_only_uv_download_failures(
-    stderr: str, skips: bool, monkeypatch: pytest.MonkeyPatch
+    name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    failed = subprocess.CompletedProcess(["uvx"], returncode=2, stdout="", stderr=stderr)
+    returncode, stderr, skips = UVX_FAILURES[name]
+    failed = subprocess.CompletedProcess(["uvx"], returncode=returncode, stdout="", stderr=stderr)
     monkeypatch.delenv("TIER0_SKIP_UVX_CROSSHAIR", raising=False)
     monkeypatch.setattr(shutil, "which", lambda _: "uvx")
     monkeypatch.setitem(globals(), "_run", lambda *_, **__: failed)
