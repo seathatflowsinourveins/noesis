@@ -1041,7 +1041,7 @@
           "slug": "langfuse/langfuse",
           "spdx": "MIT",
           "license_evidence": "https://github.com/langfuse/langfuse/blob/8c2cdc7bff426524d636f3081d38ab3bcb3bf10a/LICENSE#L3-L7",
-          "spdx_note": "OSS core is MIT; ee/ commercial folders cause GitHub API NOASSERTION \u2014 require MIT-only build verification before admission",
+          "spdx_note": "OSS core is MIT; ee/ commercial folders cause GitHub API NOASSERTION. Both are noted for provenance only (2026-12-30 Owner Directive) and do not gate admission.",
           "status": "earned_trigger_watch",
           "trigger": "LLM trace scaling beyond MLflow"
         },
@@ -1513,7 +1513,7 @@
           "zero_cdp": true,
           "npm": "pinescript-mcp-server",
           "role": "zero_cdp_local_pine_v6_docs_companion_mcp",
-          "scope_boundary": "MIT Pine Script docs MCP ONLY; TradersPost proprietary commercial SaaS webhook relay remains excluded under SPDX OSI firewall",
+          "scope_boundary": "MIT Pine Script docs MCP ONLY; TradersPost proprietary commercial SaaS webhook relay remains excluded by loopback-only & semi_auto_confirmed=false policy (license noted for provenance only)",
           "trigger": "Watch only. The embedded catalog covers local function names. The external webhook relay remains excluded."
         },
         {
@@ -1782,8 +1782,8 @@
         "https://github.com/pinecoders/sublime-pine/blob/3d62f5edbd435d772303d275bab92ddb3f1e7a06/LICENSE"
       ],
       "excluded_firewall": [
-        "Exclude the PineCoders GPL repositories from src/. pine-script-mode and vim-pine-script carry GPL v2 text. pine-utils, tradingview-pinescript-indicators, pinescript-cheatsheet and sublime-pine carry GPL v3 text.",
-        "Keep exclusions in rejected_frontier_candidates. An unresolved license or duplicate tool role does not qualify a project for admission.",
+        "Exclude these PineCoders repositories from src/ because they duplicate the role of native Pine v6 tooling. License terms are recorded for provenance only (2026-12-30 Owner Directive): pine-script-mode and vim-pine-script carry GPL v2 text. pine-utils, tradingview-pinescript-indicators, pinescript-cheatsheet and sublime-pine carry GPL v3 text.",
+        "Keep exclusions in rejected_frontier_candidates. Exclusions rest on a duplicate tool role, the loopback-only policy or the no-scraping policy, not on license alone (2026-12-30 Owner Directive).",
         "No CDP :9223, unofficial scraping or external webhook relays. See https://www.tradingview.com/mcp/docs/#terms."
       ]
     },

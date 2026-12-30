@@ -489,11 +489,15 @@ def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> set[str]:
 
 def _index_unique_repos(doc: dict[str, Any], key: str) -> dict[str, dict[str, Any]]:
     """Index `doc[key]` entries by lowercase `repo`, rejecting malformed or duplicate repos."""
-    raw = doc.get(key)
+    raw = doc.get(key) if isinstance(doc, dict) else None
     if not isinstance(raw, list) or not all(
-        isinstance(e, dict) and isinstance(e.get("repo"), str) and e["repo"] for e in raw
+        isinstance(e, dict)
+        and isinstance(e.get("repo"), str)
+        and e["repo"]
+        and e["repo"] == e["repo"].strip()
+        for e in raw
     ):
-        raise ValueError(f"{key} must be a list of tables with a non-empty string repo")
+        raise ValueError(f"{key} must be a list of tables with a non-empty, unpadded string repo")
     slugs = [e["repo"].lower() for e in raw]
     if len(set(slugs)) != len(slugs):
         raise ValueError(f"{key} has duplicate repo slugs: {sorted(slugs)}")
@@ -508,13 +512,54 @@ def _quality_firewall_slugs(upstream_doc: dict[str, Any]) -> set[str]:
     return slugs
 
 
+def _bounded_unquote(text: str) -> str:
+    """Percent-decode up to 3 nested passes; callers reject any `%` that is left."""
+    for _ in range(3):
+        decoded = urllib.parse.unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
 def _github_repo_slug(url: str) -> str | None:
-    """Return the lowercase `owner/repo` slug of a github.com URL, else None."""
+    """Return the lowercase `owner/repo` slug of a github.com URL, or None for other hosts."""
+    if not isinstance(url, str):
+        raise ValueError(f"Expected a URL string, got {url!r}")
     parsed = urllib.parse.urlsplit(url.strip())
-    parts = [part for part in parsed.path.strip("/").split("/") if part]
-    if (parsed.hostname or "").lower() not in {"github.com", "www.github.com"} or len(parts) < 2:
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if host not in {"github.com", "www.github.com"}:
         return None
-    return f"{parts[0]}/{parts[1].removesuffix('.git')}".lower()
+    path = _bounded_unquote(parsed.path)
+    if "%" in path or "\\" in path or any(ord(c) < 32 for c in path):
+        raise ValueError(f"Malformed GitHub URL path: {url!r}")
+    parts = [p for p in path.strip("/").split("/") if p]
+    if len(parts) < 2 or any(p in {".", ".."} for p in parts):
+        raise ValueError(f"Malformed GitHub repo URL: {url!r}")
+    owner, repo = parts[0].lower(), parts[1].lower().removesuffix(".git")
+    if not repo or repo in {".", ".."}:
+        raise ValueError(f"Malformed GitHub repo URL: {url!r}")
+    return f"{owner}/{repo}"
+
+
+def _ref_slug(raw: Any, label: str) -> str:
+    """Return the lowercase slug of one governed list entry, minus any version or note suffix."""
+    if label.endswith(".candidates"):
+        if not isinstance(raw, dict):
+            raise ValueError(f"{label} entries must be tables with a slug: {raw!r}")
+        value = raw.get("slug")
+    else:
+        value = raw
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} entries must be non-empty strings: {raw!r}")
+    head = re.split(r"[\s(@#?=,;]", value.strip(), maxsplit=1)[0]
+    if "://" in head:
+        gh = _github_repo_slug(head)
+        return gh if gh is not None else head.lower()
+    head = _bounded_unquote(head)
+    if "%" in head:
+        raise ValueError(f"Malformed percent-encoding in {label}: {raw!r}")
+    return head.lower().rstrip("/").removesuffix(".git")
 
 
 def _parse_just_recipes(repo_root: Path) -> set[str]:
@@ -1139,6 +1184,25 @@ def validate_clean_sota_harness(
             "Overlap violation: `pre-commit` declared in pyproject.toml alongside prek"
         )
 
+    # Check the retired SPDX firewall literally, before any code iterates over its entries
+    rules_doc = upstream_doc.get("rules")
+    if not isinstance(rules_doc, dict):
+        raise ValueError("upstream-map.toml missing [rules] table")
+    up_raw_fw = rules_doc.get("spdx_license_firewall")
+    st_raw_fw = starred.get("spdx_license_firewall")
+    up_fw_ok = isinstance(up_raw_fw, list) and up_raw_fw == []
+    st_fw_ok = isinstance(st_raw_fw, list) and st_raw_fw == []
+    if up_fw_ok != st_fw_ok:
+        raise ValueError(
+            f"SPDX firewall drift between upstream-map.toml and SOTA_STARRED: "
+            f"upstream={up_raw_fw!r} starred={st_raw_fw!r}"
+        )
+    if not (up_fw_ok and st_fw_ok):
+        raise ValueError(
+            f"spdx_license_firewall is retired and must stay empty: "
+            f"upstream={up_raw_fw!r} starred={st_raw_fw!r}"
+        )
+
     forbidden_tokens = _build_forbidden_upstream_tokens(upstream_doc)
     lock_pkgs = {
         str(pkg.get("name", "")).lower().replace("_", "-")
@@ -1210,47 +1274,43 @@ def validate_clean_sota_harness(
     if winner_rejected_overlap:
         raise ValueError(f"Winners overlap with rejected_overlaps: {winner_rejected_overlap}")
 
-    # Verify firewall & stale-pin parity, then exact-slug absence from every governed list
-    up_fw = {entry["repo"] for entry in upstream_doc["rules"]["spdx_license_firewall"]}
-    st_fw = {entry["repo"] for entry in starred["spdx_license_firewall"]}
-    if up_fw != st_fw:
-        raise ValueError(
-            f"SPDX firewall drift between upstream-map.toml and SOTA_STARRED: "
-            f"only_up={sorted(up_fw - st_fw)} only_starred={sorted(st_fw - up_fw)}"
-        )
-    if up_fw or st_fw:
-        raise ValueError(f"spdx_license_firewall is retired and must stay empty: {sorted(up_fw)}")
-
+    # Verify quality-firewall & stale-pin parity, then exact-slug absence from every governed list
     qfw_slugs = _quality_firewall_slugs(upstream_doc)
     qfw_key, stale_key = "quality_maintenance_firewall", "stale_pin_retirement_watch"
+    up_qfw = _index_unique_repos(rules_doc, qfw_key)
+    if both := sorted(slug for slug, entry in up_qfw.items() if {"license", "spdx"} <= set(entry)):
+        raise ValueError(f"{qfw_key} upstream entries must not set both license and spdx: {both}")
     up_qfw_map = {
         slug: {"spdx" if k == "license" else k: v for k, v in entry.items()}
-        for slug, entry in _index_unique_repos(upstream_doc["rules"], qfw_key).items()
+        for slug, entry in up_qfw.items()
     }
     st_qfw_map = {
         slug: {k: v for k, v in entry.items() if k != "verification_sources"}
         for slug, entry in _index_unique_repos(starred, qfw_key).items()
     }
-    if up_qfw_map != st_qfw_map:
+    # Compare JSON text, not Python values: `True == 1` would hide a type drift
+    if json.dumps(up_qfw_map, sort_keys=True) != json.dumps(st_qfw_map, sort_keys=True):
         raise ValueError(f"{qfw_key} drift between upstream-map.toml and SOTA_STARRED")
-    up_stale = list(_index_unique_repos(upstream_doc["rules"], stale_key).values())
-    if up_stale != list(_index_unique_repos(starred, stale_key).values()):
+    up_stale = list(_index_unique_repos(rules_doc, stale_key).values())
+    st_stale = list(_index_unique_repos(starred, stale_key).values())
+    if json.dumps(up_stale, sort_keys=True) != json.dumps(st_stale, sort_keys=True):
         raise ValueError(f"{stale_key} drift between upstream-map.toml and SOTA_STARRED")
 
-    lock_sources = [p.get("source", {}) for p in lock_doc.get("package", []) if isinstance(p, dict)]
-    governed: list[tuple[str, Any]] = [
-        (
-            f"uv.lock source.{key}",
-            [
-                slug
-                for src in lock_sources
-                if isinstance(src, dict)
-                and isinstance(val := src.get(key), str)
-                and (slug := _github_repo_slug(val)) is not None
-            ],
-        )
-        for key in ("git", "url")
-    ]
+    for pkg in lock_doc.get("package", []):
+        if not isinstance(pkg, dict) or "source" not in pkg:
+            continue
+        source = pkg["source"]
+        if not isinstance(source, dict):
+            raise ValueError(f"uv.lock package {pkg.get('name')!r} source must be a table")
+        for key in ("git", "url"):
+            if key not in source:
+                continue
+            if not isinstance(source[key], str):
+                raise ValueError(f"uv.lock package {pkg.get('name')!r} source.{key} must be a str")
+            if (slug := _github_repo_slug(source[key])) in qfw_slugs:
+                raise ValueError(f"uv.lock source.{key} includes quality-firewalled {[slug]}")
+
+    governed: list[tuple[str, Any]] = []
     for origin, tables, fields in (
         ("upstream-map.toml", layers_table, ("winners", "watches")),
         ("SOTA_STARRED", starred["active_winners_by_layer"], ("winners", "watches")),
@@ -1265,8 +1325,7 @@ def validate_clean_sota_harness(
     for label, refs in governed:
         if not isinstance(refs, list):
             raise ValueError(f"{label} must be a list")
-        slugs = {str(r.get("slug") if isinstance(r, dict) else r).strip().lower() for r in refs}
-        if hits := sorted(slugs & qfw_slugs):
+        if hits := sorted({_ref_slug(r, label) for r in refs} & qfw_slugs):
             raise ValueError(f"{label} includes quality-firewalled {hits}")
     for layer_key, layer_doc in starred["active_winners_by_layer"].items():
         for w in layer_doc.get("winners", []):
@@ -1299,7 +1358,7 @@ def validate_clean_sota_harness(
         "intra_layer_duplicate_winners": intra_layer_duplicate_winners,
         "cross_layer_duplicate_winners": cross_layer_duplicate_winners,
         "zero_pre_commit_overlap": True,
-        "spdx_firewall_count": len(up_fw),
+        "spdx_firewall_count": len(up_raw_fw),
         "quality_firewall_count": len(qfw_slugs),
         "src_files_mapped_ratio": f"{len(src_py_files) - len(unmapped_src)}/{len(src_py_files)}",
         "zero_paper_winners_audit": paper_winners_audit,

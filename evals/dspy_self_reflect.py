@@ -167,6 +167,11 @@ _BANNED_OR_FIREWALLED_TOKENS: tuple[str, ...] = (
     "lobs5",
     *(e["repo"].lower() for e in _UPSTREAM_MAP["rules"]["quality_maintenance_firewall"]),
 )
+_BANNED_OR_FIREWALLED_RE = re.compile(
+    "|".join(
+        rf"(?<![a-z0-9_-]){re.escape(tok)}(?![a-z0-9_-])" for tok in _BANNED_OR_FIREWALLED_TOKENS
+    )
+)
 _UNSAFE_LIVE_RE = re.compile(
     r"(?i)(?:live_execution_enabled\s*[:=]\s*true|paper_only\s*[:=]\s*false|"
     r"api\.alpaca\.markets|\b(?:4001|7496|8798|8796)\b)"
@@ -967,8 +972,9 @@ def philosophy_convergence_metric(
     combined = f"{lesson} {action}"
     combined_lower = combined.lower()
 
-    # Advisory prompt-text heuristic, not a parser: lockfile, CI and sync_manifest.py gates enforce.
-    if banned_hits := [tok for tok in _BANNED_OR_FIREWALLED_TOKENS if tok in combined_lower]:
+    # Advisory bounded-token prompt-text heuristic, not a parser: lockfile, CI and sync_manifest.py
+    # gates enforce.
+    if banned_hits := sorted(set(_BANNED_OR_FIREWALLED_RE.findall(combined_lower))):
         return 0.0, f"REJECTED: references banned/firewalled tool(s): {', '.join(banned_hits)}."
     if _UNSAFE_LIVE_RE.search(combined):
         return 0.0, "REJECTED: violates fail-closed paper-only or live-broker port boundary."

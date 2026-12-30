@@ -932,7 +932,8 @@
         "status": "excluded_spdx_firewall",
         "observed_tag": "v1.8.2",
         "spdx": "BUSL-1.1",
-        "rationale": "Non-OSI Business Source License 1.1; excluded in upstream-map.toml [rules].spdx_license_firewall."
+        "rationale": "Non-OSI Business Source License 1.1; excluded in upstream-map.toml [rules].spdx_license_firewall.",
+        "superseded_note": "This historical 2026-12-21 excluded_spdx_firewall label is superseded by the 2026-12-30 Owner Directive (spdx_license_firewall = []). restatedev/restate is now tracked as an unadmitted L11..L15 earned_trigger_watch (L14)."
       },
       {
         "target": "google/osv-scanner",
@@ -949,7 +950,8 @@
       {
         "target": "PriorLabs/TabPFN",
         "status": "excluded_spdx_firewall",
-        "rationale": "Non-commercial pretrained weights; excluded in upstream-map.toml [rules].spdx_license_firewall."
+        "rationale": "Non-commercial pretrained weights; excluded in upstream-map.toml [rules].spdx_license_firewall.",
+        "superseded_note": "This historical 2026-12-21 excluded_spdx_firewall label is superseded by the 2026-12-30 Owner Directive (spdx_license_firewall = []). PriorLabs/TabPFN is now tracked as an unadmitted L11..L15 earned_trigger_watch (L12)."
       },
       {
         "target": "microsoft/autogen, microsoft/semantic-kernel, crewAIInc/crewAI, langchain-ai/langchain, langchain-ai/langgraph",
