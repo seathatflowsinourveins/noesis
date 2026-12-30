@@ -177,7 +177,7 @@ def test_river_adwin_detects_step_shift_and_ignores_stationary() -> None:
     assert shift_drifts >= 1
 
     # Also exercise ADWIN through the real repository consumer (compute_causal_market_regime)
-    # with VIX held flat at 15.0 and oscillating shocks so bar 136 triggers -1 strictly via ADWIN.
+    # with VIX held flat at 15.0 and oscillating shocks so bar 159 triggers -1 strictly via ADWIN.
     def _spy_vix_frame(returns: list[float]) -> pl.DataFrame:
         rows: list[dict[str, Any]] = []
         px = 500.0
@@ -213,7 +213,7 @@ def test_river_adwin_detects_step_shift_and_ignores_stationary() -> None:
     from ml4t.engineer.features.regime import market_regime_classifier
 
     calm_rets = [0.0] + [0.0002] * 164
-    shock_rets = [0.0] + [0.0002] * 65 + ([-0.20, 0.25] * 50)
+    shock_rets = [0.0] + [0.0002] * 64 + ([-0.20, 0.25] * 50)
     shock_df = _spy_vix_frame(shock_rets)
     tw = 30
     col = pl.col
@@ -239,7 +239,7 @@ def test_river_adwin_detects_step_shift_and_ignores_stationary() -> None:
     mrcs = sdf["mrc"].to_numpy().astype(int)
     wcal = np.abs(wrs[tw : discovery.WARMUP_BARS])
     cal_thr = max(1e-4, discovery._pelt_threshold(wcal))
-    consumer_adwin = ADWIN(delta=0.01, clock=1)
+    consumer_adwin = ADWIN(delta=0.01)
     drift_indices = [
         i
         for i, b in enumerate(brs)
@@ -253,7 +253,7 @@ def test_river_adwin_detects_step_shift_and_ignores_stationary() -> None:
         and wrs[idx] > -cal_thr
         and not (cl[idx] < mas[idx] and mrcs[idx] == 1)
     ]
-    assert 136 in adwin_only_indices
+    assert 159 in adwin_only_indices
 
     calm_reg = discovery.compute_causal_market_regime(_spy_vix_frame(calm_rets))
     shock_reg = discovery.compute_causal_market_regime(shock_df)

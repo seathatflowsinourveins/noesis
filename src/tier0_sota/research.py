@@ -19,7 +19,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal, TypeIs, get_args
+from typing import Any, Literal, NamedTuple, TypeIs, get_args
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -1387,6 +1387,10 @@ def evaluate_hftbacktest_multi_order_markout(
     return primary
 
 
+_DAY_NS: int = 86_400_000_000_000
+_EPOCH_ORD: int = date(1970, 1, 1).toordinal()
+
+
 def _is_missing_date_key(key: Any) -> bool:
     """True for None, NaN/inf, NaT and pandas NA date keys (without importing pandas)."""
     if isinstance(key, np.datetime64):
@@ -1396,8 +1400,39 @@ def _is_missing_date_key(key: Any) -> bool:
     return key is None or type(key).__name__ in {"NaTType", "NAType"}
 
 
-def _extract_date_return_map(item: Any) -> dict[Any, float] | None:
-    """Return `{date: return}` for a date-indexed variant, None for a plain unindexed series."""
+def _normalize_date_key(key: Any) -> tuple[str, Any]:
+    """Return `(domain, canonical value)` so equal dates of different types compare equal."""
+    if isinstance(key, (bool, np.bool_)):
+        raise ValueError("Boolean date keys are rejected")
+    if _is_missing_date_key(key):  # Before the datetime branch: pd.NaT is a datetime.
+        raise ValueError("Trial returns contain a missing date key")
+    if isinstance(key, datetime):  # Covers pd.Timestamp, whose nanoseconds are kept.
+        nanos, tick = int(getattr(key, "nanosecond", 0)), timedelta(microseconds=1)
+        if key.tzinfo is not None:
+            since_epoch = key.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+            return "dt_utc_ns", int(since_epoch // tick) * 1000 + nanos
+        return "dt_naive_ns", int((key - datetime(1970, 1, 1)) // tick) * 1000 + nanos
+    if isinstance(key, date):
+        return "dt_naive_ns", (key.toordinal() - _EPOCH_ORD) * _DAY_NS
+    if isinstance(key, np.datetime64):
+        if np.datetime_data(key.dtype)[0] in {"Y", "M", "W", "D"}:
+            ord_d = date.fromisoformat(str(key.astype("datetime64[D]"))).toordinal()
+            return "dt_naive_ns", (ord_d - _EPOCH_ORD) * _DAY_NS
+        return "dt_naive_ns", int(key.astype("datetime64[ns]").astype(np.int64))
+    if isinstance(key, str):
+        if _ISO_DATE_STRICT_RE.fullmatch(key):
+            return "dt_naive_ns", (date.fromisoformat(key).toordinal() - _EPOCH_ORD) * _DAY_NS
+        return "str", key
+    # np.timedelta64 subclasses np.integer but is a duration, never a date key.
+    if isinstance(key, (int, np.integer)) and not isinstance(key, np.timedelta64):
+        return "int", int(key)
+    if isinstance(key, (float, np.floating)):
+        return "float", float(key)
+    raise ValueError(f"Unsupported date key type: {type(key).__name__}")
+
+
+def _extract_date_return_map(item: Any) -> dict[tuple[str, Any], float] | None:
+    """Return `{date key: return}` for a date-indexed variant, None for an unindexed series."""
     pd = sys.modules.get("pandas")
     if isinstance(item, Mapping):
         dates, vals = list(item.keys()), list(item.values())
@@ -1412,12 +1447,108 @@ def _extract_date_return_map(item: Any) -> dict[Any, float] | None:
     has_bad = any(v is None or isinstance(v, (bool, np.bool_)) for v in vals)
     if has_bad or any(np.ndim(x) for x in (*dates, *vals)):
         raise ValueError("Trial dates/returns must be 1D, non-null/non-bool numeric return values")
-    if any(_is_missing_date_key(d) for d in dates):
-        raise ValueError("Trial returns contain a missing date key")
-    out = {d: float(v) for d, v in zip(dates, vals, strict=True)}
+    try:
+        rets = [float(v) for v in vals]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Trial returns must be numeric") from exc
+    out = {_normalize_date_key(d): r for d, r in zip(dates, rets, strict=True)}
     if len(out) != len(dates):
         raise ValueError("Trial returns contain duplicate date keys")
+    if len({domain for domain, _ in out}) > 1:
+        raise ValueError("Mixed date key domains are not allowed")
     return out
+
+
+def _validate_unindexed_variant(item: Any) -> np.ndarray:
+    """Return one positional variant as a 1D float array; NaN/inf is left to the caller."""
+    if item is None or isinstance(item, (str, bytes, Mapping)):
+        raise ValueError(f"Unindexed trial returns must be 1D numeric, got {type(item).__name__}")
+    raw_arr = np.asarray(item)
+    if raw_arr.ndim != 1 or raw_arr.dtype.kind not in "iufO":
+        raise ValueError(
+            f"Unindexed trial returns must be 1D numeric, got {raw_arr.ndim}D {raw_arr.dtype}"
+        )
+    # NumPy upcasts [0.1, True] to float, so check the original elements of a list or tuple.
+    if (raw_arr.dtype == object or isinstance(item, (list, tuple))) and any(
+        x is None or isinstance(x, (bool, np.bool_)) for x in item
+    ):
+        raise ValueError("Unindexed trial returns must be non-null/non-bool numeric values")
+    try:
+        return np.asarray(raw_arr, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Unindexed trial returns must be numeric") from exc
+
+
+class _TrialPanel(NamedTuple):
+    """Aligned `T x K` matrix (None if unusable) plus every variant's full native series."""
+
+    mat: np.ndarray | None
+    col_indices: tuple[int, ...]  # Raw variant index of each `mat` column.
+    native_arrays: list[np.ndarray]
+    is_dated: bool
+    n_raw: int
+
+
+def _align_trial_returns_panel_full(
+    trial_returns: Sequence[Any] | Mapping[Any, Any],
+    *,
+    trial_dates: Sequence[Sequence[Any]] | None = None,
+    min_samples: int = MIN_CPCV_SAMPLES,
+) -> _TrialPanel:
+    """Inner-join date-indexed variants on common dates; stack unindexed ones by position.
+
+    A short or non-finite variant makes the whole panel unusable (`mat=None`) instead of being
+    dropped, which would hide a trial. Zero-variance variants carry no ranking and are left out.
+    """
+    if isinstance(trial_returns, tuple):
+        raise ValueError(
+            "Pass trial_returns as a list or Mapping, not a tuple "
+            "(wrap single (dates, returns) as [(dates, returns)])"
+        )
+    raw = list(trial_returns.values() if isinstance(trial_returns, Mapping) else trial_returns)
+    maps = [_extract_date_return_map(item) for item in raw]
+    if trial_dates is not None:
+        dates_list = [] if isinstance(trial_dates, (str, bytes)) else list(trial_dates)
+        if (
+            isinstance(trial_dates, (str, bytes))
+            or any(isinstance(d, (str, bytes)) for d in dates_list)
+            or len(dates_list) != len(raw)
+            or any(m is not None for m in maps)
+        ):
+            raise ValueError("trial_dates must pair one-to-one with unindexed trial_returns")
+        maps = [_extract_date_return_map(pair) for pair in zip(dates_list, raw, strict=True)]
+    dated = [m for m in maps if m is not None]
+    is_dated = trial_dates is not None or bool(dated)
+    if is_dated and len(dated) != len(raw):
+        raise ValueError("Cannot mix date-indexed and unindexed trial_returns")
+    if len({domain for m in dated for domain, _ in m}) > 1:
+        raise ValueError("Mixed date key domains are not allowed")
+    if is_dated:
+        native = [np.asarray([m[d] for d in sorted(m)], dtype=float) for m in dated]
+    else:
+        native = [_validate_unindexed_variant(item) for item in raw]
+    unavailable = _TrialPanel(None, (), native, is_dated, len(raw))
+    if any(a.size < min_samples or not bool(np.all(np.isfinite(a))) for a in native):
+        return unavailable
+    # Drop constants before aligning, so they cannot shrink the common window.
+    active = [i for i, a in enumerate(native) if float(np.std(a)) > 1e-12]
+    if len(active) < 2:
+        return unavailable
+    if is_dated:
+        common_dates = sorted(set.intersection(*(set(dated[i]) for i in active)))
+        n_common = len(common_dates)
+        cols = [np.asarray([dated[i][d] for d in common_dates], dtype=float) for i in active]
+    else:
+        n_common = min(native[i].size for i in active)
+        cols = [native[i][:n_common] for i in active]
+    if n_common < min_samples:
+        return unavailable
+    # Recheck: a variant can be constant on the common window only.
+    kept = [(i, c) for i, c in zip(active, cols, strict=True) if float(np.std(c)) > 1e-12]
+    if len(kept) < 2:
+        return unavailable
+    mat = np.column_stack([c for _, c in kept])
+    return _TrialPanel(mat, tuple(i for i, _ in kept), native, is_dated, len(raw))
 
 
 def _align_trial_returns_panel(
@@ -1426,45 +1557,11 @@ def _align_trial_returns_panel(
     trial_dates: Sequence[Sequence[Any]] | None = None,
     min_samples: int = MIN_CPCV_SAMPLES,
 ) -> tuple[np.ndarray | None, bool, int]:
-    """Return `(T x K matrix or None, is_date_indexed, n_raw_variants)`.
-
-    Date-indexed variants are inner-joined on common dates; unindexed ones stack by position.
-    """
-    raw = list(trial_returns.values() if isinstance(trial_returns, Mapping) else trial_returns)
-    maps = [_extract_date_return_map(item) for item in raw]
-    if trial_dates is not None:
-        dates_list = list(trial_dates)
-        if len(dates_list) != len(raw) or any(m is not None for m in maps):
-            raise ValueError("trial_dates must pair one-to-one with unindexed trial_returns")
-        maps = [_extract_date_return_map(pair) for pair in zip(dates_list, raw, strict=True)]
-    dated = [m for m in maps if m is not None]
-    is_dated = trial_dates is not None or bool(dated)
-    if is_dated and len(dated) != len(raw):
-        raise ValueError("Cannot mix date-indexed and unindexed trial_returns")
-    if is_dated:
-        elig_maps = [
-            m for m in dated if len(m) >= min_samples and np.all(np.isfinite(list(m.values())))
-        ]
-        try:
-            common_dates = sorted(set.intersection(*map(set, elig_maps)) if elig_maps else ())
-        except TypeError as exc:
-            raise ValueError("Trial date keys are not mutually comparable") from exc
-        if len(common_dates) < min_samples:
-            return None, True, len(raw)
-        cols = [np.asarray([m[d] for d in common_dates], dtype=float) for m in elig_maps]
-        cols = [c for c in cols if float(np.std(c)) > 1e-12]
-    else:
-        elig = [
-            a
-            for r in raw
-            if (a := np.asarray(r, float)).ndim == 1
-            and a.size >= min_samples
-            and bool(np.all(np.isfinite(a)))
-            and float(np.std(a)) > 1e-12
-        ]
-        m_len = min((a.size for a in elig), default=0)
-        cols = [a[:m_len] for a in elig]
-    return (np.column_stack(cols) if len(cols) >= 2 else None), is_dated, len(raw)
+    """Return `(T x K matrix or None, is_date_indexed, n_raw_variants)`."""
+    p = _align_trial_returns_panel_full(
+        trial_returns, trial_dates=trial_dates, min_samples=min_samples
+    )
+    return p.mat, p.is_dated, p.n_raw
 
 
 def _compute_cpcv_pbo(
@@ -1472,7 +1569,7 @@ def _compute_cpcv_pbo(
     *,
     trial_dates: Sequence[Sequence[Any]] | None = None,
 ) -> float | None:
-    mat, _, _ = _align_trial_returns_panel(trial_returns, trial_dates=trial_dates)
+    mat = _align_trial_returns_panel_full(trial_returns, trial_dates=trial_dates).mat
     if mat is None or mat.shape[0] < cpcv_min_samples():
         return None
     cpcv = _cpcv()
@@ -1503,6 +1600,15 @@ def _compute_empirical_trial_sr_variance(trial_returns: Sequence[np.ndarray]) ->
     return max(1e-6, var) if math.isfinite(var) else None
 
 
+def _run_hansen_spa(returns: np.ndarray) -> tuple[Any, float, float]:
+    """Run arch Hansen SPA of `T x K` returns against zero; return `(spa, p, p_upper)`."""
+    from arch.bootstrap import SPA
+
+    spa = SPA(np.zeros(returns.shape[0]), -returns, block_size=2, reps=300, seed=42)
+    spa.compute()
+    return spa, float(spa.pvalues["consistent"]), float(spa.pvalues["upper"])
+
+
 def falsify_trade_returns(
     trade_returns: np.ndarray, *, n_trials_total: int, **o: Any
 ) -> dict[str, Any]:
@@ -1510,14 +1616,32 @@ def falsify_trade_returns(
     tr_r = np.asarray(trade_returns, dtype=float)
     n_s, n_t = int(tr_r.size), max(1, int(n_trials_total))
     pbo, trial_rets, trial_dates = o.get("pbo"), o.get("trial_returns"), o.get("trial_dates")
-    raw_trials: list[Any] = []
-    spa_mat: np.ndarray | None = None
-    trials_date_indexed, n_raw_trials = False, 0
+    trials_are_aligned = bool(o.get("trials_are_aligned", False))
+    cand_trial_idx = o.get("candidate_trial_index")
+    panel: _TrialPanel | None = None
     if trial_rets is not None:
-        raw_trials = list(trial_rets.values() if isinstance(trial_rets, Mapping) else trial_rets)
-        kw: dict[str, Any] = {} if trial_dates is None else {"trial_dates": list(trial_dates)}
+        # Materialize one-shot iterables once; the panel builder rejects tuples and string dates.
+        raw_trials: Any = trial_rets
+        if not isinstance(trial_rets, tuple):
+            raw_trials = list(
+                trial_rets.values() if isinstance(trial_rets, Mapping) else trial_rets
+            )
+        if trial_dates is not None and not isinstance(trial_dates, (str, bytes)):
+            trial_dates = list(trial_dates)
+        kw: dict[str, Any] = {} if trial_dates is None else {"trial_dates": trial_dates}
+        panel = _align_trial_returns_panel_full(raw_trials, **kw)
         pbo = _compute_cpcv_pbo(raw_trials, **kw) if pbo is None else pbo
-        spa_mat, trials_date_indexed, n_raw_trials = _align_trial_returns_panel(raw_trials, **kw)
+        if cand_trial_idx is not None:
+            if (
+                isinstance(cand_trial_idx, (bool, np.bool_))
+                or not isinstance(cand_trial_idx, (int, np.integer))
+                or not 0 <= int(cand_trial_idx) < panel.n_raw
+            ):
+                raise ValueError(
+                    f"candidate_trial_index must be an int in [0, {panel.n_raw}), "
+                    f"got {cand_trial_idx!r}"
+                )
+            cand_trial_idx = int(cand_trial_idx)
     worst_pct = round(float(np.min(tr_r)) * 100.0, 4) if n_s > 0 else 0.0
     hlz_t = hlz_t_hurdle(n_t)
     if n_s < MIN_CPCV_SAMPLES:
@@ -1540,6 +1664,8 @@ def falsify_trade_returns(
             "hlz_t_hurdle_raw": hlz_t,
             "spa_p": 1.0,
             "spa_p_upper": 1.0,
+            "spa_scope": "insufficient_trades",
+            "spa_candidate_in_better_models": None,
             "gate_checks": {
                 "2_return_positive": False,
                 "3_cpcv_oos_positive": False,
@@ -1560,11 +1686,13 @@ def falsify_trade_returns(
     cpcv_oos_med = float(np.median(split_oos_means)) if split_oos_means else 0.0
     cpcv_oos_p05 = float(np.percentile(split_oos_means, 5)) if split_oos_means else 0.0
     mean_r, std_r = float(np.mean(tr_r)), float(np.std(tr_r, ddof=1))
-    if trials_date_indexed:
-        raw_trials = [] if spa_mat is None else list(spa_mat.T)
+    # Trial variance uses the full native series, never the truncated panel, so indexing the same
+    # trials by date cannot change the DSR.
     if o.get("variance_trials") is not None:
         vt = max(1e-6, float(o["variance_trials"]))
-    elif trial_rets is not None and (emp_vt := _compute_empirical_trial_sr_variance(raw_trials)):
+    elif panel is not None and (
+        emp_vt := _compute_empirical_trial_sr_variance(panel.native_arrays)
+    ):
         vt = emp_vt
     else:
         vt = 0.25
@@ -1586,24 +1714,51 @@ def falsify_trade_returns(
         mt_res = mstats.compute_min_trl(returns=tr_r, target_sharpe=0.0, frequency="daily")
         min_trl = float(mt_res.min_trl) if np.isfinite(mt_res.min_trl) else None
     hac_t, spa_p, spa_pu = 0.0, 1.0, 1.0
+    spa_scope = "candidate_only"
+    spa_in_better: bool | None = None  # None: the candidate is not a selected panel member.
     if std_r > 1e-12:
         import statsmodels.api as sm
-        from arch.bootstrap import SPA
 
         nw = max(1, int(4 * (n_s / 100.0) ** (2.0 / 9.0)))
         ols = sm.OLS(tr_r, np.ones((n_s, 1))).fit(cov_type="HAC", cov_kwds={"maxlags": nw})
         hac_t = float(ols.tvalues[0])
-        # Panel SPA corrects for selection across arms; candidate SPA tests this exact series, so 2x
-        # costs, holdouts and losers cannot pass on strong arms. No usable panel keeps p = 1.0.
         cand = tr_r.reshape(-1, 1)
-        panels = [cand] if n_raw_trials < 2 else [] if spa_mat is None else [spa_mat, cand]
-        spa_ps: list[tuple[float, float]] = []
-        for panel in panels:
-            spa = SPA(np.zeros(panel.shape[0]), -panel, block_size=2, reps=300, seed=42)
-            spa.compute()
-            spa_ps.append((float(spa.pvalues["consistent"]), float(spa.pvalues["upper"])))
-        if spa_ps:  # np.max propagates NaN, so a non-finite p-value also fails Gate 5.
-            spa_p, spa_pu = np.max(spa_ps, axis=0).tolist()
+        if panel is None or panel.n_raw < 2:
+            _, spa_p, spa_pu = _run_hansen_spa(cand)
+        elif not panel.is_dated and not trials_are_aligned:
+            # Unindexed multi-variant trade arrays may be asynchronous: a joint SPA is invalid.
+            spa_scope = "candidate_only_unaligned_trials"
+            _, spa_p, spa_pu = _run_hansen_spa(cand)
+        elif panel.mat is None:
+            spa_scope, spa_in_better = "panel_unavailable_fail_closed", False
+        else:
+            # Panel SPA corrects for selection across arms; candidate SPA tests this exact series,
+            # so 2x costs, holdouts and losers cannot pass on strong arms.
+            spa_panel, panel_p, panel_pu = _run_hansen_spa(panel.mat)
+            _, cand_p, cand_pu = _run_hansen_spa(cand)
+            # np.max propagates NaN, so a non-finite p-value also fails Gate 5.
+            spa_p, spa_pu = float(np.max([panel_p, cand_p])), float(np.max([panel_pu, cand_pu]))
+            member = cand_trial_idx
+            if member is None:
+                hits = [
+                    i
+                    for i, c in zip(panel.col_indices, panel.mat.T, strict=True)
+                    if np.array_equal(c, tr_r)
+                ]
+                if not hits:
+                    hits = [i for i, a in enumerate(panel.native_arrays) if np.array_equal(a, tr_r)]
+                member = hits[0] if hits else None
+            if member is None:
+                spa_scope = "panel_and_separate_candidate"
+            else:
+                # A small panel p only says some arm is superior; a selected arm must be one itself.
+                spa_scope, spa_in_better = "panel_selected_member", False
+                if member in panel.col_indices and panel_p < 0.05 and panel_pu < 0.05:
+                    col = panel.col_indices.index(member)
+                    spa_in_better = all(
+                        col in spa_panel.better_models(pvalue=0.05, pvalue_type=kind).tolist()
+                        for kind in ("consistent", "upper")
+                    )
     # Evaluate all gate booleans ONCE from raw unrounded finite floats (prevents rounding flips).
     n_oos_paths = int(_cpcv().n_test_paths) if cpcv_ok else 0
     mean_ok = bool(math.isfinite(mean_r) and mean_r > 0.0)
@@ -1622,7 +1777,13 @@ def falsify_trade_returns(
         and n_s >= min_trl
         and pbo_ok
     )
-    spa_ok = bool(math.isfinite(spa_p) and math.isfinite(spa_pu) and spa_p < 0.05 and spa_pu < 0.05)
+    spa_ok = bool(
+        math.isfinite(spa_p)
+        and math.isfinite(spa_pu)
+        and spa_p < 0.05
+        and spa_pu < 0.05
+        and spa_in_better is not False
+    )
     hac_ok = bool(math.isfinite(hac_t) and math.isfinite(hlz_t) and hac_t >= hlz_t)
     gate_checks = {
         "2_return_positive": mean_ok,
@@ -1652,6 +1813,8 @@ def falsify_trade_returns(
         "hlz_t_hurdle_raw": hlz_t,
         "spa_p": round(spa_p, 4),
         "spa_p_upper": round(spa_pu, 4),
+        "spa_scope": spa_scope,
+        "spa_candidate_in_better_models": spa_in_better,
         "gate_checks": gate_checks,
         "promoted": prom,
         "verdict": "PROMOTE" if prom else ("DISCARD" if cpcv_ok else "DISCARD_INSUFFICIENT_PATHS"),

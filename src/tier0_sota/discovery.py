@@ -174,6 +174,16 @@ def _env_positive_int(name: str, default: int, *, max_val: int = 32) -> int:
         return default
 
 
+def _adwin_clock(override: int | None = None) -> int:
+    """Return River ADWIN clock cadence; defaults to 32 per ADR-0048 D3-S7 pilot gate."""
+    raw: int | str = (
+        os.environ.get("TIER0_ADWIN_CLOCK", "32").strip() if override is None else override
+    )
+    if isinstance(raw, bool) or str(raw) not in {"1", "32"}:
+        raise ValueError(f"TIER0_ADWIN_CLOCK must be 1 or 32, got {raw!r}")
+    return int(raw)
+
+
 def _catboost_device_kwargs() -> dict[str, Any]:
     """Return CatBoost task_type (and clamped gpu_ram_part in GPU mode only)."""
     task = os.environ.get("TIER0_CATBOOST_TASK_TYPE", "CPU").strip().upper() or "CPU"
@@ -540,7 +550,7 @@ def compute_causal_market_regime(market_bars_df: pl.DataFrame, **o: Any) -> dict
             else np.abs(brs[1:WARMUP_BARS]) * math.sqrt(tw)
         )
         cal_thr = max(1e-4, _pelt_threshold(wcal)) if sdf.height > WARMUP_BARS else 0.0
-        ad = ADWIN(delta=0.01, clock=1)
+        ad = ADWIN(delta=0.01, clock=_adwin_clock(o.get("adwin_clock")))
         dr_dn = np.array([(ad.update(abs(float(b))), ad.drift_detected and b < 0)[1] for b in brs])
         s_hi = ((cl > mas) & (cl > vws) & (wrs >= bull_thr)).astype(int)
         s_reg = np.where((cl < mas) & (cl < vws) & (wrs <= crash_thr), -1, s_hi)
@@ -593,7 +603,7 @@ def generate_upstream_reversal_signals(bars_df: pl.DataFrame, **o: Any) -> dict[
     mp_s = stumpy.stumpi(rets[:WARMUP_BARS], m=max(4, min(8, WARMUP_BARS // 8)), egress=False)
     mp_v = mp_s.left_P_[np.isfinite(mp_s.left_P_)]
     mp_thr = float(np.quantile(mp_v, 0.75)) if mp_v.size else 0.0
-    adwin = ADWIN(delta=0.01, clock=1)
+    adwin = ADWIN(delta=0.01, clock=_adwin_clock(o.get("adwin_clock")))
     deque((adwin.update(float(val)) for val in np.abs(rets[:WARMUP_BARS])), maxlen=0)
     df_vw = _with_daily_vwap(df.with_columns(_ny_date_expr("t_ns", "ny_day")))
     vws, b5_rows = df_vw["vw"].to_numpy().astype(float), []
@@ -6590,6 +6600,7 @@ def _compute_upstream_reversal_indicators(
     feat: pl.DataFrame,
     *,
     natr_fallback: float,
+    adwin_clock: int | None = None,
 ) -> dict[str, Any]:
     """Compute causal ml4t-engineer RSI/ROC/NATR plus river ADWIN, matrix-profile & skchange breaks.
 
@@ -6642,7 +6653,7 @@ def _compute_upstream_reversal_indicators(
 
     adwin_drift = False
     if n >= 10:
-        adwin = ADWIN(delta=0.01, clock=1)
+        adwin = ADWIN(delta=0.01, clock=_adwin_clock(adwin_clock))
         for idx, r_val in enumerate(np.abs(rets).tolist()):
             adwin.update(float(r_val))
             if idx >= n - 3 and adwin.drift_detected:

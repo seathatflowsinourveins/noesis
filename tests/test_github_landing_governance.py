@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T16:59:33Z",
+        "measured_at": "2026-12-30T17:26:17Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -10613,12 +10613,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_w12_overfit_and_river_clock1.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "972a606ec980c41b77171ed0385c845e840b925a6ae0833be95aae01a973d509",
-        "delta_pairs_sha256": "3d7b9929ec20deae0d757049969ea30205f74eb8f38a5fc199bab466e3c34fe9",
+        "junit_xml_sha256": "453787376db840f280605c688f63a60f44d47384bf0553590780367be524fa16",
+        "delta_pairs_sha256": "4e6ed58cc7476af3ffce936c3cafb71a564885a7bc9920a20cf403b2777bb31c",
     },
     "pair_count": 10946,
-    "pairs_sha256": "4b9be5b447eb594aede36547debe2bfc2358cd7de22b40515b695bf6e8c0ec53",
-    "provenance_sha256": "e1f7abd66475e02a1dbba8edd937420918ee4f06c4d1b478ac03e3d4fa6a6159",
+    "pairs_sha256": "16df97f27020a58f76b1ccc8a9bd0263f850518da9ba25ad3f11bd18a2fc991e",
+    "provenance_sha256": "4a03a8177fddcc6135aa7868ece35f5709844121bf1fd4c28b0ce687c4f46694",
 }
 
 
