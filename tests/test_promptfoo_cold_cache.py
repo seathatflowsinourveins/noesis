@@ -40,10 +40,11 @@ def _cost(model: str, uncached: int, writes: int, reads: int, output: int) -> De
 
 
 def test_opus_replay_and_cold_refusal(dispatch: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
-    opus = "claude-opus-5-5"
-    assert _cost(opus, 160, 7619, 128232, 2632) == Decimal("0.11702140")
-    assert _cost(opus, 160, 135851, 0, 2632) == Decimal("0.732535")
-    assert _cost(opus, 160, 135851, 0, 20480) == Decimal("1.089495")
+    # Opus 5.5 is still priced for past runs, at the same rates as 5.6.
+    for opus in ("claude-opus-5-5", "claude-opus-5-6"):
+        assert _cost(opus, 160, 7619, 128232, 2632) == Decimal("0.11702140")
+        assert _cost(opus, 160, 135851, 0, 2632) == Decimal("0.732535")
+        assert _cost(opus, 160, 135851, 0, 20480) == Decimal("1.089495")
     # Synthetic split of the observed total over the 40 requests.
     estimates = [3400] * 39 + [3411]
     estimate = Mock(side_effect=estimates * 2)
@@ -66,7 +67,8 @@ def test_haiku_tier(writes: int, reads: int, expected: str) -> None:
 
 
 def test_sonnet_hits_and_writes() -> None:
-    assert _cost("claude-sonnet-5-5", 1, 1, 1, 1) == Decimal("0.00001460")
+    for sonnet in ("claude-sonnet-5-5", "claude-sonnet-5-6"):
+        assert _cost(sonnet, 1, 1, 1, 1) == Decimal("0.00001460")
 
 
 def test_haiku_summary_prices_each_request() -> None:
@@ -92,7 +94,7 @@ def _config(tmp_path: Path, doc: dict[str, Any]) -> Path:
 
 def _suite() -> dict[str, Any]:
     return {
-        "providers": [{"id": "anthropic:messages:claude-opus-5-5", "config": {"max_tokens": 512}}],
+        "providers": [{"id": "anthropic:messages:claude-opus-5-6", "config": {"max_tokens": 512}}],
         "prompts": ["Packet: {{packet_json}}"],
         "tests": "file://cases.json",
     }

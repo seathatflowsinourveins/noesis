@@ -144,10 +144,26 @@ def test_promptfoo_refuses_live_anthropic_and_checks_offline_budget_and_mlflow(
             offline=False,
             daily_budget_usd=Decimal(10),
             config_path=_write_mini_suite(tmp_path / "s", num_cases=1),
-            model="claude-opus-5-5",
+            model="claude-opus-5-6",
             promptfoo_bin="mock",
             mlflow_uri="http://127.0.0.1:9",
         )
+
+    def dry_run(model: str) -> dict[str, object]:
+        return run_promptfoo_suite(
+            offline=False,
+            dry_run=True,
+            daily_budget_usd=Decimal(10),
+            config_path=_write_mini_suite(tmp_path / model, num_cases=1, model=model),
+            model=model,
+        )
+
+    # Config and model always match here, so only the preflight allowlist can refuse a run.
+    for model in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"):
+        assert dry_run(model)["status"] == "DRY_RUN_OK"
+    for model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+        with pytest.raises(ValueError, match="mismatched Promptfoo model id"):
+            dry_run(model)
 
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.50"),
@@ -204,7 +220,7 @@ def test_parse_promptfoo_output_and_otel_span_attributes() -> None:
     summary = parse_promptfoo_output(
         fake_raw,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         daily_budget_usd=Decimal("1.00"),
     )
     assert summary["total_cases"] == 2
@@ -216,7 +232,7 @@ def test_parse_promptfoo_output_and_otel_span_attributes() -> None:
     obs = emit_promptfoo_telemetry(
         summary,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         mlflow_uri="http://127.0.0.1:5000",
         emit_live=False,
         span_exporter=exporter,
@@ -255,7 +271,13 @@ def _write_fake_promptfoo_bin(
     return script_path
 
 
-def _write_mini_suite(suite_dir: Path, *, num_cases: int = 3, max_tokens: int = 512) -> Path:
+def _write_mini_suite(
+    suite_dir: Path,
+    *,
+    num_cases: int = 3,
+    max_tokens: int = 512,
+    model: str = "claude-opus-5-6",
+) -> Path:
     suite_dir.mkdir(parents=True, exist_ok=True)
     cases = [
         {"description": f"case-{i}", "vars": {"packet_json": json.dumps({"case_id": f"c-{i}"})}}
@@ -265,7 +287,7 @@ def _write_mini_suite(suite_dir: Path, *, num_cases: int = 3, max_tokens: int = 
     cfg = suite_dir / "promptfooconfig.live.yaml"
     cfg.write_text(
         "description: mini\nprompts:\n  - 'Packet: {{packet_json}}'\n"
-        "providers:\n  - id: anthropic:messages:claude-opus-5-5\n"
+        f"providers:\n  - id: anthropic:messages:{model}\n"
         f"    config:\n      max_tokens: {max_tokens}\n      temperature: 0\n"
         f"tests: file://cases.json\n",
         encoding="utf-8",
@@ -396,7 +418,7 @@ def test_promptfoo_missing_token_usage_emits_unmeasured() -> None:
     summary = parse_promptfoo_output(
         raw_missing_usage,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         daily_budget_usd=Decimal("1.00"),
         expected_cases=2,
     )
@@ -411,7 +433,7 @@ def test_promptfoo_missing_token_usage_emits_unmeasured() -> None:
     emit_promptfoo_telemetry(
         summary,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         mlflow_uri="http://127.0.0.1:5000",
         emit_live=False,
         span_exporter=exporter,
@@ -428,7 +450,7 @@ def test_promptfoo_missing_cases_json_fails_closed(tmp_path: Path) -> None:
     suite_dir.mkdir()
     cfg = suite_dir / "promptfooconfig.live.yaml"
     cfg.write_text(
-        "description: missing-cases\nproviders:\n  - id: anthropic:messages:claude-opus-5-5\n"
+        "description: missing-cases\nproviders:\n  - id: anthropic:messages:claude-opus-5-6\n"
         "    config:\n      max_tokens: 512\ntests: file://cases.json\n",
         encoding="utf-8",
     )
@@ -445,7 +467,7 @@ def test_promptfoo_missing_cases_json_fails_closed(tmp_path: Path) -> None:
 def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_path: Path) -> None:
     import hashlib
 
-    # Bound all rendered text cold and reserve the full output allowance (W44B: 4096 for Opus 5.5).
+    # Bound all rendered text cold and reserve the full output allowance (4096 since W44B).
     dry = run_promptfoo_suite(
         daily_budget_usd=Decimal("5.00"),
         offline=False,
@@ -570,7 +592,7 @@ def test_promptfoo_live_config_ephemeral_cache_and_completion_details_parsing() 
     summary = parse_promptfoo_output(
         raw_pf,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         daily_budget_usd=Decimal("1.00"),
         expected_cases=10,
     )
@@ -604,7 +626,7 @@ def test_promptfoo_live_config_ephemeral_cache_and_completion_details_parsing() 
     anth_summary = parse_promptfoo_output(
         raw_anth,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         daily_budget_usd=Decimal("1.00"),
         expected_cases=1,
     )
@@ -749,7 +771,7 @@ def test_w44b_promptfoo_omniroute_direct_env_and_auto_fable_rejection(
             offline=False,
             dry_run=False,
             provider="anthropic",
-            model="claude-opus-5-5",
+            model="claude-opus-5-6",
             output_json_path=tmp_path / "out.json",
         )
 
@@ -831,7 +853,7 @@ def test_w45c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardene
             wf.WorkflowRunConfig(
                 daily_budget_usd=Decimal("20.00"),
                 provider="anthropic",
-                model="claude-opus-5-5",
+                model="claude-opus-5-6",
                 max_output_tokens=4096,
                 thinking_budget=3072,
             )

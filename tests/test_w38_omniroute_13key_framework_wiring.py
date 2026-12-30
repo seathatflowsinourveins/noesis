@@ -124,6 +124,18 @@ def test_dspy_omniroute_offline_plan_validates_three_families(
     assert "provider 'openai-chat'" in resolved
     assert f"wire model '{expected_wire_model}'" in resolved
 
+    # Claude 5.6 gets the same plan. Checked here so the IDs that .test_durations pins stay put.
+    if input_model in ("anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5"):
+        assert dsr.resolve_dspy_transport_plan(
+            model=input_model.replace("5-5", "5-6"),
+            transport="omniroute-direct",
+            max_tokens=4096,
+            env=env,
+        ) == {
+            key: value.replace("5-5", "5-6") if isinstance(value, str) else value
+            for key, value in plan.items()
+        }
+
 
 def test_dspy_omniroute_key_precedence_and_no_ambient_openai_key_leak() -> None:
     # Scoped OMNIROUTE_API_KEY takes least-privilege precedence over OMNIROUTE_MASTER_API_KEY.
@@ -280,7 +292,7 @@ def test_dspy_rejects_sub_4096_max_output_tokens_on_gemini4_and_omniroute_anthro
         with pytest.raises(ValueError):
             dsr.resolve_dspy_transport_plan(
                 transport="omniroute-direct",
-                model="anthropic/claude-opus-5-5",
+                model="anthropic/claude-opus-5-6",
                 max_tokens=bad_tokens,
                 env=_OMNI_ENV,
             )
@@ -365,7 +377,7 @@ def test_dspy_omniroute_rejects_fallback_oauth_nonloopback_live_ports_and_card_f
             dsr.resolve_dspy_transport_plan(model=fable_model, env={})
     with pytest.raises(ValueError, match="BANKED_API_TRANSPORT"):
         dsr.resolve_dspy_transport_plan(
-            model="anthropic/claude-opus-5-5", transport="proxy", env={}
+            model="anthropic/claude-opus-5-6", transport="proxy", env={}
         )
 
 
@@ -467,7 +479,7 @@ for m in (
     "gemini/gemini-4-hydrogen",
     "gemini/gemini-4-neon",
     "openai/gpt-6.3-astra",
-    "anthropic/claude-opus-5-5",
+    "anthropic/claude-opus-5-6",
     "anthropic/claude-haiku-5-5",
 ):
     lm = dsr.resolve_dspy_transport_plan(

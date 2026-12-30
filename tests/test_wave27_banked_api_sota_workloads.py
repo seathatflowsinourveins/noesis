@@ -118,13 +118,19 @@ def test_catalog_covers_all_five_sota_categories_and_banked_pools() -> None:
 
     models = {w.model for w in catalog.workloads}
     assert {
-        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "gpt-6.3-astra",
         "gemini-4-neon",
         "gemini-4-hydrogen",
         "gemini-embedding-2",
     } <= models
     assert "gemini-3.8-flash" not in models
+    # Claude 5.5 is still priced for past receipts, but no workload may run on it.
+    for retired in ("claude-opus-5-5", "claude-sonnet-5-5"):
+        assert retired not in models
+        with pytest.raises(planner.LegacyModelRejectedError, match="approved frontier allowlist"):
+            planner.validate_model_frontier_policy("anthropic", retired)
 
     dspy_google = _workload_by_id("w27-dspy-rubric-calibration-google")
     assert dspy_google.model == "gemini-4-hydrogen"
@@ -417,7 +423,7 @@ def test_legacy_models_fail_closed(tmp_path: Path, provider: Any, legacy_model: 
         ({"transport": "omniroute-direct"}, {"OMNIROUTE_EMERGENCY_FALLBACK": "false"}),
         ({"model": "combo/best"}, {}),
         ({"model": "combo:google/gemini-4-neon"}, {}),
-        ({"model": "anthropic/combo:claude-opus-5-5"}, {}),
+        ({"model": "anthropic/combo:claude-opus-5-6"}, {}),
         ({}, {"BANKED_API_TRANSPORT": "omniroute-direct", "OMNIROUTE_EMERGENCY_FALLBACK": "false"}),
         ({}, {"OMNIROUTE_EMERGENCY_FALLBACK": "true"}),
         ({}, {"OMNIROUTE_EMERGENCY_FALLBACK": ""}),
@@ -1237,7 +1243,7 @@ def test_w35_legacy_model_precedence_and_required_scope_field(
     opus = _workload_by_id("w27-promptfoo-pr-eval-builder-anthropic").model_dump()
     planner.WorkloadSpec.model_validate(dict(opus, max_output_tokens=1300))
     for template, models in (
-        (opus, ("claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5-5")),
+        (opus, ("claude-opus-5-6", "claude-haiku-5-5", "claude-sonnet-5-6")),
         (base.model_dump(), ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen")),
     ):
         for model in models:

@@ -139,7 +139,7 @@ DEFAULT_OTEL_TRACES_URL: str = "http://127.0.0.1:4318/v1/traces"
 DEFAULT_OTEL_METRICS_URL: str = "http://127.0.0.1:4318/v1/metrics"
 DEFAULT_EXPERIMENT_NAME: str = "noesis-promptfoo-live-regression"
 FRAMEWORK_LABEL: str = "promptfoo"
-DEFAULT_MODEL_ID: str = "claude-opus-5-5"
+DEFAULT_MODEL_ID: str = "claude-opus-5-6"
 ANTHROPIC_CACHE_TTL: Literal["5m"] = "5m"
 DEFAULT_GOOGLE_MODEL_ID: str = "gemini-4-hydrogen"
 FRONTIER_GOOGLE_MODEL_ID: str = "gemini-4-neon"
@@ -186,7 +186,7 @@ def _estimate_prompt_tokens(template: str, case: Any, tools: list[Any]) -> int:
     payload = json.dumps({"messages": [{"role": "user", "content": rendered}], "tools": tools})
     if any(marker in payload for marker in ("{{", "{%", "{#", "file://", "${")):
         raise ValueError("Cannot estimate dynamic Promptfoo content")
-    # Claude 5.5 adds a 286-token system prompt for auto tool choice.
+    # Auto tool choice adds a system prompt: 286 tokens on Haiku 5.5, 285 on Opus and Sonnet 5.6.
     return len(payload.encode("utf-8")) + (286 if tools else 0)
 
 
@@ -232,7 +232,7 @@ def _resolve_promptfoo_preflight_spec(
     entry = providers[0]
     if (
         provider != "anthropic"
-        or model not in {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
+        or model not in {"claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"}
         or entry.get("id") != f"anthropic:messages:{model}"
         or entry.keys() != {"id", "config"}
     ):

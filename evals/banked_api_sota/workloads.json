@@ -149,14 +149,14 @@
       ],
       "repo_entrypoint": "scripts/run_promptfoo_live.py",
       "provider": "anthropic",
-      "model": "claude-opus-5-5",
+      "model": "claude-opus-5-6",
       "pool_id": "WSL-A01",
       "pool_ledger_job": "promptfoo_regression",
       "auth_mode": "api-key",
       "transport": "direct",
       "fnox_profile": "banked_api",
       "api_key_env": "ANTHROPIC_API_KEY",
-      "fnox_command_template": "fnox exec --profile banked_api --no-defaults -- uv run --no-sync python scripts/run_promptfoo_live.py --provider anthropic --model claude-opus-5-5 --daily-budget-usd 20.00",
+      "fnox_command_template": "fnox exec --profile banked_api --no-defaults -- uv run --no-sync python scripts/run_promptfoo_live.py --provider anthropic --model claude-opus-5-6 --daily-budget-usd 20.00",
       "estimated_input_tokens": 4000,
       "max_output_tokens": 4096,
       "estimated_cache_write_1h_tokens": 0,
@@ -172,7 +172,7 @@
       "causal_known_at_ns_enforced": true,
       "embedding_dimensions": null,
       "pricing_override": null,
-      "description": "Offline/banked Promptfoo 0.127.0 historical PR /eval-builder and trading-prompt adversarial regression on claude-opus-5-5 via WSL-A01 banked API key (0% interactive OAuth, 0% Fable)."
+      "description": "Offline/banked Promptfoo 0.127.0 historical PR /eval-builder and trading-prompt adversarial regression on claude-opus-5-6 via WSL-A01 banked API key (0% interactive OAuth, 0% Fable)."
     },
     {
       "workload_id": "w27-promptfoo-adversarial-eval-openai",
@@ -425,14 +425,14 @@
       ],
       "repo_entrypoint": "evals/dspy_self_reflect.py",
       "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "pool_id": "WSL-A02",
       "pool_ledger_job": "dspy_calibration",
       "auth_mode": "api-key",
       "transport": "direct",
       "fnox_profile": "banked_api",
       "api_key_env": "ANTHROPIC_API_KEY",
-      "fnox_command_template": "fnox exec --profile banked_api --no-defaults -- uv run --no-sync python evals/dspy_self_reflect.py --provider anthropic --model claude-sonnet-5-5 --daily-budget-usd 20.00",
+      "fnox_command_template": "fnox exec --profile banked_api --no-defaults -- uv run --no-sync python evals/dspy_self_reflect.py --provider anthropic --model claude-sonnet-5-6 --daily-budget-usd 20.00",
       "estimated_input_tokens": 5000,
       "max_output_tokens": 4096,
       "estimated_cache_write_1h_tokens": 0,
@@ -448,7 +448,7 @@
       "causal_known_at_ns_enforced": true,
       "embedding_dimensions": null,
       "pricing_override": null,
-      "description": "Offline DSPy 3.5.0 catalyst classifier and rubric calibration on claude-sonnet-5-5 via WSL-A02 banked API key with zero interactive OAuth burn."
+      "description": "Offline DSPy 3.5.0 catalyst classifier and rubric calibration on claude-sonnet-5-6 via WSL-A02 banked API key with zero interactive OAuth burn."
     }
   ]
 }
