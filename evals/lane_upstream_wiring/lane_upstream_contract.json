@@ -868,7 +868,7 @@
         {
           "name": "skfolio",
           "package": "skfolio",
-          "pinned_version": "1.17.11",
+          "pinned_version": "1.18.0",
           "upstream_repo_url": "https://github.com/skfolio/skfolio",
           "upstream_map_layer": "L5",
           "parity_source": "uv_lock",
