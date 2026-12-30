@@ -408,6 +408,21 @@ def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> Non
             broken_codex, required_nautilus_disabled=non_readonly_tools
         )
 
+    codex_missing_reviewer = copy.deepcopy(codex_cfg)
+    codex_missing_reviewer.pop("approvals_reviewer")
+    with pytest.raises(ValueError, match="approvals_reviewer"):
+        sync_mod._verify_codex_project_config(
+            codex_missing_reviewer, required_nautilus_disabled=non_readonly_tools
+        )
+
+    for bad_reviewer in ("auto_review", "guardian_subagent"):
+        codex_bad_reviewer = copy.deepcopy(codex_cfg)
+        codex_bad_reviewer["approvals_reviewer"] = bad_reviewer
+        with pytest.raises(ValueError, match="approvals_reviewer"):
+            sync_mod._verify_codex_project_config(
+                codex_bad_reviewer, required_nautilus_disabled=non_readonly_tools
+            )
+
     broken_root = copy.deepcopy(root_mcp)
     broken_root["mcpServers"]["nautilus-engine"]["args"] = [
         "run",
