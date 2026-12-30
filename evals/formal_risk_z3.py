@@ -1,17 +1,14 @@
 """Z3 counterexample-refutation proofs bound to the immutable `src/tier0_sota/risk.py`.
 
-Exact `Real`/`Int` SMT proofs verify `risk.py` constants bound by SHA-256 and canonical AST digests,
-with no custom interpreter of Python semantics; concrete calls check the live kernel. Exact `Real`
-arithmetic does not cover finite-precision 28-digit `Decimal` context rounding. Symbolic execution
-of the Python code and its mutants belongs to upstream `pschanely/CrossHair`
-(`crosshair-tool==0.0.114`) in `evals/symbolic_risk_crosshair.py`.
+Exact `Real`/`Int` proofs verify constants bound by SHA-256 and AST digests; concrete calls check
+the live kernel. The proofs do not cover 28-digit `Decimal` context rounding. Symbolic execution of
+the Python code and its mutants belongs to CrossHair in `evals/symbolic_risk_crosshair.py`.
 """
 
 from __future__ import annotations
 
 import ast
 import hashlib
-from contextlib import suppress
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -132,8 +129,12 @@ def _verify_live_runtime(mod: ModuleType) -> None:
         got = kernel(entry, True, 200), kernel(entry, False, 200)
         _require(got == want, f"(long, short) stops at {entry}: {got}, want {want}")
     _require(kernel(1_356_500, True, 200, 1_356_450) == 1_356_400, "Desired stop not inward")
-    with suppress(ValueError):
-        _require(not kernel(10_000, True, 201), "cap_bps=201 was accepted")
+    try:
+        kernel(10_000, True, 201)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("cap_bps=201 was accepted")
     for *case, want in ((100_000, 100, 98, 200), (100_000, 100, 100, 0), (1_007, 12, 10, 2)):
         equity, entry, stop = map(Decimal, case)
         got = mod.size_position_by_risk(equity=equity, entry_price=entry, stop_price=stop)
@@ -161,8 +162,7 @@ def prove_all_risk_invariants() -> dict[str, Any]:
     proofs = _prove_stop_cap(mod) | _prove_exit_reserve(mod) | _prove_drawdown_fuse(mod)
     names = ("MAX_STOP_LOSS_PCT", "MIN_EXIT_RATE_RESERVE_FRACTION", "DAILY_DRAWDOWN_BREAKER_PCT")
     bound = {name.lower(): str(getattr(mod, name)) for name in names}
-    passed = {"all_unsat": True, "ast_digests_verified": True, "runtime_checks_ok": True}
-    return passed | {
+    return {"all_unsat": True, "ast_digests_verified": True, "runtime_checks_ok": True} | {
         "proofs_count": len(proofs),
         "proofs": proofs,
         "risk_constants_bound": bound | {"max_stop_loss_bps": mod.MAX_STOP_LOSS_BPS},

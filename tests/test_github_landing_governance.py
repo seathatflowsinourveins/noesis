@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T18:44:48Z",
+        "measured_at": "2026-12-30T19:15:39Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6165,6 +6165,11 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             "tests/test_w12_real_risk_proofs.py::test_crosshair_contracts_call_the_live_kernel",
             (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_harness_ignores_poisoned_risk"
+                "_modules"
+            ),
+            "tests/test_w12_real_risk_proofs.py::test_crosshair_harness_rejects_sha256_drift",
+            (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_live_contracts_have_no_counte"
                 "rexample"
             ),
@@ -6184,6 +6189,30 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[sto"
                 "p_rounds_outward]"
             ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[Could not import your code: DNS error-False]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[Could not import your code: Failed to fetch prices-False]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[Traceback (most recent call last):\\nOSError: network was disabled-False]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[error: Failed to download crosshair-tool: network was disabled-True]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[error: Failed to fetch: `https://pypi.org/simple/crosshair-tool/`-True]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[socket.gaierror: DNS error-False]"
+            ),
             "tests/test_w12_real_risk_proofs.py::test_every_proof_rejects_sha256_drift",
             "tests/test_w12_real_risk_proofs.py::test_formal_harness_contract",
             "tests/test_w12_real_risk_proofs.py::test_live_risk_kernel_is_verified",
@@ -6202,6 +6231,15 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[stop"
                 "_rounds_outward]"
+            ),
+            "tests/test_w12_real_risk_proofs.py::test_live_runtime_rejects_falsy_over_cap_stop[0]",
+            (
+                "tests/test_w12_real_risk_proofs.py::test_live_runtime_rejects_falsy_over_cap_sto"
+                "p[False]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_live_runtime_rejects_falsy_over_cap_sto"
+                "p[None]"
             ),
             "tests/test_w12_real_risk_proofs.py::test_proofs_are_enforced_under_python_optimize",
             "tests/test_w12_real_risk_proofs.py::test_proofs_ignore_poisoned_sys_modules",
@@ -6236,6 +6274,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_w12_real_risk_proofs.py::test_size_kernel_rounds_at_decimal_context_p"
                 "recision"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_verdict_count_cannot_hide_an_unanalysed"
+                "_contract"
             ),
             (
                 "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan"
@@ -10708,16 +10750,23 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
-            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
-            " --junitxml=.github/test-durations-delta.xml tests/test_w12_real_risk_proofs.py"
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=sho"
+            "rt --junitxml=w12_risk_r2_junit.xml tests/test_w12_real_risk_proofs.py && uv r"
+            "un --no-sync python -c 'import re, subprocess; from pathlib import Path; base "
+            '= subprocess.check_output(["git", "show", "origin/main:.github/test-durations-'
+            'delta.xml"], text=True); s3 = re.search(r"<testsuite\\b.*?</testsuite>", Path("'
+            'w12_risk_r2_junit.xml").read_text(), re.S).group(0); s3 = re.sub(r"hostname=\\"'
+            '[^\\"]*\\"", "hostname=\\"redacted\\"", s3, count=1);'
+            ' Path(".github/test-durations'
+            '-delta.xml").write_text(base[:-13] + s3 + "</testsuites>", encoding="utf-8")\''
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "969176c98a8b41d23a8d081644e9e749e40eaf34178b0c5ee02d87cfac642d52",
-        "delta_pairs_sha256": "8709715409f59a947bd9f3d8478fadae7080d835293e2f0c9710e3e5ce58e1ec",
+        "junit_xml_sha256": "b5953c15c6b4c053e6915668e9160fedf99b590fcc72d2c1ae2d5672e086e58a",
+        "delta_pairs_sha256": "f58e845b8a8af55cf2d8be38edbd484a65d2b8b009a4534b59573da568fe1f50",
     },
-    "pair_count": 10974,
-    "pairs_sha256": "ca7556afc4c8a5a9d79c6d9c075ff049508f7948666cc378ca8a7d0d3e997f39",
-    "provenance_sha256": "64f5cf27cde76db6e56606d670c80de0ba2be38f8828e3c7f1b9ed1e03a000f8",
+    "pair_count": 10986,
+    "pairs_sha256": "25890f3c54c5ba8d5f26332792869dce57b3389788ff24ed351cdd9f76eebead",
+    "provenance_sha256": "eeee0f2386c8d6d58396fa0b81c3e9c1cfd59cd65eeb0928019699d40eceb1e4",
 }
 
 

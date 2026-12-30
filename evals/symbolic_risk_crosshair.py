@@ -11,8 +11,6 @@ which would pull in banned `mypy`):
 from __future__ import annotations
 
 import hashlib
-import importlib.util
-import sys
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
@@ -39,31 +37,22 @@ def _require(cond: bool, msg: str) -> None:
         raise AssertionError(msg)
 
 
-def _load_risk_kernel() -> ModuleType:
-    """Load immutable `src/tier0_sota/risk.py` even inside isolated `uvx` venvs."""
-    digest = hashlib.sha256(RISK_PATH.read_bytes()).hexdigest()
+def _load_risk_kernel() -> tuple[ModuleType, str]:
+    """Execute the SHA-256-verified bytes of `risk.py` in a fresh, unregistered module."""
+    raw = RISK_PATH.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
     if digest != EXPECTED_RISK_SHA256:
         raise RuntimeError(
             f"risk.py SHA-256 mismatch: expected {EXPECTED_RISK_SHA256}, got {digest}"
         )
-    try:
-        from tier0_sota import risk as imported_risk
-
-        return imported_risk
-    except ModuleNotFoundError:
-        mod_name = "tier0_sota_risk_kernel"
-        if mod_name in sys.modules:
-            return sys.modules[mod_name]
-        spec = importlib.util.spec_from_file_location(mod_name, RISK_PATH)
-        if spec is None or spec.loader is None:
-            raise RuntimeError(f"Unable to load risk kernel spec from {RISK_PATH}") from None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = mod
-        spec.loader.exec_module(mod)
-        return mod
+    mod = ModuleType("_tier0_verified_risk_kernel")
+    mod.__name__ = __name__  # `@dataclass` resolves annotations via a registered module name
+    mod.__file__ = str(RISK_PATH)
+    exec(compile(raw, str(RISK_PATH), "exec"), mod.__dict__)  # noqa: S102
+    return mod, digest
 
 
-_RISK = _load_risk_kernel()
+_RISK, _RISK_SHA256 = _load_risk_kernel()
 
 
 def _valid_desired_stop(entry_ticks: int, is_long: bool, desired_ticks: int | None) -> bool:
@@ -285,7 +274,10 @@ def compute_non_noise_min_trail_contract(
 def verify_runtime_parity_with_risk_and_engine() -> dict[str, Any]:
     """Check invariants and golden outputs of the live `risk.py` kernel, plus `engine.py` parity."""
     digest = hashlib.sha256(RISK_PATH.read_bytes()).hexdigest()
-    _require(digest == EXPECTED_RISK_SHA256, f"risk.py SHA-256 mismatch: {digest}")
+    _require(
+        digest == EXPECTED_RISK_SHA256 == _RISK_SHA256,
+        f"risk.py SHA-256 mismatch: {digest} on disk, {_RISK_SHA256} loaded",
+    )
 
     checked_cases = 0
 

@@ -117,7 +117,10 @@ MUTANTS = {
 }
 
 # uv's own wording when it cannot reach the index; CrossHair never starts in these cases.
-UV_OFFLINE = ("failed to fetch", "failed to download", "network was disabled", "dns error")
+# uv reports a DNS failure as "Failed to fetch"; "dns error" alone also matches Python exceptions.
+UV_OFFLINE = ("failed to fetch", "failed to download", "network was disabled")
+# Python or CrossHair did start, so this is a real failure whatever else stderr mentions.
+NOT_UV = ("could not import your code", "traceback")
 
 
 def _replace(source: str, old: str, new: str, count: int = 1) -> str:
@@ -128,6 +131,15 @@ def _replace(source: str, old: str, new: str, count: int = 1) -> str:
 def _mutant_source(name: str) -> str:
     _, old, new, count, _, _ = MUTANTS[name]
     return _replace(RISK_SOURCE, old, new, count)
+
+
+def _load_mutant(
+    source: str, monkeypatch: pytest.MonkeyPatch, name: str = "mutated_risk"
+) -> ModuleType:
+    module = ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)  # `@dataclass` looks it up here
+    exec(compile(source, name, "exec"), module.__dict__)  # noqa: S102
+    return module
 
 
 def _run(*cmd: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
@@ -142,10 +154,30 @@ def _crosshair(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess
         pytest.skip("uvx is absent or TIER0_SKIP_UVX_CROSSHAIR=1")
     check = ("crosshair", "check", "--per_condition_timeout=10")
     run = _run(uvx, "--from", "crosshair-tool==0.0.114", *check, *args, cwd=cwd)
-    offline = any(token in run.stderr.lower() for token in UV_OFFLINE)
+    stderr = run.stderr.lower()
+    offline = any(t in stderr for t in UV_OFFLINE) and not any(t in stderr for t in NOT_UV)
     if run.returncode != 0 and not run.stdout.strip() and offline:
         pytest.skip(f"uv could not download crosshair-tool: {run.stderr.strip()[:200]}")
     return run
+
+
+def _contract_spans() -> dict[str, range]:
+    """Map each contract function to its line range in the CrossHair harness."""
+    return {
+        node.name: range(node.lineno, (node.end_lineno or node.lineno) + 1)
+        for node in ast.parse(HARNESS_SOURCE).body
+        if isinstance(node, ast.FunctionDef) and node.name in CONTRACT_CALLS
+    }
+
+
+def _contracts_with_verdicts(report: str) -> set[str]:
+    """Return the contract owning each verdict line; a stray verdict appears as `line N`."""
+    spans = _contract_spans()
+    verdict = r"symbolic_risk_crosshair\.py:(\d+): info: (?:Confirmed|Not confirmed)"
+    return {
+        next((name for name, span in spans.items() if line in span), f"line {line}")
+        for line in map(int, re.findall(verdict, report))
+    }
 
 
 def _write_harness(root: Path, risk_source: str) -> None:
@@ -234,10 +266,19 @@ def test_proofs_ignore_poisoned_sys_modules(monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.parametrize("name", MUTANTS)
 def test_live_runtime_checks_reject_mutants(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The direct calls catch each mutant without relying on the digest or on CrossHair."""
-    module = ModuleType("mutated_risk")
-    monkeypatch.setitem(sys.modules, module.__name__, module)  # `@dataclass` looks it up here
-    exec(compile(_mutant_source(name), module.__name__, "exec"), module.__dict__)  # noqa: S102
+    module = _load_mutant(_mutant_source(name), monkeypatch)
     with pytest.raises((AssertionError, ValueError), match=MUTANTS[name][-1]):
+        fz._verify_live_runtime(module)
+
+
+@pytest.mark.parametrize("value", ["0", "None", "False"])
+def test_live_runtime_rejects_falsy_over_cap_stop(
+    value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only `ValueError` refuses `cap_bps=201`; a falsy return value is still an acceptance."""
+    refusal = 'raise ValueError(f"cap_bps={cap_bps} outside allowed [1, {MAX_STOP_LOSS_BPS}]")'
+    module = _load_mutant(_replace(RISK_SOURCE, refusal, f"return {value}"), monkeypatch)
+    with pytest.raises(AssertionError, match="^cap_bps=201 was accepted$"):
         fz._verify_live_runtime(module)
 
 
@@ -304,6 +345,7 @@ def test_formal_harness_contract() -> None:
     assert len(source.splitlines()) <= 180
     for banned in ("_RiskAst", "verify_sha256", "sys.modules["):
         assert banned not in source
+    assert "sys.modules" not in HARNESS_SOURCE
     nodes = list(ast.walk(ast.parse(source)))
     assert not [node.lineno for node in nodes if isinstance(node, ast.Assert)]
     assert "risk_module" not in {node.arg for node in nodes if isinstance(node, ast.arg)}
@@ -323,14 +365,90 @@ def test_crosshair_contracts_call_the_live_kernel() -> None:
         assert target in calls, f"{name} does not call {target}"
 
 
+def test_crosshair_harness_ignores_poisoned_risk_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    ch.verify_runtime_parity_with_risk_and_engine()  # import `engine` before `risk` is poisoned
+    size = "max(0, min(shares_by_risk, shares_by_notional))"
+    source = _replace(RISK_SOURCE, size, f"{size} + 1")
+    poisoned = _load_mutant(source, monkeypatch, "tier0_sota.risk")
+    monkeypatch.setitem(sys.modules, "tier0_sota_risk_kernel", poisoned)
+    # `from tier0_sota import risk` reads the package attribute before `sys.modules`.
+    monkeypatch.setattr("tier0_sota.risk", poisoned)
+    equity, entry, stop = Decimal(1_000), Decimal("0.85"), Decimal("0.833")
+    assert poisoned.size_position_by_risk(equity=equity, entry_price=entry, stop_price=stop) == 236
+
+    fresh = ModuleType(ch.__name__)  # a registered name, but this module itself is not registered
+    fresh.__file__ = ch.__file__
+    exec(compile(HARNESS_SOURCE, str(ch.__file__), "exec"), fresh.__dict__)  # noqa: S102
+    assert fresh.verify_runtime_parity_with_risk_and_engine()["ok"] is True
+    assert fresh.size_position_by_risk(100_000, 8_500, 8_330) == 235
+    for name in ("tier0_sota.risk", "tier0_sota_risk_kernel"):
+        assert sys.modules[name] is poisoned
+
+
+def test_crosshair_harness_rejects_sha256_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copy = tmp_path / "risk.py"
+    monkeypatch.setattr(ch, "RISK_PATH", copy)
+    copy.write_bytes(RISK_SOURCE.encode("utf-8"))
+    assert ch._load_risk_kernel()[1] == ch.EXPECTED_RISK_SHA256  # control: an identical copy
+    copy.write_bytes(RISK_SOURCE.encode("utf-8") + b"#")
+    with pytest.raises(RuntimeError, match=r"risk\.py SHA-256 mismatch"):
+        ch._load_risk_kernel()
+
+
+def test_verdict_count_cannot_hide_an_unanalysed_contract() -> None:
+    lines = {name: span[-1] for name, span in _contract_spans().items()}
+
+    def report(names: list[str]) -> str:
+        path = "evals/symbolic_risk_crosshair.py"
+        return "\n".join(f"{path}:{lines[name]}: info: Not confirmed." for name in names)
+
+    names = list(CONTRACT_CALLS)
+    assert _contracts_with_verdicts(report(names)) == set(names)
+    missing = "compute_non_noise_min_trail_contract"
+    doubled = [names[0] if name == missing else name for name in names]
+    assert report(doubled).count(": info: ") == len(CONTRACT_CALLS)
+    assert _contracts_with_verdicts(report(doubled)) == set(names) - {missing}
+
+
+@pytest.mark.parametrize(
+    ("stderr", "skips"),
+    [
+        ("Could not import your code: DNS error", False),
+        ("Could not import your code: Failed to fetch prices", False),
+        ("Traceback (most recent call last):\nOSError: network was disabled", False),
+        ("socket.gaierror: DNS error", False),
+        ("error: Failed to download crosshair-tool: network was disabled", True),
+        ("error: Failed to fetch: `https://pypi.org/simple/crosshair-tool/`", True),
+    ],
+)
+def test_crosshair_skips_only_uv_download_failures(
+    stderr: str, skips: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed = subprocess.CompletedProcess(["uvx"], returncode=2, stdout="", stderr=stderr)
+    monkeypatch.delenv("TIER0_SKIP_UVX_CROSSHAIR", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda _: "uvx")
+    monkeypatch.setitem(globals(), "_run", lambda *_, **__: failed)
+    if skips:
+        with pytest.raises(pytest.skip.Exception, match="uv could not download"):
+            _crosshair()
+        return
+    try:
+        run = _crosshair()
+    except pytest.skip.Exception:
+        pytest.fail(f"skipped a real failure: {stderr}")  # an escaped skip would hide this
+    assert run is failed
+
+
 def test_crosshair_live_contracts_have_no_counterexample() -> None:
     run = _crosshair("--report_all", "evals/symbolic_risk_crosshair.py")
     report = run.stdout + run.stderr
     assert run.returncode == 0, report
     assert "error:" not in report, report
     assert "Unable to meet precondition" not in report, report
-    # One `Confirmed`/`Not confirmed` verdict per contract proves that all five were analysed.
-    assert len(re.findall(r": info: (?:Confirmed|Not confirmed)", report)) == len(CONTRACT_CALLS)
+    # A verdict inside every contract's own line range proves that all five were analysed.
+    assert _contracts_with_verdicts(report) == set(CONTRACT_CALLS), report
 
 
 @pytest.mark.parametrize("name", MUTANTS)
