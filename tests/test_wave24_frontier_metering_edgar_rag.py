@@ -26,6 +26,10 @@ from scripts.run_promptfoo_live import (
 )
 
 from tier0_sota.catalyst_research import recall_catalyst_memory_docs, run_catalyst_dspy_reflection
+from tier0_sota.live.genai_model_labels import (
+    CANONICAL_GENAI_MODELS_BY_PROVIDER,
+    validate_genai_low_cardinality_model,
+)
 from tier0_sota.live.performance import (
     _validate_genai_base_attributes,
     validate_genai_meter_receipt,
@@ -61,6 +65,25 @@ def test_frontier_text_rates_and_admission(
     assert dm.canonicalize_genai_model_label(
         model, provider=provider, allow_other_fallback=False
     ) == (model, model)
+    # Keep Claude 5.6 assertions inside existing node_ids to avoid Mode B .test_durations churn.
+    if model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+        model_56 = model.replace("-5-5", "-5-6")
+        batch_cache_read = "0.10" if model_56 == "claude-opus-5-6" else "0.05"
+        price_56 = dm.resolve_model_pricing(
+            provider, f"{provider}/{model_56}", total_input_tokens=1000
+        )
+        assert price_56.input_usd_per_1m == Decimal(input_rate)
+        assert price_56.output_usd_per_1m == Decimal(output_rate)
+        assert price_56.max_input_tokens == 1_000_000
+        assert price_56.cache_read_multiplier == Decimal("0.05")
+        assert cached_rate is not None
+        assert price_56.input_usd_per_1m * price_56.cache_read_multiplier == Decimal(cached_rate)
+        assert price_56.batch_cache_read_usd_per_1m == Decimal(batch_cache_read)
+        assert dm.canonicalize_genai_model_label(
+            model_56, provider=provider, allow_other_fallback=False
+        ) == (model_56, model_56)
+        assert validate_genai_low_cardinality_model(model_56, provider=provider) == model_56
+        assert {model, model_56} <= CANONICAL_GENAI_MODELS_BY_PROVIDER["anthropic"]
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "google"])
