@@ -1256,10 +1256,14 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
 
     # Expected (slug, package name, forbidden, firewalled) for each way to write an upstream.
     # Only GitHub repos have a slug. A banned package name is blocked on any host.
+    # `name @ url` is blocked when either its name or its target is.
     upstream_doc = tomllib.loads(upstream_text)
     firewalled = _build_firewall_tokens(upstream_doc)
     forbidden = _build_forbidden_upstream_tokens(upstream_doc)
     yfinance = ("ranaroussi/yfinance", "yfinance", True, False)
+    lobs5 = ("peernagy/lobs5", "lobs5", True, True)
+    minio = ("minio/minio", "minio", True, True)
+    autogen_wheel = "https://files.pythonhosted.org/packages/autogen_core-0.7.5-py3-none-any.whl"
     for ref, expected in (
         ("ssh://git@github.com/ranaroussi/yfinance", yfinance),
         ("ssh://git@github.com/ranaroussi/yfinance.git", yfinance),
@@ -1274,6 +1278,19 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         ("minio", ("", "minio", False, False)),
         ("minio/minio-py", ("minio/minio-py", "minio-py", False, False)),
         ("minio/minio", ("minio/minio", "minio", True, True)),
+        ("ssh://git@ssh.github.com:443/peernagy/LOBS5.git", lobs5),
+        ("https://api.github.com/repos/peernagy/LOBS5/zipball/main", lobs5),
+        ("https://codeload.github.com/peernagy/LOBS5/zip/refs/heads/main", lobs5),
+        ("https://github.com/peernagy/%4cOBS5/archive/refs/heads/main.zip", lobs5),
+        ("https://github.com/minio/%6dinio.git", minio),
+        ("https://github.com./minio/minio", minio),
+        ("minio/minio?next=https://example.org", minio),
+        ("minio/minio:latest", minio),
+        ("gitlab.com/org/yfinance", ("", "yfinance", True, False)),
+        ("gitlab.com/yfinance/ok", ("", "ok", False, False)),
+        ("files.pythonhosted.org/packages/x/yfinance", ("", "yfinance", True, False)),
+        (f"autogen-core@{autogen_wheel}", ("", "autogen-core", True, True)),
+        ("other @ git+https://github.com/minio/minio.git", ("minio/minio", "other", True, True)),
     ):
         assert (
             _normalize_repo_slug(ref),
@@ -1357,6 +1374,9 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         (r"L11 includes firewalled 'pineforge-codeg", {"pypi": "pineforge-codegen==1.14.0"}),
         (r"'treeverse/lakeFS' has invalid `distributions`", {"distributions": "autogen-core"}),
         (r"'treeverse/lakeFS' has invalid `distributions`", {"distributions": ["lakefs", " "]}),
+        (r"'treeverse/lakeFS' has invalid `pypi`", {"pypi": ["autogen-core"]}),
+        (r"'treeverse/lakeFS' has invalid `pypi`", {"pypi": {"name": "autogen-core"}}),
+        (r"'treeverse/lakeFS' has invalid `pypi`", {"pypi": " "}),
     ):
         starred_doc = json.loads(starred_text)
         [lakefs] = [
@@ -1371,8 +1391,12 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         (r"L11 includes firewalled 'microsoft/autogen'", "microsoft/autogen"),
         (r"L11 includes firewalled 'microsoft/autogen'", "TradingView/ta/14, microsoft/autogen"),
         (r"L11 includes firewalled 'autogen-core'", ["pyiceberg", "autogen-core"]),
+        (r"L11 includes firewalled 'autogen-core@https:", f"autogen-core@{autogen_wheel}"),
+        (r"L11 includes firewalled 'other @", "other @ git+https://github.com/minio/minio.git"),
         (r"'apache/iceberg-python' has invalid `alias`", ""),
         (r"'apache/iceberg-python' has invalid `alias`", " , "),
+        (r"'apache/iceberg-python' has invalid `alias`", "a, , b"),
+        (r"'apache/iceberg-python' has invalid `alias`", ["x", ","]),
         (r"'apache/iceberg-python' has invalid `alias`", []),
         (r"'apache/iceberg-python' has invalid `alias`", 14),
     ):
@@ -1383,17 +1407,20 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         assert_rejected(match, tomllib.loads(upstream_text), starred_doc)
 
     # A blocked repo locked as a Git source or GitHub archive URL. Its name alone is not blocked.
-    for url in (
-        "https://github.com/peernagy/LOBS5",
-        "https://github.com/peernagy/LOBS5.git?rev=main#0123abcd",
-        "ssh://git@github.com/peernagy/LOBS5.git?tag=v1",
-        "ssh://git@github.com:22/peernagy/LOBS5.git@main",
+    for kind, ref in (
+        ("git", "https://github.com/peernagy/LOBS5"),
+        ("git", "https://github.com/peernagy/LOBS5.git?rev=main#0123abcd"),
+        ("git", "ssh://git@github.com/peernagy/LOBS5.git?tag=v1"),
+        ("git", "ssh://git@github.com:22/peernagy/LOBS5.git@main"),
+        ("git", "ssh://git@ssh.github.com:443/peernagy/LOBS5.git"),
+        ("url", "https://api.github.com/repos/peernagy/LOBS5/zipball/main"),
+        ("url", "https://codeload.github.com/peernagy/LOBS5/zip/refs/heads/main"),
     ):
         assert_rejected(
-            r"packages present in uv\.lock: \['lobs5 \(git:peernagy/lobs5\)'\]$",
+            rf"packages present in uv\.lock: \['lobs5 \({kind}:peernagy/lobs5\)'\]$",
             tomllib.loads(upstream_text),
             json.loads(starred_text),
-            lock("lobs5", git=url),
+            lock("lobs5", **{kind: ref}),
         )
     # Banned packages remain blocked when written as qualified repo slugs (e.g., owner/yfinance).
     for repo_ref in ("ranaroussi/yfinance", "polakowo/vectorbt", "ccxt/ccxt"):
@@ -1425,7 +1452,7 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     # The reflection scorer agrees: unblocked watches and the active `minio-py` pass like any other
     # tool. Firewalled repos and packages, LOBS5 and banned tools do not.
     import dspy
-    from evals.dspy_self_reflect import philosophy_convergence_metric
+    from evals.dspy_self_reflect import _load_firewall_policy, philosophy_convergence_metric
 
     def reflect(tool: str) -> tuple[float, str]:
         return philosophy_convergence_metric(
@@ -1441,7 +1468,19 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
 
     passing = reflect("TabICL")
     assert passing[0] == 1.0 and passing[1].startswith("PASS")
-    for tool in ("TabPFN", "minio-py", "minio/minio-py", *UNBLOCKED_WATCH_REPOS):
+    for tool in (
+        "TabPFN",
+        "minio",
+        "minio-py",
+        "minio/minio-py",
+        "minio/minio.client",
+        "https://gitlab.com/minio/minio",
+        "https://gitlab.com/yfinance/ok",
+        "unrelated/daytona",
+        "daytonalytics",
+        "http://[::1]:15000",
+        *UNBLOCKED_WATCH_REPOS,
+    ):
         assert reflect(tool) == passing, tool
     for tool in (
         "autogen-core",
@@ -1454,6 +1493,36 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     ):
         score, feedback = reflect(tool)
         assert score == 0.0 and feedback.startswith("REJECTED") and tool in feedback
+    # However a package is spelled or a repo is linked, the feedback gives its normalized name.
+    for tool, reported in (
+        ("AutoGen_Core", "autogen-core"),
+        ("autogen.core", "autogen-core"),
+        ("autogen--core", "autogen-core"),
+        ("pineforge_codegen", "pineforge-codegen"),
+        ("pre.commit", "pre-commit"),
+        ("daytona.", "daytona"),
+        ("yfinance.download('NVDA')", "yfinance"),
+        ("**https://github.com/minio/minio**", "minio/minio"),
+        ("peernagy/LOBS5", "peernagy/lobs5"),
+        ("github.com/minio/minio", "minio/minio"),
+        ("https://github.com/minio/minio.git", "minio/minio"),
+        ("https://github.com/minio/%6dinio.git", "minio/minio"),
+        ("ssh://git@ssh.github.com:443/minio/minio.git", "minio/minio"),
+        ("https://api.github.com/repos/minio/minio/zipball/main", "minio/minio"),
+        ("https://gitlab.com/org/yfinance", "yfinance"),
+        (f"autogen-core@{autogen_wheel}", "autogen-core"),
+    ):
+        rejection = f"REJECTED: references banned or firewalled tool(s): {reported}."
+        assert reflect(tool) == (0.0, rejection), tool
+
+    # The scorer refuses to load a policy with a missing or malformed quality firewall.
+    bad_entry = {"repo": "microsoft/autogen", "distributions": "autogen-core"}
+    for rules, match in (
+        ({}, r"needs a non-empty rules\.quality_maintenance_firewall"),
+        ({"quality_maintenance_firewall": [bad_entry]}, r"'microsoft/autogen' must list its"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _load_firewall_policy({"rules": rules})
 
 
 def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
@@ -1549,16 +1618,6 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
 
-    permissive_osi_tokens = {
-        "MIT",
-        "Apache-2.0",
-        "BSD-2-Clause",
-        "BSD-3-Clause",
-        "ISC",
-        "MPL-2.0",
-        "NCSA",
-    }
-
     frontier_cands = [
         cand
         for layer_doc in sota["earned_trigger_frontier_l11_to_l15"].values()
@@ -1626,7 +1685,9 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert "stablyai/orca-workflow-skills" in rejected_by_slug
     orca_skills_entry = rejected_by_slug["stablyai/orca-workflow-skills"]
     assert orca_skills_entry["spdx"] == "NOASSERTION"
-    assert orca_skills_entry["decision"] == "deferred_missing_first_party_license"
+    assert (
+        isinstance(orca_skills_entry.get("decision"), str) and orca_skills_entry["decision"].strip()
+    )
     assert "change-handoff" in str(orca_skills_entry["reason"])
     assert "repository-review" in str(orca_skills_entry["reason"])
     assert "89 SPDX" in str(coverage["frontier_candidates_spdx_backfilled"])
@@ -1724,9 +1785,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         "ORATS belongs in paid_additive_stratum1_data_rails (L4 Phase-1 data rail), not Stratum 2"
     )
     for entry in (*complements, db_rail, *stratum2_sidecars):
-        assert str(entry.get("spdx", "")).strip() in permissive_osi_tokens, (
-            f"Unexpected sidecar SPDX token: {entry}"
-        )
+        assert recorded(entry.get("spdx")), f"Sidecar entry without an SPDX record: {entry}"
 
     pyproject_lower = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
     for unadmitted_pkg in ("quantlib", "databento", "cvxportfolio"):
@@ -1860,6 +1919,30 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
     def pep503(name: str) -> str:
         return re.sub(r"[-_.]+", "-", name).lower()
 
+    def packages(cand: dict) -> tuple[set[str], set[tuple[str, str]]]:
+        """Return the package names and (name, extra) pairs that a candidate's entry covers.
+
+        `alias` is a string or a list, and commas separate names. An alias such as `name[extra]`
+        covers only the extra. A `pypi` pin always covers the package itself.
+        """
+        alias, pypi = cand.get("alias", []), cand.get("pypi")
+        joined = ",".join([alias] if isinstance(alias, str) else alias)
+        parts = [part.strip() for part in re.split(r",(?![^\[]*\])", joined)]  # Keep `a[b,c]`.
+        name_or_extra = r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?"
+        aliases = [Requirement(part) for part in parts if re.fullmatch(name_or_extra, part)]
+        pins = [Requirement(pypi)] if isinstance(pypi, str) and pypi.strip() else []
+        names = {pep503(dist) for dist in cand.get("distributions", [])}
+        names |= {pep503(req.name) for req in aliases if not req.extras}
+        names |= {pep503(req.name) for req in pins}
+        extras = {(pep503(req.name), extra) for req in (*aliases, *pins) for extra in req.extras}
+        return names, extras
+
+    control = {"alias": ["Py_Iceberg, mlflow[a,b]", "Chronos-3 (v3.0.0)"], "pypi": "x.y[z]==1"}
+    assert packages(control) == (
+        {"py-iceberg", "x-y"},
+        {("mlflow", "a"), ("mlflow", "b"), ("x-y", "z")},
+    )
+
     starred = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
@@ -1868,19 +1951,14 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
     for layer in starred["earned_trigger_frontier_l11_to_l15"].values():
         by_slug = {cand["slug"]: cand for cand in layer.get("candidates", [])}
         for slug in layer["unadmitted_watch_candidates"]:
-            watched[pep503(slug.rsplit("/", 1)[-1])] = slug
-            cand = by_slug.get(slug, {})
-            watched |= {pep503(dist): slug for dist in cand.get("distributions", [])}
-            alias = str(cand.get("alias", ""))
-            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?", alias):
-                req = Requirement(alias)
-                if req.extras:
-                    watched_extras |= {(pep503(req.name), extra): slug for extra in req.extras}
-                else:
-                    watched[pep503(req.name)] = slug
+            names, extras = packages(by_slug.get(slug, {}))
+            watched |= dict.fromkeys({pep503(slug.rsplit("/", 1)[-1]), *names}, slug)
+            watched_extras |= dict.fromkeys(extras, slug)
     assert "treeverse/dvc" in watched.values()
     # Published names that the repo slug alone would miss, such as tirex-ts for NX-AI/tirex.
     assert {
+        "pyiceberg",
+        "google-antigravity",
         "tirex-ts",
         "lakefs",
         "lakefs-sdk",

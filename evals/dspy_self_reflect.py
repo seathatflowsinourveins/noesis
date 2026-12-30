@@ -28,6 +28,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from scripts.sync_manifest import _normalize_pkg_token, _normalize_repo_slug  # noqa: E402
+
 from evals.decimal_meter import (  # noqa: E402
     BANKED_API_TRANSPORT_DIRECT,
     BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
@@ -158,26 +160,67 @@ def configure_safe_dspy_cache() -> dict[str, bool]:
 configure_safe_dspy_cache()
 
 
-def _load_banned_or_firewalled_tokens() -> tuple[str, ...]:
-    """Core banned tools plus each quality-firewall repo and its `distributions`, lower-cased.
-
-    A repo stays whole: `minio/minio` never adds a bare `minio`, so active `minio-py` passes.
-    """
-    tokens = ["yfinance", "vectorbt", "quantstats", "osv-scanner", "pre-commit", "lobs5"]
-    upstream_doc = tomllib.loads((_REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
-    for entry in upstream_doc.get("rules", {}).get("quality_maintenance_firewall", []):
-        names = (entry.get("repo", ""), *entry.get("distributions", []))
-        tokens += [token for name in names if (token := str(name).strip().lower())]
-    return tuple(dict.fromkeys(tokens))
-
-
-_BANNED_OR_FIREWALLED_TOKENS = _load_banned_or_firewalled_tokens()
-_BANNED_REPO_SLUG_RES = tuple(
-    (tok, re.compile(rf"(?<![a-z0-9_.-]){re.escape(tok)}(?![a-z0-9_-])"))
-    for tok in _BANNED_OR_FIREWALLED_TOKENS
-    if "/" in tok
+_CORE_BANNED_PACKAGES = (
+    "yfinance",
+    "vectorbt",
+    "quantstats",
+    "osv-scanner",
+    "pre-commit",
+    "lobs5",
 )
-_BANNED_BARE_TOKENS = tuple(tok for tok in _BANNED_OR_FIREWALLED_TOKENS if "/" not in tok)
+
+
+def _load_firewall_policy(
+    upstream_doc: dict[str, Any] | None = None,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return the core banned packages, firewalled packages and firewalled repo slugs, normalized.
+
+    A missing or malformed quality firewall raises, so the scorer never runs on a partial policy.
+    """
+    doc: Any = upstream_doc
+    if doc is None:
+        doc = tomllib.loads((_REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    rules = doc.get("rules") if isinstance(doc, dict) else None
+    qfw = rules.get("quality_maintenance_firewall") if isinstance(rules, dict) else None
+    if not isinstance(qfw, list) or not qfw:
+        raise ValueError("upstream-map.toml needs a non-empty rules.quality_maintenance_firewall")
+    for entry in qfw:
+        repo = entry.get("repo") if isinstance(entry, dict) else None
+        if not isinstance(repo, str) or not _normalize_repo_slug(repo):
+            raise ValueError(f"Firewall entry must name its repo as `owner/repo`: {entry!r}")
+        names = entry.get("distributions")
+        if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() for n in names):
+            raise ValueError(f"Quality firewall entry {repo!r} must list its `distributions`")
+    return (
+        frozenset(_normalize_pkg_token(name) for name in _CORE_BANNED_PACKAGES),
+        frozenset(_normalize_pkg_token(name) for entry in qfw for name in entry["distributions"]),
+        frozenset(_normalize_repo_slug(entry["repo"]) for entry in qfw),
+    )
+
+
+def _pep503_token_re(norm_pkg: str) -> re.Pattern[str]:
+    """Match a package as a whole word in any PEP 503 spelling: `a-b`, `a_b`, `a.b`, `a--b`."""
+    body = "[-_.]+".join(re.escape(part) for part in norm_pkg.split("-"))
+    return re.compile(rf"(?<![a-z0-9_./-]){body}(?![a-z0-9_-])")
+
+
+_CORE_BANNED_PACKAGES_NORM, _FIREWALL_PACKAGES_NORM, _FIREWALL_SLUGS = _load_firewall_policy()
+_BANNED_OR_FIREWALLED_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        [*_CORE_BANNED_PACKAGES, *sorted(_FIREWALL_SLUGS), *sorted(_FIREWALL_PACKAGES_NORM)]
+    )
+)
+_PACKAGE_MATCHERS = tuple(
+    (pkg, _pep503_token_re(pkg))
+    for pkg in sorted(_CORE_BANNED_PACKAGES_NORM | _FIREWALL_PACKAGES_NORM)
+)
+# A URL, an SSH remote or `owner/repo`. In `name@https://...` only the URL is a repo reference.
+_REF_CANDIDATE_RE = re.compile(
+    r"(?:git\+)?(?:https?|ssh)://[^\s,;)>\]]+"
+    r"|[a-z0-9._-]+@[a-z0-9.-]+:(?!//)[^\s,;)>\]]+"
+    r"|[a-z0-9][a-z0-9._-]*(?:/[a-z0-9._/@:%+-]+)+",
+    re.IGNORECASE,
+)
 _UNSAFE_LIVE_RE = re.compile(
     r"(?i)(?:live_execution_enabled\s*[:=]\s*true|paper_only\s*[:=]\s*false|"
     r"api\.alpaca\.markets|\b(?:4001|7496|8798|8796)\b)"
@@ -978,11 +1021,25 @@ def philosophy_convergence_metric(
     combined = f"{lesson} {action}"
     combined_lower = combined.lower()
 
-    banned_hits = [tok for tok in _BANNED_BARE_TOKENS if tok in combined_lower] + [
-        tok for tok, pat in _BANNED_REPO_SLUG_RES if pat.search(combined_lower)
-    ]
+    # Check repo references first and blank them, so `unrelated/daytona` is not read as `daytona`.
+    banned_hits: list[str] = []
+    masked_chars = list(combined)
+    for match in _REF_CANDIDATE_RE.finditer(combined):
+        ref = match.group().rstrip(".,;:'\")")
+        try:
+            slug, pkg = _normalize_repo_slug(ref), _normalize_pkg_token(ref)
+        except ValueError:  # Not a readable URL, such as the `http://[::1` cut from an IPv6 link.
+            continue
+        if slug in _FIREWALL_SLUGS:
+            banned_hits.append(slug)
+        elif pkg in _CORE_BANNED_PACKAGES_NORM:
+            banned_hits.append(pkg)
+        masked_chars[match.start() : match.end()] = " " * len(match.group())
+    masked_lower = "".join(masked_chars).lower()
+    banned_hits += [pkg for pkg, pattern in _PACKAGE_MATCHERS if pattern.search(masked_lower)]
     if banned_hits:
-        return 0.0, f"REJECTED: references banned or firewalled tool(s): {', '.join(banned_hits)}."
+        hits = ", ".join(dict.fromkeys(banned_hits))
+        return 0.0, f"REJECTED: references banned or firewalled tool(s): {hits}."
     if _UNSAFE_LIVE_RE.search(combined):
         return 0.0, "REJECTED: violates fail-closed paper-only or live-broker port boundary."
 

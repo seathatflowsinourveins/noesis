@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -367,7 +367,13 @@ def _to_kebab(field_name: str) -> str:
     return field_name.replace("_", "-")
 
 
-_SCP_REMOTE_RE = re.compile(r"^[a-z0-9._-]+@[a-z0-9.-]+:")
+_GITHUB_HOSTS = frozenset(
+    {"github.com", "www.github.com", "ssh.github.com", "codeload.github.com", "api.github.com"}
+)
+# The lookahead keeps `name@https://...` out: that is a direct reference, not an SSH remote.
+_SCP_REMOTE_RE = re.compile(r"^[a-z0-9._-]+@[a-z0-9.-]+:(?!//)")
+_DIRECT_REF_RE = re.compile(r"^([a-z0-9][a-z0-9._-]*(?:\[[^\]]*\])?)\s*@\s*(\S+)")
+_TRAILING_NOTE_RE = re.compile(r"\s+\([^)]*\)\s*$")
 
 
 def _upstream_ref(raw: str) -> str:
@@ -376,28 +382,85 @@ def _upstream_ref(raw: str) -> str:
     return parts[0].strip("()[]`\"'") if parts else ""
 
 
+def _match_direct_ref(raw: str) -> tuple[str, str] | None:
+    """Split a direct reference (`name[extra] @ url`) into its declared name and its target."""
+    text = _TRAILING_NOTE_RE.sub("", raw.strip().lower()).strip("()[]`\"'")
+    match = None if _SCP_REMOTE_RE.match(text) else _DIRECT_REF_RE.match(text)
+    if match is None:
+        return None
+    declared, target = match.group(1), match.group(2).split(";", 1)[0].strip("()[]`\"'")
+    if "/" in target or target.startswith("git+") or _SCP_REMOTE_RE.match(target):
+        return declared, target
+    return None
+
+
+def _expand_upstream_refs(raw: str) -> tuple[str, ...]:
+    """Return each reference to check: both halves of a direct reference, else the single ref."""
+    if pair := _match_direct_ref(raw):
+        return pair
+    ref = _upstream_ref(raw)
+    return (ref,) if ref else ()
+
+
+def _decode_segments(path: str) -> list[str]:
+    """Split a path into lower-case segments, undoing percent-encoding, `.` and `..`."""
+    segments: list[str] = []
+    for raw in path.split("/"):
+        decoded = raw
+        for _ in range(3):
+            once = unquote(decoded)
+            if once == decoded:
+                break
+            decoded = once
+        for segment in decoded.lower().split("/"):
+            if segment == "..":
+                segments = segments[:-1]
+            elif segment not in {"", "."}:
+                segments.append(segment)
+    return segments
+
+
 def _split_repo_ref(ref: str) -> tuple[str, str]:
-    """Split a repo reference into host and path. A bare `owner/repo` is on GitHub."""
+    """Split a repo reference into host and path. A bare `owner/repo` is on GitHub.
+
+    A malformed URL raises `ValueError`, so the validator rejects what it cannot read.
+    """
     ref = ref.removeprefix("git+")
-    if "://" in ref:
+    bare = re.split(r"[?#]", ref, maxsplit=1)[0]  # A query may hold a URL of its own.
+    if "://" in bare:
         parsed = urlsplit(ref)
-        return (parsed.hostname or "").lower(), parsed.path.strip("/")
+        return (parsed.hostname or "").lower().rstrip("."), parsed.path.strip("/")
     if _SCP_REMOTE_RE.match(ref):
-        user_at_host, path = ref.split(":", 1)
-        return user_at_host.split("@", 1)[1], path.strip("/")
+        user_at_host, path = bare.split(":", 1)
+        return user_at_host.split("@", 1)[1].lower().rstrip("."), path.strip("/")
     if "/" in ref:
-        stripped = ref.strip("/")
-        first, _, rest = stripped.partition("/")
-        if first in {"github.com", "www.github.com"} or first.startswith(
-            ("github.com:", "www.github.com:")
-        ):
-            return first.split(":", 1)[0], rest
-        return "github.com", stripped
+        path = bare.strip("/")
+        first, _, rest = path.partition("/")
+        host = first.split(":", 1)[0].lower().rstrip(".")
+        if "." in host or ":" in first or host == "localhost":
+            return host, rest
+        return "github.com", path
     return "", ""
 
 
+def _github_owner_repo(host: str, segments: list[str]) -> tuple[str, str] | None:
+    """Return the owner and repo in a GitHub path, or None if it does not name a GitHub repo."""
+    if host not in _GITHUB_HOSTS:
+        return None
+    if host == "api.github.com":
+        if segments[:1] != ["repos"]:
+            return None
+        segments = segments[1:]
+    return (segments[0], segments[1]) if len(segments) >= 2 else None
+
+
 def _is_qualified_repo_ref(raw: str) -> bool:
-    """Tell a repo reference (`Owner/Repo`, a URL or an SSH remote) from a bare package name."""
+    """Tell a repo reference (`Owner/Repo`, a URL or an SSH remote) from a bare package name.
+
+    A direct reference is neither. `_expand_upstream_refs` splits it into its two halves.
+    """
+    if _match_direct_ref(raw):
+        return False
     ref = _upstream_ref(raw)
     return (
         "/" in ref
@@ -407,30 +470,35 @@ def _is_qualified_repo_ref(raw: str) -> bool:
 
 
 def _normalize_pkg_token(raw: str) -> str:
-    """Reduce `Name[extra]==1.2 (note)` or a repo reference to the PEP 503 form of its name."""
-    if _is_qualified_repo_ref(raw):
+    """Reduce `Name[extra]==1.2 (note)`, `name @ url` or a repo reference to its PEP 503 name."""
+    if pair := _match_direct_ref(raw):
+        name = re.split(r"[<>=!~\[;@?#\s]", pair[0], maxsplit=1)[0]
+    elif _is_qualified_repo_ref(raw):
         host, path = _split_repo_ref(_upstream_ref(raw))
-        segments = [seg for seg in path.split("/") if seg]
-        if host in {"github.com", "www.github.com"} and len(segments) >= 2:
-            repo_part = segments[1]
-        elif segments:
-            repo_part = segments[-1]
+        segments = _decode_segments(path)
+        if owner_repo := _github_owner_repo(host, segments):
+            repo_part = owner_repo[1]
         else:
-            repo_part = ""
-        repo = re.split(r"[<>=!~\[;@?#]", repo_part, maxsplit=1)[0].removesuffix(".git")
-        return re.sub(r"[-_.]+", "-", repo)
-    name = re.split(r"[<>=!~\[;@?#\s]", _upstream_ref(raw), maxsplit=1)[0]
+            repo_part = segments[-1] if segments else ""
+        name = re.split(r"[^a-z0-9._-]", repo_part, maxsplit=1)[0].removesuffix(".git")
+    else:
+        name = re.split(r"[<>=!~\[;@?#\s]", _upstream_ref(raw), maxsplit=1)[0]
     return re.sub(r"[-_.]+", "-", name)
 
 
 def _normalize_repo_slug(raw: str) -> str:
-    """Reduce a GitHub URL, SSH remote or `Owner/Repo==1.2` to `owner/repo`, or "" if neither."""
+    """Reduce a GitHub URL, SSH remote or `Owner/Repo==1.2` to `owner/repo`, or "" if neither.
+
+    A direct reference (`name @ url`) is reduced by its target.
+    """
+    if pair := _match_direct_ref(raw):
+        return _normalize_repo_slug(pair[1])
     host, path = _split_repo_ref(_upstream_ref(raw))
-    segments = [seg for seg in path.split("/") if seg]
-    if host not in {"github.com", "www.github.com"} or len(segments) < 2:
+    owner_repo = _github_owner_repo(host, _decode_segments(path))
+    if owner_repo is None:
         return ""
-    owner = segments[0]
-    repo = re.split(r"[<>=!~\[;@?#]", segments[1], maxsplit=1)[0].removesuffix(".git")
+    owner, repo_part = owner_repo
+    repo = re.split(r"[^a-z0-9._-]", repo_part, maxsplit=1)[0].removesuffix(".git")
     return f"{owner}/{repo}" if owner and repo else ""
 
 
@@ -540,12 +608,14 @@ class _BlockedUpstreams(NamedTuple):
 
     def blocks(self, upstream: str) -> bool:
         """Match firewalled repo refs by slug only; banned package names also match repo tails."""
-        if _is_qualified_repo_ref(upstream):
-            return (
-                _normalize_repo_slug(upstream) in self.slugs
-                or _normalize_pkg_token(upstream) in self.banned
-            )
-        return _normalize_pkg_token(upstream) in self.packages
+        for ref in _expand_upstream_refs(upstream):
+            name = _normalize_pkg_token(ref)
+            if _is_qualified_repo_ref(ref):
+                if _normalize_repo_slug(ref) in self.slugs or name in self.banned:
+                    return True
+            elif name in self.packages:
+                return True
+        return False
 
 
 def _build_firewall_tokens(upstream_cfg: dict[str, Any]) -> _BlockedUpstreams:
@@ -1218,8 +1288,6 @@ def validate_clean_sota_harness(
                 ref = source.get(key)
                 if not isinstance(ref, str):
                     continue
-                if key == "url" and not re.search(r"(?i)github\.com(?::\d+)?[/:]", ref):
-                    continue
                 if (slug := _normalize_repo_slug(ref)) in forbidden.slugs:
                     banned_in_lock.add(f"{name} ({key}:{slug})")
     if banned_in_lock:
@@ -1338,7 +1406,9 @@ def validate_clean_sota_harness(
                 raise ValueError(
                     f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `distributions`"
                 )
-            pins = [pypi] if isinstance(pypi, str) and pypi.strip() else []
+            if pypi is not None and not (isinstance(pypi, str) and pypi.strip()):
+                raise ValueError(f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `pypi`")
+            pins = [] if pypi is None else [pypi]
             for name in (*dists, *pins):
                 if firewalled.blocks(name) or _normalize_pkg_token(name) in firewalled.packages:
                     raise ValueError(
@@ -1347,12 +1417,11 @@ def validate_clean_sota_harness(
             if (alias := cand.get("alias")) is not None:
                 items = [alias] if isinstance(alias, str) else alias
                 tokens = (
-                    [part.strip() for item in items for part in item.split(",") if part.strip()]
-                    if isinstance(items, list)
-                    and all(isinstance(item, str) and item.strip() for item in items)
+                    [part.strip() for item in items for part in item.split(",")]
+                    if isinstance(items, list) and all(isinstance(item, str) for item in items)
                     else []
                 )
-                if not tokens:
+                if not tokens or not all(tokens):  # An empty part is an error, not a gap to skip.
                     raise ValueError(
                         f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `alias`"
                     )
