@@ -450,7 +450,9 @@
         "type": "local",
         "command": [
           "xerj",
-          "mcp"
+          "mcp",
+          "--no-autostart",
+          "--disable-feedback"
         ],
         "environment": {
           "XERJ_DISABLE_FEEDBACK": "true"

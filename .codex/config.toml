@@ -19,7 +19,7 @@ disabled_tools = ["delete_project", "index_repository", "ingest_traces", "manage
 
 [mcp_servers.xerj]
 command = "xerj"
-args = ["mcp"]
+args = ["mcp", "--no-autostart", "--disable-feedback"]
 env_vars = ["XERJ_URL"]
 disabled_tools = [
   "xerj_autoindex_remove",

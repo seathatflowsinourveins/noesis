@@ -142,7 +142,7 @@ $CleanMcpServers = [ordered]@{
     }
     "xerj" = [ordered]@{
         command = "xerj"
-        args    = @("mcp")
+        args    = @("mcp", "--no-autostart", "--disable-feedback")
         env     = [ordered]@{
             XERJ_DISABLE_FEEDBACK = "true"
         }

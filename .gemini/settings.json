@@ -19,7 +19,9 @@
     "xerj": {
       "command": "xerj",
       "args": [
-        "mcp"
+        "mcp",
+        "--no-autostart",
+        "--disable-feedback"
       ],
       "env": {
         "XERJ_DISABLE_FEEDBACK": "true"

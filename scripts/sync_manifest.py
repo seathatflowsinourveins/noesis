@@ -1767,6 +1767,11 @@ def _parse_orca_yaml(repo_root: Path) -> dict[str, str]:
     }
 
 
+# Parity only compares configs with each other, so pin the value: an MCP client must neither
+# start a local engine nor send feedback. Errors omit the actual args, which can carry `--auth`.
+_XERJ_MCP_ARGS = ("mcp", "--no-autostart", "--disable-feedback")
+
+
 def _load_lane_mcp_servers(repo_root: Path, lane_rel_path: str) -> list[str]:
     lane_doc = json.loads((repo_root / lane_rel_path).read_text(encoding="utf-8"))
     mcp_servers = lane_doc["mcpServers"]
@@ -1776,6 +1781,10 @@ def _load_lane_mcp_servers(repo_root: Path, lane_rel_path: str) -> list[str]:
         if isinstance(xerj_env, dict) and "XERJ_URL" in xerj_env:
             raise ValueError(
                 f"{lane_rel_path} xerj entry must remain host-neutral (omit hardcoded XERJ_URL)"
+            )
+        if tuple(xerj_spec.get("args") or ()) != _XERJ_MCP_ARGS:
+            raise ValueError(
+                f"{lane_rel_path} xerj entry must launch with args {list(_XERJ_MCP_ARGS)}"
             )
     return sorted(mcp_servers.keys())
 
@@ -2239,6 +2248,10 @@ def _verify_mcp_config_parity(
         raise ValueError(
             "Shared .mcp.json xerj entry must remain host-neutral (omit hardcoded XERJ_URL so "
             "macOS resolves :9200 and WSL2 supplies :19200 via host env/systemd)"
+        )
+    if xerj_entry is not None and xerj_entry[1] != _XERJ_MCP_ARGS:
+        raise ValueError(
+            f"Shared .mcp.json xerj entry must launch with args {list(_XERJ_MCP_ARGS)}"
         )
     claude_env = claude_cfg.get("env")
     if isinstance(claude_env, dict) and "XERJ_URL" in claude_env:
