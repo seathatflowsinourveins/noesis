@@ -1519,7 +1519,7 @@ def extract_usage_for_decimal_meter(
       (clamped >= 0) and preserve any 1h/5m cache-write breakdown.
     - OpenAI: input includes reads and writes. RunUsage retains the aggregate write count
       without a retention breakdown, so the meter uses the higher rate for Astra.
-    - Google (verified against the locked genai-prices 0.3.0 extractor): `input_tokens` is
+    - Google (verified against the locked genai-prices 0.4.1 extractor): `input_tokens` is
       `promptTokenCount` (cached tokens included) plus `toolUsePromptTokenCount`, and
       `output_tokens` is `candidatesTokenCount`
       plus `thoughtsTokenCount`, so thinking is already inside the output and is not added again.
