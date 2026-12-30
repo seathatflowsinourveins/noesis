@@ -1894,6 +1894,8 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
     directories = {(u["package-ecosystem"], u["directory"]) for u in updates}
     assert {
         ("uv", "/"),
+        ("uv", "/ops/openbb-mcp"),
+        ("uv", "/ops/openbb-odp"),
         ("github-actions", "/"),
         ("docker", "/docker"),
         ("docker-compose", "/docker"),
@@ -1910,12 +1912,12 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
         )
         assert "allow" not in update, update["package-ecosystem"]
         assert "exclude-paths" not in update, update["package-ecosystem"]
-    (uv,) = [update for update in updates if update["package-ecosystem"] == "uv"]
-    assert uv["versioning-strategy"] == "lockfile-only"
-    # fetch-metadata reports the highest semver change of a pull request: patches need a group
-    # of their own for the uv-patch auto-merge rule to ever apply.
-    assert uv["groups"]["uv-patch"]["update-types"] == ["patch"]
-    assert "patch" not in uv["groups"]["uv-minor"]["update-types"]
+    for uv in [update for update in updates if update["package-ecosystem"] == "uv"]:
+        assert uv["versioning-strategy"] == "lockfile-only", uv["directory"]
+        # fetch-metadata reports the highest semver change of a pull request: patches need a group
+        # of their own for the uv-patch auto-merge rule to ever apply.
+        assert uv["groups"]["uv-patch"]["update-types"] == ["patch"], uv["directory"]
+        assert "patch" not in uv["groups"]["uv-minor"]["update-types"], uv["directory"]
     # Holds: every ignore entry carries, on the comment line just above it, a date, a reason that
     # names the held dependency and its source, and the trigger that re-opens it.
     ignores = [(u["package-ecosystem"], i) for u in updates for i in u.get("ignore", [])]
@@ -2348,7 +2350,9 @@ def test_pyproject_caps_agree_with_dependabot_holds() -> None:
     dependabot = yaml.safe_load(
         (REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     )
-    (uv_upd,) = [u for u in dependabot["updates"] if u["package-ecosystem"] == "uv"]
+    (uv_upd,) = [
+        u for u in dependabot["updates"] if u["package-ecosystem"] == "uv" and u["directory"] == "/"
+    ]
     (docker_upd,) = [u for u in dependabot["updates"] if u["package-ecosystem"] == "docker"]
     uv_names = [str(entry["dependency-name"]) for entry in uv_upd.get("ignore", [])]
     assert len(uv_names) == len(set(uv_names)), f"one uv ignore entry per package: {uv_names}"
