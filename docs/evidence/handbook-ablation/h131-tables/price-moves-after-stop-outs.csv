@@ -1,0 +1,41 @@
+cell,minutes,stop_outs,stop_outs_counted,move_r,move_bps
+large,to the session end,every,4034,-0.003,-0.2782
+large,to the session end,sharp,666,-0.0187,-3.2408
+large,1,every,4024,0.0023,0.4375
+large,1,sharp,666,0.0224,4.1837
+large,5,every,3998,0.0011,0.044
+large,5,sharp,666,-0.0185,-3.4156
+large,15,every,3938,-0.013,-2.7163
+large,15,sharp,665,-0.0863,-17.2555
+large,30,every,3894,-0.0122,-2.1413
+large,30,sharp,664,-0.0901,-15.1805
+small-cap gap,to the session end,every,2326,-0.1105,-21.0321
+small-cap gap,to the session end,sharp,1771,-0.0432,-8.5755
+small-cap gap,1,every,2325,0.0197,3.8906
+small-cap gap,1,sharp,1771,0.0313,6.0741
+small-cap gap,5,every,2322,-0.002,0.0156
+small-cap gap,5,sharp,1770,0.0213,4.4921
+small-cap gap,15,every,2314,0.0592,11.8755
+small-cap gap,15,sharp,1768,0.1057,20.8838
+small-cap gap,30,every,2309,0.0854,16.4902
+small-cap gap,30,sharp,1767,0.1624,30.7636
+after-hours,to the session end,every,1768,0.2099,28.1739
+after-hours,to the session end,sharp,806,0.3572,46.9157
+after-hours,1,every,1764,0.0318,3.6494
+after-hours,1,sharp,806,0.097,11.5195
+after-hours,5,every,1754,0.0351,3.4302
+after-hours,5,sharp,806,0.0728,6.8624
+after-hours,15,every,1740,0.1303,17.2012
+after-hours,15,sharp,806,0.221,28.8458
+after-hours,30,every,1715,0.1532,20.4245
+after-hours,30,sharp,806,0.2351,30.9164
+pre-market,to the session end,every,2554,-0.0821,-12.5641
+pre-market,to the session end,sharp,826,-0.1584,-26.7006
+pre-market,1,every,2473,-0.0247,-3.8848
+pre-market,1,sharp,799,-0.0321,-6.5301
+pre-market,5,every,2145,-0.0141,-2.8274
+pre-market,5,sharp,713,-0.0391,-8.143
+pre-market,15,every,1914,-0.0294,-5.5446
+pre-market,15,sharp,676,-0.1193,-20.3397
+pre-market,30,every,1546,-0.0763,-11.9001
+pre-market,30,sharp,610,-0.1348,-22.9356

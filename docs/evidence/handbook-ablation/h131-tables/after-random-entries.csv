@@ -1,0 +1,41 @@
+cell,follow_up,exit,stop_outs,trades,before_costs_r,after_costs_r
+large,re-enter at once,session end,every,3885,0.0078,-0.0976
+large,re-enter at once,session end,sharp,570,-0.0049,-0.168
+large,re-enter at once,15 minutes,every,3885,0.0134,-0.1051
+large,re-enter at once,15 minutes,sharp,570,0.0428,-0.126
+large,reverse at once,session end,every,3734,-0.0019,-0.0905
+large,reverse at once,session end,sharp,529,-0.0032,-0.1366
+large,reverse at once,15 minutes,every,3734,-0.0116,-0.1134
+large,reverse at once,15 minutes,sharp,529,-0.051,-0.1902
+small-cap gap,re-enter at once,session end,every,1923,0.0455,-0.5618
+small-cap gap,re-enter at once,session end,sharp,1375,0.1043,-0.5474
+small-cap gap,re-enter at once,15 minutes,every,1923,0.048,-0.5565
+small-cap gap,re-enter at once,15 minutes,sharp,1375,0.0911,-0.5586
+small-cap gap,reverse at once,session end,every,1645,-0.0546,-0.6491
+small-cap gap,reverse at once,session end,sharp,1217,-0.1511,-0.7988
+small-cap gap,reverse at once,15 minutes,every,1645,-0.1021,-0.6935
+small-cap gap,reverse at once,15 minutes,sharp,1217,-0.1426,-0.7868
+after-hours,re-enter at once,session end,every,1548,-0.1232,-0.4101
+after-hours,re-enter at once,session end,sharp,696,-0.1217,-0.4485
+after-hours,re-enter at once,15 minutes,every,1548,-0.01,-0.3318
+after-hours,re-enter at once,15 minutes,sharp,696,0.0142,-0.3399
+after-hours,reverse at once,session end,every,1477,0.0041,-0.2549
+after-hours,reverse at once,session end,sharp,670,0.0212,-0.3094
+after-hours,reverse at once,15 minutes,every,1477,-0.0051,-0.2997
+after-hours,reverse at once,15 minutes,sharp,670,-0.0552,-0.4125
+pre-market,re-enter at once,session end,every,2217,0.0364,-0.231
+pre-market,re-enter at once,session end,sharp,738,0.0648,-0.2719
+pre-market,re-enter at once,15 minutes,every,2217,0.0292,-0.2373
+pre-market,re-enter at once,15 minutes,sharp,738,-0.0072,-0.3428
+pre-market,reverse at once,session end,every,2157,-0.0176,-0.2519
+pre-market,reverse at once,session end,sharp,714,0.0237,-0.2883
+pre-market,reverse at once,15 minutes,every,2157,-0.0482,-0.2813
+pre-market,reverse at once,15 minutes,sharp,714,-0.0111,-0.3214
+joint without small caps,re-enter at once,session end,every,7650,-0.0104,-0.1995
+joint without small caps,re-enter at once,session end,sharp,2004,-0.0198,-0.3037
+joint without small caps,re-enter at once,15 minutes,every,7650,0.0132,-0.1893
+joint without small caps,re-enter at once,15 minutes,sharp,2004,0.0145,-0.2801
+joint without small caps,reverse at once,session end,every,7368,-0.0053,-0.1707
+joint without small caps,reverse at once,session end,sharp,1913,0.0154,-0.2537
+joint without small caps,reverse at once,15 minutes,every,7368,-0.021,-0.1999
+joint without small caps,reverse at once,15 minutes,sharp,1913,-0.0376,-0.317

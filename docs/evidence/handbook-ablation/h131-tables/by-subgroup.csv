@@ -1,0 +1,1481 @@
+cell,follow_up,exit,split_by,group,stop_outs,trades,before_costs_r,after_costs_r
+large,re-enter at once,session end,side,long,every,2239,-0.0033,-0.1094
+large,re-enter at once,session end,side,long,sharp,409,-0.0296,-0.19
+large,re-enter at once,session end,side,short,every,1722,-0.0007,-0.1078
+large,re-enter at once,session end,side,short,sharp,242,0.0508,-0.1142
+large,re-enter at once,15 minutes,side,long,every,2239,0.0008,-0.1179
+large,re-enter at once,15 minutes,side,long,sharp,409,-0.0661,-0.2327
+large,re-enter at once,15 minutes,side,short,every,1722,0.0052,-0.1148
+large,re-enter at once,15 minutes,side,short,sharp,242,0.0255,-0.146
+large,re-enter on reclaim,session end,side,long,every,1694,-0.0283,-0.133
+large,re-enter on reclaim,session end,side,long,sharp,272,-0.1204,-0.2818
+large,re-enter on reclaim,session end,side,short,every,1306,-0.0009,-0.1057
+large,re-enter on reclaim,session end,side,short,sharp,163,0.0791,-0.0833
+large,re-enter on reclaim,15 minutes,side,long,every,1694,-0.0085,-0.1256
+large,re-enter on reclaim,15 minutes,side,long,sharp,272,-0.0431,-0.2097
+large,re-enter on reclaim,15 minutes,side,short,every,1306,-0.0011,-0.1195
+large,re-enter on reclaim,15 minutes,side,short,sharp,163,0.0043,-0.1641
+large,reverse at once,session end,side,long,every,1785,-0.0273,-0.1174
+large,reverse at once,session end,side,long,sharp,257,-0.1317,-0.2666
+large,reverse at once,session end,side,short,every,1992,0.042,-0.0461
+large,reverse at once,session end,side,short,sharp,322,0.0993,-0.0323
+large,reverse at once,15 minutes,side,long,every,1785,-0.0126,-0.1156
+large,reverse at once,15 minutes,side,long,sharp,257,-0.0536,-0.1938
+large,reverse at once,15 minutes,side,short,every,1992,0.0067,-0.0943
+large,reverse at once,15 minutes,side,short,sharp,322,0.0909,-0.0461
+large,reverse on break,session end,side,long,every,1586,-0.0332,-0.1355
+large,reverse on break,session end,side,long,sharp,218,-0.1079,-0.2431
+large,reverse on break,session end,side,short,every,1766,0.0281,-0.071
+large,reverse on break,session end,side,short,sharp,283,0.0313,-0.0997
+large,reverse on break,15 minutes,side,long,every,1586,-0.0143,-0.1292
+large,reverse on break,15 minutes,side,long,sharp,218,-0.0089,-0.1489
+large,reverse on break,15 minutes,side,short,every,1766,-0.0066,-0.1188
+large,reverse on break,15 minutes,side,short,sharp,283,0.0311,-0.1045
+small-cap gap,re-enter at once,session end,side,long,every,1438,-0.0388,-0.6372
+small-cap gap,re-enter at once,session end,side,long,sharp,1087,0.0103,-0.6241
+small-cap gap,re-enter at once,session end,side,short,every,879,0.1732,-0.4665
+small-cap gap,re-enter at once,session end,side,short,sharp,676,0.235,-0.4458
+small-cap gap,re-enter at once,15 minutes,side,long,every,1438,-0.0936,-0.6893
+small-cap gap,re-enter at once,15 minutes,side,long,sharp,1087,-0.1121,-0.7448
+small-cap gap,re-enter at once,15 minutes,side,short,every,879,0.0245,-0.6124
+small-cap gap,re-enter at once,15 minutes,side,short,sharp,676,0.0407,-0.6396
+small-cap gap,re-enter on reclaim,session end,side,long,every,1000,-0.126,-0.7473
+small-cap gap,re-enter on reclaim,session end,side,long,sharp,737,-0.0969,-0.7472
+small-cap gap,re-enter on reclaim,session end,side,short,every,668,0.1481,-0.4929
+small-cap gap,re-enter on reclaim,session end,side,short,sharp,513,0.2073,-0.4598
+small-cap gap,re-enter on reclaim,15 minutes,side,long,every,1000,-0.1087,-0.7265
+small-cap gap,re-enter on reclaim,15 minutes,side,long,sharp,737,-0.1193,-0.7675
+small-cap gap,re-enter on reclaim,15 minutes,side,short,every,668,0.0351,-0.6017
+small-cap gap,re-enter on reclaim,15 minutes,side,short,sharp,513,0.072,-0.5915
+small-cap gap,reverse at once,session end,side,long,every,887,-0.0857,-0.7048
+small-cap gap,reverse at once,session end,side,long,sharp,684,-0.1839,-0.8563
+small-cap gap,reverse at once,session end,side,short,every,822,0.0504,-0.5333
+small-cap gap,reverse at once,session end,side,short,sharp,669,0.0308,-0.5907
+small-cap gap,reverse at once,15 minutes,side,long,every,887,-0.0141,-0.6297
+small-cap gap,reverse at once,15 minutes,side,long,sharp,684,-0.048,-0.7147
+small-cap gap,reverse at once,15 minutes,side,short,every,822,0.0054,-0.577
+small-cap gap,reverse at once,15 minutes,side,short,sharp,669,0.0103,-0.6089
+small-cap gap,reverse on break,session end,side,long,every,739,-0.078,-0.7283
+small-cap gap,reverse on break,session end,side,long,sharp,560,-0.161,-0.8431
+small-cap gap,reverse on break,session end,side,short,every,696,-0.0116,-0.6085
+small-cap gap,reverse on break,session end,side,short,sharp,562,-0.0254,-0.6389
+small-cap gap,reverse on break,15 minutes,side,long,every,739,-0.0707,-0.7185
+small-cap gap,reverse on break,15 minutes,side,long,sharp,560,-0.1042,-0.7816
+small-cap gap,reverse on break,15 minutes,side,short,every,696,-0.1001,-0.6941
+small-cap gap,reverse on break,15 minutes,side,short,sharp,562,-0.1041,-0.7144
+after-hours,re-enter at once,session end,side,long,every,943,0.1234,-0.1637
+after-hours,re-enter at once,session end,side,long,sharp,443,0.1622,-0.1596
+after-hours,re-enter at once,session end,side,short,every,815,-0.0549,-0.3446
+after-hours,re-enter at once,session end,side,short,sharp,361,-0.0405,-0.3692
+after-hours,re-enter at once,15 minutes,side,long,every,943,0.118,-0.206
+after-hours,re-enter at once,15 minutes,side,long,sharp,443,0.2052,-0.145
+after-hours,re-enter at once,15 minutes,side,short,every,815,-0.0324,-0.3589
+after-hours,re-enter at once,15 minutes,side,short,sharp,361,-0.0827,-0.4384
+after-hours,re-enter on reclaim,session end,side,long,every,679,0.119,-0.1692
+after-hours,re-enter on reclaim,session end,side,long,sharp,298,0.1667,-0.1599
+after-hours,re-enter on reclaim,session end,side,short,every,582,-0.0816,-0.3669
+after-hours,re-enter on reclaim,session end,side,short,sharp,230,-0.0043,-0.3318
+after-hours,re-enter on reclaim,15 minutes,side,long,every,679,0.0568,-0.2694
+after-hours,re-enter on reclaim,15 minutes,side,long,sharp,298,0.1282,-0.2257
+after-hours,re-enter on reclaim,15 minutes,side,short,every,582,-0.0692,-0.3927
+after-hours,re-enter on reclaim,15 minutes,side,short,sharp,230,-0.1083,-0.4639
+after-hours,reverse at once,session end,side,long,every,815,-0.0854,-0.3462
+after-hours,reverse at once,session end,side,long,sharp,361,-0.2595,-0.5918
+after-hours,reverse at once,session end,side,short,every,774,-0.0134,-0.2743
+after-hours,reverse at once,session end,side,short,sharp,379,0.0999,-0.2241
+after-hours,reverse at once,15 minutes,side,long,every,815,-0.0534,-0.3519
+after-hours,reverse at once,15 minutes,side,long,sharp,361,-0.1077,-0.4682
+after-hours,reverse at once,15 minutes,side,short,every,774,-0.0094,-0.3058
+after-hours,reverse at once,15 minutes,side,short,sharp,379,0.0251,-0.3263
+after-hours,reverse on break,session end,side,long,every,632,-0.145,-0.405
+after-hours,reverse on break,session end,side,long,sharp,268,-0.388,-0.7222
+after-hours,reverse on break,session end,side,short,every,558,-0.082,-0.3379
+after-hours,reverse on break,session end,side,short,sharp,262,-0.0274,-0.3467
+after-hours,reverse on break,15 minutes,side,long,every,632,-0.1356,-0.431
+after-hours,reverse on break,15 minutes,side,long,sharp,268,-0.2845,-0.6406
+after-hours,reverse on break,15 minutes,side,short,every,558,-0.0976,-0.3863
+after-hours,reverse on break,15 minutes,side,short,sharp,262,-0.1155,-0.4559
+pre-market,re-enter at once,session end,side,long,every,1325,-0.1067,-0.3691
+pre-market,re-enter at once,session end,side,long,sharp,401,-0.22,-0.5511
+pre-market,re-enter at once,session end,side,short,every,1139,0.0777,-0.1958
+pre-market,re-enter at once,session end,side,short,sharp,395,0.0538,-0.2868
+pre-market,re-enter at once,15 minutes,side,long,every,1325,-0.0312,-0.2924
+pre-market,re-enter at once,15 minutes,side,long,sharp,401,-0.1356,-0.4651
+pre-market,re-enter at once,15 minutes,side,short,every,1139,0.0403,-0.2323
+pre-market,re-enter at once,15 minutes,side,short,sharp,395,0.0416,-0.2979
+pre-market,re-enter on reclaim,session end,side,long,every,938,-0.2123,-0.473
+pre-market,re-enter on reclaim,session end,side,long,sharp,239,-0.3976,-0.7342
+pre-market,re-enter on reclaim,session end,side,short,every,783,0.0497,-0.2214
+pre-market,re-enter on reclaim,session end,side,short,sharp,251,0.0021,-0.3389
+pre-market,re-enter on reclaim,15 minutes,side,long,every,938,-0.1106,-0.3699
+pre-market,re-enter on reclaim,15 minutes,side,long,sharp,239,-0.2226,-0.5574
+pre-market,re-enter on reclaim,15 minutes,side,short,every,783,0.0017,-0.2682
+pre-market,re-enter on reclaim,15 minutes,side,short,sharp,251,-0.0175,-0.357
+pre-market,reverse at once,session end,side,long,every,1139,-0.13,-0.3711
+pre-market,reverse at once,session end,side,long,sharp,395,-0.2087,-0.5252
+pre-market,reverse at once,session end,side,short,every,1181,0.1747,-0.0523
+pre-market,reverse at once,session end,side,short,sharp,352,0.3663,0.0629
+pre-market,reverse at once,15 minutes,side,long,every,1139,-0.0903,-0.3298
+pre-market,reverse at once,15 minutes,side,long,sharp,395,-0.1402,-0.4549
+pre-market,reverse at once,15 minutes,side,short,every,1181,0.049,-0.1774
+pre-market,reverse at once,15 minutes,side,short,sharp,352,0.1607,-0.142
+pre-market,reverse on break,session end,side,long,every,890,-0.1322,-0.3747
+pre-market,reverse on break,session end,side,long,sharp,295,-0.283,-0.606
+pre-market,reverse on break,session end,side,short,every,964,0.141,-0.0854
+pre-market,reverse on break,session end,side,short,sharp,275,0.3756,0.0719
+pre-market,reverse on break,15 minutes,side,long,every,890,-0.0905,-0.3312
+pre-market,reverse on break,15 minutes,side,long,sharp,295,-0.1729,-0.4941
+pre-market,reverse on break,15 minutes,side,short,every,964,0.0069,-0.2186
+pre-market,reverse on break,15 minutes,side,short,sharp,275,0.1079,-0.195
+joint without small caps,re-enter at once,session end,side,long,every,4507,-0.0072,-0.1971
+joint without small caps,re-enter at once,session end,side,long,sharp,1253,-0.0227,-0.2948
+joint without small caps,re-enter at once,session end,side,short,every,3676,0.0116,-0.1875
+joint without small caps,re-enter at once,session end,side,short,sharp,998,0.0189,-0.2747
+joint without small caps,re-enter at once,15 minutes,side,long,every,4507,0.0159,-0.1876
+joint without small caps,re-enter at once,15 minutes,side,long,sharp,1253,0.0076,-0.2761
+joint without small caps,re-enter at once,15 minutes,side,short,every,3676,0.0078,-0.2053
+joint without small caps,re-enter at once,15 minutes,side,short,sharp,998,-0.0073,-0.3119
+joint without small caps,re-enter on reclaim,session end,side,long,every,3311,-0.0502,-0.2367
+joint without small caps,re-enter on reclaim,session end,side,long,sharp,809,-0.0965,-0.3706
+joint without small caps,re-enter on reclaim,session end,side,short,every,2671,-0.0036,-0.1965
+joint without small caps,re-enter on reclaim,session end,side,short,sharp,644,0.0193,-0.2717
+joint without small caps,re-enter on reclaim,15 minutes,side,long,every,3311,-0.024,-0.2243
+joint without small caps,re-enter on reclaim,15 minutes,side,long,sharp,809,-0.033,-0.3183
+joint without small caps,re-enter on reclaim,15 minutes,side,short,every,2671,-0.0151,-0.2226
+joint without small caps,re-enter on reclaim,15 minutes,side,short,sharp,644,-0.0444,-0.3463
+joint without small caps,reverse at once,session end,side,long,every,3739,-0.0712,-0.2446
+joint without small caps,reverse at once,session end,side,long,sharp,1013,-0.2073,-0.4833
+joint without small caps,reverse at once,session end,side,short,every,3947,0.0708,-0.0927
+joint without small caps,reverse at once,session end,side,short,sharp,1053,0.1888,-0.0695
+joint without small caps,reverse at once,15 minutes,side,long,every,3739,-0.0452,-0.2324
+joint without small caps,reverse at once,15 minutes,side,long,sharp,1013,-0.1067,-0.3934
+joint without small caps,reverse at once,15 minutes,side,short,every,3947,0.0162,-0.1606
+joint without small caps,reverse at once,15 minutes,side,short,sharp,1053,0.0905,-0.179
+joint without small caps,reverse on break,session end,side,long,every,3108,-0.0843,-0.2588
+joint without small caps,reverse on break,session end,side,long,sharp,781,-0.2702,-0.5446
+joint without small caps,reverse on break,session end,side,short,every,3288,0.0425,-0.1205
+joint without small caps,reverse on break,session end,side,short,sharp,820,0.128,-0.1211
+joint without small caps,reverse on break,15 minutes,side,long,every,3108,-0.0608,-0.2484
+joint without small caps,reverse on break,15 minutes,side,long,sharp,781,-0.1654,-0.448
+joint without small caps,reverse on break,15 minutes,side,short,every,3288,-0.0181,-0.1934
+joint without small caps,reverse on break,15 minutes,side,short,sharp,820,0.01,-0.2471
+large,re-enter at once,session end,volatility,high,every,1403,0.0055,-0.1017
+large,re-enter at once,session end,volatility,high,sharp,231,0.1515,-0.012
+large,re-enter at once,session end,volatility,low,every,1121,-0.017,-0.1242
+large,re-enter at once,session end,volatility,low,sharp,180,-0.0933,-0.2583
+large,re-enter at once,session end,volatility,middle,every,1437,0.0018,-0.1034
+large,re-enter at once,session end,volatility,middle,sharp,240,-0.075,-0.2338
+large,re-enter at once,15 minutes,volatility,high,every,1403,0.0027,-0.1172
+large,re-enter at once,15 minutes,volatility,high,sharp,231,0.0535,-0.1163
+large,re-enter at once,15 minutes,volatility,low,every,1121,-0.0136,-0.1336
+large,re-enter at once,15 minutes,volatility,low,sharp,180,-0.1105,-0.2823
+large,re-enter at once,15 minutes,volatility,middle,every,1437,0.0154,-0.1027
+large,re-enter at once,15 minutes,volatility,middle,sharp,240,-0.0555,-0.2201
+large,re-enter on reclaim,session end,volatility,high,every,1073,-0.0449,-0.1511
+large,re-enter on reclaim,session end,volatility,high,sharp,161,-0.0067,-0.171
+large,re-enter on reclaim,session end,volatility,low,every,841,-0.0223,-0.1267
+large,re-enter on reclaim,session end,volatility,low,sharp,113,0.0335,-0.1286
+large,re-enter on reclaim,session end,volatility,middle,every,1086,0.0164,-0.0871
+large,re-enter on reclaim,session end,volatility,middle,sharp,161,-0.1401,-0.2992
+large,re-enter on reclaim,15 minutes,volatility,high,every,1073,-0.0161,-0.1347
+large,re-enter on reclaim,15 minutes,volatility,high,sharp,161,0.0767,-0.0917
+large,re-enter on reclaim,15 minutes,volatility,low,every,841,-0.0329,-0.1506
+large,re-enter on reclaim,15 minutes,volatility,low,sharp,113,-0.1106,-0.2809
+large,re-enter on reclaim,15 minutes,volatility,middle,every,1086,0.0268,-0.09
+large,re-enter on reclaim,15 minutes,volatility,middle,sharp,161,-0.0676,-0.2316
+large,reverse at once,session end,volatility,high,every,1338,0.0024,-0.0874
+large,reverse at once,session end,volatility,high,sharp,203,-0.0911,-0.2254
+large,reverse at once,session end,volatility,low,every,1068,0.0444,-0.0442
+large,reverse at once,session end,volatility,low,sharp,160,0.0442,-0.0891
+large,reverse at once,session end,volatility,middle,every,1371,-0.0114,-0.1001
+large,reverse at once,session end,volatility,middle,sharp,216,0.0443,-0.0875
+large,reverse at once,15 minutes,volatility,high,every,1338,-0.0009,-0.1032
+large,reverse at once,15 minutes,volatility,high,sharp,203,-0.0408,-0.1804
+large,reverse at once,15 minutes,volatility,low,every,1068,-0.0032,-0.1054
+large,reverse at once,15 minutes,volatility,low,sharp,160,0.046,-0.0933
+large,reverse at once,15 minutes,volatility,middle,every,1371,-0.0034,-0.1045
+large,reverse at once,15 minutes,volatility,middle,sharp,216,0.0758,-0.0607
+large,reverse on break,session end,volatility,high,every,1177,0.0054,-0.0958
+large,reverse on break,session end,volatility,high,sharp,172,-0.0409,-0.174
+large,reverse on break,session end,volatility,low,every,946,0.0528,-0.0475
+large,reverse on break,session end,volatility,low,sharp,138,0.1243,-0.009
+large,reverse on break,session end,volatility,middle,every,1229,-0.0484,-0.1486
+large,reverse on break,session end,volatility,middle,sharp,191,-0.1298,-0.262
+large,reverse on break,15 minutes,volatility,high,every,1177,-0.0017,-0.1156
+large,reverse on break,15 minutes,volatility,high,sharp,172,0.0039,-0.1345
+large,reverse on break,15 minutes,volatility,low,every,946,-0.0023,-0.1165
+large,reverse on break,15 minutes,volatility,low,sharp,138,0.0681,-0.0708
+large,reverse on break,15 minutes,volatility,middle,every,1229,-0.0246,-0.137
+large,reverse on break,15 minutes,volatility,middle,sharp,191,-0.0169,-0.1525
+small-cap gap,re-enter at once,session end,volatility,high,every,788,0.2427,-0.3659
+small-cap gap,re-enter at once,session end,volatility,high,sharp,581,0.3364,-0.3129
+small-cap gap,re-enter at once,session end,volatility,low,every,659,0.0034,-0.6249
+small-cap gap,re-enter at once,session end,volatility,low,sharp,527,0.024,-0.637
+small-cap gap,re-enter at once,session end,volatility,middle,every,870,-0.1115,-0.7198
+small-cap gap,re-enter at once,session end,volatility,middle,sharp,655,-0.0581,-0.7056
+small-cap gap,re-enter at once,15 minutes,volatility,high,every,788,0.0487,-0.5557
+small-cap gap,re-enter at once,15 minutes,volatility,high,sharp,581,0.0642,-0.5823
+small-cap gap,re-enter at once,15 minutes,volatility,low,every,659,-0.111,-0.7368
+small-cap gap,re-enter at once,15 minutes,volatility,low,sharp,527,-0.1203,-0.7802
+small-cap gap,re-enter at once,15 minutes,volatility,middle,every,870,-0.09,-0.6966
+small-cap gap,re-enter at once,15 minutes,volatility,middle,sharp,655,-0.1041,-0.7518
+small-cap gap,re-enter on reclaim,session end,volatility,high,every,569,0.113,-0.51
+small-cap gap,re-enter on reclaim,session end,volatility,high,sharp,407,0.2235,-0.4255
+small-cap gap,re-enter on reclaim,session end,volatility,low,every,479,-0.0325,-0.6791
+small-cap gap,re-enter on reclaim,session end,volatility,low,sharp,385,-0.0637,-0.7363
+small-cap gap,re-enter on reclaim,session end,volatility,middle,every,620,-0.1222,-0.7436
+small-cap gap,re-enter on reclaim,session end,volatility,middle,sharp,458,-0.0689,-0.7205
+small-cap gap,re-enter on reclaim,15 minutes,volatility,high,every,569,0.068,-0.5491
+small-cap gap,re-enter on reclaim,15 minutes,volatility,high,sharp,407,0.1251,-0.5209
+small-cap gap,re-enter on reclaim,15 minutes,volatility,low,every,479,-0.1268,-0.771
+small-cap gap,re-enter on reclaim,15 minutes,volatility,low,sharp,385,-0.1398,-0.8091
+small-cap gap,re-enter on reclaim,15 minutes,volatility,middle,every,620,-0.1019,-0.7205
+small-cap gap,re-enter on reclaim,15 minutes,volatility,middle,sharp,458,-0.1049,-0.7546
+small-cap gap,reverse at once,session end,volatility,high,every,584,0.0619,-0.5359
+small-cap gap,reverse at once,session end,volatility,high,sharp,447,0.06,-0.5855
+small-cap gap,reverse at once,session end,volatility,low,every,506,-0.1239,-0.7362
+small-cap gap,reverse at once,session end,volatility,low,sharp,411,-0.1703,-0.8243
+small-cap gap,reverse at once,session end,volatility,middle,every,619,-0.013,-0.6108
+small-cap gap,reverse at once,session end,volatility,middle,sharp,495,-0.1253,-0.7684
+small-cap gap,reverse at once,15 minutes,volatility,high,every,584,-0.0695,-0.6641
+small-cap gap,reverse at once,15 minutes,volatility,high,sharp,447,-0.0894,-0.733
+small-cap gap,reverse at once,15 minutes,volatility,low,every,506,0.0621,-0.5473
+small-cap gap,reverse at once,15 minutes,volatility,low,sharp,411,0.0273,-0.6227
+small-cap gap,reverse at once,15 minutes,volatility,middle,every,619,0.0018,-0.5946
+small-cap gap,reverse at once,15 minutes,volatility,middle,sharp,495,0.0057,-0.6316
+small-cap gap,reverse on break,session end,volatility,high,every,494,-0.0434,-0.6684
+small-cap gap,reverse on break,session end,volatility,high,sharp,375,-0.0591,-0.707
+small-cap gap,reverse on break,session end,volatility,low,every,424,-0.0629,-0.6952
+small-cap gap,reverse on break,session end,volatility,low,sharp,339,-0.0661,-0.7197
+small-cap gap,reverse on break,session end,volatility,middle,every,517,-0.034,-0.6514
+small-cap gap,reverse on break,session end,volatility,middle,sharp,408,-0.1467,-0.7896
+small-cap gap,reverse on break,15 minutes,volatility,high,every,494,-0.0894,-0.7081
+small-cap gap,reverse on break,15 minutes,volatility,high,sharp,375,-0.1143,-0.7567
+small-cap gap,reverse on break,15 minutes,volatility,low,every,424,-0.0411,-0.6706
+small-cap gap,reverse on break,15 minutes,volatility,low,sharp,339,-0.0433,-0.6933
+small-cap gap,reverse on break,15 minutes,volatility,middle,every,517,-0.1166,-0.7349
+small-cap gap,reverse on break,15 minutes,volatility,middle,sharp,408,-0.1454,-0.7854
+after-hours,re-enter at once,session end,volatility,high,every,599,0.0773,-0.2127
+after-hours,re-enter at once,session end,volatility,high,sharp,281,0.1452,-0.1821
+after-hours,re-enter at once,session end,volatility,low,every,454,0.0736,-0.2164
+after-hours,re-enter at once,session end,volatility,low,sharp,208,0.1472,-0.1795
+after-hours,re-enter at once,session end,volatility,middle,every,705,-0.0115,-0.2972
+after-hours,re-enter at once,session end,volatility,middle,sharp,315,-0.0451,-0.3665
+after-hours,re-enter at once,15 minutes,volatility,high,every,599,0.0195,-0.3081
+after-hours,re-enter at once,15 minutes,volatility,high,sharp,281,0.0303,-0.3265
+after-hours,re-enter at once,15 minutes,volatility,low,every,454,0.1277,-0.2008
+after-hours,re-enter at once,15 minutes,volatility,low,sharp,208,0.2531,-0.1049
+after-hours,re-enter at once,15 minutes,volatility,middle,every,705,0.0216,-0.2993
+after-hours,re-enter at once,15 minutes,volatility,middle,sharp,315,-0.0003,-0.3458
+after-hours,re-enter on reclaim,session end,volatility,high,every,432,-0.0202,-0.309
+after-hours,re-enter on reclaim,session end,volatility,high,sharp,192,-0.0096,-0.3382
+after-hours,re-enter on reclaim,session end,volatility,low,every,313,0.1024,-0.1866
+after-hours,re-enter on reclaim,session end,volatility,low,sharp,133,0.1782,-0.1489
+after-hours,re-enter on reclaim,session end,volatility,middle,every,516,0.0194,-0.2644
+after-hours,re-enter on reclaim,session end,volatility,middle,sharp,203,0.1322,-0.1932
+after-hours,re-enter on reclaim,15 minutes,volatility,high,every,432,-0.003,-0.3288
+after-hours,re-enter on reclaim,15 minutes,volatility,high,sharp,192,0.0437,-0.3126
+after-hours,re-enter on reclaim,15 minutes,volatility,low,every,313,-0.0279,-0.3567
+after-hours,re-enter on reclaim,15 minutes,volatility,low,sharp,133,-0.0524,-0.4098
+after-hours,re-enter on reclaim,15 minutes,volatility,middle,every,516,0.0161,-0.3058
+after-hours,re-enter on reclaim,15 minutes,volatility,middle,sharp,203,0.0585,-0.2927
+after-hours,reverse at once,session end,volatility,high,every,542,-0.1209,-0.3852
+after-hours,reverse at once,session end,volatility,high,sharp,263,-0.2702,-0.6012
+after-hours,reverse at once,session end,volatility,low,every,419,-0.0901,-0.3536
+after-hours,reverse at once,session end,volatility,low,sharp,198,-0.23,-0.5592
+after-hours,reverse at once,session end,volatility,middle,every,628,0.037,-0.2189
+after-hours,reverse at once,session end,volatility,middle,sharp,279,0.2179,-0.1066
+after-hours,reverse at once,15 minutes,volatility,high,every,542,-0.0588,-0.3605
+after-hours,reverse at once,15 minutes,volatility,high,sharp,263,-0.1246,-0.4846
+after-hours,reverse at once,15 minutes,volatility,low,every,419,-0.0379,-0.3377
+after-hours,reverse at once,15 minutes,volatility,low,sharp,198,-0.0999,-0.4555
+after-hours,reverse at once,15 minutes,volatility,middle,every,628,-0.0048,-0.2972
+after-hours,reverse at once,15 minutes,volatility,middle,sharp,279,0.0831,-0.269
+after-hours,reverse on break,session end,volatility,high,every,388,-0.2612,-0.5238
+after-hours,reverse on break,session end,volatility,high,sharp,181,-0.549,-0.8791
+after-hours,reverse on break,session end,volatility,low,every,301,-0.1516,-0.4129
+after-hours,reverse on break,session end,volatility,low,sharp,133,-0.4071,-0.737
+after-hours,reverse on break,session end,volatility,middle,every,501,0.0192,-0.2335
+after-hours,reverse on break,session end,volatility,middle,sharp,216,0.1961,-0.1262
+after-hours,reverse on break,15 minutes,volatility,high,every,388,-0.2465,-0.5416
+after-hours,reverse on break,15 minutes,volatility,high,sharp,181,-0.4617,-0.8121
+after-hours,reverse on break,15 minutes,volatility,low,every,301,-0.0961,-0.3914
+after-hours,reverse on break,15 minutes,volatility,low,sharp,133,-0.2436,-0.5922
+after-hours,reverse on break,15 minutes,volatility,middle,every,501,-0.0313,-0.3194
+after-hours,reverse on break,15 minutes,volatility,middle,sharp,216,0.0437,-0.3027
+pre-market,re-enter at once,session end,volatility,high,every,883,-0.0024,-0.2694
+pre-market,re-enter at once,session end,volatility,high,sharp,266,-0.0241,-0.363
+pre-market,re-enter at once,session end,volatility,low,every,664,-0.011,-0.2796
+pre-market,re-enter at once,session end,volatility,low,sharp,217,-0.1095,-0.4478
+pre-market,re-enter at once,session end,volatility,middle,every,917,-0.0473,-0.3147
+pre-market,re-enter at once,session end,volatility,middle,sharp,313,-0.1176,-0.4491
+pre-market,re-enter at once,15 minutes,volatility,high,every,883,-0.0079,-0.2738
+pre-market,re-enter at once,15 minutes,volatility,high,sharp,266,-0.0315,-0.369
+pre-market,re-enter at once,15 minutes,volatility,low,every,664,0.012,-0.2561
+pre-market,re-enter at once,15 minutes,volatility,low,sharp,217,-0.0816,-0.4191
+pre-market,re-enter at once,15 minutes,volatility,middle,every,917,0.0039,-0.2619
+pre-market,re-enter at once,15 minutes,volatility,middle,sharp,313,-0.0379,-0.3677
+pre-market,re-enter on reclaim,session end,volatility,high,every,606,-0.0593,-0.322
+pre-market,re-enter on reclaim,session end,volatility,high,sharp,151,-0.1497,-0.4925
+pre-market,re-enter on reclaim,session end,volatility,low,every,455,-0.0727,-0.3417
+pre-market,re-enter on reclaim,session end,volatility,low,sharp,138,-0.1517,-0.4917
+pre-market,re-enter on reclaim,session end,volatility,middle,every,660,-0.1382,-0.4036
+pre-market,re-enter on reclaim,session end,volatility,middle,sharp,201,-0.2536,-0.5886
+pre-market,re-enter on reclaim,15 minutes,volatility,high,every,606,-0.0635,-0.3251
+pre-market,re-enter on reclaim,15 minutes,volatility,high,sharp,151,-0.1706,-0.5118
+pre-market,re-enter on reclaim,15 minutes,volatility,low,every,455,-0.0127,-0.2808
+pre-market,re-enter on reclaim,15 minutes,volatility,low,sharp,138,-0.0812,-0.4205
+pre-market,re-enter on reclaim,15 minutes,volatility,middle,every,660,-0.0882,-0.3519
+pre-market,re-enter on reclaim,15 minutes,volatility,middle,sharp,201,-0.1026,-0.4353
+pre-market,reverse at once,session end,volatility,high,every,816,0.0969,-0.1357
+pre-market,reverse at once,session end,volatility,high,sharp,244,0.2404,-0.0719
+pre-market,reverse at once,session end,volatility,low,every,643,0.0173,-0.2175
+pre-market,reverse at once,session end,volatility,low,sharp,206,0.1225,-0.1905
+pre-market,reverse at once,session end,volatility,middle,every,861,-0.0371,-0.2717
+pre-market,reverse at once,session end,volatility,middle,sharp,297,-0.1259,-0.4328
+pre-market,reverse at once,15 minutes,volatility,high,every,816,0.0208,-0.2109
+pre-market,reverse at once,15 minutes,volatility,high,sharp,244,0.0916,-0.2201
+pre-market,reverse at once,15 minutes,volatility,low,every,643,-0.0307,-0.2649
+pre-market,reverse at once,15 minutes,volatility,low,sharp,206,0.0308,-0.2814
+pre-market,reverse at once,15 minutes,volatility,middle,every,861,-0.0491,-0.2819
+pre-market,reverse at once,15 minutes,volatility,middle,sharp,297,-0.0927,-0.3974
+pre-market,reverse on break,session end,volatility,high,every,655,0.1369,-0.0967
+pre-market,reverse on break,session end,volatility,high,sharp,185,0.3946,0.0774
+pre-market,reverse on break,session end,volatility,low,every,511,-0.0395,-0.2745
+pre-market,reverse on break,session end,volatility,low,sharp,160,-0.0126,-0.3278
+pre-market,reverse on break,session end,volatility,middle,every,688,-0.0744,-0.3085
+pre-market,reverse on break,session end,volatility,middle,sharp,225,-0.2276,-0.5372
+pre-market,reverse on break,15 minutes,volatility,high,every,655,0.0185,-0.2139
+pre-market,reverse on break,15 minutes,volatility,high,sharp,185,0.1408,-0.1752
+pre-market,reverse on break,15 minutes,volatility,low,every,511,-0.0794,-0.3134
+pre-market,reverse on break,15 minutes,volatility,low,sharp,160,-0.0947,-0.4089
+pre-market,reverse on break,15 minutes,volatility,middle,every,688,-0.066,-0.2983
+pre-market,reverse on break,15 minutes,volatility,middle,sharp,225,-0.1433,-0.4513
+joint without small caps,re-enter at once,session end,volatility,high,every,2885,0.018,-0.1761
+joint without small caps,re-enter at once,session end,volatility,high,sharp,778,0.0892,-0.1934
+joint without small caps,re-enter at once,session end,volatility,low,every,2239,0.0032,-0.189
+joint without small caps,re-enter at once,session end,volatility,low,sharp,605,-0.0164,-0.2992
+joint without small caps,re-enter at once,session end,volatility,middle,every,3059,-0.016,-0.2114
+joint without small caps,re-enter at once,session end,volatility,middle,sharp,868,-0.0795,-0.3596
+joint without small caps,re-enter at once,15 minutes,volatility,high,every,2885,0.003,-0.2048
+joint without small caps,re-enter at once,15 minutes,volatility,high,sharp,778,0.016,-0.2786
+joint without small caps,re-enter at once,15 minutes,volatility,low,every,2239,0.0227,-0.1836
+joint without small caps,re-enter at once,15 minutes,volatility,low,sharp,605,0.0249,-0.2704
+joint without small caps,re-enter at once,15 minutes,volatility,middle,every,3059,0.0134,-0.1957
+joint without small caps,re-enter at once,15 minutes,volatility,middle,sharp,868,-0.0291,-0.319
+joint without small caps,re-enter on reclaim,session end,volatility,high,every,2111,-0.044,-0.2325
+joint without small caps,re-enter on reclaim,session end,volatility,high,sharp,504,-0.0506,-0.331
+joint without small caps,re-enter on reclaim,session end,volatility,low,every,1609,-0.0123,-0.1991
+joint without small caps,re-enter on reclaim,session end,volatility,low,sharp,384,0.0171,-0.2661
+joint without small caps,re-enter on reclaim,session end,volatility,middle,every,2262,-0.028,-0.2199
+joint without small caps,re-enter on reclaim,session end,volatility,middle,sharp,565,-0.0827,-0.3641
+joint without small caps,re-enter on reclaim,15 minutes,volatility,high,every,2111,-0.027,-0.229
+joint without small caps,re-enter on reclaim,15 minutes,volatility,high,sharp,504,-0.01,-0.3017
+joint without small caps,re-enter on reclaim,15 minutes,volatility,low,every,1609,-0.0262,-0.2275
+joint without small caps,re-enter on reclaim,15 minutes,volatility,low,sharp,384,-0.0799,-0.3757
+joint without small caps,re-enter on reclaim,15 minutes,volatility,middle,every,2262,-0.0092,-0.2156
+joint without small caps,re-enter on reclaim,15 minutes,volatility,middle,sharp,565,-0.0348,-0.326
+joint without small caps,reverse at once,session end,volatility,high,every,2696,0.0062,-0.1619
+joint without small caps,reverse at once,session end,volatility,high,sharp,710,-0.0435,-0.3118
+joint without small caps,reverse at once,session end,volatility,low,every,2130,0.0098,-0.1574
+joint without small caps,reverse at once,session end,volatility,low,sharp,564,-0.0235,-0.2912
+joint without small caps,reverse at once,session end,volatility,middle,every,2860,-0.0085,-0.1779
+joint without small caps,reverse at once,session end,volatility,middle,sharp,792,0.0416,-0.2237
+joint without small caps,reverse at once,15 minutes,volatility,high,every,2696,-0.006,-0.1875
+joint without small caps,reverse at once,15 minutes,volatility,high,sharp,710,-0.0263,-0.3067
+joint without small caps,reverse at once,15 minutes,volatility,low,every,2130,-0.0183,-0.1993
+joint without small caps,reverse at once,15 minutes,volatility,low,sharp,564,-0.0108,-0.2891
+joint without small caps,reverse at once,15 minutes,volatility,middle,every,2860,-0.0175,-0.2002
+joint without small caps,reverse at once,15 minutes,volatility,middle,sharp,792,0.0152,-0.2603
+joint without small caps,reverse on break,session end,volatility,high,every,2220,-0.0024,-0.1709
+joint without small caps,reverse on break,session end,volatility,high,sharp,538,-0.0621,-0.3248
+joint without small caps,reverse on break,session end,volatility,low,every,1758,-0.009,-0.176
+joint without small caps,reverse on break,session end,volatility,low,sharp,431,-0.0905,-0.352
+joint without small caps,reverse on break,session end,volatility,middle,every,2418,-0.0418,-0.2117
+joint without small caps,reverse on break,session end,volatility,middle,sharp,632,-0.0532,-0.3136
+joint without small caps,reverse on break,15 minutes,volatility,high,every,2220,-0.0385,-0.2191
+joint without small caps,reverse on break,15 minutes,volatility,high,sharp,538,-0.1056,-0.3765
+joint without small caps,reverse on break,15 minutes,volatility,low,every,1758,-0.0408,-0.2208
+joint without small caps,reverse on break,15 minutes,volatility,low,sharp,431,-0.0885,-0.3572
+joint without small caps,reverse on break,15 minutes,volatility,middle,every,2418,-0.0378,-0.2207
+joint without small caps,reverse on break,15 minutes,volatility,middle,sharp,632,-0.0412,-0.3102
+large,re-enter at once,session end,half-year,2024 H1,every,619,-0.0101,-0.1168
+large,re-enter at once,session end,half-year,2024 H1,sharp,101,0.0244,-0.1397
+large,re-enter at once,session end,half-year,2024 H2,every,742,0.0709,-0.0344
+large,re-enter at once,session end,half-year,2024 H2,sharp,108,0.198,0.0308
+large,re-enter at once,session end,half-year,2025 H1,every,736,0.0021,-0.1071
+large,re-enter at once,session end,half-year,2025 H1,sharp,124,0.0425,-0.1199
+large,re-enter at once,session end,half-year,2025 H2,every,674,-0.1299,-0.2368
+large,re-enter at once,session end,half-year,2026 H1,every,798,0.0325,-0.0741
+large,re-enter at once,session end,half-year,2026 H1,sharp,154,-0.0333,-0.1938
+large,re-enter at once,session end,half-year,2026 H2,every,392,0.0127,-0.0896
+large,re-enter at once,15 minutes,half-year,2024 H1,every,619,0.0082,-0.1122
+large,re-enter at once,15 minutes,half-year,2024 H1,sharp,101,-0.0787,-0.2514
+large,re-enter at once,15 minutes,half-year,2024 H2,every,742,0.0388,-0.0814
+large,re-enter at once,15 minutes,half-year,2024 H2,sharp,108,0.1793,0.0063
+large,re-enter at once,15 minutes,half-year,2025 H1,every,736,-0.0131,-0.1342
+large,re-enter at once,15 minutes,half-year,2025 H1,sharp,124,-0.0032,-0.1727
+large,re-enter at once,15 minutes,half-year,2025 H2,every,674,-0.0437,-0.1621
+large,re-enter at once,15 minutes,half-year,2026 H1,every,798,0.0225,-0.096
+large,re-enter at once,15 minutes,half-year,2026 H1,sharp,154,0.0487,-0.1168
+large,re-enter at once,15 minutes,half-year,2026 H2,every,392,-0.0054,-0.1203
+large,re-enter on reclaim,session end,half-year,2024 H1,every,475,-0.0583,-0.1633
+large,re-enter on reclaim,session end,half-year,2024 H2,every,573,0.0343,-0.0707
+large,re-enter on reclaim,session end,half-year,2025 H1,every,553,-0.023,-0.1297
+large,re-enter on reclaim,session end,half-year,2025 H2,every,507,-0.1172,-0.221
+large,re-enter on reclaim,session end,half-year,2026 H1,every,609,0.0639,-0.0414
+large,re-enter on reclaim,session end,half-year,2026 H1,sharp,114,-0.0728,-0.2329
+large,re-enter on reclaim,session end,half-year,2026 H2,every,283,-0.0276,-0.128
+large,re-enter on reclaim,15 minutes,half-year,2024 H1,every,475,0.0075,-0.1111
+large,re-enter on reclaim,15 minutes,half-year,2024 H2,every,573,-0.0083,-0.1285
+large,re-enter on reclaim,15 minutes,half-year,2025 H1,every,553,0.0088,-0.1098
+large,re-enter on reclaim,15 minutes,half-year,2025 H2,every,507,-0.0575,-0.1738
+large,re-enter on reclaim,15 minutes,half-year,2026 H1,every,609,0.0293,-0.0883
+large,re-enter on reclaim,15 minutes,half-year,2026 H1,sharp,114,-0.0033,-0.1675
+large,re-enter on reclaim,15 minutes,half-year,2026 H2,every,283,-0.029,-0.141
+large,reverse at once,session end,half-year,2024 H1,every,594,-0.0452,-0.1341
+large,reverse at once,session end,half-year,2024 H2,every,703,-0.0057,-0.0945
+large,reverse at once,session end,half-year,2025 H1,every,709,-0.0026,-0.0938
+large,reverse at once,session end,half-year,2025 H1,sharp,110,-0.0278,-0.161
+large,reverse at once,session end,half-year,2025 H2,every,649,0.1531,0.066
+large,reverse at once,session end,half-year,2026 H1,every,754,-0.1003,-0.1917
+large,reverse at once,session end,half-year,2026 H1,sharp,137,-0.2657,-0.4011
+large,reverse at once,session end,half-year,2026 H2,every,368,0.1192,0.0349
+large,reverse at once,15 minutes,half-year,2024 H1,every,594,-0.0249,-0.1275
+large,reverse at once,15 minutes,half-year,2024 H2,every,703,-0.0134,-0.1163
+large,reverse at once,15 minutes,half-year,2025 H1,every,709,0.0296,-0.0738
+large,reverse at once,15 minutes,half-year,2025 H1,sharp,110,0.0665,-0.073
+large,reverse at once,15 minutes,half-year,2025 H2,every,649,0.0433,-0.0581
+large,reverse at once,15 minutes,half-year,2026 H1,every,754,-0.0481,-0.1494
+large,reverse at once,15 minutes,half-year,2026 H1,sharp,137,-0.1144,-0.2518
+large,reverse at once,15 minutes,half-year,2026 H2,every,368,0.0058,-0.0921
+large,reverse on break,session end,half-year,2024 H1,every,533,-0.0378,-0.1383
+large,reverse on break,session end,half-year,2024 H2,every,630,-0.0126,-0.1121
+large,reverse on break,session end,half-year,2025 H1,every,627,-0.0061,-0.1088
+large,reverse on break,session end,half-year,2025 H2,every,577,0.1196,0.0204
+large,reverse on break,session end,half-year,2026 H1,every,653,-0.0968,-0.1996
+large,reverse on break,session end,half-year,2026 H1,sharp,119,-0.2115,-0.3462
+large,reverse on break,session end,half-year,2026 H2,every,332,0.0691,-0.0278
+large,reverse on break,15 minutes,half-year,2024 H1,every,533,-0.026,-0.1402
+large,reverse on break,15 minutes,half-year,2024 H2,every,630,-0.0137,-0.1279
+large,reverse on break,15 minutes,half-year,2025 H1,every,627,0.0242,-0.0908
+large,reverse on break,15 minutes,half-year,2025 H2,every,577,0.0206,-0.0923
+large,reverse on break,15 minutes,half-year,2026 H1,every,653,-0.0555,-0.1682
+large,reverse on break,15 minutes,half-year,2026 H1,sharp,119,-0.1465,-0.2831
+large,reverse on break,15 minutes,half-year,2026 H2,every,332,-0.0082,-0.1185
+small-cap gap,re-enter at once,session end,half-year,2024 H1,every,298,-0.1436,-0.7502
+small-cap gap,re-enter at once,session end,half-year,2024 H1,sharp,229,-0.0925,-0.7347
+small-cap gap,re-enter at once,session end,half-year,2024 H2,every,378,-0.039,-0.6594
+small-cap gap,re-enter at once,session end,half-year,2024 H2,sharp,288,-0.1089,-0.7663
+small-cap gap,re-enter at once,session end,half-year,2025 H1,every,413,0.0194,-0.6014
+small-cap gap,re-enter at once,session end,half-year,2025 H1,sharp,305,0.0184,-0.6453
+small-cap gap,re-enter at once,session end,half-year,2025 H2,every,479,0.1231,-0.5022
+small-cap gap,re-enter at once,session end,half-year,2025 H2,sharp,392,0.1706,-0.4814
+small-cap gap,re-enter at once,session end,half-year,2026 H1,every,471,0.1581,-0.4441
+small-cap gap,re-enter at once,session end,half-year,2026 H1,sharp,346,0.3112,-0.3335
+small-cap gap,re-enter at once,session end,half-year,2026 H2,every,278,0.0453,-0.5591
+small-cap gap,re-enter at once,session end,half-year,2026 H2,sharp,203,0.209,-0.4425
+small-cap gap,re-enter at once,15 minutes,half-year,2024 H1,every,298,0.0191,-0.5844
+small-cap gap,re-enter at once,15 minutes,half-year,2024 H1,sharp,229,0.0214,-0.6189
+small-cap gap,re-enter at once,15 minutes,half-year,2024 H2,every,378,-0.0769,-0.6963
+small-cap gap,re-enter at once,15 minutes,half-year,2024 H2,sharp,288,-0.08,-0.7368
+small-cap gap,re-enter at once,15 minutes,half-year,2025 H1,every,413,-0.0761,-0.6898
+small-cap gap,re-enter at once,15 minutes,half-year,2025 H1,sharp,305,-0.0933,-0.751
+small-cap gap,re-enter at once,15 minutes,half-year,2025 H2,every,479,-0.0435,-0.6672
+small-cap gap,re-enter at once,15 minutes,half-year,2025 H2,sharp,392,-0.0571,-0.71
+small-cap gap,re-enter at once,15 minutes,half-year,2026 H1,every,471,0.0668,-0.5354
+small-cap gap,re-enter at once,15 minutes,half-year,2026 H1,sharp,346,0.0774,-0.57
+small-cap gap,re-enter at once,15 minutes,half-year,2026 H2,every,278,-0.2478,-0.8472
+small-cap gap,re-enter at once,15 minutes,half-year,2026 H2,sharp,203,-0.2567,-0.9034
+small-cap gap,re-enter on reclaim,session end,half-year,2024 H1,every,202,-0.0306,-0.6475
+small-cap gap,re-enter on reclaim,session end,half-year,2024 H1,sharp,154,0.0102,-0.6379
+small-cap gap,re-enter on reclaim,session end,half-year,2024 H2,every,258,-0.0619,-0.6993
+small-cap gap,re-enter on reclaim,session end,half-year,2024 H2,sharp,189,-0.1869,-0.8543
+small-cap gap,re-enter on reclaim,session end,half-year,2025 H1,every,293,0.0363,-0.6025
+small-cap gap,re-enter on reclaim,session end,half-year,2025 H1,sharp,212,0.1334,-0.5342
+small-cap gap,re-enter on reclaim,session end,half-year,2025 H2,every,355,0.111,-0.5297
+small-cap gap,re-enter on reclaim,session end,half-year,2025 H2,sharp,292,0.1235,-0.5355
+small-cap gap,re-enter on reclaim,session end,half-year,2026 H1,every,348,0.1001,-0.5165
+small-cap gap,re-enter on reclaim,session end,half-year,2026 H1,sharp,249,0.2711,-0.3787
+small-cap gap,re-enter on reclaim,session end,half-year,2026 H2,every,212,-0.4232,-1.0424
+small-cap gap,re-enter on reclaim,session end,half-year,2026 H2,sharp,154,-0.4104,-1.0583
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2024 H1,every,202,0.1513,-0.4636
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2024 H1,sharp,154,0.2182,-0.4253
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2024 H2,every,258,0.0392,-0.5967
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2024 H2,sharp,189,0.1005,-0.563
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2025 H1,every,293,0.0557,-0.5712
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2025 H1,sharp,212,0.0964,-0.5634
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2025 H2,every,355,-0.1743,-0.8139
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2025 H2,sharp,292,-0.2109,-0.8693
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2026 H1,every,348,-0.0269,-0.6412
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2026 H1,sharp,249,-0.0287,-0.6802
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2026 H2,every,212,-0.3347,-0.9501
+small-cap gap,re-enter on reclaim,15 minutes,half-year,2026 H2,sharp,154,-0.359,-1.0038
+small-cap gap,reverse at once,session end,half-year,2024 H1,every,221,0.2081,-0.3729
+small-cap gap,reverse at once,session end,half-year,2024 H1,sharp,176,0.0694,-0.5589
+small-cap gap,reverse at once,session end,half-year,2024 H2,every,288,0.0768,-0.528
+small-cap gap,reverse at once,session end,half-year,2024 H2,sharp,225,-0.0519,-0.7048
+small-cap gap,reverse at once,session end,half-year,2025 H1,every,286,0.1342,-0.4697
+small-cap gap,reverse at once,session end,half-year,2025 H1,sharp,222,0.184,-0.4703
+small-cap gap,reverse at once,session end,half-year,2025 H2,every,378,-0.1644,-0.7819
+small-cap gap,reverse at once,session end,half-year,2025 H2,sharp,320,-0.1858,-0.8319
+small-cap gap,reverse at once,session end,half-year,2026 H1,every,347,-0.1013,-0.7021
+small-cap gap,reverse at once,session end,half-year,2026 H1,sharp,267,-0.1436,-0.7943
+small-cap gap,reverse at once,session end,half-year,2026 H2,every,189,-0.2316,-0.8229
+small-cap gap,reverse at once,session end,half-year,2026 H2,sharp,143,-0.3408,-0.9876
+small-cap gap,reverse at once,15 minutes,half-year,2024 H1,every,221,0.1889,-0.3937
+small-cap gap,reverse at once,15 minutes,half-year,2024 H1,sharp,176,0.1506,-0.4728
+small-cap gap,reverse at once,15 minutes,half-year,2024 H2,every,288,0.1094,-0.4915
+small-cap gap,reverse at once,15 minutes,half-year,2024 H2,sharp,225,0.1453,-0.5014
+small-cap gap,reverse at once,15 minutes,half-year,2025 H1,every,286,-0.0956,-0.6975
+small-cap gap,reverse at once,15 minutes,half-year,2025 H1,sharp,222,-0.1102,-0.7608
+small-cap gap,reverse at once,15 minutes,half-year,2025 H2,every,378,-0.038,-0.6529
+small-cap gap,reverse at once,15 minutes,half-year,2025 H2,sharp,320,-0.0486,-0.694
+small-cap gap,reverse at once,15 minutes,half-year,2026 H1,every,347,-0.0593,-0.6555
+small-cap gap,reverse at once,15 minutes,half-year,2026 H1,sharp,267,-0.0774,-0.7224
+small-cap gap,reverse at once,15 minutes,half-year,2026 H2,every,189,-0.1006,-0.6906
+small-cap gap,reverse at once,15 minutes,half-year,2026 H2,sharp,143,-0.1709,-0.8134
+small-cap gap,reverse on break,session end,half-year,2024 H1,every,191,0.2947,-0.3043
+small-cap gap,reverse on break,session end,half-year,2024 H1,sharp,154,0.1755,-0.4489
+small-cap gap,reverse on break,session end,half-year,2024 H2,every,238,-0.0104,-0.6373
+small-cap gap,reverse on break,session end,half-year,2024 H2,sharp,182,-0.1065,-0.7574
+small-cap gap,reverse on break,session end,half-year,2025 H1,every,249,0.0511,-0.5773
+small-cap gap,reverse on break,session end,half-year,2025 H1,sharp,191,0.1149,-0.5389
+small-cap gap,reverse on break,session end,half-year,2025 H2,every,327,-0.3359,-0.9756
+small-cap gap,reverse on break,session end,half-year,2025 H2,sharp,273,-0.3911,-1.0457
+small-cap gap,reverse on break,session end,half-year,2026 H1,every,268,0.0014,-0.6238
+small-cap gap,reverse on break,session end,half-year,2026 H1,sharp,203,0.0,-0.6516
+small-cap gap,reverse on break,session end,half-year,2026 H2,every,162,-0.1406,-0.7528
+small-cap gap,reverse on break,session end,half-year,2026 H2,sharp,119,-0.2294,-0.8704
+small-cap gap,reverse on break,15 minutes,half-year,2024 H1,every,191,0.1271,-0.4767
+small-cap gap,reverse on break,15 minutes,half-year,2024 H1,sharp,154,0.1392,-0.4834
+small-cap gap,reverse on break,15 minutes,half-year,2024 H2,every,238,0.0177,-0.6064
+small-cap gap,reverse on break,15 minutes,half-year,2024 H2,sharp,182,0.0174,-0.6289
+small-cap gap,reverse on break,15 minutes,half-year,2025 H1,every,249,-0.0432,-0.667
+small-cap gap,reverse on break,15 minutes,half-year,2025 H1,sharp,191,-0.0497,-0.6978
+small-cap gap,reverse on break,15 minutes,half-year,2025 H2,every,327,-0.2333,-0.8672
+small-cap gap,reverse on break,15 minutes,half-year,2025 H2,sharp,273,-0.2538,-0.9038
+small-cap gap,reverse on break,15 minutes,half-year,2026 H1,every,268,-0.1132,-0.7345
+small-cap gap,reverse on break,15 minutes,half-year,2026 H1,sharp,203,-0.1414,-0.7896
+small-cap gap,reverse on break,15 minutes,half-year,2026 H2,every,162,-0.2035,-0.816
+small-cap gap,reverse on break,15 minutes,half-year,2026 H2,sharp,119,-0.2854,-0.9246
+after-hours,re-enter at once,session end,half-year,2024 H1,every,264,0.1046,-0.1928
+after-hours,re-enter at once,session end,half-year,2024 H1,sharp,144,0.0596,-0.2696
+after-hours,re-enter at once,session end,half-year,2024 H2,every,333,-0.0149,-0.3123
+after-hours,re-enter at once,session end,half-year,2024 H2,sharp,174,0.0697,-0.2599
+after-hours,re-enter at once,session end,half-year,2025 H1,every,309,0.0818,-0.206
+after-hours,re-enter at once,session end,half-year,2025 H1,sharp,124,0.1391,-0.1849
+after-hours,re-enter at once,session end,half-year,2025 H2,every,291,0.1069,-0.1792
+after-hours,re-enter at once,session end,half-year,2025 H2,sharp,108,0.2384,-0.0892
+after-hours,re-enter at once,session end,half-year,2026 H1,every,370,-0.0182,-0.2969
+after-hours,re-enter at once,session end,half-year,2026 H1,sharp,164,-0.02,-0.337
+after-hours,re-enter at once,session end,half-year,2026 H2,every,191,-0.0036,-0.2862
+after-hours,re-enter at once,15 minutes,half-year,2024 H1,every,264,0.2221,-0.1115
+after-hours,re-enter at once,15 minutes,half-year,2024 H1,sharp,144,0.3297,-0.0291
+after-hours,re-enter at once,15 minutes,half-year,2024 H2,every,333,-0.0351,-0.3692
+after-hours,re-enter at once,15 minutes,half-year,2024 H2,sharp,174,-0.094,-0.4532
+after-hours,re-enter at once,15 minutes,half-year,2025 H1,every,309,0.1096,-0.2165
+after-hours,re-enter at once,15 minutes,half-year,2025 H1,sharp,124,0.1665,-0.1855
+after-hours,re-enter at once,15 minutes,half-year,2025 H2,every,291,0.0586,-0.2669
+after-hours,re-enter at once,15 minutes,half-year,2025 H2,sharp,108,0.1945,-0.1622
+after-hours,re-enter at once,15 minutes,half-year,2026 H1,every,370,-0.0094,-0.3243
+after-hours,re-enter at once,15 minutes,half-year,2026 H1,sharp,164,-0.0287,-0.3714
+after-hours,re-enter at once,15 minutes,half-year,2026 H2,every,191,-0.0497,-0.3656
+after-hours,re-enter on reclaim,session end,half-year,2024 H1,every,180,0.1353,-0.157
+after-hours,re-enter on reclaim,session end,half-year,2024 H2,every,238,-0.0196,-0.3155
+after-hours,re-enter on reclaim,session end,half-year,2024 H2,sharp,119,0.0867,-0.2445
+after-hours,re-enter on reclaim,session end,half-year,2025 H1,every,223,0.201,-0.085
+after-hours,re-enter on reclaim,session end,half-year,2025 H2,every,212,0.0103,-0.2736
+after-hours,re-enter on reclaim,session end,half-year,2026 H1,every,269,-0.0834,-0.3623
+after-hours,re-enter on reclaim,session end,half-year,2026 H1,sharp,115,-0.1059,-0.4253
+after-hours,re-enter on reclaim,session end,half-year,2026 H2,every,139,-0.0785,-0.3638
+after-hours,re-enter on reclaim,15 minutes,half-year,2024 H1,every,180,-0.0236,-0.353
+after-hours,re-enter on reclaim,15 minutes,half-year,2024 H2,every,238,-0.0132,-0.3483
+after-hours,re-enter on reclaim,15 minutes,half-year,2024 H2,sharp,119,0.0548,-0.3086
+after-hours,re-enter on reclaim,15 minutes,half-year,2025 H1,every,223,0.129,-0.1957
+after-hours,re-enter on reclaim,15 minutes,half-year,2025 H2,every,212,-0.0643,-0.3884
+after-hours,re-enter on reclaim,15 minutes,half-year,2026 H1,every,269,-0.054,-0.3696
+after-hours,re-enter on reclaim,15 minutes,half-year,2026 H1,sharp,115,-0.1164,-0.461
+after-hours,re-enter on reclaim,15 minutes,half-year,2026 H2,every,139,0.0361,-0.2851
+after-hours,reverse at once,session end,half-year,2024 H1,every,244,-0.0844,-0.3611
+after-hours,reverse at once,session end,half-year,2024 H1,sharp,138,-0.0771,-0.4088
+after-hours,reverse at once,session end,half-year,2024 H2,every,303,-0.0186,-0.2924
+after-hours,reverse at once,session end,half-year,2024 H2,sharp,159,0.0557,-0.2773
+after-hours,reverse at once,session end,half-year,2025 H1,every,274,-0.062,-0.3187
+after-hours,reverse at once,session end,half-year,2025 H1,sharp,115,-0.1136,-0.4397
+after-hours,reverse at once,session end,half-year,2025 H2,every,265,-0.1428,-0.3949
+after-hours,reverse at once,session end,half-year,2026 H1,every,337,0.0499,-0.2005
+after-hours,reverse at once,session end,half-year,2026 H1,sharp,152,0.0253,-0.2959
+after-hours,reverse at once,session end,half-year,2026 H2,every,166,-0.0951,-0.3505
+after-hours,reverse at once,15 minutes,half-year,2024 H1,every,244,0.0439,-0.2683
+after-hours,reverse at once,15 minutes,half-year,2024 H1,sharp,138,0.1249,-0.2367
+after-hours,reverse at once,15 minutes,half-year,2024 H2,every,303,-0.0822,-0.3933
+after-hours,reverse at once,15 minutes,half-year,2024 H2,sharp,159,-0.0823,-0.4462
+after-hours,reverse at once,15 minutes,half-year,2025 H1,every,274,-0.0525,-0.3469
+after-hours,reverse at once,15 minutes,half-year,2025 H1,sharp,115,-0.1187,-0.4717
+after-hours,reverse at once,15 minutes,half-year,2025 H2,every,265,-0.0192,-0.3093
+after-hours,reverse at once,15 minutes,half-year,2026 H1,every,337,-0.0353,-0.3211
+after-hours,reverse at once,15 minutes,half-year,2026 H1,sharp,152,-0.0296,-0.376
+after-hours,reverse at once,15 minutes,half-year,2026 H2,every,166,-0.0314,-0.3234
+after-hours,reverse on break,session end,half-year,2024 H1,every,178,-0.1881,-0.4618
+after-hours,reverse on break,session end,half-year,2024 H2,every,224,-0.218,-0.4906
+after-hours,reverse on break,session end,half-year,2024 H2,sharp,114,-0.3217,-0.654
+after-hours,reverse on break,session end,half-year,2025 H1,every,199,-0.1881,-0.4384
+after-hours,reverse on break,session end,half-year,2025 H2,every,198,-0.1828,-0.4302
+after-hours,reverse on break,session end,half-year,2026 H1,every,264,0.1329,-0.116
+after-hours,reverse on break,session end,half-year,2026 H1,sharp,118,0.1455,-0.1743
+after-hours,reverse on break,session end,half-year,2026 H2,every,127,-0.1299,-0.3889
+after-hours,reverse on break,15 minutes,half-year,2024 H1,every,178,-0.0342,-0.3388
+after-hours,reverse on break,15 minutes,half-year,2024 H2,every,224,-0.3402,-0.6442
+after-hours,reverse on break,15 minutes,half-year,2024 H2,sharp,114,-0.5378,-0.8896
+after-hours,reverse on break,15 minutes,half-year,2025 H1,every,199,-0.1421,-0.4273
+after-hours,reverse on break,15 minutes,half-year,2025 H2,every,198,-0.0392,-0.3254
+after-hours,reverse on break,15 minutes,half-year,2026 H1,every,264,-0.0466,-0.3291
+after-hours,reverse on break,15 minutes,half-year,2026 H1,sharp,118,-0.0066,-0.3481
+after-hours,reverse on break,15 minutes,half-year,2026 H2,every,127,-0.0754,-0.3704
+pre-market,re-enter at once,session end,half-year,2024 H1,every,349,-0.104,-0.3782
+pre-market,re-enter at once,session end,half-year,2024 H1,sharp,123,-0.1775,-0.5245
+pre-market,re-enter at once,session end,half-year,2024 H2,every,445,0.0525,-0.2229
+pre-market,re-enter at once,session end,half-year,2024 H2,sharp,153,0.2001,-0.1394
+pre-market,re-enter at once,session end,half-year,2025 H1,every,511,-0.0926,-0.362
+pre-market,re-enter at once,session end,half-year,2025 H1,sharp,153,-0.2789,-0.6202
+pre-market,re-enter at once,session end,half-year,2025 H2,every,413,0.0415,-0.2283
+pre-market,re-enter at once,session end,half-year,2025 H2,sharp,142,-0.1246,-0.457
+pre-market,re-enter at once,session end,half-year,2026 H1,every,491,-0.0044,-0.263
+pre-market,re-enter at once,session end,half-year,2026 H1,sharp,148,-0.0082,-0.337
+pre-market,re-enter at once,session end,half-year,2026 H2,every,255,-0.0297,-0.2844
+pre-market,re-enter at once,15 minutes,half-year,2024 H1,every,349,-0.0581,-0.331
+pre-market,re-enter at once,15 minutes,half-year,2024 H1,sharp,123,-0.1289,-0.4752
+pre-market,re-enter at once,15 minutes,half-year,2024 H2,every,445,0.0604,-0.214
+pre-market,re-enter at once,15 minutes,half-year,2024 H2,sharp,153,0.177,-0.1613
+pre-market,re-enter at once,15 minutes,half-year,2025 H1,every,511,-0.0313,-0.2995
+pre-market,re-enter at once,15 minutes,half-year,2025 H1,sharp,153,-0.2147,-0.554
+pre-market,re-enter at once,15 minutes,half-year,2025 H2,every,413,0.0422,-0.2272
+pre-market,re-enter at once,15 minutes,half-year,2025 H2,sharp,142,-0.075,-0.4068
+pre-market,re-enter at once,15 minutes,half-year,2026 H1,every,491,0.0051,-0.2519
+pre-market,re-enter at once,15 minutes,half-year,2026 H1,sharp,148,0.0348,-0.292
+pre-market,re-enter at once,15 minutes,half-year,2026 H2,every,255,-0.0237,-0.277
+pre-market,re-enter on reclaim,session end,half-year,2024 H1,every,222,-0.1033,-0.3721
+pre-market,re-enter on reclaim,session end,half-year,2024 H2,every,309,-0.1051,-0.3799
+pre-market,re-enter on reclaim,session end,half-year,2025 H1,every,359,-0.1494,-0.4146
+pre-market,re-enter on reclaim,session end,half-year,2025 H2,every,308,-0.0059,-0.2755
+pre-market,re-enter on reclaim,session end,half-year,2026 H1,every,347,-0.0415,-0.2993
+pre-market,re-enter on reclaim,session end,half-year,2026 H1,sharp,100,-0.0497,-0.3762
+pre-market,re-enter on reclaim,session end,half-year,2026 H2,every,176,-0.1987,-0.4518
+pre-market,re-enter on reclaim,15 minutes,half-year,2024 H1,every,222,-0.0069,-0.2741
+pre-market,re-enter on reclaim,15 minutes,half-year,2024 H2,every,309,-0.0777,-0.3515
+pre-market,re-enter on reclaim,15 minutes,half-year,2025 H1,every,359,-0.0761,-0.3398
+pre-market,re-enter on reclaim,15 minutes,half-year,2025 H2,every,308,-0.0179,-0.2867
+pre-market,re-enter on reclaim,15 minutes,half-year,2026 H1,every,347,-0.0489,-0.3053
+pre-market,re-enter on reclaim,15 minutes,half-year,2026 H1,sharp,100,0.0159,-0.3085
+pre-market,re-enter on reclaim,15 minutes,half-year,2026 H2,every,176,-0.1541,-0.4051
+pre-market,reverse at once,session end,half-year,2024 H1,every,336,0.1488,-0.0909
+pre-market,reverse at once,session end,half-year,2024 H1,sharp,119,0.3799,0.0607
+pre-market,reverse at once,session end,half-year,2024 H2,every,425,-0.1441,-0.3868
+pre-market,reverse at once,session end,half-year,2024 H2,sharp,143,-0.2251,-0.5429
+pre-market,reverse at once,session end,half-year,2025 H1,every,474,0.0142,-0.2211
+pre-market,reverse at once,session end,half-year,2025 H1,sharp,143,0.0272,-0.2867
+pre-market,reverse at once,session end,half-year,2025 H2,every,393,0.0571,-0.1799
+pre-market,reverse at once,session end,half-year,2025 H2,sharp,133,0.0798,-0.2279
+pre-market,reverse at once,session end,half-year,2026 H1,every,462,0.0161,-0.2087
+pre-market,reverse at once,session end,half-year,2026 H1,sharp,141,-0.0545,-0.3568
+pre-market,reverse at once,session end,half-year,2026 H2,every,230,0.1433,-0.0768
+pre-market,reverse at once,15 minutes,half-year,2024 H1,every,336,0.0455,-0.1935
+pre-market,reverse at once,15 minutes,half-year,2024 H1,sharp,119,0.1845,-0.1336
+pre-market,reverse at once,15 minutes,half-year,2024 H2,every,425,-0.1173,-0.3588
+pre-market,reverse at once,15 minutes,half-year,2024 H2,sharp,143,-0.201,-0.5178
+pre-market,reverse at once,15 minutes,half-year,2025 H1,every,474,-0.0205,-0.2541
+pre-market,reverse at once,15 minutes,half-year,2025 H1,sharp,143,-0.0485,-0.3608
+pre-market,reverse at once,15 minutes,half-year,2025 H2,every,393,-0.0162,-0.2525
+pre-market,reverse at once,15 minutes,half-year,2025 H2,sharp,133,-0.0293,-0.3363
+pre-market,reverse at once,15 minutes,half-year,2026 H1,every,462,-0.0148,-0.2386
+pre-market,reverse at once,15 minutes,half-year,2026 H1,sharp,141,-0.0386,-0.339
+pre-market,reverse at once,15 minutes,half-year,2026 H2,every,230,0.0542,-0.1643
+pre-market,reverse on break,session end,half-year,2024 H1,every,272,0.1888,-0.0511
+pre-market,reverse on break,session end,half-year,2024 H2,every,322,-0.1673,-0.4084
+pre-market,reverse on break,session end,half-year,2025 H1,every,395,-0.0482,-0.2846
+pre-market,reverse on break,session end,half-year,2025 H1,sharp,119,-0.1092,-0.4256
+pre-market,reverse on break,session end,half-year,2025 H2,every,305,0.0632,-0.1759
+pre-market,reverse on break,session end,half-year,2025 H2,sharp,104,-0.0191,-0.3302
+pre-market,reverse on break,session end,half-year,2026 H1,every,376,-0.0023,-0.2269
+pre-market,reverse on break,session end,half-year,2026 H1,sharp,107,-0.0285,-0.3365
+pre-market,reverse on break,session end,half-year,2026 H2,every,184,0.1163,-0.1034
+pre-market,reverse on break,15 minutes,half-year,2024 H1,every,272,0.0325,-0.2072
+pre-market,reverse on break,15 minutes,half-year,2024 H2,every,322,-0.1117,-0.3511
+pre-market,reverse on break,15 minutes,half-year,2025 H1,every,395,-0.0921,-0.3267
+pre-market,reverse on break,15 minutes,half-year,2025 H1,sharp,119,-0.226,-0.5407
+pre-market,reverse on break,15 minutes,half-year,2025 H2,every,305,-0.0277,-0.266
+pre-market,reverse on break,15 minutes,half-year,2025 H2,sharp,104,-0.0825,-0.3928
+pre-market,reverse on break,15 minutes,half-year,2026 H1,every,376,-0.0403,-0.2637
+pre-market,reverse on break,15 minutes,half-year,2026 H1,sharp,107,-0.1376,-0.4438
+pre-market,reverse on break,15 minutes,half-year,2026 H2,every,184,0.0718,-0.1454
+joint without small caps,re-enter at once,session end,half-year,2024 H1,every,1232,-0.0121,-0.2071
+joint without small caps,re-enter at once,session end,half-year,2024 H1,sharp,368,-0.0293,-0.3191
+joint without small caps,re-enter at once,session end,half-year,2024 H2,every,1520,0.0467,-0.1505
+joint without small caps,re-enter at once,session end,half-year,2024 H2,sharp,435,0.1474,-0.1453
+joint without small caps,re-enter at once,session end,half-year,2025 H1,every,1556,-0.0132,-0.2104
+joint without small caps,re-enter at once,session end,half-year,2025 H1,sharp,401,-0.0503,-0.3309
+joint without small caps,re-enter at once,session end,half-year,2025 H2,every,1378,-0.0285,-0.2221
+joint without small caps,re-enter at once,session end,half-year,2025 H2,sharp,349,-0.0903,-0.3737
+joint without small caps,re-enter at once,session end,half-year,2026 H1,every,1659,0.0103,-0.1797
+joint without small caps,re-enter at once,session end,half-year,2026 H1,sharp,466,-0.0206,-0.2897
+joint without small caps,re-enter at once,session end,half-year,2026 H2,every,838,-0.0039,-0.1937
+joint without small caps,re-enter at once,session end,half-year,2026 H2,sharp,232,-0.0069,-0.2796
+joint without small caps,re-enter at once,15 minutes,half-year,2024 H1,every,1232,0.0353,-0.1741
+joint without small caps,re-enter at once,15 minutes,half-year,2024 H1,sharp,368,0.0643,-0.2392
+joint without small caps,re-enter at once,15 minutes,half-year,2024 H2,every,1520,0.029,-0.1833
+joint without small caps,re-enter at once,15 minutes,half-year,2024 H2,sharp,435,0.0692,-0.2364
+joint without small caps,re-enter at once,15 minutes,half-year,2025 H1,every,1556,0.0053,-0.2048
+joint without small caps,re-enter at once,15 minutes,half-year,2025 H1,sharp,401,-0.0314,-0.3221
+joint without small caps,re-enter at once,15 minutes,half-year,2025 H2,every,1378,0.0036,-0.2038
+joint without small caps,re-enter at once,15 minutes,half-year,2025 H2,sharp,349,-0.056,-0.3492
+joint without small caps,re-enter at once,15 minutes,half-year,2026 H1,every,1659,0.0103,-0.193
+joint without small caps,re-enter at once,15 minutes,half-year,2026 H1,sharp,466,0.017,-0.262
+joint without small caps,re-enter at once,15 minutes,half-year,2026 H2,every,838,-0.0211,-0.2239
+joint without small caps,re-enter at once,15 minutes,half-year,2026 H2,sharp,232,-0.1178,-0.4017
+joint without small caps,re-enter on reclaim,session end,half-year,2024 H1,every,877,-0.0299,-0.2149
+joint without small caps,re-enter on reclaim,session end,half-year,2024 H1,sharp,209,0.0455,-0.2427
+joint without small caps,re-enter on reclaim,session end,half-year,2024 H2,every,1120,-0.0156,-0.208
+joint without small caps,re-enter on reclaim,session end,half-year,2024 H2,sharp,292,-0.0238,-0.3144
+joint without small caps,re-enter on reclaim,session end,half-year,2025 H1,every,1135,-0.019,-0.211
+joint without small caps,re-enter on reclaim,session end,half-year,2025 H1,sharp,245,0.0273,-0.2544
+joint without small caps,re-enter on reclaim,session end,half-year,2025 H2,every,1027,-0.0575,-0.2482
+joint without small caps,re-enter on reclaim,session end,half-year,2025 H2,sharp,228,-0.0659,-0.3522
+joint without small caps,re-enter on reclaim,session end,half-year,2026 H1,every,1225,0.0017,-0.1849
+joint without small caps,re-enter on reclaim,session end,half-year,2026 H1,sharp,329,-0.0773,-0.3437
+joint without small caps,re-enter on reclaim,session end,half-year,2026 H2,every,598,-0.0898,-0.2781
+joint without small caps,re-enter on reclaim,session end,half-year,2026 H2,sharp,150,-0.2296,-0.51
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2024 H1,every,877,-0.0025,-0.202
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2024 H1,sharp,209,0.0055,-0.2967
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2024 H2,every,1120,-0.0284,-0.2367
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2024 H2,sharp,292,0.004,-0.3002
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2025 H1,every,1135,0.0056,-0.1994
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2025 H1,sharp,245,0.0511,-0.2401
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2025 H2,every,1027,-0.0471,-0.252
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2025 H2,sharp,228,-0.1376,-0.4337
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2026 H1,every,1225,-0.0111,-0.2115
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2026 H1,sharp,329,-0.037,-0.3129
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2026 H2,every,598,-0.0507,-0.2522
+joint without small caps,re-enter on reclaim,15 minutes,half-year,2026 H2,sharp,150,-0.1775,-0.4682
+joint without small caps,reverse at once,session end,half-year,2024 H1,every,1174,0.0022,-0.1689
+joint without small caps,reverse at once,session end,half-year,2024 H1,sharp,344,0.0334,-0.245
+joint without small caps,reverse at once,session end,half-year,2024 H2,every,1431,-0.0495,-0.2232
+joint without small caps,reverse at once,session end,half-year,2024 H2,sharp,400,-0.0662,-0.3454
+joint without small caps,reverse at once,session end,half-year,2025 H1,every,1457,-0.0083,-0.1775
+joint without small caps,reverse at once,session end,half-year,2025 H1,sharp,368,-0.0333,-0.2969
+joint without small caps,reverse at once,session end,half-year,2025 H2,every,1307,0.0643,-0.1014
+joint without small caps,reverse at once,session end,half-year,2025 H2,sharp,326,0.0584,-0.2037
+joint without small caps,reverse at once,session end,half-year,2026 H1,every,1553,-0.0331,-0.1987
+joint without small caps,reverse at once,session end,half-year,2026 H1,sharp,430,-0.0936,-0.3494
+joint without small caps,reverse at once,session end,half-year,2026 H2,every,764,0.0799,-0.0825
+joint without small caps,reverse at once,session end,half-year,2026 H2,sharp,198,0.1883,-0.0729
+joint without small caps,reverse at once,15 minutes,half-year,2024 H1,every,1174,0.0095,-0.1757
+joint without small caps,reverse at once,15 minutes,half-year,2024 H1,sharp,344,0.1158,-0.1747
+joint without small caps,reverse at once,15 minutes,half-year,2024 H2,every,1431,-0.0588,-0.247
+joint without small caps,reverse at once,15 minutes,half-year,2024 H2,sharp,400,-0.1304,-0.4233
+joint without small caps,reverse at once,15 minutes,half-year,2025 H1,every,1457,-0.0021,-0.1838
+joint without small caps,reverse at once,15 minutes,half-year,2025 H1,sharp,368,-0.0361,-0.3094
+joint without small caps,reverse at once,15 minutes,half-year,2025 H2,every,1307,0.0127,-0.1675
+joint without small caps,reverse at once,15 minutes,half-year,2025 H2,sharp,326,0.0486,-0.2234
+joint without small caps,reverse at once,15 minutes,half-year,2026 H1,every,1553,-0.0354,-0.2132
+joint without small caps,reverse at once,15 minutes,half-year,2026 H1,sharp,430,-0.0596,-0.3243
+joint without small caps,reverse at once,15 minutes,half-year,2026 H2,every,764,0.0123,-0.1641
+joint without small caps,reverse at once,15 minutes,half-year,2026 H2,sharp,198,0.1143,-0.1589
+joint without small caps,reverse on break,session end,half-year,2024 H1,every,983,-0.0023,-0.1727
+joint without small caps,reverse on break,session end,half-year,2024 H1,sharp,273,0.0287,-0.2426
+joint without small caps,reverse on break,session end,half-year,2024 H2,every,1176,-0.0941,-0.2653
+joint without small caps,reverse on break,session end,half-year,2024 H2,sharp,284,-0.2178,-0.4932
+joint without small caps,reverse on break,session end,half-year,2025 H1,every,1221,-0.0494,-0.2194
+joint without small caps,reverse on break,session end,half-year,2025 H1,sharp,286,-0.1584,-0.4161
+joint without small caps,reverse on break,session end,half-year,2025 H2,every,1080,0.0482,-0.1177
+joint without small caps,reverse on break,session end,half-year,2025 H2,sharp,253,-0.0202,-0.275
+joint without small caps,reverse on break,session end,half-year,2026 H1,every,1293,-0.0224,-0.1904
+joint without small caps,reverse on break,session end,half-year,2026 H1,sharp,344,-0.0321,-0.2842
+joint without small caps,reverse on break,session end,half-year,2026 H2,every,643,0.0433,-0.1207
+joint without small caps,reverse on break,session end,half-year,2026 H2,sharp,161,0.0587,-0.1983
+joint without small caps,reverse on break,15 minutes,half-year,2024 H1,every,983,-0.0113,-0.1947
+joint without small caps,reverse on break,15 minutes,half-year,2024 H1,sharp,273,0.0738,-0.2063
+joint without small caps,reverse on break,15 minutes,half-year,2024 H2,every,1176,-0.1027,-0.2874
+joint without small caps,reverse on break,15 minutes,half-year,2024 H2,sharp,284,-0.2717,-0.5564
+joint without small caps,reverse on break,15 minutes,half-year,2025 H1,every,1221,-0.0405,-0.2219
+joint without small caps,reverse on break,15 minutes,half-year,2025 H1,sharp,286,-0.1533,-0.4168
+joint without small caps,reverse on break,15 minutes,half-year,2025 H2,every,1080,-0.004,-0.1841
+joint without small caps,reverse on break,15 minutes,half-year,2025 H2,sharp,253,-0.0099,-0.2731
+joint without small caps,reverse on break,15 minutes,half-year,2026 H1,every,1293,-0.0493,-0.2288
+joint without small caps,reverse on break,15 minutes,half-year,2026 H1,sharp,344,-0.0958,-0.3554
+joint without small caps,reverse on break,15 minutes,half-year,2026 H2,every,643,0.0014,-0.176
+joint without small caps,reverse on break,15 minutes,half-year,2026 H2,sharp,161,0.0949,-0.1716
+large,re-enter at once,session end,stop width,1.5%,every,2842,-0.0129,-0.1219
+large,re-enter at once,session end,stop width,1.5%,sharp,290,-0.044,-0.229
+large,re-enter at once,session end,stop width,2.0%,every,1119,0.025,-0.0751
+large,re-enter at once,session end,stop width,2.0%,sharp,361,0.0359,-0.1079
+large,re-enter at once,15 minutes,stop width,1.5%,every,2842,0.0117,-0.112
+large,re-enter at once,15 minutes,stop width,1.5%,sharp,290,-0.0144,-0.2072
+large,re-enter at once,15 minutes,stop width,2.0%,every,1119,-0.0203,-0.1283
+large,re-enter at once,15 minutes,stop width,2.0%,sharp,361,-0.0462,-0.195
+large,re-enter on reclaim,session end,stop width,1.5%,every,2160,-0.0219,-0.1293
+large,re-enter on reclaim,session end,stop width,1.5%,sharp,186,-0.0648,-0.2502
+large,re-enter on reclaim,session end,stop width,2.0%,every,840,-0.0021,-0.1002
+large,re-enter on reclaim,session end,stop width,2.0%,sharp,249,-0.0313,-0.1756
+large,re-enter on reclaim,15 minutes,stop width,1.5%,every,2160,0.003,-0.1191
+large,re-enter on reclaim,15 minutes,stop width,1.5%,sharp,186,0.0017,-0.1903
+large,re-enter on reclaim,15 minutes,stop width,2.0%,every,840,-0.0266,-0.1328
+large,re-enter on reclaim,15 minutes,stop width,2.0%,sharp,249,-0.0456,-0.1943
+large,reverse at once,session end,stop width,1.5%,every,2748,0.026,-0.0647
+large,reverse at once,session end,stop width,1.5%,sharp,267,0.0908,-0.0584
+large,reverse at once,session end,stop width,2.0%,every,1029,-0.0355,-0.1202
+large,reverse at once,session end,stop width,2.0%,sharp,312,-0.0837,-0.2029
+large,reverse at once,15 minutes,stop width,1.5%,every,2748,-0.001,-0.107
+large,reverse at once,15 minutes,stop width,1.5%,sharp,267,0.0846,-0.0722
+large,reverse at once,15 minutes,stop width,2.0%,every,1029,-0.0062,-0.0972
+large,reverse at once,15 minutes,stop width,2.0%,sharp,312,-0.0228,-0.1455
+large,reverse on break,session end,stop width,1.5%,every,2437,0.0265,-0.0771
+large,reverse on break,session end,stop width,1.5%,sharp,228,0.1129,-0.036
+large,reverse on break,session end,stop width,2.0%,every,915,-0.0741,-0.1666
+large,reverse on break,session end,stop width,2.0%,sharp,273,-0.148,-0.2674
+large,reverse on break,15 minutes,stop width,1.5%,every,2437,-0.0036,-0.1227
+large,reverse on break,15 minutes,stop width,1.5%,sharp,228,0.0895,-0.0666
+large,reverse on break,15 minutes,stop width,2.0%,every,915,-0.0279,-0.1263
+large,reverse on break,15 minutes,stop width,2.0%,sharp,273,-0.0496,-0.1715
+small-cap gap,re-enter at once,session end,stop width,1.5%,every,198,-0.0646,-0.7331
+small-cap gap,re-enter at once,session end,stop width,2.0%,every,2119,0.0516,-0.5574
+small-cap gap,re-enter at once,session end,stop width,2.0%,sharp,1684,0.0895,-0.5563
+small-cap gap,re-enter at once,15 minutes,stop width,1.5%,every,198,-0.0517,-0.7066
+small-cap gap,re-enter at once,15 minutes,stop width,2.0%,every,2119,-0.0485,-0.6558
+small-cap gap,re-enter at once,15 minutes,stop width,2.0%,sharp,1684,-0.0597,-0.7044
+small-cap gap,re-enter on reclaim,session end,stop width,1.5%,every,139,-0.0667,-0.7655
+small-cap gap,re-enter on reclaim,session end,stop width,2.0%,every,1529,-0.0116,-0.6345
+small-cap gap,re-enter on reclaim,session end,stop width,2.0%,sharp,1199,0.0275,-0.6236
+small-cap gap,re-enter on reclaim,15 minutes,stop width,1.5%,every,139,-0.1128,-0.8043
+small-cap gap,re-enter on reclaim,15 minutes,stop width,2.0%,every,1529,-0.0455,-0.6649
+small-cap gap,re-enter on reclaim,15 minutes,stop width,2.0%,sharp,1199,-0.0386,-0.6872
+small-cap gap,reverse at once,session end,stop width,1.5%,every,130,-0.0806,-0.6868
+small-cap gap,reverse at once,session end,stop width,2.0%,every,1579,-0.0153,-0.617
+small-cap gap,reverse at once,session end,stop width,2.0%,sharp,1298,-0.0556,-0.6973
+small-cap gap,reverse at once,15 minutes,stop width,1.5%,every,130,-0.0549,-0.6621
+small-cap gap,reverse at once,15 minutes,stop width,2.0%,every,1579,-0.0006,-0.5996
+small-cap gap,reverse at once,15 minutes,stop width,2.0%,sharp,1298,-0.0121,-0.6502
+small-cap gap,reverse on break,session end,stop width,1.5%,every,119,-0.2064,-0.8915
+small-cap gap,reverse on break,session end,stop width,2.0%,every,1316,-0.0313,-0.6502
+small-cap gap,reverse on break,session end,stop width,2.0%,sharp,1075,-0.076,-0.7182
+small-cap gap,reverse on break,15 minutes,stop width,1.5%,every,119,-0.1437,-0.8273
+small-cap gap,reverse on break,15 minutes,stop width,2.0%,every,1316,-0.0796,-0.6957
+small-cap gap,reverse on break,15 minutes,stop width,2.0%,sharp,1075,-0.101,-0.7393
+after-hours,re-enter at once,session end,stop width,1.25%,every,1379,0.021,-0.2683
+after-hours,re-enter at once,session end,stop width,1.25%,sharp,502,0.093,-0.2463
+after-hours,re-enter at once,session end,stop width,1.5%,every,379,0.1124,-0.1721
+after-hours,re-enter at once,session end,stop width,1.5%,sharp,302,0.0349,-0.266
+after-hours,re-enter at once,15 minutes,stop width,1.25%,every,1379,0.0309,-0.2995
+after-hours,re-enter at once,15 minutes,stop width,1.25%,sharp,502,0.0721,-0.3003
+after-hours,re-enter at once,15 minutes,stop width,1.5%,every,379,0.1116,-0.1946
+after-hours,re-enter at once,15 minutes,stop width,1.5%,sharp,302,0.0822,-0.2376
+after-hours,re-enter on reclaim,session end,stop width,1.25%,every,1004,0.0192,-0.2688
+after-hours,re-enter on reclaim,session end,stop width,1.25%,sharp,334,0.1609,-0.1802
+after-hours,re-enter on reclaim,session end,stop width,1.5%,every,257,0.0545,-0.2275
+after-hours,re-enter on reclaim,session end,stop width,1.5%,sharp,194,-0.026,-0.3288
+after-hours,re-enter on reclaim,15 minutes,stop width,1.25%,every,1004,0.0007,-0.3297
+after-hours,re-enter on reclaim,15 minutes,stop width,1.25%,sharp,334,0.0852,-0.2893
+after-hours,re-enter on reclaim,15 minutes,stop width,1.5%,every,257,-0.0095,-0.313
+after-hours,re-enter on reclaim,15 minutes,stop width,1.5%,sharp,194,-0.0781,-0.3986
+after-hours,reverse at once,session end,stop width,1.25%,every,1250,-0.0241,-0.281
+after-hours,reverse at once,session end,stop width,1.25%,sharp,474,-0.0902,-0.4325
+after-hours,reverse at once,session end,stop width,1.5%,every,339,-0.1472,-0.4225
+after-hours,reverse at once,session end,stop width,1.5%,sharp,266,-0.049,-0.3517
+after-hours,reverse at once,15 minutes,stop width,1.25%,every,1250,-0.0224,-0.3204
+after-hours,reverse at once,15 minutes,stop width,1.25%,sharp,474,-0.0632,-0.4378
+after-hours,reverse at once,15 minutes,stop width,1.5%,every,339,-0.067,-0.3629
+after-hours,reverse at once,15 minutes,stop width,1.5%,sharp,266,0.0021,-0.32
+after-hours,reverse on break,session end,stop width,1.25%,every,923,-0.0969,-0.3494
+after-hours,reverse on break,session end,stop width,1.25%,sharp,317,-0.2819,-0.6249
+after-hours,reverse on break,session end,stop width,1.5%,every,267,-0.1795,-0.4569
+after-hours,reverse on break,session end,stop width,1.5%,sharp,213,-0.1024,-0.4052
+after-hours,reverse on break,15 minutes,stop width,1.25%,every,923,-0.1406,-0.4313
+after-hours,reverse on break,15 minutes,stop width,1.25%,sharp,317,-0.3297,-0.6966
+after-hours,reverse on break,15 minutes,stop width,1.5%,every,267,-0.0392,-0.3367
+after-hours,reverse on break,15 minutes,stop width,1.5%,sharp,213,-0.0095,-0.3301
+pre-market,re-enter at once,session end,stop width,1.25%,every,2310,0.0025,-0.2614
+pre-market,re-enter at once,session end,stop width,1.25%,sharp,649,-0.0066,-0.3441
+pre-market,re-enter at once,session end,stop width,1.5%,every,154,-0.3803,-0.7031
+pre-market,re-enter at once,session end,stop width,1.5%,sharp,147,-0.4264,-0.755
+pre-market,re-enter at once,15 minutes,stop width,1.25%,every,2310,0.031,-0.2318
+pre-market,re-enter at once,15 minutes,stop width,1.25%,sharp,649,0.0457,-0.2903
+pre-market,re-enter at once,15 minutes,stop width,1.5%,every,154,-0.4349,-0.7569
+pre-market,re-enter at once,15 minutes,stop width,1.5%,sharp,147,-0.4599,-0.7875
+pre-market,re-enter on reclaim,session end,stop width,1.25%,every,1617,-0.071,-0.3326
+pre-market,re-enter on reclaim,session end,stop width,1.25%,sharp,392,-0.1188,-0.4593
+pre-market,re-enter on reclaim,session end,stop width,1.5%,every,104,-0.4374,-0.7618
+pre-market,re-enter on reclaim,15 minutes,stop width,1.25%,every,1617,-0.0257,-0.2859
+pre-market,re-enter on reclaim,15 minutes,stop width,1.25%,sharp,392,0.0078,-0.3309
+pre-market,re-enter on reclaim,15 minutes,stop width,1.5%,every,104,-0.5862,-0.9098
+pre-market,reverse at once,session end,stop width,1.25%,every,2183,-0.004,-0.234
+pre-market,reverse at once,session end,stop width,1.25%,sharp,616,-0.0346,-0.3464
+pre-market,reverse at once,session end,stop width,1.5%,every,137,0.4897,0.1925
+pre-market,reverse at once,session end,stop width,1.5%,sharp,131,0.5178,0.2144
+pre-market,reverse at once,15 minutes,stop width,1.25%,every,2183,-0.03,-0.2588
+pre-market,reverse at once,15 minutes,stop width,1.25%,sharp,616,-0.0321,-0.3424
+pre-market,reverse at once,15 minutes,stop width,1.5%,every,137,0.1486,-0.1481
+pre-market,reverse at once,15 minutes,stop width,1.5%,sharp,131,0.1598,-0.1431
+pre-market,reverse on break,session end,stop width,1.25%,every,1738,-0.0095,-0.2395
+pre-market,reverse on break,session end,stop width,1.25%,sharp,460,-0.0364,-0.3524
+pre-market,reverse on break,session end,stop width,1.5%,every,116,0.3,0.0032
+pre-market,reverse on break,session end,stop width,1.5%,sharp,110,0.3323,0.0283
+pre-market,reverse on break,15 minutes,stop width,1.25%,every,1738,-0.0478,-0.2764
+pre-market,reverse on break,15 minutes,stop width,1.25%,sharp,460,-0.0709,-0.3854
+pre-market,reverse on break,15 minutes,stop width,1.5%,every,116,0.0792,-0.217
+pre-market,reverse on break,15 minutes,stop width,1.5%,sharp,110,0.1025,-0.201
+joint without small caps,re-enter at once,session end,stop width,1.25%,every,3689,0.0094,-0.264
+joint without small caps,re-enter at once,session end,stop width,1.25%,sharp,1151,0.0368,-0.3014
+joint without small caps,re-enter at once,session end,stop width,1.5%,every,3375,-0.0156,-0.1541
+joint without small caps,re-enter at once,session end,stop width,1.5%,sharp,739,-0.0878,-0.3488
+joint without small caps,re-enter at once,session end,stop width,2.0%,every,1119,0.025,-0.0751
+joint without small caps,re-enter at once,session end,stop width,2.0%,sharp,361,0.0359,-0.1079
+joint without small caps,re-enter at once,15 minutes,stop width,1.25%,every,3689,0.0309,-0.2571
+joint without small caps,re-enter at once,15 minutes,stop width,1.25%,sharp,1151,0.0572,-0.2947
+joint without small caps,re-enter at once,15 minutes,stop width,1.5%,every,3375,0.0026,-0.1507
+joint without small caps,re-enter at once,15 minutes,stop width,1.5%,sharp,739,-0.0635,-0.3351
+joint without small caps,re-enter at once,15 minutes,stop width,2.0%,every,1119,-0.0203,-0.1283
+joint without small caps,re-enter at once,15 minutes,stop width,2.0%,sharp,361,-0.0462,-0.195
+joint without small caps,re-enter on reclaim,session end,stop width,1.25%,every,2621,-0.0364,-0.3082
+joint without small caps,re-enter on reclaim,session end,stop width,1.25%,sharp,726,0.0098,-0.3309
+joint without small caps,re-enter on reclaim,session end,stop width,1.5%,every,2521,-0.0313,-0.1654
+joint without small caps,re-enter on reclaim,session end,stop width,1.5%,sharp,478,-0.136,-0.3991
+joint without small caps,re-enter on reclaim,session end,stop width,2.0%,every,840,-0.0021,-0.1002
+joint without small caps,re-enter on reclaim,session end,stop width,2.0%,sharp,249,-0.0313,-0.1756
+joint without small caps,re-enter on reclaim,15 minutes,stop width,1.25%,every,2621,-0.0156,-0.3027
+joint without small caps,re-enter on reclaim,15 minutes,stop width,1.25%,sharp,726,0.0434,-0.3117
+joint without small caps,re-enter on reclaim,15 minutes,stop width,1.5%,every,2521,-0.0225,-0.1715
+joint without small caps,re-enter on reclaim,15 minutes,stop width,1.5%,sharp,478,-0.158,-0.4306
+joint without small caps,re-enter on reclaim,15 minutes,stop width,2.0%,every,840,-0.0266,-0.1328
+joint without small caps,re-enter on reclaim,15 minutes,stop width,2.0%,sharp,249,-0.0456,-0.1943
+joint without small caps,reverse at once,session end,stop width,1.25%,every,3433,-0.0113,-0.2511
+joint without small caps,reverse at once,session end,stop width,1.25%,sharp,1090,-0.0588,-0.3839
+joint without small caps,reverse at once,session end,stop width,1.5%,every,3224,0.0275,-0.0914
+joint without small caps,reverse at once,session end,stop width,1.5%,sharp,664,0.119,-0.1221
+joint without small caps,reverse at once,session end,stop width,2.0%,every,1029,-0.0355,-0.1202
+joint without small caps,reverse at once,session end,stop width,2.0%,sharp,312,-0.0837,-0.2029
+joint without small caps,reverse at once,15 minutes,stop width,1.25%,every,3433,-0.0272,-0.2812
+joint without small caps,reverse at once,15 minutes,stop width,1.25%,sharp,1090,-0.0456,-0.3839
+joint without small caps,reverse at once,15 minutes,stop width,1.5%,every,3224,-0.0016,-0.1356
+joint without small caps,reverse at once,15 minutes,stop width,1.5%,sharp,664,0.0664,-0.1855
+joint without small caps,reverse at once,15 minutes,stop width,2.0%,every,1029,-0.0062,-0.0972
+joint without small caps,reverse at once,15 minutes,stop width,2.0%,sharp,312,-0.0228,-0.1455
+joint without small caps,reverse on break,session end,stop width,1.25%,every,2661,-0.0398,-0.2776
+joint without small caps,reverse on break,session end,stop width,1.25%,sharp,777,-0.1366,-0.4636
+joint without small caps,reverse on break,session end,stop width,1.5%,every,2820,0.0182,-0.1097
+joint without small caps,reverse on break,session end,stop width,1.5%,sharp,551,0.0735,-0.1659
+joint without small caps,reverse on break,session end,stop width,2.0%,every,915,-0.0741,-0.1666
+joint without small caps,reverse on break,session end,stop width,2.0%,sharp,273,-0.148,-0.2674
+joint without small caps,reverse on break,15 minutes,stop width,1.25%,every,2661,-0.08,-0.3301
+joint without small caps,reverse on break,15 minutes,stop width,1.25%,sharp,777,-0.1765,-0.5123
+joint without small caps,reverse on break,15 minutes,stop width,1.5%,every,2820,-0.0036,-0.1469
+joint without small caps,reverse on break,15 minutes,stop width,1.5%,sharp,551,0.0538,-0.1953
+joint without small caps,reverse on break,15 minutes,stop width,2.0%,every,915,-0.0279,-0.1263
+joint without small caps,reverse on break,15 minutes,stop width,2.0%,sharp,273,-0.0496,-0.1715
+large,re-enter at once,session end,price,20 to 100,every,2427,0.0212,-0.0908
+large,re-enter at once,session end,price,20 to 100,sharp,427,0.029,-0.1355
+large,re-enter at once,session end,price,above 100,every,1526,-0.0389,-0.1366
+large,re-enter at once,session end,price,above 100,sharp,223,-0.0501,-0.2078
+large,re-enter at once,15 minutes,price,20 to 100,every,2427,0.0011,-0.1232
+large,re-enter at once,15 minutes,price,20 to 100,sharp,427,-0.0473,-0.2177
+large,re-enter at once,15 minutes,price,above 100,every,1526,0.0041,-0.1071
+large,re-enter at once,15 minutes,price,above 100,sharp,223,-0.0106,-0.1754
+large,re-enter on reclaim,session end,price,20 to 100,every,1826,-0.0015,-0.112
+large,re-enter on reclaim,session end,price,20 to 100,sharp,280,0.009,-0.156
+large,re-enter on reclaim,session end,price,above 100,every,1169,-0.0373,-0.133
+large,re-enter on reclaim,session end,price,above 100,sharp,153,-0.1332,-0.289
+large,re-enter on reclaim,15 minutes,price,20 to 100,every,1826,-0.0025,-0.1253
+large,re-enter on reclaim,15 minutes,price,20 to 100,sharp,280,0.0026,-0.1679
+large,re-enter on reclaim,15 minutes,price,above 100,every,1169,-0.0098,-0.1194
+large,re-enter on reclaim,15 minutes,price,above 100,sharp,153,-0.0769,-0.2382
+large,reverse at once,session end,price,20 to 100,every,2291,0.0008,-0.0937
+large,reverse at once,session end,price,20 to 100,sharp,367,-0.0335,-0.1696
+large,reverse at once,session end,price,above 100,every,1478,0.0243,-0.0561
+large,reverse at once,session end,price,above 100,sharp,211,0.0542,-0.0735
+large,reverse at once,15 minutes,price,20 to 100,every,2291,0.0013,-0.1054
+large,reverse at once,15 minutes,price,20 to 100,sharp,367,0.0655,-0.0755
+large,reverse at once,15 minutes,price,above 100,every,1478,-0.0078,-0.1021
+large,reverse at once,15 minutes,price,above 100,sharp,211,-0.0359,-0.1697
+large,reverse on break,session end,price,20 to 100,every,2034,-0.0143,-0.1205
+large,reverse on break,session end,price,20 to 100,sharp,321,-0.0399,-0.1751
+large,reverse on break,session end,price,above 100,every,1312,0.0207,-0.0711
+large,reverse on break,session end,price,above 100,sharp,179,-0.0049,-0.1332
+large,reverse on break,15 minutes,price,20 to 100,every,2034,-0.011,-0.1293
+large,reverse on break,15 minutes,price,20 to 100,sharp,321,0.0288,-0.1112
+large,reverse on break,15 minutes,price,above 100,every,1312,-0.0085,-0.1144
+large,reverse on break,15 minutes,price,above 100,sharp,179,-0.0077,-0.1407
+small-cap gap,re-enter at once,session end,price,below 20,every,2289,0.0484,-0.5667
+small-cap gap,re-enter at once,session end,price,below 20,sharp,1741,0.108,-0.5451
+small-cap gap,re-enter at once,15 minutes,price,below 20,every,2289,-0.0448,-0.6571
+small-cap gap,re-enter at once,15 minutes,price,below 20,sharp,1741,-0.0474,-0.6993
+small-cap gap,re-enter on reclaim,session end,price,below 20,every,1641,-0.0036,-0.6338
+small-cap gap,re-enter on reclaim,session end,price,below 20,sharp,1230,0.0413,-0.6168
+small-cap gap,re-enter on reclaim,15 minutes,price,below 20,every,1641,-0.0405,-0.6669
+small-cap gap,re-enter on reclaim,15 minutes,price,below 20,sharp,1230,-0.0281,-0.6836
+small-cap gap,reverse at once,session end,price,below 20,every,1696,-0.0245,-0.6273
+small-cap gap,reverse at once,session end,price,below 20,sharp,1341,-0.0844,-0.7328
+small-cap gap,reverse at once,15 minutes,price,below 20,every,1696,-0.0046,-0.6049
+small-cap gap,reverse at once,15 minutes,price,below 20,sharp,1341,-0.0199,-0.6643
+small-cap gap,reverse on break,session end,price,below 20,every,1428,-0.045,-0.67
+small-cap gap,reverse on break,session end,price,below 20,sharp,1115,-0.0924,-0.7411
+small-cap gap,reverse on break,15 minutes,price,below 20,every,1428,-0.0844,-0.7068
+small-cap gap,reverse on break,15 minutes,price,below 20,sharp,1115,-0.1036,-0.7485
+after-hours,re-enter at once,session end,price,20 to 100,every,759,0.0586,-0.2264
+after-hours,re-enter at once,session end,price,20 to 100,sharp,345,0.1244,-0.1951
+after-hours,re-enter at once,session end,price,above 100,every,711,-0.0985,-0.367
+after-hours,re-enter at once,session end,price,above 100,sharp,308,-0.0869,-0.3964
+after-hours,re-enter at once,session end,price,below 20,every,288,0.3375,-0.0086
+after-hours,re-enter at once,session end,price,below 20,sharp,151,0.272,-0.0967
+after-hours,re-enter at once,15 minutes,price,20 to 100,every,759,0.0425,-0.2787
+after-hours,re-enter at once,15 minutes,price,20 to 100,sharp,345,0.0633,-0.2838
+after-hours,re-enter at once,15 minutes,price,above 100,every,711,-0.0162,-0.3236
+after-hours,re-enter at once,15 minutes,price,above 100,sharp,308,-0.0387,-0.3787
+after-hours,re-enter at once,15 minutes,price,below 20,every,288,0.2227,-0.1568
+after-hours,re-enter at once,15 minutes,price,below 20,sharp,151,0.3387,-0.0529
+after-hours,re-enter on reclaim,session end,price,20 to 100,every,542,0.1729,-0.1095
+after-hours,re-enter on reclaim,session end,price,20 to 100,sharp,225,0.3936,0.0735
+after-hours,re-enter on reclaim,session end,price,above 100,every,502,-0.1437,-0.4097
+after-hours,re-enter on reclaim,session end,price,above 100,sharp,196,-0.0864,-0.3976
+after-hours,re-enter on reclaim,session end,price,below 20,every,217,0.0543,-0.292
+after-hours,re-enter on reclaim,session end,price,below 20,sharp,107,-0.2145,-0.5849
+after-hours,re-enter on reclaim,15 minutes,price,20 to 100,every,542,0.0769,-0.2434
+after-hours,re-enter on reclaim,15 minutes,price,20 to 100,sharp,225,0.1925,-0.1554
+after-hours,re-enter on reclaim,15 minutes,price,above 100,every,502,-0.0889,-0.3947
+after-hours,re-enter on reclaim,15 minutes,price,above 100,sharp,196,-0.1317,-0.474
+after-hours,re-enter on reclaim,15 minutes,price,below 20,every,217,0.0055,-0.3751
+after-hours,re-enter on reclaim,15 minutes,price,below 20,sharp,107,-0.0392,-0.4309
+after-hours,reverse at once,session end,price,20 to 100,every,684,-0.021,-0.281
+after-hours,reverse at once,session end,price,20 to 100,sharp,326,-0.0881,-0.4116
+after-hours,reverse at once,session end,price,above 100,every,664,-0.0571,-0.2967
+after-hours,reverse at once,session end,price,above 100,sharp,288,-0.0232,-0.3368
+after-hours,reverse at once,session end,price,below 20,every,241,-0.1152,-0.4367
+after-hours,reverse at once,session end,price,below 20,sharp,126,-0.162,-0.5347
+after-hours,reverse at once,15 minutes,price,20 to 100,every,684,-0.0151,-0.3106
+after-hours,reverse at once,15 minutes,price,20 to 100,sharp,326,-0.0115,-0.3611
+after-hours,reverse at once,15 minutes,price,above 100,every,664,-0.0134,-0.2929
+after-hours,reverse at once,15 minutes,price,above 100,sharp,288,0.0355,-0.3112
+after-hours,reverse at once,15 minutes,price,below 20,every,241,-0.1308,-0.4836
+after-hours,reverse at once,15 minutes,price,below 20,sharp,126,-0.2846,-0.6771
+after-hours,reverse on break,session end,price,20 to 100,every,522,-0.0725,-0.3287
+after-hours,reverse on break,session end,price,20 to 100,sharp,234,-0.1966,-0.5185
+after-hours,reverse on break,session end,price,above 100,every,478,-0.1217,-0.3566
+after-hours,reverse on break,session end,price,above 100,sharp,195,-0.184,-0.4946
+after-hours,reverse on break,session end,price,below 20,every,190,-0.2176,-0.5393
+after-hours,reverse on break,session end,price,below 20,sharp,101,-0.2898,-0.6594
+after-hours,reverse on break,15 minutes,price,20 to 100,every,522,-0.0437,-0.3351
+after-hours,reverse on break,15 minutes,price,20 to 100,sharp,234,-0.0781,-0.4234
+after-hours,reverse on break,15 minutes,price,above 100,every,478,-0.1569,-0.4269
+after-hours,reverse on break,15 minutes,price,above 100,sharp,195,-0.216,-0.548
+after-hours,reverse on break,15 minutes,price,below 20,every,190,-0.2233,-0.5737
+after-hours,reverse on break,15 minutes,price,below 20,sharp,101,-0.4568,-0.8436
+pre-market,re-enter at once,session end,price,20 to 100,every,1064,-0.027,-0.2858
+pre-market,re-enter at once,session end,price,20 to 100,sharp,326,-0.0107,-0.3283
+pre-market,re-enter at once,session end,price,above 100,every,856,0.0106,-0.2202
+pre-market,re-enter at once,session end,price,above 100,sharp,193,0.099,-0.1988
+pre-market,re-enter at once,session end,price,below 20,every,544,-0.0611,-0.4035
+pre-market,re-enter at once,session end,price,below 20,sharp,277,-0.2982,-0.6821
+pre-market,re-enter at once,15 minutes,price,20 to 100,every,1064,-0.0026,-0.2604
+pre-market,re-enter at once,15 minutes,price,20 to 100,sharp,326,-0.0127,-0.3288
+pre-market,re-enter at once,15 minutes,price,above 100,every,856,0.0364,-0.1934
+pre-market,re-enter at once,15 minutes,price,above 100,sharp,193,0.1141,-0.1831
+pre-market,re-enter at once,15 minutes,price,below 20,every,544,-0.0438,-0.3848
+pre-market,re-enter at once,15 minutes,price,below 20,sharp,277,-0.2016,-0.5836
+pre-market,re-enter on reclaim,session end,price,20 to 100,every,747,-0.0932,-0.3491
+pre-market,re-enter on reclaim,session end,price,20 to 100,sharp,204,-0.1358,-0.4531
+pre-market,re-enter on reclaim,session end,price,above 100,every,591,-0.0666,-0.2947
+pre-market,re-enter on reclaim,session end,price,above 100,sharp,111,0.0328,-0.2655
+pre-market,re-enter on reclaim,session end,price,below 20,every,383,-0.1338,-0.4755
+pre-market,re-enter on reclaim,session end,price,below 20,sharp,175,-0.4026,-0.7921
+pre-market,re-enter on reclaim,15 minutes,price,20 to 100,every,747,-0.0598,-0.3147
+pre-market,re-enter on reclaim,15 minutes,price,20 to 100,sharp,204,-0.0635,-0.3795
+pre-market,re-enter on reclaim,15 minutes,price,above 100,every,591,-0.0211,-0.2477
+pre-market,re-enter on reclaim,15 minutes,price,above 100,sharp,111,0.1054,-0.192
+pre-market,re-enter on reclaim,15 minutes,price,below 20,every,383,-0.1183,-0.4583
+pre-market,re-enter on reclaim,15 minutes,price,below 20,sharp,175,-0.3218,-0.7091
+pre-market,reverse at once,session end,price,20 to 100,every,997,0.0703,-0.155
+pre-market,reverse at once,session end,price,20 to 100,sharp,307,0.1403,-0.153
+pre-market,reverse at once,session end,price,above 100,every,817,0.0419,-0.1544
+pre-market,reverse at once,session end,price,above 100,sharp,186,-0.0235,-0.297
+pre-market,reverse at once,session end,price,below 20,every,506,-0.0909,-0.4029
+pre-market,reverse at once,session end,price,below 20,sharp,254,0.0308,-0.3272
+pre-market,reverse at once,15 minutes,price,20 to 100,every,997,-0.028,-0.2524
+pre-market,reverse at once,15 minutes,price,20 to 100,sharp,307,-0.0147,-0.3066
+pre-market,reverse at once,15 minutes,price,above 100,every,817,-0.012,-0.2075
+pre-market,reverse at once,15 minutes,price,above 100,sharp,186,-0.0114,-0.284
+pre-market,reverse at once,15 minutes,price,below 20,every,506,-0.0145,-0.324
+pre-market,reverse at once,15 minutes,price,below 20,sharp,254,0.0307,-0.3258
+pre-market,reverse on break,session end,price,20 to 100,every,822,0.0581,-0.1665
+pre-market,reverse on break,session end,price,20 to 100,sharp,242,0.1406,-0.1529
+pre-market,reverse on break,session end,price,above 100,every,612,0.0716,-0.1211
+pre-market,reverse on break,session end,price,above 100,sharp,116,0.165,-0.1082
+pre-market,reverse on break,session end,price,below 20,every,420,-0.1745,-0.4879
+pre-market,reverse on break,session end,price,below 20,sharp,212,-0.1574,-0.5163
+pre-market,reverse on break,15 minutes,price,20 to 100,every,822,-0.0335,-0.2569
+pre-market,reverse on break,15 minutes,price,20 to 100,sharp,242,-0.0168,-0.309
+pre-market,reverse on break,15 minutes,price,above 100,every,612,-0.0106,-0.2025
+pre-market,reverse on break,15 minutes,price,above 100,sharp,116,0.0579,-0.2148
+pre-market,reverse on break,15 minutes,price,below 20,every,420,-0.0948,-0.4057
+pre-market,reverse on break,15 minutes,price,below 20,sharp,212,-0.1132,-0.4702
+joint without small caps,re-enter at once,session end,price,20 to 100,every,4250,0.0158,-0.1638
+joint without small caps,re-enter at once,session end,price,20 to 100,sharp,1098,0.0472,-0.2114
+joint without small caps,re-enter at once,session end,price,above 100,every,3093,-0.0389,-0.2127
+joint without small caps,re-enter at once,session end,price,above 100,sharp,724,-0.026,-0.2856
+joint without small caps,re-enter at once,session end,price,below 20,every,840,0.0752,-0.2664
+joint without small caps,re-enter at once,session end,price,below 20,sharp,429,-0.0991,-0.4772
+joint without small caps,re-enter at once,15 minutes,price,20 to 100,every,4250,0.0076,-0.1853
+joint without small caps,re-enter at once,15 minutes,price,20 to 100,sharp,1098,-0.0023,-0.2715
+joint without small caps,re-enter at once,15 minutes,price,above 100,every,3093,0.0084,-0.1808
+joint without small caps,re-enter at once,15 minutes,price,above 100,sharp,724,0.0107,-0.2639
+joint without small caps,re-enter at once,15 minutes,price,below 20,every,840,0.05,-0.3021
+joint without small caps,re-enter at once,15 minutes,price,below 20,sharp,429,-0.0069,-0.3918
+joint without small caps,re-enter on reclaim,session end,price,20 to 100,every,3115,0.0068,-0.1684
+joint without small caps,re-enter on reclaim,session end,price,20 to 100,sharp,709,0.0894,-0.1687
+joint without small caps,re-enter on reclaim,session end,price,above 100,every,2262,-0.0686,-0.2366
+joint without small caps,re-enter on reclaim,session end,price,above 100,sharp,460,-0.0732,-0.3296
+joint without small caps,re-enter on reclaim,session end,price,below 20,every,605,-0.0696,-0.4113
+joint without small caps,re-enter on reclaim,session end,price,below 20,sharp,284,-0.3359,-0.7167
+joint without small caps,re-enter on reclaim,15 minutes,price,20 to 100,every,3115,-0.0024,-0.1913
+joint without small caps,re-enter on reclaim,15 minutes,price,20 to 100,sharp,709,0.0438,-0.2248
+joint without small caps,re-enter on reclaim,15 minutes,price,above 100,every,2262,-0.0303,-0.214
+joint without small caps,re-enter on reclaim,15 minutes,price,above 100,sharp,460,-0.0563,-0.3275
+joint without small caps,re-enter on reclaim,15 minutes,price,below 20,every,605,-0.0725,-0.4254
+joint without small caps,re-enter on reclaim,15 minutes,price,below 20,sharp,284,-0.2131,-0.6005
+joint without small caps,reverse at once,session end,price,20 to 100,every,3972,0.0145,-0.1414
+joint without small caps,reverse at once,session end,price,20 to 100,sharp,1000,0.0021,-0.2434
+joint without small caps,reverse at once,session end,price,above 100,every,2959,0.0109,-0.1372
+joint without small caps,reverse at once,session end,price,above 100,sharp,685,0.0005,-0.2449
+joint without small caps,reverse at once,session end,price,below 20,every,755,-0.1015,-0.4144
+joint without small caps,reverse at once,session end,price,below 20,sharp,381,-0.0357,-0.398
+joint without small caps,reverse at once,15 minutes,price,20 to 100,every,3972,-0.0089,-0.1776
+joint without small caps,reverse at once,15 minutes,price,20 to 100,sharp,1000,0.0158,-0.2396
+joint without small caps,reverse at once,15 minutes,price,above 100,every,2959,-0.0102,-0.174
+joint without small caps,reverse at once,15 minutes,price,above 100,sharp,685,0.0008,-0.2602
+joint without small caps,reverse at once,15 minutes,price,below 20,every,755,-0.0525,-0.3738
+joint without small caps,reverse at once,15 minutes,price,below 20,sharp,381,-0.0763,-0.4441
+joint without small caps,reverse on break,session end,price,20 to 100,every,3378,-0.0057,-0.1638
+joint without small caps,reverse on break,session end,price,20 to 100,sharp,797,-0.0311,-0.2692
+joint without small caps,reverse on break,session end,price,above 100,every,2402,0.0053,-0.1407
+joint without small caps,reverse on break,session end,price,above 100,sharp,490,-0.0359,-0.2711
+joint without small caps,reverse on break,session end,price,below 20,every,616,-0.1881,-0.5021
+joint without small caps,reverse on break,session end,price,below 20,sharp,314,-0.2027,-0.5643
+joint without small caps,reverse on break,15 minutes,price,20 to 100,every,3378,-0.0215,-0.1921
+joint without small caps,reverse on break,15 minutes,price,20 to 100,sharp,797,-0.0164,-0.2629
+joint without small caps,reverse on break,15 minutes,price,above 100,every,2402,-0.0385,-0.199
+joint without small caps,reverse on break,15 minutes,price,above 100,sharp,490,-0.0751,-0.3203
+joint without small caps,reverse on break,15 minutes,price,below 20,every,616,-0.135,-0.4563
+joint without small caps,reverse on break,15 minutes,price,below 20,sharp,314,-0.2265,-0.5925
+large,re-enter at once,session end,move before,2 to 4%,every,1791,0.0367,-0.072
+large,re-enter at once,session end,move before,2 to 4%,sharp,408,0.1093,-0.0464
+large,re-enter at once,session end,move before,above 4%,every,222,0.0852,-0.0264
+large,re-enter at once,session end,move before,below 2%,every,1948,-0.0479,-0.1518
+large,re-enter at once,session end,move before,below 2%,sharp,168,-0.2152,-0.3961
+large,re-enter at once,15 minutes,move before,2 to 4%,every,1791,0.0024,-0.116
+large,re-enter at once,15 minutes,move before,2 to 4%,sharp,408,0.0237,-0.1386
+large,re-enter at once,15 minutes,move before,above 4%,every,222,-0.0488,-0.166
+large,re-enter at once,15 minutes,move before,below 2%,every,1948,0.0088,-0.1114
+large,re-enter at once,15 minutes,move before,below 2%,sharp,168,-0.0782,-0.2671
+large,re-enter on reclaim,session end,move before,2 to 4%,every,1348,0.0296,-0.0768
+large,re-enter on reclaim,session end,move before,2 to 4%,sharp,270,0.1284,-0.0263
+large,re-enter on reclaim,session end,move before,above 4%,every,164,0.0576,-0.0536
+large,re-enter on reclaim,session end,move before,below 2%,every,1488,-0.0661,-0.1687
+large,re-enter on reclaim,session end,move before,below 2%,sharp,108,-0.288,-0.4704
+large,re-enter on reclaim,15 minutes,move before,2 to 4%,every,1348,-0.0003,-0.1167
+large,re-enter on reclaim,15 minutes,move before,2 to 4%,sharp,270,0.0531,-0.1079
+large,re-enter on reclaim,15 minutes,move before,above 4%,every,164,-0.0003,-0.1181
+large,re-enter on reclaim,15 minutes,move before,below 2%,every,1488,-0.0103,-0.1291
+large,re-enter on reclaim,15 minutes,move before,below 2%,sharp,108,-0.0988,-0.2872
+large,reverse at once,session end,move before,2 to 4%,every,1675,-0.0189,-0.1108
+large,reverse at once,session end,move before,2 to 4%,sharp,353,-0.0663,-0.1951
+large,reverse at once,session end,move before,above 4%,every,207,-0.0329,-0.13
+large,reverse at once,session end,move before,below 2%,every,1895,0.0387,-0.047
+large,reverse at once,session end,move before,below 2%,sharp,156,0.0415,-0.1046
+large,reverse at once,15 minutes,move before,2 to 4%,every,1675,0.0122,-0.0885
+large,reverse at once,15 minutes,move before,2 to 4%,sharp,353,0.0438,-0.0899
+large,reverse at once,15 minutes,move before,above 4%,every,207,-0.0653,-0.1657
+large,reverse at once,15 minutes,move before,below 2%,every,1895,-0.0086,-0.1116
+large,reverse at once,15 minutes,move before,below 2%,sharp,156,0.0548,-0.0983
+large,reverse on break,session end,move before,2 to 4%,every,1490,-0.025,-0.127
+large,reverse on break,session end,move before,2 to 4%,sharp,308,-0.0237,-0.1519
+large,reverse on break,session end,move before,above 4%,every,177,-0.1674,-0.2727
+large,reverse on break,session end,move before,below 2%,every,1685,0.0378,-0.061
+large,reverse on break,session end,move before,below 2%,sharp,132,0.0587,-0.0871
+large,reverse on break,15 minutes,move before,2 to 4%,every,1490,0.0167,-0.0941
+large,reverse on break,15 minutes,move before,2 to 4%,sharp,308,0.0913,-0.0414
+large,reverse on break,15 minutes,move before,above 4%,every,177,-0.1829,-0.2913
+large,reverse on break,15 minutes,move before,below 2%,every,1685,-0.0159,-0.1323
+large,reverse on break,15 minutes,move before,below 2%,sharp,132,0.0473,-0.1054
+small-cap gap,re-enter at once,session end,move before,2 to 4%,every,1273,0.0087,-0.6048
+small-cap gap,re-enter at once,session end,move before,2 to 4%,sharp,990,0.0364,-0.6127
+small-cap gap,re-enter at once,session end,move before,above 4%,every,848,0.0948,-0.5162
+small-cap gap,re-enter at once,session end,move before,above 4%,sharp,642,0.159,-0.4944
+small-cap gap,re-enter at once,session end,move before,below 2%,every,196,0.0261,-0.6056
+small-cap gap,re-enter at once,session end,move before,below 2%,sharp,131,0.2433,-0.4258
+small-cap gap,re-enter at once,15 minutes,move before,2 to 4%,every,1273,-0.0566,-0.6688
+small-cap gap,re-enter at once,15 minutes,move before,2 to 4%,sharp,990,-0.0497,-0.6989
+small-cap gap,re-enter at once,15 minutes,move before,above 4%,every,848,-0.0276,-0.6336
+small-cap gap,re-enter at once,15 minutes,move before,above 4%,sharp,642,-0.0519,-0.7008
+small-cap gap,re-enter at once,15 minutes,move before,below 2%,every,196,-0.0895,-0.7184
+small-cap gap,re-enter at once,15 minutes,move before,below 2%,sharp,131,-0.0906,-0.7642
+small-cap gap,re-enter on reclaim,session end,move before,2 to 4%,every,937,0.0657,-0.5614
+small-cap gap,re-enter on reclaim,session end,move before,2 to 4%,sharp,721,0.1233,-0.5275
+small-cap gap,re-enter on reclaim,session end,move before,above 4%,every,603,-0.1062,-0.7325
+small-cap gap,re-enter on reclaim,session end,move before,above 4%,sharp,442,-0.1004,-0.7624
+small-cap gap,re-enter on reclaim,session end,move before,below 2%,every,128,-0.1916,-0.8504
+small-cap gap,re-enter on reclaim,15 minutes,move before,2 to 4%,every,937,0.0208,-0.6033
+small-cap gap,re-enter on reclaim,15 minutes,move before,2 to 4%,sharp,721,0.0692,-0.5802
+small-cap gap,re-enter on reclaim,15 minutes,move before,above 4%,every,603,-0.1283,-0.7484
+small-cap gap,re-enter on reclaim,15 minutes,move before,above 4%,sharp,442,-0.177,-0.8328
+small-cap gap,re-enter on reclaim,15 minutes,move before,below 2%,every,128,-0.2136,-0.8741
+small-cap gap,reverse at once,session end,move before,2 to 4%,every,954,0.0354,-0.5654
+small-cap gap,reverse at once,session end,move before,2 to 4%,sharp,766,0.0018,-0.6431
+small-cap gap,reverse at once,session end,move before,above 4%,every,636,-0.1029,-0.7087
+small-cap gap,reverse at once,session end,move before,above 4%,sharp,506,-0.1858,-0.8348
+small-cap gap,reverse at once,session end,move before,below 2%,every,119,-0.024,-0.6167
+small-cap gap,reverse at once,15 minutes,move before,2 to 4%,every,954,0.022,-0.5765
+small-cap gap,reverse at once,15 minutes,move before,2 to 4%,sharp,766,0.0197,-0.6215
+small-cap gap,reverse at once,15 minutes,move before,above 4%,every,636,-0.0371,-0.6386
+small-cap gap,reverse at once,15 minutes,move before,above 4%,sharp,506,-0.0694,-0.7145
+small-cap gap,reverse at once,15 minutes,move before,below 2%,every,119,-0.046,-0.6441
+small-cap gap,reverse on break,session end,move before,2 to 4%,every,804,-0.0235,-0.6441
+small-cap gap,reverse on break,session end,move before,2 to 4%,sharp,639,-0.0676,-0.7125
+small-cap gap,reverse on break,session end,move before,above 4%,every,533,-0.0882,-0.7167
+small-cap gap,reverse on break,session end,move before,above 4%,sharp,421,-0.1492,-0.8014
+small-cap gap,reverse on break,15 minutes,move before,2 to 4%,every,804,-0.0514,-0.6696
+small-cap gap,reverse on break,15 minutes,move before,2 to 4%,sharp,639,-0.0697,-0.7102
+small-cap gap,reverse on break,15 minutes,move before,above 4%,every,533,-0.1265,-0.7512
+small-cap gap,reverse on break,15 minutes,move before,above 4%,sharp,421,-0.1553,-0.8044
+after-hours,re-enter at once,session end,move before,2 to 4%,every,417,0.0604,-0.2314
+after-hours,re-enter at once,session end,move before,2 to 4%,sharp,246,0.1392,-0.1814
+after-hours,re-enter at once,session end,move before,above 4%,every,184,0.4913,0.1923
+after-hours,re-enter at once,session end,move before,above 4%,sharp,133,0.5171,0.2031
+after-hours,re-enter at once,session end,move before,below 2%,every,1155,-0.0379,-0.3232
+after-hours,re-enter at once,session end,move before,below 2%,sharp,424,-0.1102,-0.4409
+after-hours,re-enter at once,15 minutes,move before,2 to 4%,every,417,0.1002,-0.2241
+after-hours,re-enter at once,15 minutes,move before,2 to 4%,sharp,246,0.105,-0.243
+after-hours,re-enter at once,15 minutes,move before,above 4%,every,184,0.108,-0.2188
+after-hours,re-enter at once,15 minutes,move before,above 4%,sharp,133,0.0662,-0.2715
+after-hours,re-enter at once,15 minutes,move before,below 2%,every,1155,0.0204,-0.3049
+after-hours,re-enter at once,15 minutes,move before,below 2%,sharp,424,0.0602,-0.3
+after-hours,re-enter on reclaim,session end,move before,2 to 4%,every,303,0.1653,-0.1264
+after-hours,re-enter on reclaim,session end,move before,2 to 4%,sharp,173,0.3177,-0.0057
+after-hours,re-enter on reclaim,session end,move before,above 4%,every,139,0.2731,-0.0261
+after-hours,re-enter on reclaim,session end,move before,below 2%,every,817,-0.0667,-0.3496
+after-hours,re-enter on reclaim,session end,move before,below 2%,sharp,256,-0.1284,-0.462
+after-hours,re-enter on reclaim,15 minutes,move before,2 to 4%,every,303,0.1383,-0.1897
+after-hours,re-enter on reclaim,15 minutes,move before,2 to 4%,sharp,173,0.1977,-0.1582
+after-hours,re-enter on reclaim,15 minutes,move before,above 4%,every,139,-0.1428,-0.466
+after-hours,re-enter on reclaim,15 minutes,move before,below 2%,every,817,-0.0288,-0.353
+after-hours,re-enter on reclaim,15 minutes,move before,below 2%,sharp,256,-0.0006,-0.3625
+after-hours,reverse at once,session end,move before,2 to 4%,every,383,-0.1297,-0.4025
+after-hours,reverse at once,session end,move before,2 to 4%,sharp,229,-0.145,-0.4691
+after-hours,reverse at once,session end,move before,above 4%,every,163,-0.25,-0.5366
+after-hours,reverse at once,session end,move before,above 4%,sharp,118,-0.0692,-0.3872
+after-hours,reverse at once,session end,move before,below 2%,every,1041,0.0098,-0.2425
+after-hours,reverse at once,session end,move before,below 2%,sharp,392,-0.0345,-0.3679
+after-hours,reverse at once,15 minutes,move before,2 to 4%,every,383,-0.0413,-0.3465
+after-hours,reverse at once,15 minutes,move before,2 to 4%,sharp,229,-0.0025,-0.355
+after-hours,reverse at once,15 minutes,move before,above 4%,every,163,-0.0412,-0.3511
+after-hours,reverse at once,15 minutes,move before,above 4%,sharp,118,0.0356,-0.3031
+after-hours,reverse at once,15 minutes,move before,below 2%,every,1041,-0.0273,-0.3201
+after-hours,reverse at once,15 minutes,move before,below 2%,sharp,392,-0.0819,-0.4448
+after-hours,reverse on break,session end,move before,2 to 4%,every,282,-0.1602,-0.4268
+after-hours,reverse on break,session end,move before,2 to 4%,sharp,156,-0.1182,-0.4399
+after-hours,reverse on break,session end,move before,above 4%,every,124,-0.1947,-0.4805
+after-hours,reverse on break,session end,move before,below 2%,every,783,-0.0854,-0.3359
+after-hours,reverse on break,session end,move before,below 2%,sharp,285,-0.3145,-0.6464
+after-hours,reverse on break,15 minutes,move before,2 to 4%,every,282,-0.0657,-0.3625
+after-hours,reverse on break,15 minutes,move before,2 to 4%,sharp,156,-0.0446,-0.3909
+after-hours,reverse on break,15 minutes,move before,above 4%,every,124,0.0886,-0.2215
+after-hours,reverse on break,15 minutes,move before,below 2%,every,783,-0.1679,-0.4556
+after-hours,reverse on break,15 minutes,move before,below 2%,sharp,285,-0.4012,-0.7538
+pre-market,re-enter at once,session end,move before,2 to 4%,every,528,0.0487,-0.2381
+pre-market,re-enter at once,session end,move before,2 to 4%,sharp,261,0.0448,-0.2918
+pre-market,re-enter at once,session end,move before,above 4%,every,133,-0.3352,-0.6625
+pre-market,re-enter at once,session end,move before,above 4%,sharp,111,-0.3149,-0.6566
+pre-market,re-enter at once,session end,move before,below 2%,every,1803,-0.0188,-0.2764
+pre-market,re-enter at once,session end,move before,below 2%,sharp,424,-0.1031,-0.4369
+pre-market,re-enter at once,15 minutes,move before,2 to 4%,every,528,0.0449,-0.2406
+pre-market,re-enter at once,15 minutes,move before,2 to 4%,sharp,261,0.0137,-0.3214
+pre-market,re-enter at once,15 minutes,move before,above 4%,every,133,-0.1279,-0.4542
+pre-market,re-enter at once,15 minutes,move before,above 4%,sharp,111,-0.081,-0.4218
+pre-market,re-enter at once,15 minutes,move before,below 2%,every,1803,-0.0012,-0.2576
+pre-market,re-enter at once,15 minutes,move before,below 2%,sharp,424,-0.0767,-0.4092
+pre-market,re-enter on reclaim,session end,move before,2 to 4%,every,372,-0.1185,-0.4042
+pre-market,re-enter on reclaim,session end,move before,2 to 4%,sharp,173,-0.1621,-0.5004
+pre-market,re-enter on reclaim,session end,move before,below 2%,every,1265,-0.0655,-0.3204
+pre-market,re-enter on reclaim,session end,move before,below 2%,sharp,250,-0.1537,-0.4894
+pre-market,re-enter on reclaim,15 minutes,move before,2 to 4%,every,372,-0.0826,-0.3669
+pre-market,re-enter on reclaim,15 minutes,move before,2 to 4%,sharp,173,-0.067,-0.4031
+pre-market,re-enter on reclaim,15 minutes,move before,below 2%,every,1265,-0.0436,-0.2972
+pre-market,re-enter on reclaim,15 minutes,move before,below 2%,sharp,250,-0.1403,-0.4749
+pre-market,reverse at once,session end,move before,2 to 4%,every,496,-0.0704,-0.3274
+pre-market,reverse at once,session end,move before,2 to 4%,sharp,246,-0.0954,-0.4081
+pre-market,reverse at once,session end,move before,above 4%,every,119,0.3557,0.0535
+pre-market,reverse at once,session end,move before,above 4%,sharp,101,0.383,0.0647
+pre-market,reverse at once,session end,move before,below 2%,every,1705,0.0298,-0.1927
+pre-market,reverse at once,session end,move before,below 2%,sharp,400,0.0782,-0.2287
+pre-market,reverse at once,15 minutes,move before,2 to 4%,every,496,-0.1231,-0.3784
+pre-market,reverse at once,15 minutes,move before,2 to 4%,sharp,246,-0.1335,-0.4441
+pre-market,reverse at once,15 minutes,move before,above 4%,every,119,0.0897,-0.212
+pre-market,reverse at once,15 minutes,move before,above 4%,sharp,101,0.0783,-0.2396
+pre-market,reverse at once,15 minutes,move before,below 2%,every,1705,0.0031,-0.2183
+pre-market,reverse at once,15 minutes,move before,below 2%,sharp,400,0.0653,-0.2406
+pre-market,reverse on break,session end,move before,2 to 4%,every,389,-0.0025,-0.2628
+pre-market,reverse on break,session end,move before,2 to 4%,sharp,193,0.0437,-0.2725
+pre-market,reverse on break,session end,move before,below 2%,every,1372,-0.0197,-0.2425
+pre-market,reverse on break,session end,move before,below 2%,sharp,300,-0.1009,-0.4144
+pre-market,reverse on break,15 minutes,move before,2 to 4%,every,389,-0.1196,-0.3785
+pre-market,reverse on break,15 minutes,move before,2 to 4%,sharp,193,-0.0952,-0.4098
+pre-market,reverse on break,15 minutes,move before,below 2%,every,1372,-0.0302,-0.2516
+pre-market,reverse on break,15 minutes,move before,below 2%,sharp,300,-0.0383,-0.3503
+joint without small caps,re-enter at once,session end,move before,2 to 4%,every,2736,0.0426,-0.1283
+joint without small caps,re-enter at once,session end,move before,2 to 4%,sharp,915,0.099,-0.1527
+joint without small caps,re-enter at once,session end,move before,above 4%,every,539,0.1201,-0.1087
+joint without small caps,re-enter at once,session end,move before,above 4%,sharp,319,0.0802,-0.2062
+joint without small caps,re-enter at once,session end,move before,below 2%,every,4906,-0.0349,-0.2379
+joint without small caps,re-enter at once,session end,move before,below 2%,sharp,1016,-0.1246,-0.4318
+joint without small caps,re-enter at once,15 minutes,move before,2 to 4%,every,2736,0.0255,-0.1565
+joint without small caps,re-enter at once,15 minutes,move before,2 to 4%,sharp,915,0.0427,-0.2188
+joint without small caps,re-enter at once,15 minutes,move before,above 4%,every,539,-0.0148,-0.2551
+joint without small caps,re-enter at once,15 minutes,move before,above 4%,sharp,319,-0.0551,-0.3511
+joint without small caps,re-enter at once,15 minutes,move before,below 2%,every,4906,0.0078,-0.2107
+joint without small caps,re-enter at once,15 minutes,move before,below 2%,sharp,1016,-0.0198,-0.3401
+joint without small caps,re-enter on reclaim,session end,move before,2 to 4%,every,2023,0.0227,-0.1444
+joint without small caps,re-enter on reclaim,session end,move before,2 to 4%,sharp,616,0.1,-0.1537
+joint without small caps,re-enter on reclaim,session end,move before,above 4%,every,387,0.0363,-0.1907
+joint without small caps,re-enter on reclaim,session end,move before,above 4%,sharp,222,-0.1162,-0.4019
+joint without small caps,re-enter on reclaim,session end,move before,below 2%,every,3570,-0.066,-0.2638
+joint without small caps,re-enter on reclaim,session end,move before,below 2%,sharp,614,-0.1667,-0.4746
+joint without small caps,re-enter on reclaim,15 minutes,move before,2 to 4%,every,2023,0.0053,-0.1737
+joint without small caps,re-enter on reclaim,15 minutes,move before,2 to 4%,sharp,616,0.06,-0.2049
+joint without small caps,re-enter on reclaim,15 minutes,move before,above 4%,every,387,-0.0944,-0.3324
+joint without small caps,re-enter on reclaim,15 minutes,move before,above 4%,sharp,222,-0.2131,-0.5061
+joint without small caps,re-enter on reclaim,15 minutes,move before,below 2%,every,3570,-0.0263,-0.2399
+joint without small caps,re-enter on reclaim,15 minutes,move before,below 2%,sharp,614,-0.0748,-0.395
+joint without small caps,reverse at once,session end,move before,2 to 4%,every,2554,-0.0455,-0.1966
+joint without small caps,reverse at once,session end,move before,2 to 4%,sharp,828,-0.0967,-0.3342
+joint without small caps,reverse at once,session end,move before,above 4%,every,489,-0.0107,-0.2209
+joint without small caps,reverse at once,session end,move before,above 4%,sharp,289,0.1578,-0.1137
+joint without small caps,reverse at once,session end,move before,below 2%,every,4641,0.0289,-0.1443
+joint without small caps,reverse at once,session end,move before,below 2%,sharp,948,0.0256,-0.2658
+joint without small caps,reverse at once,15 minutes,move before,2 to 4%,every,2554,-0.0221,-0.1835
+joint without small caps,reverse at once,15 minutes,move before,2 to 4%,sharp,828,-0.0217,-0.2685
+joint without small caps,reverse at once,15 minutes,move before,above 4%,every,489,-0.0195,-0.2387
+joint without small caps,reverse at once,15 minutes,move before,above 4%,sharp,289,0.0123,-0.2683
+joint without small caps,reverse at once,15 minutes,move before,below 2%,every,4641,-0.0085,-0.1976
+joint without small caps,reverse at once,15 minutes,move before,below 2%,sharp,948,0.0027,-0.3016
+joint without small caps,reverse on break,session end,move before,2 to 4%,every,2161,-0.0386,-0.1906
+joint without small caps,reverse on break,session end,move before,2 to 4%,sharp,657,-0.0264,-0.2557
+joint without small caps,reverse on break,session end,move before,above 4%,every,394,-0.019,-0.2253
+joint without small caps,reverse on break,session end,move before,above 4%,sharp,226,0.1091,-0.1549
+joint without small caps,reverse on break,session end,move before,below 2%,every,3840,-0.0079,-0.1819
+joint without small caps,reverse on break,session end,move before,below 2%,sharp,717,-0.1564,-0.4464
+joint without small caps,reverse on break,15 minutes,move before,2 to 4%,every,2161,-0.0186,-0.1803
+joint without small caps,reverse on break,15 minutes,move before,2 to 4%,sharp,657,0.0043,-0.2326
+joint without small caps,reverse on break,15 minutes,move before,above 4%,every,394,-0.0185,-0.2338
+joint without small caps,reverse on break,15 minutes,move before,above 4%,sharp,226,-0.0134,-0.2847
+joint without small caps,reverse on break,15 minutes,move before,below 2%,every,3840,-0.052,-0.2408
+joint without small caps,reverse on break,15 minutes,move before,below 2%,sharp,717,-0.1668,-0.4656
+large,re-enter at once,session end,long gap,no,every,3928,-0.0031,-0.1097
+large,re-enter at once,session end,long gap,no,sharp,648,-0.0045,-0.1667
+large,re-enter at once,15 minutes,long gap,no,every,3956,0.0028,-0.1164
+large,re-enter at once,15 minutes,long gap,no,sharp,650,-0.0308,-0.1993
+large,re-enter on reclaim,session end,long gap,no,every,2973,-0.0159,-0.1207
+large,re-enter on reclaim,session end,long gap,no,sharp,434,-0.0434,-0.2052
+large,re-enter on reclaim,15 minutes,long gap,no,every,2995,-0.0051,-0.1228
+large,re-enter on reclaim,15 minutes,long gap,no,sharp,434,-0.0231,-0.1904
+large,reverse at once,session end,long gap,no,every,3743,0.0076,-0.0816
+large,reverse at once,session end,long gap,no,sharp,576,-0.0052,-0.1384
+large,reverse at once,15 minutes,long gap,no,every,3772,-0.0024,-0.1042
+large,reverse at once,15 minutes,long gap,no,sharp,578,0.0269,-0.1115
+large,reverse on break,session end,long gap,no,every,3325,-0.0028,-0.1034
+large,reverse on break,session end,long gap,no,sharp,499,-0.0336,-0.1665
+large,reverse on break,15 minutes,long gap,no,every,3348,-0.01,-0.1234
+large,reverse on break,15 minutes,long gap,no,sharp,501,0.0137,-0.1238
+small-cap gap,re-enter at once,session end,long gap,no,every,2096,-0.171,-0.798
+small-cap gap,re-enter at once,session end,long gap,no,sharp,1646,-0.115,-0.775
+small-cap gap,re-enter at once,session end,long gap,yes,every,221,2.0581,1.5665
+small-cap gap,re-enter at once,session end,long gap,yes,sharp,117,3.0718,2.5295
+small-cap gap,re-enter at once,15 minutes,long gap,no,every,2264,-0.0578,-0.6709
+small-cap gap,re-enter at once,15 minutes,long gap,no,sharp,1738,-0.0595,-0.7112
+small-cap gap,re-enter on reclaim,session end,long gap,no,every,1488,-0.2115,-0.8537
+small-cap gap,re-enter on reclaim,session end,long gap,no,sharp,1158,-0.1637,-0.8299
+small-cap gap,re-enter on reclaim,session end,long gap,yes,every,180,1.598,1.0762
+small-cap gap,re-enter on reclaim,15 minutes,long gap,no,every,1619,-0.0971,-0.7246
+small-cap gap,re-enter on reclaim,15 minutes,long gap,no,sharp,1227,-0.0999,-0.7557
+small-cap gap,reverse at once,session end,long gap,no,every,1549,-0.2382,-0.8557
+small-cap gap,reverse at once,session end,long gap,no,sharp,1275,-0.2899,-0.9438
+small-cap gap,reverse at once,session end,long gap,yes,every,160,2.0894,1.6374
+small-cap gap,reverse at once,15 minutes,long gap,no,every,1675,-0.0612,-0.6629
+small-cap gap,reverse at once,15 minutes,long gap,no,sharp,1339,-0.0786,-0.7222
+small-cap gap,reverse on break,session end,long gap,no,every,1304,-0.2498,-0.8854
+small-cap gap,reverse on break,session end,long gap,no,sharp,1057,-0.3051,-0.9591
+small-cap gap,reverse on break,session end,long gap,yes,every,131,1.9851,1.472
+small-cap gap,reverse on break,15 minutes,long gap,no,every,1403,-0.1296,-0.7525
+small-cap gap,reverse on break,15 minutes,long gap,no,sharp,1107,-0.161,-0.8051
+after-hours,re-enter at once,session end,long gap,no,every,1323,-0.1182,-0.4102
+after-hours,re-enter at once,session end,long gap,no,sharp,659,-0.1506,-0.4759
+after-hours,re-enter at once,session end,long gap,yes,every,435,0.5242,0.2472
+after-hours,re-enter at once,session end,long gap,yes,sharp,145,1.079,0.7563
+after-hours,re-enter at once,15 minutes,long gap,no,every,1596,0.0469,-0.2784
+after-hours,re-enter at once,15 minutes,long gap,no,sharp,765,0.0788,-0.2724
+after-hours,re-enter at once,15 minutes,long gap,yes,every,162,0.0617,-0.2618
+after-hours,re-enter on reclaim,session end,long gap,no,every,945,-0.1257,-0.417
+after-hours,re-enter on reclaim,session end,long gap,no,sharp,440,-0.1671,-0.4946
+after-hours,re-enter on reclaim,session end,long gap,yes,every,316,0.4815,0.208
+after-hours,re-enter on reclaim,15 minutes,long gap,no,every,1119,0.0037,-0.3216
+after-hours,re-enter on reclaim,15 minutes,long gap,no,sharp,498,0.0389,-0.314
+after-hours,re-enter on reclaim,15 minutes,long gap,yes,every,142,-0.0416,-0.363
+after-hours,reverse at once,session end,long gap,no,every,1173,-0.2553,-0.5223
+after-hours,reverse at once,session end,long gap,no,sharp,593,-0.3771,-0.7053
+after-hours,reverse at once,session end,long gap,yes,every,416,0.5276,0.2843
+after-hours,reverse at once,session end,long gap,yes,sharp,147,1.1416,0.814
+after-hours,reverse at once,15 minutes,long gap,no,every,1439,-0.0331,-0.332
+after-hours,reverse at once,15 minutes,long gap,no,sharp,701,-0.0423,-0.3964
+after-hours,reverse at once,15 minutes,long gap,yes,every,150,-0.0211,-0.3047
+after-hours,reverse on break,session end,long gap,no,every,939,-0.2888,-0.5533
+after-hours,reverse on break,session end,long gap,no,sharp,455,-0.442,-0.7693
+after-hours,reverse on break,session end,long gap,yes,every,251,0.5332,0.299
+after-hours,reverse on break,15 minutes,long gap,no,every,1105,-0.1106,-0.4043
+after-hours,reverse on break,15 minutes,long gap,no,sharp,511,-0.1904,-0.5381
+pre-market,re-enter at once,session end,long gap,no,every,2387,-0.0338,-0.3019
+pre-market,re-enter at once,session end,long gap,no,sharp,772,-0.1125,-0.4489
+pre-market,re-enter at once,15 minutes,long gap,no,every,2415,-0.0041,-0.271
+pre-market,re-enter at once,15 minutes,long gap,no,sharp,783,-0.0538,-0.3886
+pre-market,re-enter on reclaim,session end,long gap,no,every,1671,-0.0956,-0.3618
+pre-market,re-enter on reclaim,session end,long gap,no,sharp,481,-0.2018,-0.5412
+pre-market,re-enter on reclaim,15 minutes,long gap,no,every,1682,-0.0585,-0.3234
+pre-market,re-enter on reclaim,15 minutes,long gap,no,sharp,484,-0.1171,-0.4547
+pre-market,reverse at once,session end,long gap,no,every,2250,0.0251,-0.2096
+pre-market,reverse at once,session end,long gap,no,sharp,729,0.0573,-0.2536
+pre-market,reverse at once,15 minutes,long gap,no,every,2277,-0.0182,-0.2514
+pre-market,reverse at once,15 minutes,long gap,no,sharp,736,-0.0028,-0.3122
+pre-market,reverse on break,session end,long gap,no,every,1804,0.013,-0.2217
+pre-market,reverse on break,session end,long gap,no,sharp,555,0.0376,-0.2768
+pre-market,reverse on break,15 minutes,long gap,no,every,1825,-0.0378,-0.2709
+pre-market,reverse on break,15 minutes,long gap,no,sharp,562,-0.0386,-0.3513
+joint without small caps,re-enter at once,session end,long gap,no,every,7638,-0.0326,-0.2218
+joint without small caps,re-enter at once,session end,long gap,no,sharp,2079,-0.0909,-0.3695
+joint without small caps,re-enter at once,session end,long gap,yes,every,545,0.4757,0.2132
+joint without small caps,re-enter at once,session end,long gap,yes,sharp,172,1.0432,0.7244
+joint without small caps,re-enter at once,15 minutes,long gap,no,every,7967,0.0096,-0.1957
+joint without small caps,re-enter at once,15 minutes,long gap,no,sharp,2198,-0.0009,-0.2922
+joint without small caps,re-enter at once,15 minutes,long gap,yes,every,216,0.111,-0.1902
+joint without small caps,re-enter on reclaim,session end,long gap,no,every,5589,-0.0583,-0.2429
+joint without small caps,re-enter on reclaim,session end,long gap,no,sharp,1355,-0.1398,-0.4184
+joint without small caps,re-enter on reclaim,session end,long gap,yes,every,393,0.3809,0.1241
+joint without small caps,re-enter on reclaim,15 minutes,long gap,no,every,5796,-0.0189,-0.2194
+joint without small caps,re-enter on reclaim,15 minutes,long gap,no,sharp,1416,-0.0334,-0.3242
+joint without small caps,re-enter on reclaim,15 minutes,long gap,yes,every,186,-0.0563,-0.354
+joint without small caps,reverse at once,session end,long gap,no,every,7166,-0.03,-0.1939
+joint without small caps,reverse at once,session end,long gap,no,sharp,1898,-0.0974,-0.3598
+joint without small caps,reverse at once,session end,long gap,yes,every,520,0.4382,0.2102
+joint without small caps,reverse at once,session end,long gap,yes,sharp,168,1.0339,0.7145
+joint without small caps,reverse at once,15 minutes,long gap,no,every,7488,-0.0131,-0.1928
+joint without small caps,reverse at once,15 minutes,long gap,no,sharp,2015,-0.008,-0.2839
+joint without small caps,reverse at once,15 minutes,long gap,yes,every,198,-0.0359,-0.2993
+joint without small caps,reverse on break,session end,long gap,no,every,6068,-0.0423,-0.2082
+joint without small caps,reverse on break,session end,long gap,no,sharp,1509,-0.1305,-0.3888
+joint without small caps,reverse on break,session end,long gap,yes,every,328,0.4104,0.1912
+joint without small caps,reverse on break,15 minutes,long gap,no,every,6278,-0.0358,-0.2157
+joint without small caps,reverse on break,15 minutes,long gap,no,sharp,1574,-0.0712,-0.3395
+joint without small caps,reverse on break,15 minutes,long gap,yes,every,118,-0.2019,-0.455
