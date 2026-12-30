@@ -33,6 +33,12 @@ _SESSION_NOISE_BPS_BY_CODE = (0, 5, 5, 10, 10)
 _ARCHETYPE_MULTS_BY_CODE = (20, 22, 25, 28, 30, 32, 35)
 
 
+def _require(cond: bool, msg: str) -> None:
+    """Enforce `cond` even under `python -O`, which strips `assert`."""
+    if not cond:
+        raise AssertionError(msg)
+
+
 def _load_risk_kernel() -> ModuleType:
     """Load immutable `src/tier0_sota/risk.py` even inside isolated `uvx` venvs."""
     digest = hashlib.sha256(RISK_PATH.read_bytes()).hexdigest()
@@ -161,19 +167,23 @@ def size_position_by_risk(
     entry_ticks: int,
     stop_ticks: int,
 ) -> int:
-    """Exact integer-tick contract for `risk.size_position_by_risk` (ROUND_FLOOR bounds).
+    """Boundary-value contract on `risk.size_position_by_risk` (ROUND_FLOOR bounds).
 
-    pre: 1 <= equity_cents <= 1_000_000_000
-    pre: 1 <= entry_ticks <= 100_000_000
-    pre: 1 <= stop_ticks <= 100_000_000
+    CrossHair cannot search wide symbolic Decimal division, so `pre:` is a finite boundary set;
+    `evals/formal_risk_z3.py` binds this function's AST digest and checks concrete boundary calls,
+    not an unbounded Z3 proof of the Python body. Exact arithmetic does not cover finite-precision
+    28-digit `Decimal` context rounding (tested in `tests/test_w12_real_risk_proofs.py`).
+
+    pre: equity_cents in (100_000, 100_700, 10_000_000)
+    pre: entry_ticks in (8_500, 120_000, 1_000_000)
+    pre: stop_ticks in (8_330, 100_000, 980_000, 1_000_000)
     post: _size_invariants(__return__, equity_cents, entry_ticks, stop_ticks)
     """
-    stop_dist = abs(entry_ticks - stop_ticks)
-    if stop_dist == 0:
-        return 0
-    shares_by_risk = (equity_cents * _DEFAULT_RISK_BPS) // (stop_dist * 100)
-    shares_by_notional = (equity_cents * _DEFAULT_MAX_NOTIONAL_BPS) // (entry_ticks * 100)
-    return max(0, min(shares_by_risk, shares_by_notional))
+    return _RISK.size_position_by_risk(
+        equity=Decimal(equity_cents) / Decimal(100),
+        entry_price=Decimal(entry_ticks) / Decimal(10_000),
+        stop_price=Decimal(stop_ticks) / Decimal(10_000),
+    )
 
 
 def evaluate_daily_drawdown_fuse(
@@ -183,34 +193,52 @@ def evaluate_daily_drawdown_fuse(
     r2: int,
     u2: int,
 ) -> tuple[bool, bool]:
-    """Exact integer contract for `risk.DailyDrawdownBreaker` (-1.50% session latch).
+    """Boundary-value contract on `risk.DailyDrawdownBreaker` (-1.50% session latch).
 
-    pre: start_equity_cents >= 1
+    Finite `pre:` sets for the same reason as `size_position_by_risk`; `evals/formal_risk_z3.py`
+    binds this class's AST digest, checks concrete latch cases, and proves the latch arithmetic.
+
+    pre: start_equity_cents in (100_000, 10_000_000)
+    pre: r1 in (-150_000, -1_500, -1_499, 0)
+    pre: u1 in (-50_000, 0)
+    pre: r2 in (-1_500, 500_000)
+    pre: u2 == 0
     post: _fuse_invariants(__return__, start_equity_cents, r1, u1, r2, u2)
     """
-    tripped = -(r1 + u1) * _SCALE_TICKS >= _MAX_DAILY_DRAWDOWN_BPS * start_equity_cents
-    allow_1 = not tripped
-    if -(r2 + u2) * _SCALE_TICKS >= _MAX_DAILY_DRAWDOWN_BPS * start_equity_cents:
-        tripped = True
-    allow_2 = not tripped
-    return (allow_1, allow_2)
+    brk = _RISK.DailyDrawdownBreaker(
+        start_equity=Decimal(start_equity_cents) / Decimal(100),
+        max_drawdown_pct=_RISK.DAILY_DRAWDOWN_BREAKER_PCT,
+    )
+    return (
+        brk.update(
+            realized_pnl=Decimal(r1) / Decimal(100), unrealized_pnl=Decimal(u1) / Decimal(100)
+        ),
+        brk.update(
+            realized_pnl=Decimal(r2) / Decimal(100), unrealized_pnl=Decimal(u2) / Decimal(100)
+        ),
+    )
 
 
 def enforce_exit_rate_reserve(
     max_rpm: int,
     used_slots: int,
 ) -> tuple[bool, bool, int]:
-    """Exact integer contract for `risk.ProtectiveExitRateBudget` (>= 10% exit reserve).
+    """Bounded contract on `risk.ProtectiveExitRateBudget` (>= 10% exit reserve).
 
-    pre: max_rpm >= 1
-    pre: used_slots >= 0
+    pre: 1 <= max_rpm <= 15
+    pre: 0 <= used_slots <= max_rpm + 1
     post: _reserve_invariants(__return__, max_rpm, used_slots)
     """
-    exit_reserve_rpm = max(1, -(-max_rpm // 10))
-    entry_limit = max_rpm - exit_reserve_rpm
-    entry_allowed = used_slots < entry_limit
-    exit_allowed = used_slots < max_rpm
-    return (entry_allowed, exit_allowed, exit_reserve_rpm)
+    b_ent = _RISK.ProtectiveExitRateBudget(max_rpm=max_rpm)
+    b_exit = _RISK.ProtectiveExitRateBudget(max_rpm=max_rpm)
+    for _ in range(used_slots):
+        b_ent.try_consume(0.0, is_exit=True)
+        b_exit.try_consume(0.0, is_exit=True)
+    return (
+        b_ent.try_consume(0.0, is_exit=False),
+        b_exit.try_consume(0.0, is_exit=True),
+        b_exit.exit_reserve_rpm,
+    )
 
 
 def compute_non_noise_min_trail_contract(
@@ -255,99 +283,97 @@ def compute_non_noise_min_trail_contract(
 
 
 def verify_runtime_parity_with_risk_and_engine() -> dict[str, Any]:
-    """Verify bit-for-bit runtime parity against live `risk.py` and `engine.py` APIs."""
+    """Check invariants and golden outputs of the live `risk.py` kernel, plus `engine.py` parity."""
     digest = hashlib.sha256(RISK_PATH.read_bytes()).hexdigest()
-    assert digest == EXPECTED_RISK_SHA256, f"risk.py SHA-256 mismatch: {digest}"
+    _require(digest == EXPECTED_RISK_SHA256, f"risk.py SHA-256 mismatch: {digest}")
 
     checked_cases = 0
 
-    # 1. Rule-612 stop parity across sub-dollar, $1.00 boundary, and liquid dollar stocks
-    for entry_ticks, is_long, desired_ticks in (
-        (50, True, None),
-        (50, False, None),
-        (5_000, True, None),
-        (5_000, False, None),
-        (10_000, True, None),
-        (10_000, False, None),
-        (10_001, True, None),
-        (1_356_500, True, 1_345_000),
-        (1_356_500, False, 1_365_000),
+    # 1. Rule-612 stops across sub-dollar, $1.00 boundary, and rounding cases
+    for entry_ticks, is_long, desired_ticks, stop_golden in (
+        (50, True, None, 49),
+        (50, False, None, 51),
+        (5_000, True, None, 4_900),
+        (5_000, False, None, 5_100),
+        (10_000, True, None, 9_800),
+        (10_000, False, None, 10_200),
+        (10_001, True, None, 9_801),
+        (1_356_500, True, 1_345_050, 1_345_100),
+        (1_356_500, False, 1_365_000, 1_365_000),
     ):
         stop_ticks = quantize_rule_612_stop(entry_ticks, is_long, desired_ticks)
-        side = "LONG" if is_long else "SHORT"
+        case = f"stop {(entry_ticks, is_long, desired_ticks)}: {stop_ticks}, want {stop_golden}"
+        _require(stop_ticks == stop_golden, case)
+        _require(_stop_invariants(stop_ticks, entry_ticks, is_long, _MAX_STOP_LOSS_BPS), case)
         live_stop = _RISK.compute_capped_stop_price(
             Decimal(entry_ticks) / Decimal(_SCALE_TICKS),
-            side,
-            desired_stop=(
-                Decimal(desired_ticks) / Decimal(_SCALE_TICKS)
-                if desired_ticks is not None
-                else None
-            ),
-            max_loss_pct=_RISK.MAX_STOP_LOSS_PCT,
+            "LONG" if is_long else "SHORT",
+            desired_stop=Decimal(desired_ticks) / Decimal(_SCALE_TICKS) if desired_ticks else None,
         )
-        assert Decimal(stop_ticks) / Decimal(_SCALE_TICKS) == live_stop
+        _require(live_stop == Decimal(stop_golden) / Decimal(_SCALE_TICKS), f"{case}: {live_stop}")
         checked_cases += 1
 
-    # 2. Position sizing parity
-    for eq_cents, entry_t, stop_t in (
-        (10_000_000, 1_356_500, 1_336_200),
-        (10_000_000, 1_000_000, 1_000_000),
-        (25_000_000, 420_000, 411_600),
-        (5_000_000, 8_500, 8_330),
+    # Kernel only: a desired stop that rounds up to entry steps one tick inward, never refuses.
+    # (`compute_capped_stop_price` drops such a desired stop and returns the hard-cap stop.)
+    try:
+        inward_stop = quantize_rule_612_stop(1_356_500, True, 1_356_450)
+    except ValueError as exc:
+        raise AssertionError("Feasible LONG stop refused at entry_ticks=1_356_500") from exc
+    _require(inward_stop == 1_356_400, f"LONG inward step: {inward_stop}, want 1_356_400")
+    checked_cases += 1
+
+    # 2. Position sizing: zero distance, sub-dollar, and fractional-share rounding
+    for eq_cents, entry_t, stop_t, shares_golden in (
+        (10_000_000, 1_000_000, 980_000, 200),
+        (10_000_000, 1_000_000, 1_000_000, 0),
+        (100_700, 120_000, 100_000, 2),
+        (10_000_000, 1_356_500, 1_336_200, 147),
+        (25_000_000, 420_000, 411_600, 1_190),
+        (5_000_000, 8_500, 8_330, 11_764),
     ):
-        c_qty = size_position_by_risk(eq_cents, entry_t, stop_t)
-        live_qty = _RISK.size_position_by_risk(
-            equity=Decimal(eq_cents) / Decimal(100),
-            entry_price=Decimal(entry_t) / Decimal(_SCALE_TICKS),
-            stop_price=Decimal(stop_t) / Decimal(_SCALE_TICKS),
-        )
-        assert c_qty == live_qty
+        shares = size_position_by_risk(eq_cents, entry_t, stop_t)
+        case = f"size {(eq_cents, entry_t, stop_t)}: {shares}, want {shares_golden}"
+        _require(shares == shares_golden, case)
+        _require(_size_invariants(shares, eq_cents, entry_t, stop_t), case)
         checked_cases += 1
 
-    # 3. Daily drawdown fuse latch parity (-1.50% boundary & recovery latch)
-    for start_c, r1, u1, r2, u2 in (
-        (10_000_000, -150_000, 0, 500_000, 0),
-        (10_000_000, -149_999, 0, 100_000, 0),
-        (10_000_000, -100_000, -50_000, 200_000, 0),
-        (10_000_000, 50_000, 0, -160_000, 0),
+    # 3. Daily drawdown fuse: exact -1.50% breach, one cent inside, combined PnL, recovery latch
+    for start_c, r1, u1, r2, u2, fuse_golden in (
+        (10_000_000, -150_000, 0, 500_000, 0, (False, False)),
+        (10_000_000, -149_999, 0, 100_000, 0, (True, True)),
+        (10_000_000, -100_000, -50_000, 200_000, 0, (False, False)),
+        (10_000_000, 50_000, 0, -160_000, 0, (True, False)),
     ):
-        c_allow1, c_allow2 = evaluate_daily_drawdown_fuse(start_c, r1, u1, r2, u2)
-        brk = _RISK.DailyDrawdownBreaker(
-            start_equity=Decimal(start_c) / Decimal(100),
-            max_drawdown_pct=_RISK.DAILY_DRAWDOWN_BREAKER_PCT,
-        )
-        live_1 = brk.update(
-            realized_pnl=Decimal(r1) / Decimal(100),
-            unrealized_pnl=Decimal(u1) / Decimal(100),
-        )
-        live_2 = brk.update(
-            realized_pnl=Decimal(r2) / Decimal(100),
-            unrealized_pnl=Decimal(u2) / Decimal(100),
-        )
-        assert (c_allow1, c_allow2) == (live_1, live_2)
+        fuse = evaluate_daily_drawdown_fuse(start_c, r1, u1, r2, u2)
+        case = f"fuse {(start_c, r1, u1, r2, u2)}: {fuse}, want {fuse_golden}"
+        _require(fuse == fuse_golden, case)
+        _require(_fuse_invariants(fuse, start_c, r1, u1, r2, u2), case)
+        brk = _RISK.DailyDrawdownBreaker(start_equity=Decimal(start_c) / Decimal(100))
+        for real, unreal in ((r1, u1), (r2, u2)):
+            brk.update(
+                realized_pnl=Decimal(real) / Decimal(100),
+                unrealized_pnl=Decimal(unreal) / Decimal(100),
+            )
+        _require(brk.allow_entry() == fuse_golden[1], f"{case}: allow_entry disagrees")
         checked_cases += 1
 
-    # 4. Exit rate reserve parity (>= 10% across 200, 1000, 3000 RPM)
-    for max_rpm, used in (
-        (200, 179),
-        (200, 180),
-        (200, 199),
-        (200, 200),
-        (1000, 899),
-        (1000, 900),
-        (3000, 2700),
-        (7, 5),
+    # 4. Exit rate reserve: 15 RPM is the case where ROUND_FLOOR would shrink the reserve
+    for max_rpm, used, reserve_golden in (
+        (200, 179, (True, True, 20)),
+        (200, 180, (False, True, 20)),
+        (200, 199, (False, True, 20)),
+        (200, 200, (False, False, 20)),
+        (1000, 899, (True, True, 100)),
+        (1000, 900, (False, True, 100)),
+        (3000, 2700, (False, True, 300)),
+        (15, 13, (False, True, 2)),
+        (7, 5, (True, True, 1)),
+        (7, 6, (False, True, 1)),
     ):
-        c_ent, c_exit, c_res = enforce_exit_rate_reserve(max_rpm, used)
-        budget = _RISK.ProtectiveExitRateBudget(max_rpm=max_rpm)
-        assert c_res == budget.exit_reserve_rpm
-        for i in range(used):
-            budget.try_consume(float(i) * 0.001, is_exit=True)
-        b_ent = _RISK.ProtectiveExitRateBudget(max_rpm=max_rpm)
-        for i in range(used):
-            b_ent.try_consume(float(i) * 0.001, is_exit=True)
-        assert c_ent == b_ent.try_consume(10.0, is_exit=False)
-        assert c_exit == budget.try_consume(10.0, is_exit=True)
+        slots = enforce_exit_rate_reserve(max_rpm, used)
+        case = f"reserve {(max_rpm, used)}: {slots}, want {reserve_golden}"
+        _require(slots == reserve_golden, case)
+        _require(_reserve_invariants(slots, max_rpm, used), case)
         checked_cases += 1
 
     # 5. Non-noise min-trail parity with tier0_sota.engine when importable
@@ -384,9 +410,12 @@ def verify_runtime_parity_with_risk_and_engine() -> dict[str, Any]:
                 archetype=arch_names[arch_code],
                 cost_bps_per_side=Decimal("4.0"),
             )
-            assert Decimal(c_stop) / Decimal(_SCALE_TICKS) == spec["initial_stop_price"]
-            assert Decimal(c_cap_ppm) / Decimal(1_000_000) == spec["initial_max_loss_pct"]
-            assert Decimal(c_trail_ppm) / Decimal(1_000_000) == spec["non_noise_min_trail_pct"]
+            stop_price = Decimal(c_stop) / Decimal(_SCALE_TICKS)
+            cap_pct = Decimal(c_cap_ppm) / Decimal(1_000_000)
+            trail_pct = Decimal(c_trail_ppm) / Decimal(1_000_000)
+            _require(stop_price == spec["initial_stop_price"], f"engine.py stop: {stop_price}")
+            _require(cap_pct == spec["initial_max_loss_pct"], f"engine.py cap: {cap_pct}")
+            _require(trail_pct == spec["non_noise_min_trail_pct"], f"engine.py trail: {trail_pct}")
             checked_cases += 1
         engine_parity_checked = True
     except ModuleNotFoundError:

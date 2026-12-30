@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T16:35:25Z",
+        "measured_at": "2026-12-30T18:44:48Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6118,6 +6118,124 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_w12_live_client_timeout.py::test_live_clients_stalled_request_fails_"
                 "closed_without_retry_fake_session"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
+                "g_definitions[DailyDrawdownBreaker]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
+                "g_definitions[ProtectiveExitRateBudget]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
+                "g_definitions[_compute_capped_stop_ticks]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
+                "g_definitions[size_position_by_risk]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[br"
+                "eaker_node]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[bu"
+                "dget_node]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[de"
+                "fault_factory_lambda]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[do"
+                "cstring]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[me"
+                "thod_default]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[si"
+                "ze_node]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[st"
+                "op_kernel_node]"
+            ),
+            "tests/test_w12_real_risk_proofs.py::test_crosshair_contracts_call_the_live_kernel",
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_live_contracts_have_no_counte"
+                "rexample"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[ent"
+                "ries_use_exit_reserve]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[fus"
+                "e_unlatches]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[siz"
+                "e_rounds_up]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[sto"
+                "p_rounds_outward]"
+            ),
+            "tests/test_w12_real_risk_proofs.py::test_every_proof_rejects_sha256_drift",
+            "tests/test_w12_real_risk_proofs.py::test_formal_harness_contract",
+            "tests/test_w12_real_risk_proofs.py::test_live_risk_kernel_is_verified",
+            (
+                "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[entr"
+                "ies_use_exit_reserve]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[fuse"
+                "_unlatches]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[size"
+                "_rounds_up]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[stop"
+                "_rounds_outward]"
+            ),
+            "tests/test_w12_real_risk_proofs.py::test_proofs_are_enforced_under_python_optimize",
+            "tests/test_w12_real_risk_proofs.py::test_proofs_ignore_poisoned_sys_modules",
+            (
+                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[bp"
+                "s_zero]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[fu"
+                "se_one]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[fu"
+                "se_zero]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[pc"
+                "t_diverged]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[re"
+                "serve_over_1]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[re"
+                "serve_zero]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_refute_rejects_counterexamples_and_vacu"
+                "ous_constraints"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_size_kernel_rounds_at_decimal_context_p"
+                "recision"
             ),
             (
                 "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan"
@@ -10590,14 +10708,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
+            " --junitxml=.github/test-durations-delta.xml tests/test_w12_real_risk_proofs.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "47cc44a85a593843f968bc8f09f557fb1f742bef6e15cfff33b6e1ff9c02b4fb",
-        "delta_pairs_sha256": "b08abcc9a52e329c95b92126905bc186baa46d61c0614eeab9862ce523a69816",
+        "junit_xml_sha256": "969176c98a8b41d23a8d081644e9e749e40eaf34178b0c5ee02d87cfac642d52",
+        "delta_pairs_sha256": "8709715409f59a947bd9f3d8478fadae7080d835293e2f0c9710e3e5ce58e1ec",
     },
-    "pair_count": 10940,
-    "pairs_sha256": "9c5c2ba7a8f34e3164f6f0123e62471473391bcfd80b09a1eaf3d9f41479b572",
-    "provenance_sha256": "955cb1794da3294a51b599578b45e0da333de8c60c9cc8577c56d38703fbbddd",
+    "pair_count": 10974,
+    "pairs_sha256": "ca7556afc4c8a5a9d79c6d9c075ff049508f7948666cc378ca8a7d0d3e997f39",
+    "provenance_sha256": "64f5cf27cde76db6e56606d670c80de0ba2be38f8828e3c7f1b9ed1e03a000f8",
 }
 
 
