@@ -13,12 +13,16 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from evals import formal_risk_z3 as fz
@@ -117,11 +121,12 @@ MUTANTS = {
 }
 
 # uv's own diagnostics when it cannot reach the index; CrossHair never starts in these cases.
-# A bare "Failed to fetch" can come from any program, so the error line or its indented cause chain
-# must also name the package or the index.
+# A bare "Failed to fetch" can come from any program, so the error line or a `cause:` line directly
+# chained to it must also name the exact package or an index URL.
 UV_OFFLINE = re.compile(
-    r"^(?:error: |  × )Failed to (?:fetch|download)\b[^\n]*(?:\n [^\n]*)*?"
-    r"(?:crosshair[-_]tool|pypi\.org|files\.pythonhosted\.org|network was disabled)"
+    r"^(?:error: |  × )Failed to (?:fetch|download)\b[^\n]*(?:\n  cause: [^\n]*)*?"
+    r"(?:(?<![A-Za-z0-9_.-])crosshair[-_]tool(?![A-Za-z0-9_.-])"
+    r"|https://(?:pypi\.org|files\.pythonhosted\.org)/)"
     r"|^error: Network connectivity is disabled\b"
     r"|^error: No solution found when resolving tool dependencies\b[\s\S]*"
     r"^hint: Packages were unavailable because the network was disabled\.",
@@ -434,6 +439,101 @@ print(kernel_stop.call_count, engine._rk is risk)
     assert out == ["True True 0", "14 True", "True True 0", "28 True"]
 
 
+def test_overlapping_parity_runs_stay_on_the_verified_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One run must not restore `engine._rk` while another still needs the verified kernel."""
+    ch.verify_runtime_parity_with_risk_and_engine()  # import `engine` before patching it
+    from tier0_sota import engine
+
+    ambient, kernel_stop = engine._rk, ch._RISK.compute_capped_stop_price
+    lock, role = ch._ENGINE_RK_LOCK, threading.local()
+    first_inside, second_arrived, first_done = (threading.Event() for _ in range(3))
+
+    def gated_stop(*args: Any, **kwargs: Any) -> Decimal:
+        if "max_loss_pct" in kwargs:  # only `engine.py` passes it
+            arrived, proceed = (
+                (first_inside, second_arrived)
+                if role.name == "first"
+                else (second_arrived, first_done)
+            )
+            arrived.set()
+            assert proceed.wait(30)
+        return kernel_stop(*args, **kwargs)
+
+    class ObservedLock:
+        def __enter__(self) -> None:
+            if role.name == "second":
+                second_arrived.set()  # about to block, so the first run may finish
+            assert lock.acquire(timeout=30)
+
+        def __exit__(self, *_: object) -> None:
+            lock.release()
+
+    def parity(name: str) -> dict[str, Any]:
+        role.name = name
+        try:
+            return ch.verify_runtime_parity_with_risk_and_engine()
+        finally:
+            if name == "first":
+                first_done.set()
+
+    poison = Mock(wraps=ambient.compute_capped_stop_price)
+    monkeypatch.setattr(engine, "_rk", ambient)  # undo any leaked rebinding on teardown
+    monkeypatch.setattr(ambient, "compute_capped_stop_price", poison)
+    monkeypatch.setattr(ch._RISK, "compute_capped_stop_price", gated_stop)
+    monkeypatch.setattr(ch, "_ENGINE_RK_LOCK", ObservedLock())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(parity, "first")
+        assert first_inside.wait(30)
+        second = pool.submit(parity, "second")
+        reports = [run.result(timeout=60) for run in (first, second)]
+
+    assert [(rep["ok"], rep["engine_parity_checked"]) for rep in reports] == [(True, True)] * 2
+    assert poison.call_count == 0
+    assert engine._rk is ambient
+
+
+def test_cold_engine_import_rejects_a_mutated_reserve_fraction() -> None:
+    """`engine.py` copies the reserve fraction at import, so rebinding `_rk` cannot repair it."""
+    out = _cold_import("""
+import sys
+from decimal import Decimal
+from tier0_sota import risk
+risk.MIN_EXIT_RATE_RESERVE_FRACTION = Decimal("0.50")
+from evals import symbolic_risk_crosshair as ch
+assert "tier0_sota.engine" not in sys.modules
+try:
+    print(ch.verify_runtime_parity_with_risk_and_engine())
+except AssertionError as exc:
+    print(exc)
+from tier0_sota import engine
+print(engine._rk is risk)
+""")
+    drift = "engine.py ExecutionVenueProfile exit reserve: 0.50, want 0.10"
+    assert out == [drift, "True"]
+
+
+@pytest.mark.parametrize("holder", ["_AB", "EXECUTION_VENUE_PROFILES", "_PROFILES"])
+def test_engine_parity_rejects_one_drifted_venue_profile(
+    holder: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ch.verify_runtime_parity_with_risk_and_engine()
+    from tier0_sota import engine
+
+    drifted = replace(engine._AB, min_exit_reserve_fraction=Decimal("0.05"))
+    if holder == "EXECUTION_VENUE_PROFILES":
+        monkeypatch.setitem(engine.EXECUTION_VENUE_PROFILES, drifted.venue_id, drifted)
+    elif holder == "_PROFILES":
+        monkeypatch.setattr(engine, holder, (engine._IB, drifted), raising=False)
+    else:
+        monkeypatch.setattr(engine, holder, drifted)
+    ambient = engine._rk
+    with pytest.raises(AssertionError, match=rf"^engine\.py {holder} exit reserve: 0\.05, want"):
+        ch.verify_runtime_parity_with_risk_and_engine()
+    assert engine._rk is ambient
+
+
 def test_module_not_found_inside_engine_parity_propagates() -> None:
     out = _cold_import("""
 from unittest.mock import Mock
@@ -536,9 +636,25 @@ UVX_FAILURES = {
     "system_exit_fetch_prices": (1, "Failed to fetch prices\n", False),
     "error_fetch_prices": (1, "error: Failed to fetch prices\n", False),
     # An ambiguous cause-chain pattern would backtrack exponentially here.
-    "long_cause_chain": (1, "error: Failed to fetch prices\n" + "    cause: retry\n" * 40, False),
+    "long_cause_chain": (
+        1,
+        "error: Failed to fetch prices\n" + "  cause: retry\n" * 100_000,
+        False,
+    ),
     "index_named_mid_line": (1, "oops, error: Failed to fetch: https://pypi.org/simple/\n", False),
     "index_named_by_unrelated_line": (1, "error: Failed to fetch prices\nsee pypi.org\n", False),
+    "index_named_by_indented_line": (1, "error: Failed to fetch prices\n  see pypi.org\n", False),
+    "index_url_on_indented_line": (
+        1,
+        "error: Failed to fetch prices\n  see https://pypi.org/simple/crosshair-tool/\n",
+        False,
+    ),
+    "package_in_filename": (
+        1,
+        "error: Failed to download crosshair_tool_results.csv\n",
+        False,
+    ),
+    "prices_network_disabled": (1, "error: Failed to fetch prices: network was disabled\n", False),
     "hint_without_uv_error": (
         1,
         "hint: Packages were unavailable because the network was disabled.\n",
