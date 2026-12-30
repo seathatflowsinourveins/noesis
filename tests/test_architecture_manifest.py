@@ -1487,15 +1487,15 @@ def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> N
 
     carveout = res["active_loopback_docker_agpl_carveout"]
     assert carveout["repo"] == "grafana/grafana"
-    assert carveout["pinned_image_tag"] == "13.4.0"
+    assert carveout["pinned_image_tag"] == "13.4.1"
     assert carveout["spdx"] == "AGPL-3.0-only"
     compose_doc = yaml.safe_load(
         (REPO_ROOT / "docker" / "compose.sota.yml").read_text(encoding="utf-8")
     )
     services = compose_doc["services"]
     expected_grafana = (
-        "grafana/grafana:13.4.0"
-        "@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2"
+        "grafana/grafana:13.4.1"
+        "@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7"
     )
     expected_otel = (
         "otel/opentelemetry-collector-contrib:0.167.0"
