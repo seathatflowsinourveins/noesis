@@ -513,6 +513,34 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         'lane="live"' in (route.get("matchers") or []) for route in am_doc["route"]["routes"]
     )
 
+    # Always-firing dead-man's-switch heartbeat: default route only, never inhibited.
+    watchdogs = [
+        r for grp in rules_doc["groups"] for r in grp["rules"] if r.get("alert") == "Watchdog"
+    ]
+    assert len(watchdogs) == 1
+    watchdog = watchdogs[0]
+    assert watchdog["expr"] == "vector(1)"
+    assert watchdog["labels"] == {"severity": "none"}
+    assert "for" not in watchdog
+    assert "dead-man's-switch" in watchdog["annotations"]["summary"]
+    for phrase in ("Healthchecks.io", "docker/alertmanager.yml", "tier0-ntfy-local"):
+        assert phrase in watchdog["annotations"]["description"]
+    assert "chat_id" not in am_raw
+    assert am_doc["route"]["repeat_interval"] == "2h"
+    assert am_doc["inhibit_rules"]
+    watchdog_labels = {"alertname": "Watchdog", **watchdog["labels"]}
+    for matcher in (
+        *(m for rule in am_doc["inhibit_rules"] for m in rule["target_matchers"]),
+        *(m for route in am_doc["route"]["routes"] for m in route["matchers"]),
+    ):
+        parsed = re.fullmatch(r'(\w+)(=~|!~|!=|=)"(.*)"', matcher)
+        assert parsed is not None, matcher
+        name, op, value = parsed.groups()
+        actual = watchdog_labels.get(name, "")
+        equal = bool(re.fullmatch(value, actual)) if "~" in op else actual == value
+        matches = equal != op.startswith("!")
+        assert not matches, f"{matcher} must not match Watchdog"
+
 
 def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
     gr_dir = REPO_ROOT / "scripts" / "grand_reset"
