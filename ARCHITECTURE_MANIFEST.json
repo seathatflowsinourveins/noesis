@@ -1886,6 +1886,7 @@
     "tests/test_tv_publisher_previews.py",
     "tests/test_tv_publisher_step2.py",
     "tests/test_tv_publisher_tick.py",
+    "tests/test_w12_live_client_timeout.py",
     "tests/test_w12_repeated_sell_oversell.py",
     "tests/test_w38_omniroute_13key_framework_wiring.py",
     "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py",

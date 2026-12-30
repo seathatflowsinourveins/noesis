@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T16:52:33Z",
+        "measured_at": "2026-12-30T17:00:30Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6091,6 +6091,34 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "by_shape_parity"
             ),
             "tests/test_tv_publisher_integration.py::test_publisher_has_no_decision11_intake",
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_disables_"
+                "retries_and_binds_timeout"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[data-no-session]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[data-request-not-callable]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[trading-no-session]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_fails_"
+                "closed_without_session_request[trading-request-not-callable]"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_live_clients_silent_loopback_server_"
+                "times_out_within_10s"
+            ),
+            (
+                "tests/test_w12_live_client_timeout.py::test_live_clients_stalled_request_fails_"
+                "closed_without_retry_fake_session"
+            ),
             "tests/test_w12_repeated_sell_oversell.py::test_canceled_exit_leaves_only_its_remainder[0-True-ladder-LIVE]",
             "tests/test_w12_repeated_sell_oversell.py::test_canceled_exit_leaves_only_its_remainder[0-True-ladder-PAPER]",
             "tests/test_w12_repeated_sell_oversell.py::test_canceled_exit_leaves_only_its_remainder[0-True-replaced-LIVE]",
@@ -10617,15 +10645,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
+            " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_repeated_sell_oversell.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "41c7fac89fa35ce66becce91a745e669a6f05694d326076a81b87862645eb944",
-        "delta_pairs_sha256": "e4aa9b2dd42fbf19b5da7289b5851b0b7fd8a65703ba5b396f74e656c619fd0e",
+        "junit_xml_sha256": "2fe5646db7b29de493ae6f7816fe35245afd7b2b8b16a53fa0bb54b17cfaea7f",
+        "delta_pairs_sha256": "628071de3e651585ac7629de84a7a90152bfd4717e86c56be4eecf8a6cb56af3",
     },
-    "pair_count": 10989,
-    "pairs_sha256": "d8e79e01ca1a9ea6a361c15718fea2fc86610a18856cdbeba382cf3af6ebc829",
-    "provenance_sha256": "6e5d419aaa532427618d17a93b6a08db3cb8c88303f9347f0f0b1d4b8c666a93",
+    "pair_count": 10996,
+    "pairs_sha256": "45bb277247e478da43d4c0998404fd7b4ba28b4bfd057ee24c5f48b6ca224566",
+    "provenance_sha256": "96880bb5266daeed33b84629bde77616c099428586a80533beed9ff96d51aae5",
 }
 
 
