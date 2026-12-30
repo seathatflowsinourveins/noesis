@@ -365,6 +365,18 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     }
     assert "loki" not in disabled_plugins
     assert {"tempo", "grafana-pyroscope-datasource"}.issubset(disabled_plugins)
+    # Compose keeps the last value of a repeated key, so compare the effective mapping.
+    grafana_cfg = dict(item.split("=", 1) for item in grafana_env)
+    expected_grafana_cfg = {
+        "GF_SERVER_ROOT_URL": "https://${TIER0_TAILSCALE_HOST:-localhost}:3001",
+        "GF_SECURITY_ALLOW_EMBEDDING": "true",
+        "GF_SECURITY_CSRF_ALWAYS_CHECK": "true",
+        "GF_SECURITY_DISABLE_GRAVATAR": "true",
+        "GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED": "true",
+        "GF_EXPRESSIONS_ENABLED": "false",
+        "GF_METRICS_ENABLED": "false",
+    }
+    assert {key: grafana_cfg.get(key) for key in expected_grafana_cfg} == expected_grafana_cfg
 
     # Loopback-only host ports for unauthenticated local services (xerj/grafana/loki/ntfy/valkey).
     for local_svc in ("xerj", "grafana", "loki", "ntfy", "valkey"):
@@ -1749,6 +1761,17 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
         sync_mod._verify_mcp_config_parity(
             root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, drifted_pi
         )
+
+    # Parity alone passes when every config drops the xerj flags together, so they are pinned.
+    bare_xerj = json.loads((REPO_ROOT / ".mcp.json").read_text("utf-8"))
+    bare_xerj["mcpServers"]["xerj"]["args"] = ["mcp"]
+    with pytest.raises(ValueError, match=r"\.mcp\.json xerj entry must launch with args"):
+        sync_mod._verify_mcp_config_parity(
+            bare_xerj, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, pi_cfg
+        )
+    (tmp_path / "lane.mcp.json").write_text(json.dumps(bare_xerj), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"lane\.mcp\.json xerj entry must launch with args"):
+        sync_mod._load_lane_mcp_servers(tmp_path, "lane.mcp.json")
 
     drifted_opencode = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))
     env_sentinel = "_".join(["SUPER", "SECRET", "ENV", "VAL", "98765"])
