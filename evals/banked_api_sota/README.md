@@ -9,7 +9,7 @@ interactive OAuth seats. Fable is prohibited on every paid route.
 
 1. **Harness & PR Regression Evals (`promptfoo`):**
    Historical PR `/eval-builder` and trading-prompt adversarial regression suites on
-   `claude-opus-5-5`, `gpt-6.3-astra`, and `gemini-4-neon` (`scripts/run_promptfoo_live.py`).
+   `claude-opus-5-6`, `gpt-6.3-astra`, and `gemini-4-neon` (`scripts/run_promptfoo_live.py`).
 2. **Safety & Multi-Turn Trading Agent Evals (`inspect_ai`):**
    Risk-bypass (`risk.py` immutability), Item #111 lookahead-trap, and tool-boundary safety
    benchmarks (`evals/tier0_inspect_eval.py`, `evals/catalyst_research_eval.py`).
@@ -21,7 +21,7 @@ interactive OAuth seats. Fable is prohibited on every paid route.
    alert-after catalyst transcripts on Google banked credits.
 5. **DSPy Prompt & Rubric Calibration (`dspy`):**
    Offline calibration of review rubrics and catalyst classifiers on `gemini-4-hydrogen` and
-   `claude-sonnet-5-5` with disk cache disabled (`enable_disk_cache=False`) and Decimal spend
+   `claude-sonnet-5-6` with disk cache disabled (`enable_disk_cache=False`) and Decimal spend
    metering (`evals/dspy_self_reflect.py`).
 
 ## Non-Negotiable Fail-Closed Guardrails

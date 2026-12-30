@@ -57,7 +57,7 @@ from evals.prompt_cache_bank import (  # noqa: E402
     validate_provider_endpoint_url,
 )
 
-DEFAULT_DIRECT_MODEL = "anthropic/claude-opus-5-5"
+DEFAULT_DIRECT_MODEL = "anthropic/claude-opus-5-6"
 DEFAULT_DIRECT_API_BASE = DEFAULT_ANTHROPIC_API_BASE
 DEFAULT_GOOGLE_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_OMNIROUTE_API_BASE = f"{DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL}/v1"
@@ -75,7 +75,17 @@ OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER: Mapping[GenAiProvider, frozenset[str]] = 
     {
         "google": frozenset({"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"}),
         "openai": frozenset({"gpt-6.3-astra"}),
-        "anthropic": frozenset({"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}),
+        "anthropic": frozenset(
+            {
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
+                "claude-haiku-5-5",
+                # tier0_sota.catalyst_research passes its own Claude 5.5 IDs through this check.
+                # Drop these two when that module moves to 5.6.
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            }
+        ),
     }
 )
 _OMNIROUTE_WIRE_PREFIX_BY_PROVIDER: Mapping[GenAiProvider, str] = MappingProxyType(
@@ -430,7 +440,8 @@ def validate_frontier_model_and_tokens(
         if _LEGACY_MODEL_RE.match(canonical_model):
             raise ValueError(
                 f"Legacy model {model!r} is forbidden on Wave 38 frontier routes "
-                "(use Dec-2026 frontier models: gemini-4-*, gpt-6.3-astra, claude-*-5-5)"
+                "(use Dec-2026 frontier models: gemini-4-*, gpt-6.3-astra, claude-*-5-6, "
+                "claude-haiku-5-5)"
             )
         allowed = OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER[provider]
         if canonical_model not in allowed:
@@ -1777,7 +1788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default_model = (
             "gemini-4-hydrogen"
             if provider == "google"
-            else ("claude-opus-5-5" if provider == "anthropic" else "gpt-6.3-astra")
+            else ("claude-opus-5-6" if provider == "anthropic" else "gpt-6.3-astra")
         )
         raw_model = str(args.model).strip() or default_model
         normalized_model = raw_model.split("/", 1)[1] if "/" in raw_model else raw_model

@@ -220,6 +220,10 @@ def test_three_family_catalog_validates_plans_without_paid_lm_builders() -> None
     assert "gemini/gemini-4-neon" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
     assert "gemini/gemini-4-carbon" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
     assert "anthropic/claude-opus-5-5" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
+    # evals.dspy_self_reflect has the final say on these IDs, so it must admit every one.
+    for listed in OMNIROUTE_FRONTIER_PAID_KEY_MODELS:
+        cfg = resolve_omniroute_direct_config(model=listed, env=VALID_OMNIROUTE_ENV)
+        assert cfg.models == (listed,)
     assert (
         resolve_omniroute_model_min_tokens("gemini/gemini-4-neon")
         == GEMINI4_NEON_MIN_OUTPUT_TOKENS

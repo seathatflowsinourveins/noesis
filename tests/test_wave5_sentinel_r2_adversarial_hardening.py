@@ -243,11 +243,13 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
             "gemini/gemini-4-hydrogen",
             "https://generativelanguage.googleapis.com/v1beta",
         ),
-        (
+        pytest.param(
             "anthropic",
-            "claude-sonnet-5-5",
-            "anthropic/claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "anthropic/claude-sonnet-5-6",
             "https://api.anthropic.com",
+            # Keep the ID that .test_durations pins.
+            id="anthropic-claude-sonnet-5-5-anthropic/claude-sonnet-5-5-https://api.anthropic.com",
         ),
     ],
 )

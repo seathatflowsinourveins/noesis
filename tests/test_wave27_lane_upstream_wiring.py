@@ -342,7 +342,13 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
         assert scan_value_for_prohibited_patterns(
             {"model": retired}, prohibited=raw["prohibited_patterns"]
         )
-    for frontier in ("gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon", "gemini-embedding-2"):
+    for frontier in (
+        "gpt-6.3-astra",
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+        "gemini-4-neon",
+        "gemini-embedding-2",
+    ):
         assert (
             scan_value_for_prohibited_patterns(
                 {"model": frontier}, prohibited=raw["prohibited_patterns"]

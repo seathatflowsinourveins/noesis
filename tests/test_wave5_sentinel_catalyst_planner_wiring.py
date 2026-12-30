@@ -447,7 +447,7 @@ def test_p2_2_parallel_pytest_wrapper_reports_honest_renice_failure(tmp_path: Pa
                 "--provider",
                 "anthropic",
                 "--model",
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 "--daily-budget-usd",
                 "20.00",
             ],

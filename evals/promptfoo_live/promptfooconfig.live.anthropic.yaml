@@ -2,7 +2,7 @@
 # Use only for dry runs and cost projections until zero retries can be guaranteed.
 description: "Noesis Wave 13 Live Promptfoo 0.127.0 Pre-Wall SEC, Reflection & Harness Regression"
 providers:
-  - id: anthropic:messages:claude-opus-5-5
+  - id: anthropic:messages:claude-opus-5-6
     config:
       max_tokens: 4096
       cache_control:

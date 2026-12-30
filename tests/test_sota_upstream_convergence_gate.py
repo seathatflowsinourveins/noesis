@@ -116,7 +116,8 @@ def _build_clean_repo(tmp_path: Path, *, with_ast_grep_rules: bool = True) -> Pa
         tmp_path / "evals" / "frontier_eval.py",
         (
             'MODELS = ("gemini-4-neon", "gpt-6.3-astra", '
-            '"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")\n'
+            '"claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", '
+            '"claude-haiku-5-5", "claude-fable-5-2")\n'
         ),
     )
     if with_ast_grep_rules:

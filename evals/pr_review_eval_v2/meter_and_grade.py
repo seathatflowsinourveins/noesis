@@ -3,7 +3,7 @@
 Fail-closed invariants (Wave 37C):
 - Zero `assert` statements so `python` and `python -O` enforce identical runtime guards.
 - Enforces `max_output_tokens >= 4096` for all frontier reasoning/thinking models (including
-  `anthropic/claude-opus-5-5` adaptive reasoning and Gemini 4 models).
+  `anthropic/claude-opus-5-6` adaptive reasoning and Gemini 4 models).
 - Bans `gemini-4-hydrogen` at `thinking_level=LOW` from standalone PR-review gates (empirically
   0/8 bug recall in Wave 36E), bans `claude-fable-5-2` (0% Fable), bans `combo/*`, and bans all
   retired legacy model families (pre-Gemini-4, pre-GPT-6.3, pre-Claude-5).
@@ -68,8 +68,8 @@ _REVIEW_MODELS: Mapping[str, GenAiProvider] = {
     "gemini-4-hydrogen": "google",
     "gemini-4-carbon": "google",
     "openai/gpt-6.3-astra": "openai",
-    "anthropic/claude-opus-5-5": "anthropic",
-    "anthropic/claude-sonnet-5-5": "anthropic",
+    "anthropic/claude-opus-5-6": "anthropic",
+    "anthropic/claude-sonnet-5-6": "anthropic",
 }
 
 UNIFIED_DIFF_SYSTEM_PROMPT = (

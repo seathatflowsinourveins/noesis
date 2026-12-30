@@ -328,11 +328,14 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     assert sg_hits == {rel for rel, (_, bad) in sg_cases.items() if bad}
 
 
-def test_dspy_reflection_module_and_dagster_definitions() -> None:
+def test_dspy_reflection_module_and_dagster_definitions(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import dspy
     from dagster import AssetsDefinition
     from evals.dspy_self_reflect import (
         build_gepa_reflection_optimizer,
+        main,
         philosophy_gepa_feedback_metric,
         verify_dspy_reflection_module,
     )
@@ -344,7 +347,10 @@ def test_dspy_reflection_module_and_dagster_definitions() -> None:
     assert dspy_rep["metric_score"] == 1.0
     assert dspy_rep["gepa_available"] is True
     assert dspy_rep["direct_api_base"] == "https://api.anthropic.com"
-    assert dspy_rep["direct_model"] == "anthropic/claude-opus-5-5"
+    assert dspy_rep["direct_model"] == "anthropic/claude-opus-5-6"
+    # The CLI names its own Anthropic default, so hold it to the module default.
+    assert main(["--provider", "anthropic", "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["direct_model"] == dspy_rep["direct_model"]
 
     gepa_opt = build_gepa_reflection_optimizer(max_metric_calls=4)
     assert isinstance(gepa_opt, dspy.GEPA)

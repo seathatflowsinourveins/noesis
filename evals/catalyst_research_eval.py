@@ -566,7 +566,7 @@ def _require_non_blank_str_field(mapping: Mapping[str, Any], key: str, *, idx: i
 def build_cached_sec_catalyst_rubric_batch(
     filings: Sequence[Any],
     *,
-    anthropic_model: str = "claude-opus-5-5",
+    anthropic_model: str = "claude-opus-5-6",
     openai_model: str = "gpt-6.3-astra",
     anthropic_ttl: Literal["1h", "5m"] = "1h",
     openai_retention: Literal["24h", "in_memory"] = "24h",

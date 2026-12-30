@@ -963,7 +963,7 @@ def test_no_request_is_sent_when_the_monthly_cap_is_reached(
     funded_google_pool: Any, wire: Wire, tmp_path: Path
 ) -> None:
     for provider, model in (
-        ("anthropic", "claude-opus-5-5"),
+        ("anthropic", "claude-opus-5-6"),
         ("openai", "gpt-6.3-astra"),
         ("anthropic", "claude-fable-5-2"),
         ("google", MODEL),
