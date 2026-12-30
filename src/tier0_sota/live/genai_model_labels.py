@@ -34,10 +34,12 @@ CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyT
                 "claude-opus-4-7-20260416",
                 "claude-opus-4-8",
                 "claude-opus-5-5",
+                "claude-opus-5-6",
                 "claude-sonnet-4-5",
                 "claude-sonnet-4-5-20250929",
                 "claude-sonnet-4-6",
                 "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
             }
         ),
         "google": frozenset(

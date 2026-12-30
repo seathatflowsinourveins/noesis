@@ -340,9 +340,9 @@ def test_mode_b_base_anchor_under_ten_shard_ci(tmp_path: Path, anchor_shards: in
 @pytest.mark.parametrize(
     "recipe,model",
     [
-        ("review-claude", "claude-opus-5-5"),
+        ("review-claude", "claude-opus-5-6"),
         ("review-codex-diff", None),
-        ("review-eval-builder", "claude-opus-5-5"),
+        ("review-eval-builder", "claude-opus-5-6"),
     ],
 )
 def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: str | None) -> None:
@@ -396,7 +396,7 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
         return
     if model:
         assert argv[argv.index("--model") + 1] == model
-        assert argv[argv.index("--effort") + 1] == "medium"
+        assert argv[argv.index("--effort") + 1] == "xhigh"
         assert argv[argv.index("--tools") + 1] == ""
         assert json.loads(argv[argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
         assert {"--strict-mcp-config", "--no-session-persistence", "-p"} <= set(argv)

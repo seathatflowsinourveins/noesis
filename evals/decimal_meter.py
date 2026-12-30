@@ -230,6 +230,15 @@ _ANTH_OPUS_55 = _anth_pricing(
     batch_cache_read_1m="0.10",
     cache_read_multiplier="0.05",
 )
+# https://platform.claude.com/docs/en/about-claude/pricing (2026-12-30).
+# Opus 5.6 and Sonnet 5.6 rates match 5.5, including 0.05x cache reads ($0.20 / $0.10).
+_ANTH_OPUS_56 = _anth_pricing(
+    "4.00",
+    "20.00",
+    max_input_tokens=1_000_000,
+    batch_cache_read_1m="0.10",
+    cache_read_multiplier="0.05",
+)
 _ANTH_SONNET_45 = _anth_pricing(
     "3.00", "15.00", max_input_tokens=200_000, batch_cache_read_1m="0.15"
 )
@@ -237,6 +246,13 @@ _ANTH_SONNET_1M = _anth_pricing(
     "3.00", "15.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.15"
 )
 _ANTH_SONNET_55 = _anth_pricing(
+    "2.00",
+    "10.00",
+    max_input_tokens=1_000_000,
+    batch_cache_read_1m="0.05",
+    cache_read_multiplier="0.05",
+)
+_ANTH_SONNET_56 = _anth_pricing(
     "2.00",
     "10.00",
     max_input_tokens=1_000_000,
@@ -262,10 +278,12 @@ DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyTyp
         "claude-opus-4-7-20260416": _ANTH_OPUS_1M,
         "claude-opus-4-8": _ANTH_OPUS_1M,
         "claude-opus-5-5": _ANTH_OPUS_55,
+        "claude-opus-5-6": _ANTH_OPUS_56,
         "claude-sonnet-4-5": _ANTH_SONNET_45,
         "claude-sonnet-4-5-20250929": _ANTH_SONNET_45,
         "claude-sonnet-4-6": _ANTH_SONNET_1M,
         "claude-sonnet-5-5": _ANTH_SONNET_55,
+        "claude-sonnet-5-6": _ANTH_SONNET_56,
         "claude-haiku-4-5": _ANTH_HAIKU_45,
         "claude-haiku-4-5-20251001": _ANTH_HAIKU_45,
         "claude-haiku-5-5": _ANTH_HAIKU_55,
