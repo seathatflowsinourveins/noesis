@@ -1370,7 +1370,30 @@ def validate_clean_sota_harness(
     )
     if overlap := sorted(watched_slugs & settled_slugs):
         raise ValueError(f"Unadmitted watch candidates overlap admitted/active winners: {overlap}")
-    watch_statuses = {"earned_trigger_watch", "not_applicable_no_owned_rust"}
+    admitted_statuses: frozenset[str] = frozenset(
+        {
+            "admitted_cli",
+            "admitted_dev_dependency",
+            "admitted_isolated_uvx_cli",
+            "admitted_loopback_docker_carveout",
+            "admitted_off_repo_paper_plugin",
+            "admitted_offline_cli",
+            "admitted_profile_gated",
+            "admitted_readonly_sql_scratchpad",
+            "admitted_test_reports_group",
+            "admitted_user_oauth_connector",
+            "graduated",
+        }
+    )
+    watch_statuses: frozenset[str] = frozenset(
+        {
+            "earned_trigger_watch",
+            "not_applicable_no_owned_rust",
+            "reference_only_defer",
+            "reference_only_watch",
+        }
+    )
+    retired_statuses: frozenset[str] = frozenset({"retired_superseded"})
     for layer_key, layer_doc in frontier.items():
         layer_watched = layer_slugs[layer_key, watch_key]
         layer_admitted = layer_slugs[layer_key, admitted_key]
@@ -1382,11 +1405,9 @@ def validate_clean_sota_harness(
             )
         for cand in layer_doc.get("candidates", []):
             slug = _ref_slug(cand, f"SOTA_STARRED {layer_key}.candidates")
-            status = str(cand.get("status", "")).strip().lower()
-            is_admitted = status.startswith(("admitted", "graduated"))
-            is_watch = status in watch_statuses or status.startswith("reference_only")
-            is_retired = status == "retired_superseded"
-            if is_admitted:
+            raw_status = cand.get("status")
+            status = raw_status.lower() if isinstance(raw_status, str) else ""
+            if status in admitted_statuses:
                 if slug in watched_slugs:
                     raise ValueError(
                         f"Unadmitted watch candidate {slug!r} has admitted/graduated status "
@@ -1397,7 +1418,7 @@ def validate_clean_sota_harness(
                         f"Candidate {slug!r} has admitted/graduated status {status!r} but is "
                         f"missing from SOTA_STARRED {layer_key}.{admitted_key}"
                     )
-            elif is_watch:
+            elif status in watch_statuses:
                 if slug in admitted_slugs:
                     raise ValueError(
                         f"Candidate {slug!r} has watch status {status!r} but appears in "
@@ -1408,7 +1429,7 @@ def validate_clean_sota_harness(
                         f"Candidate {slug!r} has watch status {status!r} but is missing from "
                         f"SOTA_STARRED {layer_key}.{watch_key}"
                     )
-            elif is_retired:
+            elif status in retired_statuses:
                 if slug in watched_slugs or slug in admitted_slugs:
                     raise ValueError(
                         f"Retired candidate {slug!r} must not appear in {watch_key} or "
@@ -1417,7 +1438,7 @@ def validate_clean_sota_harness(
             else:
                 raise ValueError(
                     f"SOTA_STARRED {layer_key}.candidates entry {slug!r} has unrecognized "
-                    f"status {status!r}"
+                    f"status {raw_status!r}"
                 )
 
     for layer_key, layer_doc in active.items():

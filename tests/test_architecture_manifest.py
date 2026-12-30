@@ -1374,14 +1374,38 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         _validate_docs(docs)
 
     docs = _load_firewall_docs()
+    docs["starred"][frontier_key]["L12"]["unadmitted_watch_candidates"].remove(
+        "evidentlyai/evidently"
+    )
+    docs["starred"][frontier_key]["L12"]["graduated_or_admitted_entries"].append(
+        "evidentlyai/evidently"
+    )
+    [evidently] = [
+        c
+        for c in docs["starred"][frontier_key]["L12"]["candidates"]
+        if c["slug"] == "evidentlyai/evidently"
+    ]
+    evidently["status"] = "admittedly_unknown"
+    with pytest.raises(ValueError, match=r"unrecognized status 'admittedly_unknown'"):
+        _validate_docs(docs)
+
+    docs = _load_firewall_docs()
     [tabicl] = [
         c
         for c in docs["starred"][frontier_key]["L12"]["candidates"]
         if c["slug"] == "soda-inria/tabicl"
     ]
-    tabicl["status"] = "mystery_status"
-    with pytest.raises(ValueError, match=r"unrecognized status 'mystery_status'"):
-        _validate_docs(docs)
+    for bad_status in (
+        "mystery_status",
+        "admittedly_unknown",
+        "admitted_library",
+        " ADMITTED_cli",
+        "graduated_fake",
+        "reference_only_fake",
+    ):
+        tabicl["status"] = bad_status
+        with pytest.raises(ValueError, match=rf"unrecognized status {bad_status!r}"):
+            _validate_docs(docs)
 
     # An unadmitted watch candidate must not also be admitted, graduated or an active winner.
     watched = "treeverse/lakeFS"
@@ -1395,7 +1419,7 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
             _validate_docs(docs)
     docs = _load_firewall_docs()
     [cand] = [c for c in docs["starred"][frontier_key]["L11"]["candidates"] if c["slug"] == watched]
-    for status in ("admitted_library", "Graduated", " ADMITTED_cli"):
+    for status in ("graduated", "Graduated", "ADMITTED_cli"):
         cand["status"] = status
         with pytest.raises(ValueError, match=r"'treeverse/lakefs' has admitted/graduated status"):
             _validate_docs(docs)
@@ -1523,6 +1547,10 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         "minio/minio.github.io",
         "minio/minio.git-tools",
         "minio/minio.git.tools",
+        "minio/minio..tools",
+        "minio/minio.git..tools",
+        "peernagy/LOBS5.client",
+        "other/LOBS5.client",
     ):
         value, feedback = score(tool)
         assert value > 0 and "REJECTED" not in feedback, tool
@@ -1531,10 +1559,15 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         "yfinance.download",
         "openbb.yfinance",
         "LOBS5",
+        "LOBS5.",
+        "peernagy/LOBS5",
+        "peernagy/LOBS5.git",
         "minio/minio",
         "minio/minio.",
+        "minio/minio..",
         "minio/minio.git",
         "minio/minio.git.",
+        "minio/minio.git..",
         "https://github.com/minio/minio.git",
         "https://github.com/minio/minio.git@main",
         "microsoft/autogen",
