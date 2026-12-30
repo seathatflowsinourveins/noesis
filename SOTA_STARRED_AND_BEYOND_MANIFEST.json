@@ -13,6 +13,7 @@
   "quality_maintenance_firewall": [
     {
       "repo": "peernagy/LOBS5",
+      "distributions": [],
       "spdx": "MIT",
       "category": "stale",
       "decision": "excluded",
@@ -29,6 +30,9 @@
     },
     {
       "repo": "pineforge-4pass/pineforge-codegen-oss",
+      "distributions": [
+        "pineforge-codegen"
+      ],
       "spdx": "PineForge-Source-License-1.2",
       "category": "low_adoption",
       "decision": "excluded",
@@ -41,6 +45,7 @@
     },
     {
       "repo": "minio/minio",
+      "distributions": [],
       "spdx": "AGPL-3.0",
       "category": "archived",
       "decision": "excluded",
@@ -53,6 +58,9 @@
     },
     {
       "repo": "tensorzero/tensorzero",
+      "distributions": [
+        "tensorzero"
+      ],
       "spdx": "Apache-2.0",
       "category": "archived",
       "decision": "excluded",
@@ -65,7 +73,18 @@
     },
     {
       "repo": "microsoft/autogen",
-      "spdx": "CC-BY-4.0",
+      "distributions": [
+        "agbench",
+        "autogen-agentchat",
+        "autogen-core",
+        "autogen-ext",
+        "autogenstudio",
+        "autogen-test-utils",
+        "magentic-one-cli",
+        "pyautogen"
+      ],
+      "spdx": "MIT",
+      "repo_license_detected": "CC-BY-4.0",
       "category": "archived",
       "decision": "excluded",
       "stars": 62040,
@@ -73,11 +92,23 @@
       "latest_release": "python-v0.7.5",
       "archived": true,
       "audit_date": "2026-12-30",
-      "reason": "Archived upstream (isArchived=true)."
+      "reason": "Archived upstream (isArchived=true). The code is MIT (LICENSE-CODE) and the docs are CC-BY-4.0 (LICENSE, which GitHub detects). Both are noted for provenance only.",
+      "verification_sources": [
+        "https://github.com/microsoft/autogen/blob/8390985108cb1e3881f5f7297765758d8ad2540c/README.md#L228-L231",
+        "https://github.com/microsoft/autogen/blob/8390985108cb1e3881f5f7297765758d8ad2540c/LICENSE-CODE"
+      ]
     },
     {
       "repo": "daytonaio/daytona",
-      "spdx": "NONE",
+      "distributions": [
+        "daytona",
+        "daytona-api-client",
+        "daytona-api-client-async",
+        "daytona-toolbox-api-client",
+        "daytona-toolbox-api-client-async"
+      ],
+      "spdx": "AGPL-3.0",
+      "repo_license_detected": "NONE",
       "category": "archived",
       "decision": "excluded",
       "stars": 71030,
@@ -85,10 +116,14 @@
       "latest_release": "v0.190.0",
       "archived": true,
       "audit_date": "2026-12-30",
-      "reason": "Archived upstream (isArchived=true). GitHub reports spdx=NONE, noted for provenance only."
+      "reason": "Archived upstream (isArchived=true). Release v0.190.0 is AGPL-3.0. The current tree has no LICENSE file, so GitHub detects none. Both are noted for provenance only.",
+      "verification_sources": [
+        "https://github.com/daytonaio/daytona/blob/v0.190.0/LICENSE"
+      ]
     },
     {
       "repo": "slsa-framework/slsa-github-generator",
+      "distributions": [],
       "spdx": "Apache-2.0",
       "category": "archived",
       "decision": "excluded",
@@ -101,6 +136,7 @@
     },
     {
       "repo": "slsa-framework/slsa-verifier",
+      "distributions": [],
       "spdx": "Apache-2.0",
       "category": "archived",
       "decision": "excluded",
@@ -113,6 +149,9 @@
     },
     {
       "repo": "AnalyzerREST/python-tradingview-ta",
+      "distributions": [
+        "tradingview-ta"
+      ],
       "spdx": "MIT",
       "category": "archived",
       "decision": "excluded",
@@ -709,6 +748,10 @@
         },
         {
           "slug": "treeverse/lakeFS",
+          "distributions": [
+            "lakefs",
+            "lakefs-sdk"
+          ],
           "spdx": "BUSL-1.1",
           "status": "earned_trigger_watch",
           "trigger": "object-store branch/merge versioning; evaluate against DuckLake on Delete-to-Add",
@@ -815,6 +858,9 @@
         },
         {
           "slug": "PriorLabs/TabPFN",
+          "distributions": [
+            "tabpfn"
+          ],
           "spdx": "Apache-2.0",
           "spdx_note": "Apache-2.0 covers the code. The pretrained weights v2.5, v2.6, v3, v3.5 and v3.5-Fast have separate non-commercial terms. Noted for provenance only.",
           "status": "earned_trigger_watch",
@@ -831,6 +877,9 @@
         },
         {
           "slug": "NX-AI/tirex",
+          "distributions": [
+            "tirex-ts"
+          ],
           "spdx": "NOASSERTION",
           "spdx_note": "Custom research license: NXAI Community License Agreement with additional commercial terms. Noted for provenance only.",
           "status": "earned_trigger_watch",
@@ -1023,6 +1072,9 @@
         },
         {
           "slug": "restatedev/restate",
+          "distributions": [
+            "restate-sdk"
+          ],
           "spdx": "BUSL-1.1",
           "status": "earned_trigger_watch",
           "trigger": "durable execution engine; evaluate against DBOS and Temporal on Delete-to-Add",
@@ -1038,6 +1090,10 @@
         {
           "slug": "Arize-ai/phoenix",
           "alias": "arize-phoenix",
+          "distributions": [
+            "arize-phoenix",
+            "arize-phoenix-evals"
+          ],
           "spdx": "Elastic-2.0",
           "status": "earned_trigger_watch",
           "trigger": "OTel LLM tracing and evals; evaluate against MLflow 3.19.0 on Delete-to-Add",
@@ -1523,6 +1579,9 @@
         },
         {
           "slug": "semgrep/semgrep",
+          "distributions": [
+            "semgrep"
+          ],
           "spdx": "LGPL-2.1-or-later",
           "spdx_note": "The CLI declares LGPL-2.1-or-later and the OCaml package LGPL-2.1-only. The separate rules repository uses Semgrep Rules License v1.0. Noted for provenance only.",
           "status": "earned_trigger_watch",

@@ -26,11 +26,40 @@ QUALITY_FIREWALL_REPOS = {
     "pineforge-4pass/pineforge-codegen-oss": "PineForge-Source-License-1.2",
     "minio/minio": "AGPL-3.0",
     "tensorzero/tensorzero": "Apache-2.0",
-    "microsoft/autogen": "CC-BY-4.0",
-    "daytonaio/daytona": "NONE",
+    "microsoft/autogen": "MIT",
+    "daytonaio/daytona": "AGPL-3.0",
     "slsa-framework/slsa-github-generator": "Apache-2.0",
     "slsa-framework/slsa-verifier": "Apache-2.0",
     "AnalyzerREST/python-tradingview-ta": "MIT",
+}
+# What GitHub detects on the repo, where that differs from the license of the code or release.
+DETECTED_REPO_LICENSES = {"microsoft/autogen": "CC-BY-4.0", "daytonaio/daytona": "NONE"}
+# Package names blocked with each repo. minio/minio blocks none: PyPI `minio` is minio/minio-py.
+QUALITY_FIREWALL_DISTRIBUTIONS = {
+    "peernagy/LOBS5": [],
+    "pineforge-4pass/pineforge-codegen-oss": ["pineforge-codegen"],
+    "minio/minio": [],
+    "tensorzero/tensorzero": ["tensorzero"],
+    "microsoft/autogen": [
+        "agbench",
+        "autogen-agentchat",
+        "autogen-core",
+        "autogen-ext",
+        "autogenstudio",
+        "autogen-test-utils",
+        "magentic-one-cli",
+        "pyautogen",
+    ],
+    "daytonaio/daytona": [
+        "daytona",
+        "daytona-api-client",
+        "daytona-api-client-async",
+        "daytona-toolbox-api-client",
+        "daytona-toolbox-api-client-async",
+    ],
+    "slsa-framework/slsa-github-generator": [],
+    "slsa-framework/slsa-verifier": [],
+    "AnalyzerREST/python-tradingview-ta": ["tradingview-ta"],
 }
 # Formerly excluded for license alone, now frontier watches judged on technical merit.
 UNBLOCKED_WATCH_REPOS = {
@@ -148,21 +177,37 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
         assert isinstance(firewall, list)
         assert len(firewall) == len(QUALITY_FIREWALL_REPOS) == 9
         assert {e["repo"]: e[license_key] for e in firewall} == QUALITY_FIREWALL_REPOS
-
-    def tail(slug: str) -> str:
-        return slug.rsplit("/", 1)[-1].lower()
+        assert {e["repo"]: e["distributions"] for e in firewall} == QUALITY_FIREWALL_DISTRIBUTIONS
+        assert {
+            e["repo"]: e["repo_license_detected"] for e in firewall if "repo_license_detected" in e
+        } == DETECTED_REPO_LICENSES
+    sources = {
+        e["repo"]: " ".join(e.get("verification_sources", []))
+        for e in starred["quality_maintenance_firewall"]
+    }
+    assert "/README.md#L228-L231" in sources["microsoft/autogen"]
+    assert "/LICENSE-CODE" in sources["microsoft/autogen"]
+    assert "/blob/v0.190.0/LICENSE" in sources["daytonaio/daytona"]
 
     winners_and_watches = {
-        tail(winner)
+        str(name).split(" ", 1)[0].lower()
         for layers in (upstream_layers, starred["active_winners_by_layer"])
         for layer in layers.values()
-        for winner in layer["winners"]
+        for name in (*layer["winners"], *layer.get("watches", []))
     } | {
-        tail(cand["slug"])
+        str(name).lower()
         for layer in starred["earned_trigger_frontier_l11_to_l15"].values()
-        for cand in layer["candidates"]
+        for name in (
+            *(cand["slug"] for cand in layer["candidates"]),
+            *layer["unadmitted_watch_candidates"],
+            *layer["graduated_or_admitted_entries"],
+        )
     }
-    assert winners_and_watches.isdisjoint(tail(repo) for repo in QUALITY_FIREWALL_REPOS)
+    assert winners_and_watches.isdisjoint(
+        name.lower()
+        for repo, packages in QUALITY_FIREWALL_DISTRIBUTIONS.items()
+        for name in (repo, *packages)
+    )
 
     for banned_loc_key in (
         "loc_enforcement",
@@ -1173,30 +1218,83 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     manifest = _load_manifest()
     assert manifest.get("clean_sota_harness") == rep
 
-    # Negative controls: edit the first quality entry (peernagy/LOBS5) and expect a rejection.
     upstream_text = (REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8")
     starred_text = (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+
+    def lock(*names: str) -> str:
+        return "".join(f'[[package]]\nname = "{name}"\n' for name in names)
+
+    # PyPI `minio` is the active minio/minio-py client, so archived minio/minio must not block it.
+    upstream_doc = tomllib.loads(upstream_text)
+    upstream_doc["layers"]["L1"]["winners"].append("minio")
+    upstream_doc["layers"]["L11"]["watches"].append("minio/minio-py")
+    assert (
+        validate_clean_sota_harness(REPO_ROOT, upstream=upstream_doc, uv_lock_text=lock("minio"))
+        == rep
+    )
+
+    # Negative controls: every edit below must be rejected on its own.
     shutil.copy(REPO_ROOT / "pyproject.toml", tmp_path)
-    minio_lock = '[[package]]\nname = "minio"\n'
-    for match, edit_both, edit_upstream, lock_text in (
-        (r"Quality firewall drift .*\['a/b', 'peernagy/LOBS5'\]", {}, {"repo": "a/b"}, ""),
-        (r"Quality firewall drift .*\['peernagy/LOBS5'\]", {}, {"stars": 37}, ""),
-        (r"Layer L0 winner 'just' is banned or firewalled", {"repo": "casey/just"}, {}, ""),
-        (r"frontier L11 includes firewalled 'treeverse/l", {"repo": "treeverse/lakeFS"}, {}, ""),
-        (r"Banned or firewalled packages present in uv\.lock: \['minio'\]", {}, {}, minio_lock),
+
+    def assert_rejected(match: str, upstream: dict, starred: dict, lock_text: str = "") -> None:
+        (tmp_path / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").write_text(json.dumps(starred))
+        with pytest.raises(ValueError, match=match):
+            validate_clean_sota_harness(
+                tmp_path,
+                upstream=upstream,
+                uv_lock_text=lock_text,
+                risk_sha=EXPECTED_RISK_SHA256,
+            )
+
+    # Edits to the first quality entry (peernagy/LOBS5), in both files or in upstream-map only.
+    lobs5_drift = r"Quality firewall drift .*\['peernagy/LOBS5'\]"
+    for match, edit_both, edit_upstream in (
+        (r"Quality firewall drift .*\['a/b', 'peernagy/LOBS5'\]", {}, {"repo": "a/b"}),
+        (lobs5_drift, {}, {"stars": 37}),
+        (lobs5_drift, {}, {"distributions": ["lobs5"]}),
+        (lobs5_drift, {}, {"repo_license_detected": "NONE"}),
+        (r"'peernagy/LOBS5' must list its `distributions`", {"distributions": None}, {}),
+        (r"'peernagy/LOBS5' must list its `distributions`", {"distributions": "lobs5"}, {}),
+        (r"Layer L0 winner 'just' is banned or firewalled", {"distributions": ["just"]}, {}),
+        (r"Layer L1 winner 'duckdb/ducklake' is banned", {"repo": "duckdb/ducklake"}, {}),
+        (r"active L3 includes firewalled 'nkaz001/hftb", {"repo": "nkaz001/hftbacktest"}, {}),
+        (r"active L10 includes firewalled 'finos/persp", {"repo": "finos/perspective"}, {}),
     ):
         upstream_doc, starred_doc = tomllib.loads(upstream_text), json.loads(starred_text)
         for doc in (upstream_doc["rules"], starred_doc):
             doc["quality_maintenance_firewall"][0] |= edit_both
         upstream_doc["rules"]["quality_maintenance_firewall"][0] |= edit_upstream
-        (tmp_path / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").write_text(json.dumps(starred_doc))
-        with pytest.raises(ValueError, match=match):
-            validate_clean_sota_harness(
-                tmp_path,
-                upstream=upstream_doc,
-                uv_lock_text=lock_text,
-                risk_sha=EXPECTED_RISK_SHA256,
-            )
+        assert_rejected(match, upstream_doc, starred_doc)
+
+    # An archived repo added to any watch or admission list, however the entry spells it.
+    frontier = "earned_trigger_frontier_l11_to_l15"
+    for where, entries in (
+        ("Layer L11 watch", lambda up, _: up["layers"]["L11"]["watches"]),
+        (
+            "L14 includes firewalled",
+            lambda _, st: st[frontier]["L14"]["unadmitted_watch_candidates"],
+        ),
+        (
+            "L15 includes firewalled",
+            lambda _, st: st[frontier]["L15"]["graduated_or_admitted_entries"],
+        ),
+    ):
+        for name in ("minio/minio", "MinIO/minio (archived)", "https://github.com/minio/minio"):
+            upstream_doc, starred_doc = tomllib.loads(upstream_text), json.loads(starred_text)
+            entries(upstream_doc, starred_doc).append(name)
+            assert_rejected(rf"{where} {re.escape(repr(name))}", upstream_doc, starred_doc)
+    upstream_doc, starred_doc = tomllib.loads(upstream_text), json.loads(starred_text)
+    starred_doc[frontier]["L13"]["candidates"].append({"slug": "minio/minio"})
+    assert_rejected(r"L13 includes firewalled 'minio/minio'", upstream_doc, starred_doc)
+
+    # A lockfile that holds every blocked package, and `minio`, reports all but `minio`.
+    blocked = sorted(name for names in QUALITY_FIREWALL_DISTRIBUTIONS.values() for name in names)
+    assert_rejected(
+        rf"packages present in uv\.lock: {re.escape(str(blocked))}$",
+        tomllib.loads(upstream_text),
+        json.loads(starred_text),
+        lock("minio", *blocked),
+    )
 
 
 def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
@@ -1301,15 +1399,6 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         "MPL-2.0",
         "NCSA",
     }
-    weak_copyleft_tokens = {
-        "LGPL-2.1-only",
-        "LGPL-3.0-only",
-        "LGPL-3.0-or-later",
-    }
-    # Standalone loopback-only unmodified Docker observability services (ADR-0027)
-    loopback_docker_agpl_slugs = {"grafana/loki", "grafana/tempo", "grafana/pyroscope"}
-    # Reference-only GPL watch never admitted into pyproject.toml / uv.lock
-    reference_only_gpl_slugs = {"cvxgrp/cvxportfolio"}
 
     frontier_cands = [
         cand
@@ -1382,52 +1471,53 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert "change-handoff" in str(orca_skills_entry["reason"])
     assert "repository-review" in str(orca_skills_entry["reason"])
     assert "89 SPDX" in str(coverage["frontier_candidates_spdx_backfilled"])
-    # Controls that must still be rejected, appended to the real candidates.
-    controls = [
-        {"slug": "control/empty-spdx", "status": "earned_trigger_watch", "spdx": ""},
-        {"slug": "control/no-note", "status": "earned_trigger_watch", "spdx": "NOASSERTION"},
+
+    def recorded(value: object) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    def lacks_license_record(cand: dict) -> bool:
+        """License terms never disqualify a candidate, but they must be written down."""
+        spdx = cand.get("spdx")
+        if not recorded(spdx):
+            return True
+        tokens = re.findall(r"[\w.+-]+", str(spdx).upper())
+        return "NOASSERTION" in tokens and not recorded(cand.get("spdx_note"))
+
+    # Promoted candidates pass whatever their license, as long as it is recorded.
+    promoted = [
         {"slug": "control/admitted-busl", "status": "admitted_cli", "spdx": "BUSL-1.1"},
         {"slug": "control/graduated-elastic", "status": "graduated", "spdx": "Elastic-2.0"},
     ]
-    policy_violations: list[tuple[str, str, str]] = []
-    for cand in (*frontier_cands, *controls):
-        if cand is hosted:
-            continue
-        slug = str(cand.get("slug", ""))
-        status = str(cand.get("status", ""))
-        spdx = str(cand.get("spdx", "")).strip()
-        tokens = [t.strip() for t in re.split(r"\s+(?:OR|AND)\s+", spdx)] if spdx else []
-        if not tokens:
-            policy_violations.append((slug, status, spdx))
-            continue
-        if status == "admitted_loopback_docker_carveout" and slug in loopback_docker_agpl_slugs:
-            allowed = permissive_osi_tokens | {"AGPL-3.0-only"}
-        elif status.startswith(("admitted", "graduated")):
-            allowed = permissive_osi_tokens
-        elif status == "earned_trigger_watch":
-            # Transparency only: any recorded license passes, but NOASSERTION needs a note.
-            if "NOASSERTION" in tokens and not str(cand.get("spdx_note", "")).strip():
-                policy_violations.append((slug, status, spdx))
-            continue
-        elif status.startswith("reference_only"):
-            allowed = permissive_osi_tokens | weak_copyleft_tokens
-            if slug in reference_only_gpl_slugs:
-                allowed = allowed | {"GPL-3.0-or-later"}
-        else:
-            allowed = permissive_osi_tokens
-        if any(tok not in allowed for tok in tokens):
-            policy_violations.append((slug, status, spdx))
-    assert [slug for slug, _, _ in policy_violations] == [c["slug"] for c in controls], (
-        f"Frontier SPDX/copyleft policy violations: {policy_violations}"
+    unrecorded = [
+        {"slug": "control/empty-spdx", "status": "earned_trigger_watch", "spdx": ""},
+        {"slug": "control/blank-spdx", "status": "reference_only_watch", "spdx": " "},
+        {"slug": "control/null-spdx", "status": "graduated", "spdx": None},
+        {"slug": "control/no-note", "status": "admitted_cli", "spdx": "NOASSERTION"},
+        {
+            "slug": "control/null-note",
+            "status": "earned_trigger_watch",
+            "spdx": "(MIT OR NOASSERTION)",
+            "spdx_note": None,
+        },
+    ]
+    gaps = [
+        (cand["slug"], cand["status"], cand.get("spdx"))
+        for cand in (*frontier_cands, *promoted, *unrecorded)
+        if cand is not hosted and lacks_license_record(cand)
+    ]
+    assert [slug for slug, _, _ in gaps] == [c["slug"] for c in unrecorded], (
+        f"Frontier candidates without a license record: {gaps}"
     )
 
     excluded_wrappers = sota["backtest_platform_and_dashboard_form_audit"][
         "excluded_backtest_dashboard_wrappers"
     ]
     missing_wrapper_spdx = [
-        w.get("repo") for w in excluded_wrappers if not str(w.get("spdx", "")).strip()
+        w.get("repo")
+        for w in (*excluded_wrappers, {"repo": "control/null-spdx", "spdx": None})
+        if not recorded(w.get("spdx"))
     ]
-    assert missing_wrapper_spdx == [], (
+    assert missing_wrapper_spdx == ["control/null-spdx"], (
         f"Excluded dashboard wrappers missing spdx: {missing_wrapper_spdx}"
     )
 
@@ -1620,7 +1710,9 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         by_slug = {cand["slug"]: cand for cand in layer.get("candidates", [])}
         for slug in layer["unadmitted_watch_candidates"]:
             watched[pep503(slug.rsplit("/", 1)[-1])] = slug
-            alias = str(by_slug.get(slug, {}).get("alias", ""))
+            cand = by_slug.get(slug, {})
+            watched |= {pep503(dist): slug for dist in cand.get("distributions", [])}
+            alias = str(cand.get("alias", ""))
             if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?", alias):
                 req = Requirement(alias)
                 if req.extras:
@@ -1628,6 +1720,17 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
                 else:
                     watched[pep503(req.name)] = slug
     assert "treeverse/dvc" in watched.values()
+    # Published names that the repo slug alone would miss, such as tirex-ts for NX-AI/tirex.
+    assert {
+        "tirex-ts",
+        "lakefs",
+        "lakefs-sdk",
+        "arize-phoenix",
+        "arize-phoenix-evals",
+        "restate-sdk",
+        "tabpfn",
+        "semgrep",
+    } <= set(watched.keys())
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     specs = list(pyproject["project"]["dependencies"])

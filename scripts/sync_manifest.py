@@ -20,7 +20,7 @@ import tomllib
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -369,9 +369,18 @@ def _to_kebab(field_name: str) -> str:
 def _normalize_pkg_token(raw: str) -> str:
     cleaned = raw.strip().lower()
     cleaned = cleaned.split(" ", 1)[0].strip("()[]`\"'")
+    cleaned = re.split(r"[<>=!~\[;@]", cleaned, maxsplit=1)[0]
     if "/" in cleaned:
         cleaned = cleaned.rsplit("/", 1)[-1]
     return cleaned.replace("_", "-")
+
+
+def _normalize_repo_slug(raw: str) -> str:
+    """Reduce `git+https://github.com/Owner/Repo` or `Owner/Repo (v1.2, note)` to `owner/repo`."""
+    cleaned = raw.strip().lower().split(" ", 1)[0].strip("()[]`\"'")
+    path = re.sub(r"^(?:git\+)?(?:https?://)?(?:www\.)?github\.com/", "", cleaned)
+    parts = [re.split(r"[@#?]", part, maxsplit=1)[0] for part in path.split("/")[:2]]
+    return "/".join(parts).removesuffix(".git")
 
 
 class AdrFitnessChecks(BaseModel):
@@ -471,20 +480,51 @@ def extract_adr_frontmatter(path: Path) -> tuple[dict[str, Any], str]:
     return parsed, body
 
 
-def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> set[str]:
+class _BlockedUpstreams(NamedTuple):
+    """Blocked repo slugs and package names, kept apart because the two can share a name."""
+
+    slugs: set[str]
+    packages: set[str]
+
+    def blocks(self, upstream: str) -> bool:
+        return (
+            _normalize_repo_slug(upstream) in self.slugs
+            or _normalize_pkg_token(upstream) in self.packages
+        )
+
+
+def _build_firewall_tokens(upstream_cfg: dict[str, Any]) -> _BlockedUpstreams:
+    """Collect the firewalled repos and the packages blocked with them.
+
+    A quality-firewall entry blocks only the packages in its `distributions`. The repo name is
+    never used as a package name: `minio/minio` is archived, but PyPI `minio` is `minio/minio-py`.
+    """
     rules = upstream_cfg.get("rules", {})
-    tokens: set[str] = set()
+    blocked = _BlockedUpstreams(slugs=set(), packages=set())
+    for entry in rules.get("spdx_license_firewall", []):
+        blocked.slugs.add(_normalize_repo_slug(entry["repo"]))
+        blocked.packages.add(_normalize_pkg_token(entry["repo"]))
+    for entry in rules.get("quality_maintenance_firewall", []):
+        blocked.slugs.add(_normalize_repo_slug(entry["repo"]))
+        names = entry.get("distributions")
+        if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() for n in names):
+            raise ValueError(
+                f"Quality firewall entry {entry['repo']!r} must list its `distributions`"
+            )
+        for name in names:
+            blocked.packages.update((name.strip().lower(), _normalize_pkg_token(name)))
+    return blocked
+
+
+def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> _BlockedUpstreams:
+    """Add the banned packages and libraries to the firewalled repos and packages."""
+    rules = upstream_cfg.get("rules", {})
+    forbidden = _build_firewall_tokens(upstream_cfg)
     for key in ("banned_packages", "banned_libraries"):
         for item in rules.get(key, []):
             raw = str(item).strip().lower()
-            tokens.add(raw)
-            tokens.add(_normalize_pkg_token(raw))
-    for key in ("spdx_license_firewall", "quality_maintenance_firewall"):
-        for entry in rules.get(key, []):
-            repo = str(entry["repo"]).strip().lower()
-            tokens.add(repo)
-            tokens.add(_normalize_pkg_token(repo))
-    return tokens
+            forbidden.packages.update((raw, _normalize_pkg_token(raw)))
+    return forbidden
 
 
 def _parse_just_recipes(repo_root: Path) -> set[str]:
@@ -570,7 +610,7 @@ def _load_adrs_with_sha(
         if upstream_cfg is not None
         else tomllib.loads((repo_root / "upstream-map.toml").read_text(encoding="utf-8"))
     )
-    forbidden_tokens = _build_forbidden_upstream_tokens(cfg)
+    forbidden = _build_forbidden_upstream_tokens(cfg)
 
     adr_dir = repo_root / "docs" / "adr"
     adr_paths = sorted(adr_dir.glob("ADR-*.md"))
@@ -611,9 +651,7 @@ def _load_adrs_with_sha(
             raise ValueError(f"{adr_path.name}: enables live execution in body")
 
         for up in fm.upstreams:
-            raw_lo = up.strip().lower()
-            norm = _normalize_pkg_token(up)
-            if raw_lo in forbidden_tokens or norm in forbidden_tokens:
+            if forbidden.blocks(up):
                 # Banned or firewalled; tests/e2e_catalyst matches this exact wording.
                 raise ValueError(
                     f"{adr_path.name}: non-OSI or banned upstream {up!r} declared in `upstreams`"
@@ -1108,13 +1146,14 @@ def validate_clean_sota_harness(
             "Overlap violation: `pre-commit` declared in pyproject.toml alongside prek"
         )
 
-    forbidden_tokens = _build_forbidden_upstream_tokens(upstream_doc)
+    forbidden = _build_forbidden_upstream_tokens(upstream_doc)
+    firewalled = _build_firewall_tokens(upstream_doc)
     lock_pkgs = {
         str(pkg.get("name", "")).lower().replace("_", "-")
         for pkg in lock_doc.get("package", [])
         if isinstance(pkg, dict)
     }
-    banned_in_lock = sorted(lock_pkgs & forbidden_tokens)
+    banned_in_lock = sorted(lock_pkgs & forbidden.packages)
     if banned_in_lock:
         raise ValueError(f"Banned or firewalled packages present in uv.lock: {banned_in_lock}")
 
@@ -1146,7 +1185,7 @@ def validate_clean_sota_harness(
             raise ValueError(f"upstream-map.toml [layers.{layer_name}].winners must be a list")
         for w in layer_winners:
             norm_w = _normalize_pkg_token(str(w))
-            if norm_w in forbidden_tokens or str(w).strip().lower() in forbidden_tokens:
+            if forbidden.blocks(str(w)):
                 raise ValueError(f"Layer {layer_name} winner {w!r} is banned or firewalled")
             if norm_w in seen_in_layer:
                 intra_layer_duplicate_winners.append(f"{norm_w}:{layer_name}")
@@ -1156,6 +1195,12 @@ def validate_clean_sota_harness(
             layers_for_w = winner_to_layers.setdefault(norm_w, [])
             if layer_name not in layers_for_w:
                 layers_for_w.append(layer_name)
+        layer_watches = layer.get("watches", [])
+        if not isinstance(layer_watches, list):
+            raise ValueError(f"upstream-map.toml [layers.{layer_name}].watches must be a list")
+        for w in layer_watches:
+            if firewalled.blocks(str(w)):
+                raise ValueError(f"Layer {layer_name} watch {w!r} is firewalled")
         for r in layer.get("rejected_overlaps", []):
             all_rejected.add(_normalize_pkg_token(str(r)))
 
@@ -1201,18 +1246,19 @@ def validate_clean_sota_harness(
             f"Quality firewall drift between upstream-map.toml and SOTA_STARRED: {drifted}"
         )
 
-    firewalled = up_fw | up_qfw.keys()
-    fw_tokens = {r.lower() for r in firewalled} | {_normalize_pkg_token(r) for r in firewalled}
     for layer_key, layer_doc in starred["active_winners_by_layer"].items():
-        for w in layer_doc.get("winners", []):
-            if str(w).strip().lower() in fw_tokens or _normalize_pkg_token(str(w)) in fw_tokens:
+        for w in (*layer_doc.get("winners", []), *layer_doc.get("watches", [])):
+            if firewalled.blocks(str(w)):
                 raise ValueError(f"SOTA_STARRED active {layer_key} includes firewalled {w!r}")
             if _normalize_pkg_token(str(w)) == "pre-commit":
                 raise ValueError(f"SOTA_STARRED active {layer_key} includes overlapping pre-commit")
     for layer_key, layer_doc in starred["earned_trigger_frontier_l11_to_l15"].items():
-        for cand in layer_doc.get("candidates", []):
-            slug = str(cand.get("slug", ""))
-            if slug.lower() in fw_tokens or _normalize_pkg_token(slug) in fw_tokens:
+        for slug in (
+            *(cand.get("slug", "") for cand in layer_doc.get("candidates", [])),
+            *layer_doc.get("unadmitted_watch_candidates", []),
+            *layer_doc.get("graduated_or_admitted_entries", []),
+        ):
+            if firewalled.blocks(str(slug)):
                 raise ValueError(f"SOTA_STARRED frontier {layer_key} includes firewalled {slug!r}")
 
     # Verify 100% of src/tier0_sota/**/*.py is mapped in upstream-map.toml [files.*]
@@ -1686,7 +1732,8 @@ def build_manifest(
             for e in upstream["rules"]["spdx_license_firewall"]
         ],
         "quality_maintenance_firewall": [
-            {"repo": e["repo"], "license": e["license"], "category": e["category"]}
+            {key: e[key] for key in ("repo", "distributions", "license", "category")}
+            | {key: e[key] for key in ("repo_license_detected",) if key in e}
             for e in upstream["rules"]["quality_maintenance_firewall"]
         ],
         "safety_invariants": {
