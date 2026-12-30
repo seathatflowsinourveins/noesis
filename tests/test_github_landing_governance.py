@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T22:48:27Z",
+        "measured_at": "2026-12-30T23:43:53Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6173,6 +6173,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_kernel"
             ),
             "tests/test_w12_real_risk_proofs.py::test_crosshair_contracts_call_the_live_kernel",
+            "tests/test_w12_real_risk_proofs.py::test_crosshair_enforces_offline_flag_and_env",
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_harness_ignores_poisoned_risk"
                 "_modules"
@@ -6245,6 +6246,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
                 "es[package_in_filename]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[path_hyphen_crosshair_tool]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
+                "es[path_underscore_crosshair_tool]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
@@ -6338,7 +6347,11 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_overlapping_parity_runs_stay_on_the_ver"
-                "ified_kernel"
+                "ified_kernel[A_first]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_overlapping_parity_runs_stay_on_the_ver"
+                "ified_kernel[B_first]"
             ),
             "tests/test_w12_real_risk_proofs.py::test_proofs_are_enforced_under_python_optimize",
             "tests/test_w12_real_risk_proofs.py::test_proofs_ignore_poisoned_sys_modules",
@@ -10850,22 +10863,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --"
-            "tb=short --junitxml=w12_risk_r4_junit.xml tests/test_w12_real_risk_proof"
+            "tb=short --junitxml=w12_risk_r5_junit.xml tests/test_w12_real_risk_proof"
             "s.py && uv run --no-sync python -c 'import re, subprocess; from pathlib "
             'import Path; base = subprocess.check_output(["git", "show", "origin/main'
             ':.github/test-durations-delta.xml"], text=True); s3 = re.search(r"<tests'
-            'uite\\b.*?</testsuite>", Path("w12_risk_r4_junit.xml").read_text(), re.S)'
+            'uite\\b.*?</testsuite>", Path("w12_risk_r5_junit.xml").read_text(), re.S)'
             '.group(0); s3 = re.sub(r"hostname=\\"[^\\"]*\\"", "hostname=\\"redacted\\"", '
             's3, count=1); Path(".github/test-durations-delta.xml").write_text(base[:'
             '-13] + s3 + "</testsuites>", encoding="utf-8")\''
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "caa7aa057cfefafc6f9a393194b65182bc0af319150a889c6bc5b85adf0b89d9",
-        "delta_pairs_sha256": "cd69bdd9a169deab1d4e8006378fe3cb85cb93d23200f374fcc70b9fdb9e8c98",
+        "junit_xml_sha256": "493f78dd5a918280aafa53aa6c3c75e4820f3221bbc3d3fbc5a7b2e4c397dd8e",
+        "delta_pairs_sha256": "1c9b465eaf0698c7a0e32e8becac09d4678e12e065edc7655075653fcc484cf7",
     },
-    "pair_count": 11013,
-    "pairs_sha256": "41e1adcd3a7e5b4934e86bb38ab03e459fd21a6d9283ac30664635b3603e7898",
-    "provenance_sha256": "cd3db05b766d3e5951c9aedcc24e488040285ae92a4eb74c53a57b9d09b36d90",
+    "pair_count": 11017,
+    "pairs_sha256": "00124bd694e38e10de0a8009f5e070cfb04dda13f275e15db495377c16214251",
+    "provenance_sha256": "e88e0da106a17d7da4af389aca4e4ced5bd96a0aca1c46a59344b2b227ea49be",
 }
 
 

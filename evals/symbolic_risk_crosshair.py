@@ -11,7 +11,6 @@ which would pull in banned `mypy`):
 from __future__ import annotations
 
 import hashlib
-import threading
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
@@ -31,7 +30,6 @@ _DEFAULT_COST_BPS_X10 = 40
 _SESSION_CODES = ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT", "CLOSED")
 _SESSION_NOISE_BPS_BY_CODE = (0, 5, 5, 10, 10)
 _ARCHETYPE_MULTS_BY_CODE = (20, 22, 25, 28, 30, 32, 35)
-_ENGINE_RK_LOCK = threading.Lock()  # guards the temporary `engine._rk` rebinding
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -291,6 +289,22 @@ def _require_engine_exit_reserve(eng: Any) -> None:
         _require(got == want, f"engine.py {name} exit reserve: {got}, want {want}")
 
 
+def _load_isolated_engine(eng: ModuleType) -> ModuleType:
+    """Bind the verified kernel only in a private copy of the engine."""
+    eng_file = eng.__file__
+    if eng_file is None:
+        raise RuntimeError("tier0_sota.engine has no __file__")
+    raw = Path(eng_file).read_bytes()
+    mod = ModuleType("_tier0_verified_engine")
+    mod.__name__ = eng.__name__
+    mod.__package__ = eng.__package__
+    mod.__file__ = eng_file
+    exec(compile(raw, eng_file, "exec"), mod.__dict__)  # noqa: S102
+    _require_engine_exit_reserve(mod)
+    mod._rk = _RISK  # ty: ignore[missing-attribute]
+    return mod
+
+
 def verify_runtime_parity_with_risk_and_engine() -> dict[str, Any]:
     """Check invariants and golden outputs of the live `risk.py` kernel, plus `engine.py` parity."""
     digest = hashlib.sha256(RISK_PATH.read_bytes()).hexdigest()
@@ -397,6 +411,8 @@ def verify_runtime_parity_with_risk_and_engine() -> dict[str, Any]:
             raise  # `engine.py` exists, but one of its own imports is missing or poisoned
         engine_parity_checked = False
     else:
+        _require_engine_exit_reserve(_eng)
+        iso_eng = _load_isolated_engine(_eng)
         arch_names = (
             "PARABOLIC_PEAK_REVERSAL",
             "CRASH_ALIGNMENT",
@@ -406,46 +422,36 @@ def verify_runtime_parity_with_risk_and_engine() -> dict[str, Any]:
             "DARKPOOL_ACCUMULATION",
             "PEAD_DRIFT",
         )
-        # `engine.py` reaches `risk.py` only through `_rk`; run it on the verified kernel.
-        with _ENGINE_RK_LOCK:
-            prev_rk = _eng._rk
-            _eng._rk = _RISK  # ty: ignore[invalid-assignment]
-            try:
-                _require_engine_exit_reserve(_eng)
-                for entry_t, is_long, natr_bps, spread_bps, sess_code, arch_code in (
-                    (1_356_500, True, 120, 5, 0, 4),
-                    (1_356_500, True, 250, 8, 1, 3),
-                    (420_000, False, 400, 12, 2, 0),
-                    (100_000, True, 180, 10, 3, 1),
-                    (10_000, True, 150, 5, 4, 6),
-                ):
-                    c_stop, c_cap_ppm, c_trail_ppm = compute_non_noise_min_trail_contract(
-                        entry_t, is_long, natr_bps, spread_bps, sess_code, arch_code
-                    )
-                    spec = _eng.compute_non_noise_min_trail_spec(
-                        symbol="NVDA",
-                        entry_price=Decimal(entry_t) / Decimal(_SCALE_TICKS),
-                        side="LONG" if is_long else "SHORT",
-                        session=_SESSION_CODES[sess_code],
-                        natr_pct=Decimal(natr_bps) / Decimal(_SCALE_TICKS),
-                        spread_bps=Decimal(spread_bps),
-                        archetype=arch_names[arch_code],
-                        cost_bps_per_side=Decimal("4.0"),
-                    )
-                    stop_price = Decimal(c_stop) / Decimal(_SCALE_TICKS)
-                    cap_pct = Decimal(c_cap_ppm) / Decimal(1_000_000)
-                    trail_pct = Decimal(c_trail_ppm) / Decimal(1_000_000)
-                    _require(
-                        stop_price == spec["initial_stop_price"], f"engine.py stop: {stop_price}"
-                    )
-                    _require(cap_pct == spec["initial_max_loss_pct"], f"engine.py cap: {cap_pct}")
-                    _require(
-                        trail_pct == spec["non_noise_min_trail_pct"],
-                        f"engine.py trail: {trail_pct}",
-                    )
-                    checked_cases += 1
-            finally:
-                _eng._rk = prev_rk
+        for entry_t, is_long, natr_bps, spread_bps, sess_code, arch_code in (
+            (1_356_500, True, 120, 5, 0, 4),
+            (1_356_500, True, 250, 8, 1, 3),
+            (420_000, False, 400, 12, 2, 0),
+            (100_000, True, 180, 10, 3, 1),
+            (10_000, True, 150, 5, 4, 6),
+        ):
+            c_stop, c_cap_ppm, c_trail_ppm = compute_non_noise_min_trail_contract(
+                entry_t, is_long, natr_bps, spread_bps, sess_code, arch_code
+            )
+            spec = iso_eng.compute_non_noise_min_trail_spec(
+                symbol="NVDA",
+                entry_price=Decimal(entry_t) / Decimal(_SCALE_TICKS),
+                side="LONG" if is_long else "SHORT",
+                session=_SESSION_CODES[sess_code],
+                natr_pct=Decimal(natr_bps) / Decimal(_SCALE_TICKS),
+                spread_bps=Decimal(spread_bps),
+                archetype=arch_names[arch_code],
+                cost_bps_per_side=Decimal("4.0"),
+            )
+            stop_price = Decimal(c_stop) / Decimal(_SCALE_TICKS)
+            cap_pct = Decimal(c_cap_ppm) / Decimal(1_000_000)
+            trail_pct = Decimal(c_trail_ppm) / Decimal(1_000_000)
+            _require(stop_price == spec["initial_stop_price"], f"engine.py stop: {stop_price}")
+            _require(cap_pct == spec["initial_max_loss_pct"], f"engine.py cap: {cap_pct}")
+            _require(
+                trail_pct == spec["non_noise_min_trail_pct"],
+                f"engine.py trail: {trail_pct}",
+            )
+            checked_cases += 1
         engine_parity_checked = True
 
     return {

@@ -10,11 +10,12 @@ import hashlib
 import inspect
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal
@@ -122,15 +123,14 @@ MUTANTS = {
 
 # uv's own diagnostics when it cannot reach the index; CrossHair never starts in these cases.
 # A bare "Failed to fetch" can come from any program, so the error line or a `cause:` line directly
-# chained to it must also name the exact package or an index URL.
+# chained to it must also contain a PyPI URL.
 UV_OFFLINE = re.compile(
     r"^(?:error: |  × )Failed to (?:fetch|download)\b[^\n]*(?:\n  cause: [^\n]*)*?"
-    r"(?:(?<![A-Za-z0-9_.-])crosshair[-_]tool(?![A-Za-z0-9_.-])"
-    r"|https://(?:pypi\.org|files\.pythonhosted\.org)/)"
+    r"https://(?:pypi\.org|files\.pythonhosted\.org)/"
     r"|^error: Network connectivity is disabled\b"
     r"|^error: No solution found when resolving tool dependencies\b[\s\S]*"
     r"^hint: Packages were unavailable because the network was disabled\.",
-    re.IGNORECASE | re.MULTILINE,
+    re.MULTILINE,
 )
 # Python or CrossHair did start, so this is a real failure whatever else stderr mentions.
 NOT_UV = ("could not import your code", "traceback")
@@ -155,8 +155,12 @@ def _load_mutant(
     return module
 
 
-def _run(*cmd: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
+def _run(
+    *cmd: str, cwd: Path = REPO_ROOT, extra_env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     env = os.environ | {"PYTHONPATH": str(cwd / "src")}
+    if extra_env is not None:
+        env.update(extra_env)
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
 
 
@@ -166,7 +170,16 @@ def _crosshair(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess
     if uvx is None or os.environ.get("TIER0_SKIP_UVX_CROSSHAIR", "0") == "1":
         pytest.skip("uvx is absent or TIER0_SKIP_UVX_CROSSHAIR=1")
     check = ("crosshair", "check", "--per_condition_timeout=10")
-    run = _run(uvx, "--from", "crosshair-tool==0.0.114", *check, *args, cwd=cwd)
+    run = _run(
+        uvx,
+        "--offline",
+        "--from",
+        "crosshair-tool==0.0.114",
+        *check,
+        *args,
+        cwd=cwd,
+        extra_env={"UV_OFFLINE": "1"},
+    )
     offline = UV_OFFLINE.search(run.stderr) and not any(t in run.stderr.lower() for t in NOT_UV)
     if run.returncode != 0 and not run.stdout.strip() and offline:
         pytest.skip(f"uv could not download crosshair-tool: {run.stderr.strip()[:200]}")
@@ -439,57 +452,55 @@ print(kernel_stop.call_count, engine._rk is risk)
     assert out == ["True True 0", "14 True", "True True 0", "28 True"]
 
 
+@pytest.mark.parametrize("release_order", ("A_first", "B_first"))
 def test_overlapping_parity_runs_stay_on_the_verified_kernel(
-    monkeypatch: pytest.MonkeyPatch,
+    release_order: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One run must not restore `engine._rk` while another still needs the verified kernel."""
-    ch.verify_runtime_parity_with_risk_and_engine()  # import `engine` before patching it
+    """Independent harness loads must leave the shared engine untouched in both release orders."""
     from tier0_sota import engine
 
-    ambient, kernel_stop = engine._rk, ch._RISK.compute_capped_stop_price
-    lock, role = ch._ENGINE_RK_LOCK, threading.local()
-    first_inside, second_arrived, first_done = (threading.Event() for _ in range(3))
-
-    def gated_stop(*args: Any, **kwargs: Any) -> Decimal:
-        if "max_loss_pct" in kwargs:  # only `engine.py` passes it
-            arrived, proceed = (
-                (first_inside, second_arrived)
-                if role.name == "first"
-                else (second_arrived, first_done)
-            )
-            arrived.set()
-            assert proceed.wait(30)
-        return kernel_stop(*args, **kwargs)
-
-    class ObservedLock:
-        def __enter__(self) -> None:
-            if role.name == "second":
-                second_arrived.set()  # about to block, so the first run may finish
-            assert lock.acquire(timeout=30)
-
-        def __exit__(self, *_: object) -> None:
-            lock.release()
-
-    def parity(name: str) -> dict[str, Any]:
-        role.name = name
-        try:
-            return ch.verify_runtime_parity_with_risk_and_engine()
-        finally:
-            if name == "first":
-                first_done.set()
-
+    other = runpy.run_path(ch.__file__)
+    ambient = engine._rk
     poison = Mock(wraps=ambient.compute_capped_stop_price)
     monkeypatch.setattr(engine, "_rk", ambient)  # undo any leaked rebinding on teardown
     monkeypatch.setattr(ambient, "compute_capped_stop_price", poison)
-    monkeypatch.setattr(ch._RISK, "compute_capped_stop_price", gated_stop)
-    monkeypatch.setattr(ch, "_ENGINE_RK_LOCK", ObservedLock())
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(parity, "first")
-        assert first_inside.wait(30)
-        second = pool.submit(parity, "second")
-        reports = [run.result(timeout=60) for run in (first, second)]
 
-    assert [(rep["ok"], rep["engine_parity_checked"]) for rep in reports] == [(True, True)] * 2
+    def gate(kernel: ModuleType) -> tuple[threading.Event, threading.Event]:
+        inside, release = threading.Event(), threading.Event()
+        kernel_stop = kernel.compute_capped_stop_price
+
+        def gated_stop(*args: Any, **kwargs: Any) -> Decimal:
+            if "max_loss_pct" in kwargs:  # only `engine.py` passes it
+                if not inside.is_set():
+                    inside.set()
+                    assert release.wait(30)
+                assert engine._rk is ambient
+            return kernel_stop(*args, **kwargs)
+
+        monkeypatch.setattr(kernel, "compute_capped_stop_price", gated_stop)
+        return inside, release
+
+    inside_a, release_a = gate(ch._RISK)
+    inside_b, release_b = gate(other["_RISK"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            a = pool.submit(ch.verify_runtime_parity_with_risk_and_engine)
+            assert inside_a.wait(30)
+            b = pool.submit(other["verify_runtime_parity_with_risk_and_engine"])
+            assert inside_b.wait(30)
+            assert engine._rk is ambient
+            runs = [(release_a, a), (release_b, b)]
+            if release_order == "B_first":
+                runs.reverse()
+            for release, run in runs:
+                release.set()
+                rep = run.result(timeout=30)
+                assert (rep["ok"], rep["engine_parity_checked"]) == (True, True)
+                assert engine._rk is ambient
+        finally:
+            release_a.set()
+            release_b.set()
+
     assert poison.call_count == 0
     assert engine._rk is ambient
 
@@ -536,19 +547,23 @@ def test_engine_parity_rejects_one_drifted_venue_profile(
 
 def test_module_not_found_inside_engine_parity_propagates() -> None:
     out = _cold_import("""
-from unittest.mock import Mock
 from evals import symbolic_risk_crosshair as ch
 from tier0_sota import engine, risk
+kernel_stop = ch._RISK.compute_capped_stop_price
+
+def poisoned_stop(*args, **kwargs):
+    if "max_loss_pct" in kwargs:
+        raise ModuleNotFoundError("poison", name=name)
+    return kernel_stop(*args, **kwargs)
+
+ch._RISK.compute_capped_stop_price = poisoned_stop
 for name in (None, "tier0_sota.engine"):
-    engine.compute_non_noise_min_trail_spec = Mock(
-        side_effect=ModuleNotFoundError("poison", name=name)
-    )
     try:
         print(ch.verify_runtime_parity_with_risk_and_engine())
     except ModuleNotFoundError as exc:
-        print(exc, engine._rk is risk)
+        print(exc, exc.name, engine._rk is risk)
 """)
-    assert out == ["poison True"] * 2
+    assert out == ["poison None True", "poison tier0_sota.engine True"]
 
 
 @pytest.mark.parametrize("module", ["tier0_sota.risk", "polars"])
@@ -654,6 +669,16 @@ UVX_FAILURES = {
         "error: Failed to download crosshair_tool_results.csv\n",
         False,
     ),
+    "path_hyphen_crosshair_tool": (
+        1,
+        "error: Failed to download ./crosshair-tool/results.csv\n",
+        False,
+    ),
+    "path_underscore_crosshair_tool": (
+        1,
+        "error: Failed to download crosshair_tool/results.csv\n",
+        False,
+    ),
     "prices_network_disabled": (1, "error: Failed to fetch prices: network was disabled\n", False),
     "hint_without_uv_error": (
         1,
@@ -671,7 +696,7 @@ UVX_FAILURES = {
     "uv_download_network_disabled": (
         2,
         "error: Failed to download crosshair-tool: network was disabled",
-        True,
+        False,
     ),
     "uv_fetch_backticks": (
         2,
@@ -707,6 +732,17 @@ UVX_FAILURES = {
         True,
     ),
 }
+
+
+def test_crosshair_enforces_offline_flag_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("UV_OFFLINE", "UV_NO_INDEX", "TIER0_SKIP_UVX_CROSSHAIR"):
+        monkeypatch.delenv(key, raising=False)
+    run = Mock(return_value=subprocess.CompletedProcess(["uvx"], 0, stdout="", stderr=""))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(shutil, "which", lambda _: "uvx")
+    _crosshair("evals/symbolic_risk_crosshair.py")
+    assert "--offline" in run.call_args.args[0]
+    assert run.call_args.kwargs["env"]["UV_OFFLINE"] == "1"
 
 
 @pytest.mark.parametrize("name", UVX_FAILURES)
