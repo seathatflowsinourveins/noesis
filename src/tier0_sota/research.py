@@ -1387,10 +1387,27 @@ def evaluate_hftbacktest_multi_order_markout(
     return primary
 
 
-def _real_1d_array(value: Any, label: str) -> np.ndarray:
+def _real_1d_native(value: Any, label: str) -> np.ndarray:
     if type(value) is not np.ndarray or value.ndim != 1 or value.dtype.kind not in "fiu":
         raise ValueError(f"{label} must be a 1D real-valued np.ndarray, got {type(value)}")
-    return value.astype(np.float64, copy=False)
+    return value
+
+
+def _exact_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    """Finite elementwise equality with no lossy int64/uint64 -> float64 promotion."""
+    if a.shape != b.shape or not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return False
+    if a.dtype.kind == b.dtype.kind == "f":
+        return bool(np.array_equal(a, b))
+    return a.tolist() == b.tolist()
+
+
+def _is_nonconstant(a: np.ndarray) -> bool:
+    with np.errstate(over="ignore", invalid="ignore"):
+        if a.size < 2 or not bool(np.isfinite(a).all()) or float(np.ptp(a)) <= 0.0:
+            return False
+        sd = float(np.std(a - np.median(a), ddof=1))
+    return math.isfinite(sd) and sd > 1e-12
 
 
 def _dated_series_info(value: Any, pd: Any, label: str) -> Any:
@@ -1407,34 +1424,34 @@ def _dated_series_info(value: Any, pd: Any, label: str) -> Any:
     return value.sort_index()
 
 
-def _parse_trial_panel(
-    raw: Any,
-) -> tuple[bool, list[np.ndarray], list[Any] | None, np.ndarray | None, bool]:
+def _parse_trial_panel(raw: Any) -> tuple[Any, Any, Any, np.ndarray | None, Any, Any]:
+    """Return (dated series, native arms, float arms, valid matrix, its native columns, dates)."""
     pd = sys.modules.get("pandas")
     is_frame = pd is not None and type(raw) is pd.DataFrame
     raw = [raw.iloc[:, i] for i in range(raw.shape[1])] if is_frame else raw
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray, tuple)):
         raise ValueError(f"Unsupported trial panel type {type(raw)}")
-    dated = is_frame or (pd is not None and len(raw) > 0 and type(raw[0]) is pd.Series)
-    if not dated:
-        arms = [_real_1d_array(a, f"trial arm {i}") for i, a in enumerate(raw)]
-        m_len = min((a.size for a in arms), default=0)
-        mat = np.column_stack([a[:m_len] for a in arms]) if arms else np.empty((0, 0))
-        series = None
+    series, joined_idx = None, None
+    if not (is_frame or (pd is not None and len(raw) > 0 and type(raw[0]) is pd.Series)):
+        arm_nat = [_real_1d_native(a, f"trial arm {i}") for i, a in enumerate(raw)]
+        m_len = min((a.size for a in arm_nat), default=0)
+        nat_cols = [a[:m_len] for a in arm_nat]
     else:
         if pd is None or len(raw) < 2:
             raise ValueError("A dated trial panel needs >= 2 arms")
         series = [_dated_series_info(a, pd, f"trial arm {i}") for i, a in enumerate(raw)]
         joined = pd.concat(series, axis=1, join="inner").sort_index()
-        if type(joined.index) is not pd.DatetimeIndex:
+        joined_idx = joined.index
+        if type(joined_idx) is not pd.DatetimeIndex:
             raise ValueError("Trial arms mix tz-aware and tz-naive dates")
-        arms = [a.to_numpy(dtype=np.float64, copy=True) for a in series]
-        mat = joined.to_numpy(dtype=np.float64, copy=True)
+        arm_nat = [a.to_numpy(copy=False) for a in series]
+        nat_cols = [joined.iloc[:, i].to_numpy(copy=False) for i in range(joined.shape[1])]
+    arms = [a.astype(np.float64) for a in arm_nat]
+    cols = [c.astype(np.float64) for c in nat_cols]
     ok = len(arms) >= 2 and all(
-        a.size >= MIN_CPCV_SAMPLES and np.isfinite(a).all() and 1e-12 < np.std(a) < np.inf
-        for a in (*arms, *mat.T)
+        a.size >= MIN_CPCV_SAMPLES and _is_nonconstant(a) for a in (*arms, *cols)
     )
-    return dated, arms, series, mat if ok else None, ok
+    return series, arm_nat, arms, np.column_stack(cols) if ok else None, nat_cols, joined_idx
 
 
 def _same_instants(a: Any, b: Any) -> bool:
@@ -1462,8 +1479,8 @@ def _aligned_cpcv_pbo(mat: np.ndarray | None) -> float | None:
 
 def _compute_empirical_trial_sr_variance(trial_returns: Any) -> float | None:
     """Compute empirical cross-sectional variance of native-frequency trial Sharpe ratios."""
-    _, arms, _, _, ok = _parse_trial_panel(trial_returns)
-    if not ok:
+    _, _, arms, mat, _, _ = _parse_trial_panel(trial_returns)
+    if mat is None:
         return None
     srs = [float(np.mean(a)) / float(np.std(a, ddof=1)) for a in arms]
     var = float(np.var(np.asarray(srs, dtype=float), ddof=1))
@@ -1477,9 +1494,10 @@ def falsify_trade_returns(
     pd, tr_s = sys.modules.get("pandas"), None
     if pd is not None and type(trade_returns) is pd.Series:
         tr_s = _dated_series_info(trade_returns, pd, "trade_returns")
-        tr_r = tr_s.to_numpy(dtype=np.float64, copy=True)
+        tr_nat = tr_s.to_numpy(copy=False)
     else:
-        tr_r = _real_1d_array(trade_returns, "trade_returns")
+        tr_nat = _real_1d_native(trade_returns, "trade_returns")
+    tr_r = tr_nat.astype(np.float64)
     n_s, n_t = int(tr_r.size), max(1, int(n_trials_total))
     finite = bool(np.all(np.isfinite(tr_r)))
     pbo, raw, trials = o.get("pbo"), o.get("trial_panel"), o.get("trial_returns")
@@ -1491,32 +1509,46 @@ def falsify_trade_returns(
         raise ValueError("trials_are_aligned must be a bool and candidate_trial_index an int")
     if raw is None and (aligned is not None or cand is not None):
         raise ValueError("trials_are_aligned/candidate_trial_index require a trial panel")
-    if raw is not None:
-        dated, arms, arm_s, mat, _ = _parse_trial_panel(raw)
-        raw_cols = (
-            list(raw.to_numpy(float, False).T)
-            if dated and pd is not None and type(raw) is pd.DataFrame
-            else ([a.to_numpy(float, False) for a in raw] if dated else arms)
+    arm_s, arm_nat, arms, mat, nat_cols, joined_idx = (
+        _parse_trial_panel(raw) if raw is not None else (None, [], [], None, [], None)
+    )
+    raw_arms: list[Any] = [*raw] if isinstance(raw, Sequence) else [raw]
+    if arm_s and tr_s is None and not all(a.index.is_monotonic_increasing for a in raw_arms):
+        raise ValueError(
+            "Unsorted dated trial panel requires a DatetimeIndex-indexed pd.Series candidate"
         )
-    else:
-        dated, arms, arm_s, mat, raw_cols = False, [], None, None, []
     members = [
         j
-        for j, arm in enumerate(arms)
-        if finite
-        and cand in (None, j)
+        for j, arm in enumerate(arm_nat)
+        if cand in (None, j)
+        and _exact_equal(tr_nat, arm)
         and (tr_s is None or arm_s is None or _same_instants(tr_s.index, arm_s[j].index))
-        and (
-            np.array_equal(tr_r, arm)
-            or (cand is None and tr_s is None and np.array_equal(tr_r, raw_cols[j]))
-        )
     ]
+    if cand is None and mat is not None:  # match on shared window (handles drop/extend/shift)
+        for j, col in enumerate(nat_cols):
+            if j in members:
+                continue
+            if pd is not None and tr_s is not None and arm_s is not None and joined_idx is not None:
+                if (tr_s.index.tz is None) != (joined_idx.tz is None):
+                    continue
+                ov = pd.concat([tr_s, pd.Series(col, index=joined_idx)], axis=1, join="inner")
+                if len(ov) >= MIN_CPCV_SAMPLES and _exact_equal(
+                    ov.iloc[:, 0].to_numpy(copy=False), ov.iloc[:, 1].to_numpy(copy=False)
+                ):
+                    members.append(j)
+            else:
+                short, long_ = (tr_nat, col) if len(tr_nat) <= len(col) else (col, tr_nat)
+                if len(short) >= MIN_CPCV_SAMPLES and any(
+                    _exact_equal(short, long_[k : k + len(short)])
+                    for k in range(len(long_) - len(short) + 1)
+                ):
+                    members.append(j)
     if cand is not None and not members:
         raise ValueError("candidate_trial_index does not match trade_returns")
     spa_scope, spa_in_bm, spa_mats = "candidate_only", None, [tr_r.reshape(-1, 1)]
     if raw is not None and mat is None:
         spa_scope, spa_in_bm, spa_mats = "panel_invalid_fail_closed", False, []
-    elif mat is not None and not (dated or aligned):
+    elif mat is not None and arm_s is None and not aligned:
         spa_scope = "candidate_only_unaligned_trials"
     elif mat is not None and members:
         spa_scope, spa_mats = "panel_selected_member", [mat]
@@ -1567,7 +1599,7 @@ def falsify_trade_returns(
     cpcv_oos_min = float(np.min(split_oos_means)) if split_oos_means else 0.0
     cpcv_oos_med = float(np.median(split_oos_means)) if split_oos_means else 0.0
     cpcv_oos_p05 = float(np.percentile(split_oos_means, 5)) if split_oos_means else 0.0
-    mean_r, std_r = float(np.mean(tr_r)), float(np.std(tr_r, ddof=1))
+    mean_r, nonconst_tr = float(np.mean(tr_r)), _is_nonconstant(tr_r)
     if o.get("variance_trials") is not None:
         vt = max(1e-6, float(o["variance_trials"]))
     elif mat is not None:
@@ -1577,12 +1609,12 @@ def falsify_trade_returns(
     else:
         vt = 0.25
     dsr_val, min_trl = 0.0, None
-    if std_r > 1e-12:
+    if nonconst_tr:
         from ml4t.diagnostic.evaluation import stats as mstats
         from scipy.stats import kurtosis, skew
 
         dsr_res = mstats.deflated_sharpe_ratio_from_statistics(
-            mean_r / std_r,
+            mean_r / float(np.std(tr_r, ddof=1)),
             n_s,
             n_t,
             vt,
@@ -1594,7 +1626,7 @@ def falsify_trade_returns(
         mt_res = mstats.compute_min_trl(returns=tr_r, target_sharpe=0.0, frequency="daily")
         min_trl = float(mt_res.min_trl) if np.isfinite(mt_res.min_trl) else None
     hac_t, spa_p, spa_pu = 0.0, 1.0, 1.0
-    if std_r > 1e-12:
+    if nonconst_tr:
         import statsmodels.api as sm
         from arch.bootstrap import SPA
 
