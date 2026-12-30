@@ -1043,7 +1043,9 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
     assert "_pr-codex:\n    just codex-review " in just
     assert "_pr-pi:\n    just review-pi " in just
     claude = just.split("_pr-claude:\n", 1)[1].split("\n\n", 1)[0]
-    assert claude.strip().startswith("env -u ANTHROPIC_API_KEY claude --model claude-opus-5-5 -p ")
+    assert claude.strip().startswith(
+        "env -u ANTHROPIC_API_KEY claude --model claude-opus-5-6 --effort high -p "
+    )
     assert "--permission-mode plan --strict-mcp-config --tools Read,Grep,Glob" in claude
     assert '--add-dir "{{review_dir}}" --no-session-persistence' in claude
     playbook = (REPO_ROOT / "docs/POST_RESTART_RESUME_PLAYBOOK.md").read_text(encoding="utf-8")
@@ -4363,8 +4365,8 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         "chmod 700",
         "Refusing protected credential path in review diff",
         "just codex-review",
-        "launch claude bash -c 'env -u ANTHROPIC_API_KEY claude --model claude-opus-5-5 "
-        "-p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob",
+        "launch claude bash -c 'env -u ANTHROPIC_API_KEY claude --model claude-opus-5-6 "
+        "--effort high -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob",
         "just omp-review",
         "just opencode-agent paper-gatekeeper",
         "just review-pi",

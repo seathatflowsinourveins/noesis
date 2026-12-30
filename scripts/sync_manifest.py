@@ -2447,11 +2447,19 @@ def _verify_codex_project_config(
     *,
     required_nautilus_disabled: tuple[str, ...] | None = None,
 ) -> None:
-    """Verify ADR-0033 Step 1: sandbox_mode, standard tier, omitted hooks, MCP disabled_tools."""
+    """Verify ADR-0033 Step 1: sandbox_mode, standard tier, omitted hooks, MCP disabled_tools.
+
+    Also fail closed unless approvals_reviewer='user' is pinned explicitly.
+    """
     if codex_cfg.get("sandbox_mode") != "workspace-write":
         raise ValueError(
             ".codex/config.toml must set top-level sandbox_mode='workspace-write' "
             f"(got {codex_cfg.get('sandbox_mode')!r})"
+        )
+    if codex_cfg.get("approvals_reviewer") != "user":
+        raise ValueError(
+            ".codex/config.toml must set top-level approvals_reviewer='user' "
+            f"(got {codex_cfg.get('approvals_reviewer')!r})"
         )
     if not codex_normal_speed_default(codex_cfg):
         raise ValueError(

@@ -310,14 +310,14 @@ def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> Non
     assert "hooks" not in codex_cfg
     assert "hooks" not in codex_cfg.get("features", {})
 
-    # Codex normal-speed & sandbox defaults preserved without misleading guardian_approval
-    # no-op enforcement or forced approvals_reviewer override.
+    # Codex normal-speed & sandbox defaults preserved with approvals_reviewer pinned to "user",
+    # without misleading guardian_approval no-op enforcement.
     assert codex_cfg["service_tier"] == "default"
     assert codex_cfg["features"]["fast_mode"] is False
     assert codex_cfg["features"]["ultrafast_mode"] is False
     assert codex_cfg["sandbox_mode"] == "workspace-write"
     assert "guardian_approval" not in codex_cfg["features"]
-    assert "approvals_reviewer" not in codex_cfg
+    assert codex_cfg["approvals_reviewer"] == "user"
 
     # Registry-derived nautilus-engine read-only vs non-read-only tools (zero tool invocations).
     read_only_tools, non_readonly_tools = sync_mod._discover_nautilus_registry_tools(REPO_ROOT)
