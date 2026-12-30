@@ -1363,11 +1363,10 @@ def validate_clean_sota_harness(
     # and every frontier candidate's status must agree with its list membership in both directions.
     watched_slugs = slugs_by_list["SOTA_STARRED", watch_key]
     admitted_slugs = slugs_by_list["SOTA_STARRED", admitted_key]
-    settled_slugs = (
-        admitted_slugs
-        | slugs_by_list["SOTA_STARRED", "winners"]
-        | slugs_by_list["upstream-map.toml", "winners"]
+    active_winner_slugs = (
+        slugs_by_list["SOTA_STARRED", "winners"] | slugs_by_list["upstream-map.toml", "winners"]
     )
+    settled_slugs = admitted_slugs | active_winner_slugs
     if overlap := sorted(watched_slugs & settled_slugs):
         raise ValueError(f"Unadmitted watch candidates overlap admitted/active winners: {overlap}")
     admitted_statuses: frozenset[str] = frozenset(
@@ -1394,6 +1393,22 @@ def validate_clean_sota_harness(
         }
     )
     retired_statuses: frozenset[str] = frozenset({"retired_superseded"})
+
+    # Direct dependencies of the editable project as PEP 503 `name` and `name[extra]` tokens
+    def _pep503(raw: Any) -> str:
+        return re.sub(r"[-_.]+", "-", _normalize_pkg_token(str(raw)))
+
+    active_winner_names = {_pep503(winner) for winner in active_winner_slugs}
+    direct_deps: set[str] = set()
+    for pkg in lock_doc.get("package", []):
+        if "editable" not in pkg["source"]:
+            continue
+        dep_lists = [pkg.get("dependencies", [])]
+        for section in ("optional-dependencies", "dev-dependencies"):
+            dep_lists += pkg.get(section, {}).values()
+        for dep in (dep for deps in dep_lists for dep in deps):
+            name = _pep503(dep["name"])
+            direct_deps |= {name, *(f"{name}[{_pep503(extra)}]" for extra in dep.get("extra", []))}
     for layer_key, layer_doc in frontier.items():
         layer_watched = layer_slugs[layer_key, watch_key]
         layer_admitted = layer_slugs[layer_key, admitted_key]
@@ -1430,10 +1445,27 @@ def validate_clean_sota_harness(
                         f"SOTA_STARRED {layer_key}.{watch_key}"
                     )
             elif status in retired_statuses:
-                if slug in watched_slugs or slug in admitted_slugs:
+                bare = _pep503(slug.rsplit("/", 1)[-1])
+                if slug in watched_slugs | settled_slugs or bare in active_winner_names:
                     raise ValueError(
-                        f"Retired candidate {slug!r} must not appear in {watch_key} or "
-                        f"{admitted_key}"
+                        f"Retired candidate {slug!r} must not appear in {watch_key}, "
+                        f"{admitted_key} or active winners (by slug or as package {bare!r})"
+                    )
+                retired_pkgs = {bare, *(_pep503(dist) for dist in cand.get("distributions", []))}
+                if alias := re.fullmatch(
+                    r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([A-Za-z0-9_,-]+)\])?",
+                    str(cand.get("alias", "")),
+                ):
+                    base, extras = _pep503(alias[1]), alias[2]
+                    retired_pkgs |= (
+                        {f"{base}[{_pep503(extra)}]" for extra in extras.split(",")}
+                        if extras
+                        else {base}
+                    )
+                if locked := sorted(retired_pkgs & direct_deps):
+                    raise ValueError(
+                        f"Retired candidate {slug!r} must not be a direct project dependency in "
+                        f"uv.lock: {locked}"
                     )
             else:
                 raise ValueError(

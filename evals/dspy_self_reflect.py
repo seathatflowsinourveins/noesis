@@ -170,14 +170,15 @@ _BANNED_OR_FIREWALLED_TOKENS: tuple[str, ...] = (
 # `owner/repo.name` / `owner/repo..name` / `owner/repo.git..name` are distinct repos from
 # `owner/repo`, whereas trailing `.` / `..` / `.git` / `.git.` still match. Bare `lobs5` also
 # avoids matching a distinct dotted `owner/lobs5.client` repo component; `yfinance.download` still
-# matches because a dot next to a bare package is module attribute access, not a repo boundary.
+# matches because a dot next to a bare package is module attribute access, not a repo boundary, and
+# so does a qualified module reference such as `openbb.lobs5` or `module.lobs5.train`.
 _REPO_CONT_NEG_LA = r"(?![a-z0-9_-]|\.(?!git(?![a-z0-9_-]|\.+[a-z0-9_-]))\.*[a-z0-9_-])"
 _BANNED_OR_FIREWALLED_RE = re.compile(
     "|".join(
         rf"(?<![a-z0-9_.-]){re.escape(tok)}{_REPO_CONT_NEG_LA}"
         if "/" in tok
         else (
-            rf"(?:(?<![a-z0-9_./-]){re.escape(tok)}(?![a-z0-9_-])"
+            rf"(?:(?<![a-z0-9_/-]){re.escape(tok)}(?![a-z0-9_-])"
             rf"|(?<=/){re.escape(tok)}{_REPO_CONT_NEG_LA})"
             if tok == "lobs5"
             else rf"(?<![a-z0-9_-]){re.escape(tok)}(?![a-z0-9_-])"

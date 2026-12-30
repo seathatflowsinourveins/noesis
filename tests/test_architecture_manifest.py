@@ -1373,6 +1373,20 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
     with pytest.raises(ValueError, match=r"Retired candidate 'harbor-framework/harbor'"):
         _validate_docs(docs)
 
+    # A retired candidate must not be an active winner in either SSOT document.
+    docs = _load_firewall_docs()
+    l8_winners = docs["starred"]["active_winners_by_layer"]["L8"]["winners"]
+    l8_winners[l8_winners.index("WecoAI/aideml")] = harbor["slug"]
+    with pytest.raises(ValueError, match=r"Retired candidate 'harbor-framework/harbor'.*winners"):
+        _validate_docs(docs)
+    docs = _load_firewall_docs()
+    docs["upstream"]["layers"]["L8"]["winners"].append(harbor["slug"])
+    with pytest.raises(ValueError, match=r"Retired candidate 'harbor-framework/harbor'.*winners"):
+        _validate_docs(docs)
+    docs["upstream"]["layers"]["L8"]["winners"][-1] = "harbor"
+    with pytest.raises(ValueError, match=r"Retired candidate 'harbor-framework/harbor'.*winners"):
+        _validate_docs(docs)
+
     docs = _load_firewall_docs()
     docs["starred"][frontier_key]["L12"]["unadmitted_watch_candidates"].remove(
         "evidentlyai/evidently"
@@ -1560,6 +1574,9 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         "openbb.yfinance",
         "LOBS5",
         "LOBS5.",
+        "LOBS5.train",
+        "openbb.LOBS5",
+        "module.lobs5.train",
         "peernagy/LOBS5",
         "peernagy/LOBS5.git",
         "minio/minio",
@@ -1968,36 +1985,50 @@ def _assert_direct_and_transitive_watch_graph(
 
 
 def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None:
-    """ADR-0018 §4 (CW-0018-02): an L11..L15 unadmitted watch candidate is not declared in
-    pyproject.toml, and is in uv.lock only as another locked package's dependency."""
+    """ADR-0018 §4 (CW-0018-02): an L11..L15 unadmitted watch or retired candidate is not declared
+    in pyproject.toml, and is in uv.lock only as another locked package's dependency."""
     import copy
 
     from packaging.requirements import Requirement
     from scripts.sync_manifest import _ref_slug
 
     pep503 = _pep503
-    starred = json.loads(
-        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
-    )
-    watched: dict[str, str] = {}
-    watched_extras: dict[tuple[str, str], str] = {}
-    for layer_key, layer in starred["earned_trigger_frontier_l11_to_l15"].items():
-        candidates = layer.get("candidates", [])
-        by_slug = {_ref_slug(cand, f"{layer_key}.candidates"): cand for cand in candidates}
-        assert len(by_slug) == len(candidates), f"{layer_key} has duplicate candidate slugs"
-        for ref in layer["unadmitted_watch_candidates"]:
-            slug = _ref_slug(ref, f"{layer_key}.unadmitted_watch_candidates")
-            watched[pep503(slug.rsplit("/", 1)[-1])] = slug
-            for dist in by_slug.get(slug, {}).get("distributions", []):
-                watched[pep503(dist)] = slug
-            alias = str(by_slug.get(slug, {}).get("alias", ""))
-            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?", alias):
-                req = Requirement(alias)
-                if req.extras:
-                    watched_extras |= {(pep503(req.name), extra): slug for extra in req.extras}
-                else:
-                    watched[pep503(req.name)] = slug
+    frontier_table = "earned_trigger_frontier_l11_to_l15"
+
+    def excluded_packages(
+        starred: dict[str, Any],
+    ) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+        watched: dict[str, str] = {}
+        watched_extras: dict[tuple[str, str], str] = {}
+        for layer_key, layer in starred[frontier_table].items():
+            candidates = layer.get("candidates", [])
+            by_slug = {_ref_slug(cand, f"{layer_key}.candidates"): cand for cand in candidates}
+            assert len(by_slug) == len(candidates), f"{layer_key} has duplicate candidate slugs"
+            slugs = [
+                _ref_slug(ref, f"{layer_key}.unadmitted_watch_candidates")
+                for ref in layer["unadmitted_watch_candidates"]
+            ]
+            slugs += [
+                slug
+                for slug, cand in by_slug.items()
+                if cand["status"].lower() == "retired_superseded"
+            ]
+            for slug in slugs:
+                watched[pep503(slug.rsplit("/", 1)[-1])] = slug
+                for dist in by_slug.get(slug, {}).get("distributions", []):
+                    watched[pep503(dist)] = slug
+                alias = str(by_slug.get(slug, {}).get("alias", ""))
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?", alias):
+                    req = Requirement(alias)
+                    if req.extras:
+                        watched_extras |= {(pep503(req.name), extra): slug for extra in req.extras}
+                    else:
+                        watched[pep503(req.name)] = slug
+        return watched, watched_extras
+
+    watched, watched_extras = excluded_packages(_load_firewall_docs()["starred"])
     assert "treeverse/dvc" in watched.values()
+    assert watched["harbor"] == "harbor-framework/harbor"
     assert {
         "lakefs-sdk",
         "arize-phoenix",
@@ -2044,6 +2075,64 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         mutated["package"].append({"name": name, "version": "1.0"})
         with pytest.raises(AssertionError, match=rf"{name}.*locked without a requiring package"):
             _assert_direct_and_transitive_watch_graph(mutated, graph_watched)
+
+    # Retiring a watch candidate must not free its package to become a direct dependency.
+    docs = _load_firewall_docs()
+    l12 = docs["starred"][frontier_table]["L12"]
+    l12["unadmitted_watch_candidates"].remove("evidentlyai/evidently")
+    [evidently] = [c for c in l12["candidates"] if c["slug"] == "evidentlyai/evidently"]
+    evidently["status"] = "retired_superseded"
+    assert _validate_docs(docs)["ok"] is True
+    retired_watched, _ = excluded_packages(docs["starred"])
+    lock_text = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
+    injected_text, injected_count = re.subn(
+        r'(source = \{ editable = "\." \}\n(?:default-groups = .*\n)?dependencies = \[\n)',
+        r'\1    { name = "evidently" },\n',
+        lock_text,
+    )
+    assert injected_count == 1
+    mutated = copy.deepcopy(lock)
+    [project] = [p for p in mutated["package"] if p["source"].get("editable") == "."]
+    project["dependencies"].insert(0, {"name": "evidently"})
+    assert tomllib.loads(injected_text) == mutated
+    retired_direct = r"Retired candidate 'evidentlyai/evidently' must not be a direct"
+    with pytest.raises(ValueError, match=retired_direct):
+        _validate_docs(docs, injected_text)
+    harbor_direct = r"Retired candidate 'harbor-framework/harbor' must not be a direct"
+    with pytest.raises(ValueError, match=harbor_direct):
+        _validate_docs(_load_firewall_docs(), injected_text.replace('"evidently"', '"harbor"'))
+    with pytest.raises(AssertionError, match=r"evidently.*a direct dependency"):
+        _assert_direct_and_transitive_watch_graph(mutated, retired_watched)
+
+    # Every dependency section counts; a transitive-only package stays allowed.
+    package = '[[package]]\nname = "{}"\nversion = "1.0"\nsource = {{ {} }}\n{}\n'
+    for deps in (
+        'dependencies = [{ name = "evidently" }]',
+        '[package.optional-dependencies]\nai = [{ name = "evidently" }]',
+        '[package.dev-dependencies]\ndev = [{ name = "evidently" }]',
+    ):
+        with pytest.raises(ValueError, match=retired_direct):
+            _validate_docs(docs, package.format("noesis", 'editable = "."', deps))
+    transitive = 'dependencies = [{ name = "evidently" }]'
+    registry = 'registry = "https://pypi.org/simple"'
+    assert _validate_docs(docs, package.format("dep", registry, transitive))["ok"] is True
+
+    # Distributions and aliases match by PEP 503 name; an alias extra matches only that extra.
+    for field, value, rejected in (
+        ("distributions", ["Pydantic_AI.Slim"], True),
+        ("alias", "Pydantic_AI.Slim", True),
+        ("alias", "Pydantic_AI.Slim[openai]", True),
+        ("alias", "Pydantic_AI.Slim[mistral]", False),
+        ("alias", "Pydantic AI Slim (v2)", False),
+    ):
+        evidently.pop("distributions", None)
+        evidently["alias"] = "evidently"
+        evidently[field] = value
+        if rejected:
+            with pytest.raises(ValueError, match=rf"{retired_direct}.*pydantic-ai-slim"):
+                _validate_docs(docs)
+        else:
+            assert _validate_docs(docs)["ok"] is True
 
 
 _ADR_CANONICAL_EVIDENCE_HEADER = (
