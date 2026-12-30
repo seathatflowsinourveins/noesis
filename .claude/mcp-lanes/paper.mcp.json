@@ -8,7 +8,7 @@
     "xerj": {
       "type": "stdio",
       "command": "xerj",
-      "args": ["mcp"],
+      "args": ["mcp", "--no-autostart", "--disable-feedback"],
       "env": {"XERJ_DISABLE_FEEDBACK": "true"}
     },
     "codebase-memory": {

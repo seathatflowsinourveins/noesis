@@ -16,6 +16,7 @@ import pytest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 EXPECTED_MCP_SERVERS = ["codebase-memory", "edgartools", "nautilus-engine", "xerj"]
+EXPECTED_XERJ_ARGS = ["mcp", "--no-autostart", "--disable-feedback"]
 LEGACY_PATTERN = re.compile(
     r"tier0-quant(?!-falsification)|CLEAN LIVE|sota-live-tv-harness|"
     r"sota_compounding_1000rpm_harness|RTX 4090"
@@ -314,6 +315,7 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
                 "--read-only",
             ]
             assert section["edgartools"]["command"] == ["uv", "run", "--no-sync", "edgartools-mcp"]
+            assert section["xerj"]["command"] == ["xerj", *EXPECTED_XERJ_ARGS]
         else:
             assert section["nautilus-engine"]["command"] == "uv"
             assert section["nautilus-engine"]["args"] == [
@@ -325,6 +327,8 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
             ]
             assert section["edgartools"]["command"] == "uv"
             assert section["edgartools"]["args"] == ["run", "--no-sync", "edgartools-mcp"]
+            assert section["xerj"]["command"] == "xerj"
+            assert section["xerj"]["args"] == EXPECTED_XERJ_ARGS
 
 
 def test_harness_ssot_and_scoped_mcp_lanes() -> None:
@@ -398,6 +402,7 @@ def test_harness_ssot_and_scoped_mcp_lanes() -> None:
     for fname, expected_servers in expected_lanes.items():
         data = json.loads((REPO_ROOT / ".claude/mcp-lanes" / fname).read_text(encoding="utf-8"))
         assert sorted(data["mcpServers"].keys()) == expected_servers
+        assert data["mcpServers"]["xerj"]["args"] == EXPECTED_XERJ_ARGS
 
 
 def test_architecture_layer_doc_has_mermaid_and_layers() -> None:
