@@ -28477,6 +28477,11 @@ def _verify_staged_tv_confirmation(
     from tier0_sota.tv.bridge import _check_staged_row
 
     if expected_preset_sha256 is not None:
+        if not (
+            isinstance(expected_preset_sha256, str)
+            and re.fullmatch(r"[0-9a-f]{64}", expected_preset_sha256) is not None
+        ):
+            raise PermissionError("invalid expected_preset_sha256 (need 64 lowercase hex digits)")
         actual_preset_sha = hashlib.sha256(
             json.dumps(item, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
@@ -29439,6 +29444,7 @@ def submit_confirmed_tv_preset_live(
     now_utc: datetime | None = None,
     farm: PaperFarmCoordinator | None = None,
     data_client: Any | None = None,
+    expected_preset_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Tier 2 operator-confirmed TradingView preset handoff onto ``ALPACA_LIVE_PRO_LINE_1000``.
 
@@ -29459,7 +29465,7 @@ def submit_confirmed_tv_preset_live(
     from tier0_sota.tv.bridge import _expired, refuse_live_endpoints, validate_tv_alert_payload
 
     raw_preset, staged_source = _load_staged_tv_preset(
-        evidence_dir, alert_id, for_confirmation=True
+        evidence_dir, alert_id, for_confirmation=True, expected_preset_sha256=expected_preset_sha256
     )
     now = now_utc or datetime.now(UTC)
     now_ns = int(now.timestamp() * 1_000_000_000)

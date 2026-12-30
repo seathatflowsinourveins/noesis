@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T16:35:25Z",
+        "measured_at": "2026-12-30T23:40:28Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6119,6 +6119,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w12_live_client_timeout.py::test_live_clients_stalled_request_fails_"
                 "closed_without_retry_fake_session"
             ),
+            (
+                "tests/test_w13b_live_confirm_preset_sha256.py::test_live_preview_reordered_or_"
+                "omitted"
+            ),
+            "tests/test_w13b_live_confirm_preset_sha256.py::test_refusal_before_broker[False]",
+            "tests/test_w13b_live_confirm_preset_sha256.py::test_refusal_before_broker[True]",
             (
                 "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan"
                 "_enforces_key_and_endpoint_isolation"
@@ -10590,14 +10596,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
+            " --junitxml=.github/test-durations-delta.xml"
+            " tests/test_w13b_live_confirm_preset_sha256.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "47cc44a85a593843f968bc8f09f557fb1f742bef6e15cfff33b6e1ff9c02b4fb",
-        "delta_pairs_sha256": "b08abcc9a52e329c95b92126905bc186baa46d61c0614eeab9862ce523a69816",
+        "junit_xml_sha256": "e6d1171500a4e7929d22b93b921d15708695ad1a553a7e046f955b2d6b78a24a",
+        "delta_pairs_sha256": "9cc74cb86468b1d1ef9f788c63dd2a49e4a2d4dd8df9046d2d9ba0af2ffa4f61",
     },
-    "pair_count": 10940,
-    "pairs_sha256": "9c5c2ba7a8f34e3164f6f0123e62471473391bcfd80b09a1eaf3d9f41479b572",
-    "provenance_sha256": "955cb1794da3294a51b599578b45e0da333de8c60c9cc8577c56d38703fbbddd",
+    "pair_count": 10943,
+    "pairs_sha256": "4cc09e7d6ebc0fc77126f88e8b3e19c425d44764683e63e6bcc2e6f9f4ee1ef1",
+    "provenance_sha256": "6f20d11c989aeba6a4b4c85f1e214a0faae734940ae6eca9d7263d64db75bf3b",
 }
 
 
