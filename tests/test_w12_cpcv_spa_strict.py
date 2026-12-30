@@ -1,0 +1,702 @@
+"""W12: strict native trial panels, whole-panel CPCV/PBO, and multi-variant Hansen SPA."""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import polars as pl
+import pytest
+
+from tier0_sota import discovery as disc
+from tier0_sota import research as res
+
+T, K = 64, 4
+DAYS = pd.date_range("2026-05-01", periods=T, freq="D")
+SPA_KW = {"block_size": 2, "reps": 300, "seed": 42}
+PANEL_SCOPE = "panel_selected_member"
+SEPARATE_SCOPE = "panel_and_separate_candidate"
+UNALIGNED_SCOPE = "candidate_only_unaligned_trials"
+INVALID_SCOPE = "panel_invalid_fail_closed"
+
+
+def _panel(t: int = T, k: int = K, seed: int = 7) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return 0.004 + 0.01 * rng.standard_normal((t, k)) + 0.002 * np.arange(k)
+
+
+def _cols(mat: np.ndarray) -> list[np.ndarray]:
+    return [mat[:, j].copy() for j in range(mat.shape[1])]
+
+
+def _dated(mat: np.ndarray, index: Any = None) -> list[Any]:
+    idx = DAYS[: mat.shape[0]] if index is None else index
+    return [pd.Series(c, index=idx) for c in _cols(mat)]
+
+
+def _falsify(candidate: Any, **kw: Any) -> dict[str, Any]:
+    return res.falsify_trade_returns(candidate, n_trials_total=10, **kw)
+
+
+def _standardized(k: int, seed: int) -> np.ndarray:
+    z = np.random.default_rng(seed).standard_normal((T, k))
+    return (z - z.mean(axis=0)) / z.std(axis=0)
+
+
+def _weak_arm_panel() -> np.ndarray:
+    """Arm 0 passes standalone SPA; only arm 1 is superior once all 20 arms are tested."""
+    z = _standardized(20, 0)
+    z[:, 0] += 0.27
+    z[:, 1] += 0.9
+    return 0.01 * z
+
+
+def _divergent_membership_panel() -> np.ndarray:
+    """40 arms with `better_models` consistent=[0, 1] but upper=[1]."""
+    z = _standardized(40, 0)
+    z[:, 2:] -= 1.0
+    z[:, 0] += 0.35
+    z[:, 1] += 0.9
+    return 0.01 * z
+
+
+def _assert_fail_closed(rep: dict[str, Any]) -> None:
+    assert rep["pbo"] is None
+    assert rep["spa_p"] == rep["spa_p_upper"] == 1.0
+    assert rep["spa_scope"] == INVALID_SCOPE
+    assert rep["spa_candidate_in_better_models"] is False
+    assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+    assert rep["promoted"] is False
+
+
+# --- 1. Date-aligned panels -------------------------------------------------------------------
+
+
+def test_dated_panels_match_positional_pbo_variance_and_dsr_in_any_order() -> None:
+    mat = _panel()
+    arms = _cols(mat)
+    pbo = res._compute_cpcv_pbo(arms)
+    variance = res._compute_empirical_trial_sr_variance(arms)
+    assert pbo is not None and 0.0 <= pbo <= 1.0
+    base = _falsify(arms[0], trial_returns=arms)
+
+    frame = pd.DataFrame(mat, index=DAYS)
+    perm = np.random.default_rng(3).permutation(T)
+    series = _dated(mat)
+    shuffled = [series[0].iloc[::-1], series[1].iloc[perm], series[2], series[3].iloc[perm[::-1]]]
+    for panel in (frame, frame.iloc[::-1], frame.iloc[perm], series, shuffled):
+        assert res._compute_cpcv_pbo(panel) == pbo
+        assert res._compute_empirical_trial_sr_variance(panel) == variance
+        for key in ("trial_panel", "trial_returns"):
+            rep = _falsify(series[0].iloc[perm], **{key: panel})
+            assert (rep["pbo"], rep["dsr"]) == (base["pbo"], base["dsr"])
+            assert rep["spa_scope"] == PANEL_SCOPE
+
+
+def test_dated_arms_join_on_dates_not_positions() -> None:
+    mat = _panel(T + 8)
+    idx = pd.date_range("2026-05-01", periods=T + 8, freq="D")
+    full = _dated(mat, idx)
+    staggered = [full[0].iloc[8:], full[1].iloc[:-4], full[2], full[3].iloc[2:]]
+    dated, native, _, aligned, ok = res._parse_trial_panel(staggered)
+    assert dated and ok and aligned is not None
+    np.testing.assert_array_equal(aligned, mat[8:-4])
+    assert [a.size for a in native] == [T, T + 4, T + 8, T + 6]
+    assert res._compute_cpcv_pbo(staggered) == res._compute_cpcv_pbo(_cols(mat[8:-4]))
+
+
+def test_mixed_timezones_align_on_instants() -> None:
+    mat = _panel()
+    utc = DAYS.tz_localize("UTC")
+    arms = _dated(mat, utc)
+    arms[1] = arms[1].tz_convert("America/New_York").iloc[::-1]
+    np.testing.assert_array_equal(res._parse_trial_panel(arms)[3], mat)
+    assert res._compute_cpcv_pbo(arms) == res._compute_cpcv_pbo(_cols(mat))
+
+
+def test_microsecond_dates_beyond_nanosecond_range_do_not_wrap() -> None:
+    mat = _panel()
+    days = np.datetime64("2300-01-01", "D") + np.arange(T)
+    idx = pd.DatetimeIndex(days.astype("datetime64[us]"))
+    assert idx.dtype == np.dtype("datetime64[us]") and idx[0].year == 2300
+    arms = _dated(mat, idx)
+    arms[2] = arms[2].iloc[::-1]
+    np.testing.assert_array_equal(res._parse_trial_panel(arms)[3], mat)
+    assert res._compute_cpcv_pbo(arms) == res._compute_cpcv_pbo(_cols(mat))
+
+
+# --- 2. Malformed input raises ----------------------------------------------------------------
+
+BAD_INDEXES = {
+    "duplicate": DAYS[:-1].append(DAYS[:1]),
+    "nat": pd.DatetimeIndex([pd.NaT, *DAYS[1:]]),
+    "range": pd.RangeIndex(T),
+    "string": pd.Index(DAYS.strftime("%Y-%m-%d")),
+    "date_object": pd.Index([d.date() for d in DAYS], dtype=object),
+    "period": DAYS.to_period("D"),
+    "timedelta": pd.to_timedelta(np.arange(T), unit="D"),
+    "multi": pd.MultiIndex.from_arrays([DAYS, np.arange(T)]),
+}
+
+
+@pytest.mark.parametrize("name", BAD_INDEXES)
+def test_bad_date_index_raises(name: str) -> None:
+    mat, idx = _panel(), BAD_INDEXES[name]
+    good = _dated(mat)
+    bad = pd.Series(mat[:, 1], index=idx)
+    for panel in (pd.DataFrame(mat, index=idx), [good[0], bad, good[2]], [bad, good[0]]):
+        with pytest.raises(ValueError, match="DatetimeIndex"):
+            res._compute_cpcv_pbo(panel)
+        with pytest.raises(ValueError, match="DatetimeIndex"):
+            _falsify(mat[:, 0], trial_panel=panel)
+    with pytest.raises(ValueError, match="DatetimeIndex"):
+        _falsify(bad)
+
+
+def test_mixed_aware_and_naive_dates_raise() -> None:
+    arms = _dated(_panel())
+    arms[1] = arms[1].tz_localize("UTC")
+    with pytest.raises(ValueError, match="tz-naive"):
+        res._compute_cpcv_pbo(arms)
+
+
+def test_unsupported_panel_containers_raise() -> None:
+    mat = _panel()
+    arms, series = _cols(mat), _dated(mat)
+    iso = [d.date().isoformat() for d in DAYS]
+    iso_dicts = [dict(zip(iso, a.tolist(), strict=True)) for a in arms]
+    bad_panels: list[Any] = [
+        iso_dicts,
+        [list(d.items()) for d in iso_dicts],
+        (iso, arms),
+        tuple(arms),
+        tuple(series),
+        dict(enumerate(arms)),
+        dict(enumerate(series)),
+        mat,
+        "arms",
+        b"arms",
+        {1, 2},
+        (a for a in arms),
+        [series[0], arms[1]],
+        [arms[0], series[1]],
+        pd.DataFrame(mat[:, :1], index=DAYS),
+        pd.DataFrame(index=DAYS),
+        [series[0]],
+    ]
+    for panel in bad_panels:
+        with pytest.raises(ValueError):
+            res._parse_trial_panel(panel)
+    for panel in bad_panels[:5]:
+        with pytest.raises(ValueError):
+            _falsify(arms[0], trial_returns=panel)
+    with pytest.raises(ValueError, match="not both"):
+        _falsify(series[0], trial_panel=series, trial_returns=arms)
+
+
+_VALID = _panel()[:, 1]
+BAD_ARRAYS: dict[str, Any] = {
+    "fully_masked": np.ma.MaskedArray(_VALID, mask=np.ones(T, dtype=bool)),
+    "partially_masked": np.ma.MaskedArray(_VALID, mask=np.arange(T) == 3),
+    "bool": _VALID > 0.0,
+    "bool_deque": deque([True, False] * (T // 2)),
+    "bool_list": [True, False] * (T // 2),
+    "float_list": _VALID.tolist(),
+    "complex": _VALID.astype(complex),
+    "timedelta": np.arange(T).astype("timedelta64[ns]"),
+    "datetime": np.arange(T).astype("datetime64[ns]"),
+    "object": _VALID.astype(object),
+    "string": _VALID.astype(str),
+    "column_vector": _VALID.reshape(-1, 1),
+    "scalar_array": np.array(1.0),
+    "matrix": np.asmatrix(_VALID),
+}
+
+
+@pytest.mark.parametrize("name", BAD_ARRAYS)
+def test_bad_arrays_raise_as_trial_arm_and_as_candidate(name: str) -> None:
+    good, bad = _panel()[:, 0], BAD_ARRAYS[name]
+    for panel in ([good, bad], [bad, good]):
+        with pytest.raises(ValueError):
+            res._compute_cpcv_pbo(panel)
+        with pytest.raises(ValueError):
+            res._compute_empirical_trial_sr_variance(panel)
+        with pytest.raises(ValueError):
+            _falsify(good, trial_returns=panel)
+    with pytest.raises(ValueError, match="trade_returns"):
+        _falsify(bad)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param(pd.array([pd.NA, *_VALID[1:]], dtype="Float64"), id="Float64-NA"),
+        pd.array(_VALID, dtype="Float64"),
+        pd.array(np.arange(T), dtype="Int64"),
+        pd.array(_VALID > 0.0, dtype="boolean"),
+        _VALID > 0.0,
+        _VALID.astype(complex),
+        _VALID.astype(object),
+        np.arange(T).astype("timedelta64[ns]"),
+        np.arange(T).astype("datetime64[ns]"),
+    ],
+    ids=lambda v: str(v.dtype),
+)
+def test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate(values: Any) -> None:
+    good = pd.Series(_panel()[:, 0], index=DAYS)
+    bad = pd.Series(values, index=DAYS)
+    for panel in ([good, bad], [bad, good], pd.DataFrame({"good": good, "bad": bad})):
+        with pytest.raises(ValueError):
+            res._compute_cpcv_pbo(panel)
+    with pytest.raises(ValueError, match="trade_returns"):
+        _falsify(bad)
+
+
+def test_trials_are_aligned_must_be_a_real_bool() -> None:
+    arms = _cols(_panel())
+    for flag in ("False", 1, 0, np.bool_(True)):
+        with pytest.raises(ValueError, match="trials_are_aligned"):
+            _falsify(arms[0], trial_returns=arms, trials_are_aligned=flag)
+
+
+@pytest.mark.parametrize(
+    "orphan",
+    [{"candidate_trial_index": 0}, {"trials_are_aligned": True}, {"trials_are_aligned": False}],
+)
+def test_panel_options_without_a_panel_raise(orphan: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="require a trial panel"):
+        _falsify(_panel()[:, 0], **orphan)
+
+
+@pytest.mark.parametrize("dated", [False, True])
+def test_candidate_trial_index_is_strict_and_must_identify_the_candidate(dated: bool) -> None:
+    mat = _panel()
+    arms: list[Any] = _dated(mat) if dated else _cols(mat)
+    kw: dict[str, Any] = {"trial_returns": arms, "trials_are_aligned": True}
+    for index in (True, False, np.timedelta64(1, "ns"), np.int64(0), 0.0, "0"):
+        with pytest.raises(ValueError, match="candidate_trial_index an int"):
+            _falsify(arms[0], candidate_trial_index=index, **kw)
+    for index in (-1, K, 1):
+        with pytest.raises(ValueError, match="does not match"):
+            _falsify(arms[0], candidate_trial_index=index, **kw)
+        # Identity is checked before the short-trade early return.
+        with pytest.raises(ValueError, match="does not match"):
+            _falsify(arms[0][:8], candidate_trial_index=index, **kw)
+    assert _falsify(arms[1], candidate_trial_index=1, **kw)["spa_scope"] == PANEL_SCOPE
+
+
+def test_candidate_identity_requires_equal_dates_and_never_matches_nan() -> None:
+    series = _dated(_panel())
+    moved = pd.Series(series[0].to_numpy(), index=DAYS + pd.Timedelta(days=1))
+    with pytest.raises(ValueError, match="does not match"):
+        _falsify(moved, trial_panel=series, candidate_trial_index=0)
+    for poison in (np.nan, np.inf):
+        arms = _cols(_panel())
+        arms[0][5] = poison
+        with pytest.raises(ValueError, match="does not match"):
+            _falsify(arms[0], trial_returns=arms, candidate_trial_index=0)
+
+
+def test_candidate_identity_uses_the_full_native_arm_not_the_joined_window() -> None:
+    series = _dated(_panel())
+    panel = [series[0].iloc[::-1], series[1].iloc[4:], series[2]]
+    rep = _falsify(series[0], trial_panel=panel, candidate_trial_index=0)
+    assert rep["spa_scope"] == PANEL_SCOPE and rep["n_trades"] == T
+
+
+# --- 3. Ineligible panels fail closed ---------------------------------------------------------
+
+
+def _with_arm(values: np.ndarray) -> np.ndarray:
+    mat = _panel()
+    mat[:, 2] = values
+    return mat
+
+
+def _poisoned(value: float) -> np.ndarray:
+    col = _panel()[:, 2].copy()
+    col[10] = value
+    return _with_arm(col)
+
+
+INELIGIBLE = {
+    "nan": _poisoned(np.nan),
+    "inf": _poisoned(np.inf),
+    "constant": _with_arm(np.full(T, 0.01)),
+}
+
+
+@pytest.mark.parametrize("name", INELIGIBLE)
+def test_one_ineligible_arm_invalidates_the_whole_panel(name: str) -> None:
+    mat = INELIGIBLE[name]
+    for panel in (_cols(mat), _dated(mat), pd.DataFrame(mat, index=DAYS)):
+        assert res._compute_cpcv_pbo(panel) is None
+        assert res._compute_empirical_trial_sr_variance(panel) is None
+        _assert_fail_closed(_falsify(mat[:, 0].copy(), trial_returns=panel))
+
+
+@pytest.mark.parametrize("dated", [False, True])
+def test_short_or_window_constant_arms_invalidate_the_whole_panel(dated: bool) -> None:
+    mat = _panel()
+    arms: list[Any] = _dated(mat) if dated else _cols(mat)
+    # Varies over its native history, but is constant on the 48 rows shared with every arm.
+    tail_only = np.where(np.arange(T) < 48, 0.01, mat[:, 2])
+    late: Any = pd.Series(tail_only, index=DAYS) if dated else tail_only
+    for panel in ([*arms, arms[3][:15]], [arms[0], arms[1][:48], late]):
+        assert res._compute_cpcv_pbo(panel) is None
+        _assert_fail_closed(_falsify(arms[0], trial_returns=panel, trials_are_aligned=True))
+
+
+@pytest.mark.parametrize("dated", [False, True])
+def test_nonfinite_value_outside_the_shared_window_invalidates_the_panel(dated: bool) -> None:
+    mat = _panel()
+    arms: list[Any] = _dated(mat) if dated else _cols(mat)
+    arms[1] = arms[1][:48]
+    late = mat[:, 2].copy()
+    late[60] = np.nan
+    arms[2] = pd.Series(late, index=DAYS) if dated else late
+    assert res._compute_cpcv_pbo(arms) is None
+    assert res._compute_empirical_trial_sr_variance(arms) is None
+    _assert_fail_closed(_falsify(arms[0], trial_returns=arms, trials_are_aligned=True))
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_arm_whose_variance_overflows_invalidates_the_panel() -> None:
+    arms = _cols(_panel())
+    arms[1] *= 1e200
+    assert res._compute_cpcv_pbo(arms) is None
+    _assert_fail_closed(_falsify(arms[0], trial_returns=arms, trials_are_aligned=True))
+
+
+def test_dsr_uses_native_arm_variance_and_explicit_pbo_takes_precedence() -> None:
+    mat = _panel()
+    series = _dated(mat)
+    panel = [series[0], series[1].iloc[:50], series[2], series[3]]
+    sharpes = [s.mean() / s.std(ddof=1) for s in panel]
+    native = float(np.var(sharpes, ddof=1))
+    aligned = res._compute_empirical_trial_sr_variance(_cols(mat[:50]))
+    assert res._compute_empirical_trial_sr_variance(panel) == pytest.approx(native, rel=1e-12)
+    rep = _falsify(series[0], trial_panel=panel)
+    by_variance = [_falsify(series[0], variance_trials=v)["dsr"] for v in (native, aligned, 0.25)]
+    assert rep["dsr"] == by_variance[0]
+    assert len(set(by_variance)) == 3
+    assert rep["pbo"] is not None and rep["pbo"] != 0.1234
+    assert _falsify(series[0], trial_panel=panel, pbo=0.1234)["pbo"] == 0.1234
+
+
+@pytest.mark.parametrize("panel", [[], [_VALID]], ids=["empty", "single"])
+def test_fewer_than_two_positional_arms_fail_closed(panel: list[np.ndarray]) -> None:
+    assert res._compute_cpcv_pbo(panel) is None
+    assert res._compute_empirical_trial_sr_variance(panel) is None
+    _assert_fail_closed(_falsify(_VALID, trial_returns=panel))
+
+
+def test_date_overlap_floors_for_pbo_and_spa() -> None:
+    series = _dated(_panel())
+
+    def overlap(n: int) -> list[Any]:
+        return (
+            [series[0].iloc[:40], series[1].iloc[40 - n :]]
+            if n < 40
+            else [
+                series[0],
+                series[1].iloc[T - n :],
+            ]
+        )
+
+    assert res._compute_cpcv_pbo(overlap(48)) is not None
+    assert res._compute_cpcv_pbo(overlap(47)) is None
+    rep_47 = _falsify(series[0], trial_panel=overlap(47))
+    assert rep_47["pbo"] is None and rep_47["promoted"] is False
+    assert rep_47["spa_scope"] == PANEL_SCOPE
+
+    assert _falsify(series[2], trial_panel=overlap(16))["spa_scope"] == SEPARATE_SCOPE
+    _assert_fail_closed(_falsify(series[2], trial_panel=overlap(15)))
+    _assert_fail_closed(_falsify(series[2], trial_panel=overlap(0)))
+
+
+def test_invalid_panel_overrides_an_explicit_pbo_and_short_candidates() -> None:
+    mat = INELIGIBLE["constant"]
+    rep = _falsify(mat[:, 0].copy(), trial_returns=_cols(mat), pbo=0.0)
+    assert rep["spa_scope"] == INVALID_SCOPE and rep["promoted"] is False
+    short = _falsify(mat[:8, 0].copy(), trial_returns=_cols(mat))
+    _assert_fail_closed(short)
+    assert short["verdict"] == "DISCARD_INSUFFICIENT_TRADES"
+
+
+@pytest.mark.parametrize("poison", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("n", [T, 20])
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_nonfinite_candidate_with_valid_panel_fails_closed(poison: float, n: int) -> None:
+    mat = _panel()
+    candidate = mat[:n, 0].copy()
+    candidate[3] = poison
+    for panel, cand in (
+        (_cols(mat), candidate),
+        (pd.DataFrame(mat, index=DAYS), pd.Series(candidate, index=DAYS[:n])),
+    ):
+        rep = _falsify(cand, trial_returns=panel)
+        assert rep["spa_p"] == rep["spa_p_upper"] == 1.0
+        assert rep["pbo"] is not None
+        assert rep["promoted"] is False and rep["verdict"] == "DISCARD"
+
+
+# --- 4. Multi-variant Hansen SPA --------------------------------------------------------------
+
+
+class _SpySPA:
+    """Records `arch.bootstrap.SPA` use and returns scripted (consistent, upper) p-values."""
+
+    calls: list[dict[str, Any]] = []
+    better_calls: list[dict[str, Any]] = []
+    panel_p: tuple[float, float] = (0.01, 0.01)
+    candidate_p: tuple[float, float] = (0.01, 0.01)
+    better: dict[str, list[int]] = {}
+
+    def __init__(self, benchmark: np.ndarray, models: np.ndarray, **kw: Any) -> None:
+        type(self).calls.append({"benchmark": benchmark, "models": models, "kw": kw})
+        self._p = type(self).panel_p if models.shape[1] > 1 else type(self).candidate_p
+
+    def compute(self) -> None:
+        self.pvalues = {"consistent": self._p[0], "upper": self._p[1]}
+
+    def better_models(self, **kw: Any) -> np.ndarray:
+        type(self).better_calls.append(kw)
+        return np.array(type(self).better[kw["pvalue_type"]], dtype=np.int64)
+
+
+@pytest.fixture
+def spy(monkeypatch: pytest.MonkeyPatch) -> type[_SpySPA]:
+    class Spy(_SpySPA):
+        calls: list[dict[str, Any]] = []
+        better_calls: list[dict[str, Any]] = []
+        better: dict[str, list[int]] = {"consistent": [0], "upper": [0]}
+
+    monkeypatch.setattr("arch.bootstrap.SPA", Spy)
+    return Spy
+
+
+@pytest.mark.parametrize("dated", [False, True])
+def test_member_spa_receives_the_full_negated_panel(spy: type[_SpySPA], dated: bool) -> None:
+    mat = _panel()
+    panel: Any = pd.DataFrame(mat, index=DAYS).iloc[::-1] if dated else _cols(mat)
+    spy.panel_p = (0.021, 0.034)
+    rep = _falsify(mat[:, 0].copy(), trial_returns=panel, trials_are_aligned=True)
+    assert len(spy.calls) == 1
+    np.testing.assert_array_equal(spy.calls[0]["models"], -mat)
+    np.testing.assert_array_equal(spy.calls[0]["benchmark"], np.zeros(T))
+    assert spy.calls[0]["kw"] == SPA_KW
+    assert spy.better_calls == [
+        {"pvalue": 0.05, "pvalue_type": "consistent"},
+        {"pvalue": 0.05, "pvalue_type": "upper"},
+    ]
+    assert (rep["spa_p"], rep["spa_p_upper"]) == (0.021, 0.034)
+    assert rep["spa_candidate_in_better_models"] is True
+    assert rep["gate_checks"]["5_hansen_spa_significant"] is True
+
+
+@pytest.mark.parametrize("missing", ["consistent", "upper"])
+def test_member_must_be_better_under_both_pvalue_types(spy: type[_SpySPA], missing: str) -> None:
+    arms = _cols(_panel())
+    spy.better = {"consistent": [0, 1], "upper": [0, 1], missing: [1]}
+    kw: dict[str, Any] = {"trial_returns": arms, "trials_are_aligned": True}
+    for index in (None, 0):
+        rep = _falsify(arms[0], candidate_trial_index=index, **kw)
+        assert rep["spa_candidate_in_better_models"] is False
+        assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+    assert _falsify(arms[1], **kw)["gate_checks"]["5_hansen_spa_significant"] is True
+
+
+@pytest.mark.parametrize(
+    ("panel_p", "candidate_p", "expected", "passes"),
+    [
+        ((0.01, 0.02), (0.03, 0.04), (0.03, 0.04), True),
+        ((0.20, 0.30), (0.01, 0.01), (0.20, 0.30), False),
+        ((0.04, 0.01), (0.01, 0.03), (0.04, 0.03), True),
+        ((0.06, 0.01), (0.01, 0.03), (0.06, 0.03), False),
+        ((0.01, 0.01), (0.01, 0.05), (0.01, 0.05), False),
+        ((math.nan, 0.01), (0.01, 0.01), (math.nan, 0.01), False),
+        ((0.01, 0.01), (0.01, math.nan), (0.01, math.nan), False),
+        ((-math.inf, 0.01), (0.01, 0.01), (math.nan, 0.01), False),
+    ],
+)
+def test_separate_candidate_takes_componentwise_worst_pvalues(
+    spy: type[_SpySPA],
+    panel_p: tuple[float, float],
+    candidate_p: tuple[float, float],
+    expected: tuple[float, float],
+    passes: bool,
+) -> None:
+    mat = _panel()
+    candidate = mat[:, 0] - 0.0008
+    spy.panel_p, spy.candidate_p = panel_p, candidate_p
+    rep = _falsify(candidate, trial_returns=_cols(mat), trials_are_aligned=True)
+    assert [c["models"].shape for c in spy.calls] == [(T, K), (T, 1)]
+    np.testing.assert_array_equal(spy.calls[0]["models"], -mat)
+    np.testing.assert_array_equal(spy.calls[1]["models"][:, 0], -candidate)
+    assert all(c["kw"] == SPA_KW for c in spy.calls)
+    assert spy.better_calls == []
+    np.testing.assert_equal((rep["spa_p"], rep["spa_p_upper"]), expected)
+    assert rep["spa_scope"] == SEPARATE_SCOPE
+    assert rep["spa_candidate_in_better_models"] is None
+    assert rep["gate_checks"]["5_hansen_spa_significant"] is passes
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_unaligned_positional_trials_keep_candidate_only_spa(
+    spy: type[_SpySPA], flag: bool | None
+) -> None:
+    arms = _cols(_panel())
+    rep = _falsify(arms[0], trial_returns=arms, trials_are_aligned=flag)
+    assert [c["models"].shape for c in spy.calls] == [(T, 1)]
+    assert rep["spa_scope"] == UNALIGNED_SCOPE
+    assert rep["spa_candidate_in_better_models"] is None and rep["pbo"] is not None
+
+
+def test_no_panel_keeps_candidate_only_spa() -> None:
+    from arch.bootstrap import SPA
+
+    candidate = _panel()[:, 0].copy()
+    spa = SPA(np.zeros(T), -candidate.reshape(-1, 1), block_size=2, reps=300, seed=42)
+    spa.compute()
+    rep = _falsify(candidate, pbo=0.1)
+    assert rep["spa_scope"] == "candidate_only"
+    assert rep["spa_candidate_in_better_models"] is None
+    assert rep["spa_p"] == round(float(spa.pvalues["consistent"]), 4)
+    assert rep["spa_p_upper"] == round(float(spa.pvalues["upper"]), 4)
+    short = _falsify(candidate[:8])
+    assert short["spa_scope"] == "candidate_only"
+    assert short["spa_candidate_in_better_models"] is None
+
+
+def _aligned_forms(mat: np.ndarray, arm: int) -> list[tuple[Any, dict[str, Any]]]:
+    frame, series = pd.DataFrame(mat, index=DAYS), _dated(mat)
+    reverse = [s.iloc[::-1] for s in series]
+    return [
+        (mat[:, arm].copy(), {"trial_returns": _cols(mat), "trials_are_aligned": True}),
+        (series[arm], {"trial_panel": frame}),
+        (mat[:, arm].copy(), {"trial_panel": frame}),
+        (reverse[arm], {"trial_panel": reverse}),
+        (series[arm], {"trial_panel": reverse, "candidate_trial_index": arm}),
+    ]
+
+
+def test_real_spa_rejects_arm_that_only_passes_standalone() -> None:
+    mat = _weak_arm_panel()
+    alone = _falsify(mat[:, 0].copy(), trial_returns=_cols(mat))
+    assert alone["spa_scope"] == UNALIGNED_SCOPE
+    assert alone["gate_checks"]["5_hansen_spa_significant"] is True
+    for candidate, kw in _aligned_forms(mat, 0):
+        rep = _falsify(candidate, **kw)
+        assert rep["spa_scope"] == PANEL_SCOPE
+        assert rep["spa_p"] < 0.05 and rep["spa_p_upper"] < 0.05
+        assert rep["spa_candidate_in_better_models"] is False
+        assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+        assert rep["promoted"] is False
+    for candidate, kw in _aligned_forms(mat, 1):
+        rep = _falsify(candidate, **kw)
+        assert rep["spa_candidate_in_better_models"] is True
+        assert rep["gate_checks"]["5_hansen_spa_significant"] is True
+
+
+def test_real_spa_rejects_member_that_is_only_consistent_better() -> None:
+    from arch.bootstrap import SPA
+
+    mat = _divergent_membership_panel()
+    spa = SPA(np.zeros(T), -mat, block_size=2, reps=300, seed=42)
+    spa.compute()
+    assert spa.better_models(pvalue=0.05, pvalue_type="consistent").tolist() == [0, 1]
+    assert spa.better_models(pvalue=0.05, pvalue_type="upper").tolist() == [1]
+    for arm, better in ((0, False), (1, True)):
+        for candidate, kw in _aligned_forms(mat, arm):
+            rep = _falsify(candidate, **kw)
+            assert rep["spa_candidate_in_better_models"] is better
+            assert rep["gate_checks"]["5_hansen_spa_significant"] is better
+
+
+# --- 5. Optuna calibration wiring -------------------------------------------------------------
+
+
+def _calibrate(monkeypatch: pytest.MonkeyPatch, trial_dates: list[list[date]]) -> Any:
+    """Run four real Optuna trials whose daily F1 sequences are scripted per trial."""
+    rng = np.random.default_rng(11)
+    calls = 0
+
+    def fake_detection(_df: pl.DataFrame, **_kw: Any) -> dict[str, Any]:
+        nonlocal calls
+        trial = calls - 2  # calls 0 and 1 are the train/holdout baselines
+        calls += 1
+        days = trial_dates[trial] if 0 <= trial < len(trial_dates) else []
+        return {
+            "recall_at_k": 0.5,
+            "precision_at_k": 0.5,
+            "median_lead_minutes_to_peak": 30.0,
+            "daily_metrics": [
+                {"trade_date": d.isoformat(), "f1_at_k": float(rng.uniform())} for d in days
+            ],
+        }
+
+    monkeypatch.delenv(res.OPTUNA_STORAGE_ENV, raising=False)
+    monkeypatch.setattr(disc, "evaluate_early_mover_detection", fake_detection)
+    train, holdout = (
+        pl.DataFrame({"t_close_ns": [int(datetime(2026, 9, d, tzinfo=UTC).timestamp()) * 10**9]})
+        for d in (10, 11)
+    )
+    cal = res.calibrate_extreme_mover_weights_optuna(train, holdout, n_trials=4)
+    assert cal["optuna"]["complete_trials"] == 4
+    return cal["optuna"]["ranking_cpcv_pbo"]
+
+
+def _sessions(n: int) -> list[date]:
+    return [date(2026, 7, 1) + timedelta(days=i) for i in range(n)]
+
+
+def test_calibration_pbo_uses_every_completed_trial(monkeypatch: pytest.MonkeyPatch) -> None:
+    pbo = _calibrate(monkeypatch, [_sessions(T)] * 4)
+    assert isinstance(pbo, float) and 0.0 <= pbo <= 1.0
+
+
+@pytest.mark.parametrize("short", [0, 1])
+def test_calibration_short_trial_is_not_silently_dropped(
+    monkeypatch: pytest.MonkeyPatch, short: int
+) -> None:
+    assert _calibrate(monkeypatch, [_sessions(T)] * 3 + [_sessions(short)]) is None
+
+
+def test_calibration_duplicate_trade_date_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    duplicated = [*_sessions(T - 1), _sessions(1)[0]]
+    with pytest.raises(ValueError, match="unique"):
+        _calibrate(monkeypatch, [_sessions(T)] * 3 + [duplicated])
+
+
+def test_real_spa_matches_equivalent_instants_and_reversed_plain_array() -> None:
+    mat = _weak_arm_panel()
+    utc_idx = DAYS.tz_localize("UTC")
+    utc_frame = pd.DataFrame(mat, index=utc_idx)
+    ny_arm0 = pd.Series(mat[:, 0], index=utc_idx.tz_convert("America/New_York"))
+    for kw in ({"trial_panel": utc_frame}, {"trial_panel": utc_frame, "candidate_trial_index": 0}):
+        rep = _falsify(ny_arm0, **kw)
+        assert rep["spa_scope"] == PANEL_SCOPE
+        assert rep["spa_candidate_in_better_models"] is False
+        assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+    us_frame = pd.DataFrame(mat, index=DAYS.as_unit("us"))
+    s_arm0 = pd.Series(mat[:, 0], index=DAYS.as_unit("s"))
+    rep_unit = _falsify(s_arm0, trial_panel=us_frame)
+    assert rep_unit["spa_scope"] == PANEL_SCOPE
+    assert rep_unit["spa_candidate_in_better_models"] is False
+    naive_arm0 = pd.Series(mat[:, 0], index=DAYS)
+    assert _falsify(naive_arm0, trial_panel=utc_frame)["spa_scope"] == SEPARATE_SCOPE
+    with pytest.raises(ValueError, match="candidate_trial_index"):
+        _falsify(naive_arm0, trial_panel=utc_frame, candidate_trial_index=0)
+    rev_frame = pd.DataFrame(mat, index=DAYS).iloc[::-1]
+    rev_series = [s.iloc[::-1] for s in _dated(mat)]
+    for panel in (rev_frame, rev_series):
+        rep_rev = _falsify(mat[::-1, 0].copy(), trial_panel=panel)
+        assert rep_rev["spa_scope"] == PANEL_SCOPE
+        assert rep_rev["spa_candidate_in_better_models"] is False
+        with pytest.raises(ValueError, match="candidate_trial_index"):
+            _falsify(mat[::-1, 0].copy(), trial_panel=panel, candidate_trial_index=0)
