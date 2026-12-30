@@ -283,7 +283,7 @@ class SecFilingDigest:
 def build_sec_dilution_catalyst_workload(
     filings: Sequence[SecFilingDigest],
     *,
-    anthropic_model: str = "claude-opus-5-5",
+    anthropic_model: str = "claude-opus-5-6",
     openai_model: str = "gpt-6.3-astra",
     anthropic_ttl: Literal["1h", "5m"] = "1h",
     openai_retention: Literal["24h", "in_memory"] = "24h",

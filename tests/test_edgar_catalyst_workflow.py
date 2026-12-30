@@ -77,7 +77,7 @@ def test_edgar_catalyst_workflow_passing_dbos_testmodel_and_dedup(tmp_path: Path
     cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("0.50"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         state_dir=tmp_path / "state",
         mlflow_tracking_uri="http://127.0.0.1:5000",
         emit_live_telemetry=False,
@@ -110,7 +110,7 @@ def test_edgar_catalyst_workflow_passing_dbos_testmodel_and_dedup(tmp_path: Path
     assert attrs["noesis.advisory_only"] is True
     assert attrs["noesis.order_eligible"] is False
     assert attrs["noesis.idempotency_digest_sha256"] == compute_filing_idempotency_digest(
-        digest, provider="anthropic", model="claude-opus-5-5"
+        digest, provider="anthropic", model="claude-opus-5-6"
     )
     assert "gen_ai.cost.usd" in attrs
 
@@ -216,7 +216,7 @@ def test_extract_usage_for_decimal_meter_no_double_counting_and_unmeasured() -> 
     anth_tel = compute_prompt_cache_telemetry(
         anth_dict,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         is_batch=False,
         cache_ttl="1h",
         daily_budget_usd=Decimal("5.00"),
@@ -243,7 +243,7 @@ def test_extract_usage_for_decimal_meter_no_double_counting_and_unmeasured() -> 
     anth_1h_tel = compute_prompt_cache_telemetry(
         anth_1h_dict,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         is_batch=False,
         cache_ttl="1h",
         daily_budget_usd=Decimal("5.00"),
@@ -306,7 +306,7 @@ def test_extract_usage_for_decimal_meter_no_double_counting_and_unmeasured() -> 
     unmeasured_tel = compute_prompt_cache_telemetry(
         None,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         is_batch=False,
         cache_ttl="1h",
         daily_budget_usd=Decimal("5.00"),
@@ -322,7 +322,7 @@ def test_extract_usage_for_decimal_meter_no_double_counting_and_unmeasured() -> 
     cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("5.00"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         emit_live_telemetry=False,
     )
     _emit_otel_and_mlflow(
@@ -360,7 +360,7 @@ def test_emit_otel_and_mlflow_surfaces_force_flush_failures(
             "cache_creation_input_tokens": 0,
         },
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         is_batch=False,
         cache_ttl="1h",
         daily_budget_usd=Decimal("5.00"),
@@ -368,7 +368,7 @@ def test_emit_otel_and_mlflow_surfaces_force_flush_failures(
     cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("5.00"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         emit_live_telemetry=True,
     )
 
@@ -448,7 +448,7 @@ def test_edgar_catalyst_workflow_single_shot_vs_batch_cache_ttl(
     single_cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("1.00"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         state_dir=tmp_path / "single",
     )
     assert single_cfg.cache_instructions_ttl == "none"
@@ -461,7 +461,7 @@ def test_edgar_catalyst_workflow_single_shot_vs_batch_cache_ttl(
     batch_cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("1.00"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         state_dir=tmp_path / "batch",
         cache_instructions_ttl="5m",
         is_single_shot_cold_cache=False,
@@ -546,7 +546,7 @@ def test_edgar_catalyst_workflow_single_shot_vs_batch_cache_ttl(
     batch_miss_cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("1.00"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         state_dir=tmp_path / "batch_miss",
         cache_instructions_ttl="5m",
         is_single_shot_cold_cache=False,

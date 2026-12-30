@@ -124,7 +124,7 @@ from evals.prompt_cache_bank import (  # noqa: E402
     _build_strict_async_sdk_http_client,
 )
 
-DEFAULT_MODEL_ID: str = "claude-opus-5-5"
+DEFAULT_MODEL_ID: str = "claude-opus-5-6"
 # Frontier fast-tier Google default when TIER0_EDGAR_CATALYST_MODEL is unset;
 # systemd timers set TIER0_EDGAR_CATALYST_MODEL=gemini-4-neon for quality-first $200/mo pools.
 DEFAULT_GOOGLE_MODEL_ID: str = "gemini-4-hydrogen"

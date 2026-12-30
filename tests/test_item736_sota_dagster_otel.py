@@ -115,7 +115,7 @@ def test_edgar_workflow_three_live_wiring_fixes(
     default_cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("0.50"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         max_output_tokens=768,
         state_dir=tmp_path / "state-default",
     )
@@ -128,7 +128,7 @@ def test_edgar_workflow_three_live_wiring_fixes(
     cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("0.50"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         max_output_tokens=768,
         state_dir=tmp_path / "state",
         cache_instructions_ttl="1h",
@@ -204,7 +204,7 @@ def test_otel_genai_token_and_cost_counters_both_frameworks(
             "cache_creation_input_tokens": 200,
         },
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         is_batch=False,
         cache_ttl="1h",
         daily_budget_usd=Decimal("2.00"),
@@ -217,7 +217,7 @@ def test_otel_genai_token_and_cost_counters_both_frameworks(
         config=WorkflowRunConfig(
             daily_budget_usd=Decimal("2.00"),
             provider="anthropic",
-            model="claude-opus-5-5",
+            model="claude-opus-5-6",
             emit_live_telemetry=False,
         ),
         telemetry=telemetry,
@@ -250,7 +250,7 @@ def test_otel_genai_token_and_cost_counters_both_frameworks(
     for token_type in ("input", "output", "cache_read", "cache_creation"):
         attrs = tok_by_type[token_type][0]
         assert attrs["gen_ai.system"] == "anthropic"
-        assert attrs["gen_ai.request.model"] == "claude-opus-5-5"
+        assert attrs["gen_ai.request.model"] == "claude-opus-5-6"
         assert attrs["noesis.framework"] == "pydantic_ai_dbos"
 
     cost_pts = pts["gen_ai_client_cost_usd"]
@@ -259,7 +259,7 @@ def test_otel_genai_token_and_cost_counters_both_frameworks(
     assert cost_val == pytest.approx(float(telemetry.estimated_total_cost_usd))
     assert cost_attrs["gen_ai.system"] == "anthropic"
     assert cost_attrs["gen_ai.token.type"] == "total"
-    assert cost_attrs["gen_ai.request.model"] == "claude-opus-5-5"
+    assert cost_attrs["gen_ai.request.model"] == "claude-opus-5-6"
     assert cost_attrs["noesis.framework"] == "pydantic_ai_dbos"
 
     # Promptfoo runner emits the same two counters with noesis.framework="promptfoo".
@@ -275,7 +275,7 @@ def test_otel_genai_token_and_cost_counters_both_frameworks(
     pf_obs = pf_mod.emit_promptfoo_telemetry(
         pf_summary,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         emit_live=False,
         span_exporter=pf_span_exp,
         metric_reader=pf_metric_reader,
@@ -351,7 +351,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     # Both jobs default to Google since Item 827. This test is about the Anthropic path, so it
     # selects it in the run config where it used to rely on the default.
-    anthropic = {"config": {"provider": "anthropic", "model": "claude-opus-5-5"}}
+    anthropic = {"config": {"provider": "anthropic", "model": "claude-opus-5-6"}}
     edgar_config = {"ops": {"pydantic_dbos_edgar_catalyst_op": anthropic}}
     promptfoo_config = {"ops": {"promptfoo_regression_op": anthropic}}
 

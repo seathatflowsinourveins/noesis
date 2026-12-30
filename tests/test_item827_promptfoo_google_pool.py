@@ -73,7 +73,7 @@ def test_the_anthropic_config_is_kept_beside_the_google_default() -> None:
     assert pf.DEFAULT_ANTHROPIC_LIVE_CONFIG.name == "promptfooconfig.live.anthropic.yaml"
     anthropic = yaml.safe_load(pf.DEFAULT_ANTHROPIC_LIVE_CONFIG.read_text())
     assert [entry["id"] for entry in anthropic["providers"]] == [
-        "anthropic:messages:claude-opus-5-5"
+        "anthropic:messages:claude-opus-5-6"
     ]
     google = yaml.safe_load(pf.DEFAULT_LIVE_CONFIG.read_text())
     # Grading is the same model-independent grader for both providers.
@@ -218,7 +218,7 @@ def test_a_paid_run_of_another_provider_needs_its_own_output_cap(tmp_path: Path)
     cfg.write_text(
         yaml.safe_dump(
             {
-                "providers": [{"id": "anthropic:messages:claude-opus-5-5", "config": {}}],
+                "providers": [{"id": "anthropic:messages:claude-opus-5-6", "config": {}}],
                 "prompts": ["{{q}}"],
                 "tests": "file://cases.json",
             }

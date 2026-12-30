@@ -55,13 +55,13 @@ LOOPBACK_MLFLOW = "http://127.0.0.1:15000"
 ANTHROPIC_EDGAR_JOB_CONFIG = {
     "ops": {
         "pydantic_dbos_edgar_catalyst_op": {
-            "config": {"provider": "anthropic", "model": "claude-opus-5-5"}
+            "config": {"provider": "anthropic", "model": "claude-opus-5-6"}
         }
     }
 }
 ANTHROPIC_PROMPTFOO_JOB_CONFIG = {
     "ops": {
-        "promptfoo_regression_op": {"config": {"provider": "anthropic", "model": "claude-opus-5-5"}}
+        "promptfoo_regression_op": {"config": {"provider": "anthropic", "model": "claude-opus-5-6"}}
     }
 }
 T0 = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
@@ -89,11 +89,13 @@ def _hermetic_meter_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
-def _telemetry(usage: Mapping[str, int] | None = None, **kwargs: Any) -> dm.PromptCacheTelemetry:
+def _telemetry(
+    usage: Mapping[str, int] | None = None, *, model: str = "claude-opus-5-6", **kwargs: Any
+) -> dm.PromptCacheTelemetry:
     return dm.compute_prompt_cache_telemetry(
         dict(usage or ANTHROPIC_USAGE),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model=model,
         is_batch=False,
         cache_ttl="5m",
         daily_budget_usd=Decimal("5.00"),
@@ -243,7 +245,7 @@ def test_edgar_emitter_sets_experiment_first_sends_mlflow_headers_and_flushes(
     cfg = wf_mod.WorkflowRunConfig(
         daily_budget_usd=Decimal("5.00"),
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         emit_live_telemetry=True,
     )
 
@@ -592,7 +594,7 @@ def test_claude_55_list_prices_and_earlier_opus_rows() -> None:
         "cache_read_input_tokens": 100_000,
         "cache_creation_input_tokens": 0,
     }
-    assert _telemetry(usage).estimated_total_cost_usd == Decimal("0.62")
+    assert _telemetry(usage, model="claude-opus-5-5").estimated_total_cost_usd == Decimal("0.62")
 
     for earlier_opus in ("claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"):
         earlier = dm.resolve_model_pricing("anthropic", earlier_opus)
@@ -887,7 +889,7 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
     digest = _sample_filing()
     cfg = wf_mod.WorkflowRunConfig(
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         daily_budget_usd=Decimal("0.50"),
         pool_remaining_above_floor_usd=Decimal("10.00"),
         state_dir=tmp_path / "state",
@@ -1029,7 +1031,7 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     digest = _sample_filing()
     cfg = wf_mod.WorkflowRunConfig(
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         daily_budget_usd=Decimal("0.50"),
         pool_remaining_above_floor_usd=Decimal("10.00"),
         state_dir=state_dir,
@@ -1267,7 +1269,7 @@ def _mini_suite(suite_dir: Path, *, num_cases: int) -> Path:
     cfg.write_text(
         "description: mini\n"
         "prompts:\n  - 'Synthetic test prompt for {{packet_json}}'\n"
-        "providers:\n  - id: anthropic:messages:claude-opus-5-5\n"
+        "providers:\n  - id: anthropic:messages:claude-opus-5-6\n"
         "    config:\n      max_tokens: 512\n      temperature: 0\n"
         "tests: file://cases.json\n",
         encoding="utf-8",
@@ -1323,7 +1325,7 @@ def test_promptfoo_preflight_refuses_unfunded_runs_and_offline_never_publishes(
         daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
     )
     assert dry["prefix_digest_sha256"] == pf_mod.compute_promptfoo_prefix_digest(
-        cfg, provider="anthropic", model="claude-opus-5-5"
+        cfg, provider="anthropic", model="claude-opus-5-6"
     )
     assert dry["pool_balance"]["balance_source"] == "static_fallback"
 
@@ -1530,7 +1532,7 @@ def test_promptfoo_mixed_usage_round_trips_and_goes_stale(tmp_path: Path) -> Non
     summary, usages = pf_mod._parse_promptfoo_output_with_cases(
         rows,
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         daily_budget_usd=Decimal("1"),
         expected_cases=2,
     )
@@ -1540,7 +1542,7 @@ def test_promptfoo_mixed_usage_round_trips_and_goes_stale(tmp_path: Path) -> Non
         (
             f"promptfoo-{index}",
             dm.compute_prompt_cache_telemetry(
-                usage, provider="anthropic", model="claude-opus-5-5", cache_ttl="5m"
+                usage, provider="anthropic", model="claude-opus-5-6", cache_ttl="5m"
             ),
         )
         for index, usage in enumerate(usages)

@@ -1090,7 +1090,7 @@ def test_promptfoo_job_still_refuses_an_unconfigured_pool_for_anthropic(
     run_config = {
         "ops": {
             "promptfoo_regression_op": {
-                "config": {"provider": "anthropic", "model": "claude-opus-5-5"}
+                "config": {"provider": "anthropic", "model": "claude-opus-5-6"}
             }
         }
     }

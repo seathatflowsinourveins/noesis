@@ -150,7 +150,8 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
         ("gemini-4-neon", "high", MIN_NEON_HIGH_OUTPUT_TOKENS),
         ("gemini-4-neon", "medium", MIN_NEON_MEDIUM_OUTPUT_TOKENS),
         ("openai/gpt-6.3-astra", "high", MIN_THINKING_OUTPUT_TOKENS),
-        ("anthropic/claude-opus-5-5", "adaptive", MIN_THINKING_OUTPUT_TOKENS),
+        ("anthropic/claude-opus-5-6", "adaptive", MIN_THINKING_OUTPUT_TOKENS),
+        ("anthropic/claude-sonnet-5-6", "adaptive", MIN_THINKING_OUTPUT_TOKENS),
     ):
         spec = validate_reviewer_model_policy(
             model, total_input_tokens=10000, max_output_tokens=min_out, effort_or_thinking=effort
@@ -209,7 +210,7 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
 
     for model, effort in (
         ("openai/gpt-6.3-astra", "high"),
-        ("anthropic/claude-opus-5-5", "adaptive"),
+        ("anthropic/claude-opus-5-6", "adaptive"),
     ):
         with pytest.raises(ValueError, match="4096"):
             validate_reviewer_model_policy(
@@ -232,6 +233,8 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
         "claude-opus-4-6",
         "claude-sonnet-4-5",
         "claude-haiku-4-5",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-sonnet-5-5",
         "anthropic/claude-fable-5-2",
         "combo/auto",
     ):

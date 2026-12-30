@@ -24,6 +24,8 @@ def test_active_off_hot_path_defaults_are_dec2026_frontier() -> None:
     """All active programmatic defaults use Dec-2026 frontier models (zero active legacy models)."""
     assert edgar_catalyst_workflow.DEFAULT_GOOGLE_MODEL_ID == "gemini-4-hydrogen"
     assert edgar_catalyst_workflow.FRONTIER_GOOGLE_MODEL_ID == "gemini-4-neon"
+    assert edgar_catalyst_workflow.DEFAULT_MODEL_ID == "claude-opus-5-6"
+    assert run_promptfoo_live.DEFAULT_MODEL_ID == "claude-opus-5-6"
     assert run_promptfoo_live.DEFAULT_GOOGLE_MODEL_ID == "gemini-4-hydrogen"
     assert run_promptfoo_live.FRONTIER_GOOGLE_MODEL_ID == "gemini-4-neon"
     assert "gemini-4-hydrogen" in run_promptfoo_live.DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL
@@ -32,11 +34,11 @@ def test_active_off_hot_path_defaults_are_dec2026_frontier() -> None:
     assert "gemini-3.8-flash" not in run_promptfoo_live.DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL
 
     cat_sig = inspect.signature(catalyst_research_eval.build_cached_sec_catalyst_rubric_batch)
-    assert cat_sig.parameters["anthropic_model"].default == "claude-opus-5-5"
+    assert cat_sig.parameters["anthropic_model"].default == "claude-opus-5-6"
     assert cat_sig.parameters["openai_model"].default == "gpt-6.3-astra"
 
     pcb_sig = inspect.signature(prompt_cache_bank.build_sec_dilution_catalyst_workload)
-    assert pcb_sig.parameters["anthropic_model"].default == "claude-opus-5-5"
+    assert pcb_sig.parameters["anthropic_model"].default == "claude-opus-5-6"
     assert pcb_sig.parameters["openai_model"].default == "gpt-6.3-astra"
 
     live_yaml = (REPO_ROOT / "evals/promptfoo_live/promptfooconfig.live.yaml").read_text(
