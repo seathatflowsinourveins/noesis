@@ -1207,6 +1207,7 @@ def _validate_docs(docs: dict[str, dict[str, Any]], lock: str | None = None) -> 
 def _assert_quality_firewall_and_reflection_controls() -> None:
     import dspy
     from evals.dspy_self_reflect import philosophy_convergence_metric
+    from scripts.sync_manifest import _load_adrs_with_sha
 
     for doc, table, layer, field in (
         ("upstream", "layers", "L1", "winners"),
@@ -1228,6 +1229,39 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         docs[doc][table]["L3"]["winners"].append("MinIO/MinIO (v1.0)")
         with pytest.raises(ValueError, match=r"L3\.winners includes .*'minio/minio'"):
             _validate_docs(docs)
+        for ref, error in (
+            ("ssh://git@github.com/minio/minio.git", r"L10\.watches includes .*'minio/minio'"),
+            ("minio/minio@https://example.com/x", r"L10\.watches includes .*'minio/minio'"),
+            ("(v1.0)", r"Empty normalized ref in .*L10\.watches"),
+        ):
+            docs = _load_firewall_docs()
+            docs[doc][table]["L10"]["watches"].append(ref)
+            with pytest.raises(ValueError, match=error):
+                _validate_docs(docs)
+
+    # A repo that a real ADR declares in `upstreams` is rejected once it is quality-firewalled.
+    docs = _load_firewall_docs()
+    docs["upstream"]["rules"]["quality_maintenance_firewall"].append(
+        {"repo": "snyk/agent-scan", "license": "Apache-2.0", "category": "archived"}
+    )
+    with pytest.raises(ValueError, match=r"quality-firewalled upstream 'snyk/agent-scan'"):
+        _load_adrs_with_sha(REPO_ROOT, upstream_cfg=docs["upstream"])
+
+    # An unadmitted watch candidate must not also be admitted, graduated or an active winner.
+    watched, frontier_key = "treeverse/lakeFS", "earned_trigger_frontier_l11_to_l15"
+    for table, layer, field, ref in (
+        ("active_winners_by_layer", "L1", "winners", watched),
+        (frontier_key, "L11", "graduated_or_admitted_entries", f"{watched} (v1.89.1)"),
+    ):
+        docs = _load_firewall_docs()
+        docs["starred"][table][layer][field].append(ref)
+        with pytest.raises(ValueError, match=r"overlap admitted/active .*'treeverse/lakefs'"):
+            _validate_docs(docs)
+    docs = _load_firewall_docs()
+    [cand] = [c for c in docs["starred"][frontier_key]["L11"]["candidates"] if c["slug"] == watched]
+    cand["status"] = "admitted_library"
+    with pytest.raises(ValueError, match=r"'treeverse/lakefs' has admitted/graduated status"):
+        _validate_docs(docs)
 
     docs = _load_firewall_docs()
     package = '[[package]]\nname = "minio"\nversion = "1.0"\nsource = {{ {} }}\n'
@@ -1241,12 +1275,18 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
             "microsoft/autogen",
         ),
         ('git = "https://github.com./minio/minio.GIT"', "minio/minio"),
+        (
+            'url = "https://codeload.github.com/microsoft/autogen/zip/refs/heads/main"',
+            "microsoft/autogen",
+        ),
     ):
         with pytest.raises(ValueError, match=rf"uv\.lock source\.(git|url) .*'{slug}'"):
             _validate_docs(docs, package.format(source))
     for source, error in (
         ('git = "https://github.com/minio"', "Malformed GitHub repo URL"),
+        ('git = "https://%67ithub.com/microsoft/autogen.git"', "Malformed URL authority"),
         ("git = 123", r"source\.git must be a str"),
+        ('git = ""', r"source\.git must be a str and non-empty"),
     ):
         with pytest.raises(ValueError, match=error):
             _validate_docs(docs, package.format(source))
@@ -1383,6 +1423,8 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
 
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     """Check package licenses separately from the hosted TradingView OAuth connector."""
+    from scripts.sync_manifest import _ref_slug
+
     sota = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
@@ -1401,21 +1443,23 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert coverage_metrics["spdx_license_firewall_retired_empty"] is True
     assert coverage_metrics["quality_maintenance_firewall_exact_9"] is True
     assert len(frontier_cands) == len({cand["slug"] for cand in frontier_cands}) == 90
-    frontier_layers = sota["earned_trigger_frontier_l11_to_l15"]
-    unblocked_cands: dict[str, dict[str, Any]] = {}
-    for layer_key, layer_doc in frontier_layers.items():
+    unblocked = {_ref_slug(slug, "UNBLOCKED_FRONTIER_REPOS") for slug in UNBLOCKED_FRONTIER_REPOS}
+    found: set[str] = set()
+    admitted: set[str] = set()
+    for layer_key, layer_doc in sota["earned_trigger_frontier_l11_to_l15"].items():
+        layer_watched, layer_admitted = (
+            {_ref_slug(ref, f"{layer_key}.{field}") for ref in layer_doc[field]}
+            for field in ("unadmitted_watch_candidates", "graduated_or_admitted_entries")
+        )
+        admitted |= layer_admitted
         for cand in layer_doc["candidates"]:
-            if cand["slug"] in UNBLOCKED_FRONTIER_REPOS:
+            slug = _ref_slug(cand, f"{layer_key}.candidates")
+            if slug in unblocked:
                 assert cand["status"] == "earned_trigger_watch", (layer_key, cand)
-                assert cand["slug"] in layer_doc["unadmitted_watch_candidates"], (layer_key, cand)
-                unblocked_cands[cand["slug"]] = cand
-    assert set(unblocked_cands) == UNBLOCKED_FRONTIER_REPOS
-    admitted = {
-        s.lower()
-        for layer in frontier_layers.values()
-        for s in layer["graduated_or_admitted_entries"]
-    }
-    assert not admitted & {slug.lower() for slug in UNBLOCKED_FRONTIER_REPOS}
+                assert slug in layer_watched, (layer_key, cand)
+                found.add(slug)
+    assert found == unblocked and len(unblocked) == 6
+    assert not admitted & unblocked
     endpoint = "https://mcp.tradingview.com/mcp"
     [hosted] = [c for c in frontier_cands if c["status"] == "admitted_user_oauth_connector"]
     assert hosted["slug"] == hosted["endpoint"] == endpoint
@@ -1528,36 +1572,6 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         assert isinstance(raw_spdx, str) and bool(raw_spdx.strip()), (
             f"Sidecar entry missing SPDX provenance: {entry}"
         )
-
-    pyproject_lower = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
-    for unadmitted_pkg in ("quantlib", "databento", "cvxportfolio"):
-        assert unadmitted_pkg not in pyproject_lower, (
-            f"Unadmitted package {unadmitted_pkg!r} must not appear in pyproject.toml"
-        )
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    uv_lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
-    dep_groups = [
-        pyproject["project"]["dependencies"],
-        *pyproject["project"].get("optional-dependencies", {}).values(),
-        *pyproject.get("dependency-groups", {}).values(),
-    ]
-    # PEP 735 groups may also hold {include-group = ...} tables, which name no distribution.
-    dep_names = [
-        re.split(r"[^A-Za-z0-9._-]", spec.strip(), maxsplit=1)[0]
-        for group in dep_groups
-        for spec in group
-        if isinstance(spec, str)
-    ]
-    dep_names += [pkg["name"] for pkg in uv_lock["package"]]
-    unblocked_names = [slug.rsplit("/", 1)[-1] for slug in unblocked_cands]
-    for cand in unblocked_cands.values():
-        unblocked_names += cand.get("distributions", [])
-    declared, unblocked = (
-        {re.sub(r"[-_.]+", "-", name).lower() for name in names}
-        for names in (dep_names, unblocked_names)
-    )
-    assert "polars" in declared and {"lakefs", "arize-phoenix", "tirex-ts"} <= unblocked
-    assert declared & unblocked == set()
 
     xerj_pin = sota["active_winners_by_layer"]["L9"]["xerj_pin"]
     xerj_df = (REPO_ROOT / "docker" / "Dockerfile.xerj").read_text(encoding="utf-8")
@@ -1694,6 +1708,8 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         by_slug = {cand["slug"]: cand for cand in layer.get("candidates", [])}
         for slug in layer["unadmitted_watch_candidates"]:
             watched[pep503(slug.rsplit("/", 1)[-1])] = slug
+            for dist in by_slug.get(slug, {}).get("distributions", []):
+                watched[pep503(dist)] = slug
             alias = str(by_slug.get(slug, {}).get("alias", ""))
             if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?", alias):
                 req = Requirement(alias)
@@ -1702,6 +1718,15 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
                 else:
                     watched[pep503(req.name)] = slug
     assert "treeverse/dvc" in watched.values()
+    assert {
+        "lakefs-sdk",
+        "arize-phoenix",
+        "arize-phoenix-evals",
+        "restate-sdk",
+        "tirex-ts",
+        "tabpfn",
+        "semgrep",
+    } <= set(watched)
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     specs = list(pyproject["project"]["dependencies"])
@@ -1715,6 +1740,9 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         assert name not in watched, (watched.get(name), spec)
         for extra in req.extras:
             assert (name, extra) not in watched_extras, (watched_extras.get((name, extra)), spec)
+    declared = {pep503(Requirement(spec).name) for spec in specs}
+    assert "polars" in declared
+    assert not declared & {"quantlib", "databento", "cvxportfolio"}
 
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     (project,) = [pkg for pkg in lock["package"] if pkg.get("source", {}).get("editable") == "."]

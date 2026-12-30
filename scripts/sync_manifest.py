@@ -523,12 +523,17 @@ def _bounded_unquote(text: str) -> str:
 
 
 def _github_repo_slug(url: str) -> str | None:
-    """Return the lowercase `owner/repo` slug of a github.com URL, or None for other hosts."""
-    if not isinstance(url, str):
-        raise ValueError(f"Expected a URL string, got {url!r}")
+    """Return the lowercase `owner/repo` slug of a GitHub URL, or None for other hosts."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"Expected a non-empty URL string, got {url!r}")
     parsed = urllib.parse.urlsplit(url.strip())
+    if "%" in parsed.netloc or "\\" in parsed.netloc or any(ord(c) <= 32 for c in parsed.netloc):
+        raise ValueError(f"Malformed URL authority: {url!r}")
+    remote_schemes = {"http", "https", "ssh", "git", "git+https", "git+http", "git+ssh"}
+    if parsed.scheme.lower() in remote_schemes and not parsed.hostname:
+        raise ValueError(f"Malformed URL host: {url!r}")
     host = (parsed.hostname or "").rstrip(".").lower()
-    if host not in {"github.com", "www.github.com"}:
+    if host not in {"github.com", "www.github.com", "codeload.github.com"}:
         return None
     path = _bounded_unquote(parsed.path)
     if "%" in path or "\\" in path or any(ord(c) < 32 for c in path):
@@ -552,14 +557,21 @@ def _ref_slug(raw: Any, label: str) -> str:
         value = raw
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} entries must be non-empty strings: {raw!r}")
-    head = re.split(r"[\s(@#?=,;]", value.strip(), maxsplit=1)[0]
-    if "://" in head:
-        gh = _github_repo_slug(head)
-        return gh if gh is not None else head.lower()
-    head = _bounded_unquote(head)
-    if "%" in head:
-        raise ValueError(f"Malformed percent-encoding in {label}: {raw!r}")
-    return head.lower().rstrip("/").removesuffix(".git")
+    text = value.strip()
+    first_token = re.split(r"[\s(,;]", text, maxsplit=1)[0]
+    # Only a leading scheme makes a URL: `owner/repo@https://...` must still yield `owner/repo`
+    if "://" in first_token and urllib.parse.urlsplit(first_token).scheme:
+        gh = _github_repo_slug(first_token)
+        norm = gh if gh is not None else first_token.lower()
+    else:
+        decoded = _bounded_unquote(text)
+        if "%" in decoded:
+            raise ValueError(f"Malformed percent-encoding in {label}: {raw!r}")
+        head = re.split(r"[\s(@#?=,;:]", decoded, maxsplit=1)[0]
+        norm = head.lower().rstrip("/").removesuffix(".git")
+    if not norm or not norm.rstrip("/"):
+        raise ValueError(f"Empty normalized ref in {label}: {raw!r}")
+    return norm
 
 
 def _parse_just_recipes(repo_root: Path) -> set[str]:
@@ -646,6 +658,7 @@ def _load_adrs_with_sha(
         else tomllib.loads((repo_root / "upstream-map.toml").read_text(encoding="utf-8"))
     )
     forbidden_tokens = _build_forbidden_upstream_tokens(cfg)
+    qfw_slugs = _quality_firewall_slugs(cfg)
 
     adr_dir = repo_root / "docs" / "adr"
     adr_paths = sorted(adr_dir.glob("ADR-*.md"))
@@ -691,6 +704,11 @@ def _load_adrs_with_sha(
             if raw_lo in forbidden_tokens or norm in forbidden_tokens:
                 raise ValueError(
                     f"{adr_path.name}: non-OSI or banned upstream {up!r} declared in `upstreams`"
+                )
+            if _ref_slug(up, f"{adr_path.name}.upstreams") in qfw_slugs:
+                raise ValueError(
+                    f"{adr_path.name}: banned or quality-firewalled upstream {up!r} "
+                    "declared in `upstreams`"
                 )
 
         adrs[fm.id] = (fm, body)
@@ -1305,8 +1323,10 @@ def validate_clean_sota_harness(
         for key in ("git", "url"):
             if key not in source:
                 continue
-            if not isinstance(source[key], str):
-                raise ValueError(f"uv.lock package {pkg.get('name')!r} source.{key} must be a str")
+            if not isinstance(source[key], str) or not source[key].strip():
+                raise ValueError(
+                    f"uv.lock package {pkg.get('name')!r} source.{key} must be a str and non-empty"
+                )
             if (slug := _github_repo_slug(source[key])) in qfw_slugs:
                 raise ValueError(f"uv.lock source.{key} includes quality-firewalled {[slug]}")
 
@@ -1327,6 +1347,40 @@ def validate_clean_sota_harness(
             raise ValueError(f"{label} must be a list")
         if hits := sorted({_ref_slug(r, label) for r in refs} & qfw_slugs):
             raise ValueError(f"{label} includes quality-firewalled {hits}")
+
+    # An unadmitted watch must not also be admitted, graduated or an active winner anywhere
+    frontier = starred["earned_trigger_frontier_l11_to_l15"]
+    watched_slugs = {
+        _ref_slug(r, f"SOTA_STARRED {lk}.unadmitted_watch_candidates")
+        for lk, ld in frontier.items()
+        for r in ld.get("unadmitted_watch_candidates", [])
+    }
+    admitted_slugs = {
+        _ref_slug(r, f"SOTA_STARRED {lk}.graduated_or_admitted_entries")
+        for lk, ld in frontier.items()
+        for r in ld.get("graduated_or_admitted_entries", [])
+    }
+    active_winner_slugs = {
+        _ref_slug(r, f"upstream-map.toml {lk}.winners")
+        for lk, ld in layers_table.items()
+        for r in ld.get("winners", [])
+    }
+    active_winner_slugs |= {
+        _ref_slug(r, f"SOTA_STARRED {lk}.winners")
+        for lk, ld in starred["active_winners_by_layer"].items()
+        for r in ld.get("winners", [])
+    }
+    if overlap := sorted(watched_slugs & (admitted_slugs | active_winner_slugs)):
+        raise ValueError(f"Unadmitted watch candidates overlap admitted/active winners: {overlap}")
+    for lk, ld in frontier.items():
+        for cand in ld.get("candidates", []):
+            slug = _ref_slug(cand, f"SOTA_STARRED {lk}.candidates")
+            status = str(cand.get("status", ""))
+            if slug in watched_slugs and status.startswith(("admitted", "graduated")):
+                raise ValueError(
+                    f"Unadmitted watch candidate {slug!r} has admitted/graduated status {status!r}"
+                )
+
     for layer_key, layer_doc in starred["active_winners_by_layer"].items():
         for w in layer_doc.get("winners", []):
             if _normalize_pkg_token(str(w)) == "pre-commit":

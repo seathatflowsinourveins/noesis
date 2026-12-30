@@ -77,6 +77,19 @@ def _parse_pep440_prerelease(ver: str) -> tuple[bool, bool]:
     return True, bool(match.group("pre") or match.group("dev"))
 
 
+def _ducklake_spdx() -> str:
+    """Return `duckdb/ducklake`'s SPDX id from the starred manifest, its canonical record."""
+    starred_path = REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json"
+    starred = json.loads(starred_path.read_text(encoding="utf-8"))
+    for cand in starred["earned_trigger_frontier_l11_to_l15"]["L11"]["candidates"]:
+        if cand.get("slug") == "duckdb/ducklake":
+            spdx = cand.get("spdx")
+            if isinstance(spdx, str) and spdx.strip():
+                return spdx
+            break
+    raise ValueError(f"{starred_path.name}: L11 candidate duckdb/ducklake has no spdx")
+
+
 def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[str, Any]:
     """Mechanize ADR-0016/ADR-0024 upstream version, freshness, and license review watches."""
     ref_day = today_utc or datetime.now(UTC).date()
@@ -147,7 +160,7 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
             "layer": "L1",
             "status": "graduated_L1",
             "ducklake_format_version": "1.1",
-            "spdx_license": "MIT",
+            "spdx_license": _ducklake_spdx(),
             "duckdb_version": duckdb_ver,
             "pilot_helper": "tier0_sota.provenance:DuckLakeSnapshotLedger",
             "priority_ahead_of": "apache/iceberg-python",

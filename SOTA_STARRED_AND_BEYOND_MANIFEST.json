@@ -2417,13 +2417,15 @@
       {
         "repo": "StockSharp/StockSharp",
         "verified_license": "StockSharp custom license notice",
-        "disposition": "rejected_non_osi_proprietary",
+        "disposition": "rejected_l3_overlap",
+        "superseded_note": "Historical license-only label superseded by 2026-12-30 Owner Directive; excluded for L3 single-engine overlap with nautechsystems/nautilus_trader (license recorded for provenance only).",
         "license_evidence": "https://github.com/StockSharp/StockSharp/blob/085fc220d6578aef47a3c77350499b547d3c1db8/LICENSE"
       },
       {
         "repo": "Lumiwealth/lumibot",
         "verified_license": "GPL version 3 license text",
-        "disposition": "rejected_gpl3",
+        "disposition": "rejected_l3_overlap",
+        "superseded_note": "Historical license-only label superseded by 2026-12-30 Owner Directive; excluded for L3 single-engine overlap with nautechsystems/nautilus_trader (license recorded for provenance only).",
         "license_evidence": "https://github.com/Lumiwealth/lumibot/blob/db500a08bacd0b646286f956dc55a6d860d895b1/LICENSE"
       },
       {
@@ -2435,7 +2437,8 @@
       {
         "repo": "kernc/backtesting.py",
         "verified_license": "AGPL version 3 license text",
-        "disposition": "rejected_agpl3",
+        "disposition": "rejected_l3_overlap",
+        "superseded_note": "Historical license-only label superseded by 2026-12-30 Owner Directive; excluded for L3 single-engine overlap with nautechsystems/nautilus_trader (license recorded for provenance only).",
         "license_evidence": "https://github.com/kernc/backtesting.py/blob/ca2e2611621e472542ba90f7243a1fa06a7d7108/LICENSE.md"
       },
       {
