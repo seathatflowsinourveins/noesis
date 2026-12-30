@@ -1565,6 +1565,9 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         "minio/minio.git..tools",
         "peernagy/LOBS5.client",
         "other/LOBS5.client",
+        "other/tool.LOBS5",
+        "other/tool.LOBS5.client",
+        "https://github.com/other/tool.LOBS5",
     ):
         value, feedback = score(tool)
         assert value > 0 and "REJECTED" not in feedback, tool
@@ -1577,6 +1580,7 @@ def _assert_quality_firewall_and_reflection_controls() -> None:
         "LOBS5.train",
         "openbb.LOBS5",
         "module.lobs5.train",
+        ".LOBS5",
         "peernagy/LOBS5",
         "peernagy/LOBS5.git",
         "minio/minio",
@@ -1958,16 +1962,22 @@ def _pep503(name: str) -> str:
 
 
 def _assert_direct_and_transitive_watch_graph(
-    lock: dict[str, Any], watched: dict[str, str]
+    lock: dict[str, Any],
+    watched: dict[str, str],
+    watched_extras: dict[tuple[str, str], str] | None = None,
 ) -> None:
-    """A watched package may be locked only as another locked package's dependency."""
+    """A watched package may be locked only as another locked package's dependency, and a watched
+    `(name, extra)` pair must not be a direct dependency of the project."""
     (project,) = [pkg for pkg in lock["package"] if pkg.get("source", {}).get("editable") == "."]
-    direct = {_pep503(dep["name"]) for dep in project.get("dependencies", [])}
+    direct = list(project.get("dependencies", []))
     for section in ("optional-dependencies", "dev-dependencies"):
         for deps in project.get(section, {}).values():
-            direct |= {_pep503(dep["name"]) for dep in deps}
-    for name in sorted(direct & set(watched)):
+            direct += deps
+    for name in sorted({_pep503(dep["name"]) for dep in direct} & set(watched)):
         raise AssertionError((watched[name], "a direct dependency of the project"))
+    direct_extras = {(_pep503(d["name"]), _pep503(e)) for d in direct for e in d.get("extra", [])}
+    for pair in sorted(direct_extras & set(watched_extras or {})):
+        raise AssertionError(((watched_extras or {})[pair], pair, "a direct dependency extra"))
     required_by: dict[str, set[str]] = {}
     for pkg in lock["package"]:
         if pkg is project:
@@ -2018,10 +2028,12 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
                 for dist in by_slug.get(slug, {}).get("distributions", []):
                     watched[pep503(dist)] = slug
                 alias = str(by_slug.get(slug, {}).get("alias", ""))
-                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?", alias):
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?", alias):
                     req = Requirement(alias)
                     if req.extras:
-                        watched_extras |= {(pep503(req.name), extra): slug for extra in req.extras}
+                        watched_extras |= {
+                            (pep503(req.name), pep503(extra)): slug for extra in req.extras
+                        }
                     else:
                         watched[pep503(req.name)] = slug
         return watched, watched_extras
@@ -2050,7 +2062,8 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         name = pep503(req.name)
         assert name not in watched, (watched.get(name), spec)
         for extra in req.extras:
-            assert (name, extra) not in watched_extras, (watched_extras.get((name, extra)), spec)
+            pair = (name, pep503(extra))
+            assert pair not in watched_extras, (watched_extras.get(pair), spec)
     declared = {pep503(Requirement(spec).name) for spec in specs}
     assert "polars" in declared
     unadmitted = {"quantlib", "databento", "cvxportfolio"}
@@ -2058,7 +2071,7 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
 
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     graph_watched = watched | {name: name for name in unadmitted}
-    _assert_direct_and_transitive_watch_graph(lock, graph_watched)
+    _assert_direct_and_transitive_watch_graph(lock, graph_watched, watched_extras)
 
     # Negative controls: a direct dependency fails in every section, and so does an orphan package.
     for name in sorted(unadmitted):
@@ -2079,7 +2092,8 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
     # Retiring a watch candidate must not free its package to become a direct dependency.
     docs = _load_firewall_docs()
     l12 = docs["starred"][frontier_table]["L12"]
-    l12["unadmitted_watch_candidates"].remove("evidentlyai/evidently")
+    if "evidentlyai/evidently" in l12["unadmitted_watch_candidates"]:
+        l12["unadmitted_watch_candidates"].remove("evidentlyai/evidently")
     [evidently] = [c for c in l12["candidates"] if c["slug"] == "evidentlyai/evidently"]
     evidently["status"] = "retired_superseded"
     assert _validate_docs(docs)["ok"] is True
@@ -2133,6 +2147,79 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
                 _validate_docs(docs)
         else:
             assert _validate_docs(docs)["ok"] is True
+
+    # A retired candidate must not re-enter a governed list, nor may an unadmitted watch become a
+    # winner, whether by slug or by bare package name.
+    def candidate(docs: dict[str, dict[str, Any]], layer: str, slug: str) -> dict[str, Any]:
+        [cand] = [
+            c for c in docs["starred"][frontier_table][layer]["candidates"] if c["slug"] == slug
+        ]
+        return cand
+
+    active, harbor = "active_winners_by_layer", "harbor-framework/harbor"
+    iceberg, opa = "apache/iceberg-python", "open-policy-agent/opa"
+    for doc, table, layer, field, ref, slug in (
+        ("starred", active, "L10", "watches", harbor, harbor),
+        ("upstream", "layers", "L11", "watches", harbor, harbor),
+        ("upstream", "layers", "L11", "candidates", {"slug": "Harbor"}, harbor),
+        ("starred", active, "L8", "winners", "evidently", "evidentlyai/evidently"),
+        ("upstream", "layers", "L8", "winners", "LakeFS_SDK", "treeverse/lakefs"),
+    ):
+        docs = _load_firewall_docs()
+        docs[doc][table][layer].setdefault(field, []).append(ref)
+        with pytest.raises(ValueError, match=rf"candidate '{slug}' must not appear in .* {field}:"):
+            _validate_docs(docs)
+    docs = _load_firewall_docs()
+    candidate(docs, "L15", opa)["slug"] = "harbor"
+    admitted = docs["starred"][frontier_table]["L15"]["graduated_or_admitted_entries"]
+    admitted[admitted.index(opa)] = "harbor"
+    with pytest.raises(ValueError, match=rf"Retired candidate '{harbor}' .*: \['harbor'\]"):
+        _validate_docs(docs)
+
+    # A distinct repo that only shares the package name stays allowed; a retired alias does not.
+    docs = _load_firewall_docs()
+    for refs in (
+        docs["starred"][frontier_table]["L11"]["unadmitted_watch_candidates"],
+        docs["upstream"]["layers"]["L11"]["watches"],
+    ):
+        refs[:] = [ref for ref in refs if ref != iceberg]
+    candidate(docs, "L11", iceberg)["status"] = "retired_superseded"
+    winners = docs["starred"][active]["L8"]["winners"]
+    winners += ["other/harbor", "other/evidently", "other/pyiceberg"]
+    assert _validate_docs(docs)["ok"] is True
+    winners.append("pyiceberg")
+    with pytest.raises(ValueError, match=rf"Retired candidate '{iceberg}' .* winners: "):
+        _validate_docs(docs)
+
+    # Both guards reject an alias extra, PEP 503-normalized, in every direct-dependency section.
+    chardet = '{ name = "requests", extra = ["use-chardet-on-py3"] }'
+    uvicorn = '{ name = "uvicorn", extra = ["standard"] }'
+    noesis_start = lock_text.index('[[package]]\nname = "noesis"\n')
+    chardet_lock = lock_text[:noesis_start] + lock_text[noesis_start:].replace(
+        '{ name = "requests" }', chardet, 1
+    )
+    sections = [
+        package.format("noesis", 'editable = "."', deps)
+        for deps in (
+            f"dependencies = [{uvicorn}]",
+            f"[package.optional-dependencies]\nai = [{uvicorn}]",
+            f"[package.dev-dependencies]\ndev = [{uvicorn}]",
+        )
+    ]
+    for layer, slug, alias, locks in (
+        ("L15", harbor, "requests[use.chardet.on.py3]", [chardet_lock]),
+        ("L11", iceberg, "uvicorn[standard]", sections),
+    ):
+        docs = _load_firewall_docs()
+        candidate(docs, layer, slug)["alias"] = alias
+        assert _validate_docs(docs)["ok"] is True
+        names, extras = excluded_packages(docs["starred"])
+        _assert_direct_and_transitive_watch_graph(lock, names, extras)
+        for text in locks:
+            with pytest.raises(ValueError, match=rf"candidate '{slug}' must not be a direct"):
+                _validate_docs(docs, text)
+            with pytest.raises(AssertionError, match=rf"{slug}.*a direct dependency extra"):
+                _assert_direct_and_transitive_watch_graph(tomllib.loads(text), names, extras)
 
 
 _ADR_CANONICAL_EVIDENCE_HEADER = (

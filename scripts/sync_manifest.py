@@ -1398,7 +1398,6 @@ def validate_clean_sota_harness(
     def _pep503(raw: Any) -> str:
         return re.sub(r"[-_.]+", "-", _normalize_pkg_token(str(raw)))
 
-    active_winner_names = {_pep503(winner) for winner in active_winner_slugs}
     direct_deps: set[str] = set()
     for pkg in lock_doc.get("package", []):
         if "editable" not in pkg["source"]:
@@ -1444,33 +1443,45 @@ def validate_clean_sota_harness(
                         f"Candidate {slug!r} has watch status {status!r} but is missing from "
                         f"SOTA_STARRED {layer_key}.{watch_key}"
                     )
-            elif status in retired_statuses:
-                bare = _pep503(slug.rsplit("/", 1)[-1])
-                if slug in watched_slugs | settled_slugs or bare in active_winner_names:
-                    raise ValueError(
-                        f"Retired candidate {slug!r} must not appear in {watch_key}, "
-                        f"{admitted_key} or active winners (by slug or as package {bare!r})"
-                    )
-                retired_pkgs = {bare, *(_pep503(dist) for dist in cand.get("distributions", []))}
-                if alias := re.fullmatch(
-                    r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([A-Za-z0-9_,-]+)\])?",
-                    str(cand.get("alias", "")),
-                ):
-                    base, extras = _pep503(alias[1]), alias[2]
-                    retired_pkgs |= (
-                        {f"{base}[{_pep503(extra)}]" for extra in extras.split(",")}
-                        if extras
-                        else {base}
-                    )
-                if locked := sorted(retired_pkgs & direct_deps):
-                    raise ValueError(
-                        f"Retired candidate {slug!r} must not be a direct project dependency in "
-                        f"uv.lock: {locked}"
-                    )
-            else:
+            elif status not in retired_statuses:
                 raise ValueError(
                     f"SOTA_STARRED {layer_key}.candidates entry {slug!r} has unrecognized "
                     f"status {raw_status!r}"
+                )
+            if status in admitted_statuses:
+                continue
+
+            # An `owner/repo` ref matches only that exact slug; a bare ref matches by package name
+            retired = status in retired_statuses
+            kind = "Retired" if retired else "Unadmitted watch"
+            names = {_pep503(slug), *(_pep503(dist) for dist in cand.get("distributions", []))}
+            alias_extras: set[str] = set()
+            if alias := re.fullmatch(
+                r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([A-Za-z0-9._,-]+)\])?",
+                str(cand.get("alias", "")),
+            ):
+                base = _pep503(alias[1])
+                if alias[2]:
+                    alias_extras = {f"{base}[{_pep503(extra)}]" for extra in alias[2].split(",")}
+                else:
+                    names.add(base)
+            for (origin, field), refs in slugs_by_list.items():
+                if not retired and field not in {"winners", admitted_key}:
+                    continue
+                hits = {
+                    ref for ref in refs if ref == slug or "/" not in ref and _pep503(ref) in names
+                }
+                if field == "candidates" and origin == "SOTA_STARRED":
+                    hits.discard(slug)
+                if hits:
+                    raise ValueError(
+                        f"{kind} candidate {slug!r} must not appear in {origin} {field}: "
+                        f"{sorted(hits)}"
+                    )
+            if locked := sorted((names | alias_extras) & direct_deps):
+                raise ValueError(
+                    f"{kind} candidate {slug!r} must not be a direct project dependency in "
+                    f"uv.lock: {locked}"
                 )
 
     for layer_key, layer_doc in active.items():
