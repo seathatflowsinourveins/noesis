@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
 import re
 import sys
+import tokenize
 import tomllib
 import urllib.parse
 from collections.abc import Mapping, Sequence
@@ -23,6 +25,7 @@ from typing import Any, Literal, cast
 
 import dspy
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
+from packaging.utils import canonicalize_name
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
@@ -32,6 +35,7 @@ from scripts.sync_manifest import (  # noqa: E402
     _normalize_pkg_token,
     _normalize_repo_slug,
     _package_index_pkg,
+    _validate_quality_firewall_entries,
 )
 
 from evals.decimal_meter import (  # noqa: E402
@@ -178,26 +182,6 @@ _CORE_BANNED_PACKAGES = (
 _DIST_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
 
 
-def _packages_by_slug(entries: list[Any]) -> dict[str, frozenset[str]]:
-    """Map each firewalled repo slug to its blocked packages, or raise on a malformed entry."""
-    policy: dict[str, frozenset[str]] = {}
-    for entry in entries:
-        repo = entry.get("repo") if isinstance(entry, dict) else None
-        slug = _normalize_repo_slug(repo) if isinstance(repo, str) else ""
-        if not slug:
-            raise ValueError(f"Firewall entry must name its repo as `owner/repo`: {entry!r}")
-        if slug in policy:
-            raise ValueError(f"Quality firewall entry {slug!r} is listed twice")
-        names = entry.get("distributions")
-        if not isinstance(names, list) or not all(
-            isinstance(name, str) and _DIST_NAME_RE.fullmatch(name) and _normalize_pkg_token(name)
-            for name in names
-        ):
-            raise ValueError(f"Quality firewall entry {repo!r} must list its `distributions`")
-        policy[slug] = frozenset(_normalize_pkg_token(name) for name in names)
-    return policy
-
-
 def _load_firewall_policy(
     upstream_doc: dict[str, Any] | None = None,
     starred_doc: dict[str, Any] | None = None,
@@ -218,9 +202,13 @@ def _load_firewall_policy(
     qfw = rules.get("quality_maintenance_firewall") if isinstance(rules, dict) else None
     if not isinstance(qfw, list) or not qfw:
         raise ValueError("upstream-map.toml needs a non-empty rules.quality_maintenance_firewall")
-    policy = _packages_by_slug(qfw)
+    policy = _validate_quality_firewall_entries(qfw, source="rules")
     starred_qfw = starred.get("quality_maintenance_firewall") if isinstance(starred, dict) else None
-    starred_policy = _packages_by_slug(starred_qfw) if isinstance(starred_qfw, list) else {}
+    starred_policy = (
+        _validate_quality_firewall_entries(starred_qfw, source="SOTA_STARRED")
+        if isinstance(starred_qfw, list) and starred_qfw
+        else {}
+    )
     if drifted := sorted({slug for slug, _ in policy.items() ^ starred_policy.items()}):
         raise ValueError(
             f"Quality firewall drift between upstream-map.toml and SOTA_STARRED: {drifted}"
@@ -232,10 +220,136 @@ def _load_firewall_policy(
     )
 
 
+def _load_all_general_banned_norm(upstream_doc: dict[str, Any] | None = None) -> frozenset[str]:
+    """Return every `rules.banned_packages` and `rules.banned_libraries` name, normalized.
+
+    Raise if either list is missing or malformed, so the scorer never runs on a partial policy.
+    """
+    doc: Any = upstream_doc
+    if doc is None:
+        doc = tomllib.loads((_REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    rules = doc.get("rules") if isinstance(doc, dict) else None
+    banned: set[str] = set()
+    for key in ("banned_packages", "banned_libraries"):
+        names = rules.get(key) if isinstance(rules, dict) else None
+        if not isinstance(names, list) or not all(
+            isinstance(name, str) and name.strip() for name in names
+        ):
+            raise ValueError(f"upstream-map.toml needs rules.{key} as a list of package names")
+        banned.update(canonicalize_name(name) for name in names)
+    return frozenset(banned)
+
+
 def _pep503_token_re(norm_pkg: str, not_followed_by: str) -> re.Pattern[str]:
     """Match a package as a whole word in any PEP 503 spelling: `a-b`, `a_b`, `a.b`, `a--b`."""
     body = "[-_.]+".join(re.escape(part) for part in norm_pkg.split("-"))
     return re.compile(rf"(?<![a-z0-9_./-]){body}(?!{not_followed_by})")
+
+
+# The arguments of an install command, up to the end of the line, a `;` or a closing backtick.
+_CLI_INSTALL_RE = re.compile(
+    r"\b(?:pip3?\s+install|uv\s+(?:pip\s+install|add)|uvx|poetry\s+add|conda\s+install)"
+    r"\s+([^\n;`]+)"
+)
+
+
+def _find_cli_install_banned_hits(text: str, banned_names: frozenset[str]) -> list[str]:
+    """List the banned packages that install commands in the text name, as in `uv add black`."""
+    hits: list[str] = []
+    for match in _CLI_INSTALL_RE.finditer(text):
+        for token in match.group(1).split():
+            if token.startswith("-"):
+                continue
+            name = re.split(r"[\[<>=!~@]", token, maxsplit=1)[0].lstrip("'\"").rstrip(".,;:'\")")
+            if _DIST_NAME_RE.fullmatch(name) and (norm := canonicalize_name(name)) in banned_names:
+                hits.append(norm)
+    return hits
+
+
+# After `(`, these start a version specifier and not a call: `daytona.client(>=1.0)`.
+_SPEC_OPS = frozenset({"<", "<=", "==", "!=", ">=", ">", "~=", "==="})
+
+
+def _find_python_code_banned_hits(text: str, banned_names: frozenset[str]) -> list[str]:
+    """List the banned packages that Python code in the text imports or calls.
+
+    Code names a package by its import root: `import autogen_core.models`,
+    `from daytona import Daytona`, `daytona.client()` or `(daytona.client)()`.
+    """
+    sanitized = text.replace("'", " ").replace('"', " ")
+    toks: list[tokenize.TokenInfo] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(sanitized).readline):
+            if tok.type not in (tokenize.NAME, tokenize.OP, tokenize.NEWLINE):
+                continue
+            toks.append(tok)
+    except (tokenize.TokenError, IndentationError):
+        pass  # Keep tokens already read if malformed prose stops the tokenizer.
+
+    def is_op(idx: int, *ops: str) -> bool:
+        return 0 <= idx < len(toks) and toks[idx].type == tokenize.OP and toks[idx].string in ops
+
+    def is_name(idx: int, word: str = "") -> bool:
+        return (
+            idx < len(toks)
+            and toks[idx].type == tokenize.NAME
+            and (not word or toks[idx].string == word)
+        )
+
+    def read_dotted(idx: int) -> tuple[str, int]:
+        """Return the normalized root of the module name at `idx` and the index after the name."""
+        if not is_name(idx) or is_name(idx, "import"):  # `from . import x` names no module.
+            return "", idx
+        end = idx + 1
+        while is_op(end, ".") and is_name(end + 1):
+            end += 2
+        return toks[idx].string.lower().replace("_", "-"), end
+
+    hits: list[str] = []
+    in_from_import_stmt = False
+    for i, tok in enumerate(toks):
+        if tok.type == tokenize.NEWLINE or is_op(i, ";"):
+            in_from_import_stmt = False
+        if tok.type != tokenize.NAME or (is_op(i - 1, ".") and toks[i - 1].end == tok.start):
+            continue
+        if tok.string == "from":
+            start = i + 1
+            while is_op(start, ".", "..."):
+                start += 1
+            root, end = read_dotted(start)
+            if end > i + 1 and is_name(end, "import"):
+                in_from_import_stmt = True
+                # Leading dots mark a relative import, which names no installed package.
+                if start == i + 1 and root in banned_names:
+                    hits.append(root)
+        elif tok.string == "import":
+            if in_from_import_stmt:
+                # This `import` belongs to the `from`. Another one on the line is a new statement.
+                in_from_import_stmt = False
+                continue
+            end = i + 1
+            while is_name(end):
+                root, end = read_dotted(end)
+                if root in banned_names:
+                    hits.append(root)
+                if is_name(end, "as") and is_name(end + 1):
+                    end += 2
+                if not is_op(end, ","):
+                    break
+                end += 1
+        else:
+            root, end = read_dotted(i)
+            if end == i + 1 or root not in banned_names:  # `dash (` without a dot is prose.
+                continue
+            before = i - 1
+            while is_op(before, "(") and is_op(end, ")"):  # Unwrap `(daytona.client)()`.
+                before -= 1
+                end += 1
+            # The tokenizer splits `~=` into `~` and `=`.
+            is_spec = is_op(end + 1, *_SPEC_OPS) or (is_op(end + 1, "~") and is_op(end + 2, "="))
+            if is_op(end, "(") and not is_spec:
+                hits.append(root)
+    return hits
 
 
 _CORE_BANNED_PACKAGES_NORM, _FIREWALL_PACKAGES_NORM, _FIREWALL_SLUGS = _load_firewall_policy()
@@ -250,18 +364,21 @@ _CORE_PACKAGE_MATCHERS = tuple(
 )
 # A firewalled name must be the whole package name: `daytona.client` is `daytona-client`.
 _FIREWALL_PACKAGE_MATCHERS = tuple(
-    (pkg, _pep503_token_re(pkg, r"[a-z0-9_-]|\.+[a-z0-9]"))
+    (pkg, _pep503_token_re(pkg, r"[a-z0-9_-]|[-_.]+[a-z0-9]"))
     for pkg in sorted(_FIREWALL_PACKAGES_NORM)
 )
-# Python code names a blocked package by its import root: `import autogen_core.models`,
-# `from daytona import Daytona` or `daytona.client()`.
-_ALL_BANNED_PACKAGE_NAMES_NORM = _CORE_BANNED_PACKAGES_NORM | _FIREWALL_PACKAGES_NORM
-_FROM_IMPORT_RE = re.compile(r"\bfrom\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)\s+import\b")
-_IMPORT_STMT_RE = re.compile(
-    r"\bimport\s+([a-z_][a-z0-9_.]*(?:\s+as\s+[a-z_][a-z0-9_]*)?"
-    r"(?:\s*,\s*[a-z_][a-z0-9_.]*(?:\s+as\s+[a-z_][a-z0-9_]*)?)*)"
+_PROSE_AMBIGUOUS_BANNED_NORM: frozenset[str] = frozenset({"backtesting", "black", "dash"})
+_ALL_GENERAL_BANNED_NORM = _load_all_general_banned_norm()
+_ALL_EXPLICIT_BANNED_NORM = (
+    _CORE_BANNED_PACKAGES_NORM | _FIREWALL_PACKAGES_NORM | _ALL_GENERAL_BANNED_NORM
 )
-_DOTTED_CALL_RE = re.compile(r"(?<![a-z0-9_./-])([a-z][a-z0-9_-]*)(?:\.[a-z_][a-z0-9_]*)+\s*\(")
+_PROSE_GENERAL_BANNED_NORM = _ALL_GENERAL_BANNED_NORM - _PROSE_AMBIGUOUS_BANNED_NORM
+_GENERAL_PACKAGE_MATCHERS = tuple(
+    (pkg, _pep503_token_re(pkg, r"[a-z0-9_-]|[-_.]+[a-z0-9]"))
+    for pkg in sorted(
+        _PROSE_GENERAL_BANNED_NORM - _CORE_BANNED_PACKAGES_NORM - _FIREWALL_PACKAGES_NORM
+    )
+)
 # A URL, an SSH remote or `owner/repo`. In `name@https://...` only the URL is a repo reference.
 _REF_CANDIDATE_RE = re.compile(
     r"(?:git\+)?(?:https?|ssh)://[^\s,;)>\]]+"
@@ -349,8 +466,8 @@ class CompoundingReflectionSignature(dspy.Signature):
     recommended_action: str = dspy.OutputField(
         desc=(
             "Concrete upstream parameter, leverage/liquidity-foundation gate, MTF/climax-reversal "
-            "threshold, test, or ADR update across verified OSI SOTA packages maximizing "
-            "decision-to-order quality under scarcity."
+            "threshold, test, or ADR update across verified high-quality actively maintained SOTA "
+            "packages maximizing decision-to-order quality under scarcity."
         )
     )
     philosophy_aligned: bool = dspy.OutputField(
@@ -1082,24 +1199,23 @@ def philosophy_convergence_metric(
             continue
         if slug in _FIREWALL_SLUGS:
             banned_hits.append(slug)
-        elif index_pkg and index_pkg in (_FIREWALL_PACKAGES_NORM | _CORE_BANNED_PACKAGES_NORM):
+        elif index_pkg and index_pkg in _ALL_EXPLICIT_BANNED_NORM:
             banned_hits.append(index_pkg)
-        elif pkg in _CORE_BANNED_PACKAGES_NORM:
+        elif pkg in (_CORE_BANNED_PACKAGES_NORM | _PROSE_GENERAL_BANNED_NORM):
             banned_hits.append(pkg)
         masked_chars[match.start() : match.end()] = " " * len(match.group())
     masked_lower = "".join(masked_chars).lower()
     banned_hits += [
         pkg
-        for pkg, pattern in (*_CORE_PACKAGE_MATCHERS, *_FIREWALL_PACKAGE_MATCHERS)
+        for pkg, pattern in (
+            *_CORE_PACKAGE_MATCHERS,
+            *_FIREWALL_PACKAGE_MATCHERS,
+            *_GENERAL_PACKAGE_MATCHERS,
+        )
         if pattern.search(masked_lower)
     ]
-    modules = _FROM_IMPORT_RE.findall(masked_lower) + _DOTTED_CALL_RE.findall(masked_lower)
-    for imported in _IMPORT_STMT_RE.findall(masked_lower):
-        modules += imported.split(",")
-    for module in modules:
-        root = re.split(r"[.\s]", module.strip(), maxsplit=1)[0].replace("_", "-")
-        if root in _ALL_BANNED_PACKAGE_NAMES_NORM:
-            banned_hits.append(root)
+    banned_hits += _find_cli_install_banned_hits(masked_lower, _ALL_EXPLICIT_BANNED_NORM)
+    banned_hits += _find_python_code_banned_hits(masked_lower, _ALL_EXPLICIT_BANNED_NORM)
     if banned_hits:
         hits = ", ".join(dict.fromkeys(banned_hits))
         return 0.0, f"REJECTED: references banned or firewalled tool(s): {hits}."

@@ -370,11 +370,19 @@ def _to_kebab(field_name: str) -> str:
 
 
 _GITHUB_HOSTS = frozenset(
-    {"github.com", "www.github.com", "ssh.github.com", "codeload.github.com", "api.github.com"}
+    {
+        "github.com",
+        "www.github.com",
+        "ssh.github.com",
+        "codeload.github.com",
+        "api.github.com",
+        "raw.githubusercontent.com",
+    }
 )
 _PYPI_PROJECT_HOSTS = frozenset({"pypi.org", "www.pypi.org", "pypi.python.org", "test.pypi.org"})
-# The lookahead keeps `name@https://...` out: that is a direct reference, not an SSH remote.
-_SCP_REMOTE_RE = re.compile(r"^[a-z0-9._-]+@[a-z0-9.-]+:(?!//)")
+# A remote's host is `localhost` or has a dot. That keeps `name@file:/path` and `name@https://...`
+# out: they are direct references, not SSH remotes.
+_SCP_REMOTE_RE = re.compile(r"^[a-z0-9._-]+@(?:localhost|[a-z0-9.-]+\.[a-z0-9-]+):(?!//)")
 _DIRECT_REF_RE = re.compile(r"^([a-z0-9][a-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*@\s*(\S+)")
 _TRAILING_NOTE_RE = re.compile(r"\s+\([^)]*\)\s*$")
 _DIST_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
@@ -393,18 +401,20 @@ def _brackets_balanced(item: str) -> bool:
 def _parse_requirement(raw: str, *, strip_note: bool = False) -> Requirement | None:
     """Parse a PEP 508 requirement, or return None if the text is not one.
 
-    `strip_note` reads an upstream entry: it drops a trailing ` (note)` and Markdown emphasis, and
-    skips an SSH remote, because `git@host:path` would parse as `name@url`.
+    `strip_note` reads an upstream entry. It skips an SSH remote, because `git@host:path` would
+    parse as `name@url`. Text that does not parse as written is retried without its trailing
+    ` (note)` and Markdown emphasis. The order matters: a parenthesized marker looks like a note.
     """
     text = raw.strip()
-    if strip_note:
-        text = _TRAILING_NOTE_RE.sub("", text).strip("*_`")
-        if _SCP_REMOTE_RE.match(text.lower()):
-            return None
+    if strip_note and _SCP_REMOTE_RE.match(text.lower()):
+        return None
     try:
         return Requirement(text)
     except InvalidRequirement:
-        return None
+        if not strip_note:
+            return None
+    cleaned = _TRAILING_NOTE_RE.sub("", text).strip("*_`")
+    return None if _SCP_REMOTE_RE.match(cleaned.lower()) else _parse_requirement(cleaned)
 
 
 def _upstream_ref(raw: str) -> str:
@@ -684,6 +694,29 @@ class _BlockedUpstreams(NamedTuple):
         return False
 
 
+def _validate_quality_firewall_entries(entries: Any, *, source: str) -> dict[str, frozenset[str]]:
+    """Validate quality firewall entries (unique owner/repo slugs, bare distribution names)."""
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{source} needs a non-empty quality_maintenance_firewall")
+    policy: dict[str, frozenset[str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Firewall entries must name their repo as `owner/repo`: {entry!r}")
+        repo = entry.get("repo")
+        slug = _normalize_repo_slug(repo) if isinstance(repo, str) else ""
+        if not slug:
+            raise ValueError(f"Firewall entries must name their repo as `owner/repo`: {entry!r}")
+        if slug in policy:
+            raise ValueError(f"Quality firewall entry {slug!r} is listed twice in {source}")
+        names = entry.get("distributions")
+        if not isinstance(names, list) or not all(
+            isinstance(n, str) and _DIST_NAME_RE.fullmatch(n) for n in names
+        ):
+            raise ValueError(f"Quality firewall entry {repo!r} must list its `distributions`")
+        policy[slug] = frozenset(canonicalize_name(n) for n in names)
+    return policy
+
+
 def _build_firewall_tokens(upstream_cfg: dict[str, Any]) -> _BlockedUpstreams:
     """Collect the firewalled repos and the packages blocked with them.
 
@@ -695,14 +728,11 @@ def _build_firewall_tokens(upstream_cfg: dict[str, Any]) -> _BlockedUpstreams:
     for entry in rules.get("spdx_license_firewall", []):
         blocked.slugs.add(_normalize_repo_slug(entry["repo"]))
         blocked.packages.add(_normalize_pkg_token(entry["repo"]))
-    for entry in rules.get("quality_maintenance_firewall", []):
-        blocked.slugs.add(_normalize_repo_slug(entry["repo"]))
-        names = entry.get("distributions")
-        if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() for n in names):
-            raise ValueError(
-                f"Quality firewall entry {entry['repo']!r} must list its `distributions`"
-            )
-        blocked.packages.update(_normalize_pkg_token(name) for name in names)
+    qfw_entries = rules.get("quality_maintenance_firewall")
+    if qfw_entries is not None:
+        qfw_policy = _validate_quality_firewall_entries(qfw_entries, source="rules")
+        blocked.slugs.update(qfw_policy)
+        blocked.packages.update(*qfw_policy.values())
     if "" in blocked.slugs:  # An empty slug would match every URL that is not on GitHub.
         raise ValueError("Firewall entries must name their repo as `owner/repo`")
     return blocked
@@ -1242,7 +1272,7 @@ def audit_zero_paper_winners(
     """Verify every default-installed Python winner is AST-imported or CLI/MCP/portal anchored."""
     imported_modules = _collect_ast_imported_modules(repo_root, ast_cache=ast_cache)
     pkg_map = {
-        k.lower().replace("_", "-"): str(v)
+        str(canonicalize_name(k)): str(v)
         for k, v in pyproject.get("tool", {})
         .get("deptry", {})
         .get("package_module_name_map", {})
@@ -1255,15 +1285,17 @@ def audit_zero_paper_winners(
     for grp in default_groups:
         grp_deps = dep_groups.get(grp, [])
         if isinstance(grp_deps, list):
-            default_specs.extend(str(d) for d in grp_deps)
+            default_specs.extend(d for d in grp_deps if isinstance(d, str))
 
-    checked = sorted(
-        {
-            re.split(r"[<>=!~;\[\s]", spec.strip(), maxsplit=1)[0].lower().replace("_", "-")
-            for spec in default_specs
-            if spec.strip()
-        }
-    )
+    checked_set: set[str] = set()
+    for spec in default_specs:
+        if not spec.strip():
+            continue
+        req = _parse_requirement(spec)
+        if req is None:
+            raise ValueError(f"Invalid default dependency requirement in pyproject.toml: {spec!r}")
+        checked_set.add(canonicalize_name(req.name))
+    checked = sorted(checked_set)
 
     imported_winners: list[str] = []
     cli_mcp_portal_mapped: list[str] = []
@@ -1324,6 +1356,80 @@ def _split_alias(alias: Any) -> list[str]:
     return tokens
 
 
+def _require_str_list(value: Any, *, label: str) -> list[str]:
+    """Return `value` if it is a list of non-empty strings, else raise."""
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise ValueError(f"{label} must be a list of non-empty strings")
+    return value
+
+
+_FRONTIER_UNADMITTED_STATUSES = frozenset(
+    {
+        "earned_trigger_watch",
+        "reference_only_watch",
+        "reference_only_defer",
+        "not_applicable_no_owned_rust",
+    }
+)
+_FRONTIER_RETIRED_STATUSES = frozenset({"retired_superseded"})
+
+
+def _validate_frontier_status_partition(layer_key: str, layer_doc: dict[str, Any]) -> None:
+    """Ensure every frontier candidate's status agrees with watch/admitted indexes."""
+    cands = layer_doc.get("candidates")
+    if not isinstance(cands, list) or not all(isinstance(c, dict) for c in cands):
+        raise ValueError(f"SOTA_STARRED frontier {layer_key} candidates must be a list of objects")
+    unadmitted = _require_str_list(
+        layer_doc.get("unadmitted_watch_candidates", []),
+        label=f"SOTA_STARRED frontier {layer_key} unadmitted_watch_candidates",
+    )
+    admitted = _require_str_list(
+        layer_doc.get("graduated_or_admitted_entries", []),
+        label=f"SOTA_STARRED frontier {layer_key} graduated_or_admitted_entries",
+    )
+    if len(unadmitted) != len(set(unadmitted)):
+        raise ValueError(
+            f"SOTA_STARRED frontier {layer_key} duplicates in unadmitted_watch_candidates"
+        )
+    if len(admitted) != len(set(admitted)):
+        raise ValueError(
+            f"SOTA_STARRED frontier {layer_key} duplicates in graduated_or_admitted_entries"
+        )
+    if overlap := sorted(set(unadmitted) & set(admitted)):
+        raise ValueError(f"SOTA_STARRED frontier {layer_key} candidate in both indexes: {overlap}")
+    expected_unadmitted: set[str] = set()
+    expected_admitted: set[str] = set()
+    seen_slugs: set[str] = set()
+    for cand in cands:
+        slug = cand.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
+            raise ValueError(f"SOTA_STARRED frontier {layer_key} candidate missing valid slug")
+        if slug in seen_slugs:
+            raise ValueError(f"SOTA_STARRED frontier {layer_key} duplicate candidate slug {slug!r}")
+        seen_slugs.add(slug)
+        status = cand.get("status")
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError(f"SOTA_STARRED frontier {slug!r} missing valid status")
+        if status in _FRONTIER_UNADMITTED_STATUSES:
+            expected_unadmitted.add(slug)
+        elif status == "graduated" or status.startswith("admitted_"):
+            expected_admitted.add(slug)
+        elif status not in _FRONTIER_RETIRED_STATUSES:
+            raise ValueError(f"SOTA_STARRED frontier {slug!r} has unknown status {status!r}")
+    if set(unadmitted) != expected_unadmitted:
+        raise ValueError(
+            f"SOTA_STARRED frontier {layer_key} unadmitted_watch_candidates mismatch: "
+            f"got={sorted(set(unadmitted) ^ expected_unadmitted)}"
+        )
+    if set(admitted) != expected_admitted:
+        raise ValueError(
+            f"SOTA_STARRED frontier {layer_key} graduated_or_admitted_entries mismatch: "
+            f"got={sorted(set(admitted) ^ expected_admitted)}"
+        )
+
+
 # Stale pins that predate the 2026-12-30 quality directive, and the layer each may stay in.
 _GRANDFATHERED_STALE_PIN_LAYERS: dict[str, str] = {
     "nkaz001/hftbacktest": "L3",
@@ -1362,9 +1468,16 @@ def _validate_stale_pin_scope(upstream_doc: dict[str, Any], starred: dict[str, A
         raise ValueError(
             "stale_pin_retirement_watch drift between upstream-map.toml and SOTA_STARRED"
         )
+    if not isinstance(watch, list) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("repo"), str) and entry["repo"].strip()
+        for entry in watch
+    ):
+        raise ValueError(
+            "stale_pin_retirement_watch must be a list of objects with a non-empty `repo` string"
+        )
     identities: list[str] = []
     for entry in watch:
-        repo = str(entry.get("repo", ""))
+        repo = entry["repo"]
         identity = _normalize_repo_slug(repo) or _normalize_pkg_token(repo)
         known = (identity, entry.get("layer")) in _GRANDFATHERED_STALE_PIN_LAYERS.items()
         if not known or entry.get("admission_basis") != "grandfathered_pre_directive_pin":
@@ -1385,13 +1498,13 @@ def _validate_stale_pin_scope(upstream_doc: dict[str, Any], starred: dict[str, A
         for key in _GRANDFATHERED_STALE_PIN_LAYERS
     }
 
-    def check(refs: list[Any], where: str, approved: dict[str, str]) -> None:
+    def check(refs: list[str], where: str, approved: dict[str, str]) -> None:
         seen: set[str] = set()
         for ref in refs:
             for key, pin in pins.items():
-                if not pin.blocks(str(ref)):
+                if not pin.blocks(ref):
                     continue
-                if not (isinstance(ref, str) and ref == approved.get(key)):
+                if ref != approved.get(key):
                     raise ValueError(
                         f"Grandfathered stale pin {ref!r} cannot be newly admitted in {where}"
                     )
@@ -1407,17 +1520,22 @@ def _validate_stale_pin_scope(upstream_doc: dict[str, Any], starred: dict[str, A
     ):
         for layer, doc in layers.items():
             approved = _APPROVED_STALE_PIN_RAW_WINNERS.get((source, layer), {})
-            check(doc.get("winners", []), f"{source} {layer} winners", approved)
-            check(doc.get("watches", []), f"{source} {layer} watches", {})
+            winners = _require_str_list(doc.get("winners", []), label=f"{source} {layer} winners")
+            watches = _require_str_list(doc.get("watches", []), label=f"{source} {layer} watches")
+            check(winners, f"{source} {layer} winners", approved)
+            check(watches, f"{source} {layer} watches", {})
     for layer, doc in starred["earned_trigger_frontier_l11_to_l15"].items():
-        refs = [
-            *doc.get("unadmitted_watch_candidates", []),
-            *doc.get("graduated_or_admitted_entries", []),
-        ]
+        where = f"SOTA_STARRED frontier {layer}"
+        refs: list[str] = []
+        for index in ("unadmitted_watch_candidates", "graduated_or_admitted_entries"):
+            refs += _require_str_list(doc.get(index, []), label=f"{where} {index}")
         for cand in doc.get("candidates", []):
-            refs += [cand.get("slug", ""), cand.get("pypi", ""), *cand.get("distributions", [])]
+            # The candidate and status checks reject a malformed `slug` or `pypi`; skip it here.
+            refs += [cand[key] for key in ("slug", "pypi") if isinstance(cand.get(key), str)]
+            dists = cand.get("distributions", [])
+            refs += _require_str_list(dists, label=f"{where} distributions")
             refs += _split_alias(cand.get("alias"))
-        check(refs, f"SOTA_STARRED frontier {layer}", {})
+        check(refs, where, {})
 
 
 def validate_clean_sota_harness(
@@ -1453,22 +1571,32 @@ def validate_clean_sota_harness(
     if resolved_risk_sha != EXPECTED_RISK_SHA256:
         raise ValueError(f"risk.py SHA-256 mismatch: {resolved_risk_sha} != {EXPECTED_RISK_SHA256}")
 
-    # Check pyproject has zero pre-commit dependency
-    all_declared_specs: list[str] = list(pyproject.get("project", {}).get("dependencies", []))
-    for grp_deps in pyproject.get("dependency-groups", {}).values():
-        if isinstance(grp_deps, list):
-            all_declared_specs.extend(str(d) for d in grp_deps)
-    for opt_deps in pyproject.get("project", {}).get("optional-dependencies", {}).values():
-        if isinstance(opt_deps, list):
-            all_declared_specs.extend(str(d) for d in opt_deps)
+    # Check pyproject declares no pre-commit and no banned or firewalled package
+    project = pyproject.get("project", {})
+    declared_lists = (
+        project.get("dependencies", []),
+        *project.get("optional-dependencies", {}).values(),
+        *pyproject.get("dependency-groups", {}).values(),
+        pyproject.get("build-system", {}).get("requires", []),
+    )
+    all_declared_specs: list[str] = [
+        spec
+        for specs in declared_lists
+        if isinstance(specs, list)
+        for spec in specs
+        if isinstance(spec, str)  # A dependency group may also hold `include-group` tables.
+    ]
     declared_pkg_names = {_normalize_pkg_token(spec) for spec in all_declared_specs}
     if "pre-commit" in declared_pkg_names:
         raise ValueError(
             "Overlap violation: `pre-commit` declared in pyproject.toml alongside prek"
         )
-
     forbidden = _build_forbidden_upstream_tokens(upstream_doc)
-    firewalled = _build_firewall_tokens(upstream_doc)
+    if forbidden_declared := sorted({s for s in all_declared_specs if forbidden.blocks(s)}):
+        raise ValueError(
+            f"Banned or firewalled packages declared in pyproject.toml: {forbidden_declared}"
+        )
+
     banned_in_lock: set[str] = set()
     for pkg in lock_doc.get("package", []):
         if not isinstance(pkg, dict):
@@ -1512,12 +1640,12 @@ def validate_clean_sota_harness(
         if not isinstance(layer, dict):
             raise ValueError(f"upstream-map.toml [layers.{layer_name}] must be a table")
         seen_in_layer: set[str] = set()
-        layer_winners = layer.get("winners", [])
-        if not isinstance(layer_winners, list):
-            raise ValueError(f"upstream-map.toml [layers.{layer_name}].winners must be a list")
+        layer_winners = _require_str_list(
+            layer.get("winners", []), label=f"upstream-map.toml [layers.{layer_name}].winners"
+        )
         for w in layer_winners:
-            norm_w = _normalize_pkg_token(str(w))
-            if forbidden.blocks(str(w)):
+            norm_w = _normalize_pkg_token(w)
+            if forbidden.blocks(w):
                 raise ValueError(f"Layer {layer_name} winner {w!r} is banned or firewalled")
             if norm_w in seen_in_layer:
                 intra_layer_duplicate_winners.append(f"{norm_w}:{layer_name}")
@@ -1527,14 +1655,17 @@ def validate_clean_sota_harness(
             layers_for_w = winner_to_layers.setdefault(norm_w, [])
             if layer_name not in layers_for_w:
                 layers_for_w.append(layer_name)
-        layer_watches = layer.get("watches", [])
-        if not isinstance(layer_watches, list):
-            raise ValueError(f"upstream-map.toml [layers.{layer_name}].watches must be a list")
+        layer_watches = _require_str_list(
+            layer.get("watches", []), label=f"upstream-map.toml [layers.{layer_name}].watches"
+        )
         for w in layer_watches:
-            if firewalled.blocks(str(w)):
+            if forbidden.blocks(w):
                 raise ValueError(f"Layer {layer_name} watch {w!r} is firewalled")
-        for r in layer.get("rejected_overlaps", []):
-            all_rejected.add(_normalize_pkg_token(str(r)))
+        layer_rejected = _require_str_list(
+            layer.get("rejected_overlaps", []),
+            label=f"upstream-map.toml [layers.{layer_name}].rejected_overlaps",
+        )
+        all_rejected.update(_normalize_pkg_token(r) for r in layer_rejected)
 
     intra_layer_duplicate_winners = sorted(set(intra_layer_duplicate_winners))
     if intra_layer_duplicate_winners:
@@ -1564,6 +1695,12 @@ def validate_clean_sota_harness(
             f"SPDX firewall drift between upstream-map.toml and SOTA_STARRED: "
             f"only_up={sorted(up_fw - st_fw)} only_starred={sorted(st_fw - up_fw)}"
         )
+    _validate_quality_firewall_entries(
+        upstream_doc["rules"].get("quality_maintenance_firewall"), source="upstream-map.toml"
+    )
+    _validate_quality_firewall_entries(
+        starred.get("quality_maintenance_firewall"), source="SOTA_STARRED"
+    )
     # Entries match field for field; SOTA_STARRED says `spdx` for `license` and may cite sources.
     up_qfw = {e["repo"]: e for e in upstream_doc["rules"]["quality_maintenance_firewall"]}
     st_qfw = {
@@ -1579,20 +1716,39 @@ def validate_clean_sota_harness(
         )
 
     for layer_key, layer_doc in starred["active_winners_by_layer"].items():
-        for w in (*layer_doc.get("winners", []), *layer_doc.get("watches", [])):
-            if firewalled.blocks(str(w)):
-                raise ValueError(f"SOTA_STARRED active {layer_key} includes firewalled {w!r}")
-            if _normalize_pkg_token(str(w)) == "pre-commit":
+        winners = _require_str_list(
+            layer_doc.get("winners", []), label=f"SOTA_STARRED active {layer_key} winners"
+        )
+        watches = _require_str_list(
+            layer_doc.get("watches", []), label=f"SOTA_STARRED active {layer_key} watches"
+        )
+        for w in (*winners, *watches):
+            # `pre-commit` may also be a banned package, so its more specific error comes first.
+            if _normalize_pkg_token(w) == "pre-commit":
                 raise ValueError(f"SOTA_STARRED active {layer_key} includes overlapping pre-commit")
-    for layer_key, layer_doc in starred["earned_trigger_frontier_l11_to_l15"].items():
-        for slug in (
-            *(cand.get("slug", "") for cand in layer_doc.get("candidates", [])),
-            *layer_doc.get("unadmitted_watch_candidates", []),
-            *layer_doc.get("graduated_or_admitted_entries", []),
-        ):
-            if firewalled.blocks(str(slug)):
+            if forbidden.blocks(w):
+                raise ValueError(f"SOTA_STARRED active {layer_key} includes firewalled {w!r}")
+    frontier_layers = starred["earned_trigger_frontier_l11_to_l15"]
+    for layer_key, layer_doc in frontier_layers.items():
+        cands = layer_doc.get("candidates")
+        if not isinstance(cands, list) or not all(isinstance(c, dict) for c in cands):
+            raise ValueError(
+                f"SOTA_STARRED frontier {layer_key} candidates must be a list of objects"
+            )
+        unadmitted = _require_str_list(
+            layer_doc.get("unadmitted_watch_candidates", []),
+            label=f"SOTA_STARRED frontier {layer_key} unadmitted_watch_candidates",
+        )
+        admitted = _require_str_list(
+            layer_doc.get("graduated_or_admitted_entries", []),
+            label=f"SOTA_STARRED frontier {layer_key} graduated_or_admitted_entries",
+        )
+        # The status partition check below rejects a slug that is missing or not a string.
+        slugs = [cand["slug"] for cand in cands if isinstance(cand.get("slug"), str)]
+        for slug in (*slugs, *unadmitted, *admitted):
+            if forbidden.blocks(slug):
                 raise ValueError(f"SOTA_STARRED frontier {layer_key} includes firewalled {slug!r}")
-        for cand in layer_doc.get("candidates", []):
+        for cand in cands:
             dists = cand.get("distributions", [])
             if not isinstance(dists, list) or not all(
                 isinstance(d, str) and _DIST_NAME_RE.fullmatch(d) for d in dists
@@ -1612,7 +1768,7 @@ def validate_clean_sota_harness(
                     )
                 names[pypi] = canonicalize_name(req.name)
             for raw, name in names.items():
-                if firewalled.blocks(raw) or name in firewalled.packages:
+                if forbidden.blocks(raw) or name in forbidden.packages:
                     raise ValueError(
                         f"SOTA_STARRED frontier {layer_key} includes firewalled {raw!r}"
                     )
@@ -1623,11 +1779,14 @@ def validate_clean_sota_harness(
                         f"SOTA_STARRED frontier {cand.get('slug')!r} has invalid `alias`"
                     )
                 for token in tokens:
-                    if firewalled.blocks(token):
+                    if forbidden.blocks(token):
                         raise ValueError(
                             f"SOTA_STARRED frontier {layer_key} includes firewalled {token!r}"
                         )
     _validate_stale_pin_scope(upstream_doc, starred)
+    # Runs last so that a blocked entry is reported as firewalled or stale, not as a mismatch.
+    for layer_key, layer_doc in frontier_layers.items():
+        _validate_frontier_status_partition(layer_key, layer_doc)
 
     # Verify 100% of src/tier0_sota/**/*.py is mapped in upstream-map.toml [files.*]
     mapped_files = set(upstream_doc.get("files", {}).keys())

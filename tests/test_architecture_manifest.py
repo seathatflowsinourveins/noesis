@@ -1302,8 +1302,20 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         ("github.com:443/minio/minio", minio),
         ("github.com.:443/minio/minio", minio),
         ("autogen-core(>=0.7.5)", ("", "autogen-core", True, True)),
+        ("autogen-core(>=0.7.5) ; (python_version >= '3.13')", ("", "autogen-core", True, True)),
         ("pre-commit(>=4)", ("", "pre-commit", True, False)),
+        ("pre-commit(>=4) ; (python_version >= '3.13')", ("", "pre-commit", True, False)),
         ("fredapi(>=0.5.2)", ("", "fredapi", False, False)),
+        ("fredapi(>=0.5.2) ; (python_version >= '3.13')", ("", "fredapi", False, False)),
+        ("autogen-core@file:/opt/pkg", ("", "autogen-core", True, True)),
+        (
+            "https://raw.githubusercontent.com/microsoft/autogen/main/README.md",
+            ("microsoft/autogen", "autogen", True, True),
+        ),
+        (
+            "https://raw.githubusercontent.com/owner/ok/main/README.md",
+            ("owner/ok", "ok", False, False),
+        ),
         ("https://pypi.org/project/autogen-core/", ("", "autogen-core", True, True)),
         ("https://pypi.org/project/daytona/", ("", "daytona", True, True)),
         ("https://pypi.org/project/minio-py/", ("", "minio-py", False, False)),
@@ -1446,8 +1458,9 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     (accepted / "pyproject.toml").write_text("[project]\ndependencies = []\n")
     starred_doc = json.loads(starred_text)
     starred_doc[frontier]["L11"]["candidates"].append(
-        {"slug": "apache/iceberg-python", "alias": "probepkg>=1,<2"}
+        {"slug": "probe/probepkg", "status": "earned_trigger_watch", "alias": "probepkg>=1,<2"}
     )
+    starred_doc[frontier]["L11"]["unadmitted_watch_candidates"].append("probe/probepkg")
     (accepted / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").write_text(json.dumps(starred_doc))
     accepted_rep = validate_clean_sota_harness(
         accepted,
@@ -1456,6 +1469,64 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         risk_sha=EXPECTED_RISK_SHA256,
     )
     assert accepted_rep["ok"] is True
+
+    def layer_and_candidate(doc: dict, slug: str) -> tuple[dict, dict]:
+        """Return the one frontier candidate named `slug`, after the layer that lists it."""
+        [found] = [
+            (layer, cand)
+            for layer in doc[frontier].values()
+            for cand in layer.get("candidates", [])
+            if cand["slug"] == slug
+        ]
+        return found
+
+    # A PEP 508 marker or a raw GitHub file link does not hide a blocked entry from the firewall,
+    # and a watch candidate may not cover a banned package either.
+    marked_autogen = "autogen-core(>=0.7.5) ; (python_version >= '3.13')"
+    raw_autogen = "https://raw.githubusercontent.com/microsoft/autogen/main/README.md"
+    for match, edit in (
+        (r"includes firewalled .*autogen-core", {"alias": marked_autogen}),
+        (
+            r"includes firewalled .*autogen-core",
+            {"alias": f"foo @ https://example.org/y,{marked_autogen}"},
+        ),
+        (r"includes firewalled .*microsoft/autogen", {"alias": raw_autogen}),
+        (r"yfinance", {"alias": "yfinance==0.2.0"}),
+        (r"yfinance", {"pypi": "yfinance==0.2.0"}),
+    ):
+        starred_doc = json.loads(starred_text)
+        _, dvc = layer_and_candidate(starred_doc, "treeverse/dvc")
+        dvc.update(edit)
+        assert_rejected(match, tomllib.loads(upstream_text), starred_doc)
+
+    # Each frontier candidate is listed once, and its status decides which one index names it.
+    vortex = "vortex-data/vortex"
+    for match, edit_layer in (
+        (
+            r"unadmitted_watch_candidates mismatch",
+            lambda layer, _: layer["unadmitted_watch_candidates"].remove(vortex),
+        ),
+        (r"unknown status", lambda _, cand: cand.update(status="mystery_status")),
+        (r"duplicate candidate slug", lambda layer, cand: layer["candidates"].append(cand)),
+        (
+            r"in both indexes",
+            lambda layer, _: layer.setdefault("graduated_or_admitted_entries", []).append(vortex),
+        ),
+    ):
+        starred_doc = json.loads(starred_text)
+        layer, cand = layer_and_candidate(starred_doc, vortex)
+        assert cand["status"] == "earned_trigger_watch"
+        edit_layer(layer, cand)
+        assert_rejected(match, tomllib.loads(upstream_text), starred_doc)
+    # A retired candidate cannot return to the watch index.
+    starred_doc = json.loads(starred_text)
+    layer, harbor = layer_and_candidate(starred_doc, "harbor-framework/harbor")
+    layer["unadmitted_watch_candidates"].append(harbor["slug"])
+    assert_rejected(
+        r"unadmitted_watch_candidates|harbor-framework/harbor",
+        tomllib.loads(upstream_text),
+        starred_doc,
+    )
 
     # A blocked repo locked as a Git source or GitHub archive URL. Its name alone is not blocked.
     for kind, ref in (
@@ -1540,6 +1611,22 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     with pytest.raises(ValueError, match=repeated):
         _validate_stale_pin_scope(upstream_doc, json.loads(starred_text))
 
+    # A PEP 508 marker, a `{"repo": ...}` table or a bare string in place of a list does not hide
+    # an active entry from the checks, and a banned package is no active winner here either.
+    marked_fredapi = "fredapi(>=0.5.2) ; (python_version >= '3.13')"
+    for match, layer_id, entry in (
+        (r"fredapi.* in SOTA_STARRED active L1 winners$", "L1", marked_fredapi),
+        (r"yfinance", "L4", "yfinance"),
+        (r"L8|fork/SkillEvaluator", "L8", {"repo": "fork/SkillEvaluator"}),
+        (r"L8|minio/minio", "L8", {"repo": "minio/minio"}),
+    ):
+        starred_doc = json.loads(starred_text)
+        starred_doc["active_winners_by_layer"][layer_id]["winners"].append(entry)
+        assert_rejected(match, tomllib.loads(upstream_text), starred_doc)
+    starred_doc = json.loads(starred_text)
+    starred_doc["active_winners_by_layer"]["L4"]["watches"] = "minio/minio"
+    assert_rejected(r"L4|minio/minio", tomllib.loads(upstream_text), starred_doc)
+
     upstream_doc, starred_doc = tomllib.loads(upstream_text), json.loads(starred_text)
     for doc in (upstream_doc["rules"], starred_doc):
         pins = doc["stale_pin_retirement_watch"]
@@ -1553,6 +1640,20 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
             edit_watch(doc["stale_pin_retirement_watch"])
         assert_rejected(r"each grandfathered pin exactly once", upstream_doc, starred_doc)
 
+    # The quality firewall lists each repo once, and a malformed package name stays invalid even
+    # when both files agree on it.
+    starred_doc = json.loads(starred_text)
+    quality_entries = starred_doc["quality_maintenance_firewall"]
+    quality_entries.append(quality_entries[0] | {"stars": 99})
+    assert_rejected(r"firewall", tomllib.loads(upstream_text), starred_doc)
+    upstream_doc, starred_doc = tomllib.loads(upstream_text), json.loads(starred_text)
+    for doc in (upstream_doc["rules"], starred_doc):
+        [autogen_entry] = [
+            e for e in doc["quality_maintenance_firewall"] if e["repo"] == "microsoft/autogen"
+        ]
+        autogen_entry["distributions"] = ["nonsense>=2"]
+    assert_rejected(r"nonsense|distributions|firewall", upstream_doc, starred_doc)
+
     # A lockfile that holds every blocked package, and `minio`, reports all but `minio`.
     blocked = sorted(name for names in QUALITY_FIREWALL_DISTRIBUTIONS.values() for name in names)
     assert_rejected(
@@ -1561,6 +1662,19 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         json.loads(starred_text),
         lock("minio", *blocked),
     )
+
+    # pyproject.toml alone rejects a blocked package, whichever table declares it.
+    for table in (
+        '[build-system]\nrequires = ["autogen-core"]\n',
+        '[dependency-groups]\nextra-grp = ["autogen-core"]\n',
+    ):
+        (tmp_path / "pyproject.toml").write_text(f"[project]\ndependencies = []\n{table}")
+        assert_rejected(
+            r"autogen-core",
+            tomllib.loads(upstream_text),
+            json.loads(starred_text),
+            "",
+        )
 
     # PEP 503 treats `pre.commit` as `pre-commit`, and PEP 508 allows parentheses around a version,
     # so the prek overlap check covers both.
@@ -1575,19 +1689,28 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     # The reflection scorer agrees: unblocked watches and the active `minio-py` pass like any other
     # tool. Firewalled repos and packages, LOBS5 and banned tools do not.
     import dspy
-    from evals.dspy_self_reflect import _load_firewall_policy, philosophy_convergence_metric
+    from evals.dspy_self_reflect import (
+        _load_firewall_policy,
+        philosophy_convergence_metric,
+        philosophy_gepa_feedback_metric,
+    )
+
+    aligned_trial = dspy.Example(
+        optuna_trial_summary="mean_bps=18.5 dsr=0.97 pbo=0.14", philosophy_aligned=True
+    )
+
+    def recommend(tool: str) -> dspy.Prediction:
+        return dspy.Prediction(
+            lesson_summary="Offline CPCV held mean_bps=18.5 with dsr=0.97 and pbo=0.14.",
+            recommended_action=f"Benchmark {tool} offline against LightGBM on the same folds.",
+            philosophy_aligned=True,
+        )
 
     def reflect(tool: str) -> tuple[float, str]:
-        return philosophy_convergence_metric(
-            dspy.Example(
-                optuna_trial_summary="mean_bps=18.5 dsr=0.97 pbo=0.14", philosophy_aligned=True
-            ),
-            dspy.Prediction(
-                lesson_summary="Offline CPCV held mean_bps=18.5 with dsr=0.97 and pbo=0.14.",
-                recommended_action=f"Benchmark {tool} offline against LightGBM on the same folds.",
-                philosophy_aligned=True,
-            ),
-        )
+        return philosophy_convergence_metric(aligned_trial, recommend(tool))
+
+    def gepa_score(tool: str) -> float:
+        return philosophy_gepa_feedback_metric(aligned_trial, recommend(tool))["score"]
 
     passing = reflect("TabICL")
     assert passing[0] == 1.0 and passing[1].startswith("PASS")
@@ -1599,6 +1722,7 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         "minio/minio.client",
         "https://gitlab.com/minio/minio",
         "https://gitlab.com/yfinance/ok",
+        "https://raw.githubusercontent.com/owner/ok/main/README.md",
         "unrelated/daytona",
         "daytonalytics",
         "daytona.client==1.0",
@@ -1607,6 +1731,8 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         "daytona..client==1.0",
         "https://pypi.org/project/minio-py/",
         "http://[::1]:15000",
+        "Use black-box testing",
+        "Check backtesting window",
         *UNBLOCKED_WATCH_REPOS,
     ):
         assert reflect(tool) == passing, tool
@@ -1631,6 +1757,8 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         ("daytona.", "daytona"),
         ("daytona.Daytona()", "daytona"),
         ("daytona.client()", "daytona"),
+        ("Don't use daytona.client()", "daytona"),
+        ("Runs in CI. daytona.client() starts it", "daytona"),
         ("autogen_core.models.ChatCompletionClient()", "autogen-core"),
         ("import autogen_core.models", "autogen-core"),
         ("from autogen_core.models import ChatCompletionClient", "autogen-core"),
@@ -1645,6 +1773,7 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
         ("https://github.com/minio/%6dinio.git", "minio/minio"),
         ("ssh://git@ssh.github.com:443/minio/minio.git", "minio/minio"),
         ("https://api.github.com/repos/minio/minio/zipball/main", "minio/minio"),
+        (raw_autogen, "microsoft/autogen"),
         ("https://gitlab.com/org/yfinance", "yfinance"),
         ("https://pypi.org/project/autogen-core/", "autogen-core"),
         ("https://pypi.org/project/daytona/", "daytona"),
@@ -1653,6 +1782,40 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     ):
         rejection = f"REJECTED: references banned or firewalled tool(s): {reported}."
         assert reflect(tool) == (0.0, rejection), tool
+    # `black`, `dash` and `backtesting` are also ordinary words, so they count only in an install,
+    # an import or a link. `ib_async` is not, so it counts anywhere.
+    for tool, named in (
+        ("pip install ib_async", "ib-async"),
+        ("pip install backtesting==0.3", "backtesting"),
+        ("import black", "black"),
+        ("from dash import Dash", "dash"),
+        ("ib_async", "ib-async"),
+        ("https://pypi.org/project/ib_async/", "ib-async"),
+        ("https://pypi.org/project/black/", "black"),
+    ):
+        score, feedback = reflect(tool)
+        assert score == 0.0 and feedback.startswith("REJECTED"), tool
+        assert named in feedback.replace("_", "-"), tool
+    # Both metrics see a package through call syntax, a line continuation or a full stop. A dotted
+    # name with a version, such as `daytona.client(>=1.0)`, is another package.
+    for tool, reported in (
+        ("(daytona.client)()", "daytona"),
+        ("daytona.client .connect()", "daytona"),
+        ("from autogen_core.models \\\n    import ChatCompletionClient", "autogen-core"),
+        ("import os, \\\n    autogen_core.models as ac", "autogen-core"),
+        ("Use daytona.", "daytona"),
+    ):
+        rejection = f"REJECTED: references banned or firewalled tool(s): {reported}."
+        assert reflect(tool) == (0.0, rejection), tool
+        assert gepa_score(tool) == 0.0, tool
+    for tool in (
+        "daytona._client==1.0",
+        "daytona.-client==1.0",
+        "daytona..client==1.0",
+        "daytona.client(>=1.0)",
+    ):
+        assert reflect(tool) == passing, tool
+        assert gepa_score(tool) == 1.0, tool
 
     # The scorer refuses to load a policy with a missing, malformed or partial quality firewall.
     key = "quality_maintenance_firewall"
@@ -1669,6 +1832,17 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall(tmp_path: pathlib.Pat
     ):
         with pytest.raises(ValueError, match=match):
             _load_firewall_policy({"rules": rules})
+
+    # `pydantic(>=2.10.0)` is valid PEP 508, so audit_zero_paper_winners still wires it.
+    from scripts.sync_manifest import audit_zero_paper_winners
+
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"pydantic>=2.10.0"' in pyproject_text
+    pyproject_with_paren_pydantic = tomllib.loads(
+        pyproject_text.replace('"pydantic>=2.10.0"', '"pydantic(>=2.10.0)"')
+    )
+    paren_res = audit_zero_paper_winners(REPO_ROOT, pyproject_with_paren_pydantic)
+    assert paren_res["ok"] is True and paren_res["unwired_packages"] == []
 
 
 def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
@@ -1822,8 +1996,8 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert catalog["status"] == "reference_only_watch" and catalog["spdx"] == "MIT"
     assert "pypi" not in catalog and "pinned" not in catalog
     assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
-        "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
-        "in OSI-verified frontier candidates"
+        "stablyai/orca-workflow-skills is deferred pending quality and license review and must "
+        "not be listed as a frontier candidate"
     )
     rejected_by_slug = {
         str(entry["slug"]): entry for entry in sota.get("rejected_frontier_candidates", [])
@@ -1831,9 +2005,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert "stablyai/orca-workflow-skills" in rejected_by_slug
     orca_skills_entry = rejected_by_slug["stablyai/orca-workflow-skills"]
     assert orca_skills_entry["spdx"] == "NOASSERTION"
-    assert (
-        isinstance(orca_skills_entry.get("decision"), str) and orca_skills_entry["decision"].strip()
-    )
+    assert orca_skills_entry["decision"] == "deferred_pending_quality_and_license_review"
     assert "change-handoff" in str(orca_skills_entry["reason"])
     assert "repository-review" in str(orca_skills_entry["reason"])
     assert "89 SPDX" in str(coverage["frontier_candidates_spdx_backfilled"])
@@ -2076,10 +2248,33 @@ def _assert_no_direct_lock_watched_extras(
     assert not enabled, f"Direct dependencies enable watched extras: {enabled}"
 
 
+def _assert_no_unadmitted_pyproject_deps(
+    pyproject: dict, watched: dict[str, str], watched_extras: dict[tuple[str, str], str]
+) -> None:
+    """No runtime, optional, group or build requirement names a watched package or extra."""
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    project = pyproject["project"]
+    specs = [*project["dependencies"], *pyproject.get("build-system", {}).get("requires", [])]
+    for extra_specs in project.get("optional-dependencies", {}).values():
+        specs += extra_specs
+    for group_specs in pyproject.get("dependency-groups", {}).values():
+        specs += [spec for spec in group_specs if isinstance(spec, str)]
+    for spec in specs:
+        req = Requirement(spec)
+        name = canonicalize_name(req.name)
+        assert name not in watched, (watched.get(name), spec)
+        for extra in req.extras:
+            key = (name, canonicalize_name(extra))
+            assert key not in watched_extras, (watched_extras.get(key), spec)
+
+
 def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None:
     """ADR-0018 §4 (CW-0018-02): an L11..L15 unadmitted watch candidate is not declared in
     pyproject.toml, and is in uv.lock only as another locked package's dependency."""
     from packaging.requirements import InvalidRequirement, Requirement
+    from scripts.sync_manifest import _TRAILING_NOTE_RE
 
     def pep503(name: str) -> str:
         return re.sub(r"[-_.]+", "-", name).lower()
@@ -2094,8 +2289,9 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         """Return the package names and (name, extra) pairs that a candidate's entry covers.
 
         `distributions` lists bare names. `alias` is a string or a list: an item that is one
-        requirement stays whole, and top-level commas separate the names in any other item. An
-        alias such as `name[extra]` covers only the extra. A `pypi` pin always covers the package.
+        requirement stays whole, and top-level commas separate the names in any other item, minus
+        a trailing note such as `(v3.0.0)`. An alias such as `name[extra]` covers only the extra.
+        A `pypi` pin always covers the package.
         """
         dists = cand.get("distributions", [])
         for dist in dists:
@@ -2119,7 +2315,7 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
                 aliases.append(whole)
                 continue
             for part in parts:
-                if req := parse(part):
+                if req := parse(part) or parse(_TRAILING_NOTE_RE.sub("", part.strip())):
                     aliases.append(req)
                 else:  # Only a plain label or a Pine path may be unreadable.
                     assert not re.search(r"[@\[\]<>=!~;]", part), f"Unreadable alias {part!r}"
@@ -2134,9 +2330,10 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
 
     control = {"alias": ["Py_Iceberg, mlflow[a,b]", "Chronos-3 (v3.0.0)"], "pypi": "x.y[z]==1"}
     assert packages(control) == (
-        {"py-iceberg", "x-y"},
+        {"py-iceberg", "chronos-3", "x-y"},
         {("mlflow", "a"), ("mlflow", "b"), ("x-y", "z")},
     )
+    assert packages({"alias": "pydantic (v2.10.0)"}) == ({"pydantic"}, set())
     for alias in ("probepkg==1.0", "probepkg @ https://example.org/probepkg.whl"):
         assert packages({"alias": alias}) == ({"probepkg"}, set())
     for extra in ("dev-test", "DEV_test"):  # PEP 685 normalizes an extra like a name.
@@ -2184,19 +2381,11 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         "semgrep",
     } <= set(watched.keys())
 
+    build_only = {"project": {"dependencies": []}, "build-system": {"requires": ["lakefs-sdk"]}}
+    with pytest.raises(AssertionError, match="lakefs-sdk"):
+        _assert_no_unadmitted_pyproject_deps(build_only, watched, watched_extras)
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    specs = list(pyproject["project"]["dependencies"])
-    for extra_specs in pyproject["project"].get("optional-dependencies", {}).values():
-        specs += extra_specs
-    for group_specs in pyproject.get("dependency-groups", {}).values():
-        specs += [spec for spec in group_specs if isinstance(spec, str)]
-    for spec in specs:
-        req = Requirement(spec)
-        name = pep503(req.name)
-        assert name not in watched, (watched.get(name), spec)
-        for extra in req.extras:
-            key = (name, pep503(extra))
-            assert key not in watched_extras, (watched_extras.get(key), spec)
+    _assert_no_unadmitted_pyproject_deps(pyproject, watched, watched_extras)
 
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     (project,) = [pkg for pkg in lock["package"] if pkg.get("source", {}).get("editable") == "."]
