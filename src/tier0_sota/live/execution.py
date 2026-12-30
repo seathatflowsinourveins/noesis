@@ -10340,8 +10340,17 @@ class Guard:
         exit_filled = _exit_order_filled_qty(submitted_exit, fallback_qty=qty)
         if exit_ack != "rejected" or exit_filled > 0:
             # The raw holding, so that orders sized on one lagging snapshot add up against it.
+            # Journal only the claim before a fill is read; save() would also write guard.stop.
+            # An UPDATE has nothing to change when the lane ledger file does not exist yet.
             self._record_exit_fill_claim(exit_client_id, raw_held, exit_filled)
-            self.save()
+            if Path(self.lane.duckdb_path).exists():
+                with open_bounded_duckdb(self.lane.duckdb_path) as db:
+                    _ensure_entry_decisions_table(db)
+                    db.execute(
+                        "UPDATE paper_entry_decisions SET reconcile_reverse_state=? "
+                        "WHERE client_order_id=?",
+                        [self._reconcile_state_payload(), self.client_id],
+                    )
         exit_oid = str(getattr(submitted_exit, "id", "") or "")
         if exit_oid:
             exit_raw_st = getattr(submitted_exit, "status", "submitted")
