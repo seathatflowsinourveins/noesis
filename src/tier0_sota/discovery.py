@@ -540,7 +540,7 @@ def compute_causal_market_regime(market_bars_df: pl.DataFrame, **o: Any) -> dict
             else np.abs(brs[1:WARMUP_BARS]) * math.sqrt(tw)
         )
         cal_thr = max(1e-4, _pelt_threshold(wcal)) if sdf.height > WARMUP_BARS else 0.0
-        ad = ADWIN(delta=0.01)
+        ad = ADWIN(delta=0.01, clock=1)
         dr_dn = np.array([(ad.update(abs(float(b))), ad.drift_detected and b < 0)[1] for b in brs])
         s_hi = ((cl > mas) & (cl > vws) & (wrs >= bull_thr)).astype(int)
         s_reg = np.where((cl < mas) & (cl < vws) & (wrs <= crash_thr), -1, s_hi)
@@ -592,7 +592,8 @@ def generate_upstream_reversal_signals(bars_df: pl.DataFrame, **o: Any) -> dict[
     cal_thr = _pelt_threshold(np.abs(rets[:WARMUP_BARS]))
     mp_s = stumpy.stumpi(rets[:WARMUP_BARS], m=max(4, min(8, WARMUP_BARS // 8)), egress=False)
     mp_v = mp_s.left_P_[np.isfinite(mp_s.left_P_)]
-    mp_thr, adwin = (float(np.quantile(mp_v, 0.75)) if mp_v.size else 0.0), ADWIN(delta=0.01)
+    mp_thr = float(np.quantile(mp_v, 0.75)) if mp_v.size else 0.0
+    adwin = ADWIN(delta=0.01, clock=1)
     deque((adwin.update(float(val)) for val in np.abs(rets[:WARMUP_BARS])), maxlen=0)
     df_vw = _with_daily_vwap(df.with_columns(_ny_date_expr("t_ns", "ny_day")))
     vws, b5_rows = df_vw["vw"].to_numpy().astype(float), []
@@ -6641,7 +6642,7 @@ def _compute_upstream_reversal_indicators(
 
     adwin_drift = False
     if n >= 10:
-        adwin = ADWIN(delta=0.01)
+        adwin = ADWIN(delta=0.01, clock=1)
         for idx, r_val in enumerate(np.abs(rets).tolist()):
             adwin.update(float(r_val))
             if idx >= n - 3 and adwin.drift_detected:

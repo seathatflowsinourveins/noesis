@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import sys
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -1386,20 +1387,94 @@ def evaluate_hftbacktest_multi_order_markout(
     return primary
 
 
-def _compute_cpcv_pbo(trial_returns: Sequence[np.ndarray]) -> float | None:
-    elig = [
-        a
-        for r in trial_returns
-        if (a := np.asarray(r, float)).size >= MIN_CPCV_SAMPLES
-        and bool(np.all(np.isfinite(a)))
-        and float(np.std(a)) > 1e-12
-    ]
-    if len(elig) < 2:
+def _is_missing_date_key(key: Any) -> bool:
+    """True for None, NaN/inf, NaT and pandas NA date keys (without importing pandas)."""
+    if isinstance(key, np.datetime64):
+        return bool(np.isnat(key))
+    if isinstance(key, (float, np.floating)):
+        return not math.isfinite(key)
+    return key is None or type(key).__name__ in {"NaTType", "NAType"}
+
+
+def _extract_date_return_map(item: Any) -> dict[Any, float] | None:
+    """Return `{date: return}` for a date-indexed variant, None for a plain unindexed series."""
+    pd = sys.modules.get("pandas")
+    if isinstance(item, Mapping):
+        dates, vals = list(item.keys()), list(item.values())
+    elif pd is not None and isinstance(item, pd.Series):
+        dates, vals = item.index.tolist(), item.tolist()
+    elif isinstance(item, tuple) and len(item) == 2 and all(np.ndim(x) >= 1 for x in item):
+        dates, vals = list(item[0]), list(item[1])
+    else:
         return None
-    m_len = min(r.size for r in elig)
-    if m_len < cpcv_min_samples():
+    if len(dates) != len(vals):
+        raise ValueError(f"Trial dates/returns length mismatch: {len(dates)} != {len(vals)}")
+    has_bad = any(v is None or isinstance(v, (bool, np.bool_)) for v in vals)
+    if has_bad or any(np.ndim(x) for x in (*dates, *vals)):
+        raise ValueError("Trial dates/returns must be 1D, non-null/non-bool numeric return values")
+    if any(_is_missing_date_key(d) for d in dates):
+        raise ValueError("Trial returns contain a missing date key")
+    out = {d: float(v) for d, v in zip(dates, vals, strict=True)}
+    if len(out) != len(dates):
+        raise ValueError("Trial returns contain duplicate date keys")
+    return out
+
+
+def _align_trial_returns_panel(
+    trial_returns: Sequence[Any] | Mapping[Any, Any],
+    *,
+    trial_dates: Sequence[Sequence[Any]] | None = None,
+    min_samples: int = MIN_CPCV_SAMPLES,
+) -> tuple[np.ndarray | None, bool, int]:
+    """Return `(T x K matrix or None, is_date_indexed, n_raw_variants)`.
+
+    Date-indexed variants are inner-joined on common dates; unindexed ones stack by position.
+    """
+    raw = list(trial_returns.values() if isinstance(trial_returns, Mapping) else trial_returns)
+    maps = [_extract_date_return_map(item) for item in raw]
+    if trial_dates is not None:
+        dates_list = list(trial_dates)
+        if len(dates_list) != len(raw) or any(m is not None for m in maps):
+            raise ValueError("trial_dates must pair one-to-one with unindexed trial_returns")
+        maps = [_extract_date_return_map(pair) for pair in zip(dates_list, raw, strict=True)]
+    dated = [m for m in maps if m is not None]
+    is_dated = trial_dates is not None or bool(dated)
+    if is_dated and len(dated) != len(raw):
+        raise ValueError("Cannot mix date-indexed and unindexed trial_returns")
+    if is_dated:
+        elig_maps = [
+            m for m in dated if len(m) >= min_samples and np.all(np.isfinite(list(m.values())))
+        ]
+        try:
+            common_dates = sorted(set.intersection(*map(set, elig_maps)) if elig_maps else ())
+        except TypeError as exc:
+            raise ValueError("Trial date keys are not mutually comparable") from exc
+        if len(common_dates) < min_samples:
+            return None, True, len(raw)
+        cols = [np.asarray([m[d] for d in common_dates], dtype=float) for m in elig_maps]
+        cols = [c for c in cols if float(np.std(c)) > 1e-12]
+    else:
+        elig = [
+            a
+            for r in raw
+            if (a := np.asarray(r, float)).ndim == 1
+            and a.size >= min_samples
+            and bool(np.all(np.isfinite(a)))
+            and float(np.std(a)) > 1e-12
+        ]
+        m_len = min((a.size for a in elig), default=0)
+        cols = [a[:m_len] for a in elig]
+    return (np.column_stack(cols) if len(cols) >= 2 else None), is_dated, len(raw)
+
+
+def _compute_cpcv_pbo(
+    trial_returns: Sequence[Any] | Mapping[Any, Any],
+    *,
+    trial_dates: Sequence[Sequence[Any]] | None = None,
+) -> float | None:
+    mat, _, _ = _align_trial_returns_panel(trial_returns, trial_dates=trial_dates)
+    if mat is None or mat.shape[0] < cpcv_min_samples():
         return None
-    mat = np.column_stack([r[:m_len] for r in elig])
     cpcv = _cpcv()
     is_r, oos_r = [], []
     for tri, tei in cpcv.split(mat):
@@ -1434,10 +1509,15 @@ def falsify_trade_returns(
     """Run skfolio CPCV, ml4t DSR/MinTRL/PBO, arch Hansen SPA & statsmodels HAC gates."""
     tr_r = np.asarray(trade_returns, dtype=float)
     n_s, n_t = int(tr_r.size), max(1, int(n_trials_total))
-    pbo = o.get("pbo")
-    trial_rets = o.get("trial_returns")
-    if trial_rets is not None and pbo is None:
-        pbo = _compute_cpcv_pbo(trial_rets)
+    pbo, trial_rets, trial_dates = o.get("pbo"), o.get("trial_returns"), o.get("trial_dates")
+    raw_trials: list[Any] = []
+    spa_mat: np.ndarray | None = None
+    trials_date_indexed, n_raw_trials = False, 0
+    if trial_rets is not None:
+        raw_trials = list(trial_rets.values() if isinstance(trial_rets, Mapping) else trial_rets)
+        kw: dict[str, Any] = {} if trial_dates is None else {"trial_dates": list(trial_dates)}
+        pbo = _compute_cpcv_pbo(raw_trials, **kw) if pbo is None else pbo
+        spa_mat, trials_date_indexed, n_raw_trials = _align_trial_returns_panel(raw_trials, **kw)
     worst_pct = round(float(np.min(tr_r)) * 100.0, 4) if n_s > 0 else 0.0
     hlz_t = hlz_t_hurdle(n_t)
     if n_s < MIN_CPCV_SAMPLES:
@@ -1480,9 +1560,11 @@ def falsify_trade_returns(
     cpcv_oos_med = float(np.median(split_oos_means)) if split_oos_means else 0.0
     cpcv_oos_p05 = float(np.percentile(split_oos_means, 5)) if split_oos_means else 0.0
     mean_r, std_r = float(np.mean(tr_r)), float(np.std(tr_r, ddof=1))
+    if trials_date_indexed:
+        raw_trials = [] if spa_mat is None else list(spa_mat.T)
     if o.get("variance_trials") is not None:
         vt = max(1e-6, float(o["variance_trials"]))
-    elif trial_rets is not None and (emp_vt := _compute_empirical_trial_sr_variance(trial_rets)):
+    elif trial_rets is not None and (emp_vt := _compute_empirical_trial_sr_variance(raw_trials)):
         vt = emp_vt
     else:
         vt = 0.25
@@ -1511,9 +1593,17 @@ def falsify_trade_returns(
         nw = max(1, int(4 * (n_s / 100.0) ** (2.0 / 9.0)))
         ols = sm.OLS(tr_r, np.ones((n_s, 1))).fit(cov_type="HAC", cov_kwds={"maxlags": nw})
         hac_t = float(ols.tvalues[0])
-        spa = SPA(np.zeros_like(tr_r), (-tr_r).reshape(-1, 1), block_size=2, reps=300, seed=42)
-        spa.compute()
-        spa_p, spa_pu = float(spa.pvalues["consistent"]), float(spa.pvalues["upper"])
+        # Panel SPA corrects for selection across arms; candidate SPA tests this exact series, so 2x
+        # costs, holdouts and losers cannot pass on strong arms. No usable panel keeps p = 1.0.
+        cand = tr_r.reshape(-1, 1)
+        panels = [cand] if n_raw_trials < 2 else [] if spa_mat is None else [spa_mat, cand]
+        spa_ps: list[tuple[float, float]] = []
+        for panel in panels:
+            spa = SPA(np.zeros(panel.shape[0]), -panel, block_size=2, reps=300, seed=42)
+            spa.compute()
+            spa_ps.append((float(spa.pvalues["consistent"]), float(spa.pvalues["upper"])))
+        if spa_ps:  # np.max propagates NaN, so a non-finite p-value also fails Gate 5.
+            spa_p, spa_pu = np.max(spa_ps, axis=0).tolist()
     # Evaluate all gate booleans ONCE from raw unrounded finite floats (prevents rounding flips).
     n_oos_paths = int(_cpcv().n_test_paths) if cpcv_ok else 0
     mean_ok = bool(math.isfinite(mean_r) and mean_r > 0.0)
@@ -4553,7 +4643,7 @@ def calibrate_extreme_mover_weights_optuna(
         holdout_features_df, weights=baseline_weights, score_threshold=0.38, top_k=top_k
     )
 
-    trial_daily_f1_series: list[np.ndarray] = []
+    trial_daily_f1_series: list[dict[str, float]] = []
 
     def _objective(trial: optuna.Trial) -> float:
         raw_w = {col: trial.suggest_float(col, 0.05, 1.0) for col in disc.EARLY_MOVER_FEATURE_COLS}
@@ -4562,9 +4652,13 @@ def calibrate_extreme_mover_weights_optuna(
         ev = disc.evaluate_early_mover_detection(
             train_features_df, weights=norm_w, score_threshold=thr, top_k=top_k
         )
-        f1_arr = np.asarray([float(d["f1_at_k"]) for d in ev["daily_metrics"]], dtype=float)
-        if f1_arr.size >= 2:
-            trial_daily_f1_series.append(f1_arr)
+        f1_by_date: dict[str, float] = {}
+        for d in ev["daily_metrics"]:
+            if (trade_date := str(d["trade_date"])) in f1_by_date:
+                raise ValueError(f"Duplicate trade_date in daily_metrics: {trade_date}")
+            f1_by_date[trade_date] = float(d["f1_at_k"])
+        if len(f1_by_date) >= 2:
+            trial_daily_f1_series.append(f1_by_date)
         lead_bonus = max(0.0, min(1.0, float(ev["median_lead_minutes_to_peak"]) / 180.0))
         return (
             0.45 * float(ev["recall_at_k"]) + 0.35 * float(ev["precision_at_k"]) + 0.20 * lead_bonus

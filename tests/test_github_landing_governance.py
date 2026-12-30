@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-27T19:38:40Z",
+        "measured_at": "2026-12-30T16:52:01Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6091,6 +6091,24 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "by_shape_parity"
             ),
             "tests/test_tv_publisher_integration.py::test_publisher_has_no_decision11_intake",
+            ("tests/test_w12_overfit_and_river_clock1.py::test_date_contract_violations_raise"),
+            ("tests/test_w12_overfit_and_river_clock1.py::test_discovery_adwin_checks_every_bar"),
+            (
+                "tests/test_w12_overfit_and_river_clock1.py::test_pbo_aligns_on_dates_in_every_"
+                "form_and_keeps_the_positional_path"
+            ),
+            (
+                "tests/test_w12_overfit_and_river_clock1.py::test_pbo_fails_closed_below_48_"
+                "common_dates"
+            ),
+            (
+                "tests/test_w12_overfit_and_river_clock1.py::test_real_spa_on_dated_variants_and_"
+                "fail_closed_overlap"
+            ),
+            (
+                "tests/test_w12_overfit_and_river_clock1.py::test_spa_receives_every_variant_on_"
+                "the_aligned_panel"
+            ),
             (
                 "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan"
                 "_enforces_key_and_endpoint_isolation"
@@ -10560,14 +10578,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
+            " --junitxml=.github/test-durations-delta.xml"
+            " tests/test_w12_overfit_and_river_clock1.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "3a93bdad5235a2e926298c39c2dd7e03669f050ca5398fa0bb8da998f14e6e78",
-        "delta_pairs_sha256": "057faebb68d2361c8d550a17ad2545fee17da06ba87c9626e16fcdcd5ec8474b",
+        "junit_xml_sha256": "977269647a0457945703025d94c0a01c1fa961c57f4162c0b9c0d508ea802d0a",
+        "delta_pairs_sha256": "1ce3708efbbf151420afa43d5660b826865b8e6c55731c06547bac8b4c3316ba",
     },
-    "pair_count": 10933,
-    "pairs_sha256": "3000cf52ab2850d554860754cf7b0356293c9d77118dad0b5c7fc2b35a4cdfd4",
-    "provenance_sha256": "068fb85e21e5c93a447e9cc99ec554e743b2fe9c6d6c71c70b6e1d8c888c1d0a",
+    "pair_count": 10939,
+    "pairs_sha256": "a1db27714a4dc860e68bcc448b13b08803b8a9ceb211804ddf1306a6ac6e4cc3",
+    "provenance_sha256": "6ea19bc266c9bcfe08a1c7c475dbaba043234936629a330fc032df0ea3f5e6f2",
 }
 
 
