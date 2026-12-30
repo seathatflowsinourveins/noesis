@@ -1,0 +1,133 @@
+{
+  "schema_version": "tier0.prewall-h131-prereg.v1",
+  "hypothesis_id": "H131_FOLLOW_UP_AFTER_STOP_OUT_AND_DAILY_LOSS",
+  "registered_at_utc": "2026-12-30T22:57:14+00:00",
+  "page": {
+    "path": "docs/evidence/handbook-ablation/preregistration-h131.md",
+    "sha256": "92067291319d612869d06ed524bbebfde703f16d0aa8a0625c4103e6e1af4215"
+  },
+  "prewall_cutoff_iso": "2026-10-01",
+  "sealed_dates": {"first": "2026-10-02", "last": "2026-10-15", "sessions": 10},
+  "paper_only": true,
+  "live_execution_enabled": false,
+  "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+  "forbidden_live_ports": [4001, 4002, 7496, 7497, 8796, 8798, 9223],
+  "temporal_splits": {
+    "calendar": "XNYS",
+    "sessions": 690,
+    "warmup_sessions": 14,
+    "tuning_start": "2024-01-23",
+    "tuning_end": "2025-10-31",
+    "tuning_sessions": 447,
+    "purge_gap_trading_days": 6,
+    "holdout_start": "2025-11-11",
+    "holdout_end": "2026-10-01",
+    "holdout_sessions": 223,
+    "causal_bar_visibility": "t_close_ns = t_ns + 60_000_000_000 <= decision_ts_ns"
+  },
+  "trial_accounting": {
+    "ledger": "prewall_trial_ledger.jsonl",
+    "ledger_read_at_utc": "2026-12-30T22:57:04+00:00",
+    "ledger_study_id": "H131_FOLLOW_UP_AFTER_STOP_OUT_V1",
+    "prior_ledger_cumulative_k": 3913,
+    "h131_follow_up_arms": 80,
+    "h131_daily_stop_comparisons": 5,
+    "max_allowed_arms": 85,
+    "cumulative_trials_total": 3998,
+    "hlz_t_hurdle": 4.9683
+  },
+  "pit_data_sources": [
+    "alpaca-sip/raw/bars-1min (one folder per exact date, never a wildcard over dates)",
+    "universe/{2024,2025,2026}/daily_{raw,split}.csv.gz (rows up to 2026-10-01)",
+    "Alpaca corporate actions, splits processed from 2023-11-01 to 2026-10-01 (to correct daily_split)",
+    "Alpaca historical trades, SIP feed (entry minutes; holdout days only after the holdout is opened)",
+    "Alpaca historical quotes and trades, SIP feed, tuning days only (costs)"
+  ],
+  "frozen_lists": {
+    "chosen_stocks": {
+      "rows": 58565,
+      "columns": "cell, date, rank, symbol, side, range_high, range_low, stop_distance, no_short_all_day",
+      "sha256": "58db1553c6d24ab46b8d794c8619c748fad3c0531dee95a6e40b7edfecc7f5f7"
+    },
+    "sessions_sha256": "8d159062db5ae45e4890193aaf978c462cb612c5c91369fa645111903b01221c"
+  },
+  "engines": {
+    "decides": "NautilusTrader 2.0.0rc11, bar_adaptive_high_low_ordering=True",
+    "must_match": "DuckDB 2.0.1 SQL (tests/h131/trades.sql, SHA-256 e0c3bb6c4a9802677b0fea3cf6816d69925539c3f5a0e473a324f75a7da2b12e)",
+    "tests": "arch 9.0.0 (StepM, SPA, StationaryBootstrap); skfolio 1.18.0 and ml4t-diagnostic 0.2.1 for reported figures"
+  },
+  "cells": {
+    "L_large": {"range_start": "09:30", "rank_by": "volume ratio", "min_price_usd": 20, "min_avg_volume": 1000000, "min_atr_usd": 0.5, "min_avg_daily_value_usd": 100000000},
+    "S_smallgap": {"range_start": "09:30", "rank_by": "volume ratio", "price_usd": [2, 20], "avg_daily_value_usd": [1000000, 15000000], "min_abs_gap": 0.10, "min_range_usd": 250000},
+    "X_pre": {"range_start": "08:15", "rank_by": "dollars traded", "price_above_usd": 5, "min_avg_volume": 1000000, "min_atr_usd": 0.5, "min_range_usd": 250000},
+    "X_post": {"range_start": "16:15", "rank_by": "dollars traded", "price_above_usd": 5, "min_avg_volume": 1000000, "min_atr_usd": 0.5, "min_range_usd": 250000},
+    "P_published": {"range_start": "09:30", "rank_by": "volume ratio", "price_above_usd": 5, "min_avg_volume": 1000000, "min_atr_usd": 0.5, "stop_share_of_atr": 0.10, "follow_ups": false, "decides": "only the known-answer check"}
+  },
+  "follow_up_arms": {
+    "trades": ["re-enter at once", "re-enter on reclaim", "reverse at once", "reverse on break"],
+    "exits": ["15 minutes", "session end"],
+    "events": ["every stop-out", "sharp stop-outs"],
+    "groups": ["L_large", "S_smallgap", "X_pre", "X_post", "joint: L_large, X_pre and X_post together"],
+    "benchmark": "stand down"
+  },
+  "known_answer_check": {"cell": "P_published", "days": "tuning", "figure": "mean of side x (exit price / entry price - 1) over all first trades, before costs, in percent", "expected": 0.09, "stop_outside": [-0.01, 0.19]},
+  "daily_stop_arms": ["A today's live rule", "F today's simulator rule", "N no daily stop", "B cut back in steps", "C confirmed follow-ups", "C2 confirmed follow-ups beyond the stop"],
+  "power_rule": "1,000 histories of 447 plus 223 days are drawn from tuning days (stationary bootstrap, mean block 5, seed 131). Each arm's mean net R is first taken off each of its trades, so that it earns exactly zero after costs; a joint arm is the sum of its three shifted cells. Then 0, 0.05, 0.10, 0.15, 0.20 or 0.30 R is added to every trade of every arm. An arm counts as confirmed if the first step of StepM (SPA.better_models, 1,000 draws) names it and marks 2 to 4 hold; arms that miss mark 3 in a history are left out of its test; using only the first step keeps arms from helping each other. For each arm, m is the smallest edge at which this arm is confirmed in at least 800 histories, or 'above 0.30'. No-effect check: with 0 added, the first step alone may name an arm in at most 65 histories. A sound 5% test does so in about 50, give or take 7; on invented samples, tests run at 7.5% or more never stayed within 65. If there are more, the 5% level of StepM is lowered in both studies in steps of 0.01 until there are not, before the holdout opens; this is listed as a change, but all 670 days still decide. If any other rule changes after the first tuning result, the holdout alone decides in both studies: its 223 days then replace the 670 days wherever these rules name them, the tuning half of a mark falls away, and m is worked out again for 223 days.",
+  "detailed_rules": {
+    "times": [
+      "Times are New York time. Sessions end at 09:30 (pre-market cell), 16:00 and 20:00. On early-close days they end at 13:00 and 17:00, and the after-hours range starts at 13:15.",
+      "Bars from 08:00 to 08:14 and from 16:00 to 16:14 (13:00 to 13:14 on early-close days) are used for no range, no entry and no range average. They are part of the official daily volume."
+    ],
+    "selection": [
+      "Daily high, low and close are the official values of regular hours. Average volume is the mean daily total, extended hours included. Averages use split factors from daily_split, corrected by the provider's list of splits: a split on the list counts on its day, and a step in the file without one is removed (23 splits; stock dividends stay as in the file). Average volume is unadjusted volume times this factor, because the adjusted file rounds to whole shares. All averages cover the 14 trading days of the stock before that day; a daily row with volume 0 only repeats an old price and is no trading day. Average daily value is the mean of volume times close. Price filters use the open of the range. A ticker with more than 10 missing sessions counts as a new company.",
+      "The volume test applies in every cell: volume of the range at least equal to its mean over the previous 14 sessions, where a session without a bar counts as zero. If that mean is zero, the stock passes; in the cells that rank by volume ratio it then comes first. Ties go by dollars traded in the range, then by ticker. Dollars traded are the sum over bars of volume times the mean of high, low and close.",
+      "Entry orders are live from the end of the range to the end of the session, last minute included, as if ranking took no time."
+    ],
+    "fills": [
+      "A touch of the order price fills an order and hits a stop. Inside a bar the price runs from the open to the nearer extreme, then to the other one, then to the close; if both are equally far, the low comes first.",
+      "One case is settled from recorded trades instead: the entry happens inside a bar that also reaches the protective stop. The stop was hit if a trade at or beyond the stop price follows the first trade at or beyond the trigger price in that minute. Trades that do not count for a bar's high and low are skipped (see costs), and so are cancelled and corrected ones. If no trade reaches the trigger price, the path above applies and the case is counted. First trades are settled first, because they decide which follow-ups exist.",
+      "The stop distance is a share of the trigger price in dollars, not rounded to cents, counted from the fill: 1.50% in regular hours and 1.25% outside, or 2.00% and 1.50% if the stock is lively. Lively: the mean true range of the bars of the opening range is above 1.5% of the last price in it. With one bar the stock counts as not lively. Our code measures this over 14 one-minute bars, the study over the up to five bars of the range. A follow-up uses the same distance, counted from its own fill.",
+      "A stop-out is sharp if, seen from the trade, one of these prices is still at the entry price or better: the open of the stop-out minute, the last close before it, the best price of the two clock minutes before it, or the entry price if the entry falls into these three minutes. Only prices after the entry count; of the entry minute itself only the entry price and the close. So a trade stopped out within three minutes is always sharp.",
+      "The 30-minute window of reclaim and break orders starts at the end of the stop-out minute, runs in clock minutes and is not extended by a halt. A stop-out after which the stock does not trade again in the session has no follow-up. It adds nothing to the sum of the day and is not in the number of trades; the same holds for orders that never fill.",
+      "Reclaim and break are stop orders at the two ends of the stop-out minute. After a long trade, reclaim is its high and break its low; after a short one it is the other way round. If the next open is already beyond the level, they fill there, so two arms can make the same trade; how often is printed.",
+      "The 15-minute exit is the open of the first bar that starts at least 15 minutes after the start of the entry minute. If that open is at or beyond the protective stop, it counts as a stop. If the session ends first, the session-end exit applies.",
+      "A session-end exit is the close of the last bar that trades before the session ends. If that bar is more than five minutes old, the trade is flagged and counted.",
+      "Trades that span four or more missing minutes in a row are flagged, counted and also shown separately, because a five-minute trading pause leaves only four empty minutes between two minutes with trades.",
+      "No new short is opened from the end of the first bar in regular hours whose low is at least 10% below the previous official close until the end of the next trading day; on that next day the official daily low and close decide. Waiting short orders are cancelled, open shorts stay, and refused trades add nothing and are counted apart."
+    ],
+    "costs": [
+      "The cost gap is in basis points of the booked price and positive when it hurts: ask minus booked price for a purchase, booked price minus bid for a sale. The quote is the consolidated one in force one second after the order could act: after the first recorded trade at or beyond the stop price, or after the minute mark of a timed order. For a session-end exit it is the quote one second before the end. Bid and ask must be positive and not crossed; otherwise the first valid quote after that moment counts.",
+      "Trades whose sale condition keeps them out of a minute bar's high and low are skipped in this search (B C G H I M N P Q R U V W Z 4 7, and T in regular hours). If entry and protective stop share a minute, the stop is searched after the entry. Orders without such a trade or without a valid quote are left out and counted.",
+      "Order types in each cell: opening stop, protective stop, 15-minute exit, session-end exit, and the order right after a stop-out, separately for re-entry and reversal and for sharp and other stop-outs. The published rule needs only opening stop, protective stop and session-end exit.",
+      "Drawn on tuning days, in each cell up to 500 of each: first trades (opening stop), sharp stop-outs, other stop-outs, 15-minute exits of follow-ups, and first trades held to the session end. The draw takes the smallest MD5 values of '131|kind|cell|date|symbol|arm'. Each drawn stop-out gives one protective stop and one order right after it in both directions. The mean of the protective stop weights sharp and other stop-outs by how often they occur.",
+      "The means apply unchanged to all days. The quotes also give the prices 15 and 60 seconds after a stop-out; these are printed only with the results. At-once follow-ups pay the cost right after their kind of stop-out. Reclaim and break orders pay this or the cost of an opening stop, whichever is higher. A type with fewer than 100 measured orders in a cell counts as unknown there (for the protective stop, orders of sharp and other stop-outs count together). Every arm of that cell with a trade that needs it, and every joint arm that contains such a trade, is left out of StepM and gets the verdict 'too few events'; a reclaim or break order needs both types it chooses from. If a trade of the account of study 2 needs an unknown type, all its trades of that cell are left out and this is said.",
+      "Fees per share and side are 0.0035 USD broker, 0.0030 exchange and 0.0002 clearing. Sales also pay 0.28 bps of their value (SEC, highest rate of the period) and 0.0002 USD per share (FINRA). Double cost doubles everything. Our present broker passes on only the regulators' fees on sales, so study 1 is also shown without the 0.0067 USD. That figure decides one thing: 'below 0.10 R' must hold without them too."
+    ],
+    "study_2": [
+      "The account trades all four cells. Each trade is 20,000 USD, or 12,000 USD outside regular hours (60%, as in the live session table), divided by its entry price, in whole shares, rounded down; in arm B half or a quarter of that once a line is hit. First trades and follow-ups of all cells share the three places, also when trades are smaller; live's limit of 60% in all would allow five of the smaller ones. A place that becomes free can be used from the next minute. A trade that finds three trades open is skipped for good. Orders of the same minute go by rank, 1 first, then by the name of the cell and of the stock.",
+      "Daily lines are shares of the 100,000 USD at the start of the day. They use realised plus open result at the last bar close, after the costs paid so far, at the end of each minute. The account books costs to the cent per order, those of a session-end exit one minute later; after 20:00 they no longer count for the lines. A line is hit at its value or below, stays hit that day and acts from the next minute.",
+      "Arm F closes each trade at its next open, after a halt when the stock trades again, and pays the cost of a 15-minute exit. If that open is at or beyond the protective stop, it is a stop; if no bar follows, the session-end exit applies. Arm B's steps apply to new trades only. Its top names are ranks 1 to 10, then 1 to 3, of each cell in the frozen list.",
+      "C and C2 act after the stop-outs of any selected name, also if the account did not hold it. In each cell they use only a follow-up confirmed in that cell. If there is none, they use a confirmed joint arm whose mean in that cell is positive after costs; small caps have no joint arm. Of several, the one with the highest mean daily net R divided by the standard deviation of its bootstrap means counts (for a joint arm, its own). If no cell has one, they equal A. They use the same days as study 1, so they are no second confirmation. From -2.50%, C2 opens nothing more that day and closes nothing.",
+      "The same account is also run without small caps and with large stocks only. Their own StepM results decide nothing. The first is part of pass mark 3, the second is only shown. Trials before the freeze used the real entry minutes, ranks and stop widths of the 447 tuning days with invented fair prices (480 histories of 670 days). With all four cells, N and A differed on 220 days on average, and N was named better than A in 0% of the histories if the blocked trades earned nothing, in 35% if each earned 0.10 R and in 97% at 0.20 R. In these trials the other trades lost their costs (0.10 to 0.30 R), so pass mark 1 never held. With the final rules and 3,000 histories, all four marks held for N in 17% at 0.10 R, 76% at 0.20 R and 96% at 0.30 R per blocked trade if the others earned 0.05 R each, in 51% at 0.20 R if the others earned nothing, and in 4% if every trade alike earned 0.05 R. With large stocks only, they differed on 24 days, and N met the test and the 30-day mark in 5% even at 0.50 R.",
+      "Question 3 uses the mean net R per trade, every trade counting the same, of the trades that arm N opens from the first minute in which the line acts. It compares it with zero and with arm N's trades of the same cell and clock half-hour (10:00 to 10:29) on days on which the line did not act yet in that minute; the first minute after the range is a group of its own. These groups are weighted by the number of trades after the touch. Trades without such others are left out of this comparison and counted. All first trades, with or without room in the account, are split and compared among themselves in the same way. With fewer than 30 trades after the touch no range is given. R in question 3 is the trade's own risk; in the results of study 2 it is the risk of a full-size trade, so that half a trade counts half."
+    ],
+    "tests": [
+      "Bootstrap: mean block 5 sessions, 10,000 draws, seed 131, studentised: every redrawn mean is divided by the standard error of its own redraw. Blocks of 1 and 10 sessions are shown as a check.",
+      "Study 1 calls StepM(zeros, -net_R, size=0.05, block_size=5, reps=10000, bootstrap='stationary', seed=131) on one column per arm and 670 days, because the tool expects losses. Arms that miss mark 3 or need an unknown cost are left out of every StepM: they cannot be confirmed, but could hide the others. On invented results, 32 extra arms with two to five trades each raised the critical value from about 3 to about 30. The column of a joint arm is the sum of the columns of its three cells (large, pre-market and after-hours), so each trade counts the same in R. Small caps are left out because they would hide a gain in the other cells: in trials on invented results a joint arm over all four cells needed 0.15 to 0.30 R, one over these three 0.10 to 0.20 R in most variants. The same call on R before costs feeds the verdict 'too small for the costs', which also needs a mean after costs of zero or less. Study 2 makes the same call on daily differences in USD over all 670 days, in the account over all four cells: F, N and B minus A, and C2 minus C. A column that is zero on every day is left out. C minus A is shown but not tested, because study 1 already chose its trades on the same days; it still counts as the fifth comparison in the trial total. The smallest difference that study 2 could have seen, meaning one that StepM alone names in about 80% of cases, is (the critical value of the first step + 0.84) times the standard deviation of the bootstrap means of the daily difference; for N it is also given in R per blocked trade, that is times 670 and divided by the sum of shares x stop distance over the blocked trades.",
+      "Pass marks 2 and 4 of study 1 and marks 1 and 3 of the daily stop compare plain means, without a test. An arm of study 2 earns money if its mean daily result is above zero, in tuning and in the holdout. For mark 3 of the daily stop, every trade of the normal run is charged its cost a second time, as in study 1; the account is not run again at double cost, because the extra cost alone would take it to -1.50% on many more days. The account without small caps is judged at normal cost. Daily differences below a millionth of a dollar count as none. C2 must also have a higher mean daily result than A. The daily result of each arm of study 2 is split by cell, and a change is proposed only for cells in which the arm's mean daily result is higher than that of the arm it is compared with. Mark 4 uses all 670 days. Mark 3 counts the trades and holdout days of a joint arm over its three cells. 'Below 0.10 R' uses the one-sided 95% upper bound of the mean net R per follow-up trade, without the 0.0067 USD. The bounds of study 1 are studentised: every redrawn history gives (its mean - the mean) / its standard error, and that error is the root of the sum over days of (R - mean x trades) squared, divided by the number of trades. The upper bound is the mean minus the 5% point of these ratios times its standard error, the lower bound the mean minus their 95% point times it. On invented histories the two bounds missed the true mean in 5.4% and 5.2% of cases (5% is right). Question 3 and the daily differences of study 2 show the 5% and 95% points of the redrawn means instead. Arms with fewer than 100 trades get no bounds. The worst 5% of days are the 34 worst of 670; the maximum drawdown is the deepest fall of the running sum of daily results in USD, which starts at zero. The 30 days on which an arm must differ from the arm it is compared with are counted over all 670 days; with fewer, the verdict on that arm is 'too few days'. The first verdict that fits is used: for study 1 in the order of the table on the page, for the daily stop in the order of the reasons named below that table.",
+      "The deflated Sharpe ratio uses the running total of trials and a variance between trials of 1/670. The probability of overfitting uses 56 splits of whole days that are the same for all arms."
+    ],
+    "builds": [
+      "SQL and NautilusTrader match if side, minutes, exit reason and the sharp mark are equal, prices differ by at most 0.0001 USD and R by at most 0.01.",
+      "NautilusTrader receives each bar's open first as its own one-price bar, and the protective stop together with the entry as a linked order. If the entry fills at a jumped open, the stop is moved to its distance from that fill before the rest of the bar.",
+      "Tried before the freeze on invented prices only, built second by second. Once entry minutes were settled, all 44,831 trades from minute bars equalled the trades made on the seconds. In markets without any edge, every arm earned zero within chance at large-cap speed. At small-cap speed (0.75% a minute) arms earned up to 0.04 R, because an order is booked at its level although the price has already passed it; after the cost measured one second later, all were within 2.4 standard errors of zero.",
+      "Holdout bars after the opening range are extracted, and holdout entry minutes looked up, only after the tuning results and both checks are pushed."
+    ],
+    "reported_only": [
+      "Random entries are run for the two at-once arms: same names and days, a random side and a random minute within 30 minutes of the real entry, both drawn from MD5 values.",
+      "Price moves after a stop-out run from the stop-out's booked price to the last close 1, 5, 15 and 30 minutes after the end of the stop-out minute and to the session end. Positive means back in the direction of the first trade. At 15 and 60 seconds they use the middle of the quote for the stop-outs drawn for the cost measurement. Market volatility: thirds of SPY's 14-day average true range in percent, cut on tuning days. Price: below 20, 20 to 100 and above 100 USD. Stop width: the two widths of each cell. Size of the move: from the best price of the 60 minutes before the stop-out minute, not earlier than the range, to the stop price; below 2%, 2 to 4% and above 4%.",
+      "Also shown: the share of each arm's result that comes from its best 5% of days; the share of days that touch each line; how often a day that touched -1.00% ended above it.",
+      "Paper trades after 15 October 2026 are used for nothing."
+    ]
+  }
+}
