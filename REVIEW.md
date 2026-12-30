@@ -122,6 +122,6 @@ just review-codex-diff
 
 ### Interactive benchmark setup
 
-`just review-eval-builder` opens an interactive Claude Code session on Unix with normal tool permissions. It takes no base and performs no diff review or Gitleaks preflight. For benchmark parity, check that `claude --version` reports Claude Code 2.1.354. The canonical launch command is `env -u ANTHROPIC_API_KEY -u DISABLE_TELEMETRY -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC claude --model claude-opus-5-6` on `PATH` (`justfile` currently pins `claude-opus-5-5` until its separate sync PR lands). Enter `/eval-builder` and pair each regression with its fix and a failing boundary case.
+`just review-eval-builder` opens an interactive Claude Code session on Unix with normal tool permissions. It takes no base and performs no diff review or Gitleaks preflight. For benchmark parity, check that `claude --version` reports Claude Code 2.1.354. The canonical launch command is `env -u ANTHROPIC_API_KEY -u DISABLE_TELEMETRY -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC claude --model claude-opus-5-6` on `PATH`. Enter `/eval-builder` and pair each regression with its fix and a failing boundary case.
 
 Benchmark PRs are **#403, #406, #408, #415, #418, #421, #423, #425, #427**.

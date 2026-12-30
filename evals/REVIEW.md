@@ -4,7 +4,7 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 
 ## Severity & Merge Policy
 
-- **P0 / P1 (Block Before Merge):** Any invariant guarded only by `assert` (broken under `python -O`), non-offline/non-deterministic unit test, `float`/non-finite/`bool` money or token arithmetic, unreserved paid API call or pricing-boundary under-reservation in `PoolLedger`, split settlement clock between ledger and telemetry, missing/loose `schema_version` or non-strict `bool` `deduplicated` check, raw secret read/emit or Google key-isolation bypass, banned legacy model ID in active defaults/configs, conflation of `claude-opus-5-5` with the Fable-only `<= 50%` weekly cap, or any LLM import entering the trading hot path.
+- **P0 / P1 (Block Before Merge):** Any invariant guarded only by `assert` (broken under `python -O`), non-offline/non-deterministic unit test, `float`/non-finite/`bool` money or token arithmetic, unreserved paid API call or pricing-boundary under-reservation in `PoolLedger`, split settlement clock between ledger and telemetry, missing/loose `schema_version` or non-strict `bool` `deduplicated` check, raw secret read/emit or Google key-isolation bypass, banned legacy model ID in active defaults/configs, conflation of `claude-opus-5-6` with the Fable-only `<= 50%` weekly cap, or any LLM import entering the trading hot path.
 - **P2 (Fix or Explicitly Track):** Narrow edge-case test gaps, receipt attribute cleanup, or non-blocking docstring drift.
 
 ## Fail-Closed Review Checklist
@@ -39,10 +39,10 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 - Google Gemini banked runs MUST accept **`GEMINI_API_KEY` exclusively** and fail closed if `GOOGLE_API_KEY`, `PALM_API_KEY`, `VERTEX_API_KEY`, or `GOOGLE_GENAI_USE_VERTEXAI` is present (even empty) in the local SDK environment.
 - Keep `evals/` 100% off the synchronous trading hot path (`ast-grep` rule `no-llm-on-execution-hot-path`, immutable `src/tier0_sota/risk.py` SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`, `LIVE_EXECUTION_ENABLED="false"`, `paper_only=True`).
 
-### 6. Zero Legacy Model IDs & Fable-Only `<= 50%` Weekly Cap Decoupled from `claude-opus-5-5`
+### 6. Zero Legacy Model IDs & Fable-Only `<= 50%` Weekly Cap Decoupled from `claude-opus-5-6`
 - Reject banned legacy model IDs (`gemini-3*`, retired pre-6.3 GPT/Codex families, `claude-3*`, `claude-4*`, `opus-4*`, `sonnet-4*`, `haiku-4*`) across all active defaults, configs, promptfoo YAMLs, workflows, and new eval code. Exemptions are restricted strictly to historical pricing/label-canonicalization catalogs (`evals/decimal_meter.py`, `src/tier0_sota/live/genai_model_labels.py`), ban-list definitions (`scripts/sota_upstream_convergence_gate.py`), `REVIEW.md` contracts, `docs/adr/`, `tests/`, `policy/testdata/`, and `.test_durations`.
-- Use current Dec-2026 frontier models for active workloads (`gemini-4-neon`, `gpt-6.3-astra`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`).
-- **Fable Weekly Cap Decoupling (Owner Policy):** The **`<= 50%` weekly quota cap applies strictly to Claude Fable (`claude-fable-5-2`)** and is **completely decoupled from `claude-opus-5-5`**. Never couple Opus 5.5 eligibility or accounting to Fable weekly quota exhaustion, and never route `claude-opus-5-5` workloads onto Fable. Keep `fastMode = false` independently per cost/budget hygiene.
+- Use current Dec-2026 frontier models: `claude-opus-5-6` and `claude-sonnet-5-6` for review recipes and pricing/label catalogs alongside `gemini-4-neon`, `gpt-6.3-astra`, `claude-haiku-5-5`, and `claude-fable-5-2`. Active `evals/` / `scripts/` runtime workloads gated by `evals/banked_api_sota/planner.py` (`ALLOWED_FRONTIER_MODELS_BY_PROVIDER`) remain on `claude-opus-5-5` and `claude-sonnet-5-5` pending Phase C4 migration.
+- **Fable Weekly Cap Decoupling (Owner Policy):** The **`<= 50%` weekly quota cap applies strictly to Claude Fable (`claude-fable-5-2`)** and is **completely decoupled from `claude-opus-5-6`**. Never couple Opus 5.6 eligibility or accounting to Fable weekly quota exhaustion, and never route `claude-opus-5-6` workloads onto Fable. Keep `fastMode = false` independently per cost/budget hygiene.
 
 ## Required Verification Commands
 
