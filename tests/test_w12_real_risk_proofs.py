@@ -13,12 +13,21 @@ import sys
 from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
 from evals import formal_risk_z3 as fz
 from evals import symbolic_risk_crosshair as ch
+
+PRISTINE = fz.RISK_PATH.read_text(encoding="utf-8")
+
+
+def _span(start: str, end: str) -> str:
+    """Return the pristine text from `start` up to `end`, so one edit can change both ends."""
+    return PRISTINE[PRISTINE.index(start) : PRISTINE.index(end)]
+
 
 STOP, SIZE = fz.prove_stop_cap_invariant, fz.prove_position_size_invariant
 FUSE, RESERVE = fz.prove_drawdown_fuse_invariant, fz.prove_exit_reserve_invariant
@@ -27,6 +36,36 @@ FUSE_TRIP = """        if self.drawdown_pct >= self.max_drawdown_pct:
 """
 FUSE_LATCH = FUSE_TRIP + "        return not self.tripped\n"
 STOP_BODY = "    if is_long:\n        if entry_ticks <= 1:\n"
+# From the constructor's breach check to the first statement of `update`.
+FUSE_CTOR = _span(FUSE_TRIP, "        try:\n            real_dec")
+FUSE_DEFER = """        if self.drawdown_pct >= self.max_drawdown_pct:
+            self.tripped = True
+        self.restore_pending = self.tripped
+        self.tripped = False
+"""
+FUSE_RESTORE = "        self.tripped = self.tripped or self.restore_pending\n"
+# From the class header to the end of the `try` in `update`.
+FUSE_CLASS = _span("@dataclass\nclass DailyDrawdownBreaker", "        self.realized_pnl = real_")
+FUSE_RESCUE = """        except ValueError:
+            self.tripped = True
+            return False
+"""
+FUSE_CLEAR = """def _clear(brk, eq):
+    brk.tripped = False
+    raise ValueError(f"cleared at {eq}")
+
+
+"""
+FUSE_CLEAR_CALL = """            result = _clear(self, self.start_equity)
+        except ValueError:
+            return not self.tripped
+"""
+ALLOW_DOC = '        """Fail closed once tripped; never auto-resets intra-day."""\n'
+CONSUME_DOC = (
+    '        """Consume 1 API slot; entries are refused once only the exit reserve remains."""\n'
+)
+APPEND = "        self._timestamps.append(now_num)\n"
+IF_LARGE_RESERVE = '        if self.exit_reserve_fraction > Decimal("0.10"):\n'
 # name -> (proof, old source, new source[, replacement count])
 MUTANTS: dict[str, tuple[Any, ...]] = {
     "stop_rounds_outward": (
@@ -88,6 +127,49 @@ MUTANTS: dict[str, tuple[Any, ...]] = {
         "self._timestamps.append(now_num)",
         "self._timestamps.append(int(now_num))",
     ),
+    "stop_except_binding_hides_invalid": (
+        STOP,
+        STOP_BODY,
+        """    try:
+        if cap_bps < 200:
+            raise ValueError("hidden")
+    except ValueError as desired_ticks:
+        cap_bps = 200
+"""
+        + STOP_BODY,
+    ),
+    "fuse_helper_in_try_clears_latch": (
+        FUSE,
+        FUSE_CLASS,
+        FUSE_CLEAR + FUSE_CLASS.replace(FUSE_RESCUE, FUSE_CLEAR_CALL),
+    ),
+    "fuse_bool_is_true_bypass": (
+        FUSE,
+        ALLOW_DOC,
+        ALLOW_DOC
+        + "        if self.tripped is True and self.start_equity < Decimal(1000):\n"
+        + "            return True\n",
+    ),
+    "fuse_constructor_defers_latch": (
+        FUSE,
+        FUSE_CTOR,
+        FUSE_DEFER + FUSE_CTOR.removeprefix(FUSE_TRIP) + FUSE_RESTORE,
+    ),
+    "reserve_replaces_docstring_clears_queue": (
+        RESERVE,
+        CONSUME_DOC,
+        IF_LARGE_RESERVE + "            self._timestamps.clear()\n",
+    ),
+    "reserve_bumps_max_rpm": (
+        RESERVE,
+        APPEND,
+        APPEND + IF_LARGE_RESERVE + "            self.max_rpm = self.max_rpm + 1\n",
+    ),
+    "fuse_allow_entry_mutates_cap": (
+        FUSE,
+        ALLOW_DOC,
+        ALLOW_DOC + '        self.max_drawdown_pct = Decimal("1")\n',
+    ),
 }
 SAT = r": sat \(want unsat\)"
 # Outside CrossHair's finite boundary sets, so only the Z3 harness has to refute these.
@@ -95,6 +177,13 @@ Z3_ONLY = {
     "fuse_constructor_unlatches": SAT,
     "exit_denied_below_entry_limit": SAT,
     "reserve_truncates_timestamp": r"Unsupported risk\.py statement: self\._timestamps\.append",
+    "stop_except_binding_hides_invalid": r"Unsupported risk\.py statement: try:",
+    "fuse_helper_in_try_clears_latch": r"Unsupported state change in try:",
+    "fuse_bool_is_true_bypass": r"Unsupported identity comparison",
+    "fuse_constructor_defers_latch": r"Unsupported assignment to self\.restore_pending",
+    "reserve_replaces_docstring_clears_queue": r"Unmodelled clock handling: .*docstring",
+    "reserve_bumps_max_rpm": SAT,
+    "fuse_allow_entry_mutates_cap": SAT,
 }
 
 
@@ -107,9 +196,8 @@ def _run(*cmd: str) -> subprocess.CompletedProcess[str]:
 def _mutate(
     monkeypatch: pytest.MonkeyPatch, old: str, new: str, count: int = -1
 ) -> tuple[ModuleType, str]:
-    source = fz.RISK_PATH.read_text(encoding="utf-8")
-    mutated = source.replace(old, new, count)
-    assert mutated != source, f"Mutation target not found: {old!r}"
+    mutated = PRISTINE.replace(old, new, count)
+    assert mutated != PRISTINE, f"Mutation target not found: {old!r}"
     module = ModuleType("mutated_risk")
     monkeypatch.setitem(
         sys.modules, module.__name__, module
@@ -127,13 +215,25 @@ def test_pristine_risk_kernel_is_proved() -> None:
     assert report["risk_sha256"] == fz.EXPECTED_RISK_SHA256
     domains = "stop_kernel size_position_by_risk daily_drawdown_breaker protective_exit_rate_budget"
     assert report["ast_bound_proofs"] == dict.fromkeys(domains.split(), "UNSAT")
+    kernel = fz.risk._compute_capped_stop_ticks
+    assert kernel(10_001, True, 1) == 10_000
+    assert kernel(10_001, True, 99) == 9_902
+    assert kernel(10_001, False, 99) == 10_100
+    # Immutable-kernel caveat: a desired stop that rounds past entry is refused when a full step
+    # back exceeds the cap, although 10_000 would fit. The price API drops that desired stop.
+    with pytest.raises(ValueError, match="No feasible LONG"):
+        kernel(10_002, True, 2, 10_001)
+    price = fz.risk.compute_capped_stop_price(
+        Decimal("1.0002"), "LONG", desired_stop=Decimal("1.0001"), max_loss_pct=Decimal("0.0002")
+    )
+    assert price == Decimal("1.00")
 
 
 @pytest.mark.parametrize("name", MUTANTS)
 def test_mutant_is_refuted_by_every_harness(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     prove, *edit = MUTANTS[name]
     module, source = _mutate(monkeypatch, *edit)
-    with pytest.raises(AssertionError, match="SHA-256 mismatch"):
+    with pytest.raises(AssertionError, match=r"does not match verified risk\.py bytes"):
         fz.prove_all_risk_invariants(risk_source=source)
     for proof in (prove, fz.prove_all_risk_invariants):
         with pytest.raises(AssertionError):
@@ -147,14 +247,36 @@ def test_mutant_is_refuted_by_every_harness(name: str, monkeypatch: pytest.Monke
             ch.verify_runtime_parity_with_risk_and_engine()
 
 
-def test_verified_mode_binds_source_and_runtime_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    pristine = fz.RISK_PATH.read_text(encoding="utf-8")
-    module, _ = _mutate(monkeypatch, *MUTANTS["size_rounds_up"][1:])
-    for source in (None, pristine):
-        with pytest.raises(AssertionError, match="mutated_risk is not the verified risk.py"):
-            fz.prove_all_risk_invariants(risk_module=module, risk_source=source)
-    probe = fz.prove_all_risk_invariants(risk_source=pristine, verify_sha256=False)
+def test_verified_mode_binds_source_and_runtime_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module, mutated = _mutate(monkeypatch, *MUTANTS["size_rounds_up"][1:])
+    monkeypatch.setattr(module, "__file__", str(fz.RISK_PATH), raising=False)  # forged origin
+    for candidate in (module, fz.risk):
+        for source in (None, PRISTINE):
+            with pytest.raises(AssertionError, match="Injected risk_module"):
+                fz.prove_all_risk_invariants(risk_module=candidate, risk_source=source)
+    with pytest.raises(AssertionError, match=r"does not match verified risk\.py bytes"):
+        fz.prove_all_risk_invariants(risk_source=mutated)
+    probe = fz.prove_all_risk_invariants(risk_source=PRISTINE, verify_sha256=False)
     assert probe["mode"] == "unverified_solver_probe"
+
+    def tampered(*_args: object) -> int:
+        raise RuntimeError("tampered kernel executed")
+
+    monkeypatch.setattr(fz.risk, "_compute_capped_stop_ticks", tampered)
+    monkeypatch.setitem(sys.modules, "tier0_sota.risk", module)
+    with pytest.raises(RuntimeError, match="tampered kernel executed"):
+        STOP(verify_sha256=False)  # the probe does run the imported module
+    assert fz.prove_all_risk_invariants()["mode"] == "verified"
+    assert sys.modules["tier0_sota.risk"] is module
+    assert "_tier0_verified_risk_kernel" not in sys.modules
+
+    on_disk = tmp_path / "risk.py"
+    on_disk.write_text(mutated, encoding="utf-8")
+    monkeypatch.setattr(fz, "RISK_PATH", on_disk)
+    with pytest.raises(AssertionError, match="SHA-256 mismatch"):
+        fz.prove_all_risk_invariants()
 
 
 def test_proofs_are_enforced_under_python_optimize() -> None:
@@ -185,7 +307,7 @@ def test_unmodelled_source_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None
         ("ROUND_FLOOR))\n", "ROUND_HALF_UP))\n"),
         ("return max(0, min(", "return sum(("),
     ):
-        source = fz.RISK_PATH.read_text(encoding="utf-8").replace(old, new)
+        source = PRISTINE.replace(old, new)
         with pytest.raises(AssertionError, match="Unsupported"):
             SIZE(risk_source=source, verify_sha256=False)
 

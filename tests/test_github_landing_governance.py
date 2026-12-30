@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T17:36:37Z",
+        "measured_at": "2026-12-30T18:07:57Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6129,8 +6129,24 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "enied_below_entry_limit]"
             ),
             (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_a"
+                "llow_entry_mutates_cap]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_b"
+                "ool_is_true_bypass]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_c"
+                "onstructor_defers_latch]"
+            ),
+            (
                 "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_c"
                 "onstructor_unlatches]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_h"
+                "elper_in_try_clears_latch]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_i"
@@ -6139,6 +6155,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[fuse_u"
                 "nlatches]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[reserv"
+                "e_bumps_max_rpm]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[reserv"
+                "e_replaces_docstring_clears_queue]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[reserv"
@@ -6155,6 +6179,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[size_t"
                 "akes_looser_cap]"
+            ),
+            (
+                "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[stop_e"
+                "xcept_binding_hides_invalid]"
             ),
             (
                 "tests/test_w12_real_risk_proofs.py::test_mutant_is_refuted_by_every_harness[stop_i"
@@ -10652,16 +10680,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=/tmp/junit-w12-real-risk-proofs.xml tests/test_w12_real_risk_proofs.py"
-            "  # merged as authentic testsuite[3] (hostname=redacted, tests=18) into"
+            "  # merged as authentic testsuite[3] (hostname=redacted, tests=25) into"
             " .github/test-durations-delta.xml"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "2ca6de7e9e1355c8dc0c187d0d75ea1bbc93f64536309aef71132df4a77a2327",
-        "delta_pairs_sha256": "42fb6c9f2601a6ac058efd22bc865b291a1e8da7bb399e463f02eb9ef9240843",
+        "junit_xml_sha256": "e957d4461e2eaa3bb0e1680dd6a0e52bf38471d61130a77e552fc0a18b60d72f",
+        "delta_pairs_sha256": "781b6f83b5fede5c58922cffad8b184e8b710f7ca61cd63a9d21525c1dc840b3",
     },
-    "pair_count": 10958,
-    "pairs_sha256": "a2135c7cff27536d47d5874b4c4d7f226c6935ea24ebed6ae8f9c7764e8306d7",
-    "provenance_sha256": "ecc9d2e2f88a33cedbe4ae49040b42152ac713299f3b4711e2e83f5ca928e65b",
+    "pair_count": 10965,
+    "pairs_sha256": "e9667ebcaf301d75a2fca36698590af4e562be3a4aa6dc966b486760cea03c47",
+    "provenance_sha256": "3a539bb07a63624e7873cf9fe41b216b08e9809a6558aa18f3e5047ec3d5c507",
 }
 
 
