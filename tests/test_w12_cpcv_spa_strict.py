@@ -691,9 +691,9 @@ def test_real_spa_matches_equivalent_instants_and_rejects_reversed_plain_array()
     assert rep_unit["spa_scope"] == PANEL_SCOPE
     assert rep_unit["spa_candidate_in_better_models"] is False
     naive_arm0 = pd.Series(mat[:, 0], index=DAYS)
-    assert _falsify(naive_arm0, trial_panel=utc_frame)["spa_scope"] == SEPARATE_SCOPE
-    with pytest.raises(ValueError, match="candidate_trial_index"):
-        _falsify(naive_arm0, trial_panel=utc_frame, candidate_trial_index=0)
+    for index in (None, 0):
+        with pytest.raises(ValueError, match="tz-aware and tz-naive"):
+            _falsify(naive_arm0, trial_panel=utc_frame, candidate_trial_index=index)
     rev_frame = pd.DataFrame(mat, index=DAYS).iloc[::-1]
     rev_series = [s.iloc[::-1] for s in _dated(mat)]
     for panel in (rev_frame, rev_series):
@@ -738,15 +738,16 @@ def test_p1_1_rows_outside_the_common_window_do_not_escape_membership() -> None:
         (long_a, {"trial_returns": [a, b, c], **kw}),
         (p[0].iloc[:-1], {"trial_panel": p}),
         (a[:-1], {"trial_returns": [a, b, c], **kw}),
-        (np.r_[0.0055, a], {"trial_panel": p}),
     ]
     for candidate, panel in cases:
         _assert_discarded_member(_falsify(candidate, **panel))
         # An explicit index still demands the full native arm, never just the shared window.
         with pytest.raises(ValueError, match="does not match"):
             _falsify(candidate, candidate_trial_index=0, **panel)
-    aware = long_p.tz_localize("UTC")
-    assert _falsify(aware, trial_panel=p)["spa_scope"] == SEPARATE_SCOPE
+    with pytest.raises(ValueError, match="Ambiguous dateless"):
+        _falsify(np.r_[0.0055, a], trial_panel=p)
+    with pytest.raises(ValueError, match="tz-aware and tz-naive"):
+        _falsify(long_p.tz_localize("UTC"), trial_panel=p)
     # A plain array equal to a whole native arm matches even if the other arms start later.
     full = np.r_[a[:4], a]
     staggered = [pd.Series(full, pd.date_range(end=d[-1], periods=68)), *p[1:]]
@@ -835,3 +836,163 @@ def test_p1_5_overflowing_candidate_variance_fails_every_statistical_gate() -> N
         assert rep["hac_t"] == rep["dsr"] == 0.0
         assert rep["gate_checks"]["5_hansen_spa_significant"] is False
         assert rep["promoted"] is False
+
+
+# --- 7. Codex round-2 regressions (PR review of fad9c892) -------------------------------------
+
+
+def test_r2_p1_1_interior_drops_and_shifts_do_not_escape_membership() -> None:
+    d, (a, b, c), p = _codex_panel()
+    kw: dict[str, Any] = {"trial_returns": [a, b, c], "trials_are_aligned": True}
+    dropped, shifted = np.delete(a, 23), np.r_[0.0055, a[:-1]]
+    for candidate in (dropped, shifted):
+        with pytest.raises(ValueError, match="Ambiguous dateless"):
+            _falsify(candidate, trial_panel=p)
+        _assert_discarded_member(_falsify(candidate, **kw))
+        with pytest.raises(ValueError, match="does not match"):
+            _falsify(candidate, candidate_trial_index=0, **kw)
+    _assert_discarded_member(_falsify(p[0].drop(d[23]), trial_panel=p))
+    utc = [s.tz_localize("UTC") for s in p]
+    _assert_discarded_member(_falsify(utc[0], trial_panel=utc))
+    for index in (None, 0):
+        with pytest.raises(ValueError, match="tz-aware and tz-naive"):
+            _falsify(utc[0].tz_localize(None), trial_panel=utc, candidate_trial_index=index)
+
+
+def test_r2_p1_1_undated_overlap_thresholds() -> None:
+    a = _codex_panel()[1][0]
+    fresh = np.random.default_rng(99).normal(0.005, 0.01, T)
+    # Sixteen values shared out of 64, scattered rather than contiguous, are not an overlap.
+    coincident = fresh.copy()
+    coincident[::4] = a[::4]
+    arms = [a, _codex_panel()[1][1]]
+    rep = _falsify(coincident, trial_returns=arms, trials_are_aligned=True)
+    assert rep["spa_scope"] == SEPARATE_SCOPE
+    assert _falsify(coincident, trial_panel=_dated(np.column_stack(arms)))["spa_scope"] == (
+        SEPARATE_SCOPE
+    )
+    for stop, scope in ((26, PANEL_SCOPE), (25, SEPARATE_SCOPE)):
+        assert res._overlaps_arm(a[10:stop], a) is (scope == PANEL_SCOPE)
+        assert res._overlaps_arm(a, a[10:stop]) is (scope == PANEL_SCOPE)
+        rep = _falsify(a[10:stop], trial_returns=arms, trials_are_aligned=True)
+        assert rep["spa_scope"] == scope
+    # Half of the shorter sample is the multiset floor.
+    for shared, expected in ((32, True), (31, False)):
+        assert res._overlaps_arm(np.r_[a[:shared][::-1], fresh[shared:]], a) is expected
+    poisoned = a.copy()
+    poisoned[3] = np.nan
+    assert res._overlaps_arm(poisoned, poisoned) is False
+    assert res._overlaps_arm(np.arange(T) + 2**54 + 1, np.full(T, 2.0**54)) is False
+
+
+def test_r2_p1_1_inexact_member_must_also_pass_its_own_spa(spy: type[_SpySPA]) -> None:
+    _, (a, b, c), p = _codex_panel()
+    spy.panel_p, spy.candidate_p = (0.01, 0.01), (0.2, 0.3)
+    kw: dict[str, Any] = {"trial_returns": [a, b, c], "trials_are_aligned": True}
+    for candidate, panel in ((np.delete(a, 23), kw), (p[0].iloc[:-1], {"trial_panel": p})):
+        rep = _falsify(candidate, **panel)
+        assert rep["spa_scope"] == PANEL_SCOPE and rep["spa_candidate_in_better_models"] is True
+        assert (rep["spa_p"], rep["spa_p_upper"]) == (0.2, 0.3)
+        assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+    assert _falsify(a, **kw)["gate_checks"]["5_hansen_spa_significant"] is True
+
+
+def test_r2_p1_1_shared_zeros_do_not_lend_significance() -> None:
+    rng = np.random.default_rng(6)
+    strong, weak = np.zeros(T), np.zeros(T)
+    strong[rng.permutation(T)[:28]] = 0.01 * (rng.standard_normal(28) + 2.5)
+    weak[rng.permutation(T)[:28]] = 0.01 * rng.standard_normal(28)
+    arms = [strong, 0.01 * rng.standard_normal(T)]
+    assert res._overlaps_arm(weak, strong) is True
+    rep = _falsify(weak, trial_returns=arms, trials_are_aligned=True)
+    assert rep["spa_scope"] == PANEL_SCOPE and rep["spa_p_upper"] >= 0.05
+    assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+
+
+def test_r2_p1_2_exact_member_cannot_borrow_a_partial_match() -> None:
+    _, (x, _, r), p = _codex_panel()
+    z = _standardized(3, 5)
+    x = 0.01 * (z[:, 0] + np.where(np.arange(T) < 16, -0.9, 0.9))
+    r = 0.01 * z[:, 2]
+    k: dict[str, Any] = {"trial_returns": [x, x[16:], r], "trials_are_aligned": True}
+    reports = [_falsify(x, candidate_trial_index=index, **k) for index in (0, None)]
+    assert reports[0] == reports[1]
+    _assert_discarded_member(reports[0])
+    with pytest.raises(ValueError, match="does not match"):
+        _falsify(x, candidate_trial_index=1, **k)
+    # Arm 1 really is superior, so borrowing it would have flipped the gate.
+    assert _falsify(x[16:], candidate_trial_index=1, **k)["spa_candidate_in_better_models"] is True
+
+    u = p[0].copy()
+    u.iloc[48:] += 0.01
+    panel = [p[0], u, p[2]]
+    assert _falsify(u, trial_panel=panel)["spa_candidate_in_better_models"] is True
+    for candidate in (p[0], p[0].iloc[:48]):
+        _assert_discarded_member(_falsify(candidate, trial_panel=panel))
+
+
+def test_r2_p1_3_shuffled_plain_candidate_is_ambiguous_against_a_sorted_frame() -> None:
+    d, (a, b, _), _ = _codex_panel()
+    frame = pd.DataFrame({"a": np.sort(a), "b": b}, index=d)
+    t = frame.sample(frac=1, random_state=0)
+    with pytest.raises(ValueError, match="Ambiguous dateless"):
+        _falsify(t.a.to_numpy(), trial_panel=frame)
+    rep = _falsify(t.a, trial_panel=frame)
+    assert rep == _falsify(frame.a, trial_panel=frame)
+    assert rep == _falsify(frame.a.to_numpy(), trial_panel=frame)
+    assert rep["spa_scope"] == PANEL_SCOPE and rep["verdict"] == "DISCARD"
+
+
+def _one_ulp_arms() -> tuple[np.ndarray, np.ndarray]:
+    v = np.full(64, 1e12 + 0.1)
+    h = np.spacing(v[0])
+    x = v.copy()
+    x[0] += h
+    y = v + 2 * h
+    y[0] += 3 * h
+    return x, y
+
+
+@pytest.mark.parametrize("index", [None, 0])
+def test_r2_p1_4_one_ulp_wiggle_uses_centered_moments_and_fails_closed(index: int | None) -> None:
+    x, y = _one_ulp_arms()
+    kw: dict[str, Any] = {"trials_are_aligned": True, "candidate_trial_index": index}
+    variance = res._compute_empirical_trial_sr_variance([x, y])
+    assert variance is not None and variance == pytest.approx(9.54e32, rel=1e-2)
+    for pbo in (None, 0.0):
+        rep = _falsify(x, trial_returns=[x, y], pbo=pbo, **kw)
+        assert 0.0 < rep["dsr"] < 0.95
+        assert rep["spa_p"] == rep["spa_p_upper"] == 1.0
+        assert rep["gate_checks"]["4_dsr_pbo_credible"] is False
+        _assert_discarded_member(rep)
+
+
+def test_r2_p1_4_degenerate_spa_fails_closed_without_a_panel_too() -> None:
+    from arch.bootstrap import SPA
+
+    x, _ = _one_ulp_arms()
+    # `arch` warns while constructing the test and then reports p=0.0.
+    with pytest.warns(RuntimeWarning, match="loss differential has a variance of 0"):
+        spa = SPA(np.zeros(T), -x.reshape(-1, 1), block_size=2, reps=300, seed=42)
+    spa.compute()
+    assert float(spa.pvalues["upper"]) == 0.0
+    rep = _falsify(x, pbo=0.0)
+    assert rep["spa_p"] == rep["spa_p_upper"] == 1.0
+    assert rep["gate_checks"]["5_hansen_spa_significant"] is False
+    assert rep["promoted"] is False and rep["verdict"] == "DISCARD"
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_r2_p1_4_overflowing_higher_moments_do_not_raise() -> None:
+    rep = _falsify(np.tile([1e100, 2e100], 32), pbo=0.0)
+    assert rep["min_trl"] is None and rep["dsr"] == 0.0
+    assert rep["gate_checks"]["4_dsr_pbo_credible"] is False
+    assert rep["promoted"] is False
+
+
+def test_r2_p2_1_explicit_pbo_cannot_vouch_for_an_invalid_panel() -> None:
+    _, (a, b, _), _ = _codex_panel()
+    rep = _falsify(b, trial_returns=[a, b, np.zeros(64)], trials_are_aligned=True, pbo=0.0)
+    _assert_fail_closed(rep)
+    assert rep["gate_checks"]["4_dsr_pbo_credible"] is False
+    assert rep["verdict"] == "DISCARD"

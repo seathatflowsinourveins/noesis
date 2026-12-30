@@ -10,6 +10,8 @@ import math
 import os
 import re
 import sys
+import warnings
+from collections import Counter
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -1458,6 +1460,21 @@ def _same_instants(a: Any, b: Any) -> bool:
     return len(a) == len(b) and (a.tz is None) == (b.tz is None) and bool((a == b).all())
 
 
+def _overlaps_arm(cand_nat: np.ndarray, col_nat: np.ndarray) -> bool:
+    """Undated overlap: a contiguous slice, or a value multiset covering half the shorter one."""
+    if not (bool(np.isfinite(cand_nat).all()) and bool(np.isfinite(col_nat).all())):
+        return False
+    short, long_ = (cand_nat, col_nat) if len(cand_nat) <= len(col_nat) else (col_nat, cand_nat)
+    if len(short) < MIN_CPCV_SAMPLES:
+        return False
+    if any(
+        _exact_equal(short, long_[k : k + len(short)]) for k in range(len(long_) - len(short) + 1)
+    ):
+        return True
+    shared = sum((Counter(cand_nat.tolist()) & Counter(col_nat.tolist())).values())
+    return shared >= MIN_CPCV_SAMPLES and shared >= 0.5 * len(short)
+
+
 def _compute_cpcv_pbo(trial_returns: Any) -> float | None:
     return _aligned_cpcv_pbo(_parse_trial_panel(trial_returns)[3])
 
@@ -1482,7 +1499,7 @@ def _compute_empirical_trial_sr_variance(trial_returns: Any) -> float | None:
     _, _, arms, mat, _, _ = _parse_trial_panel(trial_returns)
     if mat is None:
         return None
-    srs = [float(np.mean(a)) / float(np.std(a, ddof=1)) for a in arms]
+    srs = [float(np.mean(a)) / float(np.std(a - np.median(a), ddof=1)) for a in arms]
     var = float(np.var(np.asarray(srs, dtype=float), ddof=1))
     return max(1e-6, var) if math.isfinite(var) else None
 
@@ -1517,6 +1534,13 @@ def falsify_trade_returns(
         raise ValueError(
             "Unsorted dated trial panel requires a DatetimeIndex-indexed pd.Series candidate"
         )
+    if (
+        tr_s is not None
+        and arm_s is not None
+        and joined_idx is not None
+        and (tr_s.index.tz is None) != (joined_idx.tz is None)
+    ):
+        raise ValueError("Candidate and dated trial panel mix tz-aware and tz-naive DatetimeIndex")
     members = [
         j
         for j, arm in enumerate(arm_nat)
@@ -1524,34 +1548,38 @@ def falsify_trade_returns(
         and _exact_equal(tr_nat, arm)
         and (tr_s is None or arm_s is None or _same_instants(tr_s.index, arm_s[j].index))
     ]
-    if cand is None and mat is not None:  # match on shared window (handles drop/extend/shift)
-        for j, col in enumerate(nat_cols):
-            if j in members:
-                continue
-            if pd is not None and tr_s is not None and arm_s is not None and joined_idx is not None:
-                if (tr_s.index.tz is None) != (joined_idx.tz is None):
-                    continue
+    if cand is not None and not members:
+        raise ValueError("candidate_trial_index does not match trade_returns")
+    # Partial matches count only when no full native arm matches (handles drop/extend/shift).
+    partial = False
+    if cand is None and not members and mat is not None and (arm_s is not None or aligned):
+        if pd is not None and tr_s is not None and arm_s is not None and joined_idx is not None:
+            for j, col in enumerate(nat_cols):
                 ov = pd.concat([tr_s, pd.Series(col, index=joined_idx)], axis=1, join="inner")
                 if len(ov) >= MIN_CPCV_SAMPLES and _exact_equal(
                     ov.iloc[:, 0].to_numpy(copy=False), ov.iloc[:, 1].to_numpy(copy=False)
                 ):
                     members.append(j)
-            else:
-                short, long_ = (tr_nat, col) if len(tr_nat) <= len(col) else (col, tr_nat)
-                if len(short) >= MIN_CPCV_SAMPLES and any(
-                    _exact_equal(short, long_[k : k + len(short)])
-                    for k in range(len(long_) - len(short) + 1)
-                ):
-                    members.append(j)
-    if cand is not None and not members:
-        raise ValueError("candidate_trial_index does not match trade_returns")
+            partial = bool(members)
+        else:
+            members = [j for j, col in enumerate(nat_cols) if _exact_equal(tr_nat, col)]
+            if not members:
+                overlaps = [j for j, col in enumerate(nat_cols) if _overlaps_arm(tr_nat, col)]
+                if overlaps and arm_s is not None:
+                    raise ValueError(
+                        "Ambiguous dateless candidate overlaps dated trial panel; "
+                        "pass a DatetimeIndex-indexed pd.Series"
+                    )
+                members, partial = overlaps, bool(overlaps)
     spa_scope, spa_in_bm, spa_mats = "candidate_only", None, [tr_r.reshape(-1, 1)]
     if raw is not None and mat is None:
         spa_scope, spa_in_bm, spa_mats = "panel_invalid_fail_closed", False, []
+        pbo = None  # an explicit PBO cannot vouch for an invalid panel
     elif mat is not None and arm_s is None and not aligned:
         spa_scope = "candidate_only_unaligned_trials"
     elif mat is not None and members:
-        spa_scope, spa_mats = "panel_selected_member", [mat]
+        # An inexact match is not itself a panel column, so its own SPA must pass as well.
+        spa_scope, spa_mats = "panel_selected_member", [mat, *spa_mats] if partial else [mat]
     elif mat is not None:
         spa_scope, spa_mats = "panel_and_separate_candidate", [mat, *spa_mats]
     if pbo is None:
@@ -1603,7 +1631,7 @@ def falsify_trade_returns(
     if o.get("variance_trials") is not None:
         vt = max(1e-6, float(o["variance_trials"]))
     elif mat is not None:
-        srs = [float(np.mean(a)) / float(np.std(a, ddof=1)) for a in arms]
+        srs = [float(np.mean(a)) / float(np.std(a - np.median(a), ddof=1)) for a in arms]
         var = float(np.var(np.asarray(srs, dtype=float), ddof=1))
         vt = max(1e-6, var) if math.isfinite(var) else 0.25
     else:
@@ -1613,18 +1641,24 @@ def falsify_trade_returns(
         from ml4t.diagnostic.evaluation import stats as mstats
         from scipy.stats import kurtosis, skew
 
-        dsr_res = mstats.deflated_sharpe_ratio_from_statistics(
-            mean_r / float(np.std(tr_r, ddof=1)),
-            n_s,
-            n_t,
-            vt,
-            skewness=float(skew(tr_r)),
-            excess_kurtosis=float(kurtosis(tr_r)),
-            frequency="daily",
-        )
-        dsr_val = float(dsr_res.probability)
-        mt_res = mstats.compute_min_trl(returns=tr_r, target_sharpe=0.0, frequency="daily")
-        min_trl = float(mt_res.min_trl) if np.isfinite(mt_res.min_trl) else None
+        cx = tr_r - np.median(tr_r)  # centering keeps the moments accurate at large offsets
+        sd_r, sk_val, ku_val = float(np.std(cx, ddof=1)), float(skew(cx)), float(kurtosis(cx))
+        if math.isfinite(sk_val) and math.isfinite(ku_val):
+            dsr_res = mstats.deflated_sharpe_ratio_from_statistics(
+                mean_r / sd_r,
+                n_s,
+                n_t,
+                vt,
+                skewness=sk_val,
+                excess_kurtosis=ku_val,
+                frequency="daily",
+            )
+            dsr_val = float(dsr_res.probability)
+            try:
+                mt_res = mstats.compute_min_trl(returns=tr_r, target_sharpe=0.0, frequency="daily")
+                min_trl = float(mt_res.min_trl) if np.isfinite(mt_res.min_trl) else None
+            except OverflowError:
+                min_trl = None
     hac_t, spa_p, spa_pu = 0.0, 1.0, 1.0
     if nonconst_tr:
         import statsmodels.api as sm
@@ -1633,14 +1667,19 @@ def falsify_trade_returns(
         nw = max(1, int(4 * (n_s / 100.0) ** (2.0 / 9.0)))
         ols = sm.OLS(tr_r, np.ones((n_s, 1))).fit(cov_type="HAC", cov_kwds={"maxlags": nw})
         hac_t = float(ols.tvalues[0])
-        spas = [SPA(np.zeros(len(m)), -m, block_size=2, reps=300, seed=42) for m in spa_mats]
-        for spa in spas:
-            spa.compute()
-        if spa_scope == "panel_selected_member":
-            bm_c = spas[0].better_models(pvalue=0.05, pvalue_type="consistent")
-            bm_u = spas[0].better_models(pvalue=0.05, pvalue_type="upper")
-            spa_in_bm = bool(np.isin(members, np.intersect1d(bm_c, bm_u)).any())
-        if spas:  # componentwise worst p-value; any non-finite p-value propagates as NaN
+        # arch warns about a zero-variance differential in SPA.__init__, then reports p=0.0.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            spas = [SPA(np.zeros(len(m)), -m, block_size=2, reps=300, seed=42) for m in spa_mats]
+            for spa in spas:
+                spa.compute()
+        if any("loss differential has a variance of 0" in str(w.message) for w in caught):
+            spa_in_bm = False
+        elif spas:  # componentwise worst p-value; any non-finite p-value propagates as NaN
+            if spa_scope == "panel_selected_member":
+                bm_c = spas[0].better_models(pvalue=0.05, pvalue_type="consistent")
+                bm_u = spas[0].better_models(pvalue=0.05, pvalue_type="upper")
+                spa_in_bm = bool(np.isin(members, np.intersect1d(bm_c, bm_u)).all())
             ps = np.array([[float(s.pvalues[k]) for k in ("consistent", "upper")] for s in spas])
             spa_p, spa_pu = map(float, np.where(np.isfinite(ps), ps, np.nan).max(axis=0))
     # Evaluate all gate booleans ONCE from raw unrounded finite floats (prevents rounding flips).
