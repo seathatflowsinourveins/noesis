@@ -20,6 +20,7 @@ from typing import Any
 import dspy
 import pytest
 import scripts.run_promptfoo_live as pf
+import time_machine
 import yaml
 
 from tier0_sota.catalyst_research import (
@@ -651,6 +652,7 @@ def test_legacy_transport_refused_and_offline_iterable_models_keep_api_base() ->
     assert res["canonical_delegated"] is True
 
 
+@time_machine.travel("2026-12-11T20:00:00+00:00", tick=False)
 def test_promptfoo_neon_config_5120_thinking_headroom_invariant() -> None:
     """Verify promptfooconfig.live.neon.yaml enforces #461 5120/3072 headroom & budget contract."""
     neon_path = REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.neon.yaml"

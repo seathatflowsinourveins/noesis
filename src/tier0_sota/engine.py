@@ -9,7 +9,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Context, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Context, Decimal, localcontext
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -934,7 +934,10 @@ def _hard_stop(
     entry: Decimal, side: Side, prof: SessionProtectionProfile
 ) -> tuple[Decimal, Decimal]:
     cap = min(prof.initial_max_loss_pct, _rk.MAX_STOP_LOSS_PCT)
-    return cap, _rk.compute_capped_stop_price(entry, side, max_loss_pct=cap)
+    # An average price can have 28 digits, as many as Decimal keeps by default. If the cap falls
+    # exactly on a cent, a rounding error in the last digit makes the risk kernel refuse the stop.
+    with localcontext(prec=60):
+        return cap, _rk.compute_capped_stop_price(entry, side, max_loss_pct=cap)
 
 
 DEFAULT_R_LOCK_TIERS: tuple[tuple[Decimal, Decimal, Decimal, Decimal], ...] = (
@@ -2652,36 +2655,36 @@ def _assert_catalog_prewall(
     *,
     enforce_prewall: bool = True,
 ) -> tuple[int, int]:
-    """Fail-closed PIT verification: assert every bar in catalog_dir is <= 2026-10-15."""
+    """Fail-closed PIT check: both times of every bar the backtest reads must be <= 2026-10-15."""
     bars_root = catalog_dir / "data" / "bars"
     if not bars_root.is_dir():
         raise FileNotFoundError(f"ParquetDataCatalog missing data/bars directory: {bars_root}")
-    allowed_dirs = set(bar_types)
     min_ns: int | None = None
     max_ns: int | None = None
-    for sub in sorted(bars_root.iterdir()):
-        if not sub.is_dir():
-            continue
-        if allowed_dirs and sub.name not in allowed_dirs:
-            continue
-        for pq in sorted(sub.glob("*.parquet")):
-            stats = (
-                pl.scan_parquet(pq)
-                .select(
-                    [
-                        pl.col("ts_event").cast(pl.Int64).min().alias("mn"),
-                        pl.col("ts_event").cast(pl.Int64).max().alias("mx"),
-                    ]
-                )
-                .collect()
+    # The library's own list: it also replays matching folders deeper down or behind a link.
+    catalog = ParquetDataCatalog(str(catalog_dir))
+    for pq in catalog.query_files(nm.NautilusDataType.Bar, identifiers=bar_types):
+        stats = (
+            pl.scan_parquet(catalog_dir / pq, glob=False)
+            .select(
+                pl.col("ts_event", "ts_init")
+                .cast(pl.Datetime("ns", "UTC"), strict=False)
+                .cast(pl.Int64)
+                .fill_null(pl.Int64.max())  # a missing time, or one past 2262, is late
             )
-            mn, mx = stats["mn"][0], stats["mx"][0]
-            if isinstance(mx, int):
-                if enforce_prewall:
-                    assert_pre_wall_ns(mx)
-                max_ns = mx if max_ns is None else max(max_ns, mx)
-            if isinstance(mn, int):
-                min_ns = mn if min_ns is None else min(min_ns, mn)
+            .select(
+                pl.col("ts_event").min().alias("mn"),
+                pl.max_horizontal("ts_event", "ts_init").max().alias("mx"),
+            )
+            .collect()
+        )
+        mn, mx = stats["mn"][0], stats["mx"][0]
+        if isinstance(mx, int):
+            if enforce_prewall:
+                assert_pre_wall_ns(mx)
+            max_ns = mx if max_ns is None else max(max_ns, mx)
+        if isinstance(mn, int):
+            min_ns = mn if min_ns is None else min(min_ns, mn)
     if min_ns is None or max_ns is None:
         raise ValueError(f"No matching bar Parquet rows found in catalog: {catalog_dir}")
     return min_ns, max_ns

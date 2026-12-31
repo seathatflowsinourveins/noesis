@@ -46,6 +46,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
 from tier0_sota import provenance as prov  # noqa: E402
+from tier0_sota import sim_modules as sm  # noqa: E402
 
 _NY_TZ = ZoneInfo("America/New_York")
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -452,6 +453,9 @@ def run_empirical_backtest_from_catalog(
 ) -> dict[str, Any]:
     """Read catalog bars, run `BacktestNode` (default) or `BacktestEngine`, and emit tearsheet."""
     t0 = time.monotonic()
+    if sim_modules is None and enable_default_sim_modules:
+        # Without the LULD module: it guesses halts from the bars, but a halted stock has no bars.
+        sim_modules = sm.build_us_equities_sim_modules(enable_luld=False)
     date_range_lbl = (
         f"{str(catalog_meta.get('first_bar_utc', ''))[:10]} to "
         f"{str(catalog_meta.get('last_bar_utc', ''))[:10]}"
