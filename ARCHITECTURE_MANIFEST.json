@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "118a28dfa5aa9ebb3bf98029b4e9c6cd1c2d3c737ba1da2132ed6444bc6401ed"
+    "corpus_sha256": "9f199e48da5fa813af68abeeba67c63b5a20ae981d02a1adf5549173907626ee"
   },
   "clean_sota_harness": {
     "ok": true,
