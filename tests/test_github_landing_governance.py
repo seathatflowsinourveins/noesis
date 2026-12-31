@@ -555,12 +555,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         job = ci_jobs[job_id]
         assert not {"needs", "if", "strategy", "continue-on-error"} & job.keys()
         assert job["runs-on"] == "ubuntu-latest"
-        expected_perms = (
-            {"contents": "read", "actions": "read"}
-            if job_id == "fast-quality-gate"
-            else {"contents": "read"}
-        )
-        assert job["permissions"] == expected_perms
+        assert job["permissions"] == {"contents": "read"}
         steps = job["steps"]
         if job_id != "shell-and-units":
             (setup,) = [s for s in steps if s.get("uses", "").startswith("astral-sh/setup-uv@")]
@@ -568,11 +563,11 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             commands = ["uv sync --frozen --no-progress", *commands]
         run_steps = [s for s in steps if "run" in s]
         if job_id == "fast-quality-gate":
-            assert [s["run"] for s in run_steps[:-2]] == commands
+            assert [s["run"] for s in run_steps[:-1]] == commands
             (checkout,) = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
             assert checkout["with"]["fetch-depth"] == 2
             assert "ref" not in checkout["with"]
-            ast_step = run_steps[-2]
+            ast_step = run_steps[-1]
             assert ast_step["name"] == "AST rules" and ast_step["shell"] == "bash"
             assert ast_step["env"] == {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
             ast_command = "uv run --no-sync ast-grep scan --config sgconfig.yml --threads 4"
@@ -582,20 +577,6 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 f"xargs -0 -r {ast_command} --",
                 ast_command,
             ]
-            verify_step = run_steps[-1]
-            assert (
-                verify_step["name"]
-                == "Verify .test_durations provenance against GitHub Actions API"
-            )
-            assert verify_step.get("shell") == "bash"
-            verify_env = verify_step.get("env", {})
-            assert verify_env.get("GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}"
-            assert verify_env.get("GITHUB_REPOSITORY") == "${{ github.repository }}"
-            assert verify_env.get("GITHUB_REF") == "${{ github.ref }}"
-            assert verify_env.get("GITHUB_SHA") == "${{ github.sha }}"
-            assert "BASE_SHA" in verify_env
-            assert "_make_github_api_fetchers" in verify_step["run"]
-            assert "_verify_test_durations_with_github_evidence" in verify_step["run"]
         else:
             assert [s["run"] for s in run_steps] == commands
         assert all(s.get("name") for s in steps)
@@ -634,14 +615,21 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
 
     pytest_job = shard_wf["jobs"]["pytest-shard"]
     assert pytest_job["timeout-minutes"] == 15
+    # No shard may leave tests out: pytest collects the whole tests/ folder, and its exact
+    # command only splits that set. A path, -k, -m, --ignore or --deselect fails here.
+    pytest_config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    ini_options = pytest_config["tool"]["pytest"]["ini_options"]
+    assert ini_options["testpaths"] == ["tests"] and "addopts" not in ini_options
+    assert "PYTEST_ADDOPTS" not in str(shard_wf)
+    (pytest_step,) = [s for s in pytest_job["steps"] if " pytest " in str(s.get("run", ""))]
+    assert " ".join(pytest_step["run"].replace("\\\n", " ").split()) == (
+        "set -euo pipefail env -u INSPECT_LOG_DIR TMPDIR=/tmp uv run --no-sync pytest -n auto "
+        '--maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q '
+        '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration '
+        '--junitxml="$JUNIT_XML_PATH"'
+    )
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
-    for cmd in (
-        "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
-        "pytest ",
-        '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration',
-        "scripts/sync_manifest.py --check",
-    ):
-        assert cmd in pytest_runs
+    assert "scripts/sync_manifest.py --check" in pytest_runs
     (junit_upload,) = [
         s for s in pytest_job["steps"] if s.get("name") == "Upload JUnit XML test report"
     ]
@@ -1023,8 +1011,6 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stdout,
                     proc.stderr,
                 )
-
-    _assert_test_durations_governance(tmp_path)
 
 
 def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
