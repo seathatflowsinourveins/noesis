@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-31T00:39:27Z",
+        "measured_at": "2026-12-31T01:01:58Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6091,6 +6091,139 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "by_shape_parity"
             ),
             "tests/test_tv_publisher_integration.py::test_publisher_has_no_decision11_intake",
+            "tests/test_w12_cpcv_spa_strict.py::test_arm_whose_variance_overflows_invalidates_the_panel",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[bool]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[bool_deque]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[bool_list]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[column_vector]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[complex]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[datetime]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[float_list]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[fully_masked]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[matrix]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[object]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[partially_masked]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[scalar_array]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[string]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_arrays_raise_as_trial_arm_and_as_candidate[timedelta]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_date_index_raises[date_object]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_date_index_raises[duplicate]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_date_index_raises[multi]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_date_index_raises[nat]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_date_index_raises[period]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_date_index_raises[range]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_date_index_raises[string]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_date_index_raises[timedelta]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[Float64-NA]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[Float64]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[Int64]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[bool]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[boolean]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[complex128]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[datetime64[ns]]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[object]",
+            "tests/test_w12_cpcv_spa_strict.py::test_bad_series_dtypes_raise_as_trial_arm_frame_column_and_candidate[timedelta64[ns]]",
+            "tests/test_w12_cpcv_spa_strict.py::test_calibration_duplicate_trade_date_raises",
+            "tests/test_w12_cpcv_spa_strict.py::test_calibration_pbo_uses_every_completed_trial",
+            "tests/test_w12_cpcv_spa_strict.py::test_calibration_short_trial_is_not_silently_dropped[0]",
+            "tests/test_w12_cpcv_spa_strict.py::test_calibration_short_trial_is_not_silently_dropped[1]",
+            "tests/test_w12_cpcv_spa_strict.py::test_candidate_identity_requires_equal_dates_and_never_matches_nan",
+            "tests/test_w12_cpcv_spa_strict.py::test_candidate_identity_uses_the_full_native_arm_not_the_joined_window",
+            "tests/test_w12_cpcv_spa_strict.py::test_candidate_is_independent_requires_a_bool_and_an_aligned_panel",
+            "tests/test_w12_cpcv_spa_strict.py::test_candidate_trial_index_is_strict_and_must_identify_the_candidate[False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_candidate_trial_index_is_strict_and_must_identify_the_candidate[True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_date_overlap_floors_for_pbo_and_spa",
+            "tests/test_w12_cpcv_spa_strict.py::test_dated_arms_join_on_dates_not_positions",
+            "tests/test_w12_cpcv_spa_strict.py::test_dated_panels_match_positional_pbo_variance_and_dsr_in_any_order",
+            "tests/test_w12_cpcv_spa_strict.py::test_dsr_uses_native_arm_variance_and_explicit_pbo_takes_precedence",
+            "tests/test_w12_cpcv_spa_strict.py::test_fewer_than_two_positional_arms_fail_closed[empty]",
+            "tests/test_w12_cpcv_spa_strict.py::test_fewer_than_two_positional_arms_fail_closed[single]",
+            "tests/test_w12_cpcv_spa_strict.py::test_invalid_panel_overrides_an_explicit_pbo_and_short_candidates",
+            "tests/test_w12_cpcv_spa_strict.py::test_joint_pvalues_count_and_a_disjoint_holdout_has_no_joint_test",
+            "tests/test_w12_cpcv_spa_strict.py::test_member_must_be_better_under_both_pvalue_types[consistent]",
+            "tests/test_w12_cpcv_spa_strict.py::test_member_must_be_better_under_both_pvalue_types[upper]",
+            "tests/test_w12_cpcv_spa_strict.py::test_member_spa_receives_the_full_negated_panel[False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_member_spa_receives_the_full_negated_panel[True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_microsecond_dates_beyond_nanosecond_range_do_not_wrap",
+            "tests/test_w12_cpcv_spa_strict.py::test_mixed_aware_and_naive_dates_raise",
+            "tests/test_w12_cpcv_spa_strict.py::test_mixed_timezones_align_on_instants",
+            "tests/test_w12_cpcv_spa_strict.py::test_no_panel_keeps_candidate_only_spa",
+            "tests/test_w12_cpcv_spa_strict.py::test_nonfinite_candidate_with_valid_panel_fails_closed[20--inf]",
+            "tests/test_w12_cpcv_spa_strict.py::test_nonfinite_candidate_with_valid_panel_fails_closed[20-inf]",
+            "tests/test_w12_cpcv_spa_strict.py::test_nonfinite_candidate_with_valid_panel_fails_closed[20-nan]",
+            "tests/test_w12_cpcv_spa_strict.py::test_nonfinite_candidate_with_valid_panel_fails_closed[64--inf]",
+            "tests/test_w12_cpcv_spa_strict.py::test_nonfinite_candidate_with_valid_panel_fails_closed[64-inf]",
+            "tests/test_w12_cpcv_spa_strict.py::test_nonfinite_candidate_with_valid_panel_fails_closed[64-nan]",
+            "tests/test_w12_cpcv_spa_strict.py::test_nonfinite_value_outside_the_shared_window_invalidates_the_panel[False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_nonfinite_value_outside_the_shared_window_invalidates_the_panel[True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_one_ineligible_arm_invalidates_the_whole_panel[constant]",
+            "tests/test_w12_cpcv_spa_strict.py::test_one_ineligible_arm_invalidates_the_whole_panel[inf]",
+            "tests/test_w12_cpcv_spa_strict.py::test_one_ineligible_arm_invalidates_the_whole_panel[nan]",
+            "tests/test_w12_cpcv_spa_strict.py::test_p1_1_partial_windows_do_not_identify_a_native_arm",
+            "tests/test_w12_cpcv_spa_strict.py::test_p1_2_unsorted_arm_cannot_lend_its_significance_to_a_plain_array",
+            "tests/test_w12_cpcv_spa_strict.py::test_p1_3_shuffled_frame_needs_a_dated_candidate_for_chronological_stats",
+            "tests/test_w12_cpcv_spa_strict.py::test_p1_4_candidate_identity_is_exact_beyond_float64_precision[int64]",
+            "tests/test_w12_cpcv_spa_strict.py::test_p1_4_candidate_identity_is_exact_beyond_float64_precision[uint64]",
+            "tests/test_w12_cpcv_spa_strict.py::test_p1_5_candidate_and_panel_arm_share_one_ddof1_variance_floor",
+            "tests/test_w12_cpcv_spa_strict.py::test_p1_5_constant_arms_with_rounding_noise_fail_closed",
+            "tests/test_w12_cpcv_spa_strict.py::test_p1_5_overflowing_candidate_variance_fails_every_statistical_gate",
+            "tests/test_w12_cpcv_spa_strict.py::test_panel_options_without_a_panel_raise[orphan0]",
+            "tests/test_w12_cpcv_spa_strict.py::test_panel_options_without_a_panel_raise[orphan1]",
+            "tests/test_w12_cpcv_spa_strict.py::test_panel_options_without_a_panel_raise[orphan2]",
+            "tests/test_w12_cpcv_spa_strict.py::test_panel_options_without_a_panel_raise[orphan3]",
+            "tests/test_w12_cpcv_spa_strict.py::test_panel_options_without_a_panel_raise[orphan4]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r2_p1_2_exact_member_cannot_borrow_a_partial_match",
+            "tests/test_w12_cpcv_spa_strict.py::test_r2_p1_4_degenerate_spa_fails_closed_without_a_panel_too",
+            "tests/test_w12_cpcv_spa_strict.py::test_r2_p1_4_one_ulp_wiggle_uses_centered_moments_and_fails_closed",
+            "tests/test_w12_cpcv_spa_strict.py::test_r2_p1_4_overflowing_higher_moments_do_not_raise",
+            "tests/test_w12_cpcv_spa_strict.py::test_r2_p2_1_explicit_pbo_cannot_vouch_for_an_invalid_panel",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_1_candidate_constant_on_the_shared_window_fails_closed[0.0]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_1_candidate_constant_on_the_shared_window_fails_closed[5e-13]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_1_genuinely_superior_separate_candidate_still_passes",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_1_transformed_member_must_beat_its_source_in_the_joint_spa[10]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_1_transformed_member_must_beat_its_source_in_the_joint_spa[3]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_any_invalid_spa_variance_fails_closed[-1.0-panel_and_separate_candidate]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_any_invalid_spa_variance_fails_closed[-1.0-panel_selected_member]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_any_invalid_spa_variance_fails_closed[0.0-panel_and_separate_candidate]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_any_invalid_spa_variance_fails_closed[0.0-panel_selected_member]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_any_invalid_spa_variance_fails_closed[inf-panel_and_separate_candidate]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_any_invalid_spa_variance_fails_closed[inf-panel_selected_member]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_any_invalid_spa_variance_fails_closed[nan-panel_and_separate_candidate]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_any_invalid_spa_variance_fails_closed[nan-panel_selected_member]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p1_3_overflowing_spa_variance_fails_closed",
+            "tests/test_w12_cpcv_spa_strict.py::test_r3_p2_1_extreme_moments_discard_without_runtime_warnings",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p1_1_shifted_dates_cannot_identify_a_member[-1]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p1_1_shifted_dates_cannot_identify_a_member[49]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p1_aligned_panels_require_explicit_candidate_identity[0.0-False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p1_aligned_panels_require_explicit_candidate_identity[0.0-True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p1_aligned_panels_require_explicit_candidate_identity[None-False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p1_aligned_panels_require_explicit_candidate_identity[None-True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p1_transformations_are_never_implicit_or_exact_members[False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p1_transformations_are_never_implicit_or_exact_members[True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p2_1_independent_positional_length_mismatch_clears_pbo[0.0]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p2_1_independent_positional_length_mismatch_clears_pbo[None]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p2_2_extreme_reductions_discard_without_runtime_warnings[pair0]",
+            "tests/test_w12_cpcv_spa_strict.py::test_r4_p2_2_extreme_reductions_discard_without_runtime_warnings[pair1]",
+            "tests/test_w12_cpcv_spa_strict.py::test_real_spa_matches_equivalent_instants_and_rejects_reversed_plain_array",
+            "tests/test_w12_cpcv_spa_strict.py::test_real_spa_rejects_arm_that_only_passes_standalone",
+            "tests/test_w12_cpcv_spa_strict.py::test_real_spa_rejects_member_that_is_only_consistent_better",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_must_be_better_in_the_joint_panel[excluded0]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_must_be_better_in_the_joint_panel[excluded1]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_must_be_better_in_the_joint_panel[excluded2]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_takes_componentwise_worst_pvalues[panel_p0-candidate_p0-expected0-True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_takes_componentwise_worst_pvalues[panel_p1-candidate_p1-expected1-False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_takes_componentwise_worst_pvalues[panel_p2-candidate_p2-expected2-True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_takes_componentwise_worst_pvalues[panel_p3-candidate_p3-expected3-False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_takes_componentwise_worst_pvalues[panel_p4-candidate_p4-expected4-False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_takes_componentwise_worst_pvalues[panel_p5-candidate_p5-expected5-False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_takes_componentwise_worst_pvalues[panel_p6-candidate_p6-expected6-False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_separate_candidate_takes_componentwise_worst_pvalues[panel_p7-candidate_p7-expected7-False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_short_or_window_constant_arms_invalidate_the_whole_panel[False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_short_or_window_constant_arms_invalidate_the_whole_panel[True]",
+            "tests/test_w12_cpcv_spa_strict.py::test_trials_are_aligned_must_be_a_real_bool",
+            "tests/test_w12_cpcv_spa_strict.py::test_unaligned_positional_trials_keep_candidate_only_spa[False]",
+            "tests/test_w12_cpcv_spa_strict.py::test_unaligned_positional_trials_keep_candidate_only_spa[None]",
+            "tests/test_w12_cpcv_spa_strict.py::test_unsupported_panel_containers_raise",
             (
                 "tests/test_w12_live_client_timeout.py::test_build_alpaca_live_clients_disables_"
                 "retries_and_binds_timeout"
@@ -10247,7 +10380,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             "TZ=UTC uv run --no-sync "
             "python -m pytest -p no:xdist -p no:cacheprovider -q --tb=short --junitxml=.githu"
-            "b/test-durations-delta.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
+            "b/delta-suite0.xml tests/e2e_catalyst/test_tier1_happy_path.py::test_t1_"
             "f2_04_sec_filing_dates_are_observed_only tests/test_architecture_manifest.py::te"
             "st_retired_pine_digest_cannot_supply_the_new_script tests/test_ast_grep_evals_up"
             "stream_guard.py::test_evals_ast_grep_allows_pinned_upstreams_and_httpx2 'tests/t"
@@ -10919,31 +11052,33 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "_and_pre_epoch_utc_window tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7"
             "_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
-            " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
+            " --junitxml=.github/delta-suite1.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
-            " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
+            " --junitxml=.github/delta-suite2.xml tests/test_w12_live_client_timeout.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
-            " --junitxml=.github/test-durations-delta.xml"
+            " --junitxml=.github/delta-suite3.xml"
             " tests/test_w13b_live_confirm_preset_sha256.py"
             " && TZ=UTC UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:. pytest"
             " -p no:xdist -p no:cacheprovider -q --tb=short -rs"
-            " --junitxml=/tmp/w12_risk_sync_junit.xml"
-            " tests/test_w12_real_risk_proofs.py && python -c 'import re, subprocess;"
-            ' from pathlib import Path; xml = Path(".github/test-durations-delta.xml");'
-            ' base_xml = subprocess.check_output(["git", "show",'
-            ' f"origin/main:{xml}"]); (suite,) ='
-            ' re.findall(rb"<testsuite\\b.*?</testsuite>",'
-            ' Path("/tmp/w12_risk_sync_junit.xml").read_bytes(), re.S); s4 ='
-            ' re.sub(rb"hostname=\\"[^\\"]*\\"", b"hostname=\\"redacted\\"", suite,'
-            ' count=1); xml.write_bytes(base_xml[:-13] + s4 + b"</testsuites>")\''
+            " --junitxml=.github/delta-suite4.xml"
+            " tests/test_w12_real_risk_proofs.py"
+            " && TZ=UTC uv run --no-sync python -m pytest -p no:xdist -p no:cacheprovider"
+            " -q --tb=short --junitxml=.github/delta-suite5.xml tests/test_w12_cpcv_spa_strict.py"
+            " && uv run --no-sync python -c 'import xml.etree.ElementTree as ET; "
+            'from pathlib import Path; out = ET.Element("testsuites", {"name": "pytest tests"}); '
+            '[out.append(s) for i in range(6) for s in ET.parse(f".github/delta-suite{i}.xml")'
+            '.findall(".//testsuite") if s.set("hostname", "redacted") is None]; '
+            'Path(".github/test-durations-delta.xml").write_text('
+            '"<?xml version=\\"1.0\\" encoding=\\"utf-8\\"?>" '
+            '+ ET.tostring(out, encoding="unicode"), "utf-8")\''
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "9a13bf0c3cfaded55fedf76535736288f3264a2409c8194bbdf14c20f6514c4b",
-        "delta_pairs_sha256": "64903854696dcdfe7a2f6f19e586e5c9e26628a552a9c114b09f1f06bb2d2d0c",
+        "junit_xml_sha256": "48bdf5a99221aa8274311eb6deb192dbbddd43831328b7d049c62b889792a135",
+        "delta_pairs_sha256": "5565295a4039b1c689a555deb7b905ce2a3bd3b4ea1d3ee14c87b837c4d7d8dc",
     },
-    "pair_count": 11020,
-    "pairs_sha256": "d70fab2840f22b66e3428774cf159db04356826cc52657d52520dac3623da6b4",
-    "provenance_sha256": "d2d7fdfda09067698fde2338d6f3deea4b493bde88fa54df7a04bc9b98e45e9e",
+    "pair_count": 11153,
+    "pairs_sha256": "2eeb8c27c24e664f5bbf807b3389a511c8686cde0665b592ffa4e361667836c3",
+    "provenance_sha256": "f1078063ecd7abb0ca67978cd22cef2f77220a30da807bb229a7dc7ef98d13ef",
 }
 
 
