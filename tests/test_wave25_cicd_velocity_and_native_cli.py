@@ -514,6 +514,12 @@ def test_multi_reviewer_recipes_refuse_credentials(repo: Path, recipe: str) -> N
     assert refusal() == "protected"
     (repo / "REVIEW.md").write_text("plain edit\n")
     commit("plain edit")
+    # A file that is only staged, and no longer on disk, is not in the commit either.
+    (repo / "staged.txt").write_text("fixture only\n")
+    _git(repo, "add", "staged.txt")
+    (repo / "staged.txt").unlink()
+    assert refusal() == ("Commit your" if recipe == "pr-review-parallel" else "")
+    _git(repo, "rm", "-q", "--cached", "staged.txt")
     # Neither recipe sends what is not committed, also if it is saved while the check runs.
     (tools / "gitleaks").write_text(
         f"#!/bin/sh\n'{_executable('gitleaks')}' \"$@\" && echo blocked-payload > REVIEW.md\n"

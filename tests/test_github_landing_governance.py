@@ -1068,6 +1068,7 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
         "-reporter=local",
         "-filter-mode=added",
         "-fail-level=any",
+        "{{review_base}} HEAD --",
     ):
         assert arg in dog
     assert "|| true" not in dog
@@ -3535,9 +3536,12 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
         f'printf "systemctl %s\\n" "$*" >> "{log_file}"',
     )
 
+    # Git's own background maintenance must not touch a repository between two snapshots of it.
+    clone = ("clone", "-c", "maintenance.auto=false", "-b", "main", str(origin_bare))
+
     def clone_at_a(target: Path, origin_url: str) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
-        git(tmp_path, "clone", "-b", "main", str(origin_bare), str(target))
+        git(tmp_path, *clone, str(target))
         git(target, "reset", "--hard", sha_a)
         git(target, "update-ref", "refs/remotes/origin/main", sha_a)
         git(target, "remote", "set-url", "origin", origin_url)
@@ -3793,7 +3797,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
             checkout = home / "noesis"
             units = home / "units"
             units.mkdir(parents=True)
-            git(home, "clone", "-b", "main", str(origin_bare), str(checkout))
+            git(home, *clone, str(checkout))
             git(checkout, "remote", "set-url", "origin", trusted_https)
             old = git(seed, "rev-parse", "HEAD")
             installed = units / paper
@@ -3990,7 +3994,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
             checkout = home / "noesis"
             units = home / "units"
             units.mkdir(parents=True)
-            git(home, "clone", "-b", "main", str(origin_bare), str(checkout))
+            git(home, *clone, str(checkout))
             git(checkout, "remote", "set-url", "origin", trusted_https)
             if case in {"marker-dir", "release-dir"}:
                 filename = (

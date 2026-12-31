@@ -2426,7 +2426,8 @@ pr-review-parallel base="origin/main":
     target="$(git rev-parse --verify --end-of-options "$1^{commit}")"
     head_sha="$(git rev-parse --verify HEAD)"
     base_sha="$(git merge-base "$head_sha" "$target")"
-    if ! git diff --quiet "$head_sha" --; then echo "Commit your changes first: this review covers commits" >&2; exit 2; fi
+    status="$(git status --porcelain --untracked-files=no)"
+    [[ -z "$status" ]] || { echo "Commit your changes first: this review covers commits" >&2; exit 2; }
     umask 077
     root="${TMPDIR:-/tmp}/pr-review-parallel"
     mkdir -p "$root"
@@ -2535,7 +2536,7 @@ _pr-pi:
 
 _pr-reviewdog:
     {{uv_run}} ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "{{review_dir}}/ruff.rdjson" 2> "{{review_dir}}/ruff.log"
-    {{if os_family() == "windows" { "Get-Content -Raw -LiteralPath" } else { "cat" }}} "{{review_dir}}/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff {{review_base}} --" > "{{review_dir}}/reviewdog.log" 2>&1
+    {{if os_family() == "windows" { "Get-Content -Raw -LiteralPath" } else { "cat" }}} "{{review_dir}}/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff {{review_base}} HEAD --" > "{{review_dir}}/reviewdog.log" 2>&1
 
 # Run tracked multi-runtime convergence & parity audit (retires off-repo Bash loop, ADR-0033 R5)
 convergence-audit *args:
