@@ -1402,13 +1402,14 @@ def test_read_duckdb_counts_falls_back_on_lock_error(tmp_path: Path, monkeypatch
     real_connect = duckdb.connect
 
     def _connect(path: str | Path = ":memory:", *, read_only: bool = False):
-        if Path(path) == db_path:
+        if path == f"duckdb:{db_path}":
             raise duckdb.IOException("simulated writer lock")
         return real_connect(str(path), read_only=read_only)
 
     monkeypatch.setattr(duckdb, "connect", _connect)
     counts = _read_duckdb_counts(db_path)
     assert counts["tca_fills_count"] == 1
+    assert counts["ledger_read_snapshot_without_wal"] is True
 
 
 def test_paper_farm_start_loop_uses_zero_window_pythonw() -> None:
@@ -7570,7 +7571,7 @@ def test_open_bounded_duckdb_retries_transient_locks_and_fails_fast_non_lock(
 
     def _flaky_connect(path: str | Path = ":memory:", *, read_only: bool = False, **kwargs: Any):
         nonlocal transient_calls
-        if Path(path) == db_path:
+        if path == f"duckdb:{db_path}":
             transient_calls += 1
             if transient_calls == 1:
                 raise duckdb.IOException(
@@ -7625,7 +7626,7 @@ def test_open_bounded_duckdb_env_defaults_and_kwarg_override(
 
     def _fail_twice(path: str | Path = ":memory:", *, read_only: bool = False, **kwargs: Any):
         nonlocal calls
-        if Path(path) == db_path:
+        if path == f"duckdb:{db_path}":
             calls += 1
             if calls <= 2:
                 raise duckdb.IOException('IO Error: Could not set lock on file "env_retry.duckdb"')
