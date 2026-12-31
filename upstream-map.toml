@@ -207,7 +207,7 @@ rejected_overlaps = ["mkdocs", "mkdocs-material", "wandb", "clearml", "neptune",
 
 [layers.L7]
 name = "Static Quality, AST, Formal SMT, Fuzzing & Supply-Chain Security"
-winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "pytest-split", "time-machine", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "open-policy-agent/opa", "codeql", "dependabot", "snyk/agent-scan"]
+winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "pytest-split", "pytest-cov", "diff-cover", "time-machine", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "open-policy-agent/opa", "codeql", "dependabot", "snyk/agent-scan"]
 rejected_overlaps = ["black", "isort", "flake8", "bandit", "mypy", "pyright", "osv-scanner", "pre-commit", "semgrep", "cosmic-ray"]
 
 [layers.L8]
@@ -266,15 +266,15 @@ why = "Inspect proposed launch data without evaluating PR code"
 how = "integrate"
 upstream = "jerry-git/pytest-split"
 adr = "ADR-0032"
-secondary_upstreams = ["pytest-xdist", "actions/checkout", "step-security/harden-runner", "astral-sh/setup-uv", "jdx/mise-action", "actions/upload-artifact"]
-feature = "Reusable hosted pytest shard workflow pinning jerry-git/pytest-split==0.11.0 (MIT, --splitting-algorithm least_duration) with .test_durations, pytest-xdist worksteal, post-pytest sync_manifest.py --check, and JUnit XML upload"
-why = "Partitions the full hosted pytest suite cleanly across 5 independent runners via pinned OSI pytest-split with zero custom inline shard plugins"
+secondary_upstreams = ["pytest-xdist", "pytest-cov", "actions/checkout", "step-security/harden-runner", "astral-sh/setup-uv", "jdx/mise-action", "actions/upload-artifact"]
+feature = "Reusable hosted pytest shard workflow pinning jerry-git/pytest-split==0.11.0 (MIT, --splitting-algorithm least_duration) with .test_durations, pytest-xdist worksteal, post-pytest sync_manifest.py --check, and upload of the JUnit XML and of the pytest-cov line coverage that diff-cover reads in ci.yml"
+why = "Partitions the full hosted pytest suite cleanly across ten independent runners via pinned OSI pytest-split with zero custom inline shard plugins"
 
 [files.".test_durations"]
 how = "integrate"
 upstream = "jerry-git/pytest-split"
 adr = "ADR-0032"
-feature = "Hosted CI per-node_id pytest duration table consumed by pytest-split==0.11.0 least_duration across 5 independent shards"
+feature = "Hosted CI per-node_id pytest duration table consumed by pytest-split==0.11.0 least_duration across ten independent shards"
 why = "Feeds empirical hosted Linux runner timings directly into pytest-split to balance shard wall time under the 15-minute job cap"
 
 [files.".github/workflows/policy-gate.yml"]

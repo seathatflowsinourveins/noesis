@@ -1,6 +1,7 @@
 # Upstream directives:
 #   - https://github.com/astral-sh/setup-uv | https://github.com/astral-sh/ruff | https://github.com/astral-sh/ty
 #   - https://github.com/fpgmaas/deptry | https://github.com/ast-grep/ast-grep | https://github.com/Z3Prover/z3 | https://github.com/pytest-dev/pytest
+#   - https://github.com/Bachmann1234/diff_cover
 
 name: noesis — Tier-0 SOTA CI
 
@@ -757,6 +758,62 @@ jobs:
             exit 1
           fi
           echo "CI_GATE_OK=1 mode=full_suite changed=${CHANGED_COUNT}"
+
+  # Report only: the required gate does not wait for this job. No figure blocks a merge, but a shard
+  # that cannot write its report fails.
+  diff-coverage:
+    name: Coverage of Changed Lines (Report Only)
+    needs:
+      [
+        pytest-shard-1,
+        pytest-shard-2,
+        pytest-shard-3,
+        pytest-shard-4,
+        pytest-shard-5,
+        pytest-shard-6,
+        pytest-shard-7,
+        pytest-shard-8,
+        pytest-shard-9,
+        pytest-shard-10,
+      ]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Include the proposed merge's parents without fetching the entire history.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.11"
+          enable-cache: false
+
+      - name: Download the ten shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-shard-*
+          path: ${{ runner.temp }}/coverage
+          merge-multiple: true
+
+      - name: Show the changed lines no test runs
+        env:
+          REPORTS: ${{ runner.temp }}/coverage
+        run: >-
+          uv run --frozen --only-group diff-coverage
+          diff-cover "$REPORTS"/coverage-shard-{1..10}.xml
+          --compare-branch HEAD^1 --format "markdown:$GITHUB_STEP_SUMMARY"
 
   # protect-main requires this check and the aggregate quality gate on PRs and merge groups. uv lock --check
   # is a step here. Dependency Review (pull_request) and Live Surface Policy (base-anchored)
