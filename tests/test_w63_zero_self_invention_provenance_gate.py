@@ -35,9 +35,8 @@ ALLOWED_HOW_ALL: frozenset[str] = ALLOWED_HOW_NON_RISK | {"own-logic"}
 OWN_LOGIC_ONLY_PATH = "src/tier0_sota/risk.py"
 ADR_ID_RE = re.compile(r"^ADR-\d{4}$")
 
-DEBT_REGISTER_HARD_CEILING = 5
+DEBT_REGISTER_HARD_CEILING = 4
 FROZEN_DEBT_MAX_LOC_CEILING: dict[str, int] = {
-    "evals/jev_decision_engine.py": 6095,
     "evals/pr_review_eval_v2/ast_diff_context.py": 927,
     "evals/pr_review_eval_v2/meter_and_grade.py": 823,
     "scripts/orca_account_failover.py": 5035,

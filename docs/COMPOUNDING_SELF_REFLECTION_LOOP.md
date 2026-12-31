@@ -117,15 +117,8 @@ remain fixed during this search. Live Tier 1 keeps `unprotected_shares_count == 
 flatten-first climax auto-reverse and rapid re-entry on owner lineage, and live
 protection uses the non-noise cut.
 
-### JEV Trader convergence roadmap
+### JEV shadow lane
 
-Treat [`evals/jev_decision_engine.py`](../evals/jev_decision_engine.py) as
-frozen implementation debt. Keep the existing blind cases, abstentions,
-point-in-time cutoffs and refusal checks as the comparison set. Move
-uncertainty calibration to MAPIE, case scoring to Inspect AI and offline
-prompt revision to DSPy with GEPA. Retire each local implementation only
-after comparing its replacement on that set, including failure cases.
-Keep a thin wrapper for input validation, provenance and decision cards.
 The [designated JEV shadow lane](adr/ADR-0056.md) remains advisory with
 `order_eligible=False`. No model receives broker authority.
 

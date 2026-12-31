@@ -531,7 +531,6 @@
         "evals/entry_hold.qnt",
         "evals/formal_risk_z3.py",
         "evals/genai_meter_receipt.py",
-        "evals/jev_decision_engine.py",
         "evals/live_promotion.qnt",
         "evals/mutants/**",
         "evals/pit_seal.py",

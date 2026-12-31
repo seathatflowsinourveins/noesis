@@ -2389,6 +2389,7 @@ def test_pyproject_caps_agree_with_dependabot_holds() -> None:
         if any(s.operator in {"<", "<="} for s in req.specifier):
             capped_deps[req.name.lower()] = spec
     assert {"mcp", "numpy"} <= set(capped_deps)
+    assert set(uv_holds) <= set(capped_deps), "a uv hold without a cap in pyproject.toml"
 
     lines = pyproject_text.splitlines()
     for pkg_name, full_spec in capped_deps.items():

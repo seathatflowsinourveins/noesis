@@ -1,7 +1,7 @@
 """Designated Paper-Lane JEV / Decision-Model Shadow Calibration Advisor (ADR-0048).
 
 Pure-stdlib exact-``Decimal`` calibration (prior-shift, temperature/Platt, isotonic, and
-duck-typed PR #465 ``evals/jev_decision_engine.py`` protocol), ``NO_TRADE`` abstention,
+duck-typed calibrators), ``NO_TRADE`` abstention,
 statistical promotion lock, and descriptor-pinned atomic secret-scrubbed JSONL persistence
 bound strictly to ``paper_jev_shadow_v1`` (``paper_only=True``, ``live_execution_enabled=False``,
 ``order_eligible=False``, ``semi_auto_confirmed=False``).
@@ -221,13 +221,13 @@ def verify_paper_lane_safety(
 
 @runtime_checkable
 class JevCalibratorProtocol(Protocol):
-    """Duck-typed protocol plug-compatible with local & PR #465 JEV calibrators."""
+    """Duck-typed protocol for JEV calibrators."""
 
     def calibrate(self, raw_prob: Decimal, /) -> Any: ...
 
 
 def _log_odds_shift(hist: Decimal, model: Decimal) -> Decimal:
-    """Use the caller's isolated Decimal context for both calibration paths."""
+    """Use the caller's isolated Decimal context."""
     return (hist / (_O - hist)).ln() - (model / (_O - model)).ln()
 
 
@@ -305,7 +305,7 @@ class IsotonicCalibrator:
 def invoke_jev_calibrator(
     calibrator: JevCalibratorProtocol, raw_prob: NumericInput, *, as_of_utc: datetime | None = None
 ) -> Decimal:
-    """Invoke duck-typed JEV calibrator (incl. PR #465) and return exact ``Decimal`` in [0,1]."""
+    """Invoke duck-typed JEV calibrator and return exact ``Decimal`` in [0,1]."""
     if not isinstance(calibrator, JevCalibratorProtocol):
         raise ValueError("calibrator must satisfy JevCalibratorProtocol")
     p_raw = _prob(raw_prob, "raw_prob")
